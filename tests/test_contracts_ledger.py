@@ -1,0 +1,796 @@
+"""Unit and edge-case tests for contract hashing, the ledger, frontier math, and schemas."""
+
+from __future__ import annotations
+
+import json
+import math
+from datetime import UTC, datetime, timedelta, timezone
+from enum import StrEnum
+from pathlib import Path
+
+import pytest
+
+from swarmlab.contracts import (
+    CORE_CONTRACT_MODELS,
+    Attempt,
+    CanonicalizationError,
+    EvidenceLevel,
+    FrontierDeterminismError,
+    LedgerIntegrityError,
+    LedgerStore,
+    LineageCycleError,
+    MetricDirection,
+    ModelInfo,
+    ProblemSpec,
+    RecordNotFoundError,
+    SandboxKind,
+    ToolStep,
+    TrajectoryRecord,
+    UnsafeRecordIdError,
+    Verdict,
+    VerificationReceipt,
+    VerifierSpec,
+    attempt_id_matches_content,
+    canonical_json,
+    canonical_sha256,
+    compute_attempt_id,
+    compute_frontier,
+    compute_marginal_delta,
+    compute_receipt_id,
+    compute_trajectory_id,
+    export_json_schemas,
+    is_strict_improvement,
+    receipt_id_matches_content,
+    sha256_text,
+    trajectory_id_matches_content,
+    validate_lineage,
+    validate_record_id,
+    verify_frontier_determinism,
+)
+from swarmlab.contracts import frontier as frontier_module
+
+T0 = datetime(2026, 1, 1, tzinfo=UTC)
+BASE_SHA = "3439e485"
+MODEL = ModelInfo(family="scripted", model_name="mock-solver", inference_mode="unknown")
+
+
+def _problem(
+    *,
+    problem_id: str = "toy-problem",
+    direction: MetricDirection = MetricDirection.MINIMIZE,
+    baseline: float | None = 10.0,
+) -> ProblemSpec:
+    return ProblemSpec(
+        problem_id=problem_id,
+        title="Toy problem",
+        description="Deterministic toy problem for contract tests.",
+        repo_url="https://example.com/toy.git",
+        base_sha=BASE_SHA,
+        verifier=VerifierSpec(
+            command=("python3", "verify.py"), metric_key="m", direction=direction
+        ),
+        baseline_metric=baseline,
+    )
+
+
+def _attempt(
+    contributor: str,
+    hypothesis: str,
+    *,
+    problem_id: str = "toy-problem",
+    parent: str | None = None,
+    patch: str = "",
+) -> Attempt:
+    return Attempt(
+        attempt_id=compute_attempt_id(problem_id, parent, BASE_SHA, contributor, hypothesis, patch),
+        problem_id=problem_id,
+        parent_attempt_id=parent,
+        base_sha=BASE_SHA,
+        contributor_id=contributor,
+        model=MODEL,
+        hypothesis=hypothesis,
+        patch_diff=patch,
+        created_at=T0,
+    )
+
+
+def _raw_attempt(attempt_id: str, parent: str | None, problem_id: str = "toy-problem") -> Attempt:
+    return Attempt(
+        attempt_id=attempt_id,
+        problem_id=problem_id,
+        parent_attempt_id=parent,
+        base_sha=BASE_SHA,
+        contributor_id="alice",
+        model=MODEL,
+        hypothesis="h",
+        patch_diff="",
+        created_at=T0,
+    )
+
+
+def _receipt(
+    attempt: Attempt,
+    verdict: Verdict,
+    metric: float | None,
+    seconds: int,
+    *,
+    nonce: str = "",
+) -> VerificationReceipt:
+    stdout = sha256_text(f"stdout:{nonce}:{seconds}")
+    stderr = sha256_text("stderr")
+    env = sha256_text("env")
+    return VerificationReceipt(
+        receipt_id=compute_receipt_id(
+            attempt.attempt_id, verdict, metric, stdout, stderr, env, BASE_SHA
+        ),
+        attempt_id=attempt.attempt_id,
+        problem_id=attempt.problem_id,
+        verdict=verdict,
+        metric_value=metric,
+        evidence_level=EvidenceLevel.REPLICATED,
+        sandbox_kind=SandboxKind.DOCKER,
+        security_acceptance=False,
+        stdout_sha256=stdout,
+        stderr_sha256=stderr,
+        duration_seconds=1.0,
+        environment_digest=env,
+        replayed_from_base_sha=BASE_SHA,
+        verified_at=T0 + timedelta(seconds=seconds),
+    )
+
+
+def _trajectory(attempt: Attempt, verdict: Verdict = Verdict.PASS) -> TrajectoryRecord:
+    prompt_sha = sha256_text("prompt")
+    return TrajectoryRecord(
+        trajectory_id=compute_trajectory_id(
+            attempt.attempt_id, prompt_sha, attempt.patch_diff, verdict
+        ),
+        attempt_id=attempt.attempt_id,
+        problem_id=attempt.problem_id,
+        base_sha=BASE_SHA,
+        prompt_sha256=prompt_sha,
+        model=MODEL,
+        steps=(ToolStep(step_index=0, tool_name="edit", input_summary="i", output_summary="o"),),
+        patch_diff=attempt.patch_diff,
+        verdict=verdict,
+        metric_value=1.0,
+        recorded_at=T0,
+    )
+
+
+# Hashing ---------------------------------------------------------------------
+
+
+class _Color(StrEnum):
+    RED = "red"
+
+
+def test_canonical_json_is_sorted_compact_and_utf8() -> None:
+    text = canonical_json({"b": 1, "a": [1.5, None, True], "c": "snow\u2603"})
+    assert text == '{"a":[1.5,null,true],"b":1,"c":"snow\u2603"}'
+
+
+def test_canonical_json_handles_enums_tuples_and_models() -> None:
+    assert canonical_json({"k": _Color.RED, "t": (1, 2)}) == '{"k":"red","t":[1,2]}'
+    assert json.loads(canonical_json(MODEL)) == MODEL.model_dump(mode="json")
+
+
+def test_canonical_datetimes_normalize_to_utc() -> None:
+    plus_two = timezone(timedelta(hours=2))
+    local = datetime(2026, 1, 1, 2, 0, tzinfo=plus_two)
+    assert canonical_json(local) == canonical_json(T0) == '"2026-01-01T00:00:00+00:00"'
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        float("nan"),
+        float("inf"),
+        datetime(2026, 1, 1),  # naive
+        {1: "non-string key"},
+        object(),
+        b"bytes",
+    ],
+)
+def test_canonical_json_rejects_ambiguous_values(bad: object) -> None:
+    with pytest.raises(CanonicalizationError):
+        canonical_json(bad)
+
+
+def test_canonical_sha256_is_key_order_independent() -> None:
+    assert canonical_sha256({"a": 1, "b": 2}) == canonical_sha256({"b": 2, "a": 1})
+    assert canonical_sha256({"a": 1}) != canonical_sha256({"a": 2})
+    assert len(canonical_sha256({})) == 64
+
+
+def test_sha256_text_known_vector() -> None:
+    assert sha256_text("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+
+def test_ids_are_deterministic_and_field_sensitive() -> None:
+    base = compute_attempt_id("p", None, BASE_SHA, "alice", "h", "diff")
+    assert base == compute_attempt_id("p", None, BASE_SHA, "alice", "h", "diff")
+    assert base != compute_attempt_id("p", None, BASE_SHA, "bob", "h", "diff")
+    assert base != compute_attempt_id("p", "x" * 16, BASE_SHA, "alice", "h", "diff")
+    assert base != compute_attempt_id("p", None, BASE_SHA, "alice", "h", "diff2")
+
+    rid = compute_receipt_id(base, Verdict.PASS, 1.0, "a" * 64, "b" * 64, "e" * 16, BASE_SHA)
+    assert rid == compute_receipt_id(base, "pass", 1.0, "a" * 64, "b" * 64, "e" * 16, BASE_SHA)
+    assert rid != compute_receipt_id(
+        base, Verdict.FAIL, 1.0, "a" * 64, "b" * 64, "e" * 16, BASE_SHA
+    )
+    assert rid != compute_receipt_id(
+        base, Verdict.PASS, 2.0, "a" * 64, "b" * 64, "e" * 16, BASE_SHA
+    )
+
+    tid = compute_trajectory_id(base, "c" * 64, "diff", Verdict.PASS)
+    assert tid != compute_trajectory_id(base, "c" * 64, "diff", Verdict.FAIL)
+    assert len({base, rid, tid}) == 3
+
+
+def test_id_kinds_are_domain_separated() -> None:
+    attempt_id = compute_attempt_id("p", None, BASE_SHA, "c", "h", "d")
+    trajectory_id = compute_trajectory_id(attempt_id, "c" * 64, "d", Verdict.PASS)
+    receipt_id = compute_receipt_id(
+        attempt_id, Verdict.PASS, None, "c" * 64, "c" * 64, "c" * 16, BASE_SHA
+    )
+    assert len({attempt_id, trajectory_id, receipt_id}) == 3
+
+
+def test_content_id_matchers() -> None:
+    attempt = _attempt("alice", "h")
+    receipt = _receipt(attempt, Verdict.PASS, 1.0, 1)
+    trajectory = _trajectory(attempt)
+    assert attempt_id_matches_content(attempt)
+    assert receipt_id_matches_content(receipt)
+    assert trajectory_id_matches_content(trajectory)
+    assert not attempt_id_matches_content(attempt.model_copy(update={"hypothesis": "other"}))
+    assert not receipt_id_matches_content(receipt.model_copy(update={"metric_value": 0.5}))
+    assert not trajectory_id_matches_content(trajectory.model_copy(update={"patch_diff": "x"}))
+
+
+# Ledger ----------------------------------------------------------------------
+
+
+def test_ledger_layout_and_round_trip(tmp_path: Path) -> None:
+    store = LedgerStore(tmp_path)
+    problem = _problem()
+    attempt = _attempt("alice", "h1")
+    receipt = _receipt(attempt, Verdict.PASS, 5.0, 1)
+    trajectory = _trajectory(attempt)
+
+    assert store.save_problem(problem) == tmp_path / "problems" / "toy-problem.json"
+    assert store.save_attempt(attempt) == tmp_path / "attempts" / f"{attempt.attempt_id}.json"
+    assert store.save_receipt(receipt) == tmp_path / "receipts" / f"{receipt.receipt_id}.json"
+    traj_path = store.save_trajectory(trajectory)
+    assert traj_path == tmp_path / "trajectories" / f"{trajectory.trajectory_id}.jsonl"
+    assert traj_path.read_text(encoding="utf-8").count("\n") == 1
+
+    assert store.load_problem("toy-problem") == problem
+    assert store.load_attempt(attempt.attempt_id) == attempt
+    assert store.load_receipt(receipt.receipt_id) == receipt
+    assert store.load_trajectory(trajectory.trajectory_id) == trajectory
+    assert store.list_problems() == [problem]
+    assert store.list_attempts() == [attempt]
+    assert store.list_receipts() == [receipt]
+    assert store.list_trajectories() == [trajectory]
+
+
+def test_ledger_files_are_canonical_json(tmp_path: Path) -> None:
+    store = LedgerStore(tmp_path)
+    attempt = _attempt("alice", "h1")
+    path = store.save_attempt(attempt)
+    assert path.read_text(encoding="utf-8") == canonical_json(attempt) + "\n"
+
+
+def test_ledger_saves_are_idempotent(tmp_path: Path) -> None:
+    store = LedgerStore(tmp_path)
+    attempt = _attempt("alice", "h1")
+    first = store.save_attempt(attempt)
+    before = first.read_bytes()
+    assert store.save_attempt(attempt) == first
+    assert store.save_attempt(Attempt.model_validate(attempt.model_dump())) == first
+    assert first.read_bytes() == before
+    assert [p.name for p in (tmp_path / "attempts").iterdir()] == [first.name]
+
+
+def test_ledger_rejects_conflicting_payload_under_existing_id(tmp_path: Path) -> None:
+    store = LedgerStore(tmp_path)
+    attempt = _attempt("alice", "h1")
+    path = store.save_attempt(attempt)
+    original = path.read_bytes()
+    forged = attempt.model_copy(update={"hypothesis": "forged"})
+    with pytest.raises(LedgerIntegrityError, match="different payload"):
+        store.save_attempt(forged)
+    assert path.read_bytes() == original
+
+    receipt = _receipt(attempt, Verdict.PASS, 5.0, 1)
+    store.save_receipt(receipt)
+    with pytest.raises(LedgerIntegrityError):
+        store.save_receipt(receipt.model_copy(update={"metric_value": 0.0}))
+
+    problem = _problem()
+    store.save_problem(problem)
+    with pytest.raises(LedgerIntegrityError):
+        store.save_problem(problem.model_copy(update={"baseline_metric": 1.0}))
+
+
+def test_ledger_detects_tampered_files_on_read(tmp_path: Path) -> None:
+    store = LedgerStore(tmp_path)
+    attempt = _attempt("alice", "h1")
+    path = store.save_attempt(attempt)
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["hypothesis"] = "tampered"
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    with pytest.raises(LedgerIntegrityError, match="canonical"):
+        store.load_attempt(attempt.attempt_id)
+
+    path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(LedgerIntegrityError, match="corrupt"):
+        store.list_attempts()
+
+
+def test_ledger_detects_record_stored_under_wrong_name(tmp_path: Path) -> None:
+    store = LedgerStore(tmp_path)
+    a1 = _attempt("alice", "h1")
+    a2 = _attempt("alice", "h2")
+    store.save_attempt(a1)
+    (tmp_path / "attempts" / f"{a1.attempt_id}.json").rename(
+        tmp_path / "attempts" / f"{a2.attempt_id}.json"
+    )
+    with pytest.raises(LedgerIntegrityError, match="declares id"):
+        store.load_attempt(a2.attempt_id)
+    with pytest.raises(LedgerIntegrityError, match="declares id"):
+        store.list_attempts()
+
+
+def test_ledger_verify_content_ids(tmp_path: Path) -> None:
+    store = LedgerStore(tmp_path, verify_content_ids=True)
+    attempt = _attempt("alice", "h1")
+    store.save_attempt(attempt)
+    with pytest.raises(LedgerIntegrityError, match="content hash"):
+        store.save_attempt(_raw_attempt("f" * 64, None))
+    receipt = _receipt(attempt, Verdict.PASS, 1.0, 1)
+    store.save_receipt(receipt)
+    with pytest.raises(LedgerIntegrityError, match="content hash"):
+        store.save_receipt(receipt.model_copy(update={"receipt_id": "0" * 64}))
+    trajectory = _trajectory(attempt)
+    store.save_trajectory(trajectory)
+    with pytest.raises(LedgerIntegrityError, match="content hash"):
+        store.save_trajectory(trajectory.model_copy(update={"trajectory_id": "0" * 64}))
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "",
+        "../escape",
+        "a/b",
+        "a\\b",
+        "..",
+        "abc..def",
+        ".hidden",
+        "nul\x00byte",
+        "sp ace",
+        "x" * 129,
+    ],
+)
+def test_unsafe_record_ids_are_rejected(tmp_path: Path, bad_id: str) -> None:
+    with pytest.raises(UnsafeRecordIdError):
+        validate_record_id(bad_id)
+    store = LedgerStore(tmp_path)
+    with pytest.raises(UnsafeRecordIdError):
+        store.load_attempt(bad_id)
+    with pytest.raises(UnsafeRecordIdError):
+        store.attempt_path(bad_id)
+
+
+def test_unsafe_ids_rejected_on_save(tmp_path: Path) -> None:
+    store = LedgerStore(tmp_path)
+    attempt = _raw_attempt("../../../../etc/passwd", None)
+    with pytest.raises(UnsafeRecordIdError):
+        store.save_attempt(attempt)
+    assert not (tmp_path / "attempts").exists() or not any((tmp_path / "attempts").iterdir())
+
+
+def test_ledger_missing_records_and_empty_listing(tmp_path: Path) -> None:
+    store = LedgerStore(tmp_path / "fresh")
+    assert store.list_attempts() == []
+    assert store.list_receipts() == []
+    assert store.list_trajectories() == []
+    assert store.list_problems() == []
+    with pytest.raises(RecordNotFoundError):
+        store.load_attempt("a" * 64)
+    with pytest.raises(RecordNotFoundError):
+        store.load_problem("nope")
+
+
+def test_ledger_list_filters_and_ignores_temp_files(tmp_path: Path) -> None:
+    store = LedgerStore(tmp_path)
+    a = _attempt("alice", "h1")
+    b = _attempt("bob", "h1", problem_id="other-problem")
+    ra1 = _receipt(a, Verdict.PASS, 5.0, 1)
+    ra2 = _receipt(a, Verdict.FAIL, None, 2)
+    rb = _receipt(b, Verdict.PASS, 4.0, 3)
+    for attempt in (a, b):
+        store.save_attempt(attempt)
+        store.save_trajectory(_trajectory(attempt))
+    for receipt in (ra1, ra2, rb):
+        store.save_receipt(receipt)
+    (tmp_path / "attempts" / ".tmp-leftover.part").write_text("junk", encoding="utf-8")
+
+    assert store.list_attempts("toy-problem") == [a]
+    assert store.list_attempts("other-problem") == [b]
+    assert {r.receipt_id for r in store.list_receipts(problem_id="toy-problem")} == {
+        ra1.receipt_id,
+        ra2.receipt_id,
+    }
+    assert store.list_receipts(attempt_id=b.attempt_id) == [rb]
+    assert store.list_receipts(problem_id="other-problem", attempt_id=a.attempt_id) == []
+    assert [t.attempt_id for t in store.list_trajectories("other-problem")] == [b.attempt_id]
+    listed = store.list_receipts()
+    assert [r.receipt_id for r in listed] == sorted(r.receipt_id for r in listed)
+
+
+def test_ledger_round_trip_feeds_frontier(tmp_path: Path) -> None:
+    store = LedgerStore(tmp_path)
+    problem = _problem()
+    a = _attempt("alice", "h1")
+    b = _attempt("bob", "h2")
+    store.save_problem(problem)
+    for attempt in (b, a):
+        store.save_attempt(attempt)
+    store.save_receipt(_receipt(a, Verdict.PASS, 8.0, 1))
+    store.save_receipt(_receipt(b, Verdict.PASS, 6.0, 2))
+    snap = compute_frontier(
+        store.load_problem(problem.problem_id),
+        store.list_attempts(problem.problem_id),
+        store.list_receipts(problem_id=problem.problem_id),
+    )
+    assert snap.best_metric == 6.0
+    assert snap.best_attempt_id == b.attempt_id
+
+
+# Lineage ---------------------------------------------------------------------
+
+
+def test_lineage_accepts_valid_tree(tmp_path: Path) -> None:
+    root = _attempt("alice", "root")
+    child = _attempt("bob", "child", parent=root.attempt_id)
+    grandchild = _attempt("carol", "gc", parent=child.attempt_id)
+    sibling = _attempt("dave", "sib", parent=root.attempt_id)
+    validate_lineage([grandchild, sibling, child, root, root])
+    validate_lineage([])
+
+    store = LedgerStore(tmp_path)
+    for attempt in (root, child, grandchild, sibling):
+        store.save_attempt(attempt)
+    store.validate_lineage()
+    store.validate_lineage("toy-problem")
+
+
+def test_lineage_self_loop() -> None:
+    with pytest.raises(LineageCycleError, match="itself"):
+        validate_lineage([_raw_attempt("a" * 16, "a" * 16)])
+
+
+def test_lineage_two_and_three_cycles() -> None:
+    with pytest.raises(LineageCycleError, match="cycle"):
+        validate_lineage([_raw_attempt("a" * 16, "b" * 16), _raw_attempt("b" * 16, "a" * 16)])
+    with pytest.raises(LineageCycleError, match="cycle"):
+        validate_lineage(
+            [
+                _raw_attempt("r" * 16, None),
+                _raw_attempt("t" * 16, "r" * 16),
+                _raw_attempt("a" * 16, "c" * 16),
+                _raw_attempt("b" * 16, "a" * 16),
+                _raw_attempt("c" * 16, "b" * 16),
+            ]
+        )
+
+
+def test_lineage_missing_parent() -> None:
+    with pytest.raises(LedgerIntegrityError, match="missing parent"):
+        validate_lineage([_raw_attempt("a" * 16, "z" * 16)])
+
+
+def test_lineage_cross_problem_parent() -> None:
+    parent = _raw_attempt("p" * 16, None, problem_id="other-problem")
+    child = _raw_attempt("c" * 16, "p" * 16)
+    with pytest.raises(LedgerIntegrityError, match="from problem"):
+        validate_lineage([parent, child])
+
+
+def test_lineage_conflicting_duplicate_ids() -> None:
+    a = _raw_attempt("a" * 16, None)
+    with pytest.raises(LedgerIntegrityError, match="conflicting"):
+        validate_lineage([a, a.model_copy(update={"hypothesis": "other"})])
+
+
+def test_cycle_errors_are_integrity_errors() -> None:
+    assert issubclass(LineageCycleError, LedgerIntegrityError)
+
+
+# Marginal delta --------------------------------------------------------------
+
+
+def test_compute_marginal_delta_directions() -> None:
+    mn, mx = MetricDirection.MINIMIZE, MetricDirection.MAXIMIZE
+    assert compute_marginal_delta(mn, 10.0, 7.5) == 2.5
+    assert compute_marginal_delta(mn, 10.0, 10.0) == 0.0
+    assert compute_marginal_delta(mn, 10.0, 12.0) == 0.0
+    assert compute_marginal_delta(mx, 10.0, 12.5) == 2.5
+    assert compute_marginal_delta(mx, 10.0, 10.0) == 0.0
+    assert compute_marginal_delta(mx, 10.0, 3.0) == 0.0
+    assert compute_marginal_delta(mn, None, 1.0) == 0.0
+    assert is_strict_improvement(mn, 2.0, 1.0)
+    assert not is_strict_improvement(mx, 2.0, 2.0)
+
+
+@pytest.mark.parametrize(
+    ("best", "candidate"),
+    [(1.0, math.nan), (math.inf, 1.0), (1.0, -math.inf), (-1e308, 1e308)],
+)
+def test_compute_marginal_delta_rejects_non_finite(best: float, candidate: float) -> None:
+    with pytest.raises(ValueError):
+        compute_marginal_delta(MetricDirection.MAXIMIZE, best, candidate)
+
+
+# Frontier --------------------------------------------------------------------
+
+
+def test_frontier_minimize_with_baseline() -> None:
+    problem = _problem(baseline=10.0)
+    a = _attempt("alice", "a")
+    b = _attempt("bob", "b")
+    c = _attempt("carol", "c")
+    d = _attempt("dave", "d")
+    receipts = [
+        _receipt(a, Verdict.PASS, 8.0, 1),
+        _receipt(b, Verdict.PASS, 9.0, 2),  # regression vs frontier 8.0
+        _receipt(c, Verdict.PASS, 5.0, 3),
+        _receipt(d, Verdict.FAIL, None, 4),
+    ]
+    snap = compute_frontier(problem, [a, b, c, d], receipts)
+    assert snap.best_metric == 5.0
+    assert snap.best_attempt_id == c.attempt_id
+    assert [e.metric_value for e in snap.frontier_history] == [8.0, 5.0]
+    assert [e.marginal_delta for e in snap.frontier_history] == [2.0, 3.0]
+    assert snap.total_attempts == 4
+    assert snap.passed_attempts == 3
+    credits = {cr.contributor_id: cr for cr in snap.credits}
+    assert [cr.contributor_id for cr in snap.credits] == ["alice", "bob", "carol", "dave"]
+    assert credits["alice"].total_marginal_delta == 2.0
+    assert credits["alice"].frontier_advances == 1
+    assert credits["bob"].total_marginal_delta == 0.0
+    assert credits["bob"].passed_attempts == 1
+    assert credits["carol"].total_marginal_delta == 3.0
+    assert credits["dave"].passed_attempts == 0
+    assert credits["dave"].total_attempts == 1
+
+
+def test_frontier_maximize_with_baseline() -> None:
+    problem = _problem(direction=MetricDirection.MAXIMIZE, baseline=0.5)
+    a = _attempt("alice", "a")
+    b = _attempt("bob", "b")
+    c = _attempt("carol", "c")
+    receipts = [
+        _receipt(a, Verdict.PASS, 0.25, 1),  # below baseline
+        _receipt(b, Verdict.PASS, 0.75, 2),
+        _receipt(c, Verdict.PASS, 1.0, 3),
+    ]
+    snap = compute_frontier(problem, [a, b, c], receipts)
+    assert snap.direction is MetricDirection.MAXIMIZE
+    assert snap.best_metric == 1.0
+    assert [e.marginal_delta for e in snap.frontier_history] == [0.25, 0.25]
+    credits = {cr.contributor_id: cr.total_marginal_delta for cr in snap.credits}
+    assert credits == {"alice": 0.0, "bob": 0.25, "carol": 0.25}
+
+
+def test_frontier_without_baseline_first_pass_establishes_without_credit() -> None:
+    problem = _problem(baseline=None)
+    a = _attempt("alice", "a")
+    b = _attempt("bob", "b")
+    receipts = [_receipt(a, Verdict.PASS, 7.0, 1), _receipt(b, Verdict.PASS, 4.0, 2)]
+    snap = compute_frontier(problem, [a, b], receipts)
+    assert snap.baseline_metric is None
+    assert snap.best_metric == 4.0
+    assert snap.best_attempt_id == b.attempt_id
+    assert len(snap.frontier_history) == 1
+    assert snap.frontier_history[0].marginal_delta == 3.0
+    credits = {cr.contributor_id: cr for cr in snap.credits}
+    assert credits["alice"].total_marginal_delta == 0.0
+    assert credits["alice"].frontier_advances == 0
+    assert credits["bob"].total_marginal_delta == 3.0
+
+    only_first = compute_frontier(problem, [a], receipts[:1])
+    assert only_first.best_metric == 7.0
+    assert only_first.best_attempt_id == a.attempt_id
+    assert only_first.frontier_history == ()
+
+
+def test_frontier_with_no_passes_keeps_baseline() -> None:
+    problem = _problem(baseline=3.0)
+    a = _attempt("alice", "a")
+    receipts = [
+        _receipt(a, verdict, None, i)
+        for i, verdict in enumerate(
+            [Verdict.FAIL, Verdict.ERROR, Verdict.TIMEOUT, Verdict.REJECTED_HOSTILE]
+        )
+    ]
+    snap = compute_frontier(problem, [a], receipts)
+    assert snap.best_metric == 3.0
+    assert snap.best_attempt_id is None
+    assert snap.passed_attempts == 0
+    assert snap.frontier_history == ()
+    empty = compute_frontier(problem, [], [])
+    assert empty.credits == ()
+    assert empty.total_attempts == 0
+
+
+def test_failed_receipts_with_better_metric_earn_nothing() -> None:
+    problem = _problem(baseline=10.0)
+    a = _attempt("mallory", "a")
+    snap = compute_frontier(problem, [a], [_receipt(a, Verdict.FAIL, 0.0, 1)])
+    assert snap.best_metric == 10.0
+    assert snap.credits[0].total_marginal_delta == 0.0
+
+
+def test_receipt_replay_counts_only_earliest_pass_per_attempt() -> None:
+    problem = _problem(baseline=10.0)
+    a = _attempt("alice", "a")
+    b = _attempt("bob", "b")
+    first = _receipt(a, Verdict.PASS, 8.0, 1)
+    replays = [_receipt(a, Verdict.PASS, 1.0, 10 + i, nonce=f"r{i}") for i in range(5)]
+    receipts = [*replays, _receipt(b, Verdict.PASS, 6.0, 5), first]
+    snap = compute_frontier(problem, [a, b], receipts)
+    assert [e.receipt_id for e in snap.frontier_history] == [
+        first.receipt_id,
+        receipts[5].receipt_id,
+    ]
+    assert snap.best_metric == 6.0
+    credits = {cr.contributor_id: cr for cr in snap.credits}
+    assert credits["alice"].total_marginal_delta == 2.0
+    assert credits["alice"].passed_attempts == 1
+    assert snap.passed_attempts == 2
+
+
+def test_earlier_fail_does_not_block_later_pass() -> None:
+    problem = _problem(baseline=10.0)
+    a = _attempt("alice", "a")
+    receipts = [_receipt(a, Verdict.ERROR, None, 1), _receipt(a, Verdict.PASS, 9.0, 2)]
+    snap = compute_frontier(problem, [a], receipts)
+    assert snap.best_metric == 9.0
+
+
+def test_duplicate_metric_from_sybil_earns_zero() -> None:
+    problem = _problem(baseline=10.0)
+    honest = _attempt("alice", "a")
+    sybils = [_attempt(f"sybil-{i}", "copy") for i in range(10)]
+    receipts = [_receipt(honest, Verdict.PASS, 5.0, 1)]
+    receipts += [_receipt(s, Verdict.PASS, 5.0, 2 + i) for i, s in enumerate(sybils)]
+    snap = compute_frontier(problem, [honest, *sybils], receipts)
+    assert len(snap.frontier_history) == 1
+    for credit in snap.credits:
+        expected = 5.0 if credit.contributor_id == "alice" else 0.0
+        assert credit.total_marginal_delta == expected
+
+
+def test_tie_on_verified_at_breaks_by_receipt_id() -> None:
+    problem = _problem(baseline=10.0)
+    a = _attempt("alice", "a")
+    b = _attempt("bob", "b")
+    ra = _receipt(a, Verdict.PASS, 5.0, 1)
+    rb = _receipt(b, Verdict.PASS, 5.0, 1)
+    winner = min((ra, rb), key=lambda r: r.receipt_id)
+    snap = compute_frontier(problem, [a, b], [ra, rb])
+    assert [e.receipt_id for e in snap.frontier_history] == [winner.receipt_id]
+    assert compute_frontier(problem, [b, a], [rb, ra]) == snap
+
+
+def test_frontier_ignores_foreign_and_orphan_records() -> None:
+    problem = _problem(baseline=10.0)
+    a = _attempt("alice", "a")
+    foreign = _attempt("bob", "b", problem_id="other-problem")
+    orphan = _attempt("carol", "c")  # receipt exists but attempt is not supplied
+    receipts = [
+        _receipt(a, Verdict.PASS, 9.0, 1),
+        _receipt(foreign, Verdict.PASS, 0.0, 2),
+        _receipt(orphan, Verdict.PASS, 0.0, 3),
+    ]
+    snap = compute_frontier(problem, [a, foreign], receipts)
+    assert snap.best_metric == 9.0
+    assert snap.total_attempts == 1
+    assert [c.contributor_id for c in snap.credits] == ["alice"]
+
+
+def test_frontier_rejects_conflicting_duplicate_records() -> None:
+    problem = _problem()
+    a = _attempt("alice", "a")
+    r = _receipt(a, Verdict.PASS, 9.0, 1)
+    snap = compute_frontier(problem, [a, a], [r, r])
+    assert snap.total_attempts == 1
+    with pytest.raises(LedgerIntegrityError):
+        compute_frontier(problem, [a, a.model_copy(update={"contributor_id": "mallory"})], [r])
+    with pytest.raises(LedgerIntegrityError):
+        compute_frontier(problem, [a], [r, r.model_copy(update={"metric_value": 0.0})])
+
+
+def test_frontier_rejects_non_finite_baseline() -> None:
+    problem = _problem(baseline=math.inf)
+    with pytest.raises(ValueError, match="finite"):
+        compute_frontier(problem, [], [])
+
+
+def test_frontier_skips_non_finite_pass_metrics() -> None:
+    problem = _problem(baseline=10.0)
+    a = _attempt("alice", "a")
+    b = _attempt("bob", "b")
+    poisoned = _receipt(a, Verdict.PASS, 1.0, 1).model_copy(update={"metric_value": -math.inf})
+    receipts = [poisoned, _receipt(b, Verdict.PASS, 9.0, 2)]
+    snap = compute_frontier(problem, [a, b], receipts)
+    assert snap.best_metric == 9.0
+    assert snap.passed_attempts == 1
+
+
+def test_verify_frontier_determinism() -> None:
+    problem = _problem(baseline=10.0)
+    attempts = [_attempt(f"c{i % 3}", f"h{i}") for i in range(12)]
+    receipts = [
+        _receipt(
+            a, Verdict.PASS if i % 4 else Verdict.FAIL, float(10 - i) if i % 4 else None, i % 5
+        )
+        for i, a in enumerate(attempts)
+    ]
+    snap = verify_frontier_determinism(problem, attempts, receipts, permutations=16, seed=7)
+    assert snap == compute_frontier(problem, attempts, receipts)
+    with pytest.raises(ValueError):
+        verify_frontier_determinism(problem, attempts, receipts, permutations=-1)
+
+
+def test_verify_frontier_determinism_detects_order_dependence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    problem = _problem(baseline=10.0)
+    a = _attempt("alice", "a")
+    b = _attempt("bob", "b")
+    receipts = [_receipt(a, Verdict.PASS, 8.0, 1), _receipt(b, Verdict.PASS, 6.0, 2)]
+    real = frontier_module.compute_frontier
+
+    def order_dependent(
+        p: ProblemSpec, attempts: list[Attempt], rs: list[VerificationReceipt]
+    ) -> object:
+        snap = real(p, attempts, rs)
+        return snap.model_copy(update={"best_attempt_id": attempts[0].attempt_id})
+
+    monkeypatch.setattr(frontier_module, "compute_frontier", order_dependent)
+    with pytest.raises(FrontierDeterminismError):
+        frontier_module.verify_frontier_determinism(problem, [a, b], receipts)
+
+
+# Schemas ---------------------------------------------------------------------
+
+
+def test_export_json_schemas() -> None:
+    schemas = export_json_schemas()
+    assert list(schemas) == sorted(
+        [
+            "Attempt",
+            "BoardTask",
+            "FrontierSnapshot",
+            "ProblemSpec",
+            "TrajectoryRecord",
+            "VerificationReceipt",
+        ]
+    )
+    assert len(CORE_CONTRACT_MODELS) == len(schemas)
+    for name, schema in schemas.items():
+        assert schema["title"] == name
+        assert schema["type"] == "object"
+        assert schema.get("additionalProperties") is False
+        json.dumps(schema)
+    receipt_props = schemas["VerificationReceipt"]["properties"]
+    assert isinstance(receipt_props, dict)
+    assert "security_acceptance" in receipt_props
+    assert export_json_schemas() == schemas

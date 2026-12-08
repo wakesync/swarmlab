@@ -1,0 +1,272 @@
+"""Deterministic frontier replay with anti-Sybil marginal-delta credit.
+
+``compute_frontier`` replays verified receipts in a canonical order and
+attributes credit only for strict improvements over the running frontier.
+
+Replay rules:
+
+1. Inputs are scoped to ``problem.problem_id``. Attempts and receipts for
+   other problems are ignored. Receipts that reference an unknown attempt are
+   ignored because they cannot be attributed to a contributor.
+2. Identical duplicate records are collapsed. Two different records that share
+   an ``attempt_id`` or ``receipt_id`` raise :class:`LedgerIntegrityError`.
+3. Only ``Verdict.PASS`` receipts with a finite ``metric_value`` can move the
+   frontier. ``FAIL``, ``ERROR``, ``TIMEOUT``, and ``REJECTED_HOSTILE`` earn
+   ``0.0``.
+4. Only the earliest PASS receipt per ``attempt_id`` counts, ordered by
+   ``(verified_at, receipt_id)``. Replaying an attempt through the verifier
+   again can never earn credit twice.
+5. Counted receipts are replayed in ``(verified_at, receipt_id)`` order, which
+   makes the result independent of input or directory-listing order.
+
+Initial frontier:
+
+- ``baseline_metric`` set: ``best`` starts at the baseline. The first PASS that
+  strictly beats it emits a :class:`FrontierEntry` with a positive
+  ``marginal_delta``.
+- ``baseline_metric`` is None: the first counted PASS establishes ``best``
+  (``best_metric`` and ``best_attempt_id`` are set) but emits no frontier entry
+  and no credit, because there is nothing to improve on. Later PASS receipts
+  that strictly improve on ``best`` emit entries.
+
+Equal or worse metrics earn ``0.0`` and zero frontier advances, so the sum of
+all contributor credit equals the total distance travelled from the initial
+frontier to ``best_metric``.
+
+This module is pure: no subprocesses, no network I/O, no filesystem access.
+"""
+
+from __future__ import annotations
+
+import math
+import random
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+
+from swarmlab.contracts.ledger import LedgerIntegrityError
+from swarmlab.contracts.models import (
+    Attempt,
+    ContributorCredit,
+    FrontierEntry,
+    FrontierSnapshot,
+    MetricDirection,
+    ProblemSpec,
+    Verdict,
+    VerificationReceipt,
+)
+
+__all__ = [
+    "FrontierDeterminismError",
+    "compute_frontier",
+    "compute_marginal_delta",
+    "is_strict_improvement",
+    "receipt_replay_key",
+    "verify_frontier_determinism",
+]
+
+
+class FrontierDeterminismError(AssertionError):
+    """Raised when permuted inputs produce a different frontier snapshot."""
+
+
+def _require_finite(name: str, value: float) -> None:
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+
+
+def compute_marginal_delta(
+    direction: MetricDirection, current_best: float | None, candidate: float
+) -> float:
+    """Return the strict improvement of ``candidate`` over ``current_best``.
+
+    - ``MINIMIZE``: ``max(0.0, current_best - candidate)``
+    - ``MAXIMIZE``: ``max(0.0, candidate - current_best)``
+
+    Returns ``0.0`` when ``current_best`` is None (no frontier to improve on)
+    and for equal or worse candidates. Both values must be finite.
+    """
+    _require_finite("candidate", candidate)
+    if current_best is None:
+        return 0.0
+    _require_finite("current_best", current_best)
+    if direction is MetricDirection.MINIMIZE:
+        delta = current_best - candidate
+    else:
+        delta = candidate - current_best
+    if not math.isfinite(delta):
+        raise ValueError("marginal delta overflowed; metric magnitudes are out of range")
+    return delta if delta > 0.0 else 0.0
+
+
+def is_strict_improvement(
+    direction: MetricDirection, current_best: float | None, candidate: float
+) -> bool:
+    """True when ``candidate`` strictly improves on ``current_best``."""
+    return compute_marginal_delta(direction, current_best, candidate) > 0.0
+
+
+def receipt_replay_key(receipt: VerificationReceipt) -> tuple[datetime, str]:
+    """Canonical replay ordering key ``(verified_at, receipt_id)``."""
+    if receipt.verified_at.tzinfo is None or receipt.verified_at.utcoffset() is None:
+        raise ValueError(f"receipt {receipt.receipt_id!r} has a naive verified_at")
+    return (receipt.verified_at, receipt.receipt_id)
+
+
+@dataclass
+class _Tally:
+    total_attempts: int = 0
+    passed_attempts: int = 0
+    deltas: list[float] = field(default_factory=lambda: [])
+
+
+def _dedupe_attempts(problem_id: str, attempts: Sequence[Attempt]) -> dict[str, Attempt]:
+    by_id: dict[str, Attempt] = {}
+    for attempt in attempts:
+        if attempt.problem_id != problem_id:
+            continue
+        existing = by_id.get(attempt.attempt_id)
+        if existing is not None and existing != attempt:
+            raise LedgerIntegrityError(
+                f"conflicting attempts share attempt_id {attempt.attempt_id!r}"
+            )
+        by_id[attempt.attempt_id] = attempt
+    return by_id
+
+
+def _dedupe_receipts(
+    problem_id: str, receipts: Sequence[VerificationReceipt]
+) -> dict[str, VerificationReceipt]:
+    by_id: dict[str, VerificationReceipt] = {}
+    for receipt in receipts:
+        if receipt.problem_id != problem_id:
+            continue
+        existing = by_id.get(receipt.receipt_id)
+        if existing is not None and existing != receipt:
+            raise LedgerIntegrityError(
+                f"conflicting receipts share receipt_id {receipt.receipt_id!r}"
+            )
+        by_id[receipt.receipt_id] = receipt
+    return by_id
+
+
+def compute_frontier(
+    problem: ProblemSpec,
+    attempts: Sequence[Attempt],
+    receipts: Sequence[VerificationReceipt],
+) -> FrontierSnapshot:
+    """Replay ``receipts`` against ``problem`` and return the frontier snapshot."""
+    direction = problem.verifier.direction
+    baseline = problem.baseline_metric
+    if baseline is not None:
+        _require_finite("baseline_metric", baseline)
+
+    attempts_by_id = _dedupe_attempts(problem.problem_id, attempts)
+    receipts_by_id = _dedupe_receipts(problem.problem_id, receipts)
+
+    # Earliest finite PASS receipt per attempt; later replays never count.
+    first_pass: dict[str, VerificationReceipt] = {}
+    for receipt in sorted(receipts_by_id.values(), key=receipt_replay_key):
+        if receipt.attempt_id not in attempts_by_id:
+            continue
+        if receipt.verdict is not Verdict.PASS or receipt.metric_value is None:
+            continue
+        if not math.isfinite(receipt.metric_value):
+            continue
+        first_pass.setdefault(receipt.attempt_id, receipt)
+
+    tallies: dict[str, _Tally] = {}
+    for attempt in attempts_by_id.values():
+        tally = tallies.setdefault(attempt.contributor_id, _Tally())
+        tally.total_attempts += 1
+        if attempt.attempt_id in first_pass:
+            tally.passed_attempts += 1
+
+    best: float | None = baseline
+    best_attempt_id: str | None = None
+    history: list[FrontierEntry] = []
+    for receipt in sorted(first_pass.values(), key=receipt_replay_key):
+        attempt = attempts_by_id[receipt.attempt_id]
+        value = receipt.metric_value
+        assert value is not None
+        if best is None:
+            best = value
+            best_attempt_id = attempt.attempt_id
+            continue
+        delta = compute_marginal_delta(direction, best, value)
+        if delta <= 0.0:
+            continue
+        best = value
+        best_attempt_id = attempt.attempt_id
+        tallies[attempt.contributor_id].deltas.append(delta)
+        history.append(
+            FrontierEntry(
+                attempt_id=attempt.attempt_id,
+                receipt_id=receipt.receipt_id,
+                contributor_id=attempt.contributor_id,
+                metric_value=value,
+                marginal_delta=delta,
+                evidence_level=receipt.evidence_level,
+                verified_at=receipt.verified_at,
+            )
+        )
+
+    credits = tuple(
+        ContributorCredit(
+            contributor_id=contributor_id,
+            total_attempts=tally.total_attempts,
+            passed_attempts=tally.passed_attempts,
+            frontier_advances=len(tally.deltas),
+            total_marginal_delta=math.fsum(tally.deltas),
+        )
+        for contributor_id, tally in sorted(tallies.items())
+    )
+
+    return FrontierSnapshot(
+        problem_id=problem.problem_id,
+        direction=direction,
+        baseline_metric=baseline,
+        best_metric=best,
+        best_attempt_id=best_attempt_id,
+        total_attempts=len(attempts_by_id),
+        passed_attempts=len(first_pass),
+        frontier_history=tuple(history),
+        credits=credits,
+    )
+
+
+def verify_frontier_determinism(
+    problem: ProblemSpec,
+    attempts: Sequence[Attempt],
+    receipts: Sequence[VerificationReceipt],
+    *,
+    permutations: int = 8,
+    seed: int = 0,
+) -> FrontierSnapshot:
+    """Recompute the frontier under permuted inputs and require identical output.
+
+    Checks the given order, the fully reversed order, and ``permutations``
+    seeded shuffles. Returns the snapshot on success and raises
+    :class:`FrontierDeterminismError` on any mismatch.
+    """
+    if permutations < 0:
+        raise ValueError("permutations must be >= 0")
+    reference = compute_frontier(problem, attempts, receipts)
+    rng = random.Random(seed)
+    orders: list[tuple[list[Attempt], list[VerificationReceipt]]] = [
+        (list(reversed(attempts)), list(reversed(receipts)))
+    ]
+    for _ in range(permutations):
+        shuffled_attempts = list(attempts)
+        shuffled_receipts = list(receipts)
+        rng.shuffle(shuffled_attempts)
+        rng.shuffle(shuffled_receipts)
+        orders.append((shuffled_attempts, shuffled_receipts))
+    for index, (ordered_attempts, ordered_receipts) in enumerate(orders):
+        candidate = compute_frontier(problem, ordered_attempts, ordered_receipts)
+        if candidate != reference:
+            raise FrontierDeterminismError(
+                f"frontier differs under input permutation #{index} for problem "
+                f"{problem.problem_id!r}"
+            )
+    return reference
