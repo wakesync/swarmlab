@@ -1,0 +1,24 @@
+{
+  "name": "swarmlab-smithers-sidecar",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Smithers TypeScript sidecar for SwarmLab deterministic gates and research loop step caching",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@effect/sql-sqlite-node": "4.0.0-rc.115",
+    "@smthrs/database": "1.0.0-rc.3",
+    "@smthrs/step-cache": "1.0.0-rc.3",
+    "@smthrs/targets": "1.0.0-rc.3",
+    "effect": "4.0.0-rc.115"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

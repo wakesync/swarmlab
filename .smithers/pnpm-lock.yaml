@@ -1,0 +1,473 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      '@effect/sql-sqlite-node':
+        specifier: 4.0.0-rc.115
+        version: 4.0.0-rc.115(effect@4.0.0-rc.115)
+      '@smthrs/database':
+        specifier: 1.0.0-rc.3
+        version: 1.0.0-rc.3(@effect/sql-sqlite-node@4.0.0-rc.115(effect@4.0.0-rc.115))(effect@4.0.0-rc.115)
+      '@smthrs/step-cache':
+        specifier: 1.0.0-rc.3
+        version: 1.0.0-rc.3(@effect/sql-sqlite-node@4.0.0-rc.115(effect@4.0.0-rc.115))(effect@4.0.0-rc.115)
+      '@smthrs/targets':
+        specifier: 1.0.0-rc.3
+        version: 1.0.0-rc.3(@effect/sql-sqlite-node@4.0.0-rc.115(effect@4.0.0-rc.115))(effect@4.0.0-rc.115)
+      effect:
+        specifier: 4.0.0-rc.115
+        version: 4.0.0-rc.115
+    devDependencies:
+      '@types/node':
+        specifier: ^22.15.0
+        version: 22.20.7
+      typescript:
+        specifier: ^5.8.3
+        version: 5.9.3
+
+packages:
+
+  '@effect/sql-sqlite-node@4.0.0-rc.115':
+    resolution: {integrity: sha512-53n3Kbwush7K/8/G1CDz638ClEoMvnUOT5BltCxMZ8TqcxeNoMv+nty08ZdrJ7P6m1q1RIeWlqdy5J9ZDICpbw==}
+    peerDependencies:
+      effect: ^4.0.0-rc.115
+
+  '@redis/bloom@6.2.1':
+    resolution: {integrity: sha512-huQgNLaCIZfQ9SeLn4q9124uOUd8HbZDYHwwUzNcRgHqCHiHKl2dDxMqJCeWh8cMqZAoWuHR8XnWbDMIf+o7ag==}
+    engines: {node: '>= 20.0.0'}
+    peerDependencies:
+      '@redis/client': ^6.2.1
+
+  '@redis/client@6.2.1':
+    resolution: {integrity: sha512-LzxBY7SIBvvJiyCgcaJZZakE3fJrZZ++i24+EDW9fKpCl68D35uJcKFpZZwCfOoG9WZTbyZlMzMeM0gtOAMU9Q==}
+    engines: {node: '>= 20.0.0'}
+    peerDependencies:
+      '@node-rs/xxhash': ^1.1.0
+      '@opentelemetry/api': '>=1 <2'
+    peerDependenciesMeta:
+      '@node-rs/xxhash':
+        optional: true
+      '@opentelemetry/api':
+        optional: true
+
+  '@redis/json@6.2.1':
+    resolution: {integrity: sha512-AFIUJ8Gj0DaaSBHYuSt8+O0oYWM+50OK1c0OmodB7XERIA8+BbyV3O4v76f9iccWasd1/7qjfZTpuzexUaZtrQ==}
+    engines: {node: '>= 20.0.0'}
+    peerDependencies:
+      '@redis/client': ^6.2.1
+
+  '@redis/search@6.2.1':
+    resolution: {integrity: sha512-2vfOAOyYFE7UUw3sBBlkqqruBtOUS4HRY5MtW4hp83llrwvtrTE4r22CEqXddlV+54zkLxBE4nmsIJ/dpezQrQ==}
+    engines: {node: '>= 20.0.0'}
+    peerDependencies:
+      '@redis/client': ^6.2.1
+
+  '@redis/time-series@6.2.1':
+    resolution: {integrity: sha512-kiYniph04dJOole+L359B6C9E+jYS2uDP7hca6Onj0xF38ZIpyxARO0Iq0W4ZRn1e8Q6vqW00QFZVSMRA/2Ijw==}
+    engines: {node: '>= 20.0.0'}
+    peerDependencies:
+      '@redis/client': ^6.2.1
+
+  '@smthrs/build@1.0.0-rc.3':
+    resolution: {integrity: sha512-UJKNymmS5S863jZr4CRllPLeUgyJ9UJfy9E44ZV7tAA+EOIPK5K3mTw5ZomalAPEtFLxWyqL40vqqwD8Y6vBlA==}
+    engines: {node: '>=26.4.0'}
+    peerDependencies:
+      effect: 4.0.0-rc.115
+
+  '@smthrs/canonical@1.0.0-rc.3':
+    resolution: {integrity: sha512-LG9lq2Xp1DyK+Gk6YZ843ndn3QuBAoQxomayc88cepnJQUQZjk6WcgtOzJ6Yv8nAO6AwwsL+nnIU68mxW3Ft4Q==}
+    engines: {node: '>=26.4.0'}
+    peerDependencies:
+      effect: 4.0.0-rc.115
+
+  '@smthrs/capability@1.0.0-rc.3':
+    resolution: {integrity: sha512-cncefKEmAbyje5afLAOMfCw0nX24OgWAXypWpydxRd5fhzlazUfwI9Rnz6JrgiJUEPy8Rof7ZTaD+VDmt19USg==}
+    engines: {node: '>=26.4.0'}
+    peerDependencies:
+      effect: 4.0.0-rc.115
+
+  '@smthrs/core@1.0.0-rc.3':
+    resolution: {integrity: sha512-9O4SJoru0DEKQuwPq/LyK7DfPvmMX9qXGGBuxpgsE6ZJgU9AivCct9d6FvdYBsG8H02VDxn2km9ftS8c193VJA==}
+    engines: {node: '>=26.4.0'}
+    peerDependencies:
+      effect: 4.0.0-rc.115
+
+  '@smthrs/crypto@1.0.0-rc.3':
+    resolution: {integrity: sha512-942TBTXqxR0RpmvQSy/PfuX3kmlCH1c4iV7zRk5gBikdJuFWkyA8s0sRMB5U1zdZjtWz1bGwFqdF26Gb0wrMWg==}
+    engines: {node: '>=26.4.0'}
+    peerDependencies:
+      effect: 4.0.0-rc.115
+
+  '@smthrs/database@1.0.0-rc.3':
+    resolution: {integrity: sha512-iXIIikQuqN3mEdr2LncKiGFuBD4U+SAEm7UpkN/B2Q4hZAinFe+c/dUlnxtmZ84nQlNu02NTXs2LWogCyXVQTA==}
+    engines: {node: '>=26.4.0'}
+    peerDependencies:
+      '@effect/sql-pg': 4.0.0-rc.115
+      '@effect/sql-sqlite-bun': 4.0.0-rc.115
+      '@effect/sql-sqlite-node': 4.0.0-rc.115
+      effect: 4.0.0-rc.115
+    peerDependenciesMeta:
+      '@effect/sql-pg':
+        optional: true
+      '@effect/sql-sqlite-bun':
+        optional: true
+      '@effect/sql-sqlite-node':
+        optional: true
+
+  '@smthrs/flow@1.0.0-rc.3':
+    resolution: {integrity: sha512-uWCKBq3zYRpM864fvXxnthARr5cKkpsKbWnMhBBA/0YJ2MO3LQYRAQ5I2GxAY5bw/3iLjZwi9LGMrQRe9XlerQ==}
+    engines: {node: '>=26.4.0'}
+    peerDependencies:
+      effect: 4.0.0-rc.115
+
+  '@smthrs/jj@1.0.0-rc.3':
+    resolution: {integrity: sha512-wP5K5IlrYfwXNvyibhWXpwi+yx3x8rWTaeEbRL/5STkI1S8KTQUOetSqqWqwBgDu6loj2XPaOg/1TyCSgpmgfw==}
+    engines: {node: '>=26.4.0'}
+    peerDependencies:
+      effect: 4.0.0-rc.115
+
+  '@smthrs/journal@1.0.0-rc.3':
+    resolution: {integrity: sha512-ye0pyr7IbpFRu5jAvrUDS9qoFEG7Y+QdWAcZBxWuGIhdlfBLPA+15ZsStrlPjCnnKE44zVYbCUu6IiWG0m/VsA==}
+    engines: {node: '>=26.4.0'}
+    peerDependencies:
+      effect: 4.0.0-rc.115
+
+  '@smthrs/kernel@1.0.0-rc.3':
+    resolution: {integrity: sha512-ZLojQBjJD/lIQs8T9rke96pr87tdTbHo41lh0KVCxTvnZ/RlBhSSy3Rlcnr/+z6zXj9kI0mXzboONIF0LvwyAw==}
+    engines: {node: '>=26.4.0'}
+    peerDependencies:
+      '@effect/vitest': 4.0.0-rc.115
+      effect: 4.0.0-rc.115
+      vitest: 5.0.0
+    peerDependenciesMeta:
+      '@effect/vitest':
+        optional: true
+      vitest:
+        optional: true
+
+  '@smthrs/keys@1.0.0-rc.3':
+    resolution: {integrity: sha512-0GYUWNXAdqn4Mlqj0BYI+UWglQQ4KJbexckJM/T6N4RaYhFh4IAp+QkcXwSV+231X1Y6jIn8wjgHlpvKPw4T8g==}
+    engines: {node: '>=26.4.0'}
+    peerDependencies:
+      effect: 4.0.0-rc.115
+
+  '@smthrs/model@1.0.0-rc.3':
+    resolution: {integrity: sha512-+QDHXYR8X4z7iUEI02rKFd/IXH0h0ho1z6BMtgrzKlyzrg6x1MPL/pBkFcRj2mF4Oi1bTX+fPfaFL4eKDBT7ww==}
+    engines: {node: '>=26.4.0'}
+    peerDependencies:
+      effect: 4.0.0-rc.115
+
+  '@smthrs/plan@1.0.0-rc.3':
+    resolution: {integrity: sha512-CTuloO0TrJWjC7JjTEf04iUl+C1BCSn3PUcRGH59pfDUrz5eUWD1VlfmoDTjU92LZBx09lLZEX0amOCyDChlVQ==}
+    engines: {node: '>=26.4.0'}
+    peerDependencies:
+      effect: 4.0.0-rc.115
+
+  '@smthrs/platform-node@1.0.0-rc.3':
+    resolution: {integrity: sha512-NQj0kxCaWwt9FJM83bRF6onqMXew0kcDTt3GarQ5kfHlXMsnS38aZ8FAHfvzsYHXomU5oH41YlQICHoQRhY8DQ==}
+    engines: {node: '>=26.4.0'}
+    peerDependencies:
+      effect: 4.0.0-rc.115
+
+  '@smthrs/step-cache@1.0.0-rc.3':
+    resolution: {integrity: sha512-rGfvAyXlcPD1SIXDout164ol4brStnqDR4mzUZLBUSsmlPtjvYCOzmUvd5RBBXAcuw4mbXuO1Ql9ELt0iKavqw==}
+    engines: {node: '>=26.4.0'}
+    peerDependencies:
+      effect: 4.0.0-rc.115
+
+  '@smthrs/targets@1.0.0-rc.3':
+    resolution: {integrity: sha512-vRcvr07ggKX/5QBQOsmeY+H/mW9jqWVg2x5NADTv/8RGAW301bhyBsJRBVZF/0FQDZ/MEqkBVRyTXtwZzZpeMA==}
+    engines: {node: '>=26.4.0'}
+    peerDependencies:
+      effect: 4.0.0-rc.115
+
+  '@types/node@22.20.7':
+    resolution: {integrity: sha512-F/Mcc4pD3YwXQCG50hb8BjB5RmrOere6hge7n2XHf0V8tpkZOVEjwYv9Ql7n0MpMn8Bv7+q12P9w6UHsBm0Sfw==}
+
+  '@types/ws@8.18.1':
+    resolution: {integrity: sha512-ThVF6DCVhA8kUGy+aazFQ4kXQ7E1Ty7A3ypFOe0IcJV8O/M511G99AW24irKrW56Wt44yG9+ij8FaqoBGkuBXg==}
+
+  balanced-match@4.0.4:
+    resolution: {integrity: sha512-BLrgEcRTwX2o6gGxGOCNyMvGSp35YofuYzw9h1IMTRmKqttAZZVU67bdb9Pr2vUHA8+j3i2tJfjO6C6+4myGTA==}
+    engines: {node: 18 || 20 || >=22}
+
+  brace-expansion@5.1.4:
+    resolution: {integrity: sha512-67xbBmHsLUybwUsV3GakzDq/IcaE7bdwqj3BVasf47RkxthHS8jWUTDVydoODGiIUJbsgqDlII9SAIA83YlfHQ==}
+    engines: {node: 20 || >=22}
+
+  cluster-key-slot@1.1.2:
+    resolution: {integrity: sha512-RMr0FhtfXemyinomL4hrWcYJxmX6deFdCxpJzhDttxgO1+bcCnkk+9drydLVDmAMG7NE6aN/fl4F7ucU/90gAA==}
+    engines: {node: '>=0.10.0'}
+
+  effect@4.0.0-rc.115:
+    resolution: {integrity: sha512-ogYulZ5ffeOzrJqQrG0XOkDO5lKn2s9KNHhoxJy/6wKUkF0i12dlVXWA9TgsgQ+zV/JzizyG0+XMPepZEQX6vw==}
+
+  ignore@7.0.8:
+    resolution: {integrity: sha512-YYNsSlXBjMk92SKnkwvB5LOVSa6OznlFUGcsvrFgNJbJCd0M1XKeFVRc8ZByeCqz32FivYNHJVooLmdqrmvp/Q==}
+    engines: {node: '>= 4'}
+
+  minimatch@10.2.6:
+    resolution: {integrity: sha512-vpLQEs+VLCr1nU0BXS07maYoFwlDAH0gngQuuttxIwutDFEMHq2blX+8vpgxDdK3J1PwjCJiep77OitTZ4Ll1A==}
+    engines: {node: 18 || 20 || >=22}
+
+  redis@6.2.1:
+    resolution: {integrity: sha512-Z9VHtgYs48PiQC77X9O2Er8Hj4T+5BtFjT91/vi5Is1D04N72cA946ZslM1ImJw8ZctFBZWAVjM7S5wJNeHMpg==}
+    engines: {node: '>= 20.0.0'}
+
+  typescript@5.9.3:
+    resolution: {integrity: sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==}
+    engines: {node: '>=14.17'}
+    hasBin: true
+
+  undici-types@6.21.0:
+    resolution: {integrity: sha512-iwDZqg0QAGrg9Rav5H4n0M64c3mkR59cJ6wQp+7C4nI0gsmExaedaYLNO44eT4AtBBwjbTiGPMlt2Md0T9H9JQ==}
+
+  undici@8.10.2:
+    resolution: {integrity: sha512-/y4/bH9YNU5hi9NIrpOuvGXFcxrj3CMrV+/AYpowAYTpHn8gX/XPFjNy766FPoYY0miQhdW977JFWKGNhBdwyQ==}
+    engines: {node: '>=22.19.0'}
+
+  ws@8.21.3:
+    resolution: {integrity: sha512-201TZ/kPWxoPr/OKWjquZR1SWKXcvxdH+e1xrx89b3YbmzLMFCLfnaG1HFIgWzJOEWZ7MvpK++odZufgYR50Rw==}
+    engines: {node: '>=10.0.0'}
+    peerDependencies:
+      bufferutil: ^4.0.1
+      utf-8-validate: '>=5.0.2'
+    peerDependenciesMeta:
+      bufferutil:
+        optional: true
+      utf-8-validate:
+        optional: true
+
+  yaml@2.9.0:
+    resolution: {integrity: sha512-2AvhNX3mb8zd6Zy7INTtSpl1F15HW6Wnqj0srWlkKLcpYl/gMIMJiyuGq2KeI2YFxUPjdlB+3Lc10seMLtL4cA==}
+    engines: {node: '>= 14.6'}
+    hasBin: true
+
+snapshots:
+
+  '@effect/sql-sqlite-node@4.0.0-rc.115(effect@4.0.0-rc.115)':
+    dependencies:
+      effect: 4.0.0-rc.115
+
+  '@redis/bloom@6.2.1(@redis/client@6.2.1)':
+    dependencies:
+      '@redis/client': 6.2.1
+
+  '@redis/client@6.2.1':
+    dependencies:
+      cluster-key-slot: 1.1.2
+
+  '@redis/json@6.2.1(@redis/client@6.2.1)':
+    dependencies:
+      '@redis/client': 6.2.1
+
+  '@redis/search@6.2.1(@redis/client@6.2.1)':
+    dependencies:
+      '@redis/client': 6.2.1
+
+  '@redis/time-series@6.2.1(@redis/client@6.2.1)':
+    dependencies:
+      '@redis/client': 6.2.1
+
+  '@smthrs/build@1.0.0-rc.3(effect@4.0.0-rc.115)':
+    dependencies:
+      '@smthrs/crypto': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      '@smthrs/flow': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      '@smthrs/plan': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      effect: 4.0.0-rc.115
+
+  '@smthrs/canonical@1.0.0-rc.3(effect@4.0.0-rc.115)':
+    dependencies:
+      effect: 4.0.0-rc.115
+
+  '@smthrs/capability@1.0.0-rc.3(effect@4.0.0-rc.115)':
+    dependencies:
+      '@smthrs/canonical': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      effect: 4.0.0-rc.115
+
+  '@smthrs/core@1.0.0-rc.3(effect@4.0.0-rc.115)':
+    dependencies:
+      '@smthrs/canonical': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      '@smthrs/crypto': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      '@smthrs/flow': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      '@smthrs/plan': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      effect: 4.0.0-rc.115
+      yaml: 2.9.0
+
+  '@smthrs/crypto@1.0.0-rc.3(effect@4.0.0-rc.115)':
+    dependencies:
+      effect: 4.0.0-rc.115
+
+  '@smthrs/database@1.0.0-rc.3(@effect/sql-sqlite-node@4.0.0-rc.115(effect@4.0.0-rc.115))(effect@4.0.0-rc.115)':
+    dependencies:
+      effect: 4.0.0-rc.115
+    optionalDependencies:
+      '@effect/sql-sqlite-node': 4.0.0-rc.115(effect@4.0.0-rc.115)
+
+  '@smthrs/flow@1.0.0-rc.3(effect@4.0.0-rc.115)':
+    dependencies:
+      '@smthrs/canonical': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      '@smthrs/capability': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      '@smthrs/crypto': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      '@smthrs/keys': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      '@smthrs/plan': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      effect: 4.0.0-rc.115
+
+  '@smthrs/jj@1.0.0-rc.3(effect@4.0.0-rc.115)':
+    dependencies:
+      '@smthrs/canonical': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      '@smthrs/capability': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      effect: 4.0.0-rc.115
+
+  '@smthrs/journal@1.0.0-rc.3(@effect/sql-sqlite-node@4.0.0-rc.115(effect@4.0.0-rc.115))(effect@4.0.0-rc.115)':
+    dependencies:
+      '@smthrs/database': 1.0.0-rc.3(@effect/sql-sqlite-node@4.0.0-rc.115(effect@4.0.0-rc.115))(effect@4.0.0-rc.115)
+      effect: 4.0.0-rc.115
+    transitivePeerDependencies:
+      - '@effect/sql-pg'
+      - '@effect/sql-sqlite-bun'
+      - '@effect/sql-sqlite-node'
+
+  '@smthrs/kernel@1.0.0-rc.3(@effect/sql-sqlite-node@4.0.0-rc.115(effect@4.0.0-rc.115))(effect@4.0.0-rc.115)':
+    dependencies:
+      '@smthrs/capability': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      '@smthrs/crypto': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      '@smthrs/jj': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      '@smthrs/journal': 1.0.0-rc.3(@effect/sql-sqlite-node@4.0.0-rc.115(effect@4.0.0-rc.115))(effect@4.0.0-rc.115)
+      effect: 4.0.0-rc.115
+    transitivePeerDependencies:
+      - '@effect/sql-pg'
+      - '@effect/sql-sqlite-bun'
+      - '@effect/sql-sqlite-node'
+
+  '@smthrs/keys@1.0.0-rc.3(effect@4.0.0-rc.115)':
+    dependencies:
+      '@smthrs/canonical': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      '@smthrs/crypto': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      effect: 4.0.0-rc.115
+
+  '@smthrs/model@1.0.0-rc.3(@effect/sql-sqlite-node@4.0.0-rc.115(effect@4.0.0-rc.115))(effect@4.0.0-rc.115)':
+    dependencies:
+      '@smthrs/canonical': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      '@smthrs/capability': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      '@smthrs/core': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      '@smthrs/flow': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      '@smthrs/journal': 1.0.0-rc.3(@effect/sql-sqlite-node@4.0.0-rc.115(effect@4.0.0-rc.115))(effect@4.0.0-rc.115)
+      '@smthrs/kernel': 1.0.0-rc.3(@effect/sql-sqlite-node@4.0.0-rc.115(effect@4.0.0-rc.115))(effect@4.0.0-rc.115)
+      effect: 4.0.0-rc.115
+    transitivePeerDependencies:
+      - '@effect/sql-pg'
+      - '@effect/sql-sqlite-bun'
+      - '@effect/sql-sqlite-node'
+      - '@effect/vitest'
+      - vitest
+
+  '@smthrs/plan@1.0.0-rc.3(effect@4.0.0-rc.115)':
+    dependencies:
+      '@smthrs/canonical': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      '@smthrs/crypto': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      '@smthrs/keys': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      effect: 4.0.0-rc.115
+
+  '@smthrs/platform-node@1.0.0-rc.3(@effect/sql-sqlite-node@4.0.0-rc.115(effect@4.0.0-rc.115))(effect@4.0.0-rc.115)':
+    dependencies:
+      '@smthrs/jj': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      '@smthrs/kernel': 1.0.0-rc.3(@effect/sql-sqlite-node@4.0.0-rc.115(effect@4.0.0-rc.115))(effect@4.0.0-rc.115)
+      '@types/ws': 8.18.1
+      effect: 4.0.0-rc.115
+      redis: 6.2.1
+      undici: 8.10.2
+      ws: 8.21.3
+    transitivePeerDependencies:
+      - '@effect/sql-pg'
+      - '@effect/sql-sqlite-bun'
+      - '@effect/sql-sqlite-node'
+      - '@effect/vitest'
+      - '@node-rs/xxhash'
+      - '@opentelemetry/api'
+      - bufferutil
+      - utf-8-validate
+      - vitest
+
+  '@smthrs/step-cache@1.0.0-rc.3(@effect/sql-sqlite-node@4.0.0-rc.115(effect@4.0.0-rc.115))(effect@4.0.0-rc.115)':
+    dependencies:
+      '@smthrs/canonical': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      '@smthrs/database': 1.0.0-rc.3(@effect/sql-sqlite-node@4.0.0-rc.115(effect@4.0.0-rc.115))(effect@4.0.0-rc.115)
+      effect: 4.0.0-rc.115
+    transitivePeerDependencies:
+      - '@effect/sql-pg'
+      - '@effect/sql-sqlite-bun'
+      - '@effect/sql-sqlite-node'
+
+  '@smthrs/targets@1.0.0-rc.3(@effect/sql-sqlite-node@4.0.0-rc.115(effect@4.0.0-rc.115))(effect@4.0.0-rc.115)':
+    dependencies:
+      '@smthrs/build': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      '@smthrs/flow': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      '@smthrs/model': 1.0.0-rc.3(@effect/sql-sqlite-node@4.0.0-rc.115(effect@4.0.0-rc.115))(effect@4.0.0-rc.115)
+      '@smthrs/plan': 1.0.0-rc.3(effect@4.0.0-rc.115)
+      '@smthrs/platform-node': 1.0.0-rc.3(@effect/sql-sqlite-node@4.0.0-rc.115(effect@4.0.0-rc.115))(effect@4.0.0-rc.115)
+      effect: 4.0.0-rc.115
+      ignore: 7.0.8
+      minimatch: 10.2.6
+      yaml: 2.9.0
+    transitivePeerDependencies:
+      - '@effect/sql-pg'
+      - '@effect/sql-sqlite-bun'
+      - '@effect/sql-sqlite-node'
+      - '@effect/vitest'
+      - '@node-rs/xxhash'
+      - '@opentelemetry/api'
+      - bufferutil
+      - utf-8-validate
+      - vitest
+
+  '@types/node@22.20.7':
+    dependencies:
+      undici-types: 6.21.0
+
+  '@types/ws@8.18.1':
+    dependencies:
+      '@types/node': 22.20.7
+
+  balanced-match@4.0.4: {}
+
+  brace-expansion@5.1.4:
+    dependencies:
+      balanced-match: 4.0.4
+
+  cluster-key-slot@1.1.2: {}
+
+  effect@4.0.0-rc.115: {}
+
+  ignore@7.0.8: {}
+
+  minimatch@10.2.6:
+    dependencies:
+      brace-expansion: 5.1.4
+
+  redis@6.2.1:
+    dependencies:
+      '@redis/bloom': 6.2.1(@redis/client@6.2.1)
+      '@redis/client': 6.2.1
+      '@redis/json': 6.2.1(@redis/client@6.2.1)
+      '@redis/search': 6.2.1(@redis/client@6.2.1)
+      '@redis/time-series': 6.2.1(@redis/client@6.2.1)
+    transitivePeerDependencies:
+      - '@node-rs/xxhash'
+      - '@opentelemetry/api'
+
+  typescript@5.9.3: {}
+
+  undici-types@6.21.0: {}
+
+  undici@8.10.2: {}
+
+  ws@8.21.3: {}
+
+  yaml@2.9.0: {}
