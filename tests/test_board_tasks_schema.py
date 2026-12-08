@@ -1,4 +1,17 @@
-"""Validate board/tasks/*.yaml against BoardTask and check local Markdown links."""
+"""Validate board/tasks/*.yaml against BoardTask and check local Markdown links.
+
+The link checker covers two Markdown link forms in docs/ and board/:
+
+- Inline links: ``[text](target)``, optionally ``[text](<target> "title")``.
+- Reference-style link definitions: ``[label]: target`` at the start of a line,
+  optionally indented up to three spaces and followed by a title.
+
+Links inside fenced code blocks and inline code spans are ignored. External
+targets (any URI scheme such as ``https:`` or ``mailto:``), site-absolute
+paths (``/...``), and same-page anchors (``#...``) are skipped. For relative
+targets, ``#fragment`` and ``?query`` suffixes are dropped and the remaining
+path must exist relative to the Markdown file.
+"""
 
 from __future__ import annotations
 
@@ -18,6 +31,7 @@ LINK_DIRS = (ROOT / "docs", ROOT / "board")
 _FENCE = re.compile(r"(?ms)^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^ {0,3}\1[`~]*[ \t]*$|\Z)")
 _INLINE_CODE = re.compile(r"(`+)[^`\n]+\1")
 _LINK = re.compile(r"(?<!\\)\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)")
+_REF_DEF = re.compile(r"(?m)^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]*<?([^\s>]+)>?")
 _EXTERNAL = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:|^/|^#")
 
 
@@ -40,9 +54,10 @@ def _markdown_files() -> list[Path]:
 
 def _relative_links(text: str) -> list[str]:
     stripped = _INLINE_CODE.sub(" ", _FENCE.sub(" ", text))
+    targets = [m.group(1) for m in _LINK.finditer(stripped)]
+    targets.extend(m.group(1) for m in _REF_DEF.finditer(stripped))
     links: list[str] = []
-    for match in _LINK.finditer(stripped):
-        target = match.group(1)
+    for target in targets:
         if _EXTERNAL.match(target):
             continue
         path = target.split("#", 1)[0].split("?", 1)[0]
@@ -112,3 +127,31 @@ def test_link_extractor_ignores_code_and_external() -> None:
         "[f](dir/page.md#section)\n"
     )
     assert _relative_links(sample) == ["ok.md", "dir/page.md"]
+
+
+def test_link_extractor_handles_inline_variants() -> None:
+    sample = '[a](<spaced.md>) [b](titled.md "Title") [c](mailto:x@example.com) [d](/abs.md)\n'
+    assert _relative_links(sample) == ["spaced.md", "titled.md"]
+
+
+def test_link_extractor_handles_reference_definitions() -> None:
+    sample = (
+        "See [the guide][guide] and [ext][ext].\n"
+        "\n"
+        "[guide]: docs/AGENT_GUIDE.md#orient\n"
+        '   [titled]: <other.md> "Title"\n'
+        "[ext]: https://example.com\n"
+        "[anchor]: #section\n"
+        "    [code]: indented-code.md\n"
+        "```\n[fenced]: fenced.md\n```\n"
+        "`[span]: span.md`\n"
+    )
+    assert _relative_links(sample) == ["docs/AGENT_GUIDE.md", "other.md"]
+
+
+def test_broken_reference_definition_is_reported(tmp_path: Path) -> None:
+    page = tmp_path / "page.md"
+    page.write_text("[ok]: page.md\n[missing]: nope.md\n", encoding="utf-8")
+    links = _relative_links(page.read_text(encoding="utf-8"))
+    broken = [link for link in links if not (page.parent / link).exists()]
+    assert broken == ["nope.md"]

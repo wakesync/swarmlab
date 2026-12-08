@@ -12,11 +12,11 @@ Each rollout is one `TrajectoryRecord` (see [src/swarmlab/contracts/models.py](.
 
 | Field | Meaning |
 | --- | --- |
-| `trajectory_id` | SHA-256 over the canonical scrubbed content. Identical rollouts get identical IDs. |
+| `trajectory_id` | SHA-256 digest over the canonical scrubbed content. Identical rollouts get identical IDs. A tamper-detection digest, not a signature. |
 | `attempt_id`, `problem_id`, `base_sha` | Links to the `Attempt` and the pinned checkout it targets. |
 | `prompt_sha256` | Hash of the scrubbed prompt. Groups rollouts that share a prompt. |
 | `model` | `ModelInfo`: `family`, `model_name`, `inference_mode` (`api`, `local_gpu`, `external_cli`, `human`, `unknown`). |
-| `steps` | Ordered `ToolStep` entries: `tool_name`, `input_summary`, `output_summary`, `exit_code`, `duration_ms`. |
+| `steps` | Ordered `ToolStep` entries: `step_index` (non-negative integer position in the rollout), `tool_name`, `input_summary`, `output_summary`, `exit_code`, `duration_ms`. |
 | `patch_diff` | The submitted patch. |
 | `verdict` | Witness `Verdict`: `pass`, `fail`, `error`, `timeout`, `rejected_hostile`. |
 | `metric_value` | Witness-measured metric, if any. |
@@ -30,6 +30,8 @@ Each rollout is one `TrajectoryRecord` (see [src/swarmlab/contracts/models.py](.
 Trajectories live under `ledger/trajectories/<trajectory_id>.jsonl`, one record per file. Concurrent agents and PRs never touch the same file, and the content-addressed name makes edits detectable.
 
 ## Pipeline
+
+Layer 0 schema validation in [src/swarmlab/contracts/models.py](../src/swarmlab/contracts/models.py) only checks that each `TrajectoryRecord` is well-formed: required fields, ID and hash length bounds, enum membership, and `step_index >= 0`. It does not scrub text, recompute digests, or compute rewards. Every stage below is a Layer 1 pipeline component in `swarmlab.sandbox` or `swarmlab.harness`. This document specifies their contract; implementation work is tracked on the task board.
 
 ```
 Attempt + patch
@@ -58,7 +60,7 @@ A correct but non-improving patch earns a small positive reward so the policy le
 
 ## Rescues
 
-When an orchestrator or a stronger model rescues a failed rollout, both rollouts are recorded as separate trajectories against the same `problem_id` and `base_sha`. The failed rollout and the rescue become a natural preference pair.
+When an orchestrator or a stronger model rescues a failed rollout, both rollouts are recorded as separate trajectories against the same `problem_id` and `base_sha`. The failed rollout and the rescue become a natural preference pair when they also share `prompt_sha256`. A rescue run with a different prompt is a separate group and is not paired with the failed rollout.
 
 ## Scrubbing
 
@@ -66,10 +68,10 @@ Scrubbing runs before the trajectory ID is computed, so IDs are stable across ma
 
 ## Exports
 
-All exports are deterministic: the same ledger contents produce byte-identical files. Exporters refuse records with `scrubbed: false`.
+All exports are deterministic: the same ledger contents produce byte-identical files. Exporters must refuse records with `scrubbed: false`. Only trajectories whose receipts came from a trusted Witness are exported.
 
 - **RLVR / GRPO.** One scrubbed `TrajectoryRecord` per JSONL line. Group by `(problem_id, base_sha, prompt_sha256)` to form GRPO groups and compute group-relative advantages from `reward_scalar`.
-- **DPO.** Pairs within the same `(problem_id, base_sha)` where the chosen side has a strictly higher reward. Each line carries `prompt_sha256`, `chosen_patch`, `rejected_patch`, `reward_margin`, `problem_id`, `base_sha`, `chosen_trajectory_id`, and `rejected_trajectory_id`.
+- **DPO.** Pairs only within the same `(problem_id, base_sha, prompt_sha256)` where the chosen side has a strictly higher reward. Trajectories for the same problem and base with different prompts MUST NOT be paired, so differing prompts are never silently collapsed under a single `prompt_sha256`. Each line carries `prompt_sha256`, `chosen_patch`, `rejected_patch`, `reward_margin`, `problem_id`, `base_sha`, `chosen_trajectory_id`, and `rejected_trajectory_id`.
 - **SFT.** Verdict `pass` trajectories, optionally filtered to `marginal_delta > 0` for frontier-only fine-tuning.
 
 ## Training Targets

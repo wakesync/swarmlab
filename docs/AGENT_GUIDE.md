@@ -90,7 +90,7 @@ Reviewers rerun the gates. A receipt is evidence of what you ran, not a substitu
 
 ## 9. Avoid Hostile-Patch Rejections
 
-Research attempts are patches replayed by the Witness on a fresh checkout of `base_sha`. `patch_guard` rejects a patch before execution, with verdict `rejected_hostile`, when it:
+Research attempts are patches replayed by the Witness on a fresh checkout of `base_sha`. `patch_guard` is a Layer 1 pipeline component in `swarmlab.sandbox`; Layer 0 schema validation in `models.py` does not inspect diff content. The rules below are the `patch_guard` contract from [docs/SECURITY_MODEL.md](SECURITY_MODEL.md). It must reject a patch before execution, with verdict `rejected_hostile`, when it:
 
 - Uses absolute paths, `..` traversal, or invalid `a/` and `b/` prefixes.
 - Touches any path in the problem's `frozen_paths` or outside its `allowed_paths`.
@@ -103,6 +103,7 @@ To stay accepted:
 - Edit only text files under `allowed_paths`.
 - Never edit verifiers, oracles, fixtures, or anything the metric depends on.
 - Never report a metric yourself. The Witness computes it.
+- Never hand-write a receipt. A schema-valid receipt with a self-consistent `receipt_id` is not evidence; only receipts from a trusted Witness count, and a `sandbox_kind` label alone proves no isolation.
 
 A `rejected_hostile` verdict carries reward `-1.0` in exported trajectories and earns zero frontier credit.
 
