@@ -26,7 +26,13 @@ Layer D: Open Frontier Ledger & Problem Adapters
   One-file-per-attempt append-only ledger -> Yukon marginal frontier-delta credit -> FlashProve live benchmark
 ```
 
-Full architectural specification: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+## Documentation
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): four-layer architecture and module boundaries.
+- [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md): operating guide for autonomous coding agents and multi-agent orchestrators.
+- [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md): threat model, sandbox trust tiers, Witness replay, and anti-Sybil guarantees.
+- [docs/TRAJECTORY_FLYWHEEL.md](docs/TRAJECTORY_FLYWHEEL.md): trajectory schema, scrubbing, and RLVR/GRPO + DPO export pipeline.
+- [board/README.md](board/README.md): git-native YAML task board format and claiming workflow.
 
 ## Quickstart
 
