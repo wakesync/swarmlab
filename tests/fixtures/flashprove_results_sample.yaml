@@ -1,0 +1,275 @@
+# Sanitized excerpt of wakesync/flashprove research/results.yaml (schema version 1).
+# Source: https://github.com/wakesync/flashprove/blob/main/research/results.yaml
+# Three CPU verifier entries copied verbatim (values, commits, sources), plus one
+# unused GPU hardware entry so the parser sees both hardware kinds.
+# These are imported claims. SwarmLab treats them as baselines, never as receipts.
+
+schema_version: 1
+hardware:
+  cpu-epyc-rome-kvm-16:
+    kind: cpu
+    description: AMD EPYC-Rome KVM VM, 16 vCPUs (1 thread per core), about 30 GiB RAM, Ubuntu 24.04, g++
+      13.3.0; shared host, no exclusive core
+  gpu-h100-rental-a:
+    kind: gpu
+    description: one NVIDIA H100 80GB HBM3 of an 8-GPU marketplace host (unverified listing), driver 615.71.09,
+      Xeon Platinum 8480+, cgroup about 26.9 cores
+results:
+- id: cpu-reproduction
+  title: CPU verification of upstream's stored synthetic proofs
+  status: reproduced
+  replication: replicated
+  replicated_by: research/reproduction/REVIEW.md
+  replication_note: 'independent review in a separate clone (closed PR #3)'
+  pr: null
+  pr_note: 'evidence from closed PR #3, integrated into main by merge commit `1e5cddc8`'
+  summary: 'stored exact-match and clipped-gap proofs: `YES` / `WITHIN LIMITS`, about 1.57 s each; 10
+    of 10 altered sets rejected in each table'
+  conditions: one clean build at upstream `9e2bdd8f`, synthetic weights, CPU only; plus an independent
+    review in a separate clone that added 19 negative cases
+  evidence:
+  - research/reproduction/README.md
+  metrics:
+  - name: verify_exact_match_wall
+    series: stored-proof-verify
+    arm: exact-match
+    stat: single
+    value: 1.572
+    unit: s
+    n: 1
+    spread: null
+    hardware: cpu-epyc-rome-kvm-16
+    date: '2026-11-03'
+    commit: 848815f4cdb0b6dda2b25e9cd6ec4ffb2f03777b
+    source: research/reproduction/evidence/results.json
+  - name: verify_clipped_gap_wall
+    series: stored-proof-verify
+    arm: clipped-gap
+    stat: single
+    value: 1.571
+    unit: s
+    n: 1
+    spread: null
+    hardware: cpu-epyc-rome-kvm-16
+    date: '2026-11-03'
+    commit: 848815f4cdb0b6dda2b25e9cd6ec4ffb2f03777b
+    source: research/reproduction/evidence/results.json
+  - name: exact_match_altered_sets_rejected
+    series: negatives
+    arm: exact-match
+    stat: count
+    value: 10
+    total: 10
+    unit: count
+    n: 1
+    spread: null
+    hardware: cpu-epyc-rome-kvm-16
+    date: '2026-11-03'
+    commit: 848815f4cdb0b6dda2b25e9cd6ec4ffb2f03777b
+    source: research/reproduction/evidence/results.json
+  - name: clipped_gap_altered_sets_rejected
+    series: negatives
+    arm: clipped-gap
+    stat: count
+    value: 10
+    total: 10
+    unit: count
+    n: 1
+    spread: null
+    hardware: cpu-epyc-rome-kvm-16
+    date: '2026-11-03'
+    commit: 848815f4cdb0b6dda2b25e9cd6ec4ffb2f03777b
+    source: research/reproduction/evidence/results.json
+  - name: review_added_negative_cases
+    stat: count
+    value: 19
+    unit: count
+    n: 1
+    spread: null
+    hardware: cpu-epyc-rome-kvm-16
+    date: '2026-11-03'
+    commit: bf66eecdac3f5329d2f8e53867c867318720d1dd
+    source: research/reproduction/REVIEW.md
+- id: cpu-verifier-baseline
+  title: 'Matched upstream/fork CPU verifier baseline (PR #18)'
+  status: negative
+  replication: unreplicated
+  pr: 18
+  summary: 'median 2.67 s upstream vs 2.68 s fork, identical binaries: no speedup'
+  conditions: 5 alternating runs per arm, `-j 1`, one pinned CPU, shared VM
+  evidence:
+  - research/performance/README.md
+  metrics:
+  - name: verify_wall_upstream
+    series: verifier-wall-j1-pr18
+    arm: upstream
+    stat: median
+    value: 2.67
+    unit: s
+    n: 5
+    spread:
+      sd: 0.0497
+      min: 2.59
+      max: 2.72
+    hardware: cpu-epyc-rome-kvm-16
+    date: '2026-11-03'
+    commit: 6851f4221fd29f3184853f9a160c837552b4b2df
+    source: research/performance/evidence/results.json
+  - name: verify_wall_fork
+    series: verifier-wall-j1-pr18
+    arm: fork
+    stat: median
+    value: 2.68
+    unit: s
+    n: 5
+    spread:
+      sd: 0.0991
+      min: 2.62
+      max: 2.87
+    hardware: cpu-epyc-rome-kvm-16
+    date: '2026-11-03'
+    commit: 6851f4221fd29f3184853f9a160c837552b4b2df
+    source: research/performance/evidence/results.json
+    note: binary byte-identical to upstream; the difference is noise
+- id: cpu-verifier-inline-limbs
+  title: 'Verifier speedup: inline limbs for exact planning arithmetic (PR #27)'
+  status: measured
+  replication: unreplicated
+  pr: 27
+  summary: complete stored-proof verification about 18% faster single-thread (2.610 to 2.145 s median,
+    -17.8%; -18.0% on the final source); verdicts and output byte-identical on 9 cases. A reviewer re-run
+    recorded only in a commit message saw -15.4%; no file receipt, so not a replication
+  conditions: single thread (`-j 1`), one pinned CPU, 12 and 10 alternating rounds, non-overlapping ranges;
+    at `-j 4` the gain is -10.1% wall
+  evidence:
+  - research/performance/real/README.md
+  evidence_note: ; reviewer -15.4% only in the commit message of `29907e5f`
+  metrics:
+  - name: verify_wall_stock_j1
+    series: verifier-wall-j1-limbs
+    arm: stock
+    stat: median
+    value: 2.61
+    unit: s
+    n: 12
+    spread:
+      sd: 0.107
+      min: 2.55
+      max: 2.94
+    hardware: cpu-epyc-rome-kvm-16
+    date: '2026-11-03'
+    commit: 29907e5fbe648b9ec246cebf9d757511a751fca2
+    source: research/performance/real/results/single/results.json
+  - name: verify_wall_candidate_j1
+    series: verifier-wall-j1-limbs
+    arm: candidate
+    stat: median
+    value: 2.145
+    unit: s
+    n: 12
+    spread:
+      sd: 0.058
+      min: 2.09
+      max: 2.28
+    hardware: cpu-epyc-rome-kvm-16
+    date: '2026-11-03'
+    commit: 29907e5fbe648b9ec246cebf9d757511a751fca2
+    source: research/performance/real/results/single/results.json
+  - name: verify_wall_stock_j1_confirm
+    series: verifier-wall-j1-limbs-confirm
+    arm: stock
+    stat: median
+    value: 2.7
+    unit: s
+    n: 10
+    spread:
+      sd: 0.089
+      min: 2.59
+      max: 2.89
+    hardware: cpu-epyc-rome-kvm-16
+    date: '2026-11-03'
+    commit: 29907e5fbe648b9ec246cebf9d757511a751fca2
+    source: research/performance/real/results/single-final/results.json
+  - name: verify_wall_candidate_j1_confirm
+    series: verifier-wall-j1-limbs-confirm
+    arm: candidate
+    stat: median
+    value: 2.215
+    unit: s
+    n: 10
+    spread:
+      sd: 0.08
+      min: 2.12
+      max: 2.38
+    hardware: cpu-epyc-rome-kvm-16
+    date: '2026-11-03'
+    commit: 29907e5fbe648b9ec246cebf9d757511a751fca2
+    source: research/performance/real/results/single-final/results.json
+    note: final source with the test-only switch
+  - name: verify_wall_stock_j1_reviewer
+    series: verifier-wall-j1-limbs-reviewer
+    arm: stock
+    stat: median
+    value: 2.592
+    unit: s
+    n: 12
+    spread: null
+    hardware: cpu-epyc-rome-kvm-16
+    date: '2026-11-03'
+    commit: 29907e5fbe648b9ec246cebf9d757511a751fca2
+    source: commit-message
+    note: reviewer run; only the median and "ranges non-overlapping" are recorded
+  - name: verify_wall_candidate_j1_reviewer
+    series: verifier-wall-j1-limbs-reviewer
+    arm: candidate
+    stat: median
+    value: 2.194
+    unit: s
+    n: 12
+    spread: null
+    hardware: cpu-epyc-rome-kvm-16
+    date: '2026-11-03'
+    commit: 29907e5fbe648b9ec246cebf9d757511a751fca2
+    source: commit-message
+    note: reviewer run; only the median and "ranges non-overlapping" are recorded
+  - name: verify_wall_stock_j4
+    series: verifier-wall-j4-limbs
+    arm: stock
+    stat: median
+    value: 1.535
+    unit: s
+    n: 12
+    spread:
+      sd: 0.037
+      min: 1.49
+      max: 1.61
+    hardware: cpu-epyc-rome-kvm-16
+    date: '2026-11-03'
+    commit: 29907e5fbe648b9ec246cebf9d757511a751fca2
+    source: research/performance/real/results/threads4/results.json
+  - name: verify_wall_candidate_j4
+    series: verifier-wall-j4-limbs
+    arm: candidate
+    stat: median
+    value: 1.38
+    unit: s
+    n: 12
+    spread:
+      sd: 0.03
+      min: 1.33
+      max: 1.41
+    hardware: cpu-epyc-rome-kvm-16
+    date: '2026-11-03'
+    commit: 29907e5fbe648b9ec246cebf9d757511a751fca2
+    source: research/performance/real/results/threads4/results.json
+  - name: differential_cases_identical
+    stat: count
+    value: 9
+    total: 9
+    unit: count
+    n: 1
+    spread: null
+    hardware: cpu-epyc-rome-kvm-16
+    date: '2026-11-03'
+    commit: 29907e5fbe648b9ec246cebf9d757511a751fca2
+    source: research/performance/real/results/differential-final/results.json
