@@ -56,10 +56,18 @@ only up to rounding. Example, ``MAXIMIZE`` with ``-1.0 -> -0.9 -> -0.3``:
 the credited deltas are ``0.09999999999999998`` and ``0.6000000000000001``, summing to
 ``0.7000000000000001``, while ``-0.3 - (-1.0)`` is ``0.7``. The guaranteed
 bound is ``math.isclose(credited, abs(best - initial), rel_tol=1e-12,
-abs_tol=1e-12)`` for metrics of ordinary magnitude. When every metric and
-every intermediate difference is exactly representable (integers, or dyadic
-fractions such as ``0.5`` and ``0.25`` in range), conservation is exact
-(``==``).
+abs_tol=1e-12)`` for metrics of ordinary magnitude. Exact equality (``==``)
+holds only when every metric, every stepwise delta, every per-contributor
+subtotal, and the final sum across contributors are all exactly representable
+in IEEE-754 binary64 with no intermediate rounding (for example small
+integers, or dyadic fractions such as ``0.5`` and ``0.25`` in range).
+Representable metrics and deltas alone are not enough: each contributor's
+subtotal is itself a rounded sum. Example, ``MAXIMIZE`` with ``h = 2**-53``
+and ``-1.0 -> 0.0 (alice) -> h (alice) -> 2*h (bob)``: every delta and the
+endpoint difference ``1.0 + 2*h`` are representable, but alice's subtotal
+``1.0 + h`` rounds to ``1.0``, so credits sum to ``1.0 + h`` (which rounds to
+``1.0``) instead of ``1.0000000000000002``. In general IEEE-754 arithmetic,
+conservation holds within the rounding bound above.
 
 This module is pure: no subprocesses, no network I/O, no filesystem access.
 """

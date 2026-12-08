@@ -32,10 +32,13 @@ MODEL = ModelInfo(family="scripted", model_name="mock-solver")
 HONEST = ("alice", "bob", "carol")
 SETTINGS = settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 
-# Integer-valued metrics keep float arithmetic exact, so conservation is
-# checked with equality. Ordinary decimal metrics (hundredths) incur IEEE-754
-# rounding in each marginal delta, so conservation is checked with a tight
-# tolerance instead.
+# Small integer-valued metrics keep every delta, per-contributor subtotal, and
+# final sum exactly representable, so conservation is checked with equality.
+# Ordinary decimal metrics (hundredths) incur IEEE-754 rounding in each
+# marginal delta, so conservation is checked with a tight tolerance instead.
+# Representable metrics and deltas alone do not guarantee exactness: the
+# per-contributor subtotals and final accumulation must be representable too
+# (see test_credit_conservation_subtotal_rounding_needs_tolerance).
 integer_metrics = st.integers(min_value=-40, max_value=40).map(float)
 decimal_metrics = st.integers(min_value=-4000, max_value=4000).map(lambda n: n / 100)
 metric_values = integer_metrics
@@ -241,6 +244,45 @@ def test_credit_conservation_decimal_example_needs_tolerance() -> None:
     assert travelled == 0.7
     assert credited == 0.7000000000000001
     assert credited != travelled  # exact equality is not the contract for decimals
+    _check_conservation(scenario, exact=False)
+
+
+def test_credit_conservation_subtotal_rounding_needs_tolerance() -> None:
+    # Every metric, every stepwise delta, and the endpoint difference are exactly
+    # representable here, yet exact equality still fails: alice's subtotal
+    # 1.0 + h is not representable in binary64 and rounds to 1.0 (ties-to-even),
+    # so credits sum to 1.0 + h, which again rounds to 1.0, while the endpoint
+    # distance is 1.0 + 2*h. Only the rounding bound is guaranteed.
+    h = 2.0**-53
+    alice_1 = _attempt("alice", "step-1")
+    alice_2 = _attempt("alice", "step-2")
+    bob = _attempt("bob", "step-3")
+    scenario = Scenario(
+        _problem(MetricDirection.MAXIMIZE, -1.0),
+        [alice_1, alice_2, bob],
+        [
+            _receipt(alice_1, Verdict.PASS, 0.0, 1, "a1"),
+            _receipt(alice_2, Verdict.PASS, h, 2, "a2"),
+            _receipt(bob, Verdict.PASS, 2 * h, 3, "b"),
+        ],
+    )
+    snap = compute_frontier(scenario.problem, scenario.attempts, scenario.receipts)
+    best = snap.best_metric
+    assert best is not None
+    assert best == 2 * h
+    assert [e.marginal_delta for e in snap.frontier_history] == [1.0, h, h]
+    by_contributor = {c.contributor_id: c for c in snap.credits}
+    assert by_contributor["alice"].frontier_advances == 2
+    assert by_contributor["alice"].total_marginal_delta == 1.0
+    assert by_contributor["bob"].total_marginal_delta == h
+    credited = sum(c.total_marginal_delta for c in snap.credits)
+    travelled = abs(best - (-1.0))
+    assert travelled == 1.0 + 2 * h == 1.0000000000000002
+    assert credited == 1.0
+    assert credited != travelled  # per-contributor subtotal rounding breaks ==
+    assert math.isclose(
+        credited, travelled, rel_tol=CONSERVATION_REL_TOL, abs_tol=CONSERVATION_ABS_TOL
+    )
     _check_conservation(scenario, exact=False)
 
 
