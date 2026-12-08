@@ -11,11 +11,13 @@ import json
 import math
 import os
 import signal
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 import urllib.response
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -49,12 +51,14 @@ from swarmlab.harness import (
     ScriptedAdapter,
     TrajectoryExporter,
     TrajectoryStore,
+    _subreaper,  # pyright: ignore[reportPrivateUsage]
     build_trajectory,
     compute_reward_scalar,
     parse_proposal_json,
     scrub_text,
     scrub_trajectory,
 )
+from swarmlab.harness import model_adapter as model_adapter_module
 from swarmlab.harness.model_adapter import (
     _SameOriginRedirectHandler,  # pyright: ignore[reportPrivateUsage]
 )
@@ -1167,3 +1171,237 @@ def test_extract_json_requires_whole_response() -> None:
     ):
         with pytest.raises(ModelAdapterError):
             parse_proposal_json(bad)
+
+
+# Supervisor regression tests. The supervisor runs as a standalone script, so tests
+# that need to alter its behaviour run a small launcher that loads it by path, applies
+# a patch, and calls ``main``.
+_SUBREAPER_PATH = Path(_subreaper.__file__)
+
+_SUPERVISOR_LAUNCHER = """\
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("_sr_under_test", {path!r})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+{patch}
+mod.main(sys.argv)
+"""
+
+
+def _leader_exited(pid: int) -> str:
+    return "exited"
+
+
+def _leader_lost(pid: int) -> str:
+    return "lost"
+
+
+def _no_children(exclude: int) -> list[int]:
+    return []
+
+
+def _recorder(sink: list[tuple[int, int]]) -> Callable[[int, int], None]:
+    def _record(pgid: int, sig: int) -> None:
+        sink.append((pgid, sig))
+
+    return _record
+
+
+def _waitpid_nothing_ready(pid: int, options: int) -> tuple[int, int]:
+    return (0, 0)
+
+
+class _FakeLibc:
+    def prctl(self, *args: int) -> int:
+        return -1
+
+
+def _fake_cdll(*args: object, **kwargs: object) -> _FakeLibc:
+    return _FakeLibc()
+
+
+def _write_launcher(tmp_path: Path, patch_src: str) -> Path:
+    launcher = tmp_path / "supervisor_launcher.py"
+    launcher.write_text(
+        _SUPERVISOR_LAUNCHER.format(path=str(_SUBREAPER_PATH), patch=patch_src),
+        encoding="utf-8",
+    )
+    return launcher
+
+
+def _open_fd_count() -> int:
+    for fd_dir in ("/proc/self/fd", "/dev/fd"):
+        if os.path.isdir(fd_dir):
+            return len(os.listdir(fd_dir))
+    raise AssertionError("no fd directory available")  # pragma: no cover
+
+
+@posix_only
+def test_external_command_embedded_nul_does_not_leak_fds() -> None:
+    adapter = ExternalCommandAdapter(
+        [sys.executable, "-c", "print('a\x00b')"], timeout_seconds=10.0
+    )
+    before = _open_fd_count()
+    for _ in range(3):
+        with pytest.raises(ModelAdapterError, match="Failed to execute external command"):
+            adapter.propose(_make_problem(), "none")
+    assert _open_fd_count() == before
+
+
+@posix_only
+def test_external_command_cleanup_timeout_is_reported_as_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A descendant that outlives the reap deadline turns a clean exit into a failure."""
+    launcher = _write_launcher(
+        tmp_path,
+        "mod._REAP_DEADLINE_SECONDS = 0.3\nmod._live_children = lambda exclude: []",
+    )
+    monkeypatch.setattr(model_adapter_module, "_SUBREAPER_SCRIPT", launcher)
+    pid_file = tmp_path / "escapee.pid"
+    payload = json.dumps({"hypothesis": "h", "patch_diff": ""})
+    script = (
+        "import subprocess, sys, pathlib; "
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
+        "start_new_session=True); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid)); "
+        f"print({payload!r}, flush=True)"
+    )
+    adapter = ExternalCommandAdapter([sys.executable, "-B", "-c", script], timeout_seconds=30.0)
+    try:
+        with pytest.raises(ModelAdapterError, match="cleanup timed out"):
+            adapter.propose(_make_problem(), "none")
+    finally:
+        if pid_file.exists():
+            child_pid = int(pid_file.read_text(encoding="utf-8"))
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(child_pid, signal.SIGKILL)
+            assert _wait_pid_gone(child_pid)
+
+
+def test_supervisor_reap_deadline_is_not_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``waitpid`` returning 0 at the deadline is a cleanup timeout, never ECHILD."""
+    killed: list[tuple[int, int]] = []
+    monkeypatch.setattr(_subreaper, "_REAP_DEADLINE_SECONDS", 0.05)
+    monkeypatch.setattr(_subreaper, "_TERM_GRACE_SECONDS", 0.0)
+    monkeypatch.setattr(_subreaper, "_leader_state", _leader_exited)
+    monkeypatch.setattr(_subreaper, "_live_children", _no_children)
+    monkeypatch.setattr(_subreaper.os, "killpg", _recorder(killed))
+    monkeypatch.setattr(_subreaper.os, "waitpid", _waitpid_nothing_ready)
+    status, complete = _subreaper._terminate_and_reap(424242)  # pyright: ignore[reportPrivateUsage]
+    assert status is None
+    assert complete is False
+    assert killed and all(pgid == 424242 for pgid, _ in killed)
+
+
+def test_supervisor_never_signals_group_of_lost_leader(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Once the leader is reaped or ECHILD is seen, its numeric group ID is never signalled."""
+    killed: list[tuple[int, int]] = []
+    monkeypatch.setattr(_subreaper, "_leader_state", _leader_lost)
+    monkeypatch.setattr(_subreaper, "_live_children", _no_children)
+    monkeypatch.setattr(_subreaper.os, "killpg", _recorder(killed))
+
+    def _echild(pid: int, options: int) -> tuple[int, int]:
+        raise ChildProcessError
+
+    monkeypatch.setattr(_subreaper.os, "waitpid", _echild)
+    assert _subreaper._signal_owned_group(424242, signal.SIGTERM) is False  # pyright: ignore[reportPrivateUsage]
+    assert _subreaper._terminate_and_reap(424242) == (None, True)  # pyright: ignore[reportPrivateUsage]
+    assert killed == []
+
+    # After the leader is reaped inside the loop, no further group signal is sent.
+    killed.clear()
+    reaped = iter([(424242, 0)])
+
+    def _reap_leader_then_echild(pid: int, options: int) -> tuple[int, int]:
+        try:
+            return next(reaped)
+        except StopIteration:
+            raise ChildProcessError from None
+
+    monkeypatch.setattr(_subreaper, "_leader_state", _leader_exited)
+    monkeypatch.setattr(_subreaper, "_TERM_GRACE_SECONDS", 0.0)
+    monkeypatch.setattr(_subreaper.os, "waitpid", _reap_leader_then_echild)
+    assert _subreaper._terminate_and_reap(424242) == (0, True)  # pyright: ignore[reportPrivateUsage]
+    sent_after_reap = len(killed)
+    assert sent_after_reap == 3  # SIGTERM, SIGKILL, one in-loop SIGKILL before the reap
+
+
+@posix_only
+def test_supervisor_handles_inherited_ignored_sigchld(tmp_path: Path) -> None:
+    """With SIGCHLD inherited as SIG_IGN, the exit status and reaping stay exact."""
+    pid_file = tmp_path / "child.pid"
+    script = _SPAWN_GRANDCHILD.format(
+        extra=", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL",
+        pid_file=str(pid_file),
+        tail="sys.exit(7)",
+    )
+    status_read, status_write = os.pipe()
+    starter = (
+        "import os, signal, sys; "
+        "signal.signal(signal.SIGCHLD, signal.SIG_IGN); "
+        "os.execv(sys.executable, sys.argv[1:])"
+    )
+    try:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                starter,
+                sys.executable,
+                "-I",
+                "-B",
+                str(_SUBREAPER_PATH),
+                str(status_write),
+                sys.executable,
+                "-B",
+                "-c",
+                script,
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=60,
+            pass_fds=(status_write,),
+            check=False,
+        )
+    finally:
+        os.close(status_write)
+    try:
+        status = os.read(status_read, 256)
+    finally:
+        os.close(status_read)
+    assert status == b""
+    assert proc.returncode == 7
+    child_pid = int(pid_file.read_text(encoding="utf-8"))
+    if sys.platform.startswith("linux"):
+        assert _pid_gone(child_pid)
+    else:  # pragma: no cover - grandchild stays in the group and is killed there
+        assert _wait_pid_gone(child_pid)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux subreaper contract")
+def test_supervisor_refuses_to_spawn_without_subreaper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launcher = _write_launcher(
+        tmp_path,
+        "def _fail():\n    raise OSError(1, 'denied')\nmod._enable_child_subreaper = _fail",
+    )
+    monkeypatch.setattr(model_adapter_module, "_SUBREAPER_SCRIPT", launcher)
+    marker = tmp_path / "ran.txt"
+    script = f"import pathlib; pathlib.Path({str(marker)!r}).write_text('ran')"
+    adapter = ExternalCommandAdapter([sys.executable, "-B", "-c", script], timeout_seconds=30.0)
+    with pytest.raises(ModelAdapterError, match="could not enable child subreaper"):
+        adapter.propose(_make_problem(), "none")
+    assert not marker.exists()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux subreaper contract")
+def test_enable_child_subreaper_raises_on_prctl_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ctypes
+
+    monkeypatch.setattr(ctypes, "CDLL", _fake_cdll)
+    monkeypatch.setattr(ctypes, "get_errno", lambda: 1)
+    with pytest.raises(OSError):
+        _subreaper._enable_child_subreaper()  # pyright: ignore[reportPrivateUsage]

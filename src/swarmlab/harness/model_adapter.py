@@ -516,15 +516,36 @@ def _stop_supervisor(proc: subprocess.Popen[str]) -> None:
 
 
 def _read_spawn_status(fd: int) -> str:
+    """Read the supervisor status pipe to EOF. The caller owns and closes ``fd``."""
     chunks: list[bytes] = []
-    try:
+    with contextlib.suppress(OSError):
         while chunk := os.read(fd, 256):
             chunks.append(chunk)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
     return b"".join(chunks).decode("ascii", "replace")
+
+
+def _raise_for_supervisor_status(spawn_status: str) -> None:
+    """Turn a supervisor status report into a ``ModelAdapterError``.
+
+    ``E<name> <errno>``: the command could not be spawned. ``R<errno>``: subreaping
+    could not be enabled on Linux, so the command was never spawned. ``C``: the
+    command ran, but some descendant was still alive when the reap deadline expired,
+    so the run is a failure regardless of the command's own exit status.
+    """
+    if spawn_status.startswith("E"):
+        name, _, errno_text = spawn_status[1:].partition(" ")
+        raise ModelAdapterError(
+            f"Failed to execute external command: {name[:64]} (errno {errno_text[:16]})"
+        )
+    if spawn_status.startswith("R"):
+        raise ModelAdapterError(
+            "Failed to execute external command: could not enable child subreaper "
+            f"(errno {spawn_status[1:17]})"
+        )
+    if spawn_status.startswith("C"):
+        raise ModelAdapterError(
+            "External command cleanup timed out: descendant processes were still alive"
+        )
 
 
 def _run_in_process_group(
@@ -540,56 +561,66 @@ def _run_in_process_group(
     On POSIX the supervisor adopts orphaned descendants, and on timeout (or when
     the command exits) kills the command's whole process tree and reaps every
     descendant before it exits. By the time this returns or raises, no process
-    started under ``command`` is left running or as a zombie.
+    started under ``command`` is left running or as a zombie. If the supervisor
+    cannot guarantee that (subreaper unavailable on Linux, or cleanup timed out),
+    this raises ``ModelAdapterError`` instead of returning a status.
     """
     if os.name != "posix":
         return _run_direct(command, stdin_text, timeout_seconds=timeout_seconds, cwd=cwd, env=env)
 
+    status_read: int | None
     status_read, status_write = os.pipe()
     try:
-        proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-I",
-                "-B",
-                str(_SUBREAPER_SCRIPT),
-                str(status_write),
-                *command,
-            ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            cwd=cwd,
-            env=dict(env) if env is not None else None,
-            start_new_session=True,
-            pass_fds=(status_write,),
-        )
-    except OSError as exc:
-        os.close(status_read)
-        raise ModelAdapterError(
-            f"Failed to execute external command: {type(exc).__name__} (errno {exc.errno})"
-        ) from None
+        try:
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(_SUBREAPER_SCRIPT),
+                    str(status_write),
+                    *command,
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                cwd=cwd,
+                env=dict(env) if env is not None else None,
+                start_new_session=True,
+                pass_fds=(status_write,),
+            )
+        except OSError as exc:
+            raise ModelAdapterError(
+                f"Failed to execute external command: {type(exc).__name__} (errno {exc.errno})"
+            ) from None
+        except ValueError:
+            # For example an embedded NUL byte in an argument or environment entry.
+            raise ModelAdapterError(
+                "Failed to execute external command: ValueError (invalid argument)"
+            ) from None
+        finally:
+            os.close(status_write)
+
+        try:
+            stdout_text, stderr_text = proc.communicate(input=stdin_text, timeout=timeout_seconds)
+        except subprocess.TimeoutExpired:
+            _stop_supervisor(proc)
+            raise ModelAdapterError(
+                f"External command timed out after {timeout_seconds}s"
+            ) from None
+        except BaseException:
+            _stop_supervisor(proc)
+            raise
+
+        spawn_status = _read_spawn_status(status_read)
+        fd, status_read = status_read, None
+        os.close(fd)
     finally:
-        os.close(status_write)
+        if status_read is not None:
+            os.close(status_read)
 
-    try:
-        stdout_text, stderr_text = proc.communicate(input=stdin_text, timeout=timeout_seconds)
-    except subprocess.TimeoutExpired:
-        _stop_supervisor(proc)
-        os.close(status_read)
-        raise ModelAdapterError(f"External command timed out after {timeout_seconds}s") from None
-    except BaseException:
-        _stop_supervisor(proc)
-        os.close(status_read)
-        raise
-
-    spawn_status = _read_spawn_status(status_read)
-    if spawn_status.startswith("E"):
-        name, _, errno_text = spawn_status[1:].partition(" ")
-        raise ModelAdapterError(
-            f"Failed to execute external command: {name[:64]} (errno {errno_text[:16]})"
-        )
+    _raise_for_supervisor_status(spawn_status)
     return proc.returncode, stdout_text, stderr_text
 
 

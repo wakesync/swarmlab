@@ -6,24 +6,43 @@ so the supervisor imports only the standard library, ignores ``PYTHON*`` variabl
 and user site-packages, and never writes bytecode. The supervisor:
 
 1. Marks itself a child subreaper on Linux (``PR_SET_CHILD_SUBREAPER``), so any
-   descendant orphaned under the command is reparented to it instead of init.
-2. Spawns the command in a new process group with inherited stdin, stdout, and
+   descendant orphaned under the command is reparented to it instead of init. If
+   that fails on Linux, the command is NOT spawned: ``R<errno>`` is written to the
+   status pipe and the supervisor exits with code 125.
+2. Resets ``SIGCHLD`` to ``SIG_DFL``. An inherited ``SIG_IGN`` would make the kernel
+   auto-reap children, so an exited command would no longer reserve its PID and
+   process group ID, and ``ECHILD`` would stop meaning "every descendant is reaped".
+3. Spawns the command in a new process group with inherited stdin, stdout, and
    stderr (byte streams pass through untouched) and default signal dispositions.
-3. Waits for the command to exit, or for SIGTERM, SIGINT, or SIGHUP from the
-   parent (kept blocked and collected with ``sigtimedwait``), without reaping the command first, so its process group ID cannot be
-   recycled while it is still signalled.
-4. Signals the command's process group (SIGTERM, short grace, SIGKILL), SIGKILLs
+4. Waits for the command to exit, or for SIGTERM, SIGINT, or SIGHUP from the
+   parent (kept blocked and collected with ``sigtimedwait``), without reaping the
+   command first, so its process group ID cannot be recycled while it is still
+   signalled. The group is only ever signalled while the leader is a confirmed,
+   unreaped child of this process; once ownership of the leader is lost (it was
+   reaped, or ``ECHILD`` was observed) its numeric group ID is never signalled again.
+5. Signals the command's process group (SIGTERM, short grace, SIGKILL), SIGKILLs
    any other adopted children, and loops ``waitpid(-1)`` until ``ECHILD`` so every
    descendant is reaped before the supervisor exits.
-5. Mirrors the command's exit status (exit code, or the same terminating signal).
+6. Mirrors the command's exit status (exit code, or the same terminating signal)
+   only when cleanup completed. If the reap deadline expires while children are
+   still alive (``waitpid`` keeps returning 0), ``C`` is written to the status pipe
+   and the supervisor exits with code 124; success is never reported in that case.
 
 If the command cannot be spawned, ``E<ExceptionName> <errno>`` is written to the
-status pipe and the supervisor exits with code 127.
+status pipe and the supervisor exits with code 127. The status pipe is close-on-exec,
+so the command never inherits it, and the parent reads it after the supervisor exits.
+
+Non-Linux contract (weaker): there is no portable subreaper, so on macOS and other
+POSIX systems only the command's own process group is signalled and reaped. A
+descendant that leaves that group (for example with ``setsid``) is reparented to
+init and is not killed or reaped by this supervisor. ``/proc`` is also unavailable
+there, so the grace period always runs to its full length.
 """
 
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import signal
 import sys
@@ -35,17 +54,30 @@ _REAP_DEADLINE_SECONDS = 10.0
 _STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 _POLL_SECONDS = 0.05
 
+EXIT_CLEANUP_INCOMPLETE = 124
+EXIT_SUBREAPER_FAILED = 125
+EXIT_SPAWN_FAILED = 127
 
-def _set_child_subreaper() -> bool:
+
+def _enable_child_subreaper() -> bool:
+    """Enable subreaping on Linux.
+
+    Returns True once enabled and False on platforms without a subreaper (the weaker
+    non-Linux contract). Raises ``OSError`` if enabling fails on Linux.
+    """
     if not sys.platform.startswith("linux"):
         return False
     try:
         import ctypes
 
         libc = ctypes.CDLL(None, use_errno=True)
-        return int(libc.prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) == 0
-    except (OSError, AttributeError):
-        return False
+        prctl = libc.prctl
+    except (OSError, AttributeError) as exc:
+        raise OSError(errno.ENOSYS, "prctl unavailable") from exc
+    if int(prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) != 0:
+        err = ctypes.get_errno() or errno.EPERM
+        raise OSError(err, os.strerror(err))
+    return True
 
 
 def _proc_stat_fields(pid: int) -> list[str] | None:
@@ -94,32 +126,57 @@ def _group_has_live_members(pgid: int) -> bool:
     return False
 
 
-def _target_exited(pid: int) -> bool:
-    """True once ``pid`` has exited; it is left unreaped (WNOWAIT)."""
+def _leader_state(pid: int) -> str:
+    """Classify the leader without reaping it.
+
+    ``"running"`` and ``"exited"`` mean ``pid`` is still an unreaped child of this
+    process, so its PID and process group ID are reserved. ``"lost"`` means it is no
+    longer our child (``ECHILD``) and its numeric IDs may already be recycled.
+    """
     try:
         info = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
     except ChildProcessError:
-        return True
-    return info is not None
+        return "lost"
+    return "running" if info is None else "exited"
 
 
-def _signal_group(pgid: int, signum: int) -> None:
+def _target_exited(pid: int) -> bool:
+    """True once ``pid`` has exited or is no longer our child; it is left unreaped."""
+    return _leader_state(pid) != "running"
+
+
+def _signal_owned_group(leader: int, signum: int) -> bool:
+    """Signal ``leader``'s process group only while the leader is an unreaped child.
+
+    Single-threaded and with ``SIGCHLD`` at ``SIG_DFL``, nothing else can reap the
+    leader between the ownership check and ``killpg``, so the group ID cannot be
+    recycled in between. Returns False (and sends nothing) once ownership is lost.
+    """
+    if _leader_state(leader) == "lost":
+        return False
     with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(pgid, signum)
+        os.killpg(leader, signum)
+    return True
 
 
-def _terminate_and_reap(target: int) -> int | None:
-    """Kill the command's group and every adopted child; reap all. Return target status."""
-    # The target is still unreaped here, so ``target`` is a reserved process group ID.
-    _signal_group(target, signal.SIGTERM)
+def _terminate_and_reap(target: int) -> tuple[int | None, bool]:
+    """Kill the command's group and every adopted child; reap all.
+
+    Returns ``(target_status, complete)``. ``complete`` is True only when
+    ``waitpid(-1)`` reported ``ECHILD`` (no children left); it is False when the reap
+    deadline expired while children were still alive.
+    """
+    leader_owned = _signal_owned_group(target, signal.SIGTERM)
     deadline = time.monotonic() + _TERM_GRACE_SECONDS
-    while time.monotonic() < deadline:
+    while leader_owned and time.monotonic() < deadline:
         if _target_exited(target) and not _group_has_live_members(target):
             break
         time.sleep(0.02)
-    _signal_group(target, signal.SIGKILL)
+    if leader_owned:
+        leader_owned = _signal_owned_group(target, signal.SIGKILL)
 
     target_status: int | None = None
+    leader_reaped = not leader_owned
     reap_deadline = time.monotonic() + _REAP_DEADLINE_SECONDS
     while True:
         # Orphans adopted through the subreaper bit are our children; pids taken
@@ -127,18 +184,22 @@ def _terminate_and_reap(target: int) -> int | None:
         for child in _live_children(exclude=target):
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.kill(child, signal.SIGKILL)
+        if not leader_reaped:
+            # Group members that are not our children (non-Linux) only die by group
+            # signal; re-signal while the leader still reserves the group ID.
+            _signal_owned_group(target, signal.SIGKILL)
         try:
             pid, status = os.waitpid(-1, os.WNOHANG)
         except ChildProcessError:
-            break
+            return target_status, True
         if pid == 0:
             if time.monotonic() > reap_deadline:
-                break
+                return target_status, False
             time.sleep(0.01)
             continue
         if pid == target:
             target_status = status
-    return target_status
+            leader_reaped = True
 
 
 def _exit_like(status: int | None, stop_signal: int | None) -> None:
@@ -176,11 +237,26 @@ def _wait_for_exit_or_stop(target: int) -> int | None:
     return received[0] if received else None
 
 
+def _report(status_fd: int, message: str) -> None:
+    with contextlib.suppress(OSError):
+        os.write(status_fd, message.encode("ascii", "replace"))
+
+
 def main(argv: list[str]) -> None:
     status_fd = int(argv[1])
     command = argv[2:]
     os.set_inheritable(status_fd, False)
-    _set_child_subreaper()
+
+    try:
+        _enable_child_subreaper()
+    except OSError as exc:
+        # Refuse to run the command without descendant-reaping guarantees.
+        _report(status_fd, f"R{exc.errno or 0}")
+        os._exit(EXIT_SUBREAPER_FAILED)
+
+    # An inherited SIG_IGN would let the kernel auto-reap the command, releasing its
+    # PID and process group ID behind our back. Restore default handling first.
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
 
     # Stop signals stay blocked and are collected synchronously with sigtimedwait,
     # so no handler can interrupt the reap sequence.
@@ -193,17 +269,19 @@ def main(argv: list[str]) -> None:
             dict(os.environ),
             setpgroup=0,
             setsigmask=(),
-            setsigdef=(*_STOP_SIGNALS, signal.SIGPIPE, signal.SIGXFSZ),
+            setsigdef=(*_STOP_SIGNALS, signal.SIGPIPE, signal.SIGXFSZ, signal.SIGCHLD),
         )
     except OSError as exc:
-        with contextlib.suppress(OSError):
-            os.write(status_fd, f"E{type(exc).__name__} {exc.errno}".encode())
-        os._exit(127)
-    os.close(status_fd)
+        _report(status_fd, f"E{type(exc).__name__} {exc.errno}")
+        os._exit(EXIT_SPAWN_FAILED)
 
     stop_signal = _wait_for_exit_or_stop(target)
 
-    status = _terminate_and_reap(target)
+    status, complete = _terminate_and_reap(target)
+    if not complete:
+        _report(status_fd, "C")
+        os._exit(EXIT_CLEANUP_INCOMPLETE)
+    os.close(status_fd)
     _exit_like(status, stop_signal)
 
 
