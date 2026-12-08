@@ -1,0 +1,30 @@
+task_id: 002-cli-e2e-flow
+problem_id: swarmlab-core
+title: End-to-end CLI flow from frontier read to verified receipt
+description: |
+  Extend swarmlab.cli (Layer 3) beyond doctor with thin subcommands that delegate
+  to lower layers: frontier, verify, replay, board, export-trajectories, and
+  import-flashprove (see docs/ARCHITECTURE.md, Layer 3).
+
+  Scope:
+  - The CLI only parses arguments, calls lower-layer APIs, and prints results.
+    No business logic lives in cli.py.
+  - Add one integration test that runs the full loop against a scripted mock
+    model adapter and a temporary git repository: read frontier, claim task,
+    submit attempt, Witness verify with local_process and an explicit
+    allow_unsandboxed_reason, record trajectory, recompute frontier.
+
+  Acceptance:
+  - Every subcommand returns a nonzero exit code on invalid input.
+  - The integration test is deterministic and needs no network access.
+  - python3 scripts/gate.py all exits 0.
+status: open
+claimed_by: null
+depends_on:
+  - 001-flashprove-adapter
+tags:
+  - cli
+  - integration
+  - layer-3
+created_at: 2026-12-08T00:00:00Z
+updated_at: 2026-12-08T00:00:00Z
