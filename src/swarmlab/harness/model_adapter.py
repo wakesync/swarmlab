@@ -14,6 +14,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -490,21 +491,40 @@ def _parse_optional_steps(
     )
 
 
-def _kill_and_reap_process_group(proc: subprocess.Popen[str]) -> None:
-    """SIGKILL the whole process group led by ``proc`` and reap the direct child.
+_SUBREAPER_SCRIPT = Path(__file__).with_name("_subreaper.py")
+# The supervisor needs at most ~2s of TERM grace plus its bounded reap loop.
+_SUPERVISOR_STOP_SECONDS = 15.0
 
-    Called only while ``proc`` is still unreaped, so its PID (and therefore the
-    process group ID) cannot have been recycled for an unrelated group.
+
+def _stop_supervisor(proc: subprocess.Popen[str]) -> None:
+    """Ask the supervisor to kill and reap every descendant, then reap it.
+
+    SIGTERM makes the supervisor signal the command's process group, SIGKILL any
+    adopted orphans, and ``waitpid`` until nothing is left. SIGKILL on the
+    supervisor itself is only a last resort if it fails to finish in time.
     """
     if proc.returncode is None:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(ProcessLookupError):
+            proc.send_signal(signal.SIGTERM)
+    try:
+        proc.communicate(timeout=_SUPERVISOR_STOP_SECONDS)
+    except subprocess.TimeoutExpired:
         with contextlib.suppress(ProcessLookupError):
             proc.kill()
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        proc.communicate(timeout=5.0)
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        proc.wait(timeout=5.0)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.communicate(timeout=5.0)
+
+
+def _read_spawn_status(fd: int) -> str:
+    chunks: list[bytes] = []
+    try:
+        while chunk := os.read(fd, 256):
+            chunks.append(chunk)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+    return b"".join(chunks).decode("ascii", "replace")
 
 
 def _run_in_process_group(
@@ -515,7 +535,73 @@ def _run_in_process_group(
     cwd: Path | None,
     env: Mapping[str, str] | None,
 ) -> tuple[int, str, str]:
-    """Run ``command`` in its own session; on timeout kill and reap the whole group."""
+    """Run ``command`` under a subreaper supervisor in its own session.
+
+    On POSIX the supervisor adopts orphaned descendants, and on timeout (or when
+    the command exits) kills the command's whole process tree and reaps every
+    descendant before it exits. By the time this returns or raises, no process
+    started under ``command`` is left running or as a zombie.
+    """
+    if os.name != "posix":
+        return _run_direct(command, stdin_text, timeout_seconds=timeout_seconds, cwd=cwd, env=env)
+
+    status_read, status_write = os.pipe()
+    try:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(_SUBREAPER_SCRIPT),
+                str(status_write),
+                *command,
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=cwd,
+            env=dict(env) if env is not None else None,
+            start_new_session=True,
+            pass_fds=(status_write,),
+        )
+    except OSError as exc:
+        os.close(status_read)
+        raise ModelAdapterError(
+            f"Failed to execute external command: {type(exc).__name__} (errno {exc.errno})"
+        ) from None
+    finally:
+        os.close(status_write)
+
+    try:
+        stdout_text, stderr_text = proc.communicate(input=stdin_text, timeout=timeout_seconds)
+    except subprocess.TimeoutExpired:
+        _stop_supervisor(proc)
+        os.close(status_read)
+        raise ModelAdapterError(f"External command timed out after {timeout_seconds}s") from None
+    except BaseException:
+        _stop_supervisor(proc)
+        os.close(status_read)
+        raise
+
+    spawn_status = _read_spawn_status(status_read)
+    if spawn_status.startswith("E"):
+        name, _, errno_text = spawn_status[1:].partition(" ")
+        raise ModelAdapterError(
+            f"Failed to execute external command: {name[:64]} (errno {errno_text[:16]})"
+        )
+    return proc.returncode, stdout_text, stderr_text
+
+
+def _run_direct(
+    command: Sequence[str],
+    stdin_text: str,
+    *,
+    timeout_seconds: float,
+    cwd: Path | None,
+    env: Mapping[str, str] | None,
+) -> tuple[int, str, str]:
+    """Non-POSIX fallback: run ``command`` directly and kill it on timeout."""
     try:
         proc = subprocess.Popen(
             list(command),
@@ -525,23 +611,23 @@ def _run_in_process_group(
             text=True,
             cwd=cwd,
             env=dict(env) if env is not None else None,
-            start_new_session=True,
         )
     except OSError as exc:
         raise ModelAdapterError(
             f"Failed to execute external command: {type(exc).__name__} (errno {exc.errno})"
         ) from None
-
     try:
         stdout_text, stderr_text = proc.communicate(input=stdin_text, timeout=timeout_seconds)
-    except subprocess.TimeoutExpired:
-        _kill_and_reap_process_group(proc)
-        raise ModelAdapterError(f"External command timed out after {timeout_seconds}s") from None
-    except BaseException:
-        _kill_and_reap_process_group(proc)
+    except BaseException as exc:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.communicate(timeout=5.0)
+        if isinstance(exc, subprocess.TimeoutExpired):
+            raise ModelAdapterError(
+                f"External command timed out after {timeout_seconds}s"
+            ) from None
         raise
-    # No group signal after a normal exit: the leader is already reaped, so its PID
-    # could be recycled and a late killpg could hit an unrelated process group.
     return proc.returncode, stdout_text, stderr_text
 
 

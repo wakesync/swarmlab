@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import email.message
 import hashlib
 import io
 import json
 import math
 import os
+import signal
 import sys
 import time
 import urllib.error
@@ -990,13 +992,9 @@ def test_openai_adapter_refuses_cross_origin_redirect_end_to_end(
 
 
 def _pid_gone(pid: int) -> bool:
-    stat = Path(f"/proc/{pid}/stat")
-    if stat.exists():
-        try:
-            state = stat.read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0]
-        except (OSError, IndexError):
-            return True
-        return state in ("Z", "X")
+    """True only once ``pid`` is fully reaped; a zombie still counts as present."""
+    if Path(f"/proc/{pid}").exists():
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -1006,14 +1004,29 @@ def _pid_gone(pid: int) -> bool:
     return False
 
 
-def test_external_command_timeout_kills_process_group(tmp_path: Path) -> None:
+def _wait_pid_gone(pid: int, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _pid_gone(pid):
+            return True
+        time.sleep(0.05)
+    return _pid_gone(pid)
+
+
+_SPAWN_GRANDCHILD = (
+    "import subprocess, sys, time, pathlib; "
+    "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']{extra}); "
+    "pathlib.Path({pid_file!r}).write_text(str(child.pid)); "
+    "{tail}"
+)
+
+posix_only = pytest.mark.skipif(os.name != "posix", reason="POSIX process groups required")
+
+
+@posix_only
+def test_external_command_timeout_kills_and_reaps_descendants(tmp_path: Path) -> None:
     pid_file = tmp_path / "child.pid"
-    script = (
-        "import subprocess, sys, time, pathlib; "
-        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
-        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid)); "
-        "time.sleep(60)"
-    )
+    script = _SPAWN_GRANDCHILD.format(extra="", pid_file=str(pid_file), tail="time.sleep(60)")
     adapter = ExternalCommandAdapter(
         [sys.executable, "-B", "-c", script],
         model_name="spawning-cli",
@@ -1023,10 +1036,84 @@ def test_external_command_timeout_kills_process_group(tmp_path: Path) -> None:
         adapter.propose(_make_problem(), "none")
     assert pid_file.exists()
     child_pid = int(pid_file.read_text(encoding="utf-8"))
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline and not _pid_gone(child_pid):
-        time.sleep(0.05)
+    # Strict: the grandchild must be killed AND reaped by the time propose() raises.
+    # A zombie (state Z) still has a /proc entry and fails this check.
     assert _pid_gone(child_pid)
+
+
+@posix_only
+def test_external_command_timeout_reaps_setsid_escapee(tmp_path: Path) -> None:
+    """A grandchild that leaves the process group is still adopted, killed, and reaped."""
+    pid_file = tmp_path / "child.pid"
+    script = _SPAWN_GRANDCHILD.format(
+        extra=", start_new_session=True", pid_file=str(pid_file), tail="time.sleep(60)"
+    )
+    adapter = ExternalCommandAdapter(
+        [sys.executable, "-B", "-c", script],
+        model_name="escaping-cli",
+        timeout_seconds=1.5,
+    )
+    with pytest.raises(ModelAdapterError, match="timed out"):
+        adapter.propose(_make_problem(), "none")
+    child_pid = int(pid_file.read_text(encoding="utf-8"))
+    if sys.platform.startswith("linux"):
+        assert _pid_gone(child_pid)
+    else:  # pragma: no cover - no subreaper outside Linux; best effort only
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(child_pid, signal.SIGKILL)
+        assert _wait_pid_gone(child_pid)
+
+
+@posix_only
+def test_external_command_normal_exit_reaps_background_grandchild(tmp_path: Path) -> None:
+    """A command that exits while a background grandchild lingers returns promptly."""
+    pid_file = tmp_path / "child.pid"
+    payload = json.dumps({"hypothesis": "h", "patch_diff": ""})
+    script = _SPAWN_GRANDCHILD.format(
+        extra="", pid_file=str(pid_file), tail=f"print({payload!r}, flush=True)"
+    )
+    adapter = ExternalCommandAdapter(
+        [sys.executable, "-B", "-c", script],
+        model_name="leaky-cli",
+        timeout_seconds=30.0,
+    )
+    started = time.monotonic()
+    proposal = adapter.propose(_make_problem(), "none")
+    assert time.monotonic() - started < 15.0
+    assert proposal.hypothesis == "h"
+    child_pid = int(pid_file.read_text(encoding="utf-8"))
+    assert _pid_gone(child_pid)
+
+
+@posix_only
+def test_external_command_preserves_exit_code_and_missing_executable(tmp_path: Path) -> None:
+    script = "import sys; sys.stderr.write('boom'); sys.exit(7)"
+    adapter = ExternalCommandAdapter([sys.executable, "-c", script], timeout_seconds=10.0)
+    with pytest.raises(ModelAdapterError, match="code 7"):
+        adapter.propose(_make_problem(), "none")
+
+    missing = ExternalCommandAdapter([str(tmp_path / "no-such-cli")], timeout_seconds=10.0)
+    with pytest.raises(
+        ModelAdapterError, match=r"Failed to execute external command: FileNotFoundError"
+    ):
+        missing.propose(_make_problem(), "none")
+
+
+@posix_only
+def test_external_command_passes_env_and_cwd(tmp_path: Path) -> None:
+    script = (
+        "import json, os; "
+        "print(json.dumps({'hypothesis': os.environ['SWARMLAB_ENV_PROBE'] + '|' + os.getcwd(), "
+        "'patch_diff': ''}))"
+    )
+    adapter = ExternalCommandAdapter(
+        [sys.executable, "-c", script],
+        timeout_seconds=10.0,
+        cwd=tmp_path,
+        env={**os.environ, "SWARMLAB_ENV_PROBE": "probe-ok"},
+    )
+    proposal = adapter.propose(_make_problem(), "none")
+    assert proposal.hypothesis == f"probe-ok|{tmp_path.resolve()}"
 
 
 def test_external_command_errors_are_scrubbed_and_bounded() -> None:
