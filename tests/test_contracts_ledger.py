@@ -7,6 +7,7 @@ import math
 from datetime import UTC, datetime, timedelta, timezone
 from enum import StrEnum
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -197,6 +198,19 @@ def test_canonical_json_rejects_ambiguous_values(bad: object) -> None:
         canonical_json(bad)
 
 
+def test_negative_zero_hashes_like_positive_zero() -> None:
+    # Policy: -0.0 == 0.0 as a metric, so both share one canonical form and id.
+    assert canonical_json(-0.0) == canonical_json(0.0) == "0.0"
+    assert canonical_json({"m": [-0.0]}) == '{"m":[0.0]}'
+    attempt = _attempt("alice", "h1")
+    args = (sha256_text("o"), sha256_text("e"), sha256_text("env"), BASE_SHA)
+    assert compute_receipt_id(attempt.attempt_id, Verdict.PASS, -0.0, *args) == (
+        compute_receipt_id(attempt.attempt_id, Verdict.PASS, 0.0, *args)
+    )
+    receipt = _receipt(attempt, Verdict.PASS, 0.0, 1)
+    assert receipt_id_matches_content(receipt.model_copy(update={"metric_value": -0.0}))
+
+
 def test_canonical_sha256_is_key_order_independent() -> None:
     assert canonical_sha256({"a": 1, "b": 2}) == canonical_sha256({"b": 2, "a": 1})
     assert canonical_sha256({"a": 1}) != canonical_sha256({"a": 2})
@@ -361,6 +375,63 @@ def test_ledger_verify_content_ids(tmp_path: Path) -> None:
         store.save_trajectory(trajectory.model_copy(update={"trajectory_id": "0" * 64}))
 
 
+def _tamper(path: Path, field: str, value: object) -> None:
+    """Rewrite a stored record canonically with one field changed and the id kept."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert field in data
+    data[field] = value
+    path.write_text(canonical_json(data) + "\n", encoding="utf-8")
+
+
+def test_ledger_verify_content_ids_rejects_tampered_records_on_load_and_list(
+    tmp_path: Path,
+) -> None:
+    store = LedgerStore(tmp_path, verify_content_ids=True)
+    attempt = _attempt("alice", "h1")
+    receipt = _receipt(attempt, Verdict.PASS, 1.0, 1)
+    trajectory = _trajectory(attempt)
+    attempt_path = store.save_attempt(attempt)
+    receipt_path = store.save_receipt(receipt)
+    trajectory_path = store.save_trajectory(trajectory)
+
+    # Untampered records still load and list.
+    assert store.load_attempt(attempt.attempt_id) == attempt
+    assert store.load_receipt(receipt.receipt_id) == receipt
+    assert store.load_trajectory(trajectory.trajectory_id) == trajectory
+    assert store.list_attempts() == [attempt]
+    assert store.list_receipts() == [receipt]
+    assert store.list_trajectories() == [trajectory]
+
+    # Canonical rewrites that keep the id but change hashed content.
+    _tamper(receipt_path, "metric_value", 0.5)
+    _tamper(attempt_path, "hypothesis", "tampered")
+    _tamper(trajectory_path, "patch_diff", "tampered")
+
+    # Without content verification the tampered records are canonical and pass.
+    lenient = LedgerStore(tmp_path)
+    assert lenient.load_receipt(receipt.receipt_id).metric_value == 0.5
+    assert len(lenient.list_attempts()) == 1
+
+    with pytest.raises(LedgerIntegrityError, match="content hash"):
+        store.load_receipt(receipt.receipt_id)
+    with pytest.raises(LedgerIntegrityError, match="content hash"):
+        store.list_receipts()
+    with pytest.raises(LedgerIntegrityError, match="content hash"):
+        store.list_receipts(problem_id="other-problem")
+    with pytest.raises(LedgerIntegrityError, match="content hash"):
+        store.load_attempt(attempt.attempt_id)
+    with pytest.raises(LedgerIntegrityError, match="content hash"):
+        store.list_attempts()
+    with pytest.raises(LedgerIntegrityError, match="content hash"):
+        store.list_attempts("other-problem")
+    with pytest.raises(LedgerIntegrityError, match="content hash"):
+        store.load_trajectory(trajectory.trajectory_id)
+    with pytest.raises(LedgerIntegrityError, match="content hash"):
+        store.list_trajectories()
+    with pytest.raises(LedgerIntegrityError, match="content hash"):
+        store.list_trajectories("other-problem")
+
+
 @pytest.mark.parametrize(
     "bad_id",
     [
@@ -513,6 +584,49 @@ def test_cycle_errors_are_integrity_errors() -> None:
 
 
 # Marginal delta --------------------------------------------------------------
+
+
+def test_compute_marginal_delta_compares_before_subtracting() -> None:
+    # Worse candidates whose difference would overflow must return 0.0, not raise.
+    assert compute_marginal_delta(MetricDirection.MAXIMIZE, 1e308, -1e308) == 0.0
+    assert compute_marginal_delta(MetricDirection.MINIMIZE, -1e308, 1e308) == 0.0
+    assert not is_strict_improvement(MetricDirection.MAXIMIZE, 1e308, -1e308)
+    assert not is_strict_improvement(MetricDirection.MINIMIZE, -1e308, 1e308)
+    # Equal extremes are also a clean zero.
+    assert compute_marginal_delta(MetricDirection.MAXIMIZE, 1e308, 1e308) == 0.0
+    assert compute_marginal_delta(MetricDirection.MINIMIZE, -1e308, -1e308) == 0.0
+
+
+@pytest.mark.parametrize(
+    ("direction", "best", "candidate"),
+    [
+        (MetricDirection.MAXIMIZE, -1e308, 1e308),
+        (MetricDirection.MINIMIZE, 1e308, -1e308),
+        (MetricDirection.MAXIMIZE, -9e307, 9.5e307),
+        (MetricDirection.MINIMIZE, 9.5e307, -9e307),
+    ],
+)
+def test_compute_marginal_delta_fails_closed_on_overflowing_improvement(
+    direction: MetricDirection, best: float, candidate: float
+) -> None:
+    # Improvements larger than ~1.8e308 overflow; fail closed instead of crediting inf.
+    assert math.isinf(abs(candidate - best))
+    with pytest.raises(ValueError, match="overflow"):
+        compute_marginal_delta(direction, best, candidate)
+
+
+def test_frontier_replay_survives_worse_extreme_metric() -> None:
+    problem = _problem(direction=MetricDirection.MAXIMIZE, baseline=None)
+    a = _attempt("alice", "a")
+    b = _attempt("bob", "b")
+    snap = compute_frontier(
+        problem,
+        [a, b],
+        [_receipt(a, Verdict.PASS, 1e308, 1), _receipt(b, Verdict.PASS, -1e308, 2)],
+    )
+    assert snap.best_metric == 1e308
+    assert snap.best_attempt_id == a.attempt_id
+    assert snap.frontier_history == ()
 
 
 def test_compute_marginal_delta_directions() -> None:
@@ -687,6 +801,48 @@ def test_tie_on_verified_at_breaks_by_receipt_id() -> None:
     snap = compute_frontier(problem, [a, b], [ra, rb])
     assert [e.receipt_id for e in snap.frontier_history] == [winner.receipt_id]
     assert compute_frontier(problem, [b, a], [rb, ra]) == snap
+
+
+def test_replay_order_uses_utc_instant_across_dst_fold(tmp_path: Path) -> None:
+    # 2026-11-01 01:30 happens twice in America/New_York: fold=0 is EDT
+    # (05:30 UTC), fold=1 is EST (06:30 UTC). Same-zone comparison ignores fold
+    # and sees a tie, so the receipt_id tie-break would pick the wrong winner.
+    ny = ZoneInfo("America/New_York")
+    early_wall = datetime(2026, 11, 1, 1, 30, tzinfo=ny, fold=0)
+    late_wall = datetime(2026, 11, 1, 1, 30, tzinfo=ny, fold=1)
+    assert early_wall == late_wall  # wall-time equality inside one ZoneInfo
+    assert early_wall.astimezone(UTC) < late_wall.astimezone(UTC)
+
+    problem = _problem(baseline=10.0)
+    a = _attempt("alice", "a")
+    b = _attempt("bob", "b")
+    ra = _receipt(a, Verdict.PASS, 5.0, 0)
+    rb = _receipt(b, Verdict.PASS, 5.0, 0)
+    # Give the true-earlier instant to the receipt with the larger receipt_id.
+    first, second = sorted((ra, rb), key=lambda r: r.receipt_id, reverse=True)
+    first = first.model_copy(update={"verified_at": early_wall})
+    second = second.model_copy(update={"verified_at": late_wall})
+    assert first.receipt_id > second.receipt_id
+
+    in_memory = compute_frontier(problem, [a, b], [first, second])
+    assert [e.receipt_id for e in in_memory.frontier_history] == [first.receipt_id]
+    assert compute_frontier(problem, [b, a], [second, first]) == in_memory
+
+    store = LedgerStore(tmp_path, verify_content_ids=True)
+    store.save_problem(problem)
+    for attempt in (a, b):
+        store.save_attempt(attempt)
+    for receipt in (first, second):
+        store.save_receipt(receipt)
+    stored = store.list_receipts(problem_id=problem.problem_id)
+    assert all(r.verified_at.utcoffset() == timedelta(0) for r in stored)
+    round_tripped = compute_frontier(
+        store.load_problem(problem.problem_id),
+        store.list_attempts(problem.problem_id),
+        stored,
+    )
+    assert round_tripped == in_memory
+    assert round_tripped.frontier_history[0].verified_at == early_wall.astimezone(UTC)
 
 
 def test_frontier_ignores_foreign_and_orphan_records() -> None:

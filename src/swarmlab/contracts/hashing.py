@@ -8,6 +8,8 @@ Every identifier in the ledger is the SHA-256 of a canonical JSON document:
 - timezone-aware datetimes rendered as ISO-8601 in UTC
 - tuples rendered as JSON arrays, enums rendered as their values
 - non-finite floats (NaN, +inf, -inf) and naive datetimes rejected
+- negative zero (``-0.0``) normalized to ``0.0``, so metrics that compare
+  equal also hash identically
 
 Each identifier payload carries a ``kind`` field for domain separation, so an
 attempt payload can never collide with a receipt or trajectory payload.
@@ -64,6 +66,9 @@ def normalize_for_hashing(obj: object) -> JsonValue:
     if isinstance(obj, float):
         if not math.isfinite(obj):
             raise CanonicalizationError("non-finite floats are not allowed in canonical JSON")
+        if obj == 0.0:
+            # -0.0 == 0.0 as a metric, so both must share one canonical form.
+            return 0.0
         return float(obj)
     if isinstance(obj, str):
         return str(obj)

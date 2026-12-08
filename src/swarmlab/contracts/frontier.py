@@ -14,10 +14,25 @@ Replay rules:
    frontier. ``FAIL``, ``ERROR``, ``TIMEOUT``, and ``REJECTED_HOSTILE`` earn
    ``0.0``.
 4. Only the earliest PASS receipt per ``attempt_id`` counts, ordered by
-   ``(verified_at, receipt_id)``. Replaying an attempt through the verifier
-   again can never earn credit twice.
-5. Counted receipts are replayed in ``(verified_at, receipt_id)`` order, which
-   makes the result independent of input or directory-listing order.
+   ``(verified_at in UTC, receipt_id)``. Replaying an attempt through the
+   verifier again can never earn credit twice.
+5. Counted receipts are replayed in ``(verified_at in UTC, receipt_id)``
+   order, which makes the result independent of input or directory-listing
+   order. ``verified_at`` is normalized with ``astimezone(UTC)`` before
+   comparison: two datetimes that share one ``ZoneInfo`` compare by wall time
+   and ignore ``fold``, so without normalization an in-memory replay across a
+   DST fold could pick a different winner than a replay after a ledger
+   round-trip (the ledger stores UTC).
+
+Trust model for replay priority:
+
+``verified_at`` is stamped by the independent Witness and is trusted input.
+Replay priority therefore relies on Witness timestamps. Per-attempt
+deduplication (rule 4) prevents the same attempt from earning credit twice; it
+does not protect an already credited receipt from being displaced by a
+different receipt that the Witness stamps with an earlier ``verified_at``. A
+contributor cannot choose ``verified_at``, so this is only a concern if the
+Witness itself is compromised or its clock is wrong.
 
 Initial frontier:
 
@@ -29,9 +44,22 @@ Initial frontier:
   and no credit, because there is nothing to improve on. Later PASS receipts
   that strictly improve on ``best`` emit entries.
 
-Equal or worse metrics earn ``0.0`` and zero frontier advances, so the sum of
-all contributor credit equals the total distance travelled from the initial
-frontier to ``best_metric``.
+Equal or worse metrics earn ``0.0`` and zero frontier advances.
+
+Credit conservation:
+
+Mathematically, the sum of all contributor credit equals the distance
+travelled from the initial frontier to ``best_metric``
+(``abs(best_metric - initial)``). In IEEE-754 arithmetic each marginal delta
+is a rounded subtraction, so for ordinary decimal metrics the identity holds
+only up to rounding. Example, ``MAXIMIZE`` with ``-1.0 -> -0.9 -> -0.3``:
+the credited deltas are ``0.09999999999999998`` and ``0.6000000000000001``, summing to
+``0.7000000000000001``, while ``-0.3 - (-1.0)`` is ``0.7``. The guaranteed
+bound is ``math.isclose(credited, abs(best - initial), rel_tol=1e-12,
+abs_tol=1e-12)`` for metrics of ordinary magnitude. When every metric and
+every intermediate difference is exactly representable (integers, or dyadic
+fractions such as ``0.5`` and ``0.25`` in range), conservation is exact
+(``==``).
 
 This module is pure: no subprocesses, no network I/O, no filesystem access.
 """
@@ -42,7 +70,7 @@ import math
 import random
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 
 from swarmlab.contracts.ledger import LedgerIntegrityError
 from swarmlab.contracts.models import (
@@ -85,14 +113,24 @@ def compute_marginal_delta(
 
     Returns ``0.0`` when ``current_best`` is None (no frontier to improve on)
     and for equal or worse candidates. Both values must be finite.
+
+    The values are compared before they are subtracted, so an equal or worse
+    candidate returns ``0.0`` even when the difference would overflow (for
+    example ``MAXIMIZE`` with ``current_best=1e308`` and ``candidate=-1e308``).
+    A genuine improvement whose delta overflows to infinity raises
+    :class:`ValueError` (fail closed) instead of crediting a non-finite value.
     """
     _require_finite("candidate", candidate)
     if current_best is None:
         return 0.0
     _require_finite("current_best", current_best)
     if direction is MetricDirection.MINIMIZE:
+        if not candidate < current_best:
+            return 0.0
         delta = current_best - candidate
     else:
+        if not candidate > current_best:
+            return 0.0
         delta = candidate - current_best
     if not math.isfinite(delta):
         raise ValueError("marginal delta overflowed; metric magnitudes are out of range")
@@ -107,10 +145,16 @@ def is_strict_improvement(
 
 
 def receipt_replay_key(receipt: VerificationReceipt) -> tuple[datetime, str]:
-    """Canonical replay ordering key ``(verified_at, receipt_id)``."""
+    """Canonical replay ordering key ``(verified_at in UTC, receipt_id)``.
+
+    ``verified_at`` is converted with ``astimezone(UTC)`` so that ordering is
+    by true instant. Comparing two datetimes that share a ``ZoneInfo`` uses
+    wall time and ignores ``fold``, which would misorder receipts across a DST
+    fold and diverge from replay after a UTC ledger round-trip.
+    """
     if receipt.verified_at.tzinfo is None or receipt.verified_at.utcoffset() is None:
         raise ValueError(f"receipt {receipt.receipt_id!r} has a naive verified_at")
-    return (receipt.verified_at, receipt.receipt_id)
+    return (receipt.verified_at.astimezone(UTC), receipt.receipt_id)
 
 
 @dataclass
@@ -207,7 +251,7 @@ def compute_frontier(
                 metric_value=value,
                 marginal_delta=delta,
                 evidence_level=receipt.evidence_level,
-                verified_at=receipt.verified_at,
+                verified_at=receipt.verified_at.astimezone(UTC),
             )
         )
 

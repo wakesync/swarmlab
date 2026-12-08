@@ -32,9 +32,15 @@ MODEL = ModelInfo(family="scripted", model_name="mock-solver")
 HONEST = ("alice", "bob", "carol")
 SETTINGS = settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 
-# Integer-valued metrics keep float arithmetic exact so conservation can be
-# checked with equality rather than tolerances.
-metric_values = st.integers(min_value=-40, max_value=40).map(float)
+# Integer-valued metrics keep float arithmetic exact, so conservation is
+# checked with equality. Ordinary decimal metrics (hundredths) incur IEEE-754
+# rounding in each marginal delta, so conservation is checked with a tight
+# tolerance instead.
+integer_metrics = st.integers(min_value=-40, max_value=40).map(float)
+decimal_metrics = st.integers(min_value=-4000, max_value=4000).map(lambda n: n / 100)
+metric_values = integer_metrics
+CONSERVATION_REL_TOL = 1e-12
+CONSERVATION_ABS_TOL = 1e-12
 verdicts = st.sampled_from(list(Verdict))
 
 
@@ -100,9 +106,14 @@ def _receipt(
 
 
 @st.composite
-def scenarios(draw: st.DrawFn, *, require_baseline: bool = False) -> Scenario:
+def scenarios(
+    draw: st.DrawFn,
+    *,
+    require_baseline: bool = False,
+    metrics: st.SearchStrategy[float] = integer_metrics,
+) -> Scenario:
     direction = draw(st.sampled_from(list(MetricDirection)))
-    baseline_strategy = metric_values if require_baseline else st.none() | metric_values
+    baseline_strategy = metrics if require_baseline else st.none() | metrics
     baseline = draw(baseline_strategy)
     n_attempts = draw(st.integers(min_value=0, max_value=10))
     attempts = [_attempt(draw(st.sampled_from(HONEST)), f"honest-{i}") for i in range(n_attempts)]
@@ -112,7 +123,7 @@ def scenarios(draw: st.DrawFn, *, require_baseline: bool = False) -> Scenario:
         for j in range(n_receipts):
             target = draw(st.sampled_from(attempts))
             verdict = draw(st.sampled_from([Verdict.PASS, Verdict.PASS, *Verdict]))
-            metric = draw(metric_values)
+            metric = draw(metrics)
             # Narrow time range so ties on verified_at are common.
             seconds = draw(st.integers(min_value=0, max_value=8))
             receipts.append(_receipt(target, verdict, metric, seconds, f"honest-{j}"))
@@ -171,25 +182,80 @@ def test_frontier_history_is_strictly_monotone(scenario: Scenario) -> None:
     assert len(attempt_ids) == len(set(attempt_ids))
 
 
-@SETTINGS
-@given(scenario=scenarios())
-def test_credit_conservation(scenario: Scenario) -> None:
+def _check_conservation(scenario: Scenario, *, exact: bool) -> None:
     snap = compute_frontier(scenario.problem, scenario.attempts, scenario.receipts)
-    credited = math.fsum(c.total_marginal_delta for c in snap.credits)
-    history = math.fsum(e.marginal_delta for e in snap.frontier_history)
-    assert credited == history
+    credited = sum(c.total_marginal_delta for c in snap.credits)
+    history = sum(e.marginal_delta for e in snap.frontier_history)
+
+    def close(a: float, b: float) -> bool:
+        if exact:
+            return a == b
+        return math.isclose(a, b, rel_tol=CONSERVATION_REL_TOL, abs_tol=CONSERVATION_ABS_TOL)
+
+    assert close(credited, history)
     assert sum(c.frontier_advances for c in snap.credits) == len(snap.frontier_history)
     initial = _initial_metric(scenario)
     if snap.best_metric is None:
         assert initial is None
         assert history == 0.0
+        assert credited == 0.0
     else:
         assert initial is not None
-        assert history == abs(snap.best_metric - initial)
+        travelled = abs(snap.best_metric - initial)
+        assert close(history, travelled)
+        assert close(credited, travelled)
     assert sum(c.total_attempts for c in snap.credits) == snap.total_attempts
     assert sum(c.passed_attempts for c in snap.credits) == snap.passed_attempts
     for credit in snap.credits:
         assert credit.frontier_advances <= credit.passed_attempts <= credit.total_attempts
+
+
+@SETTINGS
+@given(scenario=scenarios())
+def test_credit_conservation_exact_for_integer_metrics(scenario: Scenario) -> None:
+    _check_conservation(scenario, exact=True)
+
+
+@SETTINGS
+@given(scenario=scenarios(metrics=decimal_metrics))
+def test_credit_conservation_within_rounding_for_decimal_metrics(scenario: Scenario) -> None:
+    _check_conservation(scenario, exact=False)
+
+
+def test_credit_conservation_decimal_example_needs_tolerance() -> None:
+    # MAXIMIZE -1.0 -> -0.9 -> -0.3: credited 0.7000000000000001, endpoint diff 0.7.
+    alice = _attempt("alice", "step-1")
+    bob = _attempt("bob", "step-2")
+    scenario = Scenario(
+        _problem(MetricDirection.MAXIMIZE, -1.0),
+        [alice, bob],
+        [
+            _receipt(alice, Verdict.PASS, -0.9, 1, "a"),
+            _receipt(bob, Verdict.PASS, -0.3, 2, "b"),
+        ],
+    )
+    snap = compute_frontier(scenario.problem, scenario.attempts, scenario.receipts)
+    assert snap.best_metric == -0.3
+    credited = sum(c.total_marginal_delta for c in snap.credits)
+    travelled = abs(-0.3 - (-1.0))
+    assert travelled == 0.7
+    assert credited == 0.7000000000000001
+    assert credited != travelled  # exact equality is not the contract for decimals
+    _check_conservation(scenario, exact=False)
+
+
+def test_credit_conservation_exact_for_dyadic_metrics() -> None:
+    alice = _attempt("alice", "step-1")
+    bob = _attempt("bob", "step-2")
+    scenario = Scenario(
+        _problem(MetricDirection.MAXIMIZE, -1.0),
+        [alice, bob],
+        [
+            _receipt(alice, Verdict.PASS, -0.75, 1, "a"),
+            _receipt(bob, Verdict.PASS, -0.25, 2, "b"),
+        ],
+    )
+    _check_conservation(scenario, exact=True)
 
 
 @st.composite

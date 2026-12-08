@@ -199,7 +199,10 @@ class LedgerStore:
 
     When ``verify_content_ids`` is True, attempts, receipts, and trajectories
     are rejected unless their identifier equals the hash computed by
-    ``swarmlab.contracts.hashing``.
+    ``swarmlab.contracts.hashing``. The check runs on every save and on every
+    read (``load_*`` and ``list_*``), so a stored record whose fields were
+    edited while its identifier was left unchanged raises
+    :class:`LedgerIntegrityError` instead of being returned.
     """
 
     def __init__(self, root: str | os.PathLike[str], *, verify_content_ids: bool = False) -> None:
@@ -304,6 +307,24 @@ class LedgerStore:
                 f"record {path.parent.name}/{path.name} declares id {record_id!r}"
             )
 
+    def _verify_attempt(self, attempt: Attempt) -> None:
+        if self._verify_content_ids and not attempt_id_matches_content(attempt):
+            raise LedgerIntegrityError(
+                f"attempt_id {attempt.attempt_id!r} does not match its content hash"
+            )
+
+    def _verify_receipt(self, receipt: VerificationReceipt) -> None:
+        if self._verify_content_ids and not receipt_id_matches_content(receipt):
+            raise LedgerIntegrityError(
+                f"receipt_id {receipt.receipt_id!r} does not match its content hash"
+            )
+
+    def _verify_trajectory(self, trajectory: TrajectoryRecord) -> None:
+        if self._verify_content_ids and not trajectory_id_matches_content(trajectory):
+            raise LedgerIntegrityError(
+                f"trajectory_id {trajectory.trajectory_id!r} does not match its content hash"
+            )
+
     # Problems --------------------------------------------------------------
 
     def save_problem(self, problem: ProblemSpec) -> Path:
@@ -329,10 +350,7 @@ class LedgerStore:
 
     def save_attempt(self, attempt: Attempt) -> Path:
         """Persist ``attempt``; idempotent for identical content."""
-        if self._verify_content_ids and not attempt_id_matches_content(attempt):
-            raise LedgerIntegrityError(
-                f"attempt_id {attempt.attempt_id!r} does not match its content hash"
-            )
+        self._verify_attempt(attempt)
         return self._write_once(self.attempt_path(attempt.attempt_id), attempt)
 
     def load_attempt(self, attempt_id: str) -> Attempt:
@@ -340,6 +358,7 @@ class LedgerStore:
         path = self.attempt_path(attempt_id)
         attempt = self._read(path, Attempt)
         self._check_name(path, attempt.attempt_id)
+        self._verify_attempt(attempt)
         return attempt
 
     def list_attempts(self, problem_id: str | None = None) -> list[Attempt]:
@@ -347,6 +366,7 @@ class LedgerStore:
         out: list[Attempt] = []
         for path, attempt in self._iter_dir(ATTEMPTS_DIR, ".json", Attempt):
             self._check_name(path, attempt.attempt_id)
+            self._verify_attempt(attempt)
             if problem_id is None or attempt.problem_id == problem_id:
                 out.append(attempt)
         return sorted(out, key=lambda a: a.attempt_id)
@@ -355,10 +375,7 @@ class LedgerStore:
 
     def save_receipt(self, receipt: VerificationReceipt) -> Path:
         """Persist ``receipt``; idempotent for identical content."""
-        if self._verify_content_ids and not receipt_id_matches_content(receipt):
-            raise LedgerIntegrityError(
-                f"receipt_id {receipt.receipt_id!r} does not match its content hash"
-            )
+        self._verify_receipt(receipt)
         return self._write_once(self.receipt_path(receipt.receipt_id), receipt)
 
     def load_receipt(self, receipt_id: str) -> VerificationReceipt:
@@ -366,6 +383,7 @@ class LedgerStore:
         path = self.receipt_path(receipt_id)
         receipt = self._read(path, VerificationReceipt)
         self._check_name(path, receipt.receipt_id)
+        self._verify_receipt(receipt)
         return receipt
 
     def list_receipts(
@@ -375,6 +393,7 @@ class LedgerStore:
         out: list[VerificationReceipt] = []
         for path, receipt in self._iter_dir(RECEIPTS_DIR, ".json", VerificationReceipt):
             self._check_name(path, receipt.receipt_id)
+            self._verify_receipt(receipt)
             if problem_id is not None and receipt.problem_id != problem_id:
                 continue
             if attempt_id is not None and receipt.attempt_id != attempt_id:
@@ -386,10 +405,7 @@ class LedgerStore:
 
     def save_trajectory(self, trajectory: TrajectoryRecord) -> Path:
         """Persist ``trajectory`` as a single-line JSONL file; idempotent."""
-        if self._verify_content_ids and not trajectory_id_matches_content(trajectory):
-            raise LedgerIntegrityError(
-                f"trajectory_id {trajectory.trajectory_id!r} does not match its content hash"
-            )
+        self._verify_trajectory(trajectory)
         return self._write_once(self.trajectory_path(trajectory.trajectory_id), trajectory)
 
     def load_trajectory(self, trajectory_id: str) -> TrajectoryRecord:
@@ -397,6 +413,7 @@ class LedgerStore:
         path = self.trajectory_path(trajectory_id)
         trajectory = self._read(path, TrajectoryRecord)
         self._check_name(path, trajectory.trajectory_id)
+        self._verify_trajectory(trajectory)
         return trajectory
 
     def list_trajectories(self, problem_id: str | None = None) -> list[TrajectoryRecord]:
@@ -404,6 +421,7 @@ class LedgerStore:
         out: list[TrajectoryRecord] = []
         for path, trajectory in self._iter_dir(TRAJECTORIES_DIR, ".jsonl", TrajectoryRecord):
             self._check_name(path, trajectory.trajectory_id)
+            self._verify_trajectory(trajectory)
             if problem_id is None or trajectory.problem_id == problem_id:
                 out.append(trajectory)
         return sorted(out, key=lambda t: t.trajectory_id)
