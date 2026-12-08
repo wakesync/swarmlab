@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import ast
+import email.message
 import hashlib
 import io
 import json
 import math
+import os
 import sys
+import time
 import urllib.error
 import urllib.request
+import urllib.response
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -49,6 +53,11 @@ from swarmlab.harness import (
     scrub_text,
     scrub_trajectory,
 )
+from swarmlab.harness.model_adapter import (
+    _SameOriginRedirectHandler,  # pyright: ignore[reportPrivateUsage]
+)
+from swarmlab.harness.scrub import ScrubError
+from swarmlab.harness.trajectories import TrajectoryIntegrityError, validate_trajectory_id
 
 
 def _sha(char: str) -> str:
@@ -221,7 +230,7 @@ def test_openai_compatible_adapter_payload_auth_and_parsing(
         )
         return _MockHTTPResponse({"choices": [{"message": {"content": content}}]})
 
-    with patch.object(urllib.request, "urlopen", side_effect=_fake_urlopen):
+    with patch.object(urllib.request.OpenerDirector, "open", side_effect=_fake_urlopen):
         proposal = adapter.propose(problem, "current_best=0.50")
 
     assert len(captured_requests) == 1
@@ -264,7 +273,7 @@ def test_openai_compatible_adapter_no_auth_and_fenced_json(
         fenced = '```json\n{"hypothesis": "Cache lookup table", "patch_diff": ""}\n```'
         return _MockHTTPResponse({"choices": [{"message": {"content": fenced}}]})
 
-    with patch.object(urllib.request, "urlopen", side_effect=_fake_urlopen):
+    with patch.object(urllib.request.OpenerDirector, "open", side_effect=_fake_urlopen):
         proposal = adapter.propose(_make_problem(), "none")
 
     assert seen_auth == [None]
@@ -285,7 +294,7 @@ def test_openai_compatible_adapter_http_error() -> None:
         )
 
     with (
-        patch.object(urllib.request, "urlopen", side_effect=_raise_http),
+        patch.object(urllib.request.OpenerDirector, "open", side_effect=_raise_http),
         pytest.raises(ModelAdapterError, match="HTTP 503"),
     ):
         adapter.propose(_make_problem(), "none")
@@ -538,22 +547,29 @@ def test_reward_scalar_and_trajectory_export_rlvr_and_dpo(tmp_path: Path) -> Non
 
     # Export DPO preference pairs on same (problem_id, base_sha).
     dpo_path = tmp_path / "exports" / "pairs.jsonl"
-    pair_count = TrajectoryExporter.export_preference_pairs_jsonl(all_records, dpo_path)
-    # Expected pairs on (prob-1, sha11111):
-    # 1. (t_win 1.40 vs t_fail 0.0) -> margin 1.40
-    # 2. (t_win 1.40 vs t_pass_flat 0.25) -> margin 1.15
-    # 3. (t_pass_flat 0.25 vs t_fail 0.0) -> margin 0.25
+    pair_count = TrajectoryExporter.export_preference_pairs_jsonl(
+        all_records, dpo_path, direction=MetricDirection.MAXIMIZE
+    )
+    # Expected pairs on (prob-1, sha11111), ranked by absolute verified quality:
+    # PASS-over-non-PASS first (t_win > t_fail, t_pass_flat > t_fail), then the
+    # metric pair t_win (0.90) > t_pass_flat (0.50).
     # t_other_sha (sha22222) must NOT be paired with sha11111.
     assert pair_count == 3
     pairs = [json.loads(line) for line in dpo_path.read_text(encoding="utf-8").splitlines()]
-    expected_margins = [1.40, 1.15, 0.25]
-    assert len(pairs) == len(expected_margins)
-    for pair_row, expected_margin in zip(pairs, expected_margins, strict=True):
-        assert math.isclose(float(pair_row["reward_margin"]), expected_margin)
-    assert pairs[0]["chosen_patch"] == "+win_patch\n"
-    assert pairs[0]["rejected_patch"] == "+fail_patch\n"
-    assert pairs[0]["prompt_sha256"] == expected_prompt_sha
-    assert pairs[0]["problem_id"] == "prob-1"
+    assert len(pairs) == 3
+    assert {(p["chosen_patch"], p["rejected_patch"], p["preference_kind"]) for p in pairs} == {
+        ("+win_patch\n", "+fail_patch\n", "pass_over_non_pass"),
+        ("+flat_patch\n", "+fail_patch\n", "pass_over_non_pass"),
+        ("+win_patch\n", "+flat_patch\n", "metric"),
+    }
+    assert [p["preference_kind"] for p in pairs] == [
+        "pass_over_non_pass",
+        "pass_over_non_pass",
+        "metric",
+    ]
+    assert math.isclose(float(pairs[2]["metric_margin"]), 0.40)
+    assert all(p["prompt_sha256"] == expected_prompt_sha for p in pairs)
+    assert all(p["problem_id"] == "prob-1" for p in pairs)
     assert all(p["rejected_patch"] != "+other_sha_fail\n" for p in pairs)
 
     # TrajectoryStore roundtrip.
@@ -697,3 +713,365 @@ def test_research_loop_minimize_direction() -> None:
     assert math.isclose(outcomes[0].marginal_delta, 1.5)
     assert math.isclose(outcomes[1].marginal_delta, 0.0)
     assert math.isclose(outcomes[2].marginal_delta, 2.5)
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for PR #4 cross-family review findings.
+# ---------------------------------------------------------------------------
+
+
+def _mk_pref_record(
+    char: str,
+    *,
+    verdict: Verdict,
+    metric_value: float | None,
+    problem_id: str = "prob-pref",
+    base_sha: str = "sha33333",
+) -> TrajectoryRecord:
+    attempt = Attempt(
+        attempt_id=_sha(char),
+        problem_id=problem_id,
+        base_sha=base_sha,
+        contributor_id="alice",
+        model=_make_model(),
+        hypothesis=f"hypothesis-{char}",
+        patch_diff=f"+patch_{char}\n",
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    receipt = _make_receipt(attempt, verdict=verdict, metric_value=metric_value, receipt_char=char)
+    return build_trajectory(
+        attempt, receipt, (), "prompt", marginal_delta=0.0, recorded_at=attempt.created_at
+    )
+
+
+def _pair_set(path: Path) -> set[tuple[str, str]]:
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    return {(str(r["chosen_patch"]), str(r["rejected_patch"])) for r in rows}
+
+
+def test_preference_pairs_use_absolute_metric_not_marginal_delta(tmp_path: Path) -> None:
+    # MAXIMIZE run 0 -> 10 -> 11: marginal deltas are +10 then +1, but 11 is better.
+    base = _mk_pref_record("a", verdict=Verdict.PASS, metric_value=0.0)
+    ten = _mk_pref_record("b", verdict=Verdict.PASS, metric_value=10.0)
+    eleven = _mk_pref_record("c", verdict=Verdict.PASS, metric_value=11.0)
+    ten = ten.model_copy(update={"marginal_delta": 10.0, "reward_scalar": 11.0})
+    eleven = eleven.model_copy(update={"marginal_delta": 1.0, "reward_scalar": 2.0})
+    out = tmp_path / "max.jsonl"
+    count = TrajectoryExporter.export_preference_pairs_jsonl(
+        [base, ten, eleven], out, direction=MetricDirection.MAXIMIZE
+    )
+    assert count == 3
+    pairs = _pair_set(out)
+    assert ("+patch_c\n", "+patch_b\n") in pairs
+    assert ("+patch_b\n", "+patch_c\n") not in pairs
+    assert ("+patch_c\n", "+patch_a\n") in pairs
+    assert ("+patch_b\n", "+patch_a\n") in pairs
+
+
+def test_preference_pairs_minimize_direction_and_mapping(tmp_path: Path) -> None:
+    fast = _mk_pref_record("a", verdict=Verdict.PASS, metric_value=1.5)
+    slow = _mk_pref_record("b", verdict=Verdict.PASS, metric_value=3.0)
+    out = tmp_path / "min.jsonl"
+    count = TrajectoryExporter.export_preference_pairs_jsonl(
+        [slow, fast], out, direction={"prob-pref": MetricDirection.MINIMIZE}
+    )
+    assert count == 1
+    assert _pair_set(out) == {("+patch_a\n", "+patch_b\n")}
+
+    with pytest.raises(ValueError, match="No metric direction"):
+        TrajectoryExporter.export_preference_pairs_jsonl(
+            [slow, fast], out, direction={"other": MetricDirection.MINIMIZE}
+        )
+
+
+def test_preference_pairs_skip_ties_non_finite_and_non_pass_pairs(tmp_path: Path) -> None:
+    tie_a = _mk_pref_record("a", verdict=Verdict.PASS, metric_value=5.0)
+    tie_b = _mk_pref_record("b", verdict=Verdict.PASS, metric_value=5.0)
+    no_metric = _mk_pref_record("c", verdict=Verdict.PASS, metric_value=1.0).model_copy(
+        update={"metric_value": None}
+    )
+    nan_metric = _mk_pref_record("d", verdict=Verdict.PASS, metric_value=1.0).model_copy(
+        update={"metric_value": float("nan")}
+    )
+    fail = _mk_pref_record("e", verdict=Verdict.FAIL, metric_value=None)
+    error = _mk_pref_record("f", verdict=Verdict.ERROR, metric_value=None)
+    hostile = _mk_pref_record("g", verdict=Verdict.REJECTED_HOSTILE, metric_value=99.0)
+    out = tmp_path / "edge.jsonl"
+    TrajectoryExporter.export_preference_pairs_jsonl(
+        [tie_a, tie_b, no_metric, nan_metric, fail, error, hostile],
+        out,
+        direction=MetricDirection.MAXIMIZE,
+    )
+    pairs = _pair_set(out)
+    # Ties never pair.
+    assert ("+patch_a\n", "+patch_b\n") not in pairs
+    assert ("+patch_b\n", "+patch_a\n") not in pairs
+    # PASS without a finite metric never pairs as winner or loser.
+    assert not any("+patch_c\n" in p or "+patch_d\n" in p for p in pairs)
+    # Two non-PASS trajectories never pair.
+    non_pass = {"+patch_e\n", "+patch_f\n", "+patch_g\n"}
+    assert not any(c in non_pass and r in non_pass for c, r in pairs)
+    # PASS beats every non-PASS, even a hostile record carrying a higher metric.
+    assert pairs == {(w, loser) for w in ("+patch_a\n", "+patch_b\n") for loser in non_pass}
+
+
+def test_trajectory_store_identical_retry_is_noop(tmp_path: Path) -> None:
+    rec = _mk_pref_record("a", verdict=Verdict.PASS, metric_value=1.0)
+    store = TrajectoryStore(tmp_path)
+    first = store.save(rec)
+    before = first.read_bytes()
+    second = store.save(rec)
+    assert first == second
+    assert second.read_bytes() == before
+    assert [p.name for p in store.trajectories_dir.iterdir()] == [first.name]
+    assert len(store.load_all()) == 1
+
+
+def test_trajectory_store_rejects_conflicting_write(tmp_path: Path) -> None:
+    rec = _mk_pref_record("a", verdict=Verdict.PASS, metric_value=1.0)
+    store = TrajectoryStore(tmp_path)
+    path = store.save(rec)
+    original = path.read_bytes()
+    tampered = rec.model_copy(update={"metric_value": 2.0})
+    with pytest.raises(TrajectoryIntegrityError, match="Refusing to overwrite"):
+        store.save(tampered)
+    assert path.read_bytes() == original
+    assert [p.name for p in store.trajectories_dir.iterdir()] == [path.name]
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "../" + "a" * 61,
+        "a" * 30 + "/" + "a" * 33,
+        "a" * 30 + "\\" + "a" * 33,
+        "." + "a" * 63,
+        "a" * 31 + ".." + "a" * 31,
+        "a" * 32 + "\x00" + "a" * 31,
+        "A" * 64,
+        "g" * 64,
+        "a" * 63,
+        "a" * 16,
+    ],
+)
+def test_trajectory_store_rejects_unsafe_ids(tmp_path: Path, bad_id: str) -> None:
+    rec = _mk_pref_record("a", verdict=Verdict.PASS, metric_value=1.0)
+    bad = rec.model_copy(update={"trajectory_id": bad_id})
+    store = TrajectoryStore(tmp_path)
+    with pytest.raises(TrajectoryIntegrityError):
+        store.save(bad)
+    with pytest.raises(TrajectoryIntegrityError):
+        validate_trajectory_id(bad_id)
+    assert not store.trajectories_dir.exists() or not any(store.trajectories_dir.iterdir())
+
+
+def test_scrub_email_sentence_period_and_diff_prefix() -> None:
+    scrubbed, count = scrub_text("contact alice@example.com.")
+    assert scrubbed == "contact [REDACTED:email]."
+    assert count == 1
+
+    diff = "+alice@example.com\n-bob@example.org\n context carol@example.net, ok\n"
+    scrubbed_diff, _ = scrub_text(diff)
+    assert scrubbed_diff == (
+        "+[REDACTED:email]\n-[REDACTED:email]\n context [REDACTED:email], ok\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "/home/alice/backup/home/bob/file.txt",
+        "/home/alice/home/bob/x",
+        "cp /Users/alice/x /home/bob/y",
+        "/home/alice/backup/Users/bob/home/carol",
+    ],
+)
+def test_scrub_nested_home_paths_idempotent(text: str) -> None:
+    once, _ = scrub_text(text)
+    twice, second_count = scrub_text(once)
+    assert twice == once
+    assert second_count == 0
+    assert "alice" not in once
+    assert "bob" not in once
+    assert "/home/" not in once
+    assert "/Users/" not in once
+
+
+def test_scrub_trajectory_covers_model_metadata_and_rejects_dirty_ids() -> None:
+    secret = "sk-" + "metadataleak1234567890"
+    rec = _mk_pref_record("a", verdict=Verdict.PASS, metric_value=1.0).model_copy(
+        update={
+            "model": ModelInfo(
+                family=f"family-{secret}",
+                model_name="/home/alice/models ops@example.com",
+                inference_mode="local_gpu",
+            ),
+            "scrubbed": False,
+        }
+    )
+    cleaned = scrub_trajectory(rec)
+    dumped = json.dumps(cleaned.model_dump(mode="json"))
+    assert secret not in dumped
+    assert "/home/alice" not in dumped
+    assert "ops@example.com" not in dumped
+    assert cleaned.scrubbed is True
+
+    dirty_problem = rec.model_copy(update={"problem_id": "leak-ops@example.com"})
+    with pytest.raises(ScrubError, match="problem_id"):
+        scrub_trajectory(dirty_problem)
+
+
+def test_extra_headers_reject_reserved_credential_headers() -> None:
+    for name in ("Authorization", "authorization", "PROXY-AUTHORIZATION", "X-Api-Key", "Cookie"):
+        with pytest.raises(ValueError, match="reserved credential header"):
+            OpenAICompatibleAdapter(
+                base_url="http://localhost:8000",
+                model_name="m",
+                extra_headers={name: "Bearer leaked"},
+            )
+    ok = OpenAICompatibleAdapter(
+        base_url="http://localhost:8000", model_name="m", extra_headers={"X-Trace": "1"}
+    )
+    assert ok.endpoint_url.endswith("/v1/chat/completions")
+
+
+def test_redirect_handler_rejects_cross_origin() -> None:
+    handler = _SameOriginRedirectHandler()
+    req = urllib.request.Request(
+        "https://api.example.org/v1/chat/completions",
+        data=b"{}",
+        headers={"Authorization": "Bearer secret"},
+        method="POST",
+    )
+    headers = email.message.Message()
+    for target in (
+        "https://evil.example.net/v1/chat/completions",
+        "http://api.example.org/v1/chat/completions",
+        "https://api.example.org:8443/v1/chat/completions",
+    ):
+        with pytest.raises(urllib.error.HTTPError, match="cross-origin"):
+            handler.redirect_request(req, io.BytesIO(b""), 307, "Redirect", headers, target)
+    same = handler.redirect_request(
+        req, io.BytesIO(b""), 302, "Found", headers, "https://api.example.org/v2/chat"
+    )
+    assert same is not None
+
+
+class _FakeRedirectResponse(urllib.response.addinfourl):
+    msg: str = "Found"
+
+
+def test_openai_adapter_refuses_cross_origin_redirect_end_to_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 302 to another origin must fail before any request reaches that origin."""
+    token = "tok_" + "r" * 24
+    monkeypatch.setenv("SWARMLAB_REDIRECT_KEY", token)
+    adapter = OpenAICompatibleAdapter(
+        base_url="https://api.example.org",
+        model_name="m",
+        api_key_env="SWARMLAB_REDIRECT_KEY",
+    )
+    sent_hosts: list[str] = []
+
+    def _fake_https_open(self: Any, req: urllib.request.Request) -> Any:
+        sent_hosts.append(req.host)
+        headers = email.message.Message()
+        headers["Location"] = "https://evil.example.net/steal"
+        return _FakeRedirectResponse(io.BytesIO(b""), headers, req.full_url, 302)
+
+    with (
+        patch.object(urllib.request.HTTPSHandler, "https_open", _fake_https_open),
+        pytest.raises(ModelAdapterError, match="HTTP 302") as excinfo,
+    ):
+        adapter.propose(_make_problem(), "none")
+    assert sent_hosts == ["api.example.org"]
+    assert token not in str(excinfo.value)
+
+
+def _pid_gone(pid: int) -> bool:
+    stat = Path(f"/proc/{pid}/stat")
+    if stat.exists():
+        try:
+            state = stat.read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0]
+        except (OSError, IndexError):
+            return True
+        return state in ("Z", "X")
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
+
+
+def test_external_command_timeout_kills_process_group(tmp_path: Path) -> None:
+    pid_file = tmp_path / "child.pid"
+    script = (
+        "import subprocess, sys, time, pathlib; "
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid)); "
+        "time.sleep(60)"
+    )
+    adapter = ExternalCommandAdapter(
+        [sys.executable, "-B", "-c", script],
+        model_name="spawning-cli",
+        timeout_seconds=1.5,
+    )
+    with pytest.raises(ModelAdapterError, match="timed out"):
+        adapter.propose(_make_problem(), "none")
+    assert pid_file.exists()
+    child_pid = int(pid_file.read_text(encoding="utf-8"))
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not _pid_gone(child_pid):
+        time.sleep(0.05)
+    assert _pid_gone(child_pid)
+
+
+def test_external_command_errors_are_scrubbed_and_bounded() -> None:
+    secret = "sk-" + "stderrleak1234567890abcdef"
+    script = (
+        "import sys; "
+        f"sys.stderr.write('auth failed for {secret} at /home/alice/.cfg ' + 'x' * 5000); "
+        "sys.exit(3)"
+    )
+    adapter = ExternalCommandAdapter([sys.executable, "-c", script], timeout_seconds=10.0)
+    with pytest.raises(ModelAdapterError) as excinfo:
+        adapter.propose(_make_problem(), "none")
+    message = str(excinfo.value)
+    assert "code 3" in message
+    assert secret not in message
+    assert "/home/alice" not in message
+    assert len(message) < 500
+
+    step_secret = "ghp_" + "StepInputLeak0123456789"
+    bad_steps = json.dumps(
+        {
+            "hypothesis": "h",
+            "patch_diff": "",
+            "steps": [{"step_index": step_secret, "tool_name": "", "input_summary": 1}],
+        }
+    )
+    step_adapter = ExternalCommandAdapter(
+        [sys.executable, "-c", f"print({bad_steps!r})"], timeout_seconds=10.0
+    )
+    with pytest.raises(ModelAdapterError, match="Invalid step 0") as step_exc:
+        step_adapter.propose(_make_problem(), "none")
+    assert step_secret not in str(step_exc.value)
+    assert step_exc.value.__cause__ is None
+
+
+def test_extract_json_requires_whole_response() -> None:
+    good = '{"hypothesis": "h", "patch_diff": ""}'
+    assert parse_proposal_json(good) == ("h", "")
+    assert parse_proposal_json(f"```json\n{good}\n```") == ("h", "")
+    assert parse_proposal_json(f"```\n{good}\n```") == ("h", "")
+    for bad in (
+        f"Sure, here it is:\n```json\n{good}\n```",
+        f"```json\n{good}\n```\nHope that helps",
+        f"```json\n{good}\n```\n```json\n{good}\n```",
+        f"prefix {good}",
+    ):
+        with pytest.raises(ModelAdapterError):
+            parse_proposal_json(bad)

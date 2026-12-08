@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -174,3 +176,148 @@ def test_self_dependency_rejected(tmp_path: Path) -> None:
     board = TaskBoard(tmp_path)
     with pytest.raises(TaskBoardError, match="cannot depend on itself"):
         board.create_task("loop-task", "prob-a", "Self dep", "Desc", depends_on=("loop-task",))
+
+
+def _run_concurrently(workers: int, target: Callable[[int], None]) -> None:
+    """Start ``workers`` threads released together by a barrier and join them all."""
+    barrier = threading.Barrier(workers)
+
+    def _runner(index: int) -> None:
+        barrier.wait(timeout=10.0)
+        target(index)
+
+    threads = [threading.Thread(target=_runner, args=(i,)) for i in range(workers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30.0)
+    assert not any(thread.is_alive() for thread in threads)
+
+
+def _stray_files(board: TaskBoard) -> list[str]:
+    return sorted(p.name for p in board.tasks_dir.iterdir() if p.suffix != ".yaml")
+
+
+def test_concurrent_claim_has_exactly_one_winner(tmp_path: Path) -> None:
+    workers = 16
+    for round_index in range(5):
+        root = tmp_path / f"round-{round_index}"
+        TaskBoard(root).create_task("race-task", "prob-a", "Race", "Only one claimant wins.")
+        winners: list[str] = []
+        losers: list[str] = []
+        unexpected: list[BaseException] = []
+        guard = threading.Lock()
+
+        def _claim(
+            index: int,
+            root: Path = root,
+            winners: list[str] = winners,
+            losers: list[str] = losers,
+            unexpected: list[BaseException] = unexpected,
+            guard: threading.Lock = guard,
+        ) -> None:
+            agent = f"agent-{index}"
+            try:
+                # A separate TaskBoard per thread models independent processes.
+                TaskBoard(root).claim_task("race-task", agent)
+            except TaskBoardError as exc:
+                with guard:
+                    losers.append(str(exc))
+            except BaseException as exc:
+                with guard:
+                    unexpected.append(exc)
+            else:
+                with guard:
+                    winners.append(agent)
+
+        _run_concurrently(workers, _claim)
+
+        assert unexpected == []
+        assert len(winners) == 1
+        assert len(losers) == workers - 1
+        assert all("cannot be claimed" in message for message in losers)
+        board = TaskBoard(root)
+        final = board.load_task("race-task")
+        assert final.status is TaskStatus.CLAIMED
+        assert final.claimed_by == winners[0]
+        assert _stray_files(board) == []
+
+
+def test_concurrent_create_has_exactly_one_winner_and_no_clobber(tmp_path: Path) -> None:
+    workers = 16
+    winners: list[int] = []
+    losers: list[int] = []
+    unexpected: list[BaseException] = []
+    guard = threading.Lock()
+
+    def _create(index: int) -> None:
+        try:
+            TaskBoard(tmp_path).create_task(
+                "dup-task", "prob-a", f"Title {index}", f"Description {index}"
+            )
+        except FileExistsError:
+            with guard:
+                losers.append(index)
+        except BaseException as exc:
+            with guard:
+                unexpected.append(exc)
+        else:
+            with guard:
+                winners.append(index)
+
+    _run_concurrently(workers, _create)
+
+    assert unexpected == []
+    assert len(winners) == 1
+    assert len(losers) == workers - 1
+    board = TaskBoard(tmp_path)
+    final = board.load_task("dup-task")
+    # The stored file is the winner's content, never a later creator's.
+    assert final.title == f"Title {winners[0]}"
+    assert final.description == f"Description {winners[0]}"
+    assert [t.task_id for t in board.list_tasks()] == ["dup-task"]
+    assert _stray_files(board) == []
+
+
+def test_create_does_not_overwrite_existing_claimed_task(tmp_path: Path) -> None:
+    board = TaskBoard(tmp_path)
+    board.create_task("keep-task", "prob-a", "Original", "Original description")
+    board.claim_task("keep-task", "agent-1")
+    with pytest.raises(FileExistsError, match="already exists"):
+        board.create_task("keep-task", "prob-a", "Replacement", "Replacement description")
+    kept = board.load_task("keep-task")
+    assert kept.title == "Original"
+    assert kept.status is TaskStatus.CLAIMED
+    assert kept.claimed_by == "agent-1"
+    assert _stray_files(board) == []
+
+
+def test_concurrent_claim_and_release_never_corrupts_task(tmp_path: Path) -> None:
+    board = TaskBoard(tmp_path)
+    board.create_task("churn-task", "prob-a", "Churn", "Mixed transitions stay consistent.")
+    unexpected: list[BaseException] = []
+    guard = threading.Lock()
+
+    def _churn(index: int) -> None:
+        local = TaskBoard(tmp_path)
+        for _ in range(20):
+            try:
+                if index % 2 == 0:
+                    local.claim_task("churn-task", f"agent-{index}")
+                else:
+                    local.release_task("churn-task")
+                local.load_task("churn-task")
+            except TaskBoardError:
+                continue
+            except BaseException as exc:
+                with guard:
+                    unexpected.append(exc)
+                return
+
+    _run_concurrently(8, _churn)
+
+    assert unexpected == []
+    final = board.load_task("churn-task")
+    assert (final.status is TaskStatus.CLAIMED) == (final.claimed_by is not None)
+    assert final.status in (TaskStatus.OPEN, TaskStatus.CLAIMED)
+    assert _stray_files(board) == []

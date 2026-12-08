@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import os
+import re
+import tempfile
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
 from swarmlab.contracts import (
     Attempt,
+    MetricDirection,
     ToolStep,
     TrajectoryRecord,
     Verdict,
@@ -139,6 +144,42 @@ def _prepare_scrubbed_records(
     return prepared
 
 
+_SAFE_TRAJECTORY_ID_RE = re.compile(r"[A-Za-z0-9._-]{16,128}")
+_CANONICAL_TRAJECTORY_ID_RE = re.compile(r"[0-9a-f]{64}")
+
+
+class TrajectoryIntegrityError(ValueError):
+    """Raised when a trajectory ID is unsafe or a stored record would be altered."""
+
+
+def validate_trajectory_id(trajectory_id: str) -> str:
+    """Return ``trajectory_id`` if it is a safe, canonical SHA-256 hex digest.
+
+    Rejects path separators, ``..``, leading dots, NUL bytes, characters outside
+    ``[A-Za-z0-9._-]``, and anything other than the 64-char lowercase hex digest
+    emitted by ``build_trajectory``.
+    """
+    if (
+        not trajectory_id
+        or "/" in trajectory_id
+        or "\\" in trajectory_id
+        or "\x00" in trajectory_id
+        or ".." in trajectory_id
+        or trajectory_id.startswith(".")
+        or not _SAFE_TRAJECTORY_ID_RE.fullmatch(trajectory_id)
+    ):
+        raise TrajectoryIntegrityError(f"Unsafe trajectory_id: {trajectory_id[:80]!r}")
+    if not _CANONICAL_TRAJECTORY_ID_RE.fullmatch(trajectory_id):
+        raise TrajectoryIntegrityError(
+            f"trajectory_id is not a canonical lowercase SHA-256 hex digest: {trajectory_id!r}"
+        )
+    return trajectory_id
+
+
+def _canonical_record_bytes(record: TrajectoryRecord) -> bytes:
+    return (json.dumps(record.model_dump(mode="json"), sort_keys=True) + "\n").encode("utf-8")
+
+
 class TrajectoryStore:
     """Append-only one-file-per-record trajectory store under ledger/trajectories/."""
 
@@ -151,12 +192,37 @@ class TrajectoryStore:
         return self._trajectories_dir
 
     def save(self, record: TrajectoryRecord, *, scrub_on_fly: bool = False) -> Path:
-        """Persist a single scrubbed TrajectoryRecord to its content-addressed JSONL file."""
+        """Atomically publish a scrubbed record to ``<trajectory_id>.jsonl`` without overwriting.
+
+        Writing the same canonical bytes again is an idempotent no-op. Writing different
+        content under an existing ID raises ``TrajectoryIntegrityError`` and leaves the
+        stored file untouched.
+        """
         scrubbed = _prepare_scrubbed_records([record], scrub_on_fly=scrub_on_fly)[0]
+        trajectory_id = validate_trajectory_id(scrubbed.trajectory_id)
+        payload = _canonical_record_bytes(scrubbed)
         self._trajectories_dir.mkdir(parents=True, exist_ok=True)
-        path = self._trajectories_dir / f"{scrubbed.trajectory_id}.jsonl"
-        line = json.dumps(scrubbed.model_dump(mode="json"), sort_keys=True) + "\n"
-        path.write_text(line, encoding="utf-8")
+        path = self._trajectories_dir / f"{trajectory_id}.jsonl"
+
+        fd, tmp_name = tempfile.mkstemp(
+            dir=self._trajectories_dir, prefix=".pending-", suffix=".tmp"
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            try:
+                os.link(tmp_path, path)
+            except FileExistsError:
+                if path.read_bytes() != payload:
+                    raise TrajectoryIntegrityError(
+                        f"Refusing to overwrite trajectory {trajectory_id}: "
+                        "stored record has different content"
+                    ) from None
+        finally:
+            tmp_path.unlink(missing_ok=True)
         return path
 
     def load_all(self) -> list[TrajectoryRecord]:
@@ -165,6 +231,8 @@ class TrajectoryStore:
             return []
         loaded: list[TrajectoryRecord] = []
         for path in sorted(self._trajectories_dir.glob("*.jsonl")):
+            if path.name.startswith("."):
+                continue
             for raw_line in path.read_text(encoding="utf-8").splitlines():
                 line = raw_line.strip()
                 if line:
@@ -195,41 +263,107 @@ class TrajectoryExporter:
         records: Sequence[TrajectoryRecord],
         out_path: Path,
         *,
+        direction: MetricDirection | Mapping[str, MetricDirection],
         scrub_on_fly: bool = False,
     ) -> int:
-        """Pair winning vs losing trajectories on the same (problem_id, base_sha) for DPO/SFT."""
+        """Pair chosen vs rejected trajectories on the same (problem_id, base_sha) for DPO/SFT.
+
+        Preference uses absolute verified quality, never the marginal frontier reward:
+
+        - A PASS with a finite ``metric_value`` beats any non-PASS trajectory.
+        - Between two such PASS trajectories, the better metric in ``direction`` wins
+          (higher for MAXIMIZE, lower for MINIMIZE). Ties are skipped.
+        - PASS trajectories without a finite metric are never paired.
+        - Two non-PASS trajectories are never paired.
+
+        ``direction`` is one MetricDirection for every record or a mapping from
+        problem_id to MetricDirection. A problem missing from the mapping raises ValueError.
+        """
         prepared = _prepare_scrubbed_records(records, scrub_on_fly=scrub_on_fly)
         grouped: dict[tuple[str, str], list[TrajectoryRecord]] = defaultdict(list)
         for rec in prepared:
             grouped[(rec.problem_id, rec.base_sha)].append(rec)
 
-        pairs: list[tuple[float, str, str, dict[str, object]]] = []
+        pairs: list[tuple[tuple[str, str, int, float, str, str], dict[str, object]]] = []
         for (problem_id, base_sha), group in sorted(grouped.items()):
-            winners = [rec for rec in group if rec.verdict is Verdict.PASS]
-            for winner in winners:
-                for loser in group:
-                    if winner.trajectory_id == loser.trajectory_id:
-                        continue
-                    if winner.reward_scalar <= loser.reward_scalar:
-                        continue
-                    if winner.patch_diff == loser.patch_diff:
-                        continue
-                    margin = round(winner.reward_scalar - loser.reward_scalar, 12)
-                    pair_payload: dict[str, object] = {
-                        "prompt_sha256": winner.prompt_sha256,
-                        "chosen_patch": winner.patch_diff,
-                        "rejected_patch": loser.patch_diff,
-                        "reward_margin": margin,
-                        "problem_id": problem_id,
-                        "base_sha": base_sha,
-                        "chosen_trajectory_id": winner.trajectory_id,
-                        "rejected_trajectory_id": loser.trajectory_id,
-                    }
-                    pairs.append((-margin, winner.trajectory_id, loser.trajectory_id, pair_payload))
+            problem_direction = _resolve_direction(direction, problem_id)
+            ordered = sorted(group, key=lambda rec: rec.trajectory_id)
+            passes: list[tuple[TrajectoryRecord, float]] = []
+            for rec in ordered:
+                metric = _finite_pass_metric(rec)
+                if metric is not None:
+                    passes.append((rec, metric))
+            non_passes = [rec for rec in ordered if rec.verdict is not Verdict.PASS]
 
-        pairs.sort(key=lambda item: (item[0], item[1], item[2]))
+            candidates: list[tuple[TrajectoryRecord, TrajectoryRecord, str, float | None]] = []
+            for winner, w_metric in passes:
+                for loser in non_passes:
+                    candidates.append((winner, loser, "pass_over_non_pass", None))
+                for other, o_metric in passes:
+                    if _metric_beats(w_metric, o_metric, problem_direction):
+                        margin = round(abs(w_metric - o_metric), 12)
+                        candidates.append((winner, other, "metric", margin))
+
+            for winner, loser, kind, margin in candidates:
+                if winner.patch_diff == loser.patch_diff:
+                    continue
+                pair_payload: dict[str, object] = {
+                    "prompt_sha256": winner.prompt_sha256,
+                    "chosen_patch": winner.patch_diff,
+                    "rejected_patch": loser.patch_diff,
+                    "preference_kind": kind,
+                    "direction": problem_direction.value,
+                    "metric_margin": margin,
+                    "chosen_verdict": winner.verdict.value,
+                    "rejected_verdict": loser.verdict.value,
+                    "chosen_metric": winner.metric_value,
+                    "rejected_metric": loser.metric_value,
+                    "problem_id": problem_id,
+                    "base_sha": base_sha,
+                    "chosen_trajectory_id": winner.trajectory_id,
+                    "rejected_trajectory_id": loser.trajectory_id,
+                }
+                sort_key = (
+                    problem_id,
+                    base_sha,
+                    0 if kind == "pass_over_non_pass" else 1,
+                    -(margin if margin is not None else 0.0),
+                    winner.trajectory_id,
+                    loser.trajectory_id,
+                )
+                pairs.append((sort_key, pair_payload))
+
+        pairs.sort(key=lambda item: item[0])
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        lines = [json.dumps(item[3], sort_keys=True) for item in pairs]
+        lines = [json.dumps(item[1], sort_keys=True) for item in pairs]
         content = ("\n".join(lines) + "\n") if lines else ""
         out_path.write_text(content, encoding="utf-8")
         return len(pairs)
+
+
+def _resolve_direction(
+    direction: MetricDirection | Mapping[str, MetricDirection],
+    problem_id: str,
+) -> MetricDirection:
+    if isinstance(direction, MetricDirection):
+        return direction
+    resolved = direction.get(problem_id)
+    if resolved is None:
+        raise ValueError(f"No metric direction supplied for problem {problem_id!r}")
+    return resolved
+
+
+def _finite_pass_metric(record: TrajectoryRecord) -> float | None:
+    """Return the metric of a PASS with a finite metric, else None."""
+    if record.verdict is not Verdict.PASS:
+        return None
+    value = record.metric_value
+    if value is None or not math.isfinite(value):
+        return None
+    return value
+
+
+def _metric_beats(candidate: float, other: float, direction: MetricDirection) -> bool:
+    if direction is MetricDirection.MAXIMIZE:
+        return candidate > other
+    return candidate < other

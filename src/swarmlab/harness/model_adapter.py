@@ -8,20 +8,26 @@ Supports:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
+import signal
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Protocol, cast, runtime_checkable
+from typing import Any, Literal, Protocol, cast, runtime_checkable
+
+from pydantic import ValidationError
 
 from swarmlab.contracts import BoardTask, ModelInfo, ProblemSpec, ToolStep
+from swarmlab.harness.scrub import scrub_text
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are an autonomous research engineer participating in a verified benchmark. "
@@ -30,7 +36,30 @@ DEFAULT_SYSTEM_PROMPT = (
     '"patch_diff" (unified git diff applying cleanly to base_sha).'
 )
 
-_FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", re.IGNORECASE)
+# The whole response must be exactly one fenced JSON block (no surrounding prose).
+_FENCED_JSON_RE = re.compile(r"```(?:json)?[ \t]*\n?(\{[\s\S]*\})\s*```", re.IGNORECASE)
+
+# Credential-bearing headers may only be set from the api_key_env contract.
+_RESERVED_AUTH_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "x-api-key",
+        "api-key",
+        "cookie",
+    }
+)
+
+_MAX_DIAGNOSTIC_CHARS = 300
+
+
+def _safe_diagnostic(text: str, limit: int = _MAX_DIAGNOSTIC_CHARS) -> str:
+    """Scrub secrets from untrusted diagnostic text and bound its length."""
+    scrubbed, _ = scrub_text(text)
+    collapsed = " ".join(scrubbed.split())
+    if len(collapsed) > limit:
+        return collapsed[:limit] + "...[truncated]"
+    return collapsed
 
 
 class ModelAdapterError(RuntimeError):
@@ -96,14 +125,18 @@ def _extract_json_object(raw_text: str) -> dict[str, object]:
         raise ModelAdapterError("Model returned an empty response")
 
     candidate = stripped
-    fence_match = _FENCED_JSON_RE.search(stripped)
-    if fence_match is not None:
+    if stripped.startswith("```"):
+        fence_match = _FENCED_JSON_RE.fullmatch(stripped)
+        if fence_match is None:
+            raise ModelAdapterError("Model response must be a single fenced JSON object")
         candidate = fence_match.group(1)
 
     try:
         parsed: object = json.loads(candidate)
     except json.JSONDecodeError as exc:
-        raise ModelAdapterError(f"Model response is not valid JSON: {exc}") from exc
+        raise ModelAdapterError(
+            f"Model response is not valid JSON (line {exc.lineno}, column {exc.colno})"
+        ) from None
 
     if not isinstance(parsed, dict):
         raise ModelAdapterError("Model response JSON must be an object")
@@ -112,7 +145,10 @@ def _extract_json_object(raw_text: str) -> dict[str, object]:
 
 def parse_proposal_json(raw_text: str) -> tuple[str, str]:
     """Parse ``{hypothesis, patch_diff}`` from raw JSON or fenced JSON output."""
-    payload = _extract_json_object(raw_text)
+    return _proposal_fields(_extract_json_object(raw_text))
+
+
+def _proposal_fields(payload: dict[str, object]) -> tuple[str, str]:
     hypothesis = payload.get("hypothesis")
     patch_diff = payload.get("patch_diff")
 
@@ -169,7 +205,14 @@ class OpenAICompatibleAdapter:
         self._temperature = temperature
         self._max_tokens = max_tokens
         self._system_prompt = system_prompt
-        self._extra_headers = dict(extra_headers) if extra_headers is not None else {}
+        headers_in = dict(extra_headers) if extra_headers is not None else {}
+        for header_name in headers_in:
+            if header_name.strip().lower() in _RESERVED_AUTH_HEADERS:
+                raise ValueError(
+                    f"extra_headers may not set reserved credential header {header_name!r}; "
+                    "supply credentials via api_key_env"
+                )
+        self._extra_headers = headers_in
 
     @property
     def model_info(self) -> ModelInfo:
@@ -224,16 +267,16 @@ class OpenAICompatibleAdapter:
 
         started = time.monotonic()
         try:
-            with urllib.request.urlopen(request, timeout=self._timeout_seconds) as response:
-                raw_bytes: bytes = response.read()
+            raw_bytes = _open_url(request, self._timeout_seconds)
         except urllib.error.HTTPError as exc:
             raise ModelAdapterError(
-                f"Chat completions endpoint returned HTTP {exc.code}: {exc.reason}"
-            ) from exc
+                f"Chat completions endpoint returned HTTP {exc.code}: "
+                f"{_safe_diagnostic(str(exc.reason))}"
+            ) from None
         except urllib.error.URLError as exc:
             raise ModelAdapterError(
-                f"Failed to reach chat completions endpoint: {exc.reason}"
-            ) from exc
+                f"Failed to reach chat completions endpoint: {_safe_diagnostic(str(exc.reason))}"
+            ) from None
         except TimeoutError as exc:
             raise ModelAdapterError(
                 f"Chat completions request timed out after {self._timeout_seconds}s"
@@ -242,8 +285,8 @@ class OpenAICompatibleAdapter:
 
         try:
             response_json: object = json.loads(raw_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ModelAdapterError(f"Endpoint returned invalid JSON response: {exc}") from exc
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ModelAdapterError("Endpoint returned invalid JSON response") from None
 
         content = _extract_chat_content(response_json)
         hypothesis, patch_diff = parse_proposal_json(content)
@@ -263,6 +306,49 @@ class OpenAICompatibleAdapter:
             prompt_text=prompt_text,
             model=self._model_info,
         )
+
+
+def _origin(url: str) -> tuple[str, str, int | None]:
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if port is None:
+        port = {"http": 80, "https": 443}.get(scheme)
+    return scheme, (parts.hostname or "").lower(), port
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse cross-origin redirects so credentials never leave the configured origin."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        if _origin(newurl) != _origin(req.full_url):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                "Refusing cross-origin redirect",
+                headers,
+                fp,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_url(request: urllib.request.Request, timeout: float) -> bytes:
+    """POST via an opener that refuses cross-origin redirects."""
+    opener = urllib.request.build_opener(_SameOriginRedirectHandler())
+    with opener.open(request, timeout=timeout) as response:
+        body: bytes = response.read()
+    return body
 
 
 def _extract_chat_content(response_json: object) -> str:
@@ -340,34 +426,23 @@ class ExternalCommandAdapter:
         stdin_text = json.dumps(stdin_payload)
 
         started = time.monotonic()
-        try:
-            proc = subprocess.run(
-                list(self._command),
-                input=stdin_text,
-                capture_output=True,
-                text=True,
-                timeout=self._timeout_seconds,
-                cwd=self._cwd,
-                env=self._env,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise ModelAdapterError(
-                f"External command timed out after {self._timeout_seconds}s"
-            ) from exc
-        except OSError as exc:
-            raise ModelAdapterError(f"Failed to execute external command: {exc}") from exc
+        returncode, stdout_text, stderr_text = _run_in_process_group(
+            self._command,
+            stdin_text,
+            timeout_seconds=self._timeout_seconds,
+            cwd=self._cwd,
+            env=self._env,
+        )
         duration_ms = max(0, int((time.monotonic() - started) * 1000))
 
-        if proc.returncode != 0:
-            stderr_preview = proc.stderr.strip()[:400]
+        if returncode != 0:
             raise ModelAdapterError(
-                f"External command exited with code {proc.returncode}: {stderr_preview}"
+                f"External command exited with code {returncode}: {_safe_diagnostic(stderr_text)}"
             )
 
-        payload = _extract_json_object(proc.stdout)
-        hypothesis, patch_diff = parse_proposal_json(proc.stdout)
-        steps = _parse_optional_steps(payload, self._command[0], proc.returncode, duration_ms)
+        payload = _extract_json_object(stdout_text)
+        hypothesis, patch_diff = _proposal_fields(payload)
+        steps = _parse_optional_steps(payload, self._command[0], returncode, duration_ms)
 
         return ModelProposal(
             hypothesis=hypothesis,
@@ -389,11 +464,18 @@ def _parse_optional_steps(
         if not isinstance(raw_steps, list):
             raise ModelAdapterError('Optional "steps" field must be a list')
         parsed_steps: list[ToolStep] = []
-        for item in cast(list[object], raw_steps):
+        for index, item in enumerate(cast(list[object], raw_steps)):
             try:
                 parsed_steps.append(ToolStep.model_validate(item))
-            except Exception as exc:
-                raise ModelAdapterError(f"Invalid step in external command output: {exc}") from exc
+            except ValidationError as exc:
+                # Report only field locations and error types, never input values.
+                problems = "; ".join(
+                    f"{'.'.join(str(part) for part in err['loc']) or '<root>'}: {err['type']}"
+                    for err in exc.errors(include_input=False, include_url=False)
+                )
+                raise ModelAdapterError(
+                    f"Invalid step {index} in external command output: {_safe_diagnostic(problems)}"
+                ) from None
         return tuple(parsed_steps)
 
     return (
@@ -406,6 +488,61 @@ def _parse_optional_steps(
             duration_ms=duration_ms,
         ),
     )
+
+
+def _kill_and_reap_process_group(proc: subprocess.Popen[str]) -> None:
+    """SIGKILL the whole process group led by ``proc`` and reap the direct child.
+
+    Called only while ``proc`` is still unreaped, so its PID (and therefore the
+    process group ID) cannot have been recycled for an unrelated group.
+    """
+    if proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.communicate(timeout=5.0)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=5.0)
+
+
+def _run_in_process_group(
+    command: Sequence[str],
+    stdin_text: str,
+    *,
+    timeout_seconds: float,
+    cwd: Path | None,
+    env: Mapping[str, str] | None,
+) -> tuple[int, str, str]:
+    """Run ``command`` in its own session; on timeout kill and reap the whole group."""
+    try:
+        proc = subprocess.Popen(
+            list(command),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=cwd,
+            env=dict(env) if env is not None else None,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise ModelAdapterError(
+            f"Failed to execute external command: {type(exc).__name__} (errno {exc.errno})"
+        ) from None
+
+    try:
+        stdout_text, stderr_text = proc.communicate(input=stdin_text, timeout=timeout_seconds)
+    except subprocess.TimeoutExpired:
+        _kill_and_reap_process_group(proc)
+        raise ModelAdapterError(f"External command timed out after {timeout_seconds}s") from None
+    except BaseException:
+        _kill_and_reap_process_group(proc)
+        raise
+    # No group signal after a normal exit: the leader is already reaped, so its PID
+    # could be recycled and a late killpg could hit an unrelated process group.
+    return proc.returncode, stdout_text, stderr_text
 
 
 class ScriptedAdapter:

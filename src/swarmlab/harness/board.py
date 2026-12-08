@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import os
 import re
-from collections.abc import Sequence
+import tempfile
+from collections.abc import Generator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
@@ -55,14 +58,67 @@ class TaskBoard:
             raise TaskBoardError(f"Task path escapes board directory: {task_id!r}")
         return self._tasks_dir / f"{valid_id}.yaml"
 
-    def _write_task(self, task: BoardTask) -> Path:
-        path = self._task_path(task.task_id)
-        self._tasks_dir.mkdir(parents=True, exist_ok=True)
+    @property
+    def _locks_dir(self) -> Path:
+        return self._root / "board" / ".locks"
+
+    @contextlib.contextmanager
+    def _task_lock(self, task_id: str) -> Generator[None]:
+        """Hold an exclusive OS lock serializing read/check/write on one task."""
+        valid_id = self._validate_task_id(task_id)
+        self._locks_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = self._locks_dir / f"{valid_id}.lock"
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _serialize(task: BoardTask) -> bytes:
         payload = task.model_dump(mode="json")
-        serialized = yaml.safe_dump(payload, sort_keys=False)
-        tmp_path = path.with_suffix(".yaml.tmp")
-        tmp_path.write_text(serialized, encoding="utf-8")
-        os.replace(tmp_path, path)
+        return yaml.safe_dump(payload, sort_keys=False).encode("utf-8")
+
+    def _write_tmp(self, data: bytes) -> Path:
+        """Write ``data`` to a unique fsynced temp file inside the tasks directory."""
+        self._tasks_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            dir=self._tasks_dir, prefix=".pending-", suffix=".tmp", delete=False
+        ) as handle:
+            tmp_path = Path(handle.name)
+            try:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
+        return tmp_path
+
+    def _write_task(self, task: BoardTask) -> Path:
+        """Atomically replace an existing task file. Caller must hold the task lock."""
+        path = self._task_path(task.task_id)
+        tmp_path = self._write_tmp(self._serialize(task))
+        try:
+            os.replace(tmp_path, path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        return path
+
+    def _publish_new_task(self, task: BoardTask) -> Path:
+        """Atomically create a task file, failing if it already exists (no clobber)."""
+        path = self._task_path(task.task_id)
+        tmp_path = self._write_tmp(self._serialize(task))
+        try:
+            os.link(tmp_path, path)
+        except FileExistsError:
+            raise FileExistsError(f"Task already exists: {task.task_id}") from None
+        finally:
+            tmp_path.unlink(missing_ok=True)
         return path
 
     def load_task(self, task_id: str) -> BoardTask:
@@ -134,7 +190,7 @@ class TaskBoard:
             created_at=now,
             updated_at=now,
         )
-        self._write_task(task)
+        self._publish_new_task(task)
         return task
 
     def _assert_dependencies_completed(self, task: BoardTask) -> None:
@@ -157,24 +213,25 @@ class TaskBoard:
         if not contributor:
             raise TaskBoardError("contributor_id must be non-empty")
 
-        task = self.load_task(task_id)
-        if task.status is not TaskStatus.OPEN or task.claimed_by is not None:
-            raise TaskBoardError(
-                f"Task {task.task_id!r} cannot be claimed (status={task.status.value}, "
-                f"claimed_by={task.claimed_by!r})"
+        with self._task_lock(task_id):
+            task = self.load_task(task_id)
+            if task.status is not TaskStatus.OPEN or task.claimed_by is not None:
+                raise TaskBoardError(
+                    f"Task {task.task_id!r} cannot be claimed (status={task.status.value}, "
+                    f"claimed_by={task.claimed_by!r})"
+                )
+
+            self._assert_dependencies_completed(task)
+
+            updated = task.model_copy(
+                update={
+                    "status": TaskStatus.CLAIMED,
+                    "claimed_by": contributor,
+                    "updated_at": datetime.now(UTC),
+                }
             )
-
-        self._assert_dependencies_completed(task)
-
-        updated = task.model_copy(
-            update={
-                "status": TaskStatus.CLAIMED,
-                "claimed_by": contributor,
-                "updated_at": datetime.now(UTC),
-            }
-        )
-        self._write_task(updated)
-        return updated
+            self._write_task(updated)
+            return updated
 
     def complete_task(self, task_id: str, contributor_id: str) -> BoardTask:
         """Mark a task completed by its claiming contributor."""
@@ -182,43 +239,45 @@ class TaskBoard:
         if not contributor:
             raise TaskBoardError("contributor_id must be non-empty")
 
-        task = self.load_task(task_id)
-        if task.status is TaskStatus.COMPLETED:
-            raise TaskBoardError(f"Task {task.task_id!r} is already completed")
-        if task.status is TaskStatus.BLOCKED:
-            raise TaskBoardError(f"Task {task.task_id!r} is blocked and cannot be completed")
-        if task.status is TaskStatus.CLAIMED and task.claimed_by != contributor:
-            raise TaskBoardError(
-                f"Task {task.task_id!r} is claimed by {task.claimed_by!r}, not {contributor!r}"
+        with self._task_lock(task_id):
+            task = self.load_task(task_id)
+            if task.status is TaskStatus.COMPLETED:
+                raise TaskBoardError(f"Task {task.task_id!r} is already completed")
+            if task.status is TaskStatus.BLOCKED:
+                raise TaskBoardError(f"Task {task.task_id!r} is blocked and cannot be completed")
+            if task.status is TaskStatus.CLAIMED and task.claimed_by != contributor:
+                raise TaskBoardError(
+                    f"Task {task.task_id!r} is claimed by {task.claimed_by!r}, not {contributor!r}"
+                )
+
+            self._assert_dependencies_completed(task)
+
+            updated = task.model_copy(
+                update={
+                    "status": TaskStatus.COMPLETED,
+                    "claimed_by": contributor,
+                    "updated_at": datetime.now(UTC),
+                }
             )
-
-        self._assert_dependencies_completed(task)
-
-        updated = task.model_copy(
-            update={
-                "status": TaskStatus.COMPLETED,
-                "claimed_by": contributor,
-                "updated_at": datetime.now(UTC),
-            }
-        )
-        self._write_task(updated)
-        return updated
+            self._write_task(updated)
+            return updated
 
     def release_task(self, task_id: str) -> BoardTask:
         """Release a claimed or blocked task back to open status."""
-        task = self.load_task(task_id)
-        if task.status is TaskStatus.COMPLETED:
-            raise TaskBoardError(f"Cannot release completed task {task.task_id!r}")
+        with self._task_lock(task_id):
+            task = self.load_task(task_id)
+            if task.status is TaskStatus.COMPLETED:
+                raise TaskBoardError(f"Cannot release completed task {task.task_id!r}")
 
-        updated = task.model_copy(
-            update={
-                "status": TaskStatus.OPEN,
-                "claimed_by": None,
-                "updated_at": datetime.now(UTC),
-            }
-        )
-        self._write_task(updated)
-        return updated
+            updated = task.model_copy(
+                update={
+                    "status": TaskStatus.OPEN,
+                    "claimed_by": None,
+                    "updated_at": datetime.now(UTC),
+                }
+            )
+            self._write_task(updated)
+            return updated
 
     def ready_tasks(self, problem_id: str | None = None) -> list[BoardTask]:
         """Return all open tasks whose dependencies exist and are completed."""
