@@ -34,6 +34,14 @@ def test_repo_architecture_and_public_hygiene() -> None:
     ("layer", "statement", "blocked"),
     [
         ("contracts", "import urllib.parse as url", "urllib"),
+        ("contracts", "import httpx", "httpx"),
+        ("contracts", "import requests", "requests"),
+        ("contracts", "import ssl", "ssl"),
+        ("contracts", "import ftplib", "ftplib"),
+        ("contracts", "import smtplib", "smtplib"),
+        ("contracts", "import asyncio.subprocess", "asyncio.subprocess"),
+        ("contracts", "from asyncio import subprocess", "asyncio.subprocess"),
+        ("contracts", "import multiprocessing", "multiprocessing"),
         ("contracts", "from .. import sandbox as sb", "swarmlab.sandbox"),
         ("sandbox", "from swarmlab import harness", "swarmlab.harness"),
         ("harness", "from swarmlab.sandbox import Backend", "swarmlab.sandbox"),
@@ -52,9 +60,23 @@ def test_allowed_imports(tmp_path: Path) -> None:
     assert check_layer_imports(tmp_path) == []
 
 
+@pytest.mark.parametrize("call", ["__import__", "importlib.import_module", "os.system", "os.popen"])
+def test_forbidden_contract_call(tmp_path: Path, call: str) -> None:
+    name = "src/swarmlab/contracts/module.py"
+    statement = f"{call}('example')\n"
+    _write(tmp_path, name, statement)
+    _write(tmp_path, "src/swarmlab/adapters/module.py", statement)
+    assert check_layer_imports(tmp_path) == [f"{name}:1: contracts cannot call {call}"]
+
+
 def test_public_hygiene(tmp_path: Path) -> None:
     prefixes = [
         "sk" + "-ant-",
+        "sk" + "-proj-",
+        "sk" + "-" + "X" * 20,
+        *("gh" + suffix + "_" for suffix in "sur"),
+        *("xox" + suffix + "-" for suffix in "abprs"),
+        "AI" + "za" + "X" * 20,
         "gh" + "p_",
         "gh" + "o_",
         "github" + "_pat_",
@@ -65,9 +87,7 @@ def test_public_hygiene(tmp_path: Path) -> None:
     mac_home = "/" + "Users" + "/example/config"
     lines = [*prefixes, pem, home, mac_home, chr(0x2014)]
     _write(tmp_path, "board/nested/notes.md", "\n".join(lines))
-    _write(tmp_path, "src/module.py", f"# {chr(0x2014)}")
-    _write(tmp_path, "scripts/arch_lint.py", "\n".join(lines))
-    labels = ["API key prefix"] * 5 + [
+    labels = ["API key prefix"] * len(prefixes) + [
         "PEM private key header",
         "absolute home path",
         "absolute home path",
@@ -78,11 +98,40 @@ def test_public_hygiene(tmp_path: Path) -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "CLAUDE.md",
+        "OTHER.markdown",
+        "pyproject.toml",
+        ".github/workflows/ci.yml",
+        "src/module.py",
+        "scripts/arch_lint.py",
+        "tests/test_arch_lint.py",
+        "docs/notes.md",
+    ],
+)
+def test_public_hygiene_scan_coverage(tmp_path: Path, name: str) -> None:
+    _write(tmp_path, name, "# " + "gh" + "p_")
+    assert check_public_hygiene(tmp_path) == [f"{name}:1: API key prefix"]
+
+
+def test_python_comment_dash_and_url(tmp_path: Path) -> None:
+    dash = chr(0x2014)
+    _write(tmp_path, "src/module.py", f'url = "https://example.com/home/foo/bar{dash}"\n# {dash}\n')
+    _write(tmp_path, "src/__pycache__/ignored.md", dash)
+    assert check_public_hygiene(tmp_path) == ["src/module.py:2: em dash"]
+
+
 def test_docs_resolve_relative_links(tmp_path: Path) -> None:
     _write(tmp_path, "README.md", '[Guide](docs/guide%20page.md#topic "title")\n[Board](board/)\n')
     _write(tmp_path, "docs/ARCHITECTURE.md", "[Home](../README.md)\n")
     _write(tmp_path, "docs/guide page.md", "[Topic](#topic)\n[External](https://example.com)\n")
-    _write(tmp_path, "board/sub/tasks.md", "```md\n[Example](missing.md)\n```\n")
+    _write(
+        tmp_path,
+        "board/sub/tasks.md",
+        "```md\n[Example](missing.md)\n```\n\n    [Example](also-missing.md)\n",
+    )
     assert check_docs(tmp_path) == []
 
 

@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Check Markdown link targets and discoverability of docs pages."""
+"""Check Markdown link targets and discoverability of docs pages.
+
+Validation of #anchor heading targets is currently deferred.
+"""
 
 from __future__ import annotations
 
@@ -15,7 +18,7 @@ INLINE = re.compile(
 )
 REFERENCE = re.compile(r"^ {0,3}\[[^\]\n]+\]:[ \t]*(?:" + DESTINATION + r")", re.MULTILINE)
 NON_LINK_TEXT = re.compile(
-    r"(?ms)^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^ {0,3}\1[`~]*[ \t]*$|\Z)|<!--.*?-->|(`+)[^`]+\2"
+    r"(?ms)^(?: {4}|\t)[^\n]*|^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^ {0,3}\1[`~]*[ \t]*$|\Z)|<!--.*?-->|(`+)[^`]+\2"
 )
 EXTERNAL = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:|^/")
 
