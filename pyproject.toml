@@ -1,0 +1,63 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "swarmlab"
+version = "0.1.0"
+description = "Open-source autonomous research swarm harness: deterministic verification, sandboxed execution, marginal frontier attribution, and RLVR trajectory capture."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic>=2.10.0,<3.0.0",
+    "pyyaml>=6.0.2,<7.0.0",
+]
+
+[project.scripts]
+swarmlab = "swarmlab.cli:main"
+
+[dependency-groups]
+dev = [
+    "hypothesis>=6.122.0,<7.0.0",
+    "pyright>=1.1.390,<2.0.0",
+    "pytest>=8.3.0,<9.0.0",
+    "ruff>=0.8.0,<1.0.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/swarmlab"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "F",
+    "I",
+    "UP",
+    "B",
+    "SIM",
+    "RUF",
+    "T20",
+]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/swarmlab/cli.py" = ["T201"]
+"scripts/*.py" = ["T201"]
+"tests/*.py" = ["T201"]
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "strict"
+include = ["src", "tests", "scripts"]
+exclude = [".venv", ".build", ".runs"]
+reportMissingTypeStubs = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q -ra -p no:cacheprovider"
