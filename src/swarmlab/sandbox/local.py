@@ -1,6 +1,8 @@
+import contextlib
 import hashlib
 import json
 import os
+import selectors
 import signal
 import subprocess
 import time
@@ -41,14 +43,37 @@ def execute(
         start_new_session=True,
     )
     timeout = False
-    try:
-        out, err = proc.communicate(timeout=request.timeout_seconds)
-    except subprocess.TimeoutExpired:
-        timeout = True
-        os.killpg(proc.pid, signal.SIGKILL)
-        out, err = proc.communicate(timeout=2)
+    deadline = start + request.timeout_seconds
+    out, err = bytearray(), bytearray()
+    limit = 1024 * 1024  # per stream; never score a truncated result
+    overflow = False
+    assert proc.stdout is not None and proc.stderr is not None
+    with proc.stdout, proc.stderr, selectors.DefaultSelector() as poller:
+        buffers = {proc.stdout.fileno(): out, proc.stderr.fileno(): err}
+        for fd in buffers:
+            poller.register(fd, selectors.EVENT_READ)
+        try:
+            while poller.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, request.timeout_seconds)
+                for key, _ in poller.select(remaining):
+                    block = os.read(key.fd, 65536)
+                    if not block:
+                        poller.unregister(key.fd)
+                        continue
+                    buf = buffers[key.fd]
+                    room = limit - len(buf)
+                    overflow |= len(block) > room
+                    buf.extend(block[:room])
+            proc.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            timeout = True
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=2)
     return ExecutionOutput(
-        proc.returncode,
+        proc.returncode or int(overflow),
         out.decode(errors="replace"),
         err.decode(errors="replace"),
         time.monotonic() - start,

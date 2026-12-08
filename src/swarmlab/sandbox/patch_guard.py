@@ -22,8 +22,24 @@ def inspect_unified_diff(
     allowed_paths: tuple[str, ...],
     frozen_paths: tuple[str, ...],
     max_bytes: int = 1_048_576,
+    *,
+    verifier_targets: tuple[str, ...] = (),
 ) -> PatchGuardResult:
     paths: set[str] = set()
+
+    def normalize(patterns: tuple[str, ...]) -> tuple[str, ...]:
+        for pattern in patterns:
+            if (
+                not pattern.rstrip("/")
+                or pattern.startswith("/")
+                or ".." in pattern
+                or "." in pattern.split("/")
+                or "//" in pattern
+                or "\\" in pattern
+                or not pattern.isprintable()
+            ):
+                raise PatchGuardViolation("invalid path pattern")
+        return tuple(pattern.rstrip("/").casefold() for pattern in patterns)
 
     def path(raw: str, prefix: str = "") -> str:
         if prefix and not raw.startswith(prefix):
@@ -36,19 +52,23 @@ def inspect_unified_diff(
 
         def matches(patterns: tuple[str, ...]) -> bool:
             return any(
-                fnmatch.fnmatchcase(str(parent), pat.rstrip("/"))
+                fnmatch.fnmatchcase(str(parent).casefold(), pat)
                 for pat in patterns
                 for parent in (PurePosixPath(p), *PurePosixPath(p).parents)
             )
 
-        if matches(frozen_paths):
+        if matches(frozen_paths) or p.casefold() in targets:
             raise PatchGuardViolation("frozen path")
-        if allowed_paths and not matches(allowed_paths):
+        if not matches(allowed_paths):
             raise PatchGuardViolation("outside allowed paths")
         paths.add(p)
         return p
 
     try:
+        allowed_paths = normalize(allowed_paths)
+        frozen_paths = normalize(frozen_paths)
+        targets = {p.casefold() for p in verifier_targets}
+        sections: set[str] = set()
         if len(patch_diff.encode()) > max_bytes:
             raise PatchGuardViolation("oversized patch")
         if "\0" in patch_diff or "\r" in patch_diff:
@@ -67,7 +87,10 @@ def inspect_unified_diff(
                     if line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
                         path(line.split(" ", 2)[2])
                         raise PatchGuardViolation("unsupported path move")
-                    if "120000" in line:
+                    if re.fullmatch(
+                        r"(?:(?:old|new) mode|(?:deleted|new) file mode|index [0-9a-f]+\.\.[0-9a-f]+) 120000",
+                        line,
+                    ):
                         raise PatchGuardViolation("symlink mode")
                     if not re.fullmatch(
                         r"(?:index [0-9a-f]+\.\.[0-9a-f]+(?: 100(?:644|755))?|(?:new|deleted) file mode 100(?:644|755))",
@@ -86,6 +109,10 @@ def inspect_unified_diff(
                 or (gitpaths and gitpaths != (old or new, new or old))
             ):
                 raise PatchGuardViolation("inconsistent targets")
+            target = (old or new or "").casefold()
+            if target in sections:
+                raise PatchGuardViolation("duplicate diff section")
+            sections.add(target)
             hunks = 0
             while i < len(lines) and lines[i].startswith("@@ "):
                 m = re.fullmatch(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@(?: .*)?", lines[i])

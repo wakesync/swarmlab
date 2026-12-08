@@ -1,11 +1,9 @@
 import hashlib
-import io
 import json
 import math
 import os
 import re
 import subprocess
-import tarfile
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,6 +26,7 @@ def _sha(text: str) -> str:
 
 
 def _identity(receipt: VerificationReceipt) -> str:
+    # receipt_id is an unkeyed deterministic content hash, not a signature.
     # Replay identity excludes observational wall time, not execution evidence.
     fields = receipt.model_dump(
         mode="json", exclude={"receipt_id", "verified_at", "duration_seconds"}
@@ -40,18 +39,21 @@ def verify_receipt_integrity(receipt: VerificationReceipt) -> bool:
 
 
 def _metrics(stdout: str) -> dict[str, float]:
-    for line in reversed(stdout.splitlines()):
-        try:
-            obj: object = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(obj, dict):
-            return {
-                k: float(v)
-                for k, v in cast(dict[str, object], obj).items()
-                if type(v) in (int, float) and isinstance(v, (float, int)) and math.isfinite(v)
-            }
-    return {}
+    # The protocol allows one JSON object, not a stream of competing results.
+    def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        return result
+
+    obj: object = json.loads(stdout, object_pairs_hook=unique)
+    if not isinstance(obj, dict):
+        raise ValueError("expected metrics object")
+    return {
+        k: float(v)
+        for k, v in cast(dict[str, object], obj).items()
+        if not isinstance(v, bool) and isinstance(v, (float, int)) and math.isfinite(v)
+    }
 
 
 def _git(cwd: Path, *args: str, data: bytes | None = None) -> bytes:
@@ -64,6 +66,7 @@ def _git(cwd: Path, *args: str, data: bytes | None = None) -> bytes:
         timeout=60,
         env={
             "PATH": os.defpath,
+            "GIT_NO_REPLACE_OBJECTS": "1",
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CEILING_DIRECTORIES": str(cwd.parent),
@@ -74,7 +77,15 @@ def _git(cwd: Path, *args: str, data: bytes | None = None) -> bytes:
 def verify_attempt(
     problem: ProblemSpec, attempt: Attempt, repo_path: Path, backend: ExecutionBackend
 ) -> VerificationReceipt:
-    guard = inspect_unified_diff(attempt.patch_diff, problem.allowed_paths, problem.frozen_paths)
+    command_paths = tuple(
+        os.path.normpath(arg.split("=", 1)[-1]) for arg in problem.verifier.command
+    )
+    guard = inspect_unified_diff(
+        attempt.patch_diff,
+        problem.allowed_paths,
+        problem.frozen_paths,
+        verifier_targets=command_paths,
+    )
     output: ExecutionOutput | None = None
     metric = None
     metrics: dict[str, float] = {}
@@ -87,20 +98,34 @@ def verify_attempt(
             if (
                 attempt.problem_id != problem.problem_id
                 or attempt.base_sha != problem.base_sha
-                or not re.fullmatch("[0-9a-f]{7,64}", problem.base_sha)
+                or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", problem.base_sha)
             ):
                 raise ValueError("attempt base mismatch")
             with tempfile.TemporaryDirectory() as temp:
-                root = Path(temp)
-                archive = _git(repo_path, "archive", "--format=tar", problem.base_sha)
-                with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
-                    for member in tar:
-                        if (
-                            not (member.isfile() or member.isdir())
-                            or ".git" in Path(member.name).parts
-                        ):
-                            raise ValueError("unsupported checkout entry")
-                        tar.extract(member, root, filter="data")
+                root = Path(temp) / "work"
+                root.mkdir(mode=0o755)
+                # Read committed blobs directly: no archive attributes, checkout
+                # filters, symlinks, submodules, or repository metadata in replay.
+                if (
+                    _git(repo_path, "rev-parse", "--verify", problem.base_sha + "^{commit}").strip()
+                    != problem.base_sha.encode()
+                ):
+                    raise ValueError("expected full commit object ID")
+                entries = _git(repo_path, "ls-tree", "-rz", problem.base_sha)
+                for entry in entries.split(b"\0")[:-1]:
+                    header, name = entry.split(b"\t", 1)
+                    mode, kind, oid = header.split()
+                    parts = os.fsdecode(name).split("/")
+                    if (
+                        kind != b"blob"
+                        or mode not in (b"100644", b"100755")
+                        or any(p.casefold() in ("", ".", "..", ".git") for p in parts)
+                    ):
+                        raise ValueError("unsupported checkout entry")
+                    dest = root.joinpath(*parts)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(_git(repo_path, "cat-file", "blob", oid.decode("ascii")))
+                    dest.chmod(int(mode, 8) & 0o777)
                 patch = attempt.patch_diff.encode()
                 _git(root, "apply", "--check", "-", data=patch)
                 _git(root, "apply", "--whitespace=nowarn", "-", data=patch)
@@ -133,7 +158,6 @@ def verify_attempt(
             OSError,
             RuntimeError,
             subprocess.SubprocessError,
-            tarfile.TarError,
             OverflowError,
         ) as exc:
             verdict = Verdict.ERROR

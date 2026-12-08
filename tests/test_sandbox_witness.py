@@ -35,6 +35,7 @@ def test_replay(tmp_path: Path) -> None:
     (tmp_path / "check.py").write_text(
         "import json,pathlib\nassert not pathlib.Path('.git').exists()\nprint(json.dumps({'score':int(pathlib.Path('value').read_text()),'other':3}))\n"
     )
+    (tmp_path / ".gitattributes").write_text("value export-ignore\n")
     git("add", ".")
     git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "fixture")
     sha = git("rev-parse", "HEAD")
@@ -93,6 +94,27 @@ def test_replay(tmp_path: Path) -> None:
             ).verdict
             == outcome
         )
+    wide = problem.model_copy(update={"allowed_paths": ("*",)})
+    target = attempt.model_copy(
+        update={"patch_diff": attempt.patch_diff.replace("value", "check.py")}
+    )
+    assert verify_attempt(wide, target, tmp_path, backend).verdict == Verdict.REJECTED_HOSTILE
+    spoof = spec.model_copy(
+        update={"command": (sys.executable, "-c", """print('{"score":0}');print('{"score":9}')""")}
+    )
+    assert (
+        verify_attempt(
+            problem.model_copy(update={"verifier": spoof}), attempt, tmp_path, backend
+        ).verdict
+        == Verdict.ERROR
+    )
+    short = {"base_sha": sha[:12]}
+    assert (
+        verify_attempt(
+            problem.model_copy(update=short), attempt.model_copy(update=short), tmp_path, backend
+        ).verdict
+        == Verdict.ERROR
+    )
     broken = attempt.model_copy(update={"patch_diff": attempt.patch_diff.replace("-0", "-9")})
     assert verify_attempt(problem, broken, tmp_path, backend).verdict == Verdict.ERROR
     hostile = attempt.model_copy(
@@ -114,6 +136,8 @@ def test_backends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         "--security-opt=no-new-privileges",
         "--pids-limit=256",
         "--memory=2g",
+        "--memory-swap=2g",
+        "--user=65532:65532",
         "--cpus=2",
         "/tmp:rw,noexec,nosuid,size=256m",
     } <= set(cmd)

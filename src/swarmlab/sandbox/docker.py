@@ -12,6 +12,9 @@ from .protocol import ExecutionOutput, ExecutionRequest
 def build_docker_command(
     request: ExecutionRequest, image: str = "python:3.12-slim"
 ) -> tuple[str, ...]:
+    """For reproducible images use registry/name@sha256:<64 lowercase hex digits>."""
+    if "@" in image and not re.fullmatch(r"[^@]+@sha256:[0-9a-f]{64}", image):
+        raise ValueError("invalid image digest")
     workdir = str(request.workdir.resolve(strict=True))
     if "," in workdir or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9./:@_-]*", image):
         raise ValueError("invalid container mount or image")
@@ -31,6 +34,8 @@ def build_docker_command(
         "--security-opt=no-new-privileges",
         "--pids-limit=256",
         "--memory=2g",
+        "--memory-swap=2g",
+        "--user=65532:65532",
         "--cpus=2",
         "--tmpfs",
         "/tmp:rw,noexec,nosuid,size=256m",
