@@ -1,0 +1,33 @@
+task_id: 004-grpo-export-pipeline
+problem_id: swarmlab-core
+title: GRPO and DPO export pipeline for scrubbed trajectories
+description: |
+  Turn ledger/trajectories/ into training-ready datasets (see
+  docs/TRAJECTORY_FLYWHEEL.md).
+
+  Scope:
+  - RLVR/GRPO export: group scrubbed TrajectoryRecords by (problem_id, base_sha,
+    prompt_sha256) so each group shares one prompt and carries per-rollout
+    reward_scalar values.
+  - DPO export: emit chosen/rejected pairs only when both sides share the same
+    (problem_id, base_sha) and the reward margin is strictly positive.
+  - SFT export: emit verdict pass trajectories with marginal_delta > 0 only.
+  - Refuse to export any record with scrubbed false.
+  - Output is byte-identical across runs for the same ledger contents.
+
+  Acceptance:
+  - Hypothesis property tests for determinism and for "no unscrubbed record is
+    ever exported".
+  - Hostile tests that seed secrets into tool steps and patches and assert they
+    never appear in exported JSONL.
+  - python3 scripts/gate.py all exits 0.
+status: open
+claimed_by: null
+depends_on: []
+tags:
+  - harness
+  - trajectories
+  - training
+  - layer-1
+created_at: 2026-12-08T00:00:00Z
+updated_at: 2026-12-08T00:00:00Z

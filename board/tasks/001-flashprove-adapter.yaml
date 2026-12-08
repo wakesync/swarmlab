@@ -1,0 +1,29 @@
+task_id: 001-flashprove-adapter
+problem_id: flashprove
+title: FlashProve problem adapter and results importer
+description: |
+  Implement swarmlab.adapters.flashprove (Layer 2) anchored to wakesync/flashprove.
+
+  Scope:
+  - Parse research/results.yaml (schema v1) from a pinned FlashProve commit into
+    ProblemSpec records with a frozen VerifierSpec (deterministic CPU verification
+    oracle, parse_mode json_stdout, explicit metric_key and direction).
+  - Populate allowed_paths and frozen_paths so patch_guard rejects any edit to
+    verifier and oracle files.
+  - Import existing public claims as baseline_metric values only. Imported claims
+    are never frontier entries until the Witness replays them.
+
+  Acceptance:
+  - Imports only from swarmlab.contracts (no upward or sideways imports).
+  - Unit tests over a checked-in fixture copy of results.yaml, plus hostile tests
+    for malformed schema versions and missing metrics.
+  - python3 scripts/gate.py all exits 0.
+status: open
+claimed_by: null
+depends_on: []
+tags:
+  - adapters
+  - flashprove
+  - layer-2
+created_at: 2026-12-08T00:00:00Z
+updated_at: 2026-12-08T00:00:00Z

@@ -1,0 +1,86 @@
+# Trajectory Flywheel
+
+Every token spent on a SwarmLab problem should produce reusable training signal. This document describes how attempts become scrubbed trajectories, how they are scored, and how they are exported for training.
+
+## Principle
+
+Capture every attempt: pass, fail, error, timeout, hostile rejection, and orchestrator rescue. Failures are as useful as successes. They supply the negative half of preference pairs and the low-reward tail of RL groups. Nothing is deleted.
+
+## Record Format
+
+Each rollout is one `TrajectoryRecord` (see [src/swarmlab/contracts/models.py](../src/swarmlab/contracts/models.py)):
+
+| Field | Meaning |
+| --- | --- |
+| `trajectory_id` | SHA-256 over the canonical scrubbed content. Identical rollouts get identical IDs. |
+| `attempt_id`, `problem_id`, `base_sha` | Links to the `Attempt` and the pinned checkout it targets. |
+| `prompt_sha256` | Hash of the scrubbed prompt. Groups rollouts that share a prompt. |
+| `model` | `ModelInfo`: `family`, `model_name`, `inference_mode` (`api`, `local_gpu`, `external_cli`, `human`, `unknown`). |
+| `steps` | Ordered `ToolStep` entries: `tool_name`, `input_summary`, `output_summary`, `exit_code`, `duration_ms`. |
+| `patch_diff` | The submitted patch. |
+| `verdict` | Witness `Verdict`: `pass`, `fail`, `error`, `timeout`, `rejected_hostile`. |
+| `metric_value` | Witness-measured metric, if any. |
+| `marginal_delta` | Strict frontier improvement credited to this attempt, else `0.0`. |
+| `reward_scalar` | Deterministic reward derived from `verdict` and `marginal_delta`. |
+| `scrubbed` | Must be `true` before storage or export. |
+| `recorded_at` | ISO-8601 UTC timestamp. |
+
+## Storage
+
+Trajectories live under `ledger/trajectories/<trajectory_id>.jsonl`, one record per file. Concurrent agents and PRs never touch the same file, and the content-addressed name makes edits detectable.
+
+## Pipeline
+
+```
+Attempt + patch
+   -> patch_guard            (reject hostile diffs before execution)
+   -> Witness replay         (fresh checkout of base_sha, frozen verifier, sandbox)
+   -> VerificationReceipt    (verdict, metric, hashes, sandbox label)
+   -> frontier replay        (marginal_delta, 0.0 unless strict improvement)
+   -> build trajectory       (reward_scalar, secret scrubbing, content-addressed ID)
+   -> ledger/trajectories/   (append-only, one file per record)
+   -> exporters              (RLVR/GRPO JSONL, DPO pairs, SFT)
+```
+
+## Reward
+
+The reward is a pure function of Witness outputs. No model judges another model.
+
+| Verdict | Condition | `reward_scalar` |
+| --- | --- | --- |
+| `pass` | `marginal_delta > 0` | `1.0 + marginal_delta` |
+| `pass` | `marginal_delta == 0` | `0.25` |
+| `fail` | | `0.0` |
+| `error`, `timeout` | | `-0.5` |
+| `rejected_hostile` | | `-1.0` |
+
+A correct but non-improving patch earns a small positive reward so the policy learns correctness first. Frontier advances earn more in proportion to the improvement. Hostile patches are the most negative outcome so the policy learns to stay inside `allowed_paths`.
+
+## Rescues
+
+When an orchestrator or a stronger model rescues a failed rollout, both rollouts are recorded as separate trajectories against the same `problem_id` and `base_sha`. The failed rollout and the rescue become a natural preference pair.
+
+## Scrubbing
+
+Scrubbing runs before the trajectory ID is computed, so IDs are stable across machines. Prompts, tool inputs and outputs, and patches are scrubbed of private keys, Bearer tokens, API keys, GitHub and cloud tokens, home directory paths, and email addresses, each replaced by a fixed `[REDACTED:<kind>]` placeholder. See [docs/SECURITY_MODEL.md](SECURITY_MODEL.md).
+
+## Exports
+
+All exports are deterministic: the same ledger contents produce byte-identical files. Exporters refuse records with `scrubbed: false`.
+
+- **RLVR / GRPO.** One scrubbed `TrajectoryRecord` per JSONL line. Group by `(problem_id, base_sha, prompt_sha256)` to form GRPO groups and compute group-relative advantages from `reward_scalar`.
+- **DPO.** Pairs within the same `(problem_id, base_sha)` where the chosen side has a strictly higher reward. Each line carries `prompt_sha256`, `chosen_patch`, `rejected_patch`, `reward_margin`, `problem_id`, `base_sha`, `chosen_trajectory_id`, and `rejected_trajectory_id`.
+- **SFT.** Verdict `pass` trajectories, optionally filtered to `marginal_delta > 0` for frontier-only fine-tuning.
+
+## Training Targets
+
+The exports are framework-neutral JSONL. Typical uses:
+
+- **Local GPU clusters.** LoRA SFT or DPO on a single node, or GRPO with a local vLLM or SGLang rollout server, with the Witness as the verifiable reward.
+- **Cloud runs.** The same files feed hosted fine-tuning or multi-node RL jobs. No SwarmLab component depends on a specific provider.
+
+A trained policy plugs back into the harness through the provider-agnostic `ModelAdapter`, produces new attempts, and the loop repeats. Each cycle starts from a stronger frontier and a larger verified dataset.
+
+## Contributing to the Flywheel
+
+Open engineering work on this pipeline is tracked in [board/tasks/004-grpo-export-pipeline.yaml](../board/tasks/004-grpo-export-pipeline.yaml).
