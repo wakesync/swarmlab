@@ -34,6 +34,7 @@ When exploring high-uncertainty optimizations or proof strategies:
 ## 4. Persist and Replay
 
 1. Persist every attempt, receipt, and scrubbed trajectory via `swarmlab step record` or `ResearchLoop(..., ledger=store)`.
+   - Trust boundary note: `swarmlab step record` enforces fail-closed bindings (patch digest equality against `propose_output`, `guard_output.allowed == true` and `ok == true`, matching `problem_id` and `base_sha`, content-ID verification, and `verify_receipt_integrity`), but still trusts that its caller actually executed the Witness rather than synthesizing a self-consistent receipt. Any external ledger PR must pass `swarmlab replay` and independent Witness spot re-verification before earning frontier credit.
 2. Audit the ledger after the run:
    ```bash
    uv run swarmlab replay --ledger ledger --problem-id <problem_id>

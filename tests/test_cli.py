@@ -14,12 +14,18 @@ import pytest
 from swarmlab.cli import main
 from swarmlab.contracts import (
     Attempt,
+    EvidenceLevel,
     LedgerStore,
     MetricDirection,
     ModelInfo,
     ProblemSpec,
+    SandboxKind,
+    Verdict,
+    VerificationReceipt,
     VerifierSpec,
     compute_attempt_id,
+    compute_receipt_id,
+    sha256_text,
 )
 from swarmlab.harness import TaskBoard
 
@@ -292,3 +298,295 @@ def test_board_cli_lifecycle(tmp_path: Path, capsys: pytest.CaptureFixture[str])
     assert main(["board", "--root", str(tmp_path), "list", "--ready"]) == 0
     ready_after = cast(list[dict[str, object]], json.loads(capsys.readouterr().out))
     assert [item["task_id"] for item in ready_after] == ["002-dependent"]
+
+
+def _make_signed_witness_pair(
+    problem: ProblemSpec,
+    *,
+    patch_diff: str,
+    metric: float = 20.0,
+    problem_id: str | None = None,
+    base_sha: str | None = None,
+) -> tuple[Attempt, VerificationReceipt]:
+    pid = problem.problem_id if problem_id is None else problem_id
+    bsha = problem.base_sha if base_sha is None else base_sha
+    draft_attempt = Attempt(
+        attempt_id="0" * 64,
+        problem_id=pid,
+        base_sha=bsha,
+        contributor_id="tester",
+        model=ModelInfo(family="test", model_name="unit", inference_mode="unknown"),
+        hypothesis="signed pair",
+        patch_diff=patch_diff,
+        changed_paths=("src/val.py",),
+        created_at=datetime.now(UTC),
+    )
+    attempt = draft_attempt.model_copy(update={"attempt_id": compute_attempt_id(draft_attempt)})
+    draft_receipt = VerificationReceipt(
+        receipt_id="0" * 64,
+        attempt_id=attempt.attempt_id,
+        problem_id=pid,
+        verdict=Verdict.PASS,
+        metric_value=metric,
+        metrics={problem.verifier.metric_key: metric},
+        evidence_level=EvidenceLevel.VERIFIED_ORACLE,
+        sandbox_kind=SandboxKind.LOCAL_PROCESS,
+        security_acceptance=False,
+        allow_unsandboxed_reason="unit test",
+        stdout_sha256=sha256_text(""),
+        stderr_sha256=sha256_text(""),
+        duration_seconds=0.05,
+        environment_digest="a" * 64,
+        replayed_from_base_sha=bsha,
+        verified_at=datetime.now(UTC),
+    )
+    receipt = draft_receipt.model_copy(update={"receipt_id": compute_receipt_id(draft_receipt)})
+    return attempt, receipt
+
+
+def test_step_record_fail_closed_bindings_and_witness_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo_dir = tmp_path / "repo"
+    base_sha, good_patch = _init_mini_repo(repo_dir)
+    problem = _make_problem(base_sha)
+    problem_path = tmp_path / "problem.json"
+    problem_path.write_text(json.dumps(problem.model_dump(mode="json")), encoding="utf-8")
+    ledger_dir = tmp_path / "ledger"
+
+    def _run_record(payload: dict[str, object], name: str) -> tuple[int, str, str]:
+        path = tmp_path / f"{name}.json"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        rc = main(
+            [
+                "step",
+                "record",
+                "--input",
+                str(path),
+                "--problem",
+                str(problem_path),
+                "--ledger",
+                str(ledger_dir),
+            ]
+        )
+        captured = capsys.readouterr()
+        return rc, captured.out, captured.err
+
+    attempt, receipt = _make_signed_witness_pair(problem, patch_diff=good_patch)
+    base_propose: dict[str, object] = {
+        "ok": True,
+        "problem_id": problem.problem_id,
+        "base_sha": base_sha,
+        "hypothesis": "real proposal",
+        "patch_diff": good_patch,
+        "patch_diff_sha256": sha256_text(good_patch),
+        "model": {"family": "test", "model_name": "unit", "inference_mode": "unknown"},
+        "steps": [],
+        "prompt_text": "prompt",
+    }
+
+    # B1a: forged witness attempt swaps patch_diff -> refused.
+    swapped_attempt, swapped_receipt = _make_signed_witness_pair(
+        problem, patch_diff=good_patch + "\n# tampered\n"
+    )
+    rc, _, err = _run_record(
+        {
+            "problem_id": problem.problem_id,
+            "propose_output": base_propose,
+            "guard_output": {"ok": True, "allowed": True, "violations": []},
+            "witness_output": {
+                "ok": True,
+                "attempt": swapped_attempt.model_dump(mode="json"),
+                "receipt": swapped_receipt.model_dump(mode="json"),
+            },
+        },
+        "b1_patch_swap",
+    )
+    assert rc == 1
+    assert "patch_diff" in err
+
+    # B1b: witness receipt submitted when guard_output.allowed is False -> refused.
+    rc, _, err = _run_record(
+        {
+            "problem_id": problem.problem_id,
+            "propose_output": base_propose,
+            "guard_output": {"ok": True, "allowed": False, "violations": ["frozen"]},
+            "witness_output": {
+                "ok": True,
+                "attempt": attempt.model_dump(mode="json"),
+                "receipt": receipt.model_dump(mode="json"),
+            },
+        },
+        "b1_guard_denied",
+    )
+    assert rc == 1
+    assert "guard_output" in err
+
+    # B1c: mismatched propose_output.patch_diff_sha256 -> refused.
+    bad_hash_propose = dict(base_propose)
+    bad_hash_propose["patch_diff_sha256"] = "0" * 64
+    rc, _, err = _run_record(
+        {
+            "problem_id": problem.problem_id,
+            "propose_output": bad_hash_propose,
+            "guard_output": {"ok": True, "allowed": True, "violations": []},
+            "witness_output": {
+                "ok": True,
+                "attempt": attempt.model_dump(mode="json"),
+                "receipt": receipt.model_dump(mode="json"),
+            },
+        },
+        "b1_bad_sha",
+    )
+    assert rc == 1
+    assert "patch_diff_sha256" in err
+
+    # B1d: witness attempt/receipt wrong base_sha or tampered receipt_id -> refused.
+    wrong_sha_attempt, wrong_sha_receipt = _make_signed_witness_pair(
+        problem, patch_diff=good_patch, base_sha="b" * 40
+    )
+    rc, _, err = _run_record(
+        {
+            "problem_id": problem.problem_id,
+            "propose_output": base_propose,
+            "guard_output": {"ok": True, "allowed": True, "violations": []},
+            "witness_output": {
+                "ok": True,
+                "attempt": wrong_sha_attempt.model_dump(mode="json"),
+                "receipt": wrong_sha_receipt.model_dump(mode="json"),
+            },
+        },
+        "b1_wrong_base_sha",
+    )
+    assert rc == 1
+    assert "base_sha" in err
+
+    tampered_receipt = receipt.model_copy(update={"receipt_id": "f" * 64})
+    rc, _, err = _run_record(
+        {
+            "problem_id": problem.problem_id,
+            "propose_output": base_propose,
+            "guard_output": {"ok": True, "allowed": True, "violations": []},
+            "witness_output": {
+                "ok": True,
+                "attempt": attempt.model_dump(mode="json"),
+                "receipt": tampered_receipt.model_dump(mode="json"),
+            },
+        },
+        "b1_bad_receipt_id",
+    )
+    assert rc == 1
+    assert "integrity" in err
+
+    # B2a: missing or malformed guard_output fails closed (exit 1).
+    rc, _, err = _run_record(
+        {
+            "problem_id": problem.problem_id,
+            "propose_output": base_propose,
+            "witness_output": None,
+        },
+        "b2_missing_guard",
+    )
+    assert rc == 1
+    assert "guard_output" in err
+
+    rc, _, err = _run_record(
+        {
+            "problem_id": problem.problem_id,
+            "propose_output": base_propose,
+            "guard_output": {"ok": True, "allowed": "yes"},
+            "witness_output": None,
+        },
+        "b2_nonbool_guard",
+    )
+    assert rc == 1
+    assert "allowed" in err
+
+    # B2b: guard allowed=True + witness_output=None records ERROR (-0.5), NOT REJECTED_HOSTILE (-1.0).
+    rc, out, _ = _run_record(
+        {
+            "problem_id": problem.problem_id,
+            "propose_output": base_propose,
+            "guard_output": {"ok": True, "allowed": True, "violations": []},
+            "witness_output": None,
+        },
+        "b2_witness_infra_null",
+    )
+    assert rc == 0
+    err_rec = cast(dict[str, object], json.loads(out))
+    assert err_rec["verdict"] == "error"
+    assert err_rec["reward_scalar"] == -0.5
+
+    # N2: replaying valid record payload twice does not duplicate trajectory.
+    valid_payload: dict[str, object] = {
+        "problem_id": problem.problem_id,
+        "propose_output": base_propose,
+        "guard_output": {"ok": True, "allowed": True, "violations": []},
+        "witness_output": {
+            "ok": True,
+            "attempt": attempt.model_dump(mode="json"),
+            "receipt": receipt.model_dump(mode="json"),
+        },
+    }
+    rc1, out1, _ = _run_record(valid_payload, "n2_valid_1")
+    assert rc1 == 0
+    first = cast(dict[str, object], json.loads(out1))
+    assert first["idempotent_replay"] is False
+    rc2, out2, _ = _run_record(valid_payload, "n2_valid_2")
+    assert rc2 == 0
+    second = cast(dict[str, object], json.loads(out2))
+    assert second["idempotent_replay"] is True
+    assert second["trajectory_id"] == first["trajectory_id"]
+
+    store = LedgerStore(ledger_dir, verify_content_ids=True)
+    pass_trajs = [
+        t for t in store.list_trajectories(problem.problem_id) if t.verdict is Verdict.PASS
+    ]
+    assert len(pass_trajs) == 1
+
+    # N3: step witness --backend disagrees with payload sandbox_kind -> refused.
+    w_in = tmp_path / "n3_mismatch.json"
+    w_in.write_text(
+        json.dumps(
+            {
+                "problem_id": problem.problem_id,
+                "base_sha": base_sha,
+                "patch_diff": good_patch,
+                "sandbox_kind": "local",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        main(
+            [
+                "step",
+                "witness",
+                "--input",
+                str(w_in),
+                "--problem",
+                str(problem_path),
+                "--repo",
+                str(repo_dir),
+                "--backend",
+                "docker",
+                "--docker-image",
+                "demo:latest",
+            ]
+        )
+        == 1
+    )
+    assert "disagrees" in capsys.readouterr().err
+
+    # N4: payload problem_id disagrees with --problem -> refused.
+    g_in = tmp_path / "n4_mismatch.json"
+    g_in.write_text(
+        json.dumps({"problem_id": "other-problem", "patch_diff": good_patch}),
+        encoding="utf-8",
+    )
+    assert main(["step", "guard", "--input", str(g_in), "--problem", str(problem_path)]) == 1
+    assert "problem_id mismatch" in capsys.readouterr().err
+
+    # N5: missing problem in frontier prints clear error.
+    assert main(["frontier", "--ledger", str(ledger_dir), "--problem-id", "does-not-exist"]) == 1
+    assert "not found in ledger" in capsys.readouterr().err

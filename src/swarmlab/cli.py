@@ -109,15 +109,20 @@ def _load_problem(
     if problem_path is not None:
         raw = _load_json_object(problem_path)
         try:
-            return ProblemSpec.model_validate(raw)
+            loaded = ProblemSpec.model_validate(raw)
         except ValidationError as exc:
             raise _CliError(f"invalid ProblemSpec JSON: {exc}") from exc
+        if problem_id is not None and problem_id.strip() and loaded.problem_id != problem_id:
+            raise _CliError(
+                f"problem_id mismatch: payload={problem_id!r} != spec={loaded.problem_id!r}"
+            )
+        return loaded
     if ledger_dir is not None and problem_id:
         store = LedgerStore(ledger_dir, verify_content_ids=True)
         try:
             return store.load_problem(problem_id)
-        except LedgerError as exc:
-            raise _CliError(str(exc)) from exc
+        except (KeyError, FileNotFoundError, LedgerError) as exc:
+            raise _CliError(f"problem {problem_id!r} not found in ledger {ledger_dir}") from exc
     raise _CliError("provide --problem <json> or both --ledger <dir> and problem_id")
 
 
@@ -292,14 +297,49 @@ def _build_guard_rejection_receipt(
     return draft.model_copy(update={"receipt_id": compute_receipt_id(draft)})
 
 
+def _build_error_receipt(
+    problem: ProblemSpec,
+    attempt: Attempt,
+    reason: str,
+) -> VerificationReceipt:
+    draft = VerificationReceipt(
+        receipt_id="0" * 64,
+        attempt_id=attempt.attempt_id,
+        problem_id=problem.problem_id,
+        verdict=Verdict.ERROR,
+        metric_value=None,
+        metrics={},
+        evidence_level=EvidenceLevel.UNTESTED,
+        sandbox_kind=SandboxKind.LOCAL_PROCESS,
+        security_acceptance=False,
+        allow_unsandboxed_reason="witness_infra_failure_before_receipt",
+        stdout_sha256=_EMPTY_SHA256,
+        stderr_sha256=_EMPTY_SHA256,
+        duration_seconds=0.0,
+        environment_digest=_GUARD_ENV_DIGEST,
+        replayed_from_base_sha=problem.base_sha,
+        verified_at=datetime.now(UTC),
+        failure_reason=reason,
+    )
+    return draft.model_copy(update={"receipt_id": compute_receipt_id(draft)})
+
+
 def _cmd_doctor(_args: argparse.Namespace) -> int:
     print(f"swarmlab {__version__} OK (python {sys.version.split()[0]})")
     return 0
 
 
+def _load_ledger_problem(store: LedgerStore, ledger_path: Path, problem_id: str) -> ProblemSpec:
+    try:
+        return store.load_problem(problem_id)
+    except (KeyError, FileNotFoundError, LedgerError) as exc:
+        raise _CliError(f"problem {problem_id!r} not found in ledger {ledger_path}") from exc
+
+
 def _cmd_frontier(args: argparse.Namespace) -> int:
-    store = LedgerStore(Path(args.ledger), verify_content_ids=True)
-    problem = store.load_problem(args.problem_id)
+    ledger_path = Path(args.ledger)
+    store = LedgerStore(ledger_path, verify_content_ids=True)
+    problem = _load_ledger_problem(store, ledger_path, args.problem_id)
     attempts = store.list_attempts(args.problem_id)
     receipts = store.list_receipts(args.problem_id)
     snapshot = compute_frontier(problem, attempts, receipts)
@@ -348,7 +388,7 @@ def _cmd_replay(args: argparse.Namespace) -> int:
     if not ledger_root.is_dir():
         raise _CliError(f"ledger directory not found: {ledger_root}")
     store = LedgerStore(ledger_root, verify_content_ids=True)
-    problem = store.load_problem(args.problem_id)
+    problem = _load_ledger_problem(store, ledger_root, args.problem_id)
     attempts = store.list_attempts(args.problem_id)
     receipts = store.list_receipts(args.problem_id)
     trajectories = store.list_trajectories(args.problem_id)
@@ -634,10 +674,19 @@ def _cmd_step_witness(args: argparse.Namespace) -> int:
     if not repo_dir.is_dir():
         raise _CliError(f"repository directory not found: {repo_dir}")
 
-    backend_name = args.backend
-    if backend_name is None:
-        raw_kind = payload.get("sandbox_kind")
-        backend_name = raw_kind if isinstance(raw_kind, str) and raw_kind.strip() else "local"
+    raw_kind = payload.get("sandbox_kind")
+    payload_kind = (
+        raw_kind.strip().lower() if isinstance(raw_kind, str) and raw_kind.strip() else None
+    )
+    if (
+        args.backend is not None
+        and payload_kind is not None
+        and args.backend.strip().lower() != payload_kind
+    ):
+        raise _CliError(
+            f"step witness --backend {args.backend!r} disagrees with payload sandbox_kind {payload_kind!r}"
+        )
+    backend_name = args.backend if args.backend is not None else (payload_kind or "local")
 
     backend = _build_backend(
         backend_name,
@@ -695,13 +744,43 @@ def _cmd_step_record(args: argparse.Namespace) -> int:
         raise _CliError("step record requires object 'propose_output'")
     propose_dict = cast(dict[str, object], propose_out)
 
-    witness_out = payload.get("witness_output")
-    witness_dict = cast(dict[str, object], witness_out) if isinstance(witness_out, dict) else None
+    propose_patch = propose_dict.get("patch_diff")
+    if not isinstance(propose_patch, str):
+        raise _CliError("step record requires string 'propose_output.patch_diff'")
+    expected_patch_sha = sha256_text(propose_patch)
+
+    raw_propose_sha = propose_dict.get("patch_diff_sha256")
+    if raw_propose_sha is not None and (
+        not isinstance(raw_propose_sha, str) or raw_propose_sha != expected_patch_sha
+    ):
+        raise _CliError("propose_output.patch_diff_sha256 does not match propose_output.patch_diff")
+    raw_top_patch = payload.get("patch_diff")
+    if raw_top_patch is not None and (
+        not isinstance(raw_top_patch, str) or raw_top_patch != propose_patch
+    ):
+        raise _CliError("payload.patch_diff does not match propose_output.patch_diff")
+    raw_top_sha = payload.get("patch_diff_sha256")
+    if raw_top_sha is not None and (
+        not isinstance(raw_top_sha, str) or raw_top_sha != expected_patch_sha
+    ):
+        raise _CliError("payload.patch_diff_sha256 does not match propose_output.patch_diff")
+
     guard_out = payload.get("guard_output")
-    guard_dict = cast(dict[str, object], guard_out) if isinstance(guard_out, dict) else None
+    if not isinstance(guard_out, dict):
+        raise _CliError("step record requires object 'guard_output'")
+    guard_dict = cast(dict[str, object], guard_out)
+    guard_allowed = guard_dict.get("allowed")
+    if not isinstance(guard_allowed, bool):
+        raise _CliError("step record requires boolean 'guard_output.allowed'")
+
+    witness_out = payload.get("witness_output")
+    if witness_out is not None and not isinstance(witness_out, dict):
+        raise _CliError("step record 'witness_output' must be an object or null")
+    witness_dict = cast(dict[str, object], witness_out) if isinstance(witness_out, dict) else None
 
     existing_attempts = store.list_attempts(problem.problem_id)
     existing_receipts = store.list_receipts(problem.problem_id)
+    existing_trajectories = store.list_trajectories(problem.problem_id)
     prior_frontier = compute_frontier(problem, existing_attempts, existing_receipts)
     reference_best = (
         prior_frontier.best_metric
@@ -712,15 +791,31 @@ def _cmd_step_record(args: argparse.Namespace) -> int:
     attempt: Attempt
     receipt: VerificationReceipt
     if witness_dict is not None and "attempt" in witness_dict and "receipt" in witness_dict:
+        if guard_allowed is not True or guard_dict.get("ok") is not True:
+            raise _CliError(
+                "step record refused witness receipt because guard_output did not allow the patch"
+            )
         try:
             attempt = Attempt.model_validate(witness_dict["attempt"])
             receipt = VerificationReceipt.model_validate(witness_dict["receipt"])
         except ValidationError as exc:
             raise _CliError(f"invalid witness attempt/receipt in record payload: {exc}") from exc
-    else:
-        raw_patch = propose_dict.get("patch_diff")
-        if not isinstance(raw_patch, str):
-            raise _CliError("step record requires 'propose_output.patch_diff'")
+        if attempt.patch_diff != propose_patch:
+            raise _CliError("witness attempt.patch_diff does not match propose_output.patch_diff")
+        if attempt.problem_id != problem.problem_id or receipt.problem_id != problem.problem_id:
+            raise _CliError("witness attempt/receipt problem_id does not match ProblemSpec")
+        if (
+            attempt.base_sha != problem.base_sha
+            or receipt.replayed_from_base_sha != problem.base_sha
+        ):
+            raise _CliError("witness attempt/receipt base_sha does not match ProblemSpec")
+        if receipt.attempt_id != attempt.attempt_id:
+            raise _CliError("witness receipt.attempt_id does not match attempt.attempt_id")
+        if compute_attempt_id(attempt) != attempt.attempt_id:
+            raise _CliError("witness attempt.attempt_id failed content-ID verification")
+        if not verify_receipt_integrity(receipt):
+            raise _CliError("witness receipt failed integrity verification")
+    elif guard_allowed is False:
         raw_hyp = propose_dict.get("hypothesis")
         hypothesis = (
             raw_hyp if isinstance(raw_hyp, str) and raw_hyp.strip() else "guard-rejected proposal"
@@ -728,18 +823,38 @@ def _cmd_step_record(args: argparse.Namespace) -> int:
         model = _parse_model_info(propose_dict.get("model"), "cli", "step-record")
         attempt = _build_attempt(
             problem=problem,
-            patch_diff=raw_patch,
+            patch_diff=propose_patch,
             hypothesis=hypothesis,
             contributor_id=args.contributor_id,
             model=model,
         )
-        violations = guard_dict.get("violations") if guard_dict is not None else None
+        violations = guard_dict.get("violations")
         reason = (
             ", ".join(str(v) for v in cast(list[object], violations))
             if isinstance(violations, list) and violations
             else "patch rejected by guard"
         )
         receipt = _build_guard_rejection_receipt(problem, attempt, reason)
+    else:
+        raw_hyp = propose_dict.get("hypothesis")
+        hypothesis = (
+            raw_hyp if isinstance(raw_hyp, str) and raw_hyp.strip() else "witness-error proposal"
+        )
+        model = _parse_model_info(propose_dict.get("model"), "cli", "step-record")
+        attempt = _build_attempt(
+            problem=problem,
+            patch_diff=propose_patch,
+            hypothesis=hypothesis,
+            contributor_id=args.contributor_id,
+            model=model,
+        )
+        raw_err = witness_dict.get("error") if witness_dict is not None else None
+        err_reason = (
+            raw_err.strip()
+            if isinstance(raw_err, str) and raw_err.strip()
+            else "witness execution failed or produced no receipt after guard allow"
+        )
+        receipt = _build_error_receipt(problem, attempt, err_reason)
 
     promoted = False
     marginal_delta = 0.0
@@ -757,6 +872,33 @@ def _cmd_step_record(args: argparse.Namespace) -> int:
                 receipt.metric_value,
             )
             promoted = marginal_delta > 0.0
+
+    existing_traj = next(
+        (
+            rec
+            for rec in existing_trajectories
+            if rec.receipt_id == receipt.receipt_id and rec.attempt_id == attempt.attempt_id
+        ),
+        None,
+    )
+    if existing_traj is not None:
+        store.save_attempt(attempt)
+        store.save_receipt(receipt)
+        _print_json(
+            {
+                "ok": True,
+                "idempotent_replay": True,
+                "attempt_id": attempt.attempt_id,
+                "receipt_id": receipt.receipt_id,
+                "trajectory_id": existing_traj.trajectory_id,
+                "verdict": receipt.verdict.value,
+                "promoted": existing_traj.marginal_delta > 0.0
+                or (receipt.verdict is Verdict.PASS and existing_traj.reward_scalar >= 1.0),
+                "marginal_delta": existing_traj.marginal_delta,
+                "reward_scalar": existing_traj.reward_scalar,
+            }
+        )
+        return 0
 
     steps = _parse_steps(propose_dict.get("steps"))
     raw_prompt = propose_dict.get("prompt_text")
@@ -782,6 +924,7 @@ def _cmd_step_record(args: argparse.Namespace) -> int:
     _print_json(
         {
             "ok": True,
+            "idempotent_replay": False,
             "attempt_id": attempt.attempt_id,
             "receipt_id": receipt.receipt_id,
             "trajectory_id": trajectory.trajectory_id,
