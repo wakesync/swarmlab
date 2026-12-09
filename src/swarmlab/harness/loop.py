@@ -1,31 +1,44 @@
-"""Dependency-injected autonomous research loop with monotonic promotion."""
+"""Dependency-injected autonomous research loop with monotonic promotion and bounded repair."""
 
 from __future__ import annotations
 
 import math
 import re
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from swarmlab.contracts import (
     Attempt,
     BoardTask,
+    EvidenceLevel,
+    LedgerStore,
     MetricDirection,
     ProblemSpec,
+    SandboxKind,
+    ToolStep,
     TrajectoryRecord,
     Verdict,
     VerificationReceipt,
     compute_attempt_id,
     compute_marginal_delta,
+    compute_receipt_id,
     sha256_text,
 )
 from swarmlab.harness.model_adapter import ModelAdapter, ModelProposal
+from swarmlab.harness.scrub import scrub_text
 from swarmlab.harness.trajectories import build_trajectory
 
 type VerifierFn = Callable[[ProblemSpec, Attempt], VerificationReceipt]
 
 _DIFF_HEADER_RE = re.compile(r"^(?:\+\+\+|---)\s+(?:a/|b/)?([^\t\r\n]+)")
+_MIN_DIAGNOSTIC_BYTES = 64
+_TRUNCATION_MARKER = "...[truncated]"
+_EMPTY_SHA256 = sha256_text("")
+_TIMEOUT_ENV_DIGEST = sha256_text("swarmlab:attempt-timeout:v1")
 
 
 @dataclass(frozen=True)
@@ -37,6 +50,28 @@ class IterationOutcome:
     trajectory: TrajectoryRecord
     promoted: bool
     marginal_delta: float
+
+
+@dataclass(frozen=True)
+class RepairEpisodeOutcome:
+    """Immutable record of a bounded K-turn verifier-in-the-loop repair episode."""
+
+    turns: tuple[IterationOutcome, ...]
+    final: IterationOutcome
+    repaired: bool
+
+
+def _bound_utf8(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    room = max(0, max_bytes - len(_TRUNCATION_MARKER))
+    return encoded[:room].decode("utf-8", errors="ignore") + _TRUNCATION_MARKER
+
+
+def _scrub_and_bound(text: str, max_bytes: int) -> str:
+    scrubbed, _ = scrub_text(text)
+    return _bound_utf8(scrubbed, max_bytes)
 
 
 def _extract_changed_paths(patch_diff: str) -> tuple[str, ...]:
@@ -81,7 +116,7 @@ def _format_frontier_context(
     problem: ProblemSpec,
     current_best: float | None,
     best_attempt_id: str | None,
-    history: list[IterationOutcome],
+    history: Sequence[IterationOutcome],
 ) -> str:
     lines: list[str] = [
         f"direction={problem.verifier.direction.value}",
@@ -100,8 +135,108 @@ def _format_frontier_context(
     return "\n".join(lines)
 
 
+def _format_repair_context(
+    base_context: str,
+    prior_turns: Sequence[IterationOutcome],
+    max_turns: int,
+    max_diagnostic_bytes: int,
+) -> str:
+    if not prior_turns:
+        return base_context
+    lines: list[str] = [
+        base_context,
+        "",
+        f"repair_feedback (next_turn={len(prior_turns) + 1}/{max_turns}):",
+    ]
+    for idx, outcome in enumerate(prior_turns, start=1):
+        raw_detail = outcome.receipt.failure_reason or "verification failed without detail"
+        bounded_detail = _scrub_and_bound(raw_detail, max_diagnostic_bytes)
+        lines.append(
+            f"  turn={idx} verdict={outcome.receipt.verdict.value} "
+            f"metric={outcome.receipt.metric_value} detail={bounded_detail}"
+        )
+    lines.append(
+        "Address the verifier diagnostics above without weakening specs or adding proof cheats."
+    )
+    return "\n".join(lines)
+
+
+def _reindex_steps(steps: Sequence[ToolStep]) -> tuple[ToolStep, ...]:
+    return tuple(step.model_copy(update={"step_index": index}) for index, step in enumerate(steps))
+
+
+def _make_diagnostic_step(
+    turn_index: int,
+    max_turns: int,
+    outcome: IterationOutcome,
+    max_diagnostic_bytes: int,
+) -> ToolStep:
+    raw_detail = outcome.receipt.failure_reason or "verification failed without detail"
+    bounded_detail = _scrub_and_bound(raw_detail, max_diagnostic_bytes)
+    exit_code = 0 if outcome.receipt.verdict is Verdict.PASS else 1
+    duration_ms = max(0, round(outcome.receipt.duration_seconds * 1000.0))
+    return ToolStep(
+        step_index=0,
+        tool_name="witness_diagnostic",
+        input_summary=(
+            f"repair_turn={turn_index}/{max_turns} attempt_id={outcome.attempt.attempt_id}"
+        ),
+        output_summary=f"verdict={outcome.receipt.verdict.value} detail={bounded_detail}",
+        exit_code=exit_code,
+        duration_ms=duration_ms,
+    )
+
+
+def _make_timeout_receipt(
+    problem: ProblemSpec,
+    attempt: Attempt,
+    duration_seconds: float,
+    phase: str,
+) -> VerificationReceipt:
+    draft = VerificationReceipt(
+        receipt_id="0" * 64,
+        attempt_id=attempt.attempt_id,
+        problem_id=problem.problem_id,
+        verdict=Verdict.TIMEOUT,
+        metric_value=None,
+        metrics={},
+        evidence_level=EvidenceLevel.UNTESTED,
+        sandbox_kind=SandboxKind.LOCAL_PROCESS,
+        security_acceptance=False,
+        allow_unsandboxed_reason="attempt_wall_clock_deadline_exceeded",
+        stdout_sha256=_EMPTY_SHA256,
+        stderr_sha256=_EMPTY_SHA256,
+        duration_seconds=max(0.0, duration_seconds),
+        environment_digest=_TIMEOUT_ENV_DIGEST,
+        replayed_from_base_sha=problem.base_sha,
+        verified_at=datetime.now(UTC),
+        failure_reason=f"attempt wall-clock deadline exceeded during {phase}",
+    )
+    return draft.model_copy(update={"receipt_id": compute_receipt_id(draft)})
+
+
+def _call_with_timeout[T](fn: Callable[[], T], timeout_seconds: float) -> tuple[bool, T | None]:
+    """Run ``fn`` with a hard wall-clock cap without blocking on hung worker threads."""
+    if timeout_seconds <= 0.0:
+        return False, None
+    executor = ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(fn)
+    try:
+        return True, future.result(timeout=timeout_seconds)
+    except FuturesTimeoutError:
+        return False, None
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+def _persist_outcome(ledger: LedgerStore, outcome: IterationOutcome) -> None:
+    ledger.save_attempt(outcome.attempt)
+    ledger.save_receipt(outcome.receipt)
+    ledger.save_trajectory(outcome.trajectory)
+
+
 class ResearchLoop:
-    """Autonomous propose -> verify -> scrub -> promote cycle.
+    """Autonomous propose -> verify -> scrub -> promote cycle with bounded inner repair.
 
     Decoupled from concrete sandboxes via the injected ``VerifierFn`` callback.
     Retains every attempt, receipt, and scrubbed trajectory including failures.
@@ -115,9 +250,23 @@ class ResearchLoop:
         verifier: VerifierFn,
         *,
         on_outcome: Callable[[IterationOutcome], None] | None = None,
+        max_repair_turns: int = 1,
+        max_diagnostic_bytes: int = 2048,
+        attempt_timeout_seconds: float | None = None,
     ) -> None:
+        if max_repair_turns < 1:
+            raise ValueError("max_repair_turns must be >= 1")
+        if max_diagnostic_bytes < _MIN_DIAGNOSTIC_BYTES:
+            raise ValueError(f"max_diagnostic_bytes must be >= {_MIN_DIAGNOSTIC_BYTES}")
+        if attempt_timeout_seconds is not None and (
+            not math.isfinite(attempt_timeout_seconds) or attempt_timeout_seconds <= 0.0
+        ):
+            raise ValueError("attempt_timeout_seconds must be finite and > 0")
         self._verifier = verifier
         self._on_outcome = on_outcome
+        self._max_repair_turns = max_repair_turns
+        self._max_diagnostic_bytes = max_diagnostic_bytes
+        self._attempt_timeout_seconds = attempt_timeout_seconds
 
     def run_iteration(
         self,
@@ -145,7 +294,88 @@ class ResearchLoop:
             if frontier_context is not None
             else _format_frontier_context(problem, reference_best, parent_attempt_id, [])
         )
-        proposal = adapter.propose(problem, context, task)
+        return self._execute_single_attempt(
+            problem=problem,
+            adapter=adapter,
+            contributor_id=contributor_id,
+            reference_best=reference_best,
+            task=task,
+            context=context,
+            parent_attempt_id=parent_attempt_id,
+            is_duplicate=is_duplicate,
+        )
+
+    def _execute_single_attempt(
+        self,
+        *,
+        problem: ProblemSpec,
+        adapter: ModelAdapter,
+        contributor_id: str,
+        reference_best: float | None,
+        task: BoardTask | None,
+        context: str,
+        parent_attempt_id: str | None,
+        is_duplicate: bool,
+        extra_metadata: dict[str, str] | None = None,
+        prior_steps: Sequence[ToolStep] = (),
+        seen_patches: set[str] | None = None,
+    ) -> IterationOutcome:
+        start = time.monotonic()
+        deadline = (
+            start + self._attempt_timeout_seconds
+            if self._attempt_timeout_seconds is not None
+            else None
+        )
+
+        if deadline is None:
+            proposal = adapter.propose(problem, context, task)
+            patch_digest = sha256_text(proposal.patch_diff)
+            duplicate = is_duplicate or (seen_patches is not None and patch_digest in seen_patches)
+            if seen_patches is not None:
+                seen_patches.add(patch_digest)
+            return self._record(
+                problem,
+                proposal,
+                contributor_id,
+                reference_best,
+                task,
+                parent_attempt_id=parent_attempt_id,
+                is_duplicate=duplicate,
+                extra_metadata=extra_metadata,
+                prior_steps=prior_steps,
+                deadline=None,
+                started_at=start,
+            )
+
+        ok, proposal = _call_with_timeout(
+            lambda: adapter.propose(problem, context, task),
+            deadline - time.monotonic(),
+        )
+        if not ok or proposal is None:
+            timeout_proposal = ModelProposal(
+                hypothesis="attempt timed out during proposal",
+                patch_diff="",
+                steps=(),
+                prompt_text=context,
+                model=adapter.model_info,
+            )
+            return self._record_timeout(
+                problem,
+                timeout_proposal,
+                contributor_id,
+                reference_best,
+                task,
+                parent_attempt_id=parent_attempt_id,
+                extra_metadata=extra_metadata,
+                prior_steps=prior_steps,
+                duration_seconds=time.monotonic() - start,
+                phase="proposal",
+            )
+
+        patch_digest = sha256_text(proposal.patch_diff)
+        duplicate = is_duplicate or (seen_patches is not None and patch_digest in seen_patches)
+        if seen_patches is not None:
+            seen_patches.add(patch_digest)
         return self._record(
             problem,
             proposal,
@@ -153,23 +383,28 @@ class ResearchLoop:
             reference_best,
             task,
             parent_attempt_id=parent_attempt_id,
-            is_duplicate=is_duplicate,
+            is_duplicate=duplicate,
+            extra_metadata=extra_metadata,
+            prior_steps=prior_steps,
+            deadline=deadline,
+            started_at=start,
         )
 
-    def _record(
+    def _build_attempt(
         self,
         problem: ProblemSpec,
         proposal: ModelProposal,
         contributor_id: str,
-        reference_best: float | None,
         task: BoardTask | None,
         *,
         parent_attempt_id: str | None,
-        is_duplicate: bool,
-    ) -> IterationOutcome:
+        extra_metadata: dict[str, str] | None,
+    ) -> Attempt:
         metadata: dict[str, str] = {}
         if task is not None:
             metadata["task_id"] = task.task_id
+        if extra_metadata:
+            metadata.update(extra_metadata)
 
         draft = Attempt(
             attempt_id="0" * 64,
@@ -184,26 +419,38 @@ class ResearchLoop:
             created_at=datetime.now(UTC),
             metadata=metadata,
         )
-        attempt = draft.model_copy(update={"attempt_id": compute_attempt_id(draft)})
+        return draft.model_copy(update={"attempt_id": compute_attempt_id(draft)})
 
-        receipt = self._verifier(problem, attempt)
+    def _finalize_outcome(
+        self,
+        attempt: Attempt,
+        receipt: VerificationReceipt,
+        proposal: ModelProposal,
+        reference_best: float | None,
+        direction: MetricDirection,
+        *,
+        is_duplicate: bool,
+        prior_steps: Sequence[ToolStep],
+    ) -> IterationOutcome:
         promoted, marginal_delta = _frontier_promotion(
-            direction=problem.verifier.direction,
+            direction=direction,
             verdict=receipt.verdict,
             metric_value=receipt.metric_value,
             reference_best=reference_best,
         )
+        combined_steps = (
+            _reindex_steps((*prior_steps, *proposal.steps)) if prior_steps else proposal.steps
+        )
         trajectory = build_trajectory(
             attempt=attempt,
             receipt=receipt,
-            steps=proposal.steps,
+            steps=combined_steps,
             prompt_text=proposal.prompt_text,
             marginal_delta=marginal_delta,
             reference_best=reference_best,
             promoted=promoted,
             is_duplicate=is_duplicate or not proposal.patch_diff.strip(),
         )
-
         outcome = IterationOutcome(
             attempt=attempt,
             receipt=receipt,
@@ -215,6 +462,177 @@ class ResearchLoop:
             self._on_outcome(outcome)
         return outcome
 
+    def _record_timeout(
+        self,
+        problem: ProblemSpec,
+        proposal: ModelProposal,
+        contributor_id: str,
+        reference_best: float | None,
+        task: BoardTask | None,
+        *,
+        parent_attempt_id: str | None,
+        extra_metadata: dict[str, str] | None,
+        prior_steps: Sequence[ToolStep],
+        duration_seconds: float,
+        phase: str,
+    ) -> IterationOutcome:
+        attempt = self._build_attempt(
+            problem,
+            proposal,
+            contributor_id,
+            task,
+            parent_attempt_id=parent_attempt_id,
+            extra_metadata=extra_metadata,
+        )
+        receipt = _make_timeout_receipt(problem, attempt, duration_seconds, phase)
+        return self._finalize_outcome(
+            attempt,
+            receipt,
+            proposal,
+            reference_best,
+            problem.verifier.direction,
+            is_duplicate=True,
+            prior_steps=prior_steps,
+        )
+
+    def _record(
+        self,
+        problem: ProblemSpec,
+        proposal: ModelProposal,
+        contributor_id: str,
+        reference_best: float | None,
+        task: BoardTask | None,
+        *,
+        parent_attempt_id: str | None,
+        is_duplicate: bool,
+        extra_metadata: dict[str, str] | None = None,
+        prior_steps: Sequence[ToolStep] = (),
+        deadline: float | None = None,
+        started_at: float | None = None,
+    ) -> IterationOutcome:
+        attempt = self._build_attempt(
+            problem,
+            proposal,
+            contributor_id,
+            task,
+            parent_attempt_id=parent_attempt_id,
+            extra_metadata=extra_metadata,
+        )
+        if deadline is None:
+            receipt = self._verifier(problem, attempt)
+        else:
+            ok, verified = _call_with_timeout(
+                lambda: self._verifier(problem, attempt),
+                deadline - time.monotonic(),
+            )
+            if not ok or verified is None:
+                elapsed = time.monotonic() - (started_at if started_at is not None else deadline)
+                receipt = _make_timeout_receipt(problem, attempt, elapsed, "verification")
+            else:
+                receipt = verified
+        return self._finalize_outcome(
+            attempt,
+            receipt,
+            proposal,
+            reference_best,
+            problem.verifier.direction,
+            is_duplicate=is_duplicate,
+            prior_steps=prior_steps,
+        )
+
+    def run_repair_episode(
+        self,
+        problem: ProblemSpec,
+        adapter: ModelAdapter,
+        contributor_id: str,
+        baseline_or_best: float | None,
+        task: BoardTask | None = None,
+        *,
+        max_repair_turns: int | None = None,
+        parent_attempt_id: str | None = None,
+        frontier_context: str | None = None,
+        seen_patches: set[str] | None = None,
+        ledger: LedgerStore | None = None,
+    ) -> RepairEpisodeOutcome:
+        """Run a bounded K-turn AxDafny verifier-in-the-loop repair episode.
+
+        Each failed or vacuous turn feeds bounded, secret-scrubbed Witness
+        diagnostics into the next turn's context and appends a scrubbed
+        ``witness_diagnostic`` :class:`ToolStep` onto subsequent turns so the
+        repaired attempt carries the full multi-step repair trajectory. Every
+        turn's attempt, receipt, and trajectory (including ``REJECTED_VACUOUS``
+        with ``reward_scalar == -1.0``) is retained and optionally persisted to
+        ``ledger``. Stops early as soon as a turn achieves ``Verdict.PASS``.
+        """
+        turns_cap = self._max_repair_turns if max_repair_turns is None else max_repair_turns
+        if turns_cap < 1:
+            raise ValueError("max_repair_turns must be >= 1")
+
+        reference_best = (
+            baseline_or_best if baseline_or_best is not None else problem.baseline_metric
+        )
+        base_context = (
+            frontier_context
+            if frontier_context is not None
+            else _format_frontier_context(problem, reference_best, parent_attempt_id, [])
+        )
+        local_seen: set[str] = seen_patches if seen_patches is not None else set()
+        turns: list[IterationOutcome] = []
+        carried_steps: list[ToolStep] = []
+
+        for turn_index in range(1, turns_cap + 1):
+            context = _format_repair_context(
+                base_context,
+                turns,
+                turns_cap,
+                self._max_diagnostic_bytes,
+            )
+            extra_metadata: dict[str, str] | None = None
+            if turns_cap > 1:
+                extra_metadata = {
+                    "repair_turn": str(turn_index),
+                    "repair_max_turns": str(turns_cap),
+                }
+                if turns:
+                    extra_metadata["repair_of"] = turns[-1].attempt.attempt_id
+
+            outcome = self._execute_single_attempt(
+                problem=problem,
+                adapter=adapter,
+                contributor_id=contributor_id,
+                reference_best=reference_best,
+                task=task,
+                context=context,
+                parent_attempt_id=parent_attempt_id,
+                is_duplicate=False,
+                extra_metadata=extra_metadata,
+                prior_steps=tuple(carried_steps),
+                seen_patches=local_seen,
+            )
+            if ledger is not None:
+                _persist_outcome(ledger, outcome)
+            turns.append(outcome)
+
+            if outcome.receipt.verdict is Verdict.PASS:
+                break
+
+            carried_steps = list(outcome.trajectory.steps)
+            carried_steps.append(
+                _make_diagnostic_step(
+                    turn_index,
+                    turns_cap,
+                    outcome,
+                    self._max_diagnostic_bytes,
+                )
+            )
+
+        final = turns[-1]
+        return RepairEpisodeOutcome(
+            turns=tuple(turns),
+            final=final,
+            repaired=final.receipt.verdict is Verdict.PASS,
+        )
+
     def run_budget(
         self,
         problem: ProblemSpec,
@@ -224,14 +642,21 @@ class ResearchLoop:
         initial_best: float | None = None,
         *,
         task: BoardTask | None = None,
+        max_repair_turns: int | None = None,
+        ledger: LedgerStore | None = None,
     ) -> list[IterationOutcome]:
-        """Run up to ``max_iterations`` steps, updating best monotonically and keeping all evidence.
+        """Run up to ``max_iterations`` outer iterations, updating best monotonically.
 
+        When ``max_repair_turns > 1``, each outer iteration executes a bounded
+        inner verifier-in-the-loop repair episode (stopping early on ``PASS``).
         A patch whose bytes were already proposed earlier in the run is flagged as
         a duplicate so it cannot farm the non-improving PASS reward.
         """
         if max_iterations < 0:
             raise ValueError("max_iterations must be non-negative")
+        turns_cap = self._max_repair_turns if max_repair_turns is None else max_repair_turns
+        if turns_cap < 1:
+            raise ValueError("max_repair_turns must be >= 1")
 
         current_best: float | None = (
             initial_best if initial_best is not None else problem.baseline_metric
@@ -242,21 +667,21 @@ class ResearchLoop:
 
         for _ in range(max_iterations):
             context = _format_frontier_context(problem, current_best, best_attempt_id, outcomes)
-            proposal = adapter.propose(problem, context, task)
-            patch_digest = sha256_text(proposal.patch_diff)
-            outcome = self._record(
-                problem,
-                proposal,
-                contributor_id,
-                current_best,
-                task,
+            episode = self.run_repair_episode(
+                problem=problem,
+                adapter=adapter,
+                contributor_id=contributor_id,
+                baseline_or_best=current_best,
+                task=task,
+                max_repair_turns=turns_cap,
                 parent_attempt_id=best_attempt_id,
-                is_duplicate=patch_digest in seen_patches,
+                frontier_context=context,
+                seen_patches=seen_patches,
+                ledger=ledger,
             )
-            seen_patches.add(patch_digest)
-            outcomes.append(outcome)
-            if outcome.promoted and outcome.receipt.metric_value is not None:
-                current_best = outcome.receipt.metric_value
-                best_attempt_id = outcome.attempt.attempt_id
+            outcomes.extend(episode.turns)
+            if episode.final.promoted and episode.final.receipt.metric_value is not None:
+                current_best = episode.final.receipt.metric_value
+                best_attempt_id = episode.final.attempt.attempt_id
 
         return outcomes

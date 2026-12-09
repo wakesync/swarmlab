@@ -1,0 +1,31 @@
+{
+  "held_out_count": 8,
+  "kind": "swarmlab:dafny-pack-lock:v1",
+  "manifest_sha256": "b8bb77c5a8a2caf36bf2a7e30a99677e2e7f00548d61cec1213c0723e429c248",
+  "pack_id": "dafny-repair-mini",
+  "schema_version": 1,
+  "task_count": 20,
+  "task_digests": {
+    "dafny-repair-01-abs": "4cc62554986839aba9f9e7001aefcb9de5bb862f1d6725944607c66ee8ec4bb9",
+    "dafny-repair-02-max2": "84dec75557d003a905bfa67c88686f31b4c5422b294efeae23b0b0569bd6ad75",
+    "dafny-repair-03-min2": "40a324fa469089049f9a28b45d9f8e404c76df9d2467c13b6781776276ff6f9e",
+    "dafny-repair-04-clamp": "7c26cdb3a180008c40c18f3d20ca38500ea64f90a91705d4a224a368da82fb32",
+    "dafny-repair-05-swap": "2492ed9f3a389ce10344396a5da65f3b6d6b6daaa28ee7d82960480b68d82e4b",
+    "dafny-repair-06-sum-upto": "ed2d6ed2aecbeca03e3429514bf845fcf371157ff4deded54a90b7b712fcb0eb",
+    "dafny-repair-07-square-loop": "99a867a0128c3f3331db6d83e2d0a225d77924835048041a44904558c72cb30f",
+    "dafny-repair-08-linear-search": "3a0a5867ea1ae61192e26ef60a077db765a6c638f23396bfecd2d6f69d83aede",
+    "dafny-repair-09-array-max": "ac4103b950521cb3c47518c1e52cf48e4b387dd3a00d1d8e640d904275b42f2d",
+    "dafny-repair-10-count-pos": "8a36a43919ad129a2f1be5806d203acad47e028256c592df5b8f9edfc30befe2",
+    "dafny-repair-11-is-sorted": "a0d15938891945b115fca002ca8f5c8e946149f02485fd2787de3f975d91139c",
+    "dafny-repair-12-binary-search": "1c153d5295fd89726a066d4d1921d21d63cc58e4776346ca5fa76bdc1b148b4a",
+    "dafny-repair-13-fib-iter": "cebada357e5f202cd36518e68e7fb4df6c271002f2ec2bad3963f2346084306e",
+    "dafny-repair-14-gcd-euclid": "b2e762280510c691ce4c7ada5352cc0b8825f15bab1bb42f6cd33e9d7524ae83",
+    "dafny-repair-15-pow2": "c64240484c22ccda915049abd2380c0b21db8148a4bfb0db25c168896ece0a33",
+    "dafny-repair-16-reverse-seq": "53fd44fd796c8d204f0e6968792afc38da3cb61a9cb4783ac6766fcc9b86feb5",
+    "dafny-repair-17-all-nonneg": "1e8c5b1997e96f4f80a6d8454fdec7eeaa2b0f5d7388a9b19551f1913c46dba5",
+    "dafny-repair-18-index-of-min": "8a8fcd889fa31eefa6a9e75e310296e0fb3fad5e13f2ce029a202086a9629629",
+    "dafny-repair-19-bounded-inc": "158753dc62f332c9ccd3bde417afa4f71e496e2f5b31d75a1d495f131dbb8858",
+    "dafny-repair-20-prefix-sum": "e8b9b63c2578b42c618384df76aff4d8e99c223e9d3498f8ff84b73c92acda2b"
+  },
+  "train_count": 12
+}
