@@ -13,8 +13,10 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,15 +32,58 @@ _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_ENV_PASSTHROUGH = frozenset({"LANG", "LC_ALL", "TZ"})
 
 
-def _sha256_file(path: Path) -> str:
+_DIGEST_CACHE_MAX_ENTRIES = 32
+_DigestCacheKey = tuple[str, int, int, int, int]
+_DIGEST_CACHE: OrderedDict[_DigestCacheKey, str] = OrderedDict()
+_DIGEST_CACHE_LOCK = threading.Lock()
+
+
+def _digest_cache_key(path: Path) -> _DigestCacheKey:
+    resolved = path.resolve(strict=True)
+    st = resolved.stat()
+    return (str(resolved), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _sha256_file_uncached(path: Path) -> str:
     hasher = hashlib.sha256()
     with path.open("rb") as handle:
         while True:
-            chunk = handle.read(65536)
+            chunk = handle.read(1024 * 1024)
             if not chunk:
                 break
             hasher.update(chunk)
     return hasher.hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    """SHA-256 a file, memoized by (resolved path, device, inode, mtime_ns, size).
+
+    Multi-GiB rootfs images are hashed once per on-disk version instead of on every
+    microVM boot. Any rewrite, replace, or resize changes the key and forces a rehash.
+    The key is captured before and after hashing; if it moved mid-read the result is
+    returned but not cached.
+    """
+    before = _digest_cache_key(path)
+    with _DIGEST_CACHE_LOCK:
+        cached = _DIGEST_CACHE.get(before)
+        if cached is not None:
+            _DIGEST_CACHE.move_to_end(before)
+            return cached
+    digest = _sha256_file_uncached(Path(before[0]))
+    after = _digest_cache_key(path)
+    if after == before:
+        with _DIGEST_CACHE_LOCK:
+            _DIGEST_CACHE[before] = digest
+            _DIGEST_CACHE.move_to_end(before)
+            while len(_DIGEST_CACHE) > _DIGEST_CACHE_MAX_ENTRIES:
+                _DIGEST_CACHE.popitem(last=False)
+    return digest
+
+
+def clear_image_digest_cache() -> None:
+    """Drop every memoized kernel/rootfs digest (host maintenance and tests)."""
+    with _DIGEST_CACHE_LOCK:
+        _DIGEST_CACHE.clear()
 
 
 _SENSITIVE_ENV_KEY_RE = re.compile(

@@ -79,6 +79,8 @@ class _MockUpstreamServer(ThreadingHTTPServer):
         self.trickle_chunks: int = 0
         self.trickle_interval_seconds: float = 0.0
         self.oversized_body_bytes: int = 0
+        self.header_trickle_lines: int = 0
+        self.header_trickle_interval_seconds: float = 0.0
         super().__init__(("127.0.0.1", 0), _MockUpstreamHandler)
 
 
@@ -112,6 +114,19 @@ class _MockUpstreamHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.send_header("Connection", "close")
             self.end_headers()
+            return
+        if srv.header_trickle_lines > 0:
+            try:
+                self.wfile.write(b"HTTP/1.1 200 OK\r\n")
+                self.wfile.flush()
+                for idx in range(srv.header_trickle_lines):
+                    time.sleep(srv.header_trickle_interval_seconds)
+                    self.wfile.write(f"X-Slow-{idx}: 1\r\n".encode("ascii"))
+                    self.wfile.flush()
+                self.wfile.write(b"Content-Length: 2\r\nConnection: close\r\n\r\n{}")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
             return
         if srv.trickle_chunks > 0:
             total_len = srv.trickle_chunks
@@ -921,3 +936,301 @@ def test_coordinator_security_regressions_m3_m5_l1_l5() -> None:
         )
         assert st7 == 200
         assert st8 == 403
+
+
+def _start_mock_upstream() -> tuple[_MockUpstreamServer, threading.Thread]:
+    upstream = _MockUpstreamServer()
+    thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    thread.start()
+    return upstream, thread
+
+
+def _stop_mock_upstream(upstream: _MockUpstreamServer, thread: threading.Thread) -> None:
+    upstream.shutdown()
+    upstream.server_close()
+    thread.join(timeout=3.0)
+
+
+def _post_completion(
+    gw: InferenceGatewayServer,
+    token: str,
+    *,
+    body: bytes = b"{}",
+    extra_headers: dict[str, str] | None = None,
+    timeout: float = 5.0,
+) -> tuple[int, bytes]:
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    headers.update(extra_headers or {})
+    return _http_request(
+        f"{gw.url}/v1/chat/completions",
+        method="POST",
+        headers=headers,
+        body=body,
+        timeout=timeout,
+    )
+
+
+def test_gateway_host_only_slot_budget_reset_rearms_deadline_and_tokens() -> None:
+    upstream, thread = _start_mock_upstream()
+    cfg = InferenceGatewayConfig(
+        bind_host="127.0.0.1",
+        bind_port=0,
+        upstream_base_url=f"http://127.0.0.1:{upstream.server_address[1]}",
+        allowed_slot_ids=("fc-1", "fc-2"),
+        default_deadline_seconds=0.3,
+        max_deadline_seconds=0.3,
+        default_token_budget=150,
+    )
+    try:
+        with InferenceGatewayServer(cfg, upstream_api_key="host-secret-reset") as gw:
+            tok1 = gw.slot_token("fc-1")
+            tok2 = gw.slot_token("fc-2")
+
+            # Wall clock: once the deadline passes the slot fails closed with 504...
+            assert _post_completion(gw, tok1)[0] == 200
+            gw.reset_slot_budget("fc-1")
+            assert _post_completion(gw, tok1, body=b'{"max_tokens":1}')[0] == 200
+            time.sleep(0.4)
+            st, body = _post_completion(gw, tok1)
+            assert st == 504
+            assert b"attempt_deadline_exceeded" in body
+            # ...until the host re-arms it for a new attempt.
+            gw.reset_slot_budget("fc-1")
+            assert _post_completion(gw, tok1)[0] == 200
+
+            # Token counters: overshoot locks the slot, reset clears used and reserved.
+            assert _post_completion(gw, tok1)[0] == 429
+            gw.reset_slot_budget("fc-1")
+            assert "fc-1" not in gw._slots
+            assert _post_completion(gw, tok1)[0] == 200
+            fresh = gw._slots["fc-1"]
+            assert fresh.tokens_used == 200
+            assert fresh.tokens_reserved == 0
+
+            # reset_all_slot_budgets re-arms every slot.
+            assert _post_completion(gw, tok2)[0] == 200
+            assert _post_completion(gw, tok2)[0] == 429
+            gw.reset_all_slot_budgets()
+            assert _post_completion(gw, tok1)[0] == 200
+            assert _post_completion(gw, tok2)[0] == 200
+
+            # A stale settlement from a pre-reset attempt cannot charge the fresh budget.
+            gw.reset_slot_budget("fc-1")
+            stale = gw.reserve_slot_budget(
+                slot_id="fc-1", body=b"{}", requested_deadline=None, requested_budget=None
+            )
+            assert stale[3] is None
+            gw.reset_slot_budget("fc-1")
+            fresh_res = gw.reserve_slot_budget(
+                slot_id="fc-1", body=b"{}", requested_deadline=None, requested_budget=None
+            )
+            assert fresh_res[4] != stale[4]
+            gw.settle_slot_budget(
+                slot_id="fc-1", reserved_tokens=stale[1], actual_tokens=9999, epoch=stale[4]
+            )
+            assert gw._slots["fc-1"].tokens_used == 0
+            assert gw._slots["fc-1"].tokens_reserved == fresh_res[1]
+
+            # Host-only: bad ids are rejected and no guest-visible route resets the budget.
+            with pytest.raises(ValueError, match="invalid slot_id"):
+                gw.reset_slot_budget("../fc-1")
+            gw.reset_all_slot_budgets()
+            assert _post_completion(gw, tok2)[0] == 200
+            assert _post_completion(gw, tok2)[0] == 429
+            for probe in ("/v1/reset_slot_budget", "/v1/slots/fc-2/reset", "/admin/reset"):
+                _http_request(
+                    f"{gw.url}{probe}",
+                    method="POST",
+                    headers={"Authorization": f"Bearer {tok2}"},
+                    body=b"{}",
+                )
+            assert _post_completion(gw, tok2)[0] == 429
+    finally:
+        _stop_mock_upstream(upstream, thread)
+
+
+def test_gateway_max_tokens_single_request_overshoot_then_fail_closed() -> None:
+    upstream, thread = _start_mock_upstream()
+    cfg = InferenceGatewayConfig(
+        bind_host="127.0.0.1",
+        bind_port=0,
+        upstream_base_url=f"http://127.0.0.1:{upstream.server_address[1]}",
+        allowed_slot_ids=("ov-1", "cap-1"),
+        default_deadline_seconds=10.0,
+        default_token_budget=150,
+    )
+    try:
+        with InferenceGatewayServer(cfg, upstream_api_key="host-secret-overshoot") as gw:
+            ov_tok = gw.slot_token("ov-1")
+            cap_tok = gw.slot_token("cap-1")
+
+            # Uncapped request: the reserve is clamped to the 150 remaining, but upstream
+            # reports 200 real tokens. That single request may overshoot by 50...
+            assert _post_completion(gw, ov_tok)[0] == 200
+            state = gw._slots["ov-1"]
+            assert state.tokens_used == 200
+            assert state.tokens_reserved == 0
+            assert state.tokens_used - state.token_budget == 50
+            forwarded = len(upstream.received_requests)
+            # ...and every later request fails closed with 429 without reaching upstream.
+            for _ in range(3):
+                st, body = _post_completion(gw, ov_tok)
+                assert st == 429
+                assert b"token_budget_exceeded" in body
+            assert len(upstream.received_requests) == forwarded
+            assert gw._slots["ov-1"].tokens_used == 200
+
+            # An explicit cap above the remaining budget is refused before forwarding.
+            big_cap = json.dumps({"model": "m", "max_tokens": 1000}).encode("utf-8")
+            st_big, _ = _post_completion(gw, cap_tok, body=big_cap)
+            assert st_big == 429
+            assert len(upstream.received_requests) == forwarded
+            # A cap that fits is forwarded and settled at the real reported usage.
+            small_cap = json.dumps({"model": "m", "max_tokens": 100}).encode("utf-8")
+            assert _post_completion(gw, cap_tok, body=small_cap)[0] == 200
+            assert gw._slots["cap-1"].tokens_used == 200
+            assert _post_completion(gw, cap_tok, body=small_cap)[0] == 429
+    finally:
+        _stop_mock_upstream(upstream, thread)
+
+
+def test_gateway_rejects_duplicate_slot_token_values() -> None:
+    with pytest.raises(ValidationError, match="unique"):
+        InferenceGatewayConfig(
+            upstream_base_url="http://127.0.0.1:19999",
+            slot_tokens={"a": "shared-secret-value", "b": "shared-secret-value"},
+        )
+
+    gw = InferenceGatewayServer(
+        InferenceGatewayConfig(
+            upstream_base_url="http://127.0.0.1:19999",
+            slot_tokens={"a": "secret-a-value"},
+        ),
+        upstream_api_key="host-secret-dup",
+    )
+    with pytest.raises(ValueError, match="already registered"):
+        gw.issue_slot_token("b", token="secret-a-value")
+    # Re-registering the same value for the same slot is idempotent.
+    assert gw.issue_slot_token("a", token="secret-a-value") == "secret-a-value"
+    assert gw.issue_slot_token("b", token="secret-b-value") == "secret-b-value"
+    assert gw.validate_guest_auth("Bearer secret-a-value") == "a"
+    assert gw.validate_guest_auth("Bearer secret-b-value") == "b"
+    # Rotating a's token retires the old value.
+    gw.issue_slot_token("a", token="secret-a-rotated")
+    assert gw.validate_guest_auth("Bearer secret-a-value") is None
+
+
+def test_gateway_upstream_header_wait_bounded_by_slot_wall_clock() -> None:
+    upstream, thread = _start_mock_upstream()
+    cfg = InferenceGatewayConfig(
+        bind_host="127.0.0.1",
+        bind_port=0,
+        upstream_base_url=f"http://127.0.0.1:{upstream.server_address[1]}",
+        allowed_slot_ids=("hdr-1", "cfg-1"),
+        default_deadline_seconds=0.5,
+        max_deadline_seconds=5.0,
+        upstream_timeout_seconds=0.3,
+        default_token_budget=10_000,
+    )
+    try:
+        with InferenceGatewayServer(cfg, upstream_api_key="host-secret-headers") as gw:
+            # Each header line lands inside the per-recv timeout, but the whole header
+            # block takes 1.5 s. The 0.3 s effective deadline must still cut it off.
+            upstream.header_trickle_lines = 10
+            upstream.header_trickle_interval_seconds = 0.15
+            t0 = time.monotonic()
+            st, body = _post_completion(gw, gw.slot_token("hdr-1"), timeout=4.0)
+            elapsed = time.monotonic() - t0
+            assert st == 504
+            assert b"upstream_timeout" in body
+            assert elapsed < 1.0
+
+            # upstream_timeout_seconds clamps a slot that still has plenty of wall clock.
+            upstream.header_trickle_lines = 0
+            upstream.delay_seconds = 1.2
+            t1 = time.monotonic()
+            st2, body2 = _post_completion(
+                gw,
+                gw.slot_token("cfg-1"),
+                extra_headers={"X-SwarmLab-Deadline-Seconds": "5.0"},
+                timeout=4.0,
+            )
+            assert st2 == 504
+            assert b"upstream_timeout" in body2
+            assert time.monotonic() - t1 < 1.0
+    finally:
+        _stop_mock_upstream(upstream, thread)
+
+
+def test_coordinator_shared_token_cannot_impersonate_node_when_node_tokens_set() -> None:
+    roster = _six_node_roster()
+    node_tokens = {f"node-{idx}": f"per-node-token-{idx}" for idx in range(1, 7)}
+    with pytest.raises(ValueError, match="must differ"):
+        ClusterCoordinatorServer(roster, auth_token="per-node-token-3", node_tokens=node_tokens)
+    with pytest.raises(ValueError, match="unique"):
+        ClusterCoordinatorServer(roster, node_tokens={"node-1": "same", "node-2": "same"})
+
+    with ClusterCoordinatorServer(
+        roster, auth_token="shared-admin-token", node_tokens=node_tokens
+    ) as coord:
+        assert coord.node_tokens_enforced
+        hb = NodeHeartbeatPayload(node=NodeTelemetry(node_id="node-2", status="online"))
+        raw = hb.model_dump_json().encode("utf-8")
+        for auth_headers in (
+            {"Authorization": "Bearer shared-admin-token"},
+            {"X-Cluster-Token": "shared-admin-token"},
+        ):
+            st, body = _http_request(
+                f"{coord.url}/api/heartbeat",
+                method="POST",
+                headers={**auth_headers, "Content-Type": "application/json"},
+                body=raw,
+            )
+            assert st == 403
+            assert b"shared_token_cannot_impersonate_node" in body
+        snap = coord.store.snapshot()
+        assert next(n for n in snap.nodes if n.node_id == "node-2").status == "offline"
+
+        # The node's own token still works; another node's token is still refused.
+        st_ok, _ = _http_request(
+            f"{coord.url}/api/heartbeat",
+            method="POST",
+            headers={
+                "Authorization": "Bearer per-node-token-2",
+                "Content-Type": "application/json",
+            },
+            body=raw,
+        )
+        assert st_ok == 200
+        st_bad, body_bad = _http_request(
+            f"{coord.url}/api/heartbeat",
+            method="POST",
+            headers={
+                "Authorization": "Bearer per-node-token-5",
+                "Content-Type": "application/json",
+            },
+            body=raw,
+        )
+        assert st_bad == 403
+        assert b"node_token_mismatch" in body_bad
+
+        # Shared token stays a valid operator credential; read-only state is unaffected.
+        assert coord.verify_auth_headers(
+            authorization="Bearer shared-admin-token", cluster_token=None
+        )
+        st_state, state_body = _http_request(f"{coord.url}/api/state")
+        assert st_state == 200
+        parsed = ClusterStateSnapshot.model_validate_json(state_body)
+        assert parsed.online_nodes == 1
+
+    # Without node_tokens, the shared token remains the heartbeat credential.
+    with ClusterCoordinatorServer(roster, auth_token="shared-only") as shared_coord:
+        assert not shared_coord.node_tokens_enforced
+        hb1 = NodeHeartbeatPayload(node=NodeTelemetry(node_id="node-1", status="online"))
+        st_shared, _ = _http_request(
+            f"{shared_coord.url}/api/heartbeat",
+            method="POST",
+            headers={"X-Cluster-Token": "shared-only", "Content-Type": "application/json"},
+            body=hb1.model_dump_json().encode("utf-8"),
+        )
+        assert st_shared == 200

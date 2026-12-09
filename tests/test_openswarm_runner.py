@@ -757,3 +757,73 @@ def test_real_kvm_firecracker_microvm_integration(tmp_path: Path) -> None:
     assert receipt.sandbox_kind == SandboxKind.OPENSWARM_FIRECRACKER
     assert receipt.security_acceptance is True
     assert receipt.verdict == Verdict.PASS
+
+
+def test_image_digest_cache_hits_until_file_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from swarmlab.sandbox import openswarm as openswarm_mod
+
+    openswarm_mod.clear_image_digest_cache()
+    calls: list[Path] = []
+    real_uncached = openswarm_mod._sha256_file_uncached
+
+    def _counting(path: Path) -> str:
+        calls.append(path)
+        return real_uncached(path)
+
+    monkeypatch.setattr(openswarm_mod, "_sha256_file_uncached", _counting)
+
+    image = tmp_path / "rootfs.ext4"
+    image.write_bytes(b"rootfs-v1" * 1000)
+    digest_v1 = hashlib.sha256(image.read_bytes()).hexdigest()
+
+    # Repeated attestation of the same on-disk image hashes it exactly once.
+    for _ in range(5):
+        assert openswarm_mod._sha256_file(image) == digest_v1
+    assert len(calls) == 1
+
+    # A symlink to the same file resolves to the same cache entry.
+    link = tmp_path / "rootfs-link.ext4"
+    link.symlink_to(image)
+    assert openswarm_mod._sha256_file(link) == digest_v1
+    assert len(calls) == 1
+
+    # Same size, new content and mtime: invalidated immediately.
+    image.write_bytes(b"rootfs-v2" * 1000)
+    st = image.stat()
+    os.utime(image, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    digest_v2 = hashlib.sha256(image.read_bytes()).hexdigest()
+    assert digest_v2 != digest_v1
+    assert openswarm_mod._sha256_file(image) == digest_v2
+    assert len(calls) == 2
+
+    # Size change with mtime forced back to the old value still invalidates.
+    old_mtime = image.stat().st_mtime_ns
+    image.write_bytes(b"rootfs-v3" * 1001)
+    os.utime(image, ns=(old_mtime, old_mtime))
+    digest_v3 = hashlib.sha256(image.read_bytes()).hexdigest()
+    assert openswarm_mod._sha256_file(image) == digest_v3
+    assert len(calls) == 3
+
+    # Atomic replace (new inode) invalidates even with identical size and mtime.
+    replacement = tmp_path / "rootfs.new"
+    replacement.write_bytes(b"rootfs-v4" * 1001)
+    os.utime(replacement, ns=(old_mtime, old_mtime))
+    os.replace(replacement, image)
+    digest_v4 = hashlib.sha256(image.read_bytes()).hexdigest()
+    assert openswarm_mod._sha256_file(image) == digest_v4
+    assert len(calls) == 4
+
+    # Cache stays bounded.
+    for idx in range(openswarm_mod._DIGEST_CACHE_MAX_ENTRIES + 8):
+        extra = tmp_path / f"img-{idx}"
+        extra.write_bytes(f"img-{idx}".encode())
+        openswarm_mod._sha256_file(extra)
+    assert len(openswarm_mod._DIGEST_CACHE) <= openswarm_mod._DIGEST_CACHE_MAX_ENTRIES
+
+    # Missing files fail loudly rather than returning a stale digest.
+    image.unlink()
+    with pytest.raises(FileNotFoundError):
+        openswarm_mod._sha256_file(image)
+    openswarm_mod.clear_image_digest_cache()
