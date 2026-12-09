@@ -72,6 +72,30 @@
   function problem() { return state.data.problems[state.problemIndex]; }
   function tierView() { return problem().tiers[state.tier]; }
 
+  /* Receipts visible in the active trust tier. Every verdict count, pill,
+   * breakdown, negative KPI, and ledger row derives from this one list so
+   * switching between All Receipts and E4 Verified stays consistent. */
+  function rowsForTier() {
+    var p = problem();
+    if (state.tier === "verified_oracle") {
+      return p.rows.filter(function (r) { return r.security_acceptance === true; });
+    }
+    return p.rows;
+  }
+
+  function tierStats() {
+    var rows = rowsForTier();
+    var negativeSet = state.data.negative_verdicts;
+    var counts = {};
+    state.data.verdicts.forEach(function (v) { counts[v] = 0; });
+    var negative = 0;
+    rows.forEach(function (r) {
+      counts[r.verdict] = (counts[r.verdict] || 0) + 1;
+      if (negativeSet.indexOf(r.verdict) >= 0) { negative += 1; }
+    });
+    return { rows: rows, counts: counts, negative: negative, total: rows.length };
+  }
+
   function setStatus(data) {
     var badge = $("status");
     var v = data.verification || {};
@@ -159,9 +183,10 @@
       "of " + p.tiers.all.passed_attempts + " counted passes",
       "ok"
     ));
-    root.appendChild(kpi("Total attempts", String(t.total_attempts), p.rows.length + " receipts"));
-    var neg = p.negative_results.length;
-    var counts = p.verdict_counts;
+    var stats = tierStats();
+    root.appendChild(kpi("Total attempts", String(t.total_attempts), stats.total + " receipts"));
+    var neg = stats.negative;
+    var counts = stats.counts;
     root.appendChild(kpi(
       "Negative / rejected",
       String(neg),
@@ -346,19 +371,11 @@
     table.appendChild(tbody);
   }
 
-  function rowsForTier() {
-    var p = problem();
-    if (state.tier === "verified_oracle") {
-      return p.rows.filter(function (r) { return r.security_acceptance === true; });
-    }
-    return p.rows;
-  }
-
   function renderVerdicts() {
-    var p = problem();
     var verdicts = state.data.verdicts;
-    var counts = p.verdict_counts;
-    var total = verdicts.reduce(function (acc, v) { return acc + (counts[v] || 0); }, 0);
+    var stats = tierStats();
+    var counts = stats.counts;
+    var total = stats.total;
     var bar = $("verdict-bar");
     clear(bar);
     verdicts.forEach(function (v) {
@@ -372,7 +389,7 @@
     var options = ["all", "negative"].concat(verdicts);
     options.forEach(function (v) {
       var label = v === "all" ? "ALL" : v === "negative" ? "NEGATIVE" : VERDICT_LABEL[v];
-      var n = v === "all" ? total : v === "negative" ? p.negative_results.length : (counts[v] || 0);
+      var n = v === "all" ? total : v === "negative" ? stats.negative : (counts[v] || 0);
       var b = el("button", { type: "button", "class": "pill", "aria-pressed": state.verdictFilter === v ? "true" : "false" }, label);
       b.appendChild(el("span", { "class": "count" }, n));
       b.addEventListener("click", function () { state.verdictFilter = v; renderVerdicts(); renderLedger(); });

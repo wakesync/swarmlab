@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import math
+import os
 import re
 import sys
 from collections.abc import Callable
@@ -27,6 +28,7 @@ from swarmlab.contracts import (
     VerificationReceipt,
     VerifierSpec,
     compute_attempt_id,
+    compute_frontier,
     compute_receipt_id,
 )
 from swarmlab.dashboard import (
@@ -263,7 +265,7 @@ def test_verify_static_bundle(ledger: Path, tmp_path: Path) -> None:
     assert any("unexpected" in p for p in verify_static_bundle(out))
 
     (out / "manifest.json").unlink()
-    assert verify_static_bundle(out) == ["manifest.json: missing"]
+    assert verify_static_bundle(out) == ["manifest.json: missing", "extra.html: unexpected file"]
 
 
 def test_trust_tier_separation(ledger: Path) -> None:
@@ -501,3 +503,355 @@ def test_cli_smoke(ledger: Path, tmp_path: Path, capsys: pytest.CaptureFixture[s
     receipt_file.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
     assert cli.main(["--ledger", str(ledger), "--out", str(tmp_path / "s3")]) == 2
     assert not (tmp_path / "s3").exists()
+
+
+# ---------------------------------------------------------------------------
+# Cross-family review fixes (PR #22): publish safety, bundle confinement,
+# canonical receipt ordering, leak scanner coverage, UI tier consistency.
+# ---------------------------------------------------------------------------
+
+FAKE_USERS_PATH = "/" + "Users" + "/alice/notes.txt"
+FAKE_HOME_DIR = "/" + "home" + "/alice"
+
+
+def _hidden_siblings(parent: Path, name: str) -> list[str]:
+    return sorted(p.name for p in parent.iterdir() if p.name.startswith(f".{name}."))
+
+
+def test_refuses_foreign_dir_with_arbitrary_manifest(ledger: Path, tmp_path: Path) -> None:
+    out = tmp_path / "site"
+    out.mkdir()
+    (out / "manifest.json").write_text('{"name": "someone else"}\n', encoding="utf-8")
+    (out / "important.txt").write_text("keep me", encoding="utf-8")
+    before = _tree(out)
+    with pytest.raises(StaticExportError, match="not a clean swarmlab frontier bundle"):
+        export_static_frontier(ledger, out)
+    assert _tree(out) == before
+    assert _hidden_siblings(tmp_path, "site") == []
+
+    # A valid exporter manifest does not authorize deleting foreign extra files either.
+    clean = tmp_path / "clean"
+    export_static_frontier(ledger, clean)
+    (clean / "notes.txt").write_text("user data", encoding="utf-8")
+    snapshot = _tree(clean)
+    with pytest.raises(StaticExportError, match="unexpected file"):
+        export_static_frontier(ledger, clean)
+    assert _tree(clean) == snapshot
+
+
+def test_empty_output_dir_is_replaced_with_web_modes(ledger: Path, tmp_path: Path) -> None:
+    out = tmp_path / "site"
+    out.mkdir(mode=0o700)
+    export_static_frontier(ledger, out)
+    assert verify_static_bundle(out) == []
+    assert out.stat().st_mode & 0o777 == 0o755
+    assert (out / "data").stat().st_mode & 0o777 == 0o755
+    for rel in ("index.html", "styles.css", "explorer.js", "data/frontier.json", "manifest.json"):
+        assert (out / rel).stat().st_mode & 0o777 == 0o644
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["bundle_kind"] == "swarmlab.frontier_static_explorer"
+
+
+def test_refuses_symlinked_output_or_manifest(ledger: Path, tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    export_static_frontier(ledger, real)
+    good = _tree(real)
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    with pytest.raises(StaticExportError, match="symlink"):
+        export_static_frontier(ledger, link)
+    assert link.is_symlink() and _tree(real) == good
+    assert verify_static_bundle(link) == ["bundle directory is a symlink"]
+
+    elsewhere = tmp_path / "elsewhere.json"
+    elsewhere.write_bytes((real / "manifest.json").read_bytes())
+    (real / "manifest.json").unlink()
+    (real / "manifest.json").symlink_to(elsewhere)
+    with pytest.raises(StaticExportError, match="symlink"):
+        export_static_frontier(ledger, real)
+    assert (real / "manifest.json").is_symlink()
+    problems = verify_static_bundle(real)
+    assert "manifest.json: is a symlink" in problems
+
+
+def test_refuses_ledger_output_overlap(ledger: Path, tmp_path: Path) -> None:
+    receipts_before = _tree(ledger)
+    for out in (ledger, ledger / "site", tmp_path):
+        with pytest.raises(StaticExportError, match="overlap"):
+            export_static_frontier(ledger, out)
+    assert _tree(ledger) == receipts_before
+    assert not (ledger / "site").exists()
+
+
+def test_publish_rename_failure_restores_previous_release(
+    ledger: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "site"
+    export_static_frontier(ledger, out)
+    previous = _tree(out)
+    real_rename = os.rename
+
+    def flaky_rename(src: str | Path, dst: str | Path) -> None:
+        if Path(src).name.startswith(".site.staging."):
+            raise OSError(28, "simulated publish failure")
+        real_rename(src, dst)
+
+    monkeypatch.setattr(os, "rename", flaky_rename)
+    with pytest.raises(StaticExportError, match="failed to publish"):
+        export_static_frontier(ledger, out, title="New Title")
+    monkeypatch.undo()
+    assert _tree(out) == previous
+    assert verify_static_bundle(out) == []
+    assert _hidden_siblings(tmp_path, "site") == []
+
+
+def test_parent_creation_oserror_is_static_export_error(
+    ledger: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x", encoding="utf-8")
+    with pytest.raises(StaticExportError, match="cannot create output parent"):
+        export_static_frontier(ledger, blocker / "site")
+    cli = _load_cli()
+    assert cli.main(["--ledger", str(ledger), "--out", str(blocker / "site")]) == 2
+    assert "export failed" in capsys.readouterr().err
+
+
+def test_verify_rejects_symlink_inside_bundle(ledger: Path, tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    export_static_frontier(ledger, out)
+    secret = tmp_path / "secret.txt"
+    secret.write_text("private", encoding="utf-8")
+    (out / "data" / "peek.txt").symlink_to(secret)
+    assert "data/peek.txt: symlink inside bundle" in verify_static_bundle(out)
+
+    export_static_frontier(tmp_path / "ledger", tmp_path / "out2")
+    css = tmp_path / "out2" / "styles.css"
+    target = tmp_path / "styles-copy.css"
+    target.write_bytes(css.read_bytes())
+    css.unlink()
+    css.symlink_to(target)
+    problems = verify_static_bundle(tmp_path / "out2")
+    assert "styles.css: symlink inside bundle" in problems
+
+
+def test_verify_rejects_manifest_traversal_and_extra_entries(ledger: Path, tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    export_static_frontier(ledger, out)
+    secret = tmp_path / "secret"
+    secret.write_text("do not read", encoding="utf-8")
+    manifest_path = out / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    digest = hashlib.sha256(secret.read_bytes()).hexdigest()
+    manifest["files"]["../secret"] = {"bytes": secret.stat().st_size, "sha256": digest}
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    problems = verify_static_bundle(out)
+    assert "manifest.json: file table does not match the bundle file set" in problems
+
+    del manifest["files"]["../secret"]
+    del manifest["files"]["styles.css"]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert "manifest.json: file table does not match the bundle file set" in verify_static_bundle(
+        out
+    )
+
+    manifest = json.loads(json.dumps(manifest))
+    manifest["files"]["styles.css"] = {"bytes": 1, "sha256": DIGEST}
+    manifest["bundle_kind"] = "something.else"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert "manifest.json: not a swarmlab frontier bundle" in verify_static_bundle(out)
+
+
+def test_verify_handles_missing_dir_and_unreadable_files(ledger: Path, tmp_path: Path) -> None:
+    assert verify_static_bundle(tmp_path / "absent") == ["bundle directory does not exist"]
+    plain = tmp_path / "plain.txt"
+    plain.write_text("x", encoding="utf-8")
+    assert verify_static_bundle(plain) == ["bundle path is not a directory"]
+
+    out = tmp_path / "out"
+    export_static_frontier(ledger, out)
+    (out / "data" / "frontier.json").unlink()
+    assert "data/frontier.json: missing" in verify_static_bundle(out)
+
+    if os.geteuid() == 0:
+        pytest.skip("root ignores file permission bits")
+    export_static_frontier(ledger, out)
+    js = out / "explorer.js"
+    manifest = out / "manifest.json"
+    js.chmod(0)
+    try:
+        assert any(p.startswith("explorer.js: unreadable") for p in verify_static_bundle(out))
+    finally:
+        js.chmod(0o644)
+    manifest.chmod(0)
+    try:
+        assert verify_static_bundle(out) == ["manifest.json: unreadable (PermissionError)"]
+    finally:
+        manifest.chmod(0o644)
+
+
+def _replay_ledger(
+    root: Path,
+) -> tuple[ProblemSpec, Attempt, VerificationReceipt, VerificationReceipt]:
+    store = LedgerStore(root)
+    problem = _problem("replay-order", MetricDirection.MINIMIZE, 100.0)
+    store.save_problem(problem)
+    attempt = _attempt(problem.problem_id, "alice", CLAUDE, 1, "replay order")
+    store.save_attempt(attempt)
+    base = _receipt(attempt, Verdict.PASS, 1, metric=90.0, sandbox=FC, accepted=True)
+
+    def at(stamp: datetime, metric: float) -> VerificationReceipt:
+        draft = base.model_copy(
+            update={"verified_at": stamp, "metric_value": metric, "metrics": {"score": metric}}
+        )
+        return draft.model_copy(update={"receipt_id": compute_receipt_id(draft)})
+
+    exact = at(datetime(2026, 12, 9, 0, 0, 1, tzinfo=UTC), 90.0)
+    fractional = at(datetime(2026, 12, 9, 0, 0, 1, 250000, tzinfo=UTC), 50.0)
+    store.save_receipt(fractional)
+    store.save_receipt(exact)
+    return problem, attempt, exact, fractional
+
+
+def test_plotted_metric_uses_canonical_replay_order(tmp_path: Path) -> None:
+    root = tmp_path / "ledger"
+    problem, attempt, exact, fractional = _replay_ledger(root)
+    # ISO strings misorder these: ".250000Z" sorts before "Z" in the same second.
+    assert _iso_str(fractional) < _iso_str(exact)
+    canonical = compute_frontier(problem, [attempt], [exact, fractional])
+    assert canonical.best_metric == 90.0
+    assert canonical.frontier_history[0].receipt_id == exact.receipt_id
+
+    payload = build_frontier_payload(root)
+    view = _problem_payload(payload, "replay-order")["tiers"]["all"]
+    assert [p["receipt_id"] for p in view["points"]] == [exact.receipt_id]
+    assert view["points"][0]["metric_value"] == canonical.best_metric == view["best_metric"]
+    assert view["frontier_history"][0]["receipt_id"] == exact.receipt_id
+    rows = _problem_payload(payload, "replay-order")["rows"]
+    assert [r["receipt_id"] for r in rows] == [exact.receipt_id, fractional.receipt_id]
+
+
+def _iso_str(receipt: VerificationReceipt) -> str:
+    return receipt.verified_at.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "file:" + "///" + "Users/alice/report.pdf",
+        "FILE:" + "//" + "/etc/passwd",
+        "err:" + FAKE_HOME_DIR + " not found",
+        "(" + FAKE_HOME_DIR + ")",
+        "trace=" + FAKE_USERS_PATH,
+        "C:" + "\\" + "Users" + "\\alice\\key.txt",
+        "cwd:" + "/" + "root",
+        "authorization: bear" + "er abcdefghijklmnop",
+        "BEAR" + "ER\tabcdefghijklmnop",
+        "Bear" + "er\nsecret_tok_123456",
+        "Bear" + "er\\nsecret_tok_123456",
+        "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+    ],
+)
+def test_scan_flags_local_paths_and_auth_variants(text: str) -> None:
+    assert scan_export_for_leaks(text, source="s"), text
+
+
+def test_scan_keeps_remote_urls_and_relative_paths_clean() -> None:
+    clean = [
+        "https://example.invalid" + "/home/" + "alice/x",
+        "http://example.invalid" + "/Users/" + "bob/y",
+        "src/" + "home/alice/m.py",
+        "./" + "root/config",
+        "a bearer of good news",
+        "data:image/png;base64,AAAA",
+    ]
+    for text in clean:
+        assert scan_export_for_leaks(text) == [], text
+
+
+@pytest.mark.parametrize(
+    "secret",
+    [
+        "Bear" + "er\nsecret_tok_123456",
+        "bear" + "er secret_tok_123456",
+        "file:" + "///" + "Users/alice/x",
+        "error:" + FAKE_HOME_DIR + "/x",
+    ],
+)
+def test_payload_values_are_scanned_before_json_escaping(tmp_path: Path, secret: str) -> None:
+    root = tmp_path / "ledger"
+    build_ledger(root, hypothesis_override=f"context {secret} tail")
+    out = tmp_path / "out"
+    with pytest.raises(StaticExportLeakError) as info:
+        export_static_frontier(root, out)
+    assert "data/frontier.json.problems[" in str(info.value)
+    assert secret not in str(info.value)
+    assert not out.exists()
+
+
+def test_display_metadata_is_bounded_but_ids_are_not(tmp_path: Path) -> None:
+    root = tmp_path / "ledger"
+    store = LedgerStore(root)
+    problem = _problem("bounded", MetricDirection.MAXIMIZE, None).model_copy(
+        update={"title": "T" * 5000, "tags": tuple(f"tag{i}" for i in range(300))}
+    )
+    store.save_problem(problem)
+    model = ModelInfo(family="claude", model_name="m" * 5000, inference_mode="api")
+    attempt = _attempt(problem.problem_id, "alice", model, 1, "x")
+    store.save_attempt(attempt)
+    receipt = _receipt(attempt, Verdict.FAIL, 1, failure="f" * 9000)
+    store.save_receipt(receipt)
+    payload = build_frontier_payload(root, title="S" * 5000)
+    p = _problem_payload(payload, "bounded")
+    assert len(payload["title"]) <= 200 and payload["title"].endswith("[truncated]")
+    assert len(p["title"]) <= 200 and p["title"].endswith("[truncated]")
+    assert len(p["tags"]) == 201 and p["tags"][-1] == "... 100 more"
+    row = p["rows"][0]
+    assert len(row["model_name"]) <= 200
+    assert len(row["failure_reason"]) <= 2000
+    assert row["attempt_id"] == attempt.attempt_id
+    assert row["receipt_id"] == receipt.receipt_id
+    assert p["problem_id"] == "bounded"
+
+
+def test_explorer_derives_verdict_stats_from_active_tier() -> None:
+    js = (ROOT / "src" / "swarmlab" / "dashboard" / "static_explorer" / "explorer.js").read_text(
+        encoding="utf-8"
+    )
+
+    def body(name: str) -> str:
+        start = js.index(f"function {name}(")
+        nxt = js.find("\n  function ", start + 1)
+        return js[start : nxt if nxt != -1 else len(js)]
+
+    stats = body("tierStats")
+    assert "rowsForTier()" in stats and "negative_verdicts" in stats
+    for name in ("renderKpis", "renderVerdicts"):
+        assert "tierStats()" in body(name), name
+    assert "rowsForTier()" in body("renderLedger")
+    # Problem-wide counts must not leak into tier-scoped widgets.
+    assert "p.verdict_counts" not in js
+    assert "p.negative_results" not in js
+
+
+def test_cli_verify_only(ledger: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    cli = _load_cli()
+    out = tmp_path / "site"
+    export_static_frontier(ledger, out)
+    before = _tree(out)
+    assert cli.main(["--verify-only", "--out", str(out), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"bundle_verified": True, "problems": []}
+    assert _tree(out) == before
+
+    css = out / "styles.css"
+    tampered = css.read_bytes() + b"/* tampered */"
+    css.write_bytes(tampered)
+    assert cli.main(["--verify-only", "--out", str(out)]) == 2
+    assert "styles.css: sha256 mismatch" in capsys.readouterr().err
+    assert css.read_bytes() == tampered
+    assert cli.main(["--verify-only", "--out", str(tmp_path / "missing")]) == 2
+
+    with pytest.raises(SystemExit) as info:
+        cli.main(["--out", str(out)])
+    assert info.value.code == 2
+    assert css.read_bytes() == tampered

@@ -2,8 +2,8 @@
 """Build the read-only static frontier explorer from a verified ledger directory.
 
 Exit codes:
-    0  success
-    2  ledger integrity, determinism, or bundle verification error
+    0  success (or, with --verify-only, the bundle verified)
+    2  ledger integrity, determinism, publish, or bundle verification error
     3  leak check failure (private path or credential pattern in the output)
 """
 
@@ -28,18 +28,43 @@ EXIT_LEAK = 3
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
-    parser.add_argument("--ledger", required=True, type=Path, help="LedgerStore directory")
+    parser.add_argument("--ledger", type=Path, help="LedgerStore directory (required to build)")
     parser.add_argument("--out", required=True, type=Path, help="output directory (replaced)")
     parser.add_argument("--title", default="SwarmLab Frontier")
     parser.add_argument("--problem", action="append", default=None, help="repeatable filter")
     parser.add_argument("--require-security-acceptance", action="store_true")
     parser.add_argument("--verify", action="store_true", help="re-verify manifest.json")
+    parser.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="only verify an existing bundle at --out; never writes, --ledger not needed",
+    )
     parser.add_argument("--json", action="store_true", help="print a JSON summary")
     return parser
 
 
+def _report(problems: list[str]) -> int:
+    for problem in problems:
+        print(f"bundle verification: {problem}", file=sys.stderr)
+    return EXIT_INTEGRITY if problems else EXIT_OK
+
+
+def _verify_only(out: Path, as_json: bool) -> int:
+    problems = verify_static_bundle(out)
+    if as_json:
+        print(json.dumps({"bundle_verified": not problems, "problems": problems}, sort_keys=True))
+    elif not problems:
+        print("bundle verified")
+    return _report(problems)
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.verify_only:
+        return _verify_only(args.out, args.json)
+    if args.ledger is None:
+        parser.error("--ledger is required unless --verify-only is given")
     try:
         result = export_static_frontier(
             args.ledger,
@@ -57,9 +82,7 @@ def main(argv: list[str] | None = None) -> int:
 
     problems: list[str] = verify_static_bundle(result.output_dir) if args.verify else []
     if problems:
-        for problem in problems:
-            print(f"bundle verification: {problem}", file=sys.stderr)
-        return EXIT_INTEGRITY
+        return _report(problems)
 
     summary = {
         "attempts": result.attempts,
