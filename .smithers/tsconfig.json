@@ -13,6 +13,7 @@
     "types": ["node"]
   },
   "include": [
+    "child-env.ts",
     "WORKSPACE.ts",
     "PACKAGE.ts",
     "gate-runner.ts",

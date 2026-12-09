@@ -6,7 +6,14 @@
  * memoizes deterministic `guard` and `witness` evaluations in `@smthrs/step-cache`
  * (`.flows/step-cache.sqlite`) keyed by:
  *   (problem_id, base_sha, patch_diff_sha256, canonical_verifier_spec,
- *    sandbox_kind, environment_digest, step_argv, step_file_digests)
+ *    sandbox_kind, environment_digest, env_digest, step_argv, step_file_digests)
+ *
+ * Step children run in the same sanitized allowlisted environment as gate
+ * commands (`../child-env.ts`), never the raw `process.env`, and `env_digest`
+ * is the semantic hash of that exact child env.
+ *
+ * `ok` means the loop ran without an infra/protocol failure. `solution_found`
+ * is true only when a witness genuinely passed (`status === "PASSED"`).
  *
  * Stochastic `propose` steps are never cached across `(iteration_index, repair_turn)`
  * invocations, self-reported proposer hashes are never trusted over computed SHA-256
@@ -24,9 +31,15 @@ import * as NodeDatabase from "@smthrs/database/node/NodeDatabase";
 import { CacheStore, Migrations } from "@smthrs/step-cache";
 import { Effect, Layer, Option } from "effect";
 
+import {
+  buildChildEnv,
+  canonicalStringify,
+  sha256Hex,
+  type ChildEnv,
+} from "../child-env.ts";
 import { Workspace } from "../WORKSPACE.ts";
 
-const STEP_CACHE_SCHEMA_VERSION = "swarmlab-research-step-v3";
+const STEP_CACHE_SCHEMA_VERSION = "swarmlab-research-step-v4";
 const DEFAULT_STEP_CMD = "uv run swarmlab step {verb}";
 const DEFAULT_STEP_TIMEOUT_MS = 600_000;
 const DEFAULT_TOTAL_TIMEOUT_MS = 1_800_000;
@@ -92,13 +105,17 @@ interface IterationSummary {
 }
 
 interface WorkflowSummary {
+  /** True when the loop ran to completion without infra/protocol failure. */
   readonly ok: boolean;
+  /** True only when at least one witness genuinely passed (status PASSED). */
+  readonly solution_found: boolean;
   readonly status: WorkflowStatus;
   readonly orchestrator: "smithers";
   readonly problem_id: string;
   readonly base_sha: string;
   readonly sandbox_kind: string;
   readonly environment_digest: string;
+  readonly env_digest: string;
   readonly cache_db: string;
   readonly guard_passed_count: number;
   readonly witness_passed_count: number;
@@ -123,7 +140,14 @@ interface DeterministicStepKey {
   readonly canonical_verifier_spec: string;
   readonly sandbox_kind: string;
   readonly environment_digest: string;
+  readonly env_digest: string;
   readonly step_argv: ReadonlyArray<string>;
+  /**
+   * Digests of argv tokens (or `--flag=path` values) that resolve to regular
+   * files. Records `resolved_path`, so entries are checkout-local. Imported
+   * helper modules and external verifier dependencies are NOT followed and
+   * must be reflected through `environment_digest`.
+   */
   readonly step_file_digests: ReadonlyArray<StepFileDigest>;
 }
 
@@ -134,27 +158,6 @@ interface SpawnOutcome {
   readonly stderr: string;
   readonly timedOut: boolean;
   readonly error?: Error;
-}
-
-function compareCodeUnits(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function canonicalStringify(value: unknown): string {
-  if (value === null || typeof value !== "object") {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalStringify(item)).join(",")}]`;
-  }
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj).sort(compareCodeUnits);
-  const parts = keys.map((key) => `${JSON.stringify(key)}:${canonicalStringify(obj[key])}`);
-  return `{${parts.join(",")}}`;
-}
-
-function sha256Hex(text: string): string {
-  return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
 function roundDuration(startNs: bigint): number {
@@ -363,6 +366,7 @@ async function invokeJsonStep(
   argv: ReadonlyArray<string>,
   payload: Record<string, unknown>,
   timeoutMs: number,
+  env: NodeJS.ProcessEnv,
 ): Promise<StepCommandOutcome> {
   const [exe, ...args] = argv;
   if (!exe) {
@@ -377,10 +381,7 @@ async function invokeJsonStep(
   }
   const proc = await spawnWithProcessGroupTimeout(exe, args, {
     cwd: repoRoot,
-    env: {
-      ...process.env,
-      PYTHONDONTWRITEBYTECODE: "1",
-    },
+    env,
     input: `${JSON.stringify(payload)}\n`,
     timeoutMs,
     maxBufferBytes: MAX_STEP_BUFFER_BYTES,
@@ -530,6 +531,7 @@ function computeDeterministicStepDigest(
   patchDiffSha256: string,
   canonicalVerifierSpec: string,
   stepArgv: ReadonlyArray<string>,
+  envDigest: string,
 ): string {
   const key: DeterministicStepKey = {
     schema: STEP_CACHE_SCHEMA_VERSION,
@@ -540,10 +542,21 @@ function computeDeterministicStepDigest(
     canonical_verifier_spec: canonicalVerifierSpec,
     sandbox_kind: input.sandbox_kind,
     environment_digest: input.environment_digest,
+    env_digest: envDigest,
     step_argv: [...stepArgv],
     step_file_digests: digestStepArgvFiles(repoRoot, stepArgv),
   };
   return sha256Hex(canonicalStringify(key));
+}
+
+/**
+ * Sanitized step child env: the same allowlist as gate-runner.ts. Secrets such
+ * as `*_API_KEY`, `*_TOKEN` or `*_SECRET` are never forwarded. Step commands
+ * that need configuration should read `SWARMLAB_*` (non-credential) variables
+ * or the standard toolchain prefixes listed in `child-env.ts`.
+ */
+function buildStepEnv(): ChildEnv {
+  return buildChildEnv(process.env, { PYTHONDONTWRITEBYTECODE: "1" });
 }
 
 function buildCacheLayer(dbPath: string) {
@@ -580,6 +593,7 @@ async function runWorkflow(input: WorkflowInput): Promise<WorkflowSummary> {
     input.total_timeout_ms ?? input.totalTimeoutMs ?? DEFAULT_TOTAL_TIMEOUT_MS;
   const runDeadlineMs = Date.now() + totalTimeoutMs;
   const cacheLayer = buildCacheLayer(dbPath);
+  const { env: stepEnv, envDigest }: ChildEnv = buildStepEnv();
 
   const computeEffectiveTimeoutMs = (): number | null => {
     const remaining = runDeadlineMs - Date.now();
@@ -651,6 +665,7 @@ async function runWorkflow(input: WorkflowInput): Promise<WorkflowSummary> {
               prior_feedback: priorFeedback,
             },
             proposeBudgetMs,
+            stepEnv,
           ),
         );
         const proposeSummary: StepSummary = {
@@ -747,6 +762,7 @@ async function runWorkflow(input: WorkflowInput): Promise<WorkflowSummary> {
           patchDiffSha256,
           canonicalVerifierSpec,
           guardArgv,
+          envDigest,
         );
         const cachedGuard = yield* store.get(guardDigest);
         let guardSummary: StepSummary;
@@ -807,6 +823,7 @@ async function runWorkflow(input: WorkflowInput): Promise<WorkflowSummary> {
                 propose_output: proposeExec.output,
               },
               guardBudgetMs,
+              stepEnv,
             ),
           );
           if (isTotalDeadlineHit(guardExec.timed_out, guardBudgetMs)) {
@@ -822,6 +839,7 @@ async function runWorkflow(input: WorkflowInput): Promise<WorkflowSummary> {
                 verb: "guard",
                 problem_id: input.problem_id,
                 patch_diff_sha256: patchDiffSha256,
+                env_digest: envDigest,
                 step_argv: guardArgv,
               },
               createdAtMs: Date.now(),
@@ -859,6 +877,7 @@ async function runWorkflow(input: WorkflowInput): Promise<WorkflowSummary> {
             patchDiffSha256,
             canonicalVerifierSpec,
             witnessArgv,
+            envDigest,
           );
           const cachedWitness = yield* store.get(witnessDigest);
 
@@ -905,6 +924,7 @@ async function runWorkflow(input: WorkflowInput): Promise<WorkflowSummary> {
                     guard_output: guardSummary.output,
                   },
                   witnessBudgetMs,
+                  stepEnv,
                 ),
               );
               if (isTotalDeadlineHit(witnessExec.timed_out, witnessBudgetMs)) {
@@ -920,6 +940,7 @@ async function runWorkflow(input: WorkflowInput): Promise<WorkflowSummary> {
                     verb: "witness",
                     problem_id: input.problem_id,
                     patch_diff_sha256: patchDiffSha256,
+                    env_digest: envDigest,
                     step_argv: witnessArgv,
                   },
                   createdAtMs: Date.now(),
@@ -977,6 +998,7 @@ async function runWorkflow(input: WorkflowInput): Promise<WorkflowSummary> {
                   witness_cache_hit: witnessSummary?.cache_hit ?? false,
                 },
                 recordBudgetMs,
+                stepEnv,
               ),
             );
             if (isTotalDeadlineHit(recordExec.timed_out, recordBudgetMs)) {
@@ -1069,14 +1091,21 @@ async function runWorkflow(input: WorkflowInput): Promise<WorkflowSummary> {
       ok = true;
     }
 
+    // `ok` answers "did the loop run cleanly"; `solution_found` answers "did a
+    // witness genuinely pass". GUARD_PASSED_NO_WITNESS_PASS is ok=true but
+    // solution_found=false.
+    const solutionFound = status === "PASSED" && witnessPassedCount > 0;
+
     return {
       ok,
+      solution_found: solutionFound,
       status,
       orchestrator: "smithers" as const,
       problem_id: input.problem_id,
       base_sha: input.base_sha,
       sandbox_kind: input.sandbox_kind,
       environment_digest: input.environment_digest,
+      env_digest: envDigest,
       cache_db: dbPath,
       guard_passed_count: guardPassedCount,
       witness_passed_count: witnessPassedCount,

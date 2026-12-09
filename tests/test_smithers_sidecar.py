@@ -110,6 +110,7 @@ def _create_temp_repo(tmp_path: Path, *, with_smithers: bool = True) -> Path:
             "tsconfig.json",
             "WORKSPACE.ts",
             "PACKAGE.ts",
+            "child-env.ts",
             "gate-runner.ts",
             "workflows/research-loop.ts",
         ):
@@ -1174,3 +1175,287 @@ def test_tree_digest_watched_files_parity_between_python_and_ts(tmp_path: Path) 
         _gates_by_name(rec_ts)["docs"]["before_sha256"]
         == _gates_by_name(rec_py)["docs"]["before_sha256"]
     )
+
+
+_SECRET_ENV = {
+    "SWARMLAB_FAKE_SECRET": "do-not-leak",
+    "OPENAI_API_KEY": "sk-test-do-not-leak",
+    "NODE_AUTH_TOKEN": "npm-token-do-not-leak",
+}
+_ALLOWED_PROBE_ENV = {"SWARMLAB_PROBE_SETTING": "visible"}
+
+
+def _env_probe_script(tmp_path: Path) -> Path:
+    """Script that dumps its own environment as JSON to the path in argv[1]."""
+    probe = tmp_path / "env_probe.py"
+    probe.write_text(
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "Path(sys.argv[1]).write_text(json.dumps(dict(os.environ)), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    return probe
+
+
+def _ts_env_rules() -> dict[str, Any]:
+    """Read the env allowlist constants straight from .smithers/child-env.ts."""
+    module_url = (SIDECAR_DIR / "child-env.ts").as_uri()
+    script = (
+        f"const m = await import({json.dumps(module_url)});\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  keys: m.ALLOWED_ENV_KEYS,\n"
+        "  prefixes: m.ALLOWED_ENV_PREFIXES,\n"
+        "  excluded: m.EXCLUDED_ENV_KEYS,\n"
+        "  sensitive: m.SENSITIVE_ENV_KEY_PATTERN,\n"
+        "  verdicts: Object.fromEntries(\n"
+        "    JSON.parse(process.argv[1]).map((k) => [k, m.isAllowedEnvKey(k)])\n"
+        "  ),\n"
+        "}));\n"
+    )
+    probe_keys = [
+        *_SECRET_ENV,
+        *_ALLOWED_PROBE_ENV,
+        "PATH",
+        "HOME",
+        "PYTHONPATH",
+        "UV_INDEX_URL",
+        "AWS_SECRET_ACCESS_KEY",
+        "GITHUB_TOKEN",
+        "SWARMLAB_FLOWS_DIR",
+        "PYTEST_CURRENT_TEST",
+        "RANDOM_UNLISTED_VAR",
+        "LC_ALL",
+    ]
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", script, json.dumps(probe_keys)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return cast(dict[str, Any], json.loads(proc.stdout))
+
+
+@requires_smithers
+def test_env_allowlist_parity_between_python_fallback_and_ts() -> None:
+    """scripts/gate.py and .smithers/child-env.ts share identical env allowlist rules."""
+    gate_mod = _load_gate_module()
+    ts_rules = _ts_env_rules()
+
+    assert list(gate_mod.ALLOWED_ENV_KEYS) == ts_rules["keys"]
+    assert list(gate_mod.ALLOWED_ENV_PREFIXES) == ts_rules["prefixes"]
+    assert list(gate_mod.EXCLUDED_ENV_KEYS) == ts_rules["excluded"]
+    assert ts_rules["sensitive"] == gate_mod.SENSITIVE_ENV_KEY_PATTERN
+
+    verdicts = cast(dict[str, bool], ts_rules["verdicts"])
+    for key, ts_allowed in verdicts.items():
+        assert gate_mod._is_allowed_env_key(key) is ts_allowed, key
+    for key in _SECRET_ENV:
+        assert verdicts[key] is False
+    assert verdicts["SWARMLAB_PROBE_SETTING"] is True
+    assert verdicts["RANDOM_UNLISTED_VAR"] is False
+
+
+@requires_smithers
+def test_secret_env_stripped_in_smithers_and_python_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A secret env var never reaches gate children under either orchestrator."""
+    repo = _create_temp_repo(tmp_path, with_smithers=True)
+    probe = _env_probe_script(tmp_path)
+
+    # 1. Smithers sidecar path (gate-runner.ts).
+    ts_dump = tmp_path / "ts_env.json"
+    gate_req = {
+        "root": str(repo),
+        "flows_dir": str(tmp_path / "env-leak-flows"),
+        "python_version": "3.12",
+        "timeout_ms": 30_000,
+        "gates": [
+            {"name": "env-probe", "commands": [[sys.executable, "-B", str(probe), str(ts_dump)]]}
+        ],
+    }
+    proc_ts = subprocess.run(
+        ["node", str(repo / ".smithers" / "gate-runner.ts")],
+        cwd=repo,
+        input=json.dumps(gate_req),
+        env={**os.environ, **_SECRET_ENV, **_ALLOWED_PROBE_ENV},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_ts.returncode == 0, proc_ts.stderr
+    ts_env = cast(dict[str, str], json.loads(ts_dump.read_text(encoding="utf-8")))
+
+    # 2. --no-smithers python-fallback path (scripts/gate.py _run_gate).
+    for key, value in {**_SECRET_ENV, **_ALLOWED_PROBE_ENV}.items():
+        monkeypatch.setenv(key, value)
+    py_dump = tmp_path / "py_env.json"
+    gate_mod = _load_gate_module()
+    prev_root = gate_mod.ROOT
+    gate_mod.ROOT = repo
+    try:
+        py_result = gate_mod._run_gate(
+            "env-probe", [[sys.executable, "-B", str(probe), str(py_dump)]], 30.0
+        )
+    finally:
+        gate_mod.ROOT = prev_root
+    assert py_result["verdict"] == "PASSED", py_result
+    py_env = cast(dict[str, str], json.loads(py_dump.read_text(encoding="utf-8")))
+
+    for child_env in (ts_env, py_env):
+        for key in _SECRET_ENV:
+            assert key not in child_env
+        assert "do-not-leak" not in json.dumps(child_env)
+        assert child_env["SWARMLAB_PROBE_SETTING"] == "visible"
+        assert child_env["PYTHONDONTWRITEBYTECODE"] == "1"
+
+    # Both orchestrators forward the same key set (the interpreter may add a few
+    # of its own runtime keys, so compare on keys the parent actually provided).
+    parent_keys = set(os.environ)
+    assert {k for k in ts_env if k in parent_keys} == {k for k in py_env if k in parent_keys}
+
+
+def _research_loop_cmd(flows_dir: Path, step_argv: list[str], problem_id: str) -> list[str]:
+    return [
+        "node",
+        str(SIDECAR_DIR / "workflows" / "research-loop.ts"),
+        "--root",
+        str(REPO_ROOT),
+        "--flows-dir",
+        str(flows_dir),
+        "--problem-id",
+        problem_id,
+        "--base-sha",
+        "cafebabe",
+        "--verifier-spec",
+        '{"suite":"unit"}',
+        "--environment-digest",
+        "env-fixed",
+        "--iterations",
+        "1",
+        "--step-argv-json",
+        json.dumps(step_argv),
+    ]
+
+
+@requires_smithers
+def test_research_loop_sanitized_step_env_and_env_digest_in_key(tmp_path: Path) -> None:
+    """Step children never see secrets, and allowed env changes miss the guard/witness cache."""
+    flows_dir = tmp_path / "rl-env-flows"
+    dump_dir = tmp_path / "dumps"
+    dump_dir.mkdir()
+    runner = tmp_path / "env_step.py"
+    runner.write_text(
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "verb = sys.argv[1]\n"
+        "_ = json.loads(sys.stdin.read())\n"
+        f"Path({str(dump_dir)!r}, verb + '.json').write_text("
+        "json.dumps(dict(os.environ)), encoding='utf-8')\n"
+        "out = {'ok': True}\n"
+        "if verb == 'propose':\n"
+        "    out['patch_diff'] = '+env\\n'\n"
+        "elif verb == 'guard':\n"
+        "    out['allowed'] = True\n"
+        "elif verb == 'witness':\n"
+        "    out['passed'] = True\n"
+        "sys.stdout.write(json.dumps(out) + '\\n')\n",
+        encoding="utf-8",
+    )
+    argv = ["python3", "-B", str(runner), "{verb}"]
+
+    def run(extra: dict[str, str]) -> dict[str, Any]:
+        base_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in _SECRET_ENV and k not in _ALLOWED_PROBE_ENV
+        }
+        proc = subprocess.run(
+            _research_loop_cmd(flows_dir, argv, "prob-env-001"),
+            cwd=REPO_ROOT,
+            env={**base_env, **extra},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        return cast(dict[str, Any], json.loads(proc.stdout))
+
+    first = run({**_SECRET_ENV, **_ALLOWED_PROBE_ENV})
+    for verb in ("propose", "guard", "witness", "record"):
+        child_env = cast(
+            dict[str, str], json.loads((dump_dir / f"{verb}.json").read_text(encoding="utf-8"))
+        )
+        for key in _SECRET_ENV:
+            assert key not in child_env, f"{key} leaked into {verb}"
+        assert child_env["SWARMLAB_PROBE_SETTING"] == "visible"
+    assert isinstance(first["env_digest"], str)
+    assert len(first["env_digest"]) == 64
+
+    # Changing only a secret value does not perturb the env digest: still a hit.
+    rotated = run({**_ALLOWED_PROBE_ENV, "OPENAI_API_KEY": "sk-rotated"})
+    assert rotated["env_digest"] == first["env_digest"]
+    assert rotated["iterations"][0]["guard"]["cache_hit"] is True
+    assert rotated["iterations"][0]["witness"]["cache_hit"] is True
+
+    # Changing an allowed execution-affecting var changes env_digest and misses cache.
+    changed = run({"SWARMLAB_PROBE_SETTING": "different"})
+    assert changed["env_digest"] != first["env_digest"]
+    changed_iter = changed["iterations"][0]
+    assert changed_iter["guard"]["cache_hit"] is False
+    assert changed_iter["witness"]["cache_hit"] is False
+    first_guard_digest = first["iterations"][0]["guard"]["input_digest"]
+    assert changed_iter["guard"]["input_digest"] != first_guard_digest
+
+
+@requires_smithers
+def test_research_loop_solution_found_vs_ok(tmp_path: Path) -> None:
+    """ok means the loop ran cleanly; solution_found is true only on a genuine witness pass."""
+    flows_dir = tmp_path / "solution-flows"
+    runner = tmp_path / "solution_step.py"
+    runner.write_text(
+        "import json, sys\n"
+        "verb, mode = sys.argv[1], sys.argv[2]\n"
+        "_ = json.loads(sys.stdin.read())\n"
+        "out = {'ok': True}\n"
+        "if verb == 'propose':\n"
+        "    out['patch_diff'] = '+' + mode + '\\n'\n"
+        "elif verb == 'guard':\n"
+        "    out['allowed'] = mode != 'reject'\n"
+        "elif verb == 'witness':\n"
+        "    out['passed'] = mode == 'solve'\n"
+        "sys.stdout.write(json.dumps(out) + '\\n')\n",
+        encoding="utf-8",
+    )
+
+    def run(mode: str) -> tuple[int, dict[str, Any]]:
+        proc = subprocess.run(
+            _research_loop_cmd(
+                flows_dir, ["python3", "-B", str(runner), "{verb}", mode], f"prob-{mode}"
+            ),
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return proc.returncode, cast(dict[str, Any], json.loads(proc.stdout))
+
+    rc_solve, solved = run("solve")
+    assert rc_solve == 0
+    assert solved["status"] == "PASSED"
+    assert solved["ok"] is True
+    assert solved["solution_found"] is True
+
+    rc_no_witness, no_witness = run("no-witness")
+    assert rc_no_witness == 0
+    assert no_witness["status"] == "GUARD_PASSED_NO_WITNESS_PASS"
+    assert no_witness["ok"] is True
+    assert no_witness["solution_found"] is False
+
+    rc_reject, rejected = run("reject")
+    assert rc_reject == 1
+    assert rejected["status"] == "NO_PATCH_PASSED_GUARD"
+    assert rejected["ok"] is False
+    assert rejected["solution_found"] is False
