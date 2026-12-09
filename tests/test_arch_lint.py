@@ -49,6 +49,17 @@ def test_repo_architecture_and_public_hygiene() -> None:
         ("harness", "from swarmlab.sandbox import Backend", "swarmlab.sandbox"),
         ("adapters", "import swarmlab.cli", "swarmlab.cli"),
         ("cluster", "import swarmlab.cli", "swarmlab.cli"),
+        ("dashboard", "import swarmlab.cli", "swarmlab.cli"),
+        ("dashboard", "from swarmlab.sandbox import runner", "swarmlab.sandbox"),
+        ("dashboard", "from swarmlab import harness", "swarmlab.harness"),
+        ("dashboard", "import swarmlab.adapters.base", "swarmlab.adapters"),
+        ("dashboard", "from .. import cli", "swarmlab.cli"),
+        ("dashboard", "import subprocess", "subprocess"),
+        ("contracts", "from swarmlab.dashboard import server", "swarmlab.dashboard"),
+        ("sandbox", "import swarmlab.dashboard", "swarmlab.dashboard"),
+        ("harness", "from swarmlab.dashboard.server import ProxySource", "swarmlab.dashboard"),
+        ("adapters", "from ..dashboard import demo", "swarmlab.dashboard"),
+        ("cluster", "from swarmlab.dashboard import DashboardServer", "swarmlab.dashboard"),
     ],
 )
 def test_forbidden_import(tmp_path: Path, layer: str, statement: str, blocked: str) -> None:
@@ -60,7 +71,25 @@ def test_forbidden_import(tmp_path: Path, layer: str, statement: str, blocked: s
 def test_allowed_imports(tmp_path: Path) -> None:
     _write(tmp_path, "src/swarmlab/harness/nested/mod.py", "from ...contracts import Task\n")
     _write(tmp_path, "src/swarmlab/contracts/mod.py", "import http_helpers\n# import http\n")
+    _write(
+        tmp_path,
+        "src/swarmlab/dashboard/server.py",
+        "import urllib.request\nimport http.server\nimport socket\n"
+        "from swarmlab.dashboard.demo import ClusterSimulator\n"
+        "from swarmlab.contracts import MetricDirection\n"
+        "from swarmlab.cluster.config import FrontierUpdate\n",
+    )
     assert check_layer_imports(tmp_path) == []
+
+
+def test_dashboard_layer_registered() -> None:
+    rules = cast(
+        dict[str, tuple[str, ...]],
+        run_path(str(ROOT / "scripts" / "arch_lint.py"))["FORBIDDEN_IMPORTS"],
+    )
+    assert {"swarmlab.cli", "swarmlab.sandbox"} <= set(rules["dashboard"])
+    for layer in ("contracts", "sandbox", "harness", "adapters", "cluster"):
+        assert "swarmlab.dashboard" in rules[layer], layer
 
 
 @pytest.mark.parametrize("call", ["__import__", "importlib.import_module", "os.system", "os.popen"])

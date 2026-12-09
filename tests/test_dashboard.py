@@ -9,7 +9,8 @@ import shutil
 import socket
 import subprocess
 import threading
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import cast
@@ -21,11 +22,18 @@ from swarmlab.dashboard import (
     DashboardServer,
     DemoSource,
     ProxySource,
+    UpstreamError,
     format_sse,
     resolve_static,
 )
 from swarmlab.dashboard.__main__ import build_parser
-from swarmlab.dashboard.server import STATIC_DIR
+from swarmlab.dashboard.server import (
+    CLIENT_SOCKET_TIMEOUT_SECONDS,
+    KEEPALIVE_SECONDS,
+    MAX_SSE_SUBSCRIBERS,
+    PING_FRAME,
+    STATIC_DIR,
+)
 
 JsonObj = dict[str, object]
 
@@ -542,3 +550,344 @@ def test_app_js_syntax_with_node() -> None:
         timeout=30,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+# Hardening follow-ups from the PR #10 post-merge review
+
+UpstreamHandle = Callable[[BaseHTTPRequestHandler, threading.Event], None]
+
+
+class _ScriptedUpstream:
+    """HTTP server whose GET handler is a test-supplied callable; records every path hit."""
+
+    def __init__(self, handle: UpstreamHandle) -> None:
+        self.hits: list[str] = []
+        self.done = threading.Event()
+        upstream = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                upstream.hits.append(self.path)
+                try:
+                    handle(self, upstream.done)
+                except OSError:
+                    return
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def __enter__(self) -> _ScriptedUpstream:
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.done.set()
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+def _sse_headers(handler: BaseHTTPRequestHandler) -> None:
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+    handler.send_header("Connection", "close")
+    handler.end_headers()
+    handler.wfile.flush()
+
+
+def _json_ok(handler: BaseHTTPRequestHandler, done: threading.Event) -> None:
+    body = b"{}"
+    handler.send_response(200)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+def test_proxy_refuses_upstream_redirects(code: int) -> None:
+    with _ScriptedUpstream(_json_ok) as target:
+
+        def redirect(handler: BaseHTTPRequestHandler, done: threading.Event) -> None:
+            handler.send_response(code)
+            handler.send_header("Location", target.url + handler.path)
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+
+        with _ScriptedUpstream(redirect) as upstream:
+            source = ProxySource(upstream.url, timeout_seconds=2.0)
+            with pytest.raises(UpstreamError):
+                source.state_bytes()
+            with pytest.raises(UpstreamError):
+                list(source.event_frames(threading.Event()))
+            with DashboardServer(source, port=0) as server:
+                assert _get(server.server_port, "/api/state")[0] == 502
+                assert _read_sse_frames(server.server_port, 1)[0] == 502
+            assert upstream.hits == ["/api/state", "/api/events"] * 2
+        assert target.hits == []
+
+
+def test_proxy_ignores_environment_proxies(monkeypatch: pytest.MonkeyPatch) -> None:
+    dead = f"http://127.0.0.1:{_free_port()}"
+    with _ScriptedUpstream(_json_ok) as upstream:
+        for var in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy"):
+            monkeypatch.setenv(var, dead)
+        for var in ("no_proxy", "NO_PROXY"):
+            monkeypatch.delenv(var, raising=False)
+        assert ProxySource(upstream.url).state_bytes() == b"{}"
+        assert upstream.hits == ["/api/state"]
+
+
+def test_inbound_socket_timeout_closes_stalled_request() -> None:
+    source = DemoSource(ClusterSimulator(seed=3), auto_tick=False)
+    with DashboardServer(source, port=0, client_socket_timeout_seconds=0.3) as server:
+        with socket.create_connection(("127.0.0.1", server.server_port), timeout=5) as sock:
+            sock.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\n")
+            started = time.monotonic()
+            assert sock.recv(4096) == b""
+            assert time.monotonic() - started < 3.0
+        # The server keeps serving after dropping the stalled client.
+        assert _get(server.server_port, "/healthz")[0] == 200
+
+
+def test_client_socket_timeout_default_and_validation() -> None:
+    source = DemoSource(ClusterSimulator(seed=3), auto_tick=False)
+    with DashboardServer(source, port=0) as server:
+        assert server.client_socket_timeout_seconds == CLIENT_SOCKET_TIMEOUT_SECONDS == 15.0
+        assert server.max_sse_subscribers == MAX_SSE_SUBSCRIBERS
+    with pytest.raises(ValueError):
+        DashboardServer(source, port=0, client_socket_timeout_seconds=0).start()
+    with pytest.raises(ValueError):
+        DashboardServer(source, port=0, max_sse_subscribers=0).start()
+
+
+def _open_sse(port: int) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn.request("GET", "/api/events")
+    resp = conn.getresponse()
+    return conn, resp
+
+
+def test_sse_subscriber_cap_returns_503_and_releases_slot() -> None:
+    source = DemoSource(ClusterSimulator(seed=3), auto_tick=False)
+    with DashboardServer(source, port=0, max_sse_subscribers=1) as server:
+        port = server.server_port
+        conn, resp = _open_sse(port)
+        assert resp.status == 200
+        assert resp.fp.readline().startswith(b"event: state")
+
+        status, headers, body = _get(port, "/api/events")
+        assert status == 503
+        assert headers["content-type"] == "application/json"
+        assert json.loads(body) == {"error": "too_many_subscribers"}
+        # Non-SSE routes are unaffected by the cap.
+        assert _get(port, "/api/state")[0] == 200
+        resp.close()
+        conn.close()
+
+        # The slot frees once the handler notices the closed client on a write.
+        reopened = 0
+        for _ in range(100):
+            source.advance(1.0)
+            again, again_resp = _open_sse(port)
+            reopened = again_resp.status
+            again_resp.close()
+            again.close()
+            if reopened == 200:
+                break
+            time.sleep(0.05)
+        assert reopened == 200
+
+
+def test_proxy_sse_cumulative_frame_bytes_bound() -> None:
+    # Every line is below the limit; only the cumulative frame size exceeds it.
+    def drip(handler: BaseHTTPRequestHandler, done: threading.Event) -> None:
+        _sse_headers(handler)
+        for _ in range(8):
+            handler.wfile.write(b"data: " + b"x" * 13 + b"\n")
+        handler.wfile.flush()
+        done.wait(10)
+
+    with _ScriptedUpstream(drip) as upstream:
+        source = ProxySource(upstream.url, max_sse_frame_bytes=64, stream_idle_timeout_seconds=10)
+        started = time.monotonic()
+        assert list(source.event_frames(threading.Event())) == []
+        assert time.monotonic() - started < 3.0
+
+
+def test_proxy_sse_partial_line_bytes_bound() -> None:
+    def partial(handler: BaseHTTPRequestHandler, done: threading.Event) -> None:
+        _sse_headers(handler)
+        handler.wfile.write(b"event: state\n" + b"data: " + b"x" * 80)
+        handler.wfile.flush()
+        done.wait(10)
+
+    with _ScriptedUpstream(partial) as upstream:
+        source = ProxySource(upstream.url, max_sse_frame_bytes=64, stream_idle_timeout_seconds=10)
+        started = time.monotonic()
+        assert list(source.event_frames(threading.Event())) == []
+        assert time.monotonic() - started < 3.0
+
+
+def test_proxy_sse_frame_within_bound_passes() -> None:
+    def ok(handler: BaseHTTPRequestHandler, done: threading.Event) -> None:
+        _sse_headers(handler)
+        handler.wfile.write(b"event: state\ndata: {}\n\n")
+
+    with _ScriptedUpstream(ok) as upstream:
+        source = ProxySource(upstream.url, max_sse_frame_bytes=64)
+        assert list(source.event_frames(threading.Event())) == [b"event: state\ndata: {}\n\n"]
+
+
+@pytest.mark.parametrize("chunk", [b"data: x\n", b"x"])
+def test_proxy_sse_slow_drip_frame_time_bound(chunk: bytes) -> None:
+    # Bytes keep arriving faster than the idle timeout, but the frame never completes.
+    def drip(handler: BaseHTTPRequestHandler, done: threading.Event) -> None:
+        _sse_headers(handler)
+        handler.wfile.write(b"event: state\n")
+        handler.wfile.flush()
+        while not done.wait(0.05):
+            handler.wfile.write(chunk)
+            handler.wfile.flush()
+
+    with _ScriptedUpstream(drip) as upstream:
+        source = ProxySource(
+            upstream.url, max_sse_frame_seconds=0.5, stream_idle_timeout_seconds=10
+        )
+        started = time.monotonic()
+        assert list(source.event_frames(threading.Event())) == []
+        elapsed = time.monotonic() - started
+        assert 0.4 < elapsed < 3.0
+
+
+def test_proxy_sse_frame_timer_resets_per_frame() -> None:
+    # Several slow frames, each finishing inside the budget, all pass through.
+    def frames(handler: BaseHTTPRequestHandler, done: threading.Event) -> None:
+        _sse_headers(handler)
+        for _ in range(3):
+            handler.wfile.write(b"event: state\n")
+            handler.wfile.flush()
+            time.sleep(0.25)
+            handler.wfile.write(b"data: {}\n\n")
+            handler.wfile.flush()
+
+    with _ScriptedUpstream(frames) as upstream:
+        source = ProxySource(upstream.url, max_sse_frame_seconds=0.6)
+        assert list(source.event_frames(threading.Event())) == [b"event: state\ndata: {}\n\n"] * 3
+
+
+def test_proxy_sse_comment_keepalive_becomes_ping() -> None:
+    def comments(handler: BaseHTTPRequestHandler, done: threading.Event) -> None:
+        _sse_headers(handler)
+        handler.wfile.write(b"event: state\ndata: {}\n\n: keepalive\n\n")
+
+    with _ScriptedUpstream(comments) as upstream:
+        eager = ProxySource(upstream.url, keepalive_seconds=0)
+        assert list(eager.event_frames(threading.Event())) == [
+            b"event: state\ndata: {}\n\n",
+            PING_FRAME,
+        ]
+        throttled = ProxySource(upstream.url, keepalive_seconds=60)
+        assert list(throttled.event_frames(threading.Event())) == [b"event: state\ndata: {}\n\n"]
+    assert PING_FRAME == b"event: ping\ndata: {}\n\n"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://user:secret@coordinator:8080",
+        "http://user@coordinator:8080",
+        "https://:secret@coordinator",
+        "http://coordinator:8080/?token=abc",
+        "http://coordinator:8080?",
+        "http://coordinator:8080/#frag",
+        "http://coordinator:8080#",
+        "http://coordinator:99999",
+        "http://:8080",
+    ],
+)
+def test_proxy_rejects_credentials_query_fragment(url: str) -> None:
+    with pytest.raises(ValueError):
+        ProxySource(url)
+
+
+def test_proxy_accepts_plain_base_url() -> None:
+    assert ProxySource(" https://coordinator.example:8443/base/ ").base_url == (
+        "https://coordinator.example:8443/base"
+    )
+
+
+def test_app_js_frontend_followups() -> None:
+    js = _static_text("app.js")
+    # No literal NaN rendering and no hardcoded minus prefix on deltas.
+    assert "String(num(current.best_metric, NaN))" not in js
+    assert '"-" + p.delta' not in js
+    # Idle streams stay healthy: the client listens for server pings.
+    assert 'addEventListener("ping"' in js
+    stale = re.search(r"const STALE_MS = (\d+);", js)
+    assert stale is not None
+    assert int(stale.group(1)) > 2 * KEEPALIVE_SECONDS * 1000
+
+
+def _node_eval(script: str) -> str:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    proc = subprocess.run(
+        [node, "-e", script],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout
+
+
+def test_app_js_metric_and_delta_formatting_with_node() -> None:
+    # Pull the pure formatting helpers out of app.js and exercise them in node.
+    js = _static_text("app.js")
+    names = ("num", "str", "fmtFixed", "fmtMetric", "fmtSigned", "signedChange")
+    helpers: list[str] = []
+    for name in names:
+        match = re.search(rf"\n  function {name}\(.*?\n  }}\n", js, re.S)
+        assert match is not None, name
+        helpers.append(match.group(0))
+    cases = [
+        "fmtMetric(null)",
+        "fmtMetric('x')",
+        "fmtMetric(NaN)",
+        "fmtMetric(1.25)",
+        "fmtSigned(signedChange(NaN, 0.5, 'minimize'), 3)",
+        "fmtSigned(signedChange(NaN, 0.5, 'maximize'), 3)",
+        "fmtSigned(signedChange(NaN, 0, 'minimize'), 3)",
+        "fmtSigned(signedChange(-0.25, 0.25, ''), 3)",
+        "fmtSigned(signedChange(0.25, 0.25, ''), 3)",
+        "fmtSigned(signedChange(0, 0, ''), 3)",
+        "fmtSigned(signedChange(NaN, 0.5, ''), 3)",
+        "fmtSigned(-0.0001, 3)",
+    ]
+    script = "".join(helpers) + "console.log(JSON.stringify([" + ",".join(cases) + "]));"
+    assert json.loads(_node_eval(script)) == [
+        "-",
+        "-",
+        "-",
+        "1.25",
+        "-0.500",
+        "+0.500",
+        "0.000",
+        "-0.250",
+        "+0.250",
+        "0.000",
+        "-",
+        "0.000",
+    ]
