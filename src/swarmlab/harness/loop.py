@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Literal
 
 from swarmlab.contracts import (
     Attempt,
@@ -49,6 +50,7 @@ class IterationOutcome:
     trajectory: TrajectoryRecord
     promoted: bool
     marginal_delta: float
+    timed_out_phase: Literal["proposal", "verification"] | None = None
 
 
 @dataclass(frozen=True)
@@ -447,6 +449,7 @@ class ResearchLoop:
         *,
         is_duplicate: bool,
         prior_steps: Sequence[ToolStep],
+        timed_out_phase: Literal["proposal", "verification"] | None = None,
     ) -> IterationOutcome:
         promoted, marginal_delta = _frontier_promotion(
             direction=direction,
@@ -473,6 +476,7 @@ class ResearchLoop:
             trajectory=trajectory,
             promoted=promoted,
             marginal_delta=marginal_delta,
+            timed_out_phase=timed_out_phase,
         )
         if self._on_outcome is not None:
             self._on_outcome(outcome)
@@ -490,7 +494,7 @@ class ResearchLoop:
         extra_metadata: dict[str, str] | None,
         prior_steps: Sequence[ToolStep],
         duration_seconds: float,
-        phase: str,
+        phase: Literal["proposal", "verification"],
     ) -> IterationOutcome:
         attempt = self._build_attempt(
             problem,
@@ -509,6 +513,7 @@ class ResearchLoop:
             problem.verifier.direction,
             is_duplicate=True,
             prior_steps=prior_steps,
+            timed_out_phase=phase,
         )
 
     def _record(
@@ -534,6 +539,7 @@ class ResearchLoop:
             parent_attempt_id=parent_attempt_id,
             extra_metadata=extra_metadata,
         )
+        timed_out_phase: Literal["proposal", "verification"] | None = None
         if deadline is None:
             receipt = self._verifier(problem, attempt)
         else:
@@ -544,6 +550,7 @@ class ResearchLoop:
             if not ok or verified is None:
                 elapsed = time.monotonic() - (started_at if started_at is not None else deadline)
                 receipt = _make_timeout_receipt(problem, attempt, elapsed, "verification")
+                timed_out_phase = "verification"
             else:
                 receipt = verified
         return self._finalize_outcome(
@@ -554,6 +561,7 @@ class ResearchLoop:
             problem.verifier.direction,
             is_duplicate=is_duplicate,
             prior_steps=prior_steps,
+            timed_out_phase=timed_out_phase,
         )
 
     def run_repair_episode(
@@ -631,11 +639,7 @@ class ResearchLoop:
 
             if outcome.receipt.verdict is Verdict.PASS:
                 break
-            if (
-                outcome.receipt.verdict is Verdict.TIMEOUT
-                and outcome.receipt.failure_reason is not None
-                and "proposal" in outcome.receipt.failure_reason
-            ):
+            if outcome.timed_out_phase == "proposal":
                 # Do not invoke a potentially stateful adapter again while the
                 # abandoned proposal thread may still be running.
                 break
