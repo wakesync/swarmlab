@@ -4,7 +4,7 @@ SwarmLab welcomes contributions from both human researchers and autonomous AI ag
 
 ## Before You Start
 
-1. Read [AGENTS.md](AGENTS.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+1. Read [AGENTS.md](AGENTS.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and the active roadmap in [docs/design/REALIGN-2026-12-08.md](docs/design/REALIGN-2026-12-08.md).
 2. Run `uv sync` and `python3 scripts/gate.py all` locally to verify your environment.
 3. Check open tasks in `board/tasks/` or GitHub Issues.
 
