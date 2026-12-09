@@ -15,7 +15,7 @@
  * The cache is the SQLite `CacheStore` at `<flows dir>/step-cache.sqlite`.
  */
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
@@ -35,9 +35,91 @@ const WATCHED_DIRS = ["src", "tests", "scripts"] as const;
 const WATCHED_FILES = ["pyproject.toml", "AGENTS.md", "README.md"] as const;
 const FORBIDDEN_ARTIFACTS = new Set(["__pycache__", ".pytest_cache", ".ruff_cache"]);
 
-const CACHE_SCHEMA_VERSION = "swarmlab-gate-cache-v2";
+const CACHE_SCHEMA_VERSION = "swarmlab-gate-cache-v3";
 const MAX_CACHED_STREAM_CHARS = 65_536;
+const MAX_COMMAND_BUFFER_BYTES = 64 * 1024 * 1024;
 const DEFAULT_COMMAND_TIMEOUT_MS = 600_000;
+const KILL_GRACE_MS = 150;
+
+// Sanitized child environment allowlist: only recognized base runtime keys and
+// execution-affecting toolchain prefixes are forwarded to gate commands, and
+// semantic variables from that exact child env are hashed into the cache key.
+const ALLOWED_ENV_KEYS = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "LANG",
+  "TZ",
+  "TERM",
+  "COLORTERM",
+  "NO_COLOR",
+  "FORCE_COLOR",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "VIRTUAL_ENV",
+  "CI",
+  "GITHUB_ACTIONS",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "REQUESTS_CA_BUNDLE",
+  "CURL_CA_BUNDLE",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+  "LD_LIBRARY_PATH",
+  "DYLD_LIBRARY_PATH",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "PATHEXT",
+]);
+
+const ALLOWED_ENV_PREFIXES = [
+  "LC_",
+  "UV_",
+  "PYTHON",
+  "PYTEST_",
+  "RUFF_",
+  "PYRIGHT_",
+  "NODE_",
+  "NPM_",
+  "PNPM_",
+  "PIP_",
+  "CONDA_",
+  "MYPY_",
+  "SWARMLAB_",
+  "XDG_",
+] as const;
+
+// Orchestration-only or outer-pytest metadata variables that must not leak into
+// gate child processes or invalidate cache keys across unrelated invocations.
+const EXCLUDED_ENV_KEYS = new Set([
+  "SWARMLAB_FLOWS_DIR",
+  "SWARMLAB_GATE_TIMEOUT_SECONDS",
+  "PYTEST_CURRENT_TEST",
+  "PYTEST_XDIST_WORKER",
+  "PYTEST_VERSION",
+]);
+
+// Cache-directory and terminal-display keys passed to child commands that do
+// not alter gate pass/fail semantics.
+const NON_SEMANTIC_ENV_KEYS = new Set([
+  "UV_CACHE_DIR",
+  "RUFF_CACHE_DIR",
+  "XDG_CACHE_HOME",
+  "TERM",
+  "COLORTERM",
+  "NO_COLOR",
+  "FORCE_COLOR",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+]);
 
 type GateVerdict = "PASSED" | "FAILED" | "INFRA_FAIL";
 
@@ -196,8 +278,246 @@ function cacheDirectoryFor(repoRoot: string, flowsDir: string): string {
   return Workspace.cache.directory;
 }
 
+interface GateExecutionEnv {
+  readonly env: NodeJS.ProcessEnv;
+  readonly envDigest: string;
+}
+
+interface SpawnOutcome {
+  readonly status: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly timedOut: boolean;
+  readonly error?: Error;
+}
+
+function isAllowedEnvKey(key: string): boolean {
+  if (EXCLUDED_ENV_KEYS.has(key)) {
+    return false;
+  }
+  if (ALLOWED_ENV_KEYS.has(key)) {
+    return true;
+  }
+  return ALLOWED_ENV_PREFIXES.some((prefix) => key.startsWith(prefix));
+}
+
 /**
- * Digests one gate's declared read-set together with the toolchain identity.
+ * Builds the deterministic sanitized child env and hashes all execution-affecting
+ * variables into a canonical SHA-256 digest for the step cache key.
+ */
+function buildGateEnv(repoRoot: string): GateExecutionEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of Object.keys(process.env).sort(compareCodeUnits)) {
+    const value = process.env[key];
+    if (value !== undefined && isAllowedEnvKey(key)) {
+      env[key] = value;
+    }
+  }
+  env.PYTHONDONTWRITEBYTECODE = "1";
+  env.RUFF_CACHE_DIR = path.join(repoRoot, ".build", "ruff");
+  env.UV_CACHE_DIR = process.env.UV_CACHE_DIR || path.join(repoRoot, ".build", "uv");
+
+  const semanticEnv: Record<string, string> = {};
+  for (const key of Object.keys(env).sort(compareCodeUnits)) {
+    const value = env[key];
+    if (value !== undefined && !NON_SEMANTIC_ENV_KEYS.has(key)) {
+      semanticEnv[key] = value;
+    }
+  }
+  return {
+    env,
+    envDigest: sha256Hex(canonicalStringify(semanticEnv)),
+  };
+}
+
+function detectUvVersion(repoRoot: string, env: NodeJS.ProcessEnv): string {
+  const proc = spawnSync("uv", ["--version"], {
+    cwd: repoRoot,
+    env,
+    encoding: "utf8",
+    timeout: 5_000,
+  });
+  if (proc.status === 0 && typeof proc.stdout === "string" && proc.stdout.trim().length > 0) {
+    return proc.stdout.trim();
+  }
+  return "unknown";
+}
+
+function isProcessGroupAlive(pid: number): boolean {
+  if (pid <= 0 || process.platform === "win32") {
+    return false;
+  }
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    return code !== "ESRCH";
+  }
+}
+
+function killProcessGroup(pid: number | undefined, signal: NodeJS.Signals): void {
+  if (pid === undefined || pid <= 0) {
+    return;
+  }
+  if (process.platform !== "win32") {
+    try {
+      process.kill(-pid, signal);
+      return;
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ESRCH") {
+        return;
+      }
+    }
+  }
+  try {
+    process.kill(pid, signal);
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== "ESRCH") {
+      throw err;
+    }
+  }
+}
+
+async function ensureProcessGroupDead(pid: number | undefined): Promise<void> {
+  if (pid === undefined || pid <= 0 || process.platform === "win32") {
+    return;
+  }
+  if (!isProcessGroupAlive(pid)) {
+    return;
+  }
+  killProcessGroup(pid, "SIGKILL");
+  const deadline = Date.now() + 300;
+  while (Date.now() < deadline && isProcessGroupAlive(pid)) {
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 15);
+    });
+  }
+}
+
+/**
+ * Spawns a command in its own POSIX process group so a hard timeout terminates
+ * the entire descendant tree (SIGTERM then SIGKILL to -pid) without orphans.
+ */
+function spawnWithProcessGroupTimeout(
+  exe: string,
+  args: ReadonlyArray<string>,
+  options: {
+    readonly cwd: string;
+    readonly env: NodeJS.ProcessEnv;
+    readonly timeoutMs: number;
+    readonly maxBufferBytes: number;
+  },
+): Promise<SpawnOutcome> {
+  return new Promise((resolve) => {
+    const child = spawn(exe, [...args], {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+    });
+
+    child.stdin?.on("error", () => {
+      // Ignore EPIPE if child exits before reading stdin.
+    });
+    child.stdin?.end();
+
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let timedOut = false;
+    let settled = false;
+    let killTimer: NodeJS.Timeout | undefined;
+    let forceFinishTimer: NodeJS.Timeout | undefined;
+
+    const collect = (chunk: Buffer, chunks: Buffer[], currentBytes: number): number => {
+      if (currentBytes >= options.maxBufferBytes) {
+        return currentBytes;
+      }
+      const remaining = options.maxBufferBytes - currentBytes;
+      if (chunk.length <= remaining) {
+        chunks.push(chunk);
+        return currentBytes + chunk.length;
+      }
+      chunks.push(chunk.subarray(0, remaining));
+      return options.maxBufferBytes;
+    };
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdoutBytes = collect(chunk, stdoutChunks, stdoutBytes);
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderrBytes = collect(chunk, stderrChunks, stderrBytes);
+    });
+
+    const clearAllTimers = (): void => {
+      clearTimeout(deadlineTimer);
+      if (killTimer !== undefined) {
+        clearTimeout(killTimer);
+      }
+      if (forceFinishTimer !== undefined) {
+        clearTimeout(forceFinishTimer);
+      }
+    };
+
+    const finish = (
+      status: number | null,
+      signal: NodeJS.Signals | null,
+      error?: Error,
+    ): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearAllTimers();
+      const finalize = (): void => {
+        resolve({
+          status,
+          signal,
+          stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+          stderr: Buffer.concat(stderrChunks).toString("utf8"),
+          timedOut,
+          ...(error ? { error } : {}),
+        });
+      };
+      if (timedOut) {
+        void ensureProcessGroupDead(child.pid).finally(finalize);
+      } else {
+        finalize();
+      }
+    };
+
+    const deadlineTimer = setTimeout(() => {
+      timedOut = true;
+      killProcessGroup(child.pid, "SIGTERM");
+      killTimer = setTimeout(() => {
+        killProcessGroup(child.pid, "SIGKILL");
+      }, KILL_GRACE_MS);
+      forceFinishTimer = setTimeout(() => {
+        killProcessGroup(child.pid, "SIGKILL");
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish(null, "SIGKILL");
+      }, KILL_GRACE_MS + 500);
+    }, Math.max(1, options.timeoutMs));
+
+    child.on("error", (err: Error) => {
+      finish(null, null, err);
+    });
+
+    child.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
+      finish(code, signal);
+    });
+  });
+}
+
+/**
+ * Digests one gate's declared read-set together with the toolchain identity
+ * and sanitized execution environment.
  *
  * A gate with no declaration in `PACKAGE.ts` has no read-set, so it is reported
  * as undeclared and the caller never serves or stores a cached result for it.
@@ -208,6 +528,8 @@ async function computeInputDigest(
   cacheDirectory: string,
   gate: GateRequest,
   pythonVersion: string,
+  uvVersion: string,
+  envDigest: string,
 ): Promise<ReadSetDigest> {
   if (!isGateName(gate.name)) {
     const undeclared = { schema: CACHE_SCHEMA_VERSION, gate: gate.name, read_set: null };
@@ -248,6 +570,9 @@ async function computeInputDigest(
     schema: CACHE_SCHEMA_VERSION,
     gate: gate.name,
     python_version: pythonVersion,
+    uv_version: uvVersion,
+    node_version: process.version,
+    env_digest: envDigest,
     uv_lock_sha256: uvLock ?? null,
     commands: gate.commands,
     files: files.map((entry) => ({ path: entry.path, digest: entry.digest ?? null })),
@@ -289,18 +614,12 @@ function parseCachedCommands(raw: unknown, gateName: string): CommandResult[] | 
   return commands;
 }
 
-function runCommands(
+async function runCommands(
   repoRoot: string,
   commands: ReadonlyArray<ReadonlyArray<string>>,
   timeoutMs: number,
-): { verdict: GateVerdict; error?: string; results: CommandResult[] } {
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    PYTHONDONTWRITEBYTECODE: "1",
-    RUFF_CACHE_DIR: path.join(repoRoot, ".build", "ruff"),
-    UV_CACHE_DIR: process.env.UV_CACHE_DIR ?? path.join(repoRoot, ".build", "uv"),
-  };
-
+  env: NodeJS.ProcessEnv,
+): Promise<{ verdict: GateVerdict; error?: string; results: CommandResult[] }> {
   if (commands.length === 0) {
     return {
       verdict: "INFRA_FAIL",
@@ -317,25 +636,38 @@ function runCommands(
       results.push({ cmd, returncode: 1, stdout: "", stderr: "Empty command in gate request" });
       return { verdict: "INFRA_FAIL", error: "Empty command in gate request", results };
     }
-    const remainingMs = Math.max(1, deadlineMs - Date.now());
-    const proc = spawnSync(exe, args, {
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      results.push({
+        cmd,
+        returncode: 124,
+        timed_out: true,
+        stdout: "",
+        stderr: `Gate exceeded hard wall-clock deadline (${timeoutMs}ms)`,
+      });
+      return {
+        verdict: "INFRA_FAIL",
+        error: `Gate exceeded hard wall-clock deadline (${timeoutMs}ms)`,
+        results,
+      };
+    }
+    const proc = await spawnWithProcessGroupTimeout(exe, args, {
       cwd: repoRoot,
       env,
-      encoding: "utf8",
-      maxBuffer: 64 * 1024 * 1024,
-      timeout: remainingMs,
-      killSignal: "SIGKILL",
+      timeoutMs: remainingMs,
+      maxBufferBytes: MAX_COMMAND_BUFFER_BYTES,
     });
-    const errCode = (proc.error as NodeJS.ErrnoException | undefined)?.code;
-    const timedOut = errCode === "ETIMEDOUT" || Date.now() >= deadlineMs;
+    const timedOut = proc.timedOut;
     const spawnFailed = proc.error !== undefined || proc.status === null;
-    const returncode = proc.status ?? (timedOut ? 124 : 1);
-    const stderr = proc.error ? `${proc.stderr ?? ""}\n${proc.error.message}` : (proc.stderr ?? "");
+    const returncode = proc.status ?? (timedOut ? 124 : proc.error ? 127 : 1);
+    const stderr = proc.error
+      ? `${proc.stderr}${proc.stderr ? "\n" : ""}${proc.error.message}`
+      : proc.stderr;
     results.push({
       cmd,
       returncode,
       ...(timedOut ? { timed_out: true } : {}),
-      stdout: proc.stdout ?? "",
+      stdout: proc.stdout,
       stderr,
     });
     if (timedOut) {
@@ -348,7 +680,9 @@ function runCommands(
     if (spawnFailed) {
       return {
         verdict: "INFRA_FAIL",
-        error: proc.error ? proc.error.message : `Command terminated by signal ${proc.signal ?? "unknown"}`,
+        error: proc.error
+          ? proc.error.message
+          : `Command terminated by signal ${proc.signal ?? "unknown"}`,
         results,
       };
     }
@@ -374,6 +708,8 @@ async function runGates(request: RunnerRequest): Promise<RunnerResponse> {
   const flowsDir = path.resolve(request.flows_dir);
   const cacheDirectory = cacheDirectoryFor(repoRoot, flowsDir);
   mkdirSync(flowsDir, { recursive: true });
+  const { env: gateEnv, envDigest } = buildGateEnv(repoRoot);
+  const uvVersion = detectUvVersion(repoRoot, gateEnv);
   const runId = `gate-${randomUUID()}`;
 
   const program = Effect.gen(function* () {
@@ -386,7 +722,15 @@ async function runGates(request: RunnerRequest): Promise<RunnerResponse> {
       const startNs = process.hrtime.bigint();
       const before = computeTreeDigest(repoRoot);
       const input = yield* Effect.promise(() =>
-        computeInputDigest(repoRoot, packageDir, cacheDirectory, gate, request.python_version),
+        computeInputDigest(
+          repoRoot,
+          packageDir,
+          cacheDirectory,
+          gate,
+          request.python_version,
+          uvVersion,
+          envDigest,
+        ),
       );
       const base = {
         gate: gate.name,
@@ -437,7 +781,9 @@ async function runGates(request: RunnerRequest): Promise<RunnerResponse> {
 
       const gateTimeoutMs =
         gate.timeout_ms ?? request.timeout_ms ?? DEFAULT_COMMAND_TIMEOUT_MS;
-      const executed = runCommands(repoRoot, gate.commands, gateTimeoutMs);
+      const executed = yield* Effect.promise(() =>
+        runCommands(repoRoot, gate.commands, gateTimeoutMs, gateEnv),
+      );
       const after = computeTreeDigest(repoRoot);
       const treeClean = before.sha256 === after.sha256 && after.violations.length === 0;
       const verdict: GateVerdict =
@@ -469,6 +815,9 @@ async function runGates(request: RunnerRequest): Promise<RunnerResponse> {
               schema: CACHE_SCHEMA_VERSION,
               gate: gate.name,
               python_version: request.python_version,
+              uv_version: uvVersion,
+              node_version: process.version,
+              env_digest: envDigest,
               read_set_file_count: input.fileCount,
             },
             createdAtMs: Date.now(),

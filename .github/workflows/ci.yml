@@ -26,7 +26,21 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: .smithers/pnpm-lock.yaml
       - run: uv sync --locked
+      - name: Install Smithers sidecar dependencies
+        working-directory: .smithers
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck Smithers sidecar
+        working-directory: .smithers
+        run: pnpm run typecheck
       - run: python3 -B scripts/gate.py all
       - uses: actions/upload-artifact@v4
         if: always()

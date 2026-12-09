@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import importlib.util
 import json
 import os
 import shutil
+import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SIDECAR_DIR = REPO_ROOT / ".smithers"
@@ -123,6 +129,7 @@ def _run_gate_cli(
     args: list[str],
     *,
     flows_dir: Path | None = None,
+    extra_env: dict[str, str | None] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, Any]]:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -131,6 +138,12 @@ def _run_gate_cli(
         env["SWARMLAB_FLOWS_DIR"] = str(flows_dir)
     else:
         env.pop("SWARMLAB_FLOWS_DIR", None)
+    if extra_env is not None:
+        for key, value in extra_env.items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = value
 
     proc = subprocess.run(
         ["python3", "-B", "scripts/gate.py", *args],
@@ -413,16 +426,26 @@ def test_research_loop_caches_guard_and_witness_never_propose(tmp_path: Path) ->
     assert final_counts == {"propose": 4, "guard": 2, "witness": 2, "record": 4}
 
 
+def _load_gate_module() -> Any:
+    """Import scripts/gate.py without emitting scripts/__pycache__ bytecode."""
+    prev = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "swarmlab_gate", REPO_ROOT / "scripts" / "gate.py"
+        )
+        assert spec is not None and spec.loader is not None
+        gate_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gate_mod)
+        return gate_mod
+    finally:
+        sys.dont_write_bytecode = prev
+
+
 def test_gate_fail_closed_expected_targets_and_verdicts() -> None:
     """Missing, duplicate, empty, or malformed targets must resolve to INFRA_FAIL."""
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location(
-        "swarmlab_gate", REPO_ROOT / "scripts" / "gate.py"
-    )
-    assert spec is not None and spec.loader is not None
-    gate_mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(gate_mod)
+    gate_mod = _load_gate_module()
+    assert not (REPO_ROOT / "scripts" / "__pycache__").exists()
 
     # Empty expected_targets always fails closed.
     ok_empty, _ = gate_mod._evaluate_expected_targets([], [])
@@ -562,3 +585,592 @@ def test_research_loop_fail_closed_missing_booleans_and_hard_timeout(tmp_path: P
         assert witness_step["cache_hit"] is False
     # Witness was invoked twice (never cached on INFRA_FAIL timeout).
     assert len(hang_calls.read_text(encoding="utf-8").splitlines()) == 2
+
+
+@requires_smithers
+def test_research_loop_rejects_lying_proposer_hash(tmp_path: Path) -> None:
+    """A lying proposer claiming a cached patch hash cannot obtain cached guard/witness passes."""
+    flows_dir = tmp_path / "lying-flows"
+    log_path = tmp_path / "lying-calls.jsonl"
+    workflow_script = SIDECAR_DIR / "workflows" / "research-loop.ts"
+
+    good_diff = "diff --git a/a.py b/a.py\n+SAFE = True\n"
+    good_hash = hashlib.sha256(good_diff.encode("utf-8")).hexdigest()
+
+    runner = tmp_path / "proposer_step.py"
+    runner.write_text(
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "verb = sys.argv[1]\n"
+        "mode = sys.argv[2]\n"
+        "payload = json.loads(sys.stdin.read())\n"
+        f"with Path({str(log_path)!r}).open('a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps({'verb': verb, 'mode': mode}) + '\\n')\n"
+        "if verb == 'propose':\n"
+        "    if mode == 'honest':\n"
+        f"        out = {{'ok': True, 'patch_diff': {good_diff!r}, 'patch_diff_sha256': {good_hash!r}}}\n"
+        "    elif mode == 'lying':\n"
+        f"        out = {{'ok': True, 'patch_diff': 'diff --git a/a.py b/a.py\\n+EVIL = True\\n', 'patch_diff_sha256': {good_hash!r}}}\n"
+        "    elif mode == 'missing_diff':\n"
+        f"        out = {{'ok': True, 'patch_diff_sha256': {good_hash!r}}}\n"
+        "    else:\n"
+        "        raise SystemExit(2)\n"
+        "elif verb == 'guard':\n"
+        "    out = {'ok': True, 'allowed': True}\n"
+        "elif verb == 'witness':\n"
+        "    out = {'ok': True, 'passed': True}\n"
+        "elif verb == 'record':\n"
+        "    out = {'ok': True}\n"
+        "else:\n"
+        "    raise SystemExit(2)\n"
+        "sys.stdout.write(json.dumps(out) + '\\n')\n",
+        encoding="utf-8",
+    )
+
+    def run_mode(mode: str) -> tuple[subprocess.CompletedProcess[str], dict[str, Any]]:
+        proc = subprocess.run(
+            [
+                "node",
+                str(workflow_script),
+                "--root",
+                str(REPO_ROOT),
+                "--flows-dir",
+                str(flows_dir),
+                "--problem-id",
+                "prob-lying-001",
+                "--base-sha",
+                "deadbeef",
+                "--verifier-spec",
+                '{"suite":"unit"}',
+                "--iterations",
+                "1",
+                "--step-argv-json",
+                json.dumps(["python3", "-B", str(runner), "{verb}", mode]),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return proc, cast(dict[str, Any], json.loads(proc.stdout))
+
+    # 1. Warm the guard and witness cache with an honest patch.
+    proc_honest, summary_honest = run_mode("honest")
+    assert proc_honest.returncode == 0, proc_honest.stderr
+    assert summary_honest["ok"] is True
+    assert summary_honest["iterations"][0]["patch_diff_sha256"] == good_hash
+
+    # 2. Lying proposer supplies a different diff with the cached good hash: must fail closed.
+    proc_lying, summary_lying = run_mode("lying")
+    assert proc_lying.returncode == 1
+    assert summary_lying["ok"] is False
+    assert summary_lying["status"] == "INFRA_FAIL"
+    lying_iter = summary_lying["iterations"][0]
+    assert lying_iter["propose"]["verdict"] == "INFRA_FAIL"
+    assert lying_iter["guard"] is None
+    assert lying_iter["witness"] is None
+
+    # 3. Missing patch_diff with a self-reported hash also fails closed.
+    proc_missing, summary_missing = run_mode("missing_diff")
+    assert proc_missing.returncode == 1
+    assert summary_missing["ok"] is False
+    assert summary_missing["status"] == "INFRA_FAIL"
+    missing_iter = summary_missing["iterations"][0]
+    assert missing_iter["propose"]["verdict"] == "INFRA_FAIL"
+    assert missing_iter["guard"] is None
+    assert missing_iter["witness"] is None
+
+    calls = [
+        cast(dict[str, Any], json.loads(line))
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [c["verb"] for c in calls if c["mode"] == "lying"] == ["propose"]
+    assert [c["verb"] for c in calls if c["mode"] == "missing_diff"] == ["propose"]
+
+
+@requires_smithers
+def test_gate_cache_key_includes_execution_env(tmp_path: Path) -> None:
+    """UV_PYTHON change misses cache and PYTEST_ADDOPTS=-k smoke cannot poison full test key."""
+    repo = _create_temp_repo(tmp_path, with_smithers=True)
+    flows_dir = tmp_path / "env-flows"
+
+    # 1. Warm lint gate, verify warm hit, then change UV_PYTHON to an invalid interpreter.
+    proc_warm1, rec_warm1 = _run_gate_cli(
+        repo, ["lint"], flows_dir=flows_dir, extra_env={"UV_PYTHON": None}
+    )
+    assert proc_warm1.returncode == 0, proc_warm1.stderr
+    assert _gates_by_name(rec_warm1)["lint"]["cache_hit"] is False
+
+    proc_warm2, rec_warm2 = _run_gate_cli(
+        repo, ["lint"], flows_dir=flows_dir, extra_env={"UV_PYTHON": None}
+    )
+    assert proc_warm2.returncode == 0, proc_warm2.stderr
+    assert _gates_by_name(rec_warm2)["lint"]["cache_hit"] is True
+
+    proc_bad_py, rec_bad_py = _run_gate_cli(
+        repo, ["lint"], flows_dir=flows_dir, extra_env={"UV_PYTHON": "3.99"}
+    )
+    assert proc_bad_py.returncode == 1
+    assert rec_bad_py["ok"] is False
+    bad_lint = _gates_by_name(rec_bad_py)["lint"]
+    assert bad_lint["ok"] is False
+    assert bad_lint["cache_hit"] is False
+    assert bad_lint["input_digest"] != _gates_by_name(rec_warm1)["lint"]["input_digest"]
+
+    # 2. Add a passing smoke test and a failing full-only test:
+    #    PYTEST_ADDOPTS=-k smoke must NOT poison the unfiltered `test` gate key.
+    (repo / "tests" / "test_suite.py").write_text(
+        '"""Test env-scoped pytest selection cannot poison full test gate."""\n\n\n'
+        "def test_smoke() -> None:\n"
+        "    assert True\n\n\n"
+        "def test_full_only() -> None:\n"
+        "    assert False\n",
+        encoding="utf-8",
+    )
+
+    proc_smoke1, rec_smoke1 = _run_gate_cli(
+        repo,
+        ["test"],
+        flows_dir=flows_dir,
+        extra_env={"UV_PYTHON": None, "PYTEST_ADDOPTS": "-k smoke"},
+    )
+    assert proc_smoke1.returncode == 0, (
+        f"stdout:\n{proc_smoke1.stdout}\nstderr:\n{proc_smoke1.stderr}"
+    )
+    smoke_gate1 = _gates_by_name(rec_smoke1)["test"]
+    assert smoke_gate1["ok"] is True
+    assert smoke_gate1["cache_hit"] is False
+
+    proc_smoke2, rec_smoke2 = _run_gate_cli(
+        repo,
+        ["test"],
+        flows_dir=flows_dir,
+        extra_env={"UV_PYTHON": None, "PYTEST_ADDOPTS": "-k smoke"},
+    )
+    assert proc_smoke2.returncode == 0
+    assert _gates_by_name(rec_smoke2)["test"]["cache_hit"] is True
+
+    # Full test gate without PYTEST_ADDOPTS must miss cache and fail on test_full_only.
+    proc_full, rec_full = _run_gate_cli(
+        repo,
+        ["test"],
+        flows_dir=flows_dir,
+        extra_env={"UV_PYTHON": None, "PYTEST_ADDOPTS": None},
+    )
+    assert proc_full.returncode == 1
+    assert rec_full["ok"] is False
+    full_gate = _gates_by_name(rec_full)["test"]
+    assert full_gate["ok"] is False
+    assert full_gate["cache_hit"] is False
+    assert full_gate["input_digest"] != smoke_gate1["input_digest"]
+
+
+def _wait_process_dead(pid: int, timeout_seconds: float = 1.5) -> bool:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def _force_kill_if_alive(pid: int) -> None:
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, sigkill)
+
+
+@requires_smithers
+def test_timeout_kills_process_group_no_orphans_ts_and_python(tmp_path: Path) -> None:
+    """Hard timeouts in gate-runner.ts, research-loop.ts, and gate.py kill grandchild sleepers."""
+    repo = _create_temp_repo(tmp_path, with_smithers=True)
+    spawner = tmp_path / "spawn_grandchild.py"
+    spawner.write_text(
+        "import signal, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "pid_file = Path(sys.argv[1])\n"
+        "grandchild = subprocess.Popen(\n"
+        "    [sys.executable, '-c',\n"
+        "     'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'],\n"
+        "    stdout=subprocess.DEVNULL,\n"
+        "    stderr=subprocess.DEVNULL,\n"
+        ")\n"
+        "pid_file.write_text(str(grandchild.pid), encoding='utf-8')\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+
+    # 1. TS gate-runner.ts process-group kill on timeout.
+    ts_pid_file = tmp_path / "ts_grandchild.pid"
+    gate_req = {
+        "root": str(repo),
+        "flows_dir": str(tmp_path / "pg-flows"),
+        "python_version": "3.12",
+        "timeout_ms": 400,
+        "gates": [
+            {
+                "name": "timeout-pg-test",
+                "commands": [[sys.executable, "-B", str(spawner), str(ts_pid_file)]],
+            }
+        ],
+    }
+    proc_ts = subprocess.run(
+        ["node", str(repo / ".smithers" / "gate-runner.ts")],
+        cwd=repo,
+        input=json.dumps(gate_req),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_ts.returncode == 1, proc_ts.stderr
+    resp_ts = cast(dict[str, Any], json.loads(proc_ts.stdout))
+    assert resp_ts["ok"] is False
+    assert resp_ts["gates"][0]["verdict"] == "INFRA_FAIL"
+    assert resp_ts["gates"][0]["commands"][0]["timed_out"] is True
+    assert ts_pid_file.is_file(), "Grandchild spawner did not record PID before timeout"
+    ts_grandchild_pid = int(ts_pid_file.read_text(encoding="utf-8").strip())
+    try:
+        assert _wait_process_dead(ts_grandchild_pid), (
+            f"TS gate-runner left orphan grandchild pid={ts_grandchild_pid}"
+        )
+    finally:
+        _force_kill_if_alive(ts_grandchild_pid)
+
+    # 2. TS research-loop.ts process-group kill on step timeout.
+    rl_pid_file = tmp_path / "rl_grandchild.pid"
+    rl_step = tmp_path / "rl_spawn_step.py"
+    rl_step.write_text(
+        "import json, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "verb = sys.argv[1]\n"
+        "_ = json.loads(sys.stdin.read())\n"
+        "if verb == 'propose':\n"
+        "    sys.stdout.write(json.dumps({'ok': True, 'patch_diff': '+pg\\n'}) + '\\n')\n"
+        "elif verb == 'guard':\n"
+        "    sys.stdout.write(json.dumps({'ok': True, 'allowed': True}) + '\\n')\n"
+        "elif verb == 'witness':\n"
+        "    gc = subprocess.Popen(\n"
+        "        [sys.executable, '-c',\n"
+        "         'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'],\n"
+        "        stdout=subprocess.DEVNULL,\n"
+        "        stderr=subprocess.DEVNULL,\n"
+        "    )\n"
+        f"    Path({str(rl_pid_file)!r}).write_text(str(gc.pid), encoding='utf-8')\n"
+        "    time.sleep(30)\n"
+        "elif verb == 'record':\n"
+        "    sys.stdout.write(json.dumps({'ok': True}) + '\\n')\n",
+        encoding="utf-8",
+    )
+    proc_rl = subprocess.run(
+        [
+            "node",
+            str(SIDECAR_DIR / "workflows" / "research-loop.ts"),
+            "--root",
+            str(repo),
+            "--flows-dir",
+            str(tmp_path / "rl-pg-flows"),
+            "--problem-id",
+            "prob-pg-001",
+            "--base-sha",
+            "abcd",
+            "--verifier-spec",
+            "{}",
+            "--iterations",
+            "1",
+            "--step-timeout-ms",
+            "400",
+            "--step-argv-json",
+            json.dumps([sys.executable, "-B", str(rl_step), "{verb}"]),
+        ],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_rl.returncode == 1
+    summary_rl = cast(dict[str, Any], json.loads(proc_rl.stdout))
+    assert summary_rl["ok"] is False
+    assert summary_rl["iterations"][0]["witness"]["verdict"] == "INFRA_FAIL"
+    assert rl_pid_file.is_file(), "research-loop witness did not record grandchild PID"
+    rl_grandchild_pid = int(rl_pid_file.read_text(encoding="utf-8").strip())
+    try:
+        assert _wait_process_dead(rl_grandchild_pid), (
+            f"research-loop left orphan grandchild pid={rl_grandchild_pid}"
+        )
+    finally:
+        _force_kill_if_alive(rl_grandchild_pid)
+
+    # 3. Python scripts/gate.py _run_gate process-group kill on timeout.
+    py_pid_file = tmp_path / "py_grandchild.pid"
+    gate_mod = _load_gate_module()
+    prev_root = gate_mod.ROOT
+    gate_mod.ROOT = repo
+    try:
+        py_result = gate_mod._run_gate(
+            "timeout-py-test",
+            [[sys.executable, "-B", str(spawner), str(py_pid_file)]],
+            0.4,
+        )
+    finally:
+        gate_mod.ROOT = prev_root
+    assert py_result["verdict"] == "INFRA_FAIL"
+    assert py_result["ok"] is False
+    assert py_result["commands"][0]["timed_out"] is True
+    assert py_pid_file.is_file(), "Python gate spawner did not record grandchild PID"
+    py_grandchild_pid = int(py_pid_file.read_text(encoding="utf-8").strip())
+    try:
+        assert _wait_process_dead(py_grandchild_pid), (
+            f"Python gate.py left orphan grandchild pid={py_grandchild_pid}"
+        )
+    finally:
+        _force_kill_if_alive(py_grandchild_pid)
+
+
+@requires_smithers
+def test_research_loop_cache_invalidates_on_verifier_command_or_script_change(
+    tmp_path: Path,
+) -> None:
+    """Changing the verifier command/args or editing a local verifier script misses cache."""
+    flows_dir = tmp_path / "verifier-flows"
+    workflow_script = SIDECAR_DIR / "workflows" / "research-loop.ts"
+    verifier_v1 = tmp_path / "verifier_v1.py"
+    verifier_v2 = tmp_path / "verifier_v2.py"
+
+    script_template = (
+        "import json, sys\n"
+        "verb = sys.argv[1]\n"
+        "_ = json.loads(sys.stdin.read())\n"
+        "# marker: {marker}\n"
+        "if verb == 'propose':\n"
+        "    out = {{'ok': True, 'patch_diff': '+v = 1\\n'}}\n"
+        "elif verb == 'guard':\n"
+        "    out = {{'ok': True, 'allowed': True, 'marker': {marker!r}}}\n"
+        "elif verb == 'witness':\n"
+        "    out = {{'ok': True, 'passed': True, 'marker': {marker!r}}}\n"
+        "elif verb == 'record':\n"
+        "    out = {{'ok': True}}\n"
+        "else:\n"
+        "    raise SystemExit(2)\n"
+        "sys.stdout.write(json.dumps(out) + '\\n')\n"
+    )
+    verifier_v1.write_text(script_template.format(marker="v1"), encoding="utf-8")
+    verifier_v2.write_text(script_template.format(marker="v2"), encoding="utf-8")
+
+    def run_with_argv(argv: list[str]) -> dict[str, Any]:
+        proc = subprocess.run(
+            [
+                "node",
+                str(workflow_script),
+                "--root",
+                str(REPO_ROOT),
+                "--flows-dir",
+                str(flows_dir),
+                "--problem-id",
+                "prob-verifier-001",
+                "--base-sha",
+                "feedface",
+                "--verifier-spec",
+                '{"suite":"unit"}',
+                "--sandbox-kind",
+                "local",
+                "--environment-digest",
+                "env-fixed",
+                "--iterations",
+                "1",
+                "--step-argv-json",
+                json.dumps(argv),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        return cast(dict[str, Any], json.loads(proc.stdout))
+
+    argv_v1 = ["python3", "-B", str(verifier_v1), "{verb}"]
+    first = run_with_argv(argv_v1)["iterations"][0]
+    assert first["guard"]["cache_hit"] is False
+    assert first["witness"]["cache_hit"] is False
+
+    second = run_with_argv(argv_v1)["iterations"][0]
+    assert second["guard"]["cache_hit"] is True
+    assert second["witness"]["cache_hit"] is True
+
+    # 1. Changing verifier command/args misses cache even when all other inputs stay identical.
+    changed_cmd = run_with_argv(["python3", "-B", str(verifier_v2), "{verb}"])["iterations"][0]
+    assert changed_cmd["guard"]["cache_hit"] is False
+    assert changed_cmd["witness"]["cache_hit"] is False
+    assert changed_cmd["guard"]["input_digest"] != first["guard"]["input_digest"]
+    assert changed_cmd["witness"]["input_digest"] != first["witness"]["input_digest"]
+    assert changed_cmd["witness"]["output"]["marker"] == "v2"
+
+    # 2. Editing verifier_v1 in-place (same argv!) invalidates cache via local file digest.
+    verifier_v1.write_text(script_template.format(marker="v1-edited"), encoding="utf-8")
+    edited_in_place = run_with_argv(argv_v1)["iterations"][0]
+    assert edited_in_place["guard"]["cache_hit"] is False
+    assert edited_in_place["witness"]["cache_hit"] is False
+    assert edited_in_place["witness"]["output"]["marker"] == "v1-edited"
+
+
+@requires_smithers
+def test_research_loop_total_timeout_and_zero_guard_pass(tmp_path: Path) -> None:
+    """Overall --total-timeout-ms caps multi-iteration runs, and zero guard passes yields ok=False."""
+    flows_dir = tmp_path / "deadline-flows"
+    workflow_script = SIDECAR_DIR / "workflows" / "research-loop.ts"
+
+    # 1. Zero patches pass guard -> ok=False, status=NO_PATCH_PASSED_GUARD, exit 1.
+    reject_runner = tmp_path / "reject_step.py"
+    reject_runner.write_text(
+        "import json, sys\n"
+        "verb = sys.argv[1]\n"
+        "_ = json.loads(sys.stdin.read())\n"
+        "if verb == 'propose':\n"
+        "    out = {'ok': True, 'patch_diff': '+bad\\n'}\n"
+        "elif verb == 'guard':\n"
+        "    out = {'ok': True, 'allowed': False, 'reason': 'forbidden'}\n"
+        "elif verb == 'record':\n"
+        "    out = {'ok': True}\n"
+        "else:\n"
+        "    raise SystemExit(2)\n"
+        "sys.stdout.write(json.dumps(out) + '\\n')\n",
+        encoding="utf-8",
+    )
+    proc_reject = subprocess.run(
+        [
+            "node",
+            str(workflow_script),
+            "--root",
+            str(REPO_ROOT),
+            "--flows-dir",
+            str(flows_dir),
+            "--problem-id",
+            "prob-reject-001",
+            "--base-sha",
+            "abcd",
+            "--verifier-spec",
+            "{}",
+            "--iterations",
+            "1",
+            "--repair-turns",
+            "1",
+            "--step-argv-json",
+            json.dumps(["python3", "-B", str(reject_runner), "{verb}"]),
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_reject.returncode == 1
+    summary_reject = cast(dict[str, Any], json.loads(proc_reject.stdout))
+    assert summary_reject["ok"] is False
+    assert summary_reject["status"] == "NO_PATCH_PASSED_GUARD"
+    assert summary_reject["guard_passed_count"] == 0
+
+    # 2. Overall --total-timeout-ms caps total runtime across iterations even when step timeout is large.
+    slow_runner = tmp_path / "slow_step.py"
+    slow_runner.write_text(
+        "import json, sys, time\n"
+        "verb = sys.argv[1]\n"
+        "_ = json.loads(sys.stdin.read())\n"
+        "time.sleep(0.25)\n"
+        "if verb == 'propose':\n"
+        "    out = {'ok': True, 'patch_diff': '+slow\\n'}\n"
+        "elif verb == 'guard':\n"
+        "    out = {'ok': True, 'allowed': True}\n"
+        "elif verb == 'witness':\n"
+        "    out = {'ok': True, 'passed': False}\n"
+        "elif verb == 'record':\n"
+        "    out = {'ok': True}\n"
+        "else:\n"
+        "    raise SystemExit(2)\n"
+        "sys.stdout.write(json.dumps(out) + '\\n')\n",
+        encoding="utf-8",
+    )
+    proc_total = subprocess.run(
+        [
+            "node",
+            str(workflow_script),
+            "--root",
+            str(REPO_ROOT),
+            "--flows-dir",
+            str(flows_dir),
+            "--problem-id",
+            "prob-total-timeout-001",
+            "--base-sha",
+            "abcd",
+            "--verifier-spec",
+            "{}",
+            "--iterations",
+            "10",
+            "--step-timeout-ms",
+            "5000",
+            "--total-timeout-ms",
+            "450",
+            "--step-argv-json",
+            json.dumps(["python3", "-B", str(slow_runner), "{verb}"]),
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_total.returncode == 1
+    summary_total = cast(dict[str, Any], json.loads(proc_total.stdout))
+    assert summary_total["ok"] is False
+    assert summary_total["status"] == "INFRA_FAIL"
+    assert summary_total["total_timed_out"] is True
+
+
+def test_ci_workflow_installs_smithers_sidecar_deps() -> None:
+    """CI workflow installs Node/pnpm and .smithers deps before running gates, and CI must not skip."""
+    ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+    workflow = cast(dict[str, Any], yaml.safe_load(ci_path.read_text(encoding="utf-8")))
+    steps = cast(list[dict[str, Any]], workflow["jobs"]["gates"]["steps"])
+
+    node_idx: int | None = None
+    pnpm_install_idx: int | None = None
+    gate_idx: int | None = None
+    for idx, step in enumerate(steps):
+        uses = str(step.get("uses", ""))
+        run_cmd = str(step.get("run", ""))
+        workdir = str(step.get("working-directory", ""))
+        if uses.startswith("actions/setup-node@"):
+            node_idx = idx
+        if "pnpm install --frozen-lockfile" in run_cmd and workdir == ".smithers":
+            pnpm_install_idx = idx
+        if "scripts/gate.py all" in run_cmd:
+            gate_idx = idx
+
+    assert node_idx is not None, "CI workflow must set up Node"
+    assert pnpm_install_idx is not None, (
+        "CI workflow must run pnpm install --frozen-lockfile in .smithers"
+    )
+    assert gate_idx is not None, "CI workflow must run scripts/gate.py all"
+    assert node_idx < pnpm_install_idx < gate_idx
+
+    if os.environ.get("CI") == "true" or os.environ.get("GITHUB_ACTIONS") == "true":
+        assert _smithers_ready(), "Smithers sidecar tests must not skip in CI"
+
+
+@requires_smithers
+def test_tree_digest_watched_files_parity_between_python_and_ts(tmp_path: Path) -> None:
+    """gate.py and gate-runner.ts agree on watched root files and ignore a directory with a watched name."""
+    repo = _create_temp_repo(tmp_path, with_smithers=True)
+    # Replace AGENTS.md with a directory to verify Python uses is_file() like TypeScript.
+    (repo / "AGENTS.md").unlink()
+    (repo / "AGENTS.md").mkdir()
+
+    flows_dir = tmp_path / "parity-flows"
+    proc_ts, rec_ts = _run_gate_cli(repo, ["docs"], flows_dir=flows_dir)
+    assert proc_ts.returncode == 0, proc_ts.stderr
+    proc_py, rec_py = _run_gate_cli(repo, ["docs", "--no-smithers"], flows_dir=flows_dir)
+    assert proc_py.returncode == 0, proc_py.stderr
+
+    assert (
+        _gates_by_name(rec_ts)["docs"]["before_sha256"]
+        == _gates_by_name(rec_py)["docs"]["before_sha256"]
+    )

@@ -8,8 +8,8 @@ Isolated TypeScript sidecar built on `@smthrs/targets` and `@smthrs/step-cache` 
 - `tsconfig.json`: Strict TypeScript configuration matching Node 24 native type stripping (`erasableSyntaxOnly`).
 - `WORKSPACE.ts`: Smithers `S.Workspace` declaration pointing caches to `.flows/` and pruning `.venv`, `.build`, `.runs`, `.flows`, and `.smithers/node_modules`.
 - `PACKAGE.ts`: Narrowed read-set declarations for the 5 deterministic SwarmLab gates (`lint`, `types`, `test`, `arch`, `docs`).
-- `gate-runner.ts`: Content-addressed gate executor backed by `@smthrs/step-cache` (`CacheStore` in `.flows/step-cache.sqlite`). Only exit-0 runs with a clean source tree are written to the cache; failing gates are never cached.
-- `workflows/research-loop.ts`: Durable research loop workflow (`propose -> guard -> witness -> record`) over JSON stdio step commands. Memoizes deterministic `guard` and `witness` evaluations in `@smthrs/step-cache` while never caching stochastic `propose` across `(iteration_index, repair_turn)` runs.
+- `gate-runner.ts`: Content-addressed gate executor backed by `@smthrs/step-cache` (`CacheStore` in `.flows/step-cache.sqlite`). Runs gate commands in a sanitized allowlisted environment, hashes execution-affecting env vars plus `uv`/`node`/Python versions into the cache key, terminates entire process groups on hard timeouts, and only writes exit-0 runs with a clean source tree to the cache. Failing gates are never cached.
+- `workflows/research-loop.ts`: Durable research loop workflow (`propose -> guard -> witness -> record`) over JSON stdio step commands. Always hashes actual `patch_diff` bytes (failing closed on missing `patch_diff` or mismatched proposer-reported `patch_diff_sha256`), keys deterministic `guard` and `witness` caches on canonical verifier argv plus local script digests and `environment_digest` (which should cover external verifier dependencies), enforces both per-step (`--step-timeout-ms`) and overall (`--total-timeout-ms` / `totalTimeoutMs`) process-group deadlines, never caches stochastic `propose`, and returns `ok: false` on any hard failure or when zero proposed patches pass `guard`.
 
 ## Setup
 

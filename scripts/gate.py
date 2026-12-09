@@ -16,11 +16,14 @@ Two orchestrators produce the same receipt shape:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
 import hashlib
 import json
 import os
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -74,20 +77,20 @@ def _tree_digest() -> tuple[str, list[str]]:
     entries: list[Path] = []
     for fname in WATCHED_FILES:
         p = ROOT / fname
-        if p.exists():
+        if p.is_file():
             entries.append(p)
     for dname in WATCHED_DIRS:
         base = ROOT / dname
-        if not base.exists():
+        if not base.is_dir():
             continue
         for p in sorted(base.rglob("*")):
             if any(part in FORBIDDEN_ARTIFACTS for part in p.parts) or p.suffix == ".pyc":
-                violations.append(str(p.relative_to(ROOT)))
+                violations.append(p.relative_to(ROOT).as_posix())
                 continue
             if p.is_file():
                 entries.append(p)
-    for p in sorted(entries):
-        rel = str(p.relative_to(ROOT))
+    for p in sorted(entries, key=lambda item: item.relative_to(ROOT).as_posix()):
+        rel = p.relative_to(ROOT).as_posix()
         hasher.update(rel.encode("utf-8"))
         hasher.update(b"\0")
         hasher.update(p.read_bytes())
@@ -144,6 +147,100 @@ def _dirty_tree_result(
     )
 
 
+def _kill_process_group(pid: int, sig: int) -> None:
+    if pid <= 0:
+        return
+    if os.name != "nt":
+        try:
+            os.killpg(pid, sig)
+            return
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+        except OSError as exc:
+            if exc.errno == errno.ESRCH:
+                return
+            raise
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        return
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return
+        raise
+
+
+def _is_process_group_alive(pid: int) -> bool:
+    if pid <= 0 or os.name == "nt":
+        return False
+    try:
+        os.killpg(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError as exc:
+        return exc.errno != errno.ESRCH
+
+
+def _terminate_process_group(proc: subprocess.Popen[str]) -> tuple[str, str]:
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    _kill_process_group(proc.pid, signal.SIGTERM)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=0.15)
+    _kill_process_group(proc.pid, sigkill)
+    try:
+        stdout_text, stderr_text = proc.communicate(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc.pid, sigkill)
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=1.0)
+        stdout_text, stderr_text = "", ""
+
+    if os.name != "nt":
+        wait_end = time.monotonic() + 0.3
+        while time.monotonic() < wait_end and _is_process_group_alive(proc.pid):
+            _kill_process_group(proc.pid, sigkill)
+            time.sleep(0.015)
+
+    return stdout_text or "", stderr_text or ""
+
+
+def _run_with_process_group_timeout(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str] | None,
+    timeout_seconds: float,
+    stdin_input: str | None = None,
+) -> tuple[int, str, str, bool]:
+    """Run a command in its own process group so timeouts terminate all descendants."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.PIPE if stdin_input is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=(os.name != "nt"),
+    )
+    try:
+        stdout_text, stderr_text = proc.communicate(
+            input=stdin_input,
+            timeout=max(0.001, timeout_seconds),
+        )
+        return proc.returncode, stdout_text, stderr_text, False
+    except subprocess.TimeoutExpired:
+        stdout_text, stderr_text = _terminate_process_group(proc)
+        return 124, stdout_text, stderr_text, True
+
+
 def _run_gate(name: str, cmds: list[list[str]], timeout_seconds: float) -> GateResult:
     before_hash, before_violations = _tree_digest()
     if before_violations:
@@ -168,7 +265,7 @@ def _run_gate(name: str, cmds: list[list[str]], timeout_seconds: float) -> GateR
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["RUFF_CACHE_DIR"] = str(ROOT / ".build" / "ruff")
-    env["UV_CACHE_DIR"] = str(ROOT / ".build" / "uv")
+    env["UV_CACHE_DIR"] = os.environ.get("UV_CACHE_DIR") or str(ROOT / ".build" / "uv")
 
     t0 = time.monotonic()
     deadline = t0 + timeout_seconds
@@ -176,32 +273,27 @@ def _run_gate(name: str, cmds: list[list[str]], timeout_seconds: float) -> GateR
     verdict: GateVerdict = "PASSED"
     error_msg = ""
     for cmd in cmds:
-        remaining = max(0.05, deadline - time.monotonic())
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=ROOT,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=remaining,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            stdout_text = exc.stdout if isinstance(exc.stdout, str) else ""
-            stderr_text = exc.stderr if isinstance(exc.stderr, str) else ""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             cmd_results.append(
                 CommandResult(
                     cmd=cmd,
                     returncode=124,
                     timed_out=True,
-                    stdout=stdout_text,
-                    stderr=stderr_text,
+                    stdout="",
+                    stderr=f"Gate exceeded hard wall-clock deadline ({timeout_seconds}s)",
                 )
             )
             verdict = "INFRA_FAIL"
             error_msg = f"Gate exceeded hard wall-clock deadline ({timeout_seconds}s)"
             break
+        try:
+            returncode, stdout_text, stderr_text, timed_out = _run_with_process_group_timeout(
+                cmd,
+                cwd=ROOT,
+                env=env,
+                timeout_seconds=remaining,
+            )
         except OSError as exc:
             cmd_results.append(
                 CommandResult(
@@ -215,15 +307,29 @@ def _run_gate(name: str, cmds: list[list[str]], timeout_seconds: float) -> GateR
             error_msg = f"Failed to execute gate command: {exc}"
             break
 
+        if timed_out:
+            cmd_results.append(
+                CommandResult(
+                    cmd=cmd,
+                    returncode=124,
+                    timed_out=True,
+                    stdout=stdout_text,
+                    stderr=stderr_text,
+                )
+            )
+            verdict = "INFRA_FAIL"
+            error_msg = f"Gate exceeded hard wall-clock deadline ({timeout_seconds}s)"
+            break
+
         cmd_results.append(
             CommandResult(
                 cmd=cmd,
-                returncode=proc.returncode,
-                stdout=proc.stdout,
-                stderr=proc.stderr,
+                returncode=returncode,
+                stdout=stdout_text,
+                stderr=stderr_text,
             )
         )
-        if proc.returncode != 0:
+        if returncode != 0:
             verdict = "FAILED"
             break
     duration = round(time.monotonic() - t0, 3)
@@ -400,23 +506,21 @@ def _run_gates_smithers(
     }
     overall_timeout = max(5.0, timeout_seconds * max(1, len(targets)) + 15.0)
     try:
-        proc = subprocess.run(
+        returncode, stdout_text, stderr_text, timed_out = _run_with_process_group_timeout(
             ["node", str(SIDECAR / "gate-runner.ts")],
             cwd=ROOT,
-            input=json.dumps(request),
-            capture_output=True,
-            text=True,
-            timeout=overall_timeout,
-            check=False,
+            env=None,
+            timeout_seconds=overall_timeout,
+            stdin_input=json.dumps(request),
         )
-    except subprocess.TimeoutExpired:
-        return None, f"gate-runner exceeded overall wall-clock cap ({overall_timeout}s)"
     except OSError as exc:
         return None, f"could not start node: {exc}"
-    if proc.returncode not in RUNNER_COMPLETED:
-        detail = proc.stderr.strip().splitlines()[-1:] or ["no stderr"]
-        return None, f"gate-runner exited {proc.returncode}: {detail[0]}"
-    results = _parse_runner_gates(proc.stdout, targets)
+    if timed_out:
+        return None, f"gate-runner exceeded overall wall-clock cap ({overall_timeout}s)"
+    if returncode not in RUNNER_COMPLETED:
+        detail = stderr_text.strip().splitlines()[-1:] or ["no stderr"]
+        return None, f"gate-runner exited {returncode}: {detail[0]}"
+    results = _parse_runner_gates(stdout_text, targets)
     if results is None:
         return None, "gate-runner returned an unexpected response"
 
