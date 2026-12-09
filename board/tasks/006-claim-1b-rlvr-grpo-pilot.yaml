@@ -1,0 +1,26 @@
+task_id: 006-claim-1b-rlvr-grpo-pilot
+problem_id: swarmlab-core
+title: Controlled GRPO/LoRA pilot on scrubbed trajectories (Claim 1B)
+description: |
+  Train one controlled GRPO/LoRA pass on a 7B to 14B open coder model strictly
+  using scrubbed trajectories exported from task 005, then evaluate pre- vs.
+  post-training verified pass@1 on held-out dafny-repair-mini tasks through the
+  exact same Witness.
+
+  Acceptance:
+  - Reproducible training and evaluation scripts committed with held-out Witness
+    receipts.
+  - Demonstrate >= +5 percentage point verified pass@1 lift or document honest
+    negative result per Risk 3 kill criterion.
+status: open
+claimed_by: null
+depends_on:
+  - 004-grpo-export-pipeline
+  - 005-claim-1a-arena-benchmark
+tags:
+  - wave-3
+  - rlvr
+  - grpo
+  - claim-1b
+created_at: 2026-12-09T13:35:00Z
+updated_at: 2026-12-09T13:35:00Z

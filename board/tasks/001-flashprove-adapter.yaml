@@ -18,12 +18,12 @@ description: |
   - Unit tests over a checked-in fixture copy of results.yaml, plus hostile tests
     for malformed schema versions and missing metrics.
   - python3 scripts/gate.py all exits 0.
-status: open
-claimed_by: null
+status: completed
+claimed_by: wakesync
 depends_on: []
 tags:
   - adapters
   - flashprove
   - layer-2
 created_at: 2026-12-08T00:00:00Z
-updated_at: 2026-12-08T00:00:00Z
+updated_at: 2026-12-09T06:10:00Z
