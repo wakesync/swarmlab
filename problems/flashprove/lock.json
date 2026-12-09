@@ -1,0 +1,14 @@
+{
+  "kind": "swarmlab.problem_lock.v1",
+  "pinned_fields": [
+    "problem_id",
+    "repo_url",
+    "direction",
+    "allowed_paths",
+    "frozen_paths",
+    "baseline_metric",
+    "verifier"
+  ],
+  "problem_id": "flashprove-cpu-verifier",
+  "spec_sha256": "6638e0390495b9b44a5bc5c6e161b2c0828e5c2c99d752169d410dfa7ea99b18"
+}
