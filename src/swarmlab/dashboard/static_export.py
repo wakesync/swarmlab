@@ -818,8 +818,8 @@ def _atomic_exchange(first: Path, second: Path) -> None:
     """Atomically exchange two existing paths in a single kernel operation."""
     src = os.fsencode(first)
     dst = os.fsencode(second)
-    libc = ctypes.CDLL(None, use_errno=True)
     if sys.platform.startswith("linux"):
+        libc = ctypes.CDLL(None, use_errno=True)
         try:
             fn = libc.renameat2
         except AttributeError as exc:
@@ -829,6 +829,7 @@ def _atomic_exchange(first: Path, second: Path) -> None:
         ctypes.set_errno(0)
         rc = int(fn(_AT_FDCWD, src, _AT_FDCWD, dst, _LINUX_RENAME_EXCHANGE))
     elif sys.platform == "darwin":
+        libc = ctypes.CDLL(None, use_errno=True)
         try:
             fn = libc.renamex_np
         except AttributeError as exc:
@@ -848,8 +849,8 @@ def _atomic_place_new(staging: Path, output_dir: Path) -> None:
     """Atomically move ``staging`` to ``output_dir`` only if ``output_dir`` does not exist."""
     src = os.fsencode(staging)
     dst = os.fsencode(output_dir)
-    libc = ctypes.CDLL(None, use_errno=True)
     if sys.platform.startswith("linux"):
+        libc = ctypes.CDLL(None, use_errno=True)
         try:
             fn = libc.renameat2
         except AttributeError as exc:
@@ -859,6 +860,7 @@ def _atomic_place_new(staging: Path, output_dir: Path) -> None:
         ctypes.set_errno(0)
         rc = int(fn(_AT_FDCWD, src, _AT_FDCWD, dst, _LINUX_RENAME_NOREPLACE))
     elif sys.platform == "darwin":
+        libc = ctypes.CDLL(None, use_errno=True)
         try:
             fn = libc.renamex_np
         except AttributeError as exc:
@@ -868,8 +870,7 @@ def _atomic_place_new(staging: Path, output_dir: Path) -> None:
         ctypes.set_errno(0)
         rc = int(fn(src, dst, _DARWIN_RENAME_EXCL))
     else:
-        os.rename(staging, output_dir)
-        return
+        raise OSError(errno.ENOTSUP, "exclusive atomic rename is unsupported on this platform")
     if rc != 0:
         err = ctypes.get_errno()
         raise OSError(err, os.strerror(err), str(staging), None, str(output_dir))

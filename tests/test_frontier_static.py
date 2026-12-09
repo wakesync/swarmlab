@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import threading
 from collections.abc import Callable
@@ -616,49 +617,77 @@ def test_atomic_publish_never_exposes_absent_output_to_concurrent_readers(
 ) -> None:
     out = tmp_path / "site"
     initial = export_static_frontier(ledger, out, title="Release 0")
-    valid_manifest_hashes: set[str] = {initial.manifest_sha256}
+    initial_ino = os.lstat(out).st_ino
+    started = threading.Event()
     stop = threading.Event()
     errors: list[str] = []
-    reads = 0
+    seen_inodes: set[int] = set()
+    lookups = 0
 
     def reader() -> None:
-        nonlocal reads
+        nonlocal lookups
         while not stop.is_set():
             try:
-                dir_fd = os.open(out, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    manifest_fd = os.open("manifest.json", os.O_RDONLY, dir_fd=dir_fd)
-                    try:
-                        raw = os.read(manifest_fd, 65536)
-                    finally:
-                        os.close(manifest_fd)
-                finally:
-                    os.close(dir_fd)
-                parsed = json.loads(raw.decode("utf-8"))
-                if parsed.get("bundle_kind") != "swarmlab.frontier_static_explorer":
-                    errors.append("unexpected bundle_kind")
-                    return
-                reads += 1
+                st = os.lstat(out)
             except OSError as exc:
                 errors.append(f"{type(exc).__name__}: {exc}")
+                started.set()
                 return
+            if not stat.S_ISDIR(st.st_mode):
+                errors.append(f"output path not a directory: {oct(st.st_mode)}")
+                started.set()
+                return
+            seen_inodes.add(st.st_ino)
+            lookups += 1
+            started.set()
 
     worker = threading.Thread(target=reader, daemon=True)
     worker.start()
+    last = initial
+    prev_ino = initial_ino
+    published_inodes: set[int] = {initial_ino}
     try:
+        assert started.wait(timeout=5.0)
         for i in range(1, 13):
-            res = export_static_frontier(ledger, out, title=f"Release {i}")
-            valid_manifest_hashes.add(res.manifest_sha256)
+            last = export_static_frontier(ledger, out, title=f"Release {i}")
+            current_ino = os.lstat(out).st_ino
+            assert current_ino != prev_ino
+            published_inodes.add(current_ino)
+            prev_ino = current_ino
     finally:
         stop.set()
         worker.join(timeout=5.0)
 
     assert not worker.is_alive()
     assert errors == []
-    assert reads > 0
+    assert lookups > 0
+    assert seen_inodes <= published_inodes
+    assert len(seen_inodes) >= 2
     assert verify_static_bundle(out) == []
     assert _hidden_siblings(tmp_path, "site") == []
-    assert hashlib.sha256((out / "manifest.json").read_bytes()).hexdigest() in valid_manifest_hashes
+    assert hashlib.sha256((out / "manifest.json").read_bytes()).hexdigest() == last.manifest_sha256
+
+
+def test_unsupported_platform_atomic_rename_fails_closed(
+    ledger: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    existing = tmp_path / "existing"
+    export_static_frontier(ledger, existing, title="Before")
+    previous = _tree(existing)
+    fresh = tmp_path / "fresh"
+
+    monkeypatch.setattr(static_export_mod.sys, "platform", "freebsd14")
+    with pytest.raises(StaticExportError, match="failed to publish"):
+        export_static_frontier(ledger, fresh, title="New")
+    with pytest.raises(StaticExportError, match="failed to publish"):
+        export_static_frontier(ledger, existing, title="After")
+    monkeypatch.undo()
+
+    assert not os.path.lexists(fresh)
+    assert _tree(existing) == previous
+    assert verify_static_bundle(existing) == []
+    assert _hidden_siblings(tmp_path, "fresh") == []
+    assert _hidden_siblings(tmp_path, "existing") == []
 
 
 def test_incomplete_and_nonregular_trees_rejected_before_reading_assets(
