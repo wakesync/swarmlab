@@ -65,7 +65,7 @@ swarmlab.cli         (Layer 3: thin CLI entrypoint; only layer allowed to call p
 ## Style Rules
 
 - Strict Python 3.12+ type annotations everywhere (`pyright --strict` must pass with 0 errors).
-- Zero `# noqa`, `# type: ignore`, or `# pyright: ignore` suppressions.
+- Zero `noqa`, `type: ignore`, or `pyright: ignore` suppressions.
 - No `print()` outside `src/swarmlab/cli.py`, `scripts/`, and `tests/`.
 - Declarative, concise documentation. No em-dashes in docs, YAML, or comments.
 - Cite exact file paths and commands for every claim.

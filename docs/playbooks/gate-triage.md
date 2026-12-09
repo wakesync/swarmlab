@@ -26,9 +26,9 @@ Distinguish between `FAILED` (a deterministic check found a real defect) and `IN
   find src tests scripts -name __pycache__ -type d -exec rm -rf {} +
   ```
 - **`[gate:lint]` failures:**
-  Run `uv run --locked ruff format src tests scripts` for formatting and fix lint findings cleanly in code. Do not add `# noqa`.
+  Run `uv run --locked ruff format src tests scripts` for formatting and fix lint findings cleanly in code. Do not add `noqa`.
 - **`[gate:types]` failures:**
-  Fix strict annotations for `pyright --strict`. Do not add `# type: ignore` or `# pyright: ignore`.
+  Fix strict annotations for `pyright --strict`. Do not add `type: ignore` or `pyright: ignore`.
 - **`[gate:arch]` failures:**
   - Layer violation: move shared pure types into `swarmlab.contracts` or inject callbacks instead of importing upward/sideways (`harness` must never import `sandbox` or `adapters`).
   - Hygiene violation: remove API key prefixes, PEM headers, absolute home paths, or em dashes from code, comments, and Markdown.

@@ -179,8 +179,8 @@
     root.appendChild(kpi("Best metric", fmt(t.best_metric), sub));
     root.appendChild(kpi(
       "Verified oracle E4 passes",
-      String(p.tiers.verified_oracle.verified_oracle_passes),
-      "of " + p.tiers.all.passed_attempts + " counted passes",
+      String(t.verified_oracle_passes),
+      "of " + t.passed_attempts + " counted passes",
       "ok"
     ));
     var stats = tierStats();

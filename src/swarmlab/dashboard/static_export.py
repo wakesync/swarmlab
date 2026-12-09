@@ -205,7 +205,8 @@ def scan_export_for_leaks(text: str, *, source: str = "<export>") -> list[str]:
     scrubbed = _blank_remote_urls(text)
     hits: set[tuple[int, int, str]] = set()
     for order, (label, pattern) in enumerate(_LEAK_PATTERNS):
-        for match in pattern.finditer(scrubbed):
+        subject = scrubbed if label == "private host path" else text
+        for match in pattern.finditer(subject):
             line_number = scrubbed.count("\n", 0, match.start()) + 1
             hits.add((line_number, order, label))
     seen: set[tuple[int, str]] = set()
@@ -628,9 +629,12 @@ def _tree_entries(root: Path) -> tuple[list[str], list[str], list[str]]:
 def _load_manifest(root: Path) -> tuple[dict[str, object] | None, list[str]]:
     """Read and schema-check an exporter manifest, never following a symlink."""
     manifest_path = root / MANIFEST_FILE
-    if _is_link(manifest_path):
-        return None, [f"{MANIFEST_FILE}: is a symlink"]
     try:
+        mode = manifest_path.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            return None, [f"{MANIFEST_FILE}: is a symlink"]
+        if not stat.S_ISREG(mode):
+            return None, [f"{MANIFEST_FILE}: not a regular file"]
         raw = manifest_path.read_bytes()
     except FileNotFoundError:
         return None, [f"{MANIFEST_FILE}: missing"]
@@ -646,7 +650,8 @@ def _load_manifest(root: Path) -> tuple[dict[str, object] | None, list[str]]:
     problems: list[str] = []
     if manifest.get("bundle_kind") != BUNDLE_KIND:
         problems.append(f"{MANIFEST_FILE}: not a swarmlab frontier bundle")
-    if manifest.get("schema_version") != SCHEMA_VERSION:
+    version = manifest.get("schema_version")
+    if type(version) is not int or version != SCHEMA_VERSION:
         problems.append(f"{MANIFEST_FILE}: unsupported schema_version")
     if frozenset(manifest) != MANIFEST_KEYS:
         problems.append(f"{MANIFEST_FILE}: unexpected top-level keys")
@@ -824,7 +829,13 @@ def verify_static_bundle(output_dir: Path) -> list[str]:
     manifest must be exporter-owned and list exactly :data:`BUNDLE_FILES`
     before any listed file is opened, and only those fixed paths are read.
     """
-    root = Path(output_dir)
+    try:
+        return _verify_bundle(Path(output_dir))
+    except OSError as exc:
+        return [f"bundle unreadable ({type(exc).__name__})"]
+
+
+def _verify_bundle(root: Path) -> list[str]:
     if _is_link(root):
         return ["bundle directory is a symlink"]
     if not root.exists():
@@ -837,7 +848,7 @@ def verify_static_bundle(output_dir: Path) -> list[str]:
         return [f"bundle directory unreadable ({type(exc).__name__})"]
     manifest, problems = _load_manifest(root)
     problems = problems + layout
-    if manifest is None:
+    if manifest is None or layout:
         return problems
     listed = cast(dict[str, dict[str, object]], manifest["files"])
     for rel in BUNDLE_FILES:

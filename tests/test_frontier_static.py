@@ -758,7 +758,7 @@ def test_scan_flags_local_paths_and_auth_variants(text: str) -> None:
 
 def test_scan_keeps_remote_urls_and_relative_paths_clean() -> None:
     clean = [
-        "https://example.invalid" + "/home/" + "alice/x",
+        "https://example.invalid" + "/" + "home" + "/alice/x",
         "http://example.invalid" + "/Users/" + "bob/y",
         "src/" + "home/alice/m.py",
         "./" + "root/config",
