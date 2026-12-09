@@ -24,7 +24,7 @@ Verify every item below on every PR:
 - **Anti-vacuity & fail-closed parsing:** Are duplicate JSON keys rejected? Are unterminated literals, comments, or missing targets handled fail-closed? Could a hostile patch bypass Surface B/C?
 - **Content addressing & lineage:** Do `Attempt`, `VerificationReceipt`, and `TrajectoryRecord` preserve Layer 0 canonical SHA-256 IDs under `LedgerStore(verify_content_ids=True)`?
 - **Resource & wall-clock bounds:** Are stdout/stderr diagnostics scrubbed of secrets and UTF-8 byte-bounded? Are timeouts enforced fail-closed?
-- **Hygiene & CI:** Zero `# noqa`, `# type: ignore`, `# pyright: ignore`, em dashes, or local home paths. GitHub CI `gates` check must be green on the exact `HEAD` commit reviewed.
+- **Hygiene & CI:** Zero `noqa`, `type: ignore`, `pyright: ignore`, em dashes, or local home paths. GitHub CI `gates` check must be green on the exact `HEAD` commit reviewed.
 
 ## 4. Verdict Format
 

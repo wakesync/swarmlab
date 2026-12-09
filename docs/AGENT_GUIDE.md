@@ -86,5 +86,5 @@ Before pushing, confirm the diff contains none of:
 - API keys, tokens, private keys, or `.env` contents.
 - Absolute local home paths from your machine.
 - Private provider aliases, internal endpoints, or chat identifiers.
-- `# noqa`, `# type: ignore`, or `# pyright: ignore`.
+- `noqa`, `type: ignore`, or `pyright: ignore`.
 - Em-dashes in docs, YAML, or comments.

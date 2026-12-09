@@ -11,6 +11,16 @@ from swarmlab.dashboard.server import (
     format_sse,
     resolve_static,
 )
+from swarmlab.dashboard.static_export import (
+    StaticExportError,
+    StaticExportLeakError,
+    StaticExportManifest,
+    StaticExportResult,
+    build_frontier_payload,
+    export_static_frontier,
+    scan_export_for_leaks,
+    verify_static_bundle,
+)
 
 __all__ = [
     "DEFAULT_HOST",
@@ -19,7 +29,15 @@ __all__ = [
     "DashboardServer",
     "DemoSource",
     "ProxySource",
+    "StaticExportError",
+    "StaticExportLeakError",
+    "StaticExportManifest",
+    "StaticExportResult",
     "UpstreamError",
+    "build_frontier_payload",
+    "export_static_frontier",
     "format_sse",
     "resolve_static",
+    "scan_export_for_leaks",
+    "verify_static_bundle",
 ]
