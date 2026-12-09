@@ -15,7 +15,7 @@ import { Smithers as S } from "@smthrs/targets";
  * A read-set must cover everything the gate reads. An entry missing here is a
  * stale cached PASS, so widen a set whenever a gate starts reading more.
  */
-export const GATE_NAMES = ["lint", "types", "test", "arch", "docs"] as const;
+export const GATE_NAMES = ["lint", "types", "test", "arch", "docs", "locks"] as const;
 export type GateName = (typeof GATE_NAMES)[number];
 
 /**
@@ -79,6 +79,18 @@ const types = S.Filegroup({
   ],
 });
 
+/** `scripts/spec_lock.py`: problem lock files and adapter definitions. */
+const locks = S.Filegroup({
+  srcs: [
+    S.glob("//problems/**"),
+    S.glob("//src/swarmlab/adapters/**"),
+    S.glob("//src/swarmlab/contracts/**"),
+    S.file("//scripts/spec_lock.py"),
+    S.file("//pyproject.toml"),
+    S.file("//uv.lock"),
+  ],
+});
+
 /**
  * `pytest`. Beyond the Python trees, the suite runs the hygiene scan against
  * the real repository (root Markdown and `.github/`) and exercises this
@@ -89,6 +101,7 @@ const test = S.Filegroup({
     S.glob("//src/**"),
     S.glob("//tests/**"),
     S.glob("//scripts/**"),
+    S.glob("//problems/**"),
     S.glob("//board/**"),
     S.glob("//docs/**"),
     S.glob("//*.md"),
@@ -101,5 +114,5 @@ const test = S.Filegroup({
 });
 
 export const Package = S.Package({
-  targets: { docs, arch, lint, types, test },
+  targets: { docs, arch, lint, types, test, locks },
 });
