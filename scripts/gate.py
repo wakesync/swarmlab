@@ -5,36 +5,62 @@ Inspired by dmarzzz/OpenSwarm's receipt-verified gate pattern:
 - Hashes src/, tests/, scripts/, and root manifests before and after each gate.
 - Fails if a gate mutates source trees or writes __pycache__ / bytecode into them.
 - Emits structured JSON receipts under .runs/gates/.
+
+Two orchestrators produce the same receipt shape:
+- "smithers": delegates to .smithers/gate-runner.ts, which skips a gate whose
+  narrowed read-set digest already has a passing result in the step cache.
+- "python-fallback": runs every gate directly. Used with --no-smithers, when
+  node or the sidecar dependencies are missing, or when the sidecar itself fails.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
 import hashlib
 import json
 import os
+import platform
+import shutil
+import signal
 import subprocess
+import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TypedDict
+from typing import Literal, TypedDict, cast
 
 ROOT = Path(__file__).resolve().parent.parent
 WATCHED_DIRS = ("src", "tests", "scripts")
 WATCHED_FILES = ("pyproject.toml", "AGENTS.md", "README.md")
 FORBIDDEN_ARTIFACTS = ("__pycache__", ".pytest_cache", ".ruff_cache")
+SIDECAR = ROOT / ".smithers"
+# Exit codes of .smithers/gate-runner.ts that mean it ran the gates to completion.
+RUNNER_COMPLETED = (0, 1)
+DEFAULT_GATE_TIMEOUT_SECONDS = 600.0
+VALID_VERDICTS = ("PASSED", "FAILED", "INFRA_FAIL")
+
+Orchestrator = Literal["smithers", "python-fallback"]
+GateVerdict = Literal["PASSED", "FAILED", "INFRA_FAIL"]
 
 
-class CommandResult(TypedDict):
+class CommandResult(TypedDict, total=False):
     cmd: list[str]
     returncode: int
+    timed_out: bool
     stdout: str
     stderr: str
 
 
 class GateResult(TypedDict, total=False):
     gate: str
+    verdict: GateVerdict
     ok: bool
+    orchestrator: Orchestrator
+    input_digest: str
+    cache_hit: bool
+    read_set_file_count: int
     error: str
     duration_seconds: float
     before_sha256: str
@@ -51,20 +77,20 @@ def _tree_digest() -> tuple[str, list[str]]:
     entries: list[Path] = []
     for fname in WATCHED_FILES:
         p = ROOT / fname
-        if p.exists():
+        if p.is_file():
             entries.append(p)
     for dname in WATCHED_DIRS:
         base = ROOT / dname
-        if not base.exists():
+        if not base.is_dir():
             continue
         for p in sorted(base.rglob("*")):
             if any(part in FORBIDDEN_ARTIFACTS for part in p.parts) or p.suffix == ".pyc":
-                violations.append(str(p.relative_to(ROOT)))
+                violations.append(p.relative_to(ROOT).as_posix())
                 continue
             if p.is_file():
                 entries.append(p)
-    for p in sorted(entries):
-        rel = str(p.relative_to(ROOT))
+    for p in sorted(entries, key=lambda item: item.relative_to(ROOT).as_posix()):
+        rel = p.relative_to(ROOT).as_posix()
         hasher.update(rel.encode("utf-8"))
         hasher.update(b"\0")
         hasher.update(p.read_bytes())
@@ -96,54 +122,230 @@ def _gate_commands() -> dict[str, list[list[str]]]:
     return gates
 
 
-def _run_gate(name: str, cmds: list[list[str]]) -> GateResult:
+def _gate_timeout_seconds() -> float:
+    raw = os.environ.get("SWARMLAB_GATE_TIMEOUT_SECONDS")
+    if raw is None or not raw.strip():
+        return DEFAULT_GATE_TIMEOUT_SECONDS
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return DEFAULT_GATE_TIMEOUT_SECONDS
+    return parsed if parsed > 0 else DEFAULT_GATE_TIMEOUT_SECONDS
+
+
+def _dirty_tree_result(
+    name: str, orchestrator: Orchestrator, digest: str, violations: list[str]
+) -> GateResult:
+    return GateResult(
+        gate=name,
+        verdict="INFRA_FAIL",
+        ok=False,
+        orchestrator=orchestrator,
+        cache_hit=False,
+        error=f"Forbidden cache artifacts present before run: {violations[:5]}",
+        before_sha256=digest,
+    )
+
+
+def _kill_process_group(pid: int, sig: int) -> None:
+    if pid <= 0:
+        return
+    if os.name != "nt":
+        try:
+            os.killpg(pid, sig)
+            return
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+        except OSError as exc:
+            if exc.errno == errno.ESRCH:
+                return
+            raise
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        return
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return
+        raise
+
+
+def _is_process_group_alive(pid: int) -> bool:
+    if pid <= 0 or os.name == "nt":
+        return False
+    try:
+        os.killpg(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError as exc:
+        return exc.errno != errno.ESRCH
+
+
+def _terminate_process_group(proc: subprocess.Popen[str]) -> tuple[str, str]:
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    _kill_process_group(proc.pid, signal.SIGTERM)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=0.15)
+    _kill_process_group(proc.pid, sigkill)
+    try:
+        stdout_text, stderr_text = proc.communicate(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc.pid, sigkill)
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=1.0)
+        stdout_text, stderr_text = "", ""
+
+    if os.name != "nt":
+        wait_end = time.monotonic() + 0.3
+        while time.monotonic() < wait_end and _is_process_group_alive(proc.pid):
+            _kill_process_group(proc.pid, sigkill)
+            time.sleep(0.015)
+
+    return stdout_text or "", stderr_text or ""
+
+
+def _run_with_process_group_timeout(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str] | None,
+    timeout_seconds: float,
+    stdin_input: str | None = None,
+) -> tuple[int, str, str, bool]:
+    """Run a command in its own process group so timeouts terminate all descendants."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.PIPE if stdin_input is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=(os.name != "nt"),
+    )
+    try:
+        stdout_text, stderr_text = proc.communicate(
+            input=stdin_input,
+            timeout=max(0.001, timeout_seconds),
+        )
+        return proc.returncode, stdout_text, stderr_text, False
+    except subprocess.TimeoutExpired:
+        stdout_text, stderr_text = _terminate_process_group(proc)
+        return 124, stdout_text, stderr_text, True
+
+
+def _run_gate(name: str, cmds: list[list[str]], timeout_seconds: float) -> GateResult:
     before_hash, before_violations = _tree_digest()
     if before_violations:
+        return _dirty_tree_result(name, "python-fallback", before_hash, before_violations)
+
+    if not cmds:
         return GateResult(
             gate=name,
+            verdict="INFRA_FAIL",
             ok=False,
-            error=f"Forbidden cache artifacts present before run: {before_violations[:5]}",
+            orchestrator="python-fallback",
+            cache_hit=False,
+            error="Gate has no commands declared (fail-closed)",
             before_sha256=before_hash,
+            after_sha256=before_hash,
+            tree_clean=True,
+            artifact_violations=[],
+            commands=[],
+            timestamp_utc=datetime.now(UTC).isoformat(),
         )
 
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["RUFF_CACHE_DIR"] = str(ROOT / ".build" / "ruff")
-    env["UV_CACHE_DIR"] = str(ROOT / ".build" / "uv")
+    env["UV_CACHE_DIR"] = os.environ.get("UV_CACHE_DIR") or str(ROOT / ".build" / "uv")
 
     t0 = time.monotonic()
+    deadline = t0 + timeout_seconds
     cmd_results: list[CommandResult] = []
-    ok = True
+    verdict: GateVerdict = "PASSED"
+    error_msg = ""
     for cmd in cmds:
-        proc = subprocess.run(
-            cmd,
-            cwd=ROOT,
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            cmd_results.append(
+                CommandResult(
+                    cmd=cmd,
+                    returncode=124,
+                    timed_out=True,
+                    stdout="",
+                    stderr=f"Gate exceeded hard wall-clock deadline ({timeout_seconds}s)",
+                )
+            )
+            verdict = "INFRA_FAIL"
+            error_msg = f"Gate exceeded hard wall-clock deadline ({timeout_seconds}s)"
+            break
+        try:
+            returncode, stdout_text, stderr_text, timed_out = _run_with_process_group_timeout(
+                cmd,
+                cwd=ROOT,
+                env=env,
+                timeout_seconds=remaining,
+            )
+        except OSError as exc:
+            cmd_results.append(
+                CommandResult(
+                    cmd=cmd,
+                    returncode=127,
+                    stdout="",
+                    stderr=str(exc),
+                )
+            )
+            verdict = "INFRA_FAIL"
+            error_msg = f"Failed to execute gate command: {exc}"
+            break
+
+        if timed_out:
+            cmd_results.append(
+                CommandResult(
+                    cmd=cmd,
+                    returncode=124,
+                    timed_out=True,
+                    stdout=stdout_text,
+                    stderr=stderr_text,
+                )
+            )
+            verdict = "INFRA_FAIL"
+            error_msg = f"Gate exceeded hard wall-clock deadline ({timeout_seconds}s)"
+            break
+
         cmd_results.append(
             CommandResult(
                 cmd=cmd,
-                returncode=proc.returncode,
-                stdout=proc.stdout,
-                stderr=proc.stderr,
+                returncode=returncode,
+                stdout=stdout_text,
+                stderr=stderr_text,
             )
         )
-        if proc.returncode != 0:
-            ok = False
+        if returncode != 0:
+            verdict = "FAILED"
             break
     duration = round(time.monotonic() - t0, 3)
 
     after_hash, after_violations = _tree_digest()
     tree_clean = before_hash == after_hash and not after_violations
-    if not tree_clean:
-        ok = False
+    if not tree_clean and verdict != "INFRA_FAIL":
+        verdict = "INFRA_FAIL"
+    ok = verdict == "PASSED"
 
-    return GateResult(
+    result = GateResult(
         gate=name,
+        verdict=verdict,
         ok=ok,
+        orchestrator="python-fallback",
+        cache_hit=False,
         duration_seconds=duration,
         before_sha256=before_hash,
         after_sha256=after_hash,
@@ -152,6 +354,186 @@ def _run_gate(name: str, cmds: list[list[str]]) -> GateResult:
         commands=cmd_results,
         timestamp_utc=datetime.now(UTC).isoformat(),
     )
+    if error_msg:
+        result["error"] = error_msg
+    return result
+
+
+def _smithers_available() -> bool:
+    modules = SIDECAR / "node_modules" / "@smthrs"
+    return (
+        shutil.which("node") is not None
+        and (SIDECAR / "gate-runner.ts").is_file()
+        and (modules / "step-cache").exists()
+        and (modules / "targets").exists()
+    )
+
+
+def _flows_dir() -> Path:
+    override = os.environ.get("SWARMLAB_FLOWS_DIR")
+    return Path(override).resolve() if override else ROOT / ".flows"
+
+
+def _venv_python_version() -> str:
+    """Version of the interpreter the gates run under, which keys the step cache."""
+    cfg = ROOT / ".venv" / "pyvenv.cfg"
+    if cfg.is_file():
+        for line in cfg.read_text(encoding="utf-8", errors="replace").splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key.strip() in ("version_info", "version") and value.strip():
+                return value.strip()
+    return platform.python_version()
+
+
+def _parse_runner_gates(stdout: str, targets: list[str]) -> list[GateResult] | None:
+    """Validate the sidecar response. None means it cannot be trusted as a result."""
+    if not targets:
+        return None
+    try:
+        parsed: object = json.loads(stdout)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    parsed_dict = cast(dict[str, object], parsed)
+    raw_expected = parsed_dict.get("expected_targets")
+    if raw_expected != targets:
+        return None
+    raw_gates = parsed_dict.get("gates")
+    if not isinstance(raw_gates, list):
+        return None
+    items = cast(list[object], raw_gates)
+    if len(items) != len(targets):
+        return None
+    results: list[GateResult] = []
+    for name, item in zip(targets, items, strict=True):
+        if not isinstance(item, dict):
+            return None
+        gate = cast(dict[str, object], item)
+        verdict = gate.get("verdict")
+        if (
+            gate.get("gate") != name
+            or verdict not in VALID_VERDICTS
+            or not isinstance(gate.get("ok"), bool)
+            or gate.get("ok") != (verdict == "PASSED")
+            or not isinstance(gate.get("cache_hit"), bool)
+            or not isinstance(gate.get("input_digest"), str)
+        ):
+            return None
+        result = cast(GateResult, gate)
+        result["orchestrator"] = "smithers"
+        results.append(result)
+    return results
+
+
+def _evaluate_expected_targets(
+    expected_targets: list[str],
+    results: list[GateResult],
+) -> tuple[bool, list[GateResult]]:
+    """Fail-closed per-target aggregation: every expected target must explicitly PASSED.
+
+    Any expected target missing or duplicated resolves to INFRA_FAIL by construction.
+    An empty expected_targets manifest always fails closed.
+    """
+    if not expected_targets:
+        return False, results
+    by_name: dict[str, list[GateResult]] = {}
+    for item in results:
+        gate_name = item.get("gate", "")
+        by_name.setdefault(gate_name, []).append(item)
+
+    normalized: list[GateResult] = []
+    all_passed = True
+    for target in expected_targets:
+        matches = by_name.get(target, [])
+        if len(matches) != 1:
+            all_passed = False
+            normalized.append(
+                GateResult(
+                    gate=target,
+                    verdict="INFRA_FAIL",
+                    ok=False,
+                    orchestrator="python-fallback",
+                    cache_hit=False,
+                    error=(
+                        f"Missing expected target result for {target!r}"
+                        if not matches
+                        else f"Duplicate target results ({len(matches)}) for {target!r}"
+                    ),
+                    timestamp_utc=datetime.now(UTC).isoformat(),
+                )
+            )
+            continue
+        entry = matches[0]
+        verdict = entry.get("verdict")
+        if verdict not in VALID_VERDICTS:
+            entry["verdict"] = "INFRA_FAIL"
+            entry["ok"] = False
+            entry["error"] = f"Invalid or missing typed verdict: {verdict!r}"
+            all_passed = False
+        elif verdict != "PASSED" or entry.get("ok") is not True:
+            entry["ok"] = False
+            all_passed = False
+        normalized.append(entry)
+
+    return all_passed, normalized
+
+
+def _run_gates_smithers(
+    targets: list[str],
+    gates: dict[str, list[list[str]]],
+    timeout_seconds: float,
+) -> tuple[list[GateResult] | None, str]:
+    """Run gates through the sidecar.
+
+    Returns (results, ""), or (None, reason) when the sidecar itself failed and
+    the caller must fall back to running every gate directly.
+    """
+    before_hash, before_violations = _tree_digest()
+    if before_violations:
+        dirty = [
+            _dirty_tree_result(name, "smithers", before_hash, before_violations) for name in targets
+        ]
+        return dirty, ""
+
+    timeout_ms = max(1, int(timeout_seconds * 1000))
+    request = {
+        "root": str(ROOT),
+        "flows_dir": str(_flows_dir()),
+        "python_version": _venv_python_version(),
+        "timeout_ms": timeout_ms,
+        "gates": [{"name": name, "commands": gates[name]} for name in targets],
+    }
+    overall_timeout = max(5.0, timeout_seconds * max(1, len(targets)) + 15.0)
+    try:
+        returncode, stdout_text, stderr_text, timed_out = _run_with_process_group_timeout(
+            ["node", str(SIDECAR / "gate-runner.ts")],
+            cwd=ROOT,
+            env=None,
+            timeout_seconds=overall_timeout,
+            stdin_input=json.dumps(request),
+        )
+    except OSError as exc:
+        return None, f"could not start node: {exc}"
+    if timed_out:
+        return None, f"gate-runner exceeded overall wall-clock cap ({overall_timeout}s)"
+    if returncode not in RUNNER_COMPLETED:
+        detail = stderr_text.strip().splitlines()[-1:] or ["no stderr"]
+        return None, f"gate-runner exited {returncode}: {detail[0]}"
+    results = _parse_runner_gates(stdout_text, targets)
+    if results is None:
+        return None, "gate-runner returned an unexpected response"
+
+    # Independent of the sidecar's own per-gate check: the tree must be unchanged.
+    after_hash, after_violations = _tree_digest()
+    if before_hash != after_hash or after_violations:
+        for result in results:
+            result["verdict"] = "INFRA_FAIL"
+            result["ok"] = False
+            result["tree_clean"] = False
+            result["after_sha256"] = after_hash
+            result["artifact_violations"] = after_violations
+    return results, ""
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -164,22 +546,42 @@ def main(argv: list[str] | None = None) -> int:
         choices=["all", *gates.keys()],
         help="Gate target to run (default: all).",
     )
+    parser.add_argument(
+        "--no-smithers",
+        action="store_true",
+        help="Run every gate directly in Python, without the .smithers step cache.",
+    )
     args = parser.parse_args(argv)
 
     targets = list(gates.keys()) if args.target == "all" else [args.target]
+    timeout_seconds = _gate_timeout_seconds()
     receipt_dir = ROOT / ".runs" / "gates"
     receipt_dir.mkdir(parents=True, exist_ok=True)
 
-    all_ok = True
-    summary: list[GateResult] = []
-    for name in targets:
-        result = _run_gate(name, gates[name])
-        summary.append(result)
-        is_ok = result.get("ok", False)
-        status = "PASS" if is_ok else "FAIL"
-        print(f"[gate:{name}] {status} ({result.get('duration_seconds', 0.0)}s)")
+    t0 = time.monotonic()
+    summary: list[GateResult] | None = None
+    smithers_error = ""
+    if not args.no_smithers and _smithers_available():
+        summary, smithers_error = _run_gates_smithers(targets, gates, timeout_seconds)
+        if summary is None:
+            print(
+                f"smithers sidecar unavailable, running in Python: {smithers_error}",
+                file=sys.stderr,
+            )
+    orchestrator: Orchestrator = "smithers"
+    if summary is None:
+        orchestrator = "python-fallback"
+        summary = [_run_gate(name, gates[name], timeout_seconds) for name in targets]
+    total_seconds = round(time.monotonic() - t0, 3)
+
+    all_ok, summary = _evaluate_expected_targets(targets, summary)
+    for result in summary:
+        verdict = result.get("verdict", "INFRA_FAIL")
+        is_ok = verdict == "PASSED" and result.get("ok") is True
+        cached = " [cached]" if result.get("cache_hit", False) else ""
+        name = result.get("gate", "?")
+        print(f"[gate:{name}] {verdict} ({result.get('duration_seconds', 0.0)}s){cached}")
         if not is_ok:
-            all_ok = False
             if "error" in result:
                 print(f"  error: {result['error']}")
             if not result.get("tree_clean", True):
@@ -187,18 +589,29 @@ def main(argv: list[str] | None = None) -> int:
                     f"  tree mutated or bytecode left behind: violations={result.get('artifact_violations')}"
                 )
             for c in result.get("commands", []):
-                if c["returncode"] != 0:
-                    print(f"  cmd failed ({c['returncode']}): {' '.join(c['cmd'])}")
-                    if c["stdout"]:
-                        print(c["stdout"].rstrip())
-                    if c["stderr"]:
-                        print(c["stderr"].rstrip())
+                if c.get("returncode", 1) != 0:
+                    print(f"  cmd failed ({c.get('returncode')}): {' '.join(c.get('cmd', []))}")
+                    stdout_str = c.get("stdout", "")
+                    if stdout_str:
+                        print(stdout_str.rstrip())
+                    stderr_str = c.get("stderr", "")
+                    if stderr_str:
+                        print(stderr_str.rstrip())
+    print(f"orchestrator: {orchestrator} (total {total_seconds}s)")
 
-    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    # Microseconds keep sub-second cached runs from overwriting each other's receipts.
+    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     receipt_path = receipt_dir / f"receipt-{ts}-{args.target}.json"
-    receipt_path.write_text(
-        json.dumps({"ok": all_ok, "gates": summary}, indent=2), encoding="utf-8"
-    )
+    receipt: dict[str, object] = {
+        "ok": all_ok,
+        "orchestrator": orchestrator,
+        "expected_targets": targets,
+        "total_seconds": total_seconds,
+        "gates": summary,
+    }
+    if smithers_error:
+        receipt["smithers_error"] = smithers_error
+    receipt_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
     print(f"receipt: {receipt_path.relative_to(ROOT)}")
     return 0 if all_ok else 1
 
