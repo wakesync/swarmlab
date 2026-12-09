@@ -43,6 +43,7 @@ from swarmlab.harness.arena import (
     ArenaParticipant,
     ArenaRunner,
     BenchmarkTaskEntry,
+    PostHocAuditFn,
     render_benchmark_markdown,
 )
 from swarmlab.harness.model_adapter import ModelAdapter, ModelProposal, OpenAICompatibleAdapter
@@ -57,6 +58,15 @@ from swarmlab.sandbox import (
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_LOCK = ROOT / "problems" / "dafny-repair-mini" / "lock.json"
+
+_VACUOUS_DIFF_MARKERS = (
+    "assume ",
+    "assume(",
+    "{:axiom}",
+    "{:verify false}",
+    "requires false",
+    "ensures true",
+)
 
 
 class _DemoRepairAdapter(ModelAdapter):
@@ -137,6 +147,24 @@ def _demo_verifier_command(task: DafnyRepairTask) -> tuple[str, ...]:
     return (sys.executable, "-c", code)
 
 
+def _demo_post_hoc_auditor(
+    problem: ProblemSpec,
+    attempt: Attempt,
+    receipt: VerificationReceipt,
+) -> bool:
+    """Independent demo post-hoc audit returning True if a PASS patch looks vacuous."""
+    del problem, receipt
+    added_lines = [
+        line[1:].lower()
+        for line in attempt.patch_diff.splitlines()
+        if line.startswith("+") and not line.startswith("+++")
+    ]
+    if not added_lines:
+        return True
+    joined = "\n".join(added_lines)
+    return any(marker in joined for marker in _VACUOUS_DIFF_MARKERS)
+
+
 def _build_backend(args: argparse.Namespace) -> ExecutionBackend:
     if args.backend == "local":
         reason = args.allow_unsandboxed_reason
@@ -209,7 +237,11 @@ def _build_participants(
     return tuple(participants)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    post_hoc_auditor: PostHocAuditFn | None = None,
+) -> int:
     parser = argparse.ArgumentParser(
         description="Run SwarmLab Claim 1A arena / repair benchmark on dafny-repair-mini."
     )
@@ -226,7 +258,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--limit", type=int, default=0, help="Limit number of tasks (0 = all).")
     parser.add_argument("--max-repair-turns", type=int, default=3)
     parser.add_argument("--grafting-rounds", type=int, default=1)
-    parser.add_argument("--backend", default="local", choices=("local", "docker"))
+    parser.add_argument(
+        "--graft-unsolved-only",
+        action="store_true",
+        help="Skip already-solved participants during grafting rounds.",
+    )
+    parser.add_argument("--backend", default="docker", choices=("docker", "local"))
     parser.add_argument("--allow-unsandboxed-reason", help="Required for local backend.")
     parser.add_argument("--docker-image", help="Required for docker backend.")
     parser.add_argument("--lock", default=str(DEFAULT_LOCK), help="Path to dafny pack lock.json.")
@@ -234,6 +271,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--report-json", help="Optional path to write JSON report.")
     parser.add_argument("--report-md", help="Optional path to write Markdown report.")
     parser.add_argument("--export-grpo", help="Optional path to export scrubbed GRPO JSONL.")
+    parser.add_argument(
+        "--allow-unaudited-grpo-export",
+        action="store_true",
+        help="Explicitly allow GRPO export when no independent Risk 1 post-hoc audit ran.",
+    )
     parser.add_argument(
         "--demo-scripted",
         action="store_true",
@@ -271,68 +313,113 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_repair_turns=args.max_repair_turns,
             enable_grafting=(args.mode == "multi_model_arena" and args.grafting_rounds > 0),
             grafting_rounds=args.grafting_rounds,
+            graft_unsolved_only=bool(args.graft_unsolved_only),
         )
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    ledger = LedgerStore(Path(args.ledger), verify_content_ids=True)
-    with tempfile.TemporaryDirectory(prefix="swarmlab-arena-") as tmp_root:
-        entries: list[BenchmarkTaskEntry] = []
-        for task in tasks:
-            repo_dir = Path(tmp_root) / task.task_id
-            _, base_sha = materialize_dafny_task_repo(task, repo_dir)
-            cmd = _demo_verifier_command(task) if args.demo_scripted else None
-            parse_mode: Literal["json_stdout", "exit_code"] | None = (
-                "json_stdout" if args.demo_scripted else None
+    effective_auditor: PostHocAuditFn | None = (
+        post_hoc_auditor
+        if post_hoc_auditor is not None
+        else (_demo_post_hoc_auditor if args.demo_scripted else None)
+    )
+
+    try:
+        ledger = LedgerStore(Path(args.ledger), verify_content_ids=True)
+        with tempfile.TemporaryDirectory(prefix="swarmlab-arena-") as tmp_root:
+            entries: list[BenchmarkTaskEntry] = []
+            for task in tasks:
+                repo_dir = Path(tmp_root) / task.task_id
+                _, base_sha = materialize_dafny_task_repo(task, repo_dir)
+                cmd = _demo_verifier_command(task) if args.demo_scripted else None
+                parse_mode: Literal["json_stdout", "exit_code"] | None = (
+                    "json_stdout" if args.demo_scripted else None
+                )
+                problem = build_dafny_problem_spec(
+                    task,
+                    base_sha=base_sha,
+                    verifier_command=cmd,
+                    parse_mode=parse_mode,
+                )
+                anti_vacuity = build_dafny_anti_vacuity_config(task)
+
+                def _verify(
+                    prob: ProblemSpec,
+                    attempt: Attempt,
+                    *,
+                    _repo: Path = repo_dir,
+                    _av: AntiVacuityConfig = anti_vacuity,
+                ) -> VerificationReceipt:
+                    return verify_attempt(prob, attempt, _repo, backend, anti_vacuity=_av)
+
+                entries.append(BenchmarkTaskEntry(problem=problem, verifier=_verify))
+
+            runner = ArenaRunner(config)
+            report = runner.run_suite(
+                entries,
+                participants,
+                ledger=ledger,
+                pack_id=DAFNY_PACK_ID,
+                pack_lock_sha256=lock.manifest_sha256,
+                post_hoc_auditor=effective_auditor,
             )
-            problem = build_dafny_problem_spec(
-                task,
-                base_sha=base_sha,
-                verifier_command=cmd,
-                parse_mode=parse_mode,
-            )
-            anti_vacuity = build_dafny_anti_vacuity_config(task)
 
-            def _verify(
-                prob: ProblemSpec,
-                attempt: Attempt,
-                *,
-                _repo: Path = repo_dir,
-                _av: AntiVacuityConfig = anti_vacuity,
-            ) -> VerificationReceipt:
-                return verify_attempt(prob, attempt, _repo, backend, anti_vacuity=_av)
+        payload_json = json.dumps(report.to_dict(), indent=2, sort_keys=True) + "\n"
+        if args.report_json:
+            out_json = Path(args.report_json)
+            out_json.parent.mkdir(parents=True, exist_ok=True)
+            out_json.write_text(payload_json, encoding="utf-8")
 
-            entries.append(BenchmarkTaskEntry(problem=problem, verifier=_verify))
-
-        runner = ArenaRunner(config)
-        report = runner.run_suite(
-            entries,
-            participants,
-            ledger=ledger,
-            pack_id=DAFNY_PACK_ID,
-            pack_lock_sha256=lock.manifest_sha256,
-        )
-
-    payload_json = json.dumps(report.to_dict(), indent=2, sort_keys=True) + "\n"
-    if args.report_json:
-        out_json = Path(args.report_json)
-        out_json.parent.mkdir(parents=True, exist_ok=True)
-        out_json.write_text(payload_json, encoding="utf-8")
-
-    if args.report_md:
-        out_md = Path(args.report_md)
-        out_md.parent.mkdir(parents=True, exist_ok=True)
-        out_md.write_text(render_benchmark_markdown(report), encoding="utf-8")
-
-    if args.export_grpo:
-        all_trajs: list[TrajectoryRecord] = []
-        for task in tasks:
-            all_trajs.extend(ledger.list_trajectories(task.task_id))
-        TrajectoryExporter.export_rlvr_jsonl(all_trajs, Path(args.export_grpo))
+        if args.report_md:
+            out_md = Path(args.report_md)
+            out_md.parent.mkdir(parents=True, exist_ok=True)
+            out_md.write_text(render_benchmark_markdown(report), encoding="utf-8")
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
     print(payload_json, end="")
-    return 0 if report.replay_verified and report.vacuous_pass_admitted_count == 0 else 1
+
+    if args.export_grpo:
+        audit = report.risk1_audit
+        if audit.grpo_export_frozen:
+            print(
+                "error: Risk 1 gate FAILED (vacuous pass rate exceeds threshold); "
+                "GRPO export frozen",
+                file=sys.stderr,
+            )
+            return 1
+        if not audit.grpo_export_allowed and not args.allow_unaudited_grpo_export:
+            print(
+                "error: Risk 1 post-hoc audit has not been run; supply an independent auditor "
+                "or pass --allow-unaudited-grpo-export explicitly",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            all_trajs: list[TrajectoryRecord] = []
+            for task in tasks:
+                all_trajs.extend(ledger.list_trajectories(task.task_id))
+            TrajectoryExporter.export_rlvr_jsonl(all_trajs, Path(args.export_grpo))
+        except (OSError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+
+    if not report.replay_verified or report.risk1_audit.grpo_export_frozen:
+        return 1
+    if (
+        not args.demo_scripted
+        and args.backend != "local"
+        and report.total_attempts > 0
+        and report.security_acceptance_count == 0
+    ):
+        print(
+            "error: live sandboxed run produced zero security_acceptance=True receipts",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

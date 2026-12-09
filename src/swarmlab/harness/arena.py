@@ -8,25 +8,29 @@ Provides a deterministic, dependency-injected benchmark harness comparing:
    Witness on the exact same ``ProblemSpec`` and ``base_sha``, with optional
    secret-scrubbed grafting rounds anchored to the winning frontier attempt.
 
-Persists every attempt, receipt, and scrubbed trajectory to ``LedgerStore`` and
-runs full replay, lineage, invariant, and frontier-determinism verification
-before emitting a 7-question ``explain-the-number`` benchmark report.
+Persists every attempt, receipt, and scrubbed trajectory to ``LedgerStore``,
+runs full replay, lineage, invariant, and frontier-determinism verification,
+and tracks independent Risk 1 post-hoc vacuity audits and anti-Sybil novel vs.
+copied pass credit before emitting a 7-question ``explain-the-number`` report.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
 from swarmlab.contracts import (
+    Attempt,
     LedgerStore,
     ProblemSpec,
     Verdict,
+    VerificationReceipt,
     check_ledger_invariants,
     compute_frontier,
     receipt_id_matches_content,
+    sha256_text,
     validate_lineage,
     verify_frontier_determinism,
 )
@@ -35,6 +39,10 @@ from swarmlab.harness.model_adapter import ModelAdapter
 from swarmlab.harness.scrub import scrub_text
 
 ArenaMode = Literal["baseline_single_shot", "single_model_repair", "multi_model_arena"]
+Risk1AuditStatus = Literal["audited", "not_audited"]
+
+# Returns True if an independent post-hoc audit classifies a Witness PASS as vacuous.
+PostHocAuditFn = Callable[[ProblemSpec, Attempt, VerificationReceipt], bool]
 
 _MIN_GRAFT_BYTES = 128
 _TRUNCATION_MARKER = "...[truncated]"
@@ -72,9 +80,11 @@ class ArenaConfig:
     max_repair_turns: int = 3
     enable_grafting: bool = True
     grafting_rounds: int = 1
+    graft_unsolved_only: bool = False
     max_diagnostic_bytes: int = 2048
     max_graft_diff_bytes: int = 2048
     attempt_timeout_seconds: float | None = None
+    risk1_max_vacuous_rate: float = 0.05
 
     def __post_init__(self) -> None:
         if self.max_repair_turns < 1:
@@ -89,6 +99,12 @@ class ArenaConfig:
             not math.isfinite(self.attempt_timeout_seconds) or self.attempt_timeout_seconds <= 0.0
         ):
             raise ValueError("attempt_timeout_seconds must be finite and > 0")
+        if (
+            not math.isfinite(self.risk1_max_vacuous_rate)
+            or self.risk1_max_vacuous_rate < 0.0
+            or self.risk1_max_vacuous_rate > 1.0
+        ):
+            raise ValueError("risk1_max_vacuous_rate must be finite and in [0.0, 1.0]")
 
 
 @dataclass(frozen=True)
@@ -100,6 +116,34 @@ class BenchmarkTaskEntry:
 
 
 @dataclass(frozen=True)
+class Risk1AuditSummary:
+    """Independent post-hoc vacuity audit state for the Risk 1 kill switch."""
+
+    status: Risk1AuditStatus
+    audited_passes: int
+    vacuous_passes_found: int | None
+    vacuous_pass_rate: float | None
+    threshold_rate: float
+    gate_passed: bool | None
+    grpo_export_frozen: bool
+    grpo_export_allowed: bool
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "status": self.status,
+            "audited_passes": self.audited_passes,
+            "vacuous_passes_found": self.vacuous_passes_found,
+            "vacuous_pass_rate": (
+                round(self.vacuous_pass_rate, 6) if self.vacuous_pass_rate is not None else None
+            ),
+            "threshold_rate": round(self.threshold_rate, 6),
+            "gate_passed": self.gate_passed,
+            "grpo_export_frozen": self.grpo_export_frozen,
+            "grpo_export_allowed": self.grpo_export_allowed,
+        }
+
+
+@dataclass(frozen=True)
 class TaskBenchmarkResult:
     """Outcome summary for one problem evaluated under an ArenaConfig."""
 
@@ -107,6 +151,7 @@ class TaskBenchmarkResult:
     base_sha: str
     mode: ArenaMode
     pass_at_1: bool
+    first_turn_pass_by_contributor: Mapping[str, bool]
     repaired_pass: bool
     frontier_improved: bool
     best_metric: float | None
@@ -115,6 +160,8 @@ class TaskBenchmarkResult:
     winning_model_family: str | None
     total_attempts: int
     total_repair_turns: int
+    novel_passes: int
+    copied_passes: int
     vacuous_rejected: int
     hostile_rejected: int
     cost_usd: float
@@ -126,6 +173,7 @@ class TaskBenchmarkResult:
             "base_sha": self.base_sha,
             "mode": self.mode,
             "pass_at_1": self.pass_at_1,
+            "first_turn_pass_by_contributor": dict(self.first_turn_pass_by_contributor),
             "repaired_pass": self.repaired_pass,
             "frontier_improved": self.frontier_improved,
             "best_metric": self.best_metric,
@@ -134,6 +182,8 @@ class TaskBenchmarkResult:
             "winning_model_family": self.winning_model_family,
             "total_attempts": self.total_attempts,
             "total_repair_turns": self.total_repair_turns,
+            "novel_passes": self.novel_passes,
+            "copied_passes": self.copied_passes,
             "vacuous_rejected": self.vacuous_rejected,
             "hostile_rejected": self.hostile_rejected,
             "cost_usd": round(self.cost_usd, 6),
@@ -146,7 +196,11 @@ class FamilyBenchmarkStats:
 
     family: str
     attempts: int
+    pass_at_1_tasks: int
+    pass_at_1_rate: float
     passes: int
+    novel_passes: int
+    copied_passes: int
     frontier_wins: int
     vacuous_rejected: int
     hostile_rejected: int
@@ -156,7 +210,11 @@ class FamilyBenchmarkStats:
         return {
             "family": self.family,
             "attempts": self.attempts,
+            "pass_at_1_tasks": self.pass_at_1_tasks,
+            "pass_at_1_rate": round(self.pass_at_1_rate, 6),
             "passes": self.passes,
+            "novel_passes": self.novel_passes,
+            "copied_passes": self.copied_passes,
             "frontier_wins": self.frontier_wins,
             "vacuous_rejected": self.vacuous_rejected,
             "hostile_rejected": self.hostile_rejected,
@@ -185,14 +243,17 @@ class ArenaBenchmarkReport:
     repaired_pass_count: int
     repaired_pass_rate: float
     frontier_improvement_count: int
+    novel_pass_count: int
+    copied_pass_count: int
     vacuous_rejected_count: int
     hostile_rejected_count: int
-    vacuous_pass_admitted_count: int
+    risk1_audit: Risk1AuditSummary
     total_attempts: int
     total_repair_turns: int
     total_cost_usd: float
     cost_per_verified_pass: float | None
     cost_per_frontier_gain: float | None
+    smithers_cache_hit_rate: float | None
     replay_verified: bool
     lineage_valid: bool
     invariants_ok: bool
@@ -219,9 +280,11 @@ class ArenaBenchmarkReport:
             "repaired_pass_count": self.repaired_pass_count,
             "repaired_pass_rate": round(self.repaired_pass_rate, 6),
             "frontier_improvement_count": self.frontier_improvement_count,
+            "novel_pass_count": self.novel_pass_count,
+            "copied_pass_count": self.copied_pass_count,
             "vacuous_rejected_count": self.vacuous_rejected_count,
             "hostile_rejected_count": self.hostile_rejected_count,
-            "vacuous_pass_admitted_count": self.vacuous_pass_admitted_count,
+            "risk1_audit": self.risk1_audit.to_dict(),
             "total_attempts": self.total_attempts,
             "total_repair_turns": self.total_repair_turns,
             "total_cost_usd": round(self.total_cost_usd, 6),
@@ -233,6 +296,11 @@ class ArenaBenchmarkReport:
             "cost_per_frontier_gain": (
                 round(self.cost_per_frontier_gain, 6)
                 if self.cost_per_frontier_gain is not None
+                else None
+            ),
+            "smithers_cache_hit_rate": (
+                round(self.smithers_cache_hit_rate, 6)
+                if self.smithers_cache_hit_rate is not None
                 else None
             ),
             "replay_verified": self.replay_verified,
@@ -249,6 +317,7 @@ def _build_graft_context(
     round_index: int,
     best_metric: float | None,
     best_attempt_id: str | None,
+    best_pass_outcome: IterationOutcome | None,
     round_outcomes: Sequence[IterationOutcome],
     *,
     max_graft_diff_bytes: int,
@@ -258,7 +327,8 @@ def _build_graft_context(
 
     Never grafts ``REJECTED_HOSTILE`` or ``REJECTED_VACUOUS`` patches as positive
     examples; only verified PASS candidates or non-vacuous diagnostic takeaways
-    are surfaced.
+    are surfaced. Retains ``best_pass_outcome`` across multi-round grafting so
+    round 3+ never loses sight of an earlier verified winner.
     """
     lines: list[str] = [
         f"Problem: {problem.problem_id}",
@@ -268,7 +338,7 @@ def _build_graft_context(
         f"Current best attempt_id: {best_attempt_id or 'none'}",
         "Prior arena candidate summary (mechanical Witness receipts only):",
     ]
-    best_pass: IterationOutcome | None = None
+    best_pass: IterationOutcome | None = best_pass_outcome
     for outcome in round_outcomes:
         if outcome.receipt.verdict is Verdict.PASS and (
             outcome.attempt.attempt_id == best_attempt_id or best_pass is None
@@ -314,6 +384,12 @@ class ArenaRunner:
     ) -> tuple[ArenaParticipant, ...]:
         if not participants:
             raise ValueError("at least one ArenaParticipant is required")
+        seen_ids: set[str] = set()
+        for participant in participants:
+            cid = participant.contributor_id
+            if cid in seen_ids:
+                raise ValueError(f"duplicate contributor_id in participants: {cid!r}")
+            seen_ids.add(cid)
         if self._config.mode in ("baseline_single_shot", "single_model_repair"):
             return (participants[0],)
         return tuple(participants)
@@ -347,18 +423,60 @@ class ArenaRunner:
 
         all_outcomes: list[IterationOutcome] = []
         seen_patches: set[str] = set()
+        passing_patch_hashes: set[str] = set()
+        solved_contributors: set[str] = set()
         current_best: float | None = problem.baseline_metric
         best_attempt_id: str | None = None
+        best_pass_outcome: IterationOutcome | None = None
         winning_contributor_id: str | None = None
         winning_model_family: str | None = None
         frontier_improved = False
         cost_usd = 0.0
-        first_turn_verdicts: list[Verdict] = []
+        total_repair_turns = 0
+        novel_passes = 0
+        copied_passes = 0
+        first_turn_pass_by_contributor: dict[str, bool] = {}
+
+        def _record_episode(
+            participant: ArenaParticipant,
+            episode: RepairEpisodeOutcome,
+            *,
+            is_round_1: bool,
+        ) -> None:
+            nonlocal current_best, best_attempt_id, best_pass_outcome
+            nonlocal winning_contributor_id, winning_model_family, frontier_improved
+            nonlocal cost_usd, total_repair_turns, novel_passes, copied_passes
+
+            cost_usd += participant.cost_per_attempt_usd * len(episode.turns)
+            total_repair_turns += max(0, len(episode.turns) - 1)
+            if is_round_1:
+                first_turn_pass_by_contributor[participant.contributor_id] = bool(
+                    episode.turns and episode.turns[0].receipt.verdict is Verdict.PASS
+                )
+            for turn_outcome in episode.turns:
+                if turn_outcome.receipt.verdict is Verdict.PASS:
+                    solved_contributors.add(participant.contributor_id)
+                    phash = sha256_text(turn_outcome.attempt.patch_diff)
+                    if phash in passing_patch_hashes:
+                        copied_passes += 1
+                    else:
+                        passing_patch_hashes.add(phash)
+                        novel_passes += 1
+                    if best_pass_outcome is None:
+                        best_pass_outcome = turn_outcome
+            all_outcomes.extend(episode.turns)
+            if episode.final.promoted and episode.final.receipt.metric_value is not None:
+                current_best = episode.final.receipt.metric_value
+                best_attempt_id = episode.final.attempt.attempt_id
+                best_pass_outcome = episode.final
+                winning_contributor_id = episode.final.attempt.contributor_id
+                winning_model_family = episode.final.attempt.model.family
+                frontier_improved = True
 
         # Round 1: independent fan-out from the exact same ProblemSpec + base_sha.
         round_1_outcomes: list[IterationOutcome] = []
         for participant in active:
-            episode: RepairEpisodeOutcome = loop.run_repair_episode(
+            episode = loop.run_repair_episode(
                 problem=problem,
                 adapter=participant.adapter,
                 contributor_id=participant.contributor_id,
@@ -368,17 +486,8 @@ class ArenaRunner:
                 seen_patches=seen_patches,
                 ledger=ledger,
             )
-            cost_usd += participant.cost_per_attempt_usd * len(episode.turns)
-            if episode.turns:
-                first_turn_verdicts.append(episode.turns[0].receipt.verdict)
-            all_outcomes.extend(episode.turns)
+            _record_episode(participant, episode, is_round_1=True)
             round_1_outcomes.extend(episode.turns)
-            if episode.final.promoted and episode.final.receipt.metric_value is not None:
-                current_best = episode.final.receipt.metric_value
-                best_attempt_id = episode.final.attempt.attempt_id
-                winning_contributor_id = episode.final.attempt.contributor_id
-                winning_model_family = episode.final.attempt.model.family
-                frontier_improved = True
 
         # Optional grafting rounds in multi_model_arena mode.
         if (
@@ -389,17 +498,25 @@ class ArenaRunner:
         ):
             prior_round_outcomes = round_1_outcomes
             for round_idx in range(2, 2 + self._config.grafting_rounds):
+                graft_targets = (
+                    tuple(p for p in active if p.contributor_id not in solved_contributors)
+                    if self._config.graft_unsolved_only
+                    else active
+                )
+                if not graft_targets:
+                    break
                 graft_ctx = _build_graft_context(
                     problem,
                     round_idx,
                     current_best,
                     best_attempt_id,
+                    best_pass_outcome,
                     prior_round_outcomes,
                     max_graft_diff_bytes=self._config.max_graft_diff_bytes,
                     max_diagnostic_bytes=self._config.max_diagnostic_bytes,
                 )
                 next_round_outcomes: list[IterationOutcome] = []
-                for participant in active:
+                for participant in graft_targets:
                     episode = loop.run_repair_episode(
                         problem=problem,
                         adapter=participant.adapter,
@@ -411,15 +528,8 @@ class ArenaRunner:
                         seen_patches=seen_patches,
                         ledger=ledger,
                     )
-                    cost_usd += participant.cost_per_attempt_usd * len(episode.turns)
-                    all_outcomes.extend(episode.turns)
+                    _record_episode(participant, episode, is_round_1=False)
                     next_round_outcomes.extend(episode.turns)
-                    if episode.final.promoted and episode.final.receipt.metric_value is not None:
-                        current_best = episode.final.receipt.metric_value
-                        best_attempt_id = episode.final.attempt.attempt_id
-                        winning_contributor_id = episode.final.attempt.contributor_id
-                        winning_model_family = episode.final.attempt.model.family
-                        frontier_improved = True
                 prior_round_outcomes = next_round_outcomes
 
         # Anchor best metrics / winner to canonical compute_frontier replay.
@@ -434,7 +544,7 @@ class ArenaRunner:
             winning_model_family = winner.model.family
             current_best = snapshot.best_metric
 
-        pass_at_1 = any(v is Verdict.PASS for v in first_turn_verdicts)
+        pass_at_1 = any(first_turn_pass_by_contributor.values())
         repaired_pass = any(o.receipt.verdict is Verdict.PASS for o in all_outcomes)
         vacuous_rejected = sum(
             1 for o in all_outcomes if o.receipt.verdict is Verdict.REJECTED_VACUOUS
@@ -448,6 +558,7 @@ class ArenaRunner:
             base_sha=problem.base_sha,
             mode=self._config.mode,
             pass_at_1=pass_at_1,
+            first_turn_pass_by_contributor=first_turn_pass_by_contributor,
             repaired_pass=repaired_pass,
             frontier_improved=frontier_improved,
             best_metric=current_best,
@@ -455,7 +566,9 @@ class ArenaRunner:
             winning_contributor_id=winning_contributor_id,
             winning_model_family=winning_model_family,
             total_attempts=len(all_outcomes),
-            total_repair_turns=len(all_outcomes),
+            total_repair_turns=total_repair_turns,
+            novel_passes=novel_passes,
+            copied_passes=copied_passes,
             vacuous_rejected=vacuous_rejected,
             hostile_rejected=hostile_rejected,
             cost_usd=cost_usd,
@@ -470,14 +583,25 @@ class ArenaRunner:
         ledger: LedgerStore,
         pack_id: str,
         pack_lock_sha256: str | None = None,
+        post_hoc_auditor: PostHocAuditFn | None = None,
+        smithers_cache_hit_rate: float | None = None,
     ) -> ArenaBenchmarkReport:
         """Run a full suite, verify replay invariants on ``ledger``, and build report."""
         if not entries:
             raise ValueError("entries must be non-empty")
+        if smithers_cache_hit_rate is not None and (
+            not math.isfinite(smithers_cache_hit_rate)
+            or smithers_cache_hit_rate < 0.0
+            or smithers_cache_hit_rate > 1.0
+        ):
+            raise ValueError("smithers_cache_hit_rate must be finite and in [0.0, 1.0]")
+
+        active = self._effective_participants(participants)
+        entry_by_problem = {entry.problem.problem_id: entry for entry in entries}
 
         task_results: list[TaskBenchmarkResult] = []
         for entry in entries:
-            task_results.append(self.run_task(entry, participants, ledger=ledger))
+            task_results.append(self.run_task(entry, active, ledger=ledger))
 
         # Audit every persisted problem in the ledger fail-closed.
         lineage_valid = True
@@ -504,58 +628,115 @@ class ArenaRunner:
 
         replay_verified = lineage_valid and invariants_ok and frontier_deterministic
 
-        cost_by_contributor = {p.contributor_id: p.cost_per_attempt_usd for p in participants}
+        cost_by_contributor = {p.contributor_id: p.cost_per_attempt_usd for p in active}
+        family_by_contributor = {p.contributor_id: p.adapter.model_info.family for p in active}
         family_acc: dict[str, list[float]] = {}
+        family_pass_at_1_tasks: dict[str, int] = {}
         evidence_counts: dict[str, int] = {}
         sandbox_tiers_set: set[str] = set()
         security_acceptance_count = 0
-        vacuous_pass_admitted_count = 0
+
+        audited_passes = 0
+        vacuous_passes_found = 0
 
         for res in task_results:
+            task_entry = entry_by_problem[res.problem_id]
+            families_passed_turn_1: set[str] = set()
+            for cid, passed_t1 in res.first_turn_pass_by_contributor.items():
+                if passed_t1:
+                    families_passed_turn_1.add(family_by_contributor[cid])
+            for fam in families_passed_turn_1:
+                family_pass_at_1_tasks[fam] = family_pass_at_1_tasks.get(fam, 0) + 1
+
+            task_passing_hashes: set[str] = set()
             for outcome in res.outcomes:
                 rec = outcome.receipt
                 fam = outcome.attempt.model.family
-                acc = family_acc.setdefault(fam, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+                # [attempts, passes, novel_passes, copied_passes, wins, vacuous, hostile, cost]
+                acc = family_acc.setdefault(fam, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
                 acc[0] += 1.0
                 if rec.verdict is Verdict.PASS:
                     acc[1] += 1.0
-                    if outcome.attempt.attempt_id == res.best_attempt_id:
+                    phash = sha256_text(outcome.attempt.patch_diff)
+                    if phash in task_passing_hashes:
+                        acc[3] += 1.0
+                    else:
+                        task_passing_hashes.add(phash)
                         acc[2] += 1.0
+                    if outcome.attempt.attempt_id == res.best_attempt_id:
+                        acc[4] += 1.0
+                    if post_hoc_auditor is not None:
+                        audited_passes += 1
+                        try:
+                            is_vacuous = bool(
+                                post_hoc_auditor(task_entry.problem, outcome.attempt, rec)
+                            )
+                        except Exception:
+                            # Fail closed if the independent auditor errors on a pass.
+                            is_vacuous = True
+                        if is_vacuous:
+                            vacuous_passes_found += 1
                 elif rec.verdict is Verdict.REJECTED_VACUOUS:
-                    acc[3] += 1.0
+                    acc[5] += 1.0
                 elif rec.verdict is Verdict.REJECTED_HOSTILE:
-                    acc[4] += 1.0
-                acc[5] += cost_by_contributor.get(outcome.attempt.contributor_id, 0.0)
+                    acc[6] += 1.0
+                acc[7] += cost_by_contributor.get(outcome.attempt.contributor_id, 0.0)
 
                 ev_key = f"L{int(rec.evidence_level)}:{rec.evidence_level.name}"
                 evidence_counts[ev_key] = evidence_counts.get(ev_key, 0) + 1
                 sandbox_tiers_set.add(rec.sandbox_kind.value)
                 if rec.security_acceptance:
                     security_acceptance_count += 1
-                if (
-                    rec.verdict is Verdict.PASS
-                    and rec.failure_reason
-                    and "vacu" in rec.failure_reason.lower()
-                ):
-                    vacuous_pass_admitted_count += 1
 
+        tasks_total = len(task_results)
         per_family = tuple(
             FamilyBenchmarkStats(
                 family=fam,
                 attempts=int(vals[0]),
+                pass_at_1_tasks=family_pass_at_1_tasks.get(fam, 0),
+                pass_at_1_rate=family_pass_at_1_tasks.get(fam, 0) / tasks_total,
                 passes=int(vals[1]),
-                frontier_wins=int(vals[2]),
-                vacuous_rejected=int(vals[3]),
-                hostile_rejected=int(vals[4]),
-                cost_usd=vals[5],
+                novel_passes=int(vals[2]),
+                copied_passes=int(vals[3]),
+                frontier_wins=int(vals[4]),
+                vacuous_rejected=int(vals[5]),
+                hostile_rejected=int(vals[6]),
+                cost_usd=vals[7],
             )
             for fam, vals in sorted(family_acc.items())
         )
 
-        tasks_total = len(task_results)
+        threshold = self._config.risk1_max_vacuous_rate
+        if post_hoc_auditor is None:
+            risk1_audit = Risk1AuditSummary(
+                status="not_audited",
+                audited_passes=0,
+                vacuous_passes_found=None,
+                vacuous_pass_rate=None,
+                threshold_rate=threshold,
+                gate_passed=None,
+                grpo_export_frozen=False,
+                grpo_export_allowed=False,
+            )
+        else:
+            vac_rate = (vacuous_passes_found / audited_passes) if audited_passes > 0 else 0.0
+            gate_passed = vac_rate <= threshold
+            risk1_audit = Risk1AuditSummary(
+                status="audited",
+                audited_passes=audited_passes,
+                vacuous_passes_found=vacuous_passes_found,
+                vacuous_pass_rate=vac_rate,
+                threshold_rate=threshold,
+                gate_passed=gate_passed,
+                grpo_export_frozen=not gate_passed,
+                grpo_export_allowed=gate_passed,
+            )
+
         pass_at_1_count = sum(1 for r in task_results if r.pass_at_1)
         repaired_pass_count = sum(1 for r in task_results if r.repaired_pass)
         frontier_improvement_count = sum(1 for r in task_results if r.frontier_improved)
+        novel_pass_count = sum(r.novel_passes for r in task_results)
+        copied_pass_count = sum(r.copied_passes for r in task_results)
         vacuous_rejected_count = sum(r.vacuous_rejected for r in task_results)
         hostile_rejected_count = sum(r.hostile_rejected for r in task_results)
         total_attempts = sum(r.total_attempts for r in task_results)
@@ -593,14 +774,17 @@ class ArenaRunner:
             repaired_pass_count=repaired_pass_count,
             repaired_pass_rate=repaired_pass_count / tasks_total,
             frontier_improvement_count=frontier_improvement_count,
+            novel_pass_count=novel_pass_count,
+            copied_pass_count=copied_pass_count,
             vacuous_rejected_count=vacuous_rejected_count,
             hostile_rejected_count=hostile_rejected_count,
-            vacuous_pass_admitted_count=vacuous_pass_admitted_count,
+            risk1_audit=risk1_audit,
             total_attempts=total_attempts,
             total_repair_turns=total_repair_turns,
             total_cost_usd=total_cost_usd,
             cost_per_verified_pass=cost_per_pass,
             cost_per_frontier_gain=cost_per_gain,
+            smithers_cache_hit_rate=smithers_cache_hit_rate,
             replay_verified=replay_verified,
             lineage_valid=lineage_valid,
             invariants_ok=invariants_ok,
@@ -612,6 +796,38 @@ class ArenaRunner:
 
 def render_benchmark_markdown(report: ArenaBenchmarkReport) -> str:
     """Render a 7-question ``explain-the-number`` Markdown summary."""
+    pass1_label = (
+        "Arena any-participant pass@1"
+        if report.mode == "multi_model_arena"
+        else "Single-model pass@1"
+    )
+    audit = report.risk1_audit
+    if audit.status == "not_audited":
+        audit_lines = [
+            "- Post-hoc vacuity audit: `not_audited` (no independent post-hoc auditor supplied)",
+            f"- Risk 1 threshold: <= {audit.threshold_rate * 100:.1f}%",
+            f"- GRPO export allowed without override: `{audit.grpo_export_allowed}`",
+        ]
+    else:
+        rate_str = (
+            f"{audit.vacuous_pass_rate * 100:.2f}%"
+            if audit.vacuous_pass_rate is not None
+            else "n/a"
+        )
+        gate_label = "PASS" if audit.gate_passed else "FAIL (GRPO export frozen)"
+        audit_lines = [
+            f"- Post-hoc vacuity audit: `audited` ({audit.audited_passes} passes inspected)",
+            f"- Vacuous passes found: {audit.vacuous_passes_found} ({rate_str}, threshold <= {audit.threshold_rate * 100:.1f}%)",
+            f"- Risk 1 gate verdict: `{gate_label}`",
+            f"- GRPO export frozen: `{audit.grpo_export_frozen}`",
+        ]
+
+    cache_str = (
+        f"{report.smithers_cache_hit_rate * 100:.1f}%"
+        if report.smithers_cache_hit_rate is not None
+        else "not measured (direct Python arena runner)"
+    )
+
     lines: list[str] = [
         f"# SwarmLab Benchmark Report: {report.pack_id} ({report.mode})",
         "",
@@ -631,23 +847,25 @@ def render_benchmark_markdown(report: ArenaBenchmarkReport) -> str:
         "",
         "## 4. Verified Pass Rates and Frontier Gains",
         f"- Tasks evaluated: {report.tasks_total}",
-        f"- Pass@1: {report.pass_at_1_count}/{report.tasks_total} ({report.pass_at_1_rate * 100:.1f}%)",
+        f"- {pass1_label}: {report.pass_at_1_count}/{report.tasks_total} ({report.pass_at_1_rate * 100:.1f}%)",
         f"- Repaired pass@K (K={report.max_repair_turns}, grafting_rounds={report.grafting_rounds}): "
         f"{report.repaired_pass_count}/{report.tasks_total} ({report.repaired_pass_rate * 100:.1f}%)",
         f"- Frontier improvements: {report.frontier_improvement_count}",
+        f"- Novel vs. copied passes (anti-Sybil): novel={report.novel_pass_count}, copied={report.copied_pass_count}",
         "",
         "## 5. Anti-Vacuity and Risk 1 Gate",
         f"- `REJECTED_VACUOUS` caught: {report.vacuous_rejected_count}",
         f"- `REJECTED_HOSTILE` caught: {report.hostile_rejected_count}",
-        f"- Vacuous passes admitted: {report.vacuous_pass_admitted_count}",
+        *audit_lines,
         "",
-        "## 6. Cost and Attempt Accounting",
-        f"- Total attempts / repair turns: {report.total_attempts}",
+        "## 6. Cost, Repair Turns, and Cache Accounting",
+        f"- Total attempts: {report.total_attempts} (follow-up repair turns: {report.total_repair_turns})",
         f"- Total cost (USD): ${report.total_cost_usd:.4f}",
         f"- Cost per verified pass: "
         f"{f'${report.cost_per_verified_pass:.4f}' if report.cost_per_verified_pass is not None else 'n/a'}",
         f"- Cost per frontier gain: "
         f"{f'${report.cost_per_frontier_gain:.4f}' if report.cost_per_frontier_gain is not None else 'n/a'}",
+        f"- Smithers cache hit rate: {cache_str}",
         "",
         "## 7. Ledger Replay and Determinism",
         f"- Replay verified: `{report.replay_verified}`",
@@ -659,7 +877,9 @@ def render_benchmark_markdown(report: ArenaBenchmarkReport) -> str:
     ]
     for fam in report.per_family_stats:
         lines.append(
-            f"- `{fam.family}`: attempts={fam.attempts}, passes={fam.passes}, "
+            f"- `{fam.family}`: attempts={fam.attempts}, "
+            f"own_pass@1={fam.pass_at_1_tasks}/{report.tasks_total} ({fam.pass_at_1_rate * 100:.1f}%), "
+            f"passes={fam.passes} (novel={fam.novel_passes}, copied={fam.copied_passes}), "
             f"frontier_wins={fam.frontier_wins}, vacuous_rejected={fam.vacuous_rejected}, "
             f"hostile_rejected={fam.hostile_rejected}, cost=${fam.cost_usd:.4f}"
         )
