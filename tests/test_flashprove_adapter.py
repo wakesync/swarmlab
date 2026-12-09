@@ -12,12 +12,14 @@ import json
 import subprocess
 import sys
 import textwrap
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 import yaml
+from pydantic import ValidationError
 
 from swarmlab.adapters import flashprove as fp
 from swarmlab.adapters.flashprove import (
@@ -738,3 +740,210 @@ def test_witness_replay_smoke(synthetic: tuple[_Repo, ProblemSpec]) -> None:
     assert failed.verdict is Verdict.FAIL
     assert failed.metric_value is None
     assert failed.evidence_level is EvidenceLevel.UNTESTED
+
+
+# Hardening regressions (PR #7 review)
+
+
+def test_rejects_yaml_alias_bomb_fast() -> None:
+    lines = ["schema_version: 1", "hardware:", "  cpu:", "    kind: cpu", "    description: test"]
+    lines.extend(["results:", "  - id: bomb", "    evidence:"])
+    lines.append("      - &a0 [x, x]")
+    for i in range(1, 20):
+        lines.append(f"      - &a{i} [*a{i - 1}, *a{i - 1}]")
+    payload = "\n".join(lines) + "\n"
+    started = time.monotonic()
+    with pytest.raises(FlashProveAdapterError, match=r"anchor|alias"):
+        parse_flashprove_results_yaml(payload)
+    assert time.monotonic() - started < 0.5
+
+
+def test_rejects_yaml_string_alias_amplification() -> None:
+    anchor_str = "A" * 10_000
+    refs = "\n".join("      - *big" for _ in range(5_000))
+    payload = (
+        "schema_version: 1\n"
+        "hardware:\n"
+        "  cpu:\n"
+        "    kind: cpu\n"
+        "    description: test\n"
+        "results:\n"
+        "  - id: amp\n"
+        "    title: amp\n"
+        "    status: measured\n"
+        "    replication: unreplicated\n"
+        "    summary: amp\n"
+        "    conditions: amp\n"
+        "    evidence:\n"
+        f'      - &big "{anchor_str}"\n'
+        f"{refs}\n"
+        "    metrics: []\n"
+    )
+    with pytest.raises(FlashProveAdapterError, match=r"anchor|alias"):
+        parse_flashprove_results_yaml(payload)
+
+
+def test_rejects_yaml_anchors_and_merge_keys() -> None:
+    anchored = FIXTURE.read_text(encoding="utf-8").replace("kind: cpu", "kind: &k cpu", 1)
+    with pytest.raises(FlashProveAdapterError, match="anchor"):
+        parse_flashprove_results_yaml(anchored)
+
+    merged = (
+        "schema_version: 1\n"
+        "hardware:\n"
+        "  cpu:\n"
+        "    <<: {kind: cpu, description: merged}\n"
+        "results: []\n"
+    )
+    with pytest.raises(FlashProveAdapterError, match="merge"):
+        parse_flashprove_results_yaml(merged)
+
+
+def test_rejects_deeply_nested_yaml_without_recursion_error() -> None:
+    nested = "".join(f"{'  ' * i}a:\n" for i in range(600)) + f"{'  ' * 600}1\n"
+    with pytest.raises(FlashProveAdapterError, match="depth"):
+        parse_flashprove_results_yaml(nested)
+
+
+def test_rejects_whitespace_and_case_trust_label_bypasses() -> None:
+    # Trailing whitespace on commit-message must be rejected, not promoted to MEASURED_REPLAY.
+    data = _fixture_data()
+    metric = _first_metric(data)
+    metric["source"] = "commit-message "
+    metric["note"] = None
+    with pytest.raises(FlashProveAdapterError):
+        parse_flashprove_results_yaml(_dump(data))
+
+    # Case-variant Commit-Message without a note must be rejected.
+    data = _fixture_data()
+    metric = _first_metric(data)
+    metric["source"] = "Commit-Message"
+    metric["note"] = None
+    with pytest.raises(FlashProveAdapterError):
+        parse_flashprove_results_yaml(_dump(data))
+
+    # Case-variant Commit-Message WITH a note must import as CLAIMED_ONLY, never MEASURED_REPLAY.
+    data = _fixture_data()
+    entry = cast(dict[str, Any], data["results"][2])
+    m = cast(dict[str, Any], entry["metrics"][0])
+    m["source"] = "Commit-Message"
+    m["note"] = "recorded in commit message only"
+    parsed = parse_flashprove_results_yaml(_dump(data))
+    baseline = extract_cpu_verifier_baseline(parsed, entry["id"], m["name"])
+    assert baseline.evidence_level is ImportedEvidence.CLAIMED_ONLY
+    assert baseline.contract_evidence_level is EvidenceLevel.EXPLORATORY
+
+    # Whitespace-only replicated_by must be rejected.
+    data = _fixture_data()
+    data["results"][0]["replicated_by"] = "   "
+    with pytest.raises(FlashProveAdapterError):
+        parse_flashprove_results_yaml(_dump(data))
+
+    # Empty hardware key and blank evidence/title/summary/conditions must be rejected.
+    data = _fixture_data()
+    data["hardware"][""] = {"kind": "cpu", "description": "blank key"}
+    with pytest.raises(FlashProveAdapterError):
+        parse_flashprove_results_yaml(_dump(data))
+
+    for bad_evidence in ([""], ["   "]):
+        data = _fixture_data()
+        data["results"][0]["evidence"] = bad_evidence
+        with pytest.raises(FlashProveAdapterError):
+            parse_flashprove_results_yaml(_dump(data))
+
+    for field in ("title", "summary", "conditions"):
+        data = _fixture_data()
+        data["results"][0][field] = "   "
+        with pytest.raises(FlashProveAdapterError):
+            parse_flashprove_results_yaml(_dump(data))
+
+
+def test_baseline_and_problem_builder_reject_bools_and_bad_types() -> None:
+    valid_baseline: dict[str, Any] = {
+        "result_id": "cpu-verifier-inline-limbs",
+        "metric_name": "verify_wall_candidate_j1",
+        "value": 2.145,
+        "unit": "s",
+        "stat": "median",
+        "n": 5,
+        "hardware": "cpu-epyc-rome-kvm-16",
+        "hardware_kind": "cpu",
+        "commit": BASE_SHA,
+        "source": "research/inline.json",
+        "status": "measured",
+        "replication": "replicated",
+        "evidence_level": ImportedEvidence.MEASURED_REPLAY,
+        "contract_evidence_level": EvidenceLevel.REPLICATED,
+    }
+    assert FlashProveBaseline.model_validate(valid_baseline).value == 2.145
+
+    for field, bad_val in (
+        ("value", True),
+        ("value", "2.145"),
+        ("n", True),
+        ("n", "5"),
+        ("n", 5.0),
+        ("source", "commit-message "),
+    ):
+        broken = dict(valid_baseline)
+        broken[field] = bad_val
+        with pytest.raises(ValidationError):
+            FlashProveBaseline.model_validate(broken)
+
+    with pytest.raises(FlashProveAdapterError):
+        build_flashprove_cpu_verifier_problem(BASE_SHA, timeout_seconds=True)
+    with pytest.raises(FlashProveAdapterError):
+        build_flashprove_cpu_verifier_problem(BASE_SHA, baseline_metric=cast(Any, "2.145"))
+    with pytest.raises(FlashProveAdapterError):
+        build_flashprove_cpu_verifier_problem(cast(Any, 123))
+    with pytest.raises(FlashProveAdapterError):
+        build_flashprove_cpu_verifier_problem(BASE_SHA, verifier_command=("",))
+    with pytest.raises(FlashProveAdapterError):
+        build_flashprove_cpu_verifier_problem(BASE_SHA, verifier_command=cast(Any, "python3"))
+
+
+def test_rejects_binary_tags_yaml11_scalars_bad_spread_and_oversized_lock(tmp_path: Path) -> None:
+    # !!binary tag
+    binary_doc = FIXTURE.read_text(encoding="utf-8").replace(
+        "description:", "description: !!binary R0lGODlh #", 1
+    )
+    with pytest.raises(FlashProveAdapterError, match="binary"):
+        parse_flashprove_results_yaml(binary_doc)
+
+    # YAML 1.1 sexagesimal (1:30) and legacy octal (010)
+    data = _fixture_data()
+    raw = _dump(data).replace("value: 1.572", "value: 1:30", 1)
+    with pytest.raises(FlashProveAdapterError, match="sexagesimal"):
+        parse_flashprove_results_yaml(raw)
+
+    raw_float_sexag = _dump(data).replace("value: 1.572", "value: 1:30.5", 1)
+    with pytest.raises(FlashProveAdapterError, match="sexagesimal"):
+        parse_flashprove_results_yaml(raw_float_sexag)
+
+    raw_octal = _dump(data).replace("n: 5", "n: 010", 1)
+    with pytest.raises(FlashProveAdapterError, match="octal"):
+        parse_flashprove_results_yaml(raw_octal)
+
+    # Quoted "1:30" inside a text field remains valid.
+    data = _fixture_data()
+    data["results"][0]["conditions"] = "window 1:30 single thread"
+    assert parse_flashprove_results_yaml(_dump(data)).schema_version == 1
+
+    # FlashProveSpread range checks
+    for bad_spread in (
+        {"sd": -0.1, "min": 1.0, "max": 2.0},
+        {"sd": 0.1, "min": 2.0, "max": 1.0},
+        {"resolution": 0.0},
+        {"resolution": -0.5},
+    ):
+        data = _fixture_data()
+        _first_metric(data)["spread"] = bad_spread
+        with pytest.raises(FlashProveAdapterError):
+            parse_flashprove_results_yaml(_dump(data))
+
+    # Bounded lock file read
+    problem = build_flashprove_cpu_verifier_problem(BASE_SHA)
+    huge_lock = tmp_path / "huge.lock.json"
+    huge_lock.write_text(" " * (fp.MAX_LOCK_BYTES + 10) + "{}", encoding="utf-8")
+    with pytest.raises(FlashProveAdapterError, match="too large"):
+        verify_problem_lock(problem, huge_lock)

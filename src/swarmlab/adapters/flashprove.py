@@ -22,13 +22,16 @@ from __future__ import annotations
 import datetime as dt
 import json
 import math
+import operator
 import re
+from collections.abc import Callable, Iterator
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal, cast
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from yaml.constructor import ConstructorError
 
 from swarmlab.contracts.hashing import CanonicalizationError, canonical_sha256
 from swarmlab.contracts.models import EvidenceLevel, MetricDirection, ProblemSpec, VerifierSpec
@@ -43,7 +46,9 @@ __all__ = [
     "DEFAULT_VERIFIER_COMMAND",
     "LOCK_KIND",
     "LOCK_PINNED_FIELDS",
+    "MAX_LOCK_BYTES",
     "MAX_RESULTS_BYTES",
+    "MAX_YAML_DEPTH",
     "METRIC_KEY",
     "PROBLEM_ID",
     "FlashProveAdapterError",
@@ -108,10 +113,13 @@ LOCK_PINNED_FIELDS: tuple[str, ...] = (
 )
 
 MAX_RESULTS_BYTES = 16 * 1024 * 1024
+MAX_LOCK_BYTES = 64 * 1024
+MAX_YAML_DEPTH = 64
 
 _SHA_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _SLUG_RE = r"^[a-z0-9][a-z0-9._-]{0,127}$"
+_LEGACY_OCTAL_RE = re.compile(r"^[+-]?0[0-7_]+$")
 
 
 class FlashProveAdapterError(ValueError):
@@ -147,6 +155,59 @@ def _reject_bool(value: object) -> object:
     return value
 
 
+def _reject_non_str(value: object, *, field_name: str, forbid_outer_ws: bool = False) -> str:
+    """Require a non-blank string; reject bytes, non-strings, and blank text."""
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError(f"{field_name} must not be empty or whitespace-only")
+    if forbid_outer_ws and value != stripped:
+        raise ValueError(f"{field_name} must not have leading or trailing whitespace")
+    return value
+
+
+def _reject_optional_non_str(
+    value: object, *, field_name: str, forbid_outer_ws: bool = False, allow_blank: bool = True
+) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string or null")
+    if not allow_blank and not value.strip():
+        raise ValueError(f"{field_name} must not be empty or whitespace-only")
+    if forbid_outer_ws and value != value.strip():
+        raise ValueError(f"{field_name} must not have leading or trailing whitespace")
+    return value
+
+
+def _is_commit_message_source(source: str) -> bool:
+    return source.strip().casefold() == "commit-message"
+
+
+def _read_utf8_bounded(path: Path, max_bytes: int, label: str) -> str:
+    """Read at most ``max_bytes`` UTF-8 bytes from ``path`` without trusting st_size."""
+    with path.open("rb") as handle:
+        raw = handle.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise FlashProveAdapterError(f"{label} is too large")
+    return raw.decode("utf-8")
+
+
+def _format_validation_error(exc: ValidationError) -> str:
+    """Format a bounded ValidationError summary without echoing raw hostile inputs."""
+    parts: list[str] = []
+    for err in exc.errors(include_input=False, include_url=False)[:5]:
+        loc = ".".join(str(segment) for segment in err["loc"])
+        msg = err["msg"]
+        parts.append(f"{loc}: {msg}" if loc else msg)
+    extra = len(exc.errors(include_input=False, include_url=False)) - len(parts)
+    summary = "; ".join(parts)
+    if extra > 0:
+        summary = f"{summary} (+{extra} more)"
+    return summary
+
+
 def _finite(value: float | None) -> float | None:
     if value is not None and not math.isfinite(value):
         raise ValueError("non-finite number")
@@ -162,6 +223,11 @@ class FlashProveHardware(_Frozen):
 
     kind: Literal["cpu", "gpu"]
     description: str = Field(min_length=1)
+
+    @field_validator("description", mode="before")
+    @classmethod
+    def _desc(cls, value: object) -> str:
+        return _reject_non_str(value, field_name="description")
 
 
 class FlashProveSpread(_Frozen):
@@ -188,8 +254,15 @@ class FlashProveSpread(_Frozen):
         if "resolution" in self.model_fields_set:
             if stats or self.resolution is None:
                 raise ValueError("spread is either {sd, min, max} or {resolution}")
-        elif not stats:
-            raise ValueError("empty spread mapping; use null")
+            if self.resolution <= 0:
+                raise ValueError("spread resolution must be positive")
+        else:
+            if not stats:
+                raise ValueError("empty spread mapping; use null")
+            if self.sd is not None and self.sd < 0:
+                raise ValueError("spread sd must be non-negative")
+            if self.min is not None and self.max is not None and self.min > self.max:
+                raise ValueError("spread min cannot exceed max")
         return self
 
 
@@ -212,6 +285,21 @@ class FlashProveMetric(_Frozen):
     commit: str
     source: str = Field(min_length=1)
     note: str | None = None
+
+    @field_validator("name", "hardware", mode="before")
+    @classmethod
+    def _required_ids(cls, value: object) -> str:
+        return _reject_non_str(value, field_name="metric field", forbid_outer_ws=True)
+
+    @field_validator("source", mode="before")
+    @classmethod
+    def _source_str(cls, value: object) -> str:
+        return _reject_non_str(value, field_name="source", forbid_outer_ws=True)
+
+    @field_validator("series", "arm", "note", mode="before")
+    @classmethod
+    def _optional_text(cls, value: object) -> str | None:
+        return _reject_optional_non_str(value, field_name="optional metric text")
 
     @field_validator("value", "total", "n", mode="before")
     @classmethod
@@ -243,18 +331,20 @@ class FlashProveMetric(_Frozen):
             if not _DATE_RE.fullmatch(value):
                 raise ValueError("date must be YYYY-MM-DD")
             dt.date.fromisoformat(value)
-        return value
+            return value
+        raise ValueError("date must be YYYY-MM-DD")
 
-    @field_validator("commit")
+    @field_validator("commit", mode="before")
     @classmethod
-    def _commit(cls, value: str) -> str:
-        if not _SHA_RE.fullmatch(value):
+    def _commit(cls, value: object) -> str:
+        text = _reject_non_str(value, field_name="commit", forbid_outer_ws=True)
+        if not _SHA_RE.fullmatch(text):
             raise ValueError("commit must be a full 40 or 64 character lowercase hex SHA")
-        return value
+        return text
 
     @model_validator(mode="after")
     def _source_note(self) -> FlashProveMetric:
-        if self.source == "commit-message" and not (self.note and self.note.strip()):
+        if _is_commit_message_source(self.source) and not (self.note and self.note.strip()):
             raise ValueError("source 'commit-message' requires a note")
         return self
 
@@ -277,6 +367,33 @@ class FlashProveResultEntry(_Frozen):
     evidence_note: str | None = None
     metrics: tuple[FlashProveMetric, ...]
 
+    @field_validator("title", "summary", "conditions", mode="before")
+    @classmethod
+    def _required_text(cls, value: object) -> str:
+        return _reject_non_str(value, field_name="result text field")
+
+    @field_validator("replicated_by", mode="before")
+    @classmethod
+    def _replicated_by_str(cls, value: object) -> str | None:
+        return _reject_optional_non_str(
+            value, field_name="replicated_by", forbid_outer_ws=True, allow_blank=False
+        )
+
+    @field_validator("status_note", "replication_note", "pr_note", "evidence_note", mode="before")
+    @classmethod
+    def _optional_notes(cls, value: object) -> str | None:
+        return _reject_optional_non_str(value, field_name="result note")
+
+    @field_validator("evidence", mode="before")
+    @classmethod
+    def _evidence_items(cls, value: object) -> object:
+        if isinstance(value, str | bytes) or not isinstance(value, list | tuple):
+            raise ValueError("evidence must be a sequence of non-empty strings")
+        cleaned: list[str] = []
+        for item in cast(list[object] | tuple[object, ...], value):
+            cleaned.append(_reject_non_str(item, field_name="evidence item"))
+        return tuple(cleaned)
+
     @field_validator("pr", mode="before")
     @classmethod
     def _pr(cls, value: object) -> object:
@@ -286,7 +403,8 @@ class FlashProveResultEntry(_Frozen):
 
     @model_validator(mode="after")
     def _consistent(self) -> FlashProveResultEntry:
-        if (self.replication == "replicated") != bool(self.replicated_by):
+        has_replicated_by = bool(self.replicated_by and self.replicated_by.strip())
+        if (self.replication == "replicated") != has_replicated_by:
             raise ValueError("replicated_by is required exactly when replication is replicated")
         if self.replication == "n/a" and self.status not in ("done", "in progress"):
             raise ValueError("replication n/a is only allowed for done or in progress")
@@ -309,6 +427,16 @@ class FlashProveResultsFile(_Frozen):
         if isinstance(value, bool) or not isinstance(value, int):
             raise ValueError("schema_version must be the integer 1")
         return value
+
+    @field_validator("hardware", mode="before")
+    @classmethod
+    def _hardware_keys(cls, value: object) -> object:
+        if not isinstance(value, dict):
+            raise ValueError("hardware must be a mapping")
+        mapping = cast(dict[object, object], value)
+        for key in mapping:
+            _reject_non_str(key, field_name="hardware key", forbid_outer_ws=True)
+        return mapping
 
     @model_validator(mode="after")
     def _references(self) -> FlashProveResultsFile:
@@ -352,6 +480,23 @@ class FlashProveBaseline(_Frozen):
     imported: Literal[True] = True
     witness_verified: Literal[False] = False
 
+    @field_validator("result_id", "metric_name", "hardware", "source", mode="before")
+    @classmethod
+    def _required_str(cls, value: object) -> str:
+        return _reject_non_str(value, field_name="baseline field", forbid_outer_ws=True)
+
+    @field_validator("value", "n", mode="before")
+    @classmethod
+    def _no_bool(cls, value: object) -> object:
+        return _reject_bool(value)
+
+    @field_validator("n", mode="before")
+    @classmethod
+    def _integral_n(cls, value: object) -> object:
+        if not isinstance(value, int):
+            raise ValueError("expected an integer")
+        return value
+
     @field_validator("value")
     @classmethod
     def _value_finite(cls, value: float) -> float:
@@ -359,12 +504,13 @@ class FlashProveBaseline(_Frozen):
             raise ValueError("baseline value must be finite and positive")
         return value
 
-    @field_validator("commit")
+    @field_validator("commit", mode="before")
     @classmethod
-    def _commit(cls, value: str) -> str:
-        if not _SHA_RE.fullmatch(value):
+    def _commit(cls, value: object) -> str:
+        text = _reject_non_str(value, field_name="commit", forbid_outer_ws=True)
+        if not _SHA_RE.fullmatch(text):
             raise ValueError("commit must be a full hex SHA")
-        return value
+        return text
 
     @model_validator(mode="after")
     def _trust_ceiling(self) -> FlashProveBaseline:
@@ -373,7 +519,7 @@ class FlashProveBaseline(_Frozen):
         if self.contract_evidence_level != _CONTRACT_LEVEL[self.evidence_level]:
             raise ValueError("contract_evidence_level does not match evidence_level")
         if self.evidence_level is ImportedEvidence.MEASURED_REPLAY and (
-            self.source == "commit-message" or self.replication != "replicated"
+            _is_commit_message_source(self.source) or self.replication != "replicated"
         ):
             raise ValueError("MEASURED_REPLAY needs a replicated result with a file source")
         return self
@@ -396,32 +542,96 @@ class ProblemLock(_Frozen):
 
 
 class _StrictLoader(yaml.SafeLoader):
-    """Safe loader that rejects duplicate mapping keys."""
+    """Safe loader rejecting merges, binary tags, duplicate keys, and YAML 1.1 numeric quirks."""
 
 
-def _construct_unique_mapping(loader: yaml.SafeLoader, node: yaml.MappingNode) -> dict[Any, Any]:
-    loader.flatten_mapping(node)
+def _validate_yaml_events(text: str) -> None:
+    """Walk the YAML event stream iteratively to reject anchors, aliases, merges, and deep nesting."""
+    parse_events = cast(Callable[..., Iterator[object]], operator.attrgetter("parse")(yaml))
+    depth = 0
+    for event in parse_events(text, Loader=_StrictLoader):
+        if isinstance(event, yaml.AliasEvent):
+            raise FlashProveAdapterError("YAML aliases are forbidden")
+        if isinstance(event, yaml.NodeEvent):
+            anchor = cast(object, event.anchor)
+            if anchor is not None:
+                raise FlashProveAdapterError("YAML anchors are forbidden")
+        if isinstance(event, yaml.ScalarEvent):
+            tag = cast(object, event.tag)
+            if tag == "tag:yaml.org,2002:binary":
+                raise FlashProveAdapterError("YAML !!binary tags are forbidden")
+            if tag == "tag:yaml.org,2002:merge":
+                raise FlashProveAdapterError("YAML merge keys are forbidden")
+        if isinstance(event, yaml.CollectionStartEvent):
+            tag = cast(object, event.tag)
+            if tag == "tag:yaml.org,2002:binary":
+                raise FlashProveAdapterError("YAML !!binary tags are forbidden")
+            depth += 1
+            if depth > MAX_YAML_DEPTH:
+                raise FlashProveAdapterError(f"YAML nesting exceeds maximum depth {MAX_YAML_DEPTH}")
+        elif isinstance(event, yaml.CollectionEndEvent):
+            depth = max(0, depth - 1)
+
+
+def _reject_merge_tag(loader: yaml.SafeLoader, node: yaml.Node) -> object:
+    del loader, node
+    raise FlashProveAdapterError("YAML merge keys are forbidden")
+
+
+def _reject_binary_tag(loader: yaml.SafeLoader, node: yaml.Node) -> object:
+    del loader, node
+    raise FlashProveAdapterError("YAML !!binary tags are forbidden")
+
+
+def _construct_strict_int(loader: yaml.SafeLoader, node: yaml.Node) -> int:
+    if not isinstance(node, yaml.ScalarNode):
+        raise ConstructorError(None, None, "expected scalar integer", node.start_mark)
+    raw = str(node.value)
+    if ":" in raw:
+        raise FlashProveAdapterError("YAML 1.1 sexagesimal numbers are forbidden")
+    if _LEGACY_OCTAL_RE.fullmatch(raw):
+        raise FlashProveAdapterError("YAML 1.1 legacy octal numbers are forbidden")
+    return int(loader.construct_yaml_int(node))
+
+
+def _construct_strict_float(loader: yaml.SafeLoader, node: yaml.Node) -> float:
+    if not isinstance(node, yaml.ScalarNode):
+        raise ConstructorError(None, None, "expected scalar float", node.start_mark)
+    raw = str(node.value)
+    if ":" in raw:
+        raise FlashProveAdapterError("YAML 1.1 sexagesimal numbers are forbidden")
+    return float(loader.construct_yaml_float(node))
+
+
+def _construct_unique_mapping(loader: yaml.SafeLoader, node: yaml.Node) -> dict[Any, Any]:
+    if not isinstance(node, yaml.MappingNode):
+        raise ConstructorError(None, None, "expected YAML mapping", node.start_mark)
     seen: set[object] = set()
     for key_node, _ in node.value:
-        key = cast(object, loader.construct_object(key_node, deep=True))  # pyright: ignore[reportUnknownMemberType]
+        if key_node.tag == "tag:yaml.org,2002:merge":
+            raise FlashProveAdapterError("YAML merge keys are forbidden")
+        construct_obj = cast(Callable[..., object], operator.attrgetter("construct_object")(loader))
+        key = construct_obj(key_node, deep=True)
         try:
             duplicate = key in seen
         except TypeError as exc:
-            raise yaml.constructor.ConstructorError(
+            raise ConstructorError(
                 None, None, "unhashable mapping key", key_node.start_mark
             ) from exc
         if duplicate:
-            raise yaml.constructor.ConstructorError(
-                None, None, "duplicate mapping key", key_node.start_mark
-            )
+            raise ConstructorError(None, None, "duplicate mapping key", key_node.start_mark)
         seen.add(key)
     return loader.construct_mapping(node, deep=True)
 
 
 _StrictLoader.add_constructor(
     yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
-    _construct_unique_mapping,  # pyright: ignore[reportArgumentType]
+    _construct_unique_mapping,
 )
+_StrictLoader.add_constructor("tag:yaml.org,2002:merge", _reject_merge_tag)
+_StrictLoader.add_constructor("tag:yaml.org,2002:binary", _reject_binary_tag)
+_StrictLoader.add_constructor("tag:yaml.org,2002:int", _construct_strict_int)
+_StrictLoader.add_constructor("tag:yaml.org,2002:float", _construct_strict_float)
 
 
 def parse_flashprove_results_yaml(raw: str | Path) -> FlashProveResultsFile:
@@ -430,18 +640,20 @@ def parse_flashprove_results_yaml(raw: str | Path) -> FlashProveResultsFile:
     A :class:`~pathlib.Path` is read from disk. A ``str`` is parsed as YAML text.
     """
     try:
-        if isinstance(raw, Path):
-            if raw.stat().st_size > MAX_RESULTS_BYTES:
-                raise FlashProveAdapterError("results file is too large")
-            text = raw.read_text(encoding="utf-8")
+        raw_obj = cast(object, raw)
+        if isinstance(raw_obj, Path):
+            text = _read_utf8_bounded(raw_obj, MAX_RESULTS_BYTES, "results file")
+        elif isinstance(raw_obj, str):
+            text = raw_obj
+            if len(text.encode("utf-8")) > MAX_RESULTS_BYTES:
+                raise FlashProveAdapterError("results document is too large")
         else:
-            text = raw
-        if len(text.encode("utf-8")) > MAX_RESULTS_BYTES:
-            raise FlashProveAdapterError("results document is too large")
+            raise FlashProveAdapterError("results YAML input must be a string or Path")
+        _validate_yaml_events(text)
         data: object = yaml.load(text, Loader=_StrictLoader)
     except FlashProveAdapterError:
         raise
-    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+    except (OSError, UnicodeError, yaml.YAMLError, RecursionError) as exc:
         raise FlashProveAdapterError(f"cannot read results YAML: {type(exc).__name__}") from exc
     if not isinstance(data, dict):
         raise FlashProveAdapterError("results YAML must be a mapping at the top level")
@@ -450,7 +662,9 @@ def parse_flashprove_results_yaml(raw: str | Path) -> FlashProveResultsFile:
     try:
         return FlashProveResultsFile.model_validate(data)
     except ValidationError as exc:
-        raise FlashProveAdapterError(f"invalid results YAML: {exc}") from exc
+        raise FlashProveAdapterError(
+            f"invalid results YAML: {_format_validation_error(exc)}"
+        ) from exc
 
 
 def extract_cpu_verifier_baseline(
@@ -478,7 +692,7 @@ def extract_cpu_verifier_baseline(
     hardware = results.hardware[metric.hardware]
     if hardware.kind != "cpu":
         raise FlashProveAdapterError(f"metric {metric_name!r} was not measured on CPU")
-    claimed = metric.source == "commit-message" or entry.replication != "replicated"
+    claimed = _is_commit_message_source(metric.source) or entry.replication != "replicated"
     level = ImportedEvidence.CLAIMED_ONLY if claimed else ImportedEvidence.MEASURED_REPLAY
     try:
         return FlashProveBaseline(
@@ -498,7 +712,7 @@ def extract_cpu_verifier_baseline(
             contract_evidence_level=_CONTRACT_LEVEL[level],
         )
     except ValidationError as exc:
-        raise FlashProveAdapterError(f"invalid baseline: {exc}") from exc
+        raise FlashProveAdapterError(f"invalid baseline: {_format_validation_error(exc)}") from exc
 
 
 def build_flashprove_cpu_verifier_problem(
@@ -513,15 +727,39 @@ def build_flashprove_cpu_verifier_problem(
     ``baseline_metric`` is an imported claim used only as a reference point; the
     frontier starts from Witness receipts, not from this number.
     """
-    if not _SHA_RE.fullmatch(base_sha):
+    base_sha_obj = cast(object, base_sha)
+    if not isinstance(base_sha_obj, str) or not _SHA_RE.fullmatch(base_sha_obj):
         raise FlashProveAdapterError("base_sha must be a full 40 or 64 character hex SHA")
-    if baseline_metric is not None and (
-        isinstance(baseline_metric, bool)  # pyright: ignore[reportUnnecessaryIsInstance]
-        or not math.isfinite(baseline_metric)
-        or baseline_metric <= 0
+    baseline_obj = cast(object, baseline_metric)
+    validated_baseline: float | None
+    if baseline_obj is None:
+        validated_baseline = None
+    elif (
+        isinstance(baseline_obj, bool)
+        or not isinstance(baseline_obj, int | float)
+        or not math.isfinite(baseline_obj)
+        or baseline_obj <= 0
     ):
         raise FlashProveAdapterError("baseline_metric must be a finite positive number")
-    command = DEFAULT_VERIFIER_COMMAND if verifier_command is None else tuple(verifier_command)
+    else:
+        validated_baseline = float(baseline_obj)
+    repo_url_obj = cast(object, repo_url)
+    if not isinstance(repo_url_obj, str) or not repo_url_obj.strip():
+        raise FlashProveAdapterError("repo_url must be a non-empty string")
+    timeout_obj = cast(object, timeout_seconds)
+    if isinstance(timeout_obj, bool) or not isinstance(timeout_obj, int) or timeout_obj < 1:
+        raise FlashProveAdapterError("timeout_seconds must be a positive integer")
+    command: tuple[str, ...]
+    if verifier_command is None:
+        command = DEFAULT_VERIFIER_COMMAND
+    else:
+        cmd_obj = cast(object, verifier_command)
+        if isinstance(cmd_obj, str | bytes) or not isinstance(cmd_obj, tuple | list):
+            raise FlashProveAdapterError("verifier_command must be a sequence of non-empty strings")
+        tokens = tuple(cast(tuple[object, ...] | list[object], cmd_obj))
+        if not tokens or any(not isinstance(tok, str) or not tok.strip() for tok in tokens):
+            raise FlashProveAdapterError("verifier_command tokens must be non-empty strings")
+        command = cast(tuple[str, ...], tokens)
     try:
         return ProblemSpec(
             problem_id=PROBLEM_ID,
@@ -532,22 +770,24 @@ def build_flashprove_cpu_verifier_problem(
                 " verify, byte-identical verifier output on the differential cases, and"
                 " rejection of all 10 altered proofs before it reports verify_wall_s."
             ),
-            repo_url=repo_url,
-            base_sha=base_sha,
+            repo_url=repo_url_obj,
+            base_sha=base_sha_obj,
             allowed_paths=DEFAULT_ALLOWED_PATHS,
             frozen_paths=DEFAULT_FROZEN_PATHS,
             verifier=VerifierSpec(
                 command=command,
-                timeout_seconds=timeout_seconds,
+                timeout_seconds=timeout_obj,
                 metric_key=METRIC_KEY,
                 direction=MetricDirection.MINIMIZE,
                 parse_mode="json_stdout",
             ),
-            baseline_metric=baseline_metric,
+            baseline_metric=validated_baseline,
             tags=("flashprove", "cpu", "verifier", "latency"),
         )
     except ValidationError as exc:
-        raise FlashProveAdapterError(f"invalid problem spec: {exc}") from exc
+        raise FlashProveAdapterError(
+            f"invalid problem spec: {_format_validation_error(exc)}"
+        ) from exc
 
 
 def compute_problem_lock_digest(problem: ProblemSpec) -> str:
@@ -595,8 +835,11 @@ def verify_problem_lock(problem: ProblemSpec, lock_path: Path) -> ProblemLock:
         return result
 
     try:
-        data: object = json.loads(lock_path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+        text = _read_utf8_bounded(lock_path, MAX_LOCK_BYTES, "problem lock")
+        data: object = json.loads(text, object_pairs_hook=unique)
         lock = ProblemLock.model_validate(data)
+    except FlashProveAdapterError:
+        raise
     except (OSError, UnicodeError, ValueError) as exc:
         raise FlashProveAdapterError(f"malformed problem lock: {type(exc).__name__}") from exc
     if lock.problem_id != problem.problem_id:
