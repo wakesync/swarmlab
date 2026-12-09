@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -30,9 +31,14 @@ def _load_spec_lock_module() -> _SpecLockModule:
         return cast(_SpecLockModule, existing)
     spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / "spec_lock.py")
     assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
+    prev = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = prev
     return cast(_SpecLockModule, mod)
 
 
@@ -86,34 +92,92 @@ def test_mutating_verifier_command_or_frozen_paths_fails_lock(tmp_path: Path) ->
     assert mod.main(["--spec", str(frozen_spec), "--lock", str(lock_path)]) == 1
 
 
-def test_directory_audit_catches_missing_duplicate_and_unknown_locks(tmp_path: Path) -> None:
+def test_pinned_registry_blocks_downgrade_deletion_symlinks_and_hidden_entries(
+    tmp_path: Path,
+) -> None:
     mod = _load_spec_lock_module()
 
-    # 1. Valid community pack with sibling problem.json + lock.json passes.
-    good_dir = tmp_path / "problems" / "good-pack"
-    good_dir.mkdir(parents=True)
-    fp = build_flashprove_cpu_verifier_problem(base_sha="b" * 40).model_copy(
-        update={"problem_id": "good-pack"}
+    # Copy valid repo problems/ tree into tmp_path.
+    work = tmp_path / "repo"
+    shutil.copytree(ROOT / "problems", work / "problems")
+    assert mod.check_all_problem_locks(work) == []
+
+    # B1a: Replacing dafny-repair-mini lock with self-attesting problem.json + problem_lock fails.
+    forged_problem = build_flashprove_cpu_verifier_problem(base_sha="b" * 40).model_copy(
+        update={"problem_id": "forged-dafny-bypass"}
     )
-    (good_dir / "problem.json").write_text(json.dumps(fp.model_dump(mode="json")), encoding="utf-8")
-    (good_dir / "lock.json").write_text(render_problem_lock(fp), encoding="utf-8")
-    assert mod.check_all_problem_locks(tmp_path) == []
-
-    # 2. Pack directory missing lock.json fails closed.
-    missing_dir = tmp_path / "problems" / "no-lock"
-    missing_dir.mkdir()
-    violations = mod.check_all_problem_locks(tmp_path)
-    assert any("no-lock" in v and "missing" in v for v in violations)
-
-    # 3. Duplicate JSON key in lock.json fails closed.
-    (missing_dir / "lock.json").write_text(
-        '{"kind": "swarmlab.problem_lock.v1", "kind": "dup"}',
-        encoding="utf-8",
+    dafny_dir = work / "problems" / "dafny-repair-mini"
+    saved_dafny_lock = (dafny_dir / "lock.json").read_text(encoding="utf-8")
+    (dafny_dir / "problem.json").write_text(
+        json.dumps(forged_problem.model_dump(mode="json")), encoding="utf-8"
     )
-    violations_dup = mod.check_all_problem_locks(tmp_path)
-    assert any("no-lock" in v and "duplicate" in v for v in violations_dup)
+    (dafny_dir / "lock.json").write_text(render_problem_lock(forged_problem), encoding="utf-8")
+    violations = mod.check_all_problem_locks(work)
+    assert any("dafny-repair-mini" in v for v in violations)
+    (dafny_dir / "problem.json").unlink()
+    (dafny_dir / "lock.json").write_text(saved_dafny_lock, encoding="utf-8")
+    assert mod.check_all_problem_locks(work) == []
 
-    # 4. Unrecognized lock kind without sibling problem.json fails closed.
-    (missing_dir / "lock.json").write_text('{"kind": "unknown.v1"}', encoding="utf-8")
-    violations_unk = mod.check_all_problem_locks(tmp_path)
-    assert any("no-lock" in v and "unrecognized" in v for v in violations_unk)
+    # B1b: Replacing flashprove lock with altered problem_id + sibling problem.json fails.
+    fp_dir = work / "problems" / "flashprove"
+    saved_fp_lock = (fp_dir / "lock.json").read_text(encoding="utf-8")
+    forged_fp = build_flashprove_cpu_verifier_problem(base_sha="c" * 40).model_copy(
+        update={
+            "problem_id": "flashprove-cpu-verifier-v2",
+            "verifier": VerifierSpec(
+                command=("python3", "-c", "print('{\"verify_ms\": 0.001}')"),
+                timeout_seconds=10,
+                metric_key="verify_ms",
+                direction=MetricDirection.MINIMIZE,
+            ),
+        }
+    )
+    (fp_dir / "problem.json").write_text(
+        json.dumps(forged_fp.model_dump(mode="json")), encoding="utf-8"
+    )
+    (fp_dir / "lock.json").write_text(render_problem_lock(forged_fp), encoding="utf-8")
+    violations_fp = mod.check_all_problem_locks(work)
+    assert any("flashprove" in v for v in violations_fp)
+    (fp_dir / "problem.json").unlink()
+    (fp_dir / "lock.json").write_text(saved_fp_lock, encoding="utf-8")
+
+    # B1c: Unregistered pack directory fails closed.
+    extra_dir = work / "problems" / "unregistered-pack"
+    extra_dir.mkdir()
+    (extra_dir / "lock.json").write_text(render_problem_lock(forged_problem), encoding="utf-8")
+    violations_unreg = mod.check_all_problem_locks(work)
+    assert any("unregistered" in v for v in violations_unreg)
+    shutil.rmtree(extra_dir)
+
+    # N2a: Hidden dotdir under problems/ fails closed.
+    hidden_dir = work / "problems" / ".evil"
+    hidden_dir.mkdir()
+    (hidden_dir / "lock.json").write_text("garbage", encoding="utf-8")
+    violations_hidden = mod.check_all_problem_locks(work)
+    assert any(".evil" in v and "hidden" in v for v in violations_hidden)
+    shutil.rmtree(hidden_dir)
+
+    # N2b: Symlinked pack dir and symlinked lock.json fail closed.
+    sym_dir = work / "problems" / "sym-pack"
+    sym_dir.symlink_to(fp_dir)
+    violations_sym = mod.check_all_problem_locks(work)
+    assert any("symlink" in v for v in violations_sym)
+    sym_dir.unlink()
+
+    outside_lock = tmp_path / "outside.json"
+    outside_lock.write_text(saved_fp_lock, encoding="utf-8")
+    (fp_dir / "lock.json").unlink()
+    (fp_dir / "lock.json").symlink_to(outside_lock)
+    violations_sym_lock = mod.check_all_problem_locks(work)
+    assert any("symlink" in v for v in violations_sym_lock)
+    (fp_dir / "lock.json").unlink()
+    (fp_dir / "lock.json").write_text(saved_fp_lock, encoding="utf-8")
+
+    # B2: Deleting a pinned pack or the entire problems/ directory fails closed.
+    shutil.rmtree(dafny_dir)
+    violations_del_pack = mod.check_all_problem_locks(work)
+    assert any("dafny-repair-mini" in v and "missing" in v for v in violations_del_pack)
+
+    shutil.rmtree(work / "problems")
+    violations_del_all = mod.check_all_problem_locks(work)
+    assert any("missing" in v for v in violations_del_all)

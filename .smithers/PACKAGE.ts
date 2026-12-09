@@ -79,12 +79,11 @@ const types = S.Filegroup({
   ],
 });
 
-/** `scripts/spec_lock.py`: problem lock files and adapter definitions. */
+/** `scripts/spec_lock.py`: problem lock files and full Python source tree. */
 const locks = S.Filegroup({
   srcs: [
     S.glob("//problems/**"),
-    S.glob("//src/swarmlab/adapters/**"),
-    S.glob("//src/swarmlab/contracts/**"),
+    S.glob("//src/**"),
     S.file("//scripts/spec_lock.py"),
     S.file("//pyproject.toml"),
     S.file("//uv.lock"),

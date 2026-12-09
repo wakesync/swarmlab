@@ -3,7 +3,8 @@
 
 Implements the pstack ``interrogate`` evidence rule: only findings backed by an
 executed reproduction command and observed failure survive. Speculative claims,
-unrun style complaints, or repro commands that exit 0 are dropped.
+unrun style complaints, or repro commands that exit 0 without matching a real
+non-empty failure literal are dropped.
 """
 
 from __future__ import annotations
@@ -13,21 +14,25 @@ import contextlib
 import errno
 import hashlib
 import json
+import math
 import os
 import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, cast
+from typing import IO, Literal, cast
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_TIMEOUT_SECONDS = 30.0
+MAX_TIMEOUT_SECONDS = 300.0
 MAX_STREAM_BYTES = 8192
 MAX_CLAIMS_BYTES = 1024 * 1024
+_READ_CHUNK_BYTES = 4096
 _TRUNCATION_MARKER = "...[truncated]"
 
 Severity = Literal["blocking", "non_blocking"]
@@ -50,7 +55,17 @@ _ALLOWED_ENV_KEYS = frozenset(
         "CI",
     }
 )
-_ALLOWED_ENV_PREFIXES = ("LC_", "UV_", "PYTHON", "PYTEST_", "RUFF_", "PYRIGHT_", "NODE_", "PNPM_")
+_ALLOWED_ENV_PREFIXES = ("LC_", "RUFF_", "PYRIGHT_", "PNPM_")
+_DENIED_ENV_KEYS = frozenset(
+    {
+        "PYTHONSTARTUP",
+        "PYTHONPATH",
+        "PYTHONINSPECT",
+        "NODE_OPTIONS",
+        "PYTEST_ADDOPTS",
+    }
+)
+_DENIED_ENV_PREFIXES = ("UV_INDEX", "UV_PUBLISH", "PIP_INDEX")
 _SENSITIVE_KEY_RE = re.compile(
     r"(^|_)(API_?KEYS?|ACCESS_?KEYS?|PRIVATE_?KEYS?|SECRETS?|TOKENS?|PASSWORDS?|PASSWD|CREDENTIALS?|AUTH|COOKIES?)(_|$)",
     re.IGNORECASE,
@@ -129,7 +144,12 @@ def _sanitized_env(source: dict[str, str] | None = None) -> dict[str, str]:
     parent = dict(os.environ) if source is None else source
     env: dict[str, str] = {}
     for key, value in sorted(parent.items()):
-        if _SENSITIVE_KEY_RE.search(key):
+        upper = key.upper()
+        if (
+            upper in _DENIED_ENV_KEYS
+            or upper.startswith(_DENIED_ENV_PREFIXES)
+            or _SENSITIVE_KEY_RE.search(key)
+        ):
             continue
         if key in _ALLOWED_ENV_KEYS or key.startswith(_ALLOWED_ENV_PREFIXES):
             env[key] = value
@@ -137,12 +157,11 @@ def _sanitized_env(source: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
-def _bound_utf8(text: str, max_bytes: int = MAX_STREAM_BYTES) -> str:
-    encoded = text.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return text
+def _decode_bounded_stream(buf: bytearray, truncated: bool, max_bytes: int) -> str:
+    if not truncated and len(buf) <= max_bytes:
+        return buf.decode("utf-8", errors="replace")
     room = max(0, max_bytes - len(_TRUNCATION_MARKER))
-    return encoded[:room].decode("utf-8", errors="ignore") + _TRUNCATION_MARKER
+    return bytes(buf[:room]).decode("utf-8", errors="ignore") + _TRUNCATION_MARKER
 
 
 def _kill_group(pid: int, sig: int) -> None:
@@ -164,6 +183,35 @@ def _kill_group(pid: int, sig: int) -> None:
         os.kill(pid, sig)
 
 
+def _drain_stream_bounded(
+    stream: IO[bytes] | None,
+    max_bytes: int,
+    out_buf: bytearray,
+    trunc_flag: list[bool],
+) -> None:
+    if stream is None:
+        return
+    try:
+        while True:
+            chunk = stream.read(_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            remaining = max_bytes - len(out_buf)
+            if remaining > 0:
+                if len(chunk) <= remaining:
+                    out_buf.extend(chunk)
+                else:
+                    out_buf.extend(chunk[:remaining])
+                    trunc_flag[0] = True
+            else:
+                trunc_flag[0] = True
+    except OSError:
+        pass
+    finally:
+        with contextlib.suppress(OSError):
+            stream.close()
+
+
 def _run_repro(
     cmd: Sequence[str],
     *,
@@ -171,6 +219,11 @@ def _run_repro(
     timeout_seconds: float,
     env: dict[str, str],
 ) -> tuple[int, str, str, bool]:
+    """Run ``cmd`` in a new process group with O(MAX_STREAM_BYTES) pipe memory.
+
+    Note: ``os.killpg`` terminates the child's process group on timeout; a
+    grandchild that explicitly detaches via ``setsid`` is outside the group.
+    """
     proc = subprocess.Popen(
         list(cmd),
         cwd=cwd,
@@ -178,23 +231,46 @@ def _run_repro(
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
         start_new_session=(os.name != "nt"),
     )
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    stdout_trunc = [False]
+    stderr_trunc = [False]
+
+    t_out = threading.Thread(
+        target=_drain_stream_bounded,
+        args=(proc.stdout, MAX_STREAM_BYTES, stdout_buf, stdout_trunc),
+        daemon=True,
+    )
+    t_err = threading.Thread(
+        target=_drain_stream_bounded,
+        args=(proc.stderr, MAX_STREAM_BYTES, stderr_buf, stderr_trunc),
+        daemon=True,
+    )
+    t_out.start()
+    t_err.start()
+
+    timed_out = False
     try:
-        stdout_text, stderr_text = proc.communicate(timeout=max(0.05, timeout_seconds))
-        return proc.returncode, stdout_text, stderr_text, False
+        rc = proc.wait(timeout=max(0.05, timeout_seconds))
     except subprocess.TimeoutExpired:
+        timed_out = True
         sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
         _kill_group(proc.pid, signal.SIGTERM)
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=0.15)
         _kill_group(proc.pid, sigkill)
-        try:
-            stdout_text, stderr_text = proc.communicate(timeout=1.0)
-        except subprocess.TimeoutExpired:
-            stdout_text, stderr_text = "", ""
-        return 124, stdout_text or "", stderr_text or "", True
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=0.5)
+        rc = 124
+
+    t_out.join(timeout=0.5)
+    t_err.join(timeout=0.5)
+
+    out_text = _decode_bounded_stream(stdout_buf, stdout_trunc[0], MAX_STREAM_BYTES)
+    err_text = _decode_bounded_stream(stderr_buf, stderr_trunc[0], MAX_STREAM_BYTES)
+    return rc, out_text, err_text, timed_out
 
 
 def evaluate_claim(
@@ -204,18 +280,44 @@ def evaluate_claim(
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     env: dict[str, str] | None = None,
 ) -> EvaluatedClaim:
-    """Execute one claim's repro command and classify it as PROVEN or DROPPED."""
+    """Execute one claim's repro command and classify it as PROVEN or DROPPED.
+
+    ``expected_failure_pattern`` is matched as a literal non-empty substring
+    (O(N), zero ReDoS surface).
+    """
+    if (
+        not math.isfinite(timeout_seconds)
+        or timeout_seconds <= 0
+        or timeout_seconds > MAX_TIMEOUT_SECONDS
+    ):
+        return EvaluatedClaim(
+            claim=claim,
+            status="DROPPED",
+            reason=f"invalid timeout_seconds: {timeout_seconds!r}",
+        )
     if not claim.repro_command or any(not tok.strip() for tok in claim.repro_command):
         return EvaluatedClaim(
             claim=claim,
             status="DROPPED",
             reason="no valid repro_command provided",
         )
+    if claim.expected_failure_pattern is not None and not claim.expected_failure_pattern.strip():
+        return EvaluatedClaim(
+            claim=claim,
+            status="DROPPED",
+            reason="expected_failure_pattern must be non-empty when specified",
+        )
+    if not claim.expect_nonzero_exit and claim.expected_failure_pattern is None:
+        return EvaluatedClaim(
+            claim=claim,
+            status="DROPPED",
+            reason="claim with expect_nonzero_exit=false requires non-empty expected_failure_pattern",
+        )
 
     run_env = _sanitized_env() if env is None else env
     t0 = time.monotonic()
     try:
-        rc, raw_out, raw_err, timed_out = _run_repro(
+        rc, bounded_out, bounded_err, timed_out = _run_repro(
             claim.repro_command,
             cwd=cwd,
             timeout_seconds=timeout_seconds,
@@ -230,8 +332,6 @@ def evaluate_claim(
         )
 
     duration = round(time.monotonic() - t0, 3)
-    bounded_out = _bound_utf8(raw_out)
-    bounded_err = _bound_utf8(raw_err)
     combined = f"{bounded_out}\n{bounded_err}"
 
     if timed_out:
@@ -257,35 +357,14 @@ def evaluate_claim(
             duration_seconds=duration,
         )
 
-    if claim.expected_failure_pattern is not None:
-        try:
-            matched = re.search(claim.expected_failure_pattern, combined) is not None
-        except re.error as exc:
-            return EvaluatedClaim(
-                claim=claim,
-                status="DROPPED",
-                reason=f"invalid expected_failure_pattern regex: {exc}",
-                returncode=rc,
-                stdout=bounded_out,
-                stderr=bounded_err,
-                duration_seconds=duration,
-            )
-        if not matched:
-            return EvaluatedClaim(
-                claim=claim,
-                status="DROPPED",
-                reason="repro output did not match expected_failure_pattern",
-                returncode=rc,
-                stdout=bounded_out,
-                stderr=bounded_err,
-                duration_seconds=duration,
-            )
-
-    if not claim.expect_nonzero_exit and claim.expected_failure_pattern is None:
+    if (
+        claim.expected_failure_pattern is not None
+        and claim.expected_failure_pattern not in combined
+    ):
         return EvaluatedClaim(
             claim=claim,
             status="DROPPED",
-            reason="claim with expect_nonzero_exit=false requires expected_failure_pattern",
+            reason="repro output did not contain expected_failure_pattern literal",
             returncode=rc,
             stdout=bounded_out,
             stderr=bounded_err,
@@ -303,10 +382,15 @@ def evaluate_claim(
         sort_keys=True,
     )
     evidence_sha = hashlib.sha256(digest_payload.encode("utf-8")).hexdigest()
+    reason = (
+        f"repro reproduced with exit code {rc}"
+        if rc != 0
+        else "pattern-only match with exit code 0"
+    )
     return EvaluatedClaim(
         claim=claim,
         status="PROVEN",
-        reason=f"repro reproduced with exit code {rc}",
+        reason=reason,
         returncode=rc,
         stdout=bounded_out,
         stderr=bounded_err,
@@ -346,7 +430,11 @@ def load_claims_file(path: Path) -> tuple[InterrogateClaim, ...]:
             raise ValueError("duplicate JSON key")
         return obj
 
-    parsed: object = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+    try:
+        parsed: object = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise ValueError(f"malformed claims manifest: {exc}") from exc
+
     if not isinstance(parsed, dict):
         raise ValueError("claims manifest must be a JSON object with a 'claims' list")
     parsed_dict = cast(dict[str, object], parsed)
@@ -360,10 +448,11 @@ def load_claims_file(path: Path) -> tuple[InterrogateClaim, ...]:
         if not isinstance(item, dict):
             raise ValueError("each claim must be a JSON object")
         d = cast(dict[str, object], item)
-        cid = d.get("claim_id")
+        raw_cid = d.get("claim_id")
         title = d.get("title")
-        if not isinstance(cid, str) or not cid.strip():
+        if not isinstance(raw_cid, str) or not raw_cid.strip():
             raise ValueError("claim_id must be a non-empty string")
+        cid = raw_cid.strip()
         if cid in seen_ids:
             raise ValueError(f"duplicate claim_id: {cid!r}")
         seen_ids.add(cid)
@@ -399,8 +488,10 @@ def load_claims_file(path: Path) -> tuple[InterrogateClaim, ...]:
             raise ValueError(f"claim {cid!r} repro_command must be a list of strings")
 
         raw_pat = d.get("expected_failure_pattern")
-        if raw_pat is not None and not isinstance(raw_pat, str):
-            raise ValueError(f"claim {cid!r} expected_failure_pattern must be a string or null")
+        if raw_pat is not None and (not isinstance(raw_pat, str) or not raw_pat.strip()):
+            raise ValueError(
+                f"claim {cid!r} expected_failure_pattern must be a non-empty string or null"
+            )
 
         raw_nonzero = d.get("expect_nonzero_exit", True)
         if not isinstance(raw_nonzero, bool):
@@ -408,7 +499,7 @@ def load_claims_file(path: Path) -> tuple[InterrogateClaim, ...]:
 
         claims.append(
             InterrogateClaim(
-                claim_id=cid.strip(),
+                claim_id=cid,
                 title=title.strip(),
                 severity=severity,
                 file_path=raw_file,
@@ -431,7 +522,7 @@ def main(argv: list[str] | None = None) -> int:
         "--timeout",
         type=float,
         default=DEFAULT_TIMEOUT_SECONDS,
-        help="Per-claim wall-clock timeout in seconds.",
+        help=f"Per-claim wall-clock timeout in seconds (0 < timeout <= {MAX_TIMEOUT_SECONDS}).",
     )
     parser.add_argument(
         "--fail-on-proven-blocking",
@@ -440,8 +531,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if args.timeout <= 0:
-        print("error: --timeout must be > 0", file=sys.stderr)
+    if not math.isfinite(args.timeout) or args.timeout <= 0 or args.timeout > MAX_TIMEOUT_SECONDS:
+        print(
+            f"error: --timeout must be finite, > 0, and <= {MAX_TIMEOUT_SECONDS}",
+            file=sys.stderr,
+        )
         return 2
     try:
         claims = load_claims_file(Path(args.claims))

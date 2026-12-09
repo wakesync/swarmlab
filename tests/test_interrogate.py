@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol, cast
@@ -15,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class _InterrogateModule(Protocol):
+    MAX_STREAM_BYTES: int
     main: Callable[[list[str] | None], int]
 
 
@@ -25,9 +27,14 @@ def _load_interrogate_module() -> _InterrogateModule:
         return cast(_InterrogateModule, existing)
     spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / "interrogate.py")
     assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
+    prev = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = prev
     return cast(_InterrogateModule, mod)
 
 
@@ -116,47 +123,134 @@ def test_interrogate_drops_unproven_and_keeps_proven_claims(
     }
 
 
-def test_interrogate_strips_sensitive_env_and_rejects_malformed_manifest(
+def test_interrogate_hardening_oom_redos_empty_pattern_env_and_validation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     mod = _load_interrogate_module()
 
+    # N6: secrets + UV_INDEX_URL + PYTHONPATH + NODE_OPTIONS are stripped.
     monkeypatch.setenv("OPENAI_API_KEY", "secret-should-not-leak")
     monkeypatch.setenv("GITHUB_TOKEN", "token-should-not-leak")
+    monkeypatch.setenv("UV_INDEX_URL", "https://user:pass@private.invalid/simple")
+    monkeypatch.setenv("PYTHONPATH", "/tmp/injected")
+    monkeypatch.setenv("NODE_OPTIONS", "--require=/tmp/evil.js")
 
-    # Claim tries to prove a secret is exposed; sanitized env prevents it so repro exits 0 -> DROPPED.
     manifest: dict[str, object] = {
         "claims": [
             {
                 "claim_id": "ENV-1",
-                "title": "Check whether secrets leak into repro env",
+                "title": "Verify sensitive and code-injection env vars are stripped",
                 "severity": "blocking",
                 "repro_command": [
                     sys.executable,
                     "-c",
                     (
                         "import os, sys; "
-                        "leaked = bool(os.environ.get('OPENAI_API_KEY') or os.environ.get('GITHUB_TOKEN')); "
+                        "keys = ('OPENAI_API_KEY', 'GITHUB_TOKEN', 'UV_INDEX_URL', 'PYTHONPATH', 'NODE_OPTIONS'); "
+                        "leaked = any(os.environ.get(k) for k in keys); "
                         "sys.exit(1 if leaked else 0)"
                     ),
                 ],
-            }
+            },
+            {
+                # B4: stdout flood (2 MB) stays bounded to MAX_STREAM_BYTES.
+                "claim_id": "FLOOD-1",
+                "title": "Large stdout output is bounded incrementally",
+                "severity": "non_blocking",
+                "repro_command": [
+                    sys.executable,
+                    "-c",
+                    "import sys; sys.stdout.write('A' * (2 * 1024 * 1024)); sys.exit(1)",
+                ],
+            },
+            {
+                # B6: classic catastrophic backtracking regex treated as literal substring (no hang).
+                "claim_id": "REDOS-1",
+                "title": "Catastrophic regex input does not hang",
+                "severity": "non_blocking",
+                "repro_command": [
+                    sys.executable,
+                    "-c",
+                    "import sys; print('a' * 40 + '!'); sys.exit(1)",
+                ],
+                "expected_failure_pattern": "^(a+)+$",
+            },
         ]
     }
-    claims_path = tmp_path / "env_claims.json"
+    claims_path = tmp_path / "hardening.json"
     claims_path.write_text(json.dumps(manifest), encoding="utf-8")
-    assert (
-        mod.main(
-            ["--claims", str(claims_path), "--cwd", str(tmp_path), "--fail-on-proven-blocking"]
-        )
-        == 0
-    )
-    report = cast(dict[str, object], json.loads(capsys.readouterr().out))
-    assert report["proven_count"] == 0
-    assert report["dropped_count"] == 1
 
-    # Duplicate JSON keys fail closed with exit 2.
-    bad_path = tmp_path / "dup.json"
-    bad_path.write_text('{"claims": [], "claims": []}', encoding="utf-8")
-    assert mod.main(["--claims", str(bad_path)]) == 2
+    t0 = time.monotonic()
+    rc = mod.main(
+        [
+            "--claims",
+            str(claims_path),
+            "--cwd",
+            str(tmp_path),
+            "--timeout",
+            "5",
+            "--fail-on-proven-blocking",
+        ]
+    )
+    elapsed = time.monotonic() - t0
+    assert rc == 0
+    assert elapsed < 4.0
+    report = cast(dict[str, object], json.loads(capsys.readouterr().out))
+    assert report["proven_count"] == 1
+    assert report["dropped_count"] == 2
+
+    proven = cast(list[dict[str, object]], report["proven"])
+    assert proven[0]["claim_id"] == "FLOOD-1"
+    flood_out = cast(str, proven[0]["stdout"])
+    assert len(flood_out.encode("utf-8")) <= mod.MAX_STREAM_BYTES
+    assert flood_out.endswith("...[truncated]")
+
+    # B5: empty expected_failure_pattern rejected fail-closed (exit 2).
+    empty_pat = tmp_path / "empty_pat.json"
+    empty_pat.write_text(
+        json.dumps(
+            {
+                "claims": [
+                    {
+                        "claim_id": "E1",
+                        "title": "Empty pattern bypass attempt",
+                        "repro_command": [sys.executable, "-c", "pass"],
+                        "expect_nonzero_exit": False,
+                        "expected_failure_pattern": "",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert mod.main(["--claims", str(empty_pat)]) == 2
+    _ = capsys.readouterr()
+
+    # N3: --timeout inf and --timeout nan exit 2 cleanly.
+    assert mod.main(["--claims", str(claims_path), "--timeout", "inf"]) == 2
+    assert mod.main(["--claims", str(claims_path), "--timeout", "nan"]) == 2
+    _ = capsys.readouterr()
+
+    # N4: duplicate JSON keys, whitespace-colliding claim_ids, and deep nesting exit 2.
+    dup_path = tmp_path / "dup.json"
+    dup_path.write_text('{"claims": [], "claims": []}', encoding="utf-8")
+    assert mod.main(["--claims", str(dup_path)]) == 2
+
+    ws_dup = tmp_path / "ws_dup.json"
+    ws_dup.write_text(
+        json.dumps(
+            {
+                "claims": [
+                    {"claim_id": "a", "title": "first"},
+                    {"claim_id": " a ", "title": "second"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert mod.main(["--claims", str(ws_dup)]) == 2
+
+    nested = tmp_path / "nested.json"
+    nested.write_text("[" * 2000 + "]" * 2000, encoding="utf-8")
+    assert mod.main(["--claims", str(nested)]) == 2
     _ = capsys.readouterr()
