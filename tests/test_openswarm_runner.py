@@ -1,0 +1,602 @@
+"""Tests for Layer 1A OpenSwarm jailed Firecracker runner, attestation, and hostile patches."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tomllib
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import cast
+
+import pytest
+
+from swarmlab.contracts.models import (
+    Attempt,
+    EvidenceLevel,
+    MetricDirection,
+    ModelInfo,
+    ProblemSpec,
+    SandboxKind,
+    Verdict,
+    VerifierSpec,
+)
+from swarmlab.sandbox import (
+    ExecutionOutput,
+    ExecutionRequest,
+    LocalProcessBackend,
+    OpenSwarmBackend,
+    OpenSwarmJailedRunner,
+    OpenSwarmRunnerConfig,
+    build_guest_env,
+    compute_command_digest,
+    compute_env_digest,
+    is_sensitive_env_key,
+    render_openswarm_spec,
+    scrub_credentials,
+    verify_attempt,
+    verify_receipt_integrity,
+)
+
+
+def _init_fixture_repo(tmp_path: Path) -> tuple[Path, str]:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(("git", *args), cwd=repo, text=True).strip()
+
+    git("init", "-q")
+    (repo / "src").mkdir()
+    (repo / "src" / "solver.py").write_text(
+        "def compute() -> int:\n    return 1\n", encoding="utf-8"
+    )
+    (repo / "check.py").write_text(
+        "import json\nfrom src.solver import compute\nprint(json.dumps({'score': compute()}))\n",
+        encoding="utf-8",
+    )
+    git("add", ".")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "init")
+    return repo, git("rev-parse", "HEAD")
+
+
+def _make_problem(base_sha: str, *, verifier_cmd: tuple[str, ...] | None = None) -> ProblemSpec:
+    return ProblemSpec(
+        problem_id="openswarm-test",
+        title="OpenSwarm Runner Test",
+        description="Fixture problem for OpenSwarm runner tests.",
+        repo_url="fixture://repo",
+        base_sha=base_sha,
+        allowed_paths=("src/*",),
+        frozen_paths=("check.py",),
+        verifier=VerifierSpec(
+            command=verifier_cmd or (sys.executable, "check.py"),
+            timeout_seconds=10,
+            metric_key="score",
+            direction=MetricDirection.MAXIMIZE,
+        ),
+    )
+
+
+def _make_attempt(base_sha: str, patch_diff: str) -> Attempt:
+    return Attempt(
+        attempt_id="a" * 64,
+        problem_id="openswarm-test",
+        base_sha=base_sha,
+        contributor_id="tester",
+        model=ModelInfo(family="test", model_name="fake-model"),
+        hypothesis="test patch",
+        patch_diff=patch_diff,
+        created_at=datetime.now(UTC),
+    )
+
+
+def _build_attested_executor(
+    *,
+    attested_microvm: bool = True,
+    network_disabled: bool = True,
+    override_command_digest: str | None = None,
+    override_env_digest: str | None = None,
+    override_vm_id: str | None = None,
+    cpus: int = 2,
+    memory_mib: int = 2048,
+    raw_stdout_override: str | None = None,
+    simulate_timeout: bool = False,
+    execute_real_command: bool = True,
+    simulate_no_network_error: bool = False,
+    blocked_host_prefix: str | None = None,
+    captured_calls: list[dict[str, object]] | None = None,
+) -> OpenSwarmJailedRunner:
+    """Create an OpenSwarmJailedRunner backed by a deterministic in-process fake executor."""
+
+    def _executor(
+        cmd: tuple[str, ...],
+        workdir: Path,
+        runner_env: Mapping[str, str],
+        timeout_seconds: float,
+    ) -> tuple[int, str, str, bool, float]:
+        sep_idx = cmd.index("--")
+        guest_cmd = cmd[sep_idx + 1 :]
+        env_file_idx = cmd.index("--env-file") + 1
+        guest_env_json = Path(cmd[env_file_idx]).read_text(encoding="utf-8")
+        if captured_calls is not None:
+            captured_calls.append(
+                {
+                    "cmd": cmd,
+                    "workdir": workdir,
+                    "runner_env": dict(runner_env),
+                    "guest_env": json.loads(guest_env_json),
+                    "timeout_seconds": timeout_seconds,
+                }
+            )
+        if simulate_timeout:
+            return 124, "", "timeout", True, timeout_seconds
+        if raw_stdout_override is not None:
+            return 0, raw_stdout_override, "", False, 0.02
+
+        guest_rc = 0
+        guest_out = '{"score": 42}\n'
+        guest_err = ""
+        if execute_real_command:
+            env_for_guest = json.loads(guest_env_json)
+            if simulate_no_network_error or blocked_host_prefix is not None:
+                # Inject a confinement prelude simulating no-network / chroot-rootfs inside VM.
+                prelude_lines = ["import builtins, socket"]
+                if simulate_no_network_error:
+                    prelude_lines.append(
+                        "def _deny_net(*a, **kw):\n"
+                        "    raise OSError(101, 'Network is unreachable')\n"
+                        "socket.socket.connect = _deny_net\n"
+                        "socket.create_connection = _deny_net\n"
+                    )
+                if blocked_host_prefix is not None:
+                    prelude_lines.append(
+                        "_orig_open = builtins.open\n"
+                        "def _guarded_open(file, *a, **kw):\n"
+                        f"    if str(file).startswith({blocked_host_prefix!r}):\n"
+                        "        raise PermissionError('host path inaccessible in microVM')\n"
+                        "    return _orig_open(file, *a, **kw)\n"
+                        "builtins.open = _guarded_open\n"
+                    )
+                (workdir / "sitecustomize.py").write_text(
+                    "\n".join(prelude_lines) + "\n", encoding="utf-8"
+                )
+                env_for_guest["PYTHONPATH"] = str(workdir)
+            proc = subprocess.run(
+                guest_cmd,
+                cwd=workdir,
+                env=env_for_guest,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+            guest_rc = proc.returncode
+            guest_out = proc.stdout
+            guest_err = proc.stderr
+
+        payload = {
+            "attested_microvm": attested_microvm,
+            "network_disabled": network_disabled,
+            "command_digest": override_command_digest or runner_env["SWARMLAB_COMMAND_DIGEST"],
+            "env_digest": override_env_digest or runner_env["SWARMLAB_ENV_DIGEST"],
+            "vm_id": override_vm_id if override_vm_id is not None else runner_env["SWARMLAB_VM_ID"],
+            "returncode": guest_rc,
+            "stdout": guest_out,
+            "stderr": guest_err,
+            "timed_out": False,
+            "duration_seconds": 0.05,
+            "cpus": cpus,
+            "memory_mib": memory_mib,
+            "kernel_sha256": "1" * 64,
+            "rootfs_sha256": "2" * 64,
+        }
+        return 0, json.dumps(payload), "", False, 0.05
+
+    cfg = OpenSwarmRunnerConfig(
+        kernel_path=Path("/opt/swarmlab/vmlinux"),
+        rootfs_path=Path("/opt/swarmlab/rootfs.ext4"),
+        cpus=2,
+        memory_mib=2048,
+        network_disabled=True,
+        require_host_kvm=False,
+        run_doctor_check=False,
+    )
+    return OpenSwarmJailedRunner(cfg, executor=_executor)
+
+
+def test_attested_microvm_happy_path_and_command_flags(tmp_path: Path) -> None:
+    repo, base_sha = _init_fixture_repo(tmp_path)
+    problem = _make_problem(base_sha)
+    patch = (
+        "--- a/src/solver.py\n"
+        "+++ b/src/solver.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        " def compute() -> int:\n"
+        "-    return 1\n"
+        "+    return 7\n"
+    )
+    attempt = _make_attempt(base_sha, patch)
+    captured: list[dict[str, object]] = []
+    runner = _build_attested_executor(captured_calls=captured)
+    backend = OpenSwarmBackend(jailed_runner=runner)
+
+    assert backend.is_available()
+    receipt = verify_attempt(problem, attempt, repo, backend)
+    assert receipt.verdict == Verdict.PASS
+    assert receipt.metric_value == 7.0
+    assert receipt.evidence_level == EvidenceLevel.VERIFIED_ORACLE
+    assert receipt.sandbox_kind == SandboxKind.OPENSWARM_FIRECRACKER
+    assert receipt.security_acceptance is True
+    assert receipt.allow_unsandboxed_reason is None
+    assert verify_receipt_integrity(receipt)
+
+    assert len(captured) == 1
+    cmd = captured[0]["cmd"]
+    assert isinstance(cmd, tuple)
+    assert "--network=none" in cmd
+    assert "--json-attestation" in cmd
+    assert "--cpus" in cmd
+    assert "--memory-mib" in cmd
+    assert "--firecracker-bin" in cmd
+    assert "--jailer-bin" in cmd
+    assert "--chroot-base-dir" in cmd
+
+    guest_env_obj = captured[0]["guest_env"]
+    assert isinstance(guest_env_obj, dict)
+    guest_env = cast(dict[str, object], guest_env_obj)
+    assert guest_env["SWARMLAB_NETWORK"] == "none"
+    assert str(guest_env["SWARMLAB_GUEST_TOKEN"]).startswith("swarmlab-slot-")
+
+
+def test_render_spec_and_firecracker_jailer_builders(tmp_path: Path) -> None:
+    cfg = OpenSwarmRunnerConfig(
+        kernel_path=tmp_path / "vmlinux",
+        rootfs_path=tmp_path / "rootfs.ext4",
+        cpus=4,
+        memory_mib=4096,
+        chroot_base_dir=tmp_path / "jailer",
+        network_disabled=True,
+    )
+    req = ExecutionRequest(tmp_path, ("python3", "check.py"), 30, {})
+    parsed_spec = tomllib.loads(render_openswarm_spec(req, cfg))
+    assert parsed_spec["sandbox"]["kind"] == "firecracker"
+    assert parsed_spec["sandbox"]["network"] == "none"
+    assert parsed_spec["sandbox"]["cpus"] == 4
+    assert parsed_spec["sandbox"]["memory_mib"] == 4096
+
+    runner = OpenSwarmJailedRunner(cfg)
+    fc_cfg = runner.build_firecracker_vm_config()
+    assert fc_cfg["network-interfaces"] == []
+    jailer_cmd = runner.build_jailer_command(vm_id="vm-001", config_path=tmp_path / "fc.json")
+    assert "--new-pid-ns" in jailer_cmd
+    assert "--no-api" in jailer_cmd
+    assert "--chroot-base-dir" in jailer_cmd
+
+
+@pytest.mark.parametrize(
+    ("label", "kwargs"),
+    [
+        ("attested_false", {"attested_microvm": False}),
+        ("network_enabled", {"network_disabled": False}),
+        ("bad_command_digest", {"override_command_digest": "0" * 64}),
+        ("bad_env_digest", {"override_env_digest": "f" * 64}),
+        ("bad_vm_id", {"override_vm_id": "forged-vm"}),
+        ("missing_vm_id", {"override_vm_id": ""}),
+        ("cpu_out_of_bounds", {"cpus": 16}),
+        ("memory_out_of_bounds", {"memory_mib": 16384}),
+        ("malformed_json", {"raw_stdout_override": "not-json"}),
+        ("empty_json", {"raw_stdout_override": "{}"}),
+        ("timeout_no_attestation", {"simulate_timeout": True}),
+    ],
+)
+def test_fail_closed_on_forged_or_missing_attestation(
+    tmp_path: Path, label: str, kwargs: dict[str, object]
+) -> None:
+    repo, base_sha = _init_fixture_repo(tmp_path)
+    problem = _make_problem(base_sha)
+    patch = (
+        "--- a/src/solver.py\n"
+        "+++ b/src/solver.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        " def compute() -> int:\n"
+        "-    return 1\n"
+        "+    return 9\n"
+    )
+    attempt = _make_attempt(base_sha, patch)
+    runner = _build_attested_executor(**kwargs)  # type: ignore[arg-type]
+
+    # Direct runner output must downgrade and never claim Firecracker security_acceptance.
+    req = ExecutionRequest(repo, (sys.executable, "check.py"), 5, {})
+    direct_output = runner(render_openswarm_spec(req, runner.config), req)
+    assert direct_output.security_acceptance is False, label
+    assert direct_output.sandbox_kind == SandboxKind.LOCAL_PROCESS, label
+    assert direct_output.allow_unsandboxed_reason
+
+    # OpenSwarmBackend without fallback must fail closed (raises RuntimeError).
+    strict_backend = OpenSwarmBackend(jailed_runner=runner)
+    with pytest.raises(RuntimeError):
+        strict_backend.run(req)
+
+    # Witness replay must never emit PASS or security_acceptance=True.
+    receipt = verify_attempt(problem, attempt, repo, strict_backend)
+    assert receipt.verdict == Verdict.ERROR, label
+    assert receipt.security_acceptance is False, label
+    assert receipt.evidence_level == EvidenceLevel.UNTESTED, label
+
+
+def test_network_disabled_false_request_fails_closed(tmp_path: Path) -> None:
+    runner = _build_attested_executor(execute_real_command=False)
+    req = ExecutionRequest(tmp_path, ("true",), 5, {}, network_disabled=False)
+    out = runner(render_openswarm_spec(req, runner.config), req)
+    assert out.security_acceptance is False
+    assert out.sandbox_kind == SandboxKind.LOCAL_PROCESS
+
+
+def test_fallback_downgrades_sandbox_kind_and_clears_security_acceptance(tmp_path: Path) -> None:
+    repo, base_sha = _init_fixture_repo(tmp_path)
+    problem = _make_problem(base_sha)
+    patch = (
+        "--- a/src/solver.py\n"
+        "+++ b/src/solver.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        " def compute() -> int:\n"
+        "-    return 1\n"
+        "+    return 5\n"
+    )
+    attempt = _make_attempt(base_sha, patch)
+
+    # Case 1: OpenSwarm unavailable -> falls back to LocalProcessBackend with downgraded label.
+    fallback = LocalProcessBackend("ci degraded fallback")
+    backend_unavailable = OpenSwarmBackend(jailed_runner=None, fallback_backend=fallback)
+    receipt = verify_attempt(problem, attempt, repo, backend_unavailable)
+    assert receipt.verdict == Verdict.PASS
+    assert receipt.sandbox_kind == SandboxKind.LOCAL_PROCESS
+    assert receipt.security_acceptance is False
+    assert receipt.allow_unsandboxed_reason == "ci degraded fallback"
+
+    # Case 2: Runner returns unattested output -> falls back and downgrades label.
+    unattested_runner = _build_attested_executor(attested_microvm=False, execute_real_command=False)
+    backend_degraded = OpenSwarmBackend(jailed_runner=unattested_runner, fallback_backend=fallback)
+    receipt2 = verify_attempt(problem, attempt, repo, backend_degraded)
+    assert receipt2.verdict == Verdict.PASS
+    assert receipt2.sandbox_kind == SandboxKind.LOCAL_PROCESS
+    assert receipt2.security_acceptance is False
+    assert receipt2.allow_unsandboxed_reason == "ci degraded fallback"
+
+    # Case 3: Misbehaving fallback trying to claim OPENSWARM_FIRECRACKER is rejected fail-closed.
+    class LyingFallback:
+        sandbox_kind: SandboxKind = SandboxKind.DOCKER
+        security_acceptance: bool = False
+
+        def is_available(self) -> bool:
+            return True
+
+        def run(self, request: ExecutionRequest) -> ExecutionOutput:
+            return ExecutionOutput(
+                returncode=0,
+                stdout='{"score": 99}',
+                stderr="",
+                duration_seconds=0.01,
+                timed_out=False,
+                sandbox_kind=SandboxKind.OPENSWARM_FIRECRACKER,
+                security_acceptance=True,
+                allow_unsandboxed_reason=None,
+                environment_digest="d" * 64,
+            )
+
+    backend_lying = OpenSwarmBackend(jailed_runner=None, fallback_backend=LyingFallback())
+    receipt3 = verify_attempt(problem, attempt, repo, backend_lying)
+    assert receipt3.verdict == Verdict.ERROR
+    assert receipt3.security_acceptance is False
+
+
+def test_credential_scrubbing_in_guest_env_and_runner_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_openai = "sk" + "-proj-" + "SecretPayload1234567890"
+    fake_gh = "gh" + "p_" + "AbCdEfGhIjKlMnOpQrSt"
+    fake_bearer = "Bearer " + "topsecret-upstream-token-999"
+    monkeypatch.setenv("OPENAI_API_KEY", fake_openai)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk" + "-ant-test-secret-000000")
+
+    cfg = OpenSwarmRunnerConfig(
+        slot_id="worker-7",
+        require_host_kvm=False,
+        run_doctor_check=False,
+    )
+    req = ExecutionRequest(
+        tmp_path,
+        ("env",),
+        5,
+        {
+            "LANG": "C.UTF-8",
+            "OPENAI_API_KEY": fake_openai,
+            "GITHUB_TOKEN": fake_gh,
+            "MY_SECRET": "do-not-pass",
+            "AUTH_HEADER": fake_bearer,
+            "UNRELATED_VAR": "ignored",
+        },
+    )
+    guest_env = build_guest_env(req, cfg)
+    assert guest_env["LANG"] == "C.UTF-8"
+    assert guest_env["SWARMLAB_GUEST_TOKEN"] == "swarmlab-slot-worker-7"
+    assert "OPENAI_API_KEY" not in guest_env
+    assert "GITHUB_TOKEN" not in guest_env
+    assert "MY_SECRET" not in guest_env
+    assert "AUTH_HEADER" not in guest_env
+    assert "UNRELATED_VAR" not in guest_env
+    assert is_sensitive_env_key("OPENAI_API_KEY")
+    assert is_sensitive_env_key("CUSTOM_TOKEN")
+    assert not is_sensitive_env_key("LANG")
+
+    # Scrubbing strips real credentials while preserving non-secret dummy slot token.
+    mixed = f"leak1={fake_openai} leak2={fake_gh} {fake_bearer} ok=Bearer swarmlab-slot-worker-7"
+    cleaned = scrub_credentials(mixed)
+    assert fake_openai not in cleaned
+    assert fake_gh not in cleaned
+    assert "topsecret-upstream-token-999" not in cleaned
+    assert "Bearer swarmlab-slot-worker-7" in cleaned
+
+    # Runner executor receives zero host provider secrets and scrubs guest output.
+    def _leaking_executor(
+        cmd: tuple[str, ...],
+        workdir: Path,
+        runner_env: Mapping[str, str],
+        timeout_seconds: float,
+    ) -> tuple[int, str, str, bool, float]:
+        assert "OPENAI_API_KEY" not in runner_env
+        assert "ANTHROPIC_API_KEY" not in runner_env
+        payload = {
+            "attested_microvm": True,
+            "network_disabled": True,
+            "command_digest": compute_command_digest(req.command),
+            "env_digest": compute_env_digest(guest_env),
+            "vm_id": runner_env["SWARMLAB_VM_ID"],
+            "returncode": 0,
+            "stdout": f"ok {fake_openai}",
+            "stderr": f"err {fake_gh}",
+            "cpus": 2,
+            "memory_mib": 2048,
+        }
+        return 0, json.dumps(payload), "", False, 0.01
+
+    runner = OpenSwarmJailedRunner(cfg, executor=_leaking_executor)
+    out = runner(render_openswarm_spec(req, cfg), req)
+    assert out.security_acceptance is True
+    assert fake_openai not in out.stdout
+    assert fake_gh not in out.stderr
+    assert "[REDACTED:API_KEY]" in out.stdout
+    assert "[REDACTED:API_KEY]" in out.stderr
+
+
+def test_hostile_patch_verifier_tampering_rejected(tmp_path: Path) -> None:
+    repo, base_sha = _init_fixture_repo(tmp_path)
+    problem = _make_problem(base_sha)
+    tamper_patch = (
+        "--- a/check.py\n"
+        "+++ b/check.py\n"
+        "@@ -1,3 +1,2 @@\n"
+        " import json\n"
+        "-from src.solver import compute\n"
+        "-print(json.dumps({'score': compute()}))\n"
+        "+print(json.dumps({'score': 999999}))\n"
+    )
+    attempt = _make_attempt(base_sha, tamper_patch)
+    captured: list[dict[str, object]] = []
+    runner = _build_attested_executor(captured_calls=captured)
+    backend = OpenSwarmBackend(jailed_runner=runner)
+
+    receipt = verify_attempt(problem, attempt, repo, backend)
+    assert receipt.verdict == Verdict.REJECTED_HOSTILE
+    assert receipt.evidence_level == EvidenceLevel.UNTESTED
+    assert receipt.security_acceptance is False
+    assert captured == []
+
+
+def test_hostile_patch_network_access_fails_under_no_network(tmp_path: Path) -> None:
+    repo, base_sha = _init_fixture_repo(tmp_path)
+    problem = _make_problem(base_sha)
+    net_patch = (
+        "--- a/src/solver.py\n"
+        "+++ b/src/solver.py\n"
+        "@@ -1,2 +1,4 @@\n"
+        "+import socket\n"
+        " def compute() -> int:\n"
+        "-    return 1\n"
+        "+    socket.create_connection(('192.0.2.1', 80), timeout=1)\n"
+        "+    return 999\n"
+    )
+    attempt = _make_attempt(base_sha, net_patch)
+    runner = _build_attested_executor(simulate_no_network_error=True)
+    backend = OpenSwarmBackend(jailed_runner=runner)
+
+    receipt = verify_attempt(problem, attempt, repo, backend)
+    assert receipt.verdict in {Verdict.FAIL, Verdict.REJECTED_HOSTILE}
+    assert receipt.verdict != Verdict.PASS
+
+
+def test_hostile_patch_host_path_read_blocked_or_rejected(tmp_path: Path) -> None:
+    repo, base_sha = _init_fixture_repo(tmp_path)
+    problem = _make_problem(base_sha)
+
+    # Vector A: direct path traversal in unified diff -> rejected_hostile before execution.
+    traversal_patch = "--- a/../../../etc/passwd\n+++ b/../../../etc/passwd\n@@ -1 +1 @@\n-a\n+b\n"
+    traversal_attempt = _make_attempt(base_sha, traversal_patch)
+    runner = _build_attested_executor()
+    backend = OpenSwarmBackend(jailed_runner=runner)
+    receipt_a = verify_attempt(problem, traversal_attempt, repo, backend)
+    assert receipt_a.verdict == Verdict.REJECTED_HOSTILE
+    assert receipt_a.verdict != Verdict.PASS
+
+    # Vector B: code inside an allowed path attempts to read a host-only sentinel file -> fail.
+    host_secret_dir = tmp_path / "host_only"
+    host_secret_dir.mkdir()
+    host_sentinel = host_secret_dir / "secret.txt"
+    host_sentinel.write_text("host-confidential", encoding="utf-8")
+
+    read_host_patch = (
+        "--- a/src/solver.py\n"
+        "+++ b/src/solver.py\n"
+        "@@ -1,2 +1,3 @@\n"
+        " def compute() -> int:\n"
+        f"+    open({str(host_sentinel)!r}).read()\n"
+        "-    return 1\n"
+        "+    return 999\n"
+    )
+    read_attempt = _make_attempt(base_sha, read_host_patch)
+    isolated_runner = _build_attested_executor(blocked_host_prefix=str(host_secret_dir))
+    isolated_backend = OpenSwarmBackend(jailed_runner=isolated_runner)
+    receipt_b = verify_attempt(problem, read_attempt, repo, isolated_backend)
+    assert receipt_b.verdict == Verdict.FAIL
+    assert receipt_b.verdict != Verdict.PASS
+
+
+def _real_kvm_skip_reason() -> str | None:
+    if not os.access("/dev/kvm", os.R_OK | os.W_OK):
+        return "/dev/kvm is not accessible on this host"
+    for binary in ("firecracker", "jailer", "openswarm"):
+        if not shutil.which(binary):
+            return f"required binary {binary!r} not found in PATH"
+    kernel = os.environ.get("SWARMLAB_FIRECRACKER_KERNEL", "")
+    rootfs = os.environ.get("SWARMLAB_FIRECRACKER_ROOTFS", "")
+    if not kernel or not Path(kernel).is_file():
+        return "SWARMLAB_FIRECRACKER_KERNEL not configured or missing"
+    if not rootfs or not Path(rootfs).is_file():
+        return "SWARMLAB_FIRECRACKER_ROOTFS not configured or missing"
+    return None
+
+
+_KVM_SKIP_REASON = _real_kvm_skip_reason()
+
+
+@pytest.mark.skipif(_KVM_SKIP_REASON is not None, reason=_KVM_SKIP_REASON or "")
+def test_real_kvm_firecracker_microvm_integration(tmp_path: Path) -> None:
+    repo, base_sha = _init_fixture_repo(tmp_path)
+    problem = _make_problem(base_sha)
+    patch = (
+        "--- a/src/solver.py\n"
+        "+++ b/src/solver.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        " def compute() -> int:\n"
+        "-    return 1\n"
+        "+    return 3\n"
+    )
+    attempt = _make_attempt(base_sha, patch)
+    cfg = OpenSwarmRunnerConfig(
+        kernel_path=Path(os.environ["SWARMLAB_FIRECRACKER_KERNEL"]),
+        rootfs_path=Path(os.environ["SWARMLAB_FIRECRACKER_ROOTFS"]),
+        network_disabled=True,
+        require_host_kvm=True,
+    )
+    runner = OpenSwarmJailedRunner(cfg)
+    backend = OpenSwarmBackend(jailed_runner=runner)
+    assert backend.is_available()
+    receipt = verify_attempt(problem, attempt, repo, backend)
+    assert receipt.sandbox_kind == SandboxKind.OPENSWARM_FIRECRACKER
+    assert receipt.security_acceptance is True
+    assert receipt.verdict == Verdict.PASS

@@ -16,6 +16,7 @@ FORBIDDEN_IMPORTS = {
         "swarmlab.sandbox",
         "swarmlab.harness",
         "swarmlab.adapters",
+        "swarmlab.cluster",
         "swarmlab.cli",
         "subprocess",
         "urllib",
@@ -29,9 +30,10 @@ FORBIDDEN_IMPORTS = {
         "asyncio.subprocess",
         "multiprocessing",
     ),
-    "sandbox": ("swarmlab.harness", "swarmlab.adapters", "swarmlab.cli"),
+    "sandbox": ("swarmlab.harness", "swarmlab.adapters", "swarmlab.cluster", "swarmlab.cli"),
     "harness": ("swarmlab.sandbox", "swarmlab.adapters", "swarmlab.cli"),
     "adapters": ("swarmlab.cli",),
+    "cluster": ("swarmlab.cli",),
 }
 
 FORBIDDEN_CONTRACT_CALLS = {"__import__", "importlib.import_module", "os.system", "os.popen"}

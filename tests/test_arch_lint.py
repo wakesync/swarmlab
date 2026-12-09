@@ -43,9 +43,12 @@ def test_repo_architecture_and_public_hygiene() -> None:
         ("contracts", "from asyncio import subprocess", "asyncio.subprocess"),
         ("contracts", "import multiprocessing", "multiprocessing"),
         ("contracts", "from .. import sandbox as sb", "swarmlab.sandbox"),
+        ("contracts", "import swarmlab.cluster", "swarmlab.cluster"),
         ("sandbox", "from swarmlab import harness", "swarmlab.harness"),
+        ("sandbox", "from swarmlab.cluster import coordinator", "swarmlab.cluster"),
         ("harness", "from swarmlab.sandbox import Backend", "swarmlab.sandbox"),
         ("adapters", "import swarmlab.cli", "swarmlab.cli"),
+        ("cluster", "import swarmlab.cli", "swarmlab.cli"),
     ],
 )
 def test_forbidden_import(tmp_path: Path, layer: str, statement: str, blocked: str) -> None:
