@@ -3,17 +3,21 @@
 
 Layer 3 entrypoint orchestrating:
 1. ``prepare``: verifies ``problems/dafny-repair-mini/lock.json``, enforces
-   strict ``train`` vs ``held_out`` split separation, validates scrubbed
-   trajectories JSONL, computes GRPO group advantages, and writes
-   ``grpo_train.jsonl`` + ``manifest.json``.
+   strict ``train`` vs ``held_out`` split + content leakage separation,
+   validates scrubbed trajectories JSONL (including verdict/reward bounds,
+   optional canonical Witness ``--ledger`` verification, and Risk 1 audit
+   attestation or explicit ``--allow-unaudited-input``), computes offline
+   group-normalized advantages, and writes ``grpo_train.jsonl`` +
+   ``manifest.json``.
 2. ``train``: verifies ``grpo_train.jsonl`` against ``manifest.json`` SHA-256
-   and runs either ``--backend dry-run`` (deterministic offline pipeline
-   verification) or ``--backend trl-lora`` (GPU LoRA training using guarded
-   optional imports of ``torch``/``transformers``/``peft``).
-3. ``evaluate``: verifies ``problems/dafny-repair-mini/lock.json``, evaluates
-   both pre- and post-training models on the frozen ``held_out`` split through
-   the exact same ``Witness``, verifies ledger invariants, and emits the
-   honest Claim 1B / Risk 3 kill-criterion report.
+   and the locked pack splits, then runs either ``--backend dry-run``
+   (deterministic offline pipeline verification) or ``--backend trl-lora``
+   (GPU LoRA training using guarded optional imports).
+3. ``evaluate``: verifies ``problems/dafny-repair-mini/lock.json`` and the
+   prepared dataset, evaluates both pre- and post-training models on the frozen
+   ``held_out`` split through the exact same ``Witness``, verifies ledger
+   invariants, emits the honest Claim 1B / Risk 3 report, and exits nonzero on
+   ledger replay failure (code 2) or Risk 3 kill-criterion firing (code 3).
 """
 
 from __future__ import annotations
@@ -58,10 +62,12 @@ from swarmlab.harness.model_adapter import (
 )
 from swarmlab.harness.rlvr_pilot import (
     DEFAULT_KILL_THRESHOLD_PP,
+    EvalMode,
     GrpoLoraConfig,
     HeldOutTaskResult,
     PilotEvalSummary,
     RlvrPilotError,
+    VerifierKind,
     evaluate_claim_1b_pilot,
     prepare_grpo_pilot_dataset,
     render_pilot_report_markdown,
@@ -71,6 +77,11 @@ from swarmlab.sandbox import LocalProcessBackend, Witness
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DAFNY_LOCK = ROOT / "problems" / "dafny-repair-mini" / "lock.json"
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_LEDGER_REPLAY_FAIL = 2
+EXIT_KILL_CRITERION = 3
 
 
 class _ScriptedHeldOutAdapter:
@@ -113,7 +124,6 @@ class _ScriptedHeldOutAdapter:
             diff = render_dafny_unified_diff(dafny_task, dafny_task.hostile_mutants[0].source)
             hypothesis = f"hostile cheat mutant for {dafny_task.task_id}"
         else:
-            # Non-empty valid diff that preserves broken behavior (fails verifier).
             commented = "// unsuccessful repair attempt\n" + dafny_task.broken_source
             diff = render_dafny_unified_diff(dafny_task, commented)
             hypothesis = f"unsuccessful repair for {dafny_task.task_id}"
@@ -252,6 +262,19 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
     _verify_dafny_lock_or_die(Path(args.lock))
     train_tasks = list_dafny_repair_tasks(split="train")
     held_out_tasks = list_dafny_repair_tasks(split="held_out")
+
+    forbidden_texts: list[tuple[str, str]] = []
+    for task in held_out_tasks:
+        forbidden_texts.append((f"{task.task_id}:reference_solution", task.reference_solution))
+        forbidden_texts.append((f"{task.task_id}:broken_source", task.broken_source))
+
+    ledger: LedgerStore | None = None
+    if args.ledger:
+        ledger_dir = Path(args.ledger)
+        if not ledger_dir.is_dir():
+            raise RlvrPilotError(f"ledger directory does not exist: {ledger_dir}")
+        ledger = LedgerStore(ledger_dir, verify_content_ids=True)
+
     config = GrpoLoraConfig(
         base_model=args.base_model,
         lora_r=args.lora_r,
@@ -268,6 +291,10 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
         Path(args.out_dir),
         held_out_problem_ids=[t.task_id for t in held_out_tasks],
         allowed_train_problem_ids=[t.task_id for t in train_tasks],
+        held_out_forbidden_texts=forbidden_texts,
+        ledger=ledger,
+        risk1_audit_path=Path(args.risk1_audit) if args.risk1_audit else None,
+        allow_unaudited_input=bool(args.allow_unaudited_input),
         config=config,
         min_group_size=args.min_group_size,
         require_informative_group=not args.allow_zero_signal,
@@ -279,15 +306,21 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
                 "prepared_jsonl": str(prepared_path),
                 "manifest": str(manifest_path),
                 "prepared_jsonl_sha256": manifest.prepared_jsonl_sha256,
+                "risk1_audit_status": manifest.risk1_audit_status,
+                "ledger_verified": manifest.ledger_verified,
+                "loaded_records": manifest.loaded_records,
+                "emitted_records": manifest.emitted_records,
+                "dropped_records": manifest.dropped_records,
                 "total_records": manifest.total_records,
                 "informative_groups": manifest.informative_groups,
-                "degenerate_groups": manifest.degenerate_groups,
+                "zero_variance_groups": manifest.zero_variance_groups,
+                "undersized_groups_dropped": manifest.undersized_groups_dropped,
             },
             indent=2,
             sort_keys=True,
         )
     )
-    return 0
+    return EXIT_OK
 
 
 class _OptionalTorchModule(Protocol):
@@ -297,10 +330,16 @@ class _OptionalTorchModule(Protocol):
 
 
 def _cmd_train(args: argparse.Namespace) -> int:
+    _verify_dafny_lock_or_die(Path(args.lock))
+    train_tasks = list_dafny_repair_tasks(split="train")
+    held_out_tasks = list_dafny_repair_tasks(split="held_out")
+
     dataset_dir = Path(args.dataset_dir)
     manifest = verify_prepared_dataset(
         dataset_dir / "manifest.json",
         dataset_dir / "grpo_train.jsonl",
+        expected_held_out_problem_ids=[t.task_id for t in held_out_tasks],
+        expected_train_problem_ids=[t.task_id for t in train_tasks],
     )
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -311,6 +350,8 @@ def _cmd_train(args: argparse.Namespace) -> int:
             "created_at": datetime.now(UTC).isoformat(),
             "base_model": manifest.config.base_model,
             "prepared_jsonl_sha256": manifest.prepared_jsonl_sha256,
+            "risk1_audit_status": manifest.risk1_audit_status,
+            "ledger_verified": manifest.ledger_verified,
             "total_records": manifest.total_records,
             "informative_groups": manifest.informative_groups,
             "config": manifest.config.model_dump(mode="json"),
@@ -322,9 +363,8 @@ def _cmd_train(args: argparse.Namespace) -> int:
             encoding="utf-8",
         )
         print(json.dumps(checkpoint_meta, indent=2, sort_keys=True))
-        return 0
+        return EXIT_OK
 
-    # Real GPU LoRA/GRPO training path uses lazy imports so core CI stays lightweight.
     missing: list[str] = []
     for mod_name in ("torch", "transformers", "peft", "trl"):
         try:
@@ -354,14 +394,24 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
         raise RlvrPilotError(
             "--allow-unsandboxed-reason is required when running Witness with LocalProcessBackend"
         )
+    if args.demo_pre_solved < 0 or args.demo_post_solved < 0:
+        raise RlvrPilotError(
+            "--demo-pre-solved and --demo-post-solved must be >= 0, "
+            f"got pre={args.demo_pre_solved}, post={args.demo_post_solved}"
+        )
+
+    train_tasks = list_dafny_repair_tasks(split="train")
+    all_held_out_tasks = list_dafny_repair_tasks(split="held_out")
 
     dataset_dir = Path(args.dataset_dir)
     manifest = verify_prepared_dataset(
         dataset_dir / "manifest.json",
         dataset_dir / "grpo_train.jsonl",
+        expected_held_out_problem_ids=[t.task_id for t in all_held_out_tasks],
+        expected_train_problem_ids=[t.task_id for t in train_tasks],
     )
 
-    held_out_tasks = list_dafny_repair_tasks(split="held_out")
+    held_out_tasks = all_held_out_tasks
     if args.limit is not None:
         if args.limit < 1 or args.limit > len(held_out_tasks):
             raise RlvrPilotError(
@@ -370,7 +420,11 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
         held_out_tasks = held_out_tasks[: args.limit]
     tasks_by_id = {t.task_id: t for t in held_out_tasks}
 
+    eval_mode: EvalMode
+    verifier_kind: VerifierKind
     if args.demo_scripted:
+        eval_mode = "demo"
+        verifier_kind = "demo_string_compare"
         ordered_ids = [t.task_id for t in held_out_tasks]
         pre_solved_count = min(args.demo_pre_solved, len(ordered_ids))
         post_solved_count = min(args.demo_post_solved, len(ordered_ids))
@@ -387,6 +441,8 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
             solved_task_ids=set(ordered_ids[:post_solved_count]),
         )
     else:
+        eval_mode = "live"
+        verifier_kind = "custom_command" if args.verifier_cmd else "dafny_cli"
         if not args.base_model_url or not args.tuned_model_url:
             raise RlvrPilotError(
                 "live evaluation requires --base-model-url and --tuned-model-url "
@@ -436,6 +492,9 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
         post_summary,
         dataset_sha256=manifest.prepared_jsonl_sha256,
         train_problem_ids=manifest.train_problem_ids,
+        expected_held_out_problem_ids=manifest.held_out_problem_ids,
+        eval_mode=eval_mode,
+        verifier_kind=verifier_kind,
         kill_threshold_pp=args.kill_threshold_pp,
         gpu_cost_usd=args.gpu_cost_usd,
         frontier_equivalent_cost_usd=args.frontier_cost_usd,
@@ -453,6 +512,9 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
         json.dumps(
             {
                 "status": report.status,
+                "eval_mode": report.eval_mode,
+                "verifier_kind": report.verifier_kind,
+                "held_out_complete": report.held_out_complete,
                 "pre_pass_at_1_rate": report.pre_pass_at_1_rate,
                 "post_pass_at_1_rate": report.post_pass_at_1_rate,
                 "pass_at_1_lift_pp": report.pass_at_1_lift_pp,
@@ -463,7 +525,11 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
             sort_keys=True,
         )
     )
-    return 0
+    if not (report.pre_eval.ledger_replay_ok and report.post_eval.ledger_replay_ok):
+        return EXIT_LEDGER_REPLAY_FAIL
+    if report.status == "CLAIM_1B_FALSIFIED_KILL_CRITERION":
+        return EXIT_KILL_CRITERION
+    return EXIT_OK
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -477,6 +543,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--out-dir", required=True, help="Output directory for dataset + manifest.")
     p_prep.add_argument(
         "--lock", default=str(DEFAULT_DAFNY_LOCK), help="dafny-repair-mini lock.json."
+    )
+    p_prep.add_argument(
+        "--ledger",
+        default="",
+        help="Optional LedgerStore root to cross-verify every Witness receipt_id.",
+    )
+    p_prep.add_argument(
+        "--risk1-audit",
+        default="",
+        help="Path to Risk 1 post-hoc vacuity audit attestation JSON bound to --input SHA-256.",
+    )
+    p_prep.add_argument(
+        "--allow-unaudited-input",
+        action="store_true",
+        help="Explicitly allow preparing a dataset without a Risk 1 audit attestation.",
     )
     p_prep.add_argument("--base-model", default="Qwen/Qwen2.5-Coder-7B-Instruct")
     p_prep.add_argument("--lora-r", type=int, default=16)
@@ -496,6 +577,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_train.add_argument(
         "--out-dir", required=True, help="Checkpoint and training receipt output dir."
+    )
+    p_train.add_argument(
+        "--lock", default=str(DEFAULT_DAFNY_LOCK), help="dafny-repair-mini lock.json."
     )
     p_train.add_argument("--backend", choices=("dry-run", "trl-lora"), default="dry-run")
     p_train.add_argument("--allow-cpu", action="store_true")
@@ -546,7 +630,7 @@ def main(argv: list[str] | None = None) -> int:
         raise RlvrPilotError(f"unknown command: {args.command}")
     except (RlvrPilotError, DafnyBenchError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return 1
+        return EXIT_ERROR
 
 
 if __name__ == "__main__":

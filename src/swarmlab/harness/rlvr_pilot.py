@@ -1,20 +1,28 @@
 """Layer 1B Claim 1B RLVR / GRPO pilot dataset preparation and evaluation.
 
-Implements the controlled GRPO/LoRA flywheel pilot specified in Task 006 and
+Implements the controlled RLVR/LoRA flywheel pilot specified in Task 006 and
 Risk 3 of the realignment plan:
 
 - Strict fail-closed hygiene on exported RLVR trajectories (scrubbed-only,
-  content-addressed ``trajectory_id`` verification, duplicate JSON key
-  rejection, residual secret scanning, and zero held-out task leakage).
-- Deterministic GRPO group-normalized advantage computation within each
-  ``(problem_id, base_sha, prompt_sha256)`` group, tracking degenerate
-  zero-variance groups separately from groups with real learning signal.
+  content-addressed ``trajectory_id`` verification, canonical 64-hex Witness
+  ``receipt_id`` + optional ledger cross-verification, verdict-to-reward band
+  enforcement matching ``compute_reward_scalar``, duplicate JSON key rejection,
+  residual secret scanning, Risk 1 audit provenance gating, and zero held-out
+  task or content leakage).
+- Deterministic offline group-normalized advantage computation within each
+  ``(problem_id, base_sha, prompt_sha256)`` group, tracking informative,
+  zero-variance, and undersized-dropped groups separately.
+- Note on training formulation: ``build_grpo_training_examples`` computes
+  offline group-normalized advantages over recorded trajectories (offline
+  advantage-weighted RLVR), not on-policy GRPO rollouts; real policy training
+  must also hydrate full task prompts rather than conditioning solely on
+  problem identifiers and prompt digests.
 - Frozen LoRA / GRPO training configuration bound to the prepared dataset's
   SHA-256 digest and explicit ``train`` vs ``held_out`` task partitions.
 - Honest Claim 1B pre- vs. post-training held-out evaluation enforcing the
   Risk 3 kill criterion (``>= +5.0 pp`` verified pass@1 lift under the exact
-  same Witness, clean ledger replay, and GPU cost bound against frontier
-  inference when provided).
+  same Witness, clean ledger replay, full held-out coverage in live mode, and
+  GPU cost bound against frontier inference when provided).
 
 Layer invariant: imports strictly from ``swarmlab.contracts`` and sibling
 ``swarmlab.harness`` modules; never imports ``swarmlab.sandbox`` or
@@ -36,24 +44,41 @@ from typing import Literal, cast
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from swarmlab.contracts import (
+    LedgerError,
+    LedgerStore,
     TrajectoryRecord,
     Verdict,
     canonical_sha256,
+    compute_receipt_id,
     compute_trajectory_id,
 )
 from swarmlab.harness.scrub import scrub_text
+from swarmlab.harness.trajectories import (
+    REWARD_ERROR,
+    REWARD_FAIL,
+    REWARD_HOSTILE,
+    REWARD_MAX,
+    REWARD_VACUOUS,
+)
 
 DEFAULT_KILL_THRESHOLD_PP = 5.0
+DEFAULT_RISK1_MAX_VACUOUS_RATE = 0.05
 MAX_RLVR_JSONL_BYTES = 64 * 1024 * 1024
 MAX_JSONL_LINE_BYTES = 2 * 1024 * 1024
 _STD_EPSILON = 1e-8
-_PILOT_MANIFEST_DOMAIN = "swarmlab:rlvr-pilot-manifest:v1"
+_REWARD_TOL = 1e-9
+_MIN_LEAK_SNIPPET_CHARS = 24
+_PILOT_MANIFEST_DOMAIN = "swarmlab:rlvr-pilot-manifest:v2"
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 type Claim1BStatus = Literal[
     "CLAIM_1B_SUPPORTED",
+    "CLAIM_1B_NON_EVIDENTIARY",
     "CLAIM_1B_FALSIFIED_KILL_CRITERION",
 ]
+type Risk1InputProvenance = Literal["audited", "unaudited_override"]
+type EvalMode = Literal["live", "demo"]
+type VerifierKind = Literal["dafny_cli", "custom_command", "demo_string_compare"]
 
 
 class RlvrPilotError(ValueError):
@@ -81,6 +106,93 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _normalize_for_leak_check(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _validate_verdict_reward_band(record: TrajectoryRecord, *, lineno: int) -> None:
+    """Enforce ``compute_reward_scalar`` reward bounds per Witness verdict fail-closed."""
+    reward = record.reward_scalar
+    if not math.isfinite(reward):
+        raise RlvrPilotError(f"non-finite reward_scalar at line {lineno}: {reward!r}")
+    if record.verdict is Verdict.REJECTED_HOSTILE:
+        if not math.isclose(reward, REWARD_HOSTILE, abs_tol=_REWARD_TOL):
+            raise RlvrPilotError(
+                f"verdict/reward mismatch at line {lineno}: REJECTED_HOSTILE requires "
+                f"reward={REWARD_HOSTILE}, got {reward!r}"
+            )
+        return
+    if record.verdict is Verdict.REJECTED_VACUOUS:
+        if not math.isclose(reward, REWARD_VACUOUS, abs_tol=_REWARD_TOL):
+            raise RlvrPilotError(
+                f"verdict/reward mismatch at line {lineno}: REJECTED_VACUOUS requires "
+                f"reward={REWARD_VACUOUS}, got {reward!r}"
+            )
+        return
+    if record.verdict in (Verdict.ERROR, Verdict.TIMEOUT):
+        if not math.isclose(reward, REWARD_ERROR, abs_tol=_REWARD_TOL):
+            raise RlvrPilotError(
+                f"verdict/reward mismatch at line {lineno}: {record.verdict.value} requires "
+                f"reward={REWARD_ERROR}, got {reward!r}"
+            )
+        return
+    if record.verdict is Verdict.FAIL:
+        if not math.isclose(reward, REWARD_FAIL, abs_tol=_REWARD_TOL):
+            raise RlvrPilotError(
+                f"verdict/reward mismatch at line {lineno}: FAIL requires "
+                f"reward={REWARD_FAIL}, got {reward!r}"
+            )
+        return
+    if record.verdict is Verdict.PASS:
+        if reward < 0.0 - _REWARD_TOL or reward > REWARD_MAX + _REWARD_TOL:
+            raise RlvrPilotError(
+                f"verdict/reward mismatch at line {lineno}: PASS requires reward in "
+                f"[0.0, {REWARD_MAX}], got {reward!r}"
+            )
+        return
+    raise RlvrPilotError(f"unsupported verdict at line {lineno}: {record.verdict!r}")
+
+
+def _verify_record_against_ledger(
+    record: TrajectoryRecord,
+    ledger: LedgerStore,
+    *,
+    lineno: int,
+) -> None:
+    """Cross-verify a trajectory's Witness receipt against a canonical LedgerStore."""
+    if record.receipt_id is None:
+        raise RlvrPilotError(f"missing receipt_id at line {lineno}")
+    try:
+        receipt = ledger.load_receipt(record.receipt_id)
+    except LedgerError as exc:
+        raise RlvrPilotError(
+            f"receipt verification failed at line {lineno} for receipt_id={record.receipt_id}: "
+            f"{exc}"
+        ) from exc
+
+    expected_receipt_id = compute_receipt_id(receipt)
+    if receipt.receipt_id != expected_receipt_id:
+        raise RlvrPilotError(
+            f"ledger receipt content_id mismatch at line {lineno}: "
+            f"declared={receipt.receipt_id} computed={expected_receipt_id}"
+        )
+    if receipt.attempt_id != record.attempt_id:
+        raise RlvrPilotError(
+            f"receipt attempt_id mismatch at line {lineno}: "
+            f"trajectory={record.attempt_id} receipt={receipt.attempt_id}"
+        )
+    if receipt.problem_id != record.problem_id:
+        raise RlvrPilotError(
+            f"receipt problem_id mismatch at line {lineno}: "
+            f"trajectory={record.problem_id!r} receipt={receipt.problem_id!r}"
+        )
+    if receipt.verdict is not record.verdict:
+        raise RlvrPilotError(
+            f"receipt verdict mismatch at line {lineno}: "
+            f"trajectory={record.verdict.value} receipt={receipt.verdict.value}"
+        )
+
+
 def _assert_no_residual_secrets(record: TrajectoryRecord) -> None:
     """Fail closed if any text field in a supposedly scrubbed trajectory still contains secrets."""
     fields_to_check: list[tuple[str, str]] = [
@@ -99,6 +211,107 @@ def _assert_no_residual_secrets(record: TrajectoryRecord) -> None:
                 f"trajectory {record.trajectory_id} failed defense-in-depth secret check "
                 f"in {field_name} ({hits} redaction hit(s))"
             )
+
+
+def _assert_no_content_leakage(
+    record: TrajectoryRecord,
+    forbidden_snippets: Sequence[tuple[str, str]],
+    *,
+    lineno: int,
+) -> None:
+    """Reject any trajectory whose diff or step summaries contain held-out source text."""
+    if not forbidden_snippets:
+        return
+    haystacks: list[tuple[str, str]] = [
+        ("patch_diff", _normalize_for_leak_check(record.patch_diff))
+    ]
+    for idx, step in enumerate(record.steps):
+        haystacks.append(
+            (f"steps[{idx}].input_summary", _normalize_for_leak_check(step.input_summary))
+        )
+        haystacks.append(
+            (f"steps[{idx}].output_summary", _normalize_for_leak_check(step.output_summary))
+        )
+    for field_name, normalized_haystack in haystacks:
+        if not normalized_haystack:
+            continue
+        for label, snippet in forbidden_snippets:
+            if snippet in normalized_haystack:
+                raise RlvrPilotError(
+                    f"held-out content leakage detected at line {lineno} in {field_name} "
+                    f"(matched held-out artifact {label!r})"
+                )
+
+
+class Risk1AuditAttestation(BaseModel):
+    """Signed/content-bound Risk 1 post-hoc vacuity audit attestation for an RLVR JSONL file."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    source_jsonl_sha256: str = Field(min_length=64, max_length=64)
+    status: Literal["audited", "not_audited"]
+    audited_passes: int = Field(ge=0)
+    vacuous_passes: int = Field(ge=0)
+    vacuous_pass_rate: float = Field(ge=0.0, le=1.0)
+    max_vacuous_rate: float = Field(default=DEFAULT_RISK1_MAX_VACUOUS_RATE, ge=0.0, le=1.0)
+    grpo_export_frozen: bool
+    passed: bool
+
+    @model_validator(mode="after")
+    def _validate_consistency(self) -> Risk1AuditAttestation:
+        if not _HEX64_RE.fullmatch(self.source_jsonl_sha256):
+            raise ValueError("source_jsonl_sha256 must be a 64-char hex digest")
+        if self.vacuous_passes > self.audited_passes:
+            raise ValueError("vacuous_passes cannot exceed audited_passes")
+        if not math.isfinite(self.vacuous_pass_rate) or not math.isfinite(self.max_vacuous_rate):
+            raise ValueError("vacuous rates must be finite")
+        return self
+
+
+def load_and_verify_risk1_audit(
+    audit_path: Path,
+    *,
+    expected_source_sha256: str,
+) -> tuple[Risk1AuditAttestation, str]:
+    """Load a Risk 1 audit attestation JSON and verify it permits GRPO training."""
+    if audit_path.is_symlink() or not audit_path.is_file():
+        raise RlvrPilotError(f"invalid Risk 1 audit file: {audit_path}")
+    raw_bytes = audit_path.read_bytes()
+    if len(raw_bytes) > MAX_JSONL_LINE_BYTES:
+        raise RlvrPilotError(f"Risk 1 audit file exceeds {MAX_JSONL_LINE_BYTES} bytes")
+    audit_sha = _sha256_bytes(raw_bytes)
+    raw_obj = _parse_json_object(raw_bytes.decode("utf-8"), context=audit_path.name)
+    try:
+        attestation = Risk1AuditAttestation.model_validate(raw_obj)
+    except ValidationError as exc:
+        raise RlvrPilotError(f"invalid Risk 1 audit schema: {exc}") from exc
+
+    if attestation.source_jsonl_sha256 != expected_source_sha256:
+        raise RlvrPilotError(
+            "Risk 1 audit source_jsonl_sha256 mismatch: "
+            f"audit={attestation.source_jsonl_sha256} actual={expected_source_sha256}"
+        )
+    if attestation.status != "audited":
+        raise RlvrPilotError(f"Risk 1 audit status is {attestation.status!r}; expected 'audited'")
+    if attestation.grpo_export_frozen:
+        raise RlvrPilotError(
+            "Risk 1 audit marks GRPO export as frozen; refusing to prepare dataset"
+        )
+    if not attestation.passed:
+        raise RlvrPilotError("Risk 1 audit did not pass; refusing to prepare dataset")
+    if attestation.vacuous_pass_rate > attestation.max_vacuous_rate + _REWARD_TOL:
+        raise RlvrPilotError(
+            f"Risk 1 vacuous_pass_rate ({attestation.vacuous_pass_rate:.4f}) exceeds "
+            f"max_vacuous_rate ({attestation.max_vacuous_rate:.4f})"
+        )
+    if attestation.audited_passes > 0:
+        computed_rate = attestation.vacuous_passes / attestation.audited_passes
+        if not math.isclose(computed_rate, attestation.vacuous_pass_rate, abs_tol=1e-4):
+            raise RlvrPilotError(
+                f"Risk 1 vacuous_pass_rate ({attestation.vacuous_pass_rate}) disagrees with "
+                f"vacuous_passes/audited_passes ({computed_rate:.6f})"
+            )
+    return attestation, audit_sha
 
 
 class GrpoLoraConfig(BaseModel):
@@ -133,7 +346,7 @@ class GrpoLoraConfig(BaseModel):
 
 
 class GrpoTrainingExample(BaseModel):
-    """Single group-normalized RLVR/GRPO training row derived from a scrubbed trajectory."""
+    """Single offline group-normalized RLVR training row derived from a scrubbed trajectory."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -157,7 +370,7 @@ class GrpoTrainingExample(BaseModel):
 
 
 class GrpoDatasetManifest(BaseModel):
-    """Tamper-evident manifest binding prepared GRPO training rows to split & config."""
+    """Tamper-evident manifest binding prepared GRPO training rows to split, provenance & config."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -165,12 +378,20 @@ class GrpoDatasetManifest(BaseModel):
     created_at: datetime
     source_jsonl_sha256: str = Field(min_length=64, max_length=64)
     prepared_jsonl_sha256: str = Field(min_length=64, max_length=64)
+    risk1_audit_status: Risk1InputProvenance
+    risk1_audit_sha256: str | None = Field(default=None, min_length=64, max_length=64)
+    allow_unaudited_input: bool
+    ledger_verified: bool
     train_problem_ids: tuple[str, ...]
     held_out_problem_ids: tuple[str, ...]
+    loaded_records: int = Field(ge=0)
+    emitted_records: int = Field(ge=0)
+    dropped_records: int = Field(ge=0)
     total_records: int = Field(ge=0)
     total_groups: int = Field(ge=0)
     informative_groups: int = Field(ge=0)
-    degenerate_groups: int = Field(ge=0)
+    zero_variance_groups: int = Field(ge=0)
+    undersized_groups_dropped: int = Field(ge=0)
     verdict_counts: dict[str, int]
     mean_reward: float
     min_reward: float
@@ -178,15 +399,49 @@ class GrpoDatasetManifest(BaseModel):
     config: GrpoLoraConfig
 
     @model_validator(mode="after")
-    def _check_disjoint_splits(self) -> GrpoDatasetManifest:
+    def _check_invariants(self) -> GrpoDatasetManifest:
         overlap = sorted(set(self.train_problem_ids) & set(self.held_out_problem_ids))
         if overlap:
             raise ValueError(f"train and held_out problem_ids overlap: {overlap}")
+        if self.emitted_records != self.total_records:
+            raise ValueError("emitted_records must equal total_records")
+        if self.emitted_records + self.dropped_records != self.loaded_records:
+            raise ValueError("emitted_records + dropped_records must equal loaded_records")
+        if (
+            self.informative_groups + self.zero_variance_groups + self.undersized_groups_dropped
+            != self.total_groups
+        ):
+            raise ValueError(
+                "informative_groups + zero_variance_groups + undersized_groups_dropped "
+                "must equal total_groups"
+            )
+        if self.risk1_audit_status == "audited" and self.risk1_audit_sha256 is None:
+            raise ValueError("audited manifest must record risk1_audit_sha256")
+        if self.risk1_audit_status == "unaudited_override" and not self.allow_unaudited_input:
+            raise ValueError("unaudited_override requires allow_unaudited_input=True")
         return self
 
 
+class GrpoGroupingResult(BaseModel):
+    """Result of offline GRPO group normalization with explicit split counters."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    examples: tuple[GrpoTrainingExample, ...]
+    informative_groups: int = Field(ge=0)
+    zero_variance_groups: int = Field(ge=0)
+    undersized_groups_dropped: int = Field(ge=0)
+    dropped_records: int = Field(ge=0)
+
+
 def _format_training_prompt(record: TrajectoryRecord) -> str:
-    """Build deterministic prompt context strictly from scrubbed trajectory metadata."""
+    """Build deterministic prompt stub strictly from scrubbed trajectory metadata.
+
+    Caveat: TrajectoryRecord stores ``prompt_sha256`` rather than raw prompt
+    text. Before live policy training, a training loader should hydrate the
+    canonical task prompt verified against ``prompt_sha256`` so the policy
+    conditions on task text rather than opaque identifiers.
+    """
     lines = [
         f"Problem: {record.problem_id}",
         f"Base commit: {record.base_sha}",
@@ -215,6 +470,8 @@ def load_verified_rlvr_trajectories(
     *,
     held_out_problem_ids: Sequence[str],
     allowed_train_problem_ids: Sequence[str] | None = None,
+    held_out_forbidden_texts: Sequence[tuple[str, str]] = (),
+    ledger: LedgerStore | None = None,
     max_bytes: int = MAX_RLVR_JSONL_BYTES,
 ) -> tuple[tuple[TrajectoryRecord, ...], str]:
     """Load and verify scrubbed RLVR trajectories JSONL fail-closed.
@@ -223,9 +480,13 @@ def load_verified_rlvr_trajectories(
     - Regular non-symlink file within ``max_bytes``.
     - No duplicate JSON keys or malformed records.
     - ``record.scrubbed is True`` and zero defense-in-depth secret hits.
+    - Canonical 64-hex ``receipt_id`` plus optional ``LedgerStore`` receipt
+      cross-verification (existence, content_id, attempt_id, problem_id, verdict).
+    - Strict ``compute_reward_scalar`` reward bounds per Witness verdict.
     - ``record.trajectory_id == compute_trajectory_id(record)``.
     - No duplicate ``trajectory_id`` rows.
-    - Zero held-out leakage (no record may reference any ``held_out_problem_ids``).
+    - Zero held-out leakage by ``problem_id`` AND by normalized held-out source
+      content when ``held_out_forbidden_texts`` is provided.
     - Optional allowlist enforcement when ``allowed_train_problem_ids`` is given.
     """
     if jsonl_path.is_symlink():
@@ -243,6 +504,12 @@ def load_verified_rlvr_trajectories(
         overlap = sorted(held_out_set & allowed_set)
         if overlap:
             raise RlvrPilotError(f"train/held_out split overlap rejected fail-closed: {overlap}")
+
+    normalized_forbidden: list[tuple[str, str]] = []
+    for label, snippet in held_out_forbidden_texts:
+        norm = _normalize_for_leak_check(snippet)
+        if len(norm) >= _MIN_LEAK_SNIPPET_CHARS:
+            normalized_forbidden.append((label, norm))
 
     try:
         text = raw_bytes.decode("utf-8")
@@ -292,11 +559,11 @@ def load_verified_rlvr_trajectories(
                 "outside allowed train split"
             )
 
-        if not math.isfinite(record.reward_scalar):
-            raise RlvrPilotError(
-                f"non-finite reward_scalar at line {lineno}: {record.reward_scalar!r}"
-            )
+        _validate_verdict_reward_band(record, lineno=lineno)
+        if ledger is not None:
+            _verify_record_against_ledger(record, ledger, lineno=lineno)
         _assert_no_residual_secrets(record)
+        _assert_no_content_leakage(record, normalized_forbidden, lineno=lineno)
         records.append(record)
 
     if not records:
@@ -308,12 +575,13 @@ def build_grpo_training_examples(
     records: Sequence[TrajectoryRecord],
     *,
     min_group_size: int = 2,
-) -> tuple[tuple[GrpoTrainingExample, ...], int, int]:
+) -> GrpoGroupingResult:
     """Group trajectories by ``(problem_id, base_sha, prompt_sha256)`` and normalize rewards.
 
-    Returns ``(examples, informative_groups, degenerate_groups)``.
-    Groups with fewer than ``min_group_size`` rollouts are omitted from GRPO
-    advantage normalization (a single rollout cannot define a relative baseline).
+    Caveat: produces offline group-normalized advantage rows from recorded
+    trajectories rather than on-policy GRPO rollouts. Groups with fewer than
+    ``min_group_size`` rollouts are dropped and tracked separately from
+    zero-variance groups.
     """
     if min_group_size < 2:
         raise RlvrPilotError(f"min_group_size must be >= 2, got {min_group_size}")
@@ -324,13 +592,16 @@ def build_grpo_training_examples(
 
     examples: list[GrpoTrainingExample] = []
     informative_groups = 0
-    degenerate_groups = 0
+    zero_variance_groups = 0
+    undersized_groups_dropped = 0
+    dropped_records = 0
 
     for key in sorted(grouped):
         problem_id, base_sha, prompt_sha = key
         group = sorted(grouped[key], key=lambda r: r.trajectory_id)
         if len(group) < min_group_size:
-            degenerate_groups += 1
+            undersized_groups_dropped += 1
+            dropped_records += len(group)
             continue
 
         rewards = [rec.reward_scalar for rec in group]
@@ -341,7 +612,7 @@ def build_grpo_training_examples(
         if has_signal:
             informative_groups += 1
         else:
-            degenerate_groups += 1
+            zero_variance_groups += 1
 
         group_id = canonical_sha256(
             {
@@ -380,7 +651,13 @@ def build_grpo_training_examples(
                 )
             )
 
-    return tuple(examples), informative_groups, degenerate_groups
+    return GrpoGroupingResult(
+        examples=tuple(examples),
+        informative_groups=informative_groups,
+        zero_variance_groups=zero_variance_groups,
+        undersized_groups_dropped=undersized_groups_dropped,
+        dropped_records=dropped_records,
+    )
 
 
 def prepare_grpo_pilot_dataset(
@@ -389,53 +666,92 @@ def prepare_grpo_pilot_dataset(
     *,
     held_out_problem_ids: Sequence[str],
     allowed_train_problem_ids: Sequence[str] | None = None,
+    held_out_forbidden_texts: Sequence[tuple[str, str]] = (),
+    ledger: LedgerStore | None = None,
+    risk1_audit_path: Path | None = None,
+    allow_unaudited_input: bool = False,
     config: GrpoLoraConfig | None = None,
     min_group_size: int = 2,
     require_informative_group: bool = True,
 ) -> tuple[GrpoDatasetManifest, Path, Path]:
-    """Validate trajectories, compute GRPO advantages, and write dataset + manifest."""
+    """Validate trajectories, enforce Risk 1 provenance, compute GRPO advantages, and write manifest."""
     records, source_sha = load_verified_rlvr_trajectories(
         source_jsonl,
         held_out_problem_ids=held_out_problem_ids,
         allowed_train_problem_ids=allowed_train_problem_ids,
+        held_out_forbidden_texts=held_out_forbidden_texts,
+        ledger=ledger,
     )
-    examples, informative_groups, degenerate_groups = build_grpo_training_examples(
+
+    if risk1_audit_path is not None:
+        _, audit_sha = load_and_verify_risk1_audit(
+            risk1_audit_path,
+            expected_source_sha256=source_sha,
+        )
+        audit_status: Risk1InputProvenance = "audited"
+        recorded_audit_sha: str | None = audit_sha
+        recorded_override = False
+    elif allow_unaudited_input:
+        audit_status = "unaudited_override"
+        recorded_audit_sha = None
+        recorded_override = True
+    else:
+        raise RlvrPilotError(
+            "refusing unaudited RLVR input: provide --risk1-audit attestation bound to "
+            "the input JSONL SHA-256, or pass --allow-unaudited-input explicitly"
+        )
+
+    grouped = build_grpo_training_examples(
         records,
         min_group_size=min_group_size,
     )
-    if not examples:
+    if not grouped.examples:
         raise RlvrPilotError(
             f"no trajectory groups met min_group_size={min_group_size}; cannot build GRPO dataset"
         )
-    if require_informative_group and informative_groups == 0:
+    if require_informative_group and grouped.informative_groups == 0:
         raise RlvrPilotError(
             "all GRPO groups have zero reward variance (zero learning signal); refusing to train"
         )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     prepared_path = out_dir / "grpo_train.jsonl"
-    lines = [json.dumps(ex.model_dump(mode="json"), sort_keys=True) for ex in examples]
+    lines = [json.dumps(ex.model_dump(mode="json"), sort_keys=True) for ex in grouped.examples]
     prepared_text = "\n".join(lines) + "\n"
     prepared_bytes = prepared_text.encode("utf-8")
     prepared_path.write_bytes(prepared_bytes)
     prepared_sha = _sha256_bytes(prepared_bytes)
 
+    # All manifest statistics are computed consistently over emitted training rows.
     verdict_counts: dict[str, int] = {}
-    for rec in records:
-        verdict_counts[rec.verdict.value] = verdict_counts.get(rec.verdict.value, 0) + 1
-    rewards = [rec.reward_scalar for rec in records]
-    train_ids = tuple(sorted({rec.problem_id for rec in records}))
+    for ex in grouped.examples:
+        verdict_counts[ex.verdict.value] = verdict_counts.get(ex.verdict.value, 0) + 1
+    rewards = [ex.reward for ex in grouped.examples]
+    train_ids = tuple(sorted({ex.problem_id for ex in grouped.examples}))
+    total_groups = (
+        grouped.informative_groups
+        + grouped.zero_variance_groups
+        + grouped.undersized_groups_dropped
+    )
 
     manifest = GrpoDatasetManifest(
         created_at=datetime.now(UTC),
         source_jsonl_sha256=source_sha,
         prepared_jsonl_sha256=prepared_sha,
+        risk1_audit_status=audit_status,
+        risk1_audit_sha256=recorded_audit_sha,
+        allow_unaudited_input=recorded_override,
+        ledger_verified=ledger is not None,
         train_problem_ids=train_ids,
         held_out_problem_ids=tuple(sorted(set(held_out_problem_ids))),
-        total_records=len(examples),
-        total_groups=informative_groups + degenerate_groups,
-        informative_groups=informative_groups,
-        degenerate_groups=degenerate_groups,
+        loaded_records=len(records),
+        emitted_records=len(grouped.examples),
+        dropped_records=grouped.dropped_records,
+        total_records=len(grouped.examples),
+        total_groups=total_groups,
+        informative_groups=grouped.informative_groups,
+        zero_variance_groups=grouped.zero_variance_groups,
+        undersized_groups_dropped=grouped.undersized_groups_dropped,
         verdict_counts=dict(sorted(verdict_counts.items())),
         mean_reward=round(sum(rewards) / len(rewards), 6),
         min_reward=round(min(rewards), 6),
@@ -450,8 +766,14 @@ def prepare_grpo_pilot_dataset(
     return manifest, prepared_path, manifest_path
 
 
-def verify_prepared_dataset(manifest_path: Path, prepared_jsonl_path: Path) -> GrpoDatasetManifest:
-    """Verify a prepared ``grpo_train.jsonl`` matches its ``manifest.json`` SHA-256 fail-closed."""
+def verify_prepared_dataset(
+    manifest_path: Path,
+    prepared_jsonl_path: Path,
+    *,
+    expected_held_out_problem_ids: Sequence[str] | None = None,
+    expected_train_problem_ids: Sequence[str] | None = None,
+) -> GrpoDatasetManifest:
+    """Verify prepared ``grpo_train.jsonl`` against ``manifest.json`` and pack splits fail-closed."""
     if manifest_path.is_symlink() or not manifest_path.is_file():
         raise RlvrPilotError(f"invalid manifest file: {manifest_path}")
     if prepared_jsonl_path.is_symlink() or not prepared_jsonl_path.is_file():
@@ -465,11 +787,66 @@ def verify_prepared_dataset(manifest_path: Path, prepared_jsonl_path: Path) -> G
     except ValidationError as exc:
         raise RlvrPilotError(f"invalid manifest schema: {exc}") from exc
 
-    actual_sha = _sha256_bytes(prepared_jsonl_path.read_bytes())
+    prepared_bytes = prepared_jsonl_path.read_bytes()
+    actual_sha = _sha256_bytes(prepared_bytes)
     if actual_sha != manifest.prepared_jsonl_sha256:
         raise RlvrPilotError(
             f"prepared dataset digest mismatch: manifest={manifest.prepared_jsonl_sha256} "
             f"actual={actual_sha}"
+        )
+
+    if expected_held_out_problem_ids is not None:
+        expected_held = tuple(sorted(set(expected_held_out_problem_ids)))
+        if manifest.held_out_problem_ids != expected_held:
+            raise RlvrPilotError(
+                "manifest held_out_problem_ids disagree with canonical pack split: "
+                f"manifest={manifest.held_out_problem_ids} expected={expected_held}"
+            )
+    if expected_train_problem_ids is not None:
+        expected_train_set = set(expected_train_problem_ids)
+        bad_train = sorted(set(manifest.train_problem_ids) - expected_train_set)
+        if bad_train:
+            raise RlvrPilotError(
+                f"manifest train_problem_ids contain ids outside canonical train split: {bad_train}"
+            )
+
+    train_set = set(manifest.train_problem_ids)
+    held_out_set = set(manifest.held_out_problem_ids)
+    row_count = 0
+    seen_problems: set[str] = set()
+    try:
+        text = prepared_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RlvrPilotError(f"prepared dataset is not valid UTF-8: {exc}") from exc
+
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        raw_row = _parse_json_object(line, context=f"{prepared_jsonl_path.name}:{lineno}")
+        try:
+            example = GrpoTrainingExample.model_validate(raw_row)
+        except ValidationError as exc:
+            raise RlvrPilotError(f"invalid GrpoTrainingExample at line {lineno}: {exc}") from exc
+        if example.problem_id in held_out_set:
+            raise RlvrPilotError(
+                f"prepared dataset row {lineno} leaks held_out problem_id={example.problem_id!r}"
+            )
+        if example.problem_id not in train_set:
+            raise RlvrPilotError(
+                f"prepared dataset row {lineno} references problem_id={example.problem_id!r} "
+                "not declared in manifest.train_problem_ids"
+            )
+        seen_problems.add(example.problem_id)
+        row_count += 1
+
+    if row_count != manifest.emitted_records:
+        raise RlvrPilotError(
+            f"prepared dataset row count ({row_count}) disagrees with manifest.emitted_records "
+            f"({manifest.emitted_records})"
+        )
+    if seen_problems != train_set:
+        raise RlvrPilotError(
+            "manifest train_problem_ids do not match problem_ids present in prepared dataset"
         )
     return manifest
 
@@ -544,8 +921,16 @@ class PilotEvalSummary(BaseModel):
         return round(sum(item.cost_usd for item in self.task_results), 6)
 
     @property
+    def security_accepted_count(self) -> int:
+        return sum(1 for item in self.task_results if item.security_acceptance)
+
+    @property
     def security_acceptance_all(self) -> bool:
         return all(item.security_acceptance for item in self.task_results)
+
+    @property
+    def min_evidence_level(self) -> int:
+        return min(item.evidence_level for item in self.task_results)
 
     @model_validator(mode="after")
     def _check_unique_tasks(self) -> PilotEvalSummary:
@@ -562,6 +947,10 @@ class PilotComparisonReport(BaseModel):
 
     created_at: datetime
     dataset_sha256: str = Field(min_length=64, max_length=64)
+    eval_mode: EvalMode
+    verifier_kind: VerifierKind
+    held_out_complete: bool
+    expected_held_out_count: int = Field(ge=1)
     train_problem_ids: tuple[str, ...]
     held_out_problem_ids: tuple[str, ...]
     pre_eval: PilotEvalSummary
@@ -584,6 +973,9 @@ def evaluate_claim_1b_pilot(
     *,
     dataset_sha256: str,
     train_problem_ids: Sequence[str],
+    expected_held_out_problem_ids: Sequence[str],
+    eval_mode: EvalMode = "live",
+    verifier_kind: VerifierKind = "dafny_cli",
     kill_threshold_pp: float = DEFAULT_KILL_THRESHOLD_PP,
     gpu_cost_usd: float = 0.0,
     frontier_equivalent_cost_usd: float | None = None,
@@ -602,6 +994,10 @@ def evaluate_claim_1b_pilot(
             f"frontier_equivalent_cost_usd must be finite and >= 0, got {frontier_equivalent_cost_usd!r}"
         )
 
+    expected_held_out_set = set(expected_held_out_problem_ids)
+    if not expected_held_out_set:
+        raise RlvrPilotError("expected_held_out_problem_ids must be non-empty")
+
     if pre.task_ids != post.task_ids:
         raise RlvrPilotError(
             "pre and post evaluations must cover the exact same frozen held-out task_ids: "
@@ -612,9 +1008,17 @@ def evaluate_claim_1b_pilot(
     if pre_problem_ids != post_problem_ids:
         raise RlvrPilotError("pre and post evaluations disagree on held-out problem_ids")
 
+    unexpected_ids = sorted(set(pre_problem_ids) - expected_held_out_set)
+    if unexpected_ids:
+        raise RlvrPilotError(
+            f"evaluated problem_ids are outside manifest held_out split: {unexpected_ids}"
+        )
+
     overlap = sorted(set(train_problem_ids) & set(pre_problem_ids))
     if overlap:
         raise RlvrPilotError(f"held-out evaluation overlaps train_problem_ids (leakage): {overlap}")
+
+    held_out_complete = set(pre_problem_ids) == expected_held_out_set
 
     pre_by_task = {item.task_id: item for item in pre.task_results}
     post_by_task = {item.task_id: item for item in post.task_results}
@@ -639,32 +1043,74 @@ def evaluate_claim_1b_pilot(
     post_rate = post.pass_at_1_rate
     lift_pp = round((post_rate - pre_rate) * 100.0, 4)
 
-    reasons: list[str] = []
+    kill_reasons: list[str] = []
     if not (pre.ledger_replay_ok and post.ledger_replay_ok):
-        reasons.append("ledger replay invariant check failed on pre or post evaluation")
+        kill_reasons.append("ledger replay invariant check failed on pre or post evaluation")
     if lift_pp < kill_threshold_pp:
-        reasons.append(
+        kill_reasons.append(
             f"verified pass@1 lift ({lift_pp:+.2f} pp) is below the Risk 3 threshold "
             f"(+{kill_threshold_pp:.2f} pp)"
         )
     if frontier_equivalent_cost_usd is not None and gpu_cost_usd > frontier_equivalent_cost_usd:
-        reasons.append(
+        kill_reasons.append(
             f"training GPU cost (${gpu_cost_usd:.4f}) exceeds frontier equivalent inference "
             f"cost (${frontier_equivalent_cost_usd:.4f})"
         )
 
-    if reasons:
+    non_evidentiary_reasons: list[str] = []
+    if eval_mode != "live":
+        non_evidentiary_reasons.append(
+            f"eval_mode={eval_mode!r} is non-evidentiary and cannot produce CLAIM_1B_SUPPORTED"
+        )
+    if verifier_kind == "demo_string_compare":
+        non_evidentiary_reasons.append(
+            "verifier_kind='demo_string_compare' is non-evidentiary (real Witness verifier required)"
+        )
+    if not held_out_complete:
+        non_evidentiary_reasons.append(
+            f"partial held-out evaluation ({len(pre_problem_ids)}/{len(expected_held_out_set)} "
+            "tasks) cannot produce CLAIM_1B_SUPPORTED"
+        )
+
+    advisory_notes: list[str] = []
+    if frontier_equivalent_cost_usd is None:
+        advisory_notes.append(
+            "Risk 3 cost bound not evaluated (frontier_equivalent_cost_usd not provided)"
+        )
+    if not (pre.security_acceptance_all and post.security_acceptance_all):
+        advisory_notes.append(
+            "unsandboxed Witness receipts present "
+            f"(security_acceptance={pre.security_accepted_count}/{pre.task_count} pre, "
+            f"{post.security_accepted_count}/{post.task_count} post; "
+            f"min evidence_level={pre.min_evidence_level}/{post.min_evidence_level})"
+        )
+
+    if kill_reasons:
         status: Claim1BStatus = "CLAIM_1B_FALSIFIED_KILL_CRITERION"
+        reasons = kill_reasons + non_evidentiary_reasons + advisory_notes
+    elif non_evidentiary_reasons:
+        status = "CLAIM_1B_NON_EVIDENTIARY"
+        reasons = [
+            f"observed pass@1 lift was {lift_pp:+.2f} pp (>= +{kill_threshold_pp:.2f} pp), "
+            "but evaluation is non-evidentiary",
+            *non_evidentiary_reasons,
+            *advisory_notes,
+        ]
     else:
         status = "CLAIM_1B_SUPPORTED"
-        reasons.append(
+        reasons = [
             f"verified pass@1 improved by {lift_pp:+.2f} pp (>= +{kill_threshold_pp:.2f} pp) "
-            f"on {pre.task_count} held-out tasks with clean Witness ledger replay"
-        )
+            f"across all {pre.task_count} held-out tasks in live mode with clean Witness ledger replay",
+            *advisory_notes,
+        ]
 
     return PilotComparisonReport(
         created_at=datetime.now(UTC),
         dataset_sha256=dataset_sha256,
+        eval_mode=eval_mode,
+        verifier_kind=verifier_kind,
+        held_out_complete=held_out_complete,
+        expected_held_out_count=len(expected_held_out_set),
         train_problem_ids=tuple(sorted(set(train_problem_ids))),
         held_out_problem_ids=pre_problem_ids,
         pre_eval=pre,
@@ -688,13 +1134,21 @@ def evaluate_claim_1b_pilot(
 
 def render_pilot_report_markdown(report: PilotComparisonReport) -> str:
     """Render an honest explain-the-number Markdown report for Claim 1B."""
+    cost_line = (
+        f"${report.frontier_equivalent_cost_usd:.4f}"
+        if report.frontier_equivalent_cost_usd is not None
+        else "not evaluated (not provided)"
+    )
     lines = [
         "# Claim 1B RLVR / GRPO Pilot Report",
         "",
         f"- **Decision:** `{report.status}`",
+        f"- **Evaluation mode:** `{report.eval_mode}`",
+        f"- **Verifier kind:** `{report.verifier_kind}`",
+        f"- **Held-out coverage:** {len(report.held_out_problem_ids)}/{report.expected_held_out_count} "
+        f"(complete: `{report.held_out_complete}`)",
         f"- **Prepared dataset SHA-256:** `{report.dataset_sha256}`",
         f"- **Train problems:** {len(report.train_problem_ids)} (disjoint from held-out)",
-        f"- **Held-out problems:** {len(report.held_out_problem_ids)}",
         f"- **Pre-training model (`{report.pre_eval.model_label}`):** "
         f"{report.pre_eval.pass_at_1_count}/{report.pre_eval.task_count} "
         f"({report.pre_pass_at_1_rate * 100.0:.2f}%)",
@@ -710,15 +1164,17 @@ def render_pilot_report_markdown(report: PilotComparisonReport) -> str:
         f"- **Ledger replay invariants OK (pre / post):** "
         f"{report.pre_eval.ledger_replay_ok} / {report.post_eval.ledger_replay_ok}",
         f"- **Security acceptance (pre / post):** "
-        f"{report.pre_eval.security_acceptance_all} / {report.post_eval.security_acceptance_all}",
+        f"{report.pre_eval.security_accepted_count}/{report.pre_eval.task_count} "
+        f"(all={report.pre_eval.security_acceptance_all}) / "
+        f"{report.post_eval.security_accepted_count}/{report.post_eval.task_count} "
+        f"(all={report.post_eval.security_acceptance_all})",
+        f"- **Min evidence level (pre / post):** "
+        f"{report.pre_eval.min_evidence_level} / {report.post_eval.min_evidence_level}",
         f"- **GPU training cost:** `${report.gpu_cost_usd:.4f}`",
+        f"- **Frontier equivalent inference cost:** {cost_line}",
+        "",
+        "## Decision Reasons",
     ]
-    if report.frontier_equivalent_cost_usd is not None:
-        lines.append(
-            f"- **Frontier equivalent inference cost:** `${report.frontier_equivalent_cost_usd:.4f}`"
-        )
-    lines.append("")
-    lines.append("## Decision Reasons")
     for reason in report.decision_reasons:
         lines.append(f"- {reason}")
     lines.append("")
