@@ -1,7 +1,7 @@
 """Layer 1B: model-agnostic research harness, trajectories, and task board."""
 
 from swarmlab.harness.board import TaskBoard, TaskBoardError
-from swarmlab.harness.loop import IterationOutcome, ResearchLoop, VerifierFn
+from swarmlab.harness.loop import IterationOutcome, RepairEpisodeOutcome, ResearchLoop, VerifierFn
 from swarmlab.harness.model_adapter import (
     ExternalCommandAdapter,
     ModelAdapter,
@@ -28,6 +28,7 @@ __all__ = [
     "ModelAdapterError",
     "ModelProposal",
     "OpenAICompatibleAdapter",
+    "RepairEpisodeOutcome",
     "ResearchLoop",
     "ScriptedAdapter",
     "TaskBoard",
