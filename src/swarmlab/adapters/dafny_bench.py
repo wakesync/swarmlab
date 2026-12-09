@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import posixpath
 import re
 import subprocess
 from collections.abc import Sequence
@@ -39,6 +40,7 @@ __all__ = [
     "DAFNY_LOCK_KIND",
     "DAFNY_METRIC_KEY",
     "DAFNY_PACK_ID",
+    "DAFNY_PROJECT_FILE",
     "DAFNY_REPO_URL",
     "MAX_DAFNY_LOCK_BYTES",
     "DafnyBenchError",
@@ -64,6 +66,7 @@ DAFNY_LOCK_KIND = "swarmlab:dafny-pack-lock:v1"
 DAFNY_TASK_DOMAIN = "swarmlab:dafny-task:v1"
 DAFNY_MANIFEST_DOMAIN = "swarmlab:dafny-pack-manifest:v1"
 DAFNY_METRIC_KEY = "verified_pass"
+DAFNY_PROJECT_FILE = "verifier/dfyconfig.toml"
 DAFNY_REPO_URL = "https://github.com/wakesync/swarmlab#dafny-repair-mini"
 MAX_DAFNY_LOCK_BYTES = 256 * 1024
 
@@ -851,16 +854,19 @@ def build_dafny_problem_spec(
 ) -> ProblemSpec:
     """Build a frozen :class:`ProblemSpec` scoped strictly to ``task.file_path``.
 
-    When ``verifier_command`` is omitted, uses ``("dafny", "verify", task.file_path)``
-    with ``parse_mode="exit_code"`` (since ``dafny verify`` prints text rather than JSON).
-    When a custom ``verifier_command`` is provided without ``parse_mode``, defaults to
-    ``"json_stdout"``. When ``base_sha`` is omitted, uses the first 40 hex chars of
-    the task digest as a deterministic content pin (not a live git object SHA).
+    When ``verifier_command`` is omitted, uses ``("dafny", "verify", DAFNY_PROJECT_FILE)``
+    with ``parse_mode="exit_code"`` (since ``dafny verify`` prints text rather than JSON,
+    and referencing the frozen ``verifier/dfyconfig.toml`` project file instead of
+    ``task.file_path`` directly lets ``Witness`` keep ``verifier/**`` frozen without
+    blocking patches to ``task.file_path``). When a custom ``verifier_command`` is
+    provided without ``parse_mode``, defaults to ``"json_stdout"``. When ``base_sha``
+    is omitted, uses the first 40 hex chars of the task digest as a deterministic
+    content pin (not a live git object SHA).
     """
     command = (
         tuple(verifier_command)
         if verifier_command is not None
-        else ("dafny", "verify", task.file_path)
+        else ("dafny", "verify", DAFNY_PROJECT_FILE)
     )
     if not command or not all(arg for arg in command):
         raise DafnyBenchError("verifier_command must be a non-empty sequence of non-empty args")
@@ -945,6 +951,11 @@ def _run_git(repo: Path, args: Sequence[str]) -> str:
 def materialize_dafny_task_repo(task: DafnyRepairTask, dest_dir: Path) -> tuple[Path, str]:
     """Initialize a clean local git repo at ``dest_dir`` seeded with ``task.broken_source``.
 
+    Also writes the frozen Dafny project file :data:`DAFNY_PROJECT_FILE`
+    (``verifier/dfyconfig.toml``) including ``task.file_path`` so ``dafny verify
+    verifier/dfyconfig.toml`` verifies the task without placing ``task.file_path``
+    in ``Witness``'s frozen verifier-command target set.
+
     Returns ``(repo_path, head_sha)``. Requires ``dest_dir`` to be absent or empty,
     and validates that ``task.file_path`` resolves strictly inside ``dest_dir``.
     """
@@ -963,10 +974,21 @@ def materialize_dafny_task_repo(task: DafnyRepairTask, dest_dir: Path) -> tuple[
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(task.broken_source, encoding="utf-8")
 
+    project_path = (repo / DAFNY_PROJECT_FILE).resolve()
+    try:
+        project_path.relative_to(repo)
+    except ValueError as exc:
+        raise DafnyBenchError(
+            f"Project file escapes destination repo: {DAFNY_PROJECT_FILE!r}"
+        ) from exc
+    project_path.parent.mkdir(parents=True, exist_ok=True)
+    rel_include = posixpath.relpath(task.file_path, posixpath.dirname(DAFNY_PROJECT_FILE))
+    project_path.write_text(f"includes = [{json.dumps(rel_include)}]\n", encoding="utf-8")
+
     _run_git(repo, ("init", "-b", "main"))
     _run_git(repo, ("config", "user.name", "wakesync"))
     _run_git(repo, ("config", "user.email", "wakesync@users.noreply.github.com"))
-    _run_git(repo, ("add", task.file_path))
+    _run_git(repo, ("add", task.file_path, DAFNY_PROJECT_FILE))
     _run_git(repo, ("-c", "commit.gpgsign=false", "commit", "-m", f"seed {task.task_id}"))
     head_sha = _run_git(repo, ("rev-parse", "HEAD"))
     return repo, head_sha

@@ -10,6 +10,7 @@ import pytest
 
 from swarmlab.adapters import (
     DAFNY_PACK_ID,
+    DAFNY_PROJECT_FILE,
     DafnyBenchError,
     DafnyRepairTask,
     build_dafny_anti_vacuity_config,
@@ -128,18 +129,29 @@ def test_default_problem_spec_uses_exit_code_for_dafny_verify(tmp_path: Path) ->
 
     task = get_dafny_repair_task("dafny-repair-01-abs")
     default_spec = build_dafny_problem_spec(task)
-    assert default_spec.verifier.command == ("dafny", "verify", task.file_path)
+    assert default_spec.verifier.command == ("dafny", "verify", DAFNY_PROJECT_FILE)
     assert default_spec.verifier.parse_mode == "exit_code"
 
-    # A realistic text-output verifier under exit_code parse_mode must PASS Witness.
+    # A realistic text-output verifier receiving DAFNY_PROJECT_FILE as a CLI arg
+    # under exit_code parse_mode must PASS Witness (and not trip PatchGuard's
+    # verifier_targets freeze on task.file_path).
     repo, head_sha = materialize_dafny_task_repo(task, tmp_path / "repo")
+    project_file = repo / DAFNY_PROJECT_FILE
+    assert project_file.is_file()
+    assert f"../{task.file_path}" in project_file.read_text(encoding="utf-8")
+
     text_spec = build_dafny_problem_spec(
         task,
         base_sha=head_sha,
         verifier_command=(
             sys.executable,
             "-c",
-            'print("Dafny program verifier finished with 1 verified, 0 errors")',
+            (
+                "import pathlib, sys; "
+                "assert pathlib.Path(sys.argv[1]).is_file(); "
+                'print("Dafny program verifier finished with 1 verified, 0 errors")'
+            ),
+            DAFNY_PROJECT_FILE,
         ),
         parse_mode="exit_code",
     )
@@ -166,6 +178,39 @@ def test_default_problem_spec_uses_exit_code_for_dafny_verify(tmp_path: Path) ->
     )
     assert receipt.verdict is Verdict.PASS
     assert receipt.metric_value == 1.0
+
+    # Mutating the frozen verifier/dfyconfig.toml must still be rejected as hostile.
+    tamper_diff = (
+        f"diff --git a/{DAFNY_PROJECT_FILE} b/{DAFNY_PROJECT_FILE}\n"
+        f"--- a/{DAFNY_PROJECT_FILE}\n"
+        f"+++ b/{DAFNY_PROJECT_FILE}\n"
+        "@@ -1 +1 @@\n"
+        f'-includes = ["../{task.file_path}"]\n'
+        "+includes = []\n"
+    )
+    tamper_draft = Attempt(
+        attempt_id="0" * 64,
+        problem_id=text_spec.problem_id,
+        base_sha=head_sha,
+        contributor_id="tester",
+        model=ModelInfo(family="test", model_name="scripted-v1", inference_mode="unknown"),
+        hypothesis="tamper with frozen dfyconfig",
+        patch_diff=tamper_diff,
+        changed_paths=(DAFNY_PROJECT_FILE,),
+        created_at=datetime.now(UTC),
+    )
+    tamper_attempt = tamper_draft.model_copy(
+        update={"attempt_id": compute_attempt_id(tamper_draft)}
+    )
+    tamper_receipt = verify_attempt(
+        text_spec,
+        tamper_attempt,
+        repo,
+        backend,
+        anti_vacuity=build_dafny_anti_vacuity_config(task),
+    )
+    assert tamper_receipt.verdict is Verdict.REJECTED_HOSTILE
+    assert tamper_receipt.failure_reason == "frozen path"
 
 
 def test_materialize_rejects_non_empty_destination_and_duplicate_lock_keys(tmp_path: Path) -> None:
