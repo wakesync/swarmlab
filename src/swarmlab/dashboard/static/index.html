@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>SwarmLab Cluster</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-name">SWARMLAB</span>
+    <span class="brand-sep">/</span>
+    <span id="cluster-name" class="brand-cluster">cluster</span>
+  </div>
+  <dl class="kpis">
+    <div class="kpi"><dt>Nodes online</dt><dd id="kpi-nodes">-</dd></div>
+    <div class="kpi"><dt>MicroVMs</dt><dd id="kpi-vms">-</dd></div>
+    <div class="kpi"><dt>Build locks</dt><dd id="kpi-locks">-</dd></div>
+    <div class="kpi"><dt>Tok/s</dt><dd id="kpi-tps">-</dd></div>
+    <div class="kpi"><dt>Rollouts</dt><dd id="kpi-rollouts">-</dd></div>
+  </dl>
+  <div class="controls">
+    <label class="field">
+      <span class="field-label">Problem</span>
+      <select id="problem-select" aria-label="Problem">
+        <option value="">All problems</option>
+      </select>
+    </label>
+    <span id="conn-badge" class="badge badge-wait" role="status" aria-live="polite">CONNECTING</span>
+  </div>
+</header>
+
+<main class="layout">
+  <section class="panel panel-nodes" aria-labelledby="nodes-title">
+    <div class="panel-head">
+      <h2 id="nodes-title">Nodes</h2>
+      <button id="node-clear" class="link-btn" type="button" hidden>Clear node filter</button>
+    </div>
+    <div id="node-grid" class="node-grid"></div>
+  </section>
+
+  <section class="panel panel-frontier" aria-labelledby="frontier-title">
+    <div class="panel-head">
+      <h2 id="frontier-title">Frontier</h2>
+      <span id="frontier-problem" class="panel-meta mono">-</span>
+    </div>
+    <div class="frontier-body">
+      <div class="frontier-chart-wrap">
+        <svg id="frontier-chart" class="frontier-chart" viewBox="0 0 640 220" role="img" aria-label="Frontier best metric over time"></svg>
+      </div>
+      <div class="frontier-side">
+        <dl class="holder">
+          <div><dt>Best metric</dt><dd id="holder-metric" class="num">-</dd></div>
+          <div><dt>Holder</dt><dd id="holder-contributor" class="mono">-</dd></div>
+          <div><dt>Attempt</dt><dd id="holder-attempt" class="mono">-</dd></div>
+          <div><dt>Last delta</dt><dd id="holder-delta" class="num">-</dd></div>
+          <div><dt>Updated</dt><dd id="holder-updated" class="num">-</dd></div>
+        </dl>
+        <h3 class="sub-title">Recent advances</h3>
+        <ol id="advances" class="advances"></ol>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel panel-rollouts" aria-labelledby="rollouts-title">
+    <div class="panel-head">
+      <h2 id="rollouts-title">Active rollouts</h2>
+      <div class="filters">
+        <label class="field">
+          <span class="field-label">Node</span>
+          <select id="node-filter" aria-label="Node filter">
+            <option value="">All nodes</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="field-label">Phase</span>
+          <select id="phase-filter" aria-label="Phase filter">
+            <option value="">All phases</option>
+            <option value="thinking">thinking</option>
+            <option value="patching">patching</option>
+            <option value="compiling">compiling</option>
+            <option value="witness-vm">witness-vm</option>
+            <option value="recorded">recorded</option>
+          </select>
+        </label>
+        <span id="rollout-count" class="panel-meta num">0</span>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table class="rollouts">
+        <thead>
+          <tr>
+            <th>Rollout</th>
+            <th>Node / slot</th>
+            <th>Problem</th>
+            <th>Model</th>
+            <th>Phase</th>
+            <th class="r">Elapsed</th>
+            <th class="r">Tokens</th>
+            <th>Latest verifier line</th>
+          </tr>
+        </thead>
+        <tbody id="rollout-body"></tbody>
+      </table>
+      <p id="rollout-empty" class="empty" hidden>No rollouts match the current filters.</p>
+    </div>
+  </section>
+
+  <section class="panel panel-backends" aria-labelledby="backends-title">
+    <div class="panel-head">
+      <h2 id="backends-title">Inference backends</h2>
+    </div>
+    <div class="table-wrap">
+      <table class="backends">
+        <thead>
+          <tr>
+            <th>Backend</th>
+            <th class="r">Active</th>
+            <th class="r">Requests</th>
+            <th class="r">Prompt tok</th>
+            <th class="r">Compl tok</th>
+            <th class="r">Tok/s</th>
+            <th class="r">Prefix hit</th>
+            <th class="r">Latency</th>
+            <th class="r">Errors</th>
+          </tr>
+        </thead>
+        <tbody id="backend-body"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<footer class="footer">
+  <span id="generated-at" class="num">-</span>
+  <span id="conn-detail" class="footer-detail"></span>
+</footer>
+
+<script src="/app.js" defer></script>
+</body>
+</html>
