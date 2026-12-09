@@ -28,6 +28,7 @@ from swarmlab.contracts.models import (
     VerifierSpec,
 )
 from swarmlab.sandbox import (
+    AntiVacuityConfig,
     ExecutionOutput,
     ExecutionRequest,
     LocalProcessBackend,
@@ -285,7 +286,10 @@ def test_attested_microvm_happy_path_and_command_flags(
     backend = OpenSwarmBackend(jailed_runner=runner)
 
     assert backend.is_available()
-    receipt = verify_attempt(problem, attempt, repo, backend)
+    # VERIFIED_ORACLE needs a Surface C hostile mutant on top of the jail; the
+    # mutant command must be rejected (non-zero exit) inside the same microVM.
+    hostile = AntiVacuityConfig(hostile_commands=((sys.executable, "-c", "raise SystemExit(1)"),))
+    receipt = verify_attempt(problem, attempt, repo, backend, anti_vacuity=hostile)
     assert receipt.verdict == Verdict.PASS
     assert receipt.metric_value == 7.0
     assert receipt.evidence_level == EvidenceLevel.VERIFIED_ORACLE
@@ -294,7 +298,8 @@ def test_attested_microvm_happy_path_and_command_flags(
     assert receipt.allow_unsandboxed_reason is None
     assert verify_receipt_integrity(receipt)
 
-    assert len(captured) == 1
+    # Primary verifier + one hostile mutant, both inside the jail.
+    assert len(captured) == 2
     cmd = captured[0]["cmd"]
     assert isinstance(cmd, tuple)
     assert "--network=none" in cmd

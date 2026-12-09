@@ -19,6 +19,12 @@ from swarmlab.contracts.hashing import (
     compute_trajectory_id,
     sha256_text,
 )
+from swarmlab.contracts.invariants import (
+    InvariantReport,
+    InvariantViolation,
+    check_ledger_invariants,
+    max_evidence_level,
+)
 from swarmlab.contracts.ledger import (
     LedgerError,
     LedgerIntegrityError,
@@ -62,6 +68,8 @@ __all__ = [
     "FrontierDeterminismError",
     "FrontierEntry",
     "FrontierSnapshot",
+    "InvariantReport",
+    "InvariantViolation",
     "LedgerError",
     "LedgerIntegrityError",
     "LedgerStore",
@@ -82,6 +90,7 @@ __all__ = [
     "canonical_json",
     "canonical_json_bytes",
     "canonical_sha256",
+    "check_ledger_invariants",
     "compute_attempt_id",
     "compute_frontier",
     "compute_marginal_delta",
@@ -89,6 +98,7 @@ __all__ = [
     "compute_trajectory_id",
     "export_json_schemas",
     "is_strict_improvement",
+    "max_evidence_level",
     "receipt_id_matches_content",
     "receipt_replay_key",
     "replay_frontier",
