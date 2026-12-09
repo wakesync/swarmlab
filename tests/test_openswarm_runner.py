@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import time
 import tomllib
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
+from typing import TypedDict, cast
 
 import pytest
 
@@ -41,6 +43,21 @@ from swarmlab.sandbox import (
     verify_attempt,
     verify_receipt_integrity,
 )
+
+
+class _AttestationCase(TypedDict, total=False):
+    attested_microvm: bool
+    network_disabled: bool
+    override_command_digest: str
+    override_env_digest: str
+    override_vm_id: str
+    override_kernel_sha256: object
+    override_rootfs_sha256: object
+    cpus: int
+    memory_mib: int
+    raw_stdout_override: str
+    simulate_timeout: bool
+    require_host_kvm: bool
 
 
 def _init_fixture_repo(tmp_path: Path) -> tuple[Path, str]:
@@ -95,13 +112,44 @@ def _make_attempt(base_sha: str, patch_diff: str) -> Attempt:
     )
 
 
+def _make_fake_images(tmp_path: Path) -> tuple[Path, Path, str, str]:
+    kernel = tmp_path / "vmlinux-test"
+    rootfs = tmp_path / "rootfs-test.ext4"
+    kernel_bytes = b"fake-vmlinux-kernel-image-v1"
+    rootfs_bytes = b"fake-rootfs-ext4-image-v1"
+    kernel.write_bytes(kernel_bytes)
+    rootfs.write_bytes(rootfs_bytes)
+    return (
+        kernel,
+        rootfs,
+        hashlib.sha256(kernel_bytes).hexdigest(),
+        hashlib.sha256(rootfs_bytes).hexdigest(),
+    )
+
+
+def _mock_host_kvm_available(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_access = os.access
+
+    def _fake_access(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes] | int, mode: int
+    ) -> bool:
+        if path == "/dev/kvm":
+            return True
+        return real_access(path, mode)
+
+    monkeypatch.setattr(os, "access", _fake_access)
+
+
 def _build_attested_executor(
+    tmp_path: Path,
     *,
     attested_microvm: bool = True,
     network_disabled: bool = True,
     override_command_digest: str | None = None,
     override_env_digest: str | None = None,
     override_vm_id: str | None = None,
+    override_kernel_sha256: object = None,
+    override_rootfs_sha256: object = None,
     cpus: int = 2,
     memory_mib: int = 2048,
     raw_stdout_override: str | None = None,
@@ -110,8 +158,10 @@ def _build_attested_executor(
     simulate_no_network_error: bool = False,
     blocked_host_prefix: str | None = None,
     captured_calls: list[dict[str, object]] | None = None,
+    require_host_kvm: bool = True,
 ) -> OpenSwarmJailedRunner:
     """Create an OpenSwarmJailedRunner backed by a deterministic in-process fake executor."""
+    kernel_path, rootfs_path, kernel_sha, rootfs_sha = _make_fake_images(tmp_path)
 
     def _executor(
         cmd: tuple[str, ...],
@@ -179,7 +229,7 @@ def _build_attested_executor(
             guest_out = proc.stdout
             guest_err = proc.stderr
 
-        payload = {
+        payload: dict[str, object] = {
             "attested_microvm": attested_microvm,
             "network_disabled": network_disabled,
             "command_digest": override_command_digest or runner_env["SWARMLAB_COMMAND_DIGEST"],
@@ -192,24 +242,33 @@ def _build_attested_executor(
             "duration_seconds": 0.05,
             "cpus": cpus,
             "memory_mib": memory_mib,
-            "kernel_sha256": "1" * 64,
-            "rootfs_sha256": "2" * 64,
+            "kernel_sha256": (
+                kernel_sha if override_kernel_sha256 is None else override_kernel_sha256
+            ),
+            "rootfs_sha256": (
+                rootfs_sha if override_rootfs_sha256 is None else override_rootfs_sha256
+            ),
         }
         return 0, json.dumps(payload), "", False, 0.05
 
     cfg = OpenSwarmRunnerConfig(
-        kernel_path=Path("/opt/swarmlab/vmlinux"),
-        rootfs_path=Path("/opt/swarmlab/rootfs.ext4"),
+        kernel_path=kernel_path,
+        rootfs_path=rootfs_path,
+        firecracker_bin=sys.executable,
+        jailer_bin=sys.executable,
         cpus=2,
         memory_mib=2048,
         network_disabled=True,
-        require_host_kvm=False,
+        require_host_kvm=require_host_kvm,
         run_doctor_check=False,
     )
     return OpenSwarmJailedRunner(cfg, executor=_executor)
 
 
-def test_attested_microvm_happy_path_and_command_flags(tmp_path: Path) -> None:
+def test_attested_microvm_happy_path_and_command_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _mock_host_kvm_available(monkeypatch)
     repo, base_sha = _init_fixture_repo(tmp_path)
     problem = _make_problem(base_sha)
     patch = (
@@ -222,7 +281,7 @@ def test_attested_microvm_happy_path_and_command_flags(tmp_path: Path) -> None:
     )
     attempt = _make_attempt(base_sha, patch)
     captured: list[dict[str, object]] = []
-    runner = _build_attested_executor(captured_calls=captured)
+    runner = _build_attested_executor(tmp_path, captured_calls=captured)
     backend = OpenSwarmBackend(jailed_runner=runner)
 
     assert backend.is_available()
@@ -279,24 +338,35 @@ def test_render_spec_and_firecracker_jailer_builders(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("label", "kwargs"),
+    ("label", "case"),
     [
-        ("attested_false", {"attested_microvm": False}),
-        ("network_enabled", {"network_disabled": False}),
-        ("bad_command_digest", {"override_command_digest": "0" * 64}),
-        ("bad_env_digest", {"override_env_digest": "f" * 64}),
-        ("bad_vm_id", {"override_vm_id": "forged-vm"}),
-        ("missing_vm_id", {"override_vm_id": ""}),
-        ("cpu_out_of_bounds", {"cpus": 16}),
-        ("memory_out_of_bounds", {"memory_mib": 16384}),
-        ("malformed_json", {"raw_stdout_override": "not-json"}),
-        ("empty_json", {"raw_stdout_override": "{}"}),
-        ("timeout_no_attestation", {"simulate_timeout": True}),
+        ("attested_false", _AttestationCase(attested_microvm=False)),
+        ("network_enabled", _AttestationCase(network_disabled=False)),
+        ("bad_command_digest", _AttestationCase(override_command_digest="0" * 64)),
+        ("bad_env_digest", _AttestationCase(override_env_digest="f" * 64)),
+        ("bad_vm_id", _AttestationCase(override_vm_id="forged-vm")),
+        ("missing_vm_id", _AttestationCase(override_vm_id="")),
+        ("bad_kernel_sha256", _AttestationCase(override_kernel_sha256="a" * 64)),
+        ("empty_kernel_sha256", _AttestationCase(override_kernel_sha256="")),
+        ("non_str_kernel_sha256", _AttestationCase(override_kernel_sha256=12345)),
+        ("bad_rootfs_sha256", _AttestationCase(override_rootfs_sha256="b" * 64)),
+        ("empty_rootfs_sha256", _AttestationCase(override_rootfs_sha256="")),
+        ("non_str_rootfs_sha256", _AttestationCase(override_rootfs_sha256=67890)),
+        ("require_host_kvm_false", _AttestationCase(require_host_kvm=False)),
+        ("cpu_out_of_bounds", _AttestationCase(cpus=16)),
+        ("memory_out_of_bounds", _AttestationCase(memory_mib=16384)),
+        ("malformed_json", _AttestationCase(raw_stdout_override="not-json")),
+        ("empty_json", _AttestationCase(raw_stdout_override="{}")),
+        ("timeout_no_attestation", _AttestationCase(simulate_timeout=True)),
     ],
 )
 def test_fail_closed_on_forged_or_missing_attestation(
-    tmp_path: Path, label: str, kwargs: dict[str, object]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+    case: _AttestationCase,
 ) -> None:
+    _mock_host_kvm_available(monkeypatch)
     repo, base_sha = _init_fixture_repo(tmp_path)
     problem = _make_problem(base_sha)
     patch = (
@@ -308,7 +378,7 @@ def test_fail_closed_on_forged_or_missing_attestation(
         "+    return 9\n"
     )
     attempt = _make_attempt(base_sha, patch)
-    runner = _build_attested_executor(**kwargs)  # type: ignore[arg-type]
+    runner = _build_attested_executor(tmp_path, **case)
 
     # Direct runner output must downgrade and never claim Firecracker security_acceptance.
     req = ExecutionRequest(repo, (sys.executable, "check.py"), 5, {})
@@ -329,15 +399,21 @@ def test_fail_closed_on_forged_or_missing_attestation(
     assert receipt.evidence_level == EvidenceLevel.UNTESTED, label
 
 
-def test_network_disabled_false_request_fails_closed(tmp_path: Path) -> None:
-    runner = _build_attested_executor(execute_real_command=False)
+def test_network_disabled_false_request_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _mock_host_kvm_available(monkeypatch)
+    runner = _build_attested_executor(tmp_path, execute_real_command=False)
     req = ExecutionRequest(tmp_path, ("true",), 5, {}, network_disabled=False)
     out = runner(render_openswarm_spec(req, runner.config), req)
     assert out.security_acceptance is False
     assert out.sandbox_kind == SandboxKind.LOCAL_PROCESS
 
 
-def test_fallback_downgrades_sandbox_kind_and_clears_security_acceptance(tmp_path: Path) -> None:
+def test_fallback_downgrades_sandbox_kind_and_clears_security_acceptance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _mock_host_kvm_available(monkeypatch)
     repo, base_sha = _init_fixture_repo(tmp_path)
     problem = _make_problem(base_sha)
     patch = (
@@ -360,7 +436,9 @@ def test_fallback_downgrades_sandbox_kind_and_clears_security_acceptance(tmp_pat
     assert receipt.allow_unsandboxed_reason == "ci degraded fallback"
 
     # Case 2: Runner returns unattested output -> falls back and downgrades label.
-    unattested_runner = _build_attested_executor(attested_microvm=False, execute_real_command=False)
+    unattested_runner = _build_attested_executor(
+        tmp_path, attested_microvm=False, execute_real_command=False
+    )
     backend_degraded = OpenSwarmBackend(jailed_runner=unattested_runner, fallback_backend=fallback)
     receipt2 = verify_attempt(problem, attempt, repo, backend_degraded)
     assert receipt2.verdict == Verdict.PASS
@@ -404,9 +482,15 @@ def test_credential_scrubbing_in_guest_env_and_runner_output(
     monkeypatch.setenv("OPENAI_API_KEY", fake_openai)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk" + "-ant-test-secret-000000")
 
+    _mock_host_kvm_available(monkeypatch)
+    kernel_path, rootfs_path, kernel_sha, rootfs_sha = _make_fake_images(tmp_path)
     cfg = OpenSwarmRunnerConfig(
+        kernel_path=kernel_path,
+        rootfs_path=rootfs_path,
+        firecracker_bin=sys.executable,
+        jailer_bin=sys.executable,
         slot_id="worker-7",
-        require_host_kvm=False,
+        require_host_kvm=True,
         run_doctor_check=False,
     )
     req = ExecutionRequest(
@@ -462,6 +546,8 @@ def test_credential_scrubbing_in_guest_env_and_runner_output(
             "stderr": f"err {fake_gh}",
             "cpus": 2,
             "memory_mib": 2048,
+            "kernel_sha256": kernel_sha,
+            "rootfs_sha256": rootfs_sha,
         }
         return 0, json.dumps(payload), "", False, 0.01
 
@@ -474,7 +560,72 @@ def test_credential_scrubbing_in_guest_env_and_runner_output(
     assert "[REDACTED:API_KEY]" in out.stderr
 
 
-def test_hostile_patch_verifier_tampering_rejected(tmp_path: Path) -> None:
+def test_bounded_subprocess_reaps_background_children_on_normal_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _mock_host_kvm_available(monkeypatch)
+    kernel_path, rootfs_path, kernel_sha, rootfs_sha = _make_fake_images(tmp_path)
+    pid_file = tmp_path / "bg.pid"
+    witness_script = tmp_path / "fake_witness.py"
+    witness_script.write_text(
+        "import json, os, pathlib, subprocess, sys\n"
+        "p = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import time; time.sleep(30)'],\n"
+        "    stdin=subprocess.DEVNULL,\n"
+        "    stdout=subprocess.DEVNULL,\n"
+        "    stderr=subprocess.DEVNULL,\n"
+        ")\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8')\n"
+        "payload = {\n"
+        "    'attested_microvm': True,\n"
+        "    'network_disabled': True,\n"
+        "    'command_digest': os.environ['SWARMLAB_COMMAND_DIGEST'],\n"
+        "    'env_digest': os.environ['SWARMLAB_ENV_DIGEST'],\n"
+        "    'vm_id': os.environ['SWARMLAB_VM_ID'],\n"
+        "    'returncode': 0,\n"
+        "    'stdout': 'done',\n"
+        "    'stderr': '',\n"
+        "    'cpus': 2,\n"
+        "    'memory_mib': 2048,\n"
+        f"    'kernel_sha256': {kernel_sha!r},\n"
+        f"    'rootfs_sha256': {rootfs_sha!r},\n"
+        "}\n"
+        "print(json.dumps(payload))\n",
+        encoding="utf-8",
+    )
+    cfg = OpenSwarmRunnerConfig(
+        kernel_path=kernel_path,
+        rootfs_path=rootfs_path,
+        firecracker_bin=sys.executable,
+        jailer_bin=sys.executable,
+        witness_command=(sys.executable, str(witness_script)),
+        require_host_kvm=True,
+        run_doctor_check=False,
+    )
+    runner = OpenSwarmJailedRunner(cfg)
+    req = ExecutionRequest(tmp_path, ("true",), 5, {})
+    out = runner(render_openswarm_spec(req, cfg), req)
+    assert out.returncode == 0
+    assert out.timed_out is False
+    assert out.security_acceptance is True
+    assert "done" in out.stdout
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    deadline = time.monotonic() + 2.0
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child_pid, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            alive = False
+            break
+    assert alive is False, f"background child {child_pid} leaked after normal exit"
+
+
+def test_hostile_patch_verifier_tampering_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _mock_host_kvm_available(monkeypatch)
     repo, base_sha = _init_fixture_repo(tmp_path)
     problem = _make_problem(base_sha)
     tamper_patch = (
@@ -488,7 +639,7 @@ def test_hostile_patch_verifier_tampering_rejected(tmp_path: Path) -> None:
     )
     attempt = _make_attempt(base_sha, tamper_patch)
     captured: list[dict[str, object]] = []
-    runner = _build_attested_executor(captured_calls=captured)
+    runner = _build_attested_executor(tmp_path, captured_calls=captured)
     backend = OpenSwarmBackend(jailed_runner=runner)
 
     receipt = verify_attempt(problem, attempt, repo, backend)
@@ -498,7 +649,10 @@ def test_hostile_patch_verifier_tampering_rejected(tmp_path: Path) -> None:
     assert captured == []
 
 
-def test_hostile_patch_network_access_fails_under_no_network(tmp_path: Path) -> None:
+def test_hostile_patch_network_access_fails_under_no_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _mock_host_kvm_available(monkeypatch)
     repo, base_sha = _init_fixture_repo(tmp_path)
     problem = _make_problem(base_sha)
     net_patch = (
@@ -512,7 +666,7 @@ def test_hostile_patch_network_access_fails_under_no_network(tmp_path: Path) -> 
         "+    return 999\n"
     )
     attempt = _make_attempt(base_sha, net_patch)
-    runner = _build_attested_executor(simulate_no_network_error=True)
+    runner = _build_attested_executor(tmp_path, simulate_no_network_error=True)
     backend = OpenSwarmBackend(jailed_runner=runner)
 
     receipt = verify_attempt(problem, attempt, repo, backend)
@@ -520,14 +674,17 @@ def test_hostile_patch_network_access_fails_under_no_network(tmp_path: Path) -> 
     assert receipt.verdict != Verdict.PASS
 
 
-def test_hostile_patch_host_path_read_blocked_or_rejected(tmp_path: Path) -> None:
+def test_hostile_patch_host_path_read_blocked_or_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _mock_host_kvm_available(monkeypatch)
     repo, base_sha = _init_fixture_repo(tmp_path)
     problem = _make_problem(base_sha)
 
     # Vector A: direct path traversal in unified diff -> rejected_hostile before execution.
     traversal_patch = "--- a/../../../etc/passwd\n+++ b/../../../etc/passwd\n@@ -1 +1 @@\n-a\n+b\n"
     traversal_attempt = _make_attempt(base_sha, traversal_patch)
-    runner = _build_attested_executor()
+    runner = _build_attested_executor(tmp_path)
     backend = OpenSwarmBackend(jailed_runner=runner)
     receipt_a = verify_attempt(problem, traversal_attempt, repo, backend)
     assert receipt_a.verdict == Verdict.REJECTED_HOSTILE
@@ -549,7 +706,7 @@ def test_hostile_patch_host_path_read_blocked_or_rejected(tmp_path: Path) -> Non
         "+    return 999\n"
     )
     read_attempt = _make_attempt(base_sha, read_host_patch)
-    isolated_runner = _build_attested_executor(blocked_host_prefix=str(host_secret_dir))
+    isolated_runner = _build_attested_executor(tmp_path, blocked_host_prefix=str(host_secret_dir))
     isolated_backend = OpenSwarmBackend(jailed_runner=isolated_runner)
     receipt_b = verify_attempt(problem, read_attempt, repo, isolated_backend)
     assert receipt_b.verdict == Verdict.FAIL

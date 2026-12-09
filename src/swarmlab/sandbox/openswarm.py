@@ -26,7 +26,20 @@ from .protocol import ExecutionBackend, ExecutionOutput, ExecutionRequest
 
 _SAFE_TOKEN_PREFIX_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _SAFE_SLOT_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_ENV_PASSTHROUGH = frozenset({"LANG", "LC_ALL", "TZ"})
+
+
+def _sha256_file(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(65536)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
 
 _SENSITIVE_ENV_KEY_RE = re.compile(
     r"(?i)(?:^|_)(?:API_?KEY|KEY|TOKEN|SECRET|PASS(?:WORD|WD)?|AUTH(?:ORIZATION)?|"
@@ -114,6 +127,8 @@ class OpenSwarmRunnerConfig:
 
     kernel_path: Path | None = None
     rootfs_path: Path | None = None
+    expected_kernel_sha256: str | None = None
+    expected_rootfs_sha256: str | None = None
     firecracker_bin: str = "firecracker"
     jailer_bin: str = "jailer"
     openswarm_bin: str = "openswarm"
@@ -143,6 +158,14 @@ class OpenSwarmRunnerConfig:
             raise ValueError("invalid slot_id")
         if self.witness_command is not None and len(self.witness_command) == 0:
             raise ValueError("witness_command cannot be empty")
+        if self.expected_kernel_sha256 is not None and not _SHA256_HEX_RE.fullmatch(
+            self.expected_kernel_sha256
+        ):
+            raise ValueError("expected_kernel_sha256 must be 64 lowercase hex chars")
+        if self.expected_rootfs_sha256 is not None and not _SHA256_HEX_RE.fullmatch(
+            self.expected_rootfs_sha256
+        ):
+            raise ValueError("expected_rootfs_sha256 must be 64 lowercase hex chars")
 
     def dummy_guest_token(self, slot_id: str | None = None) -> str:
         """Build the non-secret dummy guest token for a worker slot."""
@@ -216,8 +239,8 @@ class MicroVMAttestation:
             duration_seconds=_opt_float("duration_seconds", 0.0),
             cpus=_req_int("cpus", 0),
             memory_mib=_req_int("memory_mib", 0),
-            kernel_sha256=str(data.get("kernel_sha256", "")),
-            rootfs_sha256=str(data.get("rootfs_sha256", "")),
+            kernel_sha256=_req_str("kernel_sha256"),
+            rootfs_sha256=_req_str("rootfs_sha256"),
         )
 
 
@@ -274,6 +297,51 @@ def verify_microvm_attestation(
         return False, "attested cpu count outside configured bounds"
     if attestation.memory_mib < 128 or attestation.memory_mib > config.memory_mib:
         return False, "attested memory_mib outside configured bounds"
+    if not _SHA256_HEX_RE.fullmatch(attestation.kernel_sha256):
+        return False, "missing or malformed kernel_sha256 in attestation"
+    if not _SHA256_HEX_RE.fullmatch(attestation.rootfs_sha256):
+        return False, "missing or malformed rootfs_sha256 in attestation"
+
+    expected_kernel = config.expected_kernel_sha256
+    if config.kernel_path is not None:
+        if not config.kernel_path.is_file():
+            if expected_kernel is None:
+                return False, "configured kernel_path is missing or unreadable"
+        else:
+            file_kernel_sha = _sha256_file(config.kernel_path)
+            if expected_kernel is not None and not hmac.compare_digest(
+                file_kernel_sha, expected_kernel
+            ):
+                return False, "configured kernel_path digest mismatches expected_kernel_sha256"
+            expected_kernel = file_kernel_sha
+    if expected_kernel is None:
+        return (
+            False,
+            "expected kernel digest unavailable; configure kernel_path or expected_kernel_sha256",
+        )
+    if not hmac.compare_digest(attestation.kernel_sha256, expected_kernel):
+        return False, "attested kernel_sha256 mismatch"
+
+    expected_rootfs = config.expected_rootfs_sha256
+    if config.rootfs_path is not None:
+        if not config.rootfs_path.is_file():
+            if expected_rootfs is None:
+                return False, "configured rootfs_path is missing or unreadable"
+        else:
+            file_rootfs_sha = _sha256_file(config.rootfs_path)
+            if expected_rootfs is not None and not hmac.compare_digest(
+                file_rootfs_sha, expected_rootfs
+            ):
+                return False, "configured rootfs_path digest mismatches expected_rootfs_sha256"
+            expected_rootfs = file_rootfs_sha
+    if expected_rootfs is None:
+        return (
+            False,
+            "expected rootfs digest unavailable; configure rootfs_path or expected_rootfs_sha256",
+        )
+    if not hmac.compare_digest(attestation.rootfs_sha256, expected_rootfs):
+        return False, "attested rootfs_sha256 mismatch"
+
     return True, None
 
 
@@ -361,7 +429,15 @@ def _run_bounded_subprocess(
             timed_out = True
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait(timeout=2)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=2)
+        finally:
+            # Reap any backgrounded descendants in the runner process group on normal exit too.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            if proc.poll() is None:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=2)
     duration = time.monotonic() - start
     returncode = proc.returncode if proc.returncode is not None else 1
     if overflow and returncode == 0:
@@ -393,27 +469,29 @@ class OpenSwarmJailedRunner:
         self.config = config or OpenSwarmRunnerConfig()
         self._executor = executor
 
+    def _host_kvm_ready(self) -> bool:
+        if not os.access("/dev/kvm", os.R_OK | os.W_OK):
+            return False
+        if not shutil.which(self.config.firecracker_bin):
+            return False
+        if not shutil.which(self.config.jailer_bin):
+            return False
+        if self.config.kernel_path is not None and not self.config.kernel_path.is_file():
+            return False
+        return self.config.rootfs_path is None or self.config.rootfs_path.is_file()
+
     def is_available(self) -> bool:
         """Check whether KVM, Firecracker, jailer, images, and runner binary are ready."""
         if not self.config.network_disabled:
             return False
-        if self.config.require_host_kvm:
-            if not os.access("/dev/kvm", os.R_OK | os.W_OK):
-                return False
-            if not shutil.which(self.config.firecracker_bin):
-                return False
-            if not shutil.which(self.config.jailer_bin):
-                return False
-            if self.config.kernel_path is not None and not self.config.kernel_path.is_file():
-                return False
-            if self.config.rootfs_path is not None and not self.config.rootfs_path.is_file():
-                return False
+        if self.config.require_host_kvm and not self._host_kvm_ready():
+            return False
 
         if self.config.witness_command is not None:
             head = self.config.witness_command[0]
             return Path(head).is_file() or shutil.which(head) is not None
 
-        if self._executor is not None and not self.config.require_host_kvm:
+        if self._executor is not None:
             return True
 
         binary = shutil.which(self.config.openswarm_bin)
@@ -548,6 +626,30 @@ class OpenSwarmJailedRunner:
                 returncode=1,
                 stdout="",
                 stderr="network isolation disabled",
+                duration_seconds=0.0,
+                timed_out=False,
+            )
+
+        if not self.config.require_host_kvm:
+            return self._downgraded_output(
+                reason="host KVM admission disabled (require_host_kvm=False); cannot grant Firecracker acceptance",
+                command_digest=command_digest,
+                env_digest=env_digest,
+                returncode=1,
+                stdout="",
+                stderr="host KVM admission disabled",
+                duration_seconds=0.0,
+                timed_out=False,
+            )
+
+        if self._executor is None and not self._host_kvm_ready():
+            return self._downgraded_output(
+                reason="host KVM, Firecracker, jailer, or image paths unavailable",
+                command_digest=command_digest,
+                env_digest=env_digest,
+                returncode=1,
+                stdout="",
+                stderr="host KVM or image admission failed",
                 duration_seconds=0.0,
                 timed_out=False,
             )

@@ -8,6 +8,7 @@ import json
 import queue
 import threading
 import urllib.parse
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import cast
@@ -30,17 +31,31 @@ class UnknownClusterNodeError(KeyError):
     """Raised when a heartbeat arrives for a node_id not in the configured roster."""
 
 
+def _ensure_aware_utc(ts: datetime) -> datetime:
+    if ts.tzinfo is None or ts.utcoffset() is None:
+        raise ValueError("timestamp must be timezone-aware")
+    return ts.astimezone(UTC)
+
+
 class ClusterStateStore:
-    """Thread-safe cluster state aggregator with SSE fan-out."""
+    """Thread-safe cluster state aggregator with bounded SSE fan-out."""
 
     def __init__(
         self,
         roster: ClusterRosterConfig,
         *,
         allow_dynamic_nodes: bool = False,
+        max_dynamic_nodes: int = 256,
+        max_sse_subscribers: int = 64,
     ) -> None:
+        if max_dynamic_nodes < 1:
+            raise ValueError("max_dynamic_nodes must be >= 1")
+        if max_sse_subscribers < 1:
+            raise ValueError("max_sse_subscribers must be >= 1")
         self.roster = roster
         self._allow_dynamic_nodes = allow_dynamic_nodes
+        self._max_dynamic_nodes = max_dynamic_nodes
+        self._max_sse_subscribers = max_sse_subscribers
         self._lock = threading.RLock()
         self._node_order: list[str] = [node.node_id for node in roster.nodes]
         self._nodes: dict[str, NodeTelemetry] = {
@@ -65,9 +80,11 @@ class ClusterStateStore:
         self._frontier: dict[str, FrontierUpdate] = {}
         self._subscribers: set[queue.Queue[str | None]] = set()
 
-    def subscribe(self) -> queue.Queue[str | None]:
+    def subscribe(self) -> queue.Queue[str | None] | None:
         sub_queue: queue.Queue[str | None] = queue.Queue(maxsize=64)
         with self._lock:
+            if len(self._subscribers) >= self._max_sse_subscribers:
+                return None
             self._subscribers.add(sub_queue)
         return sub_queue
 
@@ -88,11 +105,11 @@ class ClusterStateStore:
         *,
         received_at: datetime | None = None,
     ) -> ClusterStateSnapshot:
-        now = received_at or datetime.now(UTC)
+        now = _ensure_aware_utc(received_at) if received_at is not None else datetime.now(UTC)
         node_id = payload.node.node_id
         with self._lock:
             if node_id not in self._nodes:
-                if not self._allow_dynamic_nodes:
+                if not self._allow_dynamic_nodes or len(self._nodes) >= self._max_dynamic_nodes:
                     raise UnknownClusterNodeError(node_id)
                 self._node_order.append(node_id)
             previous = self._nodes.get(node_id)
@@ -101,10 +118,11 @@ class ClusterStateStore:
                 if payload.node.ecc_ram_total_gib > 0.0
                 else (previous.ecc_ram_total_gib if previous is not None else 0.0)
             )
+            # Always stamp liveness with server receive time so nodes cannot forge future clocks.
             updated_node = payload.node.model_copy(
                 update={
                     "ecc_ram_total_gib": ecc_total,
-                    "last_heartbeat_at": payload.node.last_heartbeat_at or now,
+                    "last_heartbeat_at": now,
                 }
             )
             self._nodes[node_id] = updated_node
@@ -122,7 +140,7 @@ class ClusterStateStore:
         return snapshot
 
     def snapshot(self, *, now: datetime | None = None) -> ClusterStateSnapshot:
-        current = now or datetime.now(UTC)
+        current = _ensure_aware_utc(now) if now is not None else datetime.now(UTC)
         with self._lock:
             return self._build_snapshot_locked(current)
 
@@ -138,7 +156,7 @@ class ClusterStateStore:
                 if node.status != "offline":
                     effective = node.model_copy(update={"status": "offline"})
             else:
-                age = (now - node.last_heartbeat_at.astimezone(UTC)).total_seconds()
+                age = (now - _ensure_aware_utc(node.last_heartbeat_at)).total_seconds()
                 if age > timeout:
                     effective = node.model_copy(update={"status": "offline"})
             if effective.status in {"online", "degraded"}:
@@ -196,6 +214,10 @@ class _CoordinatorThreadingHTTPServer(ThreadingHTTPServer):
 class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def setup(self) -> None:
+        super().setup()
+        self.connection.settimeout(self._coordinator().client_socket_timeout_seconds)
+
     def log_message(self, format: str, *args: object) -> None:
         return
 
@@ -203,12 +225,15 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
         return cast(_CoordinatorThreadingHTTPServer, self.server).coordinator
 
     def _send_json_bytes(self, status: int, body: bytes) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            return
 
     def _send_json(self, status: int, payload: dict[str, object]) -> None:
         self._send_json_bytes(status, json.dumps(payload, separators=(",", ":")).encode("utf-8"))
@@ -234,10 +259,11 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             return
 
         coordinator = self._coordinator()
-        if not coordinator.verify_auth_headers(
+        ok, bound_node_id = coordinator.authenticate_heartbeat(
             authorization=self.headers.get("Authorization"),
             cluster_token=self.headers.get("X-Cluster-Token"),
-        ):
+        )
+        if not ok:
             self._send_json(401, {"error": "unauthorized"})
             return
 
@@ -247,23 +273,32 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "invalid_content_length"})
             return
         if length <= 0 or length > coordinator.max_heartbeat_bytes:
-            self._send_json(
-                413 if length > coordinator.max_heartbeat_bytes else 400,
-                {"error": "invalid_payload_size"},
-            )
+            self._send_json(413, {"error": "heartbeat_body_out_of_bounds"})
             return
 
-        raw = self.rfile.read(length)
+        try:
+            raw = self.rfile.read(length)
+        except (TimeoutError, OSError):
+            self._send_json(408, {"error": "request_body_timeout"})
+            return
+        if len(raw) != length:
+            self._send_json(400, {"error": "incomplete_request_body"})
+            return
+
         try:
             payload = NodeHeartbeatPayload.model_validate_json(raw)
-        except ValidationError:
-            self._send_json(400, {"error": "invalid_heartbeat_payload"})
+        except (ValidationError, ValueError):
+            self._send_json(422, {"error": "invalid_heartbeat_payload"})
+            return
+
+        if bound_node_id is not None and payload.node.node_id != bound_node_id:
+            self._send_json(403, {"error": "node_token_mismatch"})
             return
 
         try:
             snapshot = coordinator.store.record_heartbeat(payload)
         except UnknownClusterNodeError:
-            self._send_json(403, {"error": "unknown_node"})
+            self._send_json(403, {"error": "unknown_cluster_node"})
             return
 
         self._send_json(
@@ -272,7 +307,6 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
                 "ok": True,
                 "node_id": payload.node.node_id,
                 "online_nodes": snapshot.online_nodes,
-                "node_count": snapshot.node_count,
             },
         )
 
@@ -291,15 +325,19 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
                 return
             max_events = parsed_max
 
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
-        self.end_headers()
-
         sub_queue = coordinator.store.subscribe()
+        if sub_queue is None:
+            self._send_json(503, {"error": "too_many_subscribers"})
+            return
+
         sent = 0
         try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
             initial = coordinator.store.snapshot()
             self.wfile.write(_format_sse_event("state", initial.model_dump_json()).encode("utf-8"))
             self.wfile.flush()
@@ -321,30 +359,54 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
                 sent += 1
                 if max_events is not None and sent >= max_events:
                     break
-        except (BrokenPipeError, ConnectionResetError, OSError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
             return
         finally:
             coordinator.store.unsubscribe(sub_queue)
 
 
 class ClusterCoordinatorServer:
-    """HTTP + SSE coordinator tracking N-node bare-metal SwarmLab cluster telemetry."""
+    """HTTP + SSE coordinator tracking N-node bare-metal SwarmLab cluster telemetry.
+
+    Note: ``GET /api/state`` and ``GET /api/events`` are intended for loopback or
+    private-mesh access; terminate authentication externally if exposed further.
+    """
 
     def __init__(
         self,
         roster: ClusterRosterConfig,
         *,
-        auth_token: str,
+        auth_token: str | None = None,
+        node_tokens: Mapping[str, str] | None = None,
         allow_dynamic_nodes: bool = False,
+        max_dynamic_nodes: int = 256,
+        max_sse_subscribers: int = 64,
         max_heartbeat_bytes: int = 1024 * 1024,
+        client_socket_timeout_seconds: float = 15.0,
     ) -> None:
-        cleaned_token = auth_token.strip()
-        if not cleaned_token:
-            raise ValueError("cluster auth_token cannot be empty")
+        cleaned_token = auth_token.strip() if auth_token is not None else ""
+        cleaned_node_tokens: dict[str, str] = {}
+        if node_tokens is not None:
+            for node_id, token in node_tokens.items():
+                stripped_tok = token.strip()
+                if not node_id.strip() or not stripped_tok:
+                    raise ValueError("node_tokens entries must be non-empty")
+                cleaned_node_tokens[node_id] = stripped_tok
+        if not cleaned_token and not cleaned_node_tokens:
+            raise ValueError("cluster auth_token or non-empty node_tokens is required")
+        if client_socket_timeout_seconds <= 0.0:
+            raise ValueError("client_socket_timeout_seconds must be positive")
         self.roster = roster
         self._auth_token = cleaned_token
+        self._node_tokens = cleaned_node_tokens
         self.max_heartbeat_bytes = max_heartbeat_bytes
-        self.store = ClusterStateStore(roster, allow_dynamic_nodes=allow_dynamic_nodes)
+        self.client_socket_timeout_seconds = client_socket_timeout_seconds
+        self.store = ClusterStateStore(
+            roster,
+            allow_dynamic_nodes=allow_dynamic_nodes,
+            max_dynamic_nodes=max_dynamic_nodes,
+            max_sse_subscribers=max_sse_subscribers,
+        )
         self.stop_event = threading.Event()
         self._httpd: _CoordinatorThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -366,12 +428,13 @@ class ClusterCoordinatorServer:
     def url(self) -> str:
         return f"http://{self.roster.coordinator_bind_host}:{self.server_port}"
 
-    def verify_auth_headers(
+    def authenticate_heartbeat(
         self,
         *,
         authorization: str | None,
         cluster_token: str | None,
-    ) -> bool:
+    ) -> tuple[bool, str | None]:
+        """Authenticate a heartbeat and return (ok, bound_node_id_or_None)."""
         candidate = ""
         if cluster_token is not None and cluster_token.strip():
             candidate = cluster_token.strip()
@@ -380,8 +443,32 @@ class ClusterCoordinatorServer:
             if len(parts) == 2 and parts[0].lower() == "bearer":
                 candidate = parts[1].strip()
         if not candidate:
-            return False
-        return hmac.compare_digest(candidate, self._auth_token)
+            return False, None
+
+        candidate_bytes = candidate.encode("utf-8")
+        matched_node: str | None = None
+        for node_id, expected in self._node_tokens.items():
+            if hmac.compare_digest(candidate_bytes, expected.encode("utf-8")):
+                matched_node = node_id
+        if matched_node is not None:
+            return True, matched_node
+        if self._auth_token and hmac.compare_digest(
+            candidate_bytes, self._auth_token.encode("utf-8")
+        ):
+            return True, None
+        return False, None
+
+    def verify_auth_headers(
+        self,
+        *,
+        authorization: str | None,
+        cluster_token: str | None,
+    ) -> bool:
+        ok, _ = self.authenticate_heartbeat(
+            authorization=authorization,
+            cluster_token=cluster_token,
+        )
+        return ok
 
     def start(self) -> None:
         if self._httpd is not None:

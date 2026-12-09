@@ -11,6 +11,16 @@ from typing import Literal, cast
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+_SLOT_ID_RE = r"^[A-Za-z0-9._-]{1,64}$"
+
+
+def _require_aware_datetime(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("datetime must be timezone-aware")
+    return value
+
 
 class RolloutPhase(StrEnum):
     """Lifecycle phase for an active worker rollout on a cluster node."""
@@ -95,11 +105,17 @@ class InferenceGatewayConfig(BaseModel):
     upstream_key_file: Path | None = None
     dummy_token_prefix: str = Field(default="swarmlab-slot-", min_length=1)
     allowed_slot_ids: tuple[str, ...] = Field(default_factory=tuple)
+    slot_tokens: dict[str, str] = Field(default_factory=dict)
     default_deadline_seconds: float = Field(default=60.0, gt=0.0)
     max_deadline_seconds: float = Field(default=300.0, gt=0.0)
     default_token_budget: int = Field(default=200_000, ge=1)
+    default_request_token_reserve: int = Field(default=1024, ge=1)
     session_key_header: str = Field(default="X-SwarmLab-Session-Key", min_length=1)
     max_request_body_bytes: int = Field(default=4 * 1024 * 1024, ge=1024)
+    max_response_body_bytes: int = Field(default=16 * 1024 * 1024, ge=1024)
+    client_socket_timeout_seconds: float = Field(default=15.0, gt=0.0)
+    max_tracked_slots: int = Field(default=1024, ge=1)
+    allowed_path_prefixes: tuple[str, ...] = Field(default=("/v1/",), min_length=1)
     max_telemetry_events: int = Field(default=2000, ge=10)
 
     @field_validator("upstream_base_url")
@@ -109,6 +125,26 @@ class InferenceGatewayConfig(BaseModel):
         if not (stripped.startswith("http://") or stripped.startswith("https://")):
             raise ValueError("upstream_base_url must use http:// or https://")
         return stripped
+
+    @field_validator("slot_tokens")
+    @classmethod
+    def _validate_slot_tokens(cls, value: dict[str, str]) -> dict[str, str]:
+        cleaned: dict[str, str] = {}
+        for slot_id, token in value.items():
+            if not slot_id or not slot_id.strip() or slot_id != slot_id.strip():
+                raise ValueError("slot_tokens keys must be non-empty without outer whitespace")
+            if not token or not token.strip() or token != token.strip():
+                raise ValueError("slot_tokens values must be non-empty without outer whitespace")
+            cleaned[slot_id] = token
+        return cleaned
+
+    @field_validator("allowed_path_prefixes")
+    @classmethod
+    def _validate_allowed_path_prefixes(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        for prefix in value:
+            if not prefix.startswith("/") or ".." in prefix:
+                raise ValueError("allowed_path_prefixes entries must start with '/' and omit '..'")
+        return value
 
     @model_validator(mode="after")
     def _validate_deadlines(self) -> InferenceGatewayConfig:
@@ -133,6 +169,11 @@ class NodeTelemetry(BaseModel):
     persist_sync_last_flush: datetime | None = None
     last_heartbeat_at: datetime | None = None
 
+    @field_validator("persist_sync_last_flush", "last_heartbeat_at")
+    @classmethod
+    def _validate_tz_aware(cls, value: datetime | None) -> datetime | None:
+        return _require_aware_datetime(value)
+
     @model_validator(mode="after")
     def _validate_memory(self) -> NodeTelemetry:
         if self.ecc_ram_total_gib > 0.0 and self.ecc_ram_used_gib > self.ecc_ram_total_gib:
@@ -156,6 +197,13 @@ class RolloutTelemetry(BaseModel):
     tokens_used: int = Field(default=0, ge=0)
     latest_verifier_line: str = ""
     updated_at: datetime
+
+    @field_validator("updated_at")
+    @classmethod
+    def _validate_updated_at(cls, value: datetime) -> datetime:
+        checked = _require_aware_datetime(value)
+        assert checked is not None
+        return checked
 
 
 class InferenceBackendStats(BaseModel):
@@ -185,6 +233,13 @@ class FrontierUpdate(BaseModel):
     contributor_id: str = Field(min_length=1)
     marginal_delta: float = Field(ge=0.0)
     updated_at: datetime
+
+    @field_validator("updated_at")
+    @classmethod
+    def _validate_updated_at(cls, value: datetime) -> datetime:
+        checked = _require_aware_datetime(value)
+        assert checked is not None
+        return checked
 
 
 class NodeHeartbeatPayload(BaseModel):
