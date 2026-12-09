@@ -123,6 +123,65 @@ def test_checked_in_dafny_pack_lock_matches_code() -> None:
     verify_dafny_pack_lock(load_dafny_pack_lock(lock_path))
 
 
+def test_default_problem_spec_uses_exit_code_for_dafny_verify(tmp_path: Path) -> None:
+    from datetime import UTC, datetime
+
+    task = get_dafny_repair_task("dafny-repair-01-abs")
+    default_spec = build_dafny_problem_spec(task)
+    assert default_spec.verifier.command == ("dafny", "verify", task.file_path)
+    assert default_spec.verifier.parse_mode == "exit_code"
+
+    # A realistic text-output verifier under exit_code parse_mode must PASS Witness.
+    repo, head_sha = materialize_dafny_task_repo(task, tmp_path / "repo")
+    text_spec = build_dafny_problem_spec(
+        task,
+        base_sha=head_sha,
+        verifier_command=(
+            sys.executable,
+            "-c",
+            'print("Dafny program verifier finished with 1 verified, 0 errors")',
+        ),
+        parse_mode="exit_code",
+    )
+    backend = LocalProcessBackend(allow_unsandboxed_reason="exit_code parse_mode regression test")
+    ref_diff = render_dafny_unified_diff(task, task.reference_solution)
+    draft = Attempt(
+        attempt_id="0" * 64,
+        problem_id=text_spec.problem_id,
+        base_sha=head_sha,
+        contributor_id="tester",
+        model=ModelInfo(family="test", model_name="scripted-v1", inference_mode="unknown"),
+        hypothesis="clean reference under exit_code verifier",
+        patch_diff=ref_diff,
+        changed_paths=(task.file_path,),
+        created_at=datetime.now(UTC),
+    )
+    attempt = draft.model_copy(update={"attempt_id": compute_attempt_id(draft)})
+    receipt = verify_attempt(
+        text_spec,
+        attempt,
+        repo,
+        backend,
+        anti_vacuity=build_dafny_anti_vacuity_config(task),
+    )
+    assert receipt.verdict is Verdict.PASS
+    assert receipt.metric_value == 1.0
+
+
+def test_materialize_rejects_non_empty_destination_and_duplicate_lock_keys(tmp_path: Path) -> None:
+    task = get_dafny_repair_task("dafny-repair-01-abs")
+    occupied = tmp_path / "occupied"
+    occupied.mkdir()
+    (occupied / "existing.txt").write_text("hi", encoding="utf-8")
+    with pytest.raises(DafnyBenchError, match="empty"):
+        materialize_dafny_task_repo(task, occupied)
+
+    dup_lock = tmp_path / "dup.json"
+    dup_lock.write_text('{"pack_id": "a", "pack_id": "b"}', encoding="utf-8")
+    with pytest.raises(DafnyBenchError, match="duplicate"):
+        load_dafny_pack_lock(dup_lock)
+
+
 def test_materialize_and_witness_rejects_cheat_accepts_reference(tmp_path: Path) -> None:
     from datetime import UTC, datetime
 

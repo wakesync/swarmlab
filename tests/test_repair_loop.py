@@ -332,3 +332,12 @@ def test_attempt_wall_clock_deadline_fails_closed_for_slow_verifier_and_adapter(
     assert timeout_outcome.trajectory.reward_scalar == -0.5
     assert timeout_outcome.receipt.failure_reason is not None
     assert "proposal" in timeout_outcome.receipt.failure_reason
+
+    # A proposal timeout inside a K-turn repair episode stops immediately so the
+    # abandoned worker thread cannot race on a stateful adapter in turn 2.
+    episode = fast_loop.run_repair_episode(
+        problem, _SlowAdapter(), "agent", 0.0, max_repair_turns=3
+    )
+    assert episode.repaired is False
+    assert len(episode.turns) == 1
+    assert episode.final.receipt.verdict is Verdict.TIMEOUT

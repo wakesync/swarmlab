@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -216,17 +215,34 @@ def _make_timeout_receipt(
 
 
 def _call_with_timeout[T](fn: Callable[[], T], timeout_seconds: float) -> tuple[bool, T | None]:
-    """Run ``fn`` with a hard wall-clock cap without blocking on hung worker threads."""
+    """Run ``fn`` under a hard wall-clock receipt deadline on a daemon thread.
+
+    This enforces an upper bound on how long the loop waits before emitting a
+    fail-closed ``TIMEOUT`` receipt without blocking interpreter shutdown on
+    hung calls. Actual subprocess termination belongs to the sandbox backend's
+    ``VerifierSpec.timeout_seconds``.
+    """
     if timeout_seconds <= 0.0:
         return False, None
-    executor = ThreadPoolExecutor(max_workers=1)
-    future = executor.submit(fn)
-    try:
-        return True, future.result(timeout=timeout_seconds)
-    except FuturesTimeoutError:
+    done = threading.Event()
+    result_box: list[T] = []
+    error_box: list[BaseException] = []
+
+    def _runner() -> None:
+        try:
+            result_box.append(fn())
+        except BaseException as exc:
+            error_box.append(exc)
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=_runner, daemon=True)
+    worker.start()
+    if not done.wait(timeout=timeout_seconds):
         return False, None
-    finally:
-        executor.shutdown(wait=False, cancel_futures=True)
+    if error_box:
+        raise error_box[0]
+    return True, result_box[0]
 
 
 def _persist_outcome(ledger: LedgerStore, outcome: IterationOutcome) -> None:
@@ -614,6 +630,14 @@ class ResearchLoop:
             turns.append(outcome)
 
             if outcome.receipt.verdict is Verdict.PASS:
+                break
+            if (
+                outcome.receipt.verdict is Verdict.TIMEOUT
+                and outcome.receipt.failure_reason is not None
+                and "proposal" in outcome.receipt.failure_reason
+            ):
+                # Do not invoke a potentially stateful adapter again while the
+                # abandoned proposal thread may still be running.
                 break
 
             carried_steps = list(outcome.trajectory.steps)

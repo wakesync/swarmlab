@@ -802,7 +802,14 @@ def load_dafny_pack_lock(path: Path) -> DafnyPackLock:
         raise DafnyBenchError(f"Dafny pack lock exceeds {MAX_DAFNY_LOCK_BYTES} bytes")
     try:
         text = raw.decode("utf-8")
-        parsed: object = json.loads(text)
+
+        def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            obj = dict(pairs)
+            if len(obj) != len(pairs):
+                raise ValueError("duplicate JSON key")
+            return obj
+
+        parsed: object = json.loads(text, object_pairs_hook=_unique)
     except (UnicodeDecodeError, ValueError) as exc:
         raise DafnyBenchError(f"Invalid Dafny pack lock JSON: {exc}") from exc
     if not isinstance(parsed, dict):
@@ -840,9 +847,16 @@ def build_dafny_problem_spec(
     repo_url: str = DAFNY_REPO_URL,
     verifier_command: Sequence[str] | None = None,
     timeout_seconds: int = 120,
-    parse_mode: Literal["json_stdout", "exit_code"] = "json_stdout",
+    parse_mode: Literal["json_stdout", "exit_code"] | None = None,
 ) -> ProblemSpec:
-    """Build a frozen :class:`ProblemSpec` scoped strictly to ``task.file_path``."""
+    """Build a frozen :class:`ProblemSpec` scoped strictly to ``task.file_path``.
+
+    When ``verifier_command`` is omitted, uses ``("dafny", "verify", task.file_path)``
+    with ``parse_mode="exit_code"`` (since ``dafny verify`` prints text rather than JSON).
+    When a custom ``verifier_command`` is provided without ``parse_mode``, defaults to
+    ``"json_stdout"``. When ``base_sha`` is omitted, uses the first 40 hex chars of
+    the task digest as a deterministic content pin (not a live git object SHA).
+    """
     command = (
         tuple(verifier_command)
         if verifier_command is not None
@@ -850,6 +864,11 @@ def build_dafny_problem_spec(
     )
     if not command or not all(arg for arg in command):
         raise DafnyBenchError("verifier_command must be a non-empty sequence of non-empty args")
+    resolved_parse_mode: Literal["json_stdout", "exit_code"] = (
+        parse_mode
+        if parse_mode is not None
+        else ("exit_code" if verifier_command is None else "json_stdout")
+    )
     pinned_base_sha = base_sha if base_sha is not None else compute_dafny_task_digest(task)[:40]
     return ProblemSpec(
         problem_id=task.task_id,
@@ -864,7 +883,7 @@ def build_dafny_problem_spec(
             timeout_seconds=timeout_seconds,
             metric_key=DAFNY_METRIC_KEY,
             direction=MetricDirection.MAXIMIZE,
-            parse_mode=parse_mode,
+            parse_mode=resolved_parse_mode,
         ),
         baseline_metric=0.0,
         tags=tuple(sorted(set(("dafny-repair-mini", task.split, *task.tags)))),
@@ -926,10 +945,15 @@ def _run_git(repo: Path, args: Sequence[str]) -> str:
 def materialize_dafny_task_repo(task: DafnyRepairTask, dest_dir: Path) -> tuple[Path, str]:
     """Initialize a clean local git repo at ``dest_dir`` seeded with ``task.broken_source``.
 
-    Returns ``(repo_path, head_sha)``. Validates that ``task.file_path`` resolves
-    strictly inside ``dest_dir``.
+    Returns ``(repo_path, head_sha)``. Requires ``dest_dir`` to be absent or empty,
+    and validates that ``task.file_path`` resolves strictly inside ``dest_dir``.
     """
     repo = dest_dir.resolve()
+    if repo.exists():
+        if not repo.is_dir():
+            raise DafnyBenchError(f"Destination path exists and is not a directory: {dest_dir}")
+        if any(repo.iterdir()):
+            raise DafnyBenchError(f"Destination directory must be empty: {dest_dir}")
     repo.mkdir(parents=True, exist_ok=True)
     target = (repo / task.file_path).resolve()
     try:
@@ -943,6 +967,6 @@ def materialize_dafny_task_repo(task: DafnyRepairTask, dest_dir: Path) -> tuple[
     _run_git(repo, ("config", "user.name", "wakesync"))
     _run_git(repo, ("config", "user.email", "wakesync@users.noreply.github.com"))
     _run_git(repo, ("add", task.file_path))
-    _run_git(repo, ("commit", "-m", f"seed {task.task_id}"))
+    _run_git(repo, ("-c", "commit.gpgsign=false", "commit", "-m", f"seed {task.task_id}"))
     head_sha = _run_git(repo, ("rev-parse", "HEAD"))
     return repo, head_sha
