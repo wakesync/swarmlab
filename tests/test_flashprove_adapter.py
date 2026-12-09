@@ -286,7 +286,7 @@ def test_parse_rejects_oversized_document() -> None:
 def test_parsed_models_are_frozen() -> None:
     parsed = parse_flashprove_results_yaml(FIXTURE)
     with pytest.raises(ValueError):
-        parsed.results[0].metrics[0].value = 0.1  # pyright: ignore[reportAttributeAccessIssue]
+        parsed.results[0].metrics[0].__setattr__("value", 0.1)
 
 
 # Baseline import

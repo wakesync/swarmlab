@@ -50,13 +50,17 @@ The reward is a pure function of Witness outputs. No model judges another model.
 
 | Verdict | Condition | `reward_scalar` |
 | --- | --- | --- |
-| `pass` | `marginal_delta > 0` | `1.0 + marginal_delta` |
-| `pass` | `marginal_delta == 0` | `0.25` |
+| `pass` | strictly improves a known frontier (`marginal_delta > 0`) | `1.0 + clip(marginal_delta / max(abs(reference_best), 1e-9), 0, 1)` |
+| `pass` | establishes the first frontier (no reference value) | `1.0` |
+| `pass` | duplicate or empty patch | `0.0` |
+| `pass` | any other valid, non-improving patch | `0.1` |
 | `fail` | | `0.0` |
 | `error`, `timeout` | | `-0.5` |
-| `rejected_hostile` | | `-1.0` |
+| `rejected_hostile`, `rejected_vacuous` | | `-1.0` |
 
-A correct but non-improving patch earns a small positive reward so the policy learns correctness first. Frontier advances earn more in proportion to the improvement. Hostile patches are the most negative outcome so the policy learns to stay inside `allowed_paths`.
+Rewards are bounded in `[-1.0, 2.0]`, so GRPO group normalization is stable across problems with different metric units. A correct but non-improving patch earns a small positive reward so the policy learns correctness first, while resubmitting the same bytes earns nothing so it cannot farm that reward. Frontier advances earn more in proportion to the relative improvement, using the same `marginal_delta` that `swarmlab.contracts.frontier` replays. Hostile and vacuous patches are the most negative outcome so the policy learns to stay inside `allowed_paths` and to bind its proofs to the spec.
+
+Every identifier (`attempt_id`, `receipt_id`, `trajectory_id`) is `sha256(domain || 0x00 || canonical_json(record))` from `swarmlab.contracts.hashing`, excluding only the identifier itself and observational timestamps. The Witness, the research loop, and `LedgerStore(verify_content_ids=True)` all use this single definition, and each trajectory carries the `receipt_id` that produced its reward.
 
 ## Rescues
 

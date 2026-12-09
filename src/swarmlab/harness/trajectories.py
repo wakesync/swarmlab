@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
-import os
 import re
-import tempfile
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
@@ -15,59 +12,92 @@ from pathlib import Path
 
 from swarmlab.contracts import (
     Attempt,
+    LedgerIntegrityError,
+    LedgerStore,
     MetricDirection,
     ToolStep,
     TrajectoryRecord,
     Verdict,
     VerificationReceipt,
+    compute_trajectory_id,
+    sha256_text,
 )
+from swarmlab.contracts.ledger import TRAJECTORIES_DIR
 from swarmlab.harness.scrub import scrub_text, scrub_trajectory
 
-
-def compute_reward_scalar(verdict: Verdict, marginal_delta: float) -> float:
-    """Compute a deterministic RLVR scalar reward from verdict and marginal frontier delta."""
-    if verdict is Verdict.PASS:
-        if marginal_delta > 0.0:
-            return 1.0 + marginal_delta
-        return 0.25
-    if verdict is Verdict.FAIL:
-        return 0.0
-    if verdict in (Verdict.ERROR, Verdict.TIMEOUT):
-        return -0.5
-    if verdict is Verdict.REJECTED_HOSTILE:
-        return -1.0
-    raise ValueError(f"Unsupported verdict: {verdict}")
+REWARD_HOSTILE = -1.0
+REWARD_VACUOUS = -1.0
+REWARD_ERROR = -0.5
+REWARD_FAIL = 0.0
+REWARD_PASS_NON_IMPROVING = 0.1
+REWARD_PASS_DUPLICATE = 0.0
+REWARD_PASS_BASELINE = 1.0
+REWARD_MAX = 2.0
+_REL_DELTA_FLOOR = 1e-9
 
 
-def _sha256_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _compute_trajectory_id(
-    attempt_id: str,
-    receipt_id: str,
-    prompt_sha256: str,
+def compute_reward_scalar(
     verdict: Verdict,
-    metric_value: float | None,
-    marginal_delta: float,
-    patch_diff: str,
-    steps: tuple[ToolStep, ...],
-) -> str:
-    canonical = json.dumps(
-        {
-            "attempt_id": attempt_id,
-            "receipt_id": receipt_id,
-            "prompt_sha256": prompt_sha256,
-            "verdict": verdict.value,
-            "metric_value": metric_value,
-            "marginal_delta": marginal_delta,
-            "patch_diff": patch_diff,
-            "steps": [step.model_dump(mode="json") for step in steps],
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    return _sha256_text(canonical)
+    marginal_delta: float = 0.0,
+    *,
+    reference_best: float | None = None,
+    promoted: bool = False,
+    is_duplicate: bool = False,
+) -> float:
+    """Deterministic, bounded anti-gaming RLVR reward in ``[-1.0, 2.0]``.
+
+    - ``REJECTED_HOSTILE`` and ``REJECTED_VACUOUS``: ``-1.0``
+    - ``ERROR`` and ``TIMEOUT``: ``-0.5``
+    - ``FAIL``: ``0.0``
+    - ``PASS`` that strictly improves on a known frontier (``reference_best``
+      set and ``marginal_delta > 0``): ``1.0 + clip(rel_delta, 0.0, 1.0)`` with
+      ``rel_delta = marginal_delta / max(abs(reference_best), 1e-9)``, bounded
+      in ``(1.0, 2.0]`` so GRPO group normalization is stable across problems
+      with different metric units
+    - ``PASS`` that establishes the first frontier (``promoted`` with no
+      ``reference_best``, ``marginal_delta == 0``): ``1.0``
+    - ``PASS`` that is a duplicate or no-op patch (``is_duplicate``): ``0.0``
+    - any other ``PASS`` (valid but non-improving): ``+0.1``
+
+    A positive ``marginal_delta`` without a ``reference_best`` is inconsistent
+    with Layer 0 frontier semantics and raises ``ValueError`` (fail closed), as
+    do negative or non-finite deltas.
+    """
+    if not math.isfinite(marginal_delta) or marginal_delta < 0.0:
+        raise ValueError(f"marginal_delta must be finite and >= 0, got {marginal_delta!r}")
+    if verdict is Verdict.REJECTED_HOSTILE:
+        return REWARD_HOSTILE
+    if verdict is Verdict.REJECTED_VACUOUS:
+        return REWARD_VACUOUS
+    if verdict in (Verdict.ERROR, Verdict.TIMEOUT):
+        return REWARD_ERROR
+    if verdict is Verdict.FAIL:
+        return REWARD_FAIL
+    if verdict is not Verdict.PASS:
+        raise ValueError(f"Unsupported verdict: {verdict}")
+
+    if marginal_delta > 0.0:
+        if reference_best is None:
+            raise ValueError("marginal_delta > 0 requires a reference_best frontier value")
+        if not math.isfinite(reference_best):
+            raise ValueError(f"reference_best must be finite, got {reference_best!r}")
+        rel_delta = marginal_delta / max(abs(reference_best), _REL_DELTA_FLOOR)
+        return REWARD_PASS_BASELINE + min(1.0, max(0.0, rel_delta))
+    if is_duplicate:
+        return REWARD_PASS_DUPLICATE
+    if promoted and reference_best is None:
+        return REWARD_PASS_BASELINE
+    return REWARD_PASS_NON_IMPROVING
+
+
+def prompt_sha256(prompt_text: str) -> str:
+    """SHA-256 hex digest of the canonical (scrubbed) prompt text.
+
+    This is the value stored in ``TrajectoryRecord.prompt_sha256`` and used to
+    group GRPO rollouts and DPO pairs.
+    """
+    scrubbed_prompt, _ = scrub_text(prompt_text)
+    return sha256_text(scrubbed_prompt)
 
 
 def build_trajectory(
@@ -77,9 +107,16 @@ def build_trajectory(
     prompt_text: str,
     marginal_delta: float = 0.0,
     *,
+    reference_best: float | None = None,
+    promoted: bool = False,
+    is_duplicate: bool = False,
     recorded_at: datetime | None = None,
 ) -> TrajectoryRecord:
-    """Build a deterministically scrubbed TrajectoryRecord from an attempt and receipt."""
+    """Build a deterministically scrubbed, content-addressed TrajectoryRecord.
+
+    The identifier is computed by ``swarmlab.contracts.hashing.compute_trajectory_id``
+    after scrubbing, and the record is bound to ``receipt.receipt_id``.
+    """
     if attempt.attempt_id != receipt.attempt_id:
         raise ValueError(
             f"Attempt ID mismatch: attempt={attempt.attempt_id} receipt={receipt.attempt_id}"
@@ -89,9 +126,13 @@ def build_trajectory(
             f"Problem ID mismatch: attempt={attempt.problem_id} receipt={receipt.problem_id}"
         )
 
-    scrubbed_prompt, _ = scrub_text(prompt_text)
-    prompt_sha256 = _sha256_text(scrubbed_prompt)
-    reward_scalar = compute_reward_scalar(receipt.verdict, marginal_delta)
+    reward_scalar = compute_reward_scalar(
+        receipt.verdict,
+        marginal_delta,
+        reference_best=reference_best,
+        promoted=promoted,
+        is_duplicate=is_duplicate,
+    )
     timestamp = recorded_at if recorded_at is not None else datetime.now(UTC)
 
     draft = TrajectoryRecord(
@@ -99,7 +140,8 @@ def build_trajectory(
         attempt_id=attempt.attempt_id,
         problem_id=attempt.problem_id,
         base_sha=attempt.base_sha,
-        prompt_sha256=prompt_sha256,
+        prompt_sha256=prompt_sha256(prompt_text),
+        receipt_id=receipt.receipt_id,
         model=attempt.model,
         steps=tuple(steps),
         patch_diff=attempt.patch_diff,
@@ -111,17 +153,7 @@ def build_trajectory(
         recorded_at=timestamp,
     )
     scrubbed = scrub_trajectory(draft)
-    trajectory_id = _compute_trajectory_id(
-        attempt_id=scrubbed.attempt_id,
-        receipt_id=receipt.receipt_id,
-        prompt_sha256=scrubbed.prompt_sha256,
-        verdict=scrubbed.verdict,
-        metric_value=scrubbed.metric_value,
-        marginal_delta=scrubbed.marginal_delta,
-        patch_diff=scrubbed.patch_diff,
-        steps=scrubbed.steps,
-    )
-    return scrubbed.model_copy(update={"trajectory_id": trajectory_id})
+    return scrubbed.model_copy(update={"trajectory_id": compute_trajectory_id(scrubbed)})
 
 
 def _prepare_scrubbed_records(
@@ -176,68 +208,66 @@ def validate_trajectory_id(trajectory_id: str) -> str:
     return trajectory_id
 
 
-def _canonical_record_bytes(record: TrajectoryRecord) -> bytes:
-    return (json.dumps(record.model_dump(mode="json"), sort_keys=True) + "\n").encode("utf-8")
-
-
 class TrajectoryStore:
-    """Append-only one-file-per-record trajectory store under ledger/trajectories/."""
+    """Thin trajectory-only facade over :class:`swarmlab.contracts.LedgerStore`.
 
-    def __init__(self, root: Path) -> None:
-        self._root = root
-        self._trajectories_dir = root / "ledger" / "trajectories"
+    Delegation:
+
+    - ``save`` scrubs (defense in depth), validates the ID, then calls
+      ``LedgerStore.save_trajectory`` (atomic no-clobber ``os.link`` publish,
+      idempotent identical writes, content-id verification).
+    - ``load`` calls ``LedgerStore.load_trajectory``.
+    - ``load_all`` calls ``LedgerStore.list_trajectories``.
+
+    ``root`` is the ledger root, so records land at
+    ``<root>/trajectories/<trajectory_id>.jsonl``, the same layout every other
+    ledger consumer reads. Ledger integrity failures surface as
+    :class:`TrajectoryIntegrityError` (a ``ValueError``) chained to the
+    original ``LedgerError``.
+    """
+
+    def __init__(self, root: Path | LedgerStore) -> None:
+        self._ledger = root if isinstance(root, LedgerStore) else LedgerStore(root)
+
+    @property
+    def ledger(self) -> LedgerStore:
+        return self._ledger
 
     @property
     def trajectories_dir(self) -> Path:
-        return self._trajectories_dir
+        return self._ledger.root / TRAJECTORIES_DIR
 
     def save(self, record: TrajectoryRecord, *, scrub_on_fly: bool = False) -> Path:
-        """Atomically publish a scrubbed record to ``<trajectory_id>.jsonl`` without overwriting.
+        """Publish a scrubbed record without ever overwriting an existing file.
 
-        Writing the same canonical bytes again is an idempotent no-op. Writing different
-        content under an existing ID raises ``TrajectoryIntegrityError`` and leaves the
+        Writing the same canonical bytes again is an idempotent no-op. Writing
+        different content under an existing ID, or a record whose ID does not
+        match its content, raises ``TrajectoryIntegrityError`` and leaves the
         stored file untouched.
         """
         scrubbed = _prepare_scrubbed_records([record], scrub_on_fly=scrub_on_fly)[0]
-        trajectory_id = validate_trajectory_id(scrubbed.trajectory_id)
-        payload = _canonical_record_bytes(scrubbed)
-        self._trajectories_dir.mkdir(parents=True, exist_ok=True)
-        path = self._trajectories_dir / f"{trajectory_id}.jsonl"
-
-        fd, tmp_name = tempfile.mkstemp(
-            dir=self._trajectories_dir, prefix=".pending-", suffix=".tmp"
-        )
-        tmp_path = Path(tmp_name)
+        validate_trajectory_id(scrubbed.trajectory_id)
         try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            try:
-                os.link(tmp_path, path)
-            except FileExistsError:
-                if path.read_bytes() != payload:
-                    raise TrajectoryIntegrityError(
-                        f"Refusing to overwrite trajectory {trajectory_id}: "
-                        "stored record has different content"
-                    ) from None
-        finally:
-            tmp_path.unlink(missing_ok=True)
-        return path
+            return self._ledger.save_trajectory(scrubbed)
+        except LedgerIntegrityError as exc:
+            raise TrajectoryIntegrityError(
+                f"Refusing to overwrite or store trajectory {scrubbed.trajectory_id}: {exc}"
+            ) from exc
 
-    def load_all(self) -> list[TrajectoryRecord]:
-        """Load all TrajectoryRecord files sorted deterministically by filename."""
-        if not self._trajectories_dir.exists():
-            return []
-        loaded: list[TrajectoryRecord] = []
-        for path in sorted(self._trajectories_dir.glob("*.jsonl")):
-            if path.name.startswith("."):
-                continue
-            for raw_line in path.read_text(encoding="utf-8").splitlines():
-                line = raw_line.strip()
-                if line:
-                    loaded.append(TrajectoryRecord.model_validate_json(line))
-        return loaded
+    def load(self, trajectory_id: str) -> TrajectoryRecord:
+        """Load and verify one trajectory by ID."""
+        validate_trajectory_id(trajectory_id)
+        try:
+            return self._ledger.load_trajectory(trajectory_id)
+        except LedgerIntegrityError as exc:
+            raise TrajectoryIntegrityError(str(exc)) from exc
+
+    def load_all(self, problem_id: str | None = None) -> list[TrajectoryRecord]:
+        """Load and verify all trajectories, sorted by ``trajectory_id``."""
+        try:
+            return self._ledger.list_trajectories(problem_id)
+        except LedgerIntegrityError as exc:
+            raise TrajectoryIntegrityError(str(exc)) from exc
 
 
 class TrajectoryExporter:
@@ -266,7 +296,12 @@ class TrajectoryExporter:
         direction: MetricDirection | Mapping[str, MetricDirection],
         scrub_on_fly: bool = False,
     ) -> int:
-        """Pair chosen vs rejected trajectories on the same (problem_id, base_sha) for DPO/SFT.
+        """Pair chosen vs rejected trajectories for DPO/SFT.
+
+        Pairs form only within one ``(problem_id, base_sha, prompt_sha256)``
+        group: two rollouts answered under different prompts are never paired.
+        Every exported line carries the shared ``prompt_sha256`` (SHA-256 hex
+        digest of the canonical scrubbed prompt text, see :func:`prompt_sha256`).
 
         Preference uses absolute verified quality, never the marginal frontier reward:
 
@@ -280,12 +315,12 @@ class TrajectoryExporter:
         problem_id to MetricDirection. A problem missing from the mapping raises ValueError.
         """
         prepared = _prepare_scrubbed_records(records, scrub_on_fly=scrub_on_fly)
-        grouped: dict[tuple[str, str], list[TrajectoryRecord]] = defaultdict(list)
+        grouped: dict[tuple[str, str, str], list[TrajectoryRecord]] = defaultdict(list)
         for rec in prepared:
-            grouped[(rec.problem_id, rec.base_sha)].append(rec)
+            grouped[(rec.problem_id, rec.base_sha, rec.prompt_sha256)].append(rec)
 
-        pairs: list[tuple[tuple[str, str, int, float, str, str], dict[str, object]]] = []
-        for (problem_id, base_sha), group in sorted(grouped.items()):
+        pairs: list[tuple[tuple[str, str, str, int, float, str, str], dict[str, object]]] = []
+        for (problem_id, base_sha, group_prompt_sha256), group in sorted(grouped.items()):
             problem_direction = _resolve_direction(direction, problem_id)
             ordered = sorted(group, key=lambda rec: rec.trajectory_id)
             passes: list[tuple[TrajectoryRecord, float]] = []
@@ -308,7 +343,7 @@ class TrajectoryExporter:
                 if winner.patch_diff == loser.patch_diff:
                     continue
                 pair_payload: dict[str, object] = {
-                    "prompt_sha256": winner.prompt_sha256,
+                    "prompt_sha256": group_prompt_sha256,
                     "chosen_patch": winner.patch_diff,
                     "rejected_patch": loser.patch_diff,
                     "preference_kind": kind,
@@ -326,6 +361,7 @@ class TrajectoryExporter:
                 sort_key = (
                     problem_id,
                     base_sha,
+                    group_prompt_sha256,
                     0 if kind == "pass_over_non_pass" else 1,
                     -(margin if margin is not None else 0.0),
                     winner.trajectory_id,

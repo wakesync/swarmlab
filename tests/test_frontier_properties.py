@@ -67,10 +67,8 @@ def _problem(direction: MetricDirection, baseline: float | None) -> ProblemSpec:
 
 
 def _attempt(contributor: str, hypothesis: str) -> Attempt:
-    return Attempt(
-        attempt_id=compute_attempt_id(
-            "prop-problem", None, BASE_SHA, contributor, hypothesis, hypothesis
-        ),
+    draft = Attempt(
+        attempt_id="0" * 64,
         problem_id="prop-problem",
         base_sha=BASE_SHA,
         contributor_id=contributor,
@@ -79,6 +77,7 @@ def _attempt(contributor: str, hypothesis: str) -> Attempt:
         patch_diff=hypothesis,
         created_at=T0,
     )
+    return draft.model_copy(update={"attempt_id": compute_attempt_id(draft)})
 
 
 def _receipt(
@@ -88,10 +87,8 @@ def _receipt(
     stdout = sha256_text(f"stdout:{nonce}")
     stderr = sha256_text("stderr")
     env = sha256_text("env")
-    return VerificationReceipt(
-        receipt_id=compute_receipt_id(
-            attempt.attempt_id, verdict, value, stdout, stderr, env, BASE_SHA
-        ),
+    draft = VerificationReceipt(
+        receipt_id="0" * 64,
         attempt_id=attempt.attempt_id,
         problem_id=attempt.problem_id,
         verdict=verdict,
@@ -106,6 +103,7 @@ def _receipt(
         replayed_from_base_sha=BASE_SHA,
         verified_at=T0 + timedelta(seconds=seconds),
     )
+    return draft.model_copy(update={"receipt_id": compute_receipt_id(draft)})
 
 
 @st.composite

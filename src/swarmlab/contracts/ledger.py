@@ -102,37 +102,17 @@ def validate_record_id(record_id: str) -> str:
 
 def attempt_id_matches_content(attempt: Attempt) -> bool:
     """Return True when ``attempt.attempt_id`` equals its content-addressed hash."""
-    return attempt.attempt_id == compute_attempt_id(
-        attempt.problem_id,
-        attempt.parent_attempt_id,
-        attempt.base_sha,
-        attempt.contributor_id,
-        attempt.hypothesis,
-        attempt.patch_diff,
-    )
+    return attempt.attempt_id == compute_attempt_id(attempt)
 
 
 def receipt_id_matches_content(receipt: VerificationReceipt) -> bool:
     """Return True when ``receipt.receipt_id`` equals its content-addressed hash."""
-    return receipt.receipt_id == compute_receipt_id(
-        receipt.attempt_id,
-        receipt.verdict,
-        receipt.metric_value,
-        receipt.stdout_sha256,
-        receipt.stderr_sha256,
-        receipt.environment_digest,
-        receipt.replayed_from_base_sha,
-    )
+    return receipt.receipt_id == compute_receipt_id(receipt)
 
 
 def trajectory_id_matches_content(trajectory: TrajectoryRecord) -> bool:
     """Return True when ``trajectory.trajectory_id`` equals its content-addressed hash."""
-    return trajectory.trajectory_id == compute_trajectory_id(
-        trajectory.attempt_id,
-        trajectory.prompt_sha256,
-        trajectory.patch_diff,
-        trajectory.verdict,
-    )
+    return trajectory.trajectory_id == compute_trajectory_id(trajectory)
 
 
 def validate_lineage(attempts: Sequence[Attempt]) -> None:
@@ -197,15 +177,22 @@ def validate_lineage(attempts: Sequence[Attempt]) -> None:
 class LedgerStore:
     """Filesystem-backed append-only ledger with content-addressed idempotency.
 
-    When ``verify_content_ids`` is True, attempts, receipts, and trajectories
+    ``verify_content_ids`` defaults to True (fail closed). When True, attempts, receipts, and trajectories
     are rejected unless their identifier equals the hash computed by
     ``swarmlab.contracts.hashing``. The check runs on every save and on every
     read (``load_*`` and ``list_*``), so a stored record whose fields were
     edited while its identifier was left unchanged raises
-    :class:`LedgerIntegrityError` instead of being returned.
+    :class:`LedgerIntegrityError` instead of being returned. Pass
+    ``verify_content_ids=False`` only for forensic inspection of a ledger whose
+    records are already known to be inconsistent.
+
+    Content identifiers exclude observational timestamps, so a replay that
+    reproduces the same evidence at a later ``verified_at`` maps to the same
+    identifier. The ledger keeps the first stored payload and rejects the
+    replay as a conflicting write (first verified record wins).
     """
 
-    def __init__(self, root: str | os.PathLike[str], *, verify_content_ids: bool = False) -> None:
+    def __init__(self, root: str | os.PathLike[str], *, verify_content_ids: bool = True) -> None:
         self._root = Path(root)
         self._verify_content_ids = verify_content_ids
 
@@ -350,8 +337,9 @@ class LedgerStore:
 
     def save_attempt(self, attempt: Attempt) -> Path:
         """Persist ``attempt``; idempotent for identical content."""
+        path = self.attempt_path(attempt.attempt_id)
         self._verify_attempt(attempt)
-        return self._write_once(self.attempt_path(attempt.attempt_id), attempt)
+        return self._write_once(path, attempt)
 
     def load_attempt(self, attempt_id: str) -> Attempt:
         """Load an attempt by id."""
@@ -375,8 +363,9 @@ class LedgerStore:
 
     def save_receipt(self, receipt: VerificationReceipt) -> Path:
         """Persist ``receipt``; idempotent for identical content."""
+        path = self.receipt_path(receipt.receipt_id)
         self._verify_receipt(receipt)
-        return self._write_once(self.receipt_path(receipt.receipt_id), receipt)
+        return self._write_once(path, receipt)
 
     def load_receipt(self, receipt_id: str) -> VerificationReceipt:
         """Load a receipt by id."""
@@ -405,8 +394,9 @@ class LedgerStore:
 
     def save_trajectory(self, trajectory: TrajectoryRecord) -> Path:
         """Persist ``trajectory`` as a single-line JSONL file; idempotent."""
+        path = self.trajectory_path(trajectory.trajectory_id)
         self._verify_trajectory(trajectory)
-        return self._write_once(self.trajectory_path(trajectory.trajectory_id), trajectory)
+        return self._write_once(path, trajectory)
 
     def load_trajectory(self, trajectory_id: str) -> TrajectoryRecord:
         """Load a trajectory by id."""
