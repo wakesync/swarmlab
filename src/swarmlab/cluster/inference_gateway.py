@@ -1,0 +1,935 @@
+"""Host-side inference gateway proxy: real upstream credentials never enter the guest."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import socket
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from http.client import HTTPResponse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import IO, cast
+
+from .config import InferenceBackendStats, InferenceGatewayConfig
+
+_SLOT_SUFFIX_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_HOP_BY_HOP_HEADERS = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "host",
+        "content-length",
+    }
+)
+_ALLOWED_OUTBOUND_HEADERS = frozenset(
+    {
+        "accept",
+        "anthropic-version",
+        "content-type",
+        "openai-beta",
+        "user-agent",
+        "x-request-id",
+    }
+)
+_STRIPPED_RESPONSE_HEADERS = frozenset(
+    {
+        *_HOP_BY_HOP_HEADERS,
+        "authorization",
+        "set-cookie",
+        "www-authenticate",
+        "x-api-key",
+    }
+)
+_READ_CHUNK_BYTES = 16 * 1024
+
+
+class _UpstreamRedirectError(Exception):
+    """Raised when an upstream responds with an HTTP 3xx redirect."""
+
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"upstream_redirect_{status_code}")
+        self.status_code = status_code
+
+
+class _UpstreamDeadlineError(TimeoutError):
+    """Raised when a wall-clock deadline expires during an upstream exchange."""
+
+
+class _UpstreamBodyTooLargeError(ValueError):
+    """Raised when an upstream response body exceeds max_response_body_bytes."""
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed redirect handler refusing every HTTP 3xx redirect."""
+
+    def _reject(self, code: int, fp: IO[bytes] | None) -> IO[bytes]:
+        if fp is not None:
+            with contextlib.suppress(OSError):
+                fp.close()
+        raise _UpstreamRedirectError(code)
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: object,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        del req, msg, headers, newurl
+        self._reject(code, fp)
+        return None
+
+    def http_error_302(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: object,
+    ) -> IO[bytes]:
+        del req, msg, headers
+        return self._reject(code, fp)
+
+    http_error_301 = http_error_302
+    http_error_303 = http_error_302
+    http_error_307 = http_error_302
+    http_error_308 = http_error_302
+
+
+def derive_session_key(slot_id: str) -> str:
+    """Derive a deterministic per-worker session key for seat and KV-cache affinity."""
+    digest = hashlib.sha256(f"swarmlab-worker-session:{slot_id}".encode()).hexdigest()[:16]
+    return f"slot-{slot_id}-{digest}"
+
+
+@dataclass(frozen=True)
+class GatewayTelemetryEvent:
+    """Scrubbed per-request inference telemetry record."""
+
+    timestamp_utc: str
+    slot_id: str
+    attempt_id: str
+    session_key: str
+    method: str
+    path: str
+    status_code: int
+    latency_ms: float
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "timestamp_utc": self.timestamp_utc,
+            "slot_id": self.slot_id,
+            "attempt_id": self.attempt_id,
+            "session_key": self.session_key,
+            "method": self.method,
+            "path": self.path,
+            "status_code": self.status_code,
+            "latency_ms": self.latency_ms,
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "total_tokens": self.total_tokens,
+            "error": self.error,
+        }
+
+
+@dataclass
+class _SlotBudgetState:
+    started_monotonic: float
+    deadline_seconds: float
+    token_budget: int
+    tokens_used: int = 0
+    tokens_reserved: int = 0
+
+
+def _resolve_upstream_key(
+    config: InferenceGatewayConfig,
+    explicit_key: str | None,
+) -> str:
+    if explicit_key is not None:
+        key = explicit_key.strip()
+        if not key:
+            raise ValueError("upstream_api_key cannot be empty")
+        return key
+    if config.upstream_key_file is not None:
+        key = config.upstream_key_file.read_text(encoding="utf-8").strip()
+        if not key:
+            raise ValueError("upstream_key_file is empty")
+        return key
+    if config.upstream_key_env is not None:
+        key = os.environ.get(config.upstream_key_env, "").strip()
+        if not key:
+            raise ValueError(f"upstream key env var {config.upstream_key_env} is unset or empty")
+        return key
+    raise ValueError("one of upstream_api_key, upstream_key_file, or upstream_key_env is required")
+
+
+def _extract_requested_max_tokens(body: bytes) -> int | None:
+    if not body:
+        return None
+    try:
+        parsed: object = json.loads(body.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    payload = cast(dict[str, object], parsed)
+    for key in ("max_completion_tokens", "max_tokens"):
+        val = payload.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+    return None
+
+
+def _extract_token_usage(body: bytes) -> tuple[int, int, int, bool]:
+    """Extract (prompt_tokens, completion_tokens, total_tokens, has_usage) from JSON."""
+    if not body:
+        return 0, 0, 0, False
+    try:
+        parsed: object = json.loads(body.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError:
+        return 0, 0, 0, False
+    if not isinstance(parsed, dict):
+        return 0, 0, 0, False
+    payload = cast(dict[str, object], parsed)
+    usage_obj = payload.get("usage")
+    if not isinstance(usage_obj, dict):
+        return 0, 0, 0, False
+    usage = cast(dict[str, object], usage_obj)
+
+    def _as_int(keys: tuple[str, ...]) -> tuple[int, bool]:
+        for key in keys:
+            val = usage.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                return val, True
+        return 0, False
+
+    prompt_tokens, has_prompt = _as_int(("prompt_tokens", "input_tokens"))
+    completion_tokens, has_completion = _as_int(("completion_tokens", "output_tokens"))
+    total_tokens, has_total = _as_int(("total_tokens",))
+    if total_tokens == 0 and (prompt_tokens > 0 or completion_tokens > 0):
+        total_tokens = prompt_tokens + completion_tokens
+    has_usage = (has_total or has_prompt or has_completion) and total_tokens > 0
+    return prompt_tokens, completion_tokens, total_tokens, has_usage
+
+
+def _extract_response_socket(stream: object) -> socket.socket | None:
+    fp = getattr(stream, "fp", None)
+    raw = getattr(fp, "raw", None)
+    sock = getattr(raw, "_sock", None)
+    if isinstance(sock, socket.socket):
+        return sock
+    direct = getattr(stream, "_sock", None)
+    if isinstance(direct, socket.socket):
+        return direct
+    return None
+
+
+def _read_bounded_with_deadline(
+    stream: IO[bytes] | HTTPResponse,
+    *,
+    max_bytes: int,
+    hard_deadline: float,
+) -> bytes:
+    """Read an upstream stream in chunks with a hard wall-clock deadline and size cap."""
+    buf = bytearray()
+    read_one = (
+        getattr(stream, "read1", None)
+        or getattr(getattr(stream, "fp", None), "read1", None)
+        or stream.read
+    )
+    while True:
+        is_closed = getattr(stream, "isclosed", None)
+        if callable(is_closed) and is_closed():
+            break
+        remaining = hard_deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise _UpstreamDeadlineError("upstream wall-clock deadline exceeded")
+        sock = _extract_response_socket(stream)
+        if sock is not None and sock.fileno() >= 0:
+            with contextlib.suppress(OSError):
+                sock.settimeout(max(0.01, remaining))
+        to_read = min(_READ_CHUNK_BYTES, max_bytes - len(buf) + 1)
+        try:
+            chunk = cast(bytes, read_one(to_read))
+        except TimeoutError as exc:
+            raise _UpstreamDeadlineError("upstream read timed out") from exc
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise _UpstreamBodyTooLargeError("upstream response body exceeded size limit")
+        if time.monotonic() >= hard_deadline:
+            raise _UpstreamDeadlineError("upstream wall-clock deadline exceeded")
+    return bytes(buf)
+
+
+class _GatewayThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_cls: type[BaseHTTPRequestHandler],
+        gateway: InferenceGatewayServer,
+    ) -> None:
+        self.gateway = gateway
+        super().__init__(server_address, handler_cls)
+
+
+class _InferenceGatewayHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def setup(self) -> None:
+        super().setup()
+        self.connection.settimeout(self._gateway().config.client_socket_timeout_seconds)
+
+    def log_message(self, format: str, *args: object) -> None:
+        # Never emit request lines or headers to stderr.
+        return
+
+    def _gateway(self) -> InferenceGatewayServer:
+        return cast(_GatewayThreadingHTTPServer, self.server).gateway
+
+    def _send_json(self, status: int, payload: dict[str, object]) -> None:
+        encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(encoded)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            return
+
+    def do_GET(self) -> None:
+        if self.path == "/healthz":
+            self._send_json(200, {"status": "ok"})
+            return
+        self._handle_proxy("GET")
+
+    def do_POST(self) -> None:
+        self._handle_proxy("POST")
+
+    def _handle_proxy(self, method: str) -> None:
+        gateway = self._gateway()
+        start = time.monotonic()
+
+        auth_header = self.headers.get("Authorization", "")
+        slot_id = gateway.validate_guest_auth(auth_header)
+        if slot_id is None:
+            gateway.record_telemetry(
+                slot_id="unknown",
+                attempt_id="unknown",
+                session_key="none",
+                method=method,
+                path=self.path,
+                status_code=401,
+                latency_ms=(time.monotonic() - start) * 1000.0,
+                prompt_tokens=0,
+                completion_tokens=0,
+                total_tokens=0,
+                error="invalid_guest_token",
+            )
+            self._send_json(401, {"error": "invalid_guest_token"})
+            return
+
+        if not gateway.is_path_allowed(self.path):
+            session_key = derive_session_key(slot_id)
+            gateway.record_telemetry(
+                slot_id=slot_id,
+                attempt_id=slot_id,
+                session_key=session_key,
+                method=method,
+                path=self.path,
+                status_code=403,
+                latency_ms=(time.monotonic() - start) * 1000.0,
+                prompt_tokens=0,
+                completion_tokens=0,
+                total_tokens=0,
+                error="path_not_allowed",
+            )
+            self._send_json(403, {"error": "path_not_allowed"})
+            return
+
+        raw_attempt = (self.headers.get("X-SwarmLab-Attempt-Id") or slot_id).strip()[:128]
+        attempt_label = raw_attempt or slot_id
+        session_key = derive_session_key(slot_id)
+
+        content_length_raw = self.headers.get("Content-Length", "0")
+        try:
+            content_length = int(content_length_raw)
+        except ValueError:
+            self._send_json(400, {"error": "invalid_content_length"})
+            return
+        if content_length < 0 or content_length > gateway.config.max_request_body_bytes:
+            self._send_json(413, {"error": "request_body_too_large"})
+            return
+        try:
+            body = self.rfile.read(content_length) if content_length > 0 else b""
+        except (TimeoutError, OSError):
+            self._send_json(408, {"error": "request_body_timeout"})
+            return
+        if len(body) != content_length:
+            self._send_json(400, {"error": "incomplete_request_body"})
+            return
+
+        requested_deadline = self._parse_float_header("X-SwarmLab-Deadline-Seconds")
+        requested_budget = self._parse_int_header("X-SwarmLab-Token-Budget")
+
+        remaining_seconds, reserved_tokens, prompt_est, budget_error = gateway.reserve_slot_budget(
+            slot_id=slot_id,
+            body=body,
+            requested_deadline=requested_deadline,
+            requested_budget=requested_budget,
+        )
+        if budget_error is not None:
+            status_code = 504 if budget_error == "attempt_deadline_exceeded" else 429
+            gateway.record_telemetry(
+                slot_id=slot_id,
+                attempt_id=attempt_label,
+                session_key=session_key,
+                method=method,
+                path=self.path,
+                status_code=status_code,
+                latency_ms=(time.monotonic() - start) * 1000.0,
+                prompt_tokens=0,
+                completion_tokens=0,
+                total_tokens=0,
+                error=budget_error,
+            )
+            self._send_json(status_code, {"error": budget_error})
+            return
+
+        settled = False
+        try:
+            status, resp_headers, resp_body, error_label = gateway.forward_to_upstream(
+                method=method,
+                path=self.path,
+                request_headers=dict(self.headers.items()),
+                body=body,
+                session_key=session_key,
+                timeout_seconds=remaining_seconds,
+            )
+
+            prompt_toks, completion_toks, total_toks, has_usage = _extract_token_usage(resp_body)
+            if has_usage:
+                charged_tokens = total_toks
+            else:
+                # Fail closed against missing/unparseable usage: charge conservative byte estimate.
+                response_est = (len(resp_body) + 3) // 4 if resp_body else 0
+                charged_tokens = max(1, prompt_est + response_est)
+                total_toks = charged_tokens
+
+            gateway.settle_slot_budget(
+                slot_id=slot_id,
+                reserved_tokens=reserved_tokens,
+                actual_tokens=charged_tokens,
+            )
+            settled = True
+        finally:
+            if not settled:
+                gateway.settle_slot_budget(
+                    slot_id=slot_id,
+                    reserved_tokens=reserved_tokens,
+                    actual_tokens=prompt_est,
+                )
+
+        latency_ms = (time.monotonic() - start) * 1000.0
+        gateway.record_telemetry(
+            slot_id=slot_id,
+            attempt_id=attempt_label,
+            session_key=session_key,
+            method=method,
+            path=self.path,
+            status_code=status,
+            latency_ms=latency_ms,
+            prompt_tokens=prompt_toks,
+            completion_tokens=completion_toks,
+            total_tokens=total_toks,
+            error=error_label,
+        )
+
+        try:
+            self.send_response(status)
+            for header_name, header_val in resp_headers.items():
+                if header_name.lower() in _STRIPPED_RESPONSE_HEADERS:
+                    continue
+                self.send_header(header_name, gateway.scrub_secret(header_val))
+            self.send_header("Content-Length", str(len(resp_body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if resp_body:
+                self.wfile.write(resp_body)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            return
+
+    def _parse_float_header(self, name: str) -> float | None:
+        raw = self.headers.get(name)
+        if raw is None:
+            return None
+        try:
+            val = float(raw.strip())
+        except ValueError:
+            return None
+        return val if val > 0.0 else None
+
+    def _parse_int_header(self, name: str) -> int | None:
+        raw = self.headers.get(name)
+        if raw is None:
+            return None
+        try:
+            val = int(raw.strip())
+        except ValueError:
+            return None
+        return val if val > 0 else None
+
+
+class InferenceGatewayServer:
+    """Host-side HTTP inference proxy mapping secret per-slot tokens to real upstream auth."""
+
+    def __init__(
+        self,
+        config: InferenceGatewayConfig,
+        *,
+        upstream_api_key: str | None = None,
+        telemetry_sink: Callable[[GatewayTelemetryEvent], None] | None = None,
+        backend_name: str = "inference-gateway",
+    ) -> None:
+        self.config = config
+        self._upstream_key = _resolve_upstream_key(config, upstream_api_key)
+        self._upstream_key_urlencoded = urllib.parse.quote(self._upstream_key, safe="")
+        self._telemetry_sink = telemetry_sink
+        self._backend_name = backend_name
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
+        )
+
+        self._lock = threading.RLock()
+        self._slot_tokens: dict[str, str] = {}
+        self._slots: dict[str, _SlotBudgetState] = {}
+        self._events: deque[GatewayTelemetryEvent] = deque(maxlen=config.max_telemetry_events)
+        self._active_requests = 0
+        self._total_requests = 0
+        self._total_prompt_tokens = 0
+        self._total_completion_tokens = 0
+        self._total_latency_ms = 0.0
+        self._error_count = 0
+        self._started_monotonic = time.monotonic()
+
+        for slot_id, secret_token in config.slot_tokens.items():
+            self.issue_slot_token(slot_id, token=secret_token)
+        for slot_id in config.allowed_slot_ids:
+            if slot_id not in self._slot_tokens:
+                self.issue_slot_token(slot_id)
+
+        self._httpd: _GatewayThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def __repr__(self) -> str:
+        return (
+            f"InferenceGatewayServer(bind={self.config.bind_host}:{self.server_port}, "
+            f"upstream={self.config.upstream_base_url!r})"
+        )
+
+    @property
+    def server_port(self) -> int:
+        if self._httpd is not None:
+            return int(self._httpd.server_address[1])
+        return self.config.bind_port
+
+    @property
+    def url(self) -> str:
+        return f"http://{self.config.bind_host}:{self.server_port}"
+
+    def issue_slot_token(self, slot_id: str, *, token: str | None = None) -> str:
+        """Register or mint a secret bearer token for an allowed worker slot."""
+        if not _SLOT_SUFFIX_RE.fullmatch(slot_id):
+            raise ValueError(f"invalid slot_id: {slot_id!r}")
+        if token is None:
+            secret_token = f"{self.config.dummy_token_prefix}{slot_id}.{secrets.token_urlsafe(24)}"
+        else:
+            secret_token = token.strip()
+            if not secret_token or secret_token != token:
+                raise ValueError("slot token cannot be empty or have outer whitespace")
+        with self._lock:
+            if slot_id not in self._slot_tokens and (
+                len(self._slot_tokens) >= self.config.max_tracked_slots
+            ):
+                raise ValueError("max_tracked_slots limit reached")
+            self._slot_tokens[slot_id] = secret_token
+        return secret_token
+
+    def slot_token(self, slot_id: str) -> str:
+        """Return the registered secret bearer token for a configured slot."""
+        with self._lock:
+            return self._slot_tokens[slot_id]
+
+    def start(self) -> None:
+        if self._httpd is not None:
+            return
+        self._httpd = _GatewayThreadingHTTPServer(
+            (self.config.bind_host, self.config.bind_port),
+            _InferenceGatewayHandler,
+            self,
+        )
+        self._thread = threading.Thread(
+            target=self._httpd.serve_forever,
+            kwargs={"poll_interval": 0.1},
+            name="swarmlab-inference-gateway",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        httpd = self._httpd
+        thread = self._thread
+        self._httpd = None
+        self._thread = None
+        if httpd is not None:
+            httpd.shutdown()
+            httpd.server_close()
+        if thread is not None:
+            thread.join(timeout=5.0)
+
+    def __enter__(self) -> InferenceGatewayServer:
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.stop()
+
+    def scrub_secret(self, text: str) -> str:
+        """Remove any literal or URL-encoded copy of the real upstream secret key."""
+        cleaned = text.replace(self._upstream_key, "[REDACTED:UPSTREAM_KEY]")
+        if self._upstream_key_urlencoded != self._upstream_key:
+            cleaned = cleaned.replace(self._upstream_key_urlencoded, "[REDACTED:UPSTREAM_KEY]")
+        return cleaned
+
+    def scrub_bytes(self, data: bytes) -> bytes:
+        """Scrub the real upstream secret key from a byte payload."""
+        if not data:
+            return data
+        raw_key = self._upstream_key.encode("utf-8")
+        encoded_key = self._upstream_key_urlencoded.encode("utf-8")
+        placeholder = b"[REDACTED:UPSTREAM_KEY]"
+        out = data.replace(raw_key, placeholder)
+        if encoded_key != raw_key:
+            out = out.replace(encoded_key, placeholder)
+        return out
+
+    def is_path_allowed(self, raw_path: str) -> bool:
+        """Allow only normalized paths under configured allowed_path_prefixes."""
+        if not raw_path or "\x00" in raw_path or "\\" in raw_path:
+            return False
+        parsed = urllib.parse.urlsplit(raw_path)
+        if parsed.scheme or parsed.netloc:
+            return False
+        decoded_path = urllib.parse.unquote(parsed.path)
+        if "\x00" in decoded_path or "\\" in decoded_path:
+            return False
+        if not parsed.path.startswith("/"):
+            return False
+        raw_segments = parsed.path.split("/")
+        decoded_segments = decoded_path.split("/")
+        if ".." in raw_segments or ".." in decoded_segments:
+            return False
+        return any(
+            parsed.path.startswith(prefix) and decoded_path.startswith(prefix)
+            for prefix in self.config.allowed_path_prefixes
+        )
+
+    def validate_guest_auth(self, authorization_header: str) -> str | None:
+        """Validate a per-slot secret bearer token in constant time; fail closed when unconfigured."""
+        parts = authorization_header.strip().split(" ", 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer":
+            return None
+        candidate = parts[1].strip()
+        if not candidate:
+            return None
+        candidate_bytes = candidate.encode("utf-8")
+        with self._lock:
+            if not self._slot_tokens:
+                return None
+            items = tuple(self._slot_tokens.items())
+        matched_slot: str | None = None
+        for slot_id, expected_token in items:
+            if hmac.compare_digest(candidate_bytes, expected_token.encode("utf-8")):
+                matched_slot = slot_id
+        return matched_slot
+
+    def reserve_slot_budget(
+        self,
+        *,
+        slot_id: str,
+        body: bytes,
+        requested_deadline: float | None,
+        requested_budget: int | None,
+    ) -> tuple[float, int, int, str | None]:
+        """Atomically verify deadline and reserve token budget for an authenticated slot."""
+        now = time.monotonic()
+        prompt_est = max(1, (len(body) + 3) // 4)
+        explicit_cap = _extract_requested_max_tokens(body)
+
+        with self._lock:
+            state = self._slots.get(slot_id)
+            if state is None:
+                if len(self._slots) >= self.config.max_tracked_slots:
+                    return 0.0, 0, prompt_est, "token_budget_exceeded"
+                deadline = min(
+                    requested_deadline or self.config.default_deadline_seconds,
+                    self.config.max_deadline_seconds,
+                )
+                budget = (
+                    min(requested_budget, self.config.default_token_budget)
+                    if requested_budget is not None
+                    else self.config.default_token_budget
+                )
+                state = _SlotBudgetState(
+                    started_monotonic=now,
+                    deadline_seconds=deadline,
+                    token_budget=budget,
+                )
+                self._slots[slot_id] = state
+
+            elapsed = now - state.started_monotonic
+            remaining = state.deadline_seconds - elapsed
+            if remaining <= 0.0:
+                return 0.0, 0, prompt_est, "attempt_deadline_exceeded"
+
+            available = state.token_budget - (state.tokens_used + state.tokens_reserved)
+            if available <= 0 or prompt_est > available:
+                return remaining, 0, prompt_est, "token_budget_exceeded"
+
+            if explicit_cap is not None:
+                reserve = prompt_est + explicit_cap
+                if reserve > available:
+                    return remaining, 0, prompt_est, "token_budget_exceeded"
+            else:
+                reserve = min(available, max(prompt_est, self.config.default_request_token_reserve))
+
+            state.tokens_reserved += reserve
+            return remaining, reserve, prompt_est, None
+
+    def settle_slot_budget(
+        self,
+        *,
+        slot_id: str,
+        reserved_tokens: int,
+        actual_tokens: int,
+    ) -> None:
+        """Release reserved tokens and charge settled tokens for an authenticated slot."""
+        with self._lock:
+            state = self._slots.get(slot_id)
+            if state is not None:
+                state.tokens_reserved = max(0, state.tokens_reserved - max(0, reserved_tokens))
+                state.tokens_used += max(0, actual_tokens)
+
+    def forward_to_upstream(
+        self,
+        *,
+        method: str,
+        path: str,
+        request_headers: dict[str, str],
+        body: bytes,
+        session_key: str,
+        timeout_seconds: float,
+    ) -> tuple[int, dict[str, str], bytes, str | None]:
+        """Forward a sanitized guest request to the real upstream inference endpoint."""
+        clean_path = path if path.startswith("/") else f"/{path}"
+        target_url = f"{self.config.upstream_base_url}{clean_path}"
+
+        outbound_headers: dict[str, str] = {}
+        for key, value in request_headers.items():
+            lower = key.lower()
+            if lower in _ALLOWED_OUTBOUND_HEADERS:
+                outbound_headers[key] = value
+        # Force identity encoding so upstream responses cannot hide token usage inside gzip.
+        outbound_headers["Accept-Encoding"] = "identity"
+
+        auth_value = (
+            f"{self.config.upstream_auth_scheme} {self._upstream_key}"
+            if self.config.upstream_auth_scheme
+            else self._upstream_key
+        )
+        outbound_headers[self.config.upstream_auth_header] = auth_value
+        outbound_headers[self.config.session_key_header] = session_key
+
+        req = urllib.request.Request(
+            target_url,
+            data=body if method == "POST" else None,
+            headers=outbound_headers,
+            method=method,
+        )
+
+        hard_deadline = time.monotonic() + max(0.01, timeout_seconds)
+        with self._lock:
+            self._active_requests += 1
+
+        try:
+            with self._opener.open(req, timeout=max(0.01, timeout_seconds)) as raw_resp:
+                resp = cast(HTTPResponse, raw_resp)
+                raw_body = _read_bounded_with_deadline(
+                    resp,
+                    max_bytes=self.config.max_response_body_bytes,
+                    hard_deadline=hard_deadline,
+                )
+                resp_body = self.scrub_bytes(raw_body)
+                resp_headers = {k: v for k, v in resp.headers.items()}
+                return int(resp.status), resp_headers, resp_body, None
+        except _UpstreamRedirectError as exc:
+            payload = json.dumps({"error": "upstream_redirect_forbidden"}).encode("utf-8")
+            return (
+                502,
+                {"Content-Type": "application/json"},
+                payload,
+                f"upstream_redirect_{exc.status_code}",
+            )
+        except _UpstreamBodyTooLargeError:
+            payload = json.dumps({"error": "upstream_response_too_large"}).encode("utf-8")
+            return 502, {"Content-Type": "application/json"}, payload, "upstream_response_too_large"
+        except _UpstreamDeadlineError:
+            payload = json.dumps({"error": "upstream_timeout"}).encode("utf-8")
+            return 504, {"Content-Type": "application/json"}, payload, "upstream_timeout"
+        except urllib.error.HTTPError as exc:
+            if 300 <= exc.code < 400:
+                exc.close()
+                payload = json.dumps({"error": "upstream_redirect_forbidden"}).encode("utf-8")
+                return (
+                    502,
+                    {"Content-Type": "application/json"},
+                    payload,
+                    f"upstream_redirect_{exc.code}",
+                )
+            try:
+                raw_err = _read_bounded_with_deadline(
+                    exc,
+                    max_bytes=self.config.max_response_body_bytes,
+                    hard_deadline=hard_deadline,
+                )
+            except _UpstreamBodyTooLargeError:
+                payload = json.dumps({"error": "upstream_response_too_large"}).encode("utf-8")
+                return (
+                    502,
+                    {"Content-Type": "application/json"},
+                    payload,
+                    "upstream_response_too_large",
+                )
+            except _UpstreamDeadlineError:
+                payload = json.dumps({"error": "upstream_timeout"}).encode("utf-8")
+                return 504, {"Content-Type": "application/json"}, payload, "upstream_timeout"
+            finally:
+                exc.close()
+            scrubbed_err = self.scrub_bytes(raw_err)
+            resp_headers = {k: v for k, v in exc.headers.items()} if exc.headers else {}
+            if not scrubbed_err:
+                scrubbed_err = json.dumps({"error": f"upstream_http_{exc.code}"}).encode("utf-8")
+            return int(exc.code), resp_headers, scrubbed_err, f"upstream_http_{exc.code}"
+        except TimeoutError:
+            payload = json.dumps({"error": "upstream_timeout"}).encode("utf-8")
+            return 504, {"Content-Type": "application/json"}, payload, "upstream_timeout"
+        except urllib.error.URLError as exc:
+            is_timeout = isinstance(exc.reason, TimeoutError) or (
+                "timed out" in str(exc.reason).lower()
+            )
+            if is_timeout:
+                payload = json.dumps({"error": "upstream_timeout"}).encode("utf-8")
+                return 504, {"Content-Type": "application/json"}, payload, "upstream_timeout"
+            reason = self.scrub_secret(type(exc.reason).__name__ if exc.reason else "url_error")
+            payload = json.dumps({"error": "upstream_unreachable", "detail": reason}).encode(
+                "utf-8"
+            )
+            return 502, {"Content-Type": "application/json"}, payload, f"upstream_error:{reason}"
+        finally:
+            with self._lock:
+                self._active_requests = max(0, self._active_requests - 1)
+
+    def record_telemetry(
+        self,
+        *,
+        slot_id: str,
+        attempt_id: str,
+        session_key: str,
+        method: str,
+        path: str,
+        status_code: int,
+        latency_ms: float,
+        prompt_tokens: int,
+        completion_tokens: int,
+        total_tokens: int,
+        error: str | None,
+    ) -> None:
+        event = GatewayTelemetryEvent(
+            timestamp_utc=datetime.now(UTC).isoformat(),
+            slot_id=self.scrub_secret(slot_id),
+            attempt_id=self.scrub_secret(attempt_id),
+            session_key=self.scrub_secret(session_key),
+            method=method,
+            path=self.scrub_secret(path),
+            status_code=status_code,
+            latency_ms=round(latency_ms, 3),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+            error=self.scrub_secret(error) if error is not None else None,
+        )
+        with self._lock:
+            self._events.append(event)
+            self._total_requests += 1
+            self._total_prompt_tokens += prompt_tokens
+            self._total_completion_tokens += completion_tokens
+            self._total_latency_ms += latency_ms
+            if status_code >= 400:
+                self._error_count += 1
+        if self._telemetry_sink is not None:
+            self._telemetry_sink(event)
+
+    def telemetry_events(self) -> tuple[GatewayTelemetryEvent, ...]:
+        with self._lock:
+            return tuple(self._events)
+
+    def stats(self) -> InferenceBackendStats:
+        with self._lock:
+            elapsed = max(0.001, time.monotonic() - self._started_monotonic)
+            total_tokens = self._total_prompt_tokens + self._total_completion_tokens
+            avg_latency = (
+                self._total_latency_ms / self._total_requests if self._total_requests > 0 else 0.0
+            )
+            return InferenceBackendStats(
+                backend_name=self._backend_name,
+                active_requests=self._active_requests,
+                total_requests=self._total_requests,
+                total_prompt_tokens=self._total_prompt_tokens,
+                total_completion_tokens=self._total_completion_tokens,
+                tokens_per_second=round(total_tokens / elapsed, 3),
+                prefix_cache_hit_pct=None,
+                avg_latency_ms=round(avg_latency, 3),
+                error_count=self._error_count,
+            )

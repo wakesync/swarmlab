@@ -13,12 +13,19 @@ from swarmlab.contracts.models import (
     Attempt,
     EvidenceLevel,
     ProblemSpec,
+    SandboxKind,
     Verdict,
     VerificationReceipt,
 )
 
 from .patch_guard import inspect_unified_diff
 from .protocol import ExecutionBackend, ExecutionOutput, ExecutionRequest
+
+_SANDBOX_TRUST_RANK: dict[SandboxKind, int] = {
+    SandboxKind.LOCAL_PROCESS: 0,
+    SandboxKind.DOCKER: 1,
+    SandboxKind.OPENSWARM_FIRECRACKER: 2,
+}
 
 
 def _sha(text: str) -> str:
@@ -132,8 +139,12 @@ def verify_attempt(
                 spec = problem.verifier
                 output = backend.run(ExecutionRequest(root, spec.command, spec.timeout_seconds, {}))
             if (
-                output.sandbox_kind != backend.sandbox_kind
-                or output.security_acceptance != backend.security_acceptance
+                _SANDBOX_TRUST_RANK[output.sandbox_kind] > _SANDBOX_TRUST_RANK[backend.sandbox_kind]
+                or (output.security_acceptance and not backend.security_acceptance)
+                or (
+                    output.security_acceptance
+                    and output.sandbox_kind is not SandboxKind.OPENSWARM_FIRECRACKER
+                )
             ):
                 raise ValueError("backend label mismatch")
             if output.timed_out:
@@ -172,9 +183,12 @@ def verify_attempt(
         evidence_level=EvidenceLevel.VERIFIED_ORACLE
         if verdict == Verdict.PASS
         else EvidenceLevel.UNTESTED,
-        sandbox_kind=backend.sandbox_kind,
+        sandbox_kind=output.sandbox_kind if output is not None else backend.sandbox_kind,
         security_acceptance=bool(
-            output and output.security_acceptance and backend.security_acceptance
+            output
+            and output.security_acceptance
+            and backend.security_acceptance
+            and output.sandbox_kind is SandboxKind.OPENSWARM_FIRECRACKER
         ),
         allow_unsandboxed_reason=output.allow_unsandboxed_reason
         if output
