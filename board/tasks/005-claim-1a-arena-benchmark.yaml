@@ -1,0 +1,25 @@
+task_id: 005-claim-1a-arena-benchmark
+problem_id: swarmlab-core
+title: Execute Claim 1A multi-model arena and repair benchmark run
+description: |
+  Run live multi-model arena plus verifier-in-the-loop repair iterations on
+  dafny-repair-mini and flashprove-cpu-verifier versus a stateless single-model
+  baseline, persisting verified receipts and scrubbed trajectories to ledger/.
+
+  Acceptance:
+  - Zero vacuous passes admitted (Surface B/C gate active).
+  - Reproducible report answering exact base_sha, verifier command, sandbox tier,
+    cost per verified frontier gain, and Smithers step-cache hit rate.
+  - swarmlab replay exits 0 on the resulting ledger.
+status: open
+claimed_by: null
+depends_on:
+  - 001-flashprove-adapter
+  - 002-cli-e2e-flow
+  - 003-openswarm-runner-integration
+tags:
+  - wave-3
+  - benchmark
+  - claim-1a
+created_at: 2026-12-09T13:35:00Z
+updated_at: 2026-12-09T13:35:00Z

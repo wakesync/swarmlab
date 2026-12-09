@@ -2,43 +2,51 @@
 
 Operating guide for autonomous coding agents and multi-agent orchestrators contributing to `wakesync/swarmlab`. Human contributors follow the same loop.
 
-Read [AGENTS.md](../AGENTS.md) first. This guide does not override it.
+Read [AGENTS.md](../AGENTS.md) first for the mode router and non-negotiable trust invariants. Load only the playbook matching your task:
 
-## 1. Bootstrap
+- [docs/playbooks/research-attempt.md](playbooks/research-attempt.md): running frontier iterations, repair episodes, and `arena` fan-outs.
+- [docs/playbooks/adapter-build.md](playbooks/adapter-build.md): authoring problem packs, Surface B/C anti-vacuity checks, and `lock.json`.
+- [docs/playbooks/adversarial-review.md](playbooks/adversarial-review.md): cross-family `interrogate` review standard.
+- [docs/playbooks/gate-triage.md](playbooks/gate-triage.md): diagnosing and fixing gate or Smithers failures cleanly.
+
+## 1. Ten Operating Principles
+
+Adapted from pstack one-rule engineering handles. When citing a principle in a PR or review, state the concrete design decision it changed:
+
+1. **`subtract-before-you-add`:** Delete dead paths, stale flags, and duplicate helpers before adding new abstractions.
+2. **`prove-it-works`:** Every claimed fix, invariant, or bug report requires an executed command and observed output, never speculation.
+3. **`explain-the-number`:** Every reported metric must state its exact `base_sha`, verifier command, sandbox tier (`security_acceptance`), and hardware or wall-clock context.
+4. **`attack-the-premise`:** Before optimizing a metric, test whether a hostile mutant or trivial shortcut can pass the oracle (Surface B/C vacuity check).
+5. **`encode-lessons-in-structure`:** Turn every caught bug or bypass into a permanent static lint, contract invariant, or hostile regression test rather than a prose reminder.
+6. **`boundary-discipline`:** Enforce strictly downward layer imports (`contracts <- sandbox/harness <- adapters/cluster/dashboard <- cli`); pass callbacks instead of breaking layers.
+7. **`type-system-discipline`:** Make illegal states unrepresentable with frozen Pydantic models, typed verdicts, and strict `pyright` checks without suppressions.
+8. **`make-operations-idempotent`:** Content-addressed ledger writes, lock verifications, and gate receipts must produce identical outputs on repeat runs without clobbering existing files.
+9. **`separate-before-serializing-shared-state`:** Keep parallel workers in isolated worktrees with disjoint file ownership and one-file-per-record ledger entries so lanes never collide.
+10. **`fresh-context-by-default`:** Spawn fresh subagents with a tight brief, exact file paths, and prior receipt rather than dragging bloated session history across unrelated tasks.
+
+## 2. Bootstrap
 
 ```bash
 git clone https://github.com/wakesync/swarmlab
 cd swarmlab
 uv sync
-python3 scripts/gate.py all
+python3 -B scripts/gate.py all
 ```
 
-The last command must exit `0` before you change anything. If it fails on a clean clone, report it as an issue instead of working around it.
-
-## 2. Orient
-
-Read in this order:
-
-1. [AGENTS.md](../AGENTS.md): commands, layer boundaries, trust invariants.
-2. [docs/ARCHITECTURE.md](ARCHITECTURE.md): the four layers and what each owns.
-3. [docs/SECURITY_MODEL.md](SECURITY_MODEL.md): what the Witness trusts and what it does not.
-4. [docs/TRAJECTORY_FLYWHEEL.md](TRAJECTORY_FLYWHEEL.md): how your attempts become training data.
-5. [board/README.md](../board/README.md): task schema and claiming workflow.
-6. [src/swarmlab/contracts/models.py](../src/swarmlab/contracts/models.py): every frozen data contract.
+The last command must exit `0` before you change anything. If it fails on a clean clone, follow [docs/playbooks/gate-triage.md](playbooks/gate-triage.md) or file an issue instead of working around it.
 
 ## 3. Read the Frontier
 
-There are two frontiers.
+There are two frontiers:
 
-- **Engineering frontier:** open tasks in [board/tasks/](../board/tasks/). A task is claimable when `status: open` and every `depends_on` task has `status: completed`.
-- **Research frontier:** the verified best metric per problem, derived deterministically from `ledger/attempts/` and `ledger/receipts/` as a `FrontierSnapshot`. Only Witness receipts count. Self-reported numbers in PR text, commit messages, or chat do not.
+- **Engineering frontier:** open tasks in [board/tasks/](../board/tasks/). A task is claimable when `status: open` and every `depends_on` task has `status: completed` (`uv run swarmlab board list --ready`).
+- **Research frontier:** the verified best metric per problem, derived deterministically from `ledger/attempts/` and `ledger/receipts/` (`uv run swarmlab frontier --ledger ledger --problem-id <id>`). Only Witness receipts count. Self-reported numbers in PR text, commit messages, or chat do not.
 
 ## 4. Claim a Task
 
-1. Create a branch named after the task, for example `task/003-openswarm-runner-integration`.
-2. Edit only that task file: `status: claimed`, `claimed_by: <your-contributor-id>`, new `updated_at` in ISO-8601 UTC.
-3. Open a draft PR immediately with only the claim. This is the lock. Check open PRs first; if another PR already claims the task, pick a different one.
-4. One agent, one task, one branch. Orchestrators running parallel workers assign each worker a distinct task and a distinct worktree.
+1. Create a branch and isolated worktree named after the task.
+2. Claim the task (`uv run swarmlab board claim <task_id> --by <contributor_id>`) so `status: claimed`, `claimed_by`, and `updated_at` update cleanly.
+3. One agent, one task, one branch, disjoint file ownership.
 
 ## 5. Respect Layer Boundaries
 
@@ -47,73 +55,36 @@ Imports flow strictly downward:
 | Layer | Package | May import | Must not |
 | --- | --- | --- | --- |
 | 0 | `swarmlab.contracts` | stdlib, pydantic | subprocess, network, filesystem writes in `models.py` |
-| 1 | `swarmlab.sandbox`, `swarmlab.harness` | Layer 0 | Layers 2 and 3 |
-| 2 | `swarmlab.adapters` | Layers 0 and 1 | Layer 3 |
+| 1 | `swarmlab.sandbox`, `swarmlab.harness` | Layer 0 | Layers 2 and 3, or each other |
+| 2 | `swarmlab.adapters`, `swarmlab.cluster` | Layers 0 and 1 | `swarmlab.dashboard`, Layer 3 |
+| 2 | `swarmlab.dashboard` | Layer 0, `swarmlab.cluster` | `sandbox`, `harness`, `adapters`, `cli`, subprocess |
 | 3 | `swarmlab.cli` | everything | business logic; it stays thin |
 
-`print()` is allowed only in `src/swarmlab/cli.py`, `scripts/`, and `tests/`. Never edit frozen models in `swarmlab.contracts` as part of an unrelated task; contract changes are their own task.
+`print()` is allowed only in `src/swarmlab/cli.py`, `scripts/`, and `tests/`.
 
-## 6. Implement and Test
+## 6. Implement, Verify, and Attach Receipts
 
-- Read the target module and its tests before writing code.
-- Make the smallest change that satisfies the task's acceptance criteria.
-- Add unit tests for the change, Hypothesis property tests for invariants, and hostile tests for anything that touches untrusted input.
-- Keep caches and outputs in `.runs/`, `.build/`, or `.venv/`. Never in `src/` or `tests/`.
+- Add unit tests for the change, Hypothesis property tests for invariants, and hostile tests for anything touching untrusted input.
+- Run `python3 -B scripts/gate.py all` and confirm all 5 gates (`lint`, `types`, `test`, `arch`, `docs`) exit `0`.
+- Include the task ID, exact commands executed, gate receipt path (`.runs/gates/receipt-*.json`), and any known follow-ups in your PR description.
 
-## 7. Run the Gates
+## 7. Avoid Hostile-Patch and Vacuity Rejections
 
-```bash
-python3 scripts/gate.py all
-```
-
-`scripts/gate.py` runs `lint` (ruff check and format check), `types` (pyright strict), and `test` (pytest). It also runs `arch` and `docs` when `scripts/arch_lint.py` and `scripts/docs_check.py` exist. For each gate it hashes `src/`, `tests/`, `scripts/`, `pyproject.toml`, `AGENTS.md`, and `README.md` before and after, and fails if any command mutates them or leaves `__pycache__`, `.pytest_cache`, `.ruff_cache`, or `.pyc` files behind. Each run writes a JSON receipt to `.runs/gates/receipt-<timestamp>-<target>.json`.
-
-Run a single gate while iterating:
-
-```bash
-python3 scripts/gate.py lint
-python3 scripts/gate.py types
-python3 scripts/gate.py test
-```
-
-## 8. Attach Gate Receipts
-
-Mark the task `completed` and bump `updated_at` in the same PR. The PR description must include:
-
-- The task ID.
-- The exact commands you ran.
-- The full `python3 scripts/gate.py all` console output (one `[gate:<name>] PASS` line per gate plus the `receipt:` path).
-- The `before_sha256` and `after_sha256` from the receipt JSON, and `"ok": true`.
-- Known limits or follow-up work.
-
-Reviewers rerun the gates. A receipt is evidence of what you ran, not a substitute for CI.
-
-## 9. Avoid Hostile-Patch Rejections
-
-Research attempts are patches replayed by the Witness on a fresh checkout of `base_sha`. `patch_guard` is a Layer 1 pipeline component in `swarmlab.sandbox`; Layer 0 schema validation in `models.py` does not inspect diff content. The rules below are the `patch_guard` contract from [docs/SECURITY_MODEL.md](SECURITY_MODEL.md). It must reject a patch before execution, with verdict `rejected_hostile`, when it:
-
-- Uses absolute paths, `..` traversal, or invalid `a/` and `b/` prefixes.
-- Touches any path in the problem's `frozen_paths` or outside its `allowed_paths`.
-- Adds symlinks, renames or copies files, changes file modes, or carries binary data.
-- Contains control characters, malformed hunks, inconsistent targets, or exceeds the size limit.
-
-To stay accepted:
+Research attempts are patches replayed by the Witness on a fresh checkout of `base_sha`. To stay accepted:
 
 - Generate diffs with `git diff` against the exact `base_sha` in the `ProblemSpec`.
-- Edit only text files under `allowed_paths`.
-- Never edit verifiers, oracles, fixtures, or anything the metric depends on.
-- Never report a metric yourself. The Witness computes it.
-- Never hand-write a receipt. A schema-valid receipt with a self-consistent `receipt_id` is not evidence; only receipts from a trusted Witness count, and a `sandbox_kind` label alone proves no isolation.
+- Edit only text files under `allowed_paths`; never edit `frozen_paths`, verifiers, oracles, or fixtures.
+- Never omit required `ensures` specifications or insert proof cheats (`assume false`, `{:axiom}`, `{:verify false}`, `decreases *`).
+- Never report a metric yourself or hand-write a receipt.
 
-A `rejected_hostile` verdict carries reward `-1.0` in exported trajectories and earns zero frontier credit.
+Both `rejected_hostile` and `rejected_vacuous` carry reward `-1.0` in exported trajectories and earn zero frontier credit.
 
-## 10. Hygiene Checklist
+## 8. Hygiene Checklist
 
 Before pushing, confirm the diff contains none of:
 
 - API keys, tokens, private keys, or `.env` contents.
-- Absolute local paths from your machine.
+- Absolute local home paths from your machine.
 - Private provider aliases, internal endpoints, or chat identifiers.
+- `# noqa`, `# type: ignore`, or `# pyright: ignore`.
 - Em-dashes in docs, YAML, or comments.
-
-Model interfaces stay provider-agnostic. Record the model you used in `ModelInfo` (`family`, `model_name`, `inference_mode`), not in code paths.
