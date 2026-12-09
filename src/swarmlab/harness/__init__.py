@@ -18,6 +18,7 @@ from swarmlab.harness.trajectories import (
     TrajectoryStore,
     build_trajectory,
     compute_reward_scalar,
+    prompt_sha256,
 )
 
 __all__ = [
@@ -38,6 +39,7 @@ __all__ = [
     "build_trajectory",
     "compute_reward_scalar",
     "parse_proposal_json",
+    "prompt_sha256",
     "scrub_text",
     "scrub_trajectory",
 ]

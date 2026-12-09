@@ -6,6 +6,7 @@ from swarmlab.contracts.frontier import (
     compute_marginal_delta,
     is_strict_improvement,
     receipt_replay_key,
+    replay_frontier,
     verify_frontier_determinism,
 )
 from swarmlab.contracts.hashing import (
@@ -90,6 +91,7 @@ __all__ = [
     "is_strict_improvement",
     "receipt_id_matches_content",
     "receipt_replay_key",
+    "replay_frontier",
     "sha256_text",
     "trajectory_id_matches_content",
     "validate_lineage",

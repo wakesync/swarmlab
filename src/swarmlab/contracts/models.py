@@ -36,6 +36,9 @@ class Verdict(StrEnum):
     ERROR = "error"
     TIMEOUT = "timeout"
     REJECTED_HOSTILE = "rejected_hostile"
+    # Surface B/C anti-vacuity rejection: the verifier accepted, but the proof
+    # obligations do not bind to the spec or hostile mutants were admitted.
+    REJECTED_VACUOUS = "rejected_vacuous"
 
 
 class EvidenceLevel(IntEnum):
@@ -175,6 +178,7 @@ class TrajectoryRecord(BaseModel):
     problem_id: str = Field(min_length=1)
     base_sha: str = Field(min_length=7, max_length=64)
     prompt_sha256: str = Field(min_length=64, max_length=64)
+    receipt_id: str | None = Field(default=None, min_length=16, max_length=128)
     model: ModelInfo
     steps: tuple[ToolStep, ...] = Field(default_factory=tuple)
     patch_diff: str

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from datetime import UTC, datetime, timedelta, timezone
@@ -33,6 +34,7 @@ from swarmlab.contracts import (
     VerifierSpec,
     attempt_id_matches_content,
     canonical_json,
+    canonical_json_bytes,
     canonical_sha256,
     compute_attempt_id,
     compute_frontier,
@@ -49,6 +51,7 @@ from swarmlab.contracts import (
     verify_frontier_determinism,
 )
 from swarmlab.contracts import frontier as frontier_module
+from swarmlab.contracts.hashing import RECEIPT_ID_DOMAIN, RECEIPT_ID_EXCLUDED_FIELDS
 
 T0 = datetime(2026, 1, 1, tzinfo=UTC)
 BASE_SHA = "3439e485"
@@ -82,8 +85,8 @@ def _attempt(
     parent: str | None = None,
     patch: str = "",
 ) -> Attempt:
-    return Attempt(
-        attempt_id=compute_attempt_id(problem_id, parent, BASE_SHA, contributor, hypothesis, patch),
+    draft = Attempt(
+        attempt_id="0" * 64,
         problem_id=problem_id,
         parent_attempt_id=parent,
         base_sha=BASE_SHA,
@@ -93,6 +96,7 @@ def _attempt(
         patch_diff=patch,
         created_at=T0,
     )
+    return draft.model_copy(update={"attempt_id": compute_attempt_id(draft)})
 
 
 def _raw_attempt(attempt_id: str, parent: str | None, problem_id: str = "toy-problem") -> Attempt:
@@ -120,10 +124,8 @@ def _receipt(
     stdout = sha256_text(f"stdout:{nonce}:{seconds}")
     stderr = sha256_text("stderr")
     env = sha256_text("env")
-    return VerificationReceipt(
-        receipt_id=compute_receipt_id(
-            attempt.attempt_id, verdict, metric, stdout, stderr, env, BASE_SHA
-        ),
+    draft = VerificationReceipt(
+        receipt_id="0" * 64,
         attempt_id=attempt.attempt_id,
         problem_id=attempt.problem_id,
         verdict=verdict,
@@ -138,14 +140,13 @@ def _receipt(
         replayed_from_base_sha=BASE_SHA,
         verified_at=T0 + timedelta(seconds=seconds),
     )
+    return draft.model_copy(update={"receipt_id": compute_receipt_id(draft)})
 
 
 def _trajectory(attempt: Attempt, verdict: Verdict = Verdict.PASS) -> TrajectoryRecord:
     prompt_sha = sha256_text("prompt")
-    return TrajectoryRecord(
-        trajectory_id=compute_trajectory_id(
-            attempt.attempt_id, prompt_sha, attempt.patch_diff, verdict
-        ),
+    draft = TrajectoryRecord(
+        trajectory_id="0" * 64,
         attempt_id=attempt.attempt_id,
         problem_id=attempt.problem_id,
         base_sha=BASE_SHA,
@@ -157,6 +158,7 @@ def _trajectory(attempt: Attempt, verdict: Verdict = Verdict.PASS) -> Trajectory
         metric_value=1.0,
         recorded_at=T0,
     )
+    return draft.model_copy(update={"trajectory_id": compute_trajectory_id(draft)})
 
 
 # Hashing ---------------------------------------------------------------------
@@ -203,11 +205,11 @@ def test_negative_zero_hashes_like_positive_zero() -> None:
     assert canonical_json(-0.0) == canonical_json(0.0) == "0.0"
     assert canonical_json({"m": [-0.0]}) == '{"m":[0.0]}'
     attempt = _attempt("alice", "h1")
-    args = (sha256_text("o"), sha256_text("e"), sha256_text("env"), BASE_SHA)
-    assert compute_receipt_id(attempt.attempt_id, Verdict.PASS, -0.0, *args) == (
-        compute_receipt_id(attempt.attempt_id, Verdict.PASS, 0.0, *args)
-    )
     receipt = _receipt(attempt, Verdict.PASS, 0.0, 1)
+    negative = receipt.model_copy(update={"metric_value": -0.0, "metrics": {"m": -0.0}})
+    assert compute_receipt_id(negative) == compute_receipt_id(
+        receipt.model_copy(update={"metrics": {"m": 0.0}})
+    )
     assert receipt_id_matches_content(receipt.model_copy(update={"metric_value": -0.0}))
 
 
@@ -222,33 +224,96 @@ def test_sha256_text_known_vector() -> None:
 
 
 def test_ids_are_deterministic_and_field_sensitive() -> None:
-    base = compute_attempt_id("p", None, BASE_SHA, "alice", "h", "diff")
-    assert base == compute_attempt_id("p", None, BASE_SHA, "alice", "h", "diff")
-    assert base != compute_attempt_id("p", None, BASE_SHA, "bob", "h", "diff")
-    assert base != compute_attempt_id("p", "x" * 16, BASE_SHA, "alice", "h", "diff")
-    assert base != compute_attempt_id("p", None, BASE_SHA, "alice", "h", "diff2")
+    attempt = _attempt("alice", "h", patch="diff")
+    assert compute_attempt_id(attempt) == compute_attempt_id(_attempt("alice", "h", patch="diff"))
+    for update in (
+        {"contributor_id": "bob"},
+        {"parent_attempt_id": "x" * 16},
+        {"patch_diff": "diff2"},
+        {"hypothesis": "other"},
+        {"model": ModelInfo(family="other", model_name="m")},
+        {"changed_paths": ("a.py",)},
+        {"metadata": {"task_id": "t"}},
+    ):
+        assert compute_attempt_id(attempt.model_copy(update=update)) != compute_attempt_id(attempt)
+    # Each submission is a distinct event, so creation time is hashed too.
+    later = attempt.model_copy(update={"created_at": T0 + timedelta(days=1)})
+    assert compute_attempt_id(later) != compute_attempt_id(attempt)
 
-    rid = compute_receipt_id(base, Verdict.PASS, 1.0, "a" * 64, "b" * 64, "e" * 16, BASE_SHA)
-    assert rid == compute_receipt_id(base, "pass", 1.0, "a" * 64, "b" * 64, "e" * 16, BASE_SHA)
-    assert rid != compute_receipt_id(
-        base, Verdict.FAIL, 1.0, "a" * 64, "b" * 64, "e" * 16, BASE_SHA
-    )
-    assert rid != compute_receipt_id(
-        base, Verdict.PASS, 2.0, "a" * 64, "b" * 64, "e" * 16, BASE_SHA
-    )
+    trajectory = _trajectory(attempt)
+    for update in (
+        {"verdict": Verdict.FAIL},
+        {"steps": ()},
+        {"receipt_id": "r" * 64},
+        {"marginal_delta": 0.5},
+        {"reward_scalar": 1.5},
+        {"metric_value": 2.0},
+        {"scrubbed": False},
+    ):
+        changed = trajectory.model_copy(update=update)
+        assert compute_trajectory_id(changed) != trajectory.trajectory_id
+    later_t = trajectory.model_copy(update={"recorded_at": T0 + timedelta(days=1)})
+    assert compute_trajectory_id(later_t) == trajectory.trajectory_id
 
-    tid = compute_trajectory_id(base, "c" * 64, "diff", Verdict.PASS)
-    assert tid != compute_trajectory_id(base, "c" * 64, "diff", Verdict.FAIL)
-    assert len({base, rid, tid}) == 3
+    receipt = _receipt(attempt, Verdict.PASS, 1.0, 1)
+    assert len({attempt.attempt_id, receipt.receipt_id, trajectory.trajectory_id}) == 3
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"problem_id": "other-problem"},
+        {"verdict": Verdict.FAIL},
+        {"metric_value": 2.0},
+        {"metrics": {"m": 1.0}},
+        {"evidence_level": EvidenceLevel.VERIFIED_ORACLE},
+        {"sandbox_kind": SandboxKind.OPENSWARM_FIRECRACKER},
+        {"security_acceptance": True, "sandbox_kind": SandboxKind.OPENSWARM_FIRECRACKER},
+        {"allow_unsandboxed_reason": "trusted fixture"},
+        {"stdout_sha256": "f" * 64},
+        {"stderr_sha256": "f" * 64},
+        {"environment_digest": "f" * 64},
+        {"replayed_from_base_sha": "deadbeef"},
+        {"failure_reason": "forged"},
+    ],
+)
+def test_receipt_id_covers_every_evidence_field(update: dict[str, object]) -> None:
+    receipt = _receipt(_attempt("alice", "h"), Verdict.PASS, 1.0, 1)
+    tampered = receipt.model_copy(update=update)
+    assert compute_receipt_id(tampered) != receipt.receipt_id
+    assert not receipt_id_matches_content(tampered)
+
+
+def test_receipt_id_excludes_only_observational_metadata() -> None:
+    receipt = _receipt(_attempt("alice", "h"), Verdict.PASS, 1.0, 1)
+    replayed = receipt.model_copy(
+        update={"verified_at": T0 + timedelta(days=3), "duration_seconds": 99.0}
+    )
+    assert compute_receipt_id(replayed) == receipt.receipt_id
+    hashed = set(VerificationReceipt.model_fields) - RECEIPT_ID_EXCLUDED_FIELDS
+    assert {"receipt_id", "verified_at", "duration_seconds"} == RECEIPT_ID_EXCLUDED_FIELDS
+    assert {"security_acceptance", "sandbox_kind", "evidence_level", "metrics"} <= hashed
 
 
 def test_id_kinds_are_domain_separated() -> None:
-    attempt_id = compute_attempt_id("p", None, BASE_SHA, "c", "h", "d")
-    trajectory_id = compute_trajectory_id(attempt_id, "c" * 64, "d", Verdict.PASS)
-    receipt_id = compute_receipt_id(
-        attempt_id, Verdict.PASS, None, "c" * 64, "c" * 64, "c" * 16, BASE_SHA
+    attempt = _attempt("alice", "h")
+    content = attempt.model_dump(mode="python", exclude={"attempt_id"})
+    undomained = hashlib.sha256(canonical_json_bytes(content)).hexdigest()
+    assert attempt.attempt_id != undomained
+    assert (
+        attempt.attempt_id
+        == hashlib.sha256(
+            RECEIPT_ID_DOMAIN.replace("receipt", "attempt").encode()
+            + b"\0"
+            + canonical_json_bytes(content)
+        ).hexdigest()
     )
-    assert len({attempt_id, trajectory_id, receipt_id}) == 3
+    receipt = _receipt(attempt, Verdict.PASS, 1.0, 1)
+    rcontent = receipt.model_dump(mode="python", exclude=set(RECEIPT_ID_EXCLUDED_FIELDS))
+    assert (
+        receipt.receipt_id
+        == hashlib.sha256(b"swarmlab:receipt:v1\0" + canonical_json_bytes(rcontent)).hexdigest()
+    )
 
 
 def test_content_id_matchers() -> None:
@@ -308,8 +373,24 @@ def test_ledger_saves_are_idempotent(tmp_path: Path) -> None:
     assert [p.name for p in (tmp_path / "attempts").iterdir()] == [first.name]
 
 
-def test_ledger_rejects_conflicting_payload_under_existing_id(tmp_path: Path) -> None:
+def test_ledger_verifies_content_ids_by_default(tmp_path: Path) -> None:
     store = LedgerStore(tmp_path)
+    attempt = _attempt("alice", "h1")
+    store.save_attempt(attempt)
+    with pytest.raises(LedgerIntegrityError, match="content hash"):
+        store.save_attempt(attempt.model_copy(update={"hypothesis": "forged"}))
+    receipt = _receipt(attempt, Verdict.PASS, 1.0, 1)
+    with pytest.raises(LedgerIntegrityError, match="content hash"):
+        store.save_receipt(receipt.model_copy(update={"evidence_level": EvidenceLevel.UNTESTED}))
+    # Same content id, different observational timestamp: first record wins.
+    store.save_receipt(receipt)
+    with pytest.raises(LedgerIntegrityError, match="different payload"):
+        store.save_receipt(receipt.model_copy(update={"verified_at": T0 + timedelta(days=1)}))
+
+
+def test_ledger_rejects_conflicting_payload_under_existing_id(tmp_path: Path) -> None:
+    # Exercise the no-clobber layer directly, beneath content-id verification.
+    store = LedgerStore(tmp_path, verify_content_ids=False)
     attempt = _attempt("alice", "h1")
     path = store.save_attempt(attempt)
     original = path.read_bytes()
@@ -408,7 +489,7 @@ def test_ledger_verify_content_ids_rejects_tampered_records_on_load_and_list(
     _tamper(trajectory_path, "patch_diff", "tampered")
 
     # Without content verification the tampered records are canonical and pass.
-    lenient = LedgerStore(tmp_path)
+    lenient = LedgerStore(tmp_path, verify_content_ids=False)
     assert lenient.load_receipt(receipt.receipt_id).metric_value == 0.5
     assert len(lenient.list_attempts()) == 1
 

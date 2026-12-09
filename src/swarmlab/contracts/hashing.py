@@ -11,8 +11,13 @@ Every identifier in the ledger is the SHA-256 of a canonical JSON document:
 - negative zero (``-0.0``) normalized to ``0.0``, so metrics that compare
   equal also hash identically
 
-Each identifier payload carries a ``kind`` field for domain separation, so an
-attempt payload can never collide with a receipt or trajectory payload.
+Each identifier is ``sha256(domain || 0x00 || canonical_json(content))`` where
+``domain`` is ``swarmlab:attempt:v1``, ``swarmlab:receipt:v1``, or
+``swarmlab:trajectory:v1``, so an attempt payload can never collide with a
+receipt or trajectory payload. ``content`` is the full record minus its own
+identifier and observational metadata (see ``*_ID_EXCLUDED_FIELDS``). This is
+the single canonical definition used by the ledger, the Witness, and the
+harness.
 
 This module is pure: no subprocesses, no network I/O, no filesystem access.
 """
@@ -25,12 +30,19 @@ import math
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import Enum
+from typing import cast
 
 from pydantic import BaseModel
 
-from swarmlab.contracts.models import Verdict
+from swarmlab.contracts.models import Attempt, TrajectoryRecord, VerificationReceipt
 
 __all__ = [
+    "ATTEMPT_ID_DOMAIN",
+    "ATTEMPT_ID_EXCLUDED_FIELDS",
+    "RECEIPT_ID_DOMAIN",
+    "RECEIPT_ID_EXCLUDED_FIELDS",
+    "TRAJECTORY_ID_DOMAIN",
+    "TRAJECTORY_ID_EXCLUDED_FIELDS",
     "CanonicalizationError",
     "canonical_json",
     "canonical_json_bytes",
@@ -78,7 +90,7 @@ def normalize_for_hashing(obj: object) -> JsonValue:
         return normalize_for_hashing(obj.model_dump(mode="python"))
     if isinstance(obj, Mapping):
         out: dict[str, JsonValue] = {}
-        items: Mapping[object, object] = obj  # pyright: ignore[reportUnknownVariableType]
+        items = cast("Mapping[object, object]", obj)
         for key, value in items.items():
             if not isinstance(key, str):
                 raise CanonicalizationError(
@@ -87,7 +99,7 @@ def normalize_for_hashing(obj: object) -> JsonValue:
             out[key] = normalize_for_hashing(value)
         return out
     if isinstance(obj, list | tuple):
-        seq: list[object] | tuple[object, ...] = obj  # pyright: ignore[reportUnknownVariableType]
+        seq = cast("list[object] | tuple[object, ...]", obj)
         return [normalize_for_hashing(item) for item in seq]
     raise CanonicalizationError(f"unsupported type for canonical JSON: {type(obj).__name__}")
 
@@ -118,65 +130,60 @@ def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def compute_attempt_id(
-    problem_id: str,
-    parent_attempt_id: str | None,
-    base_sha: str,
-    contributor_id: str,
-    hypothesis: str,
-    patch_diff: str,
-) -> str:
-    """Content-addressed identifier for an :class:`Attempt`."""
-    return canonical_sha256(
-        {
-            "kind": "swarmlab.attempt.v1",
-            "problem_id": problem_id,
-            "parent_attempt_id": parent_attempt_id,
-            "base_sha": base_sha,
-            "contributor_id": contributor_id,
-            "hypothesis": hypothesis,
-            "patch_diff_sha256": sha256_text(patch_diff),
-        }
-    )
+ATTEMPT_ID_DOMAIN = "swarmlab:attempt:v1"
+RECEIPT_ID_DOMAIN = "swarmlab:receipt:v1"
+TRAJECTORY_ID_DOMAIN = "swarmlab:trajectory:v1"
+
+# Observational metadata excluded from each content identifier. Everything else
+# on the record (security, sandbox, execution, and training evidence) is hashed,
+# so a new field added to a model is covered by default and editing any hashed
+# field breaks the identifier.
+# ``Attempt.created_at`` is deliberately hashed: each submission is a distinct
+# event, so re-submitting an identical patch yields a new attempt (which earns
+# zero frontier credit) instead of colliding with the earlier record.
+ATTEMPT_ID_EXCLUDED_FIELDS: frozenset[str] = frozenset({"attempt_id"})
+RECEIPT_ID_EXCLUDED_FIELDS: frozenset[str] = frozenset(
+    {"receipt_id", "verified_at", "duration_seconds"}
+)
+TRAJECTORY_ID_EXCLUDED_FIELDS: frozenset[str] = frozenset({"trajectory_id", "recorded_at"})
 
 
-def compute_receipt_id(
-    attempt_id: str,
-    verdict: Verdict | str,
-    metric_value: float | None,
-    stdout_sha256: str,
-    stderr_sha256: str,
-    environment_digest: str,
-    replayed_from_base_sha: str,
-) -> str:
-    """Content-addressed identifier for a :class:`VerificationReceipt`."""
-    return canonical_sha256(
-        {
-            "kind": "swarmlab.receipt.v1",
-            "attempt_id": attempt_id,
-            "verdict": Verdict(verdict).value,
-            "metric_value": metric_value,
-            "stdout_sha256": stdout_sha256,
-            "stderr_sha256": stderr_sha256,
-            "environment_digest": environment_digest,
-            "replayed_from_base_sha": replayed_from_base_sha,
-        }
-    )
+def _content_id(domain: str, record: BaseModel, excluded: frozenset[str]) -> str:
+    content = record.model_dump(mode="python", exclude=set(excluded))
+    return hashlib.sha256(
+        domain.encode("utf-8") + b"\0" + canonical_json_bytes(content)
+    ).hexdigest()
 
 
-def compute_trajectory_id(
-    attempt_id: str,
-    prompt_sha256: str,
-    patch_diff: str,
-    verdict: Verdict | str,
-) -> str:
-    """Content-addressed identifier for a :class:`TrajectoryRecord`."""
-    return canonical_sha256(
-        {
-            "kind": "swarmlab.trajectory.v1",
-            "attempt_id": attempt_id,
-            "prompt_sha256": prompt_sha256,
-            "patch_diff_sha256": sha256_text(patch_diff),
-            "verdict": Verdict(verdict).value,
-        }
-    )
+def compute_attempt_id(attempt: Attempt) -> str:
+    """Content-addressed identifier for an :class:`Attempt`.
+
+    Hashes every field except ``attempt_id`` itself (including ``model``,
+    ``changed_paths``, ``metadata``, and ``created_at``) under the
+    ``swarmlab:attempt:v1`` domain.
+    """
+    return _content_id(ATTEMPT_ID_DOMAIN, attempt, ATTEMPT_ID_EXCLUDED_FIELDS)
+
+
+def compute_receipt_id(receipt: VerificationReceipt) -> str:
+    """Content-addressed identifier for a :class:`VerificationReceipt`.
+
+    Hashes every security, sandbox, and execution evidence field (verdict,
+    metrics, ``evidence_level``, ``sandbox_kind``, ``security_acceptance``,
+    ``allow_unsandboxed_reason``, output digests, ``environment_digest``,
+    ``replayed_from_base_sha``, ``failure_reason``, and the attempt/problem
+    binding) under the ``swarmlab:receipt:v1`` domain. Only the observational
+    metadata ``receipt_id``, ``verified_at``, and ``duration_seconds`` are
+    excluded, so replaying the same attempt yields the same identifier.
+    """
+    return _content_id(RECEIPT_ID_DOMAIN, receipt, RECEIPT_ID_EXCLUDED_FIELDS)
+
+
+def compute_trajectory_id(trajectory: TrajectoryRecord) -> str:
+    """Content-addressed identifier for a :class:`TrajectoryRecord`.
+
+    Hashes every field except ``trajectory_id`` and the observational
+    ``recorded_at`` timestamp (including steps, metric, marginal delta, reward,
+    and the scrubbed flag) under the ``swarmlab:trajectory:v1`` domain.
+    """
+    return _content_id(TRAJECTORY_ID_DOMAIN, trajectory, TRAJECTORY_ID_EXCLUDED_FIELDS)

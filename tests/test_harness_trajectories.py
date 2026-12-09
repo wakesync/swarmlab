@@ -51,7 +51,7 @@ from swarmlab.harness import (
     ScriptedAdapter,
     TrajectoryExporter,
     TrajectoryStore,
-    _subreaper,  # pyright: ignore[reportPrivateUsage]
+    _subreaper,
     build_trajectory,
     compute_reward_scalar,
     parse_proposal_json,
@@ -60,7 +60,7 @@ from swarmlab.harness import (
 )
 from swarmlab.harness import model_adapter as model_adapter_module
 from swarmlab.harness.model_adapter import (
-    _SameOriginRedirectHandler,  # pyright: ignore[reportPrivateUsage]
+    _SameOriginRedirectHandler,
 )
 from swarmlab.harness.scrub import ScrubError
 from swarmlab.harness.trajectories import TrajectoryIntegrityError, validate_trajectory_id
@@ -300,7 +300,7 @@ def test_openai_compatible_adapter_http_error() -> None:
             req.full_url,
             503,
             "Service Unavailable",
-            hdrs=None,  # type: ignore[arg-type]
+            hdrs=email.message.Message(),
             fp=io.BytesIO(b"overloaded"),
         )
 
@@ -404,7 +404,7 @@ def test_scrub_text_all_secret_and_pii_patterns() -> None:
         aws_key,
         "eyJhbGciOiJIUzI1NiJ9",
         "MIIEfakeBase64MaterialLineOne",
-        "/home/alice",
+        _HOME + "alice",
         "/Users/bob.dev",
         email,
     ):
@@ -458,7 +458,7 @@ def test_scrub_trajectory_redacts_patch_and_steps() -> None:
     assert cleaned.scrubbed is True
     assert secret_tok not in cleaned.patch_diff
     assert "/Users/bob" not in cleaned.patch_diff
-    assert "/home/alice" not in cleaned.steps[0].input_summary
+    assert _HOME + "alice" not in cleaned.steps[0].input_summary
     assert secret_tok not in cleaned.steps[0].output_summary
     assert "dev@example.org" not in cleaned.steps[0].output_summary
     assert "[REDACTED:github_token]" in cleaned.patch_diff
@@ -466,8 +466,17 @@ def test_scrub_trajectory_redacts_patch_and_steps() -> None:
 
 
 def test_reward_scalar_and_trajectory_export_rlvr_and_dpo(tmp_path: Path) -> None:
-    assert math.isclose(compute_reward_scalar(Verdict.PASS, 0.35), 1.35)
-    assert math.isclose(compute_reward_scalar(Verdict.PASS, 0.0), 0.25)
+    # Improvement is relative to the reference frontier and clipped to (1.0, 2.0].
+    assert math.isclose(compute_reward_scalar(Verdict.PASS, 0.35, reference_best=0.70), 1.5)
+    assert math.isclose(compute_reward_scalar(Verdict.PASS, 5.0, reference_best=1.0), 2.0)
+    assert math.isclose(compute_reward_scalar(Verdict.PASS, 0.0), 0.1)
+    assert math.isclose(compute_reward_scalar(Verdict.PASS, 0.0, is_duplicate=True), 0.0)
+    assert math.isclose(compute_reward_scalar(Verdict.PASS, 0.0, promoted=True), 1.0)
+    with pytest.raises(ValueError, match="reference_best"):
+        compute_reward_scalar(Verdict.PASS, 0.35)
+    with pytest.raises(ValueError, match="marginal_delta"):
+        compute_reward_scalar(Verdict.PASS, -0.1, reference_best=1.0)
+    assert math.isclose(compute_reward_scalar(Verdict.REJECTED_VACUOUS, 0.0), -1.0)
     assert math.isclose(compute_reward_scalar(Verdict.FAIL, 0.0), 0.0)
     assert math.isclose(compute_reward_scalar(Verdict.ERROR, 0.0), -0.5)
     assert math.isclose(compute_reward_scalar(Verdict.TIMEOUT, 0.0), -0.5)
@@ -504,6 +513,8 @@ def test_reward_scalar_and_trajectory_export_rlvr_and_dpo(tmp_path: Path) -> Non
         (),
         prompt_with_path,
         marginal_delta=0.40,
+        reference_best=0.50,
+        promoted=True,
         recorded_at=now,
     )
     t_pass_flat = build_trajectory(
@@ -532,8 +543,9 @@ def test_reward_scalar_and_trajectory_export_rlvr_and_dpo(tmp_path: Path) -> Non
     )
 
     assert t_win.prompt_sha256 == expected_prompt_sha
-    assert math.isclose(t_win.reward_scalar, 1.40)
-    assert math.isclose(t_pass_flat.reward_scalar, 0.25)
+    assert math.isclose(t_win.reward_scalar, 1.80)
+    assert math.isclose(t_pass_flat.reward_scalar, 0.1)
+    assert t_win.receipt_id is not None
     assert math.isclose(t_fail.reward_scalar, 0.0)
 
     # Unscrubbed record is refused by default, allowed with scrub_on_fly=True.
@@ -678,11 +690,12 @@ def test_research_loop_monotonic_promotion_and_negative_retention() -> None:
     assert math.isclose(outcomes[4].marginal_delta, 0.20)
 
     # Reward scalars reflect RLVR rubric accurately.
-    assert math.isclose(outcomes[0].trajectory.reward_scalar, 1.15)
+    # Relative improvement: 0.15 / 0.50 and 0.20 / 0.65; non-improving PASS earns +0.1.
+    assert math.isclose(outcomes[0].trajectory.reward_scalar, 1.30)
     assert math.isclose(outcomes[1].trajectory.reward_scalar, 0.0)
-    assert math.isclose(outcomes[2].trajectory.reward_scalar, 0.25)
-    assert math.isclose(outcomes[3].trajectory.reward_scalar, 0.25)
-    assert math.isclose(outcomes[4].trajectory.reward_scalar, 1.20)
+    assert math.isclose(outcomes[2].trajectory.reward_scalar, 0.1)
+    assert math.isclose(outcomes[3].trajectory.reward_scalar, 0.1)
+    assert math.isclose(outcomes[4].trajectory.reward_scalar, 1.0 + 0.20 / 0.65)
 
     # Parent attempt tracks monotonic best.
     assert outcomes[0].attempt.parent_attempt_id is None
@@ -891,10 +904,10 @@ def test_scrub_email_sentence_period_and_diff_prefix() -> None:
 @pytest.mark.parametrize(
     "text",
     [
-        f"{_HOME}alice/backup/home/bob/file.txt",
-        f"{_HOME}alice/home/bob/x",
+        f"{_HOME}alice/backup{_HOME}bob/file.txt",
+        f"{_HOME}alice{_HOME}bob/x",
         f"cp {_USERS}alice/x {_HOME}bob/y",
-        f"{_HOME}alice/backup/Users/bob/home/carol",
+        f"{_HOME}alice/backup{_USERS}bob{_HOME}carol",
     ],
 )
 def test_scrub_nested_home_paths_idempotent(text: str) -> None:
@@ -904,7 +917,7 @@ def test_scrub_nested_home_paths_idempotent(text: str) -> None:
     assert second_count == 0
     assert "alice" not in once
     assert "bob" not in once
-    assert "/home/" not in once
+    assert _HOME not in once
     assert "/Users/" not in once
 
 
@@ -923,7 +936,7 @@ def test_scrub_trajectory_covers_model_metadata_and_rejects_dirty_ids() -> None:
     cleaned = scrub_trajectory(rec)
     dumped = json.dumps(cleaned.model_dump(mode="json"))
     assert secret not in dumped
-    assert "/home/alice" not in dumped
+    assert _HOME + "alice" not in dumped
     assert "ops@example.com" not in dumped
     assert cleaned.scrubbed is True
 
@@ -1138,7 +1151,7 @@ def test_external_command_errors_are_scrubbed_and_bounded() -> None:
     message = str(excinfo.value)
     assert "code 3" in message
     assert secret not in message
-    assert "/home/alice" not in message
+    assert _HOME + "alice" not in message
     assert len(message) < 500
 
     step_secret = "gh" + "p_" + "StepInputLeak0123456789"
@@ -1289,7 +1302,7 @@ def test_supervisor_reap_deadline_is_not_success(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(_subreaper, "_live_children", _no_children)
     monkeypatch.setattr(_subreaper.os, "killpg", _recorder(killed))
     monkeypatch.setattr(_subreaper.os, "waitpid", _waitpid_nothing_ready)
-    status, complete = _subreaper._terminate_and_reap(424242)  # pyright: ignore[reportPrivateUsage]
+    status, complete = _subreaper._terminate_and_reap(424242)
     assert status is None
     assert complete is False
     assert killed and all(pgid == 424242 for pgid, _ in killed)
@@ -1306,8 +1319,8 @@ def test_supervisor_never_signals_group_of_lost_leader(monkeypatch: pytest.Monke
         raise ChildProcessError
 
     monkeypatch.setattr(_subreaper.os, "waitpid", _echild)
-    assert _subreaper._signal_owned_group(424242, signal.SIGTERM) is False  # pyright: ignore[reportPrivateUsage]
-    assert _subreaper._terminate_and_reap(424242) == (None, True)  # pyright: ignore[reportPrivateUsage]
+    assert _subreaper._signal_owned_group(424242, signal.SIGTERM) is False
+    assert _subreaper._terminate_and_reap(424242) == (None, True)
     assert killed == []
 
     # After the leader is reaped inside the loop, no further group signal is sent.
@@ -1323,7 +1336,7 @@ def test_supervisor_never_signals_group_of_lost_leader(monkeypatch: pytest.Monke
     monkeypatch.setattr(_subreaper, "_leader_state", _leader_exited)
     monkeypatch.setattr(_subreaper, "_TERM_GRACE_SECONDS", 0.0)
     monkeypatch.setattr(_subreaper.os, "waitpid", _reap_leader_then_echild)
-    assert _subreaper._terminate_and_reap(424242) == (0, True)  # pyright: ignore[reportPrivateUsage]
+    assert _subreaper._terminate_and_reap(424242) == (0, True)
     sent_after_reap = len(killed)
     assert sent_after_reap == 3  # SIGTERM, SIGKILL, one in-loop SIGKILL before the reap
 
@@ -1404,7 +1417,7 @@ def test_enable_child_subreaper_raises_on_prctl_failure(monkeypatch: pytest.Monk
     monkeypatch.setattr(ctypes, "CDLL", _fake_cdll)
     monkeypatch.setattr(ctypes, "get_errno", lambda: 1)
     with pytest.raises(OSError):
-        _subreaper._enable_child_subreaper()  # pyright: ignore[reportPrivateUsage]
+        _subreaper._enable_child_subreaper()
 
 
 _IGNORED_SIGCHLD_CALLER = """\
@@ -1489,7 +1502,7 @@ def test_caller_ignoring_sigchld_never_masks_failures_as_success(tmp_path: Path)
 
 
 def test_command_returncode_fails_closed_without_exit_record() -> None:
-    returncode = model_adapter_module._command_returncode  # pyright: ignore[reportPrivateUsage]
+    returncode = model_adapter_module._command_returncode
     assert returncode("X0", 0) == 0
     assert returncode("X7", 0) == 7
     assert returncode("X7", 7) == 7

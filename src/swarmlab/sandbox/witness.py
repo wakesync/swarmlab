@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
+from swarmlab.contracts.hashing import compute_receipt_id
 from swarmlab.contracts.models import (
     Attempt,
     EvidenceLevel,
@@ -25,17 +26,11 @@ def _sha(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def _identity(receipt: VerificationReceipt) -> str:
-    # receipt_id is an unkeyed deterministic content hash, not a signature.
-    # Replay identity excludes observational wall time, not execution evidence.
-    fields = receipt.model_dump(
-        mode="json", exclude={"receipt_id", "verified_at", "duration_seconds"}
-    )
-    return _sha(json.dumps(fields, sort_keys=True, separators=(",", ":"), allow_nan=False))
-
-
 def verify_receipt_integrity(receipt: VerificationReceipt) -> bool:
-    return receipt.receipt_id == _identity(receipt)
+    # receipt_id is an unkeyed deterministic content hash, not a signature. The
+    # one canonical definition lives in Layer 0 so the Witness and
+    # LedgerStore(verify_content_ids=True) always agree.
+    return receipt.receipt_id == compute_receipt_id(receipt)
 
 
 def _metrics(stdout: str) -> dict[str, float]:
@@ -187,7 +182,7 @@ def verify_attempt(
         verified_at=datetime.now(UTC),
         failure_reason=failure,
     )
-    return receipt.model_copy(update={"receipt_id": _identity(receipt)})
+    return receipt.model_copy(update={"receipt_id": compute_receipt_id(receipt)})
 
 
 class Witness:

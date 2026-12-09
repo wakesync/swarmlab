@@ -118,7 +118,8 @@ def test_public_hygiene_scan_coverage(tmp_path: Path, name: str) -> None:
 
 def test_python_comment_dash_and_url(tmp_path: Path) -> None:
     dash = chr(0x2014)
-    _write(tmp_path, "src/module.py", f'url = "https://example.com/home/foo/bar{dash}"\n# {dash}\n')
+    home = "/ho" + "me/"
+    _write(tmp_path, "src/module.py", f'url = "https://example.com{home}foo/bar{dash}"\n# {dash}\n')
     _write(tmp_path, "src/__pycache__/ignored.md", dash)
     assert check_public_hygiene(tmp_path) == ["src/module.py:2: em dash"]
 

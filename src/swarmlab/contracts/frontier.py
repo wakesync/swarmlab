@@ -11,8 +11,8 @@ Replay rules:
 2. Identical duplicate records are collapsed. Two different records that share
    an ``attempt_id`` or ``receipt_id`` raise :class:`LedgerIntegrityError`.
 3. Only ``Verdict.PASS`` receipts with a finite ``metric_value`` can move the
-   frontier. ``FAIL``, ``ERROR``, ``TIMEOUT``, and ``REJECTED_HOSTILE`` earn
-   ``0.0``.
+   frontier. ``FAIL``, ``ERROR``, ``TIMEOUT``, ``REJECTED_HOSTILE``, and
+   ``REJECTED_VACUOUS`` earn ``0.0``.
 4. Only the earliest PASS receipt per ``attempt_id`` counts, ordered by
    ``(verified_at in UTC, receipt_id)``. Replaying an attempt through the
    verifier again can never earn credit twice.
@@ -69,7 +69,9 @@ endpoint difference ``1.0 + 2*h`` are representable, but alice's subtotal
 ``1.0``) instead of ``1.0000000000000002``. In general IEEE-754 arithmetic,
 conservation holds within the rounding bound above.
 
-This module is pure: no subprocesses, no network I/O, no filesystem access.
+Every function except :func:`replay_frontier` is pure: no subprocesses, no
+network I/O, no filesystem access. :func:`replay_frontier` reads records only
+through a :class:`~swarmlab.contracts.ledger.LedgerStore`.
 """
 
 from __future__ import annotations
@@ -80,7 +82,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-from swarmlab.contracts.ledger import LedgerIntegrityError
+from swarmlab.contracts.ledger import LedgerIntegrityError, LedgerStore
 from swarmlab.contracts.models import (
     Attempt,
     ContributorCredit,
@@ -98,6 +100,7 @@ __all__ = [
     "compute_marginal_delta",
     "is_strict_improvement",
     "receipt_replay_key",
+    "replay_frontier",
     "verify_frontier_determinism",
 ]
 
@@ -322,3 +325,27 @@ def verify_frontier_determinism(
                 f"{problem.problem_id!r}"
             )
     return reference
+
+
+def replay_frontier(
+    store: LedgerStore,
+    problem_id: str,
+    *,
+    permutations: int = 8,
+    seed: int = 0,
+) -> FrontierSnapshot:
+    """Rebuild a problem's frontier from durable ledger records alone.
+
+    Loads the problem, its attempts, and its receipts from ``store`` (which
+    verifies canonical form and, by default, content identifiers on read),
+    validates ``parent_attempt_id`` lineage, then replays the receipts with
+    :func:`verify_frontier_determinism`. Any integrity, lineage, or
+    order-dependence failure raises instead of returning a snapshot.
+    """
+    problem = store.load_problem(problem_id)
+    attempts = store.list_attempts(problem_id)
+    receipts = store.list_receipts(problem_id=problem_id)
+    store.validate_lineage(problem_id)
+    return verify_frontier_determinism(
+        problem, attempts, receipts, permutations=permutations, seed=seed
+    )

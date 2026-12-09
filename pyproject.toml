@@ -57,6 +57,12 @@ typeCheckingMode = "strict"
 include = ["src", "tests", "scripts"]
 exclude = [".venv", ".build", ".runs"]
 reportMissingTypeStubs = false
+executionEnvironments = [
+    # Tests exercise private helpers directly; keep strict everywhere else.
+    { root = "tests", reportPrivateUsage = false },
+    { root = "src" },
+    { root = "scripts" },
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
