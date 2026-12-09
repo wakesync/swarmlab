@@ -5,11 +5,13 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import re
 import secrets
 import socket
+import ssl
 import threading
 import time
 import urllib.error
@@ -76,6 +78,91 @@ class _UpstreamDeadlineError(TimeoutError):
 
 class _UpstreamBodyTooLargeError(ValueError):
     """Raised when an upstream response body exceeds max_response_body_bytes."""
+
+
+class _HeaderDeadlineWatchdog:
+    """Shut down the upstream socket if response headers have not arrived by the deadline.
+
+    ``opener.open(timeout=...)`` only bounds each individual ``recv``; an upstream that
+    trickles header lines could otherwise hold the request open past the slot wall clock.
+    """
+
+    def __init__(self, hard_deadline: float) -> None:
+        self._lock = threading.Lock()
+        self._sock: socket.socket | None = None
+        self._fired = False
+        self._timer = threading.Timer(max(0.0, hard_deadline - time.monotonic()), self._fire)
+        self._timer.daemon = True
+
+    @property
+    def fired(self) -> bool:
+        with self._lock:
+            return self._fired
+
+    def start(self) -> None:
+        self._timer.start()
+
+    def attach(self, sock: socket.socket | None) -> None:
+        if sock is None:
+            return
+        with self._lock:
+            if self._fired:
+                _shutdown_quietly(sock)
+                return
+            self._sock = sock
+
+    def disarm(self) -> None:
+        self._timer.cancel()
+        with self._lock:
+            self._sock = None
+
+    def _fire(self) -> None:
+        with self._lock:
+            self._fired = True
+            sock = self._sock
+            self._sock = None
+        if sock is not None:
+            _shutdown_quietly(sock)
+
+
+def _shutdown_quietly(sock: socket.socket) -> None:
+    with contextlib.suppress(OSError):
+        sock.shutdown(socket.SHUT_RDWR)
+
+
+_WATCHDOG_LOCAL = threading.local()
+
+
+def _attach_current_watchdog(sock: socket.socket | None) -> None:
+    watchdog = getattr(_WATCHDOG_LOCAL, "watchdog", None)
+    if isinstance(watchdog, _HeaderDeadlineWatchdog):
+        watchdog.attach(sock)
+
+
+class _DeadlineHTTPConnection(http.client.HTTPConnection):
+    def connect(self) -> None:
+        super().connect()
+        _attach_current_watchdog(self.sock)
+
+
+class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self) -> None:
+        super().connect()
+        _attach_current_watchdog(self.sock)
+
+
+class _DeadlineHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> HTTPResponse:
+        return self.do_open(_DeadlineHTTPConnection, req)
+
+
+class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self) -> None:
+        self._ssl_context = ssl.create_default_context()
+        super().__init__(context=self._ssl_context)
+
+    def https_open(self, req: urllib.request.Request) -> HTTPResponse:
+        return self.do_open(_DeadlineHTTPSConnection, req, context=self._ssl_context)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -162,6 +249,7 @@ class _SlotBudgetState:
     started_monotonic: float
     deadline_seconds: float
     token_budget: int
+    epoch: int
     tokens_used: int = 0
     tokens_reserved: int = 0
 
@@ -403,12 +491,13 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
         requested_deadline = self._parse_float_header("X-SwarmLab-Deadline-Seconds")
         requested_budget = self._parse_int_header("X-SwarmLab-Token-Budget")
 
-        remaining_seconds, reserved_tokens, prompt_est, budget_error = gateway.reserve_slot_budget(
+        reservation = gateway.reserve_slot_budget(
             slot_id=slot_id,
             body=body,
             requested_deadline=requested_deadline,
             requested_budget=requested_budget,
         )
+        remaining_seconds, reserved_tokens, prompt_est, budget_error, budget_epoch = reservation
         if budget_error is not None:
             status_code = 504 if budget_error == "attempt_deadline_exceeded" else 429
             gateway.record_telemetry(
@@ -451,6 +540,7 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
                 slot_id=slot_id,
                 reserved_tokens=reserved_tokens,
                 actual_tokens=charged_tokens,
+                epoch=budget_epoch,
             )
             settled = True
         finally:
@@ -459,6 +549,7 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
                     slot_id=slot_id,
                     reserved_tokens=reserved_tokens,
                     actual_tokens=prompt_est,
+                    epoch=budget_epoch,
                 )
 
         latency_ms = (time.monotonic() - start) * 1000.0
@@ -530,11 +621,14 @@ class InferenceGatewayServer:
         self._opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
             _NoRedirectHandler(),
+            _DeadlineHTTPHandler(),
+            _DeadlineHTTPSHandler(),
         )
 
         self._lock = threading.RLock()
         self._slot_tokens: dict[str, str] = {}
         self._slots: dict[str, _SlotBudgetState] = {}
+        self._budget_epoch = 0
         self._events: deque[GatewayTelemetryEvent] = deque(maxlen=config.max_telemetry_events)
         self._active_requests = 0
         self._total_requests = 0
@@ -579,13 +673,37 @@ class InferenceGatewayServer:
             secret_token = token.strip()
             if not secret_token or secret_token != token:
                 raise ValueError("slot token cannot be empty or have outer whitespace")
+        secret_bytes = secret_token.encode("utf-8")
         with self._lock:
+            for other_slot, other_token in self._slot_tokens.items():
+                if other_slot != slot_id and hmac.compare_digest(
+                    other_token.encode("utf-8"), secret_bytes
+                ):
+                    # A shared value would let auth misattribute one slot's traffic to another.
+                    raise ValueError("slot token value is already registered to another slot")
             if slot_id not in self._slot_tokens and (
                 len(self._slot_tokens) >= self.config.max_tracked_slots
             ):
                 raise ValueError("max_tracked_slots limit reached")
             self._slot_tokens[slot_id] = secret_token
         return secret_token
+
+    def reset_slot_budget(self, slot_id: str) -> None:
+        """Host-only: re-arm one slot's wall clock and token counters for a new attempt.
+
+        Call this from the host when a Firecracker slot starts a new attempt. It is not
+        reachable from the guest HTTP surface. Requests still in flight from the previous
+        attempt settle against the retired budget, never against the fresh one.
+        """
+        if not _SLOT_SUFFIX_RE.fullmatch(slot_id):
+            raise ValueError(f"invalid slot_id: {slot_id!r}")
+        with self._lock:
+            self._slots.pop(slot_id, None)
+
+    def reset_all_slot_budgets(self) -> None:
+        """Host-only: re-arm every slot's wall clock and token counters."""
+        with self._lock:
+            self._slots.clear()
 
     def slot_token(self, slot_id: str) -> str:
         """Return the registered secret bearer token for a configured slot."""
@@ -692,8 +810,11 @@ class InferenceGatewayServer:
         body: bytes,
         requested_deadline: float | None,
         requested_budget: int | None,
-    ) -> tuple[float, int, int, str | None]:
-        """Atomically verify deadline and reserve token budget for an authenticated slot."""
+    ) -> tuple[float, int, int, str | None, int]:
+        """Atomically verify deadline and reserve token budget for an authenticated slot.
+
+        Returns ``(remaining_seconds, reserved_tokens, prompt_estimate, error, epoch)``.
+        """
         now = time.monotonic()
         prompt_est = max(1, (len(body) + 3) // 4)
         explicit_cap = _extract_requested_max_tokens(body)
@@ -702,7 +823,7 @@ class InferenceGatewayServer:
             state = self._slots.get(slot_id)
             if state is None:
                 if len(self._slots) >= self.config.max_tracked_slots:
-                    return 0.0, 0, prompt_est, "token_budget_exceeded"
+                    return 0.0, 0, prompt_est, "token_budget_exceeded", -1
                 deadline = min(
                     requested_deadline or self.config.default_deadline_seconds,
                     self.config.max_deadline_seconds,
@@ -712,31 +833,33 @@ class InferenceGatewayServer:
                     if requested_budget is not None
                     else self.config.default_token_budget
                 )
+                self._budget_epoch += 1
                 state = _SlotBudgetState(
                     started_monotonic=now,
                     deadline_seconds=deadline,
                     token_budget=budget,
+                    epoch=self._budget_epoch,
                 )
                 self._slots[slot_id] = state
 
             elapsed = now - state.started_monotonic
             remaining = state.deadline_seconds - elapsed
             if remaining <= 0.0:
-                return 0.0, 0, prompt_est, "attempt_deadline_exceeded"
+                return 0.0, 0, prompt_est, "attempt_deadline_exceeded", state.epoch
 
             available = state.token_budget - (state.tokens_used + state.tokens_reserved)
             if available <= 0 or prompt_est > available:
-                return remaining, 0, prompt_est, "token_budget_exceeded"
+                return remaining, 0, prompt_est, "token_budget_exceeded", state.epoch
 
             if explicit_cap is not None:
                 reserve = prompt_est + explicit_cap
                 if reserve > available:
-                    return remaining, 0, prompt_est, "token_budget_exceeded"
+                    return remaining, 0, prompt_est, "token_budget_exceeded", state.epoch
             else:
                 reserve = min(available, max(prompt_est, self.config.default_request_token_reserve))
 
             state.tokens_reserved += reserve
-            return remaining, reserve, prompt_est, None
+            return remaining, reserve, prompt_est, None, state.epoch
 
     def settle_slot_budget(
         self,
@@ -744,11 +867,16 @@ class InferenceGatewayServer:
         slot_id: str,
         reserved_tokens: int,
         actual_tokens: int,
+        epoch: int | None = None,
     ) -> None:
-        """Release reserved tokens and charge settled tokens for an authenticated slot."""
+        """Release reserved tokens and charge settled tokens for an authenticated slot.
+
+        When ``epoch`` is given and the slot was reset after the reservation, the
+        settlement is dropped so a previous attempt cannot charge the fresh budget.
+        """
         with self._lock:
             state = self._slots.get(slot_id)
-            if state is not None:
+            if state is not None and (epoch is None or state.epoch == epoch):
                 state.tokens_reserved = max(0, state.tokens_reserved - max(0, reserved_tokens))
                 state.tokens_used += max(0, actual_tokens)
 
@@ -789,12 +917,25 @@ class InferenceGatewayServer:
             method=method,
         )
 
-        hard_deadline = time.monotonic() + max(0.01, timeout_seconds)
+        effective_timeout = max(0.01, min(self.config.upstream_timeout_seconds, timeout_seconds))
+        hard_deadline = time.monotonic() + effective_timeout
+        watchdog = _HeaderDeadlineWatchdog(hard_deadline)
         with self._lock:
             self._active_requests += 1
 
         try:
-            with self._opener.open(req, timeout=max(0.01, timeout_seconds)) as raw_resp:
+            _WATCHDOG_LOCAL.watchdog = watchdog
+            watchdog.start()
+            try:
+                opened = self._opener.open(req, timeout=effective_timeout)
+            finally:
+                watchdog.disarm()
+                _WATCHDOG_LOCAL.watchdog = None
+            if watchdog.fired:
+                with contextlib.suppress(OSError):
+                    opened.close()
+                raise _UpstreamDeadlineError("upstream response headers exceeded deadline")
+            with opened as raw_resp:
                 resp = cast(HTTPResponse, raw_resp)
                 raw_body = _read_bounded_with_deadline(
                     resp,
@@ -863,6 +1004,15 @@ class InferenceGatewayServer:
                 payload = json.dumps({"error": "upstream_timeout"}).encode("utf-8")
                 return 504, {"Content-Type": "application/json"}, payload, "upstream_timeout"
             reason = self.scrub_secret(type(exc.reason).__name__ if exc.reason else "url_error")
+            payload = json.dumps({"error": "upstream_unreachable", "detail": reason}).encode(
+                "utf-8"
+            )
+            return 502, {"Content-Type": "application/json"}, payload, f"upstream_error:{reason}"
+        except (OSError, http.client.HTTPException) as exc:
+            if watchdog.fired or time.monotonic() >= hard_deadline:
+                payload = json.dumps({"error": "upstream_timeout"}).encode("utf-8")
+                return 504, {"Content-Type": "application/json"}, payload, "upstream_timeout"
+            reason = self.scrub_secret(type(exc).__name__)
             payload = json.dumps({"error": "upstream_unreachable", "detail": reason}).encode(
                 "utf-8"
             )

@@ -266,6 +266,10 @@ class _CoordinatorRequestHandler(BaseHTTPRequestHandler):
         if not ok:
             self._send_json(401, {"error": "unauthorized"})
             return
+        if bound_node_id is None and coordinator.node_tokens_enforced:
+            # Per-node tokens are configured: the shared token may not speak for any node.
+            self._send_json(403, {"error": "shared_token_cannot_impersonate_node"})
+            return
 
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -370,6 +374,11 @@ class ClusterCoordinatorServer:
 
     Note: ``GET /api/state`` and ``GET /api/events`` are intended for loopback or
     private-mesh access; terminate authentication externally if exposed further.
+
+    Token scoping: when ``node_tokens`` is non-empty, every node write
+    (``POST /api/heartbeat``) must present that node's own token. The shared
+    ``auth_token`` is then an operator/admin credential only and is refused with
+    ``403`` on node writes, so it can never impersonate a roster node.
     """
 
     def __init__(
@@ -391,7 +400,11 @@ class ClusterCoordinatorServer:
                 stripped_tok = token.strip()
                 if not node_id.strip() or not stripped_tok:
                     raise ValueError("node_tokens entries must be non-empty")
+                if stripped_tok in cleaned_node_tokens.values():
+                    raise ValueError("node_tokens values must be unique across node_ids")
                 cleaned_node_tokens[node_id] = stripped_tok
+        if cleaned_token and cleaned_token in cleaned_node_tokens.values():
+            raise ValueError("shared auth_token must differ from every per-node token")
         if not cleaned_token and not cleaned_node_tokens:
             raise ValueError("cluster auth_token or non-empty node_tokens is required")
         if client_socket_timeout_seconds <= 0.0:
@@ -427,6 +440,11 @@ class ClusterCoordinatorServer:
     @property
     def url(self) -> str:
         return f"http://{self.roster.coordinator_bind_host}:{self.server_port}"
+
+    @property
+    def node_tokens_enforced(self) -> bool:
+        """True when node writes require a per-node token instead of the shared token."""
+        return bool(self._node_tokens)
 
     def authenticate_heartbeat(
         self,

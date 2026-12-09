@@ -114,6 +114,7 @@ class InferenceGatewayConfig(BaseModel):
     max_request_body_bytes: int = Field(default=4 * 1024 * 1024, ge=1024)
     max_response_body_bytes: int = Field(default=16 * 1024 * 1024, ge=1024)
     client_socket_timeout_seconds: float = Field(default=15.0, gt=0.0)
+    upstream_timeout_seconds: float = Field(default=300.0, gt=0.0)
     max_tracked_slots: int = Field(default=1024, ge=1)
     allowed_path_prefixes: tuple[str, ...] = Field(default=("/v1/",), min_length=1)
     max_telemetry_events: int = Field(default=2000, ge=10)
@@ -130,11 +131,16 @@ class InferenceGatewayConfig(BaseModel):
     @classmethod
     def _validate_slot_tokens(cls, value: dict[str, str]) -> dict[str, str]:
         cleaned: dict[str, str] = {}
+        seen_tokens: set[str] = set()
         for slot_id, token in value.items():
             if not slot_id or not slot_id.strip() or slot_id != slot_id.strip():
                 raise ValueError("slot_tokens keys must be non-empty without outer whitespace")
             if not token or not token.strip() or token != token.strip():
                 raise ValueError("slot_tokens values must be non-empty without outer whitespace")
+            if token in seen_tokens:
+                # A shared value would let one slot's traffic be attributed to another.
+                raise ValueError("slot_tokens values must be unique across slot_ids")
+            seen_tokens.add(token)
             cleaned[slot_id] = token
         return cleaned
 
