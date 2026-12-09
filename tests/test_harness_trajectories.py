@@ -1371,7 +1371,7 @@ def test_supervisor_handles_inherited_ignored_sigchld(tmp_path: Path) -> None:
         status = os.read(status_read, 256)
     finally:
         os.close(status_read)
-    assert status == b""
+    assert status == b"X7"
     assert proc.returncode == 7
     child_pid = int(pid_file.read_text(encoding="utf-8"))
     if sys.platform.startswith("linux"):
@@ -1405,3 +1405,100 @@ def test_enable_child_subreaper_raises_on_prctl_failure(monkeypatch: pytest.Monk
     monkeypatch.setattr(ctypes, "get_errno", lambda: 1)
     with pytest.raises(OSError):
         _subreaper._enable_child_subreaper()  # pyright: ignore[reportPrivateUsage]
+
+
+_IGNORED_SIGCHLD_CALLER = """\
+import json, signal, sys
+signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+from swarmlab.harness import model_adapter as ma
+from swarmlab.contracts import ProblemSpec
+problem = ProblemSpec.model_validate_json(sys.argv[1])
+launcher = sys.argv[2]
+assert signal.getsignal(signal.SIGCHLD) is signal.SIG_IGN
+results = {}
+cases = {
+    "ok": ("print(json.dumps({'hypothesis': 'h', 'patch_diff': ''}))", None),
+    "exit7": ("import sys; sys.exit(7)", None),
+    "exit7_with_output": (
+        "import json, sys; print(json.dumps({'hypothesis': 'h', 'patch_diff': ''})); sys.exit(7)",
+        None,
+    ),
+    "sigkill": ("import os, signal; os.kill(os.getpid(), signal.SIGKILL)", None),
+    "sigterm": ("import os, signal; os.kill(os.getpid(), signal.SIGTERM)", None),
+    "supervisor_crash": ("print('never runs')", launcher),
+}
+for name, (code, script) in cases.items():
+    if script is not None:
+        ma._SUBREAPER_SCRIPT = ma.Path(script)
+    else:
+        ma._SUBREAPER_SCRIPT = ma.Path(ma.__file__).with_name("_subreaper.py")
+    adapter = ma.ExternalCommandAdapter(
+        [sys.executable, "-B", "-c", "import json\\n" + code], timeout_seconds=30.0
+    )
+    try:
+        proposal = adapter.propose(problem, "none")
+        results[name] = {"ok": True, "hypothesis": proposal.hypothesis}
+    except ma.ModelAdapterError as exc:
+        results[name] = {"ok": False, "error": str(exc)}
+print(json.dumps(results))
+"""
+
+
+@posix_only
+def test_caller_ignoring_sigchld_never_masks_failures_as_success(tmp_path: Path) -> None:
+    """A caller with SIGCHLD=SIG_IGN must never see a failed command as rc 0.
+
+    Runs in a fresh interpreter so pytest's own SIGCHLD disposition is untouched.
+    The kernel auto-reaps the supervisor there and CPython reports its status as 0,
+    so the adapter has to rely on the supervisor's explicit exit record.
+    """
+    crash_launcher = _write_launcher(tmp_path, "import os\nos._exit(3)")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(p for p in sys.path if p)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            _IGNORED_SIGCHLD_CALLER,
+            _make_problem().model_dump_json(),
+            str(crash_launcher),
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    results = json.loads(proc.stdout.strip().splitlines()[-1])
+
+    assert results["ok"] == {"ok": True, "hypothesis": "h"}
+    assert results["exit7"]["ok"] is False
+    assert "code 7" in results["exit7"]["error"]
+    assert results["exit7_with_output"]["ok"] is False
+    assert "code 7" in results["exit7_with_output"]["error"]
+    assert results["sigkill"]["ok"] is False
+    assert f"code -{int(signal.SIGKILL)}" in results["sigkill"]["error"]
+    assert results["sigterm"]["ok"] is False
+    assert f"code -{int(signal.SIGTERM)}" in results["sigterm"]["error"]
+    assert results["supervisor_crash"]["ok"] is False
+    assert "without reporting an exit status" in results["supervisor_crash"]["error"]
+
+
+def test_command_returncode_fails_closed_without_exit_record() -> None:
+    returncode = model_adapter_module._command_returncode  # pyright: ignore[reportPrivateUsage]
+    assert returncode("X0", 0) == 0
+    assert returncode("X7", 0) == 7
+    assert returncode("X7", 7) == 7
+    assert returncode("X-9", -9) == -9
+    assert returncode("X-9", 137) == -9
+    for status in ("", "X", "Xabc", "X7junk", "garbage"):
+        with pytest.raises(ModelAdapterError, match="without reporting an exit status"):
+            returncode(status, 0)
+    with pytest.raises(ModelAdapterError, match="status mismatch"):
+        returncode("X0", 3)
+    with pytest.raises(ModelAdapterError, match="cleanup timed out"):
+        returncode("C", 0)

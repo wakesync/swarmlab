@@ -492,6 +492,7 @@ def _parse_optional_steps(
 
 
 _SUBREAPER_SCRIPT = Path(__file__).with_name("_subreaper.py")
+_EXIT_RECORD = re.compile(r"X(-?[0-9]{1,4})")
 # The supervisor needs at most ~2s of TERM grace plus its bounded reap loop.
 _SUPERVISOR_STOP_SECONDS = 15.0
 
@@ -525,7 +526,7 @@ def _read_spawn_status(fd: int) -> str:
 
 
 def _raise_for_supervisor_status(spawn_status: str) -> None:
-    """Turn a supervisor status report into a ``ModelAdapterError``.
+    """Turn a supervisor failure report into a ``ModelAdapterError``.
 
     ``E<name> <errno>``: the command could not be spawned. ``R<errno>``: subreaping
     could not be enabled on Linux, so the command was never spawned. ``C``: the
@@ -548,6 +549,35 @@ def _raise_for_supervisor_status(spawn_status: str) -> None:
         )
 
 
+def _command_returncode(spawn_status: str, supervisor_returncode: int) -> int:
+    """Return the command's exit status from the supervisor's explicit ``X`` record.
+
+    The supervisor's own wait status cannot be trusted on its own: if the caller set
+    ``SIGCHLD`` to ``SIG_IGN``, the kernel auto-reaps the supervisor and CPython maps
+    the resulting ``ECHILD`` to ``returncode == 0``, which would mask non-zero exits,
+    signals, and supervisor crashes. So the ``X<returncode>`` record written after
+    successful cleanup is authoritative, and this fails closed when it is missing or
+    malformed, or when a real (non-zero) supervisor status contradicts it.
+    """
+    _raise_for_supervisor_status(spawn_status)
+    match = _EXIT_RECORD.fullmatch(spawn_status)
+    if match is None:
+        raise ModelAdapterError(
+            "External command supervisor exited without reporting an exit status "
+            f"(supervisor returncode {supervisor_returncode})"
+        )
+    reported = int(match.group(1))
+    # 0 is what an auto-reaped supervisor looks like; ``128 + N`` is its fallback
+    # when it could not re-raise the command's terminating signal N on itself.
+    consistent = {0, reported, 128 - reported} if reported < 0 else {0, reported}
+    if supervisor_returncode not in consistent:
+        raise ModelAdapterError(
+            f"External command supervisor status mismatch: reported {reported}, "
+            f"supervisor returncode {supervisor_returncode}"
+        )
+    return reported
+
+
 def _run_in_process_group(
     command: Sequence[str],
     stdin_text: str,
@@ -558,12 +588,24 @@ def _run_in_process_group(
 ) -> tuple[int, str, str]:
     """Run ``command`` under a subreaper supervisor in its own session.
 
-    On POSIX the supervisor adopts orphaned descendants, and on timeout (or when
-    the command exits) kills the command's whole process tree and reaps every
-    descendant before it exits. By the time this returns or raises, no process
-    started under ``command`` is left running or as a zombie. If the supervisor
-    cannot guarantee that (subreaper unavailable on Linux, or cleanup timed out),
-    this raises ``ModelAdapterError`` instead of returning a status.
+    On timeout, and also on normal exit, the supervisor kills any processes still
+    running under the command and reaps them before it exits (normal-exit cleanup
+    of leftover background children is intentional). The strength of that guarantee
+    depends on the platform, matching ``_subreaper.py``:
+
+    * Linux: the supervisor is a child subreaper, so orphaned descendants are
+      reparented to it. When this returns, no process started under ``command`` is
+      left running or as a zombie, including descendants that left the command's
+      process group (for example with ``setsid``). If subreaping cannot be enabled
+      the command is never spawned, and if cleanup times out this raises
+      ``ModelAdapterError`` instead of returning a status.
+    * Other POSIX systems (weaker contract): there is no portable subreaper, so only
+      the command's own process group is signalled and reaped. A descendant that
+      leaves that group is reparented to init and is neither killed nor reaped.
+
+    The returned exit status comes from the supervisor's explicit status-pipe
+    record, never from the supervisor's own wait status alone, so a caller that
+    ignores ``SIGCHLD`` cannot turn a failure into ``0``.
     """
     if os.name != "posix":
         return _run_direct(command, stdin_text, timeout_seconds=timeout_seconds, cwd=cwd, env=env)
@@ -620,8 +662,8 @@ def _run_in_process_group(
         if status_read is not None:
             os.close(status_read)
 
-    _raise_for_supervisor_status(spawn_status)
-    return proc.returncode, stdout_text, stderr_text
+    returncode = _command_returncode(spawn_status, proc.returncode)
+    return returncode, stdout_text, stderr_text
 
 
 def _run_direct(

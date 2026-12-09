@@ -24,9 +24,14 @@ and user site-packages, and never writes bytecode. The supervisor:
    any other adopted children, and loops ``waitpid(-1)`` until ``ECHILD`` so every
    descendant is reaped before the supervisor exits.
 6. Mirrors the command's exit status (exit code, or the same terminating signal)
-   only when cleanup completed. If the reap deadline expires while children are
-   still alive (``waitpid`` keeps returning 0), ``C`` is written to the status pipe
-   and the supervisor exits with code 124; success is never reported in that case.
+   only when cleanup completed, and first writes it explicitly to the status pipe as
+   ``X<returncode>`` (``subprocess`` convention: exit code, or ``-N`` for signal N;
+   ``128 + N`` when stopped by a parent signal). The parent treats that record as
+   authoritative and fails closed without it, because a caller that ignores
+   ``SIGCHLD`` makes the kernel auto-reap this supervisor and CPython then reports
+   its own exit status as 0. If the reap deadline expires while children are still
+   alive (``waitpid`` keeps returning 0), ``C`` is written to the status pipe and the
+   supervisor exits with code 124; success is never reported in that case.
 
 If the command cannot be spawned, ``E<ExceptionName> <errno>`` is written to the
 status pipe and the supervisor exits with code 127. The status pipe is close-on-exec,
@@ -202,6 +207,17 @@ def _terminate_and_reap(target: int) -> tuple[int | None, bool]:
             leader_reaped = True
 
 
+def _reported_returncode(status: int | None, stop_signal: int | None) -> int:
+    """The returncode ``_exit_like`` mirrors, in ``subprocess.Popen`` convention."""
+    if stop_signal is not None:
+        return 128 + stop_signal
+    if status is None:
+        return 1
+    if os.WIFSIGNALED(status):
+        return -os.WTERMSIG(status)
+    return os.waitstatus_to_exitcode(status)
+
+
 def _exit_like(status: int | None, stop_signal: int | None) -> None:
     if stop_signal is not None:
         os._exit(128 + stop_signal)
@@ -281,6 +297,9 @@ def main(argv: list[str]) -> None:
     if not complete:
         _report(status_fd, "C")
         os._exit(EXIT_CLEANUP_INCOMPLETE)
+    # Explicit exit record: the parent cannot trust the supervisor's own wait status
+    # when its caller ignores SIGCHLD (auto-reaped, ECHILD, reported as 0).
+    _report(status_fd, f"X{_reported_returncode(status, stop_signal)}")
     os.close(status_fd)
     _exit_like(status, stop_signal)
 
