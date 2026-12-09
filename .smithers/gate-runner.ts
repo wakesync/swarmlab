@@ -27,6 +27,7 @@ import { CacheStore, Migrations } from "@smthrs/step-cache";
 import { Smithers as S } from "@smthrs/targets";
 import { Effect, Exit, Layer, Option } from "effect";
 
+import { buildChildEnv, canonicalStringify, compareCodeUnits, sha256Hex, type ChildEnv } from "./child-env.ts";
 import { EXISTENCE_SENSITIVE_GATES, GATE_NAMES, Package, type GateName } from "./PACKAGE.ts";
 import { Workspace } from "./WORKSPACE.ts";
 
@@ -40,86 +41,6 @@ const MAX_CACHED_STREAM_CHARS = 65_536;
 const MAX_COMMAND_BUFFER_BYTES = 64 * 1024 * 1024;
 const DEFAULT_COMMAND_TIMEOUT_MS = 600_000;
 const KILL_GRACE_MS = 150;
-
-// Sanitized child environment allowlist: only recognized base runtime keys and
-// execution-affecting toolchain prefixes are forwarded to gate commands, and
-// semantic variables from that exact child env are hashed into the cache key.
-const ALLOWED_ENV_KEYS = new Set([
-  "PATH",
-  "HOME",
-  "USER",
-  "LOGNAME",
-  "SHELL",
-  "LANG",
-  "TZ",
-  "TERM",
-  "COLORTERM",
-  "NO_COLOR",
-  "FORCE_COLOR",
-  "TMPDIR",
-  "TEMP",
-  "TMP",
-  "VIRTUAL_ENV",
-  "CI",
-  "GITHUB_ACTIONS",
-  "SSL_CERT_FILE",
-  "SSL_CERT_DIR",
-  "REQUESTS_CA_BUNDLE",
-  "CURL_CA_BUNDLE",
-  "HTTP_PROXY",
-  "HTTPS_PROXY",
-  "NO_PROXY",
-  "http_proxy",
-  "https_proxy",
-  "no_proxy",
-  "LD_LIBRARY_PATH",
-  "DYLD_LIBRARY_PATH",
-  "SYSTEMROOT",
-  "COMSPEC",
-  "PATHEXT",
-]);
-
-const ALLOWED_ENV_PREFIXES = [
-  "LC_",
-  "UV_",
-  "PYTHON",
-  "PYTEST_",
-  "RUFF_",
-  "PYRIGHT_",
-  "NODE_",
-  "NPM_",
-  "PNPM_",
-  "PIP_",
-  "CONDA_",
-  "MYPY_",
-  "SWARMLAB_",
-  "XDG_",
-] as const;
-
-// Orchestration-only or outer-pytest metadata variables that must not leak into
-// gate child processes or invalidate cache keys across unrelated invocations.
-const EXCLUDED_ENV_KEYS = new Set([
-  "SWARMLAB_FLOWS_DIR",
-  "SWARMLAB_GATE_TIMEOUT_SECONDS",
-  "PYTEST_CURRENT_TEST",
-  "PYTEST_XDIST_WORKER",
-  "PYTEST_VERSION",
-]);
-
-// Cache-directory and terminal-display keys passed to child commands that do
-// not alter gate pass/fail semantics.
-const NON_SEMANTIC_ENV_KEYS = new Set([
-  "UV_CACHE_DIR",
-  "RUFF_CACHE_DIR",
-  "XDG_CACHE_HOME",
-  "TERM",
-  "COLORTERM",
-  "NO_COLOR",
-  "FORCE_COLOR",
-  "TMPDIR",
-  "TEMP",
-  "TMP",
-]);
 
 type GateVerdict = "PASSED" | "FAILED" | "INFRA_FAIL";
 
@@ -178,27 +99,6 @@ interface ReadSetDigest {
 
 function isGateName(value: string): value is GateName {
   return (GATE_NAMES as ReadonlyArray<string>).includes(value);
-}
-
-function compareCodeUnits(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-/** Deterministic JSON: object keys sorted by UTF-16 code unit, no whitespace. */
-function canonicalStringify(value: unknown): string {
-  if (value === null || typeof value !== "object") {
-    return JSON.stringify(value) ?? "null";
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalStringify(item)).join(",")}]`;
-  }
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj).sort(compareCodeUnits);
-  return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalStringify(obj[key])}`).join(",")}}`;
-}
-
-function sha256Hex(text: string): string {
-  return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
 /** Bounds a captured stream for storage without splitting a surrogate pair. */
@@ -278,10 +178,7 @@ function cacheDirectoryFor(repoRoot: string, flowsDir: string): string {
   return Workspace.cache.directory;
 }
 
-interface GateExecutionEnv {
-  readonly env: NodeJS.ProcessEnv;
-  readonly envDigest: string;
-}
+type GateExecutionEnv = ChildEnv;
 
 interface SpawnOutcome {
   readonly status: number | null;
@@ -292,43 +189,16 @@ interface SpawnOutcome {
   readonly error?: Error;
 }
 
-function isAllowedEnvKey(key: string): boolean {
-  if (EXCLUDED_ENV_KEYS.has(key)) {
-    return false;
-  }
-  if (ALLOWED_ENV_KEYS.has(key)) {
-    return true;
-  }
-  return ALLOWED_ENV_PREFIXES.some((prefix) => key.startsWith(prefix));
-}
-
 /**
- * Builds the deterministic sanitized child env and hashes all execution-affecting
- * variables into a canonical SHA-256 digest for the step cache key.
+ * Builds the deterministic sanitized child env (shared with research-loop.ts via
+ * `child-env.ts`) and its semantic env digest for the step cache key.
  */
 function buildGateEnv(repoRoot: string): GateExecutionEnv {
-  const env: NodeJS.ProcessEnv = {};
-  for (const key of Object.keys(process.env).sort(compareCodeUnits)) {
-    const value = process.env[key];
-    if (value !== undefined && isAllowedEnvKey(key)) {
-      env[key] = value;
-    }
-  }
-  env.PYTHONDONTWRITEBYTECODE = "1";
-  env.RUFF_CACHE_DIR = path.join(repoRoot, ".build", "ruff");
-  env.UV_CACHE_DIR = process.env.UV_CACHE_DIR || path.join(repoRoot, ".build", "uv");
-
-  const semanticEnv: Record<string, string> = {};
-  for (const key of Object.keys(env).sort(compareCodeUnits)) {
-    const value = env[key];
-    if (value !== undefined && !NON_SEMANTIC_ENV_KEYS.has(key)) {
-      semanticEnv[key] = value;
-    }
-  }
-  return {
-    env,
-    envDigest: sha256Hex(canonicalStringify(semanticEnv)),
-  };
+  return buildChildEnv(process.env, {
+    PYTHONDONTWRITEBYTECODE: "1",
+    RUFF_CACHE_DIR: path.join(repoRoot, ".build", "ruff"),
+    UV_CACHE_DIR: process.env.UV_CACHE_DIR || path.join(repoRoot, ".build", "uv"),
+  });
 }
 
 function detectUvVersion(repoRoot: string, env: NodeJS.ProcessEnv): string {

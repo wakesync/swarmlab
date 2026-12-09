@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -40,6 +41,73 @@ SIDECAR = ROOT / ".smithers"
 RUNNER_COMPLETED = (0, 1)
 DEFAULT_GATE_TIMEOUT_SECONDS = 600.0
 VALID_VERDICTS = ("PASSED", "FAILED", "INFRA_FAIL")
+
+# Sanitized child environment. These constants mirror .smithers/child-env.ts
+# exactly, so the smithers sidecar and the --no-smithers python-fallback run
+# gate commands in the same environment. tests/test_smithers_sidecar.py
+# asserts parity between the two.
+ALLOWED_ENV_KEYS: tuple[str, ...] = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "TZ",
+    "TERM",
+    "COLORTERM",
+    "NO_COLOR",
+    "FORCE_COLOR",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "VIRTUAL_ENV",
+    "CI",
+    "GITHUB_ACTIONS",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "PATHEXT",
+)
+ALLOWED_ENV_PREFIXES: tuple[str, ...] = (
+    "LC_",
+    "UV_",
+    "PYTHON",
+    "PYTEST_",
+    "RUFF_",
+    "PYRIGHT_",
+    "NODE_",
+    "NPM_",
+    "PNPM_",
+    "PIP_",
+    "CONDA_",
+    "MYPY_",
+    "SWARMLAB_",
+    "XDG_",
+)
+EXCLUDED_ENV_KEYS: tuple[str, ...] = (
+    "SWARMLAB_FLOWS_DIR",
+    "SWARMLAB_GATE_TIMEOUT_SECONDS",
+    "PYTEST_CURRENT_TEST",
+    "PYTEST_XDIST_WORKER",
+    "PYTEST_VERSION",
+)
+SENSITIVE_ENV_KEY_PATTERN = (
+    "(^|_)(API_?KEYS?|ACCESS_?KEYS?|PRIVATE_?KEYS?|SECRETS?|TOKENS?|PASSWORDS?"
+    "|PASSWD|CREDENTIALS?|AUTH|COOKIES?)(_|$)"
+)
+_SENSITIVE_ENV_KEY_RE = re.compile(SENSITIVE_ENV_KEY_PATTERN, re.IGNORECASE)
 
 Orchestrator = Literal["smithers", "python-fallback"]
 GateVerdict = Literal["PASSED", "FAILED", "INFRA_FAIL"]
@@ -131,6 +199,25 @@ def _gate_timeout_seconds() -> float:
     except ValueError:
         return DEFAULT_GATE_TIMEOUT_SECONDS
     return parsed if parsed > 0 else DEFAULT_GATE_TIMEOUT_SECONDS
+
+
+def _is_allowed_env_key(key: str) -> bool:
+    """Same rule order as isAllowedEnvKey in .smithers/child-env.ts."""
+    if key in EXCLUDED_ENV_KEYS or _SENSITIVE_ENV_KEY_RE.search(key):
+        return False
+    if key in ALLOWED_ENV_KEYS:
+        return True
+    return key.startswith(ALLOWED_ENV_PREFIXES)
+
+
+def _gate_env(source: dict[str, str] | None = None) -> dict[str, str]:
+    """Sanitized allowlisted env for python-fallback gate commands."""
+    parent = dict(os.environ) if source is None else source
+    env = {key: value for key, value in sorted(parent.items()) if _is_allowed_env_key(key)}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["RUFF_CACHE_DIR"] = str(ROOT / ".build" / "ruff")
+    env["UV_CACHE_DIR"] = parent.get("UV_CACHE_DIR") or str(ROOT / ".build" / "uv")
+    return env
 
 
 def _dirty_tree_result(
@@ -262,10 +349,7 @@ def _run_gate(name: str, cmds: list[list[str]], timeout_seconds: float) -> GateR
             timestamp_utc=datetime.now(UTC).isoformat(),
         )
 
-    env = os.environ.copy()
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["RUFF_CACHE_DIR"] = str(ROOT / ".build" / "ruff")
-    env["UV_CACHE_DIR"] = os.environ.get("UV_CACHE_DIR") or str(ROOT / ".build" / "uv")
+    env = _gate_env()
 
     t0 = time.monotonic()
     deadline = t0 + timeout_seconds
