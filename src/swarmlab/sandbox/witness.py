@@ -117,12 +117,30 @@ def _check_label(output: ExecutionOutput, backend: ExecutionBackend) -> None:
 
 
 def _run_hostile_mutants(
-    root: Path, config: AntiVacuityConfig, timeout: int, backend: ExecutionBackend
+    root: Path,
+    config: AntiVacuityConfig,
+    timeout: int,
+    backend: ExecutionBackend,
+    primary: ExecutionOutput,
 ) -> str | None:
-    """Run Surface C hostile commands; return a rejection detail or None if all held."""
+    """Run Surface C hostile commands; return a rejection detail or None if all held.
+
+    A hostile run must carry at least the isolation of the ``primary`` verifier
+    run. If the primary ran security-accepted inside Firecracker, a mutant that
+    ran anywhere weaker proves nothing about the oracle, so it fails closed
+    instead of letting ``VERIFIED_ORACLE`` be stamped.
+    """
     for index, command in enumerate(config.hostile_commands):
         hostile = backend.run(ExecutionRequest(root, command, timeout, {}))
         _check_label(hostile, backend)
+        if primary.security_acceptance and (
+            not hostile.security_acceptance
+            or hostile.sandbox_kind is not SandboxKind.OPENSWARM_FIRECRACKER
+        ):
+            return (
+                f"hostile mutant #{index} ran without the primary run's security "
+                "acceptance (failing closed)"
+            )
         if hostile.timed_out:
             return f"hostile mutant #{index} timed out (inconclusive, failing closed)"
         if hostile.returncode == 0:
@@ -219,7 +237,7 @@ def verify_attempt(
                     and not output.returncode
                 ):
                     hostile_reason = _run_hostile_mutants(
-                        root, anti_vacuity, spec.timeout_seconds, backend
+                        root, anti_vacuity, spec.timeout_seconds, backend, output
                     )
                 else:
                     hostile_reason = None

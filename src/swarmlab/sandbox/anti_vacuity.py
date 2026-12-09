@@ -99,16 +99,23 @@ def evaluate_expected_targets(
     return (not reasons, tuple(reasons))
 
 
+def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
 def parse_target_verdicts(stdout: str) -> dict[str, TargetVerdict]:
     """Extract ``{"targets": {name: verdict}}`` from verifier stdout.
 
     Unknown verdict strings map to :attr:`TargetVerdict.INFRA_FAIL` (fail
-    closed). Unparseable output, a missing ``targets`` key, or a non-object
+    closed). Unparseable output, duplicate JSON keys at any depth, a missing ``targets`` key, or a non-object
     ``targets`` value yields an empty mapping, which makes every expected
     target count as missing.
     """
     try:
-        obj: object = json.loads(stdout)
+        obj: object = json.loads(stdout, object_pairs_hook=_unique_pairs)
     except (ValueError, RecursionError):
         return {}
     if not isinstance(obj, dict):
@@ -185,6 +192,44 @@ def _blank(text: str) -> str:
     return "".join("\n" if c == "\n" else " " for c in text)
 
 
+def _string_end(text: str, start: int) -> int | None:
+    """Index just past the closing quote of a regular string, or None.
+
+    A regular string may not span lines, so a newline (escaped or not) or EOF
+    before the closing quote means the literal is unterminated.
+    """
+    j, n = start, len(text)
+    while j < n:
+        c = text[j]
+        if c == "\n":
+            return None
+        if c == '"':
+            return j + 1
+        if c == "\\":
+            if j + 1 >= n or text[j + 1] == "\n":
+                return None
+            j += 2
+        else:
+            j += 1
+    return None
+
+
+def _verbatim_end(text: str, start: int) -> int | None:
+    """Index just past the closing quote of a verbatim ``@"..."`` string, or None.
+
+    Backslash is literal, ``""`` is an escaped quote, and newlines are allowed.
+    """
+    j, n = start, len(text)
+    while j < n:
+        if text[j] == '"':
+            if j + 1 < n and text[j + 1] == '"':
+                j += 2
+                continue
+            return j + 1
+        j += 1
+    return None
+
+
 def _is_ident(ch: str) -> bool:
     return ch.isalnum() or ch in "_'?"
 
@@ -192,13 +237,14 @@ def _is_ident(ch: str) -> bool:
 def strip_dafny_comments(text: str) -> str:
     """Replace Dafny comments with spaces in one left-to-right pass.
 
-    Handles ``//`` line comments, nested ``/* ... */`` block comments, and
-    double-quoted string and char literals (so ``"//"`` does not open a
-    comment). Literal contents are blanked as well, because a cheat spelled
+    Handles ``//`` line comments, nested ``/* ... */`` block comments,
+    double-quoted string literals, verbatim ``@"..."`` string literals (which
+    may span lines and escape a quote as ``""``), and char literals (so
+    ``"//"`` does not open a comment). Literal contents are blanked as well, because a cheat spelled
     inside a string is not a cheat. Newlines are preserved so line numbers survive.
 
-    An unterminated block comment is NOT stripped: the remaining text stays
-    visible to the cheat scanner. That only ever adds findings (fail closed);
+    An unterminated block comment or string literal is NOT stripped: the
+    remaining text stays visible to the cheat scanner. That only ever adds findings (fail closed);
     stripping to the end could let a diff fragment hide real code.
     """
     out: list[str] = []
@@ -226,16 +272,22 @@ def strip_dafny_comments(text: str) -> str:
                 continue
             out.append(_blank(text[i:j]))
             i = j
+        elif ch == "@" and nxt == '"':
+            end = _verbatim_end(text, i + 2)
+            if end is None:
+                out.append('@"')
+                i += 2
+                continue
+            out.append('@"' + _blank(text[i + 2 : end - 1]) + '"')
+            i = end
         elif ch == '"':
-            j = i + 1
-            while j < n and text[j] != '"' and text[j] != "\n":
-                j += 2 if text[j] == "\\" else 1
-            j = min(j, n)
-            out.append('"' + _blank(text[i + 1 : j]))
-            if j < n and text[j] == '"':
-                out.append('"')
-                j += 1
-            i = j
+            end = _string_end(text, i + 1)
+            if end is None:
+                out.append(ch)
+                i += 1
+                continue
+            out.append('"' + _blank(text[i + 1 : end - 1]) + '"')
+            i = end
         elif ch == "'" and (i == 0 or not _is_ident(text[i - 1])):
             match = _CHAR_LITERAL.match(text, i)
             if match is None:

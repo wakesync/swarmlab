@@ -92,6 +92,12 @@ def test_parse_target_verdicts_maps_unknown_to_infra_fail() -> None:
     assert parse_target_verdicts('{"targets": []}') == {}
 
 
+def test_parse_target_verdicts_rejects_duplicate_keys() -> None:
+    # A later duplicate must not silently overwrite a failed target.
+    assert parse_target_verdicts('{"targets": {"a": "failed", "a": "passed"}}') == {}
+    assert parse_target_verdicts('{"targets": {"a": "passed"}, "targets": {}}') == {}
+
+
 # Surface B static checks --------------------------------------------------------
 
 
@@ -137,6 +143,9 @@ def test_dafny_cheats_rejected_in_plain_text(snippet: str, rule: str) -> None:
         "method M() { var c := '*'; assume x > 0; }\n",
         "method M() { assume falsehood; }\n",
         "method M() decreases x * 2 {}\n",
+        'method M() { var s := @"a""assume false""b"; }\n',
+        'method M() { var s := @"line one\n assume false;\n {:axiom}"; }\n',
+        'method M() { var s := @"C:\\dir\\"; }\n',
     ],
 )
 def test_comments_strings_and_lookalikes_are_not_cheats(text: str) -> None:
@@ -152,6 +161,47 @@ def test_comment_ordering_tricks_do_not_hide_cheats() -> None:
     assert not check_static_anti_vacuity(text, AntiVacuityConfig()).ok
     # An unterminated block comment leaves the tail visible (fail closed).
     assert not check_static_anti_vacuity("/* open\nassume false;\n", AntiVacuityConfig()).ok
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Backslash is literal in a verbatim string, so the string ends at the
+        # second quote and the cheat after it is live code.
+        'method M() { var s := @"x\\"; assume false; //"; }\n',
+        # Multi-line verbatim string closes on line 3; the cheat is live code.
+        'method M() {\n  var s := @"hello\n  "; assume false; //"\n}\n',
+        # Doubled quotes escape inside a verbatim string; the closing one is real.
+        'method M() { var s := @"a""b"; assume false; }\n',
+    ],
+)
+def test_verbatim_strings_do_not_hide_cheats(text: str) -> None:
+    assert not check_static_anti_vacuity(text, AntiVacuityConfig()).ok
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'method M() { var s := @"open; assume false;\n}\n',
+        'method M() { var s := "open; assume false;\n}\n',
+        'method M() { var s := "open; assume false;',
+        'method M() { var s := "open \\\n assume false; "; }\n',
+        # A diff hunk that only adds the closing line of a verbatim string.
+        '"; assume false;\n',
+    ],
+)
+def test_unterminated_strings_fail_closed(text: str) -> None:
+    assert not check_static_anti_vacuity(text, AntiVacuityConfig()).ok
+    assert not check_static_anti_vacuity(_dfy_patch("", text), AntiVacuityConfig()).ok
+
+
+def test_strip_verbatim_preserves_newlines() -> None:
+    text = 'var s := @"a\nb""c\\\nd";\nassume false;'
+    stripped = strip_dafny_comments(text)
+    assert stripped.count("\n") == text.count("\n")
+    assert len(stripped) == len(text)
+    assert stripped.startswith('var s := @"') and "assume false;" in stripped
+    assert "b" not in stripped.split("\n")[1]
 
 
 def test_strip_preserves_line_numbers() -> None:
@@ -448,6 +498,42 @@ def test_hostile_mutant_accepted_is_vacuous(dafny_repo: tuple[Path, ProblemSpec]
     assert receipt.evidence_level is EvidenceLevel.UNTESTED
     assert receipt.failure_reason == "anti-vacuity: hostile mutant #1 was accepted (exit 0)"
     assert backend.commands == [problem.verifier.command, EXIT_FAIL, EXIT_OK]
+
+
+class DegradingBackend(JailedBackend):
+    """Firecracker double whose hostile mutant runs lose security acceptance."""
+
+    def run(self, request: ExecutionRequest) -> ExecutionOutput:
+        primary = not self.commands
+        out = super().run(request)
+        if primary:
+            return out
+        return ExecutionOutput(
+            out.returncode,
+            out.stdout,
+            out.stderr,
+            out.duration_seconds,
+            out.timed_out,
+            self.sandbox_kind,
+            False,
+            None,
+            out.environment_digest,
+        )
+
+
+def test_hostile_mutant_security_downgrade_fails_closed(
+    dafny_repo: tuple[Path, ProblemSpec],
+) -> None:
+    repo, problem = dafny_repo
+    backend = DegradingBackend()
+    config = AntiVacuityConfig(required_ensures=(ENSURES,), hostile_commands=(EXIT_FAIL,))
+    receipt = verify_attempt(problem, _attempt(problem, GOOD), repo, backend, anti_vacuity=config)
+    assert receipt.verdict is Verdict.REJECTED_VACUOUS
+    assert receipt.evidence_level is not EvidenceLevel.VERIFIED_ORACLE
+    assert receipt.failure_reason is not None
+    assert "security acceptance" in receipt.failure_reason
+    assert backend.commands == [problem.verifier.command, EXIT_FAIL]
+    assert verify_receipt_integrity(receipt)
 
 
 def test_hostile_mutant_timeout_fails_closed(dafny_repo: tuple[Path, ProblemSpec]) -> None:
