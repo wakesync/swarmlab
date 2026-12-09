@@ -18,9 +18,11 @@ Guarantees:
   credential patterns. A hit raises :class:`StaticExportLeakError` and nothing
   is written. Raw ``patch_diff`` content is never exported.
 - **Safe publish.** The output directory is replaced only if it is empty or a
-  previous exporter-owned bundle with no symlinks and no foreign files. The new
-  tree is staged in a sibling directory and swapped in with renames; if the
-  swap fails the previous release is restored.
+  complete, clean previous exporter-owned bundle with no symlinks, no missing
+  or non-regular assets, and no foreign files. The new tree is staged in a
+  sibling directory and switched into place with a single atomic directory
+  exchange (``renameat2`` ``RENAME_EXCHANGE`` on Linux, ``renamex_np``
+  ``RENAME_SWAP`` on macOS) so readers never observe an absent output path.
 - **Byte-identical rebuilds.** No wall-clock time is read. JSON is serialized
   with sorted keys, so rebuilding from the same ledger yields identical bytes
   across the whole output tree. ``manifest.json`` records the SHA-256 and size
@@ -32,6 +34,8 @@ executes candidate code and performs no network I/O.
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import hashlib
 import json
 import math
@@ -39,6 +43,7 @@ import os
 import re
 import shutil
 import stat
+import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -83,7 +88,19 @@ DATA_FILE = "data/frontier.json"
 MANIFEST_FILE = "manifest.json"
 BUNDLE_FILES = (*ASSET_FILES, DATA_FILE)
 BUNDLE_DIRS = frozenset({"data"})
+EXPECTED_FILES = frozenset({*BUNDLE_FILES, MANIFEST_FILE})
+EXPECTED_FILE_ORDER = (MANIFEST_FILE, *BUNDLE_FILES)
 MANIFEST_KEYS = frozenset({"bundle_kind", "files", "schema_version"})
+_AT_FDCWD = -100
+_LINUX_RENAME_NOREPLACE = 1
+_LINUX_RENAME_EXCHANGE = 2
+_DARWIN_RENAME_SWAP = 0x00000002
+_DARWIN_RENAME_EXCL = 0x00000004
+_OPEN_NOFOLLOW_FLAGS = (
+    os.O_RDONLY
+    | (os.O_NOFOLLOW if sys.platform != "win32" else 0)
+    | (os.O_NONBLOCK if sys.platform != "win32" else 0)
+)
 VERDICT_ORDER = tuple(v.value for v in Verdict)
 NEGATIVE_VERDICTS = tuple(v.value for v in Verdict if v is not Verdict.PASS)
 TRUST_ALL = "all"
@@ -599,46 +616,36 @@ def _scan_bundle(payload: Mapping[str, Any], files: Mapping[str, bytes]) -> None
         raise StaticExportLeakError("leak check failed: " + "; ".join(findings))
 
 
-def _is_link(path: Path) -> bool:
+def _read_regular_bytes(path: Path) -> bytes:
+    """Open ``path`` without following symlinks, confirm it is regular, and return its bytes."""
+    fd = os.open(path, _OPEN_NOFOLLOW_FLAGS)
     try:
-        return stat.S_ISLNK(path.lstat().st_mode)
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-
-
-def _tree_entries(root: Path) -> tuple[list[str], list[str], list[str]]:
-    """Walk ``root`` without following links: (files, dirs, symlinks) as posix relpaths."""
-    files: list[str] = []
-    dirs: list[str] = []
-    links: list[str] = []
-
-    def _raise(exc: OSError) -> None:
-        raise exc
-
-    for current, dirnames, filenames in os.walk(root, onerror=_raise, followlinks=False):
-        base = Path(current)
-        for name in sorted(dirnames):
-            rel = (base / name).relative_to(root).as_posix()
-            (links if _is_link(base / name) else dirs).append(rel)
-        for name in sorted(filenames):
-            rel = (base / name).relative_to(root).as_posix()
-            (links if _is_link(base / name) else files).append(rel)
-    return sorted(files), sorted(dirs), sorted(links)
+        mode = os.fstat(fd).st_mode
+        if not stat.S_ISREG(mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 
 
 def _load_manifest(root: Path) -> tuple[dict[str, object] | None, list[str]]:
     """Read and schema-check an exporter manifest, never following a symlink."""
     manifest_path = root / MANIFEST_FILE
     try:
-        mode = manifest_path.lstat().st_mode
-        if stat.S_ISLNK(mode):
-            return None, [f"{MANIFEST_FILE}: is a symlink"]
-        if not stat.S_ISREG(mode):
-            return None, [f"{MANIFEST_FILE}: not a regular file"]
-        raw = manifest_path.read_bytes()
+        raw = _read_regular_bytes(manifest_path)
     except FileNotFoundError:
         return None, [f"{MANIFEST_FILE}: missing"]
     except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, [f"{MANIFEST_FILE}: is a symlink"]
+        if exc.errno in (errno.EISDIR, errno.EINVAL):
+            return None, [f"{MANIFEST_FILE}: not a regular file"]
         return None, [f"{MANIFEST_FILE}: unreadable ({type(exc).__name__})"]
     try:
         loaded: object = json.loads(raw.decode("utf-8"))
@@ -686,40 +693,106 @@ def _valid_entry(entry: object) -> bool:
 
 
 def _layout_problems(root: Path) -> list[str]:
-    files, dirs, links = _tree_entries(root)
-    problems = [f"{rel}: symlink inside bundle" for rel in links]
-    allowed_files = {*BUNDLE_FILES, MANIFEST_FILE}
-    problems.extend(f"{rel}: unexpected file" for rel in files if rel not in allowed_files)
-    problems.extend(f"{rel}: unexpected directory" for rel in dirs if rel not in BUNDLE_DIRS)
-    return problems
+    """Check ``root`` holds the exact expected dirs and regular files with no symlinks or extras."""
+    problems: list[str] = []
+    seen_files: set[str] = set()
+    seen_dirs: set[str] = set()
+    accounted: set[str] = set()
+
+    def _scan(directory: Path, prefix: str) -> None:
+        with os.scandir(directory) as it:
+            entries = sorted(it, key=lambda item: item.name)
+        for entry in entries:
+            rel = f"{prefix}/{entry.name}" if prefix else entry.name
+            mode = entry.stat(follow_symlinks=False).st_mode
+            if stat.S_ISLNK(mode):
+                accounted.add(rel)
+                if rel == MANIFEST_FILE:
+                    problems.append(f"{MANIFEST_FILE}: is a symlink")
+                else:
+                    problems.append(f"{rel}: symlink inside bundle")
+            elif stat.S_ISDIR(mode):
+                if rel in BUNDLE_DIRS:
+                    seen_dirs.add(rel)
+                    accounted.add(rel)
+                    _scan(Path(entry.path), rel)
+                elif rel in EXPECTED_FILES:
+                    accounted.add(rel)
+                    problems.append(f"{rel}: not a regular file")
+                else:
+                    problems.append(f"{rel}: unexpected directory")
+            elif stat.S_ISREG(mode):
+                if rel in EXPECTED_FILES:
+                    seen_files.add(rel)
+                    accounted.add(rel)
+                elif rel in BUNDLE_DIRS:
+                    accounted.add(rel)
+                    problems.append(f"{rel}: not a directory")
+                else:
+                    problems.append(f"{rel}: unexpected file")
+            else:
+                accounted.add(rel)
+                if rel in EXPECTED_FILES:
+                    problems.append(f"{rel}: not a regular file")
+                elif rel in BUNDLE_DIRS:
+                    problems.append(f"{rel}: not a directory")
+                else:
+                    problems.append(f"{rel}: unexpected non-regular entry")
+
+    _scan(root, "")
+
+    missing: list[str] = []
+    for rel in sorted(BUNDLE_DIRS):
+        if rel not in seen_dirs and rel not in accounted:
+            missing.append(f"{rel}: missing directory")
+    for rel in EXPECTED_FILE_ORDER:
+        if rel not in seen_files and rel not in accounted:
+            missing.append(f"{rel}: missing")
+    return missing + problems
 
 
-def _check_replaceable(output_dir: Path) -> None:
-    """Allow replacing ``output_dir`` only if it is absent, empty, or a clean prior export."""
-    if _is_link(output_dir):
-        raise StaticExportError("output path is a symlink")
-    if not output_dir.exists():
-        return
-    if not output_dir.is_dir():
-        raise StaticExportError("output path exists and is not a directory")
+def _check_replaceable(output_dir: Path) -> bool:
+    """Allow replacing ``output_dir`` only if absent, empty, or a clean prior export.
+
+    Returns ``True`` if ``output_dir`` already exists (empty or clean bundle) and
+    ``False`` if ``output_dir`` does not exist yet.
+    """
     try:
-        if not any(output_dir.iterdir()):
-            return
+        try:
+            mode = output_dir.lstat().st_mode
+        except FileNotFoundError:
+            return False
+        except NotADirectoryError as exc:
+            raise StaticExportError(f"cannot create output parent: {type(exc).__name__}") from exc
+        if stat.S_ISLNK(mode):
+            raise StaticExportError("output path is a symlink")
+        if not stat.S_ISDIR(mode):
+            raise StaticExportError("output path exists and is not a directory")
+        with os.scandir(output_dir) as it:
+            if next(it, None) is None:
+                return True
         problems = _layout_problems(output_dir)
-        _manifest, manifest_problems = _load_manifest(output_dir)
+        if not problems:
+            _manifest, manifest_problems = _load_manifest(output_dir)
+            problems = manifest_problems
+    except StaticExportError:
+        raise
     except OSError as exc:
         raise StaticExportError(f"cannot inspect output directory: {type(exc).__name__}") from exc
-    problems.extend(manifest_problems)
     if problems:
         raise StaticExportError(
             "refusing to replace an output directory that is not a clean swarmlab frontier "
             "bundle: " + "; ".join(problems[:5])
         )
+    return True
 
 
 def _check_no_overlap(ledger_dir: Path, output_dir: Path) -> None:
-    ledger = Path(os.path.realpath(ledger_dir))
-    out = Path(os.path.realpath(output_dir))
+    try:
+        ledger = Path(os.path.realpath(ledger_dir))
+        out = Path(os.path.realpath(output_dir))
+    except OSError as exc:
+        raise StaticExportError(f"cannot resolve paths: {type(exc).__name__}") from exc
     if ledger == out or ledger.is_relative_to(out) or out.is_relative_to(ledger):
         raise StaticExportError("ledger directory and output directory overlap")
 
@@ -741,26 +814,80 @@ def _stage(files: Mapping[str, bytes], parent: Path, name: str) -> Path:
     return staging
 
 
-def _publish(staging: Path, output_dir: Path) -> None:
-    """Swap ``staging`` into place; the previous release survives any failure.
+def _atomic_exchange(first: Path, second: Path) -> None:
+    """Atomically exchange two existing paths in a single kernel operation."""
+    src = os.fsencode(first)
+    dst = os.fsencode(second)
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform.startswith("linux"):
+        try:
+            fn = libc.renameat2
+        except AttributeError as exc:
+            raise OSError(errno.ENOTSUP, "renameat2 unavailable in libc") from exc
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        ctypes.set_errno(0)
+        rc = int(fn(_AT_FDCWD, src, _AT_FDCWD, dst, _LINUX_RENAME_EXCHANGE))
+    elif sys.platform == "darwin":
+        try:
+            fn = libc.renamex_np
+        except AttributeError as exc:
+            raise OSError(errno.ENOTSUP, "renamex_np unavailable in libc") from exc
+        fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        ctypes.set_errno(0)
+        rc = int(fn(src, dst, _DARWIN_RENAME_SWAP))
+    else:
+        raise OSError(errno.ENOTSUP, "atomic directory exchange is unsupported on this platform")
+    if rc != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(first), None, str(second))
 
-    The old release is moved to a sibling backup first and deleted only after
-    ``staging -> output_dir`` succeeds. If that rename fails the backup is
-    renamed back before the error propagates.
-    """
-    backup: Path | None = None
-    if output_dir.exists():
-        backup = Path(tempfile.mkdtemp(prefix=f".{output_dir.name}.backup.", dir=output_dir.parent))
-        backup.rmdir()
-        os.rename(output_dir, backup)
-    try:
+
+def _atomic_place_new(staging: Path, output_dir: Path) -> None:
+    """Atomically move ``staging`` to ``output_dir`` only if ``output_dir`` does not exist."""
+    src = os.fsencode(staging)
+    dst = os.fsencode(output_dir)
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform.startswith("linux"):
+        try:
+            fn = libc.renameat2
+        except AttributeError as exc:
+            raise OSError(errno.ENOTSUP, "renameat2 unavailable in libc") from exc
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        ctypes.set_errno(0)
+        rc = int(fn(_AT_FDCWD, src, _AT_FDCWD, dst, _LINUX_RENAME_NOREPLACE))
+    elif sys.platform == "darwin":
+        try:
+            fn = libc.renamex_np
+        except AttributeError as exc:
+            raise OSError(errno.ENOTSUP, "renamex_np unavailable in libc") from exc
+        fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        ctypes.set_errno(0)
+        rc = int(fn(src, dst, _DARWIN_RENAME_EXCL))
+    else:
         os.rename(staging, output_dir)
-    except BaseException:
-        if backup is not None:
-            os.rename(backup, output_dir)
-        raise
-    if backup is not None:
-        shutil.rmtree(backup, ignore_errors=True)
+        return
+    if rc != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(staging), None, str(output_dir))
+
+
+def _publish(staging: Path, output_dir: Path, *, replace_existing: bool) -> None:
+    """Atomically switch ``staging`` into ``output_dir`` without any gap for readers.
+
+    When ``replace_existing`` is ``True``, ``staging`` and ``output_dir`` are
+    exchanged in a single kernel operation, so ``output_dir`` is never absent
+    and the previous release remains untouched if the exchange fails. After a
+    successful exchange, the old release (now at ``staging``) is removed.
+    """
+    if replace_existing:
+        _atomic_exchange(staging, output_dir)
+        shutil.rmtree(staging, ignore_errors=True)
+    else:
+        _atomic_place_new(staging, output_dir)
 
 
 def _install(files: Mapping[str, bytes], output_dir: Path) -> None:
@@ -774,12 +901,12 @@ def _install(files: Mapping[str, bytes], output_dir: Path) -> None:
     except OSError as exc:
         raise StaticExportError(f"failed to stage export: {type(exc).__name__}") from exc
     try:
-        _check_replaceable(output_dir)
-        _publish(staging, output_dir)
+        replace_existing = _check_replaceable(output_dir)
+        _publish(staging, output_dir, replace_existing=replace_existing)
     except OSError as exc:
         raise StaticExportError(f"failed to publish export: {type(exc).__name__}") from exc
     finally:
-        if staging.exists():
+        if os.path.lexists(staging):
             shutil.rmtree(staging, ignore_errors=True)
 
 
@@ -836,34 +963,40 @@ def verify_static_bundle(output_dir: Path) -> list[str]:
 
 
 def _verify_bundle(root: Path) -> list[str]:
-    if _is_link(root):
-        return ["bundle directory is a symlink"]
-    if not root.exists():
+    try:
+        mode = root.lstat().st_mode
+    except FileNotFoundError:
         return ["bundle directory does not exist"]
-    if not root.is_dir():
+    except OSError as exc:
+        return [f"bundle directory unreadable ({type(exc).__name__})"]
+    if stat.S_ISLNK(mode):
+        return ["bundle directory is a symlink"]
+    if not stat.S_ISDIR(mode):
         return ["bundle path is not a directory"]
     try:
         layout = _layout_problems(root)
     except OSError as exc:
         return [f"bundle directory unreadable ({type(exc).__name__})"]
+    if layout:
+        return layout
     manifest, problems = _load_manifest(root)
-    problems = problems + layout
-    if manifest is None or layout:
+    if manifest is None:
         return problems
     listed = cast(dict[str, dict[str, object]], manifest["files"])
     for rel in BUNDLE_FILES:
         target = root / rel
-        if _is_link(target) or (target.exists() and not target.is_file()):
-            if not any(p.startswith(f"{rel}:") for p in problems):
-                problems.append(f"{rel}: not a regular file")
-            continue
         try:
-            data = target.read_bytes()
+            data = _read_regular_bytes(target)
         except FileNotFoundError:
             problems.append(f"{rel}: missing")
             continue
         except OSError as exc:
-            problems.append(f"{rel}: unreadable ({type(exc).__name__})")
+            if exc.errno == errno.ELOOP:
+                problems.append(f"{rel}: symlink inside bundle")
+            elif exc.errno in (errno.EISDIR, errno.EINVAL):
+                problems.append(f"{rel}: not a regular file")
+            else:
+                problems.append(f"{rel}: unreadable ({type(exc).__name__})")
             continue
         entry = listed[rel]
         if entry.get("bytes") != len(data):

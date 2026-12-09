@@ -9,6 +9,7 @@ import math
 import os
 import re
 import sys
+import threading
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -16,6 +17,7 @@ from typing import Any, Protocol, cast
 
 import pytest
 
+import swarmlab.dashboard.static_export as static_export_mod
 from swarmlab.contracts import (
     Attempt,
     EvidenceLevel,
@@ -260,12 +262,16 @@ def test_verify_static_bundle(ledger: Path, tmp_path: Path) -> None:
     (out / "explorer.js").unlink()
     assert any("explorer.js: missing" in p for p in verify_static_bundle(out))
 
-    export_static_frontier(ledger, out)
-    (out / "extra.html").write_text("x", encoding="utf-8")
-    assert any("unexpected" in p for p in verify_static_bundle(out))
+    out_extra = tmp_path / "out-extra"
+    export_static_frontier(ledger, out_extra)
+    (out_extra / "extra.html").write_text("x", encoding="utf-8")
+    assert any("unexpected" in p for p in verify_static_bundle(out_extra))
 
-    (out / "manifest.json").unlink()
-    assert verify_static_bundle(out) == ["manifest.json: missing", "extra.html: unexpected file"]
+    (out_extra / "manifest.json").unlink()
+    assert verify_static_bundle(out_extra) == [
+        "manifest.json: missing",
+        "extra.html: unexpected file",
+    ]
 
 
 def test_trust_tier_separation(ledger: Path) -> None:
@@ -583,26 +589,156 @@ def test_refuses_ledger_output_overlap(ledger: Path, tmp_path: Path) -> None:
     assert not (ledger / "site").exists()
 
 
-def test_publish_rename_failure_restores_previous_release(
+def test_publish_exchange_failure_preserves_previous_release(
     ledger: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     out = tmp_path / "site"
     export_static_frontier(ledger, out)
     previous = _tree(out)
-    real_rename = os.rename
+    observed_present_during_fail: list[bool] = []
 
-    def flaky_rename(src: str | Path, dst: str | Path) -> None:
-        if Path(src).name.startswith(".site.staging."):
-            raise OSError(28, "simulated publish failure")
-        real_rename(src, dst)
+    def flaky_exchange(first: Path, second: Path) -> None:
+        observed_present_during_fail.append(second.exists())
+        raise OSError(28, "simulated publish failure")
 
-    monkeypatch.setattr(os, "rename", flaky_rename)
+    monkeypatch.setattr(static_export_mod, "_atomic_exchange", flaky_exchange)
     with pytest.raises(StaticExportError, match="failed to publish"):
         export_static_frontier(ledger, out, title="New Title")
     monkeypatch.undo()
+    assert observed_present_during_fail == [True]
     assert _tree(out) == previous
     assert verify_static_bundle(out) == []
     assert _hidden_siblings(tmp_path, "site") == []
+
+
+def test_atomic_publish_never_exposes_absent_output_to_concurrent_readers(
+    ledger: Path, tmp_path: Path
+) -> None:
+    out = tmp_path / "site"
+    initial = export_static_frontier(ledger, out, title="Release 0")
+    valid_manifest_hashes: set[str] = {initial.manifest_sha256}
+    stop = threading.Event()
+    errors: list[str] = []
+    reads = 0
+
+    def reader() -> None:
+        nonlocal reads
+        while not stop.is_set():
+            try:
+                dir_fd = os.open(out, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    manifest_fd = os.open("manifest.json", os.O_RDONLY, dir_fd=dir_fd)
+                    try:
+                        raw = os.read(manifest_fd, 65536)
+                    finally:
+                        os.close(manifest_fd)
+                finally:
+                    os.close(dir_fd)
+                parsed = json.loads(raw.decode("utf-8"))
+                if parsed.get("bundle_kind") != "swarmlab.frontier_static_explorer":
+                    errors.append("unexpected bundle_kind")
+                    return
+                reads += 1
+            except OSError as exc:
+                errors.append(f"{type(exc).__name__}: {exc}")
+                return
+
+    worker = threading.Thread(target=reader, daemon=True)
+    worker.start()
+    try:
+        for i in range(1, 13):
+            res = export_static_frontier(ledger, out, title=f"Release {i}")
+            valid_manifest_hashes.add(res.manifest_sha256)
+    finally:
+        stop.set()
+        worker.join(timeout=5.0)
+
+    assert not worker.is_alive()
+    assert errors == []
+    assert reads > 0
+    assert verify_static_bundle(out) == []
+    assert _hidden_siblings(tmp_path, "site") == []
+    assert hashlib.sha256((out / "manifest.json").read_bytes()).hexdigest() in valid_manifest_hashes
+
+
+def test_incomplete_and_nonregular_trees_rejected_before_reading_assets(
+    ledger: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _assert_rejected_and_no_reads(target: Path, expected_fragment: str) -> None:
+        opened: list[Path] = []
+        real_read = static_export_mod._read_regular_bytes
+
+        def spy_read(path: Path) -> bytes:
+            opened.append(path)
+            return real_read(path)
+
+        monkeypatch.setattr(static_export_mod, "_read_regular_bytes", spy_read)
+        try:
+            problems = verify_static_bundle(target)
+            assert any(expected_fragment in p for p in problems), problems
+            assert opened == [], f"verify opened files despite invalid layout: {opened}"
+
+            with pytest.raises(StaticExportError, match="not a clean swarmlab frontier bundle"):
+                export_static_frontier(ledger, target, title="Should Not Overwrite")
+            assert opened == [], f"publish opened files despite invalid layout: {opened}"
+        finally:
+            monkeypatch.undo()
+        assert _hidden_siblings(target.parent, target.name) == []
+
+    # 1. Incomplete bundle (valid manifest, missing expected asset).
+    missing_asset = tmp_path / "missing-asset"
+    export_static_frontier(ledger, missing_asset)
+    (missing_asset / "styles.css").unlink()
+    before_missing = _tree(missing_asset)
+    _assert_rejected_and_no_reads(missing_asset, "styles.css: missing")
+    assert _tree(missing_asset) == before_missing
+
+    # 2. Non-regular file (FIFO) at an expected asset path.
+    fifo_bundle = tmp_path / "fifo-bundle"
+    export_static_frontier(ledger, fifo_bundle)
+    (fifo_bundle / "styles.css").unlink()
+    os.mkfifo(fifo_bundle / "styles.css")
+    manifest_before = (fifo_bundle / "manifest.json").read_bytes()
+    _assert_rejected_and_no_reads(fifo_bundle, "styles.css: not a regular file")
+    assert (fifo_bundle / "styles.css").is_fifo()
+    assert (fifo_bundle / "manifest.json").read_bytes() == manifest_before
+
+    # 3. Directory at an expected regular asset path.
+    dir_at_asset = tmp_path / "dir-at-asset"
+    export_static_frontier(ledger, dir_at_asset)
+    (dir_at_asset / "explorer.js").unlink()
+    (dir_at_asset / "explorer.js").mkdir()
+    (dir_at_asset / "explorer.js" / "keep.txt").write_text("keep", encoding="utf-8")
+    _assert_rejected_and_no_reads(dir_at_asset, "explorer.js: not a regular file")
+    assert (dir_at_asset / "explorer.js" / "keep.txt").read_text(encoding="utf-8") == "keep"
+
+    # 4. Regular file at an expected directory path.
+    file_at_dir = tmp_path / "file-at-dir"
+    export_static_frontier(ledger, file_at_dir)
+    (file_at_dir / "data" / "frontier.json").unlink()
+    (file_at_dir / "data").rmdir()
+    (file_at_dir / "data").write_text("not a dir", encoding="utf-8")
+    _assert_rejected_and_no_reads(file_at_dir, "data: not a directory")
+    assert (file_at_dir / "data").read_text(encoding="utf-8") == "not a dir"
+
+
+def test_preflight_lstat_oserror_translates_to_static_export_error(
+    ledger: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root ignores directory permission bits")
+    locked_parent = tmp_path / "locked"
+    locked_parent.mkdir()
+    target = locked_parent / "site"
+    locked_parent.chmod(0)
+    try:
+        with pytest.raises(StaticExportError, match="cannot inspect output directory"):
+            export_static_frontier(ledger, target)
+        cli = _load_cli()
+        assert cli.main(["--ledger", str(ledger), "--out", str(target)]) == 2
+        assert "export failed: cannot inspect output directory" in capsys.readouterr().err
+    finally:
+        locked_parent.chmod(0o755)
 
 
 def test_parent_creation_oserror_is_static_export_error(
@@ -675,17 +811,18 @@ def test_verify_handles_missing_dir_and_unreadable_files(ledger: Path, tmp_path:
 
     if os.geteuid() == 0:
         pytest.skip("root ignores file permission bits")
-    export_static_frontier(ledger, out)
-    js = out / "explorer.js"
-    manifest = out / "manifest.json"
+    out2 = tmp_path / "out2"
+    export_static_frontier(ledger, out2)
+    js = out2 / "explorer.js"
+    manifest = out2 / "manifest.json"
     js.chmod(0)
     try:
-        assert any(p.startswith("explorer.js: unreadable") for p in verify_static_bundle(out))
+        assert any(p.startswith("explorer.js: unreadable") for p in verify_static_bundle(out2))
     finally:
         js.chmod(0o644)
     manifest.chmod(0)
     try:
-        assert verify_static_bundle(out) == ["manifest.json: unreadable (PermissionError)"]
+        assert verify_static_bundle(out2) == ["manifest.json: unreadable (PermissionError)"]
     finally:
         manifest.chmod(0o644)
 
