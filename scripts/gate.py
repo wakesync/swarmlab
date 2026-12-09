@@ -187,6 +187,10 @@ def _gate_commands() -> dict[str, list[list[str]]]:
         gates["docs"] = [
             ["uv", "run", "--locked", "python3", "-B", "scripts/docs_check.py"],
         ]
+    if (ROOT / "scripts" / "spec_lock.py").exists():
+        gates["locks"] = [
+            ["uv", "run", "--locked", "python3", "-B", "scripts/spec_lock.py"],
+        ]
     return gates
 
 

@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""Verify problem-pack lock files under ``problems/*/lock.json`` (fail-closed).
+
+Prevents silent edits to frozen verifier commands, allowed/frozen path scopes,
+optimization directions, baselines, or benchmark task manifests without an
+explicit lock update signed off in PR review.
+
+Dispatch is keyed strictly by the pack directory name via a pinned registry
+(never by untrusted fields inside ``lock.json``), and all registered packs are
+required to exist as real non-symlink directories.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import cast
+
+from pydantic import ValidationError
+
+from swarmlab.adapters.flashprove import (
+    FlashProveAdapterError,
+    build_flashprove_cpu_verifier_problem,
+    verify_problem_lock,
+)
+from swarmlab.contracts import ProblemSpec
+
+ROOT = Path(__file__).resolve().parent.parent
+MAX_JSON_BYTES = 1024 * 1024
+_SYNTHETIC_SHA = "0" * 40
+
+
+def _unique_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
+def _ensure_safe_file(path: Path, *, root_bound: Path | None, label: str) -> None:
+    if path.is_symlink():
+        raise ValueError(f"symlinked {label} rejected: {path}")
+    if not path.is_file():
+        raise ValueError(f"{label} is not a regular file: {path}")
+    if root_bound is not None:
+        resolved = path.resolve()
+        bound = root_bound.resolve()
+        if not resolved.is_relative_to(bound):
+            raise ValueError(f"{label} escapes problems root: {path}")
+
+
+def _load_json_dict(path: Path, label: str, *, root_bound: Path | None = None) -> dict[str, object]:
+    _ensure_safe_file(path, root_bound=root_bound, label=label)
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"cannot read {label} {path}: {exc}") from exc
+    if len(raw) > MAX_JSON_BYTES:
+        raise ValueError(f"{label} exceeds {MAX_JSON_BYTES} bytes: {path}")
+    try:
+        parsed: object = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object_pairs)
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise ValueError(f"malformed {label} {path}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{label} must be a JSON object: {path}")
+    return cast(dict[str, object], parsed)
+
+
+def _verify_flashprove_pack(pack_dir: Path, lock_path: Path, *, problems_root: Path) -> None:
+    _load_json_dict(lock_path, "lock file", root_bound=problems_root)
+    if (pack_dir / "problem.json").exists():
+        raise ValueError(
+            "pinned pack 'flashprove' must not include a self-attesting sibling problem.json"
+        )
+    problem = build_flashprove_cpu_verifier_problem(base_sha=_SYNTHETIC_SHA)
+    verify_problem_lock(problem, lock_path)
+
+
+def _verify_dafny_pack(pack_dir: Path, lock_path: Path, *, problems_root: Path) -> None:
+    _load_json_dict(lock_path, "lock file", root_bound=problems_root)
+    if (pack_dir / "problem.json").exists():
+        raise ValueError(
+            "pinned pack 'dafny-repair-mini' must not include a self-attesting sibling problem.json"
+        )
+    try:
+        mod = importlib.import_module("swarmlab.adapters.dafny_bench")
+    except ModuleNotFoundError as exc:
+        raise ValueError(
+            f"dafny-repair-mini lock present at {lock_path}, but adapter module is missing"
+        ) from exc
+    loader = cast(Callable[[Path], object], mod.load_dafny_pack_lock)
+    verifier = cast(Callable[[object], None], mod.verify_dafny_pack_lock)
+    lock_obj = loader(lock_path)
+    verifier(lock_obj)
+
+
+_PackVerifier = Callable[[Path, Path], None]
+
+
+def _make_pinned_registry(problems_root: Path) -> dict[str, _PackVerifier]:
+    return {
+        "flashprove": lambda pdir, lpath: _verify_flashprove_pack(
+            pdir, lpath, problems_root=problems_root
+        ),
+        "dafny-repair-mini": lambda pdir, lpath: _verify_dafny_pack(
+            pdir, lpath, problems_root=problems_root
+        ),
+    }
+
+
+PINNED_PACK_NAMES: tuple[str, ...] = ("dafny-repair-mini", "flashprove")
+
+
+def verify_spec_against_lock(spec_path: Path, lock_path: Path) -> None:
+    """Verify an explicit ProblemSpec JSON file against a ``swarmlab.problem_lock.v1`` lock."""
+    raw_spec = _load_json_dict(spec_path, "ProblemSpec")
+    _load_json_dict(lock_path, "lock file")
+    try:
+        problem = ProblemSpec.model_validate(raw_spec)
+    except ValidationError as exc:
+        raise ValueError(f"invalid ProblemSpec {spec_path}: {exc}") from exc
+    verify_problem_lock(problem, lock_path)
+
+
+def check_all_problem_locks(
+    root: Path = ROOT,
+    *,
+    require_pinned_packs: bool = True,
+) -> list[str]:
+    """Audit every entry under ``root/problems/`` fail-closed against the pinned registry.
+
+    - Rejects missing or symlinked ``problems/`` root.
+    - Requires every pinned pack in ``PINNED_PACK_NAMES`` to exist when
+      ``require_pinned_packs`` is True (deleting a pack fails closed).
+    - Dispatches strictly by directory name; lock file contents cannot select a
+      weaker verification branch.
+    - Rejects symlinks, dotfiles, unexpected top-level files, and unregistered
+      pack directories under ``problems/``.
+    """
+    problems_dir = root / "problems"
+    if problems_dir.is_symlink():
+        return ["problems: symlinked problems directory rejected"]
+    if not problems_dir.is_dir():
+        return ["problems: missing required problems/ directory"]
+
+    registry = _make_pinned_registry(problems_dir)
+    violations: list[str] = []
+    seen_packs: set[str] = set()
+
+    for entry in sorted(problems_dir.iterdir(), key=lambda p: p.name):
+        rel = entry.relative_to(root).as_posix()
+        if entry.is_symlink():
+            violations.append(f"{rel}: symlink entry under problems/ rejected")
+            continue
+        if entry.name.startswith("."):
+            violations.append(f"{rel}: hidden entry under problems/ rejected")
+            continue
+        if not entry.is_dir():
+            violations.append(f"{rel}: unexpected non-directory entry under problems/")
+            continue
+
+        resolved_entry = entry.resolve()
+        if not resolved_entry.is_relative_to(problems_dir.resolve()):
+            violations.append(f"{rel}: directory escapes problems/ root")
+            continue
+
+        verifier = registry.get(entry.name)
+        if verifier is None:
+            violations.append(
+                f"{rel}: unregistered pack directory (add a pinned verifier to scripts/spec_lock.py)"
+            )
+            continue
+
+        seen_packs.add(entry.name)
+        lock_path = entry / "lock.json"
+        if lock_path.is_symlink():
+            violations.append(f"{rel}/lock.json: symlinked lock.json rejected")
+            continue
+        if not lock_path.is_file():
+            violations.append(f"{rel}: missing required lock.json")
+            continue
+        try:
+            verifier(entry, lock_path)
+        except (FlashProveAdapterError, ValueError) as exc:
+            violations.append(f"{rel}/lock.json: {exc}")
+
+    if require_pinned_packs:
+        for required in PINNED_PACK_NAMES:
+            if required not in seen_packs:
+                violations.append(f"problems/{required}: missing required pinned problem pack")
+
+    return violations
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Verify SwarmLab problem lock files.")
+    parser.add_argument("--root", default=str(ROOT), help="Repository root directory.")
+    parser.add_argument("--spec", help="Optional ProblemSpec JSON to verify against --lock.")
+    parser.add_argument("--lock", help="Optional lock.json paired with --spec.")
+    args = parser.parse_args(argv)
+
+    if args.spec or args.lock:
+        if not (args.spec and args.lock):
+            print("error: --spec and --lock must be provided together", file=sys.stderr)
+            return 2
+        try:
+            verify_spec_against_lock(Path(args.spec), Path(args.lock))
+        except (FlashProveAdapterError, ValueError) as exc:
+            print(f"lock verification failed: {exc}", file=sys.stderr)
+            return 1
+        return 0
+
+    violations = check_all_problem_locks(Path(args.root).resolve())
+    for violation in violations:
+        print(violation, file=sys.stderr)
+    return int(bool(violations))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
