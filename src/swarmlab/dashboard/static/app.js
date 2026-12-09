@@ -9,7 +9,8 @@
   const BACKOFF_MIN_MS = 1000;
   const BACKOFF_MAX_MS = 30000;
   const POLL_MS = 3000;
-  const STALE_MS = 20000;
+  // Server liveness pings arrive every 15s on an idle stream; allow two misses plus slack.
+  const STALE_MS = 45000;
   const MAX_HISTORY = 240;
   const MAX_ADVANCES = 12;
   const PHASES = ["thinking", "patching", "compiling", "witness-vm", "recorded"];
@@ -71,6 +72,32 @@
   function fmtFixed(value, digits) {
     const n = num(value, NaN);
     return Number.isFinite(n) ? n.toFixed(digits) : "-";
+  }
+
+  function fmtMetric(value) {
+    const n = num(value, NaN);
+    return Number.isFinite(n) ? String(n) : "-";
+  }
+
+  // Signed metric change: "+" when the metric rose, "-" when it fell, no sign for zero.
+  function fmtSigned(value, digits) {
+    const n = num(value, NaN);
+    if (!Number.isFinite(n)) return "-";
+    const text = Math.abs(n).toFixed(digits);
+    if (Number(text) === 0) return text;
+    return (n > 0 ? "+" : "-") + text;
+  }
+
+  // Direction-aware signed change for a frontier point. Prefers the observed metric
+  // movement; otherwise derives the sign from an explicit direction; otherwise "-".
+  function signedChange(change, magnitude, direction) {
+    if (Number.isFinite(change)) return change;
+    const d = num(magnitude, NaN);
+    if (!Number.isFinite(d)) return NaN;
+    const dir = str(direction).toLowerCase();
+    if (dir === "minimize") return -d;
+    if (dir === "maximize") return d;
+    return NaN;
   }
 
   function fmtCompact(value) {
@@ -153,6 +180,8 @@
         attempt: attempt,
         contributor: str(entry.contributor_id),
         delta: num(entry.marginal_delta, 0),
+        change: last ? metric - last.metric : NaN,
+        direction: str(entry.direction),
       });
       if (series.length > MAX_HISTORY) series.splice(0, series.length - MAX_HISTORY);
     }
@@ -353,14 +382,24 @@
     const pid = selectedFrontierProblem(snap);
     $("frontier-problem").textContent = pid || "-";
     const current = arr(snap.frontier).find((f) => str(f.problem_id) === pid);
-    $("holder-metric").textContent = current ? String(num(current.best_metric, NaN)) : "-";
+    $("holder-metric").textContent = current ? fmtMetric(current.best_metric) : "-";
     $("holder-contributor").textContent = current ? str(current.contributor_id) || "-" : "-";
     $("holder-attempt").textContent = current ? shortId(current.best_attempt_id, 16) : "-";
     $("holder-attempt").title = current ? str(current.best_attempt_id) : "";
-    $("holder-delta").textContent = current ? fmtFixed(current.marginal_delta, 3) : "-";
+    const series = history.get(pid) || [];
+    const tip = series[series.length - 1];
+    let holderDelta = "-";
+    if (current) {
+      const tipChange =
+        tip && tip.attempt === str(current.best_attempt_id) && tip.metric === num(current.best_metric, NaN)
+          ? tip.change
+          : NaN;
+      const signed = signedChange(tipChange, current.marginal_delta, current.direction);
+      holderDelta = Number.isFinite(signed) ? fmtSigned(signed, 3) : fmtFixed(current.marginal_delta, 3);
+    }
+    $("holder-delta").textContent = holderDelta;
     $("holder-updated").textContent = current ? fmtClock(current.updated_at) : "-";
 
-    const series = history.get(pid) || [];
     const genT = parseTime(snap.generated_at);
     renderChart(series, Number.isFinite(genT) ? genT : Date.now());
 
@@ -375,7 +414,8 @@
       const li = el("li");
       li.appendChild(el("span", "t", fmtClock(p.t)));
       li.appendChild(el("span", "who", p.contributor));
-      li.appendChild(el("span", "d", "-" + p.delta.toFixed(3)));
+      const signed = signedChange(p.change, p.delta, p.direction);
+      li.appendChild(el("span", "d", Number.isFinite(signed) ? fmtSigned(signed, 3) : fmtFixed(p.delta, 3)));
       li.title = p.attempt;
       list.appendChild(li);
     }
@@ -520,6 +560,10 @@
       stopPolling();
       setConn("live", "streaming");
       ingest(snap);
+    });
+    // Idle-stream liveness: the server emits "event: ping" because ":" comments never reach listeners.
+    source.addEventListener("ping", () => {
+      if (ui.conn === "live") ui.lastFrameAt = Date.now();
     });
     source.addEventListener("error", () => {
       if (source) source.close();
