@@ -133,6 +133,8 @@ _IDENTIFIER_FIELDS: tuple[str, ...] = (
     "base_sha",
     "prompt_sha256",
 )
+# Optional identifier fields: validated the same way when present.
+_OPTIONAL_IDENTIFIER_FIELDS: tuple[str, ...] = ("receipt_id",)
 
 
 def _assert_identifiers_clean(record: TrajectoryRecord) -> None:
@@ -140,6 +142,15 @@ def _assert_identifiers_clean(record: TrajectoryRecord) -> None:
         value = getattr(record, field_name)
         if not isinstance(value, str):
             raise ScrubError(f"Trajectory field {field_name} must be a string")
+        cleaned, count = scrub_text(value)
+        if count or cleaned != value:
+            raise ScrubError(f"Trajectory field {field_name} contains sensitive content")
+    for field_name in _OPTIONAL_IDENTIFIER_FIELDS:
+        value = getattr(record, field_name)
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            raise ScrubError(f"Trajectory field {field_name} must be a string or None")
         cleaned, count = scrub_text(value)
         if count or cleaned != value:
             raise ScrubError(f"Trajectory field {field_name} contains sensitive content")

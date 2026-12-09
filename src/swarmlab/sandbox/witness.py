@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import cast
 
 from swarmlab.contracts.hashing import compute_receipt_id
+from swarmlab.contracts.invariants import max_evidence_level
 from swarmlab.contracts.models import (
     Attempt,
     EvidenceLevel,
@@ -19,6 +20,15 @@ from swarmlab.contracts.models import (
     VerificationReceipt,
 )
 
+from .anti_vacuity import (
+    AntiVacuityConfig,
+    bound_diagnostic,
+    check_static_anti_vacuity,
+    check_workspace_anti_vacuity,
+    evaluate_expected_targets,
+    parse_target_verdicts,
+)
+from .openswarm import scrub_credentials
 from .patch_guard import inspect_unified_diff
 from .protocol import ExecutionBackend, ExecutionOutput, ExecutionRequest
 
@@ -76,9 +86,69 @@ def _git(cwd: Path, *args: str, data: bytes | None = None) -> bytes:
     ).stdout
 
 
+class _Vacuous(Exception):
+    """Internal signal: an anti-vacuity gate rejected the candidate."""
+
+
+def _vacuous_reason(config: AntiVacuityConfig, detail: str) -> str:
+    return bound_diagnostic(
+        "anti-vacuity: " + scrub_credentials(detail), config.max_diagnostic_bytes
+    )
+
+
+def _read_dafny_files(root: Path) -> dict[str, str]:
+    files: dict[str, str] = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_file() and not path.is_symlink() and path.suffix.casefold() == ".dfy":
+            files[path.relative_to(root).as_posix()] = path.read_text(errors="replace")
+    return files
+
+
+def _check_label(output: ExecutionOutput, backend: ExecutionBackend) -> None:
+    if (
+        _SANDBOX_TRUST_RANK[output.sandbox_kind] > _SANDBOX_TRUST_RANK[backend.sandbox_kind]
+        or (output.security_acceptance and not backend.security_acceptance)
+        or (
+            output.security_acceptance
+            and output.sandbox_kind is not SandboxKind.OPENSWARM_FIRECRACKER
+        )
+    ):
+        raise ValueError("backend label mismatch")
+
+
+def _run_hostile_mutants(
+    root: Path, config: AntiVacuityConfig, timeout: int, backend: ExecutionBackend
+) -> str | None:
+    """Run Surface C hostile commands; return a rejection detail or None if all held."""
+    for index, command in enumerate(config.hostile_commands):
+        hostile = backend.run(ExecutionRequest(root, command, timeout, {}))
+        _check_label(hostile, backend)
+        if hostile.timed_out:
+            return f"hostile mutant #{index} timed out (inconclusive, failing closed)"
+        if hostile.returncode == 0:
+            return f"hostile mutant #{index} was accepted (exit 0)"
+    return None
+
+
 def verify_attempt(
-    problem: ProblemSpec, attempt: Attempt, repo_path: Path, backend: ExecutionBackend
+    problem: ProblemSpec,
+    attempt: Attempt,
+    repo_path: Path,
+    backend: ExecutionBackend,
+    *,
+    anti_vacuity: AntiVacuityConfig | None = None,
 ) -> VerificationReceipt:
+    """Replay ``attempt`` on a clean checkout and emit a content-addressed receipt.
+
+    With ``anti_vacuity`` set, the Witness also rejects the candidate as
+    ``REJECTED_VACUOUS`` when Surface B static checks fail on the patch or the
+    post-patch Dafny sources, when an expected target is not reported as
+    passed, or when any Surface C hostile command exits 0 after the primary
+    verifier passed. ``evidence_level`` is always capped by
+    :func:`swarmlab.contracts.invariants.max_evidence_level`, and
+    ``VERIFIED_ORACLE`` is only stamped when ``anti_vacuity`` ran at least one
+    hostile command.
+    """
     command_paths = tuple(
         os.path.normpath(arg.split("=", 1)[-1]) for arg in problem.verifier.command
     )
@@ -92,9 +162,13 @@ def verify_attempt(
     metric = None
     metrics: dict[str, float] = {}
     failure = None
+    static = check_static_anti_vacuity(attempt.patch_diff, anti_vacuity) if anti_vacuity else None
     if not guard.ok:
         verdict = Verdict.REJECTED_HOSTILE
         failure = guard.reason
+    elif anti_vacuity is not None and static is not None and not static.ok:
+        verdict = Verdict.REJECTED_VACUOUS
+        failure = _vacuous_reason(anti_vacuity, static.diagnostics)
     else:
         try:
             if (
@@ -132,16 +206,23 @@ def verify_attempt(
                 _git(root, "apply", "--check", "-", data=patch)
                 _git(root, "apply", "--whitespace=nowarn", "-", data=patch)
                 spec = problem.verifier
+                if anti_vacuity is not None:
+                    workspace = check_workspace_anti_vacuity(_read_dafny_files(root), anti_vacuity)
+                    if not workspace.ok:
+                        raise _Vacuous(workspace.diagnostics)
                 output = backend.run(ExecutionRequest(root, spec.command, spec.timeout_seconds, {}))
-            if (
-                _SANDBOX_TRUST_RANK[output.sandbox_kind] > _SANDBOX_TRUST_RANK[backend.sandbox_kind]
-                or (output.security_acceptance and not backend.security_acceptance)
-                or (
-                    output.security_acceptance
-                    and output.sandbox_kind is not SandboxKind.OPENSWARM_FIRECRACKER
-                )
-            ):
-                raise ValueError("backend label mismatch")
+                _check_label(output, backend)
+                if (
+                    anti_vacuity is not None
+                    and anti_vacuity.hostile_commands
+                    and not output.timed_out
+                    and not output.returncode
+                ):
+                    hostile_reason = _run_hostile_mutants(
+                        root, anti_vacuity, spec.timeout_seconds, backend
+                    )
+                else:
+                    hostile_reason = None
             if output.timed_out:
                 verdict = Verdict.TIMEOUT
                 failure = "verifier timed out"
@@ -158,7 +239,21 @@ def verify_attempt(
                 metric = metrics.get(spec.metric_key)
                 if metric is None:
                     raise ValueError("missing numeric metric")
+                if anti_vacuity is not None and anti_vacuity.expected_targets:
+                    targets_ok, reasons = evaluate_expected_targets(
+                        anti_vacuity.expected_targets, parse_target_verdicts(output.stdout)
+                    )
+                    if not targets_ok:
+                        raise _Vacuous("; ".join(reasons))
+                if hostile_reason is not None:
+                    raise _Vacuous(hostile_reason)
                 verdict = Verdict.PASS
+        except _Vacuous as exc:
+            assert anti_vacuity is not None
+            verdict = Verdict.REJECTED_VACUOUS
+            failure = _vacuous_reason(anti_vacuity, str(exc))
+            metric = None
+            metrics = {}
         except (
             ValueError,
             OSError,
@@ -168,6 +263,13 @@ def verify_attempt(
         ) as exc:
             verdict = Verdict.ERROR
             failure = "replay error: " + type(exc).__name__
+    sandbox_kind = output.sandbox_kind if output is not None else backend.sandbox_kind
+    security_acceptance = bool(
+        output
+        and output.security_acceptance
+        and backend.security_acceptance
+        and output.sandbox_kind is SandboxKind.OPENSWARM_FIRECRACKER
+    )
     receipt = VerificationReceipt(
         receipt_id="0" * 64,
         attempt_id=attempt.attempt_id,
@@ -175,16 +277,14 @@ def verify_attempt(
         verdict=verdict,
         metric_value=metric,
         metrics=metrics,
-        evidence_level=EvidenceLevel.VERIFIED_ORACLE
-        if verdict == Verdict.PASS
-        else EvidenceLevel.UNTESTED,
-        sandbox_kind=output.sandbox_kind if output is not None else backend.sandbox_kind,
-        security_acceptance=bool(
-            output
-            and output.security_acceptance
-            and backend.security_acceptance
-            and output.sandbox_kind is SandboxKind.OPENSWARM_FIRECRACKER
+        evidence_level=_evidence_level(
+            verdict,
+            sandbox_kind,
+            security_acceptance,
+            anti_vacuity_enforced=bool(anti_vacuity and anti_vacuity.hostile_commands),
         ),
+        sandbox_kind=sandbox_kind,
+        security_acceptance=security_acceptance,
         allow_unsandboxed_reason=output.allow_unsandboxed_reason
         if output
         else getattr(backend, "allow_unsandboxed_reason", None),
@@ -199,5 +299,27 @@ def verify_attempt(
     return receipt.model_copy(update={"receipt_id": compute_receipt_id(receipt)})
 
 
+def _evidence_level(
+    verdict: Verdict,
+    sandbox_kind: SandboxKind,
+    security_acceptance: bool,
+    *,
+    anti_vacuity_enforced: bool,
+) -> EvidenceLevel:
+    """Evidence level the Witness stamps, never above the Layer 0 ceiling.
+
+    :func:`max_evidence_level` is the ceiling the ledger auditor enforces, so a
+    Witness receipt always passes the audit. The Witness is stricter still:
+    ``VERIFIED_ORACLE`` additionally requires that the anti-vacuity policy ran
+    with at least one Surface C hostile mutant. A security-accepted PASS that
+    was never challenged by a mutant is capped at ``LIMITED``.
+    """
+    ceiling = max_evidence_level(verdict, sandbox_kind, security_acceptance)
+    if ceiling is EvidenceLevel.VERIFIED_ORACLE and not anti_vacuity_enforced:
+        return EvidenceLevel.LIMITED
+    return ceiling
+
+
 class Witness:
     verify_attempt = staticmethod(verify_attempt)
+    verify = staticmethod(verify_attempt)

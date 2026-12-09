@@ -19,6 +19,7 @@ from swarmlab.sandbox import (
     ExecutionRequest,
     LocalProcessBackend,
     OpenSwarmBackend,
+    Witness,
     build_docker_command,
     render_openswarm_spec,
     verify_attempt,
@@ -70,12 +71,14 @@ def test_replay(tmp_path: Path) -> None:
     assert (
         receipt.verdict == Verdict.PASS
         and receipt.metrics == {"score": 1, "other": 3}
-        and receipt.evidence_level == EvidenceLevel.VERIFIED_ORACLE
+        # Unsandboxed local PASS is capped below the oracle level.
+        and receipt.evidence_level == EvidenceLevel.LIMITED
     )
     assert verify_receipt_integrity(receipt) and not verify_receipt_integrity(
         receipt.model_copy(update={"metric_value": 99})
     )
     assert verify_attempt(problem, attempt, tmp_path, backend).receipt_id == receipt.receipt_id
+    assert Witness.verify(problem, attempt, tmp_path, backend).receipt_id == receipt.receipt_id
     for script, outcome in [
         ("pass", Verdict.PASS),
         ("raise SystemExit(1)", Verdict.FAIL),
@@ -88,12 +91,12 @@ def test_replay(tmp_path: Path) -> None:
                 "parse_mode": "exit_code",
             }
         )
-        assert (
-            verify_attempt(
-                problem.model_copy(update={"verifier": updated}), attempt, tmp_path, backend
-            ).verdict
-            == outcome
+        graded = verify_attempt(
+            problem.model_copy(update={"verifier": updated}), attempt, tmp_path, backend
         )
+        assert graded.verdict == outcome
+        expected = EvidenceLevel.LIMITED if outcome is Verdict.PASS else EvidenceLevel.UNTESTED
+        assert graded.evidence_level == expected
     wide = problem.model_copy(update={"allowed_paths": ("*",)})
     target = attempt.model_copy(
         update={"patch_diff": attempt.patch_diff.replace("value", "check.py")}
