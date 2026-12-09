@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<title>__SWARMLAB_TITLE__</title>
+<link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true"></span>
+    <div>
+      <h1 id="title">__SWARMLAB_TITLE__</h1>
+      <p class="sub">read-only frontier explorer, generated from a verified ledger</p>
+    </div>
+  </div>
+  <div class="controls">
+    <div id="status" class="badge badge-pending" title="ledger verification">LOADING</div>
+    <label class="field">
+      <span>problem</span>
+      <select id="problem-select" aria-label="problem"></select>
+    </label>
+    <div class="seg" role="tablist" aria-label="trust tier">
+      <button type="button" id="tier-all" data-tier="all" role="tab">All Verified</button>
+      <button type="button" id="tier-verified" data-tier="verified_oracle" role="tab">Verified Oracle E4 Only</button>
+    </div>
+  </div>
+</header>
+
+<div id="banner" class="banner" hidden></div>
+
+<main id="main">
+  <section class="problem-head">
+    <div>
+      <div class="eyebrow" id="problem-id"></div>
+      <h2 id="problem-title"></h2>
+      <p id="problem-desc" class="desc"></p>
+    </div>
+    <div id="problem-tags" class="tags"></div>
+  </section>
+
+  <section class="kpis" id="kpis" aria-label="key metrics"></section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h3>Frontier progression</h3>
+      <div class="legend">
+        <span class="lg lg-e4">E4 verified oracle</span>
+        <span class="lg lg-lim">limited / unsandboxed</span>
+        <span class="lg lg-adv">frontier advance</span>
+        <span class="lg lg-base">baseline</span>
+      </div>
+    </div>
+    <div class="chart-wrap" id="chart"></div>
+    <div class="detail" id="chart-detail">hover or select a point to inspect its receipt</div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h3>Anti-Sybil marginal credit</h3>
+      <div class="seg small" role="tablist" aria-label="credit grouping">
+        <button type="button" id="credit-contrib" data-group="contributors">By Contributor</button>
+        <button type="button" id="credit-family" data-group="model_families">By Model Family</button>
+      </div>
+    </div>
+    <p class="note">Credit is earned only by strictly improving the running frontier. Copied, duplicate, or non-improving passes earn 0.0 and are counted as zero-credit passes.</p>
+    <div class="table-wrap"><table id="credit-table" class="grid"></table></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h3>Negative results and rejected attempts</h3>
+    </div>
+    <div class="verdict-bar" id="verdict-bar" aria-label="verdict breakdown"></div>
+    <div class="pills" id="verdict-pills" role="toolbar" aria-label="verdict filter"></div>
+    <div class="table-wrap"><table id="ledger-table" class="grid ledger"></table></div>
+  </section>
+
+  <footer class="foot" id="foot"></footer>
+</main>
+
+<script src="./explorer.js" defer></script>
+</body>
+</html>
