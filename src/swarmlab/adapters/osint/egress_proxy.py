@@ -6,25 +6,30 @@ Investigation Swarm). Every outbound fetch is validated fail-closed:
 1. URL validation accepts only ``http`` and ``https`` schemes, rejects embedded
    userinfo, rejects malformed authorities/ports and obfuscated numeric hosts,
    and enforces a mandatory domain denylist plus optional domain allowlist
-   (applied consistently to both hostnames and literal IPs).
+   (applied consistently to both hostnames and equivalent literal IPs including
+   IPv4-mapped IPv6 forms).
 2. IP validation blocks loopback, RFC 1918 private ranges, link-local and cloud
    metadata endpoints, CGNAT, multicast, reserved, unspecified, NAT64, 6to4,
    Teredo, and IPv4-mapped IPv6 addresses (unwrapping ``.ipv4_mapped``).
-3. Per-run and per-hostname budgets (optionally shared across clients via
-   :class:`EgressBudgetTracker`) are enforced BEFORE DNS resolution so
-   over-budget calls never perform unbounded resolver work.
+3. A single shared run-wide :class:`EgressBudgetTracker` and its run-wide
+   request/byte limits are bound to each ``run_id`` and enforced BEFORE DNS
+   resolution so over-budget calls never perform unbounded resolver work and
+   creating multiple clients for the same ``run_id`` cannot bypass run limits.
 4. DNS resolution runs under the request's single absolute monotonic wall-clock
    deadline; if DNS returns empty or ANY resolved IP is disallowed, the request
    fails closed.
 5. Connections pin validated IPs directly while preserving the ``Host`` header
-   and TLS SNI ``server_hostname`` (zero environment proxy usage, verifying TLS
-   client context without inheriting ambient ``SSLKEYLOGFILE``). Eligible
-   pre-send TCP connect failures fall back across remaining validated IPs within
-   the same deadline, while TLS and post-send failures never retry.
+   and TLS SNI ``server_hostname`` (zero environment proxy usage, privately
+   owned verifying TLS client context with strict X.509 flags and invariants
+   enforced at every TLS wrap without inheriting ambient ``SSLKEYLOGFILE``).
+   Eligible pre-send TCP connect failures fall back across remaining validated
+   IPs within the same deadline, while TLS and post-send failures never retry.
 6. Redirect hops are capped, redirect loops are rejected immediately before
-   redispatch, every redirect target is re-validated, cross-origin redirects
-   rebuild headers from a strict safe allowlist, and HTTPS-to-HTTP credential
-   downgrades are rejected fail-closed.
+   redispatch, malformed redirect ``Location`` values raise typed
+   :class:`EgressPolicyViolation`, every redirect target is re-validated,
+   HTTPS-to-HTTP downgrades are rejected unconditionally by default unless
+   explicitly opted in on policy, and cross-origin redirects rebuild outgoing
+   headers strictly from safe policy defaults.
 7. Every completed response is streamed under the single wall-clock deadline
    and byte cap, then recorded into an append-only, hash-chained
    :class:`ProxyReceiptLog` binding both exact bounded decoded text and
@@ -76,6 +81,7 @@ __all__ = [
     "ProxyReceiptLog",
     "ReceiptLogTamperedError",
     "SafeEgressClient",
+    "TlsTrustConfig",
     "TransportRequest",
     "TransportResponse",
     "ValidatedTarget",
@@ -83,8 +89,10 @@ __all__ = [
     "compute_chain_sha256",
     "compute_proxy_receipt_id",
     "default_dns_resolver",
+    "get_run_budget_tracker",
     "is_ip_allowed",
     "normalize_response_text",
+    "reset_run_budget_tracker",
     "validate_url",
 ]
 
@@ -113,16 +121,7 @@ _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _NUMERIC_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)$")
 _CHARSET_RE = re.compile(r"charset\s*=\s*['\"]?([A-Za-z0-9._-]+)", re.IGNORECASE)
 _WHITESPACE_RE = re.compile(r"\s+")
-_CREDENTIAL_HEADER_TOKEN_RE = re.compile(
-    r"(?:^|[-_])(auth|authorization|cookie|cookies|token|secret|apikey|api[-_]?key|"
-    r"key|cred|credential|credentials|session|sid|passwd|password|pwd|sig|signature|"
-    r"bearer|jwt|csrf|xsrf)(?:$|[-_])",
-    re.IGNORECASE,
-)
-_CREDENTIAL_VALUE_RE = re.compile(
-    r"(?:Bearer\s+\S+|Basic\s+\S+|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})",
-    re.IGNORECASE,
-)
+_REQUIRED_TLS_VERIFY_FLAGS: int = ssl.VERIFY_X509_PARTIAL_CHAIN | ssl.VERIFY_X509_STRICT
 _FORBIDDEN_REQUEST_HEADERS: frozenset[str] = frozenset(
     {
         "accept-encoding",
@@ -266,6 +265,28 @@ def _try_parse_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | 
         return None
 
 
+def _canonicalize_ip(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """Normalize IPv4-mapped IPv6 addresses to their equivalent IPv4 address."""
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        return ip_obj.ipv4_mapped
+    return ip_obj
+
+
+def _ip_matches_pattern(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    pattern: str,
+) -> bool:
+    """Compare ``ip_obj`` against an IP pattern using canonical ipaddress equality."""
+    cleaned = pattern.strip().lower()
+    unbracketed = cleaned[1:-1] if cleaned.startswith("[") and cleaned.endswith("]") else cleaned
+    pattern_ip = _try_parse_ip(unbracketed)
+    if pattern_ip is None:
+        return False
+    return _canonicalize_ip(ip_obj) == _canonicalize_ip(pattern_ip)
+
+
 def _normalize_domain_pattern(pattern: str) -> str:
     cleaned = pattern.strip().lower().rstrip(".")
     if not cleaned:
@@ -273,7 +294,7 @@ def _normalize_domain_pattern(pattern: str) -> str:
     unbracketed = cleaned[1:-1] if cleaned.startswith("[") and cleaned.endswith("]") else cleaned
     ip_obj = _try_parse_ip(unbracketed)
     if ip_obj is not None:
-        return str(ip_obj)
+        return str(_canonicalize_ip(ip_obj))
     if cleaned.startswith("*."):
         suffix = cleaned[2:]
         if not suffix or "*" in suffix or ".." in suffix:
@@ -308,9 +329,11 @@ class EgressPolicy(BaseModel):
     allowed_domains: tuple[str, ...] = Field(default_factory=tuple)
     denied_domains: tuple[str, ...] = Field(default=DEFAULT_DENIED_DOMAINS)
     follow_redirects: bool = True
+    allow_https_to_http_redirects: bool = False
     max_redirects: int = Field(default=3, ge=0, le=10)
     max_requests_per_run: int = Field(default=100, ge=1, le=100_000)
     max_requests_per_domain: int = Field(default=20, ge=1, le=10_000)
+    max_bytes_per_run: int = Field(default=50_000_000, ge=1, le=500_000_000)
     connect_timeout_seconds: float = Field(default=5.0, gt=0.0, le=120.0)
     read_timeout_seconds: float = Field(default=10.0, gt=0.0, le=300.0)
     total_timeout_seconds: float = Field(default=20.0, gt=0.0, le=600.0)
@@ -318,6 +341,15 @@ class EgressPolicy(BaseModel):
     max_stored_text_chars: int = Field(default=262_144, ge=64, le=10_000_000)
     chunk_size_bytes: int = Field(default=16_384, ge=64, le=1_048_576)
     user_agent: str = Field(default="SwarmLab-OSINT-EgressProxy/1.0", min_length=1, max_length=256)
+    default_accept: str = Field(default="*/*", min_length=1, max_length=256)
+    default_accept_language: str = Field(default="en-US,en;q=0.5", min_length=1, max_length=256)
+
+    @field_validator("user_agent", "default_accept", "default_accept_language")
+    @classmethod
+    def _validate_header_defaults(cls, value: str) -> str:
+        if "\r" in value or "\n" in value:
+            raise ValueError("policy default header values must not contain CR/LF characters")
+        return value
 
     @field_validator("allowed_schemes")
     @classmethod
@@ -452,13 +484,17 @@ def validate_url(url: str, policy: EgressPolicy) -> ValidatedTarget:
     if ip_obj is not None:
         if not is_ip_allowed(ip_obj):
             raise EgressPolicyViolation(f"target IP {ip_obj} is blocked by SSRF policy")
-        ip_literal = str(ip_obj)
+        canonical_ip = _canonicalize_ip(ip_obj)
+        ip_literal = str(canonical_ip)
         hostname = ip_literal
-        is_ipv6 = isinstance(ip_obj, ipaddress.IPv6Address)
-        if any(_domain_matches(hostname, pattern) for pattern in policy.effective_denied_domains):
+        is_ipv6 = isinstance(canonical_ip, ipaddress.IPv6Address)
+        if any(
+            _ip_matches_pattern(canonical_ip, pattern)
+            for pattern in policy.effective_denied_domains
+        ):
             raise EgressPolicyViolation(f"IP literal {hostname!r} matches domain denylist")
         if policy.allowed_domains and not any(
-            _domain_matches(hostname, pattern) for pattern in policy.allowed_domains
+            _ip_matches_pattern(canonical_ip, pattern) for pattern in policy.allowed_domains
         ):
             raise EgressPolicyViolation(f"IP literal {hostname} is not in allowed_domains")
     else:
@@ -553,24 +589,52 @@ class TransportResponse:
 type EgressTransport = Callable[[TransportRequest], TransportResponse]
 
 
-def _build_default_ssl_context() -> ssl.SSLContext:
-    """Build a verifying TLS client context WITHOUT inheriting ambient ``SSLKEYLOGFILE``."""
+@dataclass(frozen=True, slots=True)
+class TlsTrustConfig:
+    """Immutable TLS trust store configuration for :class:`PinnedHttpTransport`."""
+
+    cafile: str | None = None
+    capath: str | None = None
+    cadata: str | bytes | None = None
+    minimum_version: ssl.TLSVersion = ssl.TLSVersion.TLSv1_2
+
+    def __post_init__(self) -> None:
+        if self.minimum_version < ssl.TLSVersion.TLSv1_2:
+            raise EgressPolicyViolation("TlsTrustConfig.minimum_version must be TLSv1_2 or higher")
+
+
+def _assert_ssl_context_invariants(context: ssl.SSLContext) -> ssl.SSLContext:
+    """Enforce verifying TLS client invariants at construction and immediately before every wrap."""
+    if context.protocol != ssl.PROTOCOL_TLS_CLIENT:
+        raise EgressPolicyViolation("TLS context must use PROTOCOL_TLS_CLIENT")
+    if context.verify_mode != ssl.CERT_REQUIRED:
+        raise EgressPolicyViolation("TLS context must enforce ssl.CERT_REQUIRED")
+    if context.check_hostname is not True:
+        raise EgressPolicyViolation("TLS context must enable check_hostname=True")
+    if context.minimum_version < ssl.TLSVersion.TLSv1_2:
+        raise EgressPolicyViolation("TLS context must enforce minimum_version >= TLSv1_2")
+    if (context.verify_flags & _REQUIRED_TLS_VERIFY_FLAGS) != _REQUIRED_TLS_VERIFY_FLAGS:
+        raise EgressPolicyViolation(
+            "TLS context must enforce VERIFY_X509_PARTIAL_CHAIN and VERIFY_X509_STRICT"
+        )
+    if getattr(context, "keylog_filename", None) is not None:
+        raise EgressPolicyViolation("TLS context must have keylog_filename=None")
+    return context
+
+
+def _build_owned_ssl_context(tls_config: TlsTrustConfig | None = None) -> ssl.SSLContext:
+    """Build a privately owned verifying TLS context WITHOUT inheriting ``SSLKEYLOGFILE``."""
+    cfg = tls_config or TlsTrustConfig()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.minimum_version = cfg.minimum_version
     context.verify_mode = ssl.CERT_REQUIRED
     context.check_hostname = True
-    context.load_default_certs(ssl.Purpose.SERVER_AUTH)
-    return _validate_ssl_context(context)
-
-
-def _validate_ssl_context(context: ssl.SSLContext) -> ssl.SSLContext:
-    if context.verify_mode != ssl.CERT_REQUIRED:
-        raise EgressPolicyViolation("ssl_context must enforce ssl.CERT_REQUIRED")
-    if context.check_hostname is not True:
-        raise EgressPolicyViolation("ssl_context must enable check_hostname=True")
-    if getattr(context, "keylog_filename", None) is not None:
-        raise EgressPolicyViolation("ssl_context must have keylog_filename=None")
-    return context
+    context.verify_flags |= _REQUIRED_TLS_VERIFY_FLAGS
+    if cfg.cafile is not None or cfg.capath is not None or cfg.cadata is not None:
+        context.load_verify_locations(cafile=cfg.cafile, capath=cfg.capath, cadata=cfg.cadata)
+    else:
+        context.load_default_certs(ssl.Purpose.SERVER_AUTH)
+    return _assert_ssl_context_invariants(context)
 
 
 class _DeadlineRawIO(io.RawIOBase):
@@ -775,6 +839,7 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             raise EgressTransportError("total request deadline exceeded before TLS handshake")
 
         try:
+            _assert_ssl_context_invariants(self._ssl_context)
             raw_sock.settimeout(min(self._connect_timeout, tls_remaining))
             tls_sock = self._ssl_context.wrap_socket(raw_sock, server_hostname=self._sni_hostname)
         except Exception:
@@ -796,24 +861,37 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
 
 class PinnedHttpTransport:
-    """Stdlib HTTP/HTTPS transport pinned to validated IPs with zero env-proxy usage."""
+    """Stdlib HTTP/HTTPS transport pinned to validated IPs with zero env-proxy usage.
+
+    Owns its internal verifying :class:`ssl.SSLContext` privately and never
+    exposes it via a public property or retains a caller-owned mutable context.
+    Every TLS invariant is re-verified immediately prior to every TLS wrap.
+    """
 
     def __init__(
         self,
         *,
-        ssl_context: ssl.SSLContext | None = None,
+        tls_config: TlsTrustConfig | None = None,
+        cafile: str | None = None,
+        capath: str | None = None,
+        cadata: str | bytes | None = None,
         monotonic: Callable[[], float] | None = None,
     ) -> None:
-        if ssl_context is not None:
-            self._ssl_context = _validate_ssl_context(ssl_context)
-        else:
-            self._ssl_context = _build_default_ssl_context()
+        if tls_config is not None and (
+            cafile is not None or capath is not None or cadata is not None
+        ):
+            raise ValueError("pass either tls_config or cafile/capath/cadata, not both")
+        effective_config = (
+            tls_config
+            if tls_config is not None
+            else (
+                TlsTrustConfig(cafile=cafile, capath=capath, cadata=cadata)
+                if (cafile is not None or capath is not None or cadata is not None)
+                else None
+            )
+        )
+        self._ssl_context = _build_owned_ssl_context(effective_config)
         self._monotonic = monotonic or time.monotonic
-
-    @property
-    def ssl_context(self) -> ssl.SSLContext:
-        """Return the active verifying TLS context (key logging disabled)."""
-        return self._ssl_context
 
     def __call__(self, request: TransportRequest) -> TransportResponse:
         remaining = request.deadline_monotonic - self._monotonic()
@@ -822,6 +900,7 @@ class PinnedHttpTransport:
 
         conn: _PinnedHTTPConnection | _PinnedHTTPSConnection
         if request.scheme == "https":
+            _assert_ssl_context_invariants(self._ssl_context)
             conn = _PinnedHTTPSConnection(
                 pinned_ip=request.resolved_ip,
                 sni_hostname=request.hostname,
@@ -1267,19 +1346,38 @@ class ProxyReceiptLog:
 
 
 class EgressBudgetTracker:
-    """Thread-safe run-level request and connection-attempt budget tracker.
+    """Thread-safe run-level request, byte, and connection-attempt budget tracker.
 
-    Pass one shared instance to multiple :class:`SafeEgressClient` instances in
-    the same run to enforce global per-run and per-hostname budgets across
-    agents. Domain counts key strictly on exact canonical lowercase hostname.
+    Each ``run_id`` binds a single shared :class:`EgressBudgetTracker` along
+    with its immutable run-wide limits via the run-scoped tracker registry, so
+    creating multiple :class:`SafeEgressClient` instances for the same
+    ``run_id`` cannot silently bypass run-wide request or byte budgets.
+    Domain counts key strictly on exact canonical lowercase hostname.
     """
 
-    def __init__(self, run_id: str) -> None:
+    def __init__(
+        self,
+        run_id: str,
+        *,
+        max_requests_per_run: int = 100,
+        max_requests_per_domain: int = 20,
+        max_bytes_per_run: int = 50_000_000,
+    ) -> None:
         if not run_id.strip():
             raise ValueError("run_id must be non-empty")
+        if max_requests_per_run < 1:
+            raise ValueError("max_requests_per_run must be >= 1")
+        if max_requests_per_domain < 1:
+            raise ValueError("max_requests_per_domain must be >= 1")
+        if max_bytes_per_run < 1:
+            raise ValueError("max_bytes_per_run must be >= 1")
         self._run_id = run_id
+        self._max_requests_per_run = max_requests_per_run
+        self._max_requests_per_domain = max_requests_per_domain
+        self._max_bytes_per_run = max_bytes_per_run
         self._lock = threading.Lock()
         self._total_requests = 0
+        self._total_bytes = 0
         self._total_connect_attempts = 0
         self._domain_requests: dict[str, int] = {}
 
@@ -1289,10 +1387,31 @@ class EgressBudgetTracker:
         return self._run_id
 
     @property
+    def max_requests_per_run(self) -> int:
+        """Return the immutable run-wide request limit bound to this tracker."""
+        return self._max_requests_per_run
+
+    @property
+    def max_requests_per_domain(self) -> int:
+        """Return the immutable per-hostname request limit bound to this tracker."""
+        return self._max_requests_per_domain
+
+    @property
+    def max_bytes_per_run(self) -> int:
+        """Return the immutable run-wide response byte limit bound to this tracker."""
+        return self._max_bytes_per_run
+
+    @property
     def total_requests(self) -> int:
         """Return total outbound requests consumed across all clients sharing this tracker."""
         with self._lock:
             return self._total_requests
+
+    @property
+    def total_bytes(self) -> int:
+        """Return total outbound response bytes consumed across all clients sharing this tracker."""
+        with self._lock:
+            return self._total_bytes
 
     @property
     def total_connect_attempts(self) -> int:
@@ -1305,30 +1424,149 @@ class EgressBudgetTracker:
         with self._lock:
             return self._domain_requests.get(hostname.lower(), 0)
 
+    def remaining_bytes(self, *, max_bytes_per_run: int | None = None) -> int:
+        """Return remaining run-wide response byte budget under effective limits."""
+        effective_max_bytes = (
+            min(self._max_bytes_per_run, max_bytes_per_run)
+            if max_bytes_per_run is not None
+            else self._max_bytes_per_run
+        )
+        with self._lock:
+            return max(0, effective_max_bytes - self._total_bytes)
+
     def consume_request(
         self,
         hostname: str,
         *,
-        max_requests_per_run: int,
-        max_requests_per_domain: int,
+        max_requests_per_run: int | None = None,
+        max_requests_per_domain: int | None = None,
+        max_bytes_per_run: int | None = None,
     ) -> None:
-        """Atomically check and charge one request against run and exact-hostname budgets."""
+        """Atomically check and charge one request against run-bound and exact-hostname budgets."""
         key = hostname.lower()
+        effective_max_run = (
+            min(self._max_requests_per_run, max_requests_per_run)
+            if max_requests_per_run is not None
+            else self._max_requests_per_run
+        )
+        effective_max_domain = (
+            min(self._max_requests_per_domain, max_requests_per_domain)
+            if max_requests_per_domain is not None
+            else self._max_requests_per_domain
+        )
+        effective_max_bytes = (
+            min(self._max_bytes_per_run, max_bytes_per_run)
+            if max_bytes_per_run is not None
+            else self._max_bytes_per_run
+        )
         with self._lock:
-            if self._total_requests >= max_requests_per_run:
-                raise EgressBudgetExceeded(f"run request budget exhausted ({max_requests_per_run})")
+            if self._total_bytes >= effective_max_bytes:
+                raise EgressBudgetExceeded(f"run byte budget exhausted ({effective_max_bytes})")
+            if self._total_requests >= effective_max_run:
+                raise EgressBudgetExceeded(f"run request budget exhausted ({effective_max_run})")
             current_domain = self._domain_requests.get(key, 0)
-            if current_domain >= max_requests_per_domain:
+            if current_domain >= effective_max_domain:
                 raise EgressBudgetExceeded(
-                    f"domain request budget exhausted for {key} ({max_requests_per_domain})"
+                    f"domain request budget exhausted for {key} ({effective_max_domain})"
                 )
             self._total_requests += 1
             self._domain_requests[key] = current_domain + 1
+
+    def consume_bytes(
+        self,
+        byte_count: int,
+        *,
+        max_bytes_per_run: int | None = None,
+    ) -> None:
+        """Atomically check and charge ``byte_count`` against the run-wide byte budget."""
+        if byte_count < 0:
+            raise ValueError("byte_count must be >= 0")
+        effective_max_bytes = (
+            min(self._max_bytes_per_run, max_bytes_per_run)
+            if max_bytes_per_run is not None
+            else self._max_bytes_per_run
+        )
+        with self._lock:
+            if self._total_bytes + byte_count > effective_max_bytes:
+                raise EgressBudgetExceeded(
+                    f"run byte budget exhausted ({self._total_bytes + byte_count} > "
+                    f"{effective_max_bytes})"
+                )
+            self._total_bytes += byte_count
 
     def record_connect_attempt(self) -> None:
         """Increment explicit connection attempt accounting."""
         with self._lock:
             self._total_connect_attempts += 1
+
+
+_RUN_BUDGET_REGISTRY_LOCK = threading.Lock()
+_RUN_BUDGET_REGISTRY: dict[str, EgressBudgetTracker] = {}
+
+
+def get_run_budget_tracker(
+    run_id: str,
+    *,
+    policy: EgressPolicy | None = None,
+) -> EgressBudgetTracker:
+    """Return the single run-bound :class:`EgressBudgetTracker` for ``run_id``."""
+    if not run_id.strip():
+        raise ValueError("run_id must be non-empty")
+    active_policy = policy or EgressPolicy()
+    with _RUN_BUDGET_REGISTRY_LOCK:
+        existing = _RUN_BUDGET_REGISTRY.get(run_id)
+        if existing is not None:
+            return existing
+        tracker = EgressBudgetTracker(
+            run_id=run_id,
+            max_requests_per_run=active_policy.max_requests_per_run,
+            max_requests_per_domain=active_policy.max_requests_per_domain,
+            max_bytes_per_run=active_policy.max_bytes_per_run,
+        )
+        _RUN_BUDGET_REGISTRY[run_id] = tracker
+        return tracker
+
+
+def reset_run_budget_tracker(run_id: str | None = None) -> None:
+    """Clear a single run's bound budget tracker (or all trackers when ``run_id`` is None)."""
+    with _RUN_BUDGET_REGISTRY_LOCK:
+        if run_id is None:
+            _RUN_BUDGET_REGISTRY.clear()
+        else:
+            _RUN_BUDGET_REGISTRY.pop(run_id, None)
+
+
+def _bind_run_budget_tracker(
+    *,
+    run_id: str,
+    policy: EgressPolicy,
+    explicit_tracker: EgressBudgetTracker | None,
+) -> EgressBudgetTracker:
+    with _RUN_BUDGET_REGISTRY_LOCK:
+        existing = _RUN_BUDGET_REGISTRY.get(run_id)
+        if explicit_tracker is not None:
+            if explicit_tracker.run_id != run_id:
+                raise ValueError(
+                    f"budget_tracker run_id {explicit_tracker.run_id!r} does not match "
+                    f"receipt_log run_id {run_id!r}"
+                )
+            if existing is not None and existing is not explicit_tracker:
+                raise EgressPolicyViolation(
+                    f"run_id {run_id!r} already has a bound EgressBudgetTracker; "
+                    f"cannot bypass run-wide budgets with a separate tracker"
+                )
+            _RUN_BUDGET_REGISTRY[run_id] = explicit_tracker
+            return explicit_tracker
+        if existing is not None:
+            return existing
+        tracker = EgressBudgetTracker(
+            run_id=run_id,
+            max_requests_per_run=policy.max_requests_per_run,
+            max_requests_per_domain=policy.max_requests_per_domain,
+            max_bytes_per_run=policy.max_bytes_per_run,
+        )
+        _RUN_BUDGET_REGISTRY[run_id] = tracker
+        return tracker
 
 
 @dataclass(frozen=True, slots=True)
@@ -1341,19 +1579,6 @@ class FetchResult:
     headers: tuple[tuple[str, str], ...]
     redirect_chain: tuple[str, ...]
     attempted_ips: tuple[str, ...] = ()
-
-
-def _is_credential_header(key: str, value: str) -> bool:
-    lower = key.strip().lower()
-    if lower in SAFE_REDIRECT_HEADERS:
-        return False
-    if _CREDENTIAL_HEADER_TOKEN_RE.search(lower) is not None:
-        return True
-    return _CREDENTIAL_VALUE_RE.search(value) is not None
-
-
-def _has_credential_headers(headers: Mapping[str, str]) -> bool:
-    return any(_is_credential_header(key, value) for key, value in headers.items())
 
 
 def _is_same_origin(left: ValidatedTarget, right: ValidatedTarget) -> bool:
@@ -1387,29 +1612,32 @@ def _rebuild_redirect_headers(
     *,
     from_target: ValidatedTarget,
     to_target: ValidatedTarget,
-    user_agent: str,
+    policy: EgressPolicy,
 ) -> dict[str, str]:
-    """Rebuild request headers for a redirect hop, enforcing origin & downgrade safety."""
+    """Rebuild request headers for a redirect hop, enforcing downgrade and origin safety.
+
+    HTTPS-to-HTTP redirects are rejected unconditionally by default regardless
+    of header names/values unless ``policy.allow_https_to_http_redirects`` is
+    explicitly enabled. Cross-origin redirects always rebuild outgoing headers
+    from safe policy defaults without forwarding caller-supplied header values.
+    """
     if (
         from_target.scheme == "https"
         and to_target.scheme == "http"
-        and _has_credential_headers(current_headers)
+        and not policy.allow_https_to_http_redirects
     ):
         raise EgressPolicyViolation(
-            "HTTPS to HTTP redirect downgrade is forbidden for credentialed requests"
+            "HTTPS to HTTP redirect downgrade is forbidden by egress policy"
         )
 
     if _is_same_origin(from_target, to_target):
         return dict(current_headers)
 
-    rebuilt: dict[str, str] = {"User-Agent": user_agent}
-    for key, value in current_headers.items():
-        lower = key.lower()
-        if lower == "user-agent":
-            rebuilt["User-Agent"] = value
-        elif lower in SAFE_REDIRECT_HEADERS:
-            rebuilt[key] = value
-    return rebuilt
+    return {
+        "User-Agent": policy.user_agent,
+        "Accept": policy.default_accept,
+        "Accept-Language": policy.default_accept_language,
+    }
 
 
 class SafeEgressClient:
@@ -1428,15 +1656,11 @@ class SafeEgressClient:
     ) -> None:
         self._policy = policy or EgressPolicy()
         self._receipt_log = receipt_log
-        if budget_tracker is not None:
-            if budget_tracker.run_id != receipt_log.run_id:
-                raise ValueError(
-                    f"budget_tracker run_id {budget_tracker.run_id!r} does not match "
-                    f"receipt_log run_id {receipt_log.run_id!r}"
-                )
-            self._budget = budget_tracker
-        else:
-            self._budget = EgressBudgetTracker(run_id=receipt_log.run_id)
+        self._budget = _bind_run_budget_tracker(
+            run_id=receipt_log.run_id,
+            policy=self._policy,
+            explicit_tracker=budget_tracker,
+        )
         self._resolver = resolver or default_dns_resolver
         self._monotonic = monotonic or time.monotonic
         self._transport = transport or PinnedHttpTransport(monotonic=self._monotonic)
@@ -1461,6 +1685,11 @@ class SafeEgressClient:
     def total_requests(self) -> int:
         """Return total outbound requests consumed so far in this run."""
         return self._budget.total_requests
+
+    @property
+    def total_bytes(self) -> int:
+        """Return total outbound response bytes consumed so far in this run."""
+        return self._budget.total_bytes
 
     @property
     def total_connect_attempts(self) -> int:
@@ -1542,6 +1771,7 @@ class SafeEgressClient:
             hostname,
             max_requests_per_run=self._policy.max_requests_per_run,
             max_requests_per_domain=self._policy.max_requests_per_domain,
+            max_bytes_per_run=self._policy.max_bytes_per_run,
         )
 
     def _dispatch_with_ip_fallback(
@@ -1552,6 +1782,7 @@ class SafeEgressClient:
         resolved_ips: tuple[str, ...],
         headers: Mapping[str, str],
         deadline: float,
+        max_response_bytes: int,
     ) -> tuple[TransportResponse, str, tuple[str, ...]]:
         attempted: list[str] = []
         last_connect_error: EgressConnectError | None = None
@@ -1574,7 +1805,7 @@ class SafeEgressClient:
                 connect_timeout_seconds=self._policy.connect_timeout_seconds,
                 read_timeout_seconds=self._policy.read_timeout_seconds,
                 deadline_monotonic=deadline,
-                max_response_bytes=self._policy.max_response_bytes,
+                max_response_bytes=max_response_bytes,
                 chunk_size_bytes=self._policy.chunk_size_bytes,
             )
             try:
@@ -1619,17 +1850,31 @@ class SafeEgressClient:
             if self._monotonic() >= deadline:
                 raise EgressTransportError("total request deadline exceeded")
 
-            # Enforce run and exact-hostname budget BEFORE DNS resolution.
+            # Enforce run request/byte and exact-hostname budget BEFORE DNS resolution.
             self._consume_budget(current_target.hostname)
+            remaining_run_bytes = self._budget.remaining_bytes(
+                max_bytes_per_run=self._policy.max_bytes_per_run
+            )
+            if remaining_run_bytes <= 0:
+                raise EgressBudgetExceeded("run byte budget exhausted")
             resolved_ips = self._resolve_and_validate_ips(current_target, deadline=deadline)
 
-            response, pinned_ip, hop_attempted = self._dispatch_with_ip_fallback(
-                method=method,
-                target=current_target,
-                resolved_ips=resolved_ips,
-                headers=current_headers,
-                deadline=deadline,
-            )
+            effective_max_bytes = min(self._policy.max_response_bytes, remaining_run_bytes)
+            try:
+                response, pinned_ip, hop_attempted = self._dispatch_with_ip_fallback(
+                    method=method,
+                    target=current_target,
+                    resolved_ips=resolved_ips,
+                    headers=current_headers,
+                    deadline=deadline,
+                    max_response_bytes=effective_max_bytes,
+                )
+            except EgressResponseTooLarge as exc:
+                if remaining_run_bytes < self._policy.max_response_bytes:
+                    raise EgressBudgetExceeded(
+                        f"run byte budget exhausted (remaining={remaining_run_bytes})"
+                    ) from exc
+                raise
             all_attempted_ips.extend(hop_attempted)
 
             if len(response.body) > self._policy.max_response_bytes:
@@ -1637,6 +1882,10 @@ class SafeEgressClient:
                     f"response body {len(response.body)} bytes exceeds limit "
                     f"{self._policy.max_response_bytes}"
                 )
+            self._budget.consume_bytes(
+                len(response.body),
+                max_bytes_per_run=self._policy.max_bytes_per_run,
+            )
 
             if response.status_code in REDIRECT_STATUS_CODES and self._policy.follow_redirects:
                 if hops >= self._policy.max_redirects:
@@ -1646,7 +1895,10 @@ class SafeEgressClient:
                 location = response.get_header("Location")
                 if location is None or not location.strip():
                     raise EgressPolicyViolation("redirect response missing Location header")
-                next_url = urljoin(current_target.url, location.strip())
+                try:
+                    next_url = urljoin(current_target.url, location.strip())
+                except ValueError as exc:
+                    raise EgressPolicyViolation(f"malformed redirect Location URL: {exc}") from exc
                 next_target = validate_url(next_url, self._policy)
                 if next_target.url in visited_set:
                     raise EgressPolicyViolation(f"redirect loop detected for {next_target.url}")
@@ -1654,7 +1906,7 @@ class SafeEgressClient:
                     current_headers,
                     from_target=current_target,
                     to_target=next_target,
-                    user_agent=self._policy.user_agent,
+                    policy=self._policy,
                 )
                 current_target = next_target
                 visited_urls.append(current_target.url)

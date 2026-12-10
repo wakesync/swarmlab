@@ -2,13 +2,14 @@
 
 Headless Chromium microVMs emit periodic low-resolution viewport thumbnails as
 ``arena.signal`` events. This module enforces fail-closed validation on MIME
-types, encoded base64 length, image container structure and intrinsic
-dimensions (PNG, JPEG, WebP), byte size caps (<= 64 KiB), SHA-256 integrity
-digests, opaque identifier safety, and a single strict URL/privacy projection
-(HTTP/HTTPS only, no userinfo, no query string, no fragment, and no unredacted
-secret path segments).
+types, encoded base64 length, static image container structure and intrinsic
+coded dimensions (PNG, JPEG, WebP including ``VP8X`` canvas-vs-coded frame
+agreement and animation rejection), byte size caps (<= 64 KiB), SHA-256
+integrity digests, safe public identifier projection (``pub:<kind>:<24-hex>``),
+and origin-only public URL projection (``scheme://host[:port]``, stripping all
+path segments, queries, fragments, and rejecting userinfo).
 
-Note on downstream decoding: validating container headers and intrinsic
+Note on downstream decoding: validating container headers and intrinsic coded
 dimensions here bounds worst-case pixel allocations (640x480), and consumers
 decoding thumbnails must still enforce decoded pixel/frame budgets.
 
@@ -29,7 +30,14 @@ from dataclasses import dataclass
 from typing import Literal
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 __all__ = [
     "ALLOWED_THUMBNAIL_MIME_TYPES",
@@ -37,31 +45,46 @@ __all__ = [
     "DEFAULT_MAX_THUMBNAIL_HEIGHT",
     "DEFAULT_MAX_THUMBNAIL_WIDTH",
     "MAX_THUMBNAIL_B64_LENGTH",
+    "PUBLIC_ID_DOMAIN",
     "REDACTED_VALUE",
+    "PublicIdKind",
     "ThumbnailMimeType",
     "ValidatedThumbnail",
     "ViewportThumbnailEvent",
     "ViewportValidationError",
+    "compute_url_sha256",
     "has_url_secrets",
+    "project_public_id",
     "sanitize_url",
     "scrub_secret_text",
     "validate_opaque_identifier",
+    "validate_public_id",
     "validate_thumbnail_payload",
 ]
 
 type ThumbnailMimeType = Literal["image/webp", "image/jpeg", "image/png"]
+type PublicIdKind = Literal["run", "agent", "vm", "claim", "topic", "cohort"]
 
 ALLOWED_THUMBNAIL_MIME_TYPES: frozenset[str] = frozenset({"image/webp", "image/jpeg", "image/png"})
 DEFAULT_MAX_THUMBNAIL_BYTES = 65_536
 DEFAULT_MAX_THUMBNAIL_WIDTH = 640
 DEFAULT_MAX_THUMBNAIL_HEIGHT = 480
 MAX_THUMBNAIL_B64_LENGTH = ((DEFAULT_MAX_THUMBNAIL_BYTES + 2) // 3) * 4
+PUBLIC_ID_DOMAIN = "swarmlab:osint-public-id:v1"
 REDACTED_VALUE = "REDACTED"
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _JPEG_MAGIC = b"\xff\xd8\xff"
 _B64_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
 _SAFE_OPAQUE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_PUBLIC_ID_PATTERNS: dict[PublicIdKind, re.Pattern[str]] = {
+    "run": re.compile(r"^pub:run:[0-9a-f]{24}$"),
+    "agent": re.compile(r"^pub:agent:[0-9a-f]{24}$"),
+    "vm": re.compile(r"^pub:vm:[0-9a-f]{24}$"),
+    "claim": re.compile(r"^pub:claim:[0-9a-f]{24}$"),
+    "topic": re.compile(r"^pub:topic:[0-9a-f]{24}$"),
+    "cohort": re.compile(r"^pub:cohort:[0-9a-f]{24}$"),
+}
 
 _PNG_VALID_BIT_DEPTHS: dict[int, frozenset[int]] = {
     0: frozenset({1, 2, 4, 8, 16}),
@@ -171,6 +194,35 @@ def validate_opaque_identifier(value: object, *, field_name: str = "identifier")
     return value
 
 
+def project_public_id(kind: PublicIdKind, raw_id: str) -> str:
+    """Deterministically project a validated internal identifier into a safe public ID.
+
+    Always hashes ``raw_id`` under a domain-separated SHA-256 prefix so raw
+    agent-supplied identifiers can never appear in public export artifacts.
+    """
+    checked = validate_opaque_identifier(raw_id, field_name=f"{kind}_id")
+    digest = hashlib.sha256(f"{PUBLIC_ID_DOMAIN}\0{kind}\0{checked}".encode()).hexdigest()[:24]
+    return f"pub:{kind}:{digest}"
+
+
+def validate_public_id(value: object, *, kind: PublicIdKind) -> str:
+    """Enforce that ``value`` is a projected closed public identifier of ``kind``."""
+    if not isinstance(value, str):
+        raise ViewportValidationError(f"{kind}_id must be a projected public identifier string")
+    if _PUBLIC_ID_PATTERNS[kind].fullmatch(value) is None:
+        raise ViewportValidationError(
+            f"{kind}_id must be a projected public identifier matching pub:{kind}:<24-hex>"
+        )
+    return value
+
+
+def compute_url_sha256(url: str) -> str:
+    """Return a canonical SHA-256 digest for a validated HTTP(S) URL without userinfo."""
+    # Validate syntax, scheme, host, port, and absence of userinfo before hashing.
+    sanitize_url(url, reject_query_secrets=False, reject_query_or_fragment=False)
+    return hashlib.sha256(url.encode("utf-8")).hexdigest()
+
+
 def _normalize_query_key(key: str) -> str:
     return key.strip().lower().replace("-", "_")
 
@@ -240,15 +292,17 @@ def sanitize_url(
     *,
     reject_query_secrets: bool = False,
     reject_query_or_fragment: bool = False,
+    reject_non_origin: bool = False,
 ) -> str:
-    """Enforce the single HTTP(S)-only URL/privacy projection for viewport and evidence export.
+    """Enforce the single HTTP(S)-only origin projection for public viewport and evidence export.
 
     Always fails closed on non-HTTP(S) schemes, missing hostnames, malformed
-    authorities/ports, control characters, and embedded userinfo. Strips ALL
-    query strings and fragments unconditionally so unreviewed query parameters
-    or fragment tokens can never leak across public serialization boundaries,
-    and redacts (or rejects when ``reject_query_secrets=True``) secret-bearing
-    path segments.
+    authorities/ports, control characters, and embedded userinfo. Projects to
+    origin-only (``scheme://host[:port]``), stripping ALL path segments, query
+    strings, and fragments so unreviewed URL paths or query/fragment tokens can
+    never leak across public serialization boundaries. When
+    ``reject_non_origin=True``, any non-empty path segment, query, or fragment
+    is rejected fail-closed instead of silently stripped.
     """
     if not url or len(url) > 4096:
         raise ViewportValidationError("URL must be non-empty and <= 4096 characters")
@@ -288,6 +342,12 @@ def sanitize_url(
 
     if reject_query_or_fragment and (parsed.query or parsed.fragment or "?" in url or "#" in url):
         raise ViewportValidationError("URL query string and fragment are forbidden")
+    if reject_non_origin and (
+        parsed.path not in ("", "/") or parsed.query or parsed.fragment or "?" in url or "#" in url
+    ):
+        raise ViewportValidationError(
+            "public URL must be origin-only (scheme://host[:port]) without path segments"
+        )
     if reject_query_secrets and has_url_secrets(url):
         raise ViewportValidationError("URL contains unredacted secret material")
 
@@ -297,21 +357,7 @@ def sanitize_url(
     netloc = (
         formatted_host if (port is None or port == default_port) else f"{formatted_host}:{port}"
     )
-
-    raw_path = parsed.path or "/"
-    if not raw_path.startswith("/"):
-        raw_path = f"/{raw_path}"
-    projected_segments: list[str] = []
-    for segment in raw_path.split("/"):
-        if _is_sensitive_path_segment(segment):
-            if reject_query_secrets:
-                raise ViewportValidationError("URL path contains unredacted secret material")
-            projected_segments.append(REDACTED_VALUE)
-        else:
-            projected_segments.append(segment)
-    clean_path = "/".join(projected_segments) or "/"
-
-    return urlunsplit((scheme, netloc, clean_path, "", ""))
+    return urlunsplit((scheme, netloc, "", "", ""))
 
 
 def scrub_secret_text(text: str) -> str:
@@ -408,6 +454,7 @@ def _parse_jpeg_dimensions(payload: bytes) -> tuple[int, int]:
         raise ViewportValidationError("truncated or invalid JPEG structure")
     offset = 2
     dimensions: tuple[int, int] | None = None
+    seen_dqt = False
     seen_sos = False
     seen_eoi = False
 
@@ -441,7 +488,11 @@ def _parse_jpeg_dimensions(payload: bytes) -> tuple[int, int]:
         seg_data = payload[offset + 2 : offset + seg_len]
         offset += seg_len
 
-        if marker in (0xC0, 0xC1, 0xC2):
+        if marker == 0xDB:
+            if len(seg_data) < 65:
+                raise ViewportValidationError("truncated JPEG DQT quantization table")
+            seen_dqt = True
+        elif marker in (0xC0, 0xC1, 0xC2):
             if len(seg_data) < 6:
                 raise ViewportValidationError("truncated JPEG SOF segment")
             precision = seg_data[0]
@@ -461,7 +512,13 @@ def _parse_jpeg_dimensions(payload: bytes) -> tuple[int, int]:
         elif marker == 0xDA:
             if dimensions is None:
                 raise ViewportValidationError("JPEG SOS marker encountered before SOF")
+            if len(seg_data) < 6:
+                raise ViewportValidationError("truncated JPEG SOS segment")
+            scan_components = seg_data[0]
+            if scan_components not in (1, 3, 4) or len(seg_data) != 4 + 2 * scan_components:
+                raise ViewportValidationError("invalid JPEG SOS component table")
             seen_sos = True
+            scan_start = offset
             found_next_marker = False
             while offset < len(payload):
                 if payload[offset] != 0xFF:
@@ -476,30 +533,61 @@ def _parse_jpeg_dimensions(payload: bytes) -> tuple[int, int]:
                 if next_marker == 0x00 or (0xD0 <= next_marker <= 0xD7):
                     offset = next_pos + 1
                     continue
+                if offset == scan_start:
+                    raise ViewportValidationError("empty JPEG entropy-coded scan data")
                 offset = next_pos - 1
                 found_next_marker = True
                 break
             if not found_next_marker:
                 raise ViewportValidationError("unterminated JPEG scan missing EOI marker")
 
-    if dimensions is None or not seen_sos or not seen_eoi:
-        raise ViewportValidationError("incomplete JPEG image: missing SOF, SOS, or EOI")
+    if dimensions is None or not seen_dqt or not seen_sos or not seen_eoi:
+        raise ViewportValidationError("incomplete JPEG image: missing DQT, SOF, SOS, or EOI")
     return dimensions
+
+
+def _parse_vp8_frame_dimensions(chunk_data: bytes) -> tuple[int, int]:
+    """Validate a lossy VP8 keyframe bitstream header and return its coded dimensions."""
+    if len(chunk_data) < 10:
+        raise ViewportValidationError("truncated WebP VP8 bitstream chunk")
+    if (chunk_data[0] & 1) != 0 or chunk_data[3:6] != b"\x9d\x01\x2a":
+        raise ViewportValidationError("invalid WebP VP8 keyframe header")
+    raw_w, raw_h = struct.unpack("<HH", chunk_data[6:10])
+    width = raw_w & 0x3FFF
+    height = raw_h & 0x3FFF
+    if width < 1 or height < 1:
+        raise ViewportValidationError("WebP VP8 coded dimensions must be >= 1")
+    return width, height
+
+
+def _parse_vp8l_frame_dimensions(chunk_data: bytes) -> tuple[int, int]:
+    """Validate a lossless VP8L bitstream header and return its coded dimensions."""
+    if len(chunk_data) < 5 or chunk_data[0] != 0x2F:
+        raise ViewportValidationError("invalid WebP VP8L bitstream header")
+    bits = struct.unpack("<I", chunk_data[1:5])[0]
+    if ((bits >> 29) & 0x7) != 0:
+        raise ViewportValidationError("invalid WebP VP8L bitstream version bits")
+    width = (bits & 0x3FFF) + 1
+    height = ((bits >> 14) & 0x3FFF) + 1
+    if width < 1 or height < 1:
+        raise ViewportValidationError("WebP VP8L coded dimensions must be >= 1")
+    return width, height
 
 
 def _parse_webp_dimensions(payload: bytes) -> tuple[int, int]:
     if len(payload) < 20 or payload[:4] != b"RIFF" or payload[8:12] != b"WEBP":
         raise ViewportValidationError("truncated or invalid WebP RIFF container")
     riff_size = struct.unpack("<I", payload[4:8])[0]
-    if 8 + riff_size != len(payload):
+    if riff_size < 12 or 8 + riff_size != len(payload):
         raise ViewportValidationError(
             f"WebP RIFF size mismatch: header declares {8 + riff_size} bytes, got {len(payload)}"
         )
 
     offset = 12
     first_fourcc: bytes | None = None
-    dimensions: tuple[int, int] | None = None
-    has_image_data = False
+    canvas_dims: tuple[int, int] | None = None
+    coded_dims: tuple[int, int] | None = None
+    is_vp8x = False
 
     while offset < len(payload):
         if offset + 8 > len(payload):
@@ -511,55 +599,74 @@ def _parse_webp_dimensions(payload: bytes) -> tuple[int, int]:
         padded_end = data_end + (chunk_size & 1)
         if data_end > len(payload) or padded_end > len(payload):
             raise ViewportValidationError("truncated WebP chunk payload")
+        if (chunk_size & 1) and payload[data_end] != 0:
+            raise ViewportValidationError("invalid non-zero WebP RIFF chunk padding byte")
         chunk_data = payload[data_start:data_end]
+
+        if fourcc in (b"ANIM", b"ANMF"):
+            raise ViewportValidationError(
+                f"animated WebP chunk {fourcc.decode('ascii')!r} is not supported; "
+                f"static single-frame thumbnails only"
+            )
 
         if first_fourcc is None:
             first_fourcc = fourcc
             if fourcc == b"VP8 ":
-                if chunk_size < 10:
-                    raise ViewportValidationError("truncated WebP VP8 bitstream chunk")
-                if (chunk_data[0] & 1) != 0 or chunk_data[3:6] != b"\x9d\x01\x2a":
-                    raise ViewportValidationError("invalid WebP VP8 keyframe header")
-                raw_w, raw_h = struct.unpack("<HH", chunk_data[6:10])
-                dimensions = (raw_w & 0x3FFF, raw_h & 0x3FFF)
-                has_image_data = True
+                coded_dims = _parse_vp8_frame_dimensions(chunk_data)
             elif fourcc == b"VP8L":
-                if chunk_size < 5 or chunk_data[0] != 0x2F:
-                    raise ViewportValidationError("invalid WebP VP8L bitstream header")
-                bits = struct.unpack("<I", chunk_data[1:5])[0]
-                dimensions = ((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
-                has_image_data = True
+                coded_dims = _parse_vp8l_frame_dimensions(chunk_data)
             elif fourcc == b"VP8X":
                 if chunk_size != 10:
                     raise ViewportValidationError("invalid WebP VP8X header chunk length")
-                width = int.from_bytes(chunk_data[4:7], "little") + 1
-                height = int.from_bytes(chunk_data[7:10], "little") + 1
-                dimensions = (width, height)
+                flags = chunk_data[0]
+                if (flags & 0x02) != 0:
+                    raise ViewportValidationError(
+                        "animated WebP thumbnails (VP8X animation flag) are not supported"
+                    )
+                if (flags & 0xC1) != 0 or chunk_data[1:4] != b"\x00\x00\x00":
+                    raise ViewportValidationError("invalid WebP VP8X reserved flag bytes")
+                canvas_w = int.from_bytes(chunk_data[4:7], "little") + 1
+                canvas_h = int.from_bytes(chunk_data[7:10], "little") + 1
+                if canvas_w < 1 or canvas_h < 1:
+                    raise ViewportValidationError("WebP VP8X canvas dimensions must be >= 1")
+                canvas_dims = (canvas_w, canvas_h)
+                is_vp8x = True
             else:
                 raise ViewportValidationError(f"unsupported WebP primary chunk: {fourcc!r}")
         else:
-            if fourcc == b"VP8 ":
-                if (
-                    chunk_size < 10
-                    or (chunk_data[0] & 1) != 0
-                    or chunk_data[3:6] != b"\x9d\x01\x2a"
-                ):
-                    raise ViewportValidationError("invalid WebP VP8 bitstream chunk")
-                has_image_data = True
-            elif fourcc == b"VP8L":
-                if chunk_size < 5 or chunk_data[0] != 0x2F:
-                    raise ViewportValidationError("invalid WebP VP8L bitstream chunk")
-                has_image_data = True
-            elif fourcc == b"ANMF" and chunk_size >= 16:
-                has_image_data = True
+            if not is_vp8x:
+                if fourcc in (b"VP8 ", b"VP8L", b"VP8X"):
+                    raise ViewportValidationError(
+                        f"unexpected extra WebP bitstream chunk {fourcc!r} in simple container"
+                    )
+            else:
+                if fourcc == b"VP8X":
+                    raise ViewportValidationError("duplicate WebP VP8X header chunk")
+                if fourcc == b"VP8 ":
+                    if coded_dims is not None:
+                        raise ViewportValidationError(
+                            "multiple coded image frames in static WebP are not supported"
+                        )
+                    coded_dims = _parse_vp8_frame_dimensions(chunk_data)
+                elif fourcc == b"VP8L":
+                    if coded_dims is not None:
+                        raise ViewportValidationError(
+                            "multiple coded image frames in static WebP are not supported"
+                        )
+                    coded_dims = _parse_vp8l_frame_dimensions(chunk_data)
 
         offset = padded_end
 
-    if dimensions is None or not has_image_data or dimensions[0] < 1 or dimensions[1] < 1:
+    if coded_dims is None:
         raise ViewportValidationError(
-            "incomplete WebP image: missing valid dimensions or image data"
+            "incomplete WebP image: missing valid coded VP8 or VP8L image frame"
         )
-    return dimensions
+    if is_vp8x and (canvas_dims is None or coded_dims != canvas_dims):
+        raise ViewportValidationError(
+            f"WebP VP8X canvas dimensions ({canvas_dims}) do not match "
+            f"coded frame dimensions ({coded_dims})"
+        )
+    return coded_dims
 
 
 def _parse_image_dimensions(payload: bytes, mime_type: ThumbnailMimeType) -> tuple[int, int]:
@@ -642,7 +749,16 @@ def validate_thumbnail_payload(
 
 
 class ViewportThumbnailEvent(BaseModel):
-    """Bounded ``arena.signal`` viewport thumbnail emitted by a Chromium microVM."""
+    """Bounded ``arena.signal`` viewport thumbnail emitted by a Chromium microVM.
+
+    Public serialization invariants (enforced on BOTH direct construction and
+    serialization via ``model_dump`` / ``model_dump_json`` /
+    ``to_arena_signal_payload``):
+    - ``run_id``, ``agent_id``, and ``vm_id`` must be projected closed public
+      identifiers (``pub:<kind>:<24-hex>``).
+    - ``page_url`` must be origin-only (``scheme://host[:port]``) with zero
+      path segments, query parameters, fragments, or userinfo.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -651,6 +767,7 @@ class ViewportThumbnailEvent(BaseModel):
     vm_id: str = Field(min_length=1, max_length=128)
     ts_ms: int = Field(ge=0)
     page_url: str = Field(min_length=1, max_length=4096)
+    page_url_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     mime_type: ThumbnailMimeType
     width: int = Field(ge=1, le=DEFAULT_MAX_THUMBNAIL_WIDTH)
     height: int = Field(ge=1, le=DEFAULT_MAX_THUMBNAIL_HEIGHT)
@@ -659,10 +776,20 @@ class ViewportThumbnailEvent(BaseModel):
     payload_b64: str = Field(min_length=1, max_length=MAX_THUMBNAIL_B64_LENGTH)
     receipt_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
-    @field_validator("run_id", "agent_id", "vm_id")
+    @field_validator("run_id", mode="before")
     @classmethod
-    def _validate_opaque_ids(cls, value: str) -> str:
-        return validate_opaque_identifier(value, field_name="viewport identifier")
+    def _validate_public_run_id(cls, value: object) -> str:
+        return validate_public_id(value, kind="run")
+
+    @field_validator("agent_id", mode="before")
+    @classmethod
+    def _validate_public_agent_id(cls, value: object) -> str:
+        return validate_public_id(value, kind="agent")
+
+    @field_validator("vm_id", mode="before")
+    @classmethod
+    def _validate_public_vm_id(cls, value: object) -> str:
+        return validate_public_id(value, kind="vm")
 
     @field_validator("ts_ms", "width", "height", "byte_length", mode="before")
     @classmethod
@@ -671,13 +798,35 @@ class ViewportThumbnailEvent(BaseModel):
 
     @field_validator("page_url", mode="before")
     @classmethod
-    def _enforce_sanitized_page_url(cls, value: object) -> str:
+    def _enforce_origin_only_page_url(cls, value: object) -> str:
         if not isinstance(value, str):
             raise ViewportValidationError("page_url must be a string")
         return sanitize_url(
             value,
             reject_query_secrets=True,
             reject_query_or_fragment=True,
+            reject_non_origin=True,
+        )
+
+    @field_serializer("run_id")
+    def _serialize_run_id(self, value: str) -> str:
+        return validate_public_id(value, kind="run")
+
+    @field_serializer("agent_id")
+    def _serialize_agent_id(self, value: str) -> str:
+        return validate_public_id(value, kind="agent")
+
+    @field_serializer("vm_id")
+    def _serialize_vm_id(self, value: str) -> str:
+        return validate_public_id(value, kind="vm")
+
+    @field_serializer("page_url")
+    def _serialize_page_url(self, value: str) -> str:
+        return sanitize_url(
+            value,
+            reject_query_secrets=True,
+            reject_query_or_fragment=True,
+            reject_non_origin=True,
         )
 
     @field_validator("payload_b64", mode="before")
@@ -780,14 +929,17 @@ class ViewportThumbnailEvent(BaseModel):
             page_url,
             reject_query_secrets=not redact_query_secrets,
             reject_query_or_fragment=False,
+            reject_non_origin=False,
         )
+        url_hash = compute_url_sha256(page_url)
         encoded = base64.b64encode(payload).decode("ascii")
         return cls(
-            run_id=run_id,
-            agent_id=agent_id,
-            vm_id=vm_id,
+            run_id=project_public_id("run", run_id),
+            agent_id=project_public_id("agent", agent_id),
+            vm_id=project_public_id("vm", vm_id),
             ts_ms=checked_ts,
             page_url=clean_url,
+            page_url_sha256=url_hash,
             mime_type=validated.mime_type,
             width=checked_w,
             height=checked_h,
@@ -799,20 +951,23 @@ class ViewportThumbnailEvent(BaseModel):
 
     def to_arena_signal_payload(self) -> dict[str, object]:
         """Render this thumbnail as a canonical ``arena.signal`` event payload."""
+        dumped = self.model_dump(mode="python")
         payload: dict[str, object] = {
             "signal_type": "osint.viewport_thumbnail",
-            "run_id": self.run_id,
-            "agent_id": self.agent_id,
-            "vm_id": self.vm_id,
-            "ts_ms": self.ts_ms,
-            "page_url": self.page_url,
-            "mime_type": self.mime_type,
-            "width": self.width,
-            "height": self.height,
-            "byte_length": self.byte_length,
-            "payload_sha256": self.payload_sha256,
-            "payload_b64": self.payload_b64,
+            "run_id": dumped["run_id"],
+            "agent_id": dumped["agent_id"],
+            "vm_id": dumped["vm_id"],
+            "ts_ms": dumped["ts_ms"],
+            "page_url": dumped["page_url"],
+            "mime_type": dumped["mime_type"],
+            "width": dumped["width"],
+            "height": dumped["height"],
+            "byte_length": dumped["byte_length"],
+            "payload_sha256": dumped["payload_sha256"],
+            "payload_b64": dumped["payload_b64"],
         }
-        if self.receipt_id is not None:
-            payload["receipt_id"] = self.receipt_id
+        if dumped["page_url_sha256"] is not None:
+            payload["page_url_sha256"] = dumped["page_url_sha256"]
+        if dumped["receipt_id"] is not None:
+            payload["receipt_id"] = dumped["receipt_id"]
         return payload

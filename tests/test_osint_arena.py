@@ -27,8 +27,11 @@ from swarmlab.adapters.osint import (
     GENESIS_CHAIN_SHA256,
     MAX_THUMBNAIL_B64_LENGTH,
     REDACTED_VALUE,
+    AgentCitationStats,
     CitationRef,
     CitationStatus,
+    CitationVerdict,
+    CohortCitationStats,
     EgressBudgetExceeded,
     EgressBudgetTracker,
     EgressConnectError,
@@ -37,23 +40,37 @@ from swarmlab.adapters.osint import (
     EgressResponseTooLarge,
     EgressTransportError,
     EvidenceClaim,
+    EvidenceGraphExport,
+    EvidenceGraphNode,
     EvidenceGraphOracle,
     PinnedHttpTransport,
     ProxyReceiptLog,
     ReceiptLogTamperedError,
     SafeEgressClient,
+    TlsTrustConfig,
     TransportRequest,
     TransportResponse,
     VerifiedCitation,
     ViewportThumbnailEvent,
     ViewportValidationError,
     compute_snippet_sha256,
+    get_run_budget_tracker,
     has_url_secrets,
     is_ip_allowed,
+    project_public_id,
+    reset_run_budget_tracker,
     sanitize_url,
     validate_thumbnail_payload,
     validate_url,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_run_budget_registry() -> object:
+    """Keep run-scoped budget trackers isolated between independent tests."""
+    reset_run_budget_tracker()
+    yield
+    reset_run_budget_tracker()
 
 
 def _make_png(width: int, height: int) -> bytes:
@@ -72,54 +89,42 @@ def _make_png(width: int, height: int) -> bytes:
     )
 
 
-def _make_jpeg(width: int, height: int) -> bytes:
-    """Build a valid minimal baseline JPEG image with SOI, APP0, SOF0, SOS, and EOI markers."""
-    app0 = b"\xff\xe0" + struct.pack(">H", 16) + b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
-    # SOF0: 8-bit precision, height, width, 1 component (id=1, sampling=0x11, quant=0)
-    sof0_body = struct.pack(">BHHBBBB", 8, height, width, 1, 1, 0x11, 0)
-    sof0 = b"\xff\xc0" + struct.pack(">H", len(sof0_body) + 2) + sof0_body
-    # SOS: 1 component + minimal entropy data + EOI
-    sos_body = struct.pack(">BBBBBB", 1, 1, 0x00, 0, 63, 0)
-    sos = b"\xff\xda" + struct.pack(">H", len(sos_body) + 2) + sos_body
-    return b"\xff\xd8" + app0 + sof0 + sos + b"\x00\x3f\x00" + b"\xff\xd9"
-
-
-def _make_webp_vp8l(width: int, height: int) -> bytes:
-    """Build a valid minimal lossless WebP (VP8L) image container."""
-    bits = ((width - 1) & 0x3FFF) | (((height - 1) & 0x3FFF) << 14)
-    vp8l_payload = b"\x2f" + struct.pack("<I", bits) + b"\x00\x00\x00"
-    vp8l_chunk = b"VP8L" + struct.pack("<I", len(vp8l_payload)) + vp8l_payload
-    riff_size = 4 + len(vp8l_chunk)
-    return b"RIFF" + struct.pack("<I", riff_size) + b"WEBP" + vp8l_chunk
-
-
-def _make_webp_vp8(width: int, height: int) -> bytes:
-    """Build a valid minimal lossy WebP (VP8 ) keyframe image container."""
-    # Frame tag (3 bytes, bit 0 == 0 keyframe) + VP8 start code + width/height
-    vp8_payload = b"\x10\x00\x00\x9d\x01\x2a" + struct.pack("<HH", width, height) + b"\x00\x00"
-    vp8_chunk = b"VP8 " + struct.pack("<I", len(vp8_payload)) + vp8_payload
-    riff_size = 4 + len(vp8_chunk)
-    return b"RIFF" + struct.pack("<I", riff_size) + b"WEBP" + vp8_chunk
-
-
-def _make_webp_vp8x(width: int, height: int) -> bytes:
-    """Build a valid minimal extended WebP (VP8X + VP8L) image container."""
-    vp8x_payload = (
-        b"\x00\x00\x00\x00" + (width - 1).to_bytes(3, "little") + (height - 1).to_bytes(3, "little")
-    )
-    vp8x_chunk = b"VP8X" + struct.pack("<I", len(vp8x_payload)) + vp8x_payload
-    bits = ((width - 1) & 0x3FFF) | (((height - 1) & 0x3FFF) << 14)
-    vp8l_payload = b"\x2f" + struct.pack("<I", bits) + b"\x00\x00\x00"
-    vp8l_chunk = b"VP8L" + struct.pack("<I", len(vp8l_payload)) + vp8l_payload
-    riff_size = 4 + len(vp8x_chunk) + len(vp8l_chunk)
-    return b"RIFF" + struct.pack("<I", riff_size) + b"WEBP" + vp8x_chunk + vp8l_chunk
-
-
+# Decoder-verified (FFmpeg + FFprobe, exit code 0, zero warnings) static image fixtures.
 PNG_640X480 = _make_png(640, 480)
-JPEG_640X480 = _make_jpeg(640, 480)
-WEBP_640X480 = _make_webp_vp8l(640, 480)
-WEBP_320X240 = _make_webp_vp8(320, 240)
-WEBP_VP8X_320X240 = _make_webp_vp8x(320, 240)
+JPEG_640X480 = zlib.decompress(
+    base64.b64decode(
+        "eNr7f+P/AwYBLzdPNwZGJgYGRiBk+P+PQcAnsSzZzEDP2FDP0MCI4f9tBmcGDjs7TzvPUDBIiU3JyMhIAQIg"
+        "VVBQ0NzcDCRBzJqa5ub+yf3t7c3tkyfPnj17165Nm27efPAfCI4w+DAwAs1HAeyMGEKsAugiDIIYIv8PMAhy"
+        "MD5gamBmVGJgEmRgFmT4f4uBh5kRyAGy7RnmNaybwTAKRsEoGAWjYBSMWMD//yYArmY4Lg=="
+    )
+)
+JPEG_640X482 = zlib.decompress(
+    base64.b64decode(
+        "eNr7f+P/AwYBLzdPNwZGJgYGRiBk+P+PQcAnsSzZzEDP2FDP0MCI4f9tBmcGDjs7TzvPUDBIiU3JyMhI"
+        "AQIgVVBQ0NzcDCRBzJqa5ub+yf3t7c3tkyfPnj17165Nm27efPAfCI4w+DAwAs1HAeyMGEKsAugiDIIY"
+        "Iv8PMAhyMD5iamBmVGJgEmRgFmT4f4uBh5kRyAGy7RnmNaybwTAKRsEoGAWjYBSMAjIA//+bAHaVODA="
+    )
+)
+WEBP_640X480 = base64.b64decode(
+    "UklGRjAAAABXRUJQVlA4TCQAAAAvf8J3AAdQoo7UrP8BAUnS//9hRP8z/vOf//znP//5z3/+fwA="
+)
+WEBP_320X240 = base64.b64decode(
+    "UklGRsgAAABXRUJQVlA4ILwAAABQEwCdASpAAfAAPtFosVMoJiSioCgBABoJaW7hd2EbQAnsA99snIe+2TkP"
+    "fbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99"
+    "snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJiAAP7/qyr/"
+    "q2mDqs/9JdLi0AAAAAAAAAAAAA=="
+)
+WEBP_VP8X_VP8L_320X240 = base64.b64decode(
+    "UklGRk4AAABXRUJQVlA4WAoAAAAEAAAAPwEA7wAAVlA4TBwAAAAvP8E7AAdQoo7UrP8BAkmb9c+//RH9T+7/"
+    "/RcwWE1QIAwAAAA8eDp4bXBtZXRhLz4="
+)
+WEBP_VP8X_VP8_320X240 = base64.b64decode(
+    "UklGRu4AAABXRUJQVlA4WAoAAAAEAAAAPwEA7wAAVlA4ILwAAABQEwCdASpAAfAAPtFosVMoJiSioCgBABoJ"
+    "aW7hd2EbQAnsA99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2T"
+    "kPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ"
+    "99snIe+2TkPfbJiAAP7/qyr/q2mDqs/9JdLi0AAAAAAAAAAAAFhNUCAMAAAAPHg6eG1wbWV0YS8+"
+)
+WEBP_VP8X_320X240 = WEBP_VP8X_VP8L_320X240
 
 
 def _public_resolver(hostname: str, _port: int) -> tuple[str, ...]:
@@ -310,13 +315,35 @@ class TestSSRFIpAndUrlPolicy:
 
     def test_configured_denylist_applies_consistently_to_literal_ips(self) -> None:
         policy = EgressPolicy(
-            denied_domains=("1.1.1.1", "[2606:2800:0220:0001:0248:1893:25c8:1946]")
+            denied_domains=(
+                "1.1.1.1",
+                "93.184.216.34",
+                "[2606:2800:0220:0001:0248:1893:25c8:1946]",
+            )
         )
         with pytest.raises(EgressPolicyViolation, match="matches domain denylist"):
             validate_url("https://1.1.1.1/dns-query", policy)
         with pytest.raises(EgressPolicyViolation, match="matches domain denylist"):
             validate_url("https://[2606:2800:220:1:248:1893:25c8:1946]/", policy)
+        # IPv4-mapped IPv6 equivalents of denylisted IPv4 must ALSO be blocked
+        with pytest.raises(EgressPolicyViolation, match="matches domain denylist"):
+            validate_url("https://[::ffff:93.184.216.34]/", policy)
+        with pytest.raises(EgressPolicyViolation, match="matches domain denylist"):
+            validate_url("https://[::ffff:5db8:d822]/", policy)
         assert validate_url("https://8.8.8.8/", policy).hostname == "8.8.8.8"
+
+        # Symmetric: denylisting IPv4-mapped IPv6 form blocks native IPv4 literal
+        mapped_policy = EgressPolicy(denied_domains=("[::ffff:93.184.216.34]",))
+        with pytest.raises(EgressPolicyViolation, match="matches domain denylist"):
+            validate_url("https://93.184.216.34/", mapped_policy)
+        with pytest.raises(EgressPolicyViolation, match="matches domain denylist"):
+            validate_url("https://[::ffff:93.184.216.34]/", mapped_policy)
+
+        # Allowlist equivalence works consistently in both forms
+        allow_v4_policy = EgressPolicy(allowed_domains=("93.184.216.34",))
+        assert validate_url("https://[::ffff:93.184.216.34]/", allow_v4_policy).hostname == (
+            "93.184.216.34"
+        )
 
     def test_domain_allowlist_enforced(self) -> None:
         policy = EgressPolicy(allowed_domains=("example.com", "*.trusted.org"))
@@ -454,8 +481,14 @@ class TestSafeEgressClientAndReceipts:
                 body=b"done",
             )
 
+        policy = EgressPolicy(
+            max_redirects=5,
+            user_agent="SwarmLab-Policy-UA/2.0",
+            default_accept="text/html,application/xhtml+xml",
+            default_accept_language="en-GB,en;q=0.8",
+        )
         client = SafeEgressClient(
-            policy=EgressPolicy(max_redirects=5),
+            policy=policy,
             receipt_log=log,
             resolver=_public_resolver,
             transport=transport,
@@ -469,44 +502,50 @@ class TestSafeEgressClientAndReceipts:
                 "Cookie": "sid=topsecret",
                 "X-Api-Key": "custom-cred-key",
                 "X-Custom-Header": "non-allowlisted",
-                "Accept": "application/json",
-                "Accept-Language": "en-US",
+                "Accept": "application/json; caller-secret=leak1",
+                "Accept-Language": "fr-FR; caller-secret=leak2",
+                "User-Agent": "Caller-Custom-UA/9.9 secret-marker",
             },
         )
 
         assert len(seen_headers) == 4
-        # Hop 1 (initial) and Hop 2 (same-origin) retain credentials
+        # Hop 1 (initial) and Hop 2 (same-origin) retain caller headers
         for idx in (0, 1):
             hdrs = seen_headers[idx][1]
             assert hdrs["Authorization"] == "Bearer super-secret-token"
             assert hdrs["Cookie"] == "sid=topsecret"
             assert hdrs["X-Api-Key"] == "custom-cred-key"
-            assert hdrs["Accept"] == "application/json"
-            assert hdrs["Accept-Language"] == "en-US"
+            assert hdrs["Accept"] == "application/json; caller-secret=leak1"
+            assert hdrs["Accept-Language"] == "fr-FR; caller-secret=leak2"
+            assert hdrs["User-Agent"] == "Caller-Custom-UA/9.9 secret-marker"
 
-        # Hop 3 (cross-origin to docs.example.com) strips ALL non-allowlisted headers
+        # Hop 3 (cross-origin to docs.example.com) rebuilds strictly from policy defaults
+        # and does NOT forward caller values even for allowlisted header names
         hop3_hdrs = seen_headers[2][1]
-        assert "Authorization" not in hop3_hdrs
-        assert "Cookie" not in hop3_hdrs
-        assert "X-Api-Key" not in hop3_hdrs
-        assert "X-Custom-Header" not in hop3_hdrs
-        assert hop3_hdrs["Accept"] == "application/json"
-        assert hop3_hdrs["Accept-Language"] == "en-US"
-        assert "User-Agent" in hop3_hdrs
+        assert hop3_hdrs == {
+            "User-Agent": "SwarmLab-Policy-UA/2.0",
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "en-GB,en;q=0.8",
+        }
+        assert "caller-secret" not in str(hop3_hdrs)
+        assert "secret-marker" not in str(hop3_hdrs)
 
-        # Hop 4 (redirected back to original origin) does NOT resurrect stripped credentials
+        # Hop 4 (redirected back to original origin) does NOT resurrect stripped headers
         hop4_hdrs = seen_headers[3][1]
-        assert "Authorization" not in hop4_hdrs
-        assert "Cookie" not in hop4_hdrs
-        assert "X-Api-Key" not in hop4_hdrs
+        assert hop4_hdrs == {
+            "User-Agent": "SwarmLab-Policy-UA/2.0",
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "en-GB,en;q=0.8",
+        }
 
-    def test_redirect_https_to_http_credential_downgrade_rejected(self) -> None:
+    def test_redirect_https_to_http_downgrade_rejected_by_default_even_without_credentials(
+        self,
+    ) -> None:
         log = ProxyReceiptLog("run-redir-downgrade")
-        calls = 0
+        seen_headers: list[dict[str, str]] = []
 
         def transport(req: TransportRequest) -> TransportResponse:
-            nonlocal calls
-            calls += 1
+            seen_headers.append(dict(req.headers))
             if req.url == "https://example.com/secure":
                 return TransportResponse(
                     status_code=302,
@@ -521,26 +560,70 @@ class TestSafeEgressClientAndReceipts:
             transport=transport,
         )
 
-        for cred_headers in (
+        # Default policy rejects HTTPS->HTTP unconditionally, even with zero credential headers
+        for req_headers in (
+            None,
+            {},
+            {"Accept": "text/plain"},
+            {"X-Opaque-Header": "arbitrary-value"},
             {"Authorization": "Bearer secret123"},
-            {"Cookie": "session=abc123"},
-            {"X-Api-Key": "k-999"},
-            {"X-Custom-Token": "tok-abc"},
         ):
-            calls = 0
+            seen_headers.clear()
             with pytest.raises(EgressPolicyViolation, match="HTTPS to HTTP redirect downgrade"):
-                client.fetch("https://example.com/secure", agent_id="agent-1", headers=cred_headers)
-            assert calls == 1
+                client.fetch("https://example.com/secure", agent_id="agent-1", headers=req_headers)
+            assert len(seen_headers) == 1
 
-        # Non-credentialed HTTPS->HTTP redirect is allowed (with allowlisted headers only)
-        calls = 0
-        res = client.fetch(
+        # Explicit policy opt-in allows HTTPS->HTTP, rebuilding headers strictly from defaults
+        opt_in_log = ProxyReceiptLog("run-redir-downgrade-optin")
+        opt_in_policy = EgressPolicy(
+            allow_https_to_http_redirects=True,
+            user_agent="OptIn-Default-UA/1.0",
+            default_accept="*/*",
+            default_accept_language="en-US",
+        )
+        opt_in_client = SafeEgressClient(
+            policy=opt_in_policy,
+            receipt_log=opt_in_log,
+            resolver=_public_resolver,
+            transport=transport,
+        )
+        seen_headers.clear()
+        res = opt_in_client.fetch(
             "https://example.com/secure",
             agent_id="agent-1",
-            headers={"Accept": "text/plain"},
+            headers={
+                "Accept": "text/plain; secret=dropme",
+                "X-Custom-Secret": "must-strip",
+            },
         )
-        assert calls == 2
+        assert len(seen_headers) == 2
+        assert seen_headers[1] == {
+            "User-Agent": "OptIn-Default-UA/1.0",
+            "Accept": "*/*",
+            "Accept-Language": "en-US",
+        }
         assert res.receipt.final_url == "http://example.com/insecure"
+
+    def test_redirect_malformed_location_raises_typed_policy_violation(self) -> None:
+        log = ProxyReceiptLog("run-redir-malformed-loc")
+        for bad_location in (
+            "http://[::1/bad",
+            "http://evil]host/path",
+            "//[::1/unclosed",
+            "https://example.com:notaport/path",
+        ):
+            client = SafeEgressClient(
+                receipt_log=log,
+                resolver=_public_resolver,
+                transport=lambda _req, loc=bad_location: TransportResponse(
+                    status_code=302,
+                    headers=(("Location", loc),),
+                    body=b"",
+                ),
+            )
+            with pytest.raises(EgressPolicyViolation):
+                client.fetch("https://example.com/start", agent_id="agent-1")
+        assert len(log) == 0
 
     def test_redirect_to_localhost_and_metadata_blocked(self) -> None:
         log = ProxyReceiptLog("run-redir-block")
@@ -698,13 +781,13 @@ class TestSafeEgressClientAndReceipts:
         with pytest.raises(EgressTransportError, match="TLS certificate verify failed"):
             client2.fetch("https://multi.example.com/doc", agent_id="agent-1")
         assert tls_attempts == ["93.184.216.34"]
-        assert client2.total_connect_attempts == 1
+        assert client2.budget_tracker is client.budget_tracker
+        assert client2.total_connect_attempts == 3
 
-    def test_budget_checked_before_dns_shared_across_clients_and_exact_hostname_scoped(
+    def test_budget_checked_before_dns_bound_per_run_and_exact_hostname_scoped(
         self,
     ) -> None:
         log = ProxyReceiptLog("run-budget-shared")
-        shared_budget = EgressBudgetTracker("run-budget-shared")
         dns_calls = 0
 
         def counting_resolver(hostname: str, port: int) -> tuple[str, ...]:
@@ -712,23 +795,46 @@ class TestSafeEgressClientAndReceipts:
             dns_calls += 1
             return _public_resolver(hostname, port)
 
-        policy = EgressPolicy(max_requests_per_run=3, max_requests_per_domain=1)
+        tight_policy = EgressPolicy(
+            max_requests_per_run=3,
+            max_requests_per_domain=1,
+            max_bytes_per_run=20,
+        )
+        # Second client with a LOOSER policy and NO explicit budget_tracker MUST still bind
+        # to the run's single shared tracker and its tighter run-wide limits!
+        looser_policy = EgressPolicy(
+            max_requests_per_run=100,
+            max_requests_per_domain=50,
+            max_bytes_per_run=10_000,
+        )
         client_a = SafeEgressClient(
-            policy=policy,
+            policy=tight_policy,
             receipt_log=log,
-            budget_tracker=shared_budget,
             resolver=counting_resolver,
-            transport=lambda _req: TransportResponse(200, (("Content-Type", "text/plain"),), b"ok"),
+            transport=lambda _req: TransportResponse(
+                200, (("Content-Type", "text/plain"),), b"123456"
+            ),
             clock_ms=lambda: 1_700_000_002_000,
         )
         client_b = SafeEgressClient(
-            policy=policy,
+            policy=looser_policy,
             receipt_log=log,
-            budget_tracker=shared_budget,
             resolver=counting_resolver,
-            transport=lambda _req: TransportResponse(200, (("Content-Type", "text/plain"),), b"ok"),
+            transport=lambda _req: TransportResponse(
+                200, (("Content-Type", "text/plain"),), b"123456"
+            ),
             clock_ms=lambda: 1_700_000_002_000,
         )
+        assert client_a.budget_tracker is client_b.budget_tracker
+        assert client_a.budget_tracker is get_run_budget_tracker("run-budget-shared")
+
+        # Passing a brand-new separate tracker for the same run_id fails closed
+        with pytest.raises(EgressPolicyViolation, match="already has a bound EgressBudgetTracker"):
+            SafeEgressClient(
+                policy=looser_policy,
+                receipt_log=log,
+                budget_tracker=EgressBudgetTracker("run-budget-shared"),
+            )
 
         # Exact hostname scoping: a.example.com and b.example.com have distinct hostname buckets
         client_a.fetch("https://a.example.com/1", agent_id="agent-a")
@@ -743,17 +849,39 @@ class TestSafeEgressClientAndReceipts:
         client_b.fetch("https://b.example.com/1", agent_id="agent-b")
         assert dns_calls == 2
 
-        # Third request to news.trusted.org uses the final run slot
+        # Third request to news.trusted.org uses the final run slot (18 bytes total <= 20)
         client_a.fetch("https://news.trusted.org/1", agent_id="agent-a")
         assert dns_calls == 3
 
-        # Fourth request hits shared run budget BEFORE DNS resolution
+        # Fourth request via client_b (even with looser policy) hits run request budget BEFORE DNS
         with pytest.raises(EgressBudgetExceeded, match="run request budget"):
             client_b.fetch("https://docs.example.com/1", agent_id="agent-b")
         assert dns_calls == 3
-        assert shared_budget.total_requests == 3
-        assert shared_budget.domain_request_count("a.example.com") == 1
-        assert shared_budget.domain_request_count("b.example.com") == 1
+        assert client_a.total_requests == 3
+        assert client_a.total_bytes == 18
+        assert client_a.domain_request_count("a.example.com") == 1
+        assert client_a.domain_request_count("b.example.com") == 1
+
+        # Separate run enforcing run-wide byte budget across multiple clients
+        byte_log = ProxyReceiptLog("run-byte-budget")
+        byte_client_1 = SafeEgressClient(
+            policy=EgressPolicy(max_requests_per_run=10, max_bytes_per_run=10),
+            receipt_log=byte_log,
+            resolver=_public_resolver,
+            transport=lambda _req: TransportResponse(200, (), b"12345678"),
+            clock_ms=lambda: 1_700_000_002_100,
+        )
+        byte_client_2 = SafeEgressClient(
+            policy=EgressPolicy(max_requests_per_run=10, max_bytes_per_run=1000),
+            receipt_log=byte_log,
+            resolver=_public_resolver,
+            transport=lambda _req: TransportResponse(200, (), b"1234"),
+            clock_ms=lambda: 1_700_000_002_200,
+        )
+        byte_client_1.fetch("https://a.example.com/1", agent_id="agent-1")
+        assert byte_client_1.total_bytes == 8
+        with pytest.raises(EgressBudgetExceeded, match="run byte budget"):
+            byte_client_2.fetch("https://b.example.com/1", agent_id="agent-2")
 
         # Mismatched budget tracker run_id rejected fail-closed
         with pytest.raises(ValueError, match="does not match"):
@@ -859,38 +987,19 @@ class TestSafeEgressClientAndReceipts:
             server.shutdown()
             server.server_close()
 
-    def test_tls_hostname_verification_and_no_sslkeylogfile_writes(
+    def test_tls_owned_context_invariants_at_use_and_no_sslkeylogfile_writes(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         keylog_path = tmp_path / "ambient_ssl_keys.log"
         monkeypatch.setenv("SSLKEYLOGFILE", str(keylog_path))
 
-        # Default transport must NOT inherit ambient SSLKEYLOGFILE
+        # Default transport privately owns its SSLContext with NO public getter
         default_transport = PinnedHttpTransport()
-        assert default_transport.ssl_context.keylog_filename is None
-        assert default_transport.ssl_context.verify_mode == ssl.CERT_REQUIRED
-        assert default_transport.ssl_context.check_hostname is True
+        assert not hasattr(default_transport, "ssl_context")
 
-        # Injected unsafe ssl_context must be rejected fail-closed
-        no_verify_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        no_verify_ctx.check_hostname = False
-        no_verify_ctx.verify_mode = ssl.CERT_NONE
-        with pytest.raises(EgressPolicyViolation, match="CERT_REQUIRED"):
-            PinnedHttpTransport(ssl_context=no_verify_ctx)
-
-        no_host_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        no_host_ctx.check_hostname = False
-        no_host_ctx.verify_mode = ssl.CERT_REQUIRED
-        with pytest.raises(EgressPolicyViolation, match="check_hostname"):
-            PinnedHttpTransport(ssl_context=no_host_ctx)
-
-        rejected_keylog_path = tmp_path / "rejected_ctx_keys.log"
-        keylog_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        keylog_ctx.verify_mode = ssl.CERT_REQUIRED
-        keylog_ctx.check_hostname = True
-        keylog_ctx.keylog_filename = str(rejected_keylog_path)
-        with pytest.raises(EgressPolicyViolation, match="keylog_filename"):
-            PinnedHttpTransport(ssl_context=keylog_ctx)
+        # TlsTrustConfig rejects protocol downgrade below TLSv1.2 fail-closed
+        with pytest.raises(EgressPolicyViolation, match="TLSv1_2"):
+            TlsTrustConfig(minimum_version=ssl.TLSVersion.MINIMUM_SUPPORTED)
 
         # Real offline TLS server with SAN=DNS:example.com
         cert_path, key_path = _generate_self_signed_cert(tmp_path, "example.com")
@@ -915,10 +1024,11 @@ class TestSafeEgressClientAndReceipts:
         thread = threading.Thread(target=raw_server.serve_forever, daemon=True)
         thread.start()
         try:
-            # Exercise default SSLContext builder with SSL_CERT_FILE + ambient SSLKEYLOGFILE set
-            monkeypatch.setenv("SSL_CERT_FILE", str(cert_path))
-            transport = PinnedHttpTransport()
-            assert transport.ssl_context.keylog_filename is None
+            # Construct with immutable trust config (cafile); ambient SSLKEYLOGFILE mutated after
+            transport = PinnedHttpTransport(tls_config=TlsTrustConfig(cafile=str(cert_path)))
+            assert not hasattr(transport, "ssl_context")
+            post_keylog_path = tmp_path / "post_construct_ssl_keys.log"
+            monkeypatch.setenv("SSLKEYLOGFILE", str(post_keylog_path))
 
             # Matching SNI hostname succeeds when dialing pinned IP 127.0.0.1
             ok_req = TransportRequest(
@@ -962,8 +1072,47 @@ class TestSafeEgressClientAndReceipts:
                 transport(bad_host_req)
             assert not isinstance(exc_info.value, EgressConnectError)
 
-            # Confirm zero keylog writes despite ambient SSLKEYLOGFILE
+            # Confirm zero keylog writes despite pre- and post-construction SSLKEYLOGFILE
             assert not keylog_path.exists()
+            assert not post_keylog_path.exists()
+
+            # Even if internal private context state is mutated after construction,
+            # use-time invariant enforcement rejects every tampering mode BEFORE wrap_socket
+            tampered_transport = PinnedHttpTransport(cafile=str(cert_path))
+            tampered_transport._ssl_context.check_hostname = False
+            tampered_transport._ssl_context.verify_mode = ssl.CERT_NONE
+            with pytest.raises(EgressPolicyViolation, match="CERT_REQUIRED"):
+                tampered_transport(ok_req)
+
+            tampered_host = PinnedHttpTransport(cafile=str(cert_path))
+            tampered_host._ssl_context.check_hostname = False
+            with pytest.raises(EgressPolicyViolation, match="check_hostname"):
+                tampered_host(ok_req)
+
+            tampered_ver = PinnedHttpTransport(cafile=str(cert_path))
+            tampered_ver._ssl_context.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED
+            with pytest.raises(EgressPolicyViolation, match="minimum_version"):
+                tampered_ver(ok_req)
+
+            tampered_flags = PinnedHttpTransport(cafile=str(cert_path))
+            tampered_flags._ssl_context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+            with pytest.raises(EgressPolicyViolation, match="VERIFY_X509_STRICT"):
+                tampered_flags(ok_req)
+
+            tampered_keylog = PinnedHttpTransport(cafile=str(cert_path))
+            tampered_keylog_file = tmp_path / "tampered_ctx_keys.log"
+            tampered_keylog._ssl_context.keylog_filename = str(tampered_keylog_file)
+            with pytest.raises(EgressPolicyViolation, match="keylog_filename"):
+                tampered_keylog(ok_req)
+            # Property setter writes only a comment banner; zero TLS secrets may be logged
+            assert not post_keylog_path.exists()
+            if tampered_keylog_file.exists():
+                secret_lines = [
+                    line
+                    for line in tampered_keylog_file.read_text(encoding="utf-8").splitlines()
+                    if line.strip() and not line.lstrip().startswith("#")
+                ]
+                assert secret_lines == []
         finally:
             raw_server.shutdown()
             raw_server.server_close()
@@ -1145,13 +1294,90 @@ class TestSafeEgressClientAndReceipts:
             log.verify_chain_or_raise()
 
 
+def _trusted_context_claim_verifier(
+    claim: EvidenceClaim,
+    citations: tuple[VerifiedCitation, ...],
+) -> bool:
+    """Trusted source-bound verifier checking full source context against negation/qualification."""
+    statement_norm = " ".join(claim.statement.strip().lower().split()).strip(" .")
+    negation_or_qualifier_markers = (
+        "did not",
+        "not report",
+        "false that",
+        "denied that",
+        "unverified rumor",
+        "allegedly",
+        "refuted",
+    )
+    for item in citations:
+        source_lower = " ".join(item.source_text.lower().split())
+        if statement_norm not in source_lower:
+            continue
+        return not any(marker in source_lower for marker in negation_or_qualifier_markers)
+    return False
+
+
 class TestCitationOracleAndEvidenceGraph:
     """Anti-slop citation-hash oracle verification, claim grounding, novelty, and export tests."""
 
     def _build_fixture(self) -> tuple[ProxyReceiptLog, EvidenceGraphOracle]:
         log = ProxyReceiptLog("run-osint-42")
-        oracle = EvidenceGraphOracle(run_id="run-osint-42", receipt_log=log)
+        oracle = EvidenceGraphOracle(
+            run_id="run-osint-42",
+            receipt_log=log,
+            claim_verifier=_trusted_context_claim_verifier,
+        )
         return log, oracle
+
+    def test_default_oracle_attests_quotes_only_with_zero_claim_credit(self) -> None:
+        log = ProxyReceiptLog("run-quote-only")
+        # Default oracle: claim_verifier=None -> quote attestation ONLY, zero verified-claim credit
+        default_oracle = EvidenceGraphOracle(run_id="run-quote-only", receipt_log=log)
+        receipt = log.record(
+            agent_id="agent-1",
+            url="https://example.com/private/tenant-42/filing",
+            final_url="https://example.com/private/tenant-42/filing",
+            resolved_ip="93.184.216.34",
+            status_code=200,
+            ts_ms=10_000,
+            content_type="text/plain",
+            body=(
+                b"It is false that Acme Corp reported 420 MW capacity in Q4 2026.\n"
+                b"Unverified rumor claims Beta Corp acquired Gamma Ltd in 2026.\n"
+                b"Delta Corp confirmed 880 MW capacity in Q4 2026."
+            ),
+        )
+
+        # Even a verbatim embedded quote from a negated, qualified, or affirmative source
+        # earns quote_verified=True, claim_verified=False, and ZERO claim credit by default
+        for idx, snippet in enumerate(
+            (
+                "Acme Corp reported 420 MW capacity in Q4 2026.",
+                "Beta Corp acquired Gamma Ltd in 2026.",
+                "Delta Corp confirmed 880 MW capacity in Q4 2026.",
+            )
+        ):
+            verdict = default_oracle.submit_claim(
+                EvidenceClaim(
+                    claim_id=f"c-default-{idx}",
+                    topic_id="capacity",
+                    agent_id="agent-1",
+                    statement=snippet,
+                    citations=(CitationRef.from_receipt(receipt, snippet),),
+                )
+            )
+            assert verdict.quote_verified is True
+            assert verdict.claim_verified is False
+            assert verdict.verified is False
+            assert verdict.accepted is False
+            assert verdict.credit_awarded == 0.0
+            assert verdict.status == CitationStatus.QUOTE_ATTESTED_ONLY
+            assert verdict.verified_receipt_ids == (receipt.receipt_id,)
+
+        export = default_oracle.export_evidence_graph()
+        assert export.total_credit == 0.0
+        assert export.verified_novel_claims == 0
+        assert len(export.nodes) == 0
 
     def test_valid_verbatim_citation_and_duplicate_marginal_credit(self) -> None:
         log, oracle = self._build_fixture()
@@ -1187,6 +1413,7 @@ class TestCitationOracleAndEvidenceGraph:
         assert v1.status == CitationStatus.VERIFIED_NOVEL
         assert v1.is_novel is True
         assert v1.credit_awarded == 1.0
+        assert v1.claim_id == project_public_id("claim", "claim-1")
 
         # Syntactic duplicate with capitalization/punctuation/spacing variation earns 0.0
         v2 = oracle.submit_claim(
@@ -1207,6 +1434,9 @@ class TestCitationOracleAndEvidenceGraph:
         assert v2.status == CitationStatus.DUPLICATE_CLAIM
         assert v2.is_novel is False
         assert v2.credit_awarded == 0.0
+        # Duplicate reason references projected public claim ID, never raw agent claim_id
+        assert "claim-1" not in v2.reason
+        assert project_public_id("claim", "claim-1") in v2.reason
 
         # Same grounded statement under a different topic is novel
         v3 = oracle.submit_claim(
@@ -1223,9 +1453,9 @@ class TestCitationOracleAndEvidenceGraph:
         assert v3.status == CitationStatus.VERIFIED_NOVEL
         assert v3.credit_awarded == 1.0
 
-    def test_quote_presence_alone_cannot_earn_verified_claim_credit(self) -> None:
+    def test_trusted_claim_verifier_uses_full_source_context_and_rejects_negation(self) -> None:
         log, oracle = self._build_fixture()
-        receipt = log.record(
+        affirmative_receipt = log.record(
             agent_id="agent-1",
             url="https://example.com/filing",
             final_url="https://example.com/filing",
@@ -1238,11 +1468,41 @@ class TestCitationOracleAndEvidenceGraph:
                 b"Alice accused Bob of invoice fraud."
             ),
         )
+        negated_receipt = log.record(
+            agent_id="agent-1",
+            url="https://example.com/retraction",
+            final_url="https://example.com/retraction",
+            resolved_ip="93.184.216.34",
+            status_code=200,
+            ts_ms=10_500,
+            content_type="text/plain",
+            body=b"It is false that Acme Corp reported 420 MW capacity in Q4 2026.",
+        )
         valid_cite = CitationRef.from_receipt(
-            receipt, "Acme Corp reported 420 MW capacity in Q4 2026."
+            affirmative_receipt, "Acme Corp reported 420 MW capacity in Q4 2026."
+        )
+        negated_cite = CitationRef.from_receipt(
+            negated_receipt, "Acme Corp reported 420 MW capacity in Q4 2026."
         )
 
-        # 1. Completely unrelated statement with valid quote
+        # 1. Negated source context: quote matches substring, but full source_text negates it
+        v_negated = oracle.submit_claim(
+            EvidenceClaim(
+                claim_id="c-negated",
+                topic_id="acme",
+                agent_id="agent-1",
+                statement="Acme Corp reported 420 MW capacity in Q4 2026.",
+                citations=(negated_cite,),
+            )
+        )
+        assert v_negated.quote_verified is True
+        assert v_negated.claim_verified is False
+        assert v_negated.verified is False
+        assert v_negated.accepted is False
+        assert v_negated.credit_awarded == 0.0
+        assert v_negated.status == CitationStatus.UNGROUNDED_CLAIM
+
+        # 2. Completely unrelated statement with valid quote
         v_unrelated = oracle.submit_claim(
             EvidenceClaim(
                 claim_id="c-unrelated",
@@ -1258,9 +1518,9 @@ class TestCitationOracleAndEvidenceGraph:
         assert v_unrelated.accepted is False
         assert v_unrelated.credit_awarded == 0.0
         assert v_unrelated.status == CitationStatus.UNGROUNDED_CLAIM
-        assert v_unrelated.verified_receipt_ids == (receipt.receipt_id,)
+        assert v_unrelated.verified_receipt_ids == (affirmative_receipt.receipt_id,)
 
-        # 2. Mutated number with valid quote
+        # 3. Mutated number with valid quote
         v_mutated_num = oracle.submit_claim(
             EvidenceClaim(
                 claim_id="c-mutated-num",
@@ -1275,8 +1535,10 @@ class TestCitationOracleAndEvidenceGraph:
         assert v_mutated_num.credit_awarded == 0.0
         assert v_mutated_num.status == CitationStatus.UNGROUNDED_CLAIM
 
-        # 3. Entity swap / inverted semantics
-        swap_cite = CitationRef.from_receipt(receipt, "Alice accused Bob of invoice fraud.")
+        # 4. Entity swap / inverted semantics
+        swap_cite = CitationRef.from_receipt(
+            affirmative_receipt, "Alice accused Bob of invoice fraud."
+        )
         v_swap = oracle.submit_claim(
             EvidenceClaim(
                 claim_id="c-swap",
@@ -1291,12 +1553,16 @@ class TestCitationOracleAndEvidenceGraph:
         assert v_swap.credit_awarded == 0.0
         assert v_swap.status == CitationStatus.UNGROUNDED_CLAIM
 
-        # 4. Deterministic custom claim_verifier can bind structured facts explicitly
+        # 5. Deterministic custom claim_verifier inspects full VerifiedCitation.source_text
+        seen_source_texts: list[str] = []
+
         def structured_verifier(
             claim: EvidenceClaim, citations: tuple[VerifiedCitation, ...]
         ) -> bool:
+            seen_source_texts.extend(item.source_text for item in citations)
             return claim.statement == "STRUCTURED: acme_mw=420" and any(
-                "420 MW" in item.citation.snippet for item in citations
+                "420 MW" in item.source_text and "false that" not in item.source_text.lower()
+                for item in citations
             )
 
         structured_oracle = EvidenceGraphOracle(
@@ -1316,6 +1582,109 @@ class TestCitationOracleAndEvidenceGraph:
         assert v_struct.quote_verified is True
         assert v_struct.claim_verified is True
         assert v_struct.credit_awarded == 1.0
+        assert any("Alice accused Bob" in text for text in seen_source_texts)
+
+    def test_compound_numeric_token_boundaries_and_record_separators_enforced(self) -> None:
+        log = ProxyReceiptLog("run-compound-boundaries")
+        receipt = log.record(
+            agent_id="agent-1",
+            url="https://example.com/compound",
+            final_url="https://example.com/compound",
+            resolved_ip="93.184.216.34",
+            status_code=200,
+            ts_ms=6_000,
+            content_type="text/plain",
+            body=(
+                b"Policy flags: anti-slop filter, non_profit org, route foo/bar, "
+                b"score 100.5, release v2.1, delta -100.\n"
+                b"Record A: cleared\x0bRecord B: sanctioned\x0cRecord C:   verified   entry"
+            ),
+        )
+        oracle = EvidenceGraphOracle(
+            run_id="run-compound-boundaries",
+            receipt_log=log,
+            allow_whitespace_normalization=True,
+            claim_verifier=_trusted_context_claim_verifier,
+        )
+
+        # Partial sub-tokens inside compound/numeric tokens MUST fail quote verification
+        for idx, partial in enumerate(
+            (
+                "Policy flags: anti",
+                "slop filter, non_profit",
+                "anti-slop filter, non",
+                "profit org, route",
+                "org, route foo",
+                "bar, score 100.5",
+                "foo/bar, score 100",
+                "5, release v2.1",
+                "score 100.5, release v2",
+                "1, delta -100",
+                "release v2.1, delta 100",
+            )
+        ):
+            v = oracle.submit_claim(
+                EvidenceClaim(
+                    claim_id=f"c-compound-partial-{idx}",
+                    topic_id="compound",
+                    agent_id="agent-1",
+                    statement=partial,
+                    citations=(CitationRef.from_receipt(receipt, partial),),
+                )
+            )
+            assert v.quote_verified is False, f"unexpected match for partial token: {partial!r}"
+            assert v.status == CitationStatus.UNVERIFIED_SNIPPET
+
+        # Full compound/numeric tokens match cleanly on true boundaries
+        full_compound = (
+            "Policy flags: anti-slop filter, non_profit org, route foo/bar, "
+            "score 100.5, release v2.1, delta -100."
+        )
+        v_full = oracle.submit_claim(
+            EvidenceClaim(
+                claim_id="c-compound-full",
+                topic_id="compound",
+                agent_id="agent-1",
+                statement=full_compound,
+                citations=(CitationRef.from_receipt(receipt, full_compound),),
+            )
+        )
+        assert v_full.quote_verified is True
+        assert v_full.claim_verified is True
+        assert v_full.status == CitationStatus.VERIFIED_NOVEL
+
+        # Vertical tab (\v) and form feed (\f) MUST NOT fold into spaces
+        for idx, cross_record in enumerate(
+            (
+                "cleared Record B: sanctioned",
+                "sanctioned Record C: verified entry",
+            )
+        ):
+            v_sep = oracle.submit_claim(
+                EvidenceClaim(
+                    claim_id=f"c-record-sep-{idx}",
+                    topic_id="records",
+                    agent_id="agent-1",
+                    statement=cross_record,
+                    citations=(CitationRef.from_receipt(receipt, cross_record),),
+                )
+            )
+            assert v_sep.quote_verified is False
+            assert v_sep.status == CitationStatus.UNVERIFIED_SNIPPET
+
+        # Intra-record horizontal space collapsing still works cleanly on Record C
+        intra_record = "Record C: verified entry"
+        v_intra = oracle.submit_claim(
+            EvidenceClaim(
+                claim_id="c-intra-record",
+                topic_id="records",
+                agent_id="agent-1",
+                statement=intra_record,
+                citations=(CitationRef.from_receipt(receipt, intra_record),),
+            )
+        )
+        assert v_intra.quote_verified is True
+        assert v_intra.status == CitationStatus.VERIFIED_NOVEL
 
     def test_trivial_partial_token_cross_line_and_noncanonical_hash_rejected(self) -> None:
         log = ProxyReceiptLog("run-boundaries")
@@ -1618,6 +1987,7 @@ class TestCitationOracleAndEvidenceGraph:
             receipt_log=log,
             allow_whitespace_normalization=True,
             allow_http_error_citations=True,
+            claim_verifier=_trusted_context_claim_verifier,
         )
         v_ws_ok = lenient_oracle.submit_claim(
             EvidenceClaim(
@@ -1731,13 +2101,18 @@ class TestCitationOracleAndEvidenceGraph:
         assert v_orphan.accepted is False
         assert v_orphan.status == CitationStatus.RECEIPT_TAMPERED
 
-    def test_evidence_graph_export_determinism_url_projection_and_opaque_ids(self) -> None:
+    def test_evidence_graph_export_origin_projection_public_ids_and_direct_serialization(
+        self,
+    ) -> None:
         log, oracle = self._build_fixture()
         secret_token = "tok_" + "supersecretvalue999"
+        sensitive_path = "/users/alice-private-tenant-42/secret-dossier"
         receipt = log.record(
-            agent_id="agent-a",
-            url=f"https://example.com/feed?q=osint&api_key={secret_token}#frag-secret",
-            final_url=f"https://example.com/feed?q=osint&api_key={secret_token}#frag-secret",
+            agent_id="agent-secret-a",
+            url=f"https://example.com{sensitive_path}?q=osint&api_key={secret_token}#frag-secret",
+            final_url=(
+                f"https://example.com{sensitive_path}?q=osint&api_key={secret_token}#frag-secret"
+            ),
             resolved_ip="93.184.216.34",
             status_code=200,
             ts_ms=9999,
@@ -1751,7 +2126,7 @@ class TestCitationOracleAndEvidenceGraph:
             EvidenceClaim(
                 claim_id="claim with spaces",
                 topic_id="sat-pass",
-                agent_id="agent-a",
+                agent_id="agent-secret-a",
                 statement=snippet,
                 citations=(CitationRef.from_receipt(receipt, snippet),),
             )
@@ -1759,7 +2134,7 @@ class TestCitationOracleAndEvidenceGraph:
             EvidenceClaim(
                 claim_id="c-bad-cohort",
                 topic_id="sat-pass",
-                agent_id="agent-a",
+                agent_id="agent-secret-a",
                 cohort="cohort?token=leak",
                 statement=snippet,
                 citations=(CitationRef.from_receipt(receipt, snippet),),
@@ -1767,7 +2142,7 @@ class TestCitationOracleAndEvidenceGraph:
 
         # Invalid non-HTTP(S) receipt URL fails closed (never falls back to raw invalid URL)
         bad_url_receipt = log.record(
-            agent_id="agent-a",
+            agent_id="agent-secret-a",
             url="file:///etc/passwd",
             final_url="file:///etc/passwd",
             resolved_ip="93.184.216.34",
@@ -1779,9 +2154,9 @@ class TestCitationOracleAndEvidenceGraph:
         v_bad_scheme = oracle.submit_claim(
             EvidenceClaim(
                 claim_id="c-bad-scheme",
-                topic_id="sat-pass",
-                agent_id="agent-c",
-                cohort="gamma",
+                topic_id="sat-pass-secret-topic",
+                agent_id="agent-secret-c",
+                cohort="cohort-secret-gamma",
                 statement="File protocol payload text here.",
                 citations=(
                     CitationRef.from_receipt(bad_url_receipt, "File protocol payload text here."),
@@ -1794,10 +2169,10 @@ class TestCitationOracleAndEvidenceGraph:
         # Agent A (cohort alpha): 1 novel verified, 1 hallucinated
         oracle.submit_claim(
             EvidenceClaim(
-                claim_id="c1",
-                topic_id="sat-pass",
-                agent_id="agent-a",
-                cohort="alpha",
+                claim_id="claim-raw-secret-1",
+                topic_id="sat-pass-secret-topic",
+                agent_id="agent-secret-a",
+                cohort="cohort-secret-alpha",
                 statement=snippet,
                 citations=(CitationRef.from_receipt(receipt, snippet),),
                 submitted_ts_ms=10_000,
@@ -1805,10 +2180,10 @@ class TestCitationOracleAndEvidenceGraph:
         )
         oracle.submit_claim(
             EvidenceClaim(
-                claim_id="c2",
-                topic_id="sat-pass",
-                agent_id="agent-a",
-                cohort="alpha",
+                claim_id="claim-raw-secret-2",
+                topic_id="sat-pass-secret-topic",
+                agent_id="agent-secret-a",
+                cohort="cohort-secret-alpha",
                 statement="Hallucinated launch time at midnight",
                 citations=(CitationRef.from_receipt(receipt, "Launch at midnight UTC"),),
                 submitted_ts_ms=10_001,
@@ -1817,10 +2192,10 @@ class TestCitationOracleAndEvidenceGraph:
         # Agent B (cohort beta): 1 duplicate verified
         oracle.submit_claim(
             EvidenceClaim(
-                claim_id="c3",
-                topic_id="sat-pass",
-                agent_id="agent-b",
-                cohort="beta",
+                claim_id="claim-raw-secret-3",
+                topic_id="sat-pass-secret-topic",
+                agent_id="agent-secret-b",
+                cohort="cohort-secret-beta",
                 statement=snippet,
                 citations=(CitationRef.from_receipt(receipt, snippet),),
                 submitted_ts_ms=10_002,
@@ -1832,15 +2207,29 @@ class TestCitationOracleAndEvidenceGraph:
         assert export1.graph_sha256 == export2.graph_sha256
         assert export1.to_canonical_json() == export2.to_canonical_json()
 
-        # Single strict URL projection: query & fragment completely stripped
-        assert export1.nodes[0].cited_urls == ("https://example.com/feed",)
+        # Origin-only URL projection: arbitrary path segments, query, and fragment stripped
+        assert export1.nodes[0].cited_urls == ("https://example.com",)
+        assert len(export1.nodes[0].cited_url_sha256s) == 1
+        assert export1.run_id == project_public_id("run", "run-osint-42")
 
         raw_json = export1.to_canonical_json()
-        assert secret_token not in raw_json
-        assert "q=osint" not in raw_json
-        assert "frag-secret" not in raw_json
-        assert "file:///etc/passwd" not in raw_json
-        assert REDACTED_VALUE in raw_json
+        dumped_json = export1.model_dump_json()
+        for serialized in (raw_json, dumped_json):
+            assert secret_token not in serialized
+            assert "alice-private-tenant-42" not in serialized
+            assert "secret-dossier" not in serialized
+            assert "q=osint" not in serialized
+            assert "frag-secret" not in serialized
+            assert "file:///etc/passwd" not in serialized
+            assert "run-osint-42" not in serialized
+            assert "agent-secret-a" not in serialized
+            assert "agent-secret-b" not in serialized
+            assert "claim-raw-secret-1" not in serialized
+            assert "sat-pass-secret-topic" not in serialized
+            assert "cohort-secret-alpha" not in serialized
+            assert "cohort-secret-beta" not in serialized
+            assert REDACTED_VALUE in serialized
+
         parsed = cast("dict[str, object]", json.loads(raw_json))
         assert parsed["total_claims"] == 4
         assert parsed["verified_novel_claims"] == 1
@@ -1848,7 +2237,9 @@ class TestCitationOracleAndEvidenceGraph:
         assert parsed["rejected_claims"] == 2
         assert parsed["total_credit"] == 1.0
 
-        alpha_stats = export1.cohort_stats["alpha"]
+        pub_alpha = project_public_id("cohort", "cohort-secret-alpha")
+        pub_beta = project_public_id("cohort", "cohort-secret-beta")
+        alpha_stats = export1.cohort_stats[pub_alpha]
         assert alpha_stats.submitted_claims == 2
         assert alpha_stats.quote_verified_claims == 1
         assert alpha_stats.verified_claims == 1
@@ -1858,13 +2249,165 @@ class TestCitationOracleAndEvidenceGraph:
         assert alpha_stats.hallucination_rate == 0.5
         assert alpha_stats.total_credit == 1.0
 
-        beta_stats = export1.cohort_stats["beta"]
+        beta_stats = export1.cohort_stats[pub_beta]
         assert beta_stats.submitted_claims == 1
         assert beta_stats.quote_verified_claims == 1
         assert beta_stats.verified_claims == 1
         assert beta_stats.duplicate_claims == 1
         assert beta_stats.total_credit == 0.0
         assert beta_stats.verified_precision == 1.0
+
+        # Direct construction of public export models with raw IDs or non-origin paths MUST fail
+        pub_claim = project_public_id("claim", "c1")
+        pub_topic = project_public_id("topic", "t1")
+        pub_agent = project_public_id("agent", "a1")
+        pub_cohort = project_public_id("cohort", "co1")
+        pub_run = project_public_id("run", "r1")
+        zero_hash = "0" * 64
+
+        with pytest.raises(ValidationError):
+            EvidenceGraphNode(
+                claim_id=pub_claim,
+                topic_id=pub_topic,
+                agent_id=pub_agent,
+                cohort=pub_cohort,
+                statement="ok",
+                claim_fingerprint=zero_hash,
+                is_novel=True,
+                credit_awarded=1.0,
+                cited_receipt_ids=(zero_hash,),
+                cited_urls=("https://example.com/private/path",),
+                snippet_sha256s=(zero_hash,),
+                submitted_ts_ms=1,
+            )
+        with pytest.raises(ValidationError):
+            EvidenceGraphNode(
+                claim_id="raw-agent-claim-id",
+                topic_id=pub_topic,
+                agent_id=pub_agent,
+                cohort=pub_cohort,
+                statement="ok",
+                claim_fingerprint=zero_hash,
+                is_novel=True,
+                credit_awarded=1.0,
+                cited_receipt_ids=(zero_hash,),
+                cited_urls=("https://example.com",),
+                snippet_sha256s=(zero_hash,),
+                submitted_ts_ms=1,
+            )
+        with pytest.raises(ValidationError):
+            CitationVerdict(
+                claim_id=pub_claim,
+                run_id="raw-run-id",
+                topic_id=pub_topic,
+                agent_id=pub_agent,
+                cohort=pub_cohort,
+                accepted=True,
+                quote_verified=True,
+                claim_verified=True,
+                verified=True,
+                status=CitationStatus.VERIFIED_NOVEL,
+                is_novel=True,
+                credit_awarded=1.0,
+                claim_fingerprint=zero_hash,
+                verified_receipt_ids=(),
+                reason="ok",
+            )
+        with pytest.raises(ValidationError):
+            AgentCitationStats(
+                agent_id="raw-agent-id",
+                cohort=pub_cohort,
+                submitted_claims=1,
+                quote_verified_claims=1,
+                verified_claims=1,
+                novel_claims=1,
+                duplicate_claims=0,
+                rejected_claims=0,
+                hallucinated_claims=0,
+                total_credit=1.0,
+                verified_precision=1.0,
+                rejection_rate=0.0,
+                hallucination_rate=0.0,
+            )
+        with pytest.raises(ValidationError):
+            CohortCitationStats(
+                cohort="raw-cohort",
+                agent_count=1,
+                submitted_claims=1,
+                quote_verified_claims=1,
+                verified_claims=1,
+                novel_claims=1,
+                duplicate_claims=0,
+                rejected_claims=0,
+                hallucinated_claims=0,
+                total_credit=1.0,
+                verified_precision=1.0,
+                rejection_rate=0.0,
+                hallucination_rate=0.0,
+            )
+
+        # Even bypassing validators via model_construct(), serialization MUST fail closed
+        bypassed_node = EvidenceGraphNode.model_construct(
+            claim_id="raw-agent-claim",
+            topic_id=pub_topic,
+            agent_id=pub_agent,
+            cohort=pub_cohort,
+            statement="ok",
+            claim_fingerprint=zero_hash,
+            is_novel=True,
+            credit_awarded=1.0,
+            cited_receipt_ids=(zero_hash,),
+            cited_urls=("https://example.com/secret/unreviewed",),
+            cited_url_sha256s=(),
+            snippet_sha256s=(zero_hash,),
+            submitted_ts_ms=1,
+        )
+        with pytest.raises(ValueError, match="projected public identifier"):
+            bypassed_node.model_dump()
+        with pytest.raises(ValueError, match="projected public identifier"):
+            bypassed_node.model_dump_json()
+
+        bypassed_url_node = EvidenceGraphNode.model_construct(
+            claim_id=pub_claim,
+            topic_id=pub_topic,
+            agent_id=pub_agent,
+            cohort=pub_cohort,
+            statement="ok",
+            claim_fingerprint=zero_hash,
+            is_novel=True,
+            credit_awarded=1.0,
+            cited_receipt_ids=(zero_hash,),
+            cited_urls=("https://example.com/secret/unreviewed",),
+            cited_url_sha256s=(),
+            snippet_sha256s=(zero_hash,),
+            submitted_ts_ms=1,
+        )
+        with pytest.raises(ValueError, match="origin-only"):
+            bypassed_url_node.model_dump()
+        with pytest.raises(ValueError, match="origin-only"):
+            bypassed_url_node.model_dump_json()
+
+        bypassed_export = EvidenceGraphExport.model_construct(
+            schema_version=1,
+            run_id=pub_run,
+            receipt_log_head_sha256=zero_hash,
+            total_claims=1,
+            verified_novel_claims=1,
+            duplicate_claims=0,
+            rejected_claims=0,
+            total_credit=1.0,
+            nodes=(bypassed_url_node,),
+            verdicts=(),
+            agent_stats={},
+            cohort_stats={},
+            graph_sha256=zero_hash,
+        )
+        with pytest.raises(ValueError, match="origin-only"):
+            bypassed_export.model_dump()
+        with pytest.raises(ValueError, match="origin-only"):
+            bypassed_export.model_dump_json()
+        with pytest.raises(ValueError, match="origin-only"):
+            bypassed_export.to_canonical_json()
 
 
 class TestViewportThumbnails:
@@ -1877,7 +2420,8 @@ class TestViewportThumbnails:
             ("image/jpeg", JPEG_640X480, 640, 480),
             ("image/webp", WEBP_640X480, 640, 480),
             ("image/webp", WEBP_320X240, 320, 240),
-            ("image/webp", WEBP_VP8X_320X240, 320, 240),
+            ("image/webp", WEBP_VP8X_VP8L_320X240, 320, 240),
+            ("image/webp", WEBP_VP8X_VP8_320X240, 320, 240),
         ],
     )
     def test_valid_png_jpeg_webp_accepted(
@@ -1898,7 +2442,7 @@ class TestViewportThumbnails:
             agent_id="agent-1",
             vm_id="vm-001",
             ts_ms=123456,
-            page_url="https://example.com/search?q=osint#frag",
+            page_url="https://example.com/private/search?q=osint#frag",
             mime_type=mime_type,
             payload=payload,
             width=width,
@@ -1906,16 +2450,30 @@ class TestViewportThumbnails:
         )
         assert event.byte_length == len(payload)
         assert event.payload_sha256 == validated.payload_sha256
-        assert event.page_url == "https://example.com/search"
+        assert event.page_url == "https://example.com"
+        assert event.page_url_sha256 is not None
+        assert event.run_id == project_public_id("run", "run-vp-1")
+        assert event.agent_id == project_public_id("agent", "agent-1")
+        assert event.vm_id == project_public_id("vm", "vm-001")
         signal = event.to_arena_signal_payload()
         assert signal["signal_type"] == "osint.viewport_thumbnail"
         assert signal["mime_type"] == mime_type
-        assert signal["page_url"] == "https://example.com/search"
+        assert signal["page_url"] == "https://example.com"
+        assert "private" not in event.model_dump_json()
+        assert "run-vp-1" not in event.model_dump_json()
+        assert "agent-1" not in event.model_dump_json()
+        assert "vm-001" not in event.model_dump_json()
 
-    def test_truncated_header_only_and_corrupt_images_rejected(self) -> None:
+    def test_truncated_animated_mismatch_and_corrupt_images_rejected(self) -> None:
         # Old header-only / truncated payloads must fail closed
         truncated_png = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + b"\x00" * 16
         truncated_jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x00" * 16
+        # Synthetic JPEG stub missing DQT quantization table must fail closed
+        no_dqt_jpeg = (
+            b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+            b"\xff\xc0\x00\x0b\x08\x00\x10\x00\x10\x01\x01\x11\x00"
+            b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x00\x3f\x00\xff\xd9"
+        )
         truncated_webp = b"RIFF\x24\x00\x00\x00WEBPVP8 " + b"\x00" * 16
         # Header-only VP8X without image bitstream chunk
         vp8x_only_data = (
@@ -1925,6 +2483,63 @@ class TestViewportThumbnails:
         header_only_vp8x = (
             b"RIFF" + struct.pack("<I", 4 + len(vp8x_only_chunk)) + b"WEBP" + vp8x_only_chunk
         )
+
+        # VP8X canvas vs coded-frame dimension mismatch (declares 320x240 canvas, inner is 640x480)
+        inner_vp8l_640 = WEBP_640X480[12:]
+        vp8x_mismatch = (
+            b"RIFF"
+            + struct.pack("<I", 4 + len(vp8x_only_chunk) + len(inner_vp8l_640))
+            + b"WEBP"
+            + vp8x_only_chunk
+            + inner_vp8l_640
+        )
+
+        # VP8X with coded VP8 frame declaring canvas 640x480 while inner VP8 is 320x240
+        vp8x_640_data = (
+            b"\x00\x00\x00\x00" + (639).to_bytes(3, "little") + (479).to_bytes(3, "little")
+        )
+        vp8x_640_chunk = b"VP8X" + struct.pack("<I", 10) + vp8x_640_data
+        inner_vp8_320 = WEBP_320X240[12:]
+        vp8x_vp8_mismatch = (
+            b"RIFF"
+            + struct.pack("<I", 4 + len(vp8x_640_chunk) + len(inner_vp8_320))
+            + b"WEBP"
+            + vp8x_640_chunk
+            + inner_vp8_320
+        )
+
+        # Animated WebP: VP8X animation flag (0x02) set
+        vp8x_anim_flag_data = (
+            b"\x02\x00\x00\x00" + (319).to_bytes(3, "little") + (239).to_bytes(3, "little")
+        )
+        vp8x_anim_chunk = b"VP8X" + struct.pack("<I", 10) + vp8x_anim_flag_data
+        animated_flag_webp = (
+            b"RIFF"
+            + struct.pack("<I", 4 + len(vp8x_anim_chunk) + len(inner_vp8_320))
+            + b"WEBP"
+            + vp8x_anim_chunk
+            + inner_vp8_320
+        )
+
+        # Animated WebP: VP8X without animation flag + bare ANMF chunk (previously fooled parser)
+        anmf_chunk = b"ANMF" + struct.pack("<I", 16) + (b"\x00" * 16)
+        bare_anmf_webp = (
+            b"RIFF"
+            + struct.pack("<I", 4 + len(vp8x_only_chunk) + len(anmf_chunk))
+            + b"WEBP"
+            + vp8x_only_chunk
+            + anmf_chunk
+        )
+
+        # Invalid VP8 sync bytes
+        bad_sync_vp8_payload = b"\x10\x00\x00\x00\x00\x00" + struct.pack("<HH", 320, 240)
+        bad_sync_vp8_chunk = (
+            b"VP8 " + struct.pack("<I", len(bad_sync_vp8_payload)) + bad_sync_vp8_payload
+        )
+        bad_sync_vp8 = (
+            b"RIFF" + struct.pack("<I", 4 + len(bad_sync_vp8_chunk)) + b"WEBP" + bad_sync_vp8_chunk
+        )
+
         # PNG with corrupted CRC
         bad_crc_png = PNG_640X480[:-1] + bytes([PNG_640X480[-1] ^ 0xFF])
 
@@ -1932,10 +2547,22 @@ class TestViewportThumbnails:
             validate_thumbnail_payload(truncated_png, mime_type="image/png")
         with pytest.raises(ViewportValidationError):
             validate_thumbnail_payload(truncated_jpeg, mime_type="image/jpeg")
+        with pytest.raises(ViewportValidationError, match="DQT"):
+            validate_thumbnail_payload(no_dqt_jpeg, mime_type="image/jpeg")
         with pytest.raises(ViewportValidationError):
             validate_thumbnail_payload(truncated_webp, mime_type="image/webp")
         with pytest.raises(ViewportValidationError):
             validate_thumbnail_payload(header_only_vp8x, mime_type="image/webp")
+        with pytest.raises(ViewportValidationError, match="do not match coded frame"):
+            validate_thumbnail_payload(vp8x_mismatch, mime_type="image/webp")
+        with pytest.raises(ViewportValidationError, match="do not match coded frame"):
+            validate_thumbnail_payload(vp8x_vp8_mismatch, mime_type="image/webp")
+        with pytest.raises(ViewportValidationError, match="animated WebP"):
+            validate_thumbnail_payload(animated_flag_webp, mime_type="image/webp")
+        with pytest.raises(ViewportValidationError, match="animated WebP"):
+            validate_thumbnail_payload(bare_anmf_webp, mime_type="image/webp")
+        with pytest.raises(ViewportValidationError, match="VP8 keyframe header"):
+            validate_thumbnail_payload(bad_sync_vp8, mime_type="image/webp")
         with pytest.raises(ViewportValidationError, match="CRC"):
             validate_thumbnail_payload(bad_crc_png, mime_type="image/png")
 
@@ -1957,7 +2584,7 @@ class TestViewportThumbnails:
         with pytest.raises(ViewportValidationError, match="intrinsic width"):
             validate_thumbnail_payload(oversized_dim_png, mime_type="image/png")
 
-        oversized_h_jpeg = _make_jpeg(640, 481)
+        oversized_h_jpeg = JPEG_640X482
         with pytest.raises(ViewportValidationError, match="intrinsic height"):
             validate_thumbnail_payload(oversized_h_jpeg, mime_type="image/jpeg")
 
@@ -1977,11 +2604,11 @@ class TestViewportThumbnails:
 
         with pytest.raises(ValidationError):
             ViewportThumbnailEvent(
-                run_id="run-vp-1",
-                agent_id="agent-1",
-                vm_id="vm-001",
+                run_id=project_public_id("run", "run-vp-1"),
+                agent_id=project_public_id("agent", "agent-1"),
+                vm_id=project_public_id("vm", "vm-001"),
                 ts_ms=1,
-                page_url="https://example.com/",
+                page_url="https://example.com",
                 mime_type="image/webp",
                 width=640,
                 height=480,
@@ -2021,11 +2648,11 @@ class TestViewportThumbnails:
         with pytest.raises(ValidationError):
             ViewportThumbnailEvent.model_validate(
                 {
-                    "run_id": "run-vp-1",
-                    "agent_id": "agent-1",
-                    "vm_id": "vm-001",
+                    "run_id": project_public_id("run", "run-vp-1"),
+                    "agent_id": project_public_id("agent", "agent-1"),
+                    "vm_id": project_public_id("vm", "vm-001"),
                     "ts_ms": 1,
-                    "page_url": "https://example.com/",
+                    "page_url": "https://example.com",
                     "mime_type": "image/png",
                     "width": 640,
                     "height": 480,
@@ -2038,11 +2665,11 @@ class TestViewportThumbnails:
         # Booleans rejected for integer dimension/length/timestamp fields
         for bool_field in ("width", "height", "byte_length", "ts_ms"):
             data: dict[str, object] = {
-                "run_id": "run-vp-1",
-                "agent_id": "agent-1",
-                "vm_id": "vm-001",
+                "run_id": project_public_id("run", "run-vp-1"),
+                "agent_id": project_public_id("agent", "agent-1"),
+                "vm_id": project_public_id("vm", "vm-001"),
                 "ts_ms": 1,
-                "page_url": "https://example.com/",
+                "page_url": "https://example.com",
                 "mime_type": "image/png",
                 "width": 1,
                 "height": 1,
@@ -2054,13 +2681,17 @@ class TestViewportThumbnails:
             with pytest.raises(ValidationError):
                 ViewportThumbnailEvent.model_validate(data)
 
-    def test_single_url_projection_enforced_on_all_viewport_paths(self) -> None:
-        secret_url = "https://example.com/view?q=maritime&api_key=live12345&token=xyz987#frag"
+    def test_origin_url_and_public_id_projection_enforced_on_all_viewport_paths(self) -> None:
+        secret_url = (
+            "https://example.com/tenants/secret-client-42/view"
+            "?q=maritime&api_key=live12345&token=xyz987#frag"
+        )
         assert has_url_secrets(secret_url) is True
 
-        # Single strict projection strips ALL query parameters AND fragments
+        # Single strict projection strips ALL path segments, query parameters, AND fragments
         projected = sanitize_url(secret_url, reject_query_secrets=False)
-        assert projected == "https://example.com/view"
+        assert projected == "https://example.com"
+        assert "secret-client-42" not in projected
         assert "live12345" not in projected
         assert "xyz987" not in projected
         assert "q=maritime" not in projected
@@ -2068,19 +2699,27 @@ class TestViewportThumbnails:
         assert "?" not in projected
         assert has_url_secrets(projected) is False
 
-        # Strict rejection mode raises on unredacted query secrets
+        # Non-default port preserved on origin-only projection
+        assert (
+            sanitize_url("https://example.com:8443/private/path?x=1#y")
+            == "https://example.com:8443"
+        )
+
+        # Strict rejection mode raises on unredacted query secrets or non-origin paths
         with pytest.raises(ViewportValidationError, match="unredacted secret"):
             sanitize_url(secret_url, reject_query_secrets=True)
+        with pytest.raises(ViewportValidationError, match="origin-only"):
+            sanitize_url("https://example.com/private/path", reject_non_origin=True)
 
         # Userinfo always fails closed
         with pytest.raises(ViewportValidationError, match="userinfo is forbidden"):
             sanitize_url("https://alice:hunter2@example.com/path", reject_query_secrets=False)
 
-        # from_payload strips query & fragment by default, and rejects secrets when disabled
+        # from_payload projects URL to origin-only and IDs to pub:<kind>:<24-hex>
         ev = ViewportThumbnailEvent.from_payload(
-            run_id="run-vp-2",
-            agent_id="agent-1",
-            vm_id="vm-002",
+            run_id="run-secret-vp-2",
+            agent_id="agent-secret-99",
+            vm_id="vm-internal-host-002",
             ts_ms=10,
             page_url=secret_url,
             mime_type="image/webp",
@@ -2088,7 +2727,15 @@ class TestViewportThumbnails:
             width=320,
             height=240,
         )
-        assert ev.page_url == "https://example.com/view"
+        assert ev.page_url == "https://example.com"
+        assert ev.run_id == project_public_id("run", "run-secret-vp-2")
+        assert ev.agent_id == project_public_id("agent", "agent-secret-99")
+        assert ev.vm_id == project_public_id("vm", "vm-internal-host-002")
+        dumped_json = ev.model_dump_json()
+        assert "secret-client-42" not in dumped_json
+        assert "run-secret-vp-2" not in dumped_json
+        assert "agent-secret-99" not in dumped_json
+        assert "vm-internal-host-002" not in dumped_json
 
         with pytest.raises(ViewportValidationError, match="unredacted secret"):
             ViewportThumbnailEvent.from_payload(
@@ -2104,9 +2751,13 @@ class TestViewportThumbnails:
                 redact_query_secrets=False,
             )
 
-        # Direct construction / model_validate rejects raw fragments AND query strings
+        # Direct construction / model_validate rejects raw path segments, queries, fragments, and raw IDs
+        pub_run = project_public_id("run", "run-vp-2")
+        pub_agent = project_public_id("agent", "agent-1")
+        pub_vm = project_public_id("vm", "vm-002")
         for raw_url in (
             secret_url,
+            "https://example.com/arbitrary/path",
             "https://example.com/view#raw-fragment",
             "https://example.com/view?unreviewed=1",
             "https://user:pass@example.com/view",
@@ -2115,9 +2766,9 @@ class TestViewportThumbnails:
             with pytest.raises(ValidationError):
                 ViewportThumbnailEvent.model_validate(
                     {
-                        "run_id": "run-vp-2",
-                        "agent_id": "agent-1",
-                        "vm_id": "vm-002",
+                        "run_id": pub_run,
+                        "agent_id": pub_agent,
+                        "vm_id": pub_vm,
                         "ts_ms": 10,
                         "page_url": raw_url,
                         "mime_type": "image/webp",
@@ -2128,3 +2779,71 @@ class TestViewportThumbnails:
                         "payload_b64": base64.b64encode(WEBP_320X240).decode("ascii"),
                     }
                 )
+
+        # Direct construction with raw agent-supplied identifiers rejected fail-closed
+        for bad_id_field, bad_val in (
+            ("run_id", "raw-run-id"),
+            ("agent_id", "raw-agent-id"),
+            ("vm_id", "raw-vm-id"),
+        ):
+            payload_dict: dict[str, object] = {
+                "run_id": pub_run,
+                "agent_id": pub_agent,
+                "vm_id": pub_vm,
+                "ts_ms": 10,
+                "page_url": "https://example.com",
+                "mime_type": "image/webp",
+                "width": 320,
+                "height": 240,
+                "byte_length": len(WEBP_320X240),
+                "payload_sha256": hashlib.sha256(WEBP_320X240).hexdigest(),
+                "payload_b64": base64.b64encode(WEBP_320X240).decode("ascii"),
+            }
+            payload_dict[bad_id_field] = bad_val
+            with pytest.raises(ValidationError):
+                ViewportThumbnailEvent.model_validate(payload_dict)
+
+        # Even bypassing validators via model_construct(), model_dump/model_dump_json/signal fail closed
+        bypassed_path_event = ViewportThumbnailEvent.model_construct(
+            run_id=pub_run,
+            agent_id=pub_agent,
+            vm_id=pub_vm,
+            ts_ms=10,
+            page_url="https://example.com/secret/unreviewed/path",
+            page_url_sha256=None,
+            mime_type="image/webp",
+            width=320,
+            height=240,
+            byte_length=len(WEBP_320X240),
+            payload_sha256=hashlib.sha256(WEBP_320X240).hexdigest(),
+            payload_b64=base64.b64encode(WEBP_320X240).decode("ascii"),
+            receipt_id=None,
+        )
+        with pytest.raises(ValueError, match="origin-only"):
+            bypassed_path_event.model_dump()
+        with pytest.raises(ValueError, match="origin-only"):
+            bypassed_path_event.model_dump_json()
+        with pytest.raises(ValueError, match="origin-only"):
+            bypassed_path_event.to_arena_signal_payload()
+
+        bypassed_id_event = ViewportThumbnailEvent.model_construct(
+            run_id=pub_run,
+            agent_id="raw-unprojected-agent",
+            vm_id=pub_vm,
+            ts_ms=10,
+            page_url="https://example.com",
+            page_url_sha256=None,
+            mime_type="image/webp",
+            width=320,
+            height=240,
+            byte_length=len(WEBP_320X240),
+            payload_sha256=hashlib.sha256(WEBP_320X240).hexdigest(),
+            payload_b64=base64.b64encode(WEBP_320X240).decode("ascii"),
+            receipt_id=None,
+        )
+        with pytest.raises(ValueError, match="projected public identifier"):
+            bypassed_id_event.model_dump()
+        with pytest.raises(ValueError, match="projected public identifier"):
+            bypassed_id_event.model_dump_json()
+        with pytest.raises(ValueError, match="projected public identifier"):
+            bypassed_id_event.to_arena_signal_payload()
