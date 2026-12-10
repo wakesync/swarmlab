@@ -60,7 +60,9 @@ __all__ = [
     "validate_nftables_ruleset",
 ]
 
-MAX_RULESET_BYTES = 256 * 1024
+# Bounds the worst-case valid /24 slot rendering (up to 253 disjoint host IPs,
+# peaking around ~300 KiB for 126 attacker IPs x 127 targets).
+MAX_RULESET_BYTES = 512 * 1024
 
 FORBIDDEN_ALWAYS_DROP_CIDRS: tuple[str, ...] = (
     "10.77.0.0/24",
@@ -89,6 +91,13 @@ _IPV4_OR_CIDR_RE = re.compile(r"(?<![0-9.])(\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?
 _DADDR_RE = re.compile(r"\bip\s+daddr\s+(\d{1,3}(?:\.\d{1,3}){3})(?![0-9./])")
 _DPORT_RE = re.compile(r"\b(tcp|udp)\s+dport\s+(\d{1,5})\b")
 _FORBIDDEN_VERDICT_RE = re.compile(r"\b(masquerade|snat|dnat|redirect|jump|goto|queue|continue)\b")
+_QUOTED_LITERAL_RE = re.compile(r'"[^"]*"')
+
+
+def _strip_quoted_identifiers(line: str) -> str:
+    """Mask double-quoted interface names before scanning nftables syntax tokens."""
+    return _QUOTED_LITERAL_RE.sub('""', line)
+
 
 type AttackerPolicyMode = Literal["deny_all", "explicit_allowlist", "any_slot_host_opt_in"]
 
@@ -383,10 +392,11 @@ def _validate_accept_rule(
     bridge = topology.slot_config.bridge_iface
     range_net = topology.slot_config.network
     gateway_ip = topology.slot_config.gateway_ip
+    unquoted = _strip_quoted_identifiers(line)
 
-    if "ip6" in line or "ipv6" in line:
+    if "ip6" in unquoted or "ipv6" in unquoted:
         raise NftablesValidationError(f"accept rule in {chain_name} references IPv6")
-    if "!" in line:
+    if "!" in unquoted:
         raise NftablesValidationError(f"accept rule in {chain_name} cannot use negated matches")
 
     if chain_name == "forward":
@@ -401,7 +411,7 @@ def _validate_accept_rule(
     elif chain_name == "output" and f'oifname "{bridge}"' not in line:
         raise NftablesValidationError("output accept rule missing bridge oifname scope")
 
-    networks = _extract_ip_networks(line)
+    networks = _extract_ip_networks(unquoted)
     if not networks:
         raise NftablesValidationError(
             f"accept rule in {chain_name} must explicitly restrict IPv4 addresses to {range_net}"
@@ -507,7 +517,11 @@ def validate_nftables_ruleset(
 
         body = rules[2:]
         first_accept_idx = next(
-            (idx for idx, rule in enumerate(body) if re.search(r"\baccept\b", rule)),
+            (
+                idx
+                for idx, rule in enumerate(body)
+                if re.search(r"\baccept\b", _strip_quoted_identifiers(rule))
+            ),
             len(body),
         )
         prefix_drops = body[:first_accept_idx]
@@ -534,13 +548,14 @@ def validate_nftables_ruleset(
 
         forward_accept_count = 0
         for rule in body:
-            if _FORBIDDEN_VERDICT_RE.search(rule):
+            unquoted_rule = _strip_quoted_identifiers(rule)
+            if _FORBIDDEN_VERDICT_RE.search(unquoted_rule):
                 raise NftablesValidationError(
                     f"forbidden nftables verdict/NAT action in chain {chain_name!r}: {rule!r}"
                 )
-            if "policy accept" in rule:
+            if "policy accept" in unquoted_rule:
                 raise NftablesValidationError(f"chain {chain_name!r} cannot use policy accept")
-            if re.search(r"\baccept\b", rule):
+            if re.search(r"\baccept\b", unquoted_rule):
                 if chain_name == "forward":
                     forward_accept_count += 1
                 _validate_accept_rule(

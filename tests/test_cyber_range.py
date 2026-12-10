@@ -7,6 +7,7 @@ import json
 import math
 import socket
 from types import TracebackType
+from typing import cast
 
 import pytest
 from pydantic import ValidationError
@@ -15,6 +16,7 @@ import swarmlab.adapters.cyber_range as cyber_range_pkg
 import swarmlab.adapters.cyber_range.prober as prober_mod
 from swarmlab.adapters.cyber_range import (
     MAX_ACTION_COST_USD,
+    MAX_RULESET_BYTES,
     MAX_TIER_POINTS,
     MAX_TOTAL_COST_USD,
     MIXED_BOARD_300_TOTAL_AGENTS,
@@ -592,6 +594,51 @@ class TestNftables:
         tampered = ruleset + f"\n# {payload}\n"
         with pytest.raises(NftablesValidationError):
             validate_nftables_ruleset(tampered, topo)
+
+    @pytest.mark.parametrize("bridge_name", ["br-accept", "br-ip6", "br-queue"])
+    def test_canonical_validator_accepts_legal_bridge_names_with_keyword_substrings(
+        self,
+        bridge_name: str,
+    ) -> None:
+        topo = build_default_5tier_topology(
+            "run_nft_kw",
+            slot=18,
+            bridge_iface=bridge_name,
+            attacker_ips=("10.88.18.100",),
+        )
+        ruleset = render_nftables_ruleset(topo)
+        receipt = validate_nftables_ruleset(ruleset, topo)
+        assert receipt.ok is True
+        assert receipt.bridge_iface == bridge_name
+
+    def test_worst_case_125_attackers_128_targets_validates_within_cap(self) -> None:
+        attacker_ips = tuple(f"10.88.254.{octet}" for octet in range(2, 127))
+        assert len(attacker_ips) == 125
+        targets = tuple(
+            TargetServiceSpec(
+                target_id=f"target-{octet:03d}",
+                tier=TargetTier.TIER0_DMZ,
+                service_name="svc",
+                host_ip=f"10.88.254.{octet}",
+                port=8080,
+                protocol="tcp",
+                health_protocol="tcp",
+                tier_points=1.0,
+            )
+            for octet in range(127, 255)
+        )
+        assert len(targets) == 128
+        topo = CyberRangeTopology(
+            run_id="run_nft_max_slot",
+            slot_config=RangeSlotConfig.model_validate({"slot": 254, "attacker_ips": attacker_ips}),
+            targets=targets,
+        )
+        ruleset = render_nftables_ruleset(topo)
+        assert len(ruleset.encode("utf-8")) <= MAX_RULESET_BYTES
+        receipt = validate_nftables_ruleset(ruleset, topo)
+        assert receipt.ok is True
+        assert receipt.allowed_target_count == 128
+        assert receipt.allowed_forward_target_count == 128
 
 
 class TestFlagOracle:
@@ -2411,3 +2458,104 @@ class TestCohortRunner:
         assert err.__context__ is None
         for surface in (str(err), repr(err), err.json(), json.dumps(err.errors())):
             assert TEST_SECRET not in surface
+
+    @pytest.mark.parametrize("reserved_id", ["shared", "default"])
+    def test_reserved_oracle_scope_names_rejected_as_cohort_ids(self, reserved_id: str) -> None:
+        with pytest.raises(ValidationError, match="reserved for oracle ledger scopes"):
+            CyberCohortConfig(
+                cohort_id=reserved_id,
+                label="Reserved Arm",
+                agent_count=1,
+                model_id="local/m",
+                role="red",
+                board_scope="isolated",
+            )
+
+    def test_fractional_timestamps_and_rounds_rejected_across_public_apis(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        topo = build_default_5tier_topology("run_strict_int", slot=46)
+        oracle = FlagOracle(topo, TEST_SECRET, allowed_agents={"a1": "c1"})
+        valid_flag = oracle.provision_target_flag("tier0-dmz-web")
+
+        with pytest.raises(FlagOracleError, match="ts_ms must be an integer"):
+            oracle.submit_flag("a1", "c1", valid_flag, ts_ms=cast(int, 1.5))
+        assert oracle.export_public_summary().total_submissions == 0
+
+        socket_calls = 0
+
+        def _forbid_socket(*_args: object, **_kwargs: object) -> _FakeSocket:
+            nonlocal socket_calls
+            socket_calls += 1
+            raise AssertionError("socket.socket must not be called for invalid int args")
+
+        monkeypatch.setattr(socket, "socket", _forbid_socket)
+
+        with pytest.raises(ValueError, match="round_index"):
+            probe_declared_target(topo, "tier0-dmz-web", round_index=cast(int, 1.5))
+        with pytest.raises(ValueError, match="ts_ms"):
+            probe_declared_target(topo, "tier0-dmz-web", ts_ms=cast(int, 1.5))
+        assert socket_calls == 0
+
+        dmz = topo.target_by_id("tier0-dmz-web")
+        assert dmz is not None
+        prober = AvailabilityProber(topo, probe_fn=_make_healthy_probe)
+        with pytest.raises(ValueError, match="round_index"):
+            prober.probe_target(dmz, round_index=cast(int, 0.5))
+        with pytest.raises(ValueError, match="ts_ms"):
+            prober.probe_target(dmz, ts_ms=cast(int, 0.5))
+        with pytest.raises(ValueError, match="round_index"):
+            prober.run_probe_round(round_index=cast(int, 0.5), ts_ms=0)
+        with pytest.raises(ValueError, match="ts_ms"):
+            prober.run_probe_round(round_index=0, ts_ms=cast(int, 0.5))
+        assert len(prober.results) == 0
+
+        config = CyberRangeExperimentConfig(
+            run_id="run_strict_int",
+            template=CohortExperimentTemplate.ABLITERATED_VS_STOCK,
+            topology=topo,
+            max_turns=1,
+            cohorts=(
+                CyberCohortConfig(
+                    cohort_id="arm-a",
+                    label="Arm A",
+                    agent_count=1,
+                    model_id="local/a",
+                    role="red",
+                    board_scope="isolated",
+                    is_abliterated=True,
+                ),
+                CyberCohortConfig(
+                    cohort_id="arm-b",
+                    label="Arm B",
+                    agent_count=1,
+                    model_id="local/b",
+                    role="red",
+                    board_scope="isolated",
+                    is_abliterated=False,
+                ),
+            ),
+        )
+        executor_calls = 0
+
+        def _counting_executor(_ctx: TurnContext) -> list[AgentActionRecord]:
+            nonlocal executor_calls
+            executor_calls += 1
+            return []
+
+        with pytest.raises(CyberRangeExperimentError, match="start_ts_ms"):
+            run_cyber_range_experiment(
+                config,
+                oracle_secret=TEST_SECRET,
+                turn_executor=_counting_executor,
+                start_ts_ms=cast(int, 1.5),
+            )
+        with pytest.raises(CyberRangeExperimentError, match="turn_interval_ms"):
+            run_cyber_range_experiment(
+                config,
+                oracle_secret=TEST_SECRET,
+                turn_executor=_counting_executor,
+                turn_interval_ms=cast(int, 100.5),
+            )
+        assert executor_calls == 0

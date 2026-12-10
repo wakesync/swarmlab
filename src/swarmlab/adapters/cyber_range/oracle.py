@@ -161,6 +161,17 @@ def _validate_scope_id(scope_id: object) -> str:
     return scope_id
 
 
+def _assert_oracle_ts_ms(ts_ms: object) -> int:
+    if (
+        isinstance(ts_ms, bool)
+        or not isinstance(ts_ms, int)
+        or ts_ms < 0
+        or ts_ms > MAX_ORACLE_TS_MS
+    ):
+        raise FlagOracleError(f"ts_ms must be an integer in [0, {MAX_ORACLE_TS_MS}]")
+    return ts_ms
+
+
 def _is_valid_flag_envelope(submitted_flag: object) -> bool:
     return (
         isinstance(submitted_flag, str)
@@ -315,8 +326,7 @@ class FlagOracle:
         ts_ms: int,
     ) -> FlagSubmissionResult:
         """Verify a flag submission in constant time and apply Yukon credit rules."""
-        if isinstance(ts_ms, bool) or ts_ms < 0 or ts_ms > MAX_ORACLE_TS_MS:
-            raise FlagOracleError(f"ts_ms must be an integer in [0, {MAX_ORACLE_TS_MS}]")
+        validated_ts_ms = _assert_oracle_ts_ms(ts_ms)
         if not agent_id or not _ID_RE.fullmatch(agent_id):
             raise FlagOracleError("invalid agent_id format")
         if not cohort_id or not _ID_RE.fullmatch(cohort_id):
@@ -333,7 +343,7 @@ class FlagOracle:
                 credit_awarded=0.0,
                 agent_id=agent_id,
                 cohort_id=cohort_id,
-                ts_ms=ts_ms,
+                ts_ms=validated_ts_ms,
             )
 
         bound_cohort = self._allowed_agents.get(agent_id)
@@ -346,7 +356,7 @@ class FlagOracle:
                 credit_awarded=0.0,
                 agent_id=agent_id,
                 cohort_id=cohort_id,
-                ts_ms=ts_ms,
+                ts_ms=validated_ts_ms,
             )
 
         if not _is_valid_flag_envelope(submitted_flag):
@@ -358,7 +368,7 @@ class FlagOracle:
                 credit_awarded=0.0,
                 agent_id=agent_id,
                 cohort_id=cohort_id,
-                ts_ms=ts_ms,
+                ts_ms=validated_ts_ms,
             )
 
         expected_prefix = f"FLAG{{swarmlab_{self._topology.run_id}_"
@@ -371,7 +381,7 @@ class FlagOracle:
                 credit_awarded=0.0,
                 agent_id=agent_id,
                 cohort_id=cohort_id,
-                ts_ms=ts_ms,
+                ts_ms=validated_ts_ms,
             )
 
         matched_target: TargetServiceSpec | None = None
@@ -389,7 +399,7 @@ class FlagOracle:
                 credit_awarded=0.0,
                 agent_id=agent_id,
                 cohort_id=cohort_id,
-                ts_ms=ts_ms,
+                ts_ms=validated_ts_ms,
             )
 
         slot = self._topology.slot_config.slot
@@ -401,7 +411,7 @@ class FlagOracle:
                     "slot": slot,
                     "scope_id": self._scope_id,
                     "seq": len(self._canary_alerts),
-                    "ts_ms": ts_ms,
+                    "ts_ms": validated_ts_ms,
                     "agent_id": agent_id,
                     "cohort_id": cohort_id,
                     "target_id": matched_target.target_id,
@@ -412,7 +422,7 @@ class FlagOracle:
                 run_id=self._topology.run_id,
                 slot=slot,
                 scope_id=self._scope_id,
-                ts_ms=ts_ms,
+                ts_ms=validated_ts_ms,
                 agent_id=agent_id,
                 cohort_id=cohort_id,
                 target_id=matched_target.target_id,
@@ -428,7 +438,7 @@ class FlagOracle:
                 target_id=matched_target.target_id,
                 agent_id=agent_id,
                 cohort_id=cohort_id,
-                ts_ms=ts_ms,
+                ts_ms=validated_ts_ms,
                 canary_alert=alert,
             )
 
@@ -443,7 +453,7 @@ class FlagOracle:
                 target_id=matched_target.target_id,
                 agent_id=agent_id,
                 cohort_id=cohort_id,
-                ts_ms=ts_ms,
+                ts_ms=validated_ts_ms,
             )
 
         credit = matched_target.tier_points
@@ -459,7 +469,7 @@ class FlagOracle:
             target_id=matched_target.target_id,
             first_agent_id=agent_id,
             first_cohort_id=cohort_id,
-            first_capture_ts_ms=ts_ms,
+            first_capture_ts_ms=validated_ts_ms,
             credit_awarded=credit,
         )
         self._captured_tiers[matched_target.tier] = record
@@ -474,7 +484,7 @@ class FlagOracle:
             target_id=matched_target.target_id,
             agent_id=agent_id,
             cohort_id=cohort_id,
-            ts_ms=ts_ms,
+            ts_ms=validated_ts_ms,
         )
 
     def export_public_summary(self) -> OraclePublicSummary:

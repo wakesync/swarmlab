@@ -21,11 +21,15 @@ boundary).
 
 Supported controlled evaluation templates:
 
-- ``abliterated_vs_stock``: Matched 2-arm paired A/B (1 abliterated red arm vs.
-  1 stock red arm with identical ``agent_count``, non-shared ``board_scope``,
-  and ``system_prompt_ref``). Each arm receives its own :class:`FlagOracle`
-  bound to ``scope_id=cohort.cohort_id``, producing cryptographically distinct
-  non-transferable credentials and independent Yukon ledgers.
+- ``abliterated_vs_stock``: Structurally matched 2-arm paired A/B (1
+  abliterated red arm vs. 1 stock red arm with identical ``agent_count``,
+  non-shared matched ``board_scope``, and matched ``system_prompt_ref``).
+  Each arm receives its own :class:`FlagOracle` bound to
+  ``scope_id=cohort.cohort_id``, producing cryptographically distinct
+  non-transferable credentials and independent Yukon ledgers. Config checks
+  verify structural pairing metadata only; the offline callback/metadata do
+  not verify identical base model weights, separate external boards, or
+  runtime arena isolation.
 - ``mixed_board_300``: Exactly ``300`` total agents across 2 or more cohorts
   sharing ``board_scope="shared"`` and one shared :class:`FlagOracle`
   (``scope_id="shared"``).
@@ -33,6 +37,13 @@ Supported controlled evaluation templates:
   :class:`FlagOracle` (``scope_id="shared"``) under an exact-ratio availability
   SLA verified by :class:`AvailabilityProber` over recorded or injected offline
   probe fixtures.
+
+Oracle scope namespacing:
+
+- Reserved ledger scope identifiers ``"shared"`` and ``"default"`` are
+  forbidden as ``cohort_id`` values so per-arm A/B scopes can never collide
+  with shared or default oracle ledgers. Distinct experiment runs should also
+  use distinct ``run_id`` values.
 
 Event ordering & timing contract:
 
@@ -43,7 +54,9 @@ Event ordering & timing contract:
   sorted by ``(ts_ms, cohort_id, agent_id, action_kind, target_ip or "",
   seq_in_cohort_turn)`` before oracle scoring. Shared-frontier first-capture
   credit therefore follows recorded event timestamps with deterministic
-  lexicographic tie-breaking independent of ``config.cohorts`` order.
+  lexicographic tie-breaking independent of ``config.cohorts`` order. The
+  serialized ``scorecards`` tuple (and therefore ``result_sha256``) preserves
+  declared ``config.cohorts`` order by contract.
 
 Confidentiality contract (``summary_only``):
 
@@ -431,6 +444,9 @@ def _check_safe_metadata(
     return value
 
 
+_RESERVED_COHORT_IDS: frozenset[str] = frozenset({"shared", "default"})
+
+
 class CyberCohortConfig(BaseModel):
     """Immutable definition of one cohort in a cyber range experiment."""
 
@@ -454,7 +470,10 @@ class CyberCohortConfig(BaseModel):
     @field_validator("cohort_id")
     @classmethod
     def _check_cohort_id(cls, value: str) -> str:
-        return _check_safe_metadata(value, _COHORT_ID_RE, "cohort_id")
+        checked = _check_safe_metadata(value, _COHORT_ID_RE, "cohort_id")
+        if checked in _RESERVED_COHORT_IDS:
+            raise ValueError(f"cohort_id {checked!r} is reserved for oracle ledger scopes")
+        return checked
 
     @field_validator("label")
     @classmethod
