@@ -287,7 +287,8 @@ def verify_local(journal: RoundJournal) -> dict[str, Any]:
         replay = RoundJournal(Path(tmp) / "journal", journal.config)
         try:
             size = sum(len(canonical_json_bytes(e)) + 1 for e in events)
-            _replay(journal.files, canonical_sha256(summary), events, size, replay)
+            with replay.transaction():
+                _replay(journal.files, canonical_sha256(summary), events, size, replay)
         finally:
             replay.close()
     return summary
@@ -314,14 +315,17 @@ def recover(
         staged = Path(tmp) / "journal"
         journal = RoundJournal(staged, config)
         try:
-            _replay(files, m.summary_sha256, events, size, journal)
+            with journal.transaction():
+                _replay(files, m.summary_sha256, events, size, journal)
             result = journal.summary()
         finally:
             journal.close()
         if destination is not None:
             if destination.exists() or destination.is_symlink():
                 raise ValueError("refusing to overwrite existing journal")
-            os.rename(staged, destination)
+            with directory_fd(destination.parent, Path()) as fd:
+                os.rename(staged, destination.name, dst_dir_fd=fd)
+                os.fsync(fd)
     return {
         **result,
         "manifest_sha256": m.manifest_sha256,

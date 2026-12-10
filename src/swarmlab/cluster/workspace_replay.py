@@ -93,7 +93,11 @@ def apply_delta(base: dict[str, str], raw: bytes) -> dict[str, str]:
         path = new[2:] if old == "/dev/null" else old[2:]
         if (old == "/dev/null") == (path in tree):
             raise ValueError("patch base file mismatch")
-        original = tree.get(path, "").splitlines(keepends=True)
+        # Unified diff offsets count LF only, including for non-ASCII text.
+        parts = tree.get(path, "").split("\n")
+        original = [line + "\n" for line in parts[:-1]]
+        if parts[-1]:
+            original.append(parts[-1])
         out: list[str] = []
         cursor = 0
         while i < len(lines) and lines[i].startswith("@@ "):

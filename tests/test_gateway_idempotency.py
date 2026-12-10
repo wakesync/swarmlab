@@ -15,6 +15,7 @@ import pytest
 
 from swarmlab.cluster.config import InferenceGatewayConfig
 from swarmlab.cluster.inference_gateway import InferenceGatewayServer
+from swarmlab.cluster.turn_router import Reply, RoutingError, TurnRouter
 
 KEY = "a" * 64
 OK = b'{"choices":[{"message":{"role":"assistant","content":"42"},"finish_reason":"stop"}],"usage":{"total_tokens":8}}'
@@ -167,3 +168,72 @@ def test_preempt_inflight_retry_on_replacement(round_key: str) -> None:
         ):
             with pytest.raises(ValueError):
                 g.add_backend("bad", unsafe)
+
+
+def test_repeated_attestation_does_not_fence_inflight() -> None:
+    b = Backend()
+    b.ready.clear()
+    with b.serve() as url, gateway(url) as g, ThreadPoolExecutor(1) as pool:
+        for transition in (g.mark_ready, g.mark_preempting, g.drain_backend):
+            with pytest.raises(ValueError, match="unknown backend"):
+                transition("missing")
+        lease = g.router.lease()
+        flight = pool.submit(request, g)
+        assert b.started.wait(3)
+        g.mark_ready("default")
+        assert g.router.lease() == lease
+        b.ready.set()
+        assert flight.result() == request(g) == (200, OK)
+        assert b.calls == 1
+
+
+def test_per_slot_replay_window_survives_more_than_65536_keys() -> None:
+    router = TurnRouter("http://127.0.0.1", frozenset())
+    lease = router.lease()
+    ok: Reply = (200, {}, OK, None)
+    victim = ("quiet", "token", KEY)
+    with router.claim(victim, "a"):
+        router.finish(lease, victim, ok)
+    for i in range(65537):
+        key = ("busy", "token", str(i))
+        with router.claim(key, "a") as hit:
+            assert hit is None
+            router.finish(lease, key, ok)
+        failed = ("busy", "token", "fail" + str(i))
+        with router.claim(failed, "a"):
+            router.finish(lease, failed, (500, {}, b"", "upstream_error"))
+        with router.claim(failed, "changed") as hit:
+            assert hit is None  # No binding survives an unsuccessful claim.
+    with router.claim(victim, "a") as hit:
+        assert hit == ok
+    with router.claim(("quiet", "token", "fresh"), "a") as hit:
+        assert hit is None
+    expired = ("busy", "token", str(65536 - router.slot_entries))
+    for fingerprint, status in (("changed", 409), ("a", 410)):
+        with pytest.raises(RoutingError) as error, router.claim(expired, fingerprint):
+            pytest.fail("expected a tracked tombstone")
+        assert error.value.status == status
+    with router.claim(("busy", "token", "0"), "changed") as hit:
+        assert hit is None  # Old tombstones age out of the bounded window.
+
+
+def test_slot_byte_and_pending_limits_are_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
+    router = TurnRouter("http://127.0.0.1", frozenset())
+    monkeypatch.setattr(router, "slot_bytes", len(OK))
+    monkeypatch.setattr(router, "slot_pending", 1)
+    monkeypatch.setattr(router, "TOMBSTONE_SECONDS", 0)
+    lease = router.lease()
+    ok: Reply = (200, {}, OK, None)
+    first, second, victim = ("s", "t", "1"), ("s", "t", "2"), ("other", "t", "1")
+    with router.claim(first, "a"):
+        with pytest.raises(RoutingError, match="turn_pending"), router.claim(second, "a"):
+            pytest.fail("expected per-slot pending limit")
+        with router.claim(victim, "a"):
+            router.finish(lease, victim, ok)
+        router.finish(lease, first, ok)
+    with router.claim(second, "a"):
+        router.finish(lease, second, ok)
+    with router.claim(first, "changed") as hit:
+        assert hit is None  # Byte-pressure eviction, then tombstone TTL expiration.
+    with router.claim(victim, "a") as hit:
+        assert hit == ok

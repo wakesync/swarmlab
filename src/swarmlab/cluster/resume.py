@@ -38,6 +38,14 @@ from swarmlab.telemetry.schema import (
 type Seed = Annotated[int, Field(strict=True, ge=0, lt=2**64)]
 type Terminal = Literal["refused", "budget_exhausted", "agent_failed"]
 _EMPTY = canonical_sha256(())
+MAX_PAUSES_PER_ROUND = 64
+_PROFILE_PINS = (
+    "provider",
+    "model_id",
+    "weights_rev8",
+    "engine_oci_digest",
+    "batch_invariant_mode",
+)
 
 
 class RunConfig(BaseModel):
@@ -107,6 +115,8 @@ class _Round:
     sku: str
     tier: ReproducibilityTier
     paused: bool
+    pauses: int
+    reserved_micro: int
     reserved: dict[str, int]
     staged: dict[str, Turn]
     terminal: dict[str, tuple[Terminal, int]]
@@ -118,6 +128,8 @@ class RoundJournal:
         root = confined(self.files.anchor, self.files.relative)
         if config is not None:
             root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        elif not root.exists():
+            raise ValueError("journal not found")
         mode = root.stat()
         if mode.st_uid != os.getuid() or mode.st_mode & 0o077:
             raise ValueError("journal requires a private owner-only directory")
@@ -131,6 +143,9 @@ class RoundJournal:
         if not path.exists() and config is None:
             raise ValueError("journal not found")
         self._db = sqlite3.connect(path, isolation_level=None)
+        self._data_version = -1
+        self._changes = 0
+        self._invalidate()
         try:
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.execute("PRAGMA synchronous=FULL")
@@ -164,6 +179,8 @@ class RoundJournal:
                     )
                 else:
                     raise ValueError("empty journal")
+                self._agents = frozenset(self._config.agents)
+                self._ordered_agents = tuple(sorted(self._agents))
         except BaseException:
             self.close()
             raise
@@ -175,14 +192,38 @@ class RoundJournal:
     def close(self) -> None:
         self._db.close()
 
+    def _invalidate(self) -> None:
+        self._state: _Round | None = None
+        self._trees: dict[str, dict[str, str]] = {}
+        self._staged_trees: dict[str, dict[str, str]] = {}
+        self._pins: tuple[object, ...] | None = None
+        self._board_head: str | None = None
+
     @contextmanager
     def transaction(self) -> Generator[None]:
-        self._db.execute("BEGIN IMMEDIATE")
+        # Recovery batches its disposable writes; each admission still has an
+        # atomic savepoint. Live callers acquire the writer lock before checking
+        # data_version, so an external commit cannot race a cache hit.
+        nested = self._db.in_transaction
+        self._db.execute("SAVEPOINT admission" if nested else "BEGIN IMMEDIATE")
         try:
+            version = self._db.execute("PRAGMA data_version").fetchone()[0]
+            if version != self._data_version or self._db.total_changes != self._changes:
+                self._invalidate()
+                self._data_version = version
+                self._changes = self._db.total_changes
             yield
-            self._db.commit()
+            if nested:
+                self._db.execute("RELEASE admission")
+            else:
+                self._db.commit()
         except BaseException:
-            self._db.rollback()
+            if nested:
+                self._db.execute("ROLLBACK TO admission")
+                self._db.execute("RELEASE admission")
+            else:
+                self._db.rollback()
+            self._invalidate()
             raise
 
     def _rows(self, clause: str, *args: object) -> tuple[SwarmEvent, ...]:
@@ -230,7 +271,13 @@ class RoundJournal:
             (seq, tick, kind.value, agent, payload.get("phase"), canonical_json_bytes(e)),
         )
 
+        self._changes = self._db.total_changes
+        if self._state is not None:
+            self._apply(self._state, e)
+
     def _round(self) -> _Round:
+        if self._state is not None:
+            return self._state
         cfg = self._config
         last = self._rows("WHERE phase='round_checkpoint' ORDER BY seq DESC LIMIT 1")
         p = last[0].payload if last else {}
@@ -244,6 +291,8 @@ class RoundJournal:
             cfg.gpu_sku,
             cfg.reproducibility_tier,
             False,
+            0,
+            0,
             {},
             {},
             {},
@@ -254,27 +303,50 @@ class RoundJournal:
         if self._db.execute("SELECT 1 FROM events WHERE phase='sku_transition' LIMIT 1").fetchone():
             r.tier = "execution_exact_mixed_sku"
         for e in self.events_after(last[0].seq if last else 1):
-            phase = e.payload.get("phase")
-            if phase == "turn_reserved" and e.agent_id is not None:
-                r.reserved[e.agent_id] = e.payload["ceiling_micro"]
-            elif e.kind is EventKind.LLM_TURN:
-                t = Turn.model_validate(e.payload)
-                r.staged[t.agent_id] = t
-                del r.reserved[t.agent_id]
-                r.spent += t.cost_micro
-            elif phase == "turn_terminal" and e.agent_id is not None:
-                r.terminal[e.agent_id] = (e.payload["status"], e.payload["cost_micro"])
-                r.reserved.pop(e.agent_id, None)
-                r.spent += e.payload["cost_micro"]
-            elif phase == "paused_preemption":
-                r.paused = True
-                r.losses += 1
-            elif phase == "resumed_checkpoint":
-                r.paused = False
+            self._apply(r, e)
+        self._state = r
         return r
 
+    def _apply(self, r: _Round, e: SwarmEvent) -> None:
+        p = e.payload
+        phase = p.get("phase")
+        if phase == "turn_reserved" and e.agent_id is not None:
+            r.reserved[e.agent_id] = p["ceiling_micro"]
+            r.reserved_micro += p["ceiling_micro"]
+        elif e.kind is EventKind.LLM_TURN:
+            t = Turn.model_validate(p)
+            r.staged[t.agent_id] = t
+            r.reserved_micro -= r.reserved.pop(t.agent_id)
+            r.spent += t.cost_micro
+        elif phase == "turn_terminal" and e.agent_id is not None:
+            r.terminal[e.agent_id] = (p["status"], p["cost_micro"])
+            r.reserved_micro -= r.reserved.pop(e.agent_id, 0)
+            r.spent += p["cost_micro"]
+        elif phase == "paused_preemption":
+            r.paused = True
+            r.losses += 1
+            r.pauses += 1
+        elif phase == "resumed_checkpoint":
+            r.paused = False
+            r.sku = p["gpu_sku"]
+        elif phase == "sku_transition":
+            r.tier = "execution_exact_mixed_sku"
+        elif phase == "round_checkpoint":
+            # A reopened journal may have staged turns but no cached trees.
+            for agent in r.staged:
+                self._trees.pop(agent, None)
+            self._trees.update(self._staged_trees)
+            self._staged_trees.clear()
+            r.staged.clear()
+            r.terminal.clear()
+            r.pauses = 0
+            r.index += 1
+
+    def _is_pending(self, r: _Round, agent: str) -> bool:
+        return agent in self._agents and agent not in r.staged and agent not in r.terminal
+
     def _pending(self, r: _Round) -> tuple[str, ...]:
-        return tuple(sorted(set(self._config.agents) - r.staged.keys() - r.terminal.keys()))
+        return tuple(a for a in self._ordered_agents if self._is_pending(r, a))
 
     def summary_in_transaction(self) -> dict[str, Any]:
         r = self._round()
@@ -282,7 +354,7 @@ class RoundJournal:
             "run_id": self._config.run_id,
             "round_idx": r.index,
             "spent_micro": r.spent,
-            "reserved_micro": sum(r.reserved.values()),
+            "reserved_micro": r.reserved_micro,
             "losses": r.losses,
             "tier": r.tier,
             "paused": r.paused,
@@ -301,13 +373,13 @@ class RoundJournal:
             raise ValueError("invalid reservation")
         with self.transaction():
             r = self._round()
-            if r.index != round_idx or agent not in self._pending(r) or r.paused:
+            if r.index != round_idx or not self._is_pending(r, agent) or r.paused:
                 raise ValueError("turn not pending")
             if agent in r.reserved:
                 if r.reserved[agent] != ceiling:
                     raise ValueError("reservation mismatch")
                 return
-            if r.spent + sum(r.reserved.values()) + ceiling > self._config.budget_cap_micro:
+            if r.spent + r.reserved_micro + ceiling > self._config.budget_cap_micro:
                 raise ValueError("budget cap exceeded")
             self._emit(
                 r.index,
@@ -332,7 +404,7 @@ class RoundJournal:
             if (
                 r.index != round_idx
                 or r.paused
-                or agent not in self._pending(r)
+                or not self._is_pending(r, agent)
                 or cost_micro > r.reserved.get(agent, 0)
             ):
                 raise ValueError("invalid terminal slot or cost")
@@ -344,9 +416,11 @@ class RoundJournal:
             )
 
     def _workspace(self, agent: str, round_idx: int) -> dict[str, str]:
-        if agent not in self._config.agents:
+        if agent not in self._agents:
             raise ValueError("unknown agent")
-        tree = self._config.oracle.base_files.copy()
+        if agent in self._trees:
+            return self._trees[agent]
+        tree = self._config.oracle.base_files
         for e in self._rows(
             "WHERE kind='llm.turn' AND agent=? AND tick<? ORDER BY tick", agent, round_idx
         ):
@@ -354,11 +428,12 @@ class RoundJournal:
             tree = apply_delta(tree, self.files.patch(t.patch_sha256))
             if workspace_digest(tree) != t.workspace_sha256:
                 raise ValueError("workspace digest mismatch")
+        self._trees[agent] = tree
         return tree
 
     def workspace(self, agent: str) -> dict[str, str]:
         with self.transaction():
-            return self._workspace(agent, self._round().index)
+            return self._workspace(agent, self._round().index).copy()
 
     def stage(self, t: Turn, patch: bytes) -> None:
         t = Turn.model_validate(t.model_dump())
@@ -380,16 +455,16 @@ class RoundJournal:
                 or t.preemption_count_at_commit != r.losses
             ):
                 raise ValueError("turn does not match active reservation or backend")
-            if r.tier == "strict_inference":
-                previous = self._rows("WHERE kind='llm.turn' ORDER BY seq LIMIT 1")
-                pins = (
-                    "provider",
-                    "model_id",
-                    "weights_rev8",
-                    "engine_oci_digest",
-                    "batch_invariant_mode",
-                )
-                if previous and any(previous[0].payload[k] != getattr(t, k) for k in pins):
+            if self._config.reproducibility_tier == "strict_inference":
+                profile = tuple(getattr(t, k) for k in _PROFILE_PINS)
+                if self._pins is None:
+                    previous = self._rows("WHERE kind='llm.turn' ORDER BY seq LIMIT 1")
+                    self._pins = (
+                        tuple(previous[0].payload[k] for k in _PROFILE_PINS)
+                        if previous
+                        else profile
+                    )
+                if self._pins != profile:
                     raise ValueError("strict inference profile changed")
             tree = apply_delta(self._workspace(t.agent_id, r.index), patch)
             if (
@@ -399,6 +474,7 @@ class RoundJournal:
                 raise ValueError("workspace or oracle mismatch")
             self.files.put_patch(patch)
             self._emit(r.index, EventKind.LLM_TURN, t.model_dump(mode="json"), t.agent_id)
+            self._staged_trees[t.agent_id] = tree
 
     def board_chain(self) -> tuple[str, ...]:
         return tuple(
@@ -410,8 +486,10 @@ class RoundJournal:
             r = self._round()
             if self._pending(r) or r.paused:
                 raise ValueError("incomplete or paused round")
-            last = self._rows("WHERE kind='board.post' ORDER BY seq DESC LIMIT 1")
-            head = last[0].payload["post_sha256"] if last else _EMPTY
+            if self._board_head is None:
+                last = self._rows("WHERE kind='board.post' ORDER BY seq DESC LIMIT 1")
+                self._board_head = last[0].payload["post_sha256"] if last else _EMPTY
+            head = self._board_head
             for agent, t in sorted(r.staged.items()):
                 r.watermark += 1
                 head = canonical_sha256((head, r.index, agent, r.watermark, t.board_post_draft))
@@ -429,6 +507,7 @@ class RoundJournal:
                         r.index, EventKind.FRONTIER_UPDATE, {"frontier_sha256": r.frontier}, agent
                     )
                 r.chains[agent] = canonical_sha256((r.chains.get(agent, _EMPTY), t.patch_sha256))
+            self._board_head = head
             self._emit(
                 r.index,
                 EventKind.RUN_LIFECYCLE,
@@ -448,6 +527,8 @@ class RoundJournal:
             r = self._round()
             if r.paused:
                 raise ValueError("run already paused")
+            if r.pauses >= MAX_PAUSES_PER_ROUND:
+                raise ValueError("round preemption limit exceeded")
             self._emit(
                 r.index,
                 EventKind.RUN_LIFECYCLE,
@@ -470,7 +551,7 @@ class RoundJournal:
             if not r.paused:
                 raise ValueError("run not paused")
             if sku != r.sku:
-                if r.tier == "strict_inference" and not allow_mixed_sku:
+                if self._config.reproducibility_tier == "strict_inference" and not allow_mixed_sku:
                     return False
                 self._emit(
                     r.index,

@@ -7,6 +7,7 @@ import json
 import multiprocessing
 import os
 import shutil
+import time
 from concurrent.futures import ThreadPoolExecutor
 from multiprocessing.connection import Connection
 from pathlib import Path
@@ -15,8 +16,9 @@ from typing import Any
 import pytest
 
 from swarmlab.cli import main
+from swarmlab.cluster import resume
 from swarmlab.cluster.recovery_bundle import export_checkpoint, recover
-from swarmlab.cluster.resume import RoundJournal, RunConfig, Turn
+from swarmlab.cluster.resume import MAX_PAUSES_PER_ROUND, RoundJournal, RunConfig, Turn
 from swarmlab.cluster.workspace_replay import (
     WorkspaceOracle,
     apply_delta,
@@ -25,7 +27,7 @@ from swarmlab.cluster.workspace_replay import (
 )
 from swarmlab.telemetry.checkpoint import RecoveryFiles, digest
 from swarmlab.telemetry.flusher import flush_bundle, load_and_verify_bundle
-from swarmlab.telemetry.schema import EventKind, build_event, turn_key, turn_seed
+from swarmlab.telemetry.schema import EventKind, SwarmEvent, build_event, turn_key, turn_seed
 
 
 def config() -> RunConfig:
@@ -382,6 +384,7 @@ def test_interrupted_barrier_is_atomic(tmp_path: Path, monkeypatch: pytest.Monke
         m.setattr(j, "_emit", interrupt)
         with pytest.raises(RuntimeError, match="interrupted"):
             j.seal()
+    assert j.summary()["board_seq_watermark"] == 0 and not j.board_chain()
     j.close()
     reopened = RoundJournal(tmp_path / "live")
     try:
@@ -391,6 +394,170 @@ def test_interrupted_barrier_is_atomic(tmp_path: Path, monkeypatch: pytest.Monke
         assert reopened.summary()["round_idx"] == 1 and len(reopened.board_chain()) == 8
     finally:
         reopened.close()
+
+
+def test_mixed_sku_retains_strict_profile(tmp_path: Path) -> None:
+    origin = RoundJournal(tmp_path / "origin", config())
+    j = RoundJournal(tmp_path / "live", config())
+    try:
+        t = finish(origin, "agent-1")
+        patch = origin.files.patch(t.patch_sha256)
+        finish(j, "agent-0")
+        j.pause("old", "lost")
+        assert j.replace("new", "B", digest(b"m"), allow_mixed_sku=True)
+        j.reserve(0, t.agent_id, 3)
+        t = t.model_copy(update={"gpu_sku": "B", "preemption_count_at_commit": 1})
+        for changes in (
+            {"model_id": "other"},
+            {"provider": "other"},
+            {"weights_rev8": "11111111"},
+            {"engine_oci_digest": "sha256:" + digest(b"other")},
+            {"batch_invariant_mode": False},
+        ):
+            with pytest.raises(ValueError, match="strict inference profile changed"):
+                j.stage(t.model_copy(update=changes), patch)
+        j.stage(t, patch)
+        assert j.summary()["spent_micro"] == 6
+    finally:
+        origin.close()
+        j.close()
+
+
+def test_large_round_recovery_is_incremental(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agents = tuple(f"a{i}" for i in range(800))
+    j = RoundJournal(tmp_path / "live", config().model_copy(update={"agents": agents}))
+    bundle = tmp_path / "bundle"
+    try:
+        with j.transaction():
+            for agent in agents:
+                j.reserve(0, agent, 0)
+                j.terminal(0, agent, "refused")
+            j.seal()
+        manifest = export_checkpoint(j, bundle)
+    finally:
+        j.close()
+    assert manifest.event_count == 1602
+    # Count validated rows as a deterministic scalability guard alongside wall time.
+    rows = RoundJournal._rows
+    parsed = 0
+
+    def counted(journal: RoundJournal, clause: str, *args: object) -> tuple[SwarmEvent, ...]:
+        nonlocal parsed
+        result = rows(journal, clause, *args)
+        parsed += len(result)
+        return result
+
+    monkeypatch.setattr(RoundJournal, "_rows", counted)
+    start = time.monotonic()
+    assert recover(bundle)["events_verified"] == manifest.event_count
+    assert time.monotonic() - start < 2.0
+    assert parsed <= 2 * manifest.event_count
+
+
+def test_round_preemption_limit_survives_reopen_and_resets_at_barrier(tmp_path: Path) -> None:
+    root = tmp_path / "live"
+    j = RoundJournal(root, config())
+    for _ in range(MAX_PAUSES_PER_ROUND):
+        j.pause("old", "lost")
+        assert j.replace("new", "A", digest(b"m"))
+    j.close()
+    j = RoundJournal(root)
+    try:
+        with pytest.raises(ValueError, match="round preemption limit"):
+            j.pause("old", "lost")
+        for agent in j.config.agents:
+            j.terminal(0, agent, "refused")
+        j.seal()
+        j.pause("old", "lost")
+        assert j.summary()["losses"] == MAX_PAUSES_PER_ROUND + 1
+    finally:
+        j.close()
+
+
+def test_external_commit_invalidates_workspace_and_round(tmp_path: Path) -> None:
+    root = tmp_path / "live"
+    reader = RoundJournal(root, config())
+    writer = RoundJournal(root)
+    try:
+        assert reader.workspace("agent-0") == {}
+        finish(writer, "agent-0")
+        for agent in writer.config.agents[1:]:
+            writer.terminal(0, agent, "refused")
+        writer.seal()
+        assert reader.summary()["round_idx"] == 1
+        tree = reader.workspace("agent-0")
+        tree.clear()
+        assert reader.workspace("agent-0") == {"work/answer": "0\n"}
+    finally:
+        writer.close()
+        reader.close()
+
+
+def test_workspace_replay_applies_each_patch_once_even_across_barriers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = tmp_path / "bundle"
+    j = RoundJournal(tmp_path / "live", config().model_copy(update={"agents": ("agent-0",)}))
+    calls = 0
+
+    def counted(base: dict[str, str], raw: bytes) -> dict[str, str]:
+        nonlocal calls
+        calls += 1
+        return apply_delta(base, raw)
+
+    monkeypatch.setattr(resume, "apply_delta", counted)
+    try:
+        for _ in range(20):
+            finish(j, "agent-0")
+            j.seal()
+        export_checkpoint(j, bundle)
+        assert calls == 20
+        assert recover(bundle)["round_idx"] == 20
+        assert calls == 40
+    finally:
+        j.close()
+
+
+def test_git_counts_only_lf_in_hunk_offsets() -> None:
+    base = {"work/x": "a\x0cb\u2028c\ntarget\n"}
+    patch = b"--- a/work/x\n+++ b/work/x\n@@ -2 +2 @@\n-target\n+patched\n"
+    assert apply_delta(base, patch) == {"work/x": "a\x0cb\u2028c\npatched\n"}
+    with pytest.raises(ValueError):
+        apply_delta(base, patch.replace(b"-2 +2", b"-4 +4"))
+
+
+def test_restore_syncs_parent_after_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = tmp_path / "bundle"
+    j = RoundJournal(tmp_path / "live", config())
+    try:
+        export_checkpoint(j, bundle)
+    finally:
+        j.close()
+    destination = tmp_path / "installed"
+    parent = tmp_path.stat()
+    synced: list[bool] = []
+    fsync = os.fsync
+
+    def observe(fd: int) -> None:
+        if os.path.samestat(parent, os.fstat(fd)):
+            synced.append(destination.is_dir())
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", observe)
+    recover(bundle, destination=destination)
+    assert True in synced
+
+
+def test_missing_local_journal_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert main(["resume", "--run-id", "absent"]) == 1
+    assert "journal not found" in capsys.readouterr().err
 
 
 def test_turn_identity_and_v1_compatibility() -> None:

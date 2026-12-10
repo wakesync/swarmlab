@@ -905,7 +905,9 @@ class InferenceGatewayServer:
     ) -> None:
         self.config = config
         self.board_store = board_store
-        self.router = TurnRouter(config.upstream_base_url, allowlisted_backend_origins)
+        self.router = TurnRouter(
+            config.upstream_base_url, allowlisted_backend_origins, config.max_tracked_slots
+        )
         self._upstream_key = _resolve_upstream_key(config, upstream_api_key)
         self._upstream_key_urlencoded = urllib.parse.quote(self._upstream_key, safe="")
         self._telemetry_sink = telemetry_sink

@@ -6,6 +6,7 @@ import ipaddress
 import json
 import re
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -71,17 +72,31 @@ def complete_json(raw: bytes) -> bool:
         return False
 
 
+class _SlotReplay:
+    def __init__(self) -> None:
+        # Each identity is bound only while pending, cached or recently evicted.
+        self.pending: dict[CacheKey, str] = {}
+        self.completed: OrderedDict[CacheKey, tuple[str, Reply, int]] = OrderedDict()
+        self.evicted: OrderedDict[CacheKey, tuple[str, float]] = OrderedDict()
+        self.cached_bytes = 0
+
+
 class TurnRouter:
-    def __init__(self, default_url: str, allowed: frozenset[str]) -> None:
+    TOMBSTONE_SECONDS = 3600
+
+    def __init__(self, default_url: str, allowed: frozenset[str], max_slots: int = 1024) -> None:
         self.lock = threading.RLock()
         self.allowed = allowed
         self.backends = {"default": (Lease("default", default_url, 0), True)}
-        self.completed: OrderedDict[CacheKey, tuple[str, Reply, int]] = OrderedDict()
-        self.pending: dict[CacheKey, str] = {}
-        # Keep bounded fingerprints after body eviction. Never re-bill an evicted key.
-        self.bindings: dict[CacheKey, str] = {}
-        self.evicted: set[CacheKey] = set()
-        self.cached_bytes = 0
+        if not 1 <= max_slots <= 4096:
+            raise ValueError("replay requires between 1 and 4096 tracked slots")
+        # Reserve disjoint shares even for slots that have not made their first request.
+        self.max_slots = max_slots
+        self.slot_entries = min(4096, 16384 // max_slots)
+        self.slot_bytes = min(64 << 20, (512 << 20) // max_slots)
+        self.slot_pending = min(256, 4096 // max_slots)
+        self.slot_tombstones = min(4096, 65536 // max_slots)
+        self._slots: dict[str, _SlotReplay] = {}
 
     def add_backend(self, name: str, origin: str) -> None:
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
@@ -122,8 +137,11 @@ class TurnRouter:
 
     def transition(self, name: str, ready: bool) -> None:
         with self.lock:
-            lease, _ = self.backends[name]
-            self.backends[name] = (Lease(name, lease.origin, lease.generation + 1), ready)
+            if name not in self.backends:
+                raise ValueError("unknown backend")
+            lease, current = self.backends[name]
+            if current != ready:
+                self.backends[name] = (Lease(name, lease.origin, lease.generation + 1), ready)
 
     def lease(self) -> Lease:
         with self.lock:
@@ -138,27 +156,35 @@ class TurnRouter:
             yield None
             return
         with self.lock:
-            hit = self.completed.get(key)
-            existing = self.bindings.get(key)
+            slot = self._slots.get(key[0])
+            if slot is None:
+                if len(self._slots) >= self.max_slots:
+                    raise RoutingError(503, "turn_slot_capacity_exhausted")
+                slot = self._slots[key[0]] = _SlotReplay()
+            now = time.monotonic()
+            while slot.evicted and next(iter(slot.evicted.values()))[1] <= now:
+                slot.evicted.popitem(last=False)
+            hit = slot.completed.get(key)
+            tombstone = slot.evicted.get(key)
+            existing = hit[0] if hit else tombstone[0] if tombstone else slot.pending.get(key)
             if existing is not None and existing != fingerprint:
                 raise RoutingError(409, "turn_key_payload_mismatch")
-            if key in self.evicted:
+            if tombstone:
                 raise RoutingError(410, "turn_replay_window_expired")
-            if existing is None and len(self.bindings) >= 65536:
-                raise RoutingError(503, "turn_identity_capacity_exhausted")
             if hit:
-                self.completed.move_to_end(key)
+                slot.completed.move_to_end(key)
             else:
-                if key in self.pending or len(self.pending) >= 256:
+                if key in slot.pending or len(slot.pending) >= self.slot_pending:
                     raise RoutingError(425, "turn_pending")
-                self.pending[key] = fingerprint
-                self.bindings[key] = fingerprint
+                slot.pending[key] = fingerprint
         try:
             yield hit[1] if hit else None
         finally:
             if not hit:
                 with self.lock:
-                    self.pending.pop(key, None)
+                    slot.pending.pop(key, None)
+                    if not (slot.pending or slot.completed or slot.evicted):
+                        del self._slots[key[0]]
 
     def finish(self, lease: Lease, key: CacheKey | None, reply: Reply) -> Reply:
         with self.lock:
@@ -173,12 +199,18 @@ class TurnRouter:
             ):
                 raise RoutingError(502, "incomplete_completion")
             size = len(reply[2]) + sum(len(k) + len(v) for k, v in reply[1].items())
-            if size > 64 << 20:
+            if size > self.slot_bytes:
                 raise RoutingError(502, "completion_exceeds_cache_limit")
-            while len(self.completed) >= 4096 or self.cached_bytes + size > 64 << 20:
-                expired, (_, _, removed) = self.completed.popitem(last=False)
-                self.evicted.add(expired)
-                self.cached_bytes -= removed
-            self.completed[key] = (self.pending[key], reply, size)
-            self.cached_bytes += size
+            slot = self._slots[key[0]]
+            while (
+                len(slot.completed) >= self.slot_entries
+                or slot.cached_bytes + size > self.slot_bytes
+            ):
+                expired, (bound, _, removed) = slot.completed.popitem(last=False)
+                slot.evicted[expired] = (bound, time.monotonic() + self.TOMBSTONE_SECONDS)
+                if len(slot.evicted) > self.slot_tombstones:
+                    slot.evicted.popitem(last=False)
+                slot.cached_bytes -= removed
+            slot.completed[key] = (slot.pending[key], reply, size)
+            slot.cached_bytes += size
             return reply

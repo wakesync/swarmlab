@@ -12,8 +12,8 @@ REPLY: Reply = (
 )
 
 
-def test_cache_eviction_never_redispatches_a_completed_identity() -> None:
-    router = TurnRouter("http://127.0.0.1:1", frozenset())
+def test_cache_eviction_never_redispatches_a_recently_evicted_identity() -> None:
+    router = TurnRouter("http://127.0.0.1:1", frozenset(), max_slots=1)
     lease = router.lease()
     for index in range(4097):
         key = ("slot", "token-hash", f"{index:064x}")
