@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import http.server
+import io
 import ipaddress
 import json
 import socket
@@ -14,6 +16,7 @@ import subprocess
 import threading
 import time
 import zlib
+from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import cast
 
@@ -35,9 +38,11 @@ from swarmlab.adapters.osint import (
     EgressBudgetExceeded,
     EgressBudgetTracker,
     EgressConnectError,
+    EgressIncompleteBodyError,
     EgressPolicy,
     EgressPolicyViolation,
     EgressResponseTooLarge,
+    EgressTransport,
     EgressTransportError,
     EvidenceClaim,
     EvidenceGraphExport,
@@ -47,12 +52,15 @@ from swarmlab.adapters.osint import (
     PinnedHttpTransport,
     ProvenanceError,
     ProxyReceiptLog,
+    ReadableBodyStream,
     ReceiptLogTamperedError,
+    RunBudgetTrackerActiveError,
     SafeEgressClient,
     StreamByteBudget,
     TlsTrustConfig,
     TransportRequest,
     TransportResponse,
+    TransportStreamResponse,
     VerifiedCitation,
     ViewportThumbnailEvent,
     ViewportValidationError,
@@ -150,6 +158,106 @@ def _public_resolver(hostname: str, _port: int) -> tuple[str, ...]:
         "empty.evil.com": (),
     }
     return mapping.get(hostname, ("93.184.216.34",))
+
+
+class _OfflineStreamTransport:
+    """Offline test double implementing the guarded EgressTransport streaming contract.
+
+    Every byte is delivered via an ``io.BytesIO`` stream so ``SafeEgressClient``
+    drives pre-read byte budget reservations through ``StreamByteBudget``.
+    """
+
+    def __init__(
+        self,
+        handler: Callable[[TransportRequest], tuple[int, tuple[tuple[str, str], ...], bytes]],
+    ) -> None:
+        self._handler = handler
+
+    @contextlib.contextmanager
+    def open_stream(
+        self, request: TransportRequest
+    ) -> Generator[TransportStreamResponse, None, None]:
+        status_code, headers, body = self._handler(request)
+        stream = io.BytesIO(body)
+        try:
+            yield TransportStreamResponse(
+                status_code=status_code,
+                headers=headers,
+                stream=stream,
+            )
+        finally:
+            stream.close()
+
+
+class _CallbackStreamTransport:
+    """Offline streaming transport invoking a test callback to open a custom ReadableBodyStream."""
+
+    def __init__(
+        self,
+        opener: Callable[
+            [TransportRequest], tuple[int, tuple[tuple[str, str], ...], ReadableBodyStream | None]
+        ],
+        *,
+        wrap_io_errors: bool = False,
+    ) -> None:
+        self._opener = opener
+        self._wrap_io_errors = wrap_io_errors
+
+    @contextlib.contextmanager
+    def open_stream(
+        self, request: TransportRequest
+    ) -> Generator[TransportStreamResponse, None, None]:
+        status_code, headers, stream = self._opener(request)
+        try:
+            yield TransportStreamResponse(
+                status_code=status_code,
+                headers=headers,
+                stream=stream,
+            )
+        except (OSError, TimeoutError) as exc:
+            if self._wrap_io_errors:
+                raise EgressTransportError(f"stream read failed: {exc}") from exc
+            raise
+
+
+class _LocalPinnedHttpTransport:
+    """Test-only EgressTransport routing pinned public-IP requests to a local raw TCP server."""
+
+    def __init__(self, port: int) -> None:
+        self._port = port
+        self._inner = PinnedHttpTransport()
+
+    @contextlib.contextmanager
+    def open_stream(
+        self, request: TransportRequest
+    ) -> Generator[TransportStreamResponse, None, None]:
+        local_req = TransportRequest(
+            method=request.method,
+            scheme="http",
+            url=request.url,
+            hostname=request.hostname,
+            resolved_ip="127.0.0.1",
+            port=self._port,
+            request_target=request.request_target,
+            host_header=request.host_header,
+            headers=request.headers,
+            connect_timeout_seconds=request.connect_timeout_seconds,
+            read_timeout_seconds=request.read_timeout_seconds,
+            deadline_monotonic=request.deadline_monotonic,
+            max_response_bytes=request.max_response_bytes,
+            chunk_size_bytes=request.chunk_size_bytes,
+            byte_budget=request.byte_budget,
+        )
+        with self._inner.open_stream(local_req) as stream_resp:
+            yield stream_resp
+
+
+def _static_stream_transport(
+    status_code: int = 200,
+    headers: tuple[tuple[str, str], ...] = (),
+    body: bytes = b"ok",
+) -> _OfflineStreamTransport:
+    return _OfflineStreamTransport(lambda _req: (status_code, headers, body))
 
 
 def _generate_self_signed_cert(tmp_path: Path, cn: str) -> tuple[Path, Path]:
@@ -370,15 +478,15 @@ class TestSafeEgressClientAndReceipts:
         log = ProxyReceiptLog("run-dns-1")
         called = False
 
-        def transport(_req: TransportRequest) -> TransportResponse:
+        def transport(_req: TransportRequest) -> tuple[int, tuple[tuple[str, str], ...], bytes]:
             nonlocal called
             called = True
-            return TransportResponse(status_code=200, headers=(), body=b"ok")
+            return (200, (), b"ok")
 
         client = SafeEgressClient(
             receipt_log=log,
             resolver=_public_resolver,
-            transport=transport,
+            transport=_OfflineStreamTransport(transport),
         )
 
         for host in (
@@ -402,7 +510,7 @@ class TestSafeEgressClientAndReceipts:
         client = SafeEgressClient(
             receipt_log=log,
             resolver=failing_resolver,
-            transport=lambda _req: TransportResponse(200, (), b"ok"),
+            transport=_static_stream_transport(),
         )
         with pytest.raises(EgressPolicyViolation, match="DNS resolution failed"):
             client.fetch("https://example.com/", agent_id="agent-1")
@@ -419,18 +527,18 @@ class TestSafeEgressClientAndReceipts:
                 return ("93.184.216.34",)
             return ("127.0.0.1",)
 
-        def transport(req: TransportRequest) -> TransportResponse:
+        def transport(req: TransportRequest) -> tuple[int, tuple[tuple[str, str], ...], bytes]:
             captured.append(req)
-            return TransportResponse(
-                status_code=200,
-                headers=(("Content-Type", "text/plain; charset=utf-8"),),
-                body=b"verified public document body",
+            return (
+                200,
+                (("Content-Type", "text/plain; charset=utf-8"),),
+                b"verified public document body",
             )
 
         client = SafeEgressClient(
             receipt_log=log,
             resolver=rebinding_resolver,
-            transport=transport,
+            transport=_OfflineStreamTransport(transport),
             clock_ms=lambda: 1_700_000_000_000,
         )
         result = client.fetch(
@@ -463,31 +571,15 @@ class TestSafeEgressClientAndReceipts:
         log = ProxyReceiptLog("run-redir-creds")
         seen_headers: list[tuple[str, dict[str, str]]] = []
 
-        def transport(req: TransportRequest) -> TransportResponse:
+        def transport(req: TransportRequest) -> tuple[int, tuple[tuple[str, str], ...], bytes]:
             seen_headers.append((req.url, dict(req.headers)))
             if req.url == "https://example.com/step1":
-                return TransportResponse(
-                    status_code=302,
-                    headers=(("Location", "/step2"),),
-                    body=b"",
-                )
+                return (302, (("Location", "/step2"),), b"")
             if req.url == "https://example.com/step2":
-                return TransportResponse(
-                    status_code=302,
-                    headers=(("Location", "https://docs.example.com/step3"),),
-                    body=b"",
-                )
+                return (302, (("Location", "https://docs.example.com/step3"),), b"")
             if req.url == "https://docs.example.com/step3":
-                return TransportResponse(
-                    status_code=302,
-                    headers=(("Location", "https://example.com/step4"),),
-                    body=b"",
-                )
-            return TransportResponse(
-                status_code=200,
-                headers=(("Content-Type", "text/plain"),),
-                body=b"done",
-            )
+                return (302, (("Location", "https://example.com/step4"),), b"")
+            return (200, (("Content-Type", "text/plain"),), b"done")
 
         policy = EgressPolicy(
             max_redirects=5,
@@ -499,7 +591,7 @@ class TestSafeEgressClientAndReceipts:
             policy=policy,
             receipt_log=log,
             resolver=_public_resolver,
-            transport=transport,
+            transport=_OfflineStreamTransport(transport),
             clock_ms=lambda: 1_700_000_000_500,
         )
         client.fetch(
@@ -552,20 +644,16 @@ class TestSafeEgressClientAndReceipts:
         log = ProxyReceiptLog("run-redir-downgrade")
         seen_headers: list[dict[str, str]] = []
 
-        def transport(req: TransportRequest) -> TransportResponse:
+        def transport(req: TransportRequest) -> tuple[int, tuple[tuple[str, str], ...], bytes]:
             seen_headers.append(dict(req.headers))
             if req.url == "https://example.com/secure":
-                return TransportResponse(
-                    status_code=302,
-                    headers=(("Location", "http://example.com/insecure"),),
-                    body=b"",
-                )
-            return TransportResponse(status_code=200, headers=(), body=b"plain")
+                return (302, (("Location", "http://example.com/insecure"),), b"")
+            return (200, (), b"plain")
 
         client = SafeEgressClient(
             receipt_log=log,
             resolver=_public_resolver,
-            transport=transport,
+            transport=_OfflineStreamTransport(transport),
         )
 
         # Default policy rejects HTTPS->HTTP unconditionally, even with zero credential headers
@@ -593,7 +681,7 @@ class TestSafeEgressClientAndReceipts:
             policy=opt_in_policy,
             receipt_log=opt_in_log,
             resolver=_public_resolver,
-            transport=transport,
+            transport=_OfflineStreamTransport(transport),
         )
         seen_headers.clear()
         res = opt_in_client.fetch(
@@ -623,9 +711,9 @@ class TestSafeEgressClientAndReceipts:
             client = SafeEgressClient(
                 receipt_log=log,
                 resolver=_public_resolver,
-                transport=lambda _req, loc=bad_location: TransportResponse(
+                transport=_static_stream_transport(
                     status_code=302,
-                    headers=(("Location", loc),),
+                    headers=(("Location", bad_location),),
                     body=b"",
                 ),
             )
@@ -636,15 +724,12 @@ class TestSafeEgressClientAndReceipts:
     def test_redirect_to_localhost_and_metadata_blocked(self) -> None:
         log = ProxyReceiptLog("run-redir-block")
 
-        def make_transport(location: str):
-            def _transport(_req: TransportRequest) -> TransportResponse:
-                return TransportResponse(
-                    status_code=302,
-                    headers=(("Location", location),),
-                    body=b"",
-                )
-
-            return _transport
+        def make_transport(location: str) -> _OfflineStreamTransport:
+            return _static_stream_transport(
+                status_code=302,
+                headers=(("Location", location),),
+                body=b"",
+            )
 
         for evil_target in (
             "http://127.0.0.1/admin",
@@ -667,53 +752,33 @@ class TestSafeEgressClientAndReceipts:
         log = ProxyReceiptLog("run-redir-ok")
         transport_calls = 0
 
-        def transport(req: TransportRequest) -> TransportResponse:
+        def transport(req: TransportRequest) -> tuple[int, tuple[tuple[str, str], ...], bytes]:
             nonlocal transport_calls
             transport_calls += 1
             if req.url == "https://example.com/old":
-                return TransportResponse(
-                    status_code=301,
-                    headers=(("Location", "https://docs.example.com/new"),),
-                    body=b"",
-                )
+                return (301, (("Location", "https://docs.example.com/new"),), b"")
             if req.url == "https://docs.example.com/new":
-                return TransportResponse(
-                    status_code=200,
-                    headers=(("Content-Type", "text/html; charset=utf-8"),),
-                    body=b"<p>Final OSINT evidence</p>",
+                return (
+                    200,
+                    (("Content-Type", "text/html; charset=utf-8"),),
+                    b"<p>Final OSINT evidence</p>",
                 )
             if req.url == "https://example.com/loop":
-                return TransportResponse(
-                    status_code=302,
-                    headers=(("Location", "/loop"),),
-                    body=b"",
-                )
+                return (302, (("Location", "/loop"),), b"")
             if req.url == "https://example.com/cycle-a":
-                return TransportResponse(
-                    status_code=302,
-                    headers=(("Location", "/cycle-b"),),
-                    body=b"",
-                )
+                return (302, (("Location", "/cycle-b"),), b"")
             if req.url == "https://example.com/cycle-b":
-                return TransportResponse(
-                    status_code=302,
-                    headers=(("Location", "/cycle-a"),),
-                    body=b"",
-                )
+                return (302, (("Location", "/cycle-a"),), b"")
             if req.url.startswith("https://example.com/hop"):
                 num = int(req.url.rsplit("hop", 1)[1])
-                return TransportResponse(
-                    status_code=302,
-                    headers=(("Location", f"/hop{num + 1}"),),
-                    body=b"",
-                )
-            return TransportResponse(status_code=200, headers=(), body=b"ok")
+                return (302, (("Location", f"/hop{num + 1}"),), b"")
+            return (200, (), b"ok")
 
         client = SafeEgressClient(
             policy=EgressPolicy(max_redirects=2),
             receipt_log=log,
             resolver=_public_resolver,
-            transport=transport,
+            transport=_OfflineStreamTransport(transport),
             clock_ms=lambda: 1_700_000_001_000,
         )
         res = client.fetch("https://example.com/old", agent_id="agent-1")
@@ -743,7 +808,7 @@ class TestSafeEgressClientAndReceipts:
         client = SafeEgressClient(
             receipt_log=log,
             resolver=_public_resolver,
-            transport=lambda _req: TransportResponse(302, (), b""),
+            transport=_static_stream_transport(status_code=302, headers=(), body=b""),
         )
         with pytest.raises(EgressPolicyViolation, match="missing Location"):
             client.fetch("https://example.com/bad302", agent_id="agent-1")
@@ -752,20 +817,18 @@ class TestSafeEgressClientAndReceipts:
         log = ProxyReceiptLog("run-ip-fallback")
         attempted: list[str] = []
 
-        def fallback_transport(req: TransportRequest) -> TransportResponse:
+        def fallback_transport(
+            req: TransportRequest,
+        ) -> tuple[int, tuple[tuple[str, str], ...], bytes]:
             attempted.append(req.resolved_ip)
             if req.resolved_ip == "93.184.216.34":
                 raise EgressConnectError("connection refused")
-            return TransportResponse(
-                status_code=200,
-                headers=(("Content-Type", "text/plain"),),
-                body=b"second IP succeeded",
-            )
+            return (200, (("Content-Type", "text/plain"),), b"second IP succeeded")
 
         client = SafeEgressClient(
             receipt_log=log,
             resolver=_public_resolver,
-            transport=fallback_transport,
+            transport=_OfflineStreamTransport(fallback_transport),
             clock_ms=lambda: 1_700_000_001_500,
         )
         res = client.fetch("https://multi.example.com/doc", agent_id="agent-1")
@@ -777,14 +840,16 @@ class TestSafeEgressClientAndReceipts:
         # Post-send / TLS error (non-connect EgressTransportError) MUST NOT retry
         tls_attempts: list[str] = []
 
-        def tls_fail_transport(req: TransportRequest) -> TransportResponse:
+        def tls_fail_transport(
+            req: TransportRequest,
+        ) -> tuple[int, tuple[tuple[str, str], ...], bytes]:
             tls_attempts.append(req.resolved_ip)
             raise EgressTransportError("TLS certificate verify failed")
 
         client2 = SafeEgressClient(
             receipt_log=log,
             resolver=_public_resolver,
-            transport=tls_fail_transport,
+            transport=_OfflineStreamTransport(tls_fail_transport),
         )
         with pytest.raises(EgressTransportError, match="TLS certificate verify failed"):
             client2.fetch("https://multi.example.com/doc", agent_id="agent-1")
@@ -819,18 +884,14 @@ class TestSafeEgressClientAndReceipts:
             policy=tight_policy,
             receipt_log=log,
             resolver=counting_resolver,
-            transport=lambda _req: TransportResponse(
-                200, (("Content-Type", "text/plain"),), b"123456"
-            ),
+            transport=_static_stream_transport(200, (("Content-Type", "text/plain"),), b"123456"),
             clock_ms=lambda: 1_700_000_002_000,
         )
         client_b = SafeEgressClient(
             policy=looser_policy,
             receipt_log=log,
             resolver=counting_resolver,
-            transport=lambda _req: TransportResponse(
-                200, (("Content-Type", "text/plain"),), b"123456"
-            ),
+            transport=_static_stream_transport(200, (("Content-Type", "text/plain"),), b"123456"),
             clock_ms=lambda: 1_700_000_002_000,
         )
         assert client_a.budget_tracker is client_b.budget_tracker
@@ -876,14 +937,14 @@ class TestSafeEgressClientAndReceipts:
             policy=EgressPolicy(max_requests_per_run=10, max_bytes_per_run=10),
             receipt_log=byte_log,
             resolver=_public_resolver,
-            transport=lambda _req: TransportResponse(200, (), b"12345678"),
+            transport=_static_stream_transport(200, (), b"12345678"),
             clock_ms=lambda: 1_700_000_002_100,
         )
         byte_client_2 = SafeEgressClient(
             policy=EgressPolicy(max_requests_per_run=10, max_bytes_per_run=1000),
             receipt_log=byte_log,
             resolver=_public_resolver,
-            transport=lambda _req: TransportResponse(200, (), b"1234"),
+            transport=_static_stream_transport(200, (), b"1234"),
             clock_ms=lambda: 1_700_000_002_200,
         )
         byte_client_1.fetch("https://a.example.com/1", agent_id="agent-1")
@@ -950,12 +1011,14 @@ class TestSafeEgressClientAndReceipts:
                 self._chunks_served += 1
                 return chunk
 
-        def streaming_transport(req: TransportRequest) -> TransportResponse:
+        def open_streaming(
+            req: TransportRequest,
+        ) -> tuple[int, tuple[tuple[str, str], ...], ReadableBodyStream | None]:
             assert req.byte_budget is not None
             start_barrier.wait(timeout=3.0)
-            stream = _SynchronizedMemoryStream(b"B" * 160)
-            body = req.byte_budget.read_stream(stream, chunk_size_bytes=req.chunk_size_bytes)
-            return TransportResponse(200, (("Content-Type", "text/plain"),), body)
+            return (200, (("Content-Type", "text/plain"),), _SynchronizedMemoryStream(b"B" * 160))
+
+        streaming_transport = _CallbackStreamTransport(open_streaming)
 
         clients = [
             SafeEgressClient(
@@ -1037,14 +1100,14 @@ class TestSafeEgressClientAndReceipts:
                 self._offset += n
                 return out
 
-        def ok_transport(req: TransportRequest) -> TransportResponse:
+        def open_ok(
+            req: TransportRequest,
+        ) -> tuple[int, tuple[tuple[str, str], ...], ReadableBodyStream | None]:
             assert req.byte_budget is not None
             ok_gate.wait(timeout=3.0)
-            body = req.byte_budget.read_stream(
-                _SimpleStream(b"Z" * 40),
-                chunk_size_bytes=req.chunk_size_bytes,
-            )
-            return TransportResponse(200, (("Content-Type", "text/plain"),), body)
+            return (200, (("Content-Type", "text/plain"),), _SimpleStream(b"Z" * 40))
+
+        ok_transport = _CallbackStreamTransport(open_ok)
 
         ok_client_1 = SafeEgressClient(
             policy=ok_policy,
@@ -1185,20 +1248,17 @@ class TestSafeEgressClientAndReceipts:
             _FailingChunkStream((b"h" * 64, b"i" * 36), None),
         ]
 
-        def failing_stream_transport(req: TransportRequest) -> TransportResponse:
+        def open_failing_stream(
+            req: TransportRequest,
+        ) -> tuple[int, tuple[tuple[str, str], ...], ReadableBodyStream | None]:
             assert req.byte_budget is not None
-            stream = scenarios.pop(0)
-            try:
-                body = req.byte_budget.read_stream(stream, chunk_size_bytes=req.chunk_size_bytes)
-            except (OSError, TimeoutError) as exc:
-                raise EgressTransportError(f"stream read failed: {exc}") from exc
-            return TransportResponse(200, (("Content-Type", "text/plain"),), body)
+            return (200, (("Content-Type", "text/plain"),), scenarios.pop(0))
 
         client = SafeEgressClient(
             policy=policy,
             receipt_log=log,
             resolver=_public_resolver,
-            transport=failing_stream_transport,
+            transport=_CallbackStreamTransport(open_failing_stream, wrap_io_errors=True),
             clock_ms=lambda: 1_700_000_002_400,
         )
 
@@ -1242,7 +1302,7 @@ class TestSafeEgressClientAndReceipts:
             policy=policy,
             receipt_log=log,
             resolver=_public_resolver,
-            transport=lambda _req: TransportResponse(200, (), b"12345"),
+            transport=_static_stream_transport(200, (), b"12345"),
             clock_ms=lambda: 1_700_000_002_500,
         )
         old_tracker = client_a.budget_tracker
@@ -1253,9 +1313,9 @@ class TestSafeEgressClientAndReceipts:
         assert old_tracker.total_bytes == 5
 
         # Attempted reset while client_a is live MUST fail closed (targeted and global)
-        with pytest.raises(EgressPolicyViolation, match="live SafeEgressClient"):
+        with pytest.raises(RunBudgetTrackerActiveError, match="live SafeEgressClient"):
             reset_run_budget_tracker(run_id)
-        with pytest.raises(EgressPolicyViolation, match="live SafeEgressClient"):
+        with pytest.raises(RunBudgetTrackerActiveError, match="live SafeEgressClient"):
             reset_run_budget_tracker()
 
         # Registry remains bound to the same tracker; second client shares it cleanly
@@ -1264,7 +1324,7 @@ class TestSafeEgressClientAndReceipts:
             policy=EgressPolicy(max_requests_per_run=100, max_bytes_per_run=10_000),
             receipt_log=log,
             resolver=_public_resolver,
-            transport=lambda _req: TransportResponse(200, (), b"67890"),
+            transport=_static_stream_transport(200, (), b"67890"),
             clock_ms=lambda: 1_700_000_002_501,
         )
         assert client_b.budget_tracker is old_tracker
@@ -1274,7 +1334,7 @@ class TestSafeEgressClientAndReceipts:
         client_a.close()
         with pytest.raises(EgressPolicyViolation, match="closed"):
             client_a.fetch("https://a.example.com/2", agent_id="agent-a")
-        with pytest.raises(EgressPolicyViolation, match="live SafeEgressClient"):
+        with pytest.raises(RunBudgetTrackerActiveError, match="live SafeEgressClient"):
             reset_run_budget_tracker(run_id)
 
         # Once all attached clients are closed, reset succeeds and invalidates the old tracker
@@ -1300,7 +1360,7 @@ class TestSafeEgressClientAndReceipts:
             policy=policy,
             receipt_log=log,
             resolver=_public_resolver,
-            transport=lambda _req: TransportResponse(200, (), b"ok"),
+            transport=_static_stream_transport(200, (), b"ok"),
             clock_ms=lambda: 1_700_000_002_502,
         )
         assert fresh_client.budget_tracker is not old_tracker
@@ -1314,24 +1374,25 @@ class TestSafeEgressClientAndReceipts:
             policy=policy,
             receipt_log=gc_log,
             resolver=_public_resolver,
-            transport=lambda _req: TransportResponse(200, (), b"ok"),
+            transport=_static_stream_transport(200, (), b"ok"),
         )
         gc_tracker = gc_client.budget_tracker
         del gc_client
         reset_run_budget_tracker(gc_run_id)
         assert gc_tracker.is_active is False
 
-        # force=True resets under a still-live client, but the old tracker is invalidated,
-        # so the live client fails closed instead of spending against a second tracker.
+        # force=True resets under a still-live IDLE client (0 in-flight leases), invalidating
+        # the old tracker so the idle client fails closed on its next fetch.
         forced_run_id = "run-split-brain-forced"
         forced_log = ProxyReceiptLog(forced_run_id)
         forced_client = SafeEgressClient(
             policy=policy,
             receipt_log=forced_log,
             resolver=_public_resolver,
-            transport=lambda _req: TransportResponse(200, (), b"ok"),
+            transport=_static_stream_transport(200, (), b"ok"),
         )
         forced_tracker = forced_client.budget_tracker
+        assert forced_tracker.active_fetch_count == 0
         reset_run_budget_tracker(forced_run_id, force=True)
         assert forced_tracker.is_active is False
         with pytest.raises(EgressPolicyViolation, match="invalidated"):
@@ -1340,6 +1401,266 @@ class TestSafeEgressClientAndReceipts:
         assert get_run_budget_tracker(forced_run_id) is not forced_tracker
         forced_client.close()
 
+    def test_in_flight_fetch_lease_blocks_close_detach_and_reset_even_with_force(self) -> None:
+        """close() and reset_run_budget_tracker(force=True) cannot overlap an in-flight read."""
+        run_id = "run-inflight-lease-sync"
+        log = ProxyReceiptLog(run_id)
+        policy = EgressPolicy(
+            max_requests_per_run=5,
+            max_bytes_per_run=256,
+            max_response_bytes=128,
+            chunk_size_bytes=64,
+            total_timeout_seconds=5.0,
+        )
+        mid_read_entered = threading.Barrier(2)
+        allow_read_finish = threading.Barrier(2)
+
+        class _PausedBodyStream:
+            def __init__(self, first: bytes, second: bytes) -> None:
+                self._chunks = [first, second]
+                self._calls = 0
+
+            def read(self, size: int = -1, /) -> bytes:
+                self._calls += 1
+                if self._calls == 1:
+                    return self._chunks.pop(0)
+                if self._calls == 2:
+                    mid_read_entered.wait(timeout=3.0)
+                    allow_read_finish.wait(timeout=3.0)
+                    return self._chunks.pop(0)
+                return b""
+
+        client = SafeEgressClient(
+            policy=policy,
+            receipt_log=log,
+            resolver=_public_resolver,
+            transport=_CallbackStreamTransport(
+                lambda _req: (
+                    200,
+                    (("Content-Type", "text/plain"), ("Content-Length", "40")),
+                    _PausedBodyStream(b"A" * 20, b"B" * 20),
+                )
+            ),
+            clock_ms=lambda: 1_700_000_002_600,
+        )
+        tracker = client.budget_tracker
+        result_box: list[FetchResult] = []
+        error_box: list[BaseException] = []
+
+        def _worker() -> None:
+            try:
+                result_box.append(
+                    client.fetch("https://a.example.com/inflight", agent_id="agent-1")
+                )
+            except BaseException as exc:
+                error_box.append(exc)
+
+        worker = threading.Thread(target=_worker)
+        worker.start()
+
+        # Pause right inside the second stream.read() call while a reservation is active.
+        mid_read_entered.wait(timeout=3.0)
+        assert client.active_fetch_count == 1
+        assert tracker.active_fetch_count == 1
+        assert tracker.live_client_count == 1
+        assert tracker.total_bytes == 20
+        assert tracker.reserved_bytes == 20
+
+        # Calling close() blocks new fetches immediately but MUST NOT detach while fetch is active.
+        client.close()
+        assert client.is_closed is True
+        assert tracker.live_client_count == 1
+        assert tracker.active_fetch_count == 1
+        with pytest.raises(EgressPolicyViolation, match="closed"):
+            client.fetch("https://a.example.com/blocked-after-close", agent_id="agent-2")
+
+        # Neither normal reset, global reset, force=True reset, nor direct invalidate may succeed.
+        with pytest.raises(RunBudgetTrackerActiveError, match="in-flight fetch lease"):
+            reset_run_budget_tracker(run_id)
+        with pytest.raises(RunBudgetTrackerActiveError, match="in-flight fetch lease"):
+            reset_run_budget_tracker()
+        with pytest.raises(RunBudgetTrackerActiveError, match="in-flight fetch lease"):
+            reset_run_budget_tracker(run_id, force=True)
+        with pytest.raises(RunBudgetTrackerActiveError, match="in-flight fetch lease"):
+            reset_run_budget_tracker(force=True)
+        with pytest.raises(RunBudgetTrackerActiveError, match="in-flight fetch lease"):
+            tracker.invalidate()
+        assert tracker.is_active is True
+        assert get_run_budget_tracker(run_id) is tracker
+
+        # Release the paused read: fetch completes, reconciles, publishes receipt, then detaches.
+        allow_read_finish.wait(timeout=3.0)
+        worker.join(timeout=5.0)
+        assert not worker.is_alive()
+        assert not error_box
+        assert len(result_box) == 1
+        assert result_box[0].body == (b"A" * 20) + (b"B" * 20)
+        assert len(log) == 1
+        assert tracker.total_bytes == 40
+        assert tracker.reserved_bytes == 0
+        assert client.active_fetch_count == 0
+        assert tracker.active_fetch_count == 0
+        assert tracker.live_client_count == 0
+
+        # Once the active lease has exited and the closed client detached, reset succeeds cleanly.
+        reset_run_budget_tracker(run_id)
+        assert tracker.is_active is False
+
+        # Teardown-on-failure path: a failing fetch during close() still releases lease & detaches.
+        fail_run_id = "run-inflight-lease-fail-teardown"
+        fail_log = ProxyReceiptLog(fail_run_id)
+        fail_entered = threading.Barrier(2)
+        fail_release = threading.Barrier(2)
+
+        class _FailingPausedStream:
+            def read(self, size: int = -1, /) -> bytes:
+                fail_entered.wait(timeout=3.0)
+                fail_release.wait(timeout=3.0)
+                raise OSError("boom mid-read")
+
+        fail_client = SafeEgressClient(
+            policy=policy,
+            receipt_log=fail_log,
+            resolver=_public_resolver,
+            transport=_CallbackStreamTransport(
+                lambda _req: (200, (), _FailingPausedStream()),
+                wrap_io_errors=True,
+            ),
+        )
+        fail_tracker = fail_client.budget_tracker
+        fail_errors: list[BaseException] = []
+
+        def _fail_worker() -> None:
+            try:
+                fail_client.fetch("https://a.example.com/fail", agent_id="agent-1")
+            except BaseException as exc:
+                fail_errors.append(exc)
+
+        ft = threading.Thread(target=_fail_worker)
+        ft.start()
+        fail_entered.wait(timeout=3.0)
+        fail_client.close()
+        with pytest.raises(RunBudgetTrackerActiveError, match="in-flight fetch lease"):
+            reset_run_budget_tracker(fail_run_id, force=True)
+        fail_release.wait(timeout=3.0)
+        ft.join(timeout=5.0)
+        assert len(fail_errors) == 1
+        assert isinstance(fail_errors[0], EgressTransportError)
+        assert len(fail_log) == 0
+        assert fail_tracker.active_fetch_count == 0
+        assert fail_tracker.live_client_count == 0
+        assert fail_tracker.total_bytes == 64
+        assert fail_tracker.reserved_bytes == 0
+        reset_run_budget_tracker(fail_run_id)
+        assert fail_tracker.is_active is False
+
+    def test_pre_receipt_tracker_validity_check_blocks_publication_on_invalidated_tracker(
+        self,
+    ) -> None:
+        """Even if tracker state is corrupted mid-fetch, receipt publication fails closed."""
+        run_id = "run-pre-receipt-validity"
+        log = ProxyReceiptLog(run_id)
+        tracker_holder: list[EgressBudgetTracker] = []
+
+        class _CorruptingStream:
+            def __init__(self) -> None:
+                self._done = False
+
+            def read(self, size: int = -1, /) -> bytes:
+                if self._done:
+                    return b""
+                self._done = True
+                # Simulate unexpected tracker invalidation before receipt publication.
+                tracker_holder[0]._invalidated = True
+                return b"payload"
+
+        client = SafeEgressClient(
+            policy=EgressPolicy(max_bytes_per_run=100),
+            receipt_log=log,
+            resolver=_public_resolver,
+            transport=_CallbackStreamTransport(
+                lambda _req: (200, (("Content-Length", "7"),), _CorruptingStream())
+            ),
+        )
+        tracker_holder.append(client.budget_tracker)
+        with pytest.raises(EgressPolicyViolation, match="invalidated"):
+            client.fetch("https://a.example.com/corrupt", agent_id="agent-1")
+        assert len(log) == 0
+        assert client.active_fetch_count == 0
+        client.close()
+
+    def test_unguarded_whole_body_transports_rejected_without_post_read_fallback(self) -> None:
+        """SafeEgressClient must reject unguarded whole-body transports and bad stream yields."""
+        run_id = "run-reject-unguarded-transport"
+        log = ProxyReceiptLog(run_id)
+
+        def unguarded_whole_body(_req: TransportRequest) -> TransportResponse:
+            return TransportResponse(200, (), b"unguarded-body")
+
+        with pytest.raises(TypeError, match="EgressTransport"):
+            SafeEgressClient(
+                receipt_log=log,
+                resolver=_public_resolver,
+                transport=cast("EgressTransport", unguarded_whole_body),
+            )
+
+        class _BadAttrTransport:
+            open_stream = "not-callable"
+
+        with pytest.raises(TypeError, match="EgressTransport"):
+            SafeEgressClient(
+                receipt_log=log,
+                resolver=_public_resolver,
+                transport=cast("EgressTransport", _BadAttrTransport()),
+            )
+
+        # Rejected construction must not attach or leak a client in the run registry.
+        reset_run_budget_tracker(run_id)
+
+        # Transport yielding a whole-body TransportResponse instead of TransportStreamResponse
+        # must also be rejected with TypeError before any receipt or post-read charge.
+        class _WrongYieldTransport:
+            @contextlib.contextmanager
+            def open_stream(
+                self, request: TransportRequest
+            ) -> Generator[TransportStreamResponse, None, None]:
+                del request
+                yield cast(
+                    "TransportStreamResponse",
+                    TransportResponse(200, (), b"whole-body-bypass"),
+                )
+
+        bad_yield_client = SafeEgressClient(
+            receipt_log=log,
+            resolver=_public_resolver,
+            transport=_WrongYieldTransport(),
+        )
+        with pytest.raises(TypeError, match="TransportStreamResponse"):
+            bad_yield_client.fetch("https://a.example.com/bad-yield", agent_id="agent-1")
+        assert bad_yield_client.total_bytes == 0
+        assert len(log) == 0
+        bad_yield_client.close()
+
+        # Non-bodyless TransportStreamResponse with stream=None must fail with TypeError.
+        class _NoneStreamTransport:
+            @contextlib.contextmanager
+            def open_stream(
+                self, request: TransportRequest
+            ) -> Generator[TransportStreamResponse, None, None]:
+                del request
+                yield TransportStreamResponse(status_code=200, headers=(), stream=None)
+
+        none_stream_client = SafeEgressClient(
+            receipt_log=log,
+            resolver=_public_resolver,
+            transport=_NoneStreamTransport(),
+        )
+        with pytest.raises(TypeError, match="readable stream"):
+            none_stream_client.fetch("https://a.example.com/none-stream", agent_id="agent-1")
+        assert none_stream_client.total_bytes == 0
+        assert len(log) == 0
+        none_stream_client.close()
+
     def test_oversized_response_rejected(self) -> None:
         log = ProxyReceiptLog("run-oversize")
         policy = EgressPolicy(max_response_bytes=32)
@@ -1347,7 +1668,7 @@ class TestSafeEgressClientAndReceipts:
             policy=policy,
             receipt_log=log,
             resolver=_public_resolver,
-            transport=lambda _req: TransportResponse(200, (), b"x" * 33),
+            transport=_static_stream_transport(200, (), b"x" * 33),
         )
         with pytest.raises(EgressResponseTooLarge):
             client.fetch("https://example.com/huge", agent_id="agent-1")
@@ -1369,7 +1690,7 @@ class TestSafeEgressClientAndReceipts:
             ),
             receipt_log=log,
             resolver=slow_dns,
-            transport=lambda _req: TransportResponse(200, (), b"ok"),
+            transport=_static_stream_transport(200, (), b"ok"),
         )
         start = time.monotonic()
         with pytest.raises(EgressTransportError, match="deadline exceeded"):
@@ -1731,6 +2052,337 @@ class TestSafeEgressClientAndReceipts:
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_http_body_framing_and_completion_verification_offline(self) -> None:
+        """Verify strict HTTP/1.1 framing rejection, chunked completion, EOF, bodyless, exact-fit."""
+        raw_responses: dict[str, bytes] = {
+            "/te-and-cl": (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Transfer-Encoding: chunked\r\n"
+                b"Content-Length: 5\r\n"
+                b"Connection: close\r\n\r\n"
+                b"5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n"
+            ),
+            "/conflicting-cl": (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Length: 5\r\n"
+                b"Content-Length: 10\r\n"
+                b"Connection: close\r\n\r\n"
+                b"hello12345"
+            ),
+            "/invalid-cl-alpha": (
+                b"HTTP/1.1 200 OK\r\nContent-Length: not-a-number\r\nConnection: close\r\n\r\nhello"
+            ),
+            "/invalid-cl-negative": (
+                b"HTTP/1.1 200 OK\r\nContent-Length: -5\r\nConnection: close\r\n\r\nhello"
+            ),
+            "/invalid-cl-plus": (
+                b"HTTP/1.1 200 OK\r\nContent-Length: +5\r\nConnection: close\r\n\r\nhello"
+            ),
+            "/invalid-cl-comma": (
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\nConnection: close\r\n\r\nhello"
+            ),
+            "/unsupported-te": (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nConnection: close\r\n\r\nhello"
+            ),
+            "/duplicate-te": (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Transfer-Encoding: chunked\r\n"
+                b"Transfer-Encoding: chunked\r\n"
+                b"Connection: close\r\n\r\n"
+                b"5\r\nhello\r\n0\r\n\r\n"
+            ),
+            "/chunked-complete": (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/plain\r\n"
+                b"Transfer-Encoding: chunked\r\n"
+                b"Connection: close\r\n\r\n"
+                b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+            ),
+            "/chunked-missing-terminator": (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/plain\r\n"
+                b"Transfer-Encoding: chunked\r\n"
+                b"Connection: close\r\n\r\n"
+                b"5\r\nhello\r\n"
+            ),
+            "/chunked-truncated-mid-chunk": (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/plain\r\n"
+                b"Transfer-Encoding: chunked\r\n"
+                b"Connection: close\r\n\r\n"
+                b"10\r\nhello"
+            ),
+            "/cl-premature-eof": (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/plain\r\n"
+                b"Content-Length: 100\r\n"
+                b"Connection: close\r\n\r\n" + (b"X" * 40)
+            ),
+            "/status-204": (b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"),
+            "/status-304": (
+                b"HTTP/1.1 304 Not Modified\r\nContent-Length: 999999\r\nConnection: close\r\n\r\n"
+            ),
+            "/head-large-cl": (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/plain\r\n"
+                b"Content-Length: 999999\r\n"
+                b"Connection: close\r\n\r\n"
+            ),
+            "/cl-exact-100": (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/plain\r\n"
+                b"Content-Length: 100\r\n"
+                b"Connection: close\r\n\r\n" + (b"E" * 100)
+            ),
+            "/cl-zero": (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/plain\r\n"
+                b"Content-Length: 0\r\n"
+                b"Connection: close\r\n\r\n"
+            ),
+        }
+
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(16)
+        listener.settimeout(0.2)
+        port = listener.getsockname()[1]
+        stop_event = threading.Event()
+
+        def _serve_raw() -> None:
+            while not stop_event.is_set():
+                try:
+                    conn, _addr = listener.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    conn.settimeout(2.0)
+                    req_buf = bytearray()
+                    while b"\r\n\r\n" not in req_buf:
+                        data = conn.recv(4096)
+                        if not data:
+                            break
+                        req_buf.extend(data)
+                    first_line = bytes(req_buf).split(b"\r\n", 1)[0].decode("ascii", "replace")
+                    parts = first_line.split(" ")
+                    target = parts[1] if len(parts) >= 2 else "/"
+                    payload = raw_responses.get(target, b"HTTP/1.1 404 Not Found\r\n\r\n")
+                    conn.sendall(payload)
+
+        server_thread = threading.Thread(target=_serve_raw, daemon=True)
+        server_thread.start()
+        try:
+            local_transport = _LocalPinnedHttpTransport(port)
+
+            # (a) Ambiguous and invalid framing headers MUST be rejected before reading any body.
+            bad_framing_log = ProxyReceiptLog("run-framing-ambiguous")
+            bad_framing_client = SafeEgressClient(
+                policy=EgressPolicy(
+                    max_requests_per_run=20,
+                    max_requests_per_domain=20,
+                    max_bytes_per_run=500,
+                    max_response_bytes=200,
+                    chunk_size_bytes=64,
+                ),
+                receipt_log=bad_framing_log,
+                resolver=_public_resolver,
+                transport=local_transport,
+                clock_ms=lambda: 1_700_000_003_000,
+            )
+            for bad_path in (
+                "/te-and-cl",
+                "/conflicting-cl",
+                "/invalid-cl-alpha",
+                "/invalid-cl-negative",
+                "/invalid-cl-plus",
+                "/invalid-cl-comma",
+                "/unsupported-te",
+                "/duplicate-te",
+            ):
+                with pytest.raises(EgressTransportError):
+                    bad_framing_client.fetch(
+                        f"http://example.com{bad_path}",
+                        agent_id="agent-1",
+                    )
+            assert bad_framing_client.total_bytes == 0
+            assert bad_framing_client.budget_tracker.reserved_bytes == 0
+            assert len(bad_framing_log) == 0
+            bad_framing_client.close()
+
+            # (b) Chunked responses: complete chunked read succeeds; truncated chunked reads fail
+            #     closed with EgressIncompleteBodyError, publish no receipt, and retain bytes.
+            chunked_log = ProxyReceiptLog("run-framing-chunked")
+            chunked_client = SafeEgressClient(
+                policy=EgressPolicy(
+                    max_requests_per_run=10,
+                    max_requests_per_domain=10,
+                    max_bytes_per_run=500,
+                    max_response_bytes=200,
+                    chunk_size_bytes=64,
+                ),
+                receipt_log=chunked_log,
+                resolver=_public_resolver,
+                transport=local_transport,
+                clock_ms=lambda: 1_700_000_003_100,
+            )
+            complete_res = chunked_client.fetch(
+                "http://example.com/chunked-complete",
+                agent_id="agent-1",
+            )
+            assert complete_res.body == b"hello world"
+            assert chunked_client.total_bytes == 11
+            assert len(chunked_log) == 1
+
+            before_trunc_bytes = chunked_client.total_bytes
+            with pytest.raises(EgressIncompleteBodyError):
+                chunked_client.fetch(
+                    "http://example.com/chunked-missing-terminator",
+                    agent_id="agent-1",
+                )
+            assert len(chunked_log) == 1
+            assert chunked_client.total_bytes > before_trunc_bytes
+            assert chunked_client.budget_tracker.reserved_bytes == 0
+
+            before_mid_bytes = chunked_client.total_bytes
+            with pytest.raises(EgressIncompleteBodyError):
+                chunked_client.fetch(
+                    "http://example.com/chunked-truncated-mid-chunk",
+                    agent_id="agent-1",
+                )
+            assert len(chunked_log) == 1
+            assert chunked_client.total_bytes > before_mid_bytes
+            assert chunked_client.budget_tracker.reserved_bytes == 0
+            chunked_client.close()
+
+            # (c) Premature EOF below declared Content-Length: raises EgressIncompleteBodyError,
+            #     publishes no receipt, and keeps all 40 already-read bytes charged.
+            eof_log = ProxyReceiptLog("run-framing-premature-eof")
+            eof_client = SafeEgressClient(
+                policy=EgressPolicy(
+                    max_requests_per_run=10,
+                    max_requests_per_domain=10,
+                    max_bytes_per_run=200,
+                    max_response_bytes=150,
+                    chunk_size_bytes=64,
+                ),
+                receipt_log=eof_log,
+                resolver=_public_resolver,
+                transport=local_transport,
+                clock_ms=lambda: 1_700_000_003_200,
+            )
+            with pytest.raises(EgressIncompleteBodyError, match="premature EOF"):
+                eof_client.fetch("http://example.com/cl-premature-eof", agent_id="agent-1")
+            assert len(eof_log) == 0
+            assert eof_client.total_bytes == 40
+            assert eof_client.budget_tracker.reserved_bytes == 0
+            eof_client.close()
+
+            # Standalone PinnedHttpTransport (byte_budget=None) must also reject premature EOF.
+            standalone_transport = PinnedHttpTransport()
+            standalone_eof_req = TransportRequest(
+                method="GET",
+                scheme="http",
+                url=f"http://example.com:{port}/cl-premature-eof",
+                hostname="example.com",
+                resolved_ip="127.0.0.1",
+                port=port,
+                request_target="/cl-premature-eof",
+                host_header=f"example.com:{port}",
+                headers={"User-Agent": "test"},
+                connect_timeout_seconds=2.0,
+                read_timeout_seconds=2.0,
+                deadline_monotonic=time.monotonic() + 5.0,
+                max_response_bytes=150,
+                chunk_size_bytes=32,
+            )
+            with pytest.raises(EgressIncompleteBodyError, match="premature EOF"):
+                standalone_transport(standalone_eof_req)
+
+            # (d) Bodyless responses (204, 304, HEAD, 1xx): succeed with empty body & 0 bytes
+            #     charged, even when 304/HEAD carries a Content-Length > max_response_bytes.
+            bodyless_log = ProxyReceiptLog("run-framing-bodyless")
+            bodyless_client = SafeEgressClient(
+                policy=EgressPolicy(
+                    max_requests_per_run=10,
+                    max_requests_per_domain=10,
+                    max_bytes_per_run=64,
+                    max_response_bytes=64,
+                    chunk_size_bytes=64,
+                ),
+                receipt_log=bodyless_log,
+                resolver=_public_resolver,
+                transport=local_transport,
+                clock_ms=lambda: 1_700_000_003_300,
+            )
+            res_204 = bodyless_client.fetch("http://example.com/status-204", agent_id="agent-1")
+            assert res_204.receipt.status_code == 204
+            assert res_204.body == b""
+
+            res_304 = bodyless_client.fetch("http://example.com/status-304", agent_id="agent-1")
+            assert res_304.receipt.status_code == 304
+            assert res_304.body == b""
+
+            res_head = bodyless_client.fetch(
+                "http://example.com/head-large-cl",
+                agent_id="agent-1",
+                method="HEAD",
+            )
+            assert res_head.receipt.status_code == 200
+            assert res_head.body == b""
+
+            res_zero = bodyless_client.fetch("http://example.com/cl-zero", agent_id="agent-1")
+            assert res_zero.receipt.status_code == 200
+            assert res_zero.body == b""
+
+            assert bodyless_client.total_bytes == 0
+            assert len(bodyless_log) == 4
+            bodyless_client.close()
+
+            # 1xx bodyless response via streaming transport also requires no stream and 0 bytes.
+            info_log = ProxyReceiptLog("run-framing-1xx")
+            info_client = SafeEgressClient(
+                policy=EgressPolicy(max_bytes_per_run=64, max_response_bytes=64),
+                receipt_log=info_log,
+                resolver=_public_resolver,
+                transport=_CallbackStreamTransport(lambda _req: (101, (), None)),
+                clock_ms=lambda: 1_700_000_003_350,
+            )
+            res_101 = info_client.fetch("http://example.com/upgrade", agent_id="agent-1")
+            assert res_101.receipt.status_code == 101
+            assert res_101.body == b""
+            assert info_client.total_bytes == 0
+            info_client.close()
+
+            # (e) Exact-fit Content-Length (100 bytes on a 100-byte run and response cap):
+            #     succeeds without requesting a 101st byte and records a valid receipt.
+            exact_log = ProxyReceiptLog("run-framing-exact-fit")
+            exact_client = SafeEgressClient(
+                policy=EgressPolicy(
+                    max_requests_per_run=5,
+                    max_requests_per_domain=5,
+                    max_bytes_per_run=100,
+                    max_response_bytes=100,
+                    chunk_size_bytes=64,
+                ),
+                receipt_log=exact_log,
+                resolver=_public_resolver,
+                transport=local_transport,
+                clock_ms=lambda: 1_700_000_003_400,
+            )
+            exact_res = exact_client.fetch("http://example.com/cl-exact-100", agent_id="agent-1")
+            assert exact_res.body == b"E" * 100
+            assert exact_client.total_bytes == 100
+            assert exact_client.budget_tracker.reserved_bytes == 0
+            assert len(exact_log) == 1
+            exact_client.close()
+        finally:
+            stop_event.set()
+            listener.close()
+            server_thread.join(timeout=3.0)
 
     def test_receipt_log_hash_chain_detects_tampering_whitespace_orphans_and_head_anchor(
         self,

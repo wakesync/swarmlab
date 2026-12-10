@@ -45,6 +45,7 @@ Investigation Swarm). Every outbound fetch is validated fail-closed:
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import hashlib
 import http.client
@@ -56,9 +57,10 @@ import ssl
 import threading
 import time
 import weakref
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import Literal, Protocol, cast
+from typing import Literal, Protocol, cast, runtime_checkable
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -78,6 +80,7 @@ __all__ = [
     "EgressBudgetTracker",
     "EgressConnectError",
     "EgressError",
+    "EgressIncompleteBodyError",
     "EgressPolicy",
     "EgressPolicyViolation",
     "EgressResponseTooLarge",
@@ -87,12 +90,15 @@ __all__ = [
     "PinnedHttpTransport",
     "ProxyReceipt",
     "ProxyReceiptLog",
+    "ReadableBodyStream",
     "ReceiptLogTamperedError",
+    "RunBudgetTrackerActiveError",
     "SafeEgressClient",
     "StreamByteBudget",
     "TlsTrustConfig",
     "TransportRequest",
     "TransportResponse",
+    "TransportStreamResponse",
     "ValidatedTarget",
     "VerifiedReceiptEntry",
     "compute_chain_sha256",
@@ -128,6 +134,7 @@ DEFAULT_DENIED_DOMAINS: tuple[str, ...] = MANDATORY_DENIED_DOMAINS
 
 _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _NUMERIC_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)$")
+_CONTENT_LENGTH_RE = re.compile(r"^[0-9]+$", re.ASCII)
 _CHARSET_RE = re.compile(r"charset\s*=\s*['\"]?([A-Za-z0-9._-]+)", re.IGNORECASE)
 _WHITESPACE_RE = re.compile(r"\s+")
 _REQUIRED_TLS_VERIFY_FLAGS: int = ssl.VERIFY_X509_PARTIAL_CHAIN | ssl.VERIFY_X509_STRICT
@@ -192,6 +199,10 @@ class EgressPolicyViolation(EgressError):
     """Raised when a URL, domain, port, DNS result, IP, TLS context, or redirect violates policy."""
 
 
+class RunBudgetTrackerActiveError(EgressPolicyViolation):
+    """Raised when resetting or invalidating a run budget tracker with active leases or clients."""
+
+
 class EgressBudgetExceeded(EgressError):
     """Raised when a run-level or hostname-level request budget is exhausted."""
 
@@ -202,6 +213,10 @@ class EgressTransportError(EgressError):
 
 class EgressConnectError(EgressTransportError):
     """Raised strictly on eligible pre-send TCP connect failures (safe for IP fallback)."""
+
+
+class EgressIncompleteBodyError(EgressTransportError):
+    """Raised when an HTTP response body terminates before its framed completion."""
 
 
 class EgressResponseTooLarge(EgressError):
@@ -558,7 +573,7 @@ def default_dns_resolver(hostname: str, port: int) -> tuple[str, ...]:
     return tuple(seen)
 
 
-class _ReadableBodyStream(Protocol):
+class ReadableBodyStream(Protocol):
     """Minimal readable binary stream interface for bounded streaming body reads."""
 
     def read(self, size: int = ..., /) -> bytes: ...
@@ -639,7 +654,7 @@ class StreamByteBudget:
 
     def read_stream(
         self,
-        stream: _ReadableBodyStream,
+        stream: ReadableBodyStream,
         *,
         chunk_size_bytes: int,
         declared_content_length: int | None = None,
@@ -647,21 +662,28 @@ class StreamByteBudget:
         """Read ``stream`` chunk-by-chunk while atomically debiting the shared run tracker."""
         if chunk_size_bytes < 1:
             raise ValueError("chunk_size_bytes must be >= 1")
-        if declared_content_length is not None and declared_content_length >= 0:
+        if declared_content_length is not None:
+            if declared_content_length < 0:
+                raise ValueError("declared_content_length must be >= 0")
             self.check_declared_length(declared_content_length)
 
         effective_run_cap = min(self._tracker.max_bytes_per_run, self._max_bytes_per_run)
         chunks = bytearray()
 
         while True:
-            if self._monotonic() >= self._deadline_monotonic:
-                raise EgressTransportError("total request deadline exceeded during body")
             if declared_content_length is not None and len(chunks) >= declared_content_length:
                 break
+            if self._monotonic() >= self._deadline_monotonic:
+                raise EgressTransportError("total request deadline exceeded during body")
 
-            # At the per-response ceiling, one reserved probe byte tells EOF from overflow.
-            per_resp_room = self._max_response_bytes - len(chunks)
-            want = min(chunk_size_bytes, per_resp_room) if per_resp_room > 0 else 1
+            if declared_content_length is not None:
+                remaining_declared = declared_content_length - len(chunks)
+                want = min(chunk_size_bytes, remaining_declared)
+            else:
+                # At the per-response ceiling, one reserved probe byte tells EOF from overflow.
+                per_resp_room = self._max_response_bytes - len(chunks)
+                want = min(chunk_size_bytes, per_resp_room) if per_resp_room > 0 else 1
+
             granted = self._tracker.reserve_bytes(
                 want,
                 max_bytes_per_run=self._max_bytes_per_run,
@@ -674,6 +696,11 @@ class StreamByteBudget:
 
             try:
                 chunk = stream.read(granted)
+            except http.client.IncompleteRead as exc:
+                # Bytes received before the failure are unknowable: keep the full reservation.
+                self._tracker.reconcile_bytes(reserved=granted, actual=granted)
+                self._charged_bytes += granted
+                raise EgressIncompleteBodyError(f"incomplete HTTP body: {exc}") from exc
             except BaseException:
                 # Bytes received before the failure are unknowable: keep the full reservation.
                 self._tracker.reconcile_bytes(reserved=granted, actual=granted)
@@ -684,18 +711,215 @@ class StreamByteBudget:
             self._tracker.reconcile_bytes(reserved=granted, actual=actual)
             self._charged_bytes += actual
             if not chunk:
+                if declared_content_length is not None and len(chunks) < declared_content_length:
+                    raise EgressIncompleteBodyError(
+                        f"incomplete HTTP body: premature EOF after {len(chunks)} of "
+                        f"{declared_content_length} declared Content-Length bytes"
+                    )
                 break
             if len(chunk) > granted:
                 raise EgressBudgetExceeded(
                     f"stream chunk {len(chunk)} bytes exceeded reserved budget {granted} bytes"
                 )
-            if per_resp_room <= 0:
+            if declared_content_length is None and (self._max_response_bytes - len(chunks)) <= 0:
                 raise EgressResponseTooLarge(
                     f"streamed response exceeded limit {self._max_response_bytes} bytes"
                 )
             chunks.extend(chunk)
 
         return bytes(chunks)
+
+
+@dataclass(frozen=True, slots=True)
+class _ResponseBodyFraming:
+    """Validated HTTP/1.1 response body framing derived strictly from status, method, headers."""
+
+    mode: Literal["bodyless", "chunked", "content_length", "close_delimited"]
+    content_length: int | None = None
+
+
+def _parse_response_framing(
+    *,
+    method: Literal["GET", "HEAD"],
+    status_code: int,
+    headers: tuple[tuple[str, str], ...],
+) -> _ResponseBodyFraming:
+    """Validate HTTP response framing headers and return the canonical body framing mode.
+
+    Rejects ambiguous or malformed framing fail-closed:
+    - Conflicting ``Transfer-Encoding`` and ``Content-Length`` in the same response
+    - Multiple ``Transfer-Encoding`` headers or any transfer-coding other than ``chunked``
+    - Multiple disagreeing ``Content-Length`` headers
+    - Non-digit, negative, signed, comma-separated, or empty ``Content-Length`` values
+    """
+    te_values = [value for key, value in headers if key.lower() == "transfer-encoding"]
+    cl_values = [value for key, value in headers if key.lower() == "content-length"]
+
+    if te_values and cl_values:
+        raise EgressTransportError(
+            "ambiguous HTTP framing: response contains both Transfer-Encoding and Content-Length"
+        )
+
+    is_chunked = False
+    if te_values:
+        if len(te_values) > 1:
+            raise EgressTransportError(
+                "ambiguous HTTP framing: multiple Transfer-Encoding headers are not permitted"
+            )
+        normalized_te = te_values[0].strip(" \t").lower()
+        if normalized_te != "chunked":
+            raise EgressTransportError(
+                f"unsupported or ambiguous HTTP Transfer-Encoding: {te_values[0]!r}"
+            )
+        is_chunked = True
+
+    parsed_length: int | None = None
+    if cl_values:
+        parsed_values: set[int] = set()
+        for raw_cl in cl_values:
+            token = raw_cl.strip(" \t")
+            if not _CONTENT_LENGTH_RE.fullmatch(token):
+                raise EgressTransportError(f"invalid HTTP Content-Length header: {raw_cl!r}")
+            parsed_values.add(int(token))
+        if len(parsed_values) > 1:
+            raise EgressTransportError("ambiguous HTTP framing: conflicting Content-Length headers")
+        parsed_length = next(iter(parsed_values))
+
+    if method == "HEAD" or 100 <= status_code < 200 or status_code in (204, 304):
+        return _ResponseBodyFraming(mode="bodyless", content_length=None)
+    if is_chunked:
+        return _ResponseBodyFraming(mode="chunked", content_length=None)
+    if parsed_length is not None:
+        return _ResponseBodyFraming(mode="content_length", content_length=parsed_length)
+    return _ResponseBodyFraming(mode="close_delimited", content_length=None)
+
+
+def _verify_http_client_framing(
+    response: http.client.HTTPResponse,
+    framing: _ResponseBodyFraming,
+) -> None:
+    """Confirm stdlib ``http.client.HTTPResponse`` framing agrees with validated headers."""
+    if framing.mode == "bodyless":
+        if response.length != 0:
+            raise EgressTransportError(
+                f"HTTP framing mismatch: bodyless response has non-zero length {response.length!r}"
+            )
+        return
+    if framing.mode == "chunked":
+        if not response.chunked or response.length is not None:
+            raise EgressTransportError(
+                "HTTP framing mismatch: chunked Transfer-Encoding not active on HTTPResponse"
+            )
+        return
+    if framing.mode == "content_length":
+        if response.chunked or response.length != framing.content_length:
+            raise EgressTransportError(
+                f"HTTP framing mismatch: HTTPResponse length {response.length!r} disagrees "
+                f"with Content-Length {framing.content_length!r}"
+            )
+        return
+    if response.chunked or response.length is not None:
+        raise EgressTransportError(
+            "HTTP framing mismatch: close-delimited response has unexpected framing state"
+        )
+
+
+def _require_readable_stream(stream_resp: TransportStreamResponse) -> ReadableBodyStream:
+    stream = stream_resp.stream
+    if stream is None or not callable(getattr(stream, "read", None)):
+        raise TypeError("non-bodyless TransportStreamResponse must provide a readable stream")
+    return stream
+
+
+def _read_budgeted_framed_body(
+    *,
+    stream_resp: TransportStreamResponse,
+    framing: _ResponseBodyFraming,
+    byte_budget: StreamByteBudget,
+    chunk_size_bytes: int,
+) -> bytes:
+    if framing.mode == "bodyless":
+        return b""
+    if framing.mode == "content_length":
+        assert framing.content_length is not None
+        if framing.content_length == 0:
+            byte_budget.check_declared_length(0)
+            return b""
+        stream = _require_readable_stream(stream_resp)
+        return byte_budget.read_stream(
+            stream,
+            chunk_size_bytes=chunk_size_bytes,
+            declared_content_length=framing.content_length,
+        )
+    stream = _require_readable_stream(stream_resp)
+    return byte_budget.read_stream(
+        stream,
+        chunk_size_bytes=chunk_size_bytes,
+        declared_content_length=None,
+    )
+
+
+def _read_unbudgeted_framed_body(
+    *,
+    stream_resp: TransportStreamResponse,
+    framing: _ResponseBodyFraming,
+    max_response_bytes: int,
+    chunk_size_bytes: int,
+    deadline_monotonic: float,
+    monotonic: Callable[[], float],
+) -> bytes:
+    if framing.mode == "bodyless":
+        return b""
+    if framing.mode == "content_length":
+        assert framing.content_length is not None
+        declared = framing.content_length
+        if declared > max_response_bytes:
+            raise EgressResponseTooLarge(
+                f"declared Content-Length {declared} exceeds limit {max_response_bytes}"
+            )
+        if declared == 0:
+            return b""
+        stream = _require_readable_stream(stream_resp)
+        chunks = bytearray()
+        while len(chunks) < declared:
+            if monotonic() >= deadline_monotonic:
+                raise EgressTransportError("total request deadline exceeded during body")
+            want = min(chunk_size_bytes, declared - len(chunks))
+            try:
+                chunk = stream.read(want)
+            except http.client.IncompleteRead as exc:
+                raise EgressIncompleteBodyError(f"incomplete HTTP body: {exc}") from exc
+            if not chunk:
+                raise EgressIncompleteBodyError(
+                    f"incomplete HTTP body: premature EOF after {len(chunks)} of "
+                    f"{declared} declared Content-Length bytes"
+                )
+            chunks.extend(chunk)
+            if len(chunks) > declared:
+                raise EgressTransportError(
+                    f"streamed response exceeded declared Content-Length {declared} bytes"
+                )
+        return bytes(chunks)
+
+    stream = _require_readable_stream(stream_resp)
+    chunks = bytearray()
+    while True:
+        if monotonic() >= deadline_monotonic:
+            raise EgressTransportError("total request deadline exceeded during body")
+        room = max_response_bytes - len(chunks)
+        read_size = min(chunk_size_bytes, room) if room > 0 else 1
+        try:
+            chunk = stream.read(read_size)
+        except http.client.IncompleteRead as exc:
+            raise EgressIncompleteBodyError(f"incomplete HTTP body: {exc}") from exc
+        if not chunk:
+            break
+        chunks.extend(chunk)
+        if len(chunks) > max_response_bytes:
+            raise EgressResponseTooLarge(
+                f"streamed response exceeded limit {max_response_bytes} bytes"
+            )
+    return bytes(chunks)
 
 
 @dataclass(frozen=True, slots=True)
@@ -720,6 +944,23 @@ class TransportRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class TransportStreamResponse:
+    """Opened HTTP response head and readable stream for pre-read budgeted consumption."""
+
+    status_code: int
+    headers: tuple[tuple[str, str], ...]
+    stream: ReadableBodyStream | None
+
+    def get_header(self, name: str) -> str | None:
+        """Return the first header value matching ``name`` case-insensitively."""
+        target = name.lower()
+        for key, value in self.headers:
+            if key.lower() == target:
+                return value
+        return None
+
+
+@dataclass(frozen=True, slots=True)
 class TransportResponse:
     """Raw bounded HTTP response returned by a transport."""
 
@@ -736,7 +977,39 @@ class TransportResponse:
         return None
 
 
-type EgressTransport = Callable[[TransportRequest], TransportResponse]
+@runtime_checkable
+class EgressTransport(Protocol):
+    """Guarded streaming transport protocol required by :class:`SafeEgressClient`.
+
+    Transports yield an open response head plus readable binary stream from
+    :meth:`open_stream` so :class:`SafeEgressClient` drives every body read
+    through :class:`StreamByteBudget`, atomically reserving run byte budget
+    before each chunk read. Unguarded whole-body callables are rejected.
+    """
+
+    def open_stream(
+        self,
+        request: TransportRequest,
+        /,
+    ) -> AbstractContextManager[TransportStreamResponse]: ...
+
+
+def _validate_egress_transport(transport: object) -> EgressTransport:
+    if not isinstance(transport, EgressTransport) or not callable(
+        getattr(transport, "open_stream", None)
+    ):
+        raise TypeError(
+            "transport must implement the guarded streaming EgressTransport protocol "
+            "(open_stream(request) -> ContextManager[TransportStreamResponse]); "
+            "unguarded whole-body transports are not accepted by SafeEgressClient"
+        )
+    return transport
+
+
+def _validate_stream_response(response: object) -> TransportStreamResponse:
+    if not isinstance(response, TransportStreamResponse):
+        raise TypeError("EgressTransport.open_stream() must yield a TransportStreamResponse")
+    return response
 
 
 @dataclass(frozen=True, slots=True)
@@ -1043,7 +1316,11 @@ class PinnedHttpTransport:
         self._ssl_context = _build_owned_ssl_context(effective_config)
         self._monotonic = monotonic or time.monotonic
 
-    def __call__(self, request: TransportRequest) -> TransportResponse:
+    @contextlib.contextmanager
+    def open_stream(
+        self, request: TransportRequest
+    ) -> Generator[TransportStreamResponse, None, None]:
+        """Connect to the pinned IP, validate HTTP framing, and yield a guarded body stream."""
         remaining = request.deadline_monotonic - self._monotonic()
         if remaining <= 0.0:
             raise EgressTransportError("total request deadline exceeded before connect")
@@ -1096,62 +1373,22 @@ class PinnedHttpTransport:
 
             response = conn.getresponse()
             response_headers = tuple(response.getheaders())
-
-            declared_length: int | None = None
-            content_length_raw = response.getheader("Content-Length")
-            if content_length_raw is not None:
-                try:
-                    parsed_length = int(content_length_raw.strip())
-                except ValueError:
-                    parsed_length = -1
-                if parsed_length >= 0:
-                    declared_length = parsed_length
-
-            if declared_length is not None and declared_length > request.max_response_bytes:
-                raise EgressResponseTooLarge(
-                    f"declared Content-Length {declared_length} exceeds "
-                    f"limit {request.max_response_bytes}"
-                )
-
-            if request.byte_budget is not None:
-                # Run-bound request: every body chunk is reserved against, and debited to, the
-                # shared run tracker while it streams. HEAD responses carry no body to debit.
-                body_bytes = b""
-                if request.method != "HEAD":
-                    body_bytes = request.byte_budget.read_stream(
-                        response,
-                        chunk_size_bytes=request.chunk_size_bytes,
-                        declared_content_length=declared_length,
-                    )
-                return TransportResponse(
-                    status_code=response.status,
-                    headers=response_headers,
-                    body=body_bytes,
-                )
-
-            chunks = bytearray()
-            if request.method != "HEAD":
-                while True:
-                    if self._monotonic() >= request.deadline_monotonic:
-                        raise EgressTransportError("total request deadline exceeded during body")
-                    room = request.max_response_bytes - len(chunks)
-                    read_size = min(request.chunk_size_bytes, room + 1)
-                    chunk = response.read(read_size)
-                    if not chunk:
-                        break
-                    chunks.extend(chunk)
-                    if len(chunks) > request.max_response_bytes:
-                        raise EgressResponseTooLarge(
-                            f"streamed response exceeded limit {request.max_response_bytes} bytes"
-                        )
-
-            return TransportResponse(
+            framing = _parse_response_framing(
+                method=request.method,
                 status_code=response.status,
                 headers=response_headers,
-                body=bytes(chunks),
+            )
+            _verify_http_client_framing(response, framing)
+
+            yield TransportStreamResponse(
+                status_code=response.status,
+                headers=response_headers,
+                stream=None if framing.mode == "bodyless" else response,
             )
         except EgressError:
             raise
+        except http.client.IncompleteRead as exc:
+            raise EgressIncompleteBodyError(f"incomplete HTTP body: {exc}") from exc
         except TimeoutError as exc:
             if self._monotonic() >= request.deadline_monotonic or "deadline" in str(exc):
                 raise EgressTransportError(f"total request deadline exceeded: {exc}") from exc
@@ -1164,6 +1401,36 @@ class PinnedHttpTransport:
             conn.close()
             if conn.tracked_sock is not None:
                 conn.tracked_sock.force_close()
+
+    def __call__(self, request: TransportRequest) -> TransportResponse:
+        """Execute a single standalone pinned HTTP/HTTPS request with strict framing checks."""
+        with self.open_stream(request) as stream_resp:
+            framing = _parse_response_framing(
+                method=request.method,
+                status_code=stream_resp.status_code,
+                headers=stream_resp.headers,
+            )
+            if request.byte_budget is not None:
+                body_bytes = _read_budgeted_framed_body(
+                    stream_resp=stream_resp,
+                    framing=framing,
+                    byte_budget=request.byte_budget,
+                    chunk_size_bytes=request.chunk_size_bytes,
+                )
+            else:
+                body_bytes = _read_unbudgeted_framed_body(
+                    stream_resp=stream_resp,
+                    framing=framing,
+                    max_response_bytes=request.max_response_bytes,
+                    chunk_size_bytes=request.chunk_size_bytes,
+                    deadline_monotonic=request.deadline_monotonic,
+                    monotonic=self._monotonic,
+                )
+            return TransportResponse(
+                status_code=stream_resp.status_code,
+                headers=stream_resp.headers,
+                body=body_bytes,
+            )
 
 
 def normalize_response_text(text: str) -> str:
@@ -1563,12 +1830,20 @@ class EgressBudgetTracker:
     def invalidate(self) -> None:
         """Permanently invalidate this tracker so every later budget operation fails closed.
 
-        Invalidation is one-way. In-flight streaming reservations can still be
-        reconciled, and any thread waiting for run byte budget is woken to fail.
+        Invalidation is one-way and is refused with
+        :class:`RunBudgetTrackerActiveError` while any in-flight fetch lease is
+        active on this tracker.
         """
-        with self._cond:
-            self._invalidated = True
-            self._cond.notify_all()
+        with _RUN_BUDGET_REGISTRY_LOCK:
+            active_leases = _tracker_active_lease_count_locked(self)
+            if active_leases > 0:
+                raise RunBudgetTrackerActiveError(
+                    f"cannot invalidate EgressBudgetTracker for run_id {self._run_id!r} "
+                    f"while {active_leases} in-flight fetch lease(s) remain active"
+                )
+            with self._cond:
+                self._invalidated = True
+                self._cond.notify_all()
 
     @property
     def is_active(self) -> bool:
@@ -1582,6 +1857,12 @@ class EgressBudgetTracker:
         with _RUN_BUDGET_REGISTRY_LOCK:
             clients = _TRACKER_LIVE_CLIENTS.get(self)
             return len(clients) if clients is not None else 0
+
+    @property
+    def active_fetch_count(self) -> int:
+        """Return the count of in-flight fetch leases currently active on this tracker."""
+        with _RUN_BUDGET_REGISTRY_LOCK:
+            return _tracker_active_lease_count_locked(self)
 
     @property
     def run_id(self) -> str:
@@ -1751,11 +2032,11 @@ class EgressBudgetTracker:
         *,
         max_bytes_per_run: int | None = None,
     ) -> None:
-        """Atomically check and charge already-received ``byte_count`` against the run byte budget.
+        """Atomically check and charge ``byte_count`` directly against the run byte budget.
 
-        Used for bodies returned whole by transports that do not stream through
-        a :class:`StreamByteBudget`. Because those bytes were already received,
-        an over-budget charge debits the run up to its cap and then fails closed.
+        Note: :class:`SafeEgressClient` never uses post-read charging; it
+        enforces pre-read chunk reservations exclusively via
+        :class:`StreamByteBudget`.
         """
         if byte_count < 0:
             raise ValueError("byte_count must be >= 0")
@@ -1783,11 +2064,14 @@ class EgressBudgetTracker:
             self._total_connect_attempts += 1
 
 
-_RUN_BUDGET_REGISTRY_LOCK = threading.Lock()
+_RUN_BUDGET_REGISTRY_LOCK = threading.RLock()
 _RUN_BUDGET_REGISTRY: dict[str, EgressBudgetTracker] = {}
 _TRACKER_LIVE_CLIENTS: weakref.WeakKeyDictionary[
     EgressBudgetTracker, weakref.WeakSet[SafeEgressClient]
 ] = weakref.WeakKeyDictionary()
+_TRACKER_ACTIVE_LEASES: weakref.WeakKeyDictionary[EgressBudgetTracker, int] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _attach_client_locked(tracker: EgressBudgetTracker, client: SafeEgressClient) -> None:
@@ -1812,6 +2096,22 @@ def _detach_client_locked(tracker: EgressBudgetTracker, client: SafeEgressClient
 def _tracker_live_client_count_locked(tracker: EgressBudgetTracker) -> int:
     clients = _TRACKER_LIVE_CLIENTS.get(tracker)
     return len(clients) if clients is not None else 0
+
+
+def _tracker_active_lease_count_locked(tracker: EgressBudgetTracker) -> int:
+    return _TRACKER_ACTIVE_LEASES.get(tracker, 0)
+
+
+def _acquire_tracker_lease_locked(tracker: EgressBudgetTracker) -> None:
+    _TRACKER_ACTIVE_LEASES[tracker] = _TRACKER_ACTIVE_LEASES.get(tracker, 0) + 1
+
+
+def _release_tracker_lease_locked(tracker: EgressBudgetTracker) -> None:
+    current = _TRACKER_ACTIVE_LEASES.get(tracker, 0)
+    if current <= 1:
+        _TRACKER_ACTIVE_LEASES.pop(tracker, None)
+    else:
+        _TRACKER_ACTIVE_LEASES[tracker] = current - 1
 
 
 def get_run_budget_tracker(
@@ -1849,19 +2149,25 @@ def reset_run_budget_tracker(run_id: str | None = None, *, force: bool = False) 
 
     A ``run_id`` can never have two active trackers at once:
 
-    - By default this fails closed with :class:`EgressPolicyViolation` while any
-      live, unclosed :class:`SafeEgressClient` is still attached to a targeted
-      tracker, leaving the registry untouched.
-    - Every removed tracker is permanently invalidated, so a stale handle can
-      neither spend budget nor be re-bound alongside a fresh tracker.
-    - ``force=True`` skips the live-client refusal and invalidates anyway; any
-      still-attached client then fails closed on its next budget operation.
+    - Fails closed with :class:`RunBudgetTrackerActiveError` whenever any
+      in-flight fetch lease is active on a targeted tracker, even when
+      ``force=True``.
+    - By default (``force=False``), also fails closed with
+      :class:`RunBudgetTrackerActiveError` while any live, unclosed
+      :class:`SafeEgressClient` remains attached to a targeted tracker, leaving
+      the registry untouched.
+    - ``force=True`` is restricted strictly to idle clients with zero active
+      fetch leases: every removed tracker is permanently invalidated so any
+      still-attached idle client fails closed on its next fetch or budget op.
     """
     if not force:
         with _RUN_BUDGET_REGISTRY_LOCK:
-            needs_gc = any(
-                _tracker_live_client_count_locked(tracker) > 0
-                for _, tracker in _reset_targets_locked(run_id)
+            targets_preview = _reset_targets_locked(run_id)
+            has_active_leases = any(
+                _tracker_active_lease_count_locked(tracker) > 0 for _, tracker in targets_preview
+            )
+            needs_gc = (not has_active_leases) and any(
+                _tracker_live_client_count_locked(tracker) > 0 for _, tracker in targets_preview
             )
         if needs_gc:
             # Released-but-uncollected clients (reference cycles) must not block a reset.
@@ -1869,11 +2175,19 @@ def reset_run_budget_tracker(run_id: str | None = None, *, force: bool = False) 
 
     with _RUN_BUDGET_REGISTRY_LOCK:
         targets = _reset_targets_locked(run_id)
+        for target_run_id, tracker in targets:
+            active_leases = _tracker_active_lease_count_locked(tracker)
+            if active_leases > 0:
+                raise RunBudgetTrackerActiveError(
+                    f"cannot reset EgressBudgetTracker for run_id {target_run_id!r} while "
+                    f"{active_leases} in-flight fetch lease(s) remain active; "
+                    f"wait for all active fetches to complete first"
+                )
         if not force:
             for target_run_id, tracker in targets:
                 live_count = _tracker_live_client_count_locked(tracker)
                 if live_count > 0:
-                    raise EgressPolicyViolation(
+                    raise RunBudgetTrackerActiveError(
                         f"cannot reset EgressBudgetTracker for run_id {target_run_id!r} while "
                         f"{live_count} live SafeEgressClient instance(s) remain attached; "
                         f"close or release all clients first"
@@ -2015,9 +2329,13 @@ class SafeEgressClient:
         self._receipt_log = receipt_log
         self._resolver = resolver or default_dns_resolver
         self._monotonic = monotonic or time.monotonic
-        self._transport = transport or PinnedHttpTransport(monotonic=self._monotonic)
+        if transport is not None:
+            self._transport: EgressTransport = _validate_egress_transport(transport)
+        else:
+            self._transport = PinnedHttpTransport(monotonic=self._monotonic)
         self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
         self._closed = False
+        self._active_fetch_leases = 0
         self._budget = _bind_run_budget_tracker(
             run_id=receipt_log.run_id,
             policy=self._policy,
@@ -2026,10 +2344,12 @@ class SafeEgressClient:
         )
 
     def close(self) -> None:
-        """Detach this client from its run-bound budget tracker and prevent further fetches."""
-        if not self._closed:
+        """Mark this client closed and detach once no in-flight fetch leases remain."""
+        with _RUN_BUDGET_REGISTRY_LOCK:
+            if self._closed:
+                return
             self._closed = True
-            with _RUN_BUDGET_REGISTRY_LOCK:
+            if self._active_fetch_leases == 0:
                 _detach_client_locked(self._budget, self)
 
     def __enter__(self) -> SafeEgressClient:
@@ -2037,6 +2357,51 @@ class SafeEgressClient:
 
     def __exit__(self, *args: object) -> None:
         self.close()
+
+    @property
+    def is_closed(self) -> bool:
+        """Return True once :meth:`close` has been called on this client."""
+        with _RUN_BUDGET_REGISTRY_LOCK:
+            return self._closed
+
+    @property
+    def active_fetch_count(self) -> int:
+        """Return the count of in-flight fetches currently executing on this client."""
+        with _RUN_BUDGET_REGISTRY_LOCK:
+            return self._active_fetch_leases
+
+    def _acquire_fetch_lease(self) -> None:
+        with _RUN_BUDGET_REGISTRY_LOCK:
+            if self._closed:
+                raise EgressPolicyViolation("SafeEgressClient is closed")
+            if not self._budget.is_active:
+                raise EgressPolicyViolation(
+                    f"EgressBudgetTracker for run_id {self._budget.run_id!r} has been invalidated"
+                )
+            if _RUN_BUDGET_REGISTRY.get(self._budget.run_id) is not self._budget:
+                raise EgressPolicyViolation(
+                    f"EgressBudgetTracker for run_id {self._budget.run_id!r} is no longer bound"
+                )
+            self._active_fetch_leases += 1
+            _acquire_tracker_lease_locked(self._budget)
+
+    def _release_fetch_lease(self) -> None:
+        with _RUN_BUDGET_REGISTRY_LOCK:
+            self._active_fetch_leases -= 1
+            _release_tracker_lease_locked(self._budget)
+            if self._closed and self._active_fetch_leases == 0:
+                _detach_client_locked(self._budget, self)
+
+    def _assert_tracker_valid_for_receipt(self) -> None:
+        with _RUN_BUDGET_REGISTRY_LOCK:
+            if not self._budget.is_active:
+                raise EgressPolicyViolation(
+                    f"EgressBudgetTracker for run_id {self._budget.run_id!r} has been invalidated"
+                )
+            if _RUN_BUDGET_REGISTRY.get(self._budget.run_id) is not self._budget:
+                raise EgressPolicyViolation(
+                    f"EgressBudgetTracker for run_id {self._budget.run_id!r} is no longer bound"
+                )
 
     @property
     def policy(self) -> EgressPolicy:
@@ -2156,7 +2521,7 @@ class SafeEgressClient:
         headers: Mapping[str, str],
         deadline: float,
         max_response_bytes: int,
-    ) -> tuple[TransportResponse, str, tuple[str, ...], StreamByteBudget]:
+    ) -> tuple[TransportResponse, str, tuple[str, ...]]:
         attempted: list[str] = []
         last_connect_error: EgressConnectError | None = None
 
@@ -2189,10 +2554,31 @@ class SafeEgressClient:
                 chunk_size_bytes=self._policy.chunk_size_bytes,
                 byte_budget=byte_budget,
             )
+            stream_opened = False
             try:
-                response = self._transport(req)
-                return response, candidate_ip, tuple(attempted), byte_budget
+                with self._transport.open_stream(req) as raw_stream_resp:
+                    stream_opened = True
+                    stream_resp = _validate_stream_response(raw_stream_resp)
+                    framing = _parse_response_framing(
+                        method=req.method,
+                        status_code=stream_resp.status_code,
+                        headers=stream_resp.headers,
+                    )
+                    body_bytes = _read_budgeted_framed_body(
+                        stream_resp=stream_resp,
+                        framing=framing,
+                        byte_budget=byte_budget,
+                        chunk_size_bytes=req.chunk_size_bytes,
+                    )
+                    response = TransportResponse(
+                        status_code=stream_resp.status_code,
+                        headers=stream_resp.headers,
+                        body=body_bytes,
+                    )
+                    return response, candidate_ip, tuple(attempted)
             except EgressConnectError as exc:
+                if stream_opened:
+                    raise
                 last_connect_error = exc
                 continue
 
@@ -2212,99 +2598,98 @@ class SafeEgressClient:
         method: Literal["GET", "HEAD"] = "GET",
     ) -> FetchResult:
         """Perform an SSRF-safe outbound HTTP/HTTPS fetch and record a ProxyReceipt."""
-        if self._closed:
-            raise EgressPolicyViolation("SafeEgressClient is closed")
-        if not agent_id.strip():
-            raise ValueError("agent_id must be non-empty")
-        if method not in ("GET", "HEAD"):
-            raise EgressPolicyViolation(f"HTTP method {method!r} is not allowed")
+        self._acquire_fetch_lease()
+        try:
+            if not agent_id.strip():
+                raise ValueError("agent_id must be non-empty")
+            if method not in ("GET", "HEAD"):
+                raise EgressPolicyViolation(f"HTTP method {method!r} is not allowed")
 
-        current_headers = _sanitize_caller_headers(headers, self._policy.user_agent)
-        deadline = self._monotonic() + self._policy.total_timeout_seconds
+            current_headers = _sanitize_caller_headers(headers, self._policy.user_agent)
+            deadline = self._monotonic() + self._policy.total_timeout_seconds
 
-        initial_target = validate_url(url, self._policy)
-        current_target = initial_target
-        visited_urls: list[str] = [initial_target.url]
-        visited_set: set[str] = {initial_target.url}
-        all_attempted_ips: list[str] = []
-        hops = 0
+            initial_target = validate_url(url, self._policy)
+            current_target = initial_target
+            visited_urls: list[str] = [initial_target.url]
+            visited_set: set[str] = {initial_target.url}
+            all_attempted_ips: list[str] = []
+            hops = 0
 
-        while True:
-            if self._monotonic() >= deadline:
-                raise EgressTransportError("total request deadline exceeded")
+            while True:
+                if self._monotonic() >= deadline:
+                    raise EgressTransportError("total request deadline exceeded")
 
-            # Enforce run request/byte and exact-hostname budget BEFORE DNS resolution.
-            self._consume_budget(current_target.hostname)
-            resolved_ips = self._resolve_and_validate_ips(current_target, deadline=deadline)
+                # Enforce run request/byte and exact-hostname budget BEFORE DNS resolution.
+                self._consume_budget(current_target.hostname)
+                resolved_ips = self._resolve_and_validate_ips(current_target, deadline=deadline)
 
-            response, pinned_ip, hop_attempted, byte_budget = self._dispatch_with_ip_fallback(
-                method=method,
-                target=current_target,
-                resolved_ips=resolved_ips,
-                headers=current_headers,
-                deadline=deadline,
-                max_response_bytes=self._policy.max_response_bytes,
-            )
-            all_attempted_ips.extend(hop_attempted)
-
-            unaccounted_bytes = max(0, len(response.body) - byte_budget.charged_bytes)
-            if unaccounted_bytes > 0:
-                self._budget.consume_bytes(
-                    unaccounted_bytes,
-                    max_bytes_per_run=self._policy.max_bytes_per_run,
+                response, pinned_ip, hop_attempted = self._dispatch_with_ip_fallback(
+                    method=method,
+                    target=current_target,
+                    resolved_ips=resolved_ips,
+                    headers=current_headers,
+                    deadline=deadline,
+                    max_response_bytes=self._policy.max_response_bytes,
                 )
+                all_attempted_ips.extend(hop_attempted)
 
-            if len(response.body) > self._policy.max_response_bytes:
-                raise EgressResponseTooLarge(
-                    f"response body {len(response.body)} bytes exceeds limit "
-                    f"{self._policy.max_response_bytes}"
-                )
-
-            if response.status_code in REDIRECT_STATUS_CODES and self._policy.follow_redirects:
-                if hops >= self._policy.max_redirects:
-                    raise EgressPolicyViolation(
-                        f"redirect limit exceeded (max_redirects={self._policy.max_redirects})"
+                if len(response.body) > self._policy.max_response_bytes:
+                    raise EgressResponseTooLarge(
+                        f"response body {len(response.body)} bytes exceeds limit "
+                        f"{self._policy.max_response_bytes}"
                     )
-                location = response.get_header("Location")
-                if location is None or not location.strip():
-                    raise EgressPolicyViolation("redirect response missing Location header")
-                try:
-                    next_url = urljoin(current_target.url, location.strip())
-                except ValueError as exc:
-                    raise EgressPolicyViolation(f"malformed redirect Location URL: {exc}") from exc
-                next_target = validate_url(next_url, self._policy)
-                if next_target.url in visited_set:
-                    raise EgressPolicyViolation(f"redirect loop detected for {next_target.url}")
-                current_headers = _rebuild_redirect_headers(
-                    current_headers,
-                    from_target=current_target,
-                    to_target=next_target,
-                    policy=self._policy,
-                )
-                current_target = next_target
-                visited_urls.append(current_target.url)
-                visited_set.add(current_target.url)
-                hops += 1
-                continue
 
-            ts_ms = self._clock_ms()
-            content_type = response.get_header("Content-Type") or ""
-            receipt = self._receipt_log.record(
-                agent_id=agent_id,
-                url=initial_target.url,
-                final_url=current_target.url,
-                resolved_ip=pinned_ip,
-                status_code=response.status_code,
-                ts_ms=ts_ms,
-                content_type=content_type,
-                body=response.body,
-            )
-            stored_text = self._receipt_log.get_text(receipt.receipt_id) or ""
-            return FetchResult(
-                receipt=receipt,
-                body=response.body,
-                text=stored_text,
-                headers=response.headers,
-                redirect_chain=tuple(visited_urls),
-                attempted_ips=tuple(all_attempted_ips),
-            )
+                if response.status_code in REDIRECT_STATUS_CODES and self._policy.follow_redirects:
+                    if hops >= self._policy.max_redirects:
+                        raise EgressPolicyViolation(
+                            f"redirect limit exceeded (max_redirects={self._policy.max_redirects})"
+                        )
+                    location = response.get_header("Location")
+                    if location is None or not location.strip():
+                        raise EgressPolicyViolation("redirect response missing Location header")
+                    try:
+                        next_url = urljoin(current_target.url, location.strip())
+                    except ValueError as exc:
+                        raise EgressPolicyViolation(
+                            f"malformed redirect Location URL: {exc}"
+                        ) from exc
+                    next_target = validate_url(next_url, self._policy)
+                    if next_target.url in visited_set:
+                        raise EgressPolicyViolation(f"redirect loop detected for {next_target.url}")
+                    current_headers = _rebuild_redirect_headers(
+                        current_headers,
+                        from_target=current_target,
+                        to_target=next_target,
+                        policy=self._policy,
+                    )
+                    current_target = next_target
+                    visited_urls.append(current_target.url)
+                    visited_set.add(current_target.url)
+                    hops += 1
+                    continue
+
+                # Re-verify tracker validity under the active lease before publishing a receipt.
+                self._assert_tracker_valid_for_receipt()
+                ts_ms = self._clock_ms()
+                content_type = response.get_header("Content-Type") or ""
+                receipt = self._receipt_log.record(
+                    agent_id=agent_id,
+                    url=initial_target.url,
+                    final_url=current_target.url,
+                    resolved_ip=pinned_ip,
+                    status_code=response.status_code,
+                    ts_ms=ts_ms,
+                    content_type=content_type,
+                    body=response.body,
+                )
+                stored_text = self._receipt_log.get_text(receipt.receipt_id) or ""
+                return FetchResult(
+                    receipt=receipt,
+                    body=response.body,
+                    text=stored_text,
+                    headers=response.headers,
+                    redirect_chain=tuple(visited_urls),
+                    attempted_ips=tuple(all_attempted_ips),
+                )
+        finally:
+            self._release_fetch_lease()
