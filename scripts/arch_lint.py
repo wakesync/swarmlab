@@ -18,6 +18,7 @@ FORBIDDEN_IMPORTS = {
         "swarmlab.adapters",
         "swarmlab.cluster",
         "swarmlab.dashboard",
+        "swarmlab.telemetry",
         "swarmlab.cli",
         "subprocess",
         "urllib",
@@ -52,7 +53,23 @@ FORBIDDEN_IMPORTS = {
         "multiprocessing",
         "asyncio.subprocess",
     ),
+    # Telemetry is a domain-agnostic firehose: contracts plus stdlib only. It never
+    # executes work; network I/O is confined to r2_publisher.py (see below).
+    "telemetry": (
+        "swarmlab.sandbox",
+        "swarmlab.harness",
+        "swarmlab.adapters",
+        "swarmlab.dashboard",
+        "swarmlab.cli",
+        "subprocess",
+        "multiprocessing",
+        "asyncio.subprocess",
+    ),
 }
+
+# Network modules allowed only in specific files of a layer.
+NETWORK_MODULES = ("urllib", "http", "socket", "ssl", "httpx", "requests")
+NETWORK_ALLOWED_FILES = {"telemetry": frozenset({"r2_publisher.py"})}
 
 FORBIDDEN_CONTRACT_CALLS = {"__import__", "importlib.import_module", "os.system", "os.popen"}
 SKIP_DIRS = {".git", ".venv", ".build", ".runs", "__pycache__", ".pytest_cache", ".ruff_cache"}
@@ -109,6 +126,8 @@ def check_layer_imports(root: Path) -> list[str]:
         parts = path.relative_to(src).parts
         layer = parts[1] if len(parts) > 2 else path.stem
         forbidden = FORBIDDEN_IMPORTS.get(layer, ())
+        if layer in NETWORK_ALLOWED_FILES and path.name not in NETWORK_ALLOWED_FILES[layer]:
+            forbidden = (*forbidden, *NETWORK_MODULES)
         try:
             tree = ast.parse(path.read_bytes(), filename=str(relative))
         except SyntaxError as exc:

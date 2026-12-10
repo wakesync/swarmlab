@@ -1,0 +1,285 @@
+"""Frozen SwarmEvent v1 telemetry contracts.
+
+Every event carries ``event_sha256``: the canonical SHA-256
+(:func:`swarmlab.contracts.hashing.canonical_sha256`) of the event with the
+``event_sha256`` field itself excluded. Construction validates the digest, so
+an event whose payload or envelope was edited after hashing cannot be built.
+Use :func:`build_event` to mint a new event with a correct digest.
+
+Bundle manifests carry ``manifest_sha256`` computed the same way over the
+manifest minus its own digest field.
+
+This module is pure: no subprocesses, no network I/O, no filesystem access.
+"""
+
+from __future__ import annotations
+
+from enum import StrEnum
+from typing import Any, Literal, Self
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from swarmlab.contracts.hashing import canonical_sha256
+
+__all__ = [
+    "BOARD_TAIL_LIMIT",
+    "CHUNK_PATH_PATTERN",
+    "KEYFRAME_PATH_PATTERN",
+    "RUN_ID_PATTERN",
+    "SCHEMA_VERSION",
+    "ChunkRef",
+    "DetailLevel",
+    "EventKind",
+    "KeyframeRef",
+    "KeyframeSnapshot",
+    "RunManifest",
+    "SourceRuntime",
+    "SwarmEvent",
+    "build_event",
+    "compute_event_sha256",
+    "compute_manifest_sha256",
+]
+
+SCHEMA_VERSION = 1
+# Run identifiers become object-store path segments, so they are restricted to a
+# conservative path-safe alphabet with no separators or dot-only names.
+RUN_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+CHUNK_PATH_PATTERN = r"^chunks/[0-9]{6}\.ndjson\.gz$"
+KEYFRAME_PATH_PATTERN = r"^keyframes/[0-9]{6}\.json\.gz$"
+BOARD_TAIL_LIMIT = 32
+
+_SHA256_PATTERN = r"^[0-9a-f]{64}$"
+
+
+class DetailLevel(StrEnum):
+    """How much payload detail a public export retains."""
+
+    FULL = "full"
+    SUMMARY_ONLY = "summary_only"
+
+
+class SourceRuntime(StrEnum):
+    """Runtime that produced the telemetry stream."""
+
+    SWARMLAB_FIRECRACKER = "swarmlab_firecracker"
+    OPENSWARM_NATIVE = "openswarm_native"
+    SYNTHETIC = "synthetic"
+
+
+class EventKind(StrEnum):
+    """Domain-agnostic SwarmEvent kinds.
+
+    ``arena.signal`` carries world-defined observations (actions, refusals,
+    scores, frames, message metadata) imported from OpenSwarm worlds per the
+    interop mapping; it never grants SwarmLab oracle credit.
+    """
+
+    RUN_LIFECYCLE = "run.lifecycle"
+    VM_LIFECYCLE = "vm.lifecycle"
+    LLM_TURN = "llm.turn"
+    TOOL_EXEC = "tool.exec"
+    BOARD_POST = "board.post"
+    ORACLE_VERDICT = "oracle.verdict"
+    FRONTIER_UPDATE = "frontier.update"
+    METRIC_SAMPLE = "metric.sample"
+    ARENA_SIGNAL = "arena.signal"
+
+
+_FROZEN = ConfigDict(frozen=True, extra="forbid")
+
+
+def compute_event_sha256(event_fields: dict[str, Any]) -> str:
+    """Canonical SHA-256 of an event mapping with ``event_sha256`` excluded."""
+    preimage = {key: value for key, value in event_fields.items() if key != "event_sha256"}
+    return canonical_sha256(preimage)
+
+
+def compute_manifest_sha256(manifest_fields: dict[str, Any]) -> str:
+    """Canonical SHA-256 of a manifest mapping with ``manifest_sha256`` excluded."""
+    preimage = {key: value for key, value in manifest_fields.items() if key != "manifest_sha256"}
+    return canonical_sha256(preimage)
+
+
+class SwarmEvent(BaseModel):
+    """One telemetry event in a run's append-only stream (schema v1).
+
+    Identity fields are nullable: run-scoped events and imported rows whose
+    source does not pin an identity leave them ``None`` rather than inventing one.
+    """
+
+    model_config = _FROZEN
+
+    schema_version: Literal[1] = 1
+    run_id: str = Field(pattern=RUN_ID_PATTERN)
+    seq: int = Field(ge=1)
+    tick: int = Field(ge=0)
+    ts_ms: int = Field(ge=0)
+    node_id: str | None = None
+    vm_id: str | None = None
+    agent_id: str | None = None
+    cohort: str | None = None
+    model_id: str | None = None
+    kind: EventKind
+    payload: dict[str, Any] = Field(default_factory=dict[str, Any])
+    event_sha256: str = Field(pattern=_SHA256_PATTERN)
+
+    @model_validator(mode="after")
+    def _check_digest(self) -> Self:
+        expected = compute_event_sha256(self.model_dump(mode="json"))
+        if self.event_sha256 != expected:
+            raise ValueError("event_sha256 does not match the canonical event digest")
+        return self
+
+    def unsigned_fields(self) -> dict[str, Any]:
+        """Return the event as a JSON-mode mapping without ``event_sha256``."""
+        return self.model_dump(mode="json", exclude={"event_sha256"})
+
+
+def build_event(
+    *,
+    run_id: str,
+    seq: int,
+    tick: int,
+    ts_ms: int,
+    kind: EventKind | str,
+    payload: dict[str, Any] | None = None,
+    node_id: str | None = None,
+    vm_id: str | None = None,
+    agent_id: str | None = None,
+    cohort: str | None = None,
+    model_id: str | None = None,
+) -> SwarmEvent:
+    """Build a :class:`SwarmEvent` with a deterministic ``event_sha256``."""
+    fields: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "run_id": run_id,
+        "seq": seq,
+        "tick": tick,
+        "ts_ms": ts_ms,
+        "node_id": node_id,
+        "vm_id": vm_id,
+        "agent_id": agent_id,
+        "cohort": cohort,
+        "model_id": model_id,
+        "kind": EventKind(kind),
+        "payload": dict(payload) if payload is not None else {},
+    }
+    fields["event_sha256"] = compute_event_sha256(fields)
+    return SwarmEvent.model_validate(fields)
+
+
+class ChunkRef(BaseModel):
+    """Content-addressed reference to one gzip NDJSON event chunk."""
+
+    model_config = _FROZEN
+
+    index: int = Field(ge=1)
+    path: str = Field(pattern=CHUNK_PATH_PATTERN)
+    first_seq: int = Field(ge=1)
+    last_seq: int = Field(ge=1)
+    first_tick: int = Field(ge=0)
+    last_tick: int = Field(ge=0)
+    event_count: int = Field(ge=1)
+    sha256: str = Field(pattern=_SHA256_PATTERN)
+    bytes: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def _check_range(self) -> Self:
+        if self.last_seq < self.first_seq:
+            raise ValueError("chunk last_seq precedes first_seq")
+        if self.event_count > self.last_seq - self.first_seq + 1:
+            raise ValueError("chunk event_count exceeds its seq range")
+        return self
+
+
+class KeyframeRef(BaseModel):
+    """Content-addressed reference to one gzip JSON keyframe snapshot."""
+
+    model_config = _FROZEN
+
+    index: int = Field(ge=1)
+    path: str = Field(pattern=KEYFRAME_PATH_PATTERN)
+    tick: int = Field(ge=0)
+    seq: int = Field(ge=1)
+    sha256: str = Field(pattern=_SHA256_PATTERN)
+    bytes: int = Field(ge=1)
+
+
+class KeyframeSnapshot(BaseModel):
+    """Full folded DVR state as of ``(tick, seq)`` so playback can seek without replaying."""
+
+    model_config = _FROZEN
+
+    schema_version: Literal[1] = 1
+    run_id: str = Field(pattern=RUN_ID_PATTERN)
+    index: int = Field(ge=1)
+    tick: int = Field(ge=0)
+    seq: int = Field(ge=1)
+    vms: dict[str, dict[str, Any]] = Field(default_factory=dict[str, dict[str, Any]])
+    cohorts: dict[str, dict[str, Any]] = Field(default_factory=dict[str, dict[str, Any]])
+    frontier: dict[str, dict[str, Any]] = Field(default_factory=dict[str, dict[str, Any]])
+    board_tail: tuple[dict[str, Any], ...] = Field(default=(), max_length=BOARD_TAIL_LIMIT)
+    run_state: dict[str, Any] = Field(default_factory=dict[str, Any])
+
+
+class RunManifest(BaseModel):
+    """Bundle manifest, written and uploaded LAST, binding every chunk and keyframe digest."""
+
+    model_config = _FROZEN
+
+    schema_version: Literal[1] = 1
+    run_id: str = Field(pattern=RUN_ID_PATTERN)
+    codec: Literal["gzip"] = "gzip"
+    detail_level: DetailLevel
+    source_runtime: SourceRuntime
+    event_count: int = Field(ge=0)
+    chunks: tuple[ChunkRef, ...] = ()
+    keyframes: tuple[KeyframeRef, ...] = ()
+    scrubbed: Literal[True] = True
+    openswarm_attestation_note: str | None = None
+    manifest_sha256: str = Field(pattern=_SHA256_PATTERN)
+
+    @model_validator(mode="after")
+    def _check_consistency(self) -> Self:
+        if self.manifest_sha256 != compute_manifest_sha256(self.model_dump(mode="json")):
+            raise ValueError("manifest_sha256 does not match the canonical manifest digest")
+        if sum(chunk.event_count for chunk in self.chunks) != self.event_count:
+            raise ValueError("manifest event_count does not equal the sum of chunk counts")
+        for expected, chunk in enumerate(self.chunks, 1):
+            if chunk.index != expected:
+                raise ValueError("chunk indexes must be contiguous from 1")
+        for expected, keyframe in enumerate(self.keyframes, 1):
+            if keyframe.index != expected:
+                raise ValueError("keyframe indexes must be contiguous from 1")
+        for previous, current in zip(self.chunks, self.chunks[1:], strict=False):
+            if current.first_seq <= previous.last_seq:
+                raise ValueError("chunk seq ranges must be strictly increasing")
+        return self
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        run_id: str,
+        detail_level: DetailLevel,
+        source_runtime: SourceRuntime,
+        event_count: int,
+        chunks: tuple[ChunkRef, ...] = (),
+        keyframes: tuple[KeyframeRef, ...] = (),
+        openswarm_attestation_note: str | None = None,
+    ) -> RunManifest:
+        """Construct a manifest, computing ``manifest_sha256`` deterministically."""
+        fields: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "run_id": run_id,
+            "codec": "gzip",
+            "detail_level": DetailLevel(detail_level).value,
+            "source_runtime": SourceRuntime(source_runtime).value,
+            "event_count": event_count,
+            "chunks": [chunk.model_dump(mode="json") for chunk in chunks],
+            "keyframes": [keyframe.model_dump(mode="json") for keyframe in keyframes],
+            "scrubbed": True,
+            "openswarm_attestation_note": openswarm_attestation_note,
+        }
+        fields["manifest_sha256"] = compute_manifest_sha256(fields)
+        return cls.model_validate(fields)

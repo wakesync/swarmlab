@@ -1,0 +1,433 @@
+"""Import a ``dmarzzz/OpenSwarm`` public run export as SwarmEvent v1 telemetry.
+
+Input is a development run directory (``manifest.json``, ``events.jsonl``,
+optional ``inputs.jsonl``, ``final.json``, ``replay.json``, ``spend.jsonl``).
+The mapping follows the SwarmLab OpenSwarm interop spec, section 5:
+
+- ``manifest.json`` must declare ``recordFormat {"name": "openswarm-run",
+  "version": 1}`` and bind ``events.jsonl`` (and every other consumed file it
+  lists) by SHA-256. Mismatches fail closed before any transformation.
+- ``task.post`` ``open`` -> ``run.lifecycle`` ``started``. ``close`` is a world
+  observation (``arena.signal``), never success. ``run.lifecycle`` ``finished``
+  is emitted only from a terminal ``final.json``, carrying the replay status
+  from ``replay.json`` verbatim; no oracle result is invented.
+- ``task.post`` ``msg`` -> ``arena.signal`` message metadata only (no text):
+  a standalone import has no coordinator-authenticated board roster.
+- other ``task.post``, ``task.refused``, ``task.frame``, ``task.frame.dropped``,
+  ``score`` -> ``arena.signal`` with scalar numeric/boolean data only. Scores
+  never become ``oracle.verdict``.
+- ``spend.jsonl`` settled rows -> ``llm.turn`` with token/latency metadata.
+  Start rows are not completed turns. No USD, refusal, or stop reason is invented.
+- Unknown kinds, malformed rows, and overlong rows are skipped and counted.
+
+``seq`` is allocated by SwarmLab, never copied from upstream ``seq`` or ``n``;
+upstream numbers are preserved under ``payload["source"]``. ``tick`` is game
+milliseconds. ``ts_ms`` is ``open.t + event.t`` when ``inputs.jsonl`` carries the
+open clock; otherwise it is game milliseconds and ``source.clock`` says so.
+
+Public exports drive DVR playback only. They are not OpenSwarm Witness replay
+evidence, and every bundle produced here says so in ``openswarm_attestation_note``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections import Counter
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, cast
+
+from swarmlab.telemetry.flusher import flush_bundle
+from swarmlab.telemetry.schema import DetailLevel, EventKind, RunManifest, SourceRuntime
+from swarmlab.telemetry.store import TelemetryStore
+
+__all__ = [
+    "MAX_ROW_BYTES",
+    "OPENSWARM_ATTESTATION_NOTE",
+    "OpenSwarmImportError",
+    "OpenSwarmImportReport",
+    "import_openswarm_bundle",
+    "import_openswarm_export",
+]
+
+OPENSWARM_ATTESTATION_NOTE = (
+    "Imported from an OpenSwarm public run export for DVR playback only. Public "
+    "exports are not OpenSwarm Witness replay evidence and do not substitute for "
+    "Witness verification; no SwarmLab oracle credit is derived from them."
+)
+MAX_ROW_BYTES = 1 << 20
+_RECORD_FORMAT = {"name": "openswarm-run", "version": 1}
+_ARENA_KINDS = frozenset({"task.post", "task.refused", "task.frame", "task.frame.dropped", "score"})
+_WORLD_ACTORS = frozenset({"", "world", "engine", "system", "host"})
+_SPEND_START_STATUSES = frozenset({"start", "started", "pending", "begin"})
+_CONSUMED_FILES = ("events.jsonl", "inputs.jsonl", "spend.jsonl", "final.json", "replay.json")
+
+
+class OpenSwarmImportError(ValueError):
+    """Raised when an export is not a sealed, supported OpenSwarm run record."""
+
+
+@dataclass
+class OpenSwarmImportReport:
+    """Counts of imported, mapped, and skipped source rows."""
+
+    run_id: str
+    imported: int = 0
+    by_kind: Counter[str] = field(default_factory=Counter[str])
+    skipped: Counter[str] = field(default_factory=Counter[str])
+    clock: str = "game_ms"
+    finished: bool = False
+
+    def to_json(self) -> dict[str, Any]:
+        """JSON-ready summary."""
+        return {
+            "run_id": self.run_id,
+            "imported": self.imported,
+            "by_kind": dict(sorted(self.by_kind.items())),
+            "skipped": dict(sorted(self.skipped.items())),
+            "clock": self.clock,
+            "finished": self.finished,
+            "openswarm_attestation_note": OPENSWARM_ATTESTATION_NOTE,
+        }
+
+
+@dataclass(frozen=True)
+class _Draft:
+    kind: EventKind
+    tick: int
+    ts_ms: int
+    payload: dict[str, Any]
+    agent_id: str | None = None
+    model_id: str | None = None
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _manifest_digests(manifest: Mapping[str, Any]) -> dict[str, str]:
+    raw: object = manifest.get("files")
+    out: dict[str, str] = {}
+    entries: list[tuple[str, object]] = []
+    if isinstance(raw, Mapping):
+        entries = [(str(k), v) for k, v in cast("Mapping[object, object]", raw).items()]
+    elif isinstance(raw, list):
+        for item in cast("list[object]", raw):
+            if isinstance(item, Mapping):
+                entry = cast("Mapping[str, object]", item)
+                entries.append((str(entry.get("path", "")), entry))
+    for name, value in entries:
+        digest: object = value
+        if isinstance(value, Mapping):
+            digest = cast("Mapping[str, object]", value).get("sha256")
+        if isinstance(digest, str):
+            out[name] = digest.removeprefix("sha256:").lower()
+    return out
+
+
+def _load_manifest(export_dir: Path) -> set[str]:
+    path = export_dir / "manifest.json"
+    if path.is_symlink() or not path.is_file():
+        raise OpenSwarmImportError("export is missing manifest.json")
+    try:
+        manifest: object = json.loads(path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise OpenSwarmImportError("manifest.json is not valid JSON") from exc
+    if not isinstance(manifest, dict):
+        raise OpenSwarmImportError("manifest.json must be a JSON object")
+    data = cast("dict[str, Any]", manifest)
+    if data.get("recordFormat") != _RECORD_FORMAT:
+        raise OpenSwarmImportError("manifest.json does not declare recordFormat openswarm-run v1")
+    digests = _manifest_digests(data)
+    if "events.jsonl" not in digests:
+        raise OpenSwarmImportError("manifest.json does not bind events.jsonl by SHA-256")
+    sealed: set[str] = set()
+    for name in _CONSUMED_FILES:
+        candidate = export_dir / name
+        if candidate.is_symlink():
+            raise OpenSwarmImportError(f"{name} must not be a symlink")
+        if name not in digests:
+            continue
+        if not candidate.is_file():
+            raise OpenSwarmImportError(f"{name} is sealed in the manifest but missing")
+        if _sha256_file(candidate) != digests[name]:
+            raise OpenSwarmImportError(f"{name} does not match its manifest SHA-256")
+        sealed.add(name)
+    # Optional files that are present but not sealed are ignored rather than trusted.
+    return sealed
+
+
+def _iter_rows(
+    path: Path, report: OpenSwarmImportReport, label: str
+) -> Iterator[tuple[int, dict[str, Any], str]]:
+    if not path.is_file():
+        return
+    with path.open("rb") as handle:
+        for index, raw in enumerate(handle):
+            if len(raw) > MAX_ROW_BYTES:
+                report.skipped[f"{label}:overlong"] += 1
+                continue
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                row: object = json.loads(line)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                report.skipped[f"{label}:malformed"] += 1
+                continue
+            if not isinstance(row, dict):
+                report.skipped[f"{label}:malformed"] += 1
+                continue
+            yield index, cast("dict[str, Any]", row), hashlib.sha256(line).hexdigest()
+
+
+def _int_field(row: Mapping[str, Any], name: str) -> int | None:
+    value: object = row.get(name)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _str_field(row: Mapping[str, Any], name: str) -> str | None:
+    value: object = row.get(name)
+    return value if isinstance(value, str) and value else None
+
+
+def _scalar_data(data: object) -> dict[str, Any]:
+    """Allowlist: numeric and boolean scalars only (no world-defined free text)."""
+    if not isinstance(data, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    for key, value in cast("Mapping[object, object]", data).items():
+        if isinstance(key, str) and isinstance(value, bool | int | float):
+            out[key] = value
+    return out
+
+
+def _open_clock(export_dir: Path, report: OpenSwarmImportReport, sealed: set[str]) -> int | None:
+    if "inputs.jsonl" not in sealed:
+        return None
+    for _, row, _ in _iter_rows(export_dir / "inputs.jsonl", report, "inputs"):
+        if row.get("k") == "open":
+            t = _int_field(row, "t")
+            if t is not None and t >= 0:
+                return t
+    return None
+
+
+def _source(path: str, index: int, row_sha: str, **extra: Any) -> dict[str, Any]:
+    return {"path": path, "row": index, "row_sha256": row_sha, **extra}
+
+
+def _agent(actor: str | None) -> str | None:
+    if actor is None or actor.lower() in _WORLD_ACTORS:
+        return None
+    return actor
+
+
+def _map_event(
+    index: int, row: dict[str, Any], row_sha: str, open_t: int | None, clock: str
+) -> tuple[_Draft | None, str | None]:
+    kind = _str_field(row, "kind")
+    t = _int_field(row, "t")
+    if kind is None or t is None or t < 0:
+        return None, "events:malformed"
+    if kind not in _ARENA_KINDS:
+        return None, f"events:unknown_kind:{kind[:64]}"
+    data: object = row.get("data")
+    data_map: Mapping[str, Any] = (
+        cast("Mapping[str, Any]", data) if isinstance(data, Mapping) else {}
+    )
+    data_type: object = data_map.get("type")
+    source = _source(
+        "events.jsonl",
+        index,
+        row_sha,
+        n=_int_field(row, "n"),
+        seq=_int_field(row, "seq"),
+        t=t,
+        kind=kind,
+        clock=clock,
+    )
+    actor = _str_field(row, "actor")
+    ts_ms = t + open_t if open_t is not None else t
+    if kind == "task.post" and data_type == "open":
+        return _Draft(
+            EventKind.RUN_LIFECYCLE, t, ts_ms, {"phase": "started", "source": source}
+        ), None
+    payload: dict[str, Any] = {"signal": kind, "source": source}
+    if kind == "task.post":
+        payload["signal"] = "task.post." + (data_type if isinstance(data_type, str) else "world")
+        if data_type == "msg":
+            chars: object = data_map.get("chars")
+            text: object = data_map.get("text")
+            payload["message"] = {
+                "chars": chars
+                if isinstance(chars, int) and not isinstance(chars, bool)
+                else (len(text) if isinstance(text, str) else None),
+                "has_recipient": data_map.get("to") is not None,
+            }
+        else:
+            payload["data"] = _scalar_data(data_map)
+    else:
+        payload["data"] = _scalar_data(data_map)
+    return _Draft(EventKind.ARENA_SIGNAL, t, ts_ms, payload, agent_id=_agent(actor)), None
+
+
+def _map_spend(
+    index: int, row: dict[str, Any], row_sha: str, open_t: int | None, clock: str
+) -> tuple[_Draft | None, str | None]:
+    status = _str_field(row, "status")
+    if status is not None and status.lower() in _SPEND_START_STATUSES:
+        return None, "spend:start_row"
+    at_ms = _int_field(row, "at_ms")
+    if at_ms is None:
+        at_ms = _int_field(row, "t")
+    if at_ms is None or at_ms < 0:
+        return None, "spend:malformed"
+    payload: dict[str, Any] = {}
+    for src, dst in (
+        ("input_tokens", "prompt_tokens"),
+        ("output_tokens", "completion_tokens"),
+        ("cached_tokens", "cached_tokens"),
+        ("ms", "latency_ms"),
+    ):
+        value = _int_field(row, src)
+        if value is not None:
+            payload[dst] = value
+    provenance = {
+        name: row[name]
+        for name in ("request", "call", "ns", "basis", "status", "route")
+        if isinstance(row.get(name), str | int) and not isinstance(row.get(name), bool)
+    }
+    payload["source"] = _source("spend.jsonl", index, row_sha, clock=clock, **provenance)
+    ts_ms = at_ms + open_t if open_t is not None else at_ms
+    return (
+        _Draft(
+            EventKind.LLM_TURN,
+            at_ms,
+            ts_ms,
+            payload,
+            agent_id=_agent(_str_field(row, "agent")),
+            model_id=_str_field(row, "model"),
+        ),
+        None,
+    )
+
+
+def _load_json_object(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        value: object = json.loads(path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise OpenSwarmImportError(f"{path.name} is not valid JSON") from exc
+    return cast("dict[str, Any]", value) if isinstance(value, dict) else None
+
+
+def _drafts(export_dir: Path, report: OpenSwarmImportReport) -> list[_Draft]:
+    sealed = _load_manifest(export_dir)
+    open_t = _open_clock(export_dir, report, sealed)
+    clock = "absolute_ms" if open_t is not None else "game_ms"
+    report.clock = clock
+    drafts: list[_Draft] = []
+    for index, row, row_sha in _iter_rows(export_dir / "events.jsonl", report, "events"):
+        draft, skip = _map_event(index, row, row_sha, open_t, clock)
+        if draft is None:
+            report.skipped[skip or "events:unmapped"] += 1
+        else:
+            drafts.append(draft)
+    spend_rows = (
+        _iter_rows(export_dir / "spend.jsonl", report, "spend")
+        if "spend.jsonl" in sealed
+        else iter(())
+    )
+    for index, row, row_sha in spend_rows:
+        draft, skip = _map_spend(index, row, row_sha, open_t, clock)
+        if draft is None:
+            report.skipped[skip or "spend:unmapped"] += 1
+        else:
+            drafts.append(draft)
+    # Stable merge by game time: source order is preserved within each stream.
+    drafts.sort(key=lambda item: item.tick)
+
+    final = _load_json_object(export_dir / "final.json") if "final.json" in sealed else None
+    if final is not None:
+        replay = _load_json_object(export_dir / "replay.json") if "replay.json" in sealed else None
+        last_tick = drafts[-1].tick if drafts else 0
+        last_ts = drafts[-1].ts_ms if drafts else 0
+        replay_status: dict[str, Any] = {}
+        if replay is not None:
+            for key in ("match", "events", "inputs"):
+                value: object = replay.get(key)
+                if isinstance(value, bool | int):
+                    replay_status[key] = value
+        drafts.append(
+            _Draft(
+                EventKind.RUN_LIFECYCLE,
+                last_tick,
+                last_ts,
+                {
+                    "phase": "finished",
+                    "replay": replay_status,
+                    "replay_present": replay is not None,
+                    "source": {"path": "final.json", "clock": clock},
+                },
+            )
+        )
+        report.finished = True
+    return drafts
+
+
+def import_openswarm_export(
+    export_dir: Path | str, store: TelemetryStore, run_id: str
+) -> OpenSwarmImportReport:
+    """Map a sealed OpenSwarm export into ``store`` under ``run_id``.
+
+    SwarmLab allocates ``seq``; importing into a run that already has events is
+    refused so source rows are never interleaved or duplicated.
+    """
+    root = Path(export_dir)
+    if store.latest_seq(run_id) != 0:
+        raise OpenSwarmImportError(f"run {run_id} already has events; refusing to re-import")
+    report = OpenSwarmImportReport(run_id=run_id)
+    for draft in _drafts(root, report):
+        store.append(
+            run_id,
+            kind=draft.kind,
+            tick=draft.tick,
+            ts_ms=draft.ts_ms,
+            payload=draft.payload,
+            agent_id=draft.agent_id,
+            model_id=draft.model_id,
+        )
+        report.imported += 1
+        report.by_kind[draft.kind.value] += 1
+    return report
+
+
+def import_openswarm_bundle(
+    export_dir: Path | str,
+    run_id: str,
+    out_dir: Path | str,
+    *,
+    detail_level: DetailLevel | str = DetailLevel.SUMMARY_ONLY,
+    max_events_per_chunk: int = 5000,
+    extra_secrets: Sequence[str] = (),
+) -> tuple[RunManifest, OpenSwarmImportReport]:
+    """Import an export straight into a scrubbed DVR bundle under ``out_dir``."""
+    with TelemetryStore(":memory:") as store:
+        report = import_openswarm_export(export_dir, store, run_id)
+        manifest = flush_bundle(
+            store.iter_events(run_id),
+            out_dir,
+            run_id,
+            detail_level=detail_level,
+            source_runtime=SourceRuntime.OPENSWARM_NATIVE,
+            max_events_per_chunk=max_events_per_chunk,
+            extra_secrets=extra_secrets,
+            openswarm_attestation_note=OPENSWARM_ATTESTATION_NOTE,
+        )
+    return manifest, report
