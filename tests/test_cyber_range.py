@@ -264,6 +264,44 @@ class TestNftables:
         with pytest.raises(NftablesValidationError, match="undeclared target IP"):
             validate_nftables_ruleset(leaked, topo)
 
+    def test_drop_policy_is_scoped_to_range_bridge(self) -> None:
+        topo = build_default_5tier_topology("run_nft_08", slot=10)
+        lines = [line.strip() for line in render_nftables_ruleset(topo).splitlines()]
+        # The rule right after each policy header returns non-range traffic to the host.
+        expected = {
+            "input": 'iifname != "br-range-10" accept',
+            "forward": 'iifname != "br-range-10" oifname != "br-range-10" accept',
+            "output": 'oifname != "br-range-10" accept',
+        }
+        for chain_name, scope_rule in expected.items():
+            header = f"type filter hook {chain_name} priority 0; policy drop;"
+            assert lines[lines.index(header) + 1] == scope_rule
+
+    def test_missing_bridge_scope_rule_fails_closed(self) -> None:
+        topo = build_default_5tier_topology("run_nft_09", slot=10)
+        ruleset = render_nftables_ruleset(topo)
+        tampered = ruleset.replace('        iifname != "br-range-10" accept\n', "")
+        assert tampered != ruleset
+        with pytest.raises(NftablesValidationError, match="bridge scope rule"):
+            validate_nftables_ruleset(tampered, topo)
+
+    def test_non_canonical_ruleset_fails_closed(self) -> None:
+        topo = build_default_5tier_topology("run_nft_10", slot=10)
+        ruleset = render_nftables_ruleset(topo)
+        # Rescoping a required drop to another interface keeps every required
+        # substring present, so only the canonical comparison can catch it.
+        tampered = ruleset.replace(
+            'iifname "br-range-10" ip daddr 10.77.0.0/24 drop',
+            'iifname "br-other" ip daddr 10.77.0.0/24 drop',
+        )
+        assert tampered != ruleset
+        with pytest.raises(NftablesValidationError, match="canonical"):
+            validate_nftables_ruleset(tampered, topo)
+
+        other_slot = build_default_5tier_topology("run_nft_10", slot=11)
+        with pytest.raises(NftablesValidationError):
+            validate_nftables_ruleset(ruleset, other_slot)
+
     def test_negated_match_in_accept_rule_fails_closed(self) -> None:
         topo = build_default_5tier_topology("run_nft_07", slot=10)
         ruleset = render_nftables_ruleset(topo)

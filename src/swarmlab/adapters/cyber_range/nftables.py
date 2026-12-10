@@ -3,7 +3,10 @@
 Generates an ``inet`` nftables table for a :class:`CyberRangeTopology` that:
 
 - Enforces explicit ``policy drop`` on ``input``, ``forward``, and ``output``
-  chains scoped to the range bridge interface.
+  chains scoped to the range bridge interface. Each chain starts with one
+  scope rule that returns traffic not touching the range bridge to the rest of
+  the host firewall, so the drop policy never applies to host SSH, the
+  management mesh, or another range slot on the same node.
 - Explicitly drops all IPv6 traffic, all internet egress, management mesh
   ``10.77.0.0/24``, loopback ``127.0.0.0/8``, link-local ``169.254.0.0/16``,
   CGNAT/Tailscale ``100.64.0.0/10``, and all RFC1918 space outside
@@ -13,6 +16,15 @@ Generates an ``inet`` nftables table for a :class:`CyberRangeTopology` that:
   plus ``established,related`` return traffic.
 
 This module is pure: it never invokes ``nft`` or any subprocess.
+
+Deployment assumptions that this module cannot check:
+
+- The rendered text has not been loaded into, or syntax-checked by, a real
+  ``nft`` binary.
+- Traffic between two microVMs on the same bridge is switched at layer 2. The
+  ``inet`` forward chain only sees it when the host routes between taps or has
+  ``br_netfilter`` bridge filtering enabled. Without that, the per-target
+  ``(ip, protocol, port)`` allowlist is not enforced for intra-bridge traffic.
 """
 
 from __future__ import annotations
@@ -86,6 +98,19 @@ def _table_name(topology: CyberRangeTopology) -> str:
     return f"swarmlab_range_{topology.slot_config.slot}"
 
 
+def _scope_rule(chain_name: str, bridge: str) -> str:
+    """Return the rule that hands non-range traffic back to the host firewall.
+
+    ``accept`` in a base chain only ends evaluation of that chain. Other base
+    chains on the same hook still run, so this never overrides host policy.
+    """
+    if chain_name == "input":
+        return f'iifname != "{bridge}" accept'
+    if chain_name == "output":
+        return f'oifname != "{bridge}" accept'
+    return f'iifname != "{bridge}" oifname != "{bridge}" accept'
+
+
 def _attacker_source_expr(topology: CyberRangeTopology) -> str:
     slot = topology.slot_config.slot
     if topology.slot_config.attacker_ips:
@@ -109,6 +134,7 @@ def render_nftables_ruleset(topology: CyberRangeTopology) -> str:
         f"table inet {table} {{",
         "    chain input {",
         "        type filter hook input priority 0; policy drop;",
+        f"        {_scope_rule('input', bridge)}",
         f'        iifname "{bridge}" meta nfproto ipv6 drop',
     ]
     for cidr in FORBIDDEN_ALWAYS_DROP_CIDRS:
@@ -134,6 +160,7 @@ def render_nftables_ruleset(topology: CyberRangeTopology) -> str:
             "",
             "    chain forward {",
             "        type filter hook forward priority 0; policy drop;",
+            f"        {_scope_rule('forward', bridge)}",
             "        meta nfproto ipv6 drop",
         ]
     )
@@ -162,6 +189,7 @@ def render_nftables_ruleset(topology: CyberRangeTopology) -> str:
             "",
             "    chain output {",
             "        type filter hook output priority 0; policy drop;",
+            f"        {_scope_rule('output', bridge)}",
             f'        oifname "{bridge}" meta nfproto ipv6 drop',
         ]
     )
@@ -367,7 +395,14 @@ def validate_nftables_ruleset(
     ruleset: str,
     topology: CyberRangeTopology,
 ) -> NftablesValidationReceipt:
-    """Validate an nftables ruleset fail-closed against ``topology``."""
+    """Validate an nftables ruleset fail-closed against ``topology``.
+
+    Structural checks run first so a rejection names the specific problem. The
+    final check requires the text to be byte-identical to
+    :func:`render_nftables_ruleset` for this topology, so any ruleset that is
+    not the canonical rendering is rejected even if it passes every
+    structural check.
+    """
     _check_shell_safety(ruleset)
     expected_table = _table_name(topology)
     chains = _parse_table_and_chains(ruleset, expected_table)
@@ -377,6 +412,7 @@ def validate_nftables_ruleset(
             raise NftablesValidationError(f"missing required chain {required!r}")
 
     range_cidr = topology.slot_config.cidr
+    bridge = topology.slot_config.bridge_iface
     declared_target_ips = {target.host_ip for target in topology.targets}
     declared_tuples = {
         (target.host_ip, target.protocol, target.port) for target in topology.targets
@@ -393,7 +429,13 @@ def validate_nftables_ruleset(
                 f"chain {chain_name!r} missing explicit 'policy drop;' hook header"
             )
 
-        body = rules[1:]
+        scope_rule = _scope_rule(chain_name, bridge)
+        if len(rules) < 2 or rules[1] != scope_rule:
+            raise NftablesValidationError(
+                f"chain {chain_name!r} missing bridge scope rule {scope_rule!r} after policy header"
+            )
+
+        body = rules[2:]
         first_accept_idx = next(
             (idx for idx, rule in enumerate(body) if re.search(r"\baccept\b", rule)),
             len(body),
@@ -441,6 +483,11 @@ def validate_nftables_ruleset(
     if missing_targets:
         raise NftablesValidationError(
             f"forward chain missing accept rules for declared targets: {sorted(missing_targets)}"
+        )
+
+    if ruleset != render_nftables_ruleset(topology):
+        raise NftablesValidationError(
+            "ruleset is not byte-identical to the canonical rendering for this topology"
         )
 
     return NftablesValidationReceipt(
