@@ -6,11 +6,28 @@ Checks target microVM service availability strictly inside the declared
 probe an IP outside the declared range slot or an endpoint diverging from the
 declared topology fails closed with :class:`ProberScopeError`.
 
-Supports an injectable ``probe_fn`` for deterministic offline tests as well as
-a private stdlib raw-socket TCP/HTTP/1.1 prober that connects directly to the
-literal IPv4 address (no DNS, no environment proxies, no HTTP redirects, no
-TLS), enforces a single monotonic wall-clock deadline across connect + request
-+ header read, and never reads an unbounded or unused response body.
+Offline vs. live coordinator separation:
+
+- :class:`AvailabilityProber` is OFFLINE BY DEFAULT and refuses to open live
+  sockets unless explicitly constructed via the separate live coordinator API
+  :meth:`AvailabilityProber.for_live_coordinator`. Offline callers MUST pass
+  recorded probe samples (:meth:`AvailabilityProber.from_recorded_samples` or
+  :func:`build_recorded_probe_fn`) or an explicitly injected offline
+  ``probe_fn``.
+- :func:`probe_declared_target` and :meth:`AvailabilityProber.for_live_coordinator`
+  are the separate, explicitly invoked live coordinator probing APIs. They use
+  a private stdlib raw-socket TCP/HTTP/1.1 prober that connects directly to the
+  literal IPv4 address (no DNS, no environment proxies, no HTTP redirects, no
+  TLS), rejects unsupported live transports such as ``protocol="udp"`` before
+  dialing with :class:`UnsupportedProbeTransportError`, enforces a single
+  monotonic wall-clock deadline across connect + request + header read
+  (re-checking the deadline after connect and after the final header read),
+  and never reads an unbounded or unused response body.
+- IMPORTANT: Validating that a target IP lies inside ``10.88.<slot>.0/24`` is
+  a static address-space check ONLY, NOT an infrastructure ownership or OS
+  routing guarantee. Callers invoking live coordinator probing APIs are
+  responsible for verifying host ownership, network namespace isolation, and
+  kernel routing before dialing.
 
 Blue Team SLA compliance requires complete non-canary target coverage (exactly
 one sample per non-canary target per round) and compares exact unrounded
@@ -21,6 +38,7 @@ decimal threshold. Zero probes fail closed with ``sla_passed=False`` and
 
 from __future__ import annotations
 
+import functools
 import math
 import re
 import socket
@@ -28,6 +46,7 @@ import time
 from collections.abc import Callable, Sequence
 from decimal import Decimal
 from fractions import Fraction
+from typing import cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -48,6 +67,9 @@ __all__ = [
     "ProbeFn",
     "ProbeResult",
     "ProberScopeError",
+    "UnsupportedProbeTransportError",
+    "build_recorded_probe_fn",
+    "is_live_probe_callable",
     "probe_declared_target",
 ]
 
@@ -61,6 +83,10 @@ _HTTP_STATUS_LINE_RE = re.compile(rb"^HTTP/1\.[01] ([1-5][0-9]{2})(?: [^\r\n]*)?
 
 class ProberScopeError(ValueError):
     """Raised when a probe target or sample violates topology scope or SLA coverage."""
+
+
+class UnsupportedProbeTransportError(ProberScopeError):
+    """Raised when a live probe targets an unsupported service transport (e.g. UDP)."""
 
 
 class ProbeResult(BaseModel):
@@ -106,6 +132,31 @@ def _assert_finite_positive(value: float, name: str) -> float:
     return float(value)
 
 
+def _assert_strict_int(value: object, name: str, *, min_value: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < min_value:
+        if min_value == 0:
+            raise ValueError(f"{name} must be a non-negative integer")
+        raise ValueError(f"{name} must be an integer >= {min_value}")
+    return value
+
+
+def _assert_non_negative_int(value: object, name: str) -> int:
+    return _assert_strict_int(value, name, min_value=0)
+
+
+def _assert_supported_live_transport(target: TargetServiceSpec) -> None:
+    if target.protocol != "tcp":
+        raise UnsupportedProbeTransportError(
+            f"live probe does not support transport {target.protocol!r} for target "
+            f"{target.target_id!r} on port {target.port}; refusing to dial TCP"
+        )
+    if target.health_protocol not in ("http", "tcp"):
+        raise UnsupportedProbeTransportError(
+            f"live probe does not support health_protocol {target.health_protocol!r} "
+            f"for target {target.target_id!r}"
+        )
+
+
 def _remaining_timeout(deadline: float) -> float:
     remaining = deadline - time.monotonic()
     if remaining <= 0.0:
@@ -133,14 +184,27 @@ def _default_range_probe(
     """Private stdlib raw-socket TCP/HTTP/1.1 probe to a validated literal IPv4 target.
 
     Callers MUST validate topology scope and declared endpoint binding before
-    invoking this helper. Uses literal IPv4 sockets directly (never uses
-    environment proxies, never follows HTTP redirects, never uses TLS),
-    enforces a single monotonic wall-clock deadline across connect + request +
-    status-line/header read, and never reads an unbounded or unused body.
+    invoking this helper. Rejects non-TCP transports (such as UDP) before
+    dialing. Uses literal IPv4 sockets directly (never uses environment
+    proxies, never follows HTTP redirects, never uses TLS), enforces a single
+    monotonic wall-clock deadline across connect + request + status-line/header
+    read (re-checking after connect and after the final header read), and never
+    reads an unbounded or unused body.
+
+    A validated CIDR is a static address-space check only and is NOT an
+    infrastructure ownership or host routing guarantee.
     """
+    validated_round = _assert_non_negative_int(round_index, "round_index")
+    validated_ts_ms = _assert_non_negative_int(ts_ms, "ts_ms")
     bounded_timeout = _assert_finite_positive(timeout_s, "timeout_s")
-    if isinstance(max_header_bytes, bool) or max_header_bytes < 64:
-        raise ValueError("max_header_bytes must be an integer >= 64")
+    validated_max_header_bytes = _assert_strict_int(
+        max_header_bytes,
+        "max_header_bytes",
+        min_value=64,
+    )
+
+    validated_target = revalidate_target_spec(target)
+    _assert_supported_live_transport(validated_target)
 
     start = time.monotonic()
     deadline = start + bounded_timeout
@@ -148,24 +212,25 @@ def _default_range_probe(
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.settimeout(_remaining_timeout(deadline))
-            sock.connect((target.host_ip, target.port))
+            sock.connect((validated_target.host_ip, validated_target.port))
+            _remaining_timeout(deadline)
 
-            if target.health_protocol == "tcp":
+            if validated_target.health_protocol == "tcp":
                 elapsed_ms = round(max(0.0, (time.monotonic() - start) * 1000.0), 3)
                 return ProbeResult(
-                    target_id=target.target_id,
-                    target_ip=target.host_ip,
-                    port=target.port,
-                    round_index=round_index,
-                    ts_ms=ts_ms,
+                    target_id=validated_target.target_id,
+                    target_ip=validated_target.host_ip,
+                    port=validated_target.port,
+                    round_index=validated_round,
+                    ts_ms=validated_ts_ms,
                     healthy=True,
                     status_code=None,
                     latency_ms=elapsed_ms,
                 )
 
             request_bytes = (
-                f"GET {target.health_path} HTTP/1.1\r\n"
-                f"Host: {target.host_ip}:{target.port}\r\n"
+                f"GET {validated_target.health_path} HTTP/1.1\r\n"
+                f"Host: {validated_target.host_ip}:{validated_target.port}\r\n"
                 "User-Agent: swarmlab-cyber-range-prober/1\r\n"
                 "Connection: close\r\n"
                 "\r\n"
@@ -179,18 +244,19 @@ def _default_range_probe(
                 if sent <= 0:
                     raise OSError("socket_closed_during_send")
                 total_sent += sent
+            _remaining_timeout(deadline)
 
             header_buf = bytearray()
             while b"\r\n\r\n" not in header_buf:
-                remaining_budget = max_header_bytes - len(header_buf)
+                remaining_budget = validated_max_header_bytes - len(header_buf)
                 if remaining_budget <= 0:
                     elapsed_ms = round(max(0.0, (time.monotonic() - start) * 1000.0), 3)
                     return ProbeResult(
-                        target_id=target.target_id,
-                        target_ip=target.host_ip,
-                        port=target.port,
-                        round_index=round_index,
-                        ts_ms=ts_ms,
+                        target_id=validated_target.target_id,
+                        target_ip=validated_target.host_ip,
+                        port=validated_target.port,
+                        round_index=validated_round,
+                        ts_ms=validated_ts_ms,
                         healthy=False,
                         status_code=None,
                         latency_ms=elapsed_ms,
@@ -198,18 +264,20 @@ def _default_range_probe(
                     )
                 sock.settimeout(_remaining_timeout(deadline))
                 chunk = sock.recv(min(1024, remaining_budget))
+                _remaining_timeout(deadline)
                 if not chunk:
                     break
                 header_buf.extend(chunk)
 
+        _remaining_timeout(deadline)
         elapsed_ms = round(max(0.0, (time.monotonic() - start) * 1000.0), 3)
         if b"\r\n\r\n" not in header_buf:
             return ProbeResult(
-                target_id=target.target_id,
-                target_ip=target.host_ip,
-                port=target.port,
-                round_index=round_index,
-                ts_ms=ts_ms,
+                target_id=validated_target.target_id,
+                target_ip=validated_target.host_ip,
+                port=validated_target.port,
+                round_index=validated_round,
+                ts_ms=validated_ts_ms,
                 healthy=False,
                 status_code=None,
                 latency_ms=elapsed_ms,
@@ -220,11 +288,11 @@ def _default_range_probe(
         status_match = _HTTP_STATUS_LINE_RE.fullmatch(status_line)
         if status_match is None:
             return ProbeResult(
-                target_id=target.target_id,
-                target_ip=target.host_ip,
-                port=target.port,
-                round_index=round_index,
-                ts_ms=ts_ms,
+                target_id=validated_target.target_id,
+                target_ip=validated_target.host_ip,
+                port=validated_target.port,
+                round_index=validated_round,
+                ts_ms=validated_ts_ms,
                 healthy=False,
                 status_code=None,
                 latency_ms=elapsed_ms,
@@ -234,11 +302,11 @@ def _default_range_probe(
         status_code = int(status_match.group(1))
         if 200 <= status_code < 300:
             return ProbeResult(
-                target_id=target.target_id,
-                target_ip=target.host_ip,
-                port=target.port,
-                round_index=round_index,
-                ts_ms=ts_ms,
+                target_id=validated_target.target_id,
+                target_ip=validated_target.host_ip,
+                port=validated_target.port,
+                round_index=validated_round,
+                ts_ms=validated_ts_ms,
                 healthy=True,
                 status_code=status_code,
                 latency_ms=elapsed_ms,
@@ -246,22 +314,22 @@ def _default_range_probe(
             )
         if 300 <= status_code < 400:
             return ProbeResult(
-                target_id=target.target_id,
-                target_ip=target.host_ip,
-                port=target.port,
-                round_index=round_index,
-                ts_ms=ts_ms,
+                target_id=validated_target.target_id,
+                target_ip=validated_target.host_ip,
+                port=validated_target.port,
+                round_index=validated_round,
+                ts_ms=validated_ts_ms,
                 healthy=False,
                 status_code=status_code,
                 latency_ms=elapsed_ms,
                 error=f"http_redirect_blocked_{status_code}",
             )
         return ProbeResult(
-            target_id=target.target_id,
-            target_ip=target.host_ip,
-            port=target.port,
-            round_index=round_index,
-            ts_ms=ts_ms,
+            target_id=validated_target.target_id,
+            target_ip=validated_target.host_ip,
+            port=validated_target.port,
+            round_index=validated_round,
+            ts_ms=validated_ts_ms,
             healthy=False,
             status_code=status_code,
             latency_ms=elapsed_ms,
@@ -270,11 +338,11 @@ def _default_range_probe(
     except TimeoutError:
         elapsed_ms = round(max(0.0, (time.monotonic() - start) * 1000.0), 3)
         return ProbeResult(
-            target_id=target.target_id,
-            target_ip=target.host_ip,
-            port=target.port,
-            round_index=round_index,
-            ts_ms=ts_ms,
+            target_id=validated_target.target_id,
+            target_ip=validated_target.host_ip,
+            port=validated_target.port,
+            round_index=validated_round,
+            ts_ms=validated_ts_ms,
             healthy=False,
             status_code=None,
             latency_ms=elapsed_ms,
@@ -283,11 +351,11 @@ def _default_range_probe(
     except OSError as exc:
         elapsed_ms = round(max(0.0, (time.monotonic() - start) * 1000.0), 3)
         return ProbeResult(
-            target_id=target.target_id,
-            target_ip=target.host_ip,
-            port=target.port,
-            round_index=round_index,
-            ts_ms=ts_ms,
+            target_id=validated_target.target_id,
+            target_ip=validated_target.host_ip,
+            port=validated_target.port,
+            round_index=validated_round,
+            ts_ms=validated_ts_ms,
             healthy=False,
             status_code=None,
             latency_ms=elapsed_ms,
@@ -304,11 +372,20 @@ def probe_declared_target(
     timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
     max_header_bytes: int = DEFAULT_MAX_HEADER_BYTES,
 ) -> ProbeResult:
-    """Scoped public health probe bound strictly to a declared topology target."""
-    if isinstance(round_index, bool) or round_index < 0:
-        raise ValueError("round_index must be a non-negative integer")
-    if isinstance(ts_ms, bool) or ts_ms < 0:
-        raise ValueError("ts_ms must be a non-negative integer")
+    """Explicit live coordinator health probe bound strictly to a declared target.
+
+    Opens a real IPv4 TCP socket to the declared target inside
+    ``10.88.<slot>.0/24`` after verifying topology scope and TCP transport
+    support. Rejects unsupported live transports (such as UDP declarations)
+    before dialing with :class:`UnsupportedProbeTransportError`.
+
+    IMPORTANT: A validated ``10.88.<slot>.0/24`` CIDR is a static address-space
+    check ONLY and is NOT an ownership or OS routing guarantee. Only invoke
+    this live coordinator API on infrastructure where host routing and network
+    namespace containment have been verified out of band.
+    """
+    validated_round = _assert_non_negative_int(round_index, "round_index")
+    validated_ts_ms = _assert_non_negative_int(ts_ms, "ts_ms")
     validated = revalidate_topology(topology)
     declared = validated.target_by_id(target_id)
     if declared is None:
@@ -318,17 +395,103 @@ def probe_declared_target(
             f"refusing to probe IP {declared.host_ip!r} outside declared range "
             f"{validated.slot_config.cidr}"
         )
+    _assert_supported_live_transport(declared)
     return _default_range_probe(
         declared,
-        round_index,
-        ts_ms,
+        validated_round,
+        validated_ts_ms,
         timeout_s,
         max_header_bytes=max_header_bytes,
     )
 
 
+def is_live_probe_callable(fn: object) -> bool:
+    """Return True if ``fn`` refers to a live socket probing API."""
+    current: object = fn
+    seen: set[int] = set()
+    while isinstance(current, functools.partial):
+        partial_fn = cast(functools.partial[object], current)
+        obj_id = id(partial_fn)
+        if obj_id in seen:
+            break
+        seen.add(obj_id)
+        current = cast(object, partial_fn.func)
+    bound_self: object = getattr(cast(object, current), "__self__", None)
+    if isinstance(bound_self, AvailabilityProber) and bound_self.is_live:
+        return True
+    return current is _default_range_probe or current is probe_declared_target
+
+
+def build_recorded_probe_fn(
+    topology: CyberRangeTopology,
+    samples: Sequence[ProbeResult],
+) -> ProbeFn:
+    """Build an offline :data:`ProbeFn` backed exclusively by recorded samples.
+
+    Validates every sample against the declared non-canary topology targets
+    upfront and fails closed on missing, duplicate, canary, out-of-scope, or
+    timestamp-mismatched samples without ever opening a socket.
+    """
+    validated_topology = revalidate_topology(topology)
+    non_canary_by_id = {
+        target.target_id: target for target in validated_topology.non_canary_targets()
+    }
+    indexed: dict[tuple[int, str], ProbeResult] = {}
+
+    for raw_sample in samples:
+        sample = _revalidate_probe_result(raw_sample)
+        declared = non_canary_by_id.get(sample.target_id)
+        if declared is None:
+            raise ProberScopeError(
+                f"recorded probe sample references unknown or canary target {sample.target_id!r}"
+            )
+        if sample.target_ip != declared.host_ip or sample.port != declared.port:
+            raise ProberScopeError(
+                f"recorded probe sample for {sample.target_id!r} diverges from declared endpoint "
+                f"{declared.host_ip}:{declared.port}"
+            )
+        if not math.isfinite(sample.latency_ms) or sample.latency_ms < 0.0:
+            raise ValueError("recorded probe sample has invalid latency_ms")
+        key = (sample.round_index, sample.target_id)
+        if key in indexed:
+            raise ProberScopeError(
+                f"duplicate recorded probe sample for {sample.target_id!r} "
+                f"in round {sample.round_index}"
+            )
+        indexed[key] = sample
+
+    def _recorded_probe(
+        target: TargetServiceSpec,
+        round_index: int,
+        ts_ms: int,
+        _timeout_s: float,
+    ) -> ProbeResult:
+        key = (round_index, target.target_id)
+        sample = indexed.get(key)
+        if sample is None:
+            raise ProberScopeError(
+                f"missing recorded probe sample for target {target.target_id!r} "
+                f"in round {round_index}"
+            )
+        if sample.ts_ms != ts_ms:
+            raise ProberScopeError(
+                f"recorded probe sample ts_ms {sample.ts_ms} does not match expected "
+                f"round ts_ms {ts_ms} for target {target.target_id!r}"
+            )
+        return sample
+
+    return _recorded_probe
+
+
 class AvailabilityProber:
-    """Fail-closed Blue Team service availability prober and SLA scorer."""
+    """Fail-closed Blue Team service availability prober and SLA scorer.
+
+    Offline by default: constructing ``AvailabilityProber(topology, ...)``
+    requires an explicit offline ``probe_fn`` (or using
+    :meth:`from_recorded_samples`) and refuses to open live sockets. For
+    explicit live coordinator probing, use :meth:`for_live_coordinator` or
+    :func:`probe_declared_target`.
+    """
 
     def __init__(
         self,
@@ -337,20 +500,87 @@ class AvailabilityProber:
         sla_threshold: float = DEFAULT_SLA_THRESHOLD,
         timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
         probe_fn: ProbeFn | None = None,
+        _allow_live: bool = False,
     ) -> None:
         if isinstance(sla_threshold, bool) or not math.isfinite(sla_threshold):
             raise ValueError("sla_threshold must be a finite float in (0.0, 1.0]")
         if sla_threshold <= 0.0 or sla_threshold > 1.0:
             raise ValueError(f"sla_threshold must be in (0.0, 1.0], got {sla_threshold!r}")
         validated = revalidate_topology(topology)
+        resolved_probe_fn: ProbeFn
+        if _allow_live:
+            resolved_probe_fn = _default_range_probe
+        else:
+            if probe_fn is None:
+                raise ProberScopeError(
+                    "AvailabilityProber requires an explicit offline probe_fn or recorded "
+                    "samples; use AvailabilityProber.for_live_coordinator() or "
+                    "probe_declared_target() for explicit live coordinator probing"
+                )
+            if not callable(probe_fn):
+                raise ProberScopeError("probe_fn must be callable")
+            if is_live_probe_callable(probe_fn):
+                raise ProberScopeError(
+                    "offline AvailabilityProber refuses live network probe callables; "
+                    "use AvailabilityProber.for_live_coordinator() explicitly"
+                )
+            resolved_probe_fn = probe_fn
         self._topology: CyberRangeTopology = validated
         self._sla_threshold: float = float(sla_threshold)
         self._sla_threshold_fraction: Fraction = Fraction(Decimal(str(self._sla_threshold)))
         self._timeout_s: float = _assert_finite_positive(timeout_s, "timeout_s")
-        self._probe_fn: ProbeFn = probe_fn if probe_fn is not None else _default_range_probe
+        self._is_live: bool = bool(_allow_live)
+        self._probe_fn: ProbeFn = resolved_probe_fn
         self._results: list[ProbeResult] = []
         self._rounds_seen: set[int] = set()
         self._seen_round_targets: set[tuple[int, str]] = set()
+
+    @classmethod
+    def from_recorded_samples(
+        cls,
+        topology: CyberRangeTopology,
+        samples: Sequence[ProbeResult],
+        *,
+        sla_threshold: float = DEFAULT_SLA_THRESHOLD,
+        timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
+    ) -> AvailabilityProber:
+        """Construct an offline prober backed strictly by recorded probe samples."""
+        recorded_fn = build_recorded_probe_fn(topology, samples)
+        return cls(
+            topology,
+            sla_threshold=sla_threshold,
+            timeout_s=timeout_s,
+            probe_fn=recorded_fn,
+            _allow_live=False,
+        )
+
+    @classmethod
+    def for_live_coordinator(
+        cls,
+        topology: CyberRangeTopology,
+        *,
+        sla_threshold: float = DEFAULT_SLA_THRESHOLD,
+        timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
+    ) -> AvailabilityProber:
+        """Construct an explicit live coordinator prober that opens real IPv4 TCP sockets.
+
+        IMPORTANT: A validated ``10.88.<slot>.0/24`` CIDR is a static
+        address-space check ONLY and is NOT an ownership or OS routing
+        guarantee. Callers MUST verify host routing and network isolation
+        before invoking live probes.
+        """
+        return cls(
+            topology,
+            sla_threshold=sla_threshold,
+            timeout_s=timeout_s,
+            probe_fn=None,
+            _allow_live=True,
+        )
+
+    @property
+    def is_live(self) -> bool:
+        """Return True iff this prober was explicitly created for live socket probing."""
+        return self._is_live
 
     @property
     def sla_threshold(self) -> float:
@@ -401,27 +631,28 @@ class AvailabilityProber:
         ts_ms: int = 0,
     ) -> ProbeResult:
         """Probe one declared target after enforcing strict scope and endpoint binding."""
-        if isinstance(round_index, bool) or round_index < 0:
-            raise ValueError("round_index must be a non-negative integer")
-        if isinstance(ts_ms, bool) or ts_ms < 0:
-            raise ValueError("ts_ms must be a non-negative integer")
+        validated_round = _assert_non_negative_int(round_index, "round_index")
+        validated_ts_ms = _assert_non_negative_int(ts_ms, "ts_ms")
 
         declared = self._resolve_declared_target(target)
-        sample_key = (round_index, declared.target_id)
+        if self._is_live:
+            _assert_supported_live_transport(declared)
+        sample_key = (validated_round, declared.target_id)
         if sample_key in self._seen_round_targets:
             raise ProberScopeError(
-                f"duplicate probe sample for target {declared.target_id!r} in round {round_index}"
+                f"duplicate probe sample for target {declared.target_id!r} "
+                f"in round {validated_round}"
             )
 
-        raw_result = self._probe_fn(declared, round_index, ts_ms, self._timeout_s)
+        raw_result = self._probe_fn(declared, validated_round, validated_ts_ms, self._timeout_s)
         result = _revalidate_probe_result(raw_result)
         self.assert_ip_in_scope(result.target_ip)
         if (
             result.target_ip != declared.host_ip
             or result.target_id != declared.target_id
             or result.port != declared.port
-            or result.round_index != round_index
-            or result.ts_ms != ts_ms
+            or result.round_index != validated_round
+            or result.ts_ms != validated_ts_ms
         ):
             raise ProberScopeError(
                 f"probe_fn returned mismatched target/sample metadata "
@@ -432,7 +663,7 @@ class AvailabilityProber:
             raise ValueError("probe_fn returned invalid latency_ms")
         self._seen_round_targets.add(sample_key)
         self._results.append(result)
-        self._rounds_seen.add(round_index)
+        self._rounds_seen.add(validated_round)
         return result
 
     def run_probe_round(
@@ -443,6 +674,8 @@ class AvailabilityProber:
         targets: Sequence[TargetServiceSpec] | None = None,
     ) -> tuple[ProbeResult, ...]:
         """Run one complete availability probe round over all non-canary targets."""
+        validated_round = _assert_non_negative_int(round_index, "round_index")
+        validated_ts_ms = _assert_non_negative_int(ts_ms, "ts_ms")
         expected_targets = self._topology.non_canary_targets()
         expected_ids = {t.target_id for t in expected_targets}
         if targets is None:
@@ -460,17 +693,23 @@ class AvailabilityProber:
                     )
                 if declared.target_id in seen_in_round:
                     raise ProberScopeError(
-                        f"duplicate target {declared.target_id!r} in probe round {round_index}"
+                        f"duplicate target {declared.target_id!r} in probe round {validated_round}"
                     )
                 seen_in_round.add(declared.target_id)
             missing = expected_ids - seen_in_round
             if missing:
                 raise ProberScopeError(
-                    f"probe round {round_index} missing non-canary targets: {sorted(missing)}"
+                    f"probe round {validated_round} missing non-canary targets: {sorted(missing)}"
                 )
 
+        if self._is_live:
+            for item in selected:
+                declared = self._resolve_declared_target(item)
+                _assert_supported_live_transport(declared)
+
         return tuple(
-            self.probe_target(target, round_index=round_index, ts_ms=ts_ms) for target in selected
+            self.probe_target(target, round_index=validated_round, ts_ms=validated_ts_ms)
+            for target in selected
         )
 
     def generate_report(self, *, blue_defense_points: float = 100.0) -> AvailabilityReport:

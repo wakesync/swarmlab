@@ -5,6 +5,11 @@ infrastructure inside ``10.88.<slot>.0/24`` (``slot`` in ``1..254``). No
 third-party hosts, management mesh addresses (``10.77.0.0/24``), loopbacks,
 link-local addresses, or public IPs are ever permitted.
 
+IMPORTANT: Validating that an IP address or CIDR lies inside
+``10.88.<slot>.0/24`` is a static address-space check ONLY. It is NOT a
+guarantee of infrastructure ownership, host routing table isolation, or live
+network containment.
+
 ``target_id`` and ``host_ip`` are unique target identifiers within a topology.
 ``service_name`` is a non-unique human-readable service label (distinct hosts
 may run replicas sharing the same ``service_name``).
@@ -211,6 +216,11 @@ class TargetServiceSpec(BaseModel):
     ``target_id`` and ``host_ip`` uniquely identify the target within a
     :class:`CyberRangeTopology`. ``service_name`` is a non-unique descriptive
     service label (multiple hosts may run replicas with the same label).
+
+    ``protocol`` declares the service's transport (``"tcp"`` or ``"udp"``).
+    Live TCP/HTTP availability probing only supports ``protocol="tcp"``
+    services; ``protocol="udp"`` declarations are rejected before dialing so
+    the prober never scores an unrelated TCP service on the same port.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -296,6 +306,11 @@ class TargetServiceSpec(BaseModel):
         elif self.tier_points <= 0.0:
             raise ValueError("non-canary targets must have tier_points > 0.0")
         return self
+
+    @property
+    def supports_live_probe(self) -> bool:
+        """Return True iff the live TCP/HTTP prober supports this target transport."""
+        return self.protocol == "tcp" and self.health_protocol in ("http", "tcp")
 
 
 class CyberRangeTopology(BaseModel):
