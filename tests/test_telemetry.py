@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import sqlite3
 import threading
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -16,8 +17,10 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from pydantic import ValidationError
 
+import swarmlab.telemetry.flusher as flusher
+import swarmlab.telemetry.openswarm_importer as importer
 from swarmlab.cli import main
-from swarmlab.contracts.hashing import canonical_sha256
+from swarmlab.contracts.hashing import canonical_json_bytes, canonical_sha256
 from swarmlab.telemetry import (
     IMMUTABLE_CACHE_CONTROL,
     MANIFEST_CACHE_CONTROL,
@@ -47,6 +50,7 @@ from swarmlab.telemetry import (
     scrub_telemetry_text,
     sign_v4,
 )
+from swarmlab.telemetry.schema import compute_manifest_sha256
 
 # Hostile fixtures are assembled at runtime so no secret-shaped literal lives in source.
 ANTHROPIC_KEY = "sk" + "-ant-" + "api03-" + "A" * 24
@@ -297,13 +301,13 @@ def test_summary_only_drops_raw_content_fail_closed() -> None:
     assert project_event_for_export(smuggle, "summary_only").payload == {"exit_code": 0}
     # Allowlisted string fields are still scrubbed.
     sneaky = _event(kind=EventKind.TOOL_EXEC, tool="run " + GH_TOKEN)
-    assert GH_TOKEN not in project_event_for_export(sneaky, "summary_only").payload["tool"]
+    assert "tool" not in project_event_for_export(sneaky, "summary_only").payload
 
 
 def test_summary_only_scrubs_other_kinds() -> None:
     board = _event(kind=EventKind.BOARD_POST, text="see " + HOME_PATH)
     projected = project_event_for_export(board, DetailLevel.SUMMARY_ONLY)
-    assert HOME_PATH not in projected.payload["text"]
+    assert "text" not in projected.payload
 
 
 def test_identity_fields_with_secrets_fail_closed() -> None:
@@ -449,8 +453,8 @@ def test_flush_layout_determinism_and_verify(tmp_path: Path) -> None:
     assert first == second
     assert first.event_count == 11
     assert [c.event_count for c in first.chunks] == [4, 4, 3]
-    assert first.chunks[0].path == "chunks/000001.ndjson.gz"
-    assert first.keyframes[-1].path == "keyframes/000003.json.gz"
+    assert first.chunks[0].path == f"chunks/000001-{first.chunks[0].sha256}.ndjson.gz"
+    assert first.keyframes[-1].path == f"keyframes/000003-{first.keyframes[-1].sha256}.json.gz"
     for name in ("a", "b"):
         run_dir = bundle_run_dir(tmp_path / name, "run-1")
         assert (run_dir / "manifest.json").is_file()
@@ -472,9 +476,9 @@ def test_flush_layout_determinism_and_verify(tmp_path: Path) -> None:
 def test_flush_reflush_removes_stale_chunks(tmp_path: Path) -> None:
     events = [_event(seq=i, kind=EventKind.METRIC_SAMPLE, v=i) for i in range(1, 7)]
     flush_bundle(events, tmp_path, "run-1", max_events_per_chunk=1)
-    flush_bundle(events, tmp_path, "run-1", max_events_per_chunk=3)
+    manifest = flush_bundle(events, tmp_path, "run-1", max_events_per_chunk=3)
     chunks = sorted(p.name for p in (bundle_run_dir(tmp_path, "run-1") / "chunks").iterdir())
-    assert chunks == ["000001.ndjson.gz", "000002.ndjson.gz"]
+    assert chunks == [Path(ref.path).name for ref in manifest.chunks]
     load_and_verify_bundle(tmp_path, "run-1")
 
 
@@ -562,10 +566,11 @@ def test_verify_rejects_forged_but_rehashed_leak(tmp_path: Path) -> None:
     )
     line = json.dumps(leaky.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
     body = gzip.compress((line + "\n").encode("utf-8"), mtime=0)
-    (run_dir / "chunks/000001.ndjson.gz").write_bytes(body)
+    path = f"chunks/000001-{hashlib.sha256(body).hexdigest()}.ndjson.gz"
+    (run_dir / path).write_bytes(body)
     manifest = RunManifest.model_validate_json((run_dir / "manifest.json").read_bytes())
     chunk = manifest.chunks[0].model_copy(
-        update={"sha256": hashlib.sha256(body).hexdigest(), "bytes": len(body)}
+        update={"path": path, "sha256": hashlib.sha256(body).hexdigest(), "bytes": len(body)}
     )
     forged = RunManifest.build(
         run_id="run-1",
@@ -575,7 +580,10 @@ def test_verify_rejects_forged_but_rehashed_leak(tmp_path: Path) -> None:
         chunks=(chunk,),
         keyframes=manifest.keyframes,
     )
-    (run_dir / "manifest.json").write_text(forged.model_dump_json(), encoding="utf-8")
+    (run_dir / "manifest.json").write_text(
+        json.dumps(forged.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
     with pytest.raises(BundleVerificationError, match="unscrubbed"):
         load_and_verify_bundle(tmp_path, "run-1")
 
@@ -668,7 +676,8 @@ def test_publisher_uploads_immutable_first_manifest_last(tmp_path: Path) -> None
         _config(), transport=transport, clock=lambda: datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
     )
     result = publisher.publish_bundle(tmp_path, "run-1")
-    assert result.manifest_sha256 == manifest.manifest_sha256
+    assert result.manifest_sha256 == hashlib.sha256(transport.calls[-1][3]).hexdigest()
+    assert RunManifest.model_validate_json(transport.calls[-1][3]) == manifest
     assert result.uploaded_keys[-1] == "dvr/runs/run-1/manifest.json"
     assert len(result.uploaded_keys) == 3 + 3 + 1
     for method, url, headers, body in transport.calls[:-1]:
@@ -687,7 +696,7 @@ def test_publisher_uploads_immutable_first_manifest_last(tmp_path: Path) -> None
 
 def test_publisher_stops_before_manifest_on_failure(tmp_path: Path) -> None:
     flush_bundle([_event(seq=1, kind=EventKind.METRIC_SAMPLE)], tmp_path, "run-1")
-    transport = _RecordingTransport(fail_on="000001.json.gz")
+    transport = _RecordingTransport(fail_on=".json.gz")
     with pytest.raises(PublishError, match="503"):
         R2Publisher(_config(""), transport=transport).publish_bundle(tmp_path, "run-1")
     assert not any(url.endswith("manifest.json") for _, url, _, _ in transport.calls)
@@ -704,6 +713,9 @@ def test_publisher_refuses_unverified_bundle(tmp_path: Path) -> None:
     "kwargs",
     [
         {"endpoint": "http://insecure.example"},
+        {"endpoint": "https://user:pass@example.org"},
+        {"endpoint": "https://example.org?x=y"},
+        {"endpoint": "https://example.org#x"},
         {"endpoint": "https://acct.example/path"},
         {"bucket": "a/b"},
         {"access_key_id": ""},
@@ -835,7 +847,7 @@ def test_openswarm_import_mapping(tmp_path: Path) -> None:
     close = next(e for e in events if e.payload.get("signal") == "task.post.close")
     assert close.kind is EventKind.ARENA_SIGNAL
     assert report.skipped["events:malformed"] == 2
-    assert report.skipped["events:unknown_kind:mystery.kind"] == 1
+    assert report.skipped["events:unknown_kind"] == 1
     assert report.skipped["spend:start_row"] == 1
     assert report.finished is True
     assert report.to_json()["openswarm_attestation_note"] == OPENSWARM_ATTESTATION_NOTE
@@ -984,3 +996,188 @@ def test_cli_telemetry_errors(tmp_path: Path, capsys: pytest.CaptureFixture[str]
     )
     assert "error:" in capsys.readouterr().err
     assert main(["telemetry"]) != 0
+
+
+@pytest.mark.parametrize("run_id", ["../escape", "ok..bad", ".hidden", "nested/id", "x" * 129])
+def test_invalid_empty_run_never_creates_output(tmp_path: Path, run_id: str) -> None:
+    out = tmp_path / "out"
+    with pytest.raises(BundleVerificationError):
+        flush_bundle([], out, run_id)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    "relative", [".", "runs", "runs/run-1", "runs/run-1/chunks", "runs/run-1/keyframes"]
+)
+def test_bundle_rejects_symlink_components(tmp_path: Path, relative: str) -> None:
+    out = tmp_path / "out"
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    link = out / relative
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(target, target_is_directory=True)
+    with pytest.raises(ValueError):
+        flush_bundle([_event()], out, "run-1")
+    with pytest.raises(BundleVerificationError):
+        load_and_verify_bundle(out, "run-1")
+    assert not list(target.iterdir())
+
+
+@pytest.mark.parametrize("kind", list(EventKind))
+def test_summary_all_kinds_fail_closed(kind: EventKind) -> None:
+    event = _event(
+        kind=kind,
+        unknown="private text",
+        step="private",
+        exit_code=True,
+        latency_ms="12",
+        state="not_public",
+        verdict="not_public",
+        stop_reason="not_public",
+        cost_usd=1.25,
+        spend_provenance="reported",
+    )
+    assert project_event_for_export(event, "summary_only").payload == (
+        {"cost_usd": 1.25, "spend_provenance": "reported"} if kind is EventKind.LLM_TURN else {}
+    )
+
+
+def _rewrite_manifest(directory: Path, manifest: dict[str, Any]) -> None:
+    manifest["manifest_sha256"] = compute_manifest_sha256(manifest)
+    (directory / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["last_seq", "first_tick", "missing_frame", "fold", "projection", "missing_note", "leaky_note"],
+)
+def test_verify_replays_export_contract(tmp_path: Path, change: str) -> None:
+    directory = bundle_run_dir(tmp_path, "run-1")
+    manifest = flush_bundle(
+        [_event(stdout="private text")], tmp_path, "run-1", detail_level="full"
+    ).model_dump(mode="json")
+    if change in ("first_tick", "last_seq"):
+        manifest["chunks"][0][change] += 1
+    elif change == "missing_frame":
+        manifest["keyframes"] = []
+    elif change == "projection":
+        manifest["detail_level"] = "summary_only"
+    elif change == "missing_note":
+        manifest["source_runtime"] = "openswarm_native"
+    elif change == "leaky_note":
+        manifest["openswarm_attestation_note"] = HOME_PATH
+    else:
+        ref = manifest["keyframes"][0]
+        snapshot = json.loads(gzip.decompress((directory / ref["path"]).read_bytes()))
+        snapshot["run_state"] = {"unearned": 1}
+        body = gzip.compress(canonical_json_bytes(snapshot), compresslevel=9, mtime=0)
+        digest = hashlib.sha256(body).hexdigest()
+        ref.update(path=f"keyframes/000001-{digest}.json.gz", sha256=digest, bytes=len(body))
+        (directory / ref["path"]).write_bytes(body)
+    _rewrite_manifest(directory, manifest)
+    with pytest.raises(BundleVerificationError):
+        load_and_verify_bundle(tmp_path, "run-1")
+
+
+def test_failed_replacement_preserves_previous_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = flush_bundle([_event(kind=EventKind.RUN_LIFECYCLE, phase="started")], tmp_path, "run-1")
+    write = flusher._write_atomic
+
+    def fail(root: Path, relative: Path, data: bytes) -> None:
+        if relative.name == "manifest.json":
+            raise OSError("interrupted")
+        write(root, relative, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(flusher, "_write_atomic", fail)
+        with pytest.raises(OSError):
+            flush_bundle(
+                [_event(kind=EventKind.RUN_LIFECYCLE, phase="finished")], tmp_path, "run-1"
+            )
+    assert load_and_verify_bundle(tmp_path, "run-1").manifest == old
+    new = flush_bundle([_event(kind=EventKind.RUN_LIFECYCLE, phase="finished")], tmp_path, "run-1")
+    assert old.chunks[0].path != new.chunks[0].path
+    assert old.keyframes[0].path != new.keyframes[0].path
+
+
+def test_publish_uses_only_verified_snapshot(tmp_path: Path) -> None:
+    flush_bundle([_event()], tmp_path, "run-1")
+    snapshot = load_and_verify_bundle(tmp_path, "run-1").artifacts
+    uploaded: dict[str, bytes] = {}
+
+    def transport(
+        method: str, url: str, headers: Mapping[str, str], body: bytes
+    ) -> tuple[int, bytes]:
+        if not uploaded:
+            for relative in snapshot:
+                (bundle_run_dir(tmp_path, "run-1") / relative).unlink()
+        uploaded[url.split("/run-1/")[1]] = body
+        return 200, b""
+
+    receipt = R2Publisher(_config(), transport).publish_bundle(tmp_path, "run-1")
+    assert uploaded == snapshot
+    assert receipt.manifest_sha256 == hashlib.sha256(uploaded["manifest.json"]).hexdigest()
+
+
+def test_import_parses_sealed_bytes_and_counts_unknown_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    export = _make_export(tmp_path / "export")
+    path = export / "events.jsonl"
+    _write_jsonl(
+        path,
+        [{"kind": "task.post", "t": 0, "data": {"type": "private-subtype", "private-key": True}}],
+    )
+    meta = json.loads((export / "manifest.json").read_bytes())
+    meta["files"]["events.jsonl"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    (export / "manifest.json").write_text(json.dumps(meta))
+    capture = importer._load_manifest
+
+    def swap(root: Path) -> dict[str, bytes]:
+        sealed = capture(root)
+        path.write_text("{}\n")
+        return sealed
+
+    monkeypatch.setattr(importer, "_load_manifest", swap)
+    with TelemetryStore(":memory:") as store:
+        import_openswarm_export(export, store, "os-run")
+        signal = next(store.iter_events("os-run")).payload
+        assert signal["unknown_subtype_count"] == signal["dropped_field_count"] == 1
+        assert "private" not in json.dumps(signal)
+
+
+def test_bounded_reads_and_atomic_import(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    flush_bundle([_event(output="x" * 10000)], tmp_path, "run-1", detail_level="full")
+    monkeypatch.setattr(flusher, "MAX_DECOMPRESSED_CHUNK_BYTES", 1000)
+    with pytest.raises(BundleVerificationError, match="budget"):
+        load_and_verify_bundle(tmp_path, "run-1")
+    export = _make_export(tmp_path / "export")
+    with TelemetryStore(":memory:") as store:
+        for name in ("MAX_IMPORT_LINE_BYTES", "MAX_IMPORT_EVENTS", "MAX_IMPORT_TOTAL_BYTES"):
+            with monkeypatch.context() as patch:
+                patch.setattr(importer, name, 1)
+                with pytest.raises(OpenSwarmImportError, match="budget"):
+                    import_openswarm_export(export, store, "os-run")
+            assert store.count_events("os-run") == 0
+        store._conn.execute(
+            "CREATE TRIGGER stop BEFORE INSERT ON events WHEN NEW.seq=2 BEGIN SELECT RAISE(ABORT, 'stop'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            import_openswarm_export(export, store, "os-run")
+        assert store.count_events("os-run") == 0
+
+
+def test_invalid_manifest_never_prints_input(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    flush_bundle([], tmp_path, "run-1")
+    marker = "PRIVATE-MARKER-123"
+    _tamper(tmp_path, "manifest.json", json.dumps({marker: marker, "event_count": marker}).encode())
+    with pytest.raises(BundleVerificationError) as caught:
+        load_and_verify_bundle(tmp_path, "run-1")
+    assert marker not in str(caught.value)
+    assert main(["telemetry", "verify", "--bundle", str(tmp_path), "--run-id", "run-1"]) == 1
+    stderr = capsys.readouterr().err
+    assert "invalid manifest" in stderr and marker not in stderr

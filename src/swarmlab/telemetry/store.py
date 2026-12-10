@@ -11,12 +11,16 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
 
+from pydantic import ValidationError
+
 from swarmlab.contracts.hashing import canonical_json
+from swarmlab.telemetry.limits import validation_message
 from swarmlab.telemetry.schema import EventKind, SwarmEvent, build_event
 
 __all__ = ["TelemetryStore", "TelemetryStoreError"]
@@ -88,6 +92,19 @@ class TelemetryStore:
     ) -> None:
         self.close()
 
+    @contextmanager
+    def atomic_import(self, run_id: str) -> Generator[None, None, None]:
+        """Reserve an empty run and commit its rows together or not at all."""
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            if self.latest_seq(run_id):
+                raise TelemetryStoreError("run already has events")
+            yield
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+
     def append(
         self,
         run_id: str,
@@ -103,7 +120,9 @@ class TelemetryStore:
         model_id: str | None = None,
     ) -> SwarmEvent:
         """Allocate the next ``seq`` for ``run_id``, hash, persist, and return the event."""
-        self._conn.execute("BEGIN IMMEDIATE")
+        standalone = not self._conn.in_transaction
+        if standalone:
+            self._conn.execute("BEGIN IMMEDIATE")
         try:
             row = self._conn.execute(
                 "SELECT next_seq FROM runs WHERE run_id = ?", (run_id,)
@@ -141,17 +160,19 @@ class TelemetryStore:
                 ),
             )
         except BaseException:
-            self._conn.execute("ROLLBACK")
+            if standalone:
+                self._conn.execute("ROLLBACK")
             raise
-        self._conn.execute("COMMIT")
+        if standalone:
+            self._conn.execute("COMMIT")
         return event
 
     @staticmethod
     def _decode(event_json: str, event_sha256: str) -> SwarmEvent:
         try:
             event = SwarmEvent.model_validate_json(event_json)
-        except ValueError as exc:
-            raise TelemetryStoreError(f"stored event failed validation: {exc}") from exc
+        except ValidationError as exc:
+            raise TelemetryStoreError(validation_message("stored event", exc)) from None
         if event.event_sha256 != event_sha256:
             raise TelemetryStoreError("stored event digest column does not match event body")
         return event

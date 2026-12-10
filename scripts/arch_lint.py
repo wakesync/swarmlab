@@ -69,7 +69,7 @@ FORBIDDEN_IMPORTS = {
 
 # Network modules allowed only in specific files of a layer.
 NETWORK_MODULES = ("urllib", "http", "socket", "ssl", "httpx", "requests")
-NETWORK_ALLOWED_FILES = {"telemetry": frozenset({"r2_publisher.py"})}
+NETWORK_ALLOWED_FILES = {"telemetry": frozenset({"src/swarmlab/telemetry/r2_publisher.py"})}
 
 FORBIDDEN_CONTRACT_CALLS = {"__import__", "importlib.import_module", "os.system", "os.popen"}
 SKIP_DIRS = {".git", ".venv", ".build", ".runs", "__pycache__", ".pytest_cache", ".ruff_cache"}
@@ -126,7 +126,10 @@ def check_layer_imports(root: Path) -> list[str]:
         parts = path.relative_to(src).parts
         layer = parts[1] if len(parts) > 2 else path.stem
         forbidden = FORBIDDEN_IMPORTS.get(layer, ())
-        if layer in NETWORK_ALLOWED_FILES and path.name not in NETWORK_ALLOWED_FILES[layer]:
+        if (
+            layer in NETWORK_ALLOWED_FILES
+            and relative.as_posix() not in NETWORK_ALLOWED_FILES[layer]
+        ):
             forbidden = (*forbidden, *NETWORK_MODULES)
         try:
             tree = ast.parse(path.read_bytes(), filename=str(relative))
@@ -136,7 +139,7 @@ def check_layer_imports(root: Path) -> list[str]:
 
         package = ".".join(parts[:-1])
         for node in ast.walk(tree):
-            if layer == "contracts" and isinstance(node, ast.Call):
+            if layer in {"contracts", "telemetry"} and isinstance(node, ast.Call):
                 call = _call_name(node.func)
                 if call in FORBIDDEN_CONTRACT_CALLS:
                     violations.append(f"{relative}:{node.lineno}: {layer} cannot call {call}")

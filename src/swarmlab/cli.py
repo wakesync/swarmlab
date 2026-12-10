@@ -76,6 +76,7 @@ from swarmlab.telemetry import (
     import_openswarm_bundle,
     load_and_verify_bundle,
 )
+from swarmlab.telemetry.limits import validation_message
 
 _EMPTY_SHA256 = sha256_text("")
 _GUARD_ENV_DIGEST = sha256_text("swarmlab:cli-step-guard:v1")
@@ -1209,7 +1210,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         FileNotFoundError,
         ValueError,
     ) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        message = (
+            validation_message("record", exc) if isinstance(exc, ValidationError) else str(exc)
+        )
+        print(f"error: {message}", file=sys.stderr)
         return 1
 
 

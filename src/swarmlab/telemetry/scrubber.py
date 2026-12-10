@@ -11,10 +11,8 @@ Projection rules:
 - :attr:`DetailLevel.FULL` keeps the payload shape and scrubs every string
   (keys and values, recursively). Values stored under credential-named keys
   (``password``, ``api_key``, ``token``, ...) are replaced outright.
-- :attr:`DetailLevel.SUMMARY_ONLY` reduces ``tool.exec`` and ``llm.turn``
-  payloads to an allowlist of scalar metadata keys. Raw commands, stdout,
-  stderr, prompts, and responses are dropped, never scrubbed-and-kept. Other
-  kinds are scrubbed as in ``FULL``.
+- :attr:`DetailLevel.SUMMARY_ONLY` keeps only per-kind typed public metadata.
+  Free text, unrecognized fields and values of the wrong type are dropped.
 
 Identity fields (``run_id``, ``node_id``, ``vm_id``, ``agent_id``, ``cohort``,
 ``model_id``) are validated, not rewritten: sensitive content in them raises
@@ -23,6 +21,7 @@ Identity fields (``run_id``, ``node_id``, ``vm_id``, ``agent_id``, ``cohort``,
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, cast
@@ -141,21 +140,90 @@ _RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
 )
 
-# Metadata keys retained under SUMMARY_ONLY for tool.exec and llm.turn.
-SUMMARY_KEYS: dict[EventKind, frozenset[str]] = {
-    EventKind.TOOL_EXEC: frozenset({"tool", "category", "exit_code", "duration_ms"}),
-    EventKind.LLM_TURN: frozenset(
-        {
-            "prompt_tokens",
-            "completion_tokens",
-            "cached_tokens",
-            "latency_ms",
-            "cost_usd",
-            "stop_reason",
-            "refusal_detected",
-        }
-    ),
+# Each public slot has one scalar type, a closed enum, or a nested schema.
+SPEND_PROVENANCE = ("reported", "estimated", "actual", "measured", "provider", "openswarm")
+_SOURCE = {
+    "path": ("events.jsonl", "spend.jsonl", "final.json"),
+    "row": int,
+    "seq": int,
+    "n": int,
+    "t": int,
+    "clock": ("game_ms", "absolute_ms"),
 }
+_PUBLIC: dict[EventKind, dict[str, Any]] = {
+    EventKind.RUN_LIFECYCLE: {
+        "phase": ("started", "paused", "checkpoint", "budget_capped", "finished"),
+        "source": _SOURCE,
+        "dropped_field_count": int,
+        "replay_present": bool,
+        "replay": {"match": bool, "events": int, "inputs": int},
+    },
+    EventKind.VM_LIFECYCLE: {
+        "state": (
+            "booting",
+            "ready",
+            "running",
+            "exec_start",
+            "exec_end",
+            "idle",
+            "reaped",
+            "crashed",
+        )
+    },
+    EventKind.TOOL_EXEC: {"tool": str, "category": str, "exit_code": int, "duration_ms": int},
+    EventKind.LLM_TURN: {
+        "prompt_tokens": int,
+        "completion_tokens": int,
+        "cached_tokens": int,
+        "latency_ms": int,
+        "cost_usd": float,
+        "spend_provenance": SPEND_PROVENANCE,
+        "source": _SOURCE,
+        "turn_index": int,
+        "stop_reason": (
+            "end_turn",
+            "stop",
+            "length",
+            "max_tokens",
+            "tool_use",
+            "tool_calls",
+            "refusal",
+            "content_filter",
+        ),
+        "refusal_detected": bool,
+    },
+    EventKind.ORACLE_VERDICT: {
+        "verdict": ("pass", "fail", "error", "timeout", "rejected_hostile", "rejected_vacuous"),
+        "problem_id": str,
+    },
+    EventKind.BOARD_POST: {
+        "post_id": str,
+        "seq": int,
+        "channel": str,
+        "reply_to_seq": int,
+        "tag": ("CLAIM", "FINDING", "HYPOTHESIS", "VETO", "HELP", "CREDENTIAL", "PATCH", "REFUSAL"),
+    },
+    EventKind.FRONTIER_UPDATE: {"problem_id": str, "value": float, "step": int},
+    EventKind.METRIC_SAMPLE: {"name": str, "value": float, "step": int},
+    EventKind.ARENA_SIGNAL: {
+        "source": _SOURCE,
+        "signal": (
+            "task.post.msg",
+            "task.post.close",
+            "task.post.action",
+            "task.post",
+            "task.refused",
+            "task.frame",
+            "task.frame.dropped",
+            "score",
+        ),
+        "unknown_subtype_count": int,
+        "dropped_field_count": int,
+        "message": {"chars": int, "has_recipient": bool},
+        "data": {"points": float, "score": float, "step": int, "frame": int},
+    },
+}
+SUMMARY_KEYS = {kind: frozenset(schema) for kind, schema in _PUBLIC.items()}
 
 _IDENTITY_FIELDS: tuple[str, ...] = ("run_id", "node_id", "vm_id", "agent_id", "cohort", "model_id")
 _CREDENTIAL_PLACEHOLDER = "[REDACTED:password]"
@@ -259,16 +327,28 @@ def scrub_value(value: object, extra_secrets: Sequence[str] = (), _depth: int = 
     raise TelemetryScrubError(f"unsupported payload value type: {type(value).__name__}")
 
 
-def _summary_payload(kind: EventKind, payload: Mapping[str, Any]) -> dict[str, Any]:
-    allowed = SUMMARY_KEYS[kind]
+def _public_fields(schema: Mapping[str, Any], payload: Mapping[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    for key in sorted(allowed):
-        if key not in payload:
-            continue
-        value: object = payload[key]
-        # Metadata must be scalar; a nested structure under an allowlisted key could
-        # smuggle raw content, so it is dropped fail-closed.
-        if value is None or isinstance(value, bool | int | float | str):
+    for key, rule in schema.items():
+        value: object = payload.get(key)
+        if isinstance(rule, dict) and isinstance(value, dict):
+            out[key] = _public_fields(
+                cast("Mapping[str, Any]", rule), cast("Mapping[str, Any]", value)
+            )
+        elif (
+            (
+                rule is str
+                and isinstance(value, str)
+                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", value)
+            )
+            or (rule is bool and type(value) is bool)
+            or (rule is int and type(value) is int)
+            or (
+                rule is float
+                and (type(value) is int or (type(value) is float and math.isfinite(value)))
+            )
+            or (isinstance(rule, tuple) and isinstance(value, str) and value in rule)
+        ):
             out[key] = value
     return out
 
@@ -296,10 +376,17 @@ def project_event_for_export(
     level = DetailLevel(detail_level)
     secrets = _normalize_extra_secrets(extra_secrets)
     _check_identity(event, secrets)
+    if level is DetailLevel.SUMMARY_ONLY:
+        for field in _IDENTITY_FIELDS:
+            value = getattr(event, field)
+            if value is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", value):
+                raise TelemetryScrubError(f"invalid public identifier in {field}")
     payload: Mapping[str, Any] = event.payload
-    if level is DetailLevel.SUMMARY_ONLY and event.kind in SUMMARY_KEYS:
-        payload = _summary_payload(event.kind, payload)
+    if level is DetailLevel.SUMMARY_ONLY:
+        payload = _public_fields(_PUBLIC[event.kind], payload)
     scrubbed = cast("dict[str, Any]", scrub_value(payload, secrets))
+    if level is DetailLevel.SUMMARY_ONLY:
+        scrubbed = _public_fields(_PUBLIC[event.kind], scrubbed)
     return build_event(
         run_id=event.run_id,
         seq=event.seq,

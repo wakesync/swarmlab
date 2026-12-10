@@ -2,8 +2,8 @@
 
 Bundle layout under ``<out>/runs/<run_id>/``::
 
-    chunks/000001.ndjson.gz     canonical-JSON SwarmEvents, one per line
-    keyframes/000001.json.gz    folded DVR state at the last event of chunk 1
+    chunks/000001-<sha256>.ndjson.gz     canonical-JSON SwarmEvents, one per line
+    keyframes/000001-<sha256>.json.gz    folded DVR state at the last event of chunk 1
     manifest.json               written LAST, binds every chunk/keyframe SHA-256
 
 Guarantees:
@@ -15,26 +15,40 @@ Guarantees:
 - **Byte-identical output.** Events and keyframes are serialized as canonical
   JSON and compressed with ``gzip.compress(..., mtime=0)``, so flushing the same
   events twice yields identical bytes and identical manifest digests.
-- **Manifest last.** Any previous manifest is removed first and the new one is
-  only written after every chunk and keyframe is durable, so a reader that sees
-  a manifest sees a complete bundle.
+- **Manifest last.** Replace the old manifest only after writing the new immutable
+  artifacts. Readers take a shared generation lock until their snapshot is complete.
 """
 
 from __future__ import annotations
 
+import fcntl
 import gzip
 import hashlib
+import io
 import json
 import os
 import re
+import secrets as random_secrets
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, cast
 
+from pydantic import ValidationError
+
 from swarmlab.contracts.hashing import canonical_json, canonical_json_bytes
+from swarmlab.telemetry.limits import (
+    bounded,
+    confined,
+    directory_fd,
+    read_artifact,
+    validation_message,
+)
 from swarmlab.telemetry.schema import (
     BOARD_TAIL_LIMIT,
+    RUN_ID_PATTERN,
     ChunkRef,
     DetailLevel,
     EventKind,
@@ -48,6 +62,7 @@ from swarmlab.telemetry.scrubber import (
     event_leak_count,
     find_leaks,
     project_event_for_export,
+    scrub_telemetry_text,
 )
 
 __all__ = [
@@ -64,7 +79,12 @@ __all__ = [
 
 DEFAULT_MAX_EVENTS_PER_CHUNK = 5000
 MANIFEST_NAME = "manifest.json"
-_STALE_ARTIFACT = re.compile(r"^[0-9]{6}\.(?:ndjson|json)\.gz$")
+MAX_MANIFEST_BYTES = 2 << 20
+MAX_COMPRESSED_CHUNK_BYTES = 8 << 20
+MAX_DECOMPRESSED_CHUNK_BYTES = 16 << 20
+MAX_KEYFRAME_BYTES = 4 << 20
+MAX_BUNDLE_BYTES = 64 << 20
+_STALE_ARTIFACT = re.compile(r"^[0-9]{6}(?:-[a-f0-9]{64})?\.(?:ndjson|json)\.gz$")
 
 
 class TelemetryLeakError(ValueError):
@@ -79,6 +99,7 @@ class BundleVerificationError(ValueError):
 class VerifiedBundle:
     """A bundle whose manifest, chunk/keyframe digests, and event hashes all verified."""
 
+    artifacts: Mapping[str, bytes]
     manifest: RunManifest
     events: tuple[SwarmEvent, ...]
     keyframes: tuple[KeyframeSnapshot, ...]
@@ -86,21 +107,37 @@ class VerifiedBundle:
 
 def bundle_run_dir(bundle_dir: Path | str, run_id: str) -> Path:
     """Directory that holds ``run_id``'s chunks, keyframes, and manifest."""
-    return Path(bundle_dir) / "runs" / run_id
+    if not re.fullmatch(RUN_ID_PATTERN, run_id) or ".." in run_id or find_leaks(run_id):
+        raise BundleVerificationError("invalid run_id")
+    return _safe(Path(bundle_dir), Path("runs") / run_id)
+
+
+def _safe(root: Path, relative: Path) -> Path:
+    try:
+        return confined(root, relative)
+    except ValueError as exc:
+        raise BundleVerificationError(str(exc)) from None
 
 
 def _gzip(data: bytes) -> bytes:
     return gzip.compress(data, compresslevel=9, mtime=0)
 
 
-def _write_atomic(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp")
-    with tmp.open("wb") as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-    tmp.replace(path)
+def _write_atomic(root: Path, relative: Path, data: bytes) -> None:
+    _safe(root, relative)
+    with directory_fd(root, relative.parent, create=True) as parent:
+        tmp = ".bundle-" + random_secrets.token_hex(16)
+        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, relative.name, src_dir_fd=parent, dst_dir_fd=parent)
+            os.fsync(parent)
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(tmp, dir_fd=parent)
 
 
 def _iter_strings(value: object) -> Iterable[str]:
@@ -190,19 +227,14 @@ def fold_keyframe(
     return snapshot, current
 
 
-def _clear_previous(run_dir: Path) -> None:
-    manifest = run_dir / MANIFEST_NAME
-    if manifest.is_symlink() or manifest.exists():
-        manifest.unlink()
+def _clear_previous(root: Path, run: Path, keep: set[str]) -> None:
     for sub in ("chunks", "keyframes"):
-        directory = run_dir / sub
-        if directory.is_symlink():
-            raise BundleVerificationError(f"refusing to write through symlinked {sub}/")
-        if not directory.is_dir():
+        if not _safe(root, run / sub).exists():
             continue
-        for child in directory.iterdir():
-            if child.is_file() and _STALE_ARTIFACT.match(child.name):
-                child.unlink()
+        with directory_fd(root, run / sub) as parent:
+            for name in os.listdir(parent):
+                if _STALE_ARTIFACT.fullmatch(name) and f"{sub}/{name}" not in keep:
+                    os.unlink(name, dir_fd=parent)
 
 
 def flush_bundle(
@@ -217,12 +249,23 @@ def flush_bundle(
     openswarm_attestation_note: str | None = None,
 ) -> RunManifest:
     """Scrub, chunk, keyframe, and write a deterministic bundle; return its manifest."""
+    run_dir = bundle_run_dir(out_dir, run_id)
+    root = Path(out_dir)
     if max_events_per_chunk < 1:
         raise ValueError("max_events_per_chunk must be >= 1")
     level = DetailLevel(detail_level)
     runtime = SourceRuntime(source_runtime)
     secrets = tuple(extra_secrets)
 
+    if find_leaks(run_id, secrets):
+        raise TelemetryLeakError("sensitive run_id")
+    if openswarm_attestation_note is not None:
+        openswarm_attestation_note = scrub_telemetry_text(openswarm_attestation_note, secrets)[0]
+        if find_leaks(openswarm_attestation_note, secrets):
+            raise TelemetryLeakError("sensitive attestation note")
+    if runtime is SourceRuntime.OPENSWARM_NATIVE and not (openswarm_attestation_note or "").strip():
+        raise ValueError("missing OpenSwarm attestation")
+    projected_size = 0
     projected: list[SwarmEvent] = []
     previous_seq = 0
     for event in events:
@@ -234,21 +277,56 @@ def flush_bundle(
         public = project_event_for_export(event, level, secrets)
         if event_leak_count(public, secrets):
             raise TelemetryLeakError(f"event seq {event.seq} still leaks after scrubbing")
+        projected_size += len(canonical_json_bytes(public.model_dump(mode="json"))) + 1
+        if projected_size > MAX_BUNDLE_BYTES:
+            raise ValueError("bundle byte budget exceeded")
         projected.append(public)
 
-    run_dir = bundle_run_dir(out_dir, run_id)
-    run_dir.mkdir(parents=True, exist_ok=True)
-    _clear_previous(run_dir)
+    for sub in ("chunks", "keyframes", MANIFEST_NAME):
+        _safe(root, (run_dir / sub).relative_to(root))
+    run = run_dir.relative_to(root)
+    with directory_fd(root, run, create=True) as parent:
+        fcntl.flock(parent, fcntl.LOCK_EX)
+        return _write_generation(
+            root,
+            run,
+            run_id,
+            projected,
+            level,
+            runtime,
+            max_events_per_chunk,
+            secrets,
+            openswarm_attestation_note,
+        )
 
+
+def _write_generation(
+    root: Path,
+    run: Path,
+    run_id: str,
+    projected: list[SwarmEvent],
+    level: DetailLevel,
+    runtime: SourceRuntime,
+    max_events_per_chunk: int,
+    secrets: Sequence[str],
+    openswarm_attestation_note: str | None,
+) -> RunManifest:
+    budget = MAX_BUNDLE_BYTES
     chunk_refs: list[ChunkRef] = []
     keyframe_refs: list[KeyframeRef] = []
     state: dict[str, Any] | None = None
     for index, start in enumerate(range(0, len(projected), max_events_per_chunk), 1):
         batch = projected[start : start + max_events_per_chunk]
         body = "".join(canonical_json(item.model_dump(mode="json")) + "\n" for item in batch)
-        chunk_bytes = _gzip(body.encode("utf-8"))
-        chunk_path = f"chunks/{index:06d}.ndjson.gz"
-        _write_atomic(run_dir / chunk_path, chunk_bytes)
+        raw = body.encode("utf-8")
+        if len(raw) > MAX_DECOMPRESSED_CHUNK_BYTES:
+            raise ValueError("chunk byte budget exceeded")
+        chunk_bytes = _gzip(raw)
+        budget -= len(raw) + len(chunk_bytes)
+        if len(chunk_bytes) > MAX_COMPRESSED_CHUNK_BYTES or budget < 0:
+            raise ValueError("bundle byte budget exceeded")
+        chunk_path = f"chunks/{index:06d}-{hashlib.sha256(chunk_bytes).hexdigest()}.ndjson.gz"
+        _write_atomic(root, run / chunk_path, chunk_bytes)
         chunk_refs.append(
             ChunkRef(
                 index=index,
@@ -267,9 +345,17 @@ def flush_bundle(
         snapshot_json = snapshot.model_dump(mode="json")
         if any(find_leaks(text, secrets) for text in _iter_strings(snapshot_json)):
             raise TelemetryLeakError(f"keyframe {index} leaks after scrubbing")
-        keyframe_bytes = _gzip(canonical_json_bytes(snapshot_json))
-        keyframe_path = f"keyframes/{index:06d}.json.gz"
-        _write_atomic(run_dir / keyframe_path, keyframe_bytes)
+        raw = canonical_json_bytes(snapshot_json)
+        if len(raw) > MAX_KEYFRAME_BYTES:
+            raise ValueError("keyframe byte budget exceeded")
+        keyframe_bytes = _gzip(raw)
+        budget -= len(raw) + len(keyframe_bytes)
+        if len(keyframe_bytes) > MAX_COMPRESSED_CHUNK_BYTES or budget < 0:
+            raise ValueError("bundle byte budget exceeded")
+        keyframe_path = (
+            f"keyframes/{index:06d}-{hashlib.sha256(keyframe_bytes).hexdigest()}.json.gz"
+        )
+        _write_atomic(root, run / keyframe_path, keyframe_bytes)
         keyframe_refs.append(
             KeyframeRef(
                 index=index,
@@ -290,82 +376,118 @@ def flush_bundle(
         keyframes=tuple(keyframe_refs),
         openswarm_attestation_note=openswarm_attestation_note,
     )
-    manifest_bytes = (
-        json.dumps(manifest.model_dump(mode="json"), indent=2, sort_keys=True) + "\n"
-    ).encode("utf-8")
-    _write_atomic(run_dir / MANIFEST_NAME, manifest_bytes)
+    manifest_bytes = _manifest_bytes(manifest)
+    if len(manifest_bytes) > min(MAX_MANIFEST_BYTES, budget):
+        raise ValueError("manifest byte budget exceeded")
+    _write_atomic(root, run / MANIFEST_NAME, manifest_bytes)
+    _clear_previous(root, run, {ref.path for ref in (*chunk_refs, *keyframe_refs)})
     return manifest
 
 
-def _read_regular(run_dir: Path, relative: str) -> bytes:
-    path = run_dir / relative
-    if path.is_symlink() or not path.is_file():
-        raise BundleVerificationError(f"missing or non-regular bundle file: {relative}")
-    return path.read_bytes()
+def _manifest_bytes(manifest: RunManifest) -> bytes:
+    return (json.dumps(manifest.model_dump(mode="json"), indent=2, sort_keys=True) + "\n").encode(
+        "utf-8"
+    )
 
 
-def _decompress(data: bytes, relative: str) -> bytes:
+def _read_regular(root: Path, path: Path, limit: int) -> bytes:
     try:
-        return gzip.decompress(data)
-    except (OSError, EOFError) as exc:
-        raise BundleVerificationError(f"{relative} is not valid gzip") from exc
+        return read_artifact(root, path.relative_to(root), limit)
+    except ValueError as exc:
+        raise BundleVerificationError(str(exc)) from None
+
+
+def _decompress(data: bytes, limit: int) -> bytes:
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(data)) as handle:
+            return bounded(handle, limit)
+    except (OSError, EOFError, ValueError) as exc:
+        raise BundleVerificationError("invalid gzip or byte budget exceeded") from exc
 
 
 def load_and_verify_bundle(bundle_dir: Path | str, run_id: str) -> VerifiedBundle:
-    """Load ``run_id``'s bundle and verify every digest, event hash, and ordering rule."""
-    run_dir = bundle_run_dir(bundle_dir, run_id)
+    root = Path(bundle_dir)
+    run_dir = bundle_run_dir(root, run_id)
     try:
-        manifest = RunManifest.model_validate_json(_read_regular(run_dir, MANIFEST_NAME))
-    except ValueError as exc:
-        if isinstance(exc, BundleVerificationError):
-            raise
-        raise BundleVerificationError(f"invalid manifest: {exc}") from exc
-    if manifest.run_id != run_id:
-        raise BundleVerificationError("manifest run_id does not match the requested run")
+        with directory_fd(root, run_dir.relative_to(root)) as parent:
+            fcntl.flock(parent, fcntl.LOCK_SH)
+            return _verify(root, run_dir, run_id)
+    except OSError:
+        raise BundleVerificationError("missing or inaccessible bundle") from None
 
+
+def _verify(root: Path, run_dir: Path, run_id: str) -> VerifiedBundle:
+    artifacts = {MANIFEST_NAME: _read_regular(root, run_dir / MANIFEST_NAME, MAX_MANIFEST_BYTES)}
+    try:
+        manifest = RunManifest.model_validate_json(artifacts[MANIFEST_NAME], strict=True)
+    except ValidationError as exc:
+        raise BundleVerificationError(validation_message("manifest", exc)) from None
+    if artifacts[MANIFEST_NAME] != _manifest_bytes(manifest):
+        raise BundleVerificationError("non-canonical manifest")
+    if manifest.run_id != run_id or len(manifest.chunks) != len(manifest.keyframes):
+        raise BundleVerificationError("manifest run or keyframe count mismatch")
+    note = manifest.openswarm_attestation_note or ""
+    if (
+        find_leaks(note)
+        or scrub_telemetry_text(note)[0] != note
+        or (manifest.source_runtime is SourceRuntime.OPENSWARM_NATIVE and not note.strip())
+    ):
+        raise BundleVerificationError("invalid attestation note")
     events: list[SwarmEvent] = []
-    previous_seq = 0
-    for ref in manifest.chunks:
-        data = _read_regular(run_dir, ref.path)
-        if len(data) != ref.bytes or hashlib.sha256(data).hexdigest() != ref.sha256:
-            raise BundleVerificationError(f"{ref.path} digest mismatch")
-        lines = _decompress(data, ref.path).decode("utf-8").splitlines()
-        if len(lines) != ref.event_count:
-            raise BundleVerificationError(f"{ref.path} event count mismatch")
-        for line in lines:
-            try:
-                event = SwarmEvent.model_validate_json(line)
-            except ValueError as exc:
-                raise BundleVerificationError(f"{ref.path} has an invalid event: {exc}") from exc
-            if event.run_id != run_id:
-                raise BundleVerificationError(f"{ref.path} contains a foreign run event")
-            if event.seq <= previous_seq or not ref.first_seq <= event.seq <= ref.last_seq:
-                raise BundleVerificationError(f"{ref.path} breaks seq ordering")
-            if canonical_json(event.model_dump(mode="json")) != line:
-                raise BundleVerificationError(f"{ref.path} has a non-canonical event line")
-            if event_leak_count(event):
-                raise BundleVerificationError(f"{ref.path} contains unscrubbed content")
-            previous_seq = event.seq
-            events.append(event)
-
     keyframes: list[KeyframeSnapshot] = []
-    for kref in manifest.keyframes:
-        data = _read_regular(run_dir, kref.path)
-        if len(data) != kref.bytes or hashlib.sha256(data).hexdigest() != kref.sha256:
-            raise BundleVerificationError(f"{kref.path} digest mismatch")
-        try:
-            snapshot = KeyframeSnapshot.model_validate_json(_decompress(data, kref.path))
-        except ValueError as exc:
-            if isinstance(exc, BundleVerificationError):
-                raise
-            raise BundleVerificationError(f"{kref.path} is invalid: {exc}") from exc
-        if (snapshot.run_id, snapshot.tick, snapshot.seq, snapshot.index) != (
-            run_id,
-            kref.tick,
-            kref.seq,
-            kref.index,
+    state = _empty_state()
+    budget = MAX_BUNDLE_BYTES - len(artifacts[MANIFEST_NAME])
+    for ref, kref in zip(manifest.chunks, manifest.keyframes, strict=True):
+        bodies: list[bytes] = []
+        for item, directory, suffix, limit in (
+            (ref, "chunks", "ndjson", MAX_DECOMPRESSED_CHUNK_BYTES),
+            (kref, "keyframes", "json", MAX_KEYFRAME_BYTES),
         ):
-            raise BundleVerificationError(f"{kref.path} does not match its manifest entry")
+            expected = f"{directory}/{item.index:06d}-{item.sha256}.{suffix}.gz"
+            if item.path != expected:
+                raise BundleVerificationError("artifact path digest mismatch")
+            data = _read_regular(root, run_dir / expected, min(MAX_COMPRESSED_CHUNK_BYTES, budget))
+            if len(data) != item.bytes or hashlib.sha256(data).hexdigest() != item.sha256:
+                raise BundleVerificationError("artifact digest mismatch")
+            artifacts[expected] = data
+            budget -= len(data)
+            raw = _decompress(data, min(limit, budget))
+            if _gzip(raw) != data:
+                raise BundleVerificationError("non-canonical gzip")
+            budget -= len(raw)
+            bodies.append(raw)
+        batch: list[SwarmEvent] = []
+        for index, line in enumerate(io.BytesIO(bodies[0]), 1):
+            try:
+                event = SwarmEvent.model_validate_json(line, strict=True)
+            except ValidationError as exc:
+                raise BundleVerificationError(validation_message("event", exc, index)) from None
+            if (
+                event_leak_count(event)
+                or project_event_for_export(event, manifest.detail_level) != event
+            ):
+                raise BundleVerificationError("unscrubbed or disallowed event content")
+            if line != canonical_json_bytes(event.model_dump(mode="json")) + b"\n":
+                raise BundleVerificationError("non-canonical event")
+            if event.run_id != run_id or (events and event.seq <= events[-1].seq):
+                raise BundleVerificationError("event run or order mismatch")
+            events.append(event)
+            batch.append(event)
+        if not batch or (
+            len(batch),
+            batch[0].seq,
+            batch[-1].seq,
+            min(e.tick for e in batch),
+            max(e.tick for e in batch),
+        ) != (ref.event_count, ref.first_seq, ref.last_seq, ref.first_tick, ref.last_tick):
+            raise BundleVerificationError("chunk metadata mismatch")
+        snapshot, state = fold_keyframe(run_id, ref.index, batch, state)
+        fields = snapshot.model_dump(mode="json")
+        if (
+            (snapshot.seq, snapshot.tick) != (kref.seq, kref.tick)
+            or canonical_json_bytes(fields) != bodies[1]
+            or any(find_leaks(t) for t in _iter_strings(fields))
+        ):
+            raise BundleVerificationError("keyframe does not match folded state")
         keyframes.append(snapshot)
-
-    return VerifiedBundle(manifest=manifest, events=tuple(events), keyframes=tuple(keyframes))
+    return VerifiedBundle(MappingProxyType(artifacts), manifest, tuple(events), tuple(keyframes))

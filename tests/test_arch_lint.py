@@ -201,3 +201,12 @@ def test_docs_report_broken_and_unlinked_pages(tmp_path: Path) -> None:
         "docs/ARCHITECTURE.md:1: broken local link: missing.md",
         "docs/nested/unlinked.md: not linked from README.md, docs/ARCHITECTURE.md, CONTRIBUTING.md",
     ]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    ["import urllib.request", '__import__("socket")', 'importlib.import_module("socket")'],
+)
+def test_nested_publisher_has_no_exemption(tmp_path: Path, statement: str) -> None:
+    _write(tmp_path, "src/swarmlab/telemetry/nested/r2_publisher.py", statement)
+    assert len(check_layer_imports(tmp_path)) == 1

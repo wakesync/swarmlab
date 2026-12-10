@@ -29,7 +29,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
-from swarmlab.telemetry.flusher import MANIFEST_NAME, bundle_run_dir, load_and_verify_bundle
+from swarmlab.telemetry.flusher import MANIFEST_NAME, load_and_verify_bundle
 
 __all__ = [
     "IMMUTABLE_CACHE_CONTROL",
@@ -71,7 +71,14 @@ class S3Config:
 
     def __post_init__(self) -> None:
         parsed = urllib.parse.urlsplit(self.endpoint)
-        if parsed.scheme != "https" or not parsed.netloc or parsed.path not in {"", "/"}:
+        if (
+            parsed.username is not None
+            or "?" in self.endpoint
+            or "#" in self.endpoint
+            or parsed.scheme != "https"
+            or not parsed.netloc
+            or parsed.path not in {"", "/"}
+        ):
             raise ValueError("S3 endpoint must be an https:// origin without a path")
         if not self.bucket or "/" in self.bucket:
             raise ValueError("bucket must be a non-empty name without '/'")
@@ -247,13 +254,12 @@ class R2Publisher:
     def publish_bundle(self, bundle_dir: Path | str, run_id: str) -> PublishResult:
         """Verify then upload ``run_id``'s bundle: immutable objects first, manifest last."""
         verified = load_and_verify_bundle(bundle_dir, run_id)
-        run_dir = bundle_run_dir(bundle_dir, run_id)
         uploaded: list[str] = []
         immutable = [ref.path for ref in verified.manifest.chunks] + [
             ref.path for ref in verified.manifest.keyframes
         ]
         for relative in immutable:
-            body = (run_dir / relative).read_bytes()
+            body = verified.artifacts[relative]
             uploaded.append(
                 self._put(
                     f"runs/{run_id}/{relative}",
@@ -264,7 +270,7 @@ class R2Publisher:
                     },
                 )
             )
-        manifest_body = (run_dir / MANIFEST_NAME).read_bytes()
+        manifest_body = verified.artifacts[MANIFEST_NAME]
         uploaded.append(
             self._put(
                 f"runs/{run_id}/{MANIFEST_NAME}",
@@ -275,5 +281,5 @@ class R2Publisher:
         return PublishResult(
             run_id=run_id,
             uploaded_keys=tuple(uploaded),
-            manifest_sha256=verified.manifest.manifest_sha256,
+            manifest_sha256=hashlib.sha256(manifest_body).hexdigest(),
         )

@@ -44,8 +44,8 @@ SCHEMA_VERSION = 1
 # Run identifiers become object-store path segments, so they are restricted to a
 # conservative path-safe alphabet with no separators or dot-only names.
 RUN_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
-CHUNK_PATH_PATTERN = r"^chunks/[0-9]{6}\.ndjson\.gz$"
-KEYFRAME_PATH_PATTERN = r"^keyframes/[0-9]{6}\.json\.gz$"
+CHUNK_PATH_PATTERN = r"^chunks/[0-9]{6}-[0-9a-f]{64}\.ndjson\.gz$"
+KEYFRAME_PATH_PATTERN = r"^keyframes/[0-9]{6}-[0-9a-f]{64}\.json\.gz$"
 BOARD_TAIL_LIMIT = 32
 
 _SHA256_PATTERN = r"^[0-9a-f]{64}$"
