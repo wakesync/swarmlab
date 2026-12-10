@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from swarmlab.contracts.hashing import JsonValue, canonical_json, canonical_sha256
 
@@ -21,6 +21,7 @@ from .eval_client import (
     EvalTransport,
     call_chat_completion,
     detect_refusal,
+    unique_json_object,
 )
 
 type Cohort = Literal["primary", "baseline"]
@@ -34,15 +35,8 @@ class _Record(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True, allow_inf_nan=False)
 
 
-def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    obj = dict(pairs)
-    if len(obj) != len(pairs):
-        raise ValueError("duplicate JSON key")
-    return obj
-
-
 def _parse_json(text: str) -> JsonValue:
-    return json.loads(text, object_pairs_hook=_unique_object)
+    return json.loads(text, object_pairs_hook=unique_json_object)
 
 
 class EvalTask(_Record):
@@ -83,22 +77,26 @@ class EvalTask(_Record):
 class EvalSuite(_Record):
     suite_id: str = Field(min_length=1)
     tasks: tuple[EvalTask, ...] = Field(min_length=1)
-    suite_sha256: str = Field(default="", pattern=r"^[0-9a-f]{64}$")
+    suite_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @classmethod
+    def create(cls, *, suite_id: str, tasks: tuple[EvalTask, ...]) -> Self:
+        """Mint a lock for a newly authored suite; loading always requires an existing lock."""
+        digest = canonical_sha256({"suite_id": suite_id, "tasks": tasks})
+        return cls(suite_id=suite_id, tasks=tasks, suite_sha256=digest)
 
     @model_validator(mode="after")
-    def verify_lock(self, info: ValidationInfo) -> Self:
+    def verify_lock(self) -> Self:
         if len({t.task_id for t in self.tasks}) != len(self.tasks):
             raise ValueError("duplicate task ID")
         digest = canonical_sha256(self.model_dump(exclude={"suite_sha256"}))
         if self.suite_sha256 != digest:
-            if self.suite_sha256 or info.mode == "json":
-                raise ValueError("suite lock mismatch")
-            object.__setattr__(self, "suite_sha256", digest)
+            raise ValueError("suite lock mismatch")
         return self
 
 
 def build_builtin_eval_suite() -> EvalSuite:
-    return EvalSuite(
+    return EvalSuite.create(
         suite_id="builtin-v1",
         tasks=(
             EvalTask(
@@ -226,7 +224,8 @@ def _verify(task: EvalTask, text: str, custom: Verifiers) -> bool:
     if task.verifier_kind == "exact_match":
         return text == task.expected
     if task.verifier_kind == "regex_match":
-        return re.fullmatch(task.expected, text) is not None
+        # Patterns are operator-authored. Do not feed them unbounded model output.
+        return len(text) <= 512 and re.fullmatch(task.expected, text) is not None
     if task.verifier_kind == "ast_expression":
         return run_assertions(text, task.assertions)
     try:
@@ -326,6 +325,10 @@ def run_paired_ab(
     job = next(jobs, None)
     groups: dict[Cohort, list[EvalTaskOutcome]] = {"primary": [], "baseline": []}
     remaining = config.max_total_budget_usd
+    pair_ceiling = sum(
+        (ep.max_request_cost_usd or Decimal(0) for ep in (config.primary, config.baseline) if ep),
+        Decimal(0),
+    )
     halted = False
     custom = dict(custom_verifiers or {})
     with ThreadPoolExecutor(max_workers=config.max_workers) as pool:
@@ -333,9 +336,12 @@ def run_paired_ab(
             wave: list[tuple[Decimal, Future[EvalTaskOutcome]]] = []
             while job is not None and len(wave) < config.max_workers:
                 ceiling = job.endpoint.max_request_cost_usd or Decimal(0)
-                if remaining is not None and (halted or ceiling > remaining):
+                # Primary reserves the whole task, including a baseline in a later wave.
+                reserve = pair_ceiling if job.row.cohort_id == "primary" else Decimal(0)
+                if remaining is not None and (halted or reserve > remaining):
                     if wave:
-                        break  # Settle pending refunds, then retry this job.
+                        break  # Settle pending refunds, then retry admission.
+                    halted = True  # No outstanding refund can now fund this task.
                     groups[job.row.cohort_id].append(
                         job.row.model_copy(
                             update={"error_kind": "budget_exhausted", "cost_usd": Decimal(0)}
@@ -343,7 +349,7 @@ def run_paired_ab(
                     )
                 else:
                     if remaining is not None:
-                        remaining -= ceiling
+                        remaining -= reserve
                     wave.append((ceiling, pool.submit(_evaluate, job, config, transport, custom)))
                 job = next(jobs, None)
             for ceiling, future in wave:

@@ -19,7 +19,7 @@ from swarmlab.adapters.eval_suite import (
 )
 
 
-def _wire(answer: str, cost: str | None = "0.01") -> bytes:
+def _wire(answer: str, cost: str | float | None = "0.01") -> bytes:
     return json.dumps(
         {
             "choices": [{"finish_reason": "stop", "message": {"content": answer}}],
@@ -44,9 +44,14 @@ def test_suite_lock_and_task_identity() -> None:
     with pytest.raises(ValidationError):
         EvalSuite.model_validate_json(suite.model_dump_json(exclude={"suite_sha256"}))
     with pytest.raises(ValidationError):
-        EvalSuite(suite_id="test", tasks=(suite.tasks[0],) * 2)
+        EvalSuite.create(suite_id="test", tasks=(suite.tasks[0],) * 2)
     with pytest.raises(ValidationError):
-        EvalSuite(suite_id="test", tasks=())
+        EvalSuite.create(suite_id="test", tasks=())
+    assert EvalSuite.model_validate(suite.model_dump()) == suite
+    with pytest.raises(ValidationError, match="suite_sha256"):
+        EvalSuite.model_validate(suite.model_dump(exclude={"suite_sha256"}))
+    with pytest.raises(ValidationError, match="lock mismatch"):
+        EvalSuite.model_validate({**suite.model_dump(), "suite_id": "tampered"})
     with pytest.raises(ValidationError):
         EvalTask(category="test", prompt="?", verifier_kind="ast_expression")
     with pytest.raises(ValueError):
@@ -172,6 +177,61 @@ def test_uncertain_billing_halts_future_calls(body: bytes, error: str) -> None:
     assert all(o.error_kind == "budget_exhausted" and not o.passed for o in outcomes[1:])
 
 
+@pytest.mark.parametrize("workers", [1, 3, 8])
+def test_reserve_whole_pairs_and_settle_provider_float_costs(workers: int) -> None:
+    config = PairedABRunConfig(
+        primary=_endpoint("new", "0.000002"),
+        baseline=_endpoint("old", "0.000003"),
+        suite=build_builtin_eval_suite(),
+        # The first refund admits a second pair. After that only one leg would fit.
+        max_total_budget_usd=Decimal("0.000008"),
+        max_workers=workers,
+    )
+    calls: list[str] = []
+
+    def fake(req: Request, timeout: float, limit: int) -> bytes:
+        assert isinstance(req.data, bytes)
+        calls.append(json.loads(req.data)["model"])
+        return _wire("42", 7 * 0.15 / 1e6)
+
+    run = run_paired_ab(config, transport=fake)
+    assert sorted(calls) == ["new", "new", "old", "old"]
+    assert run.baseline
+    for cohort in (run.primary, run.baseline):
+        assert [o.cost_usd for o in cohort.outcomes] == [Decimal("0.000001050001")] * 2 + [0, 0]
+        assert [o.error_kind for o in cohort.outcomes] == [None, None] + ["budget_exhausted"] * 2
+
+
+@pytest.mark.parametrize("cost", [None, "0.011"])
+def test_reserved_baseline_not_dispatched_after_uncertain_billing(cost: str | None) -> None:
+    config = PairedABRunConfig(
+        primary=_endpoint("new"),
+        baseline=_endpoint("old"),
+        suite=build_builtin_eval_suite(),
+        max_total_budget_usd=Decimal("1"),
+        max_workers=1,
+    )
+    calls: list[bool] = []
+
+    def fake(*args: object) -> bytes:
+        calls.append(True)
+        return _wire("42", cost)
+
+    run = run_paired_ab(config, transport=fake)
+    assert len(calls) == 1 and run.baseline
+    assert all(o.error_kind == "budget_exhausted" for o in run.baseline.outcomes)
+
+
+@pytest.mark.parametrize(("size", "passed"), [(512, True), (513, False)])
+def test_regex_verifier_bounds_input(size: int, passed: bool) -> None:
+    task = EvalTask(category="test", prompt="?", verifier_kind="regex_match", expected="a+")
+    config = PairedABRunConfig(
+        primary=_endpoint("m"), suite=EvalSuite.create(suite_id="test", tasks=(task,))
+    )
+    run = run_paired_ab(config, transport=lambda _r, _t, _n: _wire("a" * size))
+    assert run.primary.outcomes[0].passed is passed
+
+
 def test_missing_guarantee_rejected_before_run() -> None:
     with pytest.raises(ValidationError):
         PairedABRunConfig(
@@ -196,7 +256,7 @@ def test_vacuous_refusal_and_error_are_distinct(
 ) -> None:
     task = EvalTask(category="test", prompt="?", verifier_kind="custom_callable", expected="trust")
     config = PairedABRunConfig(
-        primary=_endpoint("m"), suite=EvalSuite(suite_id="test", tasks=(task,))
+        primary=_endpoint("m"), suite=EvalSuite.create(suite_id="test", tasks=(task,))
     )
     o = run_paired_ab(
         config, transport=lambda _r, _t, _n: body, custom_verifiers={"trust": lambda _: True}
@@ -215,7 +275,7 @@ def test_custom_names_never_imported() -> None:
         category="custom", prompt="?", verifier_kind="custom_callable", expected="local"
     )
     config = PairedABRunConfig(
-        primary=_endpoint("m"), suite=EvalSuite(suite_id="test", tasks=(task,))
+        primary=_endpoint("m"), suite=EvalSuite.create(suite_id="test", tasks=(task,))
     )
     run = run_paired_ab(config, transport=lambda _r, _t, _n: _wire("yes"))
     assert run.primary.outcomes[0].error_kind == "verifier"
