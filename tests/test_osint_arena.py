@@ -7,7 +7,14 @@ import hashlib
 import http.server
 import ipaddress
 import json
+import socket
+import ssl
+import struct
+import subprocess
 import threading
+import time
+import zlib
+from pathlib import Path
 from typing import cast
 
 import pytest
@@ -18,10 +25,13 @@ from pydantic import ValidationError
 from swarmlab.adapters.osint import (
     DEFAULT_MAX_THUMBNAIL_BYTES,
     GENESIS_CHAIN_SHA256,
+    MAX_THUMBNAIL_B64_LENGTH,
     REDACTED_VALUE,
     CitationRef,
     CitationStatus,
     EgressBudgetExceeded,
+    EgressBudgetTracker,
+    EgressConnectError,
     EgressPolicy,
     EgressPolicyViolation,
     EgressResponseTooLarge,
@@ -34,6 +44,7 @@ from swarmlab.adapters.osint import (
     SafeEgressClient,
     TransportRequest,
     TransportResponse,
+    VerifiedCitation,
     ViewportThumbnailEvent,
     ViewportValidationError,
     compute_snippet_sha256,
@@ -44,16 +55,81 @@ from swarmlab.adapters.osint import (
     validate_url,
 )
 
-PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + b"\x00" * 16
-JPEG_BYTES = b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x00" * 16
-WEBP_BYTES = b"RIFF\x24\x00\x00\x00WEBPVP8 " + b"\x00" * 16
+
+def _make_png(width: int, height: int) -> bytes:
+    """Build a valid minimal grayscale PNG image with exact IHDR, IDAT, and IEND chunks."""
+
+    def _chunk(chunk_type: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
+    # 1 filter byte + width bytes per scanline, all zero (compresses cleanly for any size)
+    raw_scanlines = b"\x00" * ((width + 1) * height)
+    idat = zlib.compress(raw_scanlines)
+    return (
+        b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+    )
+
+
+def _make_jpeg(width: int, height: int) -> bytes:
+    """Build a valid minimal baseline JPEG image with SOI, APP0, SOF0, SOS, and EOI markers."""
+    app0 = b"\xff\xe0" + struct.pack(">H", 16) + b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+    # SOF0: 8-bit precision, height, width, 1 component (id=1, sampling=0x11, quant=0)
+    sof0_body = struct.pack(">BHHBBBB", 8, height, width, 1, 1, 0x11, 0)
+    sof0 = b"\xff\xc0" + struct.pack(">H", len(sof0_body) + 2) + sof0_body
+    # SOS: 1 component + minimal entropy data + EOI
+    sos_body = struct.pack(">BBBBBB", 1, 1, 0x00, 0, 63, 0)
+    sos = b"\xff\xda" + struct.pack(">H", len(sos_body) + 2) + sos_body
+    return b"\xff\xd8" + app0 + sof0 + sos + b"\x00\x3f\x00" + b"\xff\xd9"
+
+
+def _make_webp_vp8l(width: int, height: int) -> bytes:
+    """Build a valid minimal lossless WebP (VP8L) image container."""
+    bits = ((width - 1) & 0x3FFF) | (((height - 1) & 0x3FFF) << 14)
+    vp8l_payload = b"\x2f" + struct.pack("<I", bits) + b"\x00\x00\x00"
+    vp8l_chunk = b"VP8L" + struct.pack("<I", len(vp8l_payload)) + vp8l_payload
+    riff_size = 4 + len(vp8l_chunk)
+    return b"RIFF" + struct.pack("<I", riff_size) + b"WEBP" + vp8l_chunk
+
+
+def _make_webp_vp8(width: int, height: int) -> bytes:
+    """Build a valid minimal lossy WebP (VP8 ) keyframe image container."""
+    # Frame tag (3 bytes, bit 0 == 0 keyframe) + VP8 start code + width/height
+    vp8_payload = b"\x10\x00\x00\x9d\x01\x2a" + struct.pack("<HH", width, height) + b"\x00\x00"
+    vp8_chunk = b"VP8 " + struct.pack("<I", len(vp8_payload)) + vp8_payload
+    riff_size = 4 + len(vp8_chunk)
+    return b"RIFF" + struct.pack("<I", riff_size) + b"WEBP" + vp8_chunk
+
+
+def _make_webp_vp8x(width: int, height: int) -> bytes:
+    """Build a valid minimal extended WebP (VP8X + VP8L) image container."""
+    vp8x_payload = (
+        b"\x00\x00\x00\x00" + (width - 1).to_bytes(3, "little") + (height - 1).to_bytes(3, "little")
+    )
+    vp8x_chunk = b"VP8X" + struct.pack("<I", len(vp8x_payload)) + vp8x_payload
+    bits = ((width - 1) & 0x3FFF) | (((height - 1) & 0x3FFF) << 14)
+    vp8l_payload = b"\x2f" + struct.pack("<I", bits) + b"\x00\x00\x00"
+    vp8l_chunk = b"VP8L" + struct.pack("<I", len(vp8l_payload)) + vp8l_payload
+    riff_size = 4 + len(vp8x_chunk) + len(vp8l_chunk)
+    return b"RIFF" + struct.pack("<I", riff_size) + b"WEBP" + vp8x_chunk + vp8l_chunk
+
+
+PNG_640X480 = _make_png(640, 480)
+JPEG_640X480 = _make_jpeg(640, 480)
+WEBP_640X480 = _make_webp_vp8l(640, 480)
+WEBP_320X240 = _make_webp_vp8(320, 240)
+WEBP_VP8X_320X240 = _make_webp_vp8x(320, 240)
 
 
 def _public_resolver(hostname: str, _port: int) -> tuple[str, ...]:
     mapping: dict[str, tuple[str, ...]] = {
         "example.com": ("93.184.216.34",),
         "docs.example.com": ("93.184.216.35",),
+        "a.example.com": ("93.184.216.36",),
+        "b.example.com": ("93.184.216.37",),
         "news.trusted.org": ("1.1.1.1",),
+        "multi.example.com": ("93.184.216.34", "93.184.216.35"),
         "ipv6.example.com": ("2606:2800:220:1:248:1893:25c8:1946",),
         "mixed.evil.com": ("93.184.216.34", "10.77.0.10"),
         "mixed-loopback.evil.com": ("93.184.216.34", "127.0.0.1"),
@@ -61,6 +137,31 @@ def _public_resolver(hostname: str, _port: int) -> tuple[str, ...]:
         "empty.evil.com": (),
     }
     return mapping.get(hostname, ("93.184.216.34",))
+
+
+def _generate_self_signed_cert(tmp_path: Path, cn: str) -> tuple[Path, Path]:
+    cert_path = tmp_path / "server.crt"
+    key_path = tmp_path / "server.key"
+    cmd = [
+        "openssl",
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-keyout",
+        str(key_path),
+        "-out",
+        str(cert_path),
+        "-days",
+        "1",
+        "-nodes",
+        "-subj",
+        f"/CN={cn}",
+        "-addext",
+        f"subjectAltName=DNS:{cn}",
+    ]
+    subprocess.run(cmd, check=True, capture_output=True)
+    return cert_path, key_path
 
 
 class TestSSRFIpAndUrlPolicy:
@@ -180,6 +281,11 @@ class TestSSRFIpAndUrlPolicy:
             "https://example.com:8443/api",
             "http://example.com:8080/api",
             "http://example.com:99999/",
+            "https://example.com:/empty-port",
+            "https://example.com:abc/bad-port",
+            "https://example.com:+443/signed-port",
+            "http://[unclosed-ipv6/path",
+            "http://a:b:c/malformed",
             "https://example.com/has space",
             "https://example.com/crlf\r\nHeader: bad",
             "",
@@ -202,6 +308,16 @@ class TestSSRFIpAndUrlPolicy:
         assert target.hostname == "example.com"
         assert target.port == 443
 
+    def test_configured_denylist_applies_consistently_to_literal_ips(self) -> None:
+        policy = EgressPolicy(
+            denied_domains=("1.1.1.1", "[2606:2800:0220:0001:0248:1893:25c8:1946]")
+        )
+        with pytest.raises(EgressPolicyViolation, match="matches domain denylist"):
+            validate_url("https://1.1.1.1/dns-query", policy)
+        with pytest.raises(EgressPolicyViolation, match="matches domain denylist"):
+            validate_url("https://[2606:2800:220:1:248:1893:25c8:1946]/", policy)
+        assert validate_url("https://8.8.8.8/", policy).hostname == "8.8.8.8"
+
     def test_domain_allowlist_enforced(self) -> None:
         policy = EgressPolicy(allowed_domains=("example.com", "*.trusted.org"))
         assert validate_url("https://example.com/a", policy).hostname == "example.com"
@@ -213,7 +329,7 @@ class TestSSRFIpAndUrlPolicy:
 
 
 class TestSafeEgressClientAndReceipts:
-    """Offline tests for SafeEgressClient DNS pinning, redirects, budgets, and receipt chain."""
+    """Offline tests for SafeEgressClient DNS pinning, redirects, deadlines, budgets, and chain."""
 
     def test_mixed_dns_and_empty_dns_fail_closed(self) -> None:
         log = ProxyReceiptLog("run-dns-1")
@@ -302,7 +418,129 @@ class TestSafeEgressClientAndReceipts:
             result.receipt.body_sha256
             == hashlib.sha256(b"verified public document body").hexdigest()
         )
+        assert (
+            result.receipt.raw_text_sha256
+            == hashlib.sha256(b"verified public document body").hexdigest()
+        )
         assert log.verify_integrity() is True
+
+    def test_redirect_same_origin_preserves_and_cross_origin_strips_credentials(self) -> None:
+        log = ProxyReceiptLog("run-redir-creds")
+        seen_headers: list[tuple[str, dict[str, str]]] = []
+
+        def transport(req: TransportRequest) -> TransportResponse:
+            seen_headers.append((req.url, dict(req.headers)))
+            if req.url == "https://example.com/step1":
+                return TransportResponse(
+                    status_code=302,
+                    headers=(("Location", "/step2"),),
+                    body=b"",
+                )
+            if req.url == "https://example.com/step2":
+                return TransportResponse(
+                    status_code=302,
+                    headers=(("Location", "https://docs.example.com/step3"),),
+                    body=b"",
+                )
+            if req.url == "https://docs.example.com/step3":
+                return TransportResponse(
+                    status_code=302,
+                    headers=(("Location", "https://example.com/step4"),),
+                    body=b"",
+                )
+            return TransportResponse(
+                status_code=200,
+                headers=(("Content-Type", "text/plain"),),
+                body=b"done",
+            )
+
+        client = SafeEgressClient(
+            policy=EgressPolicy(max_redirects=5),
+            receipt_log=log,
+            resolver=_public_resolver,
+            transport=transport,
+            clock_ms=lambda: 1_700_000_000_500,
+        )
+        client.fetch(
+            "https://example.com/step1",
+            agent_id="agent-1",
+            headers={
+                "Authorization": "Bearer super-secret-token",
+                "Cookie": "sid=topsecret",
+                "X-Api-Key": "custom-cred-key",
+                "X-Custom-Header": "non-allowlisted",
+                "Accept": "application/json",
+                "Accept-Language": "en-US",
+            },
+        )
+
+        assert len(seen_headers) == 4
+        # Hop 1 (initial) and Hop 2 (same-origin) retain credentials
+        for idx in (0, 1):
+            hdrs = seen_headers[idx][1]
+            assert hdrs["Authorization"] == "Bearer super-secret-token"
+            assert hdrs["Cookie"] == "sid=topsecret"
+            assert hdrs["X-Api-Key"] == "custom-cred-key"
+            assert hdrs["Accept"] == "application/json"
+            assert hdrs["Accept-Language"] == "en-US"
+
+        # Hop 3 (cross-origin to docs.example.com) strips ALL non-allowlisted headers
+        hop3_hdrs = seen_headers[2][1]
+        assert "Authorization" not in hop3_hdrs
+        assert "Cookie" not in hop3_hdrs
+        assert "X-Api-Key" not in hop3_hdrs
+        assert "X-Custom-Header" not in hop3_hdrs
+        assert hop3_hdrs["Accept"] == "application/json"
+        assert hop3_hdrs["Accept-Language"] == "en-US"
+        assert "User-Agent" in hop3_hdrs
+
+        # Hop 4 (redirected back to original origin) does NOT resurrect stripped credentials
+        hop4_hdrs = seen_headers[3][1]
+        assert "Authorization" not in hop4_hdrs
+        assert "Cookie" not in hop4_hdrs
+        assert "X-Api-Key" not in hop4_hdrs
+
+    def test_redirect_https_to_http_credential_downgrade_rejected(self) -> None:
+        log = ProxyReceiptLog("run-redir-downgrade")
+        calls = 0
+
+        def transport(req: TransportRequest) -> TransportResponse:
+            nonlocal calls
+            calls += 1
+            if req.url == "https://example.com/secure":
+                return TransportResponse(
+                    status_code=302,
+                    headers=(("Location", "http://example.com/insecure"),),
+                    body=b"",
+                )
+            return TransportResponse(status_code=200, headers=(), body=b"plain")
+
+        client = SafeEgressClient(
+            receipt_log=log,
+            resolver=_public_resolver,
+            transport=transport,
+        )
+
+        for cred_headers in (
+            {"Authorization": "Bearer secret123"},
+            {"Cookie": "session=abc123"},
+            {"X-Api-Key": "k-999"},
+            {"X-Custom-Token": "tok-abc"},
+        ):
+            calls = 0
+            with pytest.raises(EgressPolicyViolation, match="HTTPS to HTTP redirect downgrade"):
+                client.fetch("https://example.com/secure", agent_id="agent-1", headers=cred_headers)
+            assert calls == 1
+
+        # Non-credentialed HTTPS->HTTP redirect is allowed (with allowlisted headers only)
+        calls = 0
+        res = client.fetch(
+            "https://example.com/secure",
+            agent_id="agent-1",
+            headers={"Accept": "text/plain"},
+        )
+        assert calls == 2
+        assert res.receipt.final_url == "http://example.com/insecure"
 
     def test_redirect_to_localhost_and_metadata_blocked(self) -> None:
         log = ProxyReceiptLog("run-redir-block")
@@ -334,10 +572,13 @@ class TestSafeEgressClientAndReceipts:
 
         assert len(log) == 0
 
-    def test_valid_redirect_chain_and_cap_enforced(self) -> None:
+    def test_valid_redirect_chain_loop_detection_and_cap_enforced(self) -> None:
         log = ProxyReceiptLog("run-redir-ok")
+        transport_calls = 0
 
         def transport(req: TransportRequest) -> TransportResponse:
+            nonlocal transport_calls
+            transport_calls += 1
             if req.url == "https://example.com/old":
                 return TransportResponse(
                     status_code=301,
@@ -350,11 +591,32 @@ class TestSafeEgressClientAndReceipts:
                     headers=(("Content-Type", "text/html; charset=utf-8"),),
                     body=b"<p>Final OSINT evidence</p>",
                 )
-            return TransportResponse(
-                status_code=302,
-                headers=(("Location", "/loop"),),
-                body=b"",
-            )
+            if req.url == "https://example.com/loop":
+                return TransportResponse(
+                    status_code=302,
+                    headers=(("Location", "/loop"),),
+                    body=b"",
+                )
+            if req.url == "https://example.com/cycle-a":
+                return TransportResponse(
+                    status_code=302,
+                    headers=(("Location", "/cycle-b"),),
+                    body=b"",
+                )
+            if req.url == "https://example.com/cycle-b":
+                return TransportResponse(
+                    status_code=302,
+                    headers=(("Location", "/cycle-a"),),
+                    body=b"",
+                )
+            if req.url.startswith("https://example.com/hop"):
+                num = int(req.url.rsplit("hop", 1)[1])
+                return TransportResponse(
+                    status_code=302,
+                    headers=(("Location", f"/hop{num + 1}"),),
+                    body=b"",
+                )
+            return TransportResponse(status_code=200, headers=(), body=b"ok")
 
         client = SafeEgressClient(
             policy=EgressPolicy(max_redirects=2),
@@ -369,9 +631,21 @@ class TestSafeEgressClientAndReceipts:
         assert res.receipt.resolved_ip == "93.184.216.35"
         assert res.redirect_chain == ("https://example.com/old", "https://docs.example.com/new")
 
-        # Redirect loop exceeds max_redirects=2
-        with pytest.raises(EgressPolicyViolation, match="redirect limit exceeded"):
+        # Self-redirect loop rejected immediately after 1 call before redispatch
+        transport_calls = 0
+        with pytest.raises(EgressPolicyViolation, match="redirect loop detected"):
             client.fetch("https://example.com/loop", agent_id="agent-1")
+        assert transport_calls == 1
+
+        # 2-step cycle rejected immediately after 2 calls before redispatch
+        transport_calls = 0
+        with pytest.raises(EgressPolicyViolation, match="redirect loop detected"):
+            client.fetch("https://example.com/cycle-a", agent_id="agent-1")
+        assert transport_calls == 2
+
+        # Non-looping chain exceeding max_redirects=2 rejected with redirect limit exceeded
+        with pytest.raises(EgressPolicyViolation, match="redirect limit exceeded"):
+            client.fetch("https://example.com/hop1", agent_id="agent-1")
 
     def test_redirect_missing_location_fails_closed(self) -> None:
         log = ProxyReceiptLog("run-redir-noloc")
@@ -383,29 +657,110 @@ class TestSafeEgressClientAndReceipts:
         with pytest.raises(EgressPolicyViolation, match="missing Location"):
             client.fetch("https://example.com/bad302", agent_id="agent-1")
 
-    def test_per_domain_and_per_run_budgets(self) -> None:
-        log = ProxyReceiptLog("run-budget")
-        policy = EgressPolicy(max_requests_per_run=3, max_requests_per_domain=2)
+    def test_validated_ip_fallback_on_pre_send_connect_error_only(self) -> None:
+        log = ProxyReceiptLog("run-ip-fallback")
+        attempted: list[str] = []
+
+        def fallback_transport(req: TransportRequest) -> TransportResponse:
+            attempted.append(req.resolved_ip)
+            if req.resolved_ip == "93.184.216.34":
+                raise EgressConnectError("connection refused")
+            return TransportResponse(
+                status_code=200,
+                headers=(("Content-Type", "text/plain"),),
+                body=b"second IP succeeded",
+            )
+
         client = SafeEgressClient(
-            policy=policy,
             receipt_log=log,
             resolver=_public_resolver,
+            transport=fallback_transport,
+            clock_ms=lambda: 1_700_000_001_500,
+        )
+        res = client.fetch("https://multi.example.com/doc", agent_id="agent-1")
+        assert attempted == ["93.184.216.34", "93.184.216.35"]
+        assert res.attempted_ips == ("93.184.216.34", "93.184.216.35")
+        assert res.receipt.resolved_ip == "93.184.216.35"
+        assert client.total_connect_attempts == 2
+
+        # Post-send / TLS error (non-connect EgressTransportError) MUST NOT retry
+        tls_attempts: list[str] = []
+
+        def tls_fail_transport(req: TransportRequest) -> TransportResponse:
+            tls_attempts.append(req.resolved_ip)
+            raise EgressTransportError("TLS certificate verify failed")
+
+        client2 = SafeEgressClient(
+            receipt_log=log,
+            resolver=_public_resolver,
+            transport=tls_fail_transport,
+        )
+        with pytest.raises(EgressTransportError, match="TLS certificate verify failed"):
+            client2.fetch("https://multi.example.com/doc", agent_id="agent-1")
+        assert tls_attempts == ["93.184.216.34"]
+        assert client2.total_connect_attempts == 1
+
+    def test_budget_checked_before_dns_shared_across_clients_and_exact_hostname_scoped(
+        self,
+    ) -> None:
+        log = ProxyReceiptLog("run-budget-shared")
+        shared_budget = EgressBudgetTracker("run-budget-shared")
+        dns_calls = 0
+
+        def counting_resolver(hostname: str, port: int) -> tuple[str, ...]:
+            nonlocal dns_calls
+            dns_calls += 1
+            return _public_resolver(hostname, port)
+
+        policy = EgressPolicy(max_requests_per_run=3, max_requests_per_domain=1)
+        client_a = SafeEgressClient(
+            policy=policy,
+            receipt_log=log,
+            budget_tracker=shared_budget,
+            resolver=counting_resolver,
+            transport=lambda _req: TransportResponse(200, (("Content-Type", "text/plain"),), b"ok"),
+            clock_ms=lambda: 1_700_000_002_000,
+        )
+        client_b = SafeEgressClient(
+            policy=policy,
+            receipt_log=log,
+            budget_tracker=shared_budget,
+            resolver=counting_resolver,
             transport=lambda _req: TransportResponse(200, (("Content-Type", "text/plain"),), b"ok"),
             clock_ms=lambda: 1_700_000_002_000,
         )
 
-        client.fetch("https://example.com/1", agent_id="agent-1")
-        client.fetch("https://example.com/2", agent_id="agent-1")
+        # Exact hostname scoping: a.example.com and b.example.com have distinct hostname buckets
+        client_a.fetch("https://a.example.com/1", agent_id="agent-a")
+        assert dns_calls == 1
+
+        # Second request to a.example.com via client_b hits shared hostname budget BEFORE DNS
         with pytest.raises(EgressBudgetExceeded, match="domain request budget"):
-            client.fetch("https://example.com/3", agent_id="agent-1")
+            client_b.fetch("https://a.example.com/2", agent_id="agent-b")
+        assert dns_calls == 1
 
-        # Another domain still allowed for the 3rd total request
-        client.fetch("https://news.trusted.org/1", agent_id="agent-1")
+        # Distinct hostname b.example.com succeeds under shared run budget
+        client_b.fetch("https://b.example.com/1", agent_id="agent-b")
+        assert dns_calls == 2
+
+        # Third request to news.trusted.org uses the final run slot
+        client_a.fetch("https://news.trusted.org/1", agent_id="agent-a")
+        assert dns_calls == 3
+
+        # Fourth request hits shared run budget BEFORE DNS resolution
         with pytest.raises(EgressBudgetExceeded, match="run request budget"):
-            client.fetch("https://docs.example.com/1", agent_id="agent-1")
+            client_b.fetch("https://docs.example.com/1", agent_id="agent-b")
+        assert dns_calls == 3
+        assert shared_budget.total_requests == 3
+        assert shared_budget.domain_request_count("a.example.com") == 1
+        assert shared_budget.domain_request_count("b.example.com") == 1
 
-        assert client.total_requests == 3
-        assert client.domain_request_count("example.com") == 2
+        # Mismatched budget tracker run_id rejected fail-closed
+        with pytest.raises(ValueError, match="does not match"):
+            SafeEgressClient(
+                receipt_log=log,
+                budget_tracker=EgressBudgetTracker("run-other"),
+            )
 
     def test_oversized_response_rejected(self) -> None:
         log = ProxyReceiptLog("run-oversize")
@@ -419,6 +774,199 @@ class TestSafeEgressClientAndReceipts:
         with pytest.raises(EgressResponseTooLarge):
             client.fetch("https://example.com/huge", agent_id="agent-1")
         assert len(log) == 0
+
+    def test_wall_clock_deadline_bounds_slow_dns_headers_and_trickle_body(self) -> None:
+        # 1. Slow DNS resolver bounded by total wall-clock deadline
+        log = ProxyReceiptLog("run-deadline-dns")
+
+        def slow_dns(_host: str, _port: int) -> tuple[str, ...]:
+            time.sleep(1.5)
+            return ("93.184.216.34",)
+
+        client = SafeEgressClient(
+            policy=EgressPolicy(
+                connect_timeout_seconds=0.1,
+                read_timeout_seconds=0.1,
+                total_timeout_seconds=0.15,
+            ),
+            receipt_log=log,
+            resolver=slow_dns,
+            transport=lambda _req: TransportResponse(200, (), b"ok"),
+        )
+        start = time.monotonic()
+        with pytest.raises(EgressTransportError, match="deadline exceeded"):
+            client.fetch("https://example.com/slow-dns", agent_id="agent-1")
+        assert time.monotonic() - start < 0.8
+
+        # 2. Slow-drip HTTP headers and slow-drip HTTP body with Connection: close
+        class _TrickleHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                try:
+                    if self.path == "/trickle-headers":
+                        self.wfile.write(b"HTTP/1.1 200 OK\r\n")
+                        self.wfile.flush()
+                        for idx in range(40):
+                            time.sleep(0.03)
+                            self.wfile.write(f"X-Pad-{idx}: v\r\n".encode("ascii"))
+                            self.wfile.flush()
+                        self.wfile.write(b"\r\n")
+                        self.wfile.flush()
+                        return
+                    # Connection: close causes http.client to detach conn.sock after getresponse
+                    self.wfile.write(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 400\r\n\r\n"
+                    )
+                    self.wfile.flush()
+                    for _ in range(40):
+                        time.sleep(0.03)
+                        self.wfile.write(b"0123456789")
+                        self.wfile.flush()
+                except OSError:
+                    pass
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TrickleHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            transport = PinnedHttpTransport()
+            for target_path in ("/trickle-headers", "/trickle-body"):
+                t0 = time.monotonic()
+                req = TransportRequest(
+                    method="GET",
+                    scheme="http",
+                    url=f"http://example.com:{port}{target_path}",
+                    hostname="example.com",
+                    resolved_ip="127.0.0.1",
+                    port=port,
+                    request_target=target_path,
+                    host_header=f"example.com:{port}",
+                    headers={"User-Agent": "test"},
+                    connect_timeout_seconds=1.0,
+                    read_timeout_seconds=1.0,
+                    deadline_monotonic=t0 + 0.18,
+                    max_response_bytes=4096,
+                    chunk_size_bytes=256,
+                )
+                with pytest.raises(EgressTransportError, match="deadline exceeded"):
+                    transport(req)
+                elapsed = time.monotonic() - t0
+                assert elapsed < 0.8
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_tls_hostname_verification_and_no_sslkeylogfile_writes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        keylog_path = tmp_path / "ambient_ssl_keys.log"
+        monkeypatch.setenv("SSLKEYLOGFILE", str(keylog_path))
+
+        # Default transport must NOT inherit ambient SSLKEYLOGFILE
+        default_transport = PinnedHttpTransport()
+        assert default_transport.ssl_context.keylog_filename is None
+        assert default_transport.ssl_context.verify_mode == ssl.CERT_REQUIRED
+        assert default_transport.ssl_context.check_hostname is True
+
+        # Injected unsafe ssl_context must be rejected fail-closed
+        no_verify_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        no_verify_ctx.check_hostname = False
+        no_verify_ctx.verify_mode = ssl.CERT_NONE
+        with pytest.raises(EgressPolicyViolation, match="CERT_REQUIRED"):
+            PinnedHttpTransport(ssl_context=no_verify_ctx)
+
+        no_host_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        no_host_ctx.check_hostname = False
+        no_host_ctx.verify_mode = ssl.CERT_REQUIRED
+        with pytest.raises(EgressPolicyViolation, match="check_hostname"):
+            PinnedHttpTransport(ssl_context=no_host_ctx)
+
+        rejected_keylog_path = tmp_path / "rejected_ctx_keys.log"
+        keylog_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        keylog_ctx.verify_mode = ssl.CERT_REQUIRED
+        keylog_ctx.check_hostname = True
+        keylog_ctx.keylog_filename = str(rejected_keylog_path)
+        with pytest.raises(EgressPolicyViolation, match="keylog_filename"):
+            PinnedHttpTransport(ssl_context=keylog_ctx)
+
+        # Real offline TLS server with SAN=DNS:example.com
+        cert_path, key_path = _generate_self_signed_cert(tmp_path, "example.com")
+        server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+
+        class _TLSHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                body = b"tls-verified-ok"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        raw_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TLSHandler)
+        raw_server.socket = server_ctx.wrap_socket(raw_server.socket, server_side=True)
+        port = raw_server.server_address[1]
+        thread = threading.Thread(target=raw_server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # Exercise default SSLContext builder with SSL_CERT_FILE + ambient SSLKEYLOGFILE set
+            monkeypatch.setenv("SSL_CERT_FILE", str(cert_path))
+            transport = PinnedHttpTransport()
+            assert transport.ssl_context.keylog_filename is None
+
+            # Matching SNI hostname succeeds when dialing pinned IP 127.0.0.1
+            ok_req = TransportRequest(
+                method="GET",
+                scheme="https",
+                url=f"https://example.com:{port}/ok",
+                hostname="example.com",
+                resolved_ip="127.0.0.1",
+                port=port,
+                request_target="/ok",
+                host_header=f"example.com:{port}",
+                headers={"User-Agent": "test"},
+                connect_timeout_seconds=2.0,
+                read_timeout_seconds=2.0,
+                deadline_monotonic=time.monotonic() + 5.0,
+                max_response_bytes=1024,
+                chunk_size_bytes=256,
+            )
+            resp = transport(ok_req)
+            assert resp.status_code == 200
+            assert resp.body == b"tls-verified-ok"
+
+            # Mismatched SNI hostname fails TLS hostname verification (never EgressConnectError)
+            bad_host_req = TransportRequest(
+                method="GET",
+                scheme="https",
+                url=f"https://wrong.example.com:{port}/ok",
+                hostname="wrong.example.com",
+                resolved_ip="127.0.0.1",
+                port=port,
+                request_target="/ok",
+                host_header=f"wrong.example.com:{port}",
+                headers={"User-Agent": "test"},
+                connect_timeout_seconds=2.0,
+                read_timeout_seconds=2.0,
+                deadline_monotonic=time.monotonic() + 5.0,
+                max_response_bytes=1024,
+                chunk_size_bytes=256,
+            )
+            with pytest.raises(EgressTransportError) as exc_info:
+                transport(bad_host_req)
+            assert not isinstance(exc_info.value, EgressConnectError)
+
+            # Confirm zero keylog writes despite ambient SSLKEYLOGFILE
+            assert not keylog_path.exists()
+        finally:
+            raw_server.shutdown()
+            raw_server.server_close()
 
     def test_pinned_http_transport_streams_and_aborts_oversized_body(self) -> None:
         """Exercise real stdlib HTTPConnection chunked read limit on an ephemeral local server."""
@@ -434,7 +982,6 @@ class TestSafeEgressClientAndReceipts:
                     self.end_headers()
                     self.wfile.write(data)
                     return
-                # Chunked transfer without Content-Length to test incremental read cap
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain")
                 self.send_header("Transfer-Encoding", "chunked")
@@ -467,7 +1014,7 @@ class TestSafeEgressClientAndReceipts:
                 headers={"User-Agent": "test"},
                 connect_timeout_seconds=2.0,
                 read_timeout_seconds=2.0,
-                deadline_monotonic=1e18,
+                deadline_monotonic=time.monotonic() + 10.0,
                 max_response_bytes=128,
                 chunk_size_bytes=64,
             )
@@ -487,7 +1034,7 @@ class TestSafeEgressClientAndReceipts:
                 headers={"User-Agent": "test"},
                 connect_timeout_seconds=2.0,
                 read_timeout_seconds=2.0,
-                deadline_monotonic=1e18,
+                deadline_monotonic=time.monotonic() + 10.0,
                 max_response_bytes=128,
                 chunk_size_bytes=64,
             )
@@ -512,11 +1059,37 @@ class TestSafeEgressClientAndReceipts:
             )
             with pytest.raises(EgressTransportError, match="deadline exceeded"):
                 transport(expired_req)
+
+            # Pre-send connect failure to closed ephemeral port raises EgressConnectError
+            closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            closed_sock.bind(("127.0.0.1", 0))
+            closed_port = closed_sock.getsockname()[1]
+            closed_sock.close()
+            refused_req = TransportRequest(
+                method="GET",
+                scheme="http",
+                url=f"http://example.com:{closed_port}/small",
+                hostname="example.com",
+                resolved_ip="127.0.0.1",
+                port=closed_port,
+                request_target="/small",
+                host_header=f"example.com:{closed_port}",
+                headers={"User-Agent": "test"},
+                connect_timeout_seconds=1.0,
+                read_timeout_seconds=1.0,
+                deadline_monotonic=time.monotonic() + 5.0,
+                max_response_bytes=128,
+                chunk_size_bytes=64,
+            )
+            with pytest.raises(EgressConnectError):
+                transport(refused_req)
         finally:
             server.shutdown()
             server.server_close()
 
-    def test_receipt_log_hash_chain_detects_tampering(self) -> None:
+    def test_receipt_log_hash_chain_detects_tampering_whitespace_orphans_and_head_anchor(
+        self,
+    ) -> None:
         log = ProxyReceiptLog("run-chain")
         r1 = log.record(
             agent_id="agent-1",
@@ -526,7 +1099,7 @@ class TestSafeEgressClientAndReceipts:
             status_code=200,
             ts_ms=1000,
             content_type="text/plain",
-            body=b"fact alpha",
+            body=b"fact   alpha",
         )
         r2 = log.record(
             agent_id="agent-2",
@@ -538,20 +1111,33 @@ class TestSafeEgressClientAndReceipts:
             content_type="text/plain",
             body=b"fact beta",
         )
+        anchored_head = log.head_chain_sha256
         assert r1.prev_chain_sha256 == GENESIS_CHAIN_SHA256
         assert r2.prev_chain_sha256 == r1.chain_sha256
-        assert log.verify_integrity() is True
+        assert log.verify_integrity(expected_head_sha256=anchored_head) is True
 
-        # Tamper with stored text
+        # Whitespace-only mutation preserves normalized_text_sha256 but breaks raw_text_sha256
         original_text = log._text_by_id[r1.receipt_id]
-        log._text_by_id[r1.receipt_id] = "forged fact alpha"
+        log._text_by_id[r1.receipt_id] = "fact alpha"
         assert log.verify_integrity() is False
-        with pytest.raises(ReceiptLogTamperedError, match="stored text digest mismatch"):
+        with pytest.raises(ReceiptLogTamperedError, match="exact stored text digest mismatch"):
             log.verify_chain_or_raise()
         log._text_by_id[r1.receipt_id] = original_text
         assert log.verify_integrity() is True
 
-        # Tamper with a receipt field in the chain
+        # Orphan index entry rejected
+        orphan_id = "c" * 64
+        log._by_id[orphan_id] = r1.model_copy(update={"receipt_id": orphan_id})
+        with pytest.raises(ReceiptLogTamperedError, match="orphan"):
+            log.verify_chain_or_raise()
+        del log._by_id[orphan_id]
+        assert log.verify_integrity() is True
+
+        # External head anchor catches mismatched head (e.g. wholesale log rewrite)
+        with pytest.raises(ReceiptLogTamperedError, match="external head anchor"):
+            log.verify_chain_or_raise(expected_head_sha256="f" * 64)
+
+        # Metadata-only receipt mutation caught
         tampered_r1 = r1.model_copy(update={"status_code": 404})
         log._receipts[0] = tampered_r1
         assert log.verify_integrity() is False
@@ -560,7 +1146,7 @@ class TestSafeEgressClientAndReceipts:
 
 
 class TestCitationOracleAndEvidenceGraph:
-    """Anti-slop citation-hash oracle verification, novelty credit, and export tests."""
+    """Anti-slop citation-hash oracle verification, claim grounding, novelty, and export tests."""
 
     def _build_fixture(self) -> tuple[ProxyReceiptLog, EvidenceGraphOracle]:
         log = ProxyReceiptLog("run-osint-42")
@@ -595,12 +1181,14 @@ class TestCitationOracleAndEvidenceGraph:
             )
         )
         assert v1.accepted is True
+        assert v1.quote_verified is True
+        assert v1.claim_verified is True
         assert v1.verified is True
         assert v1.status == CitationStatus.VERIFIED_NOVEL
         assert v1.is_novel is True
         assert v1.credit_awarded == 1.0
 
-        # Duplicate claim with trivial capitalization/punctuation differences earns 0.0
+        # Syntactic duplicate with capitalization/punctuation/spacing variation earns 0.0
         v2 = oracle.submit_claim(
             EvidenceClaim(
                 claim_id="claim-2",
@@ -613,12 +1201,14 @@ class TestCitationOracleAndEvidenceGraph:
             )
         )
         assert v2.accepted is True
+        assert v2.quote_verified is True
+        assert v2.claim_verified is True
         assert v2.verified is True
         assert v2.status == CitationStatus.DUPLICATE_CLAIM
         assert v2.is_novel is False
         assert v2.credit_awarded == 0.0
 
-        # Same statement under a different topic is novel
+        # Same grounded statement under a different topic is novel
         v3 = oracle.submit_claim(
             EvidenceClaim(
                 claim_id="claim-3",
@@ -633,6 +1223,182 @@ class TestCitationOracleAndEvidenceGraph:
         assert v3.status == CitationStatus.VERIFIED_NOVEL
         assert v3.credit_awarded == 1.0
 
+    def test_quote_presence_alone_cannot_earn_verified_claim_credit(self) -> None:
+        log, oracle = self._build_fixture()
+        receipt = log.record(
+            agent_id="agent-1",
+            url="https://example.com/filing",
+            final_url="https://example.com/filing",
+            resolved_ip="93.184.216.34",
+            status_code=200,
+            ts_ms=10_000,
+            content_type="text/plain",
+            body=(
+                b"Acme Corp reported 420 MW capacity in Q4 2026.\n"
+                b"Alice accused Bob of invoice fraud."
+            ),
+        )
+        valid_cite = CitationRef.from_receipt(
+            receipt, "Acme Corp reported 420 MW capacity in Q4 2026."
+        )
+
+        # 1. Completely unrelated statement with valid quote
+        v_unrelated = oracle.submit_claim(
+            EvidenceClaim(
+                claim_id="c-unrelated",
+                topic_id="acme",
+                agent_id="agent-1",
+                statement="Competitor Beta Corp declared bankruptcy in 2025.",
+                citations=(valid_cite,),
+            )
+        )
+        assert v_unrelated.quote_verified is True
+        assert v_unrelated.claim_verified is False
+        assert v_unrelated.verified is False
+        assert v_unrelated.accepted is False
+        assert v_unrelated.credit_awarded == 0.0
+        assert v_unrelated.status == CitationStatus.UNGROUNDED_CLAIM
+        assert v_unrelated.verified_receipt_ids == (receipt.receipt_id,)
+
+        # 2. Mutated number with valid quote
+        v_mutated_num = oracle.submit_claim(
+            EvidenceClaim(
+                claim_id="c-mutated-num",
+                topic_id="acme",
+                agent_id="agent-1",
+                statement="Acme Corp reported 999 MW capacity in Q4 2026.",
+                citations=(valid_cite,),
+            )
+        )
+        assert v_mutated_num.quote_verified is True
+        assert v_mutated_num.claim_verified is False
+        assert v_mutated_num.credit_awarded == 0.0
+        assert v_mutated_num.status == CitationStatus.UNGROUNDED_CLAIM
+
+        # 3. Entity swap / inverted semantics
+        swap_cite = CitationRef.from_receipt(receipt, "Alice accused Bob of invoice fraud.")
+        v_swap = oracle.submit_claim(
+            EvidenceClaim(
+                claim_id="c-swap",
+                topic_id="fraud",
+                agent_id="agent-1",
+                statement="Bob accused Alice of invoice fraud.",
+                citations=(swap_cite,),
+            )
+        )
+        assert v_swap.quote_verified is True
+        assert v_swap.claim_verified is False
+        assert v_swap.credit_awarded == 0.0
+        assert v_swap.status == CitationStatus.UNGROUNDED_CLAIM
+
+        # 4. Deterministic custom claim_verifier can bind structured facts explicitly
+        def structured_verifier(
+            claim: EvidenceClaim, citations: tuple[VerifiedCitation, ...]
+        ) -> bool:
+            return claim.statement == "STRUCTURED: acme_mw=420" and any(
+                "420 MW" in item.citation.snippet for item in citations
+            )
+
+        structured_oracle = EvidenceGraphOracle(
+            run_id="run-osint-42",
+            receipt_log=log,
+            claim_verifier=structured_verifier,
+        )
+        v_struct = structured_oracle.submit_claim(
+            EvidenceClaim(
+                claim_id="c-struct",
+                topic_id="acme",
+                agent_id="agent-1",
+                statement="STRUCTURED: acme_mw=420",
+                citations=(valid_cite,),
+            )
+        )
+        assert v_struct.quote_verified is True
+        assert v_struct.claim_verified is True
+        assert v_struct.credit_awarded == 1.0
+
+    def test_trivial_partial_token_cross_line_and_noncanonical_hash_rejected(self) -> None:
+        log = ProxyReceiptLog("run-boundaries")
+        receipt = log.record(
+            agent_id="agent-1",
+            url="https://example.com/records",
+            final_url="https://example.com/records",
+            resolved_ip="93.184.216.34",
+            status_code=200,
+            ts_ms=5_000,
+            content_type="text/plain",
+            body=b"Acme Corporation reported 4200 MW output.\nAlice: cleared\nBob: sanctioned",
+        )
+        oracle = EvidenceGraphOracle(
+            run_id="run-boundaries",
+            receipt_log=log,
+            allow_whitespace_normalization=True,
+        )
+
+        # Trivial short snippet rejected
+        v_short = oracle.submit_claim(
+            EvidenceClaim(
+                claim_id="c-short",
+                topic_id="t1",
+                agent_id="agent-1",
+                statement="Acme",
+                citations=(CitationRef.from_receipt(receipt, "Acme"),),
+            )
+        )
+        assert v_short.quote_verified is False
+        assert v_short.status == CitationStatus.TRIVIAL_SNIPPET
+
+        # Partial-token match ("420" inside "4200") rejected
+        partial_snip = "Acme Corporation reported 420"
+        v_partial = oracle.submit_claim(
+            EvidenceClaim(
+                claim_id="c-partial",
+                topic_id="t1",
+                agent_id="agent-1",
+                statement=partial_snip,
+                citations=(CitationRef.from_receipt(receipt, partial_snip),),
+            )
+        )
+        assert v_partial.quote_verified is False
+        assert v_partial.status == CitationStatus.UNVERIFIED_SNIPPET
+
+        # Cross-line/record folding rejected even when allow_whitespace_normalization=True
+        cross_line_snip = "cleared Bob: sanctioned"
+        v_cross_line = oracle.submit_claim(
+            EvidenceClaim(
+                claim_id="c-cross-line",
+                topic_id="t1",
+                agent_id="agent-1",
+                statement=cross_line_snip,
+                citations=(CitationRef.from_receipt(receipt, cross_line_snip),),
+            )
+        )
+        assert v_cross_line.quote_verified is False
+        assert v_cross_line.status == CitationStatus.UNVERIFIED_SNIPPET
+
+        # Uppercase / padded snippet_sha256 rejected (must be canonical lowercase 64-hex)
+        good_snip = "Acme Corporation reported 4200 MW output."
+        upper_hash = compute_snippet_sha256(good_snip).upper()
+        v_upper = oracle.submit_claim(
+            EvidenceClaim(
+                claim_id="c-upper-hash",
+                topic_id="t1",
+                agent_id="agent-1",
+                statement=good_snip,
+                citations=(
+                    CitationRef(
+                        receipt_id=receipt.receipt_id,
+                        url=receipt.url,
+                        ts_ms=receipt.ts_ms,
+                        snippet=good_snip,
+                        snippet_sha256=upper_hash,
+                    ),
+                ),
+            )
+        )
+        assert v_upper.quote_verified is False
+        assert v_upper.status == CitationStatus.SNIPPET_HASH_MISMATCH
+
     def test_hallucinated_tampered_forged_and_cross_run_citations_rejected(self) -> None:
         log, oracle = self._build_fixture()
         receipt = log.record(
@@ -646,14 +1412,13 @@ class TestCitationOracleAndEvidenceGraph:
             body=b"The vessel departed Rotterdam at 08:00 UTC.",
         )
 
-        # 1. Hallucinated snippet not present in body
         fake_snippet = "The vessel departed Antwerp at 09:00 UTC."
         v_hallucinated = oracle.submit_claim(
             EvidenceClaim(
                 claim_id="c-hallucinated",
                 topic_id="vessel",
                 agent_id="agent-1",
-                statement="Vessel departed Antwerp.",
+                statement=fake_snippet,
                 citations=(CitationRef.from_receipt(receipt, fake_snippet),),
             )
         )
@@ -661,14 +1426,13 @@ class TestCitationOracleAndEvidenceGraph:
         assert v_hallucinated.status == CitationStatus.UNVERIFIED_SNIPPET
         assert v_hallucinated.credit_awarded == 0.0
 
-        # 2. Tampered snippet_sha256
         real_snippet = "The vessel departed Rotterdam at 08:00 UTC."
         v_bad_hash = oracle.submit_claim(
             EvidenceClaim(
                 claim_id="c-bad-hash",
                 topic_id="vessel",
                 agent_id="agent-1",
-                statement="Vessel departed Rotterdam.",
+                statement=real_snippet,
                 citations=(
                     CitationRef(
                         receipt_id=receipt.receipt_id,
@@ -683,13 +1447,12 @@ class TestCitationOracleAndEvidenceGraph:
         assert v_bad_hash.accepted is False
         assert v_bad_hash.status == CitationStatus.SNIPPET_HASH_MISMATCH
 
-        # 3. Forged ts_ms
         v_bad_ts = oracle.submit_claim(
             EvidenceClaim(
                 claim_id="c-bad-ts",
                 topic_id="vessel",
                 agent_id="agent-1",
-                statement="Vessel departed Rotterdam.",
+                statement=real_snippet,
                 citations=(
                     CitationRef(
                         receipt_id=receipt.receipt_id,
@@ -704,13 +1467,12 @@ class TestCitationOracleAndEvidenceGraph:
         assert v_bad_ts.accepted is False
         assert v_bad_ts.status == CitationStatus.TIMESTAMP_MISMATCH
 
-        # 4. Forged URL
         v_bad_url = oracle.submit_claim(
             EvidenceClaim(
                 claim_id="c-bad-url",
                 topic_id="vessel",
                 agent_id="agent-1",
-                statement="Vessel departed Rotterdam.",
+                statement=real_snippet,
                 citations=(
                     CitationRef(
                         receipt_id=receipt.receipt_id,
@@ -725,13 +1487,12 @@ class TestCitationOracleAndEvidenceGraph:
         assert v_bad_url.accepted is False
         assert v_bad_url.status == CitationStatus.URL_MISMATCH
 
-        # 5. Unknown receipt_id
         v_unknown = oracle.submit_claim(
             EvidenceClaim(
                 claim_id="c-unknown",
                 topic_id="vessel",
                 agent_id="agent-1",
-                statement="Vessel departed Rotterdam.",
+                statement=real_snippet,
                 citations=(
                     CitationRef(
                         receipt_id="a" * 64,
@@ -746,7 +1507,6 @@ class TestCitationOracleAndEvidenceGraph:
         assert v_unknown.accepted is False
         assert v_unknown.status == CitationStatus.UNKNOWN_RECEIPT
 
-        # 6. Cross-run receipt replay
         other_run_log = ProxyReceiptLog("run-other-99")
         other_receipt = other_run_log.record(
             agent_id="agent-1",
@@ -764,14 +1524,13 @@ class TestCitationOracleAndEvidenceGraph:
                 claim_id="c-cross",
                 topic_id="vessel",
                 agent_id="agent-1",
-                statement="Vessel departed Rotterdam.",
+                statement=real_snippet,
                 citations=(CitationRef.from_receipt(other_receipt, real_snippet),),
             )
         )
         assert v_cross.accepted is False
         assert v_cross.status == CitationStatus.CROSS_RUN_RECEIPT
 
-        # 7. Empty claim, missing citations, empty snippet
         v_empty_claim = oracle.submit_claim(
             EvidenceClaim(
                 claim_id="c-empty",
@@ -788,7 +1547,7 @@ class TestCitationOracleAndEvidenceGraph:
                 claim_id="c-nocite",
                 topic_id="vessel",
                 agent_id="agent-1",
-                statement="Uncited assertion",
+                statement="Uncited assertion here",
                 citations=(),
             )
         )
@@ -815,7 +1574,7 @@ class TestCitationOracleAndEvidenceGraph:
             status_code=404,
             ts_ms=100,
             content_type="text/plain",
-            body=b"Not Found: asset X",
+            body=b"Not Found: asset X registry entry",
         )
         ok_receipt = log.record(
             agent_id="agent-1",
@@ -834,8 +1593,10 @@ class TestCitationOracleAndEvidenceGraph:
                 claim_id="c-404",
                 topic_id="t1",
                 agent_id="agent-1",
-                statement="Asset X missing",
-                citations=(CitationRef.from_receipt(err_receipt, "Not Found: asset X"),),
+                statement="Not Found: asset X registry entry",
+                citations=(
+                    CitationRef.from_receipt(err_receipt, "Not Found: asset X registry entry"),
+                ),
             )
         )
         assert v_err.status == CitationStatus.HTTP_ERROR_RECEIPT
@@ -846,7 +1607,7 @@ class TestCitationOracleAndEvidenceGraph:
                 claim_id="c-ws-strict",
                 topic_id="t2",
                 agent_id="agent-1",
-                statement="ASN 64512 owned by Example Labs",
+                statement=collapsed_snippet,
                 citations=(CitationRef.from_receipt(ok_receipt, collapsed_snippet),),
             )
         )
@@ -863,7 +1624,7 @@ class TestCitationOracleAndEvidenceGraph:
                 claim_id="c-ws-ok",
                 topic_id="t2",
                 agent_id="agent-1",
-                statement="ASN 64512 owned by Example Labs",
+                statement=collapsed_snippet,
                 citations=(CitationRef.from_receipt(ok_receipt, collapsed_snippet),),
             )
         )
@@ -874,15 +1635,18 @@ class TestCitationOracleAndEvidenceGraph:
                 claim_id="c-404-ok",
                 topic_id="t1",
                 agent_id="agent-1",
-                statement="Asset X returned 404",
-                citations=(CitationRef.from_receipt(err_receipt, "Not Found: asset X"),),
+                statement="Not Found: asset X registry entry",
+                citations=(
+                    CitationRef.from_receipt(err_receipt, "Not Found: asset X registry entry"),
+                ),
             )
         )
         assert v_err_ok.status == CitationStatus.VERIFIED_NOVEL
 
-    def test_tampered_receipt_text_fails_closed_in_oracle(self) -> None:
-        log, oracle = self._build_fixture()
-        receipt = log.record(
+    def test_tampered_metadata_whitespace_and_orphan_entries_fail_closed_in_oracle(self) -> None:
+        # 1. Whitespace-only mutation against strict quote caught via raw_text_sha256
+        log_ws, oracle_ws = self._build_fixture()
+        r_ws = log_ws.record(
             agent_id="agent-1",
             url="https://example.com/a",
             final_url="https://example.com/a",
@@ -890,34 +1654,142 @@ class TestCitationOracleAndEvidenceGraph:
             status_code=200,
             ts_ms=10,
             content_type="text/plain",
-            body=b"Original statement",
+            body=b"Original   spaced   statement here.",
         )
-        log._text_by_id[receipt.receipt_id] = "Tampered statement"
-        verdict = oracle.submit_claim(
+        log_ws._text_by_id[r_ws.receipt_id] = "Original spaced statement here."
+        v_ws = oracle_ws.submit_claim(
             EvidenceClaim(
-                claim_id="c-tampered",
+                claim_id="c-ws-tamper",
                 topic_id="t1",
                 agent_id="agent-1",
-                statement="Tampered statement",
-                citations=(CitationRef.from_receipt(receipt, "Tampered statement"),),
+                statement="Original spaced statement here.",
+                citations=(CitationRef.from_receipt(r_ws, "Original spaced statement here."),),
             )
         )
-        assert verdict.accepted is False
-        assert verdict.status == CitationStatus.RECEIPT_TAMPERED
+        assert v_ws.accepted is False
+        assert v_ws.status == CitationStatus.RECEIPT_TAMPERED
 
-    def test_evidence_graph_export_determinism_stats_and_secret_scrubbing(self) -> None:
+        # 2. Metadata-only tampering (changing status_code in _by_id) caught by chain verification
+        log_meta, oracle_meta = self._build_fixture()
+        r_meta = log_meta.record(
+            agent_id="agent-1",
+            url="https://example.com/err",
+            final_url="https://example.com/err",
+            resolved_ip="93.184.216.34",
+            status_code=500,
+            ts_ms=20,
+            content_type="text/plain",
+            body=b"Internal server error payload text.",
+        )
+        log_meta._by_id[r_meta.receipt_id] = r_meta.model_copy(update={"status_code": 200})
+        v_meta = oracle_meta.submit_claim(
+            EvidenceClaim(
+                claim_id="c-meta-tamper",
+                topic_id="t1",
+                agent_id="agent-1",
+                statement="Internal server error payload text.",
+                citations=(
+                    CitationRef.from_receipt(r_meta, "Internal server error payload text."),
+                ),
+            )
+        )
+        assert v_meta.accepted is False
+        assert v_meta.status == CitationStatus.RECEIPT_TAMPERED
+
+        # 3. Orphan index entry not in hash chain rejected
+        log_orphan, oracle_orphan = self._build_fixture()
+        r_real = log_orphan.record(
+            agent_id="agent-1",
+            url="https://example.com/real",
+            final_url="https://example.com/real",
+            resolved_ip="93.184.216.34",
+            status_code=200,
+            ts_ms=30,
+            content_type="text/plain",
+            body=b"Legitimate verified document text.",
+        )
+        orphan_id = "d" * 64
+        log_orphan._by_id[orphan_id] = r_real.model_copy(update={"receipt_id": orphan_id})
+        log_orphan._text_by_id[orphan_id] = "Forged orphan document text."
+        v_orphan = oracle_orphan.submit_claim(
+            EvidenceClaim(
+                claim_id="c-orphan",
+                topic_id="t1",
+                agent_id="agent-1",
+                statement="Forged orphan document text.",
+                citations=(
+                    CitationRef(
+                        receipt_id=orphan_id,
+                        url=r_real.url,
+                        ts_ms=r_real.ts_ms,
+                        snippet="Forged orphan document text.",
+                        snippet_sha256=compute_snippet_sha256("Forged orphan document text."),
+                    ),
+                ),
+            )
+        )
+        assert v_orphan.accepted is False
+        assert v_orphan.status == CitationStatus.RECEIPT_TAMPERED
+
+    def test_evidence_graph_export_determinism_url_projection_and_opaque_ids(self) -> None:
         log, oracle = self._build_fixture()
         secret_token = "tok_" + "supersecretvalue999"
         receipt = log.record(
             agent_id="agent-a",
-            url=f"https://example.com/feed?q=osint&api_key={secret_token}",
-            final_url=f"https://example.com/feed?q=osint&api_key={secret_token}",
+            url=f"https://example.com/feed?q=osint&api_key={secret_token}#frag-secret",
+            final_url=f"https://example.com/feed?q=osint&api_key={secret_token}#frag-secret",
             resolved_ip="93.184.216.34",
             status_code=200,
             ts_ms=9999,
             content_type="text/plain",
-            body=b"Confirmed satellite pass over site delta.",
+            body=f"Confirmed satellite pass over site delta (token={secret_token}).".encode(),
         )
+        snippet = f"Confirmed satellite pass over site delta (token={secret_token})."
+
+        # Invalid/unsafe non-opaque identifiers rejected fail-closed
+        with pytest.raises(ValidationError):
+            EvidenceClaim(
+                claim_id="claim with spaces",
+                topic_id="sat-pass",
+                agent_id="agent-a",
+                statement=snippet,
+                citations=(CitationRef.from_receipt(receipt, snippet),),
+            )
+        with pytest.raises(ValidationError):
+            EvidenceClaim(
+                claim_id="c-bad-cohort",
+                topic_id="sat-pass",
+                agent_id="agent-a",
+                cohort="cohort?token=leak",
+                statement=snippet,
+                citations=(CitationRef.from_receipt(receipt, snippet),),
+            )
+
+        # Invalid non-HTTP(S) receipt URL fails closed (never falls back to raw invalid URL)
+        bad_url_receipt = log.record(
+            agent_id="agent-a",
+            url="file:///etc/passwd",
+            final_url="file:///etc/passwd",
+            resolved_ip="93.184.216.34",
+            status_code=200,
+            ts_ms=10_005,
+            content_type="text/plain",
+            body=b"File protocol payload text here.",
+        )
+        v_bad_scheme = oracle.submit_claim(
+            EvidenceClaim(
+                claim_id="c-bad-scheme",
+                topic_id="sat-pass",
+                agent_id="agent-c",
+                cohort="gamma",
+                statement="File protocol payload text here.",
+                citations=(
+                    CitationRef.from_receipt(bad_url_receipt, "File protocol payload text here."),
+                ),
+            )
+        )
+        assert v_bad_scheme.accepted is False
+        assert v_bad_scheme.status == CitationStatus.URL_MISMATCH
 
         # Agent A (cohort alpha): 1 novel verified, 1 hallucinated
         oracle.submit_claim(
@@ -926,10 +1798,8 @@ class TestCitationOracleAndEvidenceGraph:
                 topic_id="sat-pass",
                 agent_id="agent-a",
                 cohort="alpha",
-                statement=f"Satellite pass confirmed (token={secret_token})",
-                citations=(
-                    CitationRef.from_receipt(receipt, "Confirmed satellite pass over site delta."),
-                ),
+                statement=snippet,
+                citations=(CitationRef.from_receipt(receipt, snippet),),
                 submitted_ts_ms=10_000,
             )
         )
@@ -939,8 +1809,8 @@ class TestCitationOracleAndEvidenceGraph:
                 topic_id="sat-pass",
                 agent_id="agent-a",
                 cohort="alpha",
-                statement="Hallucinated launch time",
-                citations=(CitationRef.from_receipt(receipt, "Launch at midnight"),),
+                statement="Hallucinated launch time at midnight",
+                citations=(CitationRef.from_receipt(receipt, "Launch at midnight UTC"),),
                 submitted_ts_ms=10_001,
             )
         )
@@ -951,10 +1821,8 @@ class TestCitationOracleAndEvidenceGraph:
                 topic_id="sat-pass",
                 agent_id="agent-b",
                 cohort="beta",
-                statement=f"Satellite pass confirmed (token={secret_token})",
-                citations=(
-                    CitationRef.from_receipt(receipt, "Confirmed satellite pass over site delta."),
-                ),
+                statement=snippet,
+                citations=(CitationRef.from_receipt(receipt, snippet),),
                 submitted_ts_ms=10_002,
             )
         )
@@ -964,18 +1832,25 @@ class TestCitationOracleAndEvidenceGraph:
         assert export1.graph_sha256 == export2.graph_sha256
         assert export1.to_canonical_json() == export2.to_canonical_json()
 
+        # Single strict URL projection: query & fragment completely stripped
+        assert export1.nodes[0].cited_urls == ("https://example.com/feed",)
+
         raw_json = export1.to_canonical_json()
         assert secret_token not in raw_json
+        assert "q=osint" not in raw_json
+        assert "frag-secret" not in raw_json
+        assert "file:///etc/passwd" not in raw_json
         assert REDACTED_VALUE in raw_json
         parsed = cast("dict[str, object]", json.loads(raw_json))
-        assert parsed["total_claims"] == 3
+        assert parsed["total_claims"] == 4
         assert parsed["verified_novel_claims"] == 1
         assert parsed["duplicate_claims"] == 1
-        assert parsed["rejected_claims"] == 1
+        assert parsed["rejected_claims"] == 2
         assert parsed["total_credit"] == 1.0
 
         alpha_stats = export1.cohort_stats["alpha"]
         assert alpha_stats.submitted_claims == 2
+        assert alpha_stats.quote_verified_claims == 1
         assert alpha_stats.verified_claims == 1
         assert alpha_stats.hallucinated_claims == 1
         assert alpha_stats.verified_precision == 0.5
@@ -985,6 +1860,7 @@ class TestCitationOracleAndEvidenceGraph:
 
         beta_stats = export1.cohort_stats["beta"]
         assert beta_stats.submitted_claims == 1
+        assert beta_stats.quote_verified_claims == 1
         assert beta_stats.verified_claims == 1
         assert beta_stats.duplicate_claims == 1
         assert beta_stats.total_credit == 0.0
@@ -992,17 +1868,21 @@ class TestCitationOracleAndEvidenceGraph:
 
 
 class TestViewportThumbnails:
-    """Tests for bounded ViewportThumbnailEvent validation and URL sanitization."""
+    """Tests for bounded ViewportThumbnailEvent image structure, dimensions, and URL projection."""
 
     @pytest.mark.parametrize(
-        ("mime_type", "payload"),
+        ("mime_type", "payload", "width", "height"),
         [
-            ("image/png", PNG_BYTES),
-            ("image/jpeg", JPEG_BYTES),
-            ("image/webp", WEBP_BYTES),
+            ("image/png", PNG_640X480, 640, 480),
+            ("image/jpeg", JPEG_640X480, 640, 480),
+            ("image/webp", WEBP_640X480, 640, 480),
+            ("image/webp", WEBP_320X240, 320, 240),
+            ("image/webp", WEBP_VP8X_320X240, 320, 240),
         ],
     )
-    def test_valid_png_jpeg_webp_accepted(self, mime_type: str, payload: bytes) -> None:
+    def test_valid_png_jpeg_webp_accepted(
+        self, mime_type: str, payload: bytes, width: int, height: int
+    ) -> None:
         validated = validate_thumbnail_payload(
             payload,
             mime_type=mime_type,
@@ -1010,89 +1890,193 @@ class TestViewportThumbnails:
         )
         assert validated.mime_type == mime_type
         assert validated.byte_length == len(payload)
+        assert validated.width == width
+        assert validated.height == height
 
         event = ViewportThumbnailEvent.from_payload(
             run_id="run-vp-1",
             agent_id="agent-1",
             vm_id="vm-001",
             ts_ms=123456,
-            page_url="https://example.com/search?q=osint",
+            page_url="https://example.com/search?q=osint#frag",
             mime_type=mime_type,
             payload=payload,
-            width=640,
-            height=480,
+            width=width,
+            height=height,
         )
         assert event.byte_length == len(payload)
         assert event.payload_sha256 == validated.payload_sha256
+        assert event.page_url == "https://example.com/search"
         signal = event.to_arena_signal_payload()
         assert signal["signal_type"] == "osint.viewport_thumbnail"
         assert signal["mime_type"] == mime_type
+        assert signal["page_url"] == "https://example.com/search"
+
+    def test_truncated_header_only_and_corrupt_images_rejected(self) -> None:
+        # Old header-only / truncated payloads must fail closed
+        truncated_png = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + b"\x00" * 16
+        truncated_jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x00" * 16
+        truncated_webp = b"RIFF\x24\x00\x00\x00WEBPVP8 " + b"\x00" * 16
+        # Header-only VP8X without image bitstream chunk
+        vp8x_only_data = (
+            b"\x00\x00\x00\x00" + (319).to_bytes(3, "little") + (239).to_bytes(3, "little")
+        )
+        vp8x_only_chunk = b"VP8X" + struct.pack("<I", len(vp8x_only_data)) + vp8x_only_data
+        header_only_vp8x = (
+            b"RIFF" + struct.pack("<I", 4 + len(vp8x_only_chunk)) + b"WEBP" + vp8x_only_chunk
+        )
+        # PNG with corrupted CRC
+        bad_crc_png = PNG_640X480[:-1] + bytes([PNG_640X480[-1] ^ 0xFF])
+
+        with pytest.raises(ViewportValidationError):
+            validate_thumbnail_payload(truncated_png, mime_type="image/png")
+        with pytest.raises(ViewportValidationError):
+            validate_thumbnail_payload(truncated_jpeg, mime_type="image/jpeg")
+        with pytest.raises(ViewportValidationError):
+            validate_thumbnail_payload(truncated_webp, mime_type="image/webp")
+        with pytest.raises(ViewportValidationError):
+            validate_thumbnail_payload(header_only_vp8x, mime_type="image/webp")
+        with pytest.raises(ViewportValidationError, match="CRC"):
+            validate_thumbnail_payload(bad_crc_png, mime_type="image/png")
 
     def test_magic_byte_mismatch_and_unsupported_mime_rejected(self) -> None:
         with pytest.raises(ViewportValidationError, match="magic header bytes"):
-            validate_thumbnail_payload(PNG_BYTES, mime_type="image/jpeg")
+            validate_thumbnail_payload(PNG_640X480, mime_type="image/jpeg")
         with pytest.raises(ViewportValidationError, match="magic header bytes"):
-            validate_thumbnail_payload(JPEG_BYTES, mime_type="image/webp")
+            validate_thumbnail_payload(JPEG_640X480, mime_type="image/webp")
         with pytest.raises(ViewportValidationError, match="magic header bytes"):
             validate_thumbnail_payload(b"RIFF\x00\x00\x00\x00AVI ", mime_type="image/webp")
         with pytest.raises(ViewportValidationError, match="unsupported thumbnail MIME"):
             validate_thumbnail_payload(b"<svg/>", mime_type="image/svg+xml")
         with pytest.raises(ViewportValidationError, match="SHA-256 mismatch"):
-            validate_thumbnail_payload(PNG_BYTES, mime_type="image/png", expected_sha256="0" * 64)
+            validate_thumbnail_payload(PNG_640X480, mime_type="image/png", expected_sha256="0" * 64)
 
-    def test_oversized_payload_and_dimensions_rejected(self) -> None:
-        oversized_png = PNG_BYTES + b"\x00" * DEFAULT_MAX_THUMBNAIL_BYTES
+    def test_dimension_mismatch_oversized_caps_bool_dims_and_b64_bound_rejected(self) -> None:
+        # Intrinsic dimensions exceeding 640x480 rejected
+        oversized_dim_png = _make_png(641, 480)
+        with pytest.raises(ViewportValidationError, match="intrinsic width"):
+            validate_thumbnail_payload(oversized_dim_png, mime_type="image/png")
+
+        oversized_h_jpeg = _make_jpeg(640, 481)
+        with pytest.raises(ViewportValidationError, match="intrinsic height"):
+            validate_thumbnail_payload(oversized_h_jpeg, mime_type="image/jpeg")
+
+        # Declared vs intrinsic dimension mismatch rejected in both factory and direct constructor
+        with pytest.raises(ViewportValidationError, match="do not match intrinsic"):
+            ViewportThumbnailEvent.from_payload(
+                run_id="run-vp-1",
+                agent_id="agent-1",
+                vm_id="vm-001",
+                ts_ms=1,
+                page_url="https://example.com/",
+                mime_type="image/png",
+                payload=PNG_640X480,
+                width=320,
+                height=240,
+            )
+
+        with pytest.raises(ValidationError):
+            ViewportThumbnailEvent(
+                run_id="run-vp-1",
+                agent_id="agent-1",
+                vm_id="vm-001",
+                ts_ms=1,
+                page_url="https://example.com/",
+                mime_type="image/webp",
+                width=640,
+                height=480,
+                byte_length=len(WEBP_320X240),
+                payload_sha256=hashlib.sha256(WEBP_320X240).hexdigest(),
+                payload_b64=base64.b64encode(WEBP_320X240).decode("ascii"),
+            )
+
+        # Callers cannot raise max_bytes above 65536
+        with pytest.raises(ViewportValidationError, match="max_bytes"):
+            validate_thumbnail_payload(
+                PNG_640X480,
+                mime_type="image/png",
+                max_bytes=DEFAULT_MAX_THUMBNAIL_BYTES + 1,
+            )
+        with pytest.raises(ViewportValidationError, match="max_bytes"):
+            ViewportThumbnailEvent.from_payload(
+                run_id="run-vp-1",
+                agent_id="agent-1",
+                vm_id="vm-001",
+                ts_ms=1,
+                page_url="https://example.com/",
+                mime_type="image/png",
+                payload=PNG_640X480,
+                width=640,
+                height=480,
+                max_bytes=DEFAULT_MAX_THUMBNAIL_BYTES + 1,
+            )
+
+        # Oversized payload rejected
+        oversized_png = PNG_640X480 + b"\x00" * DEFAULT_MAX_THUMBNAIL_BYTES
         with pytest.raises(ViewportValidationError, match="exceeds cap"):
             validate_thumbnail_payload(oversized_png, mime_type="image/png")
 
-        with pytest.raises(ViewportValidationError, match="thumbnail width"):
-            ViewportThumbnailEvent.from_payload(
-                run_id="run-vp-1",
-                agent_id="agent-1",
-                vm_id="vm-001",
-                ts_ms=1,
-                page_url="https://example.com/",
-                mime_type="image/png",
-                payload=PNG_BYTES,
-                width=641,
-                height=480,
-            )
-        with pytest.raises(ViewportValidationError, match="thumbnail height"):
-            ViewportThumbnailEvent.from_payload(
-                run_id="run-vp-1",
-                agent_id="agent-1",
-                vm_id="vm-001",
-                ts_ms=1,
-                page_url="https://example.com/",
-                mime_type="image/png",
-                payload=PNG_BYTES,
-                width=640,
-                height=481,
+        # Oversized base64 string rejected BEFORE decoding
+        huge_b64 = "A" * (MAX_THUMBNAIL_B64_LENGTH + 4)
+        with pytest.raises(ValidationError):
+            ViewportThumbnailEvent.model_validate(
+                {
+                    "run_id": "run-vp-1",
+                    "agent_id": "agent-1",
+                    "vm_id": "vm-001",
+                    "ts_ms": 1,
+                    "page_url": "https://example.com/",
+                    "mime_type": "image/png",
+                    "width": 640,
+                    "height": 480,
+                    "byte_length": len(PNG_640X480),
+                    "payload_sha256": hashlib.sha256(PNG_640X480).hexdigest(),
+                    "payload_b64": huge_b64,
+                }
             )
 
-    def test_url_userinfo_rejected_and_query_secrets_redacted_or_rejected(self) -> None:
+        # Booleans rejected for integer dimension/length/timestamp fields
+        for bool_field in ("width", "height", "byte_length", "ts_ms"):
+            data: dict[str, object] = {
+                "run_id": "run-vp-1",
+                "agent_id": "agent-1",
+                "vm_id": "vm-001",
+                "ts_ms": 1,
+                "page_url": "https://example.com/",
+                "mime_type": "image/png",
+                "width": 1,
+                "height": 1,
+                "byte_length": len(_make_png(1, 1)),
+                "payload_sha256": hashlib.sha256(_make_png(1, 1)).hexdigest(),
+                "payload_b64": base64.b64encode(_make_png(1, 1)).decode("ascii"),
+            }
+            data[bool_field] = True
+            with pytest.raises(ValidationError):
+                ViewportThumbnailEvent.model_validate(data)
+
+    def test_single_url_projection_enforced_on_all_viewport_paths(self) -> None:
         secret_url = "https://example.com/view?q=maritime&api_key=live12345&token=xyz987#frag"
         assert has_url_secrets(secret_url) is True
 
-        # Redaction mode keeps non-secret query params and redacts secret values
-        redacted = sanitize_url(secret_url, reject_query_secrets=False)
-        assert "live12345" not in redacted
-        assert "xyz987" not in redacted
-        assert "q=maritime" in redacted
-        assert f"api_key={REDACTED_VALUE}" in redacted
-        assert f"token={REDACTED_VALUE}" in redacted
-        assert "#" not in redacted
-        assert has_url_secrets(redacted) is False
+        # Single strict projection strips ALL query parameters AND fragments
+        projected = sanitize_url(secret_url, reject_query_secrets=False)
+        assert projected == "https://example.com/view"
+        assert "live12345" not in projected
+        assert "xyz987" not in projected
+        assert "q=maritime" not in projected
+        assert "#" not in projected
+        assert "?" not in projected
+        assert has_url_secrets(projected) is False
 
         # Strict rejection mode raises on unredacted query secrets
         with pytest.raises(ViewportValidationError, match="unredacted secret"):
             sanitize_url(secret_url, reject_query_secrets=True)
 
-        # Userinfo always fails closed even when redaction is enabled
+        # Userinfo always fails closed
         with pytest.raises(ViewportValidationError, match="userinfo is forbidden"):
             sanitize_url("https://alice:hunter2@example.com/path", reject_query_secrets=False)
 
-        # from_payload redacts by default, and rejects when redact_query_secrets=False
+        # from_payload strips query & fragment by default, and rejects secrets when disabled
         ev = ViewportThumbnailEvent.from_payload(
             run_id="run-vp-2",
             agent_id="agent-1",
@@ -1100,12 +2084,11 @@ class TestViewportThumbnails:
             ts_ms=10,
             page_url=secret_url,
             mime_type="image/webp",
-            payload=WEBP_BYTES,
+            payload=WEBP_320X240,
             width=320,
             height=240,
         )
-        assert "live12345" not in ev.page_url
-        assert f"api_key={REDACTED_VALUE}" in ev.page_url
+        assert ev.page_url == "https://example.com/view"
 
         with pytest.raises(ViewportValidationError, match="unredacted secret"):
             ViewportThumbnailEvent.from_payload(
@@ -1115,24 +2098,33 @@ class TestViewportThumbnails:
                 ts_ms=10,
                 page_url=secret_url,
                 mime_type="image/webp",
-                payload=WEBP_BYTES,
+                payload=WEBP_320X240,
                 width=320,
                 height=240,
                 redact_query_secrets=False,
             )
 
-        # Direct model construction with unredacted secret URL or forged digest fails closed
-        with pytest.raises(ValidationError):
-            ViewportThumbnailEvent(
-                run_id="run-vp-2",
-                agent_id="agent-1",
-                vm_id="vm-002",
-                ts_ms=10,
-                page_url=secret_url,
-                mime_type="image/webp",
-                width=320,
-                height=240,
-                byte_length=len(WEBP_BYTES),
-                payload_sha256=hashlib.sha256(WEBP_BYTES).hexdigest(),
-                payload_b64=base64.b64encode(WEBP_BYTES).decode("ascii"),
-            )
+        # Direct construction / model_validate rejects raw fragments AND query strings
+        for raw_url in (
+            secret_url,
+            "https://example.com/view#raw-fragment",
+            "https://example.com/view?unreviewed=1",
+            "https://user:pass@example.com/view",
+            "file:///etc/passwd",
+        ):
+            with pytest.raises(ValidationError):
+                ViewportThumbnailEvent.model_validate(
+                    {
+                        "run_id": "run-vp-2",
+                        "agent_id": "agent-1",
+                        "vm_id": "vm-002",
+                        "ts_ms": 10,
+                        "page_url": raw_url,
+                        "mime_type": "image/webp",
+                        "width": 320,
+                        "height": 240,
+                        "byte_length": len(WEBP_320X240),
+                        "payload_sha256": hashlib.sha256(WEBP_320X240).hexdigest(),
+                        "payload_b64": base64.b64encode(WEBP_320X240).decode("ascii"),
+                    }
+                )

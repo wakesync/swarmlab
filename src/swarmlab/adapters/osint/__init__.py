@@ -2,23 +2,29 @@
 
 Provides three fail-closed building blocks:
 - ``egress_proxy``: SSRF-safe outbound HTTP/HTTPS policy, IP-pinned transport,
-  request budgets, and hash-chained :class:`ProxyReceiptLog`.
-- ``citation_oracle``: Anti-slop citation-hash verification and Yukon marginal
-  novelty scoring over a deterministic evidence graph.
-- ``viewport``: Bounded viewport thumbnail event contract for Chromium microVMs.
+  shared run/hostname budgets, and hash-chained :class:`ProxyReceiptLog`.
+- ``citation_oracle``: Anti-slop citation-hash quote attestation, deterministic
+  claim grounding, and Yukon marginal novelty scoring over a deterministic
+  evidence graph.
+- ``viewport``: Bounded viewport thumbnail event contract for Chromium microVMs
+  with container/dimension validation and single strict URL projection.
 """
 
 from swarmlab.adapters.osint.citation_oracle import (
+    DEFAULT_MIN_SNIPPET_CHARS,
+    DEFAULT_MIN_SNIPPET_TOKENS,
     OSINT_EVIDENCE_GRAPH_DOMAIN,
     AgentCitationStats,
     CitationRef,
     CitationStatus,
     CitationVerdict,
+    ClaimVerifier,
     CohortCitationStats,
     EvidenceClaim,
     EvidenceGraphExport,
     EvidenceGraphNode,
     EvidenceGraphOracle,
+    VerifiedCitation,
     compute_claim_fingerprint,
     compute_snippet_sha256,
 )
@@ -29,8 +35,11 @@ from swarmlab.adapters.osint.egress_proxy import (
     OSINT_CHAIN_DOMAIN,
     OSINT_RECEIPT_DOMAIN,
     REDIRECT_STATUS_CODES,
+    SAFE_REDIRECT_HEADERS,
     DnsResolver,
     EgressBudgetExceeded,
+    EgressBudgetTracker,
+    EgressConnectError,
     EgressError,
     EgressPolicy,
     EgressPolicyViolation,
@@ -46,6 +55,7 @@ from swarmlab.adapters.osint.egress_proxy import (
     TransportRequest,
     TransportResponse,
     ValidatedTarget,
+    VerifiedReceiptEntry,
     compute_chain_sha256,
     compute_proxy_receipt_id,
     default_dns_resolver,
@@ -58,6 +68,7 @@ from swarmlab.adapters.osint.viewport import (
     DEFAULT_MAX_THUMBNAIL_BYTES,
     DEFAULT_MAX_THUMBNAIL_HEIGHT,
     DEFAULT_MAX_THUMBNAIL_WIDTH,
+    MAX_THUMBNAIL_B64_LENGTH,
     REDACTED_VALUE,
     ThumbnailMimeType,
     ValidatedThumbnail,
@@ -66,6 +77,7 @@ from swarmlab.adapters.osint.viewport import (
     has_url_secrets,
     sanitize_url,
     scrub_secret_text,
+    validate_opaque_identifier,
     validate_thumbnail_payload,
 )
 
@@ -75,20 +87,27 @@ __all__ = [
     "DEFAULT_MAX_THUMBNAIL_BYTES",
     "DEFAULT_MAX_THUMBNAIL_HEIGHT",
     "DEFAULT_MAX_THUMBNAIL_WIDTH",
+    "DEFAULT_MIN_SNIPPET_CHARS",
+    "DEFAULT_MIN_SNIPPET_TOKENS",
     "GENESIS_CHAIN_SHA256",
     "MANDATORY_DENIED_DOMAINS",
+    "MAX_THUMBNAIL_B64_LENGTH",
     "OSINT_CHAIN_DOMAIN",
     "OSINT_EVIDENCE_GRAPH_DOMAIN",
     "OSINT_RECEIPT_DOMAIN",
     "REDACTED_VALUE",
     "REDIRECT_STATUS_CODES",
+    "SAFE_REDIRECT_HEADERS",
     "AgentCitationStats",
     "CitationRef",
     "CitationStatus",
     "CitationVerdict",
+    "ClaimVerifier",
     "CohortCitationStats",
     "DnsResolver",
     "EgressBudgetExceeded",
+    "EgressBudgetTracker",
+    "EgressConnectError",
     "EgressError",
     "EgressPolicy",
     "EgressPolicyViolation",
@@ -110,6 +129,8 @@ __all__ = [
     "TransportResponse",
     "ValidatedTarget",
     "ValidatedThumbnail",
+    "VerifiedCitation",
+    "VerifiedReceiptEntry",
     "ViewportThumbnailEvent",
     "ViewportValidationError",
     "compute_chain_sha256",
@@ -122,6 +143,7 @@ __all__ = [
     "normalize_response_text",
     "sanitize_url",
     "scrub_secret_text",
+    "validate_opaque_identifier",
     "validate_thumbnail_payload",
     "validate_url",
 ]

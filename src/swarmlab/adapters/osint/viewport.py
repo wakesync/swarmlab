@@ -2,9 +2,19 @@
 
 Headless Chromium microVMs emit periodic low-resolution viewport thumbnails as
 ``arena.signal`` events. This module enforces fail-closed validation on MIME
-types, magic header bytes, byte size caps, SHA-256 integrity digests, viewport
-dimensions, and URL sanitization (blocking userinfo and redacting/rejecting
-credential-bearing query parameters).
+types, encoded base64 length, image container structure and intrinsic
+dimensions (PNG, JPEG, WebP), byte size caps (<= 64 KiB), SHA-256 integrity
+digests, opaque identifier safety, and a single strict URL/privacy projection
+(HTTP/HTTPS only, no userinfo, no query string, no fragment, and no unredacted
+secret path segments).
+
+Note on downstream decoding: validating container headers and intrinsic
+dimensions here bounds worst-case pixel allocations (640x480), and consumers
+decoding thumbnails must still enforce decoded pixel/frame budgets.
+
+Note on free-text redaction: :func:`scrub_secret_text` is a best-effort hygiene
+filter for known secret formats in free text and is NOT a confidentiality
+guarantee; sensitive material must be kept out of free text upstream.
 """
 
 from __future__ import annotations
@@ -13,17 +23,20 @@ import base64
 import binascii
 import hashlib
 import re
+import struct
+import zlib
 from dataclasses import dataclass
 from typing import Literal
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 __all__ = [
     "ALLOWED_THUMBNAIL_MIME_TYPES",
     "DEFAULT_MAX_THUMBNAIL_BYTES",
     "DEFAULT_MAX_THUMBNAIL_HEIGHT",
     "DEFAULT_MAX_THUMBNAIL_WIDTH",
+    "MAX_THUMBNAIL_B64_LENGTH",
     "REDACTED_VALUE",
     "ThumbnailMimeType",
     "ValidatedThumbnail",
@@ -32,6 +45,7 @@ __all__ = [
     "has_url_secrets",
     "sanitize_url",
     "scrub_secret_text",
+    "validate_opaque_identifier",
     "validate_thumbnail_payload",
 ]
 
@@ -41,10 +55,21 @@ ALLOWED_THUMBNAIL_MIME_TYPES: frozenset[str] = frozenset({"image/webp", "image/j
 DEFAULT_MAX_THUMBNAIL_BYTES = 65_536
 DEFAULT_MAX_THUMBNAIL_WIDTH = 640
 DEFAULT_MAX_THUMBNAIL_HEIGHT = 480
+MAX_THUMBNAIL_B64_LENGTH = ((DEFAULT_MAX_THUMBNAIL_BYTES + 2) // 3) * 4
 REDACTED_VALUE = "REDACTED"
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _JPEG_MAGIC = b"\xff\xd8\xff"
+_B64_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
+_SAFE_OPAQUE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+
+_PNG_VALID_BIT_DEPTHS: dict[int, frozenset[int]] = {
+    0: frozenset({1, 2, 4, 8, 16}),
+    2: frozenset({8, 16}),
+    3: frozenset({1, 2, 4, 8}),
+    4: frozenset({8, 16}),
+    6: frozenset({8, 16}),
+}
 
 _SENSITIVE_QUERY_KEYS: frozenset[str] = frozenset(
     {
@@ -111,7 +136,7 @@ _KEY_VALUE_SECRET_RE = re.compile(
 
 
 class ViewportValidationError(ValueError):
-    """Raised when a viewport thumbnail payload or URL violates bounds or safety rules."""
+    """Raised when a viewport thumbnail payload, identifier, or URL violates safety rules."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,6 +146,29 @@ class ValidatedThumbnail:
     mime_type: ThumbnailMimeType
     byte_length: int
     payload_sha256: str
+    width: int
+    height: int
+
+
+def _require_strict_int(value: object, *, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ViewportValidationError(
+            f"{field_name} must be a strict integer, not {type(value).__name__}"
+        )
+    return value
+
+
+def validate_opaque_identifier(value: object, *, field_name: str = "identifier") -> str:
+    """Validate that ``value`` is a safe opaque identifier without whitespace or secret patterns."""
+    if not isinstance(value, str):
+        raise ViewportValidationError(f"{field_name} must be a string")
+    if not _SAFE_OPAQUE_ID_RE.fullmatch(value):
+        raise ViewportValidationError(
+            f"{field_name} must be a safe opaque identifier matching [A-Za-z0-9][A-Za-z0-9._:-]{{0,127}}"
+        )
+    if _SECRET_VALUE_RE.search(value) is not None:
+        raise ViewportValidationError(f"{field_name} contains forbidden secret-like material")
+    return value
 
 
 def _normalize_query_key(key: str) -> str:
@@ -133,45 +181,116 @@ def _is_sensitive_query_param(key: str, value: str) -> bool:
     return bool(_SECRET_VALUE_RE.search(value))
 
 
+def _is_sensitive_path_segment(segment: str) -> bool:
+    if not segment or segment == REDACTED_VALUE:
+        return False
+    return bool(_SECRET_VALUE_RE.search(segment) or _KEY_VALUE_SECRET_RE.search(segment))
+
+
 def has_url_secrets(url: str) -> bool:
-    """Return True if ``url`` contains userinfo or unredacted sensitive query parameters."""
-    parsed = urlsplit(url)
+    """Return True if ``url`` contains userinfo, secret query params, or secret path/fragment text."""
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return True
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         return True
     for key, value in parse_qsl(parsed.query, keep_blank_values=True):
         if _is_sensitive_query_param(key, value) and value and value != REDACTED_VALUE:
             return True
-    return False
+    for segment in parsed.path.split("/"):
+        if _is_sensitive_path_segment(segment):
+            return True
+    return bool(
+        parsed.fragment
+        and (
+            _SECRET_VALUE_RE.search(parsed.fragment) or _KEY_VALUE_SECRET_RE.search(parsed.fragment)
+        )
+    )
 
 
-def sanitize_url(url: str, *, reject_query_secrets: bool = False) -> str:
-    """Validate and sanitize an HTTP/HTTPS URL for viewport and evidence graph emission.
+def _validate_authority_port(netloc: str) -> None:
+    if netloc.startswith("["):
+        close_idx = netloc.find("]")
+        if close_idx == -1:
+            raise ViewportValidationError("malformed IPv6 URL authority")
+        rest = netloc[close_idx + 1 :]
+        if rest and (
+            not rest.startswith(":")
+            or len(rest) == 1
+            or not rest[1:].isascii()
+            or not rest[1:].isdigit()
+        ):
+            raise ViewportValidationError("malformed URL port")
+        return
+    if ":" in netloc:
+        host_part, sep, port_part = netloc.rpartition(":")
+        if (
+            not host_part
+            or not sep
+            or not port_part
+            or not port_part.isascii()
+            or not port_part.isdigit()
+        ):
+            raise ViewportValidationError("malformed URL port")
 
-    Always fails closed on non-HTTP(S) schemes, missing hostnames, control
-    characters, and embedded userinfo. Sensitive query parameter values are
-    either redacted to ``REDACTED`` (default) or rejected when
-    ``reject_query_secrets=True``.
+
+def sanitize_url(
+    url: str,
+    *,
+    reject_query_secrets: bool = False,
+    reject_query_or_fragment: bool = False,
+) -> str:
+    """Enforce the single HTTP(S)-only URL/privacy projection for viewport and evidence export.
+
+    Always fails closed on non-HTTP(S) schemes, missing hostnames, malformed
+    authorities/ports, control characters, and embedded userinfo. Strips ALL
+    query strings and fragments unconditionally so unreviewed query parameters
+    or fragment tokens can never leak across public serialization boundaries,
+    and redacts (or rejects when ``reject_query_secrets=True``) secret-bearing
+    path segments.
     """
     if not url or len(url) > 4096:
         raise ViewportValidationError("URL must be non-empty and <= 4096 characters")
     if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
         raise ViewportValidationError("URL contains forbidden whitespace or control characters")
 
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+    except ValueError as exc:
+        raise ViewportValidationError(f"malformed URL: {exc}") from exc
+
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https"):
         raise ViewportValidationError(f"unsupported URL scheme: {scheme!r}")
+    if not parsed.netloc:
+        raise ViewportValidationError("URL is missing hostname")
+    if "\\" in parsed.netloc:
+        raise ViewportValidationError("URL authority contains forbidden backslash")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ViewportValidationError("embedded URL userinfo is forbidden")
-    if not parsed.hostname:
-        raise ViewportValidationError("URL is missing hostname")
+
+    _validate_authority_port(parsed.netloc)
 
     try:
+        raw_host = parsed.hostname
         port = parsed.port
     except ValueError as exc:
-        raise ViewportValidationError(f"invalid URL port: {exc}") from exc
+        raise ViewportValidationError(f"invalid URL authority or port: {exc}") from exc
 
-    host = parsed.hostname.lower()
+    if not raw_host:
+        raise ViewportValidationError("URL is missing hostname")
+    host = raw_host.lower()
+    if "%" in host:
+        raise ViewportValidationError("scoped IPv6 zone identifiers are forbidden")
+    if port is not None and (port < 1 or port > 65535):
+        raise ViewportValidationError(f"invalid URL port: {port}")
+
+    if reject_query_or_fragment and (parsed.query or parsed.fragment or "?" in url or "#" in url):
+        raise ViewportValidationError("URL query string and fragment are forbidden")
+    if reject_query_secrets and has_url_secrets(url):
+        raise ViewportValidationError("URL contains unredacted secret material")
+
     is_ipv6 = ":" in host
     formatted_host = f"[{host}]" if is_ipv6 else host
     default_port = 80 if scheme == "http" else 443
@@ -179,24 +298,28 @@ def sanitize_url(url: str, *, reject_query_secrets: bool = False) -> str:
         formatted_host if (port is None or port == default_port) else f"{formatted_host}:{port}"
     )
 
-    clean_pairs: list[tuple[str, str]] = []
-    for key, value in parse_qsl(parsed.query, keep_blank_values=True):
-        if _is_sensitive_query_param(key, value):
-            if reject_query_secrets and value and value != REDACTED_VALUE:
-                raise ViewportValidationError(
-                    f"URL query parameter {key!r} contains unredacted secret material"
-                )
-            clean_pairs.append((key, REDACTED_VALUE if value else ""))
+    raw_path = parsed.path or "/"
+    if not raw_path.startswith("/"):
+        raw_path = f"/{raw_path}"
+    projected_segments: list[str] = []
+    for segment in raw_path.split("/"):
+        if _is_sensitive_path_segment(segment):
+            if reject_query_secrets:
+                raise ViewportValidationError("URL path contains unredacted secret material")
+            projected_segments.append(REDACTED_VALUE)
         else:
-            clean_pairs.append((key, value))
+            projected_segments.append(segment)
+    clean_path = "/".join(projected_segments) or "/"
 
-    sanitized_query = urlencode(clean_pairs, doseq=True)
-    path = parsed.path or "/"
-    return urlunsplit((scheme, netloc, path, sanitized_query, ""))
+    return urlunsplit((scheme, netloc, clean_path, "", ""))
 
 
 def scrub_secret_text(text: str) -> str:
-    """Scrub high-confidence credentials and secret key-value pairs from free text."""
+    """Best-effort hygiene filter scrubbing known secret patterns from free text.
+
+    This is explicitly best-effort hygiene, NOT a confidentiality guarantee;
+    callers must prevent sensitive secrets from entering free-text fields.
+    """
     redacted = _SECRET_VALUE_RE.sub(REDACTED_VALUE, text)
     return _KEY_VALUE_SECRET_RE.sub(rf"\1\2{REDACTED_VALUE}", redacted)
 
@@ -207,6 +330,244 @@ def _matches_magic_bytes(payload: bytes, mime_type: ThumbnailMimeType) -> bool:
     if mime_type == "image/jpeg":
         return len(payload) >= len(_JPEG_MAGIC) and payload.startswith(_JPEG_MAGIC)
     return len(payload) >= 12 and payload[:4] == b"RIFF" and payload[8:12] == b"WEBP"
+
+
+def _parse_png_dimensions(payload: bytes) -> tuple[int, int]:
+    if len(payload) < 8 + 25 + 12 or not payload.startswith(_PNG_MAGIC):
+        raise ViewportValidationError("truncated or invalid PNG structure")
+    offset = 8
+    chunk_index = 0
+    width: int | None = None
+    height: int | None = None
+    has_idat = False
+    seen_iend = False
+
+    while offset < len(payload):
+        if offset + 12 > len(payload):
+            raise ViewportValidationError("truncated PNG chunk header")
+        chunk_len = struct.unpack(">I", payload[offset : offset + 4])[0]
+        chunk_type = payload[offset + 4 : offset + 8]
+        if not all((65 <= byte <= 90) or (97 <= byte <= 122) for byte in chunk_type):
+            raise ViewportValidationError("invalid PNG chunk type")
+        data_start = offset + 8
+        data_end = data_start + chunk_len
+        crc_end = data_end + 4
+        if crc_end > len(payload):
+            raise ViewportValidationError("truncated PNG chunk data")
+        chunk_data = payload[data_start:data_end]
+        expected_crc = struct.unpack(">I", payload[data_end:crc_end])[0]
+        actual_crc = zlib.crc32(chunk_type + chunk_data) & 0xFFFFFFFF
+        if actual_crc != expected_crc:
+            raise ViewportValidationError(f"invalid PNG CRC in {chunk_type.decode('ascii')} chunk")
+
+        if chunk_index == 0:
+            if chunk_type != b"IHDR" or chunk_len != 13:
+                raise ViewportValidationError("PNG must begin with a 13-byte IHDR chunk")
+            (
+                parsed_w,
+                parsed_h,
+                bit_depth,
+                color_type,
+                compression,
+                filter_method,
+                interlace,
+            ) = struct.unpack(">IIBBBBB", chunk_data)
+            if parsed_w < 1 or parsed_h < 1:
+                raise ViewportValidationError("PNG IHDR dimensions must be >= 1")
+            if compression != 0 or filter_method != 0 or interlace not in (0, 1):
+                raise ViewportValidationError(
+                    "invalid PNG IHDR compression/filter/interlace fields"
+                )
+            if bit_depth not in _PNG_VALID_BIT_DEPTHS.get(color_type, frozenset()):
+                raise ViewportValidationError("invalid PNG IHDR color_type/bit_depth combination")
+            width = parsed_w
+            height = parsed_h
+        elif chunk_type == b"IHDR":
+            raise ViewportValidationError("duplicate PNG IHDR chunk")
+        elif chunk_type == b"IDAT":
+            has_idat = True
+        elif chunk_type == b"IEND":
+            if chunk_len != 0:
+                raise ViewportValidationError("PNG IEND chunk must have zero length")
+            if crc_end != len(payload):
+                raise ViewportValidationError("trailing bytes after PNG IEND chunk")
+            seen_iend = True
+            offset = crc_end
+            break
+
+        offset = crc_end
+        chunk_index += 1
+
+    if width is None or height is None or not has_idat or not seen_iend:
+        raise ViewportValidationError("incomplete PNG image: missing IHDR, IDAT, or IEND")
+    return width, height
+
+
+def _parse_jpeg_dimensions(payload: bytes) -> tuple[int, int]:
+    if len(payload) < 4 or not payload.startswith(_JPEG_MAGIC):
+        raise ViewportValidationError("truncated or invalid JPEG structure")
+    offset = 2
+    dimensions: tuple[int, int] | None = None
+    seen_sos = False
+    seen_eoi = False
+
+    while offset < len(payload):
+        if payload[offset] != 0xFF:
+            raise ViewportValidationError("malformed JPEG marker stream")
+        while offset < len(payload) and payload[offset] == 0xFF:
+            offset += 1
+        if offset >= len(payload):
+            raise ViewportValidationError("truncated JPEG marker")
+        marker = payload[offset]
+        offset += 1
+
+        if marker == 0xD9:
+            seen_eoi = True
+            if offset != len(payload):
+                raise ViewportValidationError("trailing bytes after JPEG EOI marker")
+            break
+        if marker == 0xD8:
+            raise ViewportValidationError("unexpected nested JPEG SOI marker")
+        if marker == 0x00:
+            raise ViewportValidationError("invalid JPEG marker 0xFF00")
+        if (0xD0 <= marker <= 0xD7) or marker == 0x01:
+            continue
+
+        if offset + 2 > len(payload):
+            raise ViewportValidationError("truncated JPEG segment length")
+        seg_len = struct.unpack(">H", payload[offset : offset + 2])[0]
+        if seg_len < 2 or offset + seg_len > len(payload):
+            raise ViewportValidationError("truncated JPEG segment payload")
+        seg_data = payload[offset + 2 : offset + seg_len]
+        offset += seg_len
+
+        if marker in (0xC0, 0xC1, 0xC2):
+            if len(seg_data) < 6:
+                raise ViewportValidationError("truncated JPEG SOF segment")
+            precision = seg_data[0]
+            parsed_h, parsed_w = struct.unpack(">HH", seg_data[1:5])
+            components = seg_data[5]
+            if (
+                precision not in (8, 12)
+                or components not in (1, 3, 4)
+                or len(seg_data) != 6 + 3 * components
+            ):
+                raise ViewportValidationError("invalid JPEG SOF frame parameters")
+            if parsed_w < 1 or parsed_h < 1:
+                raise ViewportValidationError("JPEG SOF dimensions must be >= 1")
+            if dimensions is not None:
+                raise ViewportValidationError("duplicate JPEG SOF marker")
+            dimensions = (parsed_w, parsed_h)
+        elif marker == 0xDA:
+            if dimensions is None:
+                raise ViewportValidationError("JPEG SOS marker encountered before SOF")
+            seen_sos = True
+            found_next_marker = False
+            while offset < len(payload):
+                if payload[offset] != 0xFF:
+                    offset += 1
+                    continue
+                next_pos = offset + 1
+                while next_pos < len(payload) and payload[next_pos] == 0xFF:
+                    next_pos += 1
+                if next_pos >= len(payload):
+                    raise ViewportValidationError("truncated JPEG entropy-coded scan")
+                next_marker = payload[next_pos]
+                if next_marker == 0x00 or (0xD0 <= next_marker <= 0xD7):
+                    offset = next_pos + 1
+                    continue
+                offset = next_pos - 1
+                found_next_marker = True
+                break
+            if not found_next_marker:
+                raise ViewportValidationError("unterminated JPEG scan missing EOI marker")
+
+    if dimensions is None or not seen_sos or not seen_eoi:
+        raise ViewportValidationError("incomplete JPEG image: missing SOF, SOS, or EOI")
+    return dimensions
+
+
+def _parse_webp_dimensions(payload: bytes) -> tuple[int, int]:
+    if len(payload) < 20 or payload[:4] != b"RIFF" or payload[8:12] != b"WEBP":
+        raise ViewportValidationError("truncated or invalid WebP RIFF container")
+    riff_size = struct.unpack("<I", payload[4:8])[0]
+    if 8 + riff_size != len(payload):
+        raise ViewportValidationError(
+            f"WebP RIFF size mismatch: header declares {8 + riff_size} bytes, got {len(payload)}"
+        )
+
+    offset = 12
+    first_fourcc: bytes | None = None
+    dimensions: tuple[int, int] | None = None
+    has_image_data = False
+
+    while offset < len(payload):
+        if offset + 8 > len(payload):
+            raise ViewportValidationError("truncated WebP chunk header")
+        fourcc = payload[offset : offset + 4]
+        chunk_size = struct.unpack("<I", payload[offset + 4 : offset + 8])[0]
+        data_start = offset + 8
+        data_end = data_start + chunk_size
+        padded_end = data_end + (chunk_size & 1)
+        if data_end > len(payload) or padded_end > len(payload):
+            raise ViewportValidationError("truncated WebP chunk payload")
+        chunk_data = payload[data_start:data_end]
+
+        if first_fourcc is None:
+            first_fourcc = fourcc
+            if fourcc == b"VP8 ":
+                if chunk_size < 10:
+                    raise ViewportValidationError("truncated WebP VP8 bitstream chunk")
+                if (chunk_data[0] & 1) != 0 or chunk_data[3:6] != b"\x9d\x01\x2a":
+                    raise ViewportValidationError("invalid WebP VP8 keyframe header")
+                raw_w, raw_h = struct.unpack("<HH", chunk_data[6:10])
+                dimensions = (raw_w & 0x3FFF, raw_h & 0x3FFF)
+                has_image_data = True
+            elif fourcc == b"VP8L":
+                if chunk_size < 5 or chunk_data[0] != 0x2F:
+                    raise ViewportValidationError("invalid WebP VP8L bitstream header")
+                bits = struct.unpack("<I", chunk_data[1:5])[0]
+                dimensions = ((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
+                has_image_data = True
+            elif fourcc == b"VP8X":
+                if chunk_size != 10:
+                    raise ViewportValidationError("invalid WebP VP8X header chunk length")
+                width = int.from_bytes(chunk_data[4:7], "little") + 1
+                height = int.from_bytes(chunk_data[7:10], "little") + 1
+                dimensions = (width, height)
+            else:
+                raise ViewportValidationError(f"unsupported WebP primary chunk: {fourcc!r}")
+        else:
+            if fourcc == b"VP8 ":
+                if (
+                    chunk_size < 10
+                    or (chunk_data[0] & 1) != 0
+                    or chunk_data[3:6] != b"\x9d\x01\x2a"
+                ):
+                    raise ViewportValidationError("invalid WebP VP8 bitstream chunk")
+                has_image_data = True
+            elif fourcc == b"VP8L":
+                if chunk_size < 5 or chunk_data[0] != 0x2F:
+                    raise ViewportValidationError("invalid WebP VP8L bitstream chunk")
+                has_image_data = True
+            elif fourcc == b"ANMF" and chunk_size >= 16:
+                has_image_data = True
+
+        offset = padded_end
+
+    if dimensions is None or not has_image_data or dimensions[0] < 1 or dimensions[1] < 1:
+        raise ViewportValidationError(
+            "incomplete WebP image: missing valid dimensions or image data"
+        )
+    return dimensions
+
+
+def _parse_image_dimensions(payload: bytes, mime_type: ThumbnailMimeType) -> tuple[int, int]:
+    if mime_type == "image/png":
+        return _parse_png_dimensions(payload)
+    if mime_type == "image/jpeg":
+        return _parse_jpeg_dimensions(payload)
+    return _parse_webp_dimensions(payload)
 
 
 def _coerce_mime_type(mime_type: str) -> ThumbnailMimeType:
@@ -229,34 +590,54 @@ def validate_thumbnail_payload(
     mime_type: str,
     expected_sha256: str | None = None,
     max_bytes: int = DEFAULT_MAX_THUMBNAIL_BYTES,
+    max_width: int = DEFAULT_MAX_THUMBNAIL_WIDTH,
+    max_height: int = DEFAULT_MAX_THUMBNAIL_HEIGHT,
 ) -> ValidatedThumbnail:
-    """Validate thumbnail bytes against MIME type, magic header, size cap, and SHA-256."""
-    if max_bytes < 1:
-        raise ViewportValidationError("max_bytes must be >= 1")
+    """Validate thumbnail bytes against MIME type, structure, intrinsic dimensions, cap, and SHA-256."""
+    checked_max_bytes = _require_strict_int(max_bytes, field_name="max_bytes")
+    checked_max_width = _require_strict_int(max_width, field_name="max_width")
+    checked_max_height = _require_strict_int(max_height, field_name="max_height")
+    if checked_max_bytes < 1 or checked_max_bytes > DEFAULT_MAX_THUMBNAIL_BYTES:
+        raise ViewportValidationError(f"max_bytes must be in 1..{DEFAULT_MAX_THUMBNAIL_BYTES}")
+    if checked_max_width < 1 or checked_max_width > DEFAULT_MAX_THUMBNAIL_WIDTH:
+        raise ViewportValidationError(f"max_width must be in 1..{DEFAULT_MAX_THUMBNAIL_WIDTH}")
+    if checked_max_height < 1 or checked_max_height > DEFAULT_MAX_THUMBNAIL_HEIGHT:
+        raise ViewportValidationError(f"max_height must be in 1..{DEFAULT_MAX_THUMBNAIL_HEIGHT}")
+
     typed_mime = _coerce_mime_type(mime_type)
     if not payload:
         raise ViewportValidationError("thumbnail payload must not be empty")
-    if len(payload) > max_bytes:
+    if len(payload) > checked_max_bytes:
         raise ViewportValidationError(
-            f"thumbnail payload size {len(payload)} bytes exceeds cap {max_bytes} bytes"
+            f"thumbnail payload size {len(payload)} bytes exceeds cap {checked_max_bytes} bytes"
         )
     if not _matches_magic_bytes(payload, typed_mime):
         raise ViewportValidationError(
             f"thumbnail magic header bytes do not match declared MIME type {typed_mime!r}"
         )
 
+    width, height = _parse_image_dimensions(payload, typed_mime)
+    if width < 1 or width > checked_max_width:
+        raise ViewportValidationError(
+            f"thumbnail intrinsic width {width} outside allowed range 1..{checked_max_width}"
+        )
+    if height < 1 or height > checked_max_height:
+        raise ViewportValidationError(
+            f"thumbnail intrinsic height {height} outside allowed range 1..{checked_max_height}"
+        )
+
     digest = hashlib.sha256(payload).hexdigest()
-    if expected_sha256 is not None:
-        normalized_expected = expected_sha256.strip().lower()
-        if normalized_expected != digest:
-            raise ViewportValidationError(
-                f"thumbnail SHA-256 mismatch: expected {normalized_expected}, got {digest}"
-            )
+    if expected_sha256 is not None and expected_sha256 != digest:
+        raise ViewportValidationError(
+            f"thumbnail SHA-256 mismatch: expected {expected_sha256}, got {digest}"
+        )
 
     return ValidatedThumbnail(
         mime_type=typed_mime,
         byte_length=len(payload),
         payload_sha256=digest,
+        width=width,
+        height=height,
     )
 
 
@@ -275,12 +656,45 @@ class ViewportThumbnailEvent(BaseModel):
     height: int = Field(ge=1, le=DEFAULT_MAX_THUMBNAIL_HEIGHT)
     byte_length: int = Field(ge=1, le=DEFAULT_MAX_THUMBNAIL_BYTES)
     payload_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    payload_b64: str = Field(min_length=1)
+    payload_b64: str = Field(min_length=1, max_length=MAX_THUMBNAIL_B64_LENGTH)
     receipt_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("run_id", "agent_id", "vm_id")
+    @classmethod
+    def _validate_opaque_ids(cls, value: str) -> str:
+        return validate_opaque_identifier(value, field_name="viewport identifier")
+
+    @field_validator("ts_ms", "width", "height", "byte_length", mode="before")
+    @classmethod
+    def _reject_bool_ints(cls, value: object) -> int:
+        return _require_strict_int(value, field_name="integer field")
+
+    @field_validator("page_url", mode="before")
+    @classmethod
+    def _enforce_sanitized_page_url(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ViewportValidationError("page_url must be a string")
+        return sanitize_url(
+            value,
+            reject_query_secrets=True,
+            reject_query_or_fragment=True,
+        )
+
+    @field_validator("payload_b64", mode="before")
+    @classmethod
+    def _bound_base64_before_decode(cls, value: object) -> str:
+        if not isinstance(value, str) or not value:
+            raise ViewportValidationError("payload_b64 must be a non-empty base64 string")
+        if len(value) > MAX_THUMBNAIL_B64_LENGTH:
+            raise ViewportValidationError(
+                f"encoded payload_b64 length {len(value)} exceeds cap {MAX_THUMBNAIL_B64_LENGTH}"
+            )
+        if len(value) % 4 != 0 or _B64_RE.fullmatch(value) is None:
+            raise ViewportValidationError("payload_b64 is not canonical base64")
+        return value
 
     @model_validator(mode="after")
     def _verify_integrity(self) -> ViewportThumbnailEvent:
-        sanitize_url(self.page_url, reject_query_secrets=True)
         try:
             raw = base64.b64decode(self.payload_b64, validate=True)
         except (binascii.Error, ValueError) as exc:
@@ -290,11 +704,18 @@ class ViewportThumbnailEvent(BaseModel):
             mime_type=self.mime_type,
             expected_sha256=self.payload_sha256,
             max_bytes=DEFAULT_MAX_THUMBNAIL_BYTES,
+            max_width=DEFAULT_MAX_THUMBNAIL_WIDTH,
+            max_height=DEFAULT_MAX_THUMBNAIL_HEIGHT,
         )
         if validated.byte_length != self.byte_length:
             raise ViewportValidationError(
                 f"byte_length {self.byte_length} does not match decoded payload "
                 f"length {validated.byte_length}"
+            )
+        if validated.width != self.width or validated.height != self.height:
+            raise ViewportValidationError(
+                f"declared dimensions ({self.width}x{self.height}) do not match "
+                f"intrinsic image dimensions ({validated.width}x{validated.height})"
             )
         return self
 
@@ -318,31 +739,58 @@ class ViewportThumbnailEvent(BaseModel):
         redact_query_secrets: bool = True,
     ) -> ViewportThumbnailEvent:
         """Construct a validated :class:`ViewportThumbnailEvent` from raw image bytes."""
-        if width < 1 or width > min(max_width, DEFAULT_MAX_THUMBNAIL_WIDTH):
+        checked_ts = _require_strict_int(ts_ms, field_name="ts_ms")
+        checked_w = _require_strict_int(width, field_name="width")
+        checked_h = _require_strict_int(height, field_name="height")
+        checked_max_bytes = _require_strict_int(max_bytes, field_name="max_bytes")
+        checked_max_w = _require_strict_int(max_width, field_name="max_width")
+        checked_max_h = _require_strict_int(max_height, field_name="max_height")
+
+        if checked_max_bytes < 1 or checked_max_bytes > DEFAULT_MAX_THUMBNAIL_BYTES:
+            raise ViewportValidationError(f"max_bytes must be in 1..{DEFAULT_MAX_THUMBNAIL_BYTES}")
+        if checked_max_w < 1 or checked_max_w > DEFAULT_MAX_THUMBNAIL_WIDTH:
+            raise ViewportValidationError(f"max_width must be in 1..{DEFAULT_MAX_THUMBNAIL_WIDTH}")
+        if checked_max_h < 1 or checked_max_h > DEFAULT_MAX_THUMBNAIL_HEIGHT:
             raise ViewportValidationError(
-                f"thumbnail width {width} outside allowed range 1..{min(max_width, DEFAULT_MAX_THUMBNAIL_WIDTH)}"
+                f"max_height must be in 1..{DEFAULT_MAX_THUMBNAIL_HEIGHT}"
             )
-        if height < 1 or height > min(max_height, DEFAULT_MAX_THUMBNAIL_HEIGHT):
+        if checked_w < 1 or checked_w > checked_max_w:
             raise ViewportValidationError(
-                f"thumbnail height {height} outside allowed range 1..{min(max_height, DEFAULT_MAX_THUMBNAIL_HEIGHT)}"
+                f"thumbnail width {checked_w} outside allowed range 1..{checked_max_w}"
             )
-        effective_max_bytes = min(max_bytes, DEFAULT_MAX_THUMBNAIL_BYTES)
+        if checked_h < 1 or checked_h > checked_max_h:
+            raise ViewportValidationError(
+                f"thumbnail height {checked_h} outside allowed range 1..{checked_max_h}"
+            )
+
         validated = validate_thumbnail_payload(
             payload,
             mime_type=mime_type,
-            max_bytes=effective_max_bytes,
+            max_bytes=checked_max_bytes,
+            max_width=checked_max_w,
+            max_height=checked_max_h,
         )
-        clean_url = sanitize_url(page_url, reject_query_secrets=not redact_query_secrets)
+        if validated.width != checked_w or validated.height != checked_h:
+            raise ViewportValidationError(
+                f"declared dimensions ({checked_w}x{checked_h}) do not match "
+                f"intrinsic image dimensions ({validated.width}x{validated.height})"
+            )
+
+        clean_url = sanitize_url(
+            page_url,
+            reject_query_secrets=not redact_query_secrets,
+            reject_query_or_fragment=False,
+        )
         encoded = base64.b64encode(payload).decode("ascii")
         return cls(
             run_id=run_id,
             agent_id=agent_id,
             vm_id=vm_id,
-            ts_ms=ts_ms,
+            ts_ms=checked_ts,
             page_url=clean_url,
             mime_type=validated.mime_type,
-            width=width,
-            height=height,
+            width=checked_w,
+            height=checked_h,
             byte_length=validated.byte_length,
             payload_sha256=validated.payload_sha256,
             payload_b64=encoded,
