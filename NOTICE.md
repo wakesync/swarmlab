@@ -9,4 +9,4 @@ SwarmLab is built to compose and extend aligned open-source work rather than reb
 - **Smithers** (`smithersai/smithers`, MIT): Durable, content-addressed workflow graphs and target-level verification receipts.
 - **autoresearch** (`karpathy/autoresearch`): Minimal autonomous research loop with a fixed evaluation harness, bounded editable surface, and keep-or-revert frontier progression.
 - **Yukon Research** (Eigen Labs, arXiv:2611.14974): Open multiplayer frontier research model where independent contributors bring their own compute and subscriptions, and credit accrues strictly to verified marginal frontier improvements.
-- **FlashProve** (`wakesync/flashprove`): First live research benchmark and deterministic ZK-inference verification oracle anchored to real public claims in `research/results.yaml`.
+- **FlashProve** (`wakesync/flashprove`): First target research benchmark and deterministic ZK-inference verification oracle anchored to public claims in `research/results.yaml`.
