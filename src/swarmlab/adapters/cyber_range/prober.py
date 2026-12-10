@@ -18,7 +18,11 @@ Offline vs. custom-hook vs. live coordinator separation:
   alongside an exact :class:`CyberRangeTopology`. Other ``Sequence``
   implementations, container subclasses, and model subclasses are rejected
   before anything is iterated or dispatched to, and field storage is read
-  directly rather than through ``model_dump()``.
+  directly rather than through ``model_dump()``. Numeric controls
+  (``sla_threshold``, ``timeout_s``, ``round_index``, ``ts_ms``,
+  ``blue_defense_points``) must likewise be exact built-in ``int`` / ``float``
+  values; ``int`` / ``float`` subclasses and ``bool`` are rejected before they
+  are compared, converted, formatted, or retained.
 - :meth:`AvailabilityProber.for_custom_probe` is a separate, explicitly invoked
   trusted-test / custom-probe hook surface (``probe_source_mode="custom_probe_hook"``).
   A custom ``probe_fn`` is an unsandboxed in-process Python callable and NEVER
@@ -155,10 +159,14 @@ class _ProbeDeadlineExceededError(TimeoutError):
         self.observed_at: float = observed_at
 
 
+# Numeric controls are gated by exact built-in type BEFORE any comparison,
+# conversion, formatting, or retention. An ``int`` / ``float`` subclass could
+# otherwise run caller-defined numeric hooks on the data-only recorded path.
+# ``bool`` is rejected by the same gate because ``type(True) is bool``.
+
+
 def _assert_finite_positive(value: object, name: str) -> float:
-    if isinstance(value, bool):
-        raise ValueError(f"{name} must be a finite positive float, got {value!r}")
-    if isinstance(value, int):
+    if type(value) is int:
         if value <= 0:
             raise ValueError(f"{name} must be a finite positive float, got {value!r}")
         try:
@@ -168,34 +176,36 @@ def _assert_finite_positive(value: object, name: str) -> float:
         if not math.isfinite(numeric):
             raise ValueError(f"{name} must be a finite positive float")
         return numeric
-    if not isinstance(value, float) or not math.isfinite(value) or value <= 0.0:
+    if type(value) is not float:
+        raise ValueError(f"{name} must be a finite positive float")
+    if not math.isfinite(value) or value <= 0.0:
         raise ValueError(f"{name} must be a finite positive float, got {value!r}")
     return value
 
 
 def _validate_sla_threshold(value: object) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError("sla_threshold must be a finite float in (0.0, 1.0]")
-    if isinstance(value, int):
+    if type(value) is int:
         if value <= 0 or value > 1:
             raise ValueError("sla_threshold must be in (0.0, 1.0]")
         return float(value)
+    if type(value) is not float:
+        raise ValueError("sla_threshold must be a finite float in (0.0, 1.0]")
     if not math.isfinite(value) or value <= 0.0 or value > 1.0:
         raise ValueError(f"sla_threshold must be in (0.0, 1.0], got {value!r}")
     return value
 
 
 def _validate_blue_defense_points(value: object) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(
-            f"blue_defense_points must be finite and in [0.0, {MAX_BLUE_DEFENSE_POINTS}]"
-        )
-    if isinstance(value, int):
+    if type(value) is int:
         if value < 0 or value > MAX_BLUE_DEFENSE_POINTS:
             raise ValueError(
                 f"blue_defense_points must be finite and in [0.0, {MAX_BLUE_DEFENSE_POINTS}]"
             )
         return float(value)
+    if type(value) is not float:
+        raise ValueError(
+            f"blue_defense_points must be finite and in [0.0, {MAX_BLUE_DEFENSE_POINTS}]"
+        )
     if not math.isfinite(value) or value < 0.0 or value > MAX_BLUE_DEFENSE_POINTS:
         raise ValueError(
             f"blue_defense_points must be finite and in [0.0, {MAX_BLUE_DEFENSE_POINTS}]"
@@ -204,7 +214,7 @@ def _validate_blue_defense_points(value: object) -> float:
 
 
 def _assert_strict_int(value: object, name: str, *, min_value: int = 0) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < min_value:
+    if type(value) is not int or value < min_value:
         if min_value == 0:
             raise ValueError(f"{name} must be a non-negative integer")
         raise ValueError(f"{name} must be an integer >= {min_value}")
@@ -592,17 +602,20 @@ def build_recorded_probe_fn(
         ts_ms: int,
         _timeout_s: float,
     ) -> ProbeResult:
-        key = (round_index, target.target_id)
-        sample = indexed.get(key)
+        # Same inert gates as AvailabilityProber.probe_target: nothing caller-defined is
+        # hashed, compared, formatted, or read before it is an exact built-in or model.
+        validated_round = _assert_non_negative_int(round_index, "round_index")
+        validated_ts_ms = _assert_non_negative_int(ts_ms, "ts_ms")
+        target_id = revalidate_target_spec(target).target_id
+        sample = indexed.get((validated_round, target_id))
         if sample is None:
             raise ProberScopeError(
-                f"missing recorded probe sample for target {target.target_id!r} "
-                f"in round {round_index}"
+                f"missing recorded probe sample for target {target_id!r} in round {validated_round}"
             )
-        if sample.ts_ms != ts_ms:
+        if sample.ts_ms != validated_ts_ms:
             raise ProberScopeError(
                 f"recorded probe sample ts_ms {sample.ts_ms} does not match expected "
-                f"round ts_ms {ts_ms} for target {target.target_id!r}"
+                f"round ts_ms {validated_ts_ms} for target {target_id!r}"
             )
         return sample
 

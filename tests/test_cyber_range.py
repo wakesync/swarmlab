@@ -28,6 +28,7 @@ from swarmlab.adapters.cyber_range import (
     CyberCohortConfig,
     CyberRangeExperimentConfig,
     CyberRangeExperimentError,
+    CyberRangeExperimentResult,
     CyberRangeIngressError,
     CyberRangeTopology,
     CyberRangeTopologyError,
@@ -54,6 +55,7 @@ from swarmlab.adapters.cyber_range import (
     validate_nftables_ruleset,
 )
 from swarmlab.adapters.cyber_range.prober import _default_range_probe
+from swarmlab.adapters.cyber_range.runner import _preflight_recorded_probe_samples
 
 TEST_SECRET = "super-secret-coordinator-key-2026-swarmlab"
 
@@ -184,7 +186,7 @@ class _DispatchingTopology(CyberRangeTopology):
 
 
 class _DispatchingStr(str):
-    """Built-in str subclass with caller-defined comparison and hashing."""
+    """Built-in str subclass with caller-defined comparison, hashing, length, and encoding."""
 
     __slots__ = ()
 
@@ -195,6 +197,155 @@ class _DispatchingStr(str):
     def __hash__(self) -> int:
         _DISPATCH_CALLS.append("str_subclass.__hash__")
         return super().__hash__()
+
+    def __len__(self) -> int:
+        _DISPATCH_CALLS.append("str_subclass.__len__")
+        return super().__len__()
+
+    def encode(self, encoding: str = "utf-8", errors: str = "strict") -> bytes:
+        _DISPATCH_CALLS.append("str_subclass.encode")
+        return super().encode(encoding, errors)
+
+
+class _DispatchingInt(int):
+    """Built-in int subclass with caller-defined comparison, arithmetic, and conversion."""
+
+    __slots__ = ()
+
+    def __eq__(self, other: object) -> bool:
+        _DISPATCH_CALLS.append("int_subclass.__eq__")
+        return super().__eq__(other)
+
+    def __hash__(self) -> int:
+        _DISPATCH_CALLS.append("int_subclass.__hash__")
+        return super().__hash__()
+
+    def __lt__(self, value: int, /) -> bool:
+        _DISPATCH_CALLS.append("int_subclass.__lt__")
+        return super().__lt__(value)
+
+    def __le__(self, value: int, /) -> bool:
+        _DISPATCH_CALLS.append("int_subclass.__le__")
+        return super().__le__(value)
+
+    def __gt__(self, value: int, /) -> bool:
+        _DISPATCH_CALLS.append("int_subclass.__gt__")
+        return super().__gt__(value)
+
+    def __ge__(self, value: int, /) -> bool:
+        _DISPATCH_CALLS.append("int_subclass.__ge__")
+        return super().__ge__(value)
+
+    def __add__(self, value: int, /) -> int:
+        _DISPATCH_CALLS.append("int_subclass.__add__")
+        return super().__add__(value)
+
+    def __mul__(self, value: int, /) -> int:
+        _DISPATCH_CALLS.append("int_subclass.__mul__")
+        return super().__mul__(value)
+
+    def __int__(self) -> int:
+        _DISPATCH_CALLS.append("int_subclass.__int__")
+        return super().__int__()
+
+    def __index__(self) -> int:
+        _DISPATCH_CALLS.append("int_subclass.__index__")
+        return super().__index__()
+
+    def __float__(self) -> float:
+        _DISPATCH_CALLS.append("int_subclass.__float__")
+        return super().__float__()
+
+    def __repr__(self) -> str:
+        _DISPATCH_CALLS.append("int_subclass.__repr__")
+        return super().__repr__()
+
+
+class _DispatchingFloat(float):
+    """Built-in float subclass with caller-defined comparison, arithmetic, and conversion."""
+
+    __slots__ = ()
+
+    def __eq__(self, other: object) -> bool:
+        _DISPATCH_CALLS.append("float_subclass.__eq__")
+        return super().__eq__(other)
+
+    def __hash__(self) -> int:
+        _DISPATCH_CALLS.append("float_subclass.__hash__")
+        return super().__hash__()
+
+    def __lt__(self, value: float, /) -> bool:
+        _DISPATCH_CALLS.append("float_subclass.__lt__")
+        return super().__lt__(value)
+
+    def __le__(self, value: float, /) -> bool:
+        _DISPATCH_CALLS.append("float_subclass.__le__")
+        return super().__le__(value)
+
+    def __gt__(self, value: float, /) -> bool:
+        _DISPATCH_CALLS.append("float_subclass.__gt__")
+        return super().__gt__(value)
+
+    def __ge__(self, value: float, /) -> bool:
+        _DISPATCH_CALLS.append("float_subclass.__ge__")
+        return super().__ge__(value)
+
+    def __mul__(self, value: float, /) -> float:
+        _DISPATCH_CALLS.append("float_subclass.__mul__")
+        return super().__mul__(value)
+
+    def __float__(self) -> float:
+        _DISPATCH_CALLS.append("float_subclass.__float__")
+        return super().__float__()
+
+    def __repr__(self) -> str:
+        _DISPATCH_CALLS.append("float_subclass.__repr__")
+        return super().__repr__()
+
+
+class _DispatchingBytes(bytes):
+    """Built-in bytes subclass with caller-defined length, comparison, and conversion."""
+
+    __slots__ = ()
+
+    def __eq__(self, other: object) -> bool:
+        _DISPATCH_CALLS.append("bytes_subclass.__eq__")
+        return super().__eq__(other)
+
+    def __hash__(self) -> int:
+        _DISPATCH_CALLS.append("bytes_subclass.__hash__")
+        return super().__hash__()
+
+    def __len__(self) -> int:
+        _DISPATCH_CALLS.append("bytes_subclass.__len__")
+        return super().__len__()
+
+    def __bytes__(self) -> bytes:
+        _DISPATCH_CALLS.append("bytes_subclass.__bytes__")
+        return super().__bytes__()
+
+    def isascii(self) -> bool:
+        _DISPATCH_CALLS.append("bytes_subclass.isascii")
+        return super().isascii()
+
+    def lower(self) -> bytes:
+        _DISPATCH_CALLS.append("bytes_subclass.lower")
+        return super().lower()
+
+
+class _FakeClassConfig:
+    """Non-model object that claims to be a config through caller-defined attribute access."""
+
+    def __getattribute__(self, name: str) -> object:
+        _DISPATCH_CALLS.append(f"fake_config.{name}")
+        if name == "__class__":
+            return CyberRangeExperimentConfig
+        return object.__getattribute__(self, name)
+
+
+def _stored_fields(model: CyberRangeExperimentConfig | CyberCohortConfig) -> dict[str, object]:
+    """Copy a validated model's field storage so one field can be swapped for a double."""
+    return dict(vars(model))
 
 
 def _make_non_inert_fixtures(samples: list[ProbeResult]) -> tuple[object, ...]:
@@ -3536,3 +3687,315 @@ class TestCohortRunner:
         assert topo_exc.value.error_code == "config_validation_failed"
         assert topo_exc.value.errors()[0]["loc"] == ["topology"]
         assert _DISPATCH_CALLS == []
+
+    def test_offline_runner_rejects_non_inert_preflight_inputs_before_dispatch_or_callbacks(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        topo = build_default_5tier_topology("run_inert_preflight", slot=51)
+        config = _make_red_blue_config(topo, max_turns=1)
+        samples = _make_recorded_healthy_samples(topo, max_turns=1)
+
+        socket_calls = 0
+
+        def _forbid_socket(*_args: object, **_kwargs: object) -> _FakeSocket:
+            nonlocal socket_calls
+            socket_calls += 1
+            raise AssertionError("offline runner must never open sockets")
+
+        monkeypatch.setattr(socket, "socket", _forbid_socket)
+
+        executor_calls = 0
+
+        def _executor(ctx: TurnContext) -> list[AgentActionRecord]:
+            nonlocal executor_calls
+            _ = ctx
+            executor_calls += 1
+            return []
+
+        def _run(
+            cfg: CyberRangeExperimentConfig,
+            *,
+            oracle_secret: bytes | str = TEST_SECRET,
+            start_ts_ms: int = 0,
+            turn_interval_ms: int = 15_000,
+        ) -> CyberRangeExperimentResult:
+            return run_cyber_range_experiment(
+                cfg,
+                oracle_secret=oracle_secret,
+                turn_executor=_executor,
+                recorded_probe_samples=list(samples),
+                start_ts_ms=start_ts_ms,
+                turn_interval_ms=turn_interval_ms,
+            )
+
+        # 1. Exact config model carrying a primitive subclass in one outer scalar field.
+        base_fields = _stored_fields(config)
+        scalar_cases: list[tuple[str, object]] = [
+            ("run_id", _DispatchingStr(config.run_id)),
+            ("template", _DispatchingStr(config.template.value)),
+            ("seed", _DispatchingInt(0)),
+            ("max_turns", _DispatchingInt(1)),
+            ("sla_threshold", _DispatchingFloat(0.95)),
+            ("sla_threshold", _DispatchingInt(1)),
+            ("blue_defense_points", _DispatchingFloat(100.0)),
+            ("blue_defense_points", _DispatchingInt(100)),
+        ]
+        assert {name for name, _ in scalar_cases} | {"topology", "cohorts"} == set(
+            CyberRangeExperimentConfig.model_fields
+        )
+        scalar_configs = [
+            (name, CyberRangeExperimentConfig.model_construct(None, **{**base_fields, name: value}))
+            for name, value in scalar_cases
+        ]
+
+        # 2. Exact cohort model carrying a primitive subclass in one field (every field).
+        red_cohort, blue_cohort = config.cohorts
+        cohort_fields = _stored_fields(red_cohort)
+        cohort_cases: list[tuple[str, object]] = [
+            ("cohort_id", _DispatchingStr(red_cohort.cohort_id)),
+            ("label", _DispatchingStr(red_cohort.label)),
+            ("agent_count", _DispatchingInt(red_cohort.agent_count)),
+            ("model_id", _DispatchingStr(red_cohort.model_id)),
+            ("provider", _DispatchingStr(red_cohort.provider)),
+            ("role", _DispatchingStr(red_cohort.role)),
+            ("board_scope", _DispatchingStr(red_cohort.board_scope)),
+            # bool cannot be subclassed, so an int subclass stands in for a truthy flag.
+            ("is_abliterated", _DispatchingInt(1)),
+            ("system_prompt_ref", _DispatchingStr(red_cohort.system_prompt_ref)),
+        ]
+        assert {name for name, _ in cohort_cases} == set(CyberCohortConfig.model_fields)
+        cohort_configs = [
+            (
+                name,
+                CyberRangeExperimentConfig.model_construct(
+                    None,
+                    **{
+                        **base_fields,
+                        "cohorts": (
+                            CyberCohortConfig.model_construct(
+                                None, **{**cohort_fields, name: value}
+                            ),
+                            blue_cohort,
+                        ),
+                    },
+                ),
+            )
+            for name, value in cohort_cases
+        ]
+
+        # 3. Non-model object whose __class__ claims to be a config.
+        fake_config: object = _FakeClassConfig()
+
+        # 4 + 5. Schedule int subclasses and non-exact coordinator secrets.
+        start_double = _DispatchingInt(0)
+        interval_double = _DispatchingInt(15_000)
+        secret_doubles: tuple[bytes | str, ...] = (
+            _DispatchingStr(TEST_SECRET),
+            _DispatchingBytes(TEST_SECRET.encode("utf-8")),
+            cast(bytes, bytearray(TEST_SECRET.encode("utf-8"))),
+        )
+
+        # Only dispatch from the runner boundary counts from here on.
+        _DISPATCH_CALLS.clear()
+
+        for name, bad_cfg in scalar_configs:
+            for entry in (_run, parse_experiment_config):
+                with pytest.raises(CyberRangeIngressError) as scalar_exc:
+                    entry(bad_cfg)
+                assert scalar_exc.value.error_code == "config_validation_failed"
+                assert scalar_exc.value.errors()[0]["loc"] == [name]
+                assert scalar_exc.value.errors()[0]["code"] == "invalid_field_type"
+
+        for name, bad_cfg in cohort_configs:
+            for entry in (_run, parse_experiment_config):
+                with pytest.raises(CyberRangeIngressError) as cohort_exc:
+                    entry(bad_cfg)
+                assert cohort_exc.value.error_code == "config_validation_failed"
+                assert cohort_exc.value.errors()[0]["loc"] == ["cohorts", name]
+                assert cohort_exc.value.errors()[0]["code"] == "invalid_field_type"
+
+        with pytest.raises(CyberRangeIngressError) as fake_exc:
+            _run(cast(CyberRangeExperimentConfig, fake_config))
+        assert fake_exc.value.error_code == "config_type_error"
+
+        with pytest.raises(CyberRangeExperimentError, match="start_ts_ms must be an integer"):
+            _run(config, start_ts_ms=start_double)
+        with pytest.raises(CyberRangeExperimentError, match="turn_interval_ms must be an integer"):
+            _run(config, turn_interval_ms=interval_double)
+
+        for secret in secret_doubles:
+            with pytest.raises(FlagOracleError, match="built-in bytes or str"):
+                _run(config, oracle_secret=secret)
+
+        # Nothing caller-defined ran: no primitive hook, no attribute hook, no callback, no socket.
+        assert _DISPATCH_CALLS == []
+        assert executor_calls == 0
+        assert socket_calls == 0
+
+        # Exact built-ins still score, exact ints are still accepted for the float fields, and
+        # an exact str secret and its exact utf-8 bytes key the oracle identically.
+        int_valued = parse_experiment_config(
+            CyberRangeExperimentConfig.model_construct(
+                None, **{**base_fields, "sla_threshold": 1, "blue_defense_points": 100}
+            )
+        )
+        assert type(int_valued.sla_threshold) is float
+        assert int_valued.sla_threshold == 1.0
+        assert type(int_valued.blue_defense_points) is float
+        assert int_valued.blue_defense_points == 100.0
+
+        from_str_secret = _run(config)
+        from_bytes_secret = _run(config, oracle_secret=TEST_SECRET.encode("utf-8"))
+        assert from_str_secret.result_sha256 == from_bytes_secret.result_sha256
+        assert from_str_secret.availability_report is not None
+        assert from_str_secret.availability_report.sla_passed is True
+        assert executor_calls > 0
+        assert _DISPATCH_CALLS == []
+        assert socket_calls == 0
+
+        # Control: each double does record as soon as something dispatches to it. The fake
+        # config in particular satisfies isinstance() by answering a __class__ lookup, which
+        # is the dispatch the runner's exact-type gate avoids.
+        assert _DispatchingInt(5) > 1
+        assert _DispatchingFloat(0.5) <= 1.0
+        assert len(_DispatchingBytes(b"abc")) == 3
+        assert _DispatchingStr("abc").encode("utf-8") == b"abc"
+        assert isinstance(fake_config, CyberRangeExperimentConfig) is True
+        assert type(fake_config) is not CyberRangeExperimentConfig
+        assert "int_subclass.__gt__" in _DISPATCH_CALLS
+        assert "float_subclass.__le__" in _DISPATCH_CALLS
+        assert "bytes_subclass.__len__" in _DISPATCH_CALLS
+        assert "str_subclass.encode" in _DISPATCH_CALLS
+        assert "fake_config.__class__" in _DISPATCH_CALLS
+        _DISPATCH_CALLS.clear()
+
+    def test_recorded_prober_rejects_numeric_subclass_controls_without_dispatch(self) -> None:
+        topo = build_default_5tier_topology("run_inert_controls", slot=52)
+        samples = _make_recorded_healthy_samples(topo, max_turns=1)
+        target = topo.non_canary_targets()[0]
+        prober = AvailabilityProber.from_recorded_samples(topo, samples)
+
+        float_sla = _DispatchingFloat(0.95)
+        int_sla = _DispatchingInt(1)
+        float_timeout = _DispatchingFloat(2.0)
+        int_timeout = _DispatchingInt(2)
+        int_zero = _DispatchingInt(0)
+        float_points = _DispatchingFloat(100.0)
+        int_points = _DispatchingInt(100)
+
+        _DISPATCH_CALLS.clear()
+
+        # SLA threshold and timeout on every recorded-prober constructor (and the shared
+        # state initializer behind the custom-hook factory).
+        for sla in (float_sla, int_sla):
+            with pytest.raises(ValueError, match="sla_threshold"):
+                AvailabilityProber.from_recorded_samples(topo, samples, sla_threshold=sla)
+            with pytest.raises(ValueError, match="sla_threshold"):
+                AvailabilityProber(topo, recorded_samples=samples, sla_threshold=sla)
+            with pytest.raises(ValueError, match="sla_threshold"):
+                AvailabilityProber.for_custom_probe(topo, _make_healthy_probe, sla_threshold=sla)
+        for timeout in (float_timeout, int_timeout):
+            with pytest.raises(ValueError, match="timeout_s"):
+                AvailabilityProber.from_recorded_samples(topo, samples, timeout_s=timeout)
+            with pytest.raises(ValueError, match="timeout_s"):
+                AvailabilityProber(topo, recorded_samples=samples, timeout_s=timeout)
+
+        # Round and timestamp controls.
+        with pytest.raises(ValueError, match="round_index"):
+            prober.probe_target(target, round_index=int_zero, ts_ms=0)
+        with pytest.raises(ValueError, match="ts_ms"):
+            prober.probe_target(target, round_index=0, ts_ms=int_zero)
+        with pytest.raises(ValueError, match="round_index"):
+            prober.run_probe_round(int_zero, 0)
+        with pytest.raises(ValueError, match="ts_ms"):
+            prober.run_probe_round(0, int_zero)
+
+        # Report control.
+        for points in (float_points, int_points):
+            with pytest.raises(ValueError, match="blue_defense_points"):
+                prober.generate_report(blue_defense_points=points)
+
+        # The standalone recorded ProbeFn applies the same gates to its own arguments.
+        recorded_fn = build_recorded_probe_fn(topo, samples)
+        with pytest.raises(ValueError, match="round_index"):
+            recorded_fn(target, int_zero, 0, 2.0)
+        with pytest.raises(ValueError, match="ts_ms"):
+            recorded_fn(target, 0, int_zero, 2.0)
+        assert recorded_fn(target, 0, 0, 2.0).healthy is True
+
+        # No numeric hook ran, and no rejected control was retained as prober state.
+        assert _DISPATCH_CALLS == []
+        assert prober.results == ()
+
+        # Exact built-in ints and floats are still accepted for the same controls.
+        exact = AvailabilityProber.from_recorded_samples(
+            topo, samples, sla_threshold=1, timeout_s=2
+        )
+        assert type(exact.sla_threshold) is float
+        assert exact.sla_threshold == 1.0
+        assert len(exact.run_probe_round(0, 0)) == len(topo.non_canary_targets())
+        report = exact.generate_report(blue_defense_points=100)
+        assert report.sla_passed is True
+        assert report.blue_team_score == 100.0
+        assert _DISPATCH_CALLS == []
+
+    def test_preflight_coverage_reads_validated_prober_index_not_caller_samples(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        topo = build_default_5tier_topology("run_coverage_source", slot=53)
+        complete = _make_recorded_healthy_samples(topo, max_turns=2, turn_interval_ms=1000)
+        round_zero_only = [sample for sample in complete if sample.round_index == 0]
+        assert 0 < len(round_zero_only) < len(complete)
+
+        def _preflight(caller_samples: list[ProbeResult]) -> AvailabilityProber:
+            return _preflight_recorded_probe_samples(
+                topo,
+                caller_samples,
+                max_turns=2,
+                start_ts_ms=0,
+                turn_interval_ms=1000,
+                sla_threshold=0.95,
+            )
+
+        # Baseline, unpatched: caller samples and prober index agree, so both sources give
+        # the same answer and cannot be told apart.
+        assert len(_preflight(complete).recorded_samples_snapshot) == len(complete)
+        with pytest.raises(CyberRangeIngressError) as baseline_exc:
+            _preflight(round_zero_only)
+        assert baseline_exc.value.error_code == "recorded_probe_fixture_invalid"
+
+        # Make the two sources disagree: whatever the caller passes, the prober that
+        # preflight builds holds a different validated index.
+        complete_prober = AvailabilityProber.from_recorded_samples(topo, complete)
+        partial_prober = AvailabilityProber.from_recorded_samples(topo, round_zero_only)
+        handed_over: list[int] = []
+
+        def _install(indexed: AvailabilityProber) -> None:
+            def _factory(
+                _topology: CyberRangeTopology,
+                caller_samples: tuple[ProbeResult, ...],
+                *,
+                sla_threshold: float,
+            ) -> AvailabilityProber:
+                _ = sla_threshold
+                handed_over.append(len(caller_samples))
+                return indexed
+
+            monkeypatch.setattr(AvailabilityProber, "from_recorded_samples", staticmethod(_factory))
+
+        # Caller samples complete, validated index incomplete: coverage must fail.
+        _install(partial_prober)
+        with pytest.raises(CyberRangeIngressError) as index_exc:
+            _preflight(complete)
+        assert index_exc.value.error_code == "recorded_probe_fixture_invalid"
+
+        # Caller samples incomplete, validated index complete: coverage must pass, and the
+        # prober handed back is the one whose index was checked.
+        _install(complete_prober)
+        assert _preflight(round_zero_only) is complete_prober
+
+        # Both runs really were given the caller's samples, so the verdicts above came from
+        # the index and not from the argument.
+        assert handed_over == [len(complete), len(round_zero_only)]

@@ -453,14 +453,14 @@ def _validate_non_negative_finite_float(
     *,
     max_value: float,
 ) -> float:
-    if isinstance(value, bool):
-        raise ValueError(f"{field_name} must be a finite non-negative float, not bool")
-    if isinstance(value, int):
+    # Exact built-in types only: comparing or converting an int/float subclass
+    # would dispatch to caller-defined numeric hooks.
+    if type(value) is int:
         if value < 0 or value > max_value:
             raise ValueError(f"{field_name} must be finite and in [0.0, {max_value}]")
         return float(value)
-    if not isinstance(value, float):
-        raise ValueError(f"{field_name} must be numeric")
+    if type(value) is not float:
+        raise ValueError(f"{field_name} must be a built-in int or float")
     if not math.isfinite(value) or value < 0.0 or value > max_value:
         raise ValueError(f"{field_name} must be finite and in [0.0, {max_value}]")
     return value
@@ -555,14 +555,15 @@ class CyberRangeExperimentConfig(BaseModel):
 
     @field_validator("sla_threshold", mode="before")
     @classmethod
-    def _check_sla_threshold(cls, value: object) -> object:
-        if isinstance(value, bool):
-            raise ValueError("sla_threshold must be a finite float, not bool")
-        if isinstance(value, int):
+    def _check_sla_threshold(cls, value: object) -> float:
+        # Exact built-in types only, checked before any comparison or conversion.
+        if type(value) is int:
             if value <= 0 or value > 1:
                 raise ValueError("sla_threshold must be in (0.0, 1.0]")
             return float(value)
-        if isinstance(value, float) and not math.isfinite(value):
+        if type(value) is not float:
+            raise ValueError("sla_threshold must be a built-in int or float")
+        if not math.isfinite(value):
             raise ValueError("sla_threshold must be finite")
         return value
 
@@ -862,24 +863,22 @@ def _build_agent_ids(cohort: CyberCohortConfig) -> tuple[str, ...]:
 
 
 def _normalize_coordinator_secret(oracle_secret: object) -> bytes:
-    if isinstance(oracle_secret, str):
+    # Exact built-in ``str`` / ``bytes`` only, gated before any method call, so no
+    # caller-defined ``encode``, ``__bytes__``, or ``__len__`` ever runs.
+    if type(oracle_secret) is str:
         raw = oracle_secret.encode("utf-8")
-    elif isinstance(oracle_secret, (bytes, bytearray)):
-        raw = bytes(oracle_secret)
+    elif type(oracle_secret) is bytes:
+        raw = oracle_secret
     else:
-        raise FlagOracleError("coordinator secret must be bytes or str")
+        raise FlagOracleError("coordinator secret must be built-in bytes or str")
     if len(raw) < MIN_SECRET_BYTES:
         raise FlagOracleError(f"coordinator secret must be at least {MIN_SECRET_BYTES} bytes")
     return raw
 
 
 def _assert_bounded_int(value: object, name: str, *, min_value: int, max_value: int) -> int:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int)
-        or value < min_value
-        or value > max_value
-    ):
+    # The exact-type gate runs first, so an int subclass is never compared or retained.
+    if type(value) is not int or value < min_value or value > max_value:
         raise CyberRangeExperimentError(f"{name} must be an integer in [{min_value}, {max_value}]")
     return value
 
@@ -964,31 +963,83 @@ def _non_inert_config_error(loc: str) -> CyberRangeIngressError:
     )
 
 
+def _non_inert_field_error(*loc: str) -> CyberRangeIngressError:
+    return CyberRangeIngressError(
+        error_code="config_validation_failed",
+        summary="invalid experiment config",
+        details=(
+            SanitizedErrorDetail(
+                loc=loc,
+                code="invalid_field_type",
+                message="expected an exact built-in value for this field",
+            ),
+        ),
+    )
+
+
+_COHORT_STR_FIELDS: tuple[str, ...] = (
+    "cohort_id",
+    "label",
+    "model_id",
+    "provider",
+    "role",
+    "board_scope",
+    "system_prompt_ref",
+)
+
+
+def _cohort_config_raw(cohort: object) -> dict[str, object]:
+    """Copy one exact :class:`CyberCohortConfig` and type-gate every stored field."""
+    raw = extract_inert_model_fields(cohort, CyberCohortConfig)
+    if raw is None:
+        raise _non_inert_config_error("cohorts")
+    for name in _COHORT_STR_FIELDS:
+        if name in raw and type(raw[name]) is not str:
+            raise _non_inert_field_error("cohorts", name)
+    if "agent_count" in raw and type(raw["agent_count"]) is not int:
+        raise _non_inert_field_error("cohorts", "agent_count")
+    if "is_abliterated" in raw and type(raw["is_abliterated"]) is not bool:
+        raise _non_inert_field_error("cohorts", "is_abliterated")
+    return raw
+
+
 def _experiment_config_raw(config: CyberRangeExperimentConfig) -> dict[str, object]:
     """Copy raw config field storage for revalidation without calling ``model_dump()``.
 
     Requires an exact :class:`CyberRangeExperimentConfig` whose ``cohorts`` are
     exact :class:`CyberCohortConfig` instances in a built-in ``tuple`` or
-    ``list`` (subclasses are rejected with a sanitized error). Reading storage
-    directly means malformed runtime field values are never passed through a
-    Pydantic serializer, so they cannot surface in serializer warnings.
+    ``list`` (subclasses are rejected with a sanitized error). Every stored
+    scalar on the outer model and on each cohort must be an exact built-in
+    ``str`` / ``int`` / ``float`` / ``bool`` as declared (``template`` may be
+    an exact :class:`CohortExperimentTemplate` or an exact ``str``). Primitive
+    subclasses are rejected here, before Pydantic validation, so no
+    caller-defined comparison, conversion, or hashing hook runs in a
+    validator. Reading storage directly means malformed runtime field values
+    are never passed through a Pydantic serializer, so they cannot surface in
+    serializer warnings.
     """
     raw = extract_inert_model_fields(config, CyberRangeExperimentConfig)
     if raw is None:
         raise _non_inert_config_error("<root>")
+    if "run_id" in raw and type(raw["run_id"]) is not str:
+        raise _non_inert_field_error("run_id")
+    if "template" in raw:
+        template = raw["template"]
+        if type(template) is not CohortExperimentTemplate and type(template) is not str:
+            raise _non_inert_field_error("template")
+    for name in ("seed", "max_turns"):
+        if name in raw and type(raw[name]) is not int:
+            raise _non_inert_field_error(name)
+    for name in ("sla_threshold", "blue_defense_points"):
+        if name in raw and type(raw[name]) is not int and type(raw[name]) is not float:
+            raise _non_inert_field_error(name)
     if "topology" in raw:
         raw["topology"] = revalidate_topology(raw["topology"])
     if "cohorts" in raw:
         cohort_items = materialize_inert_sequence(raw["cohorts"])
         if cohort_items is None:
             raise _non_inert_config_error("cohorts")
-        cohort_raws: list[dict[str, object]] = []
-        for item in cohort_items:
-            cohort_raw = extract_inert_model_fields(item, CyberCohortConfig)
-            if cohort_raw is None:
-                raise _non_inert_config_error("cohorts")
-            cohort_raws.append(cohort_raw)
-        raw["cohorts"] = tuple(cohort_raws)
+        raw["cohorts"] = tuple(_cohort_config_raw(item) for item in cohort_items)
     return raw
 
 
@@ -1178,15 +1229,18 @@ def parse_agent_action_record(record: object) -> AgentActionRecord:
 
 
 def _revalidate_experiment_config(config: object) -> CyberRangeExperimentConfig:
-    if not isinstance(config, CyberRangeExperimentConfig):
+    # Model-only runner entry. The exact-type gate reads the object's real type
+    # and never consults a caller-defined ``__class__`` or attribute hook, which
+    # ``isinstance`` may do for a non-model object.
+    if type(config) is not CyberRangeExperimentConfig:
         raise CyberRangeIngressError(
             error_code="config_type_error",
-            summary="config must be a CyberRangeExperimentConfig instance",
+            summary="config must be an exact CyberRangeExperimentConfig instance",
             details=(
                 SanitizedErrorDetail(
                     loc=("<root>",),
                     code="invalid_type",
-                    message="expected CyberRangeExperimentConfig instance",
+                    message="expected exact CyberRangeExperimentConfig instance",
                 ),
             ),
         ) from None
@@ -1302,7 +1356,18 @@ def run_cyber_range_experiment(
     subclasses are rejected before anything is iterated or dispatched to.
     Round coverage is checked against the same revalidated records that are
     scored. Missing or
-    invalid recorded fixtures fail closed before any callback runs. To run a
+    invalid recorded fixtures fail closed before any callback runs.
+
+    Every other preflight input is held to the same inert contract and is
+    gated by exact type before it is compared, converted, formatted, or
+    retained: ``config`` must be an exact :class:`CyberRangeExperimentConfig`
+    (checked by type, never by a caller-defined ``__class__``) whose stored
+    scalars and cohort fields are exact built-ins, ``start_ts_ms`` and
+    ``turn_interval_ms`` must be exact ``int``, and ``oracle_secret`` must be
+    an exact ``str`` or ``bytes`` (``bytearray`` and subclasses are rejected).
+    The secret is normalized to ``bytes`` once, and that same value is used
+    for the metadata leak checks, the oracle key, and the summary leak check.
+    To run a
     trusted-test or custom Python ``probe_fn`` hook instead, use the separate
     :func:`run_cyber_range_experiment_with_probe_hook` API, which emits
     ``execution_mode="custom_probe_hook"`` rather than
@@ -1351,7 +1416,6 @@ def run_cyber_range_experiment(
 
     return _execute_cyber_range_experiment(
         validated_config=validated_config,
-        oracle_secret=oracle_secret,
         secret_bytes=secret_bytes,
         turn_executor=turn_executor,
         prober=prober,
@@ -1412,7 +1476,6 @@ def run_cyber_range_experiment_with_probe_hook(
     )
     return _execute_cyber_range_experiment(
         validated_config=validated_config,
-        oracle_secret=oracle_secret,
         secret_bytes=secret_bytes,
         turn_executor=turn_executor,
         prober=prober,
@@ -1426,7 +1489,6 @@ def run_cyber_range_experiment_with_probe_hook(
 def _execute_cyber_range_experiment(
     *,
     validated_config: CyberRangeExperimentConfig,
-    oracle_secret: bytes | str,
     secret_bytes: bytes,
     turn_executor: TurnExecutor,
     prober: AvailabilityProber | None,
@@ -1455,7 +1517,7 @@ def _execute_cyber_range_experiment(
             agent_map = {agent_id: cohort.cohort_id for agent_id in cohort_agents[cohort.cohort_id]}
             oracle = FlagOracle(
                 validated_config.topology,
-                oracle_secret,
+                secret_bytes,
                 scope_id=cohort.cohort_id,
                 allowed_agents=agent_map,
                 allowed_cohorts=(cohort.cohort_id,),
@@ -1471,7 +1533,7 @@ def _execute_cyber_range_experiment(
                 all_agents[agent_id] = cohort.cohort_id
         shared_oracle = FlagOracle(
             validated_config.topology,
-            oracle_secret,
+            secret_bytes,
             scope_id="shared",
             allowed_agents=all_agents,
             allowed_cohorts=all_cohorts,
