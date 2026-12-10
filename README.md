@@ -4,7 +4,7 @@
 
 Independent researchers cannot out-spend frontier labs from a single pooled API account. They can compete by combining three things in the open:
 
-1. **Deterministic verification over probabilistic review.** Every research claim, patch, and metric is checked by a frozen mechanical oracle and recorded as a content-addressed receipt.
+1. **Deterministic verification over probabilistic review.** Every attempt evaluated by the Witness is checked by a frozen mechanical oracle and recorded as a content-addressed receipt. Imported public baselines (for example FlashProve claims) are recorded as baselines, not as Witness-verified results.
 2. **Multiplayer BYO-compute / BYO-subscription participation.** Contributors run their own models, local GPUs, or coding agents against a shared public baseline. Credit accrues strictly to verified marginal frontier improvements; duplicates, ties, and regressions earn no credit.
 3. **Zero wasted tokens.** Every rollout (pass, fail, or orchestrator rescue) is captured as a standardized, scrubbed trajectory `(problem, base_sha, tool_trace, patch, gate_verdicts, metric_delta)` ready for RLVR/GRPO and LoRA training.
 
@@ -35,7 +35,7 @@ Layer D: Open Frontier Ledger, Problem Adapters, Static Explorer & Thin CLI
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): four-layer architecture, module boundaries, and CLI verbs.
 - [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md): operating guide and 10 engineering principles for autonomous coding agents.
-- [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md): threat model, sandbox trust tiers, Witness replay, and anti-Sybil guarantees.
+- [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md): threat model, sandbox trust tiers, Witness replay, and marginal frontier attribution.
 - [docs/TRAJECTORY_FLYWHEEL.md](docs/TRAJECTORY_FLYWHEEL.md): trajectory schema, scrubbing, and RLVR/GRPO + DPO export pipeline.
 - [board/README.md](board/README.md): git-native YAML task board format and claiming workflow.
 
