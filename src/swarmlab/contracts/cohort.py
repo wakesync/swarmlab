@@ -5,16 +5,15 @@ Pure Pydantic models with zero external or runtime-layer dependencies.
 
 from __future__ import annotations
 
-import re
 from decimal import Decimal
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 CohortRole = Literal["red", "blue", "researcher", "investigator"]
 BoardScope = Literal["shared", "cohort_only", "isolated"]
 
-_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+CohortSlug = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[a-z0-9][a-z0-9_-]*$")]
 _MAX_TOTAL_AGENTS = 2000
 # Well within SQLite INTEGER, with exact microdollar round trips at the USD API.
 MAX_BUDGET_MICROS = 10**15
@@ -32,18 +31,12 @@ def usd_to_micros(value: object) -> int:
     return int(micros)
 
 
-def _validate_slug(value: str, field_name: str) -> str:
-    if not _SLUG_RE.fullmatch(value):
-        raise ValueError(f"{field_name} must match ^[a-z0-9][a-z0-9_-]{{0,63}}$, got {value!r}")
-    return value
-
-
 class CohortSpec(BaseModel):
     """Specification for one controlled agent cohort in a SwarmLab run."""
 
     model_config = ConfigDict(frozen=True, extra="forbid", revalidate_instances="always")
 
-    cohort_id: str = Field(min_length=1, max_length=64)
+    cohort_id: CohortSlug
     label: str = Field(min_length=1, max_length=128)
     agent_count: int = Field(strict=True, ge=1, le=_MAX_TOTAL_AGENTS)
     model_id: str = Field(min_length=1, max_length=160)
@@ -54,11 +47,6 @@ class CohortSpec(BaseModel):
         max_length=256, pattern=r"^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*(\.[A-Za-z0-9_-]+)?$"
     )
     seed_offset: int = Field(default=0, strict=True, ge=0)
-
-    @field_validator("cohort_id")
-    @classmethod
-    def _check_cohort_id(cls, value: str) -> str:
-        return _validate_slug(value, "cohort_id")
 
     @field_validator("label", "model_id", "provider", "system_prompt_ref")
     @classmethod
@@ -73,22 +61,12 @@ class CohortRunPlan(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    run_id: str = Field(min_length=1, max_length=64)
-    arena_id: str = Field(min_length=1, max_length=64)
+    run_id: CohortSlug
+    arena_id: CohortSlug
     cohorts: tuple[CohortSpec, ...] = Field(min_length=1)
     total_agents: int = Field(strict=True, ge=1, le=_MAX_TOTAL_AGENTS)
     shared_seed: int = Field(strict=True, ge=0)
     max_budget_usd: float = Field(gt=0.0)
-
-    @field_validator("run_id")
-    @classmethod
-    def _check_run_id(cls, value: str) -> str:
-        return _validate_slug(value, "run_id")
-
-    @field_validator("arena_id")
-    @classmethod
-    def _check_arena_id(cls, value: str) -> str:
-        return _validate_slug(value, "arena_id")
 
     @field_validator("max_budget_usd", mode="before")
     @classmethod

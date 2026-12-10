@@ -19,7 +19,7 @@ from typing import cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from swarmlab.contracts.cohort import MAX_BUDGET_MICROS, CohortRunPlan, usd_to_micros
+from swarmlab.contracts.cohort import MAX_BUDGET_MICROS, CohortRunPlan, CohortSlug, usd_to_micros
 
 from .config import (
     BuildLockStatus,
@@ -536,13 +536,16 @@ class ClusterCapacityError(ValueError):
     """Raised when requested swarm VMs exceed safe multi-node RAM or slot capacity."""
 
 
+_MAX_NODE_SLOTS = 512
+
+
 class NodeCapacitySpec(BaseModel):
     """Capacity and cgroup v2 resource reservation spec for one bare-metal Firecracker host."""
 
     model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
 
     node_id: str = Field(max_length=128, pattern=r"^[a-z0-9][a-z0-9_-]*$")
-    max_slots: int = Field(default=50, ge=1, le=512)
+    max_slots: int = Field(default=50, ge=1, le=_MAX_NODE_SLOTS)
     total_ram_gib: float = Field(default=96.0, gt=0.0)
     host_overhead_gib: float = Field(default=10.0, ge=0.0)
     rootfs_ramdisk_gib: float = Field(default=6.0, ge=0.0)
@@ -578,11 +581,11 @@ class ShardPlacement(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
 
-    run_id: str = Field(min_length=1, max_length=64)
+    run_id: CohortSlug
     node_id: str = Field(max_length=128, pattern=r"^[a-z0-9][a-z0-9_-]*$")
-    cohort_id: str = Field(min_length=1, max_length=64)
-    slot_start: int = Field(ge=0)
-    slot_count: int = Field(ge=1)
+    cohort_id: CohortSlug
+    slot_start: int = Field(ge=0, lt=_MAX_NODE_SLOTS)
+    slot_count: int = Field(ge=1, le=_MAX_NODE_SLOTS)
     estimated_ram_gib: float = Field(gt=0.0)
     budget_cap_micros: int = Field(ge=0, le=MAX_BUDGET_MICROS)
     cgroup_cpu_weight: int = Field(ge=1, le=10000)
@@ -599,6 +602,12 @@ class ShardPlacement(BaseModel):
                 raise ValueError("provide only one budget cap")
             fields["budget_cap_micros"] = usd_to_micros(fields.pop("budget_cap_usd"))
         return fields
+
+    @model_validator(mode="after")
+    def _check_slot_range(self) -> ShardPlacement:
+        if self.slot_start + self.slot_count > _MAX_NODE_SLOTS:
+            raise ValueError("shard range exceeds the physical slot ceiling")
+        return self
 
     @property
     def budget_cap_usd(self) -> float:
@@ -822,7 +831,24 @@ class SlotLeaseRecord(BaseModel):
 class CoordinatorStateStore:
     """SQLite WAL lease, slot, and per-shard budget state store for 300-VM runs."""
 
-    def __init__(self, db_path: Path | str, *, clock: Callable[[], float] = time.time) -> None:
+    def __init__(
+        self,
+        db_path: Path | str,
+        *,
+        clock: Callable[[], float] = time.time,
+        nodes: Sequence[NodeCapacitySpec] | None = None,
+    ) -> None:
+        # A supplied roster is authoritative, including an empty one.
+        self._slot_limits: dict[str, int] | None = None
+        if nodes is not None:
+            self._slot_limits = {}
+            for supplied in nodes:
+                node = NodeCapacitySpec.model_validate(vars(supplied))
+                if node.node_id in self._slot_limits:
+                    raise ClusterCapacityError(
+                        f"duplicate node_id in capacity roster: {node.node_id!r}"
+                    )
+                self._slot_limits[node.node_id] = node.safe_slot_capacity
         self._clock = clock
         self._db_path = Path(db_path)
         if str(db_path) != ":memory:":
@@ -889,11 +915,25 @@ class CoordinatorStateStore:
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.close()
 
+    def _slot_limit(self, node_id: str) -> int:
+        if self._slot_limits is None:
+            return _MAX_NODE_SLOTS
+        if node_id not in self._slot_limits:
+            raise ClusterCapacityError(f"unknown node in capacity roster: {node_id!r}")
+        return self._slot_limits[node_id]
+
     def register_placements(self, placements: Sequence[ShardPlacement]) -> None:
+        """Atomically retire displaced lease generations and publish the new shard ranges.
+
+        Leases inside the replacement range retain their board authorization.
+        """
         with self._write_tx():
             for supplied in placements:
                 # model_construct/model_copy can bypass validation at the caller.
                 placement = ShardPlacement.model_validate(vars(supplied))
+                end = placement.slot_start + placement.slot_count
+                if end > self._slot_limit(placement.node_id):
+                    raise ClusterCapacityError("shard range exceeds configured node capacity")
                 existing = self._conn.execute(
                     "SELECT spent_micros FROM shards "
                     "WHERE run_id = ? AND node_id = ? AND cohort_id = ?",
@@ -903,6 +943,18 @@ class CoordinatorStateStore:
                     existing["spent_micros"]
                 ):
                     raise ValueError("budget cap cannot be below accrued spend")
+                self._conn.execute(
+                    "UPDATE slot_leases SET state = 'retired' "
+                    "WHERE run_id = ? AND node_id = ? AND cohort_id = ? AND state = 'active' "
+                    "AND (slot_index < ? OR slot_index >= ?)",
+                    (
+                        placement.run_id,
+                        placement.node_id,
+                        placement.cohort_id,
+                        placement.slot_start,
+                        end,
+                    ),
+                )
                 self._conn.execute(
                     "INSERT INTO shards (run_id, node_id, cohort_id, slot_start, "
                     "slot_count, budget_cap_micros, spent_micros, status) "
@@ -937,6 +989,8 @@ class CoordinatorStateStore:
     ) -> SlotLeaseRecord:
         if type(slot_index) is not int or slot_index < 0:
             raise ValueError("slot_index must be >= 0")
+        if slot_index >= self._slot_limit(node_id):
+            raise ClusterCapacityError("slot_index exceeds node capacity")
         now_ts = _ensure_aware_utc(acquired_at).timestamp() if acquired_at else self._clock()
         exp_ts = _ensure_aware_utc(expires_at).timestamp()
         if exp_ts <= max(now_ts, self._clock()):

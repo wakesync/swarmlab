@@ -778,7 +778,14 @@ def test_hostile_patch_host_path_read_blocked_or_rejected(
     assert receipt_b.verdict != Verdict.PASS
 
 
+# The bridge runs with a sanitized PATH and a different working directory.
+_VERIFIER_ENV = "SWARMLAB_OPENSWARM_VERIFIER"
+
+
 def _real_kvm_skip_reason() -> str | None:
+    bridge = Path(os.environ.get(_VERIFIER_ENV, ""))
+    if not (bridge.is_absolute() and bridge.is_file() and os.access(bridge, os.X_OK)):
+        return f"{_VERIFIER_ENV} must be the absolute path to a trusted executable verifier bridge"
     if not os.access("/dev/kvm", os.R_OK | os.W_OK):
         return "/dev/kvm is not accessible on this host"
     for binary in ("firecracker", "jailer", "openswarm"):
@@ -791,6 +798,19 @@ def _real_kvm_skip_reason() -> str | None:
     if not rootfs or not Path(rootfs).is_file():
         return "SWARMLAB_FIRECRACKER_ROOTFS not configured or missing"
     return None
+
+
+def test_real_kvm_requires_explicit_executable_bridge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(_VERIFIER_ENV, raising=False)
+    assert _VERIFIER_ENV in (_real_kvm_skip_reason() or "")
+    bridge = tmp_path / "trusted bridge"
+    bridge.touch(mode=0o600)
+    monkeypatch.setenv(_VERIFIER_ENV, str(bridge))
+    assert _VERIFIER_ENV in (_real_kvm_skip_reason() or "")
+    bridge.chmod(0o700)
+    assert _VERIFIER_ENV not in (_real_kvm_skip_reason() or "")
 
 
 _KVM_SKIP_REASON = _real_kvm_skip_reason()
@@ -810,6 +830,7 @@ def test_real_kvm_firecracker_microvm_integration(tmp_path: Path) -> None:
     )
     attempt = _make_attempt(base_sha, patch)
     cfg = OpenSwarmRunnerConfig(
+        verifier_command=(os.environ[_VERIFIER_ENV],),
         kernel_path=Path(os.environ["SWARMLAB_FIRECRACKER_KERNEL"]),
         rootfs_path=Path(os.environ["SWARMLAB_FIRECRACKER_ROOTFS"]),
         network_disabled=True,

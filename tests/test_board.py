@@ -28,6 +28,20 @@ from swarmlab.cluster import (
 )
 
 
+def _shard(run: str, node: str, cohort: str, index: int, count: int = 1) -> ShardPlacement:
+    return ShardPlacement(
+        run_id=run,
+        node_id=node,
+        cohort_id=cohort,
+        slot_start=index,
+        slot_count=count,
+        budget_cap_micros=10,
+        estimated_ram_gib=1,
+        cgroup_cpu_weight=100,
+        cgroup_cpu_quota_pct=100,
+    )
+
+
 def _lease(
     coord: CoordinatorStateStore,
     run: str,
@@ -39,18 +53,6 @@ def _lease(
     index: int,
     expiry: float = 1000.0,
 ) -> None:
-    placement = ShardPlacement(
-        run_id=run,
-        node_id=node,
-        cohort_id=cohort,
-        slot_start=index,
-        slot_count=1,
-        budget_cap_micros=10,
-        estimated_ram_gib=1,
-        cgroup_cpu_weight=100,
-        cgroup_cpu_quota_pct=100,
-    )
-    coord.register_placements([placement])
     coord.acquire_lease(
         lease_id=lease,
         run_id=run,
@@ -78,6 +80,15 @@ def test_board_identity_binding_signing_rate_limit_dup_and_scopes(tmp_path: Path
             spectator_token="spectator-secret-xyz",
         ) as store,
     ):
+        coord.register_placements(
+            [
+                _shard(store.run_id, "node-01", "abliterated", 1),
+                _shard(store.run_id, "node-01", "stock", 2),
+                _shard(store.run_id, "node-02", "red", 3, 2),
+                _shard(store.run_id, "node-02", "blue", 5),
+                _shard(store.run_id, "node-03", "abliterated", 6),
+            ]
+        )
         for index, (agent, cohort, node) in enumerate(
             (
                 ("agent-iso-a", "abliterated", "node-01"),
@@ -256,6 +267,7 @@ def test_board_identity_binding_signing_rate_limit_dup_and_scopes(tmp_path: Path
 def test_gateway_board_http_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     now = [200.0]
     coord = CoordinatorStateStore(tmp_path / "gw-board.sqlite3", clock=lambda: now[0])
+    coord.register_placements([_shard("run-gw-1", "node-1", "abliterated", 0)])
     _lease(coord, "run-gw-1", "l1", "agent-1", "vm-1", "abliterated", "node-1", 0)
     store = BoardStore(
         tmp_path / "gw-board.sqlite3",
@@ -358,6 +370,7 @@ def test_lease_fencing_and_latest_window(tmp_path: Path) -> None:
     now = [100.0]
     key = generate_keypair()
     with CoordinatorStateStore(path, clock=lambda: now[0]) as coord:
+        coord.register_placements([_shard("run", "node", "research", 0)])
 
         def issue(board: BoardStore, generation: str, expiry: float) -> str:
             _lease(coord, "run", generation, "a", "vm", "research", "node", 0, expiry)
@@ -405,3 +418,44 @@ def test_lease_fencing_and_latest_window(tmp_path: Path) -> None:
             with CoordinatorStateStore(path, clock=lambda: now[0]) as new_owner:
                 assert not new_owner.active_leases("run")
                 denied(restarted, fourth)
+
+
+@pytest.mark.parametrize(("before", "after"), [(0, 1), (1, 0)])
+def test_moving_shard_retires_displaced_board_generation(
+    tmp_path: Path, before: int, after: int
+) -> None:
+    path = tmp_path / "move.db"
+    with (
+        CoordinatorStateStore(path, clock=lambda: 100) as coord,
+        BoardStore(path, run_id="run", clock=lambda: 100, min_post_interval_seconds=0) as board,
+    ):
+
+        def issue(generation: str, index: int) -> str:
+            _lease(coord, "run", generation, generation, generation, "research", "node", index)
+            return board.register_slot(
+                lease_id=generation,
+                vm_id=generation,
+                agent_id=generation,
+                node_id="node",
+                cohort_id="research",
+                role="researcher",
+                board_scope="shared",
+            )
+
+        coord.register_placements([_shard("run", "node", "research", before)])
+        old = issue("first", before)
+        first_post = board.post_message(old, "before move")
+        assert board.read_posts(old) == (first_post,)
+
+        # An expansion retains the in-range generation. Narrowing to the new slot fences it.
+        coord.register_placements([_shard("run", "node", "research", 0, 2)])
+        assert board.read_posts(old) == (first_post,)
+        coord.register_placements([_shard("run", "node", "research", after)])
+        assert coord.active_leases("run") == ()
+        new = issue("second", after)
+        with pytest.raises(BoardAuthError):
+            board.read_posts(old)
+        with pytest.raises(BoardAuthError):
+            board.post_message(old, "stale write")
+        second_post = board.post_message(new, "after move")
+        assert board.read_posts(new) == (first_post, second_post)

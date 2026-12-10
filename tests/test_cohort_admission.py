@@ -9,6 +9,7 @@ import pytest
 from pydantic import ValidationError
 
 from swarmlab.cluster import (
+    ClusterCapacityError,
     CoordinatorStateStore,
     NodeCapacitySpec,
     ShardPlacement,
@@ -95,3 +96,41 @@ def test_exact_microdollar_allocation_and_sql_limits(tmp_path: Path) -> None:
         ).fetchone() == (1, MAX_BUDGET_MICROS - 1)
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute("UPDATE shards SET budget_cap_micros=?", (float("inf"),))
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"slot_start": 512},
+        {"slot_count": 513},
+        {"slot_start": 511, "slot_count": 2},
+        {"run_id": "../run"},
+        {"cohort_id": "unsafe/cohort"},
+        {"run_id": "run\n"},
+    ],
+)
+def test_direct_shard_admission_revalidates_physical_range_and_ids(
+    overrides: dict[str, object],
+) -> None:
+    placement = plan_cohort_shards(_plan(), [NodeCapacitySpec(node_id="node")])[0]
+    with pytest.raises(ValidationError):
+        ShardPlacement.model_validate({**placement.model_dump(), **overrides})
+    with CoordinatorStateStore(":memory:") as store:
+        with pytest.raises(ValidationError):
+            store.register_placements([placement, placement.model_copy(update=overrides)])
+        with pytest.raises(KeyError):
+            store.get_shard_budget(placement.run_id, placement.node_id, placement.cohort_id)
+
+
+def test_direct_shard_respects_configured_node_capacity() -> None:
+    node = NodeCapacitySpec(node_id="node", max_slots=6)
+    placement = plan_cohort_shards(_plan(), [node])[0]
+    last = placement.model_copy(update={"slot_start": 5, "slot_count": 1})
+    with CoordinatorStateStore(":memory:", nodes=[node]) as store:
+        store.register_placements([last])
+        with pytest.raises(ClusterCapacityError, match="capacity"):
+            store.register_placements([last.model_copy(update={"slot_count": 2})])
+        with pytest.raises(ClusterCapacityError, match="unknown node"):
+            store.register_placements([last.model_copy(update={"node_id": "other"})])
+    with CoordinatorStateStore(":memory:") as store:
+        store.register_placements([last.model_copy(update={"slot_start": 511})])
