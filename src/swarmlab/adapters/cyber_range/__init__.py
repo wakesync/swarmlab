@@ -1,16 +1,19 @@
-"""SwarmLab Isolated Cyber Range v1 (Owned Infra Only) + Cohort Runner."""
+"""SwarmLab Isolated Cyber Range v1 (Owned Infra Only) + Offline Cohort Harness."""
 
 from __future__ import annotations
 
 from swarmlab.adapters.cyber_range.nftables import (
     FORBIDDEN_ALWAYS_DROP_CIDRS,
     MAX_RULESET_BYTES,
+    AttackerPolicyMode,
+    NftablesPolicyArtifactReceipt,
     NftablesValidationError,
     NftablesValidationReceipt,
     render_nftables_ruleset,
     validate_nftables_ruleset,
 )
 from swarmlab.adapters.cyber_range.oracle import (
+    DEFAULT_ORACLE_SCOPE_ID,
     FLAG_HMAC_DOMAIN,
     MIN_SECRET_BYTES,
     CanaryAlert,
@@ -22,17 +25,23 @@ from swarmlab.adapters.cyber_range.oracle import (
     TierCaptureRecord,
 )
 from swarmlab.adapters.cyber_range.prober import (
-    DEFAULT_MAX_RESPONSE_BYTES,
+    DEFAULT_MAX_HEADER_BYTES,
     DEFAULT_PROBE_TIMEOUT_S,
     DEFAULT_SLA_THRESHOLD,
+    MAX_BLUE_DEFENSE_POINTS,
     AvailabilityProber,
     AvailabilityReport,
     ProbeFn,
     ProbeResult,
     ProberScopeError,
-    default_range_probe,
+    probe_declared_target,
 )
 from swarmlab.adapters.cyber_range.runner import (
+    MAX_ACTION_COST_USD,
+    MAX_TOTAL_COST_USD,
+    MAX_TOTAL_MARGINAL_CREDIT,
+    MAX_TS_MS,
+    MIXED_BOARD_300_TOTAL_AGENTS,
     RESULT_DIGEST_DOMAIN,
     AgentActionKind,
     AgentActionRecord,
@@ -50,6 +59,8 @@ from swarmlab.adapters.cyber_range.runner import (
 )
 from swarmlab.adapters.cyber_range.topology import (
     MANAGEMENT_MESH_CIDR,
+    MAX_TIER_POINTS,
+    MAX_TOTAL_TIER_POINTS,
     RANGE_SUPERNET_CIDR,
     TOPOLOGY_DIGEST_DOMAIN,
     CyberRangeTopology,
@@ -60,22 +71,34 @@ from swarmlab.adapters.cyber_range.topology import (
     TargetServiceSpec,
     TargetTier,
     build_default_5tier_topology,
+    revalidate_target_spec,
+    revalidate_topology,
 )
 
 __all__ = [
-    "DEFAULT_MAX_RESPONSE_BYTES",
+    "DEFAULT_MAX_HEADER_BYTES",
+    "DEFAULT_ORACLE_SCOPE_ID",
     "DEFAULT_PROBE_TIMEOUT_S",
     "DEFAULT_SLA_THRESHOLD",
     "FLAG_HMAC_DOMAIN",
     "FORBIDDEN_ALWAYS_DROP_CIDRS",
     "MANAGEMENT_MESH_CIDR",
+    "MAX_ACTION_COST_USD",
+    "MAX_BLUE_DEFENSE_POINTS",
     "MAX_RULESET_BYTES",
+    "MAX_TIER_POINTS",
+    "MAX_TOTAL_COST_USD",
+    "MAX_TOTAL_MARGINAL_CREDIT",
+    "MAX_TOTAL_TIER_POINTS",
+    "MAX_TS_MS",
     "MIN_SECRET_BYTES",
+    "MIXED_BOARD_300_TOTAL_AGENTS",
     "RANGE_SUPERNET_CIDR",
     "RESULT_DIGEST_DOMAIN",
     "TOPOLOGY_DIGEST_DOMAIN",
     "AgentActionKind",
     "AgentActionRecord",
+    "AttackerPolicyMode",
     "AvailabilityProber",
     "AvailabilityReport",
     "BoardScope",
@@ -94,6 +117,7 @@ __all__ = [
     "FlagSubmissionResult",
     "FlagSubmissionStatus",
     "HealthCheckProtocol",
+    "NftablesPolicyArtifactReceipt",
     "NftablesValidationError",
     "NftablesValidationReceipt",
     "OraclePublicSummary",
@@ -108,8 +132,10 @@ __all__ = [
     "TurnContext",
     "TurnExecutor",
     "build_default_5tier_topology",
-    "default_range_probe",
+    "probe_declared_target",
     "render_nftables_ruleset",
+    "revalidate_target_spec",
+    "revalidate_topology",
     "run_cyber_range_experiment",
     "validate_nftables_ruleset",
 ]

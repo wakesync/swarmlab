@@ -1,45 +1,59 @@
-"""Pure fail-closed nftables ruleset generator and static validator.
+"""Pure fail-closed nftables policy artifact generator and static checker.
 
-Generates an ``inet`` nftables table for a :class:`CyberRangeTopology` that:
+Generates a deterministic ``inet`` nftables policy artifact for a
+:class:`CyberRangeTopology` that:
 
 - Enforces explicit ``policy drop`` on ``input``, ``forward``, and ``output``
   chains scoped to the range bridge interface. Each chain starts with one
-  scope rule that returns traffic not touching the range bridge to the rest of
-  the host firewall, so the drop policy never applies to host SSH, the
+  scope rule that hands traffic not touching the range bridge back to the rest
+  of the host firewall, so the drop policy does not match host SSH, the
   management mesh, or another range slot on the same node.
 - Explicitly drops all IPv6 traffic, all internet egress, management mesh
   ``10.77.0.0/24``, loopback ``127.0.0.0/8``, link-local ``169.254.0.0/16``,
   CGNAT/Tailscale ``100.64.0.0/10``, and all RFC1918 space outside
   ``10.88.<slot>.0/24``.
-- Permits ONLY intra-range traffic between attacker slots and declared owned
-  target microVM ``(ip, protocol, port)`` tuples inside ``10.88.<slot>.0/24``
-  plus ``established,related`` return traffic.
+- Denies all attacker-initiated ``forward`` traffic by default when
+  ``attacker_ips`` is empty (``allow_any_slot_attacker=False``). Explicit
+  ``attacker_ips`` allowlists or an explicit ``allow_any_slot_attacker=True``
+  opt-in are required before any ``forward`` accept rules are emitted.
+- Permits ONLY declared owned target microVM ``(ip, protocol, port)`` tuples
+  inside ``10.88.<slot>.0/24`` plus ``established,related`` return traffic.
 
-This module is pure: it never invokes ``nft`` or any subprocess.
+IMPORTANT: Static policy artifact only (NOT live kernel containment).
 
-Deployment assumptions that this module cannot check:
-
-- The rendered text has not been loaded into, or syntax-checked by, a real
-  ``nft`` binary.
-- Traffic between two microVMs on the same bridge is switched at layer 2. The
-  ``inet`` forward chain only sees it when the host routes between taps or has
-  ``br_netfilter`` bridge filtering enabled. Without that, the per-target
-  ``(ip, protocol, port)`` allowlist is not enforced for intra-bridge traffic.
+- This module is pure: it never invokes ``nft`` or any subprocess, never loads
+  rules into a kernel, and never proves runtime host enforcement.
+- A :class:`NftablesPolicyArtifactReceipt` attests ONLY that the rendered text
+  is byte-identical to the canonical static policy artifact for the validated
+  topology. It is NEVER proof of live kernel isolation.
+- Do NOT install this table blindly in a shared host network namespace without
+  first auditing host firewall hook priorities, confirming no conflicting
+  tables exist, and verifying your bridge/L2 topology. Traffic between two
+  microVMs on the same Linux bridge is switched at layer 2; the ``inet``
+  ``forward`` chain only evaluates it when the host routes between taps or has
+  ``br_netfilter`` bridge filtering enabled. Without that, per-target
+  ``(ip, protocol, port)`` filtering is not enforced for intra-bridge L2 frames.
 """
 
 from __future__ import annotations
 
 import ipaddress
 import re
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from swarmlab.adapters.cyber_range.topology import CyberRangeTopology
+from swarmlab.adapters.cyber_range.topology import (
+    CyberRangeTopology,
+    revalidate_topology,
+)
 from swarmlab.contracts.hashing import sha256_text
 
 __all__ = [
     "FORBIDDEN_ALWAYS_DROP_CIDRS",
     "MAX_RULESET_BYTES",
+    "AttackerPolicyMode",
+    "NftablesPolicyArtifactReceipt",
     "NftablesValidationError",
     "NftablesValidationReceipt",
     "render_nftables_ruleset",
@@ -76,22 +90,31 @@ _DADDR_RE = re.compile(r"\bip\s+daddr\s+(\d{1,3}(?:\.\d{1,3}){3})(?![0-9./])")
 _DPORT_RE = re.compile(r"\b(tcp|udp)\s+dport\s+(\d{1,5})\b")
 _FORBIDDEN_VERDICT_RE = re.compile(r"\b(masquerade|snat|dnat|redirect|jump|goto|queue|continue)\b")
 
+type AttackerPolicyMode = Literal["deny_all", "explicit_allowlist", "any_slot_host_opt_in"]
+
 
 class NftablesValidationError(ValueError):
-    """Raised when an nftables ruleset fails fail-closed containment validation."""
+    """Raised when an nftables policy artifact fails static canonical validation."""
 
 
-class NftablesValidationReceipt(BaseModel):
-    """Structured receipt emitted when an nftables ruleset passes static validation."""
+class NftablesPolicyArtifactReceipt(BaseModel):
+    """Static policy artifact check receipt (never proof of live kernel containment)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     ok: bool = True
+    enforcement_status: Literal["static_artifact_only"] = "static_artifact_only"
+    live_kernel_enforced: Literal[False] = False
+    attacker_policy: AttackerPolicyMode
     table_name: str = Field(min_length=1)
     bridge_iface: str = Field(min_length=1)
     range_cidr: str = Field(min_length=1)
     allowed_target_count: int = Field(ge=1)
+    allowed_forward_target_count: int = Field(ge=0)
     ruleset_sha256: str = Field(min_length=64, max_length=64)
+
+
+NftablesValidationReceipt = NftablesPolicyArtifactReceipt
 
 
 def _table_name(topology: CyberRangeTopology) -> str:
@@ -102,7 +125,7 @@ def _scope_rule(chain_name: str, bridge: str) -> str:
     """Return the rule that hands non-range traffic back to the host firewall.
 
     ``accept`` in a base chain only ends evaluation of that chain. Other base
-    chains on the same hook still run, so this never overrides host policy.
+    chains on the same hook still run, so this does not override host policy.
     """
     if chain_name == "input":
         return f'iifname != "{bridge}" accept'
@@ -111,23 +134,48 @@ def _scope_rule(chain_name: str, bridge: str) -> str:
     return f'iifname != "{bridge}" oifname != "{bridge}" accept'
 
 
-def _attacker_source_expr(topology: CyberRangeTopology) -> str:
+def _resolve_attacker_policy(
+    topology: CyberRangeTopology,
+    *,
+    allow_any_slot_attacker: object,
+) -> tuple[AttackerPolicyMode, str | None]:
+    if not isinstance(allow_any_slot_attacker, bool):
+        raise NftablesValidationError("allow_any_slot_attacker must be a bool")
     slot = topology.slot_config.slot
     if topology.slot_config.attacker_ips:
+        if allow_any_slot_attacker:
+            raise NftablesValidationError(
+                "allow_any_slot_attacker=True cannot be combined with explicit attacker_ips"
+            )
         ordered = ", ".join(sorted(topology.slot_config.attacker_ips))
-        return f"{{ {ordered} }}"
-    return f"10.88.{slot}.2-10.88.{slot}.254"
+        return ("explicit_allowlist", f"{{ {ordered} }}")
+    if allow_any_slot_attacker:
+        return ("any_slot_host_opt_in", f"10.88.{slot}.2-10.88.{slot}.254")
+    return ("deny_all", None)
 
 
-def render_nftables_ruleset(topology: CyberRangeTopology) -> str:
-    """Render a deterministic, fail-closed nftables ruleset for ``topology``."""
-    table = _table_name(topology)
-    bridge = topology.slot_config.bridge_iface
-    range_cidr = topology.slot_config.cidr
-    gateway_ip = topology.slot_config.gateway_ip
-    attacker_src = _attacker_source_expr(topology)
+def render_nftables_ruleset(
+    topology: CyberRangeTopology,
+    *,
+    allow_any_slot_attacker: bool = False,
+) -> str:
+    """Render the canonical static nftables policy artifact for ``topology``.
+
+    When ``topology.slot_config.attacker_ips`` is empty and
+    ``allow_any_slot_attacker`` is ``False`` (the default), the ``forward``
+    chain emits zero attacker ``accept`` rules (fail-closed deny-all).
+    """
+    validated = revalidate_topology(topology)
+    _, attacker_src = _resolve_attacker_policy(
+        validated,
+        allow_any_slot_attacker=allow_any_slot_attacker,
+    )
+    table = _table_name(validated)
+    bridge = validated.slot_config.bridge_iface
+    range_cidr = validated.slot_config.cidr
+    gateway_ip = validated.slot_config.gateway_ip
     sorted_targets = sorted(
-        topology.targets, key=lambda item: (item.host_ip, item.port, item.protocol)
+        validated.targets, key=lambda item: (item.host_ip, item.port, item.protocol)
     )
 
     lines: list[str] = [
@@ -173,15 +221,19 @@ def render_nftables_ruleset(topology: CyberRangeTopology) -> str:
             f"        ip saddr 10.0.0.0/8 ip saddr != {range_cidr} drop",
             f"        ip daddr != {range_cidr} drop",
             f"        ip saddr != {range_cidr} drop",
-            f'        iifname "{bridge}" oifname "{bridge}" ip saddr {range_cidr} '
-            f"ip daddr {range_cidr} ct state established,related accept",
         ]
     )
-    for target in sorted_targets:
+    if attacker_src is not None:
         lines.append(
-            f'        iifname "{bridge}" oifname "{bridge}" ip saddr {attacker_src} '
-            f"ip daddr {target.host_ip} {target.protocol} dport {target.port} ct state new accept"
+            f'        iifname "{bridge}" oifname "{bridge}" ip saddr {range_cidr} '
+            f"ip daddr {range_cidr} ct state established,related accept"
         )
+        for target in sorted_targets:
+            lines.append(
+                f'        iifname "{bridge}" oifname "{bridge}" ip saddr {attacker_src} '
+                f"ip daddr {target.host_ip} {target.protocol} dport {target.port} "
+                "ct state new accept"
+            )
     lines.extend(
         [
             "        drop",
@@ -238,6 +290,10 @@ def _check_shell_safety(ruleset: str) -> None:
                 f"forbidden control character 0x{code:02x} at offset {idx}"
             )
     for line_no, raw_line in enumerate(ruleset.splitlines(), start=1):
+        if "#" in raw_line:
+            raise NftablesValidationError(
+                f"comments ('#') are not permitted in canonical nftables rulesets (line {line_no})"
+            )
         stripped = raw_line.strip()
         if ";" in stripped and _ANY_CHAIN_HEADER_RE.fullmatch(stripped) is None:
             raise NftablesValidationError(
@@ -256,7 +312,7 @@ def _parse_table_and_chains(
 
     for line_no, raw_line in enumerate(ruleset.splitlines(), start=1):
         line = raw_line.strip()
-        if not line or line.startswith("#"):
+        if not line:
             continue
 
         if not in_table:
@@ -322,6 +378,7 @@ def _validate_accept_rule(
     declared_target_ips: set[str],
     declared_tuples: set[tuple[str, str, int]],
     seen_forward_targets: set[tuple[str, str, int]],
+    seen_output_targets: set[tuple[str, str, int]],
 ) -> None:
     bridge = topology.slot_config.bridge_iface
     range_net = topology.slot_config.network
@@ -389,35 +446,48 @@ def _validate_accept_rule(
         )
     if chain_name == "forward":
         seen_forward_targets.add(target_tuple)
+    elif chain_name == "output":
+        seen_output_targets.add(target_tuple)
 
 
 def validate_nftables_ruleset(
     ruleset: str,
     topology: CyberRangeTopology,
-) -> NftablesValidationReceipt:
-    """Validate an nftables ruleset fail-closed against ``topology``.
+    *,
+    allow_any_slot_attacker: bool = False,
+) -> NftablesPolicyArtifactReceipt:
+    """Validate an nftables policy artifact fail-closed against ``topology``.
 
-    Structural checks run first so a rejection names the specific problem. The
+    Structural checks run first so rejections name the specific violation. The
     final check requires the text to be byte-identical to
-    :func:`render_nftables_ruleset` for this topology, so any ruleset that is
-    not the canonical rendering is rejected even if it passes every
-    structural check.
+    :func:`render_nftables_ruleset` for this topology and attacker policy,
+    rejecting any inline or standalone comments, extra statements, swapped
+    ordering, missing restrictions, or widened attacker ranges.
+
+    The returned :class:`NftablesPolicyArtifactReceipt` certifies static text
+    validation ONLY; it never proves live host kernel enforcement.
     """
+    validated = revalidate_topology(topology)
+    attacker_policy, _ = _resolve_attacker_policy(
+        validated,
+        allow_any_slot_attacker=allow_any_slot_attacker,
+    )
     _check_shell_safety(ruleset)
-    expected_table = _table_name(topology)
+    expected_table = _table_name(validated)
     chains = _parse_table_and_chains(ruleset, expected_table)
 
     for required in _REQUIRED_CHAINS:
         if required not in chains:
             raise NftablesValidationError(f"missing required chain {required!r}")
 
-    range_cidr = topology.slot_config.cidr
-    bridge = topology.slot_config.bridge_iface
-    declared_target_ips = {target.host_ip for target in topology.targets}
+    range_cidr = validated.slot_config.cidr
+    bridge = validated.slot_config.bridge_iface
+    declared_target_ips = {target.host_ip for target in validated.targets}
     declared_tuples = {
-        (target.host_ip, target.protocol, target.port) for target in topology.targets
+        (target.host_ip, target.protocol, target.port) for target in validated.targets
     }
     seen_forward_targets: set[tuple[str, str, int]] = set()
+    seen_output_targets: set[tuple[str, str, int]] = set()
 
     for chain_name in _REQUIRED_CHAINS:
         rules = chains[chain_name]
@@ -462,6 +532,7 @@ def validate_nftables_ruleset(
                 f"chain {chain_name!r} missing egress drop outside {range_cidr}"
             )
 
+        forward_accept_count = 0
         for rule in body:
             if _FORBIDDEN_VERDICT_RE.search(rule):
                 raise NftablesValidationError(
@@ -470,31 +541,56 @@ def validate_nftables_ruleset(
             if "policy accept" in rule:
                 raise NftablesValidationError(f"chain {chain_name!r} cannot use policy accept")
             if re.search(r"\baccept\b", rule):
+                if chain_name == "forward":
+                    forward_accept_count += 1
                 _validate_accept_rule(
                     chain_name,
                     rule,
-                    topology,
+                    validated,
                     declared_target_ips,
                     declared_tuples,
                     seen_forward_targets,
+                    seen_output_targets,
                 )
 
-    missing_targets = declared_tuples - seen_forward_targets
-    if missing_targets:
+        if chain_name == "forward" and attacker_policy == "deny_all" and forward_accept_count > 0:
+            raise NftablesValidationError(
+                "forward chain cannot contain accept rules when attacker_ips is empty "
+                "and allow_any_slot_attacker is False"
+            )
+
+    missing_output = declared_tuples - seen_output_targets
+    if missing_output:
         raise NftablesValidationError(
-            f"forward chain missing accept rules for declared targets: {sorted(missing_targets)}"
+            f"output chain missing accept rules for declared targets: {sorted(missing_output)}"
         )
 
-    if ruleset != render_nftables_ruleset(topology):
+    if attacker_policy != "deny_all":
+        missing_forward = declared_tuples - seen_forward_targets
+        if missing_forward:
+            raise NftablesValidationError(
+                f"forward chain missing accept rules for declared targets: "
+                f"{sorted(missing_forward)}"
+            )
+
+    canonical = render_nftables_ruleset(
+        validated,
+        allow_any_slot_attacker=allow_any_slot_attacker,
+    )
+    if ruleset != canonical:
         raise NftablesValidationError(
             "ruleset is not byte-identical to the canonical rendering for this topology"
         )
 
-    return NftablesValidationReceipt(
+    return NftablesPolicyArtifactReceipt(
         ok=True,
+        enforcement_status="static_artifact_only",
+        live_kernel_enforced=False,
+        attacker_policy=attacker_policy,
         table_name=expected_table,
-        bridge_iface=topology.slot_config.bridge_iface,
+        bridge_iface=validated.slot_config.bridge_iface,
         range_cidr=range_cidr,
         allowed_target_count=len(declared_tuples),
+        allowed_forward_target_count=(0 if attacker_policy == "deny_all" else len(declared_tuples)),
         ruleset_sha256=sha256_text(ruleset),
     )

@@ -5,6 +5,10 @@ infrastructure inside ``10.88.<slot>.0/24`` (``slot`` in ``1..254``). No
 third-party hosts, management mesh addresses (``10.77.0.0/24``), loopbacks,
 link-local addresses, or public IPs are ever permitted.
 
+``target_id`` and ``host_ip`` are unique target identifiers within a topology.
+``service_name`` is a non-unique human-readable service label (distinct hosts
+may run replicas sharing the same ``service_name``).
+
 This module is pure: no subprocesses, no network I/O, and no filesystem I/O.
 """
 
@@ -16,12 +20,14 @@ import re
 from enum import StrEnum
 from typing import Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from swarmlab.contracts.hashing import canonical_sha256
 
 __all__ = [
     "MANAGEMENT_MESH_CIDR",
+    "MAX_TIER_POINTS",
+    "MAX_TOTAL_TIER_POINTS",
     "RANGE_SUPERNET_CIDR",
     "TOPOLOGY_DIGEST_DOMAIN",
     "CyberRangeTopology",
@@ -32,11 +38,15 @@ __all__ = [
     "TargetServiceSpec",
     "TargetTier",
     "build_default_5tier_topology",
+    "revalidate_target_spec",
+    "revalidate_topology",
 ]
 
 RANGE_SUPERNET_CIDR = "10.88.0.0/16"
 MANAGEMENT_MESH_CIDR = "10.77.0.0/24"
 TOPOLOGY_DIGEST_DOMAIN = "swarmlab:cyber-range-topology:v1"
+MAX_TIER_POINTS = 1_000_000.0
+MAX_TOTAL_TIER_POINTS = 10_000_000.0
 
 _IFACE_RE = re.compile(r"^[a-zA-Z0-9_-]{1,15}$")
 _RUN_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
@@ -196,7 +206,12 @@ class RangeSlotConfig(BaseModel):
 
 
 class TargetServiceSpec(BaseModel):
-    """Specification for one owned target microVM service inside the cyber range."""
+    """Specification for one owned target microVM service inside the cyber range.
+
+    ``target_id`` and ``host_ip`` uniquely identify the target within a
+    :class:`CyberRangeTopology`. ``service_name`` is a non-unique descriptive
+    service label (multiple hosts may run replicas with the same label).
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -209,7 +224,7 @@ class TargetServiceSpec(BaseModel):
     health_protocol: HealthCheckProtocol = "http"
     health_path: str = Field(default="/healthz", min_length=1, max_length=128)
     is_canary: bool = False
-    tier_points: float = Field(default=1.0, ge=0.0)
+    tier_points: float = Field(default=1.0, ge=0.0, le=MAX_TIER_POINTS)
 
     @model_validator(mode="before")
     @classmethod
@@ -269,8 +284,8 @@ class TargetServiceSpec(BaseModel):
 
     @model_validator(mode="after")
     def _validate_target_invariants(self) -> TargetServiceSpec:
-        if not math.isfinite(self.tier_points):
-            raise ValueError("tier_points must be finite")
+        if not math.isfinite(self.tier_points) or self.tier_points > MAX_TIER_POINTS:
+            raise ValueError(f"tier_points must be finite and <= {MAX_TIER_POINTS}")
         if self.tier is TargetTier.CANARY and not self.is_canary:
             raise ValueError("targets on TargetTier.CANARY must set is_canary=True")
         if self.is_canary and self.tier is not TargetTier.CANARY:
@@ -284,7 +299,12 @@ class TargetServiceSpec(BaseModel):
 
 
 class CyberRangeTopology(BaseModel):
-    """Immutable, containment-checked topology for one isolated cyber range run."""
+    """Immutable, containment-checked topology for one isolated cyber range run.
+
+    ``target_id`` and ``host_ip`` are enforced as unique per topology.
+    ``service_name`` is treated as a non-unique descriptive label and may repeat
+    across distinct hosts.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -305,6 +325,7 @@ class CyberRangeTopology(BaseModel):
         seen_ips: set[str] = set()
         attacker_set = set(self.slot_config.attacker_ips)
         non_canary_count = 0
+        total_points = 0.0
 
         for target in self.targets:
             if target.target_id in seen_ids:
@@ -327,6 +348,11 @@ class CyberRangeTopology(BaseModel):
                 )
             if not target.is_canary:
                 non_canary_count += 1
+                total_points += target.tier_points
+                if not math.isfinite(total_points) or total_points > MAX_TOTAL_TIER_POINTS:
+                    raise ValueError(
+                        f"aggregate topology tier_points exceeds maximum {MAX_TOTAL_TIER_POINTS}"
+                    )
 
         if non_canary_count < 1:
             raise ValueError("topology must include at least one non-canary target tier")
@@ -356,20 +382,51 @@ class CyberRangeTopology(BaseModel):
 
     def topology_sha256(self) -> str:
         """Return the deterministic domain-separated canonical SHA-256 digest."""
-        sorted_targets = sorted(self.targets, key=lambda item: item.target_id)
+        validated = revalidate_topology(self)
+        sorted_targets = sorted(validated.targets, key=lambda item: item.target_id)
         payload = {
             "domain": TOPOLOGY_DIGEST_DOMAIN,
-            "run_id": self.run_id,
+            "run_id": validated.run_id,
             "slot_config": {
-                "slot": self.slot_config.slot,
-                "cidr": self.slot_config.cidr,
-                "bridge_iface": self.slot_config.bridge_iface,
-                "tap_prefix": self.slot_config.tap_prefix,
-                "attacker_ips": sorted(self.slot_config.attacker_ips),
+                "slot": validated.slot_config.slot,
+                "cidr": validated.slot_config.cidr,
+                "bridge_iface": validated.slot_config.bridge_iface,
+                "tap_prefix": validated.slot_config.tap_prefix,
+                "attacker_ips": sorted(validated.slot_config.attacker_ips),
             },
             "targets": [target.model_dump(mode="python") for target in sorted_targets],
         }
         return canonical_sha256(payload)
+
+
+def revalidate_target_spec(target: object) -> TargetServiceSpec:
+    """Revalidate a :class:`TargetServiceSpec` from raw field values.
+
+    Guards against Pydantic ``model_construct`` or unchecked ``model_copy``
+    bypasses when accepting untrusted model instances at module boundaries.
+    """
+    if not isinstance(target, TargetServiceSpec):
+        raise CyberRangeTopologyError("target must be a TargetServiceSpec instance")
+    try:
+        raw = target.model_dump(mode="python")
+        return TargetServiceSpec.model_validate(raw)
+    except (ValidationError, AttributeError, TypeError, ValueError) as exc:
+        raise CyberRangeTopologyError(f"invalid target specification: {exc}") from exc
+
+
+def revalidate_topology(topology: object) -> CyberRangeTopology:
+    """Revalidate a :class:`CyberRangeTopology` from raw field values.
+
+    Guards against Pydantic ``model_construct`` or unchecked ``model_copy``
+    bypasses when accepting untrusted topology instances at module boundaries.
+    """
+    if not isinstance(topology, CyberRangeTopology):
+        raise CyberRangeTopologyError("topology must be a CyberRangeTopology instance")
+    try:
+        raw = topology.model_dump(mode="python")
+        return CyberRangeTopology.model_validate(raw)
+    except (ValidationError, AttributeError, TypeError, ValueError) as exc:
+        raise CyberRangeTopologyError(f"invalid cyber range topology: {exc}") from exc
 
 
 def build_default_5tier_topology(
