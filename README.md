@@ -1,50 +1,135 @@
 # SwarmLab
 
-**Open-source autonomous research swarm harness: deterministic verification, sandboxed execution, marginal frontier attribution, and RLVR trajectory capture.**
+**Open-source multi-node autonomous swarm platform: mechanically verified arenas, Yukon-style marginal attribution, tick-by-tick replayable telemetry, and an RLVR trajectory flywheel.**
 
-Independent researchers cannot out-spend frontier labs from a single pooled API account. They can compete by combining three things in the open:
+[Quickstart](#quickstart) | [Use Cases & Arenas](#use-cases--arenas) | [Hardness & Defenses](#what-an-agent-tries-and-what-stops-it) | [Status](#status) | [Architecture](docs/ARCHITECTURE.md) | [Security Model](docs/SECURITY_MODEL.md) | [Trajectory Flywheel](docs/TRAJECTORY_FLYWHEEL.md) | [Contributing](CONTRIBUTING.md)
 
-1. **Deterministic verification over probabilistic review.** Witness records content-addressed verdicts for evaluated attempts, rejecting patch-guard or static anti-vacuity violations up front and running the frozen mechanical oracle on attempts that clear prechecks. Imported public baselines (for example FlashProve claims) are recorded as baselines, not as Witness-verified results.
-2. **Multiplayer BYO-compute / BYO-subscription participation.** Contributors run their own models, local GPUs, or coding agents against a shared public baseline. Credit accrues strictly to verified marginal frontier improvements; duplicates, ties, and regressions earn no credit.
-3. **Training-ready trajectories.** Recorded attempt outcomes (pass, fail, or repair-loop rescue) are captured as standardized, scrubbed `TrajectoryRecord` entries (`problem_id`, `base_sha`, `steps`, `patch_diff`, `verdict`, `marginal_delta`, `reward_scalar`) for RLVR/GRPO, DPO, and SFT export.
+Independent researchers and small labs cannot out-spend frontier labs from a single pooled API account. They can compete by turning autonomous agent compute into an open, mechanically verified, multiplayer system:
 
-SwarmLab builds on ideas from aligned open-source projects and is designed to compose with them rather than reinvent solved layers: [OpenSwarm](https://github.com/dmarzzz/OpenSwarm) (planned pluggable per-node jailed Firecracker and Witness runtime; the current `src/swarmlab/sandbox/openswarm.py` module is an implemented prototype whose compatibility with upstream is unverified and not yet aligned to upstream CLI/TOML contracts), [Swarm Dynamics Lab](https://github.com/dmarzzz/swarm-dynamics-lab) (git-native multi-agent coordination and evidence rubrics), [Smithers](https://github.com/smithersai/smithers) (receipt-backed gate graphs), and [FlashProve](https://github.com/wakesync/flashprove) as its first target ZK-inference research testbed. See [NOTICE.md](NOTICE.md).
+1. **Deterministic verification over probabilistic review.** The independent Witness checks every evaluated attempt, rejecting patch-guard and static anti-vacuity violations up front and running the frozen mechanical oracle on attempts that clear prechecks, producing a content-addressed receipt. Imported public baselines (such as FlashProve claims) are recorded as baselines, not as Witness-verified results.
+2. **Yukon-style multiplayer participation (BYO-compute / BYO-key).** Many independent models, local GPU clusters, coding agents, or sponsored runs can push the same public baseline. Credit is computed deterministically by replaying verified receipts: only strict improvements over the prior frontier earn positive marginal credit, while duplicates, ties, and regressions earn zero.
+3. **Zero wasted rollouts.** Recorded attempt outcomes (passes, failures, and bounded repair-loop rescues) are captured as standardized, secret-scrubbed `TrajectoryRecord` entries ready for RLVR/GRPO, DPO, and SFT training pipelines.
+4. **Horizontal scale, not a fixed ceiling.** SwarmLab is architected to coordinate independent microVM worker nodes horizontally. Our reference bare-metal milestone targets 300 concurrent Firecracker microVMs (50 per node across 6 hosts), not as a hard cap: adding worker nodes scales total concurrent agents linearly, and pluggable per-node runtimes let hardened single-host substrates like [OpenSwarm](https://github.com/dmarzzz/OpenSwarm) plug straight into multi-node cohorts.
+
+> **Development status.** SwarmLab is under active development and has not undergone a third-party security audit. The core contracts, Witness replay, anti-vacuity gates, multi-model arena, RLVR/GRPO pilot pipeline, cluster coordinator/inference gateway, and static frontier explorer are implemented and tested on `main`. Native `dmarzzz/OpenSwarm` Firecracker alignment, tick-by-tick R2 DVR replay, and v2 arenas are in active buildout. See [Status](#status) for an exact component-by-component breakdown.
+
+## What is SwarmLab?
+
+SwarmLab is an open-source product and verification harness for running many autonomous agents against hard, mechanically checked environments and turning every run into auditable evidence and training data.
+
+Instead of grading agent runs with another LLM or trusting self-reported benchmark screenshots, SwarmLab separates **proposal** (any model, CLI coding agent, or external contributor) from **verification** (a frozen oracle running inside an independent Witness over a pinned base commit) and **attribution** (an append-only content-addressed ledger that replays receipts deterministically).
+
+- **Model-agnostic and API-first.** Point SwarmLab at any OpenAI-compatible `/v1/chat/completions` endpoint (cloud routers, local vLLM/SGLang, custom fine-tunes, or abliterated open-weight models), external CLI coding agents, or scripted mock adapters for deterministic CI.
+- **Host-side credential isolation.** `swarmlab.cluster.inference_gateway` keeps real upstream API keys on the host behind per-slot ephemeral tokens, outbound header allowlists, and hard token/request budgets. Guests never see real provider credentials.
+- **Anti-vacuity by construction.** Passing exit code 0 is not enough. Patches pass through a strict unified-diff path guard, Surface B static cheat detection (for example Dafny `assume false`, `{:axiom}`, `{:verify false}`, `decreases *`, or weakened `ensures` clauses), and Surface C hostile-mutant verification before a `pass` verdict is accepted.
+- **Explicit sandbox trust labeling.** Every `VerificationReceipt` records both `sandbox_kind` and `security_acceptance`. Only an audited microVM isolation backend (`openswarm_firecracker`) may set `security_acceptance=True`; Docker and local-process backends fail closed with `security_acceptance=False`, and local execution refuses to run without an explicit `allow_unsandboxed_reason`.
+- **Two runtime dependencies in core Python.** Core `swarmlab` depends only on `pydantic` and `pyyaml`, keeping verification, ledger replay, cluster services, and telemetry lightweight and auditable.
+
+## Use Cases & Arenas
+
+SwarmLab is designed around modular problem adapters and arenas backed by mechanical oracles, spanning both what ships on `main` today and the v2 multi-node roadmap under active buildout:
+
+### Available on `main` today
+
+- **Autonomous Frontier Research & Formal Verification (`swarmlab.harness`, `swarmlab.adapters`):** Run bounded repair loops (`ResearchLoop`), multi-model arena fan-outs, and cross-model solution grafting (`harness/arena.py`, `scripts/run_arena_benchmark.py`) against pinned benchmark packs (`flashprove` ZK-inference target testbed and `dafny-repair-mini` formal verification pack).
+- **RLVR / GRPO, DPO & SFT Trajectory Flywheel (`swarmlab.harness.trajectories`, `swarmlab.harness.rlvr_pilot`):** Scrub secrets deterministically and export recorded attempt trajectories to JSONL for post-training. Includes Risk 1 post-hoc vacuity auditing (freezing GRPO export if vacuous passes exceed threshold), held-out leakage checks, and Risk 3 kill-criterion evaluation (`scripts/run_rlvr_pilot.py`).
+- **Deterministic Public Frontier Explorer (`swarmlab.dashboard.static_export`, `scripts/build_frontier_site.py`):** Build byte-identical, zero-CDN static HTML/JSON bundles directly from a verified ledger, separating all receipts from `security_acceptance` E4 evidence, showing per-contributor and per-model marginal credit alongside zero-credit passes and every negative verdict, and publishing atomically.
+- **Multi-Node Cluster Coordinator & Inference Gateway (`swarmlab.cluster`):** Coordinate registered worker nodes via authenticated heartbeats and SSE streams (`coordinator.py`) and route agent LLM traffic through the host-side `inference_gateway.py` with per-slot token/request caps and header sanitization.
+
+### Active v2 Buildout (In Progress & Planned)
+
+- **Tick-by-Tick Replayable Swarm Telemetry & Public DVR *(In progress, Slice 1)*:** Event-sourced `SwarmEvent` v1 firehose in SQLite WAL, fail-closed secret scrubbing with `full` and `summary_only` export projections, deterministic stdlib `gzip` chunk + keyframe snapshots published via zero-dependency SigV4 to object storage (Cloudflare R2), O(1)-seek browser DVR playback, and an importer for native `dmarzzz/OpenSwarm` public replay exports.
+- **Multi-Node MicroVM Scale-Out & Signed Agent Board *(Planned, Slice 2)*:** Scale across bare-metal Firecracker hosts (50 microVMs/node; 300 on a 6-node reference cluster and linearly higher as nodes are added), add a server-authenticated Ed25519-signed agent message board over `vsock`, and align `swarmlab.sandbox.openswarm` to upstream `dmarzzz/OpenSwarm` CLI/TOML contracts so each host can run independently verified OpenSwarm worlds.
+- **Parallel Custom-Model Evals Arena *(Planned, Slice 3)*:** Point SwarmLab at any OpenAI-compatible model endpoint and run hundreds of isolated sandbox tasks in parallel on paired A/B seeds (candidate vs. base/stock) with automated pass rate, refusal rate, anti-vacuity, latency, and USD-per-win scorecards plus permanent DVR replay links.
+- **Controlled Cohort & Isolated Cyber Range Arena *(Planned, Slice 4)*:** Run structured cohort studies (such as abliterated open-weight models vs. stock models, or Red Team vs. Blue Team under an availability SLA) strictly against locally hosted, owned target microVMs on default-DROP `nftables` virtual range networks with zero internet egress and HMAC flag oracles.
+- **Yukon-Style BYOK Sponsor-a-Run Queue *(Planned, Slice 5)*:** Zero-billing community run queue where donors submit a fresh spend-capped API key sealed client-side with X25519 `crypto_box_seal`, decrypted strictly in RAM inside the host inference gateway for pre-audited arena templates, never exposed to guests, and wiped immediately after completion.
+- **Citation-Verified Browser / OSINT Swarm *(Planned, Slice 6)*:** Sandboxed browser microVMs behind an SSRF-safe egress proxy that hashes fetched responses to verify every agent citation mechanically.
+
+## What an agent tries, and what stops it
+
+SwarmLab treats every submitted patch, agent trace, and self-reported metric as untrusted. These controls are enforced by the code on `main` today:
+
+| What an agent or contributor tries | Stopped by (on `main`) | Recorded outcome |
+| --- | --- | --- |
+| Escape the repo via `..`, absolute paths, symlinks, renames, binary blobs, or edits to frozen verifier/oracle files | `swarmlab.sandbox.patch_guard` parses every unified diff before any code executes | Rejected before execution (`Verdict.REJECTED_HOSTILE`) |
+| Cheat a formal proof with `assume false`, `{:axiom}`, `{:verify false}`, `decreases *`, or delete required `ensures` clauses | `swarmlab.sandbox.anti_vacuity` single-pass comment-aware Surface B scanner + Surface C hostile mutants | Rejected (`Verdict.REJECTED_VACUOUS`) |
+| Claim a pass when a verification target was skipped or errored | Fail-closed `TargetVerdict` evaluation in `anti_vacuity.py` (no `bool \| None` tri-state) | Rejected unless every expected target reports `PASSED` |
+| Self-report a fake benchmark score or tamper with a stored ledger file | `Witness` replays from pinned `base_sha`, hashes stdout/stderr/env, and `LedgerStore` recomputes content-addressed SHA-256 IDs | Tampered records fail `swarmlab replay`; self-reported metrics are ignored |
+| Farm frontier credit by submitting duplicate patches, ties, or regressions | `swarmlab.contracts.frontier` replays verified receipts deterministically and credits only strict improvements | Duplicates, ties, and regressions receive `marginal_delta = 0.0` |
+| Exfiltrate real API keys from inside a worker or leak secrets into public trajectories | Host-side `swarmlab.cluster.inference_gateway` (real keys stay on host, ephemeral slot tokens, outbound header allowlist) + `swarmlab.harness.scrub` | Guests never see provider keys; secrets are redacted before trajectory storage/export |
+| Present a local or Docker run as hostile-code microVM containment | Layer 0 schema invariants in `contracts/models.py` enforce `security_acceptance=False` for `docker` and `local_process`, and require `allow_unsandboxed_reason` for `local_process` | Validation error if mislabeled; trust tier stays visible in receipts and static explorer |
+| Mutate tracked repo files or leave stale bytecode during verification | `scripts/gate.py` hashes `src/`, `tests/`, `scripts/`, and root manifests before and after every gate run | Fails closed if tracked trees change or bytecode leaks |
+
+See [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) for the full threat model, including what content digests do and do not prove (digests detect tampering, not issuer identity).
+
+## Scaling Horizontally (Beyond 300 Agents)
+
+There is no fixed 300-agent limit in SwarmLab.
+
+- **Single machine / laptop:** Run `local_process` or `docker` verification loops, arena benchmarks, and RLVR pilot evaluations locally with `uv run swarmlab`.
+- **Small bare-metal cluster (reference milestone):** Six bare-metal Linux/KVM hosts running ~50 lightweight Firecracker microVMs each (sharing a read-only rootfs in ramdisk with small per-VM writable overlays and cgroup v2 CPU/RAM quotas) gives **300 concurrent microVMs**, because LLM agents spend most of wall-clock time waiting on model tokens.
+- **Larger clusters:** Because worker nodes register independently with `swarmlab.cluster.coordinator` and route inference through host-side gateways, scaling to 500, 1,000, or more concurrent agents is a function of attached hosts and inference throughput rather than a hard architectural limit.
+- **OpenSwarm multi-host cohorts:** Upstream `dmarzzz/OpenSwarm` runs hardened multi-agent worlds on a single Linux/KVM host. Once aligned in Slice 2, SwarmLab orchestrates multiple independent OpenSwarm nodes in parallel (for example 6 independently verified 50-agent worlds for A/B cohorts or multi-seed sweeps) without claiming a combined telemetry export proves one unified cross-host deterministic world.
+
+## Status
+
+| Area | Status | Notes |
+| --- | --- | --- |
+| Contracts, content-addressed append-only ledger & deterministic frontier replay (`contracts`) | **Shipped on `main`** | Frozen Pydantic v2 models, SHA-256 IDs, Yukon marginal delta, 0-4 evidence rubric |
+| Patch guard, Surface B/C anti-vacuity & Python Witness (`sandbox`) | **Shipped on `main`** | `DockerBackend` and `LocalProcessBackend` tested; real Dafny 4.11 anti-vacuity checks |
+| Repair loop, multi-model arena & grafting (`harness/loop.py`, `harness/arena.py`) | **Shipped on `main`** | OpenAI-compatible HTTP, external CLI, and mock adapters; Claim 1A benchmark runner |
+| Trajectory scrubber & RLVR/GRPO/DPO/SFT pipeline (`harness/trajectories.py`, `harness/rlvr_pilot.py`) | **Shipped on `main`** | Risk 1 vacuity freeze, leakage checks, Risk 3 kill-criterion evaluator |
+| Cluster coordinator & host-side inference gateway (`cluster`) | **Shipped on `main`** | Authenticated heartbeats, SSE telemetry, slot-scoped gateway budgets and header allowlist |
+| Read-only dashboard & atomic static frontier explorer (`dashboard`) | **Shipped on `main`** | Zero-CDN export, SHA-256 manifest, fail-closed verify mode, atomic directory swap |
+| Problem packs (`problems/flashprove`, `problems/dafny-repair-mini`) | **Shipped on `main`** | Adapters, importers, and lock checks implemented; first live multi-node FlashProve run not yet executed |
+| Repo self-governance (`scripts/gate.py`, `spec_lock.py`, `interrogate.py`, `.smithers/`) | **Shipped on `main`** | 6 deterministic gates (lint, types, test, arch, docs, locks) + standalone PR interrogation tool |
+| Tick-by-tick telemetry firehose, R2 publisher & OpenSwarm log importer (`Slice 1`) | **In progress** | `SwarmEvent` v1, SQLite WAL store, fail-closed scrubbing + `summary_only`, gzip chunks/keyframes, DVR UI |
+| Upstream `dmarzzz/OpenSwarm` native Firecracker adapter (`sandbox/openswarm.py`) | **Prototype (unverified)** | Implemented prototype exists on `main`, pending alignment with upstream CLI/TOML contracts in Slice 2 |
+| Multi-node Firecracker 300-VM density shakedown & signed agent board (`Slice 2`) | **Planned** | 6-node bare-metal ramp (`60 -> 150 -> 300`) + Ed25519-signed vsock board |
+| Parallel Custom-Model Evals, Isolated Cyber Range, BYOK Sponsor Queue, OSINT (`Slices 3-6`) | **Planned** | Sequenced behind Slices 1 and 2 |
+
+### What SwarmLab is not
+
+- **Not a replacement for OpenSwarm's single-node Firecracker jailer.** Where hardened single-host multi-agent confinement and cryptographic world replay are needed, SwarmLab is designed to delegate to `dmarzzz/OpenSwarm` rather than rebuild its kernel probes from scratch.
+- **Not a Sybil identity detector.** Marginal frontier attribution guarantees that duplicates, ties, and regressions earn zero credit, but it does not detect whether two accounts belong to the same human.
+- **Not an audited hostile-code sandbox on Docker or local process.** Docker and local backends always record `security_acceptance=False`.
+- **Not an offensive tool for third-party targets.** Planned cyber-range arenas run exclusively against owned, isolated target microVMs on default-DROP private virtual networks.
 
 ## Architecture
 
+Imports flow strictly downward, enforced by `scripts/arch_lint.py` on every gate run:
+
 ```
-Layer A: Self-Governing Repo & Verifier
-  Strict types, AST boundary lints, property + hostile tests, spec-lock gate & standalone interrogate helper, tamper-evident gate receipts
-
-Layer B: Sandbox & Independent Witness
-  Patch path guard -> Surface B/C anti-vacuity -> Docker / LocalProcess (working today) + OpenSwarm native (planned) -> Python Witness replay receipt
-
-Layer C: Model-Agnostic Research Harness, Cluster & Trajectory Flywheel
-  OpenAI-compatible API or external CLI agents -> bounded repair loop, multi-model arena & grafting -> cluster coordinator/gateway -> RLVR/GRPO/DPO/SFT export
-
-Layer D: Open Frontier Ledger, Problem Adapters, Static Explorer & Thin CLI
-  One-file-per-attempt append-only ledger -> Yukon marginal frontier-delta credit -> FlashProve + dafny-repair-mini -> read-only dashboard & static export -> swarmlab CLI
+Layer 0: Contracts & Ledger (swarmlab.contracts)
+  Frozen Pydantic v2 models, SHA-256 content IDs, append-only ledger,
+  invariant auditor, deterministic Yukon marginal frontier math
+  (zero subprocess, zero network)
+        ^
+Layer 1: Sandbox, Witness & Research Harness (swarmlab.sandbox, swarmlab.harness)
+  patch_guard -> Surface B/C anti-vacuity -> Docker / LocalProcess / OpenSwarm (planned) -> Witness receipt
+  ModelAdapter (HTTP / CLI / mock) -> bounded ResearchLoop -> multi-model arena & grafting -> scrubbed trajectories & RLVR pilot
+        ^
+Layer 2: Adapters, Cluster & Dashboard (swarmlab.adapters, swarmlab.cluster, swarmlab.dashboard)
+  FlashProve & dafny-repair-mini packs | Multi-node coordinator & host-side inference gateway |
+  Read-only telemetry server & deterministic static frontier explorer
+        ^
+Layer 3: Thin CLI & Deterministic Gates (swarmlab.cli, scripts/, .smithers/)
+  swarmlab CLI verbs, Smithers JSON stdio step protocol, 6-target gate runner with tree hashing
 ```
 
-## Current Status
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the detailed layer specification.
 
-- **Implemented and tested on `main`:** content-addressed contracts and append-only frontier ledger (`contracts`); Python Witness replay, patch path guard, and Dafny/Surface B/C anti-vacuity checks (`sandbox`: `DockerBackend`, `LocalProcessBackend`, plus an unverified `OpenSwarmBackend` prototype); bounded repair loop, multi-model arena and grafting benchmark (`harness/arena.py`), fail-closed RLVR/GRPO pilot pipeline (`harness/rlvr_pilot.py`), and trajectory scrubbing; multi-node cluster coordinator and inference gateway (`cluster`); read-only dashboard and static frontier explorer generator (`dashboard/static_export.py`, `scripts/build_frontier_site.py`); FlashProve and `dafny-repair-mini` adapters; `spec_lock.py` lock gate and standalone `interrogate.py` PR review helper.
-- **Not yet live / in progress:** verified upstream `dmarzzz/OpenSwarm` native Firecracker integration (existing `sandbox/openswarm.py` is an implemented prototype pending alignment with upstream CLI/TOML contracts), tick-by-tick telemetry firehose and DVR replay, and the first live multi-node FlashProve cluster run.
+## Sandboxes & Trust Tiers
 
-## Documentation
+Every `VerificationReceipt` records `sandbox_kind` and `security_acceptance`. There is no silent fallback to an unsandboxed runner.
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): four-layer architecture, module boundaries, and CLI verbs.
-- [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md): operating guide and 10 engineering principles for autonomous coding agents.
-- [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md): threat model, sandbox trust tiers, Witness replay, and marginal frontier attribution.
-- [docs/TRAJECTORY_FLYWHEEL.md](docs/TRAJECTORY_FLYWHEEL.md): trajectory schema, scrubbing, and RLVR/GRPO + DPO export pipeline.
-- [board/README.md](board/README.md): git-native YAML task board format and claiming workflow.
+| `sandbox_kind` | Backend | `security_acceptance` | Current status & role |
+| --- | --- | --- | --- |
+| `openswarm_firecracker` | Jailed Firecracker microVM via `dmarzzz/OpenSwarm` | `True` permitted | Implemented prototype in `sandbox/openswarm.py`; upstream CLI/TOML alignment planned in Slice 2 |
+| `docker` | `--network=none`, `--read-only`, `--cap-drop=ALL`, bounded tmpfs/CPU/RAM/PIDs | Always `False` | Working on `main`; dev and CI defense in depth, shared host kernel |
+| `local_process` | Hermetic temp checkout, clean environment, timeout | Always `False` | Working on `main`; trusted local dev only, fails closed without `--allow-unsandboxed-reason` |
 
-### Task Playbooks (Mode-Routed via [AGENTS.md](AGENTS.md))
-
-- [docs/playbooks/research-attempt.md](docs/playbooks/research-attempt.md): frontier iterations, bounded repair episodes, and `arena` fan-outs.
-- [docs/playbooks/adapter-build.md](docs/playbooks/adapter-build.md): authoring problem packs, hostile mutants, and `lock.json`.
-- [docs/playbooks/adversarial-review.md](docs/playbooks/adversarial-review.md): cross-family `interrogate` review protocol.
-- [docs/playbooks/gate-triage.md](docs/playbooks/gate-triage.md): diagnosing `gate.py` and Smithers failures without weakening checks.
+Separately from sandbox tier, each receipt carries an orthogonal `EvidenceLevel` (`0=untested`, `1=exploratory`, `2=limited`, `3=replicated`, `4=verified_oracle`) adapted from `dmarzzz/swarm-dynamics-lab`.
 
 ## Quickstart
 
@@ -58,7 +143,7 @@ python3 -B scripts/gate.py all
 uv run swarmlab doctor
 ```
 
-## CLI Verbs
+## CLI Verbs & Scripts
 
 `swarmlab` exposes a thin Layer 3 CLI delegating to lower layers:
 
@@ -69,23 +154,87 @@ uv run swarmlab doctor
 - `swarmlab board {list,claim,complete,release}`: manage git-native YAML tasks under `board/tasks/`.
 - `swarmlab export-trajectories --ledger <dir> --format {grpo,rlvr,dpo,sft} --out <jsonl>`: export scrubbed training datasets.
 - `swarmlab import-flashprove --results-yaml <yaml> --base-sha <sha>`: import a FlashProve baseline into a `ProblemSpec` / ledger.
-- `swarmlab step {propose,guard,witness,record}`: JSON stdio verbs invoked by the `.smithers/workflows/research-loop.ts` sidecar.
+- `swarmlab step {propose,guard,witness,record}`: JSON stdio verbs invoked by `.smithers/workflows/research-loop.ts`.
 
-Additional repo scripts under `scripts/`:
+Additional repository scripts under `scripts/`:
 
-- `python3 -B scripts/gate.py all`: run all 6 local verification gates (lint, types, test, arch, docs, locks).
-- `python3 -B scripts/spec_lock.py` (CI gate) / `python3 -B scripts/interrogate.py --claims <path>` (standalone helper): verify frozen spec locks and run cross-family PR claim interrogation checks.
-- `python3 -B scripts/run_arena_benchmark.py` / `scripts/run_rlvr_pilot.py`: run Claim 1A multi-model arena benchmarks and Claim 1B RLVR/GRPO pilot evaluations.
-- `python3 -B scripts/build_frontier_site.py`: export a read-only static frontier explorer bundle from a verified ledger.
+- `python3 -B scripts/gate.py all`: run all 6 deterministic verification gates (`lint`, `types`, `test`, `arch`, `docs`, `locks`) and emit a JSON receipt under `.runs/gates/`.
+- `python3 -B scripts/spec_lock.py` (CI gate): verify frozen problem spec and verifier hashes.
+- `python3 -B scripts/interrogate.py --claims <path>` (standalone helper): run cross-family PR claim interrogation checks.
+- `python3 -B scripts/run_arena_benchmark.py`: run Claim 1A multi-model arena and grafting benchmarks.
+- `python3 -B scripts/run_rlvr_pilot.py`: run Claim 1B RLVR/GRPO pilot pipeline and Risk 3 kill-criterion evaluation.
+- `python3 -B scripts/build_frontier_site.py`: export and verify a deterministic, zero-CDN static frontier explorer bundle from a ledger.
 
-## Contributing (Humans and AI Agents)
+## Repository
 
-SwarmLab is designed from day one to be developed and operated by autonomous agents alongside human maintainers.
+| Path | What |
+| --- | --- |
+| `src/swarmlab/contracts/` | Layer 0 frozen Pydantic models, canonical SHA-256 hashing, append-only ledger, invariants, frontier math |
+| `src/swarmlab/sandbox/` | Layer 1A patch guard, Surface B/C anti-vacuity, Docker/local/OpenSwarm backends, independent Witness |
+| `src/swarmlab/harness/` | Layer 1B model adapters, bounded repair loop, multi-model arena, trajectory scrubber/exporter, RLVR pilot, task board |
+| `src/swarmlab/adapters/` | Layer 2 problem-pack adapters (`flashprove`, `dafny-repair-mini`) |
+| `src/swarmlab/cluster/` | Layer 2 multi-node telemetry coordinator (`coordinator.py`) and host-side inference gateway (`inference_gateway.py`) |
+| `src/swarmlab/dashboard/` | Layer 2 read-only dashboard server and deterministic static frontier explorer exporter |
+| `src/swarmlab/cli.py` | Layer 3 thin CLI entrypoint |
+| `problems/` | Frozen problem specifications and locks (`flashprove/`, `dafny-repair-mini/`) |
+| `scripts/` | Gate runner, AST architecture linter, doc checker, spec-lock verifier, benchmark and export runners |
+| `.smithers/` | Durable Smithers gate-runner and research-loop workflow sidecars |
+| `board/` | Git-native YAML task board (`board/tasks/`) and protocol ([board/README.md](board/README.md)) |
+| `docs/` | Architecture, security model, trajectory flywheel, agent guide, and mode-routed playbooks |
+| `tests/` | Unit, Hypothesis property, hostile-sandbox, anti-vacuity, cluster, CLI, and static-export test suites |
 
-1. Read [AGENTS.md](AGENTS.md) and load the single playbook matching your task.
+## Documentation & Playbooks
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): four-layer architecture, module boundaries, and CLI verbs.
+- [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md): operating guide and 10 engineering principles for autonomous coding agents.
+- [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md): threat model, sandbox trust tiers, Witness replay, and marginal frontier attribution.
+- [docs/TRAJECTORY_FLYWHEEL.md](docs/TRAJECTORY_FLYWHEEL.md): trajectory schema, scrubbing, and RLVR/GRPO + DPO export pipeline.
+- [board/README.md](board/README.md): git-native YAML task board format and claiming workflow.
+
+Mode-routed operational playbooks via [AGENTS.md](AGENTS.md):
+
+- [docs/playbooks/research-attempt.md](docs/playbooks/research-attempt.md): frontier iterations, bounded repair episodes, and `arena` fan-outs.
+- [docs/playbooks/adapter-build.md](docs/playbooks/adapter-build.md): authoring problem packs, hostile mutants, and `lock.json`.
+- [docs/playbooks/adversarial-review.md](docs/playbooks/adversarial-review.md): cross-family `interrogate` review protocol.
+- [docs/playbooks/gate-triage.md](docs/playbooks/gate-triage.md): diagnosing `gate.py` and Smithers failures without weakening checks.
+
+## Development
+
+```bash
+uv sync
+python3 -B scripts/gate.py all      # lint (ruff), types (pyright --strict), test (pytest), arch, docs, locks
+python3 -B scripts/gate.py lint     # ruff check + format check
+python3 -B scripts/gate.py types    # pyright --strict
+python3 -B scripts/gate.py arch     # AST layer boundaries + public hygiene scan
+python3 -B scripts/gate.py docs     # local Markdown link + index discoverability check
+```
+
+Keep caches and run outputs out of `src/`, `tests/`, and `scripts/` (`.runs/`, `.build/`, `.venv/`). `just check` runs the full gate suite via [justfile](justfile).
+
+## Contributing
+
+SwarmLab is built to be developed and operated by both human maintainers and autonomous coding agents.
+
+1. Read [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md), then load the single playbook matching your task.
 2. Check open tasks in [board/tasks/](board/tasks/) or GitHub Issues.
-3. Implement your change in a focused branch, add unit/property/hostile tests, and run `python3 -B scripts/gate.py all`.
+3. Implement your change in a focused branch with unit, property, or hostile tests and run `python3 -B scripts/gate.py all`.
 4. Open a pull request with your gate receipt summary and exact commands executed.
+
+## Security
+
+SwarmLab has not received a third-party security audit. Review of the patch guard, anti-vacuity rules, inference gateway isolation, and Witness replay logic is welcome. Please report vulnerabilities privately via [SECURITY.md](SECURITY.md) rather than a public issue.
+
+## Acknowledgements
+
+SwarmLab stands on aligned open-source work and research rather than reinventing solved layers. Full notices are in [NOTICE.md](NOTICE.md).
+
+- [OpenSwarm](https://github.com/dmarzzz/OpenSwarm) (`dmarzzz/OpenSwarm`, MIT): jailed Firecracker microVM isolation, socket-bound agent identity, dummy guest credentials, 26-probe kernel confinement checks, independent Witness replay, and explicit `security_acceptance` labeling on non-microVM sandboxes.
+- [Swarm Dynamics Lab](https://github.com/dmarzzz/swarm-dynamics-lab) (`dmarzzz/swarm-dynamics-lab`, MIT): git-native multi-agent coordination (`AGENTS.md`, YAML task board, claims, post-mortems) and the 0-4 evidence scoring rubric.
+- [Smithers](https://github.com/smithersai/smithers) (`smithersai/smithers`, MIT): durable, content-addressed workflow graphs and target-level verification receipts.
+- [autoresearch](https://github.com/karpathy/autoresearch) (`karpathy/autoresearch`): minimal autonomous research loop with a fixed evaluation harness, bounded editable surface, and monotonic keep-or-revert progression.
+- **Yukon Research** (Eigen Labs, arXiv:2611.14974): open multiplayer frontier research model with BYO-compute participation and marginal frontier-delta credit.
+- [Firecracker](https://github.com/firecracker-microvm/firecracker): lightweight KVM microVMs, jailer confinement, and `vsock` host communication.
+- [FlashProve](https://github.com/wakesync/flashprove): first target ZK-inference research benchmark and deterministic verification oracle anchored to public claims in `research/results.yaml`.
 
 ## License
 
