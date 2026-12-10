@@ -115,7 +115,7 @@ class InferenceGatewayConfig(BaseModel):
     max_response_body_bytes: int = Field(default=16 * 1024 * 1024, ge=1024)
     client_socket_timeout_seconds: float = Field(default=15.0, gt=0.0)
     upstream_timeout_seconds: float = Field(default=300.0, gt=0.0)
-    max_tracked_slots: int = Field(default=1024, ge=1)
+    max_tracked_slots: int = Field(default=1024, ge=1, le=4096)
     allowed_path_prefixes: tuple[str, ...] = Field(default=("/v1/",), min_length=1)
     max_telemetry_events: int = Field(default=2000, ge=10)
 

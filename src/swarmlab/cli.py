@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
+import sqlite3
 import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -77,6 +79,7 @@ from swarmlab.telemetry import (
     load_and_verify_bundle,
 )
 from swarmlab.telemetry.limits import validation_message
+from swarmlab.telemetry.schema import RUN_ID_PATTERN
 
 _EMPTY_SHA256 = sha256_text("")
 _GUARD_ENV_DIGEST = sha256_text("swarmlab:cli-step-guard:v1")
@@ -360,7 +363,57 @@ def _cmd_frontier(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_resume(args: argparse.Namespace) -> int:
+    from swarmlab.cluster.recovery_bundle import recover, verify_local
+    from swarmlab.cluster.resume import RoundJournal
+
+    if not re.fullmatch(RUN_ID_PATTERN, args.run_id):
+        raise _CliError("invalid run identifier")
+    destination = Path(".runs/resume") / args.run_id
+    if args.bundle:
+        _print_json(
+            recover(
+                Path(args.bundle),
+                run_id=args.run_id,
+                destination=None if args.dry_run else destination,
+            )
+        )
+    else:
+        journal = RoundJournal(destination)
+        try:
+            if journal.config.run_id != args.run_id:
+                raise _CliError("local journal identity mismatch")
+            _print_json(verify_local(journal))
+        finally:
+            journal.close()
+    return 0
+
+
 def _cmd_verify(args: argparse.Namespace) -> int:
+    if args.bundle or args.replay_oracle:
+        from swarmlab.cluster.recovery_bundle import recover
+
+        if not (args.bundle and args.replay_oracle) or any(
+            (
+                args.attempt,
+                args.repo,
+                args.ledger,
+                args.problem,
+                args.problem_id,
+                args.anti_vacuity,
+                args.require_pass,
+                args.backend,
+                args.docker_image,
+                args.allow_unsandboxed_reason,
+            )
+        ):
+            raise _CliError(
+                "bundle verification requires --bundle and --replay-oracle without Witness options"
+            )
+        _print_json(recover(Path(args.bundle)))
+        return 0
+    if not args.attempt or not args.repo:
+        raise _CliError("Witness verification requires --attempt and --repo")
     problem = _load_problem(
         problem_path=Path(args.problem) if args.problem else None,
         ledger_dir=Path(args.ledger) if args.ledger else None,
@@ -377,7 +430,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         raise _CliError(f"repository directory not found: {repo_dir}")
 
     backend = _build_backend(
-        args.backend,
+        args.backend or "local",
         allow_unsandboxed_reason=args.allow_unsandboxed_reason,
         docker_image=args.docker_image,
     )
@@ -1024,15 +1077,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_frontier.add_argument("--problem-id", required=True, help="Problem identifier.")
     p_frontier.set_defaults(handler=_cmd_frontier)
 
+    p_resume = sub.add_parser(
+        "resume", help="Restore a private round journal and list pending work."
+    )
+    p_resume.add_argument("--run-id", required=True)
+    p_resume.add_argument("--bundle", help="Private local checkpoint directory or manifest.json.")
+    p_resume.add_argument(
+        "--dry-run", action="store_true", help="Validate without installing a journal."
+    )
+    p_resume.set_defaults(handler=_cmd_resume)
+
     # verify
     p_verify = sub.add_parser("verify", help="Verify one attempt via the independent Witness.")
     p_verify.add_argument("--problem", help="Path to ProblemSpec JSON.")
     p_verify.add_argument("--problem-id", help="Problem ID to load from --ledger.")
-    p_verify.add_argument("--attempt", required=True, help="Path to Attempt JSON.")
-    p_verify.add_argument("--repo", required=True, help="Path to local git repository.")
+    p_verify.add_argument("--attempt", help="Path to Attempt JSON.")
+    p_verify.add_argument("--repo", help="Path to local git repository.")
     p_verify.add_argument(
         "--backend",
-        default="local",
         choices=("local", "docker", "openswarm"),
         help="Execution backend (default: local).",
     )
@@ -1044,6 +1106,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--require-pass",
         action="store_true",
         help="Exit nonzero when the Witness verdict is not PASS.",
+    )
+    p_verify.add_argument("--bundle", help="Local private recovery bundle or manifest.json.")
+    p_verify.add_argument(
+        "--replay-oracle",
+        action="store_true",
+        help="Replay sealed workspace digest-oracle verdicts offline.",
     )
     p_verify.set_defaults(handler=_cmd_verify)
 
@@ -1197,6 +1265,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     try:
+        if args.command == "resume" or (args.command == "verify" and args.bundle):
+            try:
+                return int(handler(args))
+            except (OSError, sqlite3.Error):
+                print("error: checkpoint filesystem operation failed", file=sys.stderr)
+                return 1
         if args.command == "telemetry":
             try:
                 return int(handler(args))

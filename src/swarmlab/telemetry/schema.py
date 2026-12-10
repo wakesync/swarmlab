@@ -14,8 +14,10 @@ This module is pure: no subprocesses, no network I/O, no filesystem access.
 
 from __future__ import annotations
 
+import hashlib
+import re
 from enum import StrEnum
-from typing import Any, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -54,6 +56,7 @@ def check_attestation(runtime: SourceRuntime, note: str | None) -> None:
 
 
 SCHEMA_VERSION = 1
+PRIVATE_JOURNAL_NODE = "swarmlab.private-round-journal.v1"
 # Run identifiers become object-store path segments, so they are restricted to a
 # conservative path-safe alphabet with no separators or dot-only names.
 RUN_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
@@ -113,6 +116,85 @@ def compute_manifest_sha256(manifest_fields: dict[str, Any]) -> str:
     return canonical_sha256(preimage)
 
 
+type Digest = Annotated[str, Field(strict=True, pattern=_SHA256_PATTERN)]
+type Identifier = Annotated[str, Field(strict=True, pattern=RUN_ID_PATTERN)]
+type Counter = Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+type ReproducibilityTier = Literal[
+    "execution_exact", "strict_inference", "execution_exact_mixed_sku"
+]
+
+
+def _index(value: int) -> int:
+    if type(value) is not int or not 0 <= value <= 2**64 - 1:
+        raise ValueError("expected an unsigned 64-bit integer")
+    return value
+
+
+def turn_seed(run_seed: int, agent_id: str, round_idx: int, turn_idx: int = 0) -> int:
+    if not re.fullmatch(RUN_ID_PATTERN, agent_id):
+        raise ValueError("invalid agent identifier")
+    frame = f"{_index(run_seed)}:{agent_id}:{_index(round_idx)}:{_index(turn_idx)}"
+    return int.from_bytes(hashlib.sha256(frame.encode()).digest()[:8], "little")
+
+
+def turn_key(
+    run_id: str, agent_id: str, round_idx: int, turn_idx: int, prompt_sha256: str, seed: int
+) -> str:
+    """Length-unambiguous canonical JSON framing of the six identity fields."""
+    if not all(re.fullmatch(RUN_ID_PATTERN, name) for name in (run_id, agent_id)):
+        raise ValueError("invalid turn identity")
+    if not re.fullmatch(_SHA256_PATTERN, prompt_sha256):
+        raise ValueError("invalid prompt digest")
+    return canonical_sha256(
+        (run_id, agent_id, _index(round_idx), _index(turn_idx), prompt_sha256, _index(seed))
+    )
+
+
+class RoundCheckpoint(BaseModel):
+    model_config = _FROZEN
+    phase: Literal["round_checkpoint"] = "round_checkpoint"
+    round_idx: Counter
+    board_seq_watermark: Counter
+    frontier_sha256: Digest
+    agent_workspaces: dict[Identifier, Digest]
+    spent_micro: Counter
+    preemption_count: Counter
+
+
+class PausedPreemption(BaseModel):
+    model_config = _FROZEN
+    phase: Literal["paused_preemption"] = "paused_preemption"
+    round_idx: Counter
+    pending_agents: tuple[Identifier, ...]
+    lost_backend_id: Identifier
+    reason: str = Field(min_length=1, max_length=256)
+
+
+class ResumedCheckpoint(BaseModel):
+    model_config = _FROZEN
+    phase: Literal["resumed_checkpoint"] = "resumed_checkpoint"
+    from_round_idx: Counter
+    resumed_from_manifest_sha256: Digest
+    replacement_backend_id: Identifier
+    gpu_sku: Identifier
+
+
+class SkuTransition(BaseModel):
+    model_config = _FROZEN
+    phase: Literal["sku_transition"] = "sku_transition"
+    from_sku: Identifier
+    to_sku: Identifier
+    reproducibility_tier: Literal["execution_exact_mixed_sku"] = "execution_exact_mixed_sku"
+
+
+_LIFECYCLE: dict[str, type[BaseModel]] = {
+    "round_checkpoint": RoundCheckpoint,
+    "paused_preemption": PausedPreemption,
+    "resumed_checkpoint": ResumedCheckpoint,
+    "sku_transition": SkuTransition,
+}
+
+
 class SwarmEvent(BaseModel):
     """One telemetry event in a run's append-only stream (schema v1).
 
@@ -138,6 +220,9 @@ class SwarmEvent(BaseModel):
 
     @model_validator(mode="after")
     def _check_digest(self) -> Self:
+        phase = self.payload.get("phase")
+        if self.kind is EventKind.RUN_LIFECYCLE and isinstance(phase, str) and phase in _LIFECYCLE:
+            _LIFECYCLE[phase].model_validate(self.payload)
         expected = compute_event_sha256(self.model_dump(mode="json"))
         if self.event_sha256 != expected:
             raise ValueError("event_sha256 does not match the canonical event digest")

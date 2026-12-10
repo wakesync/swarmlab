@@ -28,7 +28,13 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, cast
 
-from swarmlab.telemetry.schema import DetailLevel, EventKind, SwarmEvent, build_event
+from swarmlab.telemetry.schema import (
+    PRIVATE_JOURNAL_NODE,
+    DetailLevel,
+    EventKind,
+    SwarmEvent,
+    build_event,
+)
 
 __all__ = [
     "MIN_EXTRA_SECRET_LENGTH",
@@ -393,6 +399,8 @@ def project_event_for_export(
     Raises :class:`TelemetryScrubError` if identity fields carry sensitive
     content or the payload cannot be scrubbed.
     """
+    if event.node_id == PRIVATE_JOURNAL_NODE:
+        raise TelemetryScrubError("private checkpoint events cannot be published")
     level = DetailLevel(detail_level)
     secrets = _normalize_extra_secrets(extra_secrets)
     _check_identity(event, secrets)

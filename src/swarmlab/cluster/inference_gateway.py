@@ -33,6 +33,7 @@ from .board import (
     BoardValidationError,
 )
 from .config import InferenceBackendStats, InferenceGatewayConfig
+from .turn_router import CacheKey, Lease, Reply, RoutingError, TurnRouter
 
 _SLOT_SUFFIX_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _HOP_BY_HOP_HEADERS = frozenset(
@@ -693,6 +694,75 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "incomplete_request_body"})
             return
 
+        keys = [
+            v
+            for name in ("X-SwarmLab-Turn-Key", "Idempotency-Key")
+            for v in (self.headers.get_all(name) or [])
+        ]
+        key: CacheKey | None = None
+        if keys:
+            if (
+                method != "POST"
+                or self.path != "/v1/chat/completions"
+                or len(keys) != 1
+                or any(len(self.headers.get_all(h) or []) > 1 for h in _ALLOWED_OUTBOUND_HEADERS)
+                or not re.fullmatch(r"[0-9a-f]{64}", keys[0])
+            ):
+                self._send_json(400, {"error": "invalid_turn_key"})
+                return
+            try:
+                request = json.loads(body)
+                if (
+                    type(request) is not dict
+                    or cast("dict[str, object]", request).get("stream", False) is not False
+                ):
+                    raise ValueError("streaming not replayable")
+            except (ValueError, RecursionError):
+                self._send_json(400, {"error": "invalid_keyed_request"})
+                return
+            key = (
+                slot_id,
+                hashlib.sha256(auth_header.split(None, 1)[1].strip().encode()).hexdigest(),
+                keys[0],
+            )
+        options = sorted(
+            (k.lower(), v)
+            for k, v in self.headers.items()
+            if k.lower() in _ALLOWED_OUTBOUND_HEADERS - {"x-request-id", "user-agent"}
+        )
+        fingerprint = hashlib.sha256(json.dumps(options).encode() + b"\0" + body).hexdigest()
+        try:
+            with gateway.router.claim(key, fingerprint) as hit:
+                reply = hit
+                if reply is None:
+                    lease = gateway.router.lease()
+                    reply = self._forward(
+                        gateway,
+                        method,
+                        start,
+                        slot_id,
+                        attempt_label,
+                        session_key,
+                        body,
+                        key,
+                        lease,
+                    )
+            self._send_proxy_reply(gateway, reply)
+        except RoutingError as exc:
+            self._send_json(exc.status, {"error": str(exc)})
+
+    def _forward(
+        self,
+        gateway: InferenceGatewayServer,
+        method: str,
+        start: float,
+        slot_id: str,
+        attempt_label: str,
+        session_key: str,
+        body: bytes,
+        key: CacheKey | None,
+        lease: Lease,
+    ) -> Reply:
         requested_deadline = self._parse_float_header("X-SwarmLab-Deadline-Seconds")
         requested_budget = self._parse_int_header("X-SwarmLab-Token-Budget")
 
@@ -718,8 +788,8 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
                 total_tokens=0,
                 error=budget_error,
             )
-            self._send_json(status_code, {"error": budget_error})
-            return
+            body = json.dumps({"error": budget_error}).encode()
+            return status_code, {"Content-Type": "application/json"}, body, budget_error
 
         settled = False
         try:
@@ -730,6 +800,7 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
                 body=body,
                 session_key=session_key,
                 timeout_seconds=remaining_seconds,
+                lease=lease,
             )
 
             prompt_toks, completion_toks, total_toks, has_usage = _extract_token_usage(resp_body)
@@ -748,6 +819,14 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
                 epoch=budget_epoch,
             )
             settled = True
+            try:
+                status, resp_headers, resp_body, error_label = gateway.router.finish(
+                    lease, key, (status, resp_headers, resp_body, error_label)
+                )
+            except RoutingError as exc:
+                status, error_label = exc.status, str(exc)
+                resp_headers = {"Content-Type": "application/json"}
+                resp_body = json.dumps({"error": error_label}).encode()
         finally:
             if not settled:
                 gateway.settle_slot_budget(
@@ -772,6 +851,10 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
             error=error_label,
         )
 
+        return status, resp_headers, resp_body, error_label
+
+    def _send_proxy_reply(self, gateway: InferenceGatewayServer, reply: Reply) -> None:
+        status, resp_headers, resp_body, _ = reply
         try:
             self.send_response(status)
             for header_name, header_val in resp_headers.items():
@@ -818,9 +901,13 @@ class InferenceGatewayServer:
         telemetry_sink: Callable[[GatewayTelemetryEvent], None] | None = None,
         backend_name: str = "inference-gateway",
         board_store: BoardStore | None = None,
+        allowlisted_backend_origins: frozenset[str] = frozenset(),
     ) -> None:
         self.config = config
         self.board_store = board_store
+        self.router = TurnRouter(
+            config.upstream_base_url, allowlisted_backend_origins, config.max_tracked_slots
+        )
         self._upstream_key = _resolve_upstream_key(config, upstream_api_key)
         self._upstream_key_urlencoded = urllib.parse.quote(self._upstream_key, safe="")
         self._telemetry_sink = telemetry_sink
@@ -853,6 +940,19 @@ class InferenceGatewayServer:
 
         self._httpd: _GatewayThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+
+    def add_backend(self, backend_id: str, origin: str) -> None:
+        self.router.add_backend(backend_id, origin)
+
+    def mark_ready(self, backend_id: str) -> None:
+        """Host attests the replacement has passed its readiness checks."""
+        self.router.transition(backend_id, True)
+
+    def mark_preempting(self, backend_id: str) -> None:
+        self.router.transition(backend_id, False)
+
+    def drain_backend(self, backend_id: str) -> None:
+        self.router.transition(backend_id, False)
 
     def __repr__(self) -> str:
         return (
@@ -1096,10 +1196,13 @@ class InferenceGatewayServer:
         body: bytes,
         session_key: str,
         timeout_seconds: float,
+        lease: Lease | None = None,
     ) -> tuple[int, dict[str, str], bytes, str | None]:
         """Forward a sanitized guest request to the real upstream inference endpoint."""
         clean_path = path if path.startswith("/") else f"/{path}"
-        target_url = f"{self.config.upstream_base_url}{clean_path}"
+        lease = lease or self.router.lease()
+        self.router.check_lease(lease)
+        target_url = f"{lease.origin}{clean_path}"
 
         outbound_headers: dict[str, str] = {}
         for key, value in request_headers.items():
@@ -1149,6 +1252,11 @@ class InferenceGatewayServer:
                     max_bytes=self.config.max_response_body_bytes,
                     hard_deadline=hard_deadline,
                 )
+                lengths = resp.headers.get_all("Content-Length")
+                if lengths and (
+                    lengths != [str(len(raw_body))] or resp.headers.get("Transfer-Encoding")
+                ):
+                    raise http.client.IncompleteRead(raw_body)
                 resp_body = self.scrub_bytes(raw_body)
                 resp_headers = {k: v for k, v in resp.headers.items()}
                 return int(resp.status), resp_headers, resp_body, None
