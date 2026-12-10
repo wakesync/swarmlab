@@ -13,6 +13,12 @@ Offline vs. custom-hook vs. live coordinator separation:
   :meth:`AvailabilityProber.from_recorded_samples` validates recorded
   :class:`ProbeResult` data up front and serves samples via pure data lookup
   without executing any probe callable (``probe_source_mode="offline_recorded_fixture"``).
+  The fixture must be inert: an exact built-in ``tuple`` or ``list`` of exact
+  :class:`ProbeResult` instances holding built-in primitive field values,
+  alongside an exact :class:`CyberRangeTopology`. Other ``Sequence``
+  implementations, container subclasses, and model subclasses are rejected
+  before anything is iterated or dispatched to, and field storage is read
+  directly rather than through ``model_dump()``.
 - :meth:`AvailabilityProber.for_custom_probe` is a separate, explicitly invoked
   trusted-test / custom-probe hook surface (``probe_source_mode="custom_probe_hook"``).
   A custom ``probe_fn`` is an unsandboxed in-process Python callable and NEVER
@@ -48,16 +54,18 @@ import math
 import re
 import socket
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from decimal import Decimal
 from fractions import Fraction
-from typing import Literal, cast
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from swarmlab.adapters.cyber_range.topology import (
     CyberRangeTopology,
     TargetServiceSpec,
+    extract_inert_model_fields,
+    materialize_inert_sequence,
     revalidate_target_spec,
     revalidate_topology,
 )
@@ -236,13 +244,52 @@ def _elapsed_ms(start: float, completed_at: float) -> float:
     return round(max(0.0, (completed_at - start) * 1000.0), 3)
 
 
+_PROBE_STR_FIELDS: tuple[str, ...] = ("target_id", "target_ip")
+_PROBE_INT_FIELDS: tuple[str, ...] = ("port", "round_index", "ts_ms")
+
+
 def _revalidate_probe_result(result: object) -> ProbeResult:
-    if not isinstance(result, ProbeResult):
-        raise ProberScopeError("probe_fn must return a ProbeResult instance")
+    """Revalidate an exact :class:`ProbeResult` from inert built-in field values.
+
+    Requires an exact :class:`ProbeResult` (subclasses are rejected before any
+    attribute dispatch) whose stored field values are built-in ``str`` /
+    ``int`` / ``bool`` / ``float`` / ``None`` (primitive subclasses are
+    rejected). Field storage is read directly rather than through
+    ``model_dump()``, so no caller-defined serializer, property, or attribute
+    hook runs and malformed values cannot surface in serializer warnings.
+    """
+    raw = extract_inert_model_fields(result, ProbeResult)
+    if raw is None:
+        raise ProberScopeError(
+            "probe result must be an exact ProbeResult instance with declared fields only"
+        )
+    for name in _PROBE_STR_FIELDS:
+        if name in raw and type(raw[name]) is not str:
+            raise ProberScopeError(f"ProbeResult.{name} must be a built-in str")
+    for name in _PROBE_INT_FIELDS:
+        if name in raw and type(raw[name]) is not int:
+            raise ProberScopeError(f"ProbeResult.{name} must be a built-in int")
+    if "healthy" in raw and type(raw["healthy"]) is not bool:
+        raise ProberScopeError("ProbeResult.healthy must be a built-in bool")
+    status_code = raw.get("status_code")
+    if status_code is not None and type(status_code) is not int:
+        raise ProberScopeError("ProbeResult.status_code must be a built-in int or None")
+    error = raw.get("error")
+    if error is not None and type(error) is not str:
+        raise ProberScopeError("ProbeResult.error must be a built-in str or None")
+    if "latency_ms" in raw:
+        latency = raw["latency_ms"]
+        if type(latency) is int:
+            try:
+                raw["latency_ms"] = float(latency)
+            except OverflowError:
+                raise ProberScopeError("ProbeResult.latency_ms must be finite") from None
+        elif type(latency) is not float:
+            raise ProberScopeError("ProbeResult.latency_ms must be a built-in int or float")
     try:
-        return ProbeResult.model_validate(result.model_dump(mode="python"))
-    except (ValidationError, AttributeError, TypeError, ValueError) as exc:
-        raise ProberScopeError(f"probe_fn returned invalid ProbeResult: {exc}") from exc
+        return ProbeResult.model_validate(raw)
+    except (ValidationError, AttributeError, TypeError, ValueError, OverflowError) as exc:
+        raise ProberScopeError(f"invalid ProbeResult: {exc}") from exc
 
 
 def _default_range_probe(
@@ -484,17 +531,27 @@ def _index_recorded_samples(
     topology: CyberRangeTopology,
     samples: object,
 ) -> dict[tuple[int, str], ProbeResult]:
-    """Validate and index recorded probe samples without executing any callables."""
-    if isinstance(samples, (str, bytes, bytearray)) or not isinstance(samples, Sequence):
-        raise ProberScopeError("recorded probe samples must be a sequence of ProbeResult instances")
-    raw_seq = cast(Sequence[object], samples)
+    """Validate and index inert recorded probe samples without executing caller code.
+
+    Requires an exact built-in ``tuple`` or ``list`` of exact
+    :class:`ProbeResult` instances holding built-in primitive field values.
+    Other ``Sequence`` implementations, ``tuple`` / ``list`` subclasses, and
+    :class:`ProbeResult` subclasses are rejected before anything is dispatched
+    to them. The container is copied once up front, and the returned index is
+    built only from the revalidated copies.
+    """
+    materialized = materialize_inert_sequence(samples)
+    if materialized is None:
+        raise ProberScopeError(
+            "recorded probe samples must be a built-in tuple or list of ProbeResult instances"
+        )
     validated_topology = revalidate_topology(topology)
     non_canary_by_id = {
         target.target_id: target for target in validated_topology.non_canary_targets()
     }
     indexed: dict[tuple[int, str], ProbeResult] = {}
 
-    for raw_sample in raw_seq:
+    for raw_sample in materialized:
         sample = _revalidate_probe_result(raw_sample)
         declared = non_canary_by_id.get(sample.target_id)
         if declared is None:
@@ -520,7 +577,7 @@ def _index_recorded_samples(
 
 def build_recorded_probe_fn(
     topology: CyberRangeTopology,
-    samples: Sequence[ProbeResult],
+    samples: tuple[ProbeResult, ...] | list[ProbeResult],
 ) -> ProbeFn:
     """Build a :data:`ProbeFn` backed exclusively by validated recorded samples.
 
@@ -572,7 +629,7 @@ class AvailabilityProber:
         self,
         topology: CyberRangeTopology,
         *,
-        recorded_samples: Sequence[ProbeResult] | None = None,
+        recorded_samples: tuple[ProbeResult, ...] | list[ProbeResult] | None = None,
         sla_threshold: float = DEFAULT_SLA_THRESHOLD,
         timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
     ) -> None:
@@ -622,12 +679,17 @@ class AvailabilityProber:
     def from_recorded_samples(
         cls,
         topology: CyberRangeTopology,
-        samples: Sequence[ProbeResult],
+        samples: tuple[ProbeResult, ...] | list[ProbeResult],
         *,
         sla_threshold: float = DEFAULT_SLA_THRESHOLD,
         timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
     ) -> AvailabilityProber:
-        """Construct a strictly data-only offline prober from recorded probe samples."""
+        """Construct a strictly data-only offline prober from inert recorded samples.
+
+        ``samples`` must be an exact built-in ``tuple`` or ``list`` of exact
+        :class:`ProbeResult` instances holding built-in primitive field values;
+        anything else is rejected without being iterated or dispatched to.
+        """
         return cls(
             topology,
             recorded_samples=samples,
@@ -709,6 +771,17 @@ class AvailabilityProber:
     def results(self) -> tuple[ProbeResult, ...]:
         """Return all recorded probe results."""
         return tuple(self._results)
+
+    @property
+    def recorded_samples_snapshot(self) -> tuple[ProbeResult, ...]:
+        """Return the validated recorded samples this prober scores from.
+
+        These are the revalidated copies indexed at construction, not the
+        caller's original objects. Empty for custom-hook and live probers.
+        """
+        if self._recorded_samples is None:
+            return ()
+        return tuple(self._recorded_samples.values())
 
     def assert_ip_in_scope(self, ip_str: str) -> None:
         """Fail closed if ``ip_str`` is outside ``10.88.<slot>.0/24`` host space."""
@@ -805,7 +878,7 @@ class AvailabilityProber:
         round_index: int,
         ts_ms: int,
         *,
-        targets: Sequence[TargetServiceSpec] | None = None,
+        targets: tuple[TargetServiceSpec, ...] | list[TargetServiceSpec] | None = None,
     ) -> tuple[ProbeResult, ...]:
         """Run one complete availability probe round over all non-canary targets."""
         validated_round = _assert_non_negative_int(round_index, "round_index")
@@ -815,7 +888,10 @@ class AvailabilityProber:
         if targets is None:
             selected = expected_targets
         else:
-            selected = tuple(targets)
+            materialized = materialize_inert_sequence(targets)
+            if materialized is None:
+                raise ProberScopeError("targets must be a built-in tuple or list")
+            selected = tuple(revalidate_target_spec(item) for item in materialized)
             if not selected:
                 raise ProberScopeError("probe round requires complete non-canary target coverage")
             seen_in_round: set[str] = set()

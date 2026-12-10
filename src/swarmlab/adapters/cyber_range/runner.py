@@ -13,7 +13,11 @@ boundary).
   ``execution_mode="offline_recorded_fixture"``) is STRICTLY DATA-ONLY and
   REQUIRES ``recorded_probe_samples``; it never accepts or executes a probe
   callable and fails closed BEFORE any callback or I/O if fixtures are missing
-  or invalid.
+  or invalid. The fixture must be inert data: an exact built-in ``tuple`` or
+  ``list`` of exact :class:`ProbeResult` instances holding built-in primitive
+  field values. Lazy or custom ``Sequence`` objects and model subclasses are
+  rejected before being iterated or dispatched to, and round coverage is
+  checked against the same revalidated records that are scored.
 - Trusted tests or custom harness callers that need a Python ``probe_fn`` hook
   MUST use the separate :func:`run_cyber_range_experiment_with_probe_hook`
   surface (``execution_mode="custom_probe_hook"``,
@@ -135,6 +139,8 @@ from swarmlab.adapters.cyber_range.topology import (
     CyberRangeTopology,
     CyberRangeTopologyError,
     TargetTier,
+    extract_inert_model_fields,
+    materialize_inert_sequence,
     revalidate_topology,
 )
 from swarmlab.contracts.hashing import canonical_json, canonical_sha256
@@ -944,10 +950,55 @@ def _check_config_metadata_against_secret(
         )
 
 
+def _non_inert_config_error(loc: str) -> CyberRangeIngressError:
+    return CyberRangeIngressError(
+        error_code="config_validation_failed",
+        summary="invalid experiment config",
+        details=(
+            SanitizedErrorDetail(
+                loc=(loc,),
+                code="invalid_model_instance",
+                message="expected an exact model instance holding declared fields only",
+            ),
+        ),
+    )
+
+
+def _experiment_config_raw(config: CyberRangeExperimentConfig) -> dict[str, object]:
+    """Copy raw config field storage for revalidation without calling ``model_dump()``.
+
+    Requires an exact :class:`CyberRangeExperimentConfig` whose ``cohorts`` are
+    exact :class:`CyberCohortConfig` instances in a built-in ``tuple`` or
+    ``list`` (subclasses are rejected with a sanitized error). Reading storage
+    directly means malformed runtime field values are never passed through a
+    Pydantic serializer, so they cannot surface in serializer warnings.
+    """
+    raw = extract_inert_model_fields(config, CyberRangeExperimentConfig)
+    if raw is None:
+        raise _non_inert_config_error("<root>")
+    if "topology" in raw:
+        raw["topology"] = revalidate_topology(raw["topology"])
+    if "cohorts" in raw:
+        cohort_items = materialize_inert_sequence(raw["cohorts"])
+        if cohort_items is None:
+            raise _non_inert_config_error("cohorts")
+        cohort_raws: list[dict[str, object]] = []
+        for item in cohort_items:
+            cohort_raw = extract_inert_model_fields(item, CyberCohortConfig)
+            if cohort_raw is None:
+                raise _non_inert_config_error("cohorts")
+            cohort_raws.append(cohort_raw)
+        raw["cohorts"] = tuple(cohort_raws)
+    return raw
+
+
 def parse_experiment_config(config: object) -> CyberRangeExperimentConfig:
     """Validate or revalidate a :class:`CyberRangeExperimentConfig` with sanitized errors.
 
     Never raises raw :class:`pydantic.ValidationError` or :class:`OverflowError`.
+    Model instances are revalidated from their raw field storage rather than
+    through ``model_dump()``, so malformed runtime field values are not echoed
+    in Pydantic serializer warnings.
     Raises outside the local ``except`` block with ``from None`` so locally
     caught validation errors are never attached to ``__cause__`` or
     ``__context__`` (note that Python may still attach an unrelated exception
@@ -958,10 +1009,9 @@ def parse_experiment_config(config: object) -> CyberRangeExperimentConfig:
 
     if isinstance(config, CyberRangeExperimentConfig):
         try:
-            validated_topology = revalidate_topology(config.topology)
-            raw = config.model_dump(mode="python")
-            raw["topology"] = validated_topology.model_dump(mode="python")
-            validated = CyberRangeExperimentConfig.model_validate(raw)
+            validated = CyberRangeExperimentConfig.model_validate(_experiment_config_raw(config))
+        except CyberRangeIngressError as exc:
+            sanitized_err = exc
         except ValidationError as exc:
             sanitized_err = CyberRangeIngressError(
                 error_code="config_validation_failed",
@@ -1172,18 +1222,22 @@ def _preflight_recorded_probe_samples(
     prober: AvailabilityProber | None = None
 
     try:
-        if isinstance(samples, (str, bytes, bytearray)) or not isinstance(samples, Sequence):
-            raise ProberScopeError("recorded_probe_samples must be a sequence")
-        raw_items = tuple(cast(Sequence[object], samples))
-        validated_samples: list[ProbeResult] = []
+        # Inert boundary: only an exact built-in tuple/list of exact ProbeResult
+        # instances is accepted, so nothing caller-defined is iterated or
+        # dispatched to on the offline_recorded_fixture path.
+        raw_items = materialize_inert_sequence(samples)
+        if raw_items is None:
+            raise ProberScopeError("recorded_probe_samples must be a built-in tuple or list")
+        exact_samples: list[ProbeResult] = []
         for item in raw_items:
-            if not isinstance(item, ProbeResult):
-                raise ProberScopeError("recorded_probe_samples must contain ProbeResult instances")
-            validated_samples.append(item)
-        sample_tuple = tuple(validated_samples)
+            if type(item) is not ProbeResult:
+                raise ProberScopeError(
+                    "recorded_probe_samples must contain exact ProbeResult instances"
+                )
+            exact_samples.append(item)
         prober = AvailabilityProber.from_recorded_samples(
             topology,
-            sample_tuple,
+            tuple(exact_samples),
             sla_threshold=sla_threshold,
         )
         non_canary_ids = {target.target_id for target in topology.non_canary_targets()}
@@ -1192,8 +1246,10 @@ def _preflight_recorded_probe_samples(
             for turn in range(max_turns)
             for target_id in non_canary_ids
         }
+        # Coverage is checked against the revalidated records the prober will
+        # score from, not against the caller's original objects.
         seen_keys: set[tuple[int, str]] = set()
-        for sample in sample_tuple:
+        for sample in prober.recorded_samples_snapshot:
             key = (sample.round_index, sample.target_id)
             expected_ts = expected_keys.get(key)
             if expected_ts is None:
@@ -1227,7 +1283,7 @@ def run_cyber_range_experiment(
     *,
     oracle_secret: bytes | str,
     turn_executor: TurnExecutor,
-    recorded_probe_samples: Sequence[ProbeResult] | None = None,
+    recorded_probe_samples: tuple[ProbeResult, ...] | list[ProbeResult] | None = None,
     start_ts_ms: int = 0,
     turn_interval_ms: int = 15_000,
 ) -> CyberRangeExperimentResult:
@@ -1239,7 +1295,13 @@ def run_cyber_range_experiment(
     must supply trusted offline/fixture callbacks.
 
     Blue Team availability scoring on this path is STRICTLY DATA-ONLY via
-    ``recorded_probe_samples`` (zero probe callable execution). Missing or
+    ``recorded_probe_samples`` (zero probe callable execution). The fixture
+    must be an exact built-in ``tuple`` or ``list`` of exact
+    :class:`ProbeResult` instances holding built-in primitive field values;
+    other ``Sequence`` implementations, container subclasses, and model
+    subclasses are rejected before anything is iterated or dispatched to.
+    Round coverage is checked against the same revalidated records that are
+    scored. Missing or
     invalid recorded fixtures fail closed before any callback runs. To run a
     trusted-test or custom Python ``probe_fn`` hook instead, use the separate
     :func:`run_cyber_range_experiment_with_probe_hook` API, which emits

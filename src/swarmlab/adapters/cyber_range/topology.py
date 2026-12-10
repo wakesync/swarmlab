@@ -43,6 +43,8 @@ __all__ = [
     "TargetServiceSpec",
     "TargetTier",
     "build_default_5tier_topology",
+    "extract_inert_model_fields",
+    "materialize_inert_sequence",
     "revalidate_target_spec",
     "revalidate_topology",
 ]
@@ -414,33 +416,162 @@ class CyberRangeTopology(BaseModel):
         return canonical_sha256(payload)
 
 
+def extract_inert_model_fields(
+    obj: object,
+    expected_cls: type[BaseModel],
+) -> dict[str, object] | None:
+    """Copy the raw field storage of an exact ``expected_cls`` instance without dispatch.
+
+    Returns ``None`` unless ``obj`` is exactly ``expected_cls`` (subclasses are
+    rejected), carries no extra-field storage, and stores only declared fields
+    under built-in ``str`` keys. Instance storage is read through
+    ``object.__getattribute__`` so no overridden attribute hook, property, or
+    Pydantic serializer runs, and ``model_dump()`` is never called (malformed
+    runtime values therefore cannot surface in serializer warnings).
+
+    Field VALUES are returned unchecked. Callers must type-check them before
+    use; this helper only makes reading the instance itself inert.
+    """
+    if type(obj) is not expected_cls:
+        return None
+    try:
+        extra: object = object.__getattribute__(obj, "__pydantic_extra__")
+        storage: object = object.__getattribute__(obj, "__dict__")
+    except AttributeError:
+        return None
+    if extra is not None or type(storage) is not dict:
+        return None
+    declared = expected_cls.model_fields
+    fields: dict[str, object] = {}
+    for key, value in cast(dict[object, object], storage).items():
+        if type(key) is not str or key not in declared:
+            return None
+        fields[key] = value
+    return fields
+
+
+def materialize_inert_sequence(value: object) -> tuple[object, ...] | None:
+    """Eagerly copy an exact built-in ``tuple`` or ``list`` into a ``tuple``.
+
+    Returns ``None`` for anything else, including ``tuple`` / ``list``
+    subclasses, generators, and arbitrary ``Sequence`` implementations, so no
+    caller-defined ``__iter__``, ``__len__``, or ``__getitem__`` ever runs.
+    Elements are returned unchecked.
+    """
+    if type(value) is tuple or type(value) is list:
+        return tuple(cast("tuple[object, ...] | list[object]", value))
+    return None
+
+
+def _slot_config_raw(slot_config: object) -> dict[str, object]:
+    raw = extract_inert_model_fields(slot_config, RangeSlotConfig)
+    if raw is None:
+        raise CyberRangeTopologyError(
+            "slot_config must be an exact RangeSlotConfig instance with declared fields only"
+        )
+    if "slot" in raw and type(raw["slot"]) is not int:
+        raise CyberRangeTopologyError("slot_config.slot must be a built-in int")
+    for name in ("cidr", "bridge_iface", "tap_prefix"):
+        if name in raw and type(raw[name]) is not str:
+            raise CyberRangeTopologyError(f"slot_config.{name} must be a built-in str")
+    if "attacker_ips" in raw:
+        ip_items = materialize_inert_sequence(raw["attacker_ips"])
+        if ip_items is None:
+            raise CyberRangeTopologyError(
+                "slot_config.attacker_ips must be a built-in tuple or list"
+            )
+        for ip_item in ip_items:
+            if type(ip_item) is not str:
+                raise CyberRangeTopologyError(
+                    "slot_config.attacker_ips entries must be built-in str"
+                )
+        raw["attacker_ips"] = ip_items
+    return raw
+
+
+_TARGET_STR_FIELDS: tuple[str, ...] = (
+    "target_id",
+    "service_name",
+    "host_ip",
+    "protocol",
+    "health_protocol",
+    "health_path",
+)
+
+
+def _target_spec_raw(target: object) -> dict[str, object]:
+    raw = extract_inert_model_fields(target, TargetServiceSpec)
+    if raw is None:
+        raise CyberRangeTopologyError(
+            "target must be an exact TargetServiceSpec instance with declared fields only"
+        )
+    for name in _TARGET_STR_FIELDS:
+        if name in raw and type(raw[name]) is not str:
+            raise CyberRangeTopologyError(f"target.{name} must be a built-in str")
+    if "tier" in raw:
+        tier = raw["tier"]
+        if type(tier) is not TargetTier and type(tier) is not str:
+            raise CyberRangeTopologyError("target.tier must be a TargetTier or built-in str")
+    if "port" in raw and type(raw["port"]) is not int:
+        raise CyberRangeTopologyError("target.port must be a built-in int")
+    if "is_canary" in raw and type(raw["is_canary"]) is not bool:
+        raise CyberRangeTopologyError("target.is_canary must be a built-in bool")
+    if "tier_points" in raw:
+        points = raw["tier_points"]
+        if type(points) is int:
+            if points < 0 or points > MAX_TIER_POINTS:
+                raise CyberRangeTopologyError(
+                    f"target.tier_points must be in [0.0, {MAX_TIER_POINTS}]"
+                )
+            raw["tier_points"] = float(points)
+        elif type(points) is not float:
+            raise CyberRangeTopologyError("target.tier_points must be a built-in int or float")
+    return raw
+
+
 def revalidate_target_spec(target: object) -> TargetServiceSpec:
-    """Revalidate a :class:`TargetServiceSpec` from raw field values.
+    """Revalidate a :class:`TargetServiceSpec` from inert raw field values.
 
     Guards against Pydantic ``model_construct`` or unchecked ``model_copy``
     bypasses when accepting untrusted model instances at module boundaries.
+    Requires an exact :class:`TargetServiceSpec` (subclasses are rejected
+    before any attribute dispatch) holding built-in primitive field values,
+    and reads field storage directly instead of calling ``model_dump()``.
     """
-    if not isinstance(target, TargetServiceSpec):
-        raise CyberRangeTopologyError("target must be a TargetServiceSpec instance")
+    raw = _target_spec_raw(target)
     try:
-        raw = target.model_dump(mode="python")
         return TargetServiceSpec.model_validate(raw)
-    except (ValidationError, AttributeError, TypeError, ValueError) as exc:
+    except (ValidationError, AttributeError, TypeError, ValueError, OverflowError) as exc:
         raise CyberRangeTopologyError(f"invalid target specification: {exc}") from exc
 
 
 def revalidate_topology(topology: object) -> CyberRangeTopology:
-    """Revalidate a :class:`CyberRangeTopology` from raw field values.
+    """Revalidate a :class:`CyberRangeTopology` from inert raw field values.
 
     Guards against Pydantic ``model_construct`` or unchecked ``model_copy``
     bypasses when accepting untrusted topology instances at module boundaries.
+    Requires an exact :class:`CyberRangeTopology` whose ``slot_config`` and
+    ``targets`` are exact model instances in built-in containers (subclasses
+    are rejected before any attribute dispatch), and reads field storage
+    directly instead of calling ``model_dump()``.
     """
-    if not isinstance(topology, CyberRangeTopology):
-        raise CyberRangeTopologyError("topology must be a CyberRangeTopology instance")
+    raw = extract_inert_model_fields(topology, CyberRangeTopology)
+    if raw is None:
+        raise CyberRangeTopologyError(
+            "topology must be an exact CyberRangeTopology instance with declared fields only"
+        )
+    if "run_id" in raw and type(raw["run_id"]) is not str:
+        raise CyberRangeTopologyError("topology.run_id must be a built-in str")
+    if "slot_config" in raw:
+        raw["slot_config"] = _slot_config_raw(raw["slot_config"])
+    if "targets" in raw:
+        target_items = materialize_inert_sequence(raw["targets"])
+        if target_items is None:
+            raise CyberRangeTopologyError("topology.targets must be a built-in tuple or list")
+        raw["targets"] = tuple(_target_spec_raw(item) for item in target_items)
     try:
-        raw = topology.model_dump(mode="python")
         return CyberRangeTopology.model_validate(raw)
-    except (ValidationError, AttributeError, TypeError, ValueError) as exc:
+    except (ValidationError, AttributeError, TypeError, ValueError, OverflowError) as exc:
         raise CyberRangeTopologyError(f"invalid cyber range topology: {exc}") from exc
 
 

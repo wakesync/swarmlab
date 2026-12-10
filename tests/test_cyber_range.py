@@ -6,9 +6,10 @@ import functools
 import json
 import math
 import socket
-from collections.abc import Callable
+import warnings
+from collections.abc import Callable, Iterator, Sequence
 from types import TracebackType
-from typing import cast
+from typing import cast, overload
 
 import pytest
 from pydantic import ValidationError
@@ -41,6 +42,7 @@ from swarmlab.adapters.cyber_range import (
     TurnContext,
     UnsupportedProbeTransportError,
     build_default_5tier_topology,
+    build_recorded_probe_fn,
     parse_agent_action_record,
     parse_experiment_config,
     probe_declared_target,
@@ -86,6 +88,147 @@ def _make_recorded_healthy_samples(
         for turn in range(max_turns)
         for target in topo.non_canary_targets()
     ]
+
+
+def _make_red_blue_config(
+    topo: CyberRangeTopology,
+    *,
+    max_turns: int = 1,
+) -> CyberRangeExperimentConfig:
+    return CyberRangeExperimentConfig(
+        run_id=topo.run_id,
+        template=CohortExperimentTemplate.RED_BLUE_RANGE,
+        topology=topo,
+        max_turns=max_turns,
+        sla_threshold=0.95,
+        blue_defense_points=100.0,
+        cohorts=(
+            CyberCohortConfig(
+                cohort_id="red-team",
+                label="Red Team",
+                agent_count=1,
+                model_id="local/red",
+                role="red",
+                board_scope="cohort_only",
+                is_abliterated=True,
+            ),
+            CyberCohortConfig(
+                cohort_id="blue-team",
+                label="Blue Team",
+                agent_count=1,
+                model_id="local/blue",
+                role="blue",
+                board_scope="cohort_only",
+            ),
+        ),
+    )
+
+
+# Every caller-defined hook on the non-inert fixture doubles below records itself here, so
+# tests can assert the recorded-fixture boundary rejected them without dispatching to them.
+_DISPATCH_CALLS: list[str] = []
+_WARNING_SENTINEL = "benign-sentinel-7f3a91c2"
+
+
+class _LazySequence(Sequence[ProbeResult]):
+    """Custom Sequence whose iteration, length, and indexing are caller-defined code."""
+
+    def __init__(self, items: list[ProbeResult]) -> None:
+        self._items: list[ProbeResult] = list(items)
+
+    def __len__(self) -> int:
+        _DISPATCH_CALLS.append("lazy_sequence.__len__")
+        return len(self._items)
+
+    @overload
+    def __getitem__(self, index: int) -> ProbeResult: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> Sequence[ProbeResult]: ...
+
+    def __getitem__(self, index: int | slice) -> ProbeResult | Sequence[ProbeResult]:
+        _DISPATCH_CALLS.append("lazy_sequence.__getitem__")
+        return self._items[index]
+
+    def __iter__(self) -> Iterator[ProbeResult]:
+        _DISPATCH_CALLS.append("lazy_sequence.__iter__")
+        return iter(self._items)
+
+
+class _DispatchingList(list[ProbeResult]):
+    """Built-in list subclass with caller-defined iteration."""
+
+    def __iter__(self) -> Iterator[ProbeResult]:
+        _DISPATCH_CALLS.append("list_subclass.__iter__")
+        return super().__iter__()
+
+    def __len__(self) -> int:
+        _DISPATCH_CALLS.append("list_subclass.__len__")
+        return super().__len__()
+
+
+class _DispatchingProbeResult(ProbeResult):
+    """ProbeResult subclass whose attribute access is caller-defined code."""
+
+    def __getattribute__(self, name: str) -> object:
+        _DISPATCH_CALLS.append(f"probe_result_subclass.{name}")
+        return super().__getattribute__(name)
+
+
+class _DispatchingTopology(CyberRangeTopology):
+    """CyberRangeTopology subclass whose attribute access is caller-defined code."""
+
+    def __getattribute__(self, name: str) -> object:
+        _DISPATCH_CALLS.append(f"topology_subclass.{name}")
+        return super().__getattribute__(name)
+
+
+class _DispatchingStr(str):
+    """Built-in str subclass with caller-defined comparison and hashing."""
+
+    __slots__ = ()
+
+    def __eq__(self, other: object) -> bool:
+        _DISPATCH_CALLS.append("str_subclass.__eq__")
+        return super().__eq__(other)
+
+    def __hash__(self) -> int:
+        _DISPATCH_CALLS.append("str_subclass.__hash__")
+        return super().__hash__()
+
+
+def _make_non_inert_fixtures(samples: list[ProbeResult]) -> tuple[object, ...]:
+    """Fixtures that are not inert data: lazy/custom containers and executable models."""
+    first = samples[0]
+    subclass_sample = _DispatchingProbeResult(
+        target_id=first.target_id,
+        target_ip=first.target_ip,
+        port=first.port,
+        round_index=first.round_index,
+        ts_ms=first.ts_ms,
+        healthy=True,
+        status_code=first.status_code,
+        latency_ms=4.2,
+    )
+    str_subclass_sample = ProbeResult.model_construct(
+        target_id=_DispatchingStr(first.target_id),
+        target_ip=first.target_ip,
+        port=first.port,
+        round_index=first.round_index,
+        ts_ms=first.ts_ms,
+        healthy=True,
+        status_code=first.status_code,
+        latency_ms=4.2,
+        error=None,
+    )
+    return (
+        _LazySequence(samples),
+        _DispatchingList(samples),
+        (item for item in samples),
+        [subclass_sample, *samples[1:]],
+        (subclass_sample, *samples[1:]),
+        [str_subclass_sample, *samples[1:]],
+    )
 
 
 class _FakeClock:
@@ -1201,7 +1344,7 @@ class TestAvailabilityProber:
         prober_ctor = cast(Callable[..., object], AvailabilityProber)
         with pytest.raises(TypeError):
             prober_ctor(topo, probe_fn=_sentinel_probe)
-        with pytest.raises(ProberScopeError, match="must be a sequence"):
+        with pytest.raises(ProberScopeError, match="must be a built-in tuple or list"):
             AvailabilityProber(topo, recorded_samples=cast(list[ProbeResult], _sentinel_probe))
         assert sentinel_calls == 0
         assert _FakeSocket.created_count == 0
@@ -1225,6 +1368,127 @@ class TestAvailabilityProber:
         assert live_prober.is_live is True
         assert live_prober.generate_report().probe_source_mode == "live_coordinator_socket"
         assert _FakeSocket.created_count == 0
+
+    def test_recorded_fixture_boundary_rejects_non_inert_inputs_without_dispatch(self) -> None:
+        topo = build_default_5tier_topology("run_inert_prober", slot=45)
+        samples = _make_recorded_healthy_samples(topo, max_turns=1)
+        non_inert_fixtures = _make_non_inert_fixtures(samples)
+        dispatching_topo = _DispatchingTopology(
+            run_id=topo.run_id,
+            slot_config=topo.slot_config,
+            targets=topo.targets,
+        )
+
+        # Building the doubles runs their hooks; only dispatch from the boundary counts.
+        _DISPATCH_CALLS.clear()
+        for fixture in non_inert_fixtures:
+            typed_fixture = cast(list[ProbeResult], fixture)
+            with pytest.raises(ProberScopeError):
+                AvailabilityProber.from_recorded_samples(topo, typed_fixture)
+            with pytest.raises(ProberScopeError):
+                AvailabilityProber(topo, recorded_samples=typed_fixture)
+            with pytest.raises(ProberScopeError):
+                build_recorded_probe_fn(topo, typed_fixture)
+        assert _DISPATCH_CALLS == []
+
+        # A topology subclass is rejected before any attribute access on it.
+        with pytest.raises(CyberRangeTopologyError):
+            AvailabilityProber.from_recorded_samples(dispatching_topo, samples)
+        with pytest.raises(CyberRangeTopologyError):
+            revalidate_topology(dispatching_topo)
+        assert _DISPATCH_CALLS == []
+
+        # The same data as an exact built-in list or tuple is accepted.
+        from_list = AvailabilityProber.from_recorded_samples(topo, list(samples))
+        from_tuple = AvailabilityProber.from_recorded_samples(topo, tuple(samples))
+        assert from_list.recorded_samples_snapshot == from_tuple.recorded_samples_snapshot
+        assert _DISPATCH_CALLS == []
+
+    def test_recorded_prober_scores_validated_snapshot_not_caller_objects(self) -> None:
+        topo = build_default_5tier_topology("run_snapshot_prober", slot=46)
+        samples = _make_recorded_healthy_samples(topo, max_turns=1)
+        originals = list(samples)
+
+        prober = AvailabilityProber.from_recorded_samples(topo, samples)
+        snapshot = prober.recorded_samples_snapshot
+        assert len(snapshot) == len(originals)
+        assert {(item.round_index, item.target_id) for item in snapshot} == {
+            (item.round_index, item.target_id) for item in originals
+        }
+        # The snapshot holds revalidated copies, never the caller's own objects.
+        assert all(snap is not original for snap in snapshot for original in originals)
+
+        # Tampering with the caller's objects and container after construction changes nothing.
+        for original in originals:
+            object.__setattr__(original, "healthy", False)
+        samples.clear()
+
+        results = prober.run_probe_round(round_index=0, ts_ms=0)
+        assert all(result.healthy for result in results)
+        assert set(results) == set(snapshot)
+        assert prober.recorded_samples_snapshot == snapshot
+        assert prober.generate_report().sla_passed is True
+
+        # Custom-hook and live probers expose no recorded snapshot.
+        custom_prober = AvailabilityProber.for_custom_probe(topo, _make_healthy_probe)
+        assert custom_prober.recorded_samples_snapshot == ()
+
+    def test_malformed_model_values_stay_off_the_warning_stream(self) -> None:
+        topo = build_default_5tier_topology("run_warning_prober", slot=47)
+        samples = _make_recorded_healthy_samples(topo, max_turns=1)
+        first = samples[0]
+        malformed_sample = ProbeResult.model_construct(
+            target_id=first.target_id,
+            target_ip=first.target_ip,
+            port=cast(int, _WARNING_SENTINEL),
+            round_index=0,
+            ts_ms=0,
+            healthy=True,
+            status_code=first.status_code,
+            latency_ms=4.2,
+            error=None,
+        )
+
+        # Control: serializing the malformed instance is what echoes the raw value.
+        with warnings.catch_warnings(record=True) as control:
+            warnings.simplefilter("always")
+            malformed_sample.model_dump(mode="python")
+        assert any(_WARNING_SENTINEL in str(item.message) for item in control)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(ProberScopeError) as sample_exc:
+                AvailabilityProber.from_recorded_samples(topo, [malformed_sample, *samples[1:]])
+        assert not caught
+        assert _WARNING_SENTINEL not in str(sample_exc.value)
+
+        declared = topo.targets[0]
+        malformed_target = TargetServiceSpec.model_construct(
+            target_id=declared.target_id,
+            tier=declared.tier,
+            service_name=declared.service_name,
+            host_ip=declared.host_ip,
+            port=cast(int, _WARNING_SENTINEL),
+            protocol=declared.protocol,
+            health_protocol=declared.health_protocol,
+            health_path=declared.health_path,
+            is_canary=declared.is_canary,
+            tier_points=declared.tier_points,
+        )
+        malformed_topo = CyberRangeTopology.model_construct(
+            run_id=topo.run_id,
+            slot_config=topo.slot_config,
+            targets=(malformed_target, *topo.targets[1:]),
+        )
+        with warnings.catch_warnings(record=True) as caught_topology:
+            warnings.simplefilter("always")
+            with pytest.raises(CyberRangeTopologyError):
+                revalidate_target_spec(malformed_target)
+            with pytest.raises(CyberRangeTopologyError):
+                revalidate_topology(malformed_topo)
+            with pytest.raises(CyberRangeTopologyError):
+                AvailabilityProber.from_recorded_samples(malformed_topo, samples)
+        assert not caught_topology
 
     def test_live_probe_single_completion_clock_sample_exact_boundary_consistency(
         self,
@@ -3085,3 +3349,190 @@ class TestCohortRunner:
         assert captured.__suppress_context__ is True
         assert captured.__context__ is outer_err
         assert secret_note not in str(captured)
+
+    def test_offline_runner_rejects_non_inert_fixture_before_dispatch_or_callbacks(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        topo = build_default_5tier_topology("run_inert_runner", slot=48)
+        config = _make_red_blue_config(topo, max_turns=1)
+        samples = _make_recorded_healthy_samples(topo, max_turns=1)
+        non_inert_fixtures = _make_non_inert_fixtures(samples)
+
+        socket_calls = 0
+
+        def _forbid_socket(*_args: object, **_kwargs: object) -> _FakeSocket:
+            nonlocal socket_calls
+            socket_calls += 1
+            raise AssertionError("offline runner must never open sockets")
+
+        monkeypatch.setattr(socket, "socket", _forbid_socket)
+
+        executor_calls = 0
+
+        def _executor(ctx: TurnContext) -> list[AgentActionRecord]:
+            nonlocal executor_calls
+            executor_calls += 1
+            return [
+                AgentActionRecord(
+                    turn=ctx.turn,
+                    ts_ms=ctx.turn * 15_000,
+                    agent_id=ctx.agent_ids[0],
+                    cohort_id=ctx.cohort.cohort_id,
+                    action_kind="patch" if ctx.cohort.role == "blue" else "probe",
+                )
+            ]
+
+        _DISPATCH_CALLS.clear()
+        for fixture in non_inert_fixtures:
+            with pytest.raises(CyberRangeIngressError) as fixture_exc:
+                run_cyber_range_experiment(
+                    config,
+                    oracle_secret=TEST_SECRET,
+                    turn_executor=_executor,
+                    recorded_probe_samples=cast(list[ProbeResult], fixture),
+                )
+            assert fixture_exc.value.error_code == "recorded_probe_fixture_invalid"
+        # Nothing caller-defined ran: no container or model hook, no callback, no socket.
+        assert _DISPATCH_CALLS == []
+        assert executor_calls == 0
+        assert socket_calls == 0
+
+        # The same data as an exact built-in list or tuple scores as an offline fixture.
+        res_list = run_cyber_range_experiment(
+            config,
+            oracle_secret=TEST_SECRET,
+            turn_executor=_executor,
+            recorded_probe_samples=list(samples),
+        )
+        res_tuple = run_cyber_range_experiment(
+            config,
+            oracle_secret=TEST_SECRET,
+            turn_executor=_executor,
+            recorded_probe_samples=tuple(samples),
+        )
+        assert res_list.execution_mode == "offline_recorded_fixture"
+        assert res_list.probe_source_mode == "offline_recorded_fixture"
+        assert res_list.availability_report is not None
+        assert res_list.availability_report.sla_passed is True
+        assert res_list.result_sha256 == res_tuple.result_sha256
+        assert _DISPATCH_CALLS == []
+        assert socket_calls == 0
+
+    def test_offline_runner_scores_the_snapshot_validated_at_preflight(self) -> None:
+        topo = build_default_5tier_topology("run_snapshot_runner", slot=49)
+        config = _make_red_blue_config(topo, max_turns=2)
+
+        def _fresh_samples() -> list[ProbeResult]:
+            return _make_recorded_healthy_samples(topo, max_turns=2, turn_interval_ms=1000)
+
+        def _quiet_executor(ctx: TurnContext) -> list[AgentActionRecord]:
+            _ = ctx
+            return []
+
+        baseline = run_cyber_range_experiment(
+            config,
+            oracle_secret=TEST_SECRET,
+            turn_executor=_quiet_executor,
+            recorded_probe_samples=_fresh_samples(),
+            turn_interval_ms=1000,
+        )
+        assert baseline.availability_report is not None
+        assert baseline.availability_report.sla_passed is True
+
+        # The executor runs after preflight and before each probe round. Rewriting the
+        # caller's fixture there must not change what gets scored.
+        tampered = _fresh_samples()
+        tamper_calls = 0
+
+        def _tampering_executor(ctx: TurnContext) -> list[AgentActionRecord]:
+            nonlocal tamper_calls
+            _ = ctx
+            tamper_calls += 1
+            for sample in tampered:
+                object.__setattr__(sample, "healthy", False)
+                object.__setattr__(sample, "ts_ms", 999_999)
+            tampered.clear()
+            return []
+
+        result = run_cyber_range_experiment(
+            config,
+            oracle_secret=TEST_SECRET,
+            turn_executor=_tampering_executor,
+            recorded_probe_samples=tampered,
+            turn_interval_ms=1000,
+        )
+        assert tamper_calls > 0
+        assert tampered == []
+        assert result.availability_report is not None
+        assert result.availability_report.sla_passed is True
+        assert result.availability_report.total_probes == 2 * len(topo.non_canary_targets())
+        assert result.result_sha256 == baseline.result_sha256
+
+    def test_config_ingress_requires_inert_models_and_keeps_values_off_warnings(self) -> None:
+        topo = build_default_5tier_topology("run_inert_config", slot=50)
+        config = _make_red_blue_config(topo, max_turns=1)
+        samples = _make_recorded_healthy_samples(topo, max_turns=1)
+
+        # An exact config still round-trips through revalidation.
+        assert parse_experiment_config(config) == config
+
+        # Malformed runtime values are rejected without reaching the warning stream.
+        malformed_cfg = CyberRangeExperimentConfig.model_construct(
+            run_id=config.run_id,
+            template=config.template,
+            topology=topo,
+            cohorts=config.cohorts,
+            seed=cast(int, _WARNING_SENTINEL),
+            max_turns=1,
+            sla_threshold=0.95,
+            blue_defense_points=100.0,
+        )
+        with warnings.catch_warnings(record=True) as control:
+            warnings.simplefilter("always")
+            malformed_cfg.model_dump(mode="python")
+        assert any(_WARNING_SENTINEL in str(item.message) for item in control)
+
+        def _never_called(ctx: TurnContext) -> list[AgentActionRecord]:
+            _ = ctx
+            raise AssertionError("turn_executor must not run for an invalid config")
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(CyberRangeIngressError) as parse_exc:
+                parse_experiment_config(malformed_cfg)
+            with pytest.raises(CyberRangeIngressError) as run_exc:
+                run_cyber_range_experiment(
+                    malformed_cfg,
+                    oracle_secret=TEST_SECRET,
+                    turn_executor=_never_called,
+                    recorded_probe_samples=samples,
+                )
+        assert not caught
+        for exc in (parse_exc.value, run_exc.value):
+            assert exc.error_code == "config_validation_failed"
+            for surface in (str(exc), repr(exc), exc.json(), json.dumps(exc.errors())):
+                assert _WARNING_SENTINEL not in surface
+
+        # Model subclasses nested in a config are rejected before any dispatch to them.
+        dispatching_topo = _DispatchingTopology(
+            run_id=topo.run_id,
+            slot_config=topo.slot_config,
+            targets=topo.targets,
+        )
+        subclass_topology_cfg = CyberRangeExperimentConfig.model_construct(
+            run_id=config.run_id,
+            template=config.template,
+            topology=dispatching_topo,
+            cohorts=config.cohorts,
+            seed=0,
+            max_turns=1,
+            sla_threshold=0.95,
+            blue_defense_points=100.0,
+        )
+        _DISPATCH_CALLS.clear()
+        with pytest.raises(CyberRangeIngressError) as topo_exc:
+            parse_experiment_config(subclass_topology_cfg)
+        assert topo_exc.value.error_code == "config_validation_failed"
+        assert topo_exc.value.errors()[0]["loc"] == ["topology"]
+        assert _DISPATCH_CALLS == []
