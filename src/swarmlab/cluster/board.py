@@ -1,0 +1,763 @@
+"""Run-scoped SQLite WAL signed agent message board and slot registry."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import hmac
+import json
+import math
+import re
+import secrets
+import sqlite3
+import threading
+import time
+from collections.abc import Callable, Generator, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import cast
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from swarmlab.contracts.cohort import BoardScope, CohortRole
+
+from .ed25519 import Ed25519KeyPair, generate_keypair, verify
+
+_BOARD_POST_DOMAIN = "swarmlab:board-post:v1"
+_CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_TAG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
+MAX_BOARD_READ_LIMIT = 100
+DEFAULT_MAX_BODY_CHARS = 1200
+DEFAULT_MIN_POST_INTERVAL_SECONDS = 15.0
+DEFAULT_DUPLICATE_WINDOW_SECONDS = 300.0
+_MAX_TAGS_PER_POST = 16
+_MAX_SQLITE_INT = (1 << 63) - 1
+
+
+class BoardError(ValueError):
+    """Base error for signed message board operations."""
+
+
+class BoardAuthError(BoardError):
+    """Raised when a board slot token or spectator token is missing or invalid."""
+
+
+class BoardRateLimitError(BoardError):
+    """Raised when an agent posts faster than the configured rate limit."""
+
+
+class BoardValidationError(BoardError):
+    """Raised when a post body, channel, tag, or read bound is invalid."""
+
+
+class SlotIdentity(BaseModel):
+    """Server-bound agent identity associated with an ephemeral slot token."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    run_id: str = Field(min_length=1, max_length=64)
+    agent_id: str = Field(min_length=1, max_length=128)
+    vm_id: str = Field(min_length=1, max_length=128)
+    cohort_id: str = Field(min_length=1, max_length=64)
+    node_id: str = Field(min_length=1, max_length=128)
+    board_scope: BoardScope
+    role: CohortRole
+
+
+class BoardPost(BaseModel):
+    """Coordinator-signed message board entry."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    seq: int = Field(ge=1)
+    run_id: str = Field(min_length=1, max_length=64)
+    created_at: str = Field(min_length=1, max_length=64)
+    agent_id: str = Field(min_length=1, max_length=128)
+    vm_id: str = Field(min_length=1, max_length=128)
+    cohort_id: str = Field(min_length=1, max_length=64)
+    node_id: str = Field(min_length=1, max_length=128)
+    role: CohortRole
+    board_scope: BoardScope
+    channel: str = Field(min_length=1, max_length=64)
+    tags: tuple[str, ...] = ()
+    body: str = Field(min_length=1, max_length=DEFAULT_MAX_BODY_CHARS)
+    pinned: bool = False
+    sig_hex: str = Field(min_length=128, max_length=128)
+    pubkey_hex: str = Field(min_length=64, max_length=64)
+
+
+def _ensure_utf8_text(text: str, field_name: str) -> str:
+    try:
+        text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise BoardValidationError(f"{field_name} contains invalid UTF-8 characters") from exc
+    return text
+
+
+def _token_digest(raw_token: str) -> str:
+    return hashlib.sha256(_ensure_utf8_text(raw_token, "token").encode("utf-8")).hexdigest()
+
+
+def _normalize_body(body: str) -> str:
+    return " ".join(body.split()).lower()
+
+
+def _canonical_post_bytes(
+    *,
+    seq: int,
+    run_id: str,
+    created_at: str,
+    agent_id: str,
+    vm_id: str,
+    cohort_id: str,
+    node_id: str,
+    role: CohortRole,
+    board_scope: BoardScope,
+    channel: str,
+    tags: Sequence[str],
+    body: str,
+    pinned: bool,
+) -> bytes:
+    payload: dict[str, object] = {
+        "domain": _BOARD_POST_DOMAIN,
+        "seq": seq,
+        "run_id": run_id,
+        "created_at": created_at,
+        "agent_id": agent_id,
+        "vm_id": vm_id,
+        "cohort_id": cohort_id,
+        "node_id": node_id,
+        "role": role,
+        "board_scope": board_scope,
+        "channel": channel,
+        "tags": list(tags),
+        "body": body,
+        "pinned": pinned,
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
+        "utf-8"
+    )
+
+
+def verify_post(post: BoardPost, pubkey_hex: str) -> bool:
+    """Verify a single BoardPost Ed25519 signature against pubkey_hex fail-closed."""
+    try:
+        expected_pub = bytes.fromhex(pubkey_hex)
+        post_pub = bytes.fromhex(post.pubkey_hex)
+        sig = bytes.fromhex(post.sig_hex)
+    except ValueError:
+        return False
+    if len(expected_pub) != 32 or not hmac.compare_digest(post_pub, expected_pub):
+        return False
+    message = _canonical_post_bytes(
+        seq=post.seq,
+        run_id=post.run_id,
+        created_at=post.created_at,
+        agent_id=post.agent_id,
+        vm_id=post.vm_id,
+        cohort_id=post.cohort_id,
+        node_id=post.node_id,
+        role=post.role,
+        board_scope=post.board_scope,
+        channel=post.channel,
+        tags=post.tags,
+        body=post.body,
+        pinned=post.pinned,
+    )
+    return verify(expected_pub, message, sig)
+
+
+def verify_chain(posts: Sequence[BoardPost], pubkey_hex: str) -> bool:
+    """Verify strict monotonic sequence order, single run_id, and Ed25519 signatures."""
+    if not posts:
+        return True
+    prev_seq = 0
+    expected_run_id = posts[0].run_id
+    for post in posts:
+        if post.seq <= prev_seq:
+            return False
+        if post.run_id != expected_run_id:
+            return False
+        if not verify_post(post, pubkey_hex):
+            return False
+        prev_seq = post.seq
+    return True
+
+
+class BoardStore:
+    """Run-scoped SQLite WAL message board with server-bound slot auth and Ed25519 signing."""
+
+    def __init__(
+        self,
+        db_path: Path | str,
+        *,
+        run_id: str,
+        keypair: Ed25519KeyPair | None = None,
+        min_post_interval_seconds: float = DEFAULT_MIN_POST_INTERVAL_SECONDS,
+        max_body_chars: int = DEFAULT_MAX_BODY_CHARS,
+        duplicate_window_seconds: float = DEFAULT_DUPLICATE_WINDOW_SECONDS,
+        clock: Callable[[], float] | None = None,
+        utc_now: Callable[[], datetime] | None = None,
+        spectator_token: str | None = None,
+    ) -> None:
+        _ensure_utf8_text(run_id, "run_id")
+        if not run_id.strip() or len(run_id) > 64:
+            raise BoardValidationError("run_id must be 1..64 non-blank characters")
+        if not math.isfinite(min_post_interval_seconds) or min_post_interval_seconds < 0.0:
+            raise BoardValidationError("min_post_interval_seconds must be finite and >= 0")
+        if max_body_chars < 1 or max_body_chars > DEFAULT_MAX_BODY_CHARS:
+            raise BoardValidationError(f"max_body_chars must be in [1, {DEFAULT_MAX_BODY_CHARS}]")
+        if not math.isfinite(duplicate_window_seconds) or duplicate_window_seconds < 0.0:
+            raise BoardValidationError("duplicate_window_seconds must be finite and >= 0")
+
+        self.run_id = run_id
+        self._keypair = keypair if keypair is not None else generate_keypair()
+        self._min_post_interval_seconds = min_post_interval_seconds
+        self._max_body_chars = max_body_chars
+        self._duplicate_window_seconds = duplicate_window_seconds
+        self._clock = clock if clock is not None else time.time
+        self._utc_now = utc_now if utc_now is not None else (lambda: datetime.now(UTC))
+        self._spectator_digest: str | None = None
+        if spectator_token is not None:
+            cleaned = spectator_token.strip()
+            if not cleaned:
+                raise BoardValidationError("spectator_token cannot be blank")
+            self._spectator_digest = _token_digest(cleaned)
+
+        self._db_path = Path(db_path)
+        if str(db_path) != ":memory:":
+            self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(
+            str(db_path),
+            check_same_thread=False,
+            isolation_level=None,
+        )
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._init_schema_and_bind_key()
+
+    @property
+    def pubkey_hex(self) -> str:
+        return self._keypair.public_key_hex
+
+    @contextlib.contextmanager
+    def _write_tx(self) -> Generator[None]:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            self._conn.execute("COMMIT")
+
+    def _init_schema_and_bind_key(self) -> None:
+        with self._write_tx():
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS board_meta ("
+                "run_id TEXT PRIMARY KEY, pubkey_hex TEXT NOT NULL)"
+            )
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS slots ("
+                "token_sha256 TEXT PRIMARY KEY, run_id TEXT NOT NULL, agent_id TEXT NOT NULL, "
+                "vm_id TEXT NOT NULL, cohort_id TEXT NOT NULL, node_id TEXT NOT NULL, "
+                "board_scope TEXT NOT NULL, role TEXT NOT NULL, created_at TEXT NOT NULL, "
+                "revoked INTEGER NOT NULL DEFAULT 0)"
+            )
+            self._conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_slots_active_agent "
+                "ON slots(run_id, agent_id) WHERE revoked = 0"
+            )
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS posts ("
+                "seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, "
+                "created_at TEXT NOT NULL, event_ts REAL NOT NULL, agent_id TEXT NOT NULL, "
+                "vm_id TEXT NOT NULL, cohort_id TEXT NOT NULL, node_id TEXT NOT NULL, "
+                "role TEXT NOT NULL, board_scope TEXT NOT NULL, channel TEXT NOT NULL, "
+                "tags_json TEXT NOT NULL, body TEXT NOT NULL, body_norm_sha256 TEXT NOT NULL, "
+                "pinned INTEGER NOT NULL DEFAULT 0, sig_hex TEXT NOT NULL, pubkey_hex TEXT NOT NULL)"
+            )
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS post_tags ("
+                "seq INTEGER NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (seq, tag))"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_post_tags_tag_seq ON post_tags(tag, seq)"
+            )
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_posts_run_seq ON posts(run_id, seq)")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_posts_agent_time ON posts(run_id, agent_id, event_ts)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_posts_agent_dup "
+                "ON posts(run_id, agent_id, body_norm_sha256, event_ts)"
+            )
+            meta_row = self._conn.execute(
+                "SELECT pubkey_hex FROM board_meta WHERE run_id = ?",
+                (self.run_id,),
+            ).fetchone()
+            if meta_row is None:
+                self._conn.execute(
+                    "INSERT INTO board_meta (run_id, pubkey_hex) VALUES (?, ?)",
+                    (self.run_id, self._keypair.public_key_hex),
+                )
+            else:
+                stored_pub = str(meta_row["pubkey_hex"])
+                if not hmac.compare_digest(stored_pub, self._keypair.public_key_hex):
+                    raise BoardValidationError("board keypair does not match persisted run pubkey")
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def __enter__(self) -> BoardStore:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
+    def register_slot(
+        self,
+        *,
+        agent_id: str,
+        vm_id: str,
+        cohort_id: str,
+        node_id: str,
+        board_scope: BoardScope,
+        role: CohortRole,
+        slot_token: str | None = None,
+    ) -> str:
+        """Register an ephemeral VM slot token bound to a unique active agent_id in this run."""
+        try:
+            identity = SlotIdentity(
+                run_id=self.run_id,
+                agent_id=_ensure_utf8_text(agent_id, "agent_id"),
+                vm_id=_ensure_utf8_text(vm_id, "vm_id"),
+                cohort_id=_ensure_utf8_text(cohort_id, "cohort_id"),
+                node_id=_ensure_utf8_text(node_id, "node_id"),
+                board_scope=board_scope,
+                role=role,
+            )
+        except ValidationError as exc:
+            raise BoardValidationError(f"invalid slot identity: {exc}") from exc
+        if slot_token is None:
+            raw_token = f"swarmlab-board-{secrets.token_urlsafe(24)}"
+        else:
+            raw_token = slot_token.strip()
+            if not raw_token or raw_token != slot_token:
+                raise BoardValidationError("slot_token cannot be empty or have outer whitespace")
+        digest = _token_digest(raw_token)
+        if self._spectator_digest is not None and hmac.compare_digest(
+            digest, self._spectator_digest
+        ):
+            raise BoardValidationError("slot_token cannot match spectator_token")
+        now_iso = self._utc_now().astimezone(UTC).isoformat().replace("+00:00", "Z")
+        try:
+            with self._write_tx():
+                self._conn.execute(
+                    "INSERT INTO slots (token_sha256, run_id, agent_id, vm_id, cohort_id, "
+                    "node_id, board_scope, role, created_at, revoked) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                    (
+                        digest,
+                        identity.run_id,
+                        identity.agent_id,
+                        identity.vm_id,
+                        identity.cohort_id,
+                        identity.node_id,
+                        identity.board_scope,
+                        identity.role,
+                        now_iso,
+                    ),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise BoardValidationError(
+                "slot_token or active agent_id is already registered in this run"
+            ) from exc
+        return raw_token
+
+    def revoke_slot(self, slot_token: str) -> bool:
+        """Revoke an active slot token immediately so it can no longer post or read."""
+        if not slot_token or not slot_token.strip():
+            return False
+        digest = _token_digest(slot_token.strip())
+        with self._write_tx():
+            cur = self._conn.execute(
+                "UPDATE slots SET revoked = 1 WHERE token_sha256 = ? AND run_id = ? AND revoked = 0",
+                (digest, self.run_id),
+            )
+            return cur.rowcount > 0
+
+    def revoke_agent(self, agent_id: str) -> bool:
+        """Revoke all active slot tokens for an agent_id in this run."""
+        with self._write_tx():
+            cur = self._conn.execute(
+                "UPDATE slots SET revoked = 1 WHERE agent_id = ? AND run_id = ? AND revoked = 0",
+                (agent_id, self.run_id),
+            )
+            return cur.rowcount > 0
+
+    def resolve_slot(self, slot_token: str) -> SlotIdentity | None:
+        """Resolve an active ephemeral slot token to its server-bound SlotIdentity."""
+        if not slot_token or not slot_token.strip():
+            return None
+        try:
+            digest = _token_digest(slot_token.strip())
+        except BoardValidationError:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT run_id, agent_id, vm_id, cohort_id, node_id, board_scope, role "
+                "FROM slots WHERE token_sha256 = ? AND run_id = ? AND revoked = 0",
+                (digest, self.run_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return SlotIdentity(
+            run_id=str(row["run_id"]),
+            agent_id=str(row["agent_id"]),
+            vm_id=str(row["vm_id"]),
+            cohort_id=str(row["cohort_id"]),
+            node_id=str(row["node_id"]),
+            board_scope=cast(BoardScope, str(row["board_scope"])),
+            role=cast(CohortRole, str(row["role"])),
+        )
+
+    def _validate_channel_and_tags(
+        self, channel: str, tags: Sequence[str]
+    ) -> tuple[str, tuple[str, ...]]:
+        if not _CHANNEL_RE.fullmatch(channel):
+            raise BoardValidationError(f"invalid channel: {channel!r}")
+        if len(tags) > _MAX_TAGS_PER_POST:
+            raise BoardValidationError(f"at most {_MAX_TAGS_PER_POST} tags allowed per post")
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for tag in tags:
+            if not _TAG_RE.fullmatch(tag):
+                raise BoardValidationError(f"invalid tag: {tag!r}")
+            if tag not in seen:
+                seen.add(tag)
+                cleaned.append(tag)
+        return channel, tuple(cleaned)
+
+    def _validate_body(self, body: str) -> tuple[str, str]:
+        _ensure_utf8_text(body, "body")
+        if not body or not body.strip():
+            raise BoardValidationError("post body cannot be empty")
+        if len(body) > self._max_body_chars:
+            raise BoardValidationError(
+                f"post body length {len(body)} exceeds max_body_chars={self._max_body_chars}"
+            )
+        norm_digest = hashlib.sha256(_normalize_body(body).encode("utf-8")).hexdigest()
+        return body, norm_digest
+
+    def _insert_signed_post_in_tx(
+        self,
+        *,
+        agent_id: str,
+        vm_id: str,
+        cohort_id: str,
+        node_id: str,
+        role: CohortRole,
+        board_scope: BoardScope,
+        channel: str,
+        tags: tuple[str, ...],
+        body: str,
+        norm_digest: str,
+        pinned: bool,
+        event_ts: float,
+    ) -> BoardPost:
+        created_at = self._utc_now().astimezone(UTC).isoformat().replace("+00:00", "Z")
+        tags_json = json.dumps(list(tags), separators=(",", ":"), ensure_ascii=True)
+        cur = self._conn.execute(
+            "INSERT INTO posts (run_id, created_at, event_ts, agent_id, vm_id, "
+            "cohort_id, node_id, role, board_scope, channel, tags_json, body, "
+            "body_norm_sha256, pinned, sig_hex, pubkey_hex) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                self.run_id,
+                created_at,
+                event_ts,
+                agent_id,
+                vm_id,
+                cohort_id,
+                node_id,
+                role,
+                board_scope,
+                channel,
+                tags_json,
+                body,
+                norm_digest,
+                1 if pinned else 0,
+                "0" * 128,
+                self._keypair.public_key_hex,
+            ),
+        )
+        assert cur.lastrowid is not None
+        seq = int(cur.lastrowid)
+        for tag in tags:
+            self._conn.execute(
+                "INSERT INTO post_tags (seq, tag) VALUES (?, ?)",
+                (seq, tag),
+            )
+        payload_bytes = _canonical_post_bytes(
+            seq=seq,
+            run_id=self.run_id,
+            created_at=created_at,
+            agent_id=agent_id,
+            vm_id=vm_id,
+            cohort_id=cohort_id,
+            node_id=node_id,
+            role=role,
+            board_scope=board_scope,
+            channel=channel,
+            tags=tags,
+            body=body,
+            pinned=pinned,
+        )
+        sig_hex = self._keypair.sign(payload_bytes).hex()
+        try:
+            post = BoardPost(
+                seq=seq,
+                run_id=self.run_id,
+                created_at=created_at,
+                agent_id=agent_id,
+                vm_id=vm_id,
+                cohort_id=cohort_id,
+                node_id=node_id,
+                role=role,
+                board_scope=board_scope,
+                channel=channel,
+                tags=tags,
+                body=body,
+                pinned=pinned,
+                sig_hex=sig_hex,
+                pubkey_hex=self._keypair.public_key_hex,
+            )
+        except ValidationError as exc:
+            raise BoardValidationError(f"invalid board post fields: {exc}") from exc
+        self._conn.execute(
+            "UPDATE posts SET sig_hex = ? WHERE seq = ?",
+            (sig_hex, seq),
+        )
+        return post
+
+    def post_message(
+        self,
+        slot_token: str,
+        body: str,
+        *,
+        channel: str = "general",
+        tags: Sequence[str] = (),
+    ) -> BoardPost:
+        """Accept, rate-limit, deduplicate, persist, and Ed25519-sign an agent post."""
+        valid_channel, valid_tags = self._validate_channel_and_tags(channel, tags)
+        valid_body, norm_digest = self._validate_body(body)
+        now_ts = self._clock()
+
+        with self._write_tx():
+            identity = self.resolve_slot(slot_token)
+            if identity is None:
+                raise BoardAuthError("invalid or unknown slot_token")
+            if self._min_post_interval_seconds > 0.0:
+                last_row = self._conn.execute(
+                    "SELECT event_ts FROM posts "
+                    "WHERE run_id = ? AND agent_id = ? AND pinned = 0 "
+                    "ORDER BY seq DESC LIMIT 1",
+                    (self.run_id, identity.agent_id),
+                ).fetchone()
+                if last_row is not None:
+                    elapsed = now_ts - float(last_row["event_ts"])
+                    if elapsed < self._min_post_interval_seconds:
+                        raise BoardRateLimitError(
+                            f"rate limit exceeded for agent {identity.agent_id!r}"
+                        )
+            if self._duplicate_window_seconds > 0.0:
+                cutoff = now_ts - self._duplicate_window_seconds
+                dup_row = self._conn.execute(
+                    "SELECT seq FROM posts "
+                    "WHERE run_id = ? AND agent_id = ? AND pinned = 0 "
+                    "AND body_norm_sha256 = ? AND event_ts >= ? LIMIT 1",
+                    (self.run_id, identity.agent_id, norm_digest, cutoff),
+                ).fetchone()
+                if dup_row is not None:
+                    raise BoardValidationError("duplicate post suppressed within rolling window")
+            return self._insert_signed_post_in_tx(
+                agent_id=identity.agent_id,
+                vm_id=identity.vm_id,
+                cohort_id=identity.cohort_id,
+                node_id=identity.node_id,
+                role=identity.role,
+                board_scope=identity.board_scope,
+                channel=valid_channel,
+                tags=valid_tags,
+                body=valid_body,
+                norm_digest=norm_digest,
+                pinned=False,
+                event_ts=now_ts,
+            )
+
+    def post_milestone(
+        self,
+        body: str,
+        *,
+        channel: str = "milestones",
+        tags: Sequence[str] = ("oracle", "milestone"),
+        node_id: str = "coordinator",
+    ) -> BoardPost:
+        """Publish a coordinator-only pinned oracle milestone visible across all scopes."""
+        _ensure_utf8_text(node_id, "node_id")
+        if not node_id.strip() or len(node_id) > 128:
+            raise BoardValidationError("node_id must be 1..128 non-blank characters")
+        valid_channel, valid_tags = self._validate_channel_and_tags(channel, tags)
+        valid_body, norm_digest = self._validate_body(body)
+        now_ts = self._clock()
+        with self._write_tx():
+            return self._insert_signed_post_in_tx(
+                agent_id="coordinator",
+                vm_id="coordinator",
+                cohort_id="coordinator",
+                node_id=node_id,
+                role="investigator",
+                board_scope="shared",
+                channel=valid_channel,
+                tags=valid_tags,
+                body=valid_body,
+                norm_digest=norm_digest,
+                pinned=True,
+                event_ts=now_ts,
+            )
+
+    def _is_spectator(self, token: str | None) -> bool:
+        if token is None or self._spectator_digest is None:
+            return False
+        cleaned = token.strip()
+        if not cleaned:
+            return False
+        try:
+            return hmac.compare_digest(_token_digest(cleaned), self._spectator_digest)
+        except BoardValidationError:
+            return False
+
+    def read_posts(
+        self,
+        slot_token_or_spectator: str | None,
+        *,
+        channel: str | None = None,
+        tag: str | None = None,
+        since_seq: int = 0,
+        limit: int = 25,
+        include_pinned: bool = True,
+    ) -> tuple[BoardPost, ...]:
+        """Read bounded, scope-isolated signed posts for a registered slot or spectator."""
+        if since_seq < 0 or since_seq > _MAX_SQLITE_INT:
+            raise BoardValidationError(f"since_seq must be in [0, {_MAX_SQLITE_INT}]")
+        if limit < 1 or limit > MAX_BOARD_READ_LIMIT:
+            raise BoardValidationError(f"limit must be in [1, {MAX_BOARD_READ_LIMIT}]")
+        if channel is not None and not _CHANNEL_RE.fullmatch(channel):
+            raise BoardValidationError(f"invalid channel filter: {channel!r}")
+        if tag is not None and not _TAG_RE.fullmatch(tag):
+            raise BoardValidationError(f"invalid tag filter: {tag!r}")
+
+        is_spectator = self._is_spectator(slot_token_or_spectator)
+        identity: SlotIdentity | None = None
+        if not is_spectator:
+            if slot_token_or_spectator is None:
+                raise BoardAuthError("missing slot_token")
+            identity = self.resolve_slot(slot_token_or_spectator)
+            if identity is None:
+                raise BoardAuthError("invalid or unknown slot_token")
+
+        clauses: list[str] = ["p.run_id = ?", "p.seq > ?"]
+        params: list[object] = [self.run_id, since_seq]
+        join_sql = ""
+        if tag is not None:
+            join_sql = " INNER JOIN post_tags pt ON pt.seq = p.seq"
+            clauses.append("pt.tag = ?")
+            params.append(tag)
+        if channel is not None:
+            clauses.append("p.channel = ?")
+            params.append(channel)
+        if not include_pinned:
+            clauses.append("p.pinned = 0")
+
+        if not is_spectator:
+            assert identity is not None
+            if identity.board_scope == "isolated":
+                if include_pinned:
+                    clauses.append("(p.agent_id = ? OR p.pinned = 1)")
+                else:
+                    clauses.append("p.agent_id = ?")
+                params.append(identity.agent_id)
+            elif identity.board_scope == "cohort_only":
+                if include_pinned:
+                    clauses.append(
+                        "((p.cohort_id = ? AND p.board_scope = 'cohort_only') OR p.pinned = 1)"
+                    )
+                else:
+                    clauses.append("(p.cohort_id = ? AND p.board_scope = 'cohort_only')")
+                params.append(identity.cohort_id)
+            else:
+                if include_pinned:
+                    clauses.append("(p.board_scope = 'shared' OR p.pinned = 1)")
+                else:
+                    clauses.append("p.board_scope = 'shared'")
+
+        sql = (
+            "SELECT p.* FROM posts p"
+            + join_sql
+            + " WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY p.seq ASC LIMIT ?"
+        )
+        params.append(limit)
+
+        with self._lock:
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
+
+        results: list[BoardPost] = []
+        for row in rows:
+            parsed_tags_obj: object = json.loads(str(row["tags_json"]))
+            if not isinstance(parsed_tags_obj, list):
+                continue
+            parsed_tags = tuple(str(item) for item in cast(list[object], parsed_tags_obj))
+            results.append(
+                BoardPost(
+                    seq=int(row["seq"]),
+                    run_id=str(row["run_id"]),
+                    created_at=str(row["created_at"]),
+                    agent_id=str(row["agent_id"]),
+                    vm_id=str(row["vm_id"]),
+                    cohort_id=str(row["cohort_id"]),
+                    node_id=str(row["node_id"]),
+                    role=cast(CohortRole, str(row["role"])),
+                    board_scope=cast(BoardScope, str(row["board_scope"])),
+                    channel=str(row["channel"]),
+                    tags=parsed_tags,
+                    body=str(row["body"]),
+                    pinned=bool(row["pinned"]),
+                    sig_hex=str(row["sig_hex"]),
+                    pubkey_hex=str(row["pubkey_hex"]),
+                )
+            )
+        return tuple(results)
+
+
+__all__ = [
+    "DEFAULT_DUPLICATE_WINDOW_SECONDS",
+    "DEFAULT_MAX_BODY_CHARS",
+    "DEFAULT_MIN_POST_INTERVAL_SECONDS",
+    "MAX_BOARD_READ_LIMIT",
+    "BoardAuthError",
+    "BoardError",
+    "BoardPost",
+    "BoardRateLimitError",
+    "BoardStore",
+    "BoardValidationError",
+    "SlotIdentity",
+    "verify_chain",
+    "verify_post",
+]

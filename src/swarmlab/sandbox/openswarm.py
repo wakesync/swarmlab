@@ -20,7 +20,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 from swarmlab.contracts.models import SandboxKind
 
@@ -186,6 +186,8 @@ class OpenSwarmRunnerConfig:
     jailer_uid: int = 65532
     jailer_gid: int = 65532
     max_output_bytes: int = 1024 * 1024
+    sandbox_kind: Literal["firecracker", "docker", "apple", "process"] = "firecracker"
+    verifier_command: tuple[str, ...] | None = None
     witness_command: tuple[str, ...] | None = None
     require_host_kvm: bool = True
     run_doctor_check: bool = True
@@ -201,6 +203,8 @@ class OpenSwarmRunnerConfig:
             raise ValueError("invalid dummy_guest_token_prefix")
         if not _SAFE_SLOT_ID_RE.fullmatch(self.slot_id):
             raise ValueError("invalid slot_id")
+        if self.verifier_command is not None and len(self.verifier_command) == 0:
+            raise ValueError("verifier_command cannot be empty")
         if self.witness_command is not None and len(self.witness_command) == 0:
             raise ValueError("witness_command cannot be empty")
         if self.expected_kernel_sha256 is not None and not _SHA256_HEX_RE.fullmatch(
@@ -211,6 +215,12 @@ class OpenSwarmRunnerConfig:
             self.expected_rootfs_sha256
         ):
             raise ValueError("expected_rootfs_sha256 must be 64 lowercase hex chars")
+
+    def effective_verifier_command(self) -> tuple[str, ...] | None:
+        """Return the explicitly configured verifier bridge command, or None."""
+        if self.verifier_command is not None:
+            return self.verifier_command
+        return self.witness_command
 
     def dummy_guest_token(self, slot_id: str | None = None) -> str:
         """Build the non-secret dummy guest token for a worker slot."""
@@ -394,16 +404,13 @@ def render_openswarm_spec(
     request: ExecutionRequest,
     config: OpenSwarmRunnerConfig | None = None,
 ) -> str:
-    """Render an OpenSwarm Firecracker witness TOML specification."""
+    """Render an upstream-compatible OpenSwarm TOML specification.
+
+    Upstream openswarm-proto forbids unknown fields in [sandbox]. Host-side
+    paths (kernel_path, rootfs_path, chroot_base_dir) and network flags stay
+    in OpenSwarmRunnerConfig, never inside the [sandbox] TOML table.
+    """
     cfg = config or OpenSwarmRunnerConfig()
-    network_mode = "none" if (cfg.network_disabled and request.network_disabled) else "restricted"
-    extra_lines: list[str] = []
-    if cfg.kernel_path is not None:
-        extra_lines.append(f"kernel_path = {json.dumps(str(cfg.kernel_path))}")
-    if cfg.rootfs_path is not None:
-        extra_lines.append(f"rootfs_path = {json.dumps(str(cfg.rootfs_path))}")
-    extra_block = ("\n" + "\n".join(extra_lines)) if extra_lines else ""
-    # The trusted witness world stages the checkout and command in the guest.
     return f"""name = "witness"
 [world]
 name = "world/world.py:Witness"
@@ -415,15 +422,39 @@ count = 1
 client = "nanocodex"
 model = "mock"
 [sandbox]
-kind = "firecracker"
-network = "{network_mode}"
+kind = "{cfg.sandbox_kind}"
 cpus = {cfg.cpus}
 memory_mib = {cfg.memory_mib}
-chroot_base_dir = {json.dumps(str(cfg.chroot_base_dir))}{extra_block}
 [gateway]
 mode = "mock"
 models = ["mock"]
 """
+
+
+def build_openswarm_run_argv(
+    spec_path: Path,
+    *,
+    openswarm_bin: str = "openswarm",
+    output_dir: Path | None = None,
+) -> tuple[str, ...]:
+    """Build a native upstream ``openswarm run`` CLI argument tuple."""
+    if not openswarm_bin.strip():
+        raise ValueError("openswarm_bin must be non-empty")
+    argv: list[str] = [openswarm_bin, "run", "--spec", str(spec_path)]
+    if output_dir is not None:
+        argv.extend(["--out", str(output_dir)])
+    return tuple(argv)
+
+
+def build_openswarm_replay_argv(
+    run_dir: Path,
+    *,
+    openswarm_bin: str = "openswarm",
+) -> tuple[str, ...]:
+    """Build a native upstream ``openswarm replay`` CLI argument tuple."""
+    if not openswarm_bin.strip():
+        raise ValueError("openswarm_bin must be non-empty")
+    return (openswarm_bin, "replay", str(run_dir))
 
 
 def _run_bounded_subprocess(
@@ -527,38 +558,24 @@ class OpenSwarmJailedRunner:
 
     def is_available(self) -> bool:
         """Check whether KVM, Firecracker, jailer, images, and runner binary are ready."""
+        if self.config.sandbox_kind != "firecracker":
+            return False
         if not self.config.network_disabled:
             return False
         if self.config.require_host_kvm and not self._host_kvm_ready():
             return False
 
-        if self.config.witness_command is not None:
-            head = self.config.witness_command[0]
-            return Path(head).is_file() or shutil.which(head) is not None
-
+        verifier_cmd = self.config.effective_verifier_command()
+        if verifier_cmd is None:
+            # Fail closed: upstream openswarm has no 'openswarm witness' subcommand.
+            return False
         if self._executor is not None:
             return True
-
-        binary = shutil.which(self.config.openswarm_bin)
-        if not binary:
-            return False
-        if not self.config.run_doctor_check:
-            return True
-        # The upstream doctor exits nonzero when host admission checks fail.
-        try:
-            result = subprocess.run(
-                (binary, "doctor"),
-                cwd="/",
-                env={"PATH": os.defpath},
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=15,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return False
-        return result.returncode == 0
+        head = verifier_cmd[0]
+        head_path = Path(head)
+        if head_path.is_file():
+            return os.access(head_path, os.X_OK)
+        return shutil.which(head) is not None
 
     def build_firecracker_vm_config(self) -> dict[str, object]:
         """Build a no-network Firecracker microVM machine configuration dictionary."""
@@ -618,11 +635,12 @@ class OpenSwarmJailedRunner:
         vm_id: str,
     ) -> tuple[str, ...]:
         """Build the witness runner invocation with explicit isolation bounds."""
-        base: tuple[str, ...] = (
-            self.config.witness_command
-            if self.config.witness_command is not None
-            else (self.config.openswarm_bin, "witness")
-        )
+        base = self.config.effective_verifier_command()
+        if base is None:
+            raise ValueError(
+                "verifier_command must be configured for SwarmLab verification; "
+                "upstream openswarm does not provide an openswarm witness subcommand"
+            )
         args: list[str] = [
             *base,
             "--spec",
@@ -663,6 +681,18 @@ class OpenSwarmJailedRunner:
         env_digest = compute_env_digest(guest_env)
         vm_id = f"swarmlab-{uuid.uuid4().hex[:16]}"
 
+        if self.config.sandbox_kind != "firecracker":
+            return self._downgraded_output(
+                reason=f"sandbox_kind={self.config.sandbox_kind!r} cannot claim Firecracker acceptance",
+                command_digest=command_digest,
+                env_digest=env_digest,
+                returncode=1,
+                stdout="",
+                stderr="non-firecracker sandbox_kind rejected by jailed runner",
+                duration_seconds=0.0,
+                timed_out=False,
+            )
+
         if not self.config.network_disabled or not request.network_disabled:
             return self._downgraded_output(
                 reason="network isolation disabled; cannot grant Firecracker acceptance",
@@ -683,6 +713,18 @@ class OpenSwarmJailedRunner:
                 returncode=1,
                 stdout="",
                 stderr="host KVM admission disabled",
+                duration_seconds=0.0,
+                timed_out=False,
+            )
+
+        if self.config.effective_verifier_command() is None:
+            return self._downgraded_output(
+                reason="verifier_command is not configured; upstream openswarm has no witness subcommand",
+                command_digest=command_digest,
+                env_digest=env_digest,
+                returncode=1,
+                stdout="",
+                stderr="verifier_command unconfigured",
                 duration_seconds=0.0,
                 timed_out=False,
             )

@@ -5,15 +5,20 @@ from __future__ import annotations
 import contextlib
 import hmac
 import json
+import math
 import queue
+import sqlite3
 import threading
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping, Sequence
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import cast
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+from swarmlab.contracts.cohort import CohortRunPlan
 
 from .config import (
     BuildLockStatus,
@@ -524,3 +529,527 @@ class ClusterCoordinatorServer:
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.stop()
+
+
+class ClusterCapacityError(ValueError):
+    """Raised when requested swarm VMs exceed safe multi-node RAM or slot capacity."""
+
+
+class NodeCapacitySpec(BaseModel):
+    """Capacity and cgroup v2 resource reservation spec for one bare-metal Firecracker host."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    node_id: str = Field(min_length=1, max_length=128)
+    max_slots: int = Field(default=50, ge=1, le=512)
+    total_ram_gib: float = Field(default=96.0, gt=0.0)
+    host_overhead_gib: float = Field(default=10.0, ge=0.0)
+    rootfs_ramdisk_gib: float = Field(default=6.0, ge=0.0)
+    guest_ram_gib: float = Field(default=1.25, ge=0.25, le=32.0)
+    overlay_mib: int = Field(default=512, ge=64, le=16384)
+    cgroup_cpu_weight: int = Field(default=100, ge=1, le=10000)
+    cgroup_cpu_quota_pct: int = Field(default=150, ge=10, le=1600)
+
+    @field_validator("total_ram_gib", "host_overhead_gib", "rootfs_ramdisk_gib", "guest_ram_gib")
+    @classmethod
+    def _check_finite_ram(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("RAM values must be finite")
+        return value
+
+    @property
+    def usable_ram_gib(self) -> float:
+        return max(0.0, self.total_ram_gib - self.host_overhead_gib - self.rootfs_ramdisk_gib)
+
+    @property
+    def per_vm_ram_gib(self) -> float:
+        return self.guest_ram_gib + (self.overlay_mib / 1024.0)
+
+    @property
+    def safe_slot_capacity(self) -> int:
+        ram_slots = math.floor(self.usable_ram_gib / self.per_vm_ram_gib)
+        return max(0, min(self.max_slots, ram_slots))
+
+
+class ShardPlacement(BaseModel):
+    """Deterministic allocation of one cohort slice onto one cluster node."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    run_id: str = Field(min_length=1, max_length=64)
+    node_id: str = Field(min_length=1, max_length=128)
+    cohort_id: str = Field(min_length=1, max_length=64)
+    slot_start: int = Field(ge=0)
+    slot_count: int = Field(ge=1)
+    estimated_ram_gib: float = Field(gt=0.0)
+    budget_cap_usd: float = Field(ge=0.0)
+    cgroup_cpu_weight: int = Field(ge=1, le=10000)
+    cgroup_cpu_quota_pct: int = Field(ge=10, le=1600)
+
+
+class DensityRampStage(BaseModel):
+    """One stage in a staged microVM density ramp (for example 60 -> 150 -> 300)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    stage_index: int = Field(ge=1)
+    target_vms: int = Field(ge=1)
+    per_node_slots: dict[str, int]
+    placements: tuple[ShardPlacement, ...]
+
+
+class DensityRampPlan(BaseModel):
+    """Ordered density ramp plan verifying safe staged scale-up across nodes."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    run_id: str = Field(min_length=1, max_length=64)
+    total_target_vms: int = Field(ge=1)
+    stages: tuple[DensityRampStage, ...]
+
+
+def plan_cohort_shards(
+    plan: CohortRunPlan,
+    nodes: Sequence[NodeCapacitySpec],
+) -> tuple[ShardPlacement, ...]:
+    """Deterministically balance cohorts across cluster nodes, failing closed on overcommit."""
+    if not nodes:
+        raise ClusterCapacityError("at least one NodeCapacitySpec is required")
+    ordered_nodes = sorted(nodes, key=lambda n: n.node_id)
+    seen_node_ids: set[str] = set()
+    for node in ordered_nodes:
+        if node.node_id in seen_node_ids:
+            raise ClusterCapacityError(f"duplicate node_id in capacity roster: {node.node_id!r}")
+        seen_node_ids.add(node.node_id)
+
+    remaining: dict[str, int] = {node.node_id: node.safe_slot_capacity for node in ordered_nodes}
+    total_safe = sum(remaining.values())
+    if plan.total_agents > total_safe:
+        raise ClusterCapacityError(
+            f"requested {plan.total_agents} agents exceeds safe cluster capacity ({total_safe})"
+        )
+
+    # Track allocations per (node_id, cohort_id) while balancing each cohort across nodes.
+    alloc: dict[tuple[str, str], int] = {}
+    node_cursor = 0
+    num_nodes = len(ordered_nodes)
+    for cohort in plan.cohorts:
+        left = cohort.agent_count
+        while left > 0:
+            placed_this_pass = False
+            for offset in range(num_nodes):
+                idx = (node_cursor + offset) % num_nodes
+                nid = ordered_nodes[idx].node_id
+                if remaining[nid] > 0:
+                    key = (nid, cohort.cohort_id)
+                    alloc[key] = alloc.get(key, 0) + 1
+                    remaining[nid] -= 1
+                    left -= 1
+                    placed_this_pass = True
+                    if left == 0:
+                        node_cursor = (idx + 1) % num_nodes
+                        break
+            if not placed_this_pass:
+                raise ClusterCapacityError("unable to place remaining agents within node capacity")
+
+    node_by_id = {node.node_id: node for node in ordered_nodes}
+    # Apportion integer micro-dollars so shard caps never exceed plan.max_budget_usd.
+    total_micros = math.floor(plan.max_budget_usd * 1_000_000 + 1e-9)
+    shard_specs: list[tuple[str, str, int, int]] = []
+    for node in ordered_nodes:
+        slot_cursor = 0
+        for cohort in plan.cohorts:
+            count = alloc.get((node.node_id, cohort.cohort_id), 0)
+            if count <= 0:
+                continue
+            shard_specs.append((node.node_id, cohort.cohort_id, slot_cursor, count))
+            slot_cursor += count
+
+    exact_micros = [(total_micros * item[3]) / plan.total_agents for item in shard_specs]
+    alloc_micros = [math.floor(val) for val in exact_micros]
+    rem_micros = total_micros - sum(alloc_micros)
+    if rem_micros > 0:
+        rem_order = sorted(
+            range(len(shard_specs)),
+            key=lambda i: (
+                -(exact_micros[i] - alloc_micros[i]),
+                shard_specs[i][0],
+                shard_specs[i][1],
+            ),
+        )
+        for idx in rem_order[:rem_micros]:
+            alloc_micros[idx] += 1
+
+    placements: list[ShardPlacement] = []
+    for (nid, cid, slot_start, count), micros in zip(shard_specs, alloc_micros, strict=True):
+        node = node_by_id[nid]
+        est_ram = round(count * node.per_vm_ram_gib, 4)
+        placements.append(
+            ShardPlacement(
+                run_id=plan.run_id,
+                node_id=nid,
+                cohort_id=cid,
+                slot_start=slot_start,
+                slot_count=count,
+                estimated_ram_gib=est_ram,
+                budget_cap_usd=micros / 1_000_000,
+                cgroup_cpu_weight=node.cgroup_cpu_weight,
+                cgroup_cpu_quota_pct=node.cgroup_cpu_quota_pct,
+            )
+        )
+    return tuple(placements)
+
+
+def _scale_plan_for_target(plan: CohortRunPlan, target_vms: int) -> CohortRunPlan:
+    if target_vms == plan.total_agents:
+        return plan
+    cohorts = plan.cohorts
+    raw_shares = [c.agent_count * target_vms / plan.total_agents for c in cohorts]
+    counts = [math.floor(share) for share in raw_shares]
+    if target_vms >= len(cohorts):
+        for idx, count in enumerate(counts):
+            if count == 0:
+                counts[idx] = 1
+    diff = target_vms - sum(counts)
+    if diff > 0:
+        remainders = sorted(
+            range(len(cohorts)),
+            key=lambda i: (-(raw_shares[i] - counts[i]), cohorts[i].cohort_id),
+        )
+        for idx in remainders[:diff]:
+            counts[idx] += 1
+    elif diff < 0:
+        excess = -diff
+        while excess > 0:
+            candidates = [i for i in range(len(cohorts)) if counts[i] > 1]
+            if not candidates:
+                candidates = [i for i in range(len(cohorts)) if counts[i] > 0]
+            candidates.sort(key=lambda i: (raw_shares[i] - counts[i], cohorts[i].cohort_id))
+            counts[candidates[0]] -= 1
+            excess -= 1
+    assert sum(counts) == target_vms
+    scaled_cohorts = tuple(
+        cohort.model_copy(update={"agent_count": count})
+        for cohort, count in zip(cohorts, counts, strict=True)
+        if count > 0
+    )
+    scaled_budget = min(
+        plan.max_budget_usd,
+        max(0.000001, round(plan.max_budget_usd * (target_vms / plan.total_agents), 6)),
+    )
+    return CohortRunPlan(
+        run_id=plan.run_id,
+        arena_id=plan.arena_id,
+        cohorts=scaled_cohorts,
+        total_agents=sum(c.agent_count for c in scaled_cohorts),
+        shared_seed=plan.shared_seed,
+        max_budget_usd=scaled_budget,
+    )
+
+
+def plan_density_ramp(
+    plan: CohortRunPlan,
+    nodes: Sequence[NodeCapacitySpec],
+    *,
+    stages: Sequence[int] = (60, 150, 300),
+) -> DensityRampPlan:
+    """Build a deterministic staged ramp schedule (default 60 -> 150 -> 300)."""
+    if not stages:
+        raise ValueError("stages must be non-empty")
+    prev = 0
+    for target in stages:
+        if target <= prev:
+            raise ValueError("stages must be strictly increasing positive integers")
+        prev = target
+    # Verify full target capacity up front fail-closed.
+    plan_cohort_shards(plan, nodes)
+    effective_targets = [t for t in stages if t < plan.total_agents]
+    effective_targets.append(plan.total_agents)
+    ramp_stages: list[DensityRampStage] = []
+    for stage_idx, target in enumerate(effective_targets, start=1):
+        staged_plan = _scale_plan_for_target(plan, target)
+        placements = plan_cohort_shards(staged_plan, nodes)
+        per_node: dict[str, int] = {}
+        for placement in placements:
+            per_node[placement.node_id] = per_node.get(placement.node_id, 0) + placement.slot_count
+        ramp_stages.append(
+            DensityRampStage(
+                stage_index=stage_idx,
+                target_vms=target,
+                per_node_slots=dict(sorted(per_node.items())),
+                placements=placements,
+            )
+        )
+    return DensityRampPlan(
+        run_id=plan.run_id,
+        total_target_vms=plan.total_agents,
+        stages=tuple(ramp_stages),
+    )
+
+
+class SlotLeaseRecord(BaseModel):
+    """Active or released microVM slot lease tracked in CoordinatorStateStore."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    lease_id: str
+    run_id: str
+    node_id: str
+    slot_index: int = Field(ge=0)
+    cohort_id: str
+    agent_id: str
+    vm_id: str
+    state: str
+    acquired_at: str
+    expires_at: str
+
+
+class CoordinatorStateStore:
+    """SQLite WAL lease, slot, and per-shard budget state store for 300-VM runs."""
+
+    def __init__(self, db_path: Path | str) -> None:
+        self._db_path = Path(db_path)
+        if str(db_path) != ":memory:":
+            self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(db_path), check_same_thread=False, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._init_schema()
+
+    @contextlib.contextmanager
+    def _write_tx(self) -> Generator[None]:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            self._conn.execute("COMMIT")
+
+    def _init_schema(self) -> None:
+        with self._write_tx():
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS shards ("
+                "run_id TEXT NOT NULL, node_id TEXT NOT NULL, cohort_id TEXT NOT NULL, "
+                "slot_start INTEGER NOT NULL, slot_count INTEGER NOT NULL, "
+                "budget_cap_usd REAL NOT NULL, budget_spent_usd REAL NOT NULL DEFAULT 0.0, "
+                "status TEXT NOT NULL DEFAULT 'active', "
+                "PRIMARY KEY (run_id, node_id, cohort_id))"
+            )
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS slot_leases ("
+                "lease_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, node_id TEXT NOT NULL, "
+                "slot_index INTEGER NOT NULL, cohort_id TEXT NOT NULL, agent_id TEXT NOT NULL, "
+                "vm_id TEXT NOT NULL, state TEXT NOT NULL, acquired_at TEXT NOT NULL, "
+                "expires_at TEXT NOT NULL)"
+            )
+            self._conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_leases_active_physical "
+                "ON slot_leases(node_id, slot_index) WHERE state = 'active'"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_leases_run_state ON slot_leases(run_id, state)"
+            )
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def __enter__(self) -> CoordinatorStateStore:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
+    def register_placements(self, placements: Sequence[ShardPlacement]) -> None:
+        with self._write_tx():
+            for placement in placements:
+                existing = self._conn.execute(
+                    "SELECT budget_spent_usd FROM shards "
+                    "WHERE run_id = ? AND node_id = ? AND cohort_id = ?",
+                    (placement.run_id, placement.node_id, placement.cohort_id),
+                ).fetchone()
+                if existing is not None:
+                    spent = float(existing["budget_spent_usd"])
+                    if placement.budget_cap_usd + 1e-9 < spent:
+                        raise ValueError(
+                            f"budget_cap_usd ({placement.budget_cap_usd:.6f}) cannot be below "
+                            f"accrued spend ({spent:.6f})"
+                        )
+                self._conn.execute(
+                    "INSERT INTO shards (run_id, node_id, cohort_id, slot_start, "
+                    "slot_count, budget_cap_usd, budget_spent_usd, status) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 0.0, 'active') "
+                    "ON CONFLICT(run_id, node_id, cohort_id) DO UPDATE SET "
+                    "slot_start = excluded.slot_start, "
+                    "slot_count = excluded.slot_count, "
+                    "budget_cap_usd = excluded.budget_cap_usd, "
+                    "status = excluded.status",
+                    (
+                        placement.run_id,
+                        placement.node_id,
+                        placement.cohort_id,
+                        placement.slot_start,
+                        placement.slot_count,
+                        placement.budget_cap_usd,
+                    ),
+                )
+
+    def acquire_lease(
+        self,
+        *,
+        lease_id: str,
+        run_id: str,
+        node_id: str,
+        slot_index: int,
+        cohort_id: str,
+        agent_id: str,
+        vm_id: str,
+        expires_at: datetime,
+        acquired_at: datetime | None = None,
+    ) -> SlotLeaseRecord:
+        if slot_index < 0:
+            raise ValueError("slot_index must be >= 0")
+        now_ts = _ensure_aware_utc(acquired_at) if acquired_at is not None else datetime.now(UTC)
+        exp_ts = _ensure_aware_utc(expires_at)
+        if exp_ts <= now_ts:
+            raise ValueError("expires_at must be strictly after acquired_at")
+        now_iso = now_ts.isoformat().replace("+00:00", "Z")
+        exp_iso = exp_ts.isoformat().replace("+00:00", "Z")
+        record = SlotLeaseRecord(
+            lease_id=lease_id,
+            run_id=run_id,
+            node_id=node_id,
+            slot_index=slot_index,
+            cohort_id=cohort_id,
+            agent_id=agent_id,
+            vm_id=vm_id,
+            state="active",
+            acquired_at=now_iso,
+            expires_at=exp_iso,
+        )
+        try:
+            with self._write_tx():
+                shard_row = self._conn.execute(
+                    "SELECT slot_start, slot_count FROM shards "
+                    "WHERE run_id = ? AND node_id = ? AND cohort_id = ? AND status = 'active'",
+                    (run_id, node_id, cohort_id),
+                ).fetchone()
+                if shard_row is None:
+                    raise ValueError(
+                        f"no active shard placement for {run_id}/{node_id}/{cohort_id}"
+                    )
+                start = int(shard_row["slot_start"])
+                count = int(shard_row["slot_count"])
+                if slot_index < start or slot_index >= start + count:
+                    raise ValueError(
+                        f"slot_index {slot_index} outside shard range [{start}, {start + count})"
+                    )
+                # Retire expired active leases on this physical slot before claiming.
+                self._conn.execute(
+                    "UPDATE slot_leases SET state = 'expired' "
+                    "WHERE node_id = ? AND slot_index = ? AND state = 'active' AND expires_at <= ?",
+                    (node_id, slot_index, now_iso),
+                )
+                self._conn.execute(
+                    "INSERT INTO slot_leases (lease_id, run_id, node_id, slot_index, "
+                    "cohort_id, agent_id, vm_id, state, acquired_at, expires_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)",
+                    (
+                        record.lease_id,
+                        record.run_id,
+                        record.node_id,
+                        record.slot_index,
+                        record.cohort_id,
+                        record.agent_id,
+                        record.vm_id,
+                        record.acquired_at,
+                        record.expires_at,
+                    ),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError(f"slot lease conflict for {node_id}/{slot_index}") from exc
+        return record
+
+    def release_lease(self, lease_id: str, *, state: str = "released") -> bool:
+        if state == "active":
+            raise ValueError("release_lease requires a non-active terminal state")
+        with self._write_tx():
+            cur = self._conn.execute(
+                "UPDATE slot_leases SET state = ? WHERE lease_id = ? AND state = 'active'",
+                (state, lease_id),
+            )
+            return cur.rowcount > 0
+
+    def active_leases(self, run_id: str) -> tuple[SlotLeaseRecord, ...]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT lease_id, run_id, node_id, slot_index, cohort_id, agent_id, vm_id, "
+                "state, acquired_at, expires_at FROM slot_leases "
+                "WHERE run_id = ? AND state = 'active' ORDER BY node_id, slot_index",
+                (run_id,),
+            ).fetchall()
+        return tuple(
+            SlotLeaseRecord(
+                lease_id=str(row["lease_id"]),
+                run_id=str(row["run_id"]),
+                node_id=str(row["node_id"]),
+                slot_index=int(row["slot_index"]),
+                cohort_id=str(row["cohort_id"]),
+                agent_id=str(row["agent_id"]),
+                vm_id=str(row["vm_id"]),
+                state=str(row["state"]),
+                acquired_at=str(row["acquired_at"]),
+                expires_at=str(row["expires_at"]),
+            )
+            for row in rows
+        )
+
+    def record_shard_spend(
+        self,
+        run_id: str,
+        node_id: str,
+        cohort_id: str,
+        delta_usd: float,
+    ) -> float:
+        if not math.isfinite(delta_usd) or delta_usd < 0.0:
+            raise ValueError("delta_usd must be finite and >= 0")
+        with self._write_tx():
+            cur = self._conn.execute(
+                "UPDATE shards SET budget_spent_usd = budget_spent_usd + ? "
+                "WHERE run_id = ? AND node_id = ? AND cohort_id = ? "
+                "AND budget_spent_usd + ? <= budget_cap_usd + 1e-9",
+                (delta_usd, run_id, node_id, cohort_id, delta_usd),
+            )
+            if cur.rowcount == 0:
+                row = self._conn.execute(
+                    "SELECT budget_cap_usd, budget_spent_usd FROM shards "
+                    "WHERE run_id = ? AND node_id = ? AND cohort_id = ?",
+                    (run_id, node_id, cohort_id),
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f"unknown shard: {run_id}/{node_id}/{cohort_id}")
+                raise ValueError(f"shard budget exceeded for {node_id}/{cohort_id}")
+            updated = self._conn.execute(
+                "SELECT budget_spent_usd FROM shards "
+                "WHERE run_id = ? AND node_id = ? AND cohort_id = ?",
+                (run_id, node_id, cohort_id),
+            ).fetchone()
+            assert updated is not None
+            return float(updated["budget_spent_usd"])
+
+    def get_shard_budget(self, run_id: str, node_id: str, cohort_id: str) -> tuple[float, float]:
+        """Return (budget_spent_usd, budget_cap_usd) for a registered shard."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT budget_spent_usd, budget_cap_usd FROM shards "
+                "WHERE run_id = ? AND node_id = ? AND cohort_id = ?",
+                (run_id, node_id, cohort_id),
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"unknown shard: {run_id}/{node_id}/{cohort_id}")
+        return float(row["budget_spent_usd"]), float(row["budget_cap_usd"])

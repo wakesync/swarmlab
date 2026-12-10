@@ -36,6 +36,8 @@ from swarmlab.sandbox import (
     OpenSwarmJailedRunner,
     OpenSwarmRunnerConfig,
     build_guest_env,
+    build_openswarm_replay_argv,
+    build_openswarm_run_argv,
     compute_command_digest,
     compute_env_digest,
     is_sensitive_env_key,
@@ -257,6 +259,7 @@ def _build_attested_executor(
         rootfs_path=rootfs_path,
         firecracker_bin=sys.executable,
         jailer_bin=sys.executable,
+        verifier_command=(sys.executable, "openswarm-verifier-bridge"),
         cpus=2,
         memory_mib=2048,
         network_disabled=True,
@@ -329,9 +332,34 @@ def test_render_spec_and_firecracker_jailer_builders(tmp_path: Path) -> None:
     req = ExecutionRequest(tmp_path, ("python3", "check.py"), 30, {})
     parsed_spec = tomllib.loads(render_openswarm_spec(req, cfg))
     assert parsed_spec["sandbox"]["kind"] == "firecracker"
-    assert parsed_spec["sandbox"]["network"] == "none"
     assert parsed_spec["sandbox"]["cpus"] == 4
     assert parsed_spec["sandbox"]["memory_mib"] == 4096
+    # Upstream openswarm-proto forbids unknown keys in [sandbox].
+    for forbidden_key in ("network", "chroot_base_dir", "kernel_path", "rootfs_path"):
+        assert forbidden_key not in parsed_spec["sandbox"]
+
+    # Native upstream openswarm run / replay argv builders.
+    run_argv = build_openswarm_run_argv(tmp_path / "spec.toml", output_dir=tmp_path / "out")
+    assert run_argv[:3] == ("openswarm", "run", "--spec")
+    assert "--out" in run_argv
+    replay_argv = build_openswarm_replay_argv(tmp_path / "out")
+    assert replay_argv == ("openswarm", "replay", str(tmp_path / "out"))
+
+    # Non-firecracker sandbox_kind cannot claim Firecracker acceptance.
+    docker_cfg = OpenSwarmRunnerConfig(sandbox_kind="docker", verifier_command=(sys.executable,))
+    docker_runner = OpenSwarmJailedRunner(docker_cfg)
+    assert docker_runner.is_available() is False
+
+    # Unconfigured verifier_command fails closed instead of invoking nonexistent openswarm witness.
+    unconfigured_runner = OpenSwarmJailedRunner(cfg)
+    assert unconfigured_runner.is_available() is False
+    with pytest.raises(ValueError):
+        unconfigured_runner.build_runner_command(
+            spec_path=tmp_path / "spec.toml",
+            guest_env_path=tmp_path / "env.json",
+            request=req,
+            vm_id="vm-001",
+        )
 
     runner = OpenSwarmJailedRunner(cfg)
     fc_cfg = runner.build_firecracker_vm_config()
@@ -494,6 +522,7 @@ def test_credential_scrubbing_in_guest_env_and_runner_output(
         rootfs_path=rootfs_path,
         firecracker_bin=sys.executable,
         jailer_bin=sys.executable,
+        verifier_command=(sys.executable, "openswarm-verifier-bridge"),
         slot_id="worker-7",
         require_host_kvm=True,
         run_doctor_check=False,

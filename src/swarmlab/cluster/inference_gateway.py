@@ -25,6 +25,12 @@ from http.client import HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import IO, cast
 
+from .board import (
+    BoardAuthError,
+    BoardRateLimitError,
+    BoardStore,
+    BoardValidationError,
+)
 from .config import InferenceBackendStats, InferenceGatewayConfig
 
 _SLOT_SUFFIX_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -416,14 +422,186 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
             return
 
+    def _extract_bearer_token(self) -> str | None:
+        auth_header = self.headers.get("Authorization", "")
+        parts = auth_header.strip().split(" ", 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer":
+            return None
+        token = parts[1].strip()
+        return token or None
+
     def do_GET(self) -> None:
-        if self.path == "/healthz":
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/healthz":
             self._send_json(200, {"status": "ok"})
+            return
+        if parsed.path == "/v1/board/pubkey":
+            self._handle_board_pubkey()
+            return
+        if parsed.path == "/v1/board/read":
+            self._handle_board_read(parsed.query)
             return
         self._handle_proxy("GET")
 
     def do_POST(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/v1/board/post":
+            self._handle_board_post()
+            return
         self._handle_proxy("POST")
+
+    def _handle_board_pubkey(self) -> None:
+        board = self._gateway().board_store
+        if board is None:
+            self._send_json(404, {"error": "board_not_configured"})
+            return
+        self._send_json(
+            200,
+            {"run_id": board.run_id, "pubkey_hex": board.pubkey_hex},
+        )
+
+    def _handle_board_read(self, query_string: str) -> None:
+        board = self._gateway().board_store
+        if board is None:
+            self._send_json(404, {"error": "board_not_configured"})
+            return
+        token = self._extract_bearer_token()
+        if token is None:
+            self._send_json(401, {"error": "missing_slot_token"})
+            return
+        params = urllib.parse.parse_qs(query_string, keep_blank_values=True)
+        allowed_query = {"channel", "tag", "since_seq", "limit", "include_pinned"}
+        if any(k not in allowed_query for k in params):
+            self._send_json(400, {"error": "unknown_query_parameter"})
+            return
+        for values in params.values():
+            if len(values) != 1 or not values[0].strip():
+                self._send_json(400, {"error": "invalid_query_parameter"})
+                return
+        channel = params["channel"][0] if "channel" in params else None
+        tag = params["tag"][0] if "tag" in params else None
+        since_seq = 0
+        if "since_seq" in params:
+            try:
+                since_seq = int(params["since_seq"][0])
+            except ValueError:
+                self._send_json(400, {"error": "invalid_since_seq"})
+                return
+        limit = 25
+        if "limit" in params:
+            try:
+                limit = int(params["limit"][0])
+            except ValueError:
+                self._send_json(400, {"error": "invalid_limit"})
+                return
+        include_pinned = True
+        if "include_pinned" in params:
+            raw_pin = params["include_pinned"][0].strip().lower()
+            if raw_pin in ("1", "true", "yes"):
+                include_pinned = True
+            elif raw_pin in ("0", "false", "no"):
+                include_pinned = False
+            else:
+                self._send_json(400, {"error": "invalid_include_pinned"})
+                return
+        try:
+            posts = board.read_posts(
+                token,
+                channel=channel,
+                tag=tag,
+                since_seq=since_seq,
+                limit=limit,
+                include_pinned=include_pinned,
+            )
+        except BoardAuthError:
+            self._send_json(401, {"error": "invalid_slot_token"})
+            return
+        except BoardValidationError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+        self._send_json(
+            200,
+            {
+                "run_id": board.run_id,
+                "pubkey_hex": board.pubkey_hex,
+                "posts": [post.model_dump(mode="json") for post in posts],
+            },
+        )
+
+    def _handle_board_post(self) -> None:
+        gateway = self._gateway()
+        board = gateway.board_store
+        if board is None:
+            self._send_json(404, {"error": "board_not_configured"})
+            return
+        token = self._extract_bearer_token()
+        if token is None:
+            self._send_json(401, {"error": "missing_slot_token"})
+            return
+        content_length_raw = self.headers.get("Content-Length", "0")
+        try:
+            content_length = int(content_length_raw)
+        except ValueError:
+            self._send_json(400, {"error": "invalid_content_length"})
+            return
+        max_board_bytes = min(65536, gateway.config.max_request_body_bytes)
+        if content_length <= 0 or content_length > max_board_bytes:
+            self._send_json(413, {"error": "request_body_too_large"})
+            return
+        try:
+            raw = self.rfile.read(content_length)
+        except (TimeoutError, OSError):
+            self._send_json(408, {"error": "request_body_timeout"})
+            return
+        if len(raw) != content_length:
+            self._send_json(400, {"error": "incomplete_request_body"})
+            return
+        try:
+            parsed: object = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+            self._send_json(400, {"error": "invalid_json"})
+            return
+        if not isinstance(parsed, dict):
+            self._send_json(400, {"error": "expected_json_object"})
+            return
+        payload = cast(dict[str, object], parsed)
+        allowed_keys = {"body", "channel", "tags"}
+        extra_keys = sorted(set(payload) - allowed_keys)
+        if extra_keys:
+            self._send_json(400, {"error": "unexpected_fields", "fields": extra_keys})
+            return
+        body_obj = payload.get("body")
+        if not isinstance(body_obj, str):
+            self._send_json(400, {"error": "body_must_be_string"})
+            return
+        channel_obj = payload.get("channel", "general")
+        if not isinstance(channel_obj, str):
+            self._send_json(400, {"error": "channel_must_be_string"})
+            return
+        tags_obj = payload.get("tags", [])
+        if not isinstance(tags_obj, list) or not all(
+            isinstance(item, str) for item in cast(list[object], tags_obj)
+        ):
+            self._send_json(400, {"error": "tags_must_be_string_list"})
+            return
+        tags_list = cast(list[str], tags_obj)
+        try:
+            post = board.post_message(
+                token,
+                body_obj,
+                channel=channel_obj,
+                tags=tags_list,
+            )
+        except BoardAuthError:
+            self._send_json(401, {"error": "invalid_slot_token"})
+            return
+        except BoardRateLimitError:
+            self._send_json(429, {"error": "rate_limit_exceeded"})
+            return
+        except BoardValidationError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+        self._send_json(201, {"post": post.model_dump(mode="json")})
 
     def _handle_proxy(self, method: str) -> None:
         gateway = self._gateway()
@@ -612,8 +790,10 @@ class InferenceGatewayServer:
         upstream_api_key: str | None = None,
         telemetry_sink: Callable[[GatewayTelemetryEvent], None] | None = None,
         backend_name: str = "inference-gateway",
+        board_store: BoardStore | None = None,
     ) -> None:
         self.config = config
+        self.board_store = board_store
         self._upstream_key = _resolve_upstream_key(config, upstream_api_key)
         self._upstream_key_urlencoded = urllib.parse.quote(self._upstream_key, safe="")
         self._telemetry_sink = telemetry_sink

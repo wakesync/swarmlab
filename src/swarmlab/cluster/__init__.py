@@ -1,5 +1,16 @@
 """Multi-node bare-metal cluster runtime: config, host inference gateway, and coordinator."""
 
+from .board import (
+    BoardAuthError,
+    BoardError,
+    BoardPost,
+    BoardRateLimitError,
+    BoardStore,
+    BoardValidationError,
+    SlotIdentity,
+    verify_chain,
+    verify_post,
+)
 from .config import (
     BuildLockStatus,
     ClusterRosterConfig,
@@ -16,9 +27,26 @@ from .config import (
     load_gateway_config,
 )
 from .coordinator import (
+    ClusterCapacityError,
     ClusterCoordinatorServer,
     ClusterStateStore,
+    CoordinatorStateStore,
+    DensityRampPlan,
+    DensityRampStage,
+    NodeCapacitySpec,
+    ShardPlacement,
+    SlotLeaseRecord,
     UnknownClusterNodeError,
+    plan_cohort_shards,
+    plan_density_ramp,
+)
+from .ed25519 import (
+    Ed25519KeyPair,
+    generate_keypair,
+    keypair_from_seed,
+    public_key_from_seed,
+    sign,
+    verify,
 )
 from .inference_gateway import (
     GatewayTelemetryEvent,
@@ -27,23 +55,47 @@ from .inference_gateway import (
 )
 
 __all__ = [
+    "BoardAuthError",
+    "BoardError",
+    "BoardPost",
+    "BoardRateLimitError",
+    "BoardStore",
+    "BoardValidationError",
     "BuildLockStatus",
+    "ClusterCapacityError",
     "ClusterCoordinatorServer",
     "ClusterRosterConfig",
     "ClusterStateSnapshot",
     "ClusterStateStore",
+    "CoordinatorStateStore",
+    "DensityRampPlan",
+    "DensityRampStage",
+    "Ed25519KeyPair",
     "FrontierUpdate",
     "GatewayTelemetryEvent",
     "InferenceBackendStats",
     "InferenceGatewayConfig",
     "InferenceGatewayServer",
+    "NodeCapacitySpec",
     "NodeConfig",
     "NodeHeartbeatPayload",
     "NodeTelemetry",
     "RolloutPhase",
     "RolloutTelemetry",
+    "ShardPlacement",
+    "SlotIdentity",
+    "SlotLeaseRecord",
     "UnknownClusterNodeError",
     "derive_session_key",
+    "generate_keypair",
+    "keypair_from_seed",
     "load_cluster_roster",
     "load_gateway_config",
+    "plan_cohort_shards",
+    "plan_density_ramp",
+    "public_key_from_seed",
+    "sign",
+    "verify",
+    "verify_chain",
+    "verify_post",
 ]
