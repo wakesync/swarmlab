@@ -1,4 +1,7 @@
-"""Bounded observation loop. Adapters own isolation, deadlines and price admission."""
+"""Bounded observation loop. Adapters own isolation, deadlines and price admission.
+
+Only the injected verifier authenticates receipts and binds them to shared summaries.
+"""
 
 from __future__ import annotations
 
@@ -15,16 +18,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Literal, Protocol, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from swarmlab.harness.grounding import A11ySnapshot
 from swarmlab.harness.scrub import scrub_text
 
 _MAX = 2**63 - 1
+_NOTE_BYTES = 8192
 Tier = Literal["frontier_freehand", "tiered_scaffold"]
 ObservationCommand = Literal["workspace status", "ui snapshot", "check result"]
 StopReason = Literal["token_budget", "cost_budget", "wall_clock", "finished", "turn_limit"]
 Count = Annotated[int, Field(ge=0, le=_MAX)]
+ProgressText = Annotated[str, Field(max_length=_NOTE_BYTES)]
+RejectionReason = Literal["invalid_progress", "executor_rejected"]
 
 
 def _integer(n: object, low: int, high: int) -> int:
@@ -73,10 +79,6 @@ class OutputStats:
     truncated: bool
 
     @property
-    def input_token_upper_bound(self) -> int:
-        return self.input_bytes
-
-    @property
     def token_upper_bound(self) -> int:
         """One token per UTF-8 byte, conservative for byte-based tokenizers."""
         return self.output_bytes
@@ -98,10 +100,19 @@ def truncate_tool_output(text: str, limit: int = 2000) -> tuple[str, OutputStats
     return result, OutputStats(len(data), len(result.encode()), True)
 
 
+def _bounded_note(value: object, max_bytes: int) -> str:
+    if type(value) is not str or len(value) > 2 * max_bytes:
+        raise ValueError("invalid notebook size or type")
+    text = value.replace("\r\n", "\n")
+    if len(text.encode()) > max_bytes:
+        raise ValueError("invalid notebook size")
+    return text
+
+
 class ProgressNotebook:
     """Single workspace-relative filename. No subdirectories or symlink following."""
 
-    def __init__(self, root: Path, filename: str = "progress.txt", *, max_bytes: int = 8192):
+    def __init__(self, root: Path, filename: str = "progress.txt", *, max_bytes: int = _NOTE_BYTES):
         if type(filename) is not str or not re.fullmatch(
             r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,126}", filename
         ):
@@ -126,9 +137,9 @@ class ProgressNotebook:
         finally:
             os.close(fd)
 
-    def _clean(self, text: str) -> str:
-        if type(text) is not str or len(text.encode()) > self._max:
-            raise ValueError("invalid notebook size")
+    def prepare(self, text: object) -> str:
+        """Validate, normalize and scrub a proposed note without replacing the old one."""
+        text = _bounded_note(text, self._max)
         if any(unicodedata.category(c).startswith("C") for c in text if c not in "\n\t"):
             raise ValueError("invalid notebook character")
         clean, _ = scrub_text(text)
@@ -155,6 +166,7 @@ class ProgressNotebook:
                 os.unlink(tmp, dir_fd=fd)
 
     def read(self) -> str:
+        """Create a missing note; rewrite an existing note if normalization or scrubbing changes it."""
         with self._directory() as fd:
             try:
                 info = os.stat(self._name, dir_fd=fd, follow_symlinks=False)
@@ -166,13 +178,15 @@ class ProgressNotebook:
             with os.fdopen(os.open(self._name, flags, dir_fd=fd), "rb") as stream:
                 self._regular(os.fstat(stream.fileno()))
                 raw = stream.read(self._max + 1)
-            clean = self._clean(raw.decode())
+            if len(raw) > self._max:
+                raise ValueError("invalid notebook size")
+            clean = self.prepare(raw.decode())
             if clean.encode() != raw:
                 self._replace(fd, clean.encode())
             return clean
 
     def write(self, text: str) -> str:
-        data = self._clean(text).encode()
+        data = self.prepare(text).encode()
         with self._directory() as fd:
             self._replace(fd, data)
         return hashlib.sha256(data).hexdigest()
@@ -257,7 +271,18 @@ class FreehandReply(_Strict):
     command: ObservationCommand | Literal["finish"]
     tokens_used: Count
     spent_micro: Count
-    progress: Annotated[str, Field(max_length=65536)] | None = None
+    # False marks a rejected note without discarding the independently billed envelope.
+    progress: ProgressText | Literal[False] | None = None
+
+    @field_validator("progress", mode="before", json_schema_input_type=ProgressText | None)
+    @classmethod
+    def bound_progress(cls, value: object) -> str | Literal[False] | None:
+        if value is None:
+            return None
+        try:
+            return _bounded_note(value, _NOTE_BYTES)
+        except ValueError:
+            return False
 
 
 class ShellExecutor(Protocol):
@@ -269,7 +294,10 @@ class ShellExecutor(Protocol):
 
 
 class BoardSharePolicy(_Strict):
-    """Trusted check result. Model replies cannot set any of these fields."""
+    """Verifier result, never model-supplied. The digest is format-checked only (64 lowercase hex).
+
+    The injected verifier must authenticate the receipt artifact and bind it to the summary.
+    """
 
     verified: bool
     receipt_digest: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")] | None = None
@@ -304,6 +332,7 @@ class FreehandTurnRecord:
     output_stats: OutputStats | None
     emitted_summary: BoardSharePolicy | None
     stop_reason: StopReason | None
+    rejection_reason: RejectionReason | None = None
 
 
 class FreehandLoopRunner:
@@ -337,12 +366,18 @@ class FreehandLoopRunner:
             raise ValueError("expected bounded text observation")
         return truncate_tool_output(scrub_text(raw)[0])
 
-    def _share_check(self) -> BoardSharePolicy | None:
+    def _share_check(self, shared: set[str]) -> BoardSharePolicy | None:
         if self._verifier is None or self._sink is None or self._meter.snapshot().exhausted:
             return None
         candidate = VerifiedBoardFilter.accept(self._verifier())
-        if candidate and not self._meter.snapshot().exhausted:
+        if (
+            candidate
+            and candidate.receipt_digest is not None
+            and candidate.receipt_digest not in shared
+            and not self._meter.snapshot().exhausted
+        ):
             self._sink(candidate)
+            shared.add(candidate.receipt_digest)
             return candidate
         return None
 
@@ -352,6 +387,7 @@ class FreehandLoopRunner:
             raise ValueError("invalid task")
         task = scrub_text(task)[0]
         records: list[FreehandTurnRecord] = []
+        shared: set[str] = set()
         observation = ""
         for idx in range(max_turns):
             note = self._notebook.read()
@@ -359,6 +395,7 @@ class FreehandLoopRunner:
             stop = state.exhausted
             stats = None
             emitted = None
+            rejection: RejectionReason | None = None
             if not stop:
                 prompt = (
                     f"{state.header()}\nTask: {task}\nProgress: {note}\nObservation: {observation}"
@@ -367,25 +404,41 @@ class FreehandLoopRunner:
                 self._meter.charge(reply.tokens_used, reply.spent_micro)
                 state = self._meter.snapshot()
                 stop = state.exhausted
-                if not stop and reply.progress is not None:
-                    self._notebook.write(reply.progress)
+                progress = reply.progress
+                if not stop and progress is not None:
+                    try:
+                        progress = self._notebook.prepare(progress)
+                    except ValueError:
+                        rejection = "invalid_progress"
                     state = self._meter.snapshot()
                     stop = state.exhausted
-                if not stop:
+                if not stop and not rejection and reply.command != "finish":
+                    try:
+                        raw = self._shell(reply.command, state)
+                    except Exception:
+                        # Adapter errors may contain secrets. Record only the boundary that failed.
+                        rejection = "executor_rejected"
+                    else:
+                        stop = self._meter.snapshot().exhausted
+                        if not stop:
+                            try:
+                                observation, stats = self._observation(reply.command, raw)
+                            except ValueError:
+                                rejection = "executor_rejected"
+                # Commit the note only after the observation has been admitted.
+                if not rejection and not self._meter.snapshot().exhausted:
+                    if isinstance(progress, str):
+                        self._notebook.write(progress)
                     if reply.command == "finish":
                         stop = "finished"
-                    else:
-                        raw = self._shell(reply.command, state)
-                        state = self._meter.snapshot()
-                        stop = state.exhausted
-                        if not stop:
-                            observation, stats = self._observation(reply.command, raw)
-                            if reply.command == "check result":
-                                emitted = self._share_check()
+                    elif reply.command == "check result":
+                        emitted = self._share_check(shared)
+                if rejection:
+                    observation = rejection
             digest = self._notebook.digest()
             state = self._meter.snapshot()
             stop = state.exhausted or stop or ("turn_limit" if idx == max_turns - 1 else None)
-            records.append(FreehandTurnRecord(idx, digest, state, stats, emitted, stop))
+            records.append(FreehandTurnRecord(idx, digest, state, stats, emitted, stop, rejection))
             if stop:
                 break
         return tuple(records)

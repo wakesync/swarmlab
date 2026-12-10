@@ -87,9 +87,11 @@ def test_notebook_atomic_and_scrubbed(tmp_path: Path) -> None:
     assert book.digest() == digest
     path.write_text("Bearer changedsecret")
     assert book.read() == path.read_text() == "[REDACTED:bearer_token]"
-    path.write_bytes(b"x" * 65)
-    with pytest.raises(ValueError):
-        book.read()
+    for data in (b"x" * 65, b"\r\n" * 32 + b"extra bytes"):
+        path.write_bytes(data)
+        with pytest.raises(ValueError):
+            book.read()
+        assert path.read_bytes() == data
 
 
 @pytest.mark.parametrize("limit", [True, False, 0, -1, 2001, 3.0, float("inf")])
@@ -102,7 +104,7 @@ def test_output_rejects_invalid_limit(limit: object) -> None:
 def test_output_hard_cap_counts_utf8_and_marker(limit: int) -> None:
     text = "A" + "界" * 5000 + "Z"
     result, stats = truncate_tool_output(text, limit)
-    assert stats.input_token_upper_bound == stats.input_bytes == len(text.encode())
+    assert stats.input_bytes == len(text.encode())
     assert stats.output_bytes == len(result.encode()) == stats.token_upper_bound <= limit
     assert stats.truncated and ("~" in result or "[truncated]" in result)
     if limit >= 18:
@@ -148,7 +150,7 @@ def test_verified_only_summary() -> None:
     assert VerifiedBoardFilter.accept(None) is None
     unverified = BoardSharePolicy(verified=False, summary="untrusted")
     assert VerifiedBoardFilter.accept(unverified) is None
-    for bad in ("", " ", "not-a-digest", None):
+    for bad in ("", " ", "not-a-digest", "A" * 64, "a" * 63, "0" * 65, None):
         with pytest.raises(ValueError):
             BoardSharePolicy(verified=True, receipt_digest=bad, summary="ok")
     with pytest.raises(ValueError):
@@ -427,3 +429,105 @@ def test_trajectory_jsonl_scrubs_before_escaping() -> None:
         CuaTrajectoryStep(step_idx=0, action=action, source="pixel_fallback", observation="")
     with pytest.raises(ValueError):
         list(trajectory_jsonl([step.model_copy(update={"source": "forged"})]))
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["x" * 8193, "界" * 2731, "bad\x00note", "bad\rnote"],
+    ids=["bytes", "utf8", "control", "bare-cr"],
+)
+def test_invalid_progress_preserves_history_and_usage(tmp_path: Path, bad: str) -> None:
+    notes = iter(("first\r\nsecond", bad, None))
+    prompts: list[str] = []
+    calls: list[str] = []
+
+    def model(_: str, prompt: str, state: MeterSnapshot) -> FreehandReply:
+        prompts.append(prompt)
+        note = next(notes)
+        return FreehandReply(
+            command="finish" if note is None else "ui snapshot",
+            progress=note,
+            tokens_used=2,
+            spent_micro=1,
+        )
+
+    def shell(cmd: ObservationCommand, state: MeterSnapshot) -> str:
+        calls.append(cmd)
+        return "ok"
+
+    book = ProgressNotebook(tmp_path)
+    runner = FreehandLoopRunner(
+        model=model, shell=shell, notebook=book, meter=ResourceMeter(20, 20, 1, clock=lambda: 0)
+    )
+    records = runner.run("inspect", max_turns=3)
+    assert [r.rejection_reason for r in records] == [None, "invalid_progress", None]
+    assert [r.meter.tokens_used for r in records] == [2, 4, 6]
+    assert [r.meter.spent_micro for r in records] == [1, 2, 3]
+    assert book.read() == "first\nsecond" and all(
+        r.progress_sha256 == book.digest() for r in records
+    )
+    assert "Progress: first\nsecond\nObservation: invalid_progress" in prompts[-1]
+    assert calls == ["ui snapshot"] and records[-1].stop_reason == "finished"
+
+
+@pytest.mark.parametrize("raises", [True, False])
+def test_executor_rejection_preserves_note_and_skips_verifier(tmp_path: Path, raises: bool) -> None:
+    def shell(cmd: ObservationCommand, state: MeterSnapshot) -> str:
+        if raises:
+            raise RuntimeError("adapter details are not for the prompt")
+        return "x" * (1024 * 1024 + 1)
+
+    book = ProgressNotebook(tmp_path)
+    previous = book.write("original")
+    runner = FreehandLoopRunner(
+        model=lambda system, prompt, state: FreehandReply(
+            command="check result", progress="new", tokens_used=1, spent_micro=1
+        ),
+        shell=shell,
+        notebook=book,
+        meter=ResourceMeter(10, 10, 1, clock=lambda: 0),
+        verifier=lambda: pytest.fail("rejected observation"),
+        board_sink=lambda _: pytest.fail("unexpected share"),
+    )
+    records = runner.run("inspect", max_turns=2)
+    assert [r.rejection_reason for r in records] == ["executor_rejected"] * 2
+    assert all(r.progress_sha256 == previous and r.output_stats is None for r in records)
+    assert records[-1].meter.spent_micro == 2 and records[-1].stop_reason == "turn_limit"
+
+
+@pytest.mark.parametrize(
+    "override", [{"bbox": (float("nan"), 0, 1, 1)}, {"node_id": 123}, {"name": None}]
+)
+def test_constructed_a11y_node_rejected_before_indexing(override: dict[str, object]) -> None:
+    child = A11yNode.model_construct(
+        node_id=override.get("node_id", "key"),
+        name=override.get("name", "Save"),
+        bbox=override.get("bbox"),
+        role="button",
+        actionable=True,
+    )
+    root = A11yNode.model_construct(node_id="root", role="group", children=(child,))
+    with pytest.raises(ValueError):
+        A11ySnapshot((root,), width=10, height=10)
+
+
+def test_distinct_receipts_shared_once_per_run(tmp_path: Path) -> None:
+    shared: list[BoardSharePolicy] = []
+    checks = iter(("a", "a", "b", "a"))
+    runner = FreehandLoopRunner(
+        model=lambda system, prompt, state: FreehandReply(
+            command="check result", tokens_used=1, spent_micro=1
+        ),
+        shell=lambda cmd, state: "ok",
+        notebook=ProgressNotebook(tmp_path),
+        meter=ResourceMeter(10, 10, 1, clock=lambda: 0),
+        verifier=lambda: BoardSharePolicy(
+            verified=True, receipt_digest=next(checks) * 64, summary="checked"
+        ),
+        board_sink=shared.append,
+    )
+    records = runner.run("inspect", max_turns=3)
+    again = runner.run("inspect", max_turns=1)
+    assert [r.receipt_digest for r in shared] == ["a" * 64, "b" * 64, "a" * 64]
+    assert [r.emitted_summary for r in records] == [shared[0], None, shared[1]]
+    assert again[0].emitted_summary == shared[2]

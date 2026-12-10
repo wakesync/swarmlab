@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Iterable, Iterator, Mapping
 from types import MappingProxyType
 from typing import Annotated, Literal, Protocol, Self
@@ -17,7 +18,7 @@ Source = Literal["a11y_ref", "pixel_fallback", "ungrounded"]
 def _coord(value: object) -> float:
     if type(value) not in (int, float) or not isinstance(value, (int, float)):
         raise ValueError("coordinate must be numeric")
-    if not 0 <= value <= 2**31 - 1:
+    if (isinstance(value, float) and not math.isfinite(value)) or not 0 <= value <= 2**31 - 1:
         raise ValueError("coordinate outside supported range")
     return float(value)
 
@@ -29,7 +30,9 @@ Payload = Annotated[str, Field(min_length=1, max_length=2048)]
 
 
 class _Data(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+    model_config = ConfigDict(
+        strict=True, extra="forbid", frozen=True, revalidate_instances="always"
+    )
 
 
 class A11yNode(_Data):
@@ -44,7 +47,7 @@ class A11yNode(_Data):
 
 
 class A11ySnapshot:
-    """Stable references within one view lineage. Omitted elements are not actionable."""
+    """Refs are stable across consecutive snapshots. A returning element gets a new ref."""
 
     def __init__(
         self,
@@ -66,22 +69,37 @@ class A11ySnapshot:
                 raise ValueError("invalid snapshot bounds")
         if type(roots) is not tuple or len(roots) > max_elements:
             raise ValueError("invalid snapshot roots")
+        # Bound the raw tree before asking Pydantic to revalidate it recursively.
+        pending = [(node, 1) for node in reversed(roots)]
+        count = len(roots)
+        while pending:
+            node, depth = pending.pop()
+            if type(node) is not A11yNode or depth > max_depth or type(node.children) is not tuple:
+                raise ValueError("invalid or too-deep accessibility node")
+            count += len(node.children)
+            if count > max_elements:
+                raise ValueError("accessibility element limit exceeded")
+            pending.extend((child, depth + 1) for child in node.children)
         old = {node.node_id: ref for ref, node in previous.refs.items()} if previous else {}
         serial = previous._serial if previous else 0
         self._width, self._height = width, height
         refs: dict[str, A11yNode] = {}
-        pending = [(node, 1) for node in reversed(roots)]
+        nodes = [A11yNode.model_validate(root) for root in reversed(roots)]
         seen: set[str] = set()
-        while pending:
-            node, depth = pending.pop()
-            if type(node) is not A11yNode or depth > max_depth or node.node_id in seen:
-                raise ValueError("invalid, duplicate or too-deep accessibility node")
+        while nodes:
+            node = nodes.pop()
+            if node.node_id in seen:
+                raise ValueError("duplicate accessibility node")
             seen.add(node.node_id)
-            if len(seen) + len(pending) + len(node.children) > max_elements:
-                raise ValueError("accessibility element limit exceeded")
             if node.bbox is not None:
                 x, y, w, h = node.bbox
-                if w <= 0 or h <= 0 or x + w > width or y + h > height:
+                if (
+                    not all(map(math.isfinite, node.bbox))
+                    or w <= 0
+                    or h <= 0
+                    or x + w > width
+                    or y + h > height
+                ):
                     raise ValueError("invalid bounding box for viewport")
             if node.actionable:
                 ref = old.get(node.node_id)
@@ -89,7 +107,7 @@ class A11ySnapshot:
                     serial += 1
                     ref = f"@e{serial}"
                 refs[ref] = node
-            pending.extend((child, depth + 1) for child in reversed(node.children))
+            nodes.extend(reversed(node.children))
         self._refs = MappingProxyType(refs)
         self._serial = serial
 
