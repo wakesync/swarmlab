@@ -5,8 +5,8 @@ Pure Pydantic models with zero external or runtime-layer dependencies.
 
 from __future__ import annotations
 
-import math
 import re
+from decimal import Decimal
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -16,6 +16,20 @@ BoardScope = Literal["shared", "cohort_only", "isolated"]
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _MAX_TOTAL_AGENTS = 2000
+# Well within SQLite INTEGER, with exact microdollar round trips at the USD API.
+MAX_BUDGET_MICROS = 10**15
+
+
+def usd_to_micros(value: object) -> int:
+    if type(value) not in (int, float):
+        raise ValueError("USD amount must be numeric, not boolean")
+    amount = Decimal(str(value))
+    if not amount.is_finite() or not 0 <= amount <= MAX_BUDGET_MICROS // 1_000_000:
+        raise ValueError("USD amount outside supported range")
+    micros = amount * 1_000_000
+    if micros != micros.to_integral_value():
+        raise ValueError("USD amount must be a whole number of microdollars")
+    return int(micros)
 
 
 def _validate_slug(value: str, field_name: str) -> str:
@@ -27,17 +41,19 @@ def _validate_slug(value: str, field_name: str) -> str:
 class CohortSpec(BaseModel):
     """Specification for one controlled agent cohort in a SwarmLab run."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", revalidate_instances="always")
 
     cohort_id: str = Field(min_length=1, max_length=64)
     label: str = Field(min_length=1, max_length=128)
-    agent_count: int = Field(ge=1, le=_MAX_TOTAL_AGENTS)
+    agent_count: int = Field(strict=True, ge=1, le=_MAX_TOTAL_AGENTS)
     model_id: str = Field(min_length=1, max_length=160)
     provider: str = Field(min_length=1, max_length=64)
     role: CohortRole
     board_scope: BoardScope
-    system_prompt_ref: str = Field(min_length=1, max_length=256)
-    seed_offset: int = Field(default=0, ge=0)
+    system_prompt_ref: str = Field(
+        max_length=256, pattern=r"^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*(\.[A-Za-z0-9_-]+)?$"
+    )
+    seed_offset: int = Field(default=0, strict=True, ge=0)
 
     @field_validator("cohort_id")
     @classmethod
@@ -60,8 +76,8 @@ class CohortRunPlan(BaseModel):
     run_id: str = Field(min_length=1, max_length=64)
     arena_id: str = Field(min_length=1, max_length=64)
     cohorts: tuple[CohortSpec, ...] = Field(min_length=1)
-    total_agents: int = Field(ge=1, le=_MAX_TOTAL_AGENTS)
-    shared_seed: int = Field(ge=0)
+    total_agents: int = Field(strict=True, ge=1, le=_MAX_TOTAL_AGENTS)
+    shared_seed: int = Field(strict=True, ge=0)
     max_budget_usd: float = Field(gt=0.0)
 
     @field_validator("run_id")
@@ -74,11 +90,10 @@ class CohortRunPlan(BaseModel):
     def _check_arena_id(cls, value: str) -> str:
         return _validate_slug(value, "arena_id")
 
-    @field_validator("max_budget_usd")
+    @field_validator("max_budget_usd", mode="before")
     @classmethod
-    def _check_budget_finite(cls, value: float) -> float:
-        if not math.isfinite(value) or value <= 0.0:
-            raise ValueError("max_budget_usd must be finite and > 0")
+    def _check_budget(cls, value: object) -> object:
+        usd_to_micros(value)
         return value
 
     @model_validator(mode="after")

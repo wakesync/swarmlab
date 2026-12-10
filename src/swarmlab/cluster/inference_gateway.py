@@ -8,6 +8,7 @@ import hmac
 import http.client
 import json
 import os
+import posixpath
 import re
 import secrets
 import socket
@@ -430,6 +431,32 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
         token = parts[1].strip()
         return token or None
 
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        # Reserve the namespace before BaseHTTPRequestHandler dispatches *any* verb.
+        path = urllib.parse.urlsplit(self.path).path
+        decoded = urllib.parse.unquote(path)
+        if not any(
+            candidate == "/v1/board" or candidate.startswith("/v1/board/")
+            for candidate in (decoded, posixpath.normpath(decoded))
+        ):
+            return True
+        routes = {"/v1/board/post": "POST", "/v1/board/read": "GET", "/v1/board/pubkey": "GET"}
+        method = routes.get(path)
+        if method is None:
+            self._send_json(404, {"error": "unknown_board_route"})
+        elif self.command != method:
+            self.send_response(405)
+            self.send_header("Allow", method)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+        else:
+            return True
+        self.close_connection = True
+        return False
+
     def do_GET(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         if parsed.path == "/healthz":
@@ -480,7 +507,7 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
                 return
         channel = params["channel"][0] if "channel" in params else None
         tag = params["tag"][0] if "tag" in params else None
-        since_seq = 0
+        since_seq: int | None = None
         if "since_seq" in params:
             try:
                 since_seq = int(params["since_seq"][0])

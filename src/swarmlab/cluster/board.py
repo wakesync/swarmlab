@@ -23,7 +23,8 @@ from swarmlab.contracts.cohort import BoardScope, CohortRole
 
 from .ed25519 import Ed25519KeyPair, generate_keypair, verify
 
-_BOARD_POST_DOMAIN = "swarmlab:board-post:v1"
+_BOARD_POST_DOMAIN = "swarmlab:board-post:v2"
+_GENESIS = "0" * 64
 _CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _TAG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
 MAX_BOARD_READ_LIMIT = 100
@@ -69,7 +70,8 @@ class BoardPost(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    seq: int = Field(ge=1)
+    seq: int = Field(strict=True, ge=1)
+    prev_post_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     run_id: str = Field(min_length=1, max_length=64)
     created_at: str = Field(min_length=1, max_length=64)
     agent_id: str = Field(min_length=1, max_length=128)
@@ -105,6 +107,7 @@ def _normalize_body(body: str) -> str:
 def _canonical_post_bytes(
     *,
     seq: int,
+    prev_post_sha256: str,
     run_id: str,
     created_at: str,
     agent_id: str,
@@ -120,6 +123,7 @@ def _canonical_post_bytes(
 ) -> bytes:
     payload: dict[str, object] = {
         "domain": _BOARD_POST_DOMAIN,
+        "prev_post_sha256": prev_post_sha256,
         "seq": seq,
         "run_id": run_id,
         "created_at": created_at,
@@ -151,6 +155,7 @@ def verify_post(post: BoardPost, pubkey_hex: str) -> bool:
         return False
     message = _canonical_post_bytes(
         seq=post.seq,
+        prev_post_sha256=post.prev_post_sha256,
         run_id=post.run_id,
         created_at=post.created_at,
         agent_id=post.agent_id,
@@ -167,8 +172,8 @@ def verify_post(post: BoardPost, pubkey_hex: str) -> bool:
     return verify(expected_pub, message, sig)
 
 
-def verify_chain(posts: Sequence[BoardPost], pubkey_hex: str) -> bool:
-    """Verify strict monotonic sequence order, single run_id, and Ed25519 signatures."""
+def verify_page(posts: Sequence[BoardPost], pubkey_hex: str) -> bool:
+    """Verify ordered individual signatures; a filtered page does not prove completeness."""
     if not posts:
         return True
     prev_seq = 0
@@ -184,8 +189,37 @@ def verify_chain(posts: Sequence[BoardPost], pubkey_hex: str) -> bool:
     return True
 
 
+class BoardCheckpoint(BaseModel):
+    """Run head to retain via a trusted channel, independently of the history being checked."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
+    run_id: str
+    post_count: int = Field(ge=0)
+    head_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+def _post_digest(post: BoardPost) -> str:
+    envelope = json.dumps(post.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(envelope.encode("ascii")).hexdigest()
+
+
+def verify_chain(posts: Sequence[BoardPost], pubkey_hex: str, checkpoint: BoardCheckpoint) -> bool:
+    """Verify complete history against a trusted checkpoint, not a tip supplied by a peer."""
+    if len(posts) != checkpoint.post_count or not verify_page(posts, pubkey_hex):
+        return False
+    digest = _GENESIS
+    for post in posts:
+        if post.run_id != checkpoint.run_id or post.prev_post_sha256 != digest:
+            return False
+        digest = _post_digest(post)
+    return digest == checkpoint.head_sha256
+
+
 class BoardStore:
-    """Run-scoped SQLite WAL message board with server-bound slot auth and Ed25519 signing."""
+    """Signed board in the coordinator's lease database, with one writer owner per run.
+
+    spectator_token grants operator-only raw all-cohort access, not a public spectator feed.
+    """
 
     def __init__(
         self,
@@ -203,11 +237,15 @@ class BoardStore:
         _ensure_utf8_text(run_id, "run_id")
         if not run_id.strip() or len(run_id) > 64:
             raise BoardValidationError("run_id must be 1..64 non-blank characters")
-        if not math.isfinite(min_post_interval_seconds) or min_post_interval_seconds < 0.0:
+        if isinstance(min_post_interval_seconds, bool) or not (
+            math.isfinite(min_post_interval_seconds) and min_post_interval_seconds >= 0.0
+        ):
             raise BoardValidationError("min_post_interval_seconds must be finite and >= 0")
-        if max_body_chars < 1 or max_body_chars > DEFAULT_MAX_BODY_CHARS:
+        if type(max_body_chars) is not int or not 1 <= max_body_chars <= DEFAULT_MAX_BODY_CHARS:
             raise BoardValidationError(f"max_body_chars must be in [1, {DEFAULT_MAX_BODY_CHARS}]")
-        if not math.isfinite(duplicate_window_seconds) or duplicate_window_seconds < 0.0:
+        if isinstance(duplicate_window_seconds, bool) or not (
+            math.isfinite(duplicate_window_seconds) and duplicate_window_seconds >= 0.0
+        ):
             raise BoardValidationError("duplicate_window_seconds must be finite and >= 0")
 
         self.run_id = run_id
@@ -244,9 +282,9 @@ class BoardStore:
         return self._keypair.public_key_hex
 
     @contextlib.contextmanager
-    def _write_tx(self) -> Generator[None]:
+    def _transaction(self, *, write: bool = True) -> Generator[None]:
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
+            self._conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             try:
                 yield
             except BaseException:
@@ -254,18 +292,21 @@ class BoardStore:
                 raise
             self._conn.execute("COMMIT")
 
+    _write_tx = _transaction
+
     def _init_schema_and_bind_key(self) -> None:
         with self._write_tx():
             self._conn.execute(
                 "CREATE TABLE IF NOT EXISTS board_meta ("
-                "run_id TEXT PRIMARY KEY, pubkey_hex TEXT NOT NULL)"
+                "run_id TEXT PRIMARY KEY, pubkey_hex TEXT NOT NULL, post_count INTEGER NOT NULL "
+                f"DEFAULT 0, head_sha256 TEXT NOT NULL DEFAULT '{_GENESIS}')"
             )
             self._conn.execute(
                 "CREATE TABLE IF NOT EXISTS slots ("
                 "token_sha256 TEXT PRIMARY KEY, run_id TEXT NOT NULL, agent_id TEXT NOT NULL, "
                 "vm_id TEXT NOT NULL, cohort_id TEXT NOT NULL, node_id TEXT NOT NULL, "
                 "board_scope TEXT NOT NULL, role TEXT NOT NULL, created_at TEXT NOT NULL, "
-                "revoked INTEGER NOT NULL DEFAULT 0)"
+                "lease_id TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)"
             )
             self._conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_slots_active_agent "
@@ -278,7 +319,8 @@ class BoardStore:
                 "vm_id TEXT NOT NULL, cohort_id TEXT NOT NULL, node_id TEXT NOT NULL, "
                 "role TEXT NOT NULL, board_scope TEXT NOT NULL, channel TEXT NOT NULL, "
                 "tags_json TEXT NOT NULL, body TEXT NOT NULL, body_norm_sha256 TEXT NOT NULL, "
-                "pinned INTEGER NOT NULL DEFAULT 0, sig_hex TEXT NOT NULL, pubkey_hex TEXT NOT NULL)"
+                "prev_post_sha256 TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, "
+                "sig_hex TEXT NOT NULL, pubkey_hex TEXT NOT NULL)"
             )
             self._conn.execute(
                 "CREATE TABLE IF NOT EXISTS post_tags ("
@@ -295,6 +337,19 @@ class BoardStore:
                 "CREATE INDEX IF NOT EXISTS idx_posts_agent_dup "
                 "ON posts(run_id, agent_id, body_norm_sha256, event_ts)"
             )
+            columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(board_meta)")}
+            if "head_sha256" not in columns:
+                raise BoardValidationError(
+                    "legacy unsigned-link history: archive it and start a fresh run"
+                )
+            lease_schema = {
+                row["name"]: row["type"]
+                for row in self._conn.execute("PRAGMA table_info(slot_leases)")
+            }
+            if lease_schema.get("expires_at") != "REAL":
+                raise BoardValidationError(
+                    "initialize the coordinator first, using the same database"
+                )
             meta_row = self._conn.execute(
                 "SELECT pubkey_hex FROM board_meta WHERE run_id = ?",
                 (self.run_id,),
@@ -308,6 +363,16 @@ class BoardStore:
                 stored_pub = str(meta_row["pubkey_hex"])
                 if not hmac.compare_digest(stored_pub, self._keypair.public_key_hex):
                     raise BoardValidationError("board keypair does not match persisted run pubkey")
+            self._conn.execute("UPDATE slots SET revoked=1 WHERE run_id=?", (self.run_id,))
+
+    def checkpoint(self) -> BoardCheckpoint:
+        """Capture from coordinator state, never infer a checkpoint from a candidate page."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT run_id,post_count,head_sha256 FROM board_meta WHERE run_id=?",
+                (self.run_id,),
+            ).fetchone()
+        return BoardCheckpoint.model_validate(dict(row))
 
     def close(self) -> None:
         with self._lock:
@@ -322,6 +387,7 @@ class BoardStore:
     def register_slot(
         self,
         *,
+        lease_id: str,
         agent_id: str,
         vm_id: str,
         cohort_id: str,
@@ -357,10 +423,24 @@ class BoardStore:
         now_iso = self._utc_now().astimezone(UTC).isoformat().replace("+00:00", "Z")
         try:
             with self._write_tx():
+                now = self._clock()
+                lease = self._conn.execute(
+                    "SELECT 1 FROM slot_leases WHERE lease_id=? AND run_id=? AND agent_id=? "
+                    "AND vm_id=? AND cohort_id=? AND node_id=? AND state='active' "
+                    "AND acquired_at<=? AND expires_at>?",
+                    (lease_id, self.run_id, agent_id, vm_id, cohort_id, node_id, now, now),
+                ).fetchone()
+                if lease is None:
+                    raise BoardValidationError("slot identity requires a matching active lease")
+                self._conn.execute(
+                    "UPDATE slots SET revoked=1 WHERE run_id=? AND agent_id=? AND lease_id NOT IN "
+                    "(SELECT lease_id FROM slot_leases WHERE state='active' AND expires_at>?)",
+                    (self.run_id, agent_id, now),
+                )
                 self._conn.execute(
                     "INSERT INTO slots (token_sha256, run_id, agent_id, vm_id, cohort_id, "
-                    "node_id, board_scope, role, created_at, revoked) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                    "node_id, board_scope, role, created_at, lease_id, revoked) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
                     (
                         digest,
                         identity.run_id,
@@ -371,6 +451,7 @@ class BoardStore:
                         identity.board_scope,
                         identity.role,
                         now_iso,
+                        lease_id,
                     ),
                 )
         except sqlite3.IntegrityError as exc:
@@ -410,9 +491,10 @@ class BoardStore:
             return None
         with self._lock:
             row = self._conn.execute(
-                "SELECT run_id, agent_id, vm_id, cohort_id, node_id, board_scope, role "
-                "FROM slots WHERE token_sha256 = ? AND run_id = ? AND revoked = 0",
-                (digest, self.run_id),
+                "SELECT s.* FROM slots s JOIN slot_leases l ON l.lease_id=s.lease_id "
+                "WHERE s.token_sha256=? AND s.run_id=? AND s.revoked=0 AND l.state='active' "
+                "AND l.acquired_at<=? AND l.expires_at>?",
+                (digest, self.run_id, (now := self._clock()), now),
             ).fetchone()
         if row is None:
             return None
@@ -472,11 +554,12 @@ class BoardStore:
     ) -> BoardPost:
         created_at = self._utc_now().astimezone(UTC).isoformat().replace("+00:00", "Z")
         tags_json = json.dumps(list(tags), separators=(",", ":"), ensure_ascii=True)
+        previous = self.checkpoint().head_sha256
         cur = self._conn.execute(
             "INSERT INTO posts (run_id, created_at, event_ts, agent_id, vm_id, "
             "cohort_id, node_id, role, board_scope, channel, tags_json, body, "
-            "body_norm_sha256, pinned, sig_hex, pubkey_hex) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "body_norm_sha256, pinned, sig_hex, pubkey_hex, prev_post_sha256) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 self.run_id,
                 created_at,
@@ -494,6 +577,7 @@ class BoardStore:
                 1 if pinned else 0,
                 "0" * 128,
                 self._keypair.public_key_hex,
+                previous,
             ),
         )
         assert cur.lastrowid is not None
@@ -505,6 +589,7 @@ class BoardStore:
             )
         payload_bytes = _canonical_post_bytes(
             seq=seq,
+            prev_post_sha256=previous,
             run_id=self.run_id,
             created_at=created_at,
             agent_id=agent_id,
@@ -522,6 +607,7 @@ class BoardStore:
         try:
             post = BoardPost(
                 seq=seq,
+                prev_post_sha256=previous,
                 run_id=self.run_id,
                 created_at=created_at,
                 agent_id=agent_id,
@@ -542,6 +628,10 @@ class BoardStore:
         self._conn.execute(
             "UPDATE posts SET sig_hex = ? WHERE seq = ?",
             (sig_hex, seq),
+        )
+        self._conn.execute(
+            "UPDATE board_meta SET post_count=post_count+1, head_sha256=? WHERE run_id=?",
+            (_post_digest(post), self.run_id),
         )
         return post
 
@@ -648,14 +738,31 @@ class BoardStore:
         *,
         channel: str | None = None,
         tag: str | None = None,
-        since_seq: int = 0,
+        since_seq: int | None = None,
         limit: int = 25,
         include_pinned: bool = True,
     ) -> tuple[BoardPost, ...]:
-        """Read bounded, scope-isolated signed posts for a registered slot or spectator."""
-        if since_seq < 0 or since_seq > _MAX_SQLITE_INT:
+        """Latest ordinary posts plus matching milestones, ascending; explicit cursors page forward."""
+        # Authorize and read in one snapshot, including concurrent lease transitions.
+        with self._transaction(write=False):
+            return self._read_posts(
+                slot_token_or_spectator, channel, tag, since_seq, limit, include_pinned
+            )
+
+    def _read_posts(
+        self,
+        slot_token_or_spectator: str | None,
+        channel: str | None,
+        tag: str | None,
+        since_seq: int | None,
+        limit: int,
+        include_pinned: bool,
+    ) -> tuple[BoardPost, ...]:
+        if since_seq is not None and (
+            type(since_seq) is not int or not 0 <= since_seq <= _MAX_SQLITE_INT
+        ):
             raise BoardValidationError(f"since_seq must be in [0, {_MAX_SQLITE_INT}]")
-        if limit < 1 or limit > MAX_BOARD_READ_LIMIT:
+        if type(limit) is not int or not 1 <= limit <= MAX_BOARD_READ_LIMIT:
             raise BoardValidationError(f"limit must be in [1, {MAX_BOARD_READ_LIMIT}]")
         if channel is not None and not _CHANNEL_RE.fullmatch(channel):
             raise BoardValidationError(f"invalid channel filter: {channel!r}")
@@ -672,7 +779,7 @@ class BoardStore:
                 raise BoardAuthError("invalid or unknown slot_token")
 
         clauses: list[str] = ["p.run_id = ?", "p.seq > ?"]
-        params: list[object] = [self.run_id, since_seq]
+        params: list[object] = [self.run_id, since_seq or 0]
         join_sql = ""
         if tag is not None:
             join_sql = " INNER JOIN post_tags pt ON pt.seq = p.seq"
@@ -706,13 +813,15 @@ class BoardStore:
                 else:
                     clauses.append("p.board_scope = 'shared'")
 
-        sql = (
-            "SELECT p.* FROM posts p"
-            + join_sql
-            + " WHERE "
-            + " AND ".join(clauses)
-            + " ORDER BY p.seq ASC LIMIT ?"
-        )
+        visible = "SELECT p.* FROM posts p" + join_sql + " WHERE " + " AND ".join(clauses)
+        if since_seq is not None:
+            sql = visible + " ORDER BY p.seq ASC LIMIT ?"
+        else:
+            sql = (
+                "WITH visible AS (" + visible + "), recent AS ("
+                "SELECT * FROM visible WHERE pinned=0 ORDER BY seq DESC LIMIT ?) "
+                "SELECT * FROM recent UNION ALL SELECT * FROM visible WHERE pinned=1 ORDER BY seq"
+            )
         params.append(limit)
 
         with self._lock:
@@ -727,6 +836,7 @@ class BoardStore:
             results.append(
                 BoardPost(
                     seq=int(row["seq"]),
+                    prev_post_sha256=str(row["prev_post_sha256"]),
                     run_id=str(row["run_id"]),
                     created_at=str(row["created_at"]),
                     agent_id=str(row["agent_id"]),
@@ -752,6 +862,7 @@ __all__ = [
     "DEFAULT_MIN_POST_INTERVAL_SECONDS",
     "MAX_BOARD_READ_LIMIT",
     "BoardAuthError",
+    "BoardCheckpoint",
     "BoardError",
     "BoardPost",
     "BoardRateLimitError",
@@ -759,5 +870,6 @@ __all__ = [
     "BoardValidationError",
     "SlotIdentity",
     "verify_chain",
+    "verify_page",
     "verify_post",
 ]

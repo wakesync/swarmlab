@@ -1,7 +1,8 @@
 """Zero-dependency pure-Python RFC 8032 Ed25519 signing and verification.
 
 Uses only Python standard library modules (hashlib, hmac, secrets)
-and arbitrary-precision integer arithmetic over Edwards25519.
+and arbitrary-precision integer arithmetic over Edwards25519. Signing is not
+constant-time. Do not use it where an attacker can measure signer side channels.
 """
 
 from __future__ import annotations

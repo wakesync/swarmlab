@@ -2,6 +2,7 @@
 
 from .board import (
     BoardAuthError,
+    BoardCheckpoint,
     BoardError,
     BoardPost,
     BoardRateLimitError,
@@ -9,6 +10,7 @@ from .board import (
     BoardValidationError,
     SlotIdentity,
     verify_chain,
+    verify_page,
     verify_post,
 )
 from .config import (
@@ -56,6 +58,7 @@ from .inference_gateway import (
 
 __all__ = [
     "BoardAuthError",
+    "BoardCheckpoint",
     "BoardError",
     "BoardPost",
     "BoardRateLimitError",
@@ -97,5 +100,6 @@ __all__ = [
     "sign",
     "verify",
     "verify_chain",
+    "verify_page",
     "verify_post",
 ]

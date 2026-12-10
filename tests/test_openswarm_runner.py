@@ -338,15 +338,46 @@ def test_render_spec_and_firecracker_jailer_builders(tmp_path: Path) -> None:
     for forbidden_key in ("network", "chroot_base_dir", "kernel_path", "rootfs_path"):
         assert forbidden_key not in parsed_spec["sandbox"]
 
-    # Native upstream openswarm run / replay argv builders.
-    run_argv = build_openswarm_run_argv(tmp_path / "spec.toml", output_dir=tmp_path / "out")
-    assert run_argv[:3] == ("openswarm", "run", "--spec")
-    assert "--out" in run_argv
+    # Only the pinned upstream mock fixture below is a runnable world, not the bridge fixture.
+    native = Path(__file__).parent / "fixtures/openswarm/native-mock.toml"
+    raw = native.read_bytes()
+    # src/native/specs/nanocodex-5-mock.toml at dmarzzz/OpenSwarm@bc9164b.
+    blob = b"blob " + str(len(raw)).encode() + b"\0" + raw
+    assert hashlib.sha1(blob).hexdigest() == "aba99a2ae2fb0437c6cddf0146999879b16ed172"
+    spec = tomllib.loads(raw.decode())
+    assert set(spec) == {"name", "world", "agents", "sandbox", "gateway"}
+    assert spec["world"] == {"name": "echo", "duration_s": 300}
+    assert spec["sandbox"] == {
+        "kind": "firecracker",
+        "start_parallel": 2,
+        "cpus": 1,
+        "memory_mib": 1024,
+    }
+    assert spec["agents"]["client"] == "nanocodex" and spec["agents"]["count"] > 0
+    assert spec["gateway"] == {"mode": "mock", "models": [spec["agents"]["model"]]}
+    run_argv = build_openswarm_run_argv(
+        native, runs_dir=tmp_path / "runs", evidence_dir=tmp_path / "evidence"
+    )
+    assert run_argv == (
+        "openswarm",
+        "run",
+        "--runs",
+        str(tmp_path / "runs"),
+        "--evidence",
+        str(tmp_path / "evidence"),
+        "--",
+        str(native),
+    )
+    assert build_openswarm_run_argv(native) == ("openswarm", "run", "--", str(native))
     replay_argv = build_openswarm_replay_argv(tmp_path / "out")
     assert replay_argv == ("openswarm", "replay", str(tmp_path / "out"))
 
     # Non-firecracker sandbox_kind cannot claim Firecracker acceptance.
     docker_cfg = OpenSwarmRunnerConfig(sandbox_kind="docker", verifier_command=(sys.executable,))
+    assert "bridge only" in render_openswarm_spec(req, docker_cfg)
+    assert "bridge only" in render_openswarm_spec(
+        req, OpenSwarmRunnerConfig(sandbox_kind="process")
+    )
     docker_runner = OpenSwarmJailedRunner(docker_cfg)
     assert docker_runner.is_available() is False
 

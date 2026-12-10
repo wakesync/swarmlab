@@ -404,14 +404,15 @@ def render_openswarm_spec(
     request: ExecutionRequest,
     config: OpenSwarmRunnerConfig | None = None,
 ) -> str:
-    """Render an upstream-compatible OpenSwarm TOML specification.
+    """Render a bridge-only verifier fixture, not a runnable upstream world spec.
 
     Upstream openswarm-proto forbids unknown fields in [sandbox]. Host-side
     paths (kernel_path, rootfs_path, chroot_base_dir) and network flags stay
     in OpenSwarmRunnerConfig, never inside the [sandbox] TOML table.
     """
     cfg = config or OpenSwarmRunnerConfig()
-    return f"""name = "witness"
+    return f"""# SwarmLab verifier bridge only. Not an upstream cohort spec.
+name = "witness"
 [world]
 name = "world/world.py:Witness"
 seed = 1
@@ -435,14 +436,18 @@ def build_openswarm_run_argv(
     spec_path: Path,
     *,
     openswarm_bin: str = "openswarm",
-    output_dir: Path | None = None,
+    runs_dir: Path | None = None,
+    evidence_dir: Path | None = None,
 ) -> tuple[str, ...]:
     """Build a native upstream ``openswarm run`` CLI argument tuple."""
     if not openswarm_bin.strip():
         raise ValueError("openswarm_bin must be non-empty")
-    argv: list[str] = [openswarm_bin, "run", "--spec", str(spec_path)]
-    if output_dir is not None:
-        argv.extend(["--out", str(output_dir)])
+    argv: list[str] = [openswarm_bin, "run"]
+    if runs_dir is not None:
+        argv.extend(["--runs", str(runs_dir)])
+    if evidence_dir is not None:
+        argv.extend(["--evidence", str(evidence_dir)])
+    argv.extend(["--", str(spec_path)])
     return tuple(argv)
 
 

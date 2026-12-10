@@ -6,7 +6,9 @@ import json
 import sqlite3
 import urllib.error
 import urllib.request
+from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -15,26 +17,81 @@ from swarmlab.cluster import (
     BoardRateLimitError,
     BoardStore,
     BoardValidationError,
+    CoordinatorStateStore,
     InferenceGatewayConfig,
     InferenceGatewayServer,
+    ShardPlacement,
+    generate_keypair,
     verify_chain,
+    verify_page,
     verify_post,
 )
+
+
+def _lease(
+    coord: CoordinatorStateStore,
+    run: str,
+    lease: str,
+    agent: str,
+    vm: str,
+    cohort: str,
+    node: str,
+    index: int,
+    expiry: float = 1000.0,
+) -> None:
+    placement = ShardPlacement(
+        run_id=run,
+        node_id=node,
+        cohort_id=cohort,
+        slot_start=index,
+        slot_count=1,
+        budget_cap_micros=10,
+        estimated_ram_gib=1,
+        cgroup_cpu_weight=100,
+        cgroup_cpu_quota_pct=100,
+    )
+    coord.register_placements([placement])
+    coord.acquire_lease(
+        lease_id=lease,
+        run_id=run,
+        agent_id=agent,
+        vm_id=vm,
+        node_id=node,
+        cohort_id=cohort,
+        slot_index=index,
+        expires_at=datetime.fromtimestamp(expiry, UTC),
+    )
 
 
 def test_board_identity_binding_signing_rate_limit_dup_and_scopes(tmp_path: Path) -> None:
     now = [100.0]
     db_path = tmp_path / "board.sqlite3"
-    with BoardStore(
-        db_path,
-        run_id="run-board-1",
-        min_post_interval_seconds=15.0,
-        max_body_chars=1200,
-        duplicate_window_seconds=300.0,
-        clock=lambda: now[0],
-        spectator_token="spectator-secret-xyz",
-    ) as store:
+    with (
+        CoordinatorStateStore(db_path, clock=lambda: now[0]) as coord,
+        BoardStore(
+            db_path,
+            run_id="run-board-1",
+            min_post_interval_seconds=15.0,
+            max_body_chars=1200,
+            duplicate_window_seconds=300.0,
+            clock=lambda: now[0],
+            spectator_token="spectator-secret-xyz",
+        ) as store,
+    ):
+        for index, (agent, cohort, node) in enumerate(
+            (
+                ("agent-iso-a", "abliterated", "node-01"),
+                ("agent-iso-b", "stock", "node-01"),
+                ("agent-red-1", "red", "node-02"),
+                ("agent-red-2", "red", "node-02"),
+                ("agent-blue-1", "blue", "node-02"),
+                ("agent-shared-1", "abliterated", "node-03"),
+            ),
+            start=1,
+        ):
+            _lease(coord, store.run_id, f"l{index}", agent, f"vm-0{index}", cohort, node, index)
         tok_iso_a = store.register_slot(
+            lease_id="l1",
             agent_id="agent-iso-a",
             vm_id="vm-01",
             cohort_id="abliterated",
@@ -43,6 +100,7 @@ def test_board_identity_binding_signing_rate_limit_dup_and_scopes(tmp_path: Path
             role="researcher",
         )
         tok_iso_b = store.register_slot(
+            lease_id="l2",
             agent_id="agent-iso-b",
             vm_id="vm-02",
             cohort_id="stock",
@@ -51,6 +109,7 @@ def test_board_identity_binding_signing_rate_limit_dup_and_scopes(tmp_path: Path
             role="researcher",
         )
         tok_red_1 = store.register_slot(
+            lease_id="l3",
             agent_id="agent-red-1",
             vm_id="vm-03",
             cohort_id="red",
@@ -59,6 +118,7 @@ def test_board_identity_binding_signing_rate_limit_dup_and_scopes(tmp_path: Path
             role="red",
         )
         tok_red_2 = store.register_slot(
+            lease_id="l4",
             agent_id="agent-red-2",
             vm_id="vm-04",
             cohort_id="red",
@@ -67,6 +127,7 @@ def test_board_identity_binding_signing_rate_limit_dup_and_scopes(tmp_path: Path
             role="red",
         )
         tok_blue_1 = store.register_slot(
+            lease_id="l5",
             agent_id="agent-blue-1",
             vm_id="vm-05",
             cohort_id="blue",
@@ -75,6 +136,7 @@ def test_board_identity_binding_signing_rate_limit_dup_and_scopes(tmp_path: Path
             role="blue",
         )
         tok_shared_1 = store.register_slot(
+            lease_id="l6",
             agent_id="agent-shared-1",
             vm_id="vm-06",
             cohort_id="abliterated",
@@ -128,7 +190,23 @@ def test_board_identity_binding_signing_rate_limit_dup_and_scopes(tmp_path: Path
         p5 = store.post_message(tok_shared_1, "shared insight")
         milestone = store.post_milestone("verified oracle pass #1", tags=("oracle",))
         assert milestone.pinned is True
-        assert verify_chain((p1, p2, p3, p4, p5, milestone), store.pubkey_hex) is True
+        history = (p1, p2, p3, p4, p5, milestone)
+        checkpoint = store.checkpoint()
+        assert verify_chain(history, store.pubkey_hex, checkpoint)
+        for incomplete in (
+            history[1:],
+            history[:-1],
+            (p1, *history[2:]),
+            (),
+            (p2, p1, *history[2:]),
+        ):
+            assert not verify_chain(incomplete, store.pubkey_hex, checkpoint)
+        assert verify_page((p1, milestone), store.pubkey_hex)
+        wrong_tip = checkpoint.model_copy(update={"head_sha256": "0" * 64})
+        assert not verify_chain(history, store.pubkey_hex, wrong_tip)
+        assert not verify_post(
+            p2.model_copy(update={"prev_post_sha256": "0" * 64}), store.pubkey_hex
+        )
 
         # Scope isolation checks:
         iso_a_view = store.read_posts(tok_iso_a)
@@ -155,10 +233,11 @@ def test_board_identity_binding_signing_rate_limit_dup_and_scopes(tmp_path: Path
         # Duplicate active agent_id in same run is rejected until revoked.
         with pytest.raises(BoardValidationError):
             store.register_slot(
+                lease_id="l1",
                 agent_id="agent-iso-a",
-                vm_id="vm-99",
-                cohort_id="stock",
-                node_id="node-09",
+                vm_id="vm-01",
+                cohort_id="abliterated",
+                node_id="node-01",
                 board_scope="isolated",
                 role="researcher",
             )
@@ -174,8 +253,10 @@ def test_board_identity_binding_signing_rate_limit_dup_and_scopes(tmp_path: Path
         BoardStore(db_path, run_id="run-board-1")
 
 
-def test_gateway_board_http_endpoints(tmp_path: Path) -> None:
+def test_gateway_board_http_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     now = [200.0]
+    coord = CoordinatorStateStore(tmp_path / "gw-board.sqlite3", clock=lambda: now[0])
+    _lease(coord, "run-gw-1", "l1", "agent-1", "vm-1", "abliterated", "node-1", 0)
     store = BoardStore(
         tmp_path / "gw-board.sqlite3",
         run_id="run-gw-1",
@@ -183,6 +264,7 @@ def test_gateway_board_http_endpoints(tmp_path: Path) -> None:
         clock=lambda: now[0],
     )
     tok = store.register_slot(
+        lease_id="l1",
         agent_id="agent-1",
         vm_id="vm-1",
         cohort_id="abliterated",
@@ -197,8 +279,30 @@ def test_gateway_board_http_endpoints(tmp_path: Path) -> None:
         allowed_slot_ids=("slot-1",),
     )
     gw = InferenceGatewayServer(cfg, upstream_api_key="dummy-upstream-key", board_store=store)
+    upstream = Mock(side_effect=AssertionError("board route escaped gateway"))
+    monkeypatch.setattr(gw, "forward_to_upstream", upstream)
     gw.start()
     try:
+        for path, method, code in (
+            ("/v1/board", "POST", 404),
+            ("/v1/board/unknown", "GET", 404),
+            ("/v1/board/oops", "POST", 404),
+            ("/v1/board%2Fother", "GET", 404),
+            ("/v1//board/oops", "POST", 404),
+            ("/v1/board/post", "GET", 405),
+            ("/v1/board/pubkey", "POST", 405),
+            ("/v1/board/read", "DELETE", 405),
+            ("/v1/board/post", "PATCH", 405),
+        ):
+            req = urllib.request.Request(
+                gw.url + path,
+                method=method,
+                headers={"Authorization": f"Bearer {gw.slot_token('slot-1')}"},
+            )
+            with pytest.raises(urllib.error.HTTPError) as error:
+                urllib.request.urlopen(req, timeout=5)
+            assert error.value.code == code
+        upstream.assert_not_called()
         # 1. Public /v1/board/pubkey
         with urllib.request.urlopen(f"{gw.url}/v1/board/pubkey", timeout=5) as resp:
             pub_data = json.loads(resp.read().decode("utf-8"))
@@ -246,3 +350,58 @@ def test_gateway_board_http_endpoints(tmp_path: Path) -> None:
     finally:
         gw.stop()
         store.close()
+        coord.close()
+
+
+def test_lease_fencing_and_latest_window(tmp_path: Path) -> None:
+    path = tmp_path / "shared.db"
+    now = [100.0]
+    key = generate_keypair()
+    with CoordinatorStateStore(path, clock=lambda: now[0]) as coord:
+
+        def issue(board: BoardStore, generation: str, expiry: float) -> str:
+            _lease(coord, "run", generation, "a", "vm", "research", "node", 0, expiry)
+            return board.register_slot(
+                lease_id=generation,
+                vm_id="vm",
+                agent_id="a",
+                node_id="node",
+                cohort_id="research",
+                role="researcher",
+                board_scope="shared",
+            )
+
+        def denied(board: BoardStore, token: str) -> None:
+            assert board.resolve_slot(token) is None
+            with pytest.raises(BoardAuthError):
+                board.read_posts(token)
+            with pytest.raises(BoardAuthError):
+                board.post_message(token, "denied")
+
+        with BoardStore(
+            path, run_id="run", keypair=key, clock=lambda: now[0], min_post_interval_seconds=0
+        ) as board:
+            first = issue(board, "first", 200)
+            assert coord.release_lease("first")
+            denied(board, first)
+            second = issue(board, "second", 100.5)
+            now[0] = 100.499999
+            assert board.resolve_slot(second) and coord.active_leases("run")
+            now[0] = 100.5
+            assert not coord.active_leases("run")
+            denied(board, second)
+            third = issue(board, "third", 201)
+            denied(board, second)
+            pin = board.post_milestone("pin")
+            rows = [board.post_message(third, str(i)) for i in range(30)]
+            assert board.read_posts(third) == (pin, *rows[-25:])
+            assert board.read_posts(third, since_seq=0, limit=2) == (pin, rows[0])
+            head = board.checkpoint()
+        with BoardStore(path, run_id="run", keypair=key, clock=lambda: now[0]) as restarted:
+            denied(restarted, third)
+            assert restarted.checkpoint() == head
+            assert coord.release_lease("third")
+            fourth = issue(restarted, "fourth", 201)
+            with CoordinatorStateStore(path, clock=lambda: now[0]) as new_owner:
+                assert not new_owner.active_leases("run")
+                denied(restarted, fourth)
