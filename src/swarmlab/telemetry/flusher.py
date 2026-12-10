@@ -13,8 +13,9 @@ Guarantees:
   event plus every keyframe string are re-scanned; any remaining hit raises
   :class:`TelemetryLeakError` before the manifest is written.
 - **Byte-identical output.** Events and keyframes are serialized as canonical
-  JSON and compressed with ``gzip.compress(..., mtime=0)``, so flushing the same
-  events twice yields identical bytes and identical manifest digests.
+  JSON and framed with a fixed 10-byte gzip header (MTIME=0, FLG=0, XFL=2,
+  OS=255), so flushing the same events twice yields identical bytes and
+  identical manifest digests across Python versions and operating systems.
 - **Manifest last.** Replace the old manifest only after writing the new immutable
   artifacts. Readers take a shared generation lock until their snapshot is complete.
 """
@@ -22,13 +23,13 @@ Guarantees:
 from __future__ import annotations
 
 import fcntl
-import gzip
 import hashlib
 import io
 import json
 import os
 import re
 import secrets as random_secrets
+import struct
 import zlib
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
@@ -87,6 +88,7 @@ MAX_DECOMPRESSED_CHUNK_BYTES = 16 << 20
 MAX_KEYFRAME_BYTES = 4 << 20
 MAX_VERIFIED_EVENTS = 50000
 MAX_BUNDLE_BYTES = 64 << 20
+_CANONICAL_GZIP_HEADER = bytes.fromhex("1f8b08000000000002ff")
 _STALE_ARTIFACT = re.compile(r"^[0-9]{6}(?:-[a-f0-9]{64})?\.(?:ndjson|json)\.gz$")
 
 
@@ -123,7 +125,10 @@ def _safe(root: Path, relative: Path) -> Path:
 
 
 def _gzip(data: bytes) -> bytes:
-    return gzip.compress(data, compresslevel=9, mtime=0)
+    compressor = zlib.compressobj(level=9, method=zlib.DEFLATED, wbits=-zlib.MAX_WBITS)
+    payload = compressor.compress(data) + compressor.flush()
+    trailer = struct.pack("<II", zlib.crc32(data) & 0xFFFFFFFF, len(data) & 0xFFFFFFFF)
+    return _CANONICAL_GZIP_HEADER + payload + trailer
 
 
 def _write_atomic(root: Path, relative: Path, data: bytes) -> None:
@@ -404,9 +409,9 @@ def _read_regular(root: Path, path: Path, limit: int) -> bytes:
 def _decompress(data: bytes, limit: int) -> bytes:
     # Accept different deflate encodings, not auxiliary filenames, comments,
     # extra fields, or trailing members outside the canonical content.
-    # Zero flags and timestamp, maximum compression hint, and CPython's
-    # deterministic unknown-OS marker (255). Deflate bytes may still vary.
-    if data[:10] != bytes.fromhex("1f8b08000000000002ff"):
+    # Zero flags and timestamp, maximum compression hint, and RFC 1952
+    # unknown-OS marker (255). Deflate bytes may still vary.
+    if data[:10] != _CANONICAL_GZIP_HEADER:
         raise BundleVerificationError("invalid gzip header")
     if limit < 0:
         raise BundleVerificationError("invalid gzip or byte budget exceeded")

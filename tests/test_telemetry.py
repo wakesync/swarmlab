@@ -570,7 +570,7 @@ def test_verify_rejects_forged_but_rehashed_leak(tmp_path: Path) -> None:
         run_id="run-1", seq=1, tick=0, ts_ms=0, kind="metric.sample", payload={"p": HOME_PATH}
     )
     line = json.dumps(leaky.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
-    body = gzip.compress((line + "\n").encode("utf-8"), mtime=0)
+    body = flusher._gzip((line + "\n").encode("utf-8"))
     path = f"chunks/000001-{hashlib.sha256(body).hexdigest()}.ndjson.gz"
     (run_dir / path).write_bytes(body)
     manifest = RunManifest.model_validate_json((run_dir / "manifest.json").read_bytes())
@@ -1073,7 +1073,7 @@ def test_verify_replays_export_contract(tmp_path: Path, change: str) -> None:
         ref = manifest["keyframes"][0]
         snapshot = json.loads(gzip.decompress((directory / ref["path"]).read_bytes()))
         snapshot["run_state"] = {"unearned": 1}
-        body = gzip.compress(canonical_json_bytes(snapshot), compresslevel=9, mtime=0)
+        body = flusher._gzip(canonical_json_bytes(snapshot))
         digest = hashlib.sha256(body).hexdigest()
         ref.update(path=f"keyframes/000001-{digest}.json.gz", sha256=digest, bytes=len(body))
         (directory / ref["path"]).write_bytes(body)
@@ -1241,8 +1241,10 @@ def test_attestation_cannot_carry_text(tmp_path: Path) -> None:
 def test_verification_accepts_other_compressors_and_caps_events(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    canonical_gzip = flusher._gzip
+
     def alternate(raw: bytes) -> bytes:
-        canonical = gzip.compress(raw, compresslevel=9, mtime=0)
+        canonical = canonical_gzip(raw)
         stored = gzip.compress(raw, compresslevel=0, mtime=0)
         assert stored[10:] != canonical[10:]
         return canonical[:10] + stored[10:]
@@ -1260,8 +1262,10 @@ def test_verification_accepts_other_compressors_and_caps_events(
 def test_bad_gzip_header_prevents_upload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offset: int, value: int
 ) -> None:
+    canonical_gzip = flusher._gzip
+
     def bad_header(raw: bytes) -> bytes:
-        data = bytearray(gzip.compress(raw, compresslevel=9, mtime=0))
+        data = bytearray(canonical_gzip(raw))
         data[offset] = value
         return bytes(data)
 
