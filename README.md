@@ -22,7 +22,7 @@ Instead of grading agent runs with another LLM or trusting self-reported benchma
 - **Model-agnostic and API-first.** Point SwarmLab at any OpenAI-compatible `/v1/chat/completions` endpoint (cloud routers, local vLLM/SGLang, custom fine-tunes, or abliterated open-weight models), external CLI coding agents, or scripted mock adapters for deterministic CI.
 - **Host-side credential isolation.** `swarmlab.cluster.inference_gateway` is designed to keep real upstream API keys on the host behind per-slot ephemeral tokens, an outbound header allowlist, per-slot token reservations and accounting, and request deadlines, so guests are handed slot tokens rather than provider credentials.
 - **Anti-vacuity checks layered on the oracle.** Exit code 0 alone is not treated as a proof. Every patch passes a strict unified-diff path guard. When a problem pack configures them, the Witness also applies Surface B static cheat detection (for example Dafny `assume false`, `{:axiom}`, `{:verify false}`, `decreases *`, or removed spec-binding `ensures` clauses), fail-closed expected-target verdicts, and Surface C hostile mutants (run after a successful primary verification) before accepting `pass`.
-- **Explicit sandbox trust labeling.** Every `VerificationReceipt` records both `sandbox_kind` and `security_acceptance`. Only an audited microVM isolation backend (`openswarm_firecracker`) may set `security_acceptance=True`; Docker and local-process backends fail closed with `security_acceptance=False`, and local execution refuses to run without an explicit `allow_unsandboxed_reason`.
+- **Explicit sandbox trust labeling.** Every `VerificationReceipt` records both `sandbox_kind` and `security_acceptance`. Only `openswarm_firecracker` is permitted by the schema to set `security_acceptance=True` (schema labeling does not itself establish a third-party audit of the runner); Docker and local-process backends fail closed with `security_acceptance=False`, and local execution refuses to run without an explicit `allow_unsandboxed_reason`.
 - **Two runtime dependencies in core Python.** Core `swarmlab` depends only on `pydantic` and `pyyaml`, keeping verification, ledger replay, cluster services, and telemetry lightweight and auditable.
 
 ## Use Cases & Arenas
@@ -33,8 +33,8 @@ SwarmLab is designed around modular problem adapters and arenas backed by mechan
 
 - **Autonomous Frontier Research & Formal Verification (`swarmlab.harness`, `swarmlab.adapters`):** Run bounded repair loops (`ResearchLoop`), multi-model arena fan-outs, and cross-model solution grafting (`harness/arena.py`, `scripts/run_arena_benchmark.py`) against pinned benchmark packs (`flashprove` ZK-inference target testbed and `dafny-repair-mini` formal verification pack).
 - **RLVR / GRPO, DPO & SFT Trajectory Flywheel (`swarmlab.harness.trajectories`, `swarmlab.harness.rlvr_pilot`):** Scrub secrets deterministically and export recorded attempt trajectories to JSONL for post-training. Includes Risk 1 post-hoc vacuity auditing (freezing GRPO export if vacuous passes exceed threshold), held-out leakage checks, and Risk 3 kill-criterion evaluation (`scripts/run_rlvr_pilot.py`).
-- **Deterministic Public Frontier Explorer (`swarmlab.dashboard.static_export`, `scripts/build_frontier_site.py`):** Build byte-identical, zero-CDN static HTML/JSON bundles directly from a verified ledger, separating all receipts from `security_acceptance` E4 evidence, showing per-contributor and per-model marginal credit alongside zero-credit passes and every negative verdict, and publishing atomically.
-- **Multi-Node Cluster Coordinator & Inference Gateway (`swarmlab.cluster`):** Coordinate registered worker nodes via authenticated heartbeats and SSE streams (`coordinator.py`) and route agent LLM traffic through the host-side `inference_gateway.py` with per-slot token/request caps and header sanitization.
+- **Deterministic Public Frontier Explorer (`swarmlab.dashboard.static_export`, `scripts/build_frontier_site.py`):** Build byte-identical, zero-CDN static HTML/JSON bundles directly from a verified ledger, separating all receipts from `security_acceptance=True` receipts (distinct from `EvidenceLevel`, where a security-accepted pass without a configured Surface C mutant is capped at `LIMITED` by the Witness), showing per-contributor and per-model marginal credit alongside zero-credit passes and every negative verdict, and publishing atomically.
+- **Multi-Node Cluster Coordinator & Inference Gateway (`swarmlab.cluster`):** Coordinate registered worker nodes via authenticated heartbeats and SSE streams (`coordinator.py`) and route agent LLM traffic through the host-side `inference_gateway.py` with per-slot token reservations and accounting, request deadlines, and header sanitization.
 
 ### Active v2 Buildout (In Progress & Planned)
 
@@ -97,7 +97,7 @@ There is no fixed 300-agent limit in SwarmLab.
 
 ## Architecture
 
-Imports flow strictly downward, enforced by `scripts/arch_lint.py` on every gate run:
+Imports flow strictly downward, enforced by `scripts/arch_lint.py` in the `arch` gate target (including `gate.py all`):
 
 ```
 Layer 0: Contracts & Ledger (swarmlab.contracts)
