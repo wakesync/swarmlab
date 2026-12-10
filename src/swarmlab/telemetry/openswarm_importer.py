@@ -302,10 +302,20 @@ def _map_spend(
     if status is not None and status.lower() in _SPEND_START_STATUSES:
         return None, "spend:start_row"
     code = _int_field(row, "status")
+    # Development spend records omit phase but include final usage and latency.
+    usage_receipt = (
+        "phase" not in row
+        and code == 200
+        and row.get("basis") == "usage"
+        and all(
+            type(row.get(key)) is int and row[key] >= 0
+            for key in ("input_tokens", "output_tokens", "ms")
+        )
+    )
     if not (
         ((code is not None and 200 <= code < 300) or status in ("settled", "ok", "completed"))
-        and row.get("phase", "settled") in ("ok", "settled", "completed")
-        and row.get("basis", "usage") in ("usage", "mock")
+        and (row.get("phase") in ("settled", "completed") or usage_receipt)
+        and row.get("basis") in ("usage", "mock")
         and row.get("error") is None
     ):
         return None, "spend:not_settled"

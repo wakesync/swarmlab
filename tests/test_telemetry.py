@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import json
 import sqlite3
+import ssl
 import threading
 import time
 from collections.abc import Mapping
@@ -793,6 +794,8 @@ def _make_export(root: Path, *, seal: tuple[str, ...] | None = None) -> Path:
                 "cached_tokens": 5,
                 "ms": 300,
                 "status": "ok",
+                "phase": "settled",
+                "basis": "usage",
                 "request": "req-1",
                 "prompt": "hidden prompt " + ANTHROPIC_KEY,
             },
@@ -1239,7 +1242,10 @@ def test_verification_accepts_other_compressors_and_caps_events(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def alternate(raw: bytes) -> bytes:
-        return gzip.compress(raw, compresslevel=1, mtime=1)
+        canonical = gzip.compress(raw, compresslevel=9, mtime=0)
+        stored = gzip.compress(raw, compresslevel=0, mtime=0)
+        assert stored[10:] != canonical[10:]
+        return canonical[:10] + stored[10:]
 
     with monkeypatch.context() as patch:
         patch.setattr(flusher, "_gzip", alternate)
@@ -1248,6 +1254,31 @@ def test_verification_accepts_other_compressors_and_caps_events(
     monkeypatch.setattr(flusher, "MAX_VERIFIED_EVENTS", 0)
     with pytest.raises(BundleVerificationError, match="event budget"):
         load_and_verify_bundle(tmp_path, "run-1")
+
+
+@pytest.mark.parametrize("offset,value", [(3, 8), (4, 1), (8, 42), (9, 42)])
+def test_bad_gzip_header_prevents_upload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offset: int, value: int
+) -> None:
+    def bad_header(raw: bytes) -> bytes:
+        data = bytearray(gzip.compress(raw, compresslevel=9, mtime=0))
+        data[offset] = value
+        return bytes(data)
+
+    monkeypatch.setattr(flusher, "_gzip", bad_header)
+    flush_bundle([_event()], tmp_path, "run-1")
+    transport = _RecordingTransport()
+    with pytest.raises(BundleVerificationError, match="gzip header"):
+        R2Publisher(_config(), transport=transport).publish_bundle(tmp_path, "run-1")
+    assert not transport.calls
+
+
+def test_flush_output_error_hides_path(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    db = tmp_path / "private-filename.db"
+    _store_with_events(db).close()
+    args = ["telemetry", "flush", "--db", str(db), "--run-id", "run-1", "--out", str(db)]
+    assert main(args) == 1
+    assert capsys.readouterr().err == "error: telemetry filesystem operation failed\n"
 
 
 @pytest.mark.parametrize("state", [None, "open", "pending", "closed"])
@@ -1264,6 +1295,22 @@ def test_import_requires_settlement_and_persists_provenance(
             *rows,
             {"at_ms": 20, "status": 200, "phase": "dispatched"},
             {"at_ms": 21, "status": 200, "basis": "upstream_error"},
+            {"at_ms": 22, "status": 200, "phase": "settled"},
+            # OpenSwarm bc9164b collector fixture nanocodex-5-60s/spend.jsonl.
+            {
+                "at_ms": 1791949195871,
+                "agent": "local/agent-2",
+                "request": "local/agent-2-9",
+                "route": "/v1/responses",
+                "model": "gpt-6-luna",
+                "status": 200,
+                "input_tokens": 6910,
+                "output_tokens": 211,
+                "cached_tokens": 0,
+                "usd": 0.0007965,
+                "basis": "usage",
+                "ms": 4480,
+            },
         ],
     )
     meta = json.loads((export / "manifest.json").read_bytes())
@@ -1275,9 +1322,7 @@ def test_import_requires_settlement_and_persists_provenance(
         report = import_openswarm_export(export, store, "input")
         assert report.finished == (state == "closed")
         assert [e.tick for e in store.iter_events("input") if e.kind is EventKind.LLM_TURN] == [
-            6,
-            7,
-            8,
+            1791949195871,
         ]
     assert (
         main(["telemetry", "flush", "--db", str(db), "--run-id", "input", "--out", str(tmp_path)])
@@ -1313,10 +1358,14 @@ def test_custom_origin_requires_both_options() -> None:
 
 
 @pytest.mark.parametrize("mode", ["private", "redirect", "deadline", "success"])
-def test_direct_transport_boundary(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_direct_transport_boundary(
+    mode: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     host = _config().host
     connected: list[str] = []
     closed: list[bool] = []
+    keylog = tmp_path / "keylog"
+    monkeypatch.setenv("SSLKEYLOGFILE", str(keylog))
     monkeypatch.setenv("HTTPS_PROXY", "http://forbidden.invalid")
 
     async def resolve(_loop: Any, name: str, port: int, **kwargs: Any) -> Any:
@@ -1352,6 +1401,9 @@ def test_direct_transport_boundary(mode: str, monkeypatch: pytest.MonkeyPatch) -
 
     async def connect(address: str, port: int, **kwargs: Any) -> Any:
         assert address == "1.1.1.1" and kwargs["server_hostname"] == host
+        context = kwargs["ssl"]
+        assert context.keylog_filename is None and not keylog.exists()
+        assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
         connected.append(address)
         return Peer(), Peer()
 

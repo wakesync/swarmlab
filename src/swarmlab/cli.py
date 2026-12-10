@@ -1197,6 +1197,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     try:
+        if args.command == "telemetry":
+            try:
+                return int(handler(args))
+            except OSError:
+                print("error: telemetry filesystem operation failed", file=sys.stderr)
+                return 1
         return int(handler(args))
     except (
         _CliError,

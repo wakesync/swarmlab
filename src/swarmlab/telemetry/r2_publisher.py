@@ -148,10 +148,13 @@ class UrllibTransport:
                 not ip.is_global or ip.is_multicast or ip.is_reserved for ip in addresses
             ):
                 raise ValueError("unsafe destination")
+            # Unlike create_default_context, this never opens SSLKEYLOGFILE.
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.load_default_certs(ssl.Purpose.SERVER_AUTH)
             reader, writer = await asyncio.open_connection(
                 str(addresses[0]),
                 443,
-                ssl=ssl.create_default_context(),
+                ssl=context,
                 server_hostname=host,
                 ssl_handshake_timeout=self._timeout,
                 limit=8192,
