@@ -49,7 +49,6 @@ import contextlib
 import gc
 import hashlib
 import http.client
-import io
 import ipaddress
 import re
 import socket
@@ -60,7 +59,7 @@ import weakref
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import Literal, Protocol, cast, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -138,6 +137,32 @@ _CONTENT_LENGTH_RE = re.compile(r"^[0-9]+$", re.ASCII)
 _CHARSET_RE = re.compile(r"charset\s*=\s*['\"]?([A-Za-z0-9._-]+)", re.IGNORECASE)
 _WHITESPACE_RE = re.compile(r"\s+")
 _REQUIRED_TLS_VERIFY_FLAGS: int = ssl.VERIFY_X509_PARTIAL_CHAIN | ssl.VERIFY_X509_STRICT
+
+_MAX_STATUS_LINE_BYTES = 8192
+_MAX_HEADER_LINE_BYTES = 8192
+_MAX_HEADER_COUNT = 128
+_MAX_HEADER_SECTION_BYTES = 65536
+_MAX_INTERIM_RESPONSES = 4
+_MAX_CHUNK_LINE_BYTES = 8192
+_MAX_TRAILER_COUNT = 64
+_MAX_TRAILER_SECTION_BYTES = 16384
+
+_STATUS_LINE_RE = re.compile(rb"^HTTP/1\.[01] ([1-5][0-9]{2})(?: ([\t\x20-\x7e\x80-\xff]*))?$")
+_TCHAR_PATTERN = rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]"
+_HTTP_TOKEN_RE = re.compile(rb"^" + _TCHAR_PATTERN + rb"+$")
+_FIELD_VALUE_RE = re.compile(rb"^[\t\x20-\x7e\x80-\xff]*$")
+_REQUEST_TARGET_RE = re.compile(rb"^/[\x21-\x7e]*$")
+_CHUNK_SIZE_HEX_RE = re.compile(rb"^[0-9A-Fa-f]+$")
+_CHUNK_EXT_QUOTED_STRING = rb'"(?:[\t \x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t \x21-\x7e\x80-\xff])*"'
+_CHUNK_EXT_RE = re.compile(
+    rb"^(?:[ \t]*;[ \t]*"
+    + _TCHAR_PATTERN
+    + rb"+(?:[ \t]*=[ \t]*(?:"
+    + _TCHAR_PATTERN
+    + rb"+|"
+    + _CHUNK_EXT_QUOTED_STRING
+    + rb"))?)+$"
+)
 _FORBIDDEN_REQUEST_HEADERS: frozenset[str] = frozenset(
     {
         "accept-encoding",
@@ -696,6 +721,11 @@ class StreamByteBudget:
 
             try:
                 chunk = stream.read(granted)
+                if type(chunk) is not bytes:
+                    raise TypeError(
+                        "ReadableBodyStream.read() must return exact bytes, "
+                        f"got {type(chunk).__name__}"
+                    )
             except http.client.IncompleteRead as exc:
                 # Bytes received before the failure are unknowable: keep the full reservation.
                 self._tracker.reconcile_bytes(reserved=granted, actual=granted)
@@ -746,12 +776,20 @@ def _parse_response_framing(
 ) -> _ResponseBodyFraming:
     """Validate HTTP response framing headers and return the canonical body framing mode.
 
-    Rejects ambiguous or malformed framing fail-closed:
+    Rejects non-final, ambiguous, or malformed framing fail-closed:
+    - Any 1xx informational status code exposed as a final response (or invalid status code)
     - Conflicting ``Transfer-Encoding`` and ``Content-Length`` in the same response
     - Multiple ``Transfer-Encoding`` headers or any transfer-coding other than ``chunked``
     - Multiple disagreeing ``Content-Length`` headers
     - Non-digit, negative, signed, comma-separated, or empty ``Content-Length`` values
     """
+    if 100 <= status_code < 200:
+        raise EgressTransportError(
+            f"unexpected non-final HTTP {status_code} informational response"
+        )
+    if status_code < 200 or status_code > 599:
+        raise EgressTransportError(f"invalid HTTP response status code: {status_code}")
+
     te_values = [value for key, value in headers if key.lower() == "transfer-encoding"]
     cl_values = [value for key, value in headers if key.lower() == "content-length"]
 
@@ -785,43 +823,13 @@ def _parse_response_framing(
             raise EgressTransportError("ambiguous HTTP framing: conflicting Content-Length headers")
         parsed_length = next(iter(parsed_values))
 
-    if method == "HEAD" or 100 <= status_code < 200 or status_code in (204, 304):
+    if method == "HEAD" or status_code in (204, 304):
         return _ResponseBodyFraming(mode="bodyless", content_length=None)
     if is_chunked:
         return _ResponseBodyFraming(mode="chunked", content_length=None)
     if parsed_length is not None:
         return _ResponseBodyFraming(mode="content_length", content_length=parsed_length)
     return _ResponseBodyFraming(mode="close_delimited", content_length=None)
-
-
-def _verify_http_client_framing(
-    response: http.client.HTTPResponse,
-    framing: _ResponseBodyFraming,
-) -> None:
-    """Confirm stdlib ``http.client.HTTPResponse`` framing agrees with validated headers."""
-    if framing.mode == "bodyless":
-        if response.length != 0:
-            raise EgressTransportError(
-                f"HTTP framing mismatch: bodyless response has non-zero length {response.length!r}"
-            )
-        return
-    if framing.mode == "chunked":
-        if not response.chunked or response.length is not None:
-            raise EgressTransportError(
-                "HTTP framing mismatch: chunked Transfer-Encoding not active on HTTPResponse"
-            )
-        return
-    if framing.mode == "content_length":
-        if response.chunked or response.length != framing.content_length:
-            raise EgressTransportError(
-                f"HTTP framing mismatch: HTTPResponse length {response.length!r} disagrees "
-                f"with Content-Length {framing.content_length!r}"
-            )
-        return
-    if response.chunked or response.length is not None:
-        raise EgressTransportError(
-            "HTTP framing mismatch: close-delimited response has unexpected framing state"
-        )
 
 
 def _require_readable_stream(stream_resp: TransportStreamResponse) -> ReadableBodyStream:
@@ -889,6 +897,10 @@ def _read_unbudgeted_framed_body(
                 chunk = stream.read(want)
             except http.client.IncompleteRead as exc:
                 raise EgressIncompleteBodyError(f"incomplete HTTP body: {exc}") from exc
+            if type(chunk) is not bytes:
+                raise TypeError(
+                    f"ReadableBodyStream.read() must return exact bytes, got {type(chunk).__name__}"
+                )
             if not chunk:
                 raise EgressIncompleteBodyError(
                     f"incomplete HTTP body: premature EOF after {len(chunks)} of "
@@ -912,6 +924,10 @@ def _read_unbudgeted_framed_body(
             chunk = stream.read(read_size)
         except http.client.IncompleteRead as exc:
             raise EgressIncompleteBodyError(f"incomplete HTTP body: {exc}") from exc
+        if type(chunk) is not bytes:
+            raise TypeError(
+                f"ReadableBodyStream.read() must return exact bytes, got {type(chunk).__name__}"
+            )
         if not chunk:
             break
         chunks.extend(chunk)
@@ -985,6 +1001,12 @@ class EgressTransport(Protocol):
     :meth:`open_stream` so :class:`SafeEgressClient` drives every body read
     through :class:`StreamByteBudget`, atomically reserving run byte budget
     before each chunk read. Unguarded whole-body callables are rejected.
+
+    Trust boundary: injected custom ``EgressTransport`` implementations are
+    treated as trusted test or adapter boundaries. Runtime protocol checking
+    validates interface shape, not whether a custom adapter eagerly reads body
+    bytes inside ``open_stream()`` or honors the requested ``read(size)`` cap.
+    Production callers should use the default :class:`PinnedHttpTransport`.
     """
 
     def open_stream(
@@ -1060,27 +1082,6 @@ def _build_owned_ssl_context(tls_config: TlsTrustConfig | None = None) -> ssl.SS
     return _assert_ssl_context_invariants(context)
 
 
-class _DeadlineRawIO(io.RawIOBase):
-    """RawIOBase adapter enforcing a wall-clock deadline on every underlying recv."""
-
-    def __init__(self, deadline_sock: _DeadlineSocket) -> None:
-        self._deadline_sock = deadline_sock
-        self._released = False
-
-    def readable(self) -> bool:
-        return True
-
-    def readinto(self, buffer: object) -> int:
-        buf = cast("bytearray | memoryview", buffer)
-        return self._deadline_sock.recv_into(buf)
-
-    def close(self) -> None:
-        if not self._released:
-            self._released = True
-            self._deadline_sock.release_io_ref()
-        super().close()
-
-
 class _DeadlineSocket:
     """Socket wrapper enforcing an absolute monotonic wall-clock deadline on every I/O op."""
 
@@ -1096,8 +1097,6 @@ class _DeadlineSocket:
         self._deadline = deadline
         self._io_timeout = io_timeout
         self._monotonic = monotonic
-        self._io_refs = 0
-        self._close_requested = False
         self._closed = False
 
     def _apply_remaining_timeout(self, phase: str) -> float:
@@ -1123,42 +1122,6 @@ class _DeadlineSocket:
         self._apply_remaining_timeout("during response read")
         return self._sock.recv(bufsize, flags)
 
-    def recv_into(self, buffer: bytearray | memoryview, nbytes: int = 0, flags: int = 0) -> int:
-        self._apply_remaining_timeout("during response read")
-        return self._sock.recv_into(buffer, nbytes, flags)
-
-    def makefile(self, mode: str = "rb", buffering: int | None = None) -> io.BufferedReader:
-        if mode != "rb":
-            raise ValueError(f"unsupported makefile mode: {mode!r}")
-        self._io_refs += 1
-        raw = _DeadlineRawIO(self)
-        if buffering is None or buffering <= 0:
-            return io.BufferedReader(raw)
-        return io.BufferedReader(raw, buffer_size=buffering)
-
-    def release_io_ref(self) -> None:
-        """Release a makefile() I/O reference and close underlying socket if deferred."""
-        if self._io_refs > 0:
-            self._io_refs -= 1
-        if self._close_requested and self._io_refs == 0:
-            self.force_close()
-
-    def settimeout(self, timeout: float | None) -> None:
-        if timeout is not None:
-            self._io_timeout = min(self._io_timeout, timeout) if timeout > 0.0 else timeout
-        self._sock.settimeout(timeout)
-
-    def gettimeout(self) -> float | None:
-        return self._sock.gettimeout()
-
-    def fileno(self) -> int:
-        return self._sock.fileno()
-
-    def close(self) -> None:
-        self._close_requested = True
-        if self._io_refs <= 0:
-            self.force_close()
-
     def force_close(self) -> None:
         """Unconditionally close the underlying OS socket."""
         if not self._closed:
@@ -1166,129 +1129,416 @@ class _DeadlineSocket:
             self._sock.close()
 
 
-class _PinnedHTTPConnection(http.client.HTTPConnection):
-    """HTTPConnection pinned to a validated IP with wall-clock deadline enforcement."""
+class _HttpLineError(Exception):
+    """Internal error raised on malformed, oversized, or truncated HTTP/1.1 CRLF framing."""
 
-    def __init__(
+
+class _BoundedSocketReader:
+    """Bounded buffered reader over a :class:`_DeadlineSocket` with strict CRLF line parsing."""
+
+    def __init__(self, sock: _DeadlineSocket) -> None:
+        self._sock = sock
+        self._buf = bytearray()
+
+    def read_line_crlf(
         self,
         *,
-        pinned_ip: str,
-        port: int,
-        connect_timeout: float,
-        read_timeout: float,
-        deadline: float,
-        monotonic: Callable[[], float],
-    ) -> None:
-        super().__init__(host=pinned_ip, port=port, timeout=connect_timeout)
-        self._connect_timeout = connect_timeout
-        self._read_timeout = read_timeout
-        self._deadline = deadline
-        self._monotonic = monotonic
-        self.tracked_sock: _DeadlineSocket | None = None
+        max_line_bytes: int,
+        read_chunk_bytes: int = 4096,
+    ) -> bytes | None:
+        """Read one strict CRLF-terminated line without CRLF, or None on clean EOF at boundary."""
+        if max_line_bytes < 0:
+            raise _HttpLineError("HTTP line exceeded remaining section byte limit")
+        if read_chunk_bytes < 1:
+            raise ValueError("read_chunk_bytes must be >= 1")
 
-    def connect(self) -> None:
-        remaining = self._deadline - self._monotonic()
-        if remaining <= 0.0:
-            raise EgressTransportError("total request deadline exceeded before connect")
-        timeout = min(self._connect_timeout, remaining)
+        while True:
+            lf_idx = self._buf.find(b"\n")
+            if lf_idx != -1:
+                if lf_idx > max_line_bytes + 1:
+                    raise _HttpLineError(
+                        f"HTTP line exceeded maximum length ({max_line_bytes} bytes)"
+                    )
+                if lf_idx == 0 or self._buf[lf_idx - 1] != 0x0D:
+                    raise _HttpLineError("HTTP line terminated by bare LF instead of CRLF")
+                line = bytes(self._buf[: lf_idx - 1])
+                del self._buf[: lf_idx + 1]
+                if b"\r" in line:
+                    raise _HttpLineError("HTTP line contains bare CR byte")
+                return line
+
+            if len(self._buf) > max_line_bytes + 1:
+                raise _HttpLineError(f"HTTP line exceeded maximum length ({max_line_bytes} bytes)")
+
+            recv_size = min(read_chunk_bytes, max_line_bytes + 2 - len(self._buf))
+            chunk = self._sock.recv(recv_size)
+            if not chunk:
+                if self._buf:
+                    raise _HttpLineError("premature EOF before CRLF line terminator")
+                return None
+            self._buf.extend(chunk)
+
+    def read_up_to(self, n: int) -> bytes:
+        """Read at most ``n`` bytes from the buffer or socket without overshooting ``n``."""
+        if n < 0:
+            raise ValueError("n must be >= 0")
+        if n == 0:
+            return b""
+        if self._buf:
+            take = min(n, len(self._buf))
+            data = bytes(self._buf[:take])
+            del self._buf[:take]
+            return data
+        return self._sock.recv(n)
+
+    def read_exact(self, n: int) -> bytes:
+        """Read exactly ``n`` bytes or raise :class:`_HttpLineError` on premature EOF."""
+        if n < 0:
+            raise ValueError("n must be >= 0")
+        if n == 0:
+            return b""
+        out = bytearray()
+        while len(out) < n:
+            chunk = self.read_up_to(n - len(out))
+            if not chunk:
+                raise _HttpLineError(
+                    f"premature EOF after {len(out)} of {n} required framing bytes"
+                )
+            out.extend(chunk)
+        return bytes(out)
+
+
+def _serialize_http1_request(
+    *,
+    method: Literal["GET", "HEAD"],
+    request_target: str,
+    host_header: str,
+    headers: Mapping[str, str],
+) -> bytes:
+    """Serialize a strict HTTP/1.1 request head, rejecting control bytes or invalid tokens."""
+    if method not in ("GET", "HEAD"):
+        raise EgressPolicyViolation(f"HTTP method {method!r} is not allowed")
+    try:
+        target_bytes = request_target.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise EgressTransportError("HTTP request target must be ASCII") from exc
+    if not _REQUEST_TARGET_RE.fullmatch(target_bytes):
+        raise EgressTransportError(f"invalid HTTP request target: {request_target!r}")
+
+    ordered_headers: list[tuple[str, str]] = [("Host", host_header)]
+    for key, value in headers.items():
+        if key.lower() in ("host", "accept-encoding", "connection"):
+            continue
+        ordered_headers.append((key, value))
+    ordered_headers.append(("Accept-Encoding", "identity"))
+    ordered_headers.append(("Connection", "close"))
+
+    lines = [method.encode("ascii") + b" " + target_bytes + b" HTTP/1.1\r\n"]
+    for key, value in ordered_headers:
         try:
-            raw_sock = socket.create_connection((self.host, self.port), timeout)
-        except OSError as exc:
-            if self._monotonic() >= self._deadline:
+            key_bytes = key.encode("ascii")
+            val_bytes = value.encode("latin-1")
+        except UnicodeEncodeError as exc:
+            raise EgressTransportError(f"invalid encoding in outbound header {key!r}") from exc
+        if not _HTTP_TOKEN_RE.fullmatch(key_bytes):
+            raise EgressTransportError(f"invalid outbound HTTP header name: {key!r}")
+        if not _FIELD_VALUE_RE.fullmatch(val_bytes):
+            raise EgressTransportError(f"invalid outbound HTTP header value for {key!r}")
+        lines.append(key_bytes + b": " + val_bytes + b"\r\n")
+    lines.append(b"\r\n")
+    return b"".join(lines)
+
+
+def _parse_strict_header_line(line: bytes) -> tuple[str, str]:
+    """Parse one RFC 9112 field-line fail-closed, rejecting obs-fold and defective syntax."""
+    if not line:
+        raise EgressTransportError("empty HTTP header line")
+    if line[0] in (0x20, 0x09):
+        raise EgressTransportError(
+            "malformed HTTP header: obsolete line folding (obs-fold) is not permitted"
+        )
+    colon = line.find(b":")
+    if colon <= 0:
+        raise EgressTransportError("malformed HTTP header line: missing field-name or colon")
+    raw_name = line[:colon]
+    raw_value = line[colon + 1 :]
+    if not _HTTP_TOKEN_RE.fullmatch(raw_name):
+        raise EgressTransportError(f"malformed HTTP header field-name: {raw_name!r}")
+    if not _FIELD_VALUE_RE.fullmatch(raw_value):
+        raise EgressTransportError(
+            f"malformed HTTP header field-value for {raw_name.decode('ascii')!r}"
+        )
+    return raw_name.decode("ascii"), raw_value.strip(b" \t").decode("latin-1")
+
+
+def _read_strict_response_head(
+    reader: _BoundedSocketReader,
+    *,
+    deadline: float,
+    monotonic: Callable[[], float],
+) -> tuple[int, tuple[tuple[str, str], ...]]:
+    """Parse a strict bounded HTTP/1.x final response head, handling interim 1xx fail-closed."""
+    total_head_bytes = 0
+    interim_count = 0
+
+    while True:
+        if monotonic() >= deadline:
+            raise EgressTransportError("total request deadline exceeded before response headers")
+
+        remaining = _MAX_HEADER_SECTION_BYTES - total_head_bytes
+        if remaining < 2:
+            raise EgressTransportError(
+                f"HTTP response header section exceeded limit ({_MAX_HEADER_SECTION_BYTES} bytes)"
+            )
+        try:
+            status_line = reader.read_line_crlf(
+                max_line_bytes=min(_MAX_STATUS_LINE_BYTES, remaining - 2),
+                read_chunk_bytes=min(4096, remaining),
+            )
+        except _HttpLineError as exc:
+            raise EgressTransportError(f"malformed HTTP response status line: {exc}") from exc
+
+        if status_line is None:
+            if interim_count > 0:
                 raise EgressTransportError(
-                    "total request deadline exceeded during connect"
+                    "incomplete HTTP response: connection closed after interim 1xx response"
+                )
+            raise EgressTransportError(
+                "incomplete HTTP response: connection closed before status line"
+            )
+
+        total_head_bytes += len(status_line) + 2
+        status_match = _STATUS_LINE_RE.fullmatch(status_line)
+        if status_match is None:
+            raise EgressTransportError(f"malformed HTTP response status line: {status_line!r}")
+        status_code = int(status_match.group(1))
+
+        headers: list[tuple[str, str]] = []
+        while True:
+            if monotonic() >= deadline:
+                raise EgressTransportError(
+                    "total request deadline exceeded during response headers"
+                )
+            remaining = _MAX_HEADER_SECTION_BYTES - total_head_bytes
+            if remaining < 2:
+                raise EgressTransportError(
+                    "HTTP response header section exceeded limit "
+                    f"({_MAX_HEADER_SECTION_BYTES} bytes)"
+                )
+            try:
+                line = reader.read_line_crlf(
+                    max_line_bytes=min(_MAX_HEADER_LINE_BYTES, remaining - 2),
+                    read_chunk_bytes=min(4096, remaining),
+                )
+            except _HttpLineError as exc:
+                raise EgressTransportError(f"malformed HTTP response headers: {exc}") from exc
+
+            if line is None:
+                raise EgressTransportError(
+                    "incomplete HTTP response headers: premature EOF before header terminator"
+                )
+            total_head_bytes += len(line) + 2
+            if line == b"":
+                break
+            if len(headers) >= _MAX_HEADER_COUNT:
+                raise EgressTransportError(
+                    f"HTTP response exceeded maximum header count ({_MAX_HEADER_COUNT})"
+                )
+            headers.append(_parse_strict_header_line(line))
+
+        if status_code == 101:
+            raise EgressTransportError("unsupported HTTP 101 Switching Protocols response")
+        if 100 <= status_code < 200:
+            if any(key.lower() in ("content-length", "transfer-encoding") for key, _ in headers):
+                raise EgressTransportError(
+                    f"invalid framing header on interim HTTP {status_code} response"
+                )
+            interim_count += 1
+            if interim_count > _MAX_INTERIM_RESPONSES:
+                raise EgressTransportError(
+                    f"exceeded maximum interim 1xx HTTP responses ({_MAX_INTERIM_RESPONSES})"
+                )
+            continue
+
+        return status_code, tuple(headers)
+
+
+def _parse_strict_chunk_size_line(line: bytes) -> int:
+    """Validate an RFC 9112 chunk-size line (hex digits + optional chunk-ext) fail-closed."""
+    semi = line.find(b";")
+    if semi == -1:
+        raw_size = line
+    else:
+        raw_size = line[:semi].rstrip(b" \t")
+        ext_part = line[semi:]
+        if not _CHUNK_EXT_RE.fullmatch(ext_part):
+            raise EgressIncompleteBodyError(
+                f"malformed HTTP chunk extension in chunk-size line: {line!r}"
+            )
+    if not _CHUNK_SIZE_HEX_RE.fullmatch(raw_size):
+        raise EgressIncompleteBodyError(f"malformed HTTP chunk size in chunk-size line: {line!r}")
+    significant = raw_size.lstrip(b"0")
+    if len(significant) > 16:
+        raise EgressIncompleteBodyError(f"HTTP chunk size exceeds 64-bit bound: {raw_size!r}")
+    return int(raw_size, 16)
+
+
+class _StrictChunkedBodyStream:
+    """Strict RFC 9112 bounded HTTP/1.1 chunked transfer-coding reader."""
+
+    def __init__(self, reader: _BoundedSocketReader) -> None:
+        self._reader = reader
+        self._state: Literal["chunk_size", "chunk_data", "done"] = "chunk_size"
+        self._chunk_remaining = 0
+
+    def _consume_trailers(self) -> None:
+        trailer_count = 0
+        trailer_bytes = 0
+        while True:
+            remaining = _MAX_TRAILER_SECTION_BYTES - trailer_bytes
+            if remaining < 2:
+                raise EgressIncompleteBodyError(
+                    "HTTP chunked trailer section exceeded maximum size "
+                    f"({_MAX_TRAILER_SECTION_BYTES} bytes)"
+                )
+            max_line = min(_MAX_HEADER_LINE_BYTES, remaining - 2)
+            try:
+                line = self._reader.read_line_crlf(
+                    max_line_bytes=max_line,
+                    read_chunk_bytes=min(256, remaining),
+                )
+            except _HttpLineError as exc:
+                raise EgressIncompleteBodyError(
+                    f"malformed or truncated HTTP chunked trailer: {exc}"
                 ) from exc
-            raise EgressConnectError(
-                f"TCP connect failed to {self.host}:{self.port}: {exc}"
+            if line is None:
+                raise EgressIncompleteBodyError(
+                    "incomplete chunked HTTP body: premature EOF before trailer terminator"
+                )
+            trailer_bytes += len(line) + 2
+            if line == b"":
+                return
+            trailer_count += 1
+            if trailer_count > _MAX_TRAILER_COUNT:
+                raise EgressIncompleteBodyError(
+                    f"HTTP chunked trailer exceeded maximum header count ({_MAX_TRAILER_COUNT})"
+                )
+            try:
+                _parse_strict_header_line(line)
+            except EgressTransportError as exc:
+                raise EgressIncompleteBodyError(
+                    f"malformed HTTP chunked trailer line: {exc}"
+                ) from exc
+
+    def read(self, size: int = 8192, /) -> bytes:
+        if size < 0:
+            raise ValueError("size must be >= 0")
+        if size == 0 or self._state == "done":
+            return b""
+
+        try:
+            while True:
+                if self._state == "chunk_size":
+                    try:
+                        line = self._reader.read_line_crlf(
+                            max_line_bytes=_MAX_CHUNK_LINE_BYTES,
+                            read_chunk_bytes=256,
+                        )
+                    except _HttpLineError as exc:
+                        raise EgressIncompleteBodyError(
+                            f"malformed or truncated HTTP chunk-size line: {exc}"
+                        ) from exc
+                    if line is None:
+                        raise EgressIncompleteBodyError(
+                            "incomplete chunked HTTP body: premature EOF before last-chunk"
+                        )
+                    chunk_size = _parse_strict_chunk_size_line(line)
+                    if chunk_size == 0:
+                        self._consume_trailers()
+                        self._state = "done"
+                        return b""
+                    self._chunk_remaining = chunk_size
+                    self._state = "chunk_data"
+
+                to_read = min(size, self._chunk_remaining)
+                data = self._reader.read_up_to(to_read)
+                if not data:
+                    raise EgressIncompleteBodyError(
+                        "incomplete chunked HTTP body: premature EOF with "
+                        f"{self._chunk_remaining} chunk bytes remaining"
+                    )
+                self._chunk_remaining -= len(data)
+                if self._chunk_remaining == 0:
+                    try:
+                        crlf = self._reader.read_exact(2)
+                    except _HttpLineError as exc:
+                        raise EgressIncompleteBodyError(
+                            f"incomplete chunked HTTP body: missing CRLF after chunk data: {exc}"
+                        ) from exc
+                    if crlf != b"\r\n":
+                        raise EgressIncompleteBodyError(
+                            "malformed chunked HTTP body: expected CRLF after chunk data, "
+                            f"got {crlf!r}"
+                        )
+                    self._state = "chunk_size"
+                return data
+        except ssl.SSLEOFError as exc:
+            raise EgressIncompleteBodyError(
+                f"incomplete HTTP body: unexpected TLS EOF without close_notify: {exc}"
             ) from exc
 
-        if self._monotonic() >= self._deadline:
-            raw_sock.close()
-            raise EgressTransportError("total request deadline exceeded after connect")
 
-        wrapped = _DeadlineSocket(
-            raw_sock,
-            deadline=self._deadline,
-            io_timeout=self._read_timeout,
-            monotonic=self._monotonic,
-        )
-        self.tracked_sock = wrapped
-        self.sock = cast("socket.socket", wrapped)
+class _BoundedFixedLengthStream:
+    """Strict bounded Content-Length body stream that never reads past declared length."""
 
+    def __init__(self, reader: _BoundedSocketReader, *, declared_length: int) -> None:
+        self._reader = reader
+        self._remaining = declared_length
 
-class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    """HTTPSConnection pinned to a validated IP while verifying TLS SNI hostname."""
-
-    def __init__(
-        self,
-        *,
-        pinned_ip: str,
-        sni_hostname: str,
-        port: int,
-        connect_timeout: float,
-        read_timeout: float,
-        deadline: float,
-        context: ssl.SSLContext,
-        monotonic: Callable[[], float],
-    ) -> None:
-        super().__init__(host=pinned_ip, port=port, timeout=connect_timeout, context=context)
-        self._sni_hostname = sni_hostname
-        self._ssl_context = context
-        self._connect_timeout = connect_timeout
-        self._read_timeout = read_timeout
-        self._deadline = deadline
-        self._monotonic = monotonic
-        self.tracked_sock: _DeadlineSocket | None = None
-
-    def connect(self) -> None:
-        remaining = self._deadline - self._monotonic()
-        if remaining <= 0.0:
-            raise EgressTransportError("total request deadline exceeded before connect")
-        timeout = min(self._connect_timeout, remaining)
+    def read(self, size: int = 8192, /) -> bytes:
+        if size < 0:
+            raise ValueError("size must be >= 0")
+        if size == 0 or self._remaining == 0:
+            return b""
+        to_read = min(size, self._remaining)
         try:
-            raw_sock = socket.create_connection((self.host, self.port), timeout)
-        except OSError as exc:
-            if self._monotonic() >= self._deadline:
-                raise EgressTransportError(
-                    "total request deadline exceeded during connect"
-                ) from exc
-            raise EgressConnectError(
-                f"TCP connect failed to {self.host}:{self.port}: {exc}"
+            data = self._reader.read_up_to(to_read)
+        except ssl.SSLEOFError as exc:
+            raise EgressIncompleteBodyError(
+                f"incomplete HTTP body: unexpected TLS EOF without close_notify: {exc}"
             ) from exc
+        if not data:
+            return b""
+        self._remaining -= len(data)
+        return data
 
-        tls_remaining = self._deadline - self._monotonic()
-        if tls_remaining <= 0.0:
-            raw_sock.close()
-            raise EgressTransportError("total request deadline exceeded before TLS handshake")
 
+class _BoundedCloseDelimitedStream:
+    """Bounded close-delimited body stream that fails closed on unexpected TLS EOF."""
+
+    def __init__(self, reader: _BoundedSocketReader) -> None:
+        self._reader = reader
+
+    def read(self, size: int = 8192, /) -> bytes:
+        if size < 0:
+            raise ValueError("size must be >= 0")
+        if size == 0:
+            return b""
         try:
-            _assert_ssl_context_invariants(self._ssl_context)
-            raw_sock.settimeout(min(self._connect_timeout, tls_remaining))
-            tls_sock = self._ssl_context.wrap_socket(raw_sock, server_hostname=self._sni_hostname)
-        except Exception:
-            raw_sock.close()
-            raise
-
-        if self._monotonic() >= self._deadline:
-            tls_sock.close()
-            raise EgressTransportError("total request deadline exceeded after TLS handshake")
-
-        wrapped = _DeadlineSocket(
-            tls_sock,
-            deadline=self._deadline,
-            io_timeout=self._read_timeout,
-            monotonic=self._monotonic,
-        )
-        self.tracked_sock = wrapped
-        self.sock = cast("socket.socket", wrapped)
+            return self._reader.read_up_to(size)
+        except ssl.SSLEOFError as exc:
+            raise EgressIncompleteBodyError(
+                f"incomplete HTTP body: unexpected TLS EOF without close_notify: {exc}"
+            ) from exc
 
 
 class PinnedHttpTransport:
-    """Stdlib HTTP/HTTPS transport pinned to validated IPs with zero env-proxy usage.
+    """Strict HTTP/1.1 transport pinned to validated IPs with zero env-proxy usage.
 
     Owns its internal verifying :class:`ssl.SSLContext` privately and never
     exposes it via a public property or retains a caller-owned mutable context.
-    Every TLS invariant is re-verified immediately prior to every TLS wrap.
+    Every TLS invariant is re-verified immediately prior to every TLS wrap,
+    with ``suppress_ragged_eofs=False`` so unclean TLS closes fail closed.
     """
 
     def __init__(
@@ -1320,75 +1570,115 @@ class PinnedHttpTransport:
     def open_stream(
         self, request: TransportRequest
     ) -> Generator[TransportStreamResponse, None, None]:
-        """Connect to the pinned IP, validate HTTP framing, and yield a guarded body stream."""
+        """Connect to the pinned IP, validate HTTP/1.1 framing, and yield a guarded body stream."""
         remaining = request.deadline_monotonic - self._monotonic()
         if remaining <= 0.0:
             raise EgressTransportError("total request deadline exceeded before connect")
 
-        conn: _PinnedHTTPConnection | _PinnedHTTPSConnection
         if request.scheme == "https":
             _assert_ssl_context_invariants(self._ssl_context)
-            conn = _PinnedHTTPSConnection(
-                pinned_ip=request.resolved_ip,
-                sni_hostname=request.hostname,
-                port=request.port,
-                connect_timeout=request.connect_timeout_seconds,
-                read_timeout=request.read_timeout_seconds,
-                deadline=request.deadline_monotonic,
-                context=self._ssl_context,
-                monotonic=self._monotonic,
-            )
-        else:
-            conn = _PinnedHTTPConnection(
-                pinned_ip=request.resolved_ip,
-                port=request.port,
-                connect_timeout=request.connect_timeout_seconds,
-                read_timeout=request.read_timeout_seconds,
-                deadline=request.deadline_monotonic,
-                monotonic=self._monotonic,
-            )
 
-        outbound_headers: dict[str, str] = dict(request.headers)
-        outbound_headers["Host"] = request.host_header
-        outbound_headers["Accept-Encoding"] = "identity"
-        outbound_headers["Connection"] = "close"
+        raw_request = _serialize_http1_request(
+            method=request.method,
+            request_target=request.request_target,
+            host_header=request.host_header,
+            headers=request.headers,
+        )
 
-        response: http.client.HTTPResponse | None = None
+        raw_sock: socket.socket | None = None
+        deadline_sock: _DeadlineSocket | None = None
+        in_body = False
         try:
-            conn.connect()
+            connect_timeout = min(request.connect_timeout_seconds, remaining)
+            try:
+                raw_sock = socket.create_connection(
+                    (request.resolved_ip, request.port), connect_timeout
+                )
+            except OSError as exc:
+                if self._monotonic() >= request.deadline_monotonic:
+                    raise EgressTransportError(
+                        "total request deadline exceeded during connect"
+                    ) from exc
+                raise EgressConnectError(
+                    f"TCP connect failed to {request.resolved_ip}:{request.port}: {exc}"
+                ) from exc
+
+            active_sock: socket.socket = raw_sock
+            if request.scheme == "https":
+                tls_remaining = request.deadline_monotonic - self._monotonic()
+                if tls_remaining <= 0.0:
+                    raise EgressTransportError(
+                        "total request deadline exceeded before TLS handshake"
+                    )
+                _assert_ssl_context_invariants(self._ssl_context)
+                raw_sock.settimeout(min(request.connect_timeout_seconds, tls_remaining))
+                active_sock = self._ssl_context.wrap_socket(
+                    raw_sock,
+                    server_hostname=request.hostname,
+                    suppress_ragged_eofs=False,
+                )
+                raw_sock = active_sock
+                if self._monotonic() >= request.deadline_monotonic:
+                    raise EgressTransportError(
+                        "total request deadline exceeded after TLS handshake"
+                    )
+            else:
+                if self._monotonic() >= request.deadline_monotonic:
+                    raise EgressTransportError("total request deadline exceeded after connect")
+
+            deadline_sock = _DeadlineSocket(
+                active_sock,
+                deadline=request.deadline_monotonic,
+                io_timeout=request.read_timeout_seconds,
+                monotonic=self._monotonic,
+            )
 
             if self._monotonic() >= request.deadline_monotonic:
                 raise EgressTransportError("total request deadline exceeded before request write")
 
-            conn.request(
-                method=request.method,
-                url=request.request_target,
-                headers=outbound_headers,
+            deadline_sock.sendall(raw_request)
+
+            reader = _BoundedSocketReader(deadline_sock)
+            status_code, response_headers = _read_strict_response_head(
+                reader,
+                deadline=request.deadline_monotonic,
+                monotonic=self._monotonic,
             )
-
-            if self._monotonic() >= request.deadline_monotonic:
-                raise EgressTransportError(
-                    "total request deadline exceeded before response headers"
-                )
-
-            response = conn.getresponse()
-            response_headers = tuple(response.getheaders())
             framing = _parse_response_framing(
                 method=request.method,
-                status_code=response.status,
+                status_code=status_code,
                 headers=response_headers,
             )
-            _verify_http_client_framing(response, framing)
 
+            stream: ReadableBodyStream | None
+            if framing.mode == "bodyless":
+                stream = None
+            elif framing.mode == "chunked":
+                stream = _StrictChunkedBodyStream(reader)
+            elif framing.mode == "content_length":
+                assert framing.content_length is not None
+                stream = _BoundedFixedLengthStream(reader, declared_length=framing.content_length)
+            else:
+                stream = _BoundedCloseDelimitedStream(reader)
+
+            in_body = True
             yield TransportStreamResponse(
-                status_code=response.status,
+                status_code=status_code,
                 headers=response_headers,
-                stream=None if framing.mode == "bodyless" else response,
+                stream=stream,
             )
         except EgressError:
             raise
         except http.client.IncompleteRead as exc:
             raise EgressIncompleteBodyError(f"incomplete HTTP body: {exc}") from exc
+        except ssl.SSLEOFError as exc:
+            if in_body:
+                raise EgressIncompleteBodyError(
+                    f"incomplete HTTP body: unexpected TLS EOF without close_notify: {exc}"
+                ) from exc
+            raise EgressTransportError(
+                f"outbound TLS connection closed without close_notify: {exc}"
+            ) from exc
         except TimeoutError as exc:
             if self._monotonic() >= request.deadline_monotonic or "deadline" in str(exc):
                 raise EgressTransportError(f"total request deadline exceeded: {exc}") from exc
@@ -1396,11 +1686,10 @@ class PinnedHttpTransport:
         except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
             raise EgressTransportError(f"outbound fetch failed: {exc}") from exc
         finally:
-            if response is not None:
-                response.close()
-            conn.close()
-            if conn.tracked_sock is not None:
-                conn.tracked_sock.force_close()
+            if deadline_sock is not None:
+                deadline_sock.force_close()
+            elif raw_sock is not None:
+                raw_sock.close()
 
     def __call__(self, request: TransportRequest) -> TransportResponse:
         """Execute a single standalone pinned HTTP/HTTPS request with strict framing checks."""
@@ -2312,7 +2601,14 @@ def _rebuild_redirect_headers(
 
 
 class SafeEgressClient:
-    """SSRF-safe outbound HTTP/HTTPS client with IP pinning, budgets, and receipt logging."""
+    """SSRF-safe outbound HTTP/HTTPS client with IP pinning, budgets, and receipt logging.
+
+    By default, network egress runs over :class:`PinnedHttpTransport`. Any
+    caller-injected ``transport`` implementing :class:`EgressTransport` is
+    treated as a trusted test or adapter boundary; structural protocol checks
+    verify shape, not whether a custom adapter eagerly reads body bytes in
+    ``open_stream()`` or obeys requested ``read(size)`` bounds.
+    """
 
     def __init__(
         self,

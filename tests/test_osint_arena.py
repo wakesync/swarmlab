@@ -2342,20 +2342,29 @@ class TestSafeEgressClientAndReceipts:
             assert len(bodyless_log) == 4
             bodyless_client.close()
 
-            # 1xx bodyless response via streaming transport also requires no stream and 0 bytes.
+            # Non-final 1xx statuses exposed by a transport (including 101) MUST fail closed.
             info_log = ProxyReceiptLog("run-framing-1xx")
-            info_client = SafeEgressClient(
-                policy=EgressPolicy(max_bytes_per_run=64, max_response_bytes=64),
-                receipt_log=info_log,
-                resolver=_public_resolver,
-                transport=_CallbackStreamTransport(lambda _req: (101, (), None)),
-                clock_ms=lambda: 1_700_000_003_350,
-            )
-            res_101 = info_client.fetch("http://example.com/upgrade", agent_id="agent-1")
-            assert res_101.receipt.status_code == 101
-            assert res_101.body == b""
-            assert info_client.total_bytes == 0
-            info_client.close()
+            for info_status in (100, 101, 102, 103):
+                info_client = SafeEgressClient(
+                    policy=EgressPolicy(
+                        max_requests_per_run=10,
+                        max_requests_per_domain=10,
+                        max_bytes_per_run=64,
+                        max_response_bytes=64,
+                    ),
+                    receipt_log=info_log,
+                    resolver=_public_resolver,
+                    transport=_CallbackStreamTransport(
+                        lambda _req, code=info_status: (code, (), None)
+                    ),
+                    clock_ms=lambda: 1_700_000_003_350,
+                )
+                with pytest.raises(EgressTransportError, match="non-final HTTP"):
+                    info_client.fetch("http://example.com/upgrade", agent_id="agent-1")
+                assert info_client.total_bytes == 0
+                assert info_client.budget_tracker.reserved_bytes == 0
+                info_client.close()
+            assert len(info_log) == 0
 
             # (e) Exact-fit Content-Length (100 bytes on a 100-byte run and response cap):
             #     succeeds without requesting a 101st byte and records a valid receipt.
@@ -2383,6 +2392,496 @@ class TestSafeEgressClientAndReceipts:
             stop_event.set()
             listener.close()
             server_thread.join(timeout=3.0)
+
+    def test_strict_chunked_decoding_rejects_malformed_lengths_and_unterminated_trailers_offline(
+        self,
+    ) -> None:
+        """Prove strict RFC 9112 bounded chunked decoding fails closed without overshooting caps."""
+        chunk_head = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/plain\r\n"
+            b"Transfer-Encoding: chunked\r\n"
+            b"Connection: close\r\n\r\n"
+        )
+        raw_responses: dict[str, bytes] = {
+            "/valid-ext-and-trailer": (
+                chunk_head
+                + b'5;ext=1;quoted="a;b\\"c"\r\nhello\r\n'
+                + b"0;last=yes\r\n"
+                + b"X-Checksum: abc123\r\n"
+                + b"\r\n"
+            ),
+            "/negative-length-flood": chunk_head + b"-1\r\n" + (b"Z" * 16384),
+            "/plus-length": chunk_head + b"+5\r\nhello\r\n0\r\n\r\n",
+            "/hex-prefix": chunk_head + b"0x5\r\nhello\r\n0\r\n\r\n",
+            "/underscore-hex": chunk_head + b"1_0\r\n" + (b"a" * 16) + b"\r\n0\r\n\r\n",
+            "/leading-space": chunk_head + b" 5\r\nhello\r\n0\r\n\r\n",
+            "/trailing-space": chunk_head + b"5 \r\nhello\r\n0\r\n\r\n",
+            "/non-hex": chunk_head + b"not-hex\r\nhello\r\n0\r\n\r\n",
+            "/bad-ext": chunk_head + b"5;bad ext\r\nhello\r\n0\r\n\r\n",
+            "/overflow-hex": chunk_head + b"10000000000000000\r\nhello\r\n0\r\n\r\n",
+            "/oversized-size-line": chunk_head + (b"0" * 9000) + b"\r\n\r\n",
+            "/missing-chunk-crlf-eof": chunk_head + b"5\r\nhello",
+            "/bad-chunk-crlf": chunk_head + b"5\r\nhelloXX0\r\n\r\n",
+            "/bare-lf-chunk-crlf": chunk_head + b"5\r\nhello\n0\r\n\r\n",
+            "/eof-after-last-chunk": chunk_head + b"5\r\nhello\r\n0\r\n",
+            "/eof-empty-after-last-chunk": chunk_head + b"0\r\n",
+            "/eof-after-trailer": chunk_head + b"5\r\nhello\r\n0\r\nX-Trailer: ok\r\n",
+            "/bare-lf-trailer-end": chunk_head + b"5\r\nhello\r\n0\r\n\n",
+            "/malformed-trailer": chunk_head + b"5\r\nhello\r\n0\r\nBadTrailerNoColon\r\n\r\n",
+        }
+
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(32)
+        listener.settimeout(0.2)
+        port = listener.getsockname()[1]
+        stop_event = threading.Event()
+
+        def _serve_raw() -> None:
+            while not stop_event.is_set():
+                try:
+                    conn, _addr = listener.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    conn.settimeout(2.0)
+                    req_buf = bytearray()
+                    while b"\r\n\r\n" not in req_buf:
+                        data = conn.recv(4096)
+                        if not data:
+                            break
+                        req_buf.extend(data)
+                    first_line = bytes(req_buf).split(b"\r\n", 1)[0].decode("ascii", "replace")
+                    parts = first_line.split(" ")
+                    target = parts[1] if len(parts) >= 2 else "/"
+                    payload = raw_responses.get(target, b"HTTP/1.1 404 Not Found\r\n\r\n")
+                    with contextlib.suppress(OSError):
+                        conn.sendall(payload)
+
+        server_thread = threading.Thread(target=_serve_raw, daemon=True)
+        server_thread.start()
+        try:
+            local_transport = _LocalPinnedHttpTransport(port)
+
+            # Valid chunk extensions and properly terminated trailers succeed.
+            ok_log = ProxyReceiptLog("run-strict-chunked-ok")
+            ok_client = SafeEgressClient(
+                policy=EgressPolicy(
+                    max_requests_per_run=5,
+                    max_requests_per_domain=5,
+                    max_bytes_per_run=256,
+                    max_response_bytes=128,
+                    chunk_size_bytes=64,
+                ),
+                receipt_log=ok_log,
+                resolver=_public_resolver,
+                transport=local_transport,
+                clock_ms=lambda: 1_700_000_003_500,
+            )
+            ok_res = ok_client.fetch(
+                "http://example.com/valid-ext-and-trailer",
+                agent_id="agent-1",
+            )
+            assert ok_res.body == b"hello"
+            assert ok_client.total_bytes == 5
+            assert ok_client.budget_tracker.reserved_bytes == 0
+            assert len(ok_log) == 1
+            ok_client.close()
+
+            # Negative chunk-size flood MUST fail closed at the first 64-byte reservation,
+            # never overshooting the reserved cap or reading the 16 KB payload.
+            neg_log = ProxyReceiptLog("run-strict-chunked-neg")
+            neg_client = SafeEgressClient(
+                policy=EgressPolicy(
+                    max_requests_per_run=5,
+                    max_requests_per_domain=5,
+                    max_bytes_per_run=128,
+                    max_response_bytes=128,
+                    chunk_size_bytes=64,
+                ),
+                receipt_log=neg_log,
+                resolver=_public_resolver,
+                transport=local_transport,
+                clock_ms=lambda: 1_700_000_003_501,
+            )
+            with pytest.raises(EgressIncompleteBodyError):
+                neg_client.fetch("http://example.com/negative-length-flood", agent_id="agent-1")
+            assert len(neg_log) == 0
+            assert neg_client.total_bytes == 64
+            assert neg_client.budget_tracker.reserved_bytes == 0
+            neg_client.close()
+
+            # Every malformed chunk-size, missing chunk CRLF, and unterminated/bad trailer
+            # fails closed with EgressIncompleteBodyError and records zero receipts.
+            bad_paths = tuple(
+                path for path in raw_responses if path not in ("/valid-ext-and-trailer",)
+            )
+            bad_log = ProxyReceiptLog("run-strict-chunked-bad")
+            bad_client = SafeEgressClient(
+                policy=EgressPolicy(
+                    max_requests_per_run=len(bad_paths) + 2,
+                    max_requests_per_domain=len(bad_paths) + 2,
+                    max_bytes_per_run=4096,
+                    max_response_bytes=128,
+                    chunk_size_bytes=64,
+                ),
+                receipt_log=bad_log,
+                resolver=_public_resolver,
+                transport=local_transport,
+                clock_ms=lambda: 1_700_000_003_502,
+            )
+            for path in bad_paths:
+                before_bytes = bad_client.total_bytes
+                with pytest.raises(EgressIncompleteBodyError):
+                    bad_client.fetch(f"http://example.com{path}", agent_id="agent-1")
+                assert bad_client.total_bytes > before_bytes
+                assert bad_client.budget_tracker.reserved_bytes == 0
+            assert len(bad_log) == 0
+            bad_client.close()
+        finally:
+            stop_event.set()
+            listener.close()
+            server_thread.join(timeout=3.0)
+
+    def test_strict_response_head_and_1xx_handling_offline(self) -> None:
+        """Reject defective/oversized response heads and 101 upgrades; skip valid interim 1xx."""
+        many_headers = b"".join(f"X-H-{idx}: val\r\n".encode("ascii") for idx in range(129))
+        huge_section = b"".join(
+            f"X-Big-{idx}: {'v' * 4000}\r\n".encode("ascii") for idx in range(20)
+        )
+        raw_responses: dict[str, bytes] = {
+            "/defective-header-before-cl": (
+                b"HTTP/1.1 200 OK\r\n"
+                b"MalformedHeaderWithoutColon\r\n"
+                b"Content-Length: 5\r\n"
+                b"Connection: close\r\n\r\n"
+                b"hello"
+            ),
+            "/space-before-colon": (
+                b"HTTP/1.1 200 OK\r\nContent-Length : 5\r\nConnection: close\r\n\r\nhello"
+            ),
+            "/obs-fold": (
+                b"HTTP/1.1 200 OK\r\n"
+                b"X-Header: line1\r\n"
+                b" folded-line2\r\n"
+                b"Content-Length: 2\r\n\r\n"
+                b"ok"
+            ),
+            "/bare-lf-status": b"HTTP/1.1 200 OK\nContent-Length: 2\r\n\r\nok",
+            "/bare-lf-header": b"HTTP/1.1 200 OK\r\nContent-Length: 2\n\r\nok",
+            "/bare-cr-value": b"HTTP/1.1 200 OK\r\nX-A: foo\rbar\r\nContent-Length: 2\r\n\r\nok",
+            "/nul-in-value": b"HTTP/1.1 200 OK\r\nX-A: foo\x00bar\r\nContent-Length: 2\r\n\r\nok",
+            "/eof-mid-headers": b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n",
+            "/http2-status": b"HTTP/2.0 200 OK\r\nContent-Length: 2\r\n\r\nok",
+            "/oversized-header-line": (
+                b"HTTP/1.1 200 OK\r\nX-Long: " + (b"a" * 9000) + b"\r\n\r\n"
+            ),
+            "/too-many-headers": b"HTTP/1.1 200 OK\r\n" + many_headers + b"\r\n",
+            "/oversized-head-section": b"HTTP/1.1 200 OK\r\n" + huge_section + b"\r\n",
+            "/status-101": (
+                b"HTTP/1.1 101 Switching Protocols\r\n"
+                b"Upgrade: websocket\r\n"
+                b"Connection: Upgrade\r\n\r\n"
+            ),
+            "/interim-100-only-eof": b"HTTP/1.1 100 Continue\r\n\r\n",
+            "/interim-103-only-eof": b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n",
+            "/interim-100-with-cl": (
+                b"HTTP/1.1 100 Continue\r\nContent-Length: 5\r\n\r\n"
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+            ),
+            "/too-many-100": (
+                (b"HTTP/1.1 100 Continue\r\n\r\n" * 5)
+                + b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+            ),
+            "/interim-100-then-200": (
+                b"HTTP/1.1 100 Continue\r\n\r\n"
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello"
+            ),
+            "/interim-103-then-200": (
+                b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n"
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok"
+            ),
+        }
+
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(32)
+        listener.settimeout(0.2)
+        port = listener.getsockname()[1]
+        stop_event = threading.Event()
+
+        def _serve_raw() -> None:
+            while not stop_event.is_set():
+                try:
+                    conn, _addr = listener.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    conn.settimeout(2.0)
+                    req_buf = bytearray()
+                    while b"\r\n\r\n" not in req_buf:
+                        data = conn.recv(4096)
+                        if not data:
+                            break
+                        req_buf.extend(data)
+                    first_line = bytes(req_buf).split(b"\r\n", 1)[0].decode("ascii", "replace")
+                    parts = first_line.split(" ")
+                    target = parts[1] if len(parts) >= 2 else "/"
+                    payload = raw_responses.get(target, b"HTTP/1.1 404 Not Found\r\n\r\n")
+                    with contextlib.suppress(OSError):
+                        conn.sendall(payload)
+
+        server_thread = threading.Thread(target=_serve_raw, daemon=True)
+        server_thread.start()
+        try:
+            local_transport = _LocalPinnedHttpTransport(port)
+            bad_paths = (
+                "/defective-header-before-cl",
+                "/space-before-colon",
+                "/obs-fold",
+                "/bare-lf-status",
+                "/bare-lf-header",
+                "/bare-cr-value",
+                "/nul-in-value",
+                "/eof-mid-headers",
+                "/http2-status",
+                "/oversized-header-line",
+                "/too-many-headers",
+                "/oversized-head-section",
+                "/status-101",
+                "/interim-100-only-eof",
+                "/interim-103-only-eof",
+                "/interim-100-with-cl",
+                "/too-many-100",
+            )
+            bad_log = ProxyReceiptLog("run-strict-head-bad")
+            bad_client = SafeEgressClient(
+                policy=EgressPolicy(
+                    max_requests_per_run=len(bad_paths) + 2,
+                    max_requests_per_domain=len(bad_paths) + 2,
+                    max_bytes_per_run=512,
+                    max_response_bytes=128,
+                    chunk_size_bytes=64,
+                ),
+                receipt_log=bad_log,
+                resolver=_public_resolver,
+                transport=local_transport,
+                clock_ms=lambda: 1_700_000_003_600,
+            )
+            for path in bad_paths:
+                with pytest.raises(EgressTransportError):
+                    bad_client.fetch(f"http://example.com{path}", agent_id="agent-1")
+            assert bad_client.total_bytes == 0
+            assert bad_client.budget_tracker.reserved_bytes == 0
+            assert len(bad_log) == 0
+            bad_client.close()
+
+            # Valid interim 100 and 103 followed by final 200 OK succeed and attest only to 200.
+            ok_log = ProxyReceiptLog("run-strict-head-interim-ok")
+            ok_client = SafeEgressClient(
+                policy=EgressPolicy(
+                    max_requests_per_run=5,
+                    max_requests_per_domain=5,
+                    max_bytes_per_run=256,
+                    max_response_bytes=128,
+                    chunk_size_bytes=64,
+                ),
+                receipt_log=ok_log,
+                resolver=_public_resolver,
+                transport=local_transport,
+                clock_ms=lambda: 1_700_000_003_601,
+            )
+            r100 = ok_client.fetch("http://example.com/interim-100-then-200", agent_id="agent-1")
+            assert r100.receipt.status_code == 200
+            assert r100.body == b"hello"
+            r103 = ok_client.fetch("http://example.com/interim-103-then-200", agent_id="agent-1")
+            assert r103.receipt.status_code == 200
+            assert r103.body == b"ok"
+            assert ok_client.total_bytes == 7
+            assert len(ok_log) == 2
+            ok_client.close()
+        finally:
+            stop_event.set()
+            listener.close()
+            server_thread.join(timeout=3.0)
+
+    def test_https_unclean_tls_close_fails_closed_while_clean_close_delimited_succeeds(
+        self, tmp_path: Path
+    ) -> None:
+        """Verify suppress_ragged_eofs=False rejects truncated TLS close without close_notify."""
+        cert_path, key_path = _generate_self_signed_cert(tmp_path, "example.com")
+        server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(8)
+        listener.settimeout(0.2)
+        port = listener.getsockname()[1]
+        stop_event = threading.Event()
+
+        def _serve_tls() -> None:
+            while not stop_event.is_set():
+                try:
+                    raw_conn, _addr = listener.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                try:
+                    raw_conn.settimeout(2.0)
+                    tls_conn = server_ctx.wrap_socket(raw_conn, server_side=True)
+                    req_buf = bytearray()
+                    while b"\r\n\r\n" not in req_buf:
+                        data = tls_conn.recv(4096)
+                        if not data:
+                            break
+                        req_buf.extend(data)
+                    first_line = bytes(req_buf).split(b"\r\n", 1)[0].decode("ascii", "replace")
+                    parts = first_line.split(" ")
+                    target = parts[1] if len(parts) >= 2 else "/"
+                    head = (
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n"
+                    )
+                    if target == "/clean-close":
+                        tls_conn.sendall(head + b"complete-close-delimited-tls-body")
+                        with contextlib.suppress(OSError):
+                            tls_conn.unwrap()
+                        tls_conn.close()
+                    else:
+                        # Truncated HTTPS close: close socket without calling unwrap()/close_notify.
+                        tls_conn.sendall(head + b"truncated-tls-body")
+                        tls_conn.close()
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        raw_conn.close()
+
+        server_thread = threading.Thread(target=_serve_tls, daemon=True)
+        server_thread.start()
+        try:
+            pinned = PinnedHttpTransport(tls_config=TlsTrustConfig(cafile=str(cert_path)))
+
+            class _LocalPinnedHttpsTransport:
+                @contextlib.contextmanager
+                def open_stream(
+                    self, request: TransportRequest
+                ) -> Generator[TransportStreamResponse, None, None]:
+                    local_req = TransportRequest(
+                        method=request.method,
+                        scheme="https",
+                        url=request.url,
+                        hostname=request.hostname,
+                        resolved_ip="127.0.0.1",
+                        port=port,
+                        request_target=request.request_target,
+                        host_header=request.host_header,
+                        headers=request.headers,
+                        connect_timeout_seconds=request.connect_timeout_seconds,
+                        read_timeout_seconds=request.read_timeout_seconds,
+                        deadline_monotonic=request.deadline_monotonic,
+                        max_response_bytes=request.max_response_bytes,
+                        chunk_size_bytes=request.chunk_size_bytes,
+                        byte_budget=request.byte_budget,
+                    )
+                    with pinned.open_stream(local_req) as stream_resp:
+                        yield stream_resp
+
+            log = ProxyReceiptLog("run-tls-ragged-eof")
+            client = SafeEgressClient(
+                policy=EgressPolicy(
+                    max_requests_per_run=5,
+                    max_requests_per_domain=5,
+                    max_bytes_per_run=512,
+                    max_response_bytes=256,
+                    chunk_size_bytes=64,
+                ),
+                receipt_log=log,
+                resolver=_public_resolver,
+                transport=_LocalPinnedHttpsTransport(),
+                clock_ms=lambda: 1_700_000_003_700,
+            )
+
+            clean_res = client.fetch("https://example.com/clean-close", agent_id="agent-1")
+            assert clean_res.receipt.status_code == 200
+            assert clean_res.body == b"complete-close-delimited-tls-body"
+            assert client.budget_tracker.reserved_bytes == 0
+            assert len(log) == 1
+
+            before_bytes = client.total_bytes
+            with pytest.raises(EgressIncompleteBodyError):
+                client.fetch("https://example.com/unclean-close", agent_id="agent-1")
+            assert len(log) == 1
+            assert client.total_bytes > before_bytes
+            assert client.budget_tracker.reserved_bytes == 0
+            client.close()
+        finally:
+            stop_event.set()
+            listener.close()
+            server_thread.join(timeout=3.0)
+
+    def test_broken_injected_transport_non_bytes_read_releases_reservation(self) -> None:
+        """A custom transport returning non-bytes from read() must never strand a reservation."""
+
+        class _BytesSubclass(bytes):
+            pass
+
+        bad_returns: tuple[object, ...] = (
+            None,
+            "not-bytes",
+            bytearray(b"abc"),
+            _BytesSubclass(b"sub"),
+        )
+        for idx, bad_value in enumerate(bad_returns):
+
+            class _BrokenStream:
+                def __init__(self, value: object) -> None:
+                    self._value = value
+
+                def read(self, _size: int = 64, /) -> bytes:
+                    return cast("bytes", self._value)
+
+            class _BrokenTransport:
+                def __init__(self, value: object) -> None:
+                    self._value = value
+
+                @contextlib.contextmanager
+                def open_stream(
+                    self, _request: TransportRequest
+                ) -> Generator[TransportStreamResponse, None, None]:
+                    yield TransportStreamResponse(
+                        status_code=200,
+                        headers=(("Content-Type", "text/plain"),),
+                        stream=_BrokenStream(self._value),
+                    )
+
+            log = ProxyReceiptLog(f"run-non-bytes-{idx}")
+            client = SafeEgressClient(
+                policy=EgressPolicy(
+                    max_requests_per_run=5,
+                    max_requests_per_domain=5,
+                    max_bytes_per_run=128,
+                    max_response_bytes=64,
+                    chunk_size_bytes=64,
+                ),
+                receipt_log=log,
+                resolver=_public_resolver,
+                transport=_BrokenTransport(bad_value),
+                clock_ms=lambda: 1_700_000_003_800,
+            )
+            with pytest.raises(TypeError, match="exact bytes"):
+                client.fetch("https://example.com/broken", agent_id="agent-1")
+            assert client.budget_tracker.reserved_bytes == 0
+            assert client.total_bytes == 64
+            assert len(log) == 0
+            client.close()
 
     def test_receipt_log_hash_chain_detects_tampering_whitespace_orphans_and_head_anchor(
         self,
