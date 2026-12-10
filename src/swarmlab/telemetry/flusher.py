@@ -29,6 +29,7 @@ import json
 import os
 import re
 import secrets as random_secrets
+import zlib
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -40,7 +41,6 @@ from pydantic import ValidationError
 
 from swarmlab.contracts.hashing import canonical_json, canonical_json_bytes
 from swarmlab.telemetry.limits import (
-    bounded,
     confined,
     directory_fd,
     read_artifact,
@@ -57,12 +57,14 @@ from swarmlab.telemetry.schema import (
     RunManifest,
     SourceRuntime,
     SwarmEvent,
+    check_attestation,
 )
 from swarmlab.telemetry.scrubber import (
+    TelemetryScrubError,
     event_leak_count,
     find_leaks,
     project_event_for_export,
-    scrub_telemetry_text,
+    summary_id,
 )
 
 __all__ = [
@@ -83,6 +85,7 @@ MAX_MANIFEST_BYTES = 2 << 20
 MAX_COMPRESSED_CHUNK_BYTES = 8 << 20
 MAX_DECOMPRESSED_CHUNK_BYTES = 16 << 20
 MAX_KEYFRAME_BYTES = 4 << 20
+MAX_VERIFIED_EVENTS = 50000
 MAX_BUNDLE_BYTES = 64 << 20
 _STALE_ARTIFACT = re.compile(r"^[0-9]{6}(?:-[a-f0-9]{64})?\.(?:ndjson|json)\.gz$")
 
@@ -249,22 +252,21 @@ def flush_bundle(
     openswarm_attestation_note: str | None = None,
 ) -> RunManifest:
     """Scrub, chunk, keyframe, and write a deterministic bundle; return its manifest."""
-    run_dir = bundle_run_dir(out_dir, run_id)
+    level = DetailLevel(detail_level)
+    public_id = summary_id("run_id", run_id) if level is DetailLevel.SUMMARY_ONLY else run_id
+    bundle_run_dir(out_dir, run_id)
+    run_dir = bundle_run_dir(out_dir, public_id)
     root = Path(out_dir)
     if max_events_per_chunk < 1:
         raise ValueError("max_events_per_chunk must be >= 1")
-    level = DetailLevel(detail_level)
     runtime = SourceRuntime(source_runtime)
     secrets = tuple(extra_secrets)
 
     if find_leaks(run_id, secrets):
         raise TelemetryLeakError("sensitive run_id")
-    if openswarm_attestation_note is not None:
-        openswarm_attestation_note = scrub_telemetry_text(openswarm_attestation_note, secrets)[0]
-        if find_leaks(openswarm_attestation_note, secrets):
-            raise TelemetryLeakError("sensitive attestation note")
-    if runtime is SourceRuntime.OPENSWARM_NATIVE and not (openswarm_attestation_note or "").strip():
-        raise ValueError("missing OpenSwarm attestation")
+    check_attestation(runtime, openswarm_attestation_note)
+    if openswarm_attestation_note and find_leaks(openswarm_attestation_note, secrets):
+        raise TelemetryLeakError("sensitive attestation note")
     projected_size = 0
     projected: list[SwarmEvent] = []
     previous_seq = 0
@@ -280,6 +282,8 @@ def flush_bundle(
         projected_size += len(canonical_json_bytes(public.model_dump(mode="json"))) + 1
         if projected_size > MAX_BUNDLE_BYTES:
             raise ValueError("bundle byte budget exceeded")
+        if len(projected) >= MAX_VERIFIED_EVENTS:
+            raise ValueError("bundle event budget exceeded")
         projected.append(public)
 
     for sub in ("chunks", "keyframes", MANIFEST_NAME):
@@ -290,7 +294,7 @@ def flush_bundle(
         return _write_generation(
             root,
             run,
-            run_id,
+            public_id,
             projected,
             level,
             runtime,
@@ -398,11 +402,18 @@ def _read_regular(root: Path, path: Path, limit: int) -> bytes:
 
 
 def _decompress(data: bytes, limit: int) -> bytes:
+    # Accept different deflate encodings, not auxiliary filenames, comments,
+    # extra fields, or trailing members outside the canonical content.
+    if data[:4] != b"\x1f\x8b\x08\x00" or limit < 0:
+        raise BundleVerificationError("invalid gzip or byte budget exceeded")
+    decoder = zlib.decompressobj(wbits=31)
     try:
-        with gzip.GzipFile(fileobj=io.BytesIO(data)) as handle:
-            return bounded(handle, limit)
-    except (OSError, EOFError, ValueError) as exc:
-        raise BundleVerificationError("invalid gzip or byte budget exceeded") from exc
+        raw = decoder.decompress(data, limit + 1)
+    except zlib.error:
+        raise BundleVerificationError("invalid gzip") from None
+    if len(raw) > limit or not decoder.eof or decoder.unused_data:
+        raise BundleVerificationError("invalid gzip or byte budget exceeded")
+    return raw
 
 
 def load_and_verify_bundle(bundle_dir: Path | str, run_id: str) -> VerifiedBundle:
@@ -426,13 +437,13 @@ def _verify(root: Path, run_dir: Path, run_id: str) -> VerifiedBundle:
         raise BundleVerificationError("non-canonical manifest")
     if manifest.run_id != run_id or len(manifest.chunks) != len(manifest.keyframes):
         raise BundleVerificationError("manifest run or keyframe count mismatch")
-    note = manifest.openswarm_attestation_note or ""
-    if (
-        find_leaks(note)
-        or scrub_telemetry_text(note)[0] != note
-        or (manifest.source_runtime is SourceRuntime.OPENSWARM_NATIVE and not note.strip())
-    ):
-        raise BundleVerificationError("invalid attestation note")
+    if manifest.event_count > MAX_VERIFIED_EVENTS:
+        raise BundleVerificationError("bundle event budget exceeded")
+    if manifest.detail_level is DetailLevel.SUMMARY_ONLY:
+        try:
+            summary_id("run_id", run_id, verify=True)
+        except TelemetryScrubError:
+            raise BundleVerificationError("unscrubbed summary identifier") from None
     events: list[SwarmEvent] = []
     keyframes: list[KeyframeSnapshot] = []
     state = _empty_state()
@@ -452,20 +463,21 @@ def _verify(root: Path, run_dir: Path, run_id: str) -> VerifiedBundle:
             artifacts[expected] = data
             budget -= len(data)
             raw = _decompress(data, min(limit, budget))
-            if _gzip(raw) != data:
-                raise BundleVerificationError("non-canonical gzip")
             budget -= len(raw)
             bodies.append(raw)
         batch: list[SwarmEvent] = []
         for index, line in enumerate(io.BytesIO(bodies[0]), 1):
+            if index > ref.event_count or len(events) >= MAX_VERIFIED_EVENTS:
+                raise BundleVerificationError("bundle event budget exceeded")
             try:
                 event = SwarmEvent.model_validate_json(line, strict=True)
             except ValidationError as exc:
                 raise BundleVerificationError(validation_message("event", exc, index)) from None
-            if (
-                event_leak_count(event)
-                or project_event_for_export(event, manifest.detail_level) != event
-            ):
+            try:
+                projected = project_event_for_export(event, manifest.detail_level, verify=True)
+            except TelemetryScrubError:
+                raise BundleVerificationError("unscrubbed or disallowed event content") from None
+            if event_leak_count(event) or projected != event:
                 raise BundleVerificationError("unscrubbed or disallowed event content")
             if line != canonical_json_bytes(event.model_dump(mode="json")) + b"\n":
                 raise BundleVerificationError("non-canonical event")

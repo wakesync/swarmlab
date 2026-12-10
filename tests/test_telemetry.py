@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import hashlib
 import json
 import sqlite3
 import threading
+import time
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -38,6 +41,7 @@ from swarmlab.telemetry import (
     TelemetryScrubError,
     TelemetryStore,
     TelemetryStoreError,
+    UrllibTransport,
     build_event,
     bundle_run_dir,
     event_leak_count,
@@ -660,7 +664,7 @@ class _RecordingTransport:
 
 def _config(prefix: str = "dvr") -> S3Config:
     return S3Config(
-        endpoint="https://acct.r2.cloudflarestorage.com",
+        endpoint="https://" + "a" * 32 + ".r2.cloudflarestorage.com",
         bucket="swarm-telemetry",
         access_key_id="test-access",
         secret_access_key="test-secret-value",
@@ -682,7 +686,7 @@ def test_publisher_uploads_immutable_first_manifest_last(tmp_path: Path) -> None
     assert len(result.uploaded_keys) == 3 + 3 + 1
     for method, url, headers, body in transport.calls[:-1]:
         assert method == "PUT"
-        assert url.startswith("https://acct.r2.cloudflarestorage.com/swarm-telemetry/dvr/runs/")
+        assert url.startswith(_config().endpoint + "/swarm-telemetry/dvr/runs/")
         assert headers["cache-control"] == IMMUTABLE_CACHE_CONTROL
         assert headers["x-amz-content-sha256"] == hashlib.sha256(body).hexdigest()
         assert headers["x-amz-date"] == "20260102T030405Z"
@@ -697,7 +701,7 @@ def test_publisher_uploads_immutable_first_manifest_last(tmp_path: Path) -> None
 def test_publisher_stops_before_manifest_on_failure(tmp_path: Path) -> None:
     flush_bundle([_event(seq=1, kind=EventKind.METRIC_SAMPLE)], tmp_path, "run-1")
     transport = _RecordingTransport(fail_on=".json.gz")
-    with pytest.raises(PublishError, match="503"):
+    with pytest.raises(PublishError, match=r"^upload failed$"):
         R2Publisher(_config(""), transport=transport).publish_bundle(tmp_path, "run-1")
     assert not any(url.endswith("manifest.json") for _, url, _, _ in transport.calls)
 
@@ -722,15 +726,9 @@ def test_publisher_refuses_unverified_bundle(tmp_path: Path) -> None:
     ],
 )
 def test_s3_config_validation(kwargs: dict[str, str]) -> None:
-    base = {
-        "endpoint": "https://acct.r2.cloudflarestorage.com",
-        "bucket": "b",
-        "access_key_id": "id",
-        "secret_access_key": "s",
-    }
     with pytest.raises(ValueError):
-        S3Config(**{**base, **kwargs})
-    assert "secret" not in repr(S3Config(**{**base, "secret_access_key": "zzzsecret"}))
+        replace(_config(), **kwargs)
+    assert "secret" not in repr(replace(_config(), secret_access_key="zzzsecret"))
 
 
 # ---------------------------------------------------------------- OpenSwarm importer
@@ -800,7 +798,9 @@ def _make_export(root: Path, *, seal: tuple[str, ...] | None = None) -> Path:
             },
         ],
     )
-    (root / "final.json").write_text(json.dumps({"done": True}), encoding="utf-8")
+    (root / "final.json").write_text(
+        json.dumps({"state": "closed", "closeReason": "time limit"}), encoding="utf-8"
+    )
     (root / "replay.json").write_text(
         json.dumps({"match": True, "events": 6, "inputs": 2, "world": "w"}), encoding="utf-8"
     )
@@ -859,7 +859,7 @@ def test_openswarm_import_bundle_is_scrubbed_and_noted(tmp_path: Path) -> None:
     assert manifest.source_runtime is SourceRuntime.OPENSWARM_NATIVE
     assert manifest.openswarm_attestation_note == OPENSWARM_ATTESTATION_NOTE
     assert "Witness" in (manifest.openswarm_attestation_note or "")
-    verified = load_and_verify_bundle(tmp_path / "out", "os-run")
+    verified = load_and_verify_bundle(tmp_path / "out", manifest.run_id)
     dumped = json.dumps([e.model_dump(mode="json") for e in verified.events])
     for leaked in (OPENAI_KEY, ANTHROPIC_KEY, HOME_PATH, "hidden prompt"):
         assert leaked not in dumped
@@ -1181,3 +1181,188 @@ def test_invalid_manifest_never_prints_input(
     assert main(["telemetry", "verify", "--bundle", str(tmp_path), "--run-id", "run-1"]) == 1
     stderr = capsys.readouterr().err
     assert "invalid manifest" in stderr and marker not in stderr
+
+
+def test_opaque_summary_and_cli_errors(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    marker = "previously-unknown-sensitive-slug"
+    event = build_event(
+        run_id=marker,
+        seq=1,
+        tick=0,
+        ts_ms=0,
+        kind="board.post",
+        payload={"post_id": marker, "channel": marker},
+        node_id=marker,
+        vm_id=marker,
+        agent_id=marker,
+        cohort=marker,
+        model_id=marker,
+    )
+    manifest = flush_bundle([event], tmp_path, marker)
+    verified = load_and_verify_bundle(tmp_path, manifest.run_id)
+    assert manifest.run_id != marker
+    assert not (tmp_path / "runs" / marker).exists()
+    assert verified.events == (project_event_for_export(event, "summary_only"),)
+    assert (
+        marker not in verified.events[0].model_dump_json() + verified.keyframes[0].model_dump_json()
+    )
+    for db_exists in (False, True):
+        db = tmp_path / marker
+        if db_exists:
+            TelemetryStore(db).close()
+        assert (
+            main(
+                ["telemetry", "flush", "--db", str(db), "--run-id", marker, "--out", str(tmp_path)]
+            )
+            == 1
+        )
+        assert marker not in capsys.readouterr().err
+
+
+def test_attestation_cannot_carry_text(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="attestation"):
+        flush_bundle(
+            [],
+            tmp_path,
+            "run-1",
+            source_runtime="openswarm_native",
+            openswarm_attestation_note="unknown-slug",
+        )
+    manifest = flush_bundle([], tmp_path, "run-1").model_dump(mode="json")
+    manifest.update(source_runtime="openswarm_native", openswarm_attestation_note="unknown-slug")
+    _rewrite_manifest(bundle_run_dir(tmp_path, "run-1"), manifest)
+    with pytest.raises(BundleVerificationError):
+        load_and_verify_bundle(tmp_path, "run-1")
+
+
+def test_verification_accepts_other_compressors_and_caps_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def alternate(raw: bytes) -> bytes:
+        return gzip.compress(raw, compresslevel=1, mtime=1)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(flusher, "_gzip", alternate)
+        flush_bundle([_event()], tmp_path, "run-1")
+    assert len(load_and_verify_bundle(tmp_path, "run-1").events) == 1
+    monkeypatch.setattr(flusher, "MAX_VERIFIED_EVENTS", 0)
+    with pytest.raises(BundleVerificationError, match="event budget"):
+        load_and_verify_bundle(tmp_path, "run-1")
+
+
+@pytest.mark.parametrize("state", [None, "open", "pending", "closed"])
+def test_import_requires_settlement_and_persists_provenance(
+    tmp_path: Path, state: str | None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    export = _make_export(tmp_path / "export")
+    (export / "final.json").write_text(json.dumps({"state": state} if state else {}))
+    statuses = [None, "pending", "in-flight", "failed", 500, True, 201, "settled", "completed"]
+    rows = [{"at_ms": n, "status": status} for n, status in enumerate(statuses)]
+    _write_jsonl(
+        export / "spend.jsonl",
+        [
+            *rows,
+            {"at_ms": 20, "status": 200, "phase": "dispatched"},
+            {"at_ms": 21, "status": 200, "basis": "upstream_error"},
+        ],
+    )
+    meta = json.loads((export / "manifest.json").read_bytes())
+    for name in ("final.json", "spend.jsonl"):
+        meta["files"][name]["sha256"] = hashlib.sha256((export / name).read_bytes()).hexdigest()
+    (export / "manifest.json").write_text(json.dumps(meta))
+    db = tmp_path / "data.db"
+    with TelemetryStore(db) as store:
+        report = import_openswarm_export(export, store, "input")
+        assert report.finished == (state == "closed")
+        assert [e.tick for e in store.iter_events("input") if e.kind is EventKind.LLM_TURN] == [
+            6,
+            7,
+            8,
+        ]
+    assert (
+        main(["telemetry", "flush", "--db", str(db), "--run-id", "input", "--out", str(tmp_path)])
+        == 0
+    )
+    public = json.loads(capsys.readouterr().out)["run_id"]
+    manifest = load_and_verify_bundle(tmp_path, public).manifest
+    assert manifest.source_runtime is SourceRuntime.OPENSWARM_NATIVE
+    assert manifest.openswarm_attestation_note == OPENSWARM_ATTESTATION_NOTE
+    with TelemetryStore(db) as store:
+        store._conn.execute("DELETE FROM run_provenance")
+        with pytest.raises(TelemetryStoreError, match="unrecorded"):
+            store.provenance("input")
+
+
+def test_custom_origin_requires_both_options() -> None:
+    config = _config()
+    assert config.access_key_id not in repr(config) and config.secret_access_key not in repr(config)
+    host = "s3.example.org"
+    custom = {"allow_custom_endpoint": True, "trusted_endpoint_hosts": (host,)}
+    assert replace(config, endpoint="https://" + host, **custom).host == host
+    for options in ({}, {"allow_custom_endpoint": True}, {"trusted_endpoint_hosts": (host,)}):
+        with pytest.raises(ValueError):
+            replace(config, endpoint="https://" + host, **options)
+    for denied in ("127.0.0.1", "169.254.169.254", "10.1.2.3", "localhost", "[::1]"):
+        with pytest.raises(ValueError):
+            replace(
+                config,
+                endpoint="https://" + denied,
+                allow_custom_endpoint=True,
+                trusted_endpoint_hosts=(denied,),
+            )
+
+
+@pytest.mark.parametrize("mode", ["private", "redirect", "deadline", "success"])
+def test_direct_transport_boundary(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    host = _config().host
+    connected: list[str] = []
+    closed: list[bool] = []
+    monkeypatch.setenv("HTTPS_PROXY", "http://forbidden.invalid")
+
+    async def resolve(_loop: Any, name: str, port: int, **kwargs: Any) -> Any:
+        assert name == host and port == 443
+        ip = "127.0.0.1" if mode == "private" else "1.1.1.1"
+        return [(2, 1, 6, "", (ip, port))]
+
+    class Peer:
+        transport: Any
+
+        def __init__(self) -> None:
+            self.transport = self
+            self.lines = iter(
+                [
+                    b"HTTP/1.1 302 Found\r\n" if mode == "redirect" else b"HTTP/1.1 200 OK\r\n",
+                    b"\r\n",
+                ]
+            )
+
+        def write(self, data: bytes) -> None:
+            pass
+
+        async def drain(self) -> None:
+            pass
+
+        async def readline(self) -> bytes:
+            if mode == "deadline":
+                await asyncio.sleep(5)
+            return next(self.lines)
+
+        def abort(self) -> None:
+            closed.append(True)
+
+    async def connect(address: str, port: int, **kwargs: Any) -> Any:
+        assert address == "1.1.1.1" and kwargs["server_hostname"] == host
+        connected.append(address)
+        return Peer(), Peer()
+
+    monkeypatch.setattr(asyncio.BaseEventLoop, "getaddrinfo", resolve)
+    monkeypatch.setattr(asyncio, "open_connection", connect)
+    transport = UrllibTransport(timeout_seconds=0.2)
+    start = time.monotonic()
+    if mode == "success":
+        assert transport("PUT", _config().endpoint, {}, b"") == (200, b"")
+    else:
+        with pytest.raises(PublishError, match=r"^upload failed$"):
+            transport("PUT", _config().endpoint, {}, b"")
+    assert time.monotonic() - start < 2
+    assert len(connected) == len(closed) == int(mode != "private")

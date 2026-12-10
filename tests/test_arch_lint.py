@@ -66,6 +66,8 @@ def test_repo_architecture_and_public_hygiene() -> None:
         ("telemetry", "from swarmlab.adapters import base", "swarmlab.adapters"),
         ("telemetry", "from ..dashboard import demo", "swarmlab.dashboard"),
         ("telemetry", "import swarmlab.cli", "swarmlab.cli"),
+        ("telemetry", "import swarmlab.cluster", "swarmlab.cluster"),
+        ("telemetry", "from .. import future_layer", "swarmlab.future_layer"),
         ("telemetry", "import subprocess", "subprocess"),
         ("telemetry", "import multiprocessing", "multiprocessing"),
         ("telemetry", "from asyncio import subprocess", "asyncio.subprocess"),

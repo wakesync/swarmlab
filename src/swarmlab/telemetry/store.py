@@ -21,7 +21,13 @@ from pydantic import ValidationError
 
 from swarmlab.contracts.hashing import canonical_json
 from swarmlab.telemetry.limits import validation_message
-from swarmlab.telemetry.schema import EventKind, SwarmEvent, build_event
+from swarmlab.telemetry.schema import (
+    EventKind,
+    SourceRuntime,
+    SwarmEvent,
+    build_event,
+    check_attestation,
+)
 
 __all__ = ["TelemetryStore", "TelemetryStoreError"]
 
@@ -35,6 +41,13 @@ _SCHEMA = (
     CREATE TABLE IF NOT EXISTS runs (
         run_id TEXT PRIMARY KEY,
         next_seq INTEGER NOT NULL CHECK (next_seq >= 1)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS run_provenance (
+        run_id TEXT PRIMARY KEY REFERENCES runs(run_id),
+        source_runtime TEXT NOT NULL,
+        openswarm_attestation_note TEXT
     )
     """,
     """
@@ -92,13 +105,36 @@ class TelemetryStore:
     ) -> None:
         self.close()
 
+    def provenance(self, run_id: str) -> tuple[SourceRuntime, str | None]:
+        row = self._conn.execute(
+            "SELECT source_runtime, openswarm_attestation_note FROM run_provenance WHERE run_id=?",
+            (run_id,),
+        ).fetchone()
+        if row is None:
+            # Pre-provenance databases could hold either native or imported rows.
+            # A missing record is not proof of Firecracker execution.
+            raise TelemetryStoreError("missing run or unrecorded run provenance")
+        try:
+            runtime = SourceRuntime(row[0])
+            check_attestation(runtime, row[1])
+        except ValueError:
+            raise TelemetryStoreError("invalid stored provenance") from None
+        return runtime, row[1]
+
     @contextmanager
-    def atomic_import(self, run_id: str) -> Generator[None, None, None]:
+    def atomic_import(
+        self, run_id: str, runtime: SourceRuntime, note: str | None
+    ) -> Generator[None, None, None]:
         """Reserve an empty run and commit its rows together or not at all."""
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            if self.latest_seq(run_id):
-                raise TelemetryStoreError("run already has events")
+            check_attestation(runtime, note)
+            if self._conn.execute("SELECT 1 FROM runs WHERE run_id=?", (run_id,)).fetchone():
+                raise TelemetryStoreError("run already imported or has events")
+            self._conn.execute("INSERT INTO runs VALUES (?, 1)", (run_id,))
+            self._conn.execute(
+                "INSERT INTO run_provenance VALUES (?, ?, ?)", (run_id, runtime.value, note)
+            )
             yield
             self._conn.execute("COMMIT")
         except BaseException:
@@ -143,6 +179,10 @@ class TelemetryStore:
             )
             if row is None:
                 self._conn.execute("INSERT INTO runs (run_id, next_seq) VALUES (?, 2)", (run_id,))
+                self._conn.execute(
+                    "INSERT INTO run_provenance VALUES (?, ?, NULL)",
+                    (run_id, SourceRuntime.SWARMLAB_FIRECRACKER.value),
+                )
             else:
                 self._conn.execute(
                     "UPDATE runs SET next_seq = ? WHERE run_id = ?", (seq + 1, run_id)

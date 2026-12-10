@@ -40,6 +40,19 @@ __all__ = [
     "compute_manifest_sha256",
 ]
 
+OPENSWARM_ATTESTATION_NOTE = (
+    "Imported from an OpenSwarm public run export for DVR playback only. Public "
+    "exports are not OpenSwarm Witness replay evidence and do not substitute for "
+    "Witness verification; no SwarmLab oracle credit is derived from them."
+)
+
+
+def check_attestation(runtime: SourceRuntime, note: str | None) -> None:
+    expected = OPENSWARM_ATTESTATION_NOTE if runtime is SourceRuntime.OPENSWARM_NATIVE else None
+    if note != expected:
+        raise ValueError("invalid OpenSwarm attestation")
+
+
 SCHEMA_VERSION = 1
 # Run identifiers become object-store path segments, so they are restricted to a
 # conservative path-safe alphabet with no separators or dot-only names.
@@ -241,6 +254,7 @@ class RunManifest(BaseModel):
 
     @model_validator(mode="after")
     def _check_consistency(self) -> Self:
+        check_attestation(self.source_runtime, self.openswarm_attestation_note)
         if self.manifest_sha256 != compute_manifest_sha256(self.model_dump(mode="json")):
             raise ValueError("manifest_sha256 does not match the canonical manifest digest")
         if sum(chunk.event_count for chunk in self.chunks) != self.event_count:

@@ -56,11 +56,6 @@ FORBIDDEN_IMPORTS = {
     # Telemetry is a domain-agnostic firehose: contracts plus stdlib only. It never
     # executes work; network I/O is confined to r2_publisher.py (see below).
     "telemetry": (
-        "swarmlab.sandbox",
-        "swarmlab.harness",
-        "swarmlab.adapters",
-        "swarmlab.dashboard",
-        "swarmlab.cli",
         "subprocess",
         "multiprocessing",
         "asyncio.subprocess",
@@ -150,6 +145,16 @@ def check_layer_imports(root: Path) -> list[str]:
             except ImportError:
                 violations.append(f"{relative}:{node.lineno}: invalid relative import")
                 continue
+            if layer == "telemetry":
+                internal = {
+                    ".".join(target.split(".")[:2])
+                    for target in names
+                    if target.startswith("swarmlab.")
+                }
+                if isinstance(node, ast.Import) and "swarmlab" in names:
+                    internal.add("swarmlab")
+                for other in sorted(internal - {"swarmlab.telemetry", "swarmlab.contracts"}):
+                    violations.append(f"{relative}:{node.lineno}: telemetry cannot import {other}")
             for name in forbidden:
                 if any(target == name or target.startswith(f"{name}.") for target in names):
                     violations.append(f"{relative}:{node.lineno}: {layer} cannot import {name}")

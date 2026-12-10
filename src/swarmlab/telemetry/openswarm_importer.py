@@ -44,7 +44,13 @@ from typing import Any, cast
 
 from swarmlab.telemetry.flusher import bundle_run_dir, flush_bundle
 from swarmlab.telemetry.limits import read_artifact
-from swarmlab.telemetry.schema import DetailLevel, EventKind, RunManifest, SourceRuntime
+from swarmlab.telemetry.schema import (
+    OPENSWARM_ATTESTATION_NOTE,
+    DetailLevel,
+    EventKind,
+    RunManifest,
+    SourceRuntime,
+)
 from swarmlab.telemetry.scrubber import SPEND_PROVENANCE
 from swarmlab.telemetry.store import TelemetryStore
 
@@ -57,11 +63,6 @@ __all__ = [
     "import_openswarm_export",
 ]
 
-OPENSWARM_ATTESTATION_NOTE = (
-    "Imported from an OpenSwarm public run export for DVR playback only. Public "
-    "exports are not OpenSwarm Witness replay evidence and do not substitute for "
-    "Witness verification; no SwarmLab oracle credit is derived from them."
-)
 MAX_IMPORT_LINE_BYTES = MAX_ROW_BYTES = 1 << 20
 MAX_IMPORT_FILE_BYTES = 16 << 20
 MAX_IMPORT_TOTAL_BYTES = 32 << 20
@@ -300,6 +301,14 @@ def _map_spend(
     status = _str_field(row, "status")
     if status is not None and status.lower() in _SPEND_START_STATUSES:
         return None, "spend:start_row"
+    code = _int_field(row, "status")
+    if not (
+        ((code is not None and 200 <= code < 300) or status in ("settled", "ok", "completed"))
+        and row.get("phase", "settled") in ("ok", "settled", "completed")
+        and row.get("basis", "usage") in ("usage", "mock")
+        and row.get("error") is None
+    ):
+        return None, "spend:not_settled"
     at_ms = _int_field(row, "at_ms")
     if at_ms is None:
         at_ms = _int_field(row, "t")
@@ -377,7 +386,7 @@ def _drafts(export_dir: Path, report: OpenSwarmImportReport) -> list[_Draft]:
     drafts.sort(key=lambda item: item.tick)
 
     final = _load_json_object(sealed["final.json"]) if "final.json" in sealed else None
-    if final is not None:
+    if final is not None and final.get("state") == "closed":
         if len(drafts) >= MAX_IMPORT_EVENTS:
             raise OpenSwarmImportError("import event budget exceeded")
         replay = _load_json_object(sealed["replay.json"]) if "replay.json" in sealed else None
@@ -416,10 +425,10 @@ def import_openswarm_export(
     """
     root = Path(export_dir)
     if store.latest_seq(run_id) != 0:
-        raise OpenSwarmImportError(f"run {run_id} already has events; refusing to re-import")
+        raise OpenSwarmImportError("run already has events; refusing to re-import")
     report = OpenSwarmImportReport(run_id=run_id)
     drafts = _drafts(root, report)
-    with store.atomic_import(run_id):
+    with store.atomic_import(run_id, SourceRuntime.OPENSWARM_NATIVE, OPENSWARM_ATTESTATION_NOTE):
         for draft in drafts:
             store.append(
                 run_id,

@@ -953,16 +953,17 @@ def _cmd_step_record(args: argparse.Namespace) -> int:
 def _cmd_telemetry_flush(args: argparse.Namespace) -> int:
     db = Path(args.db)
     if not db.is_file():
-        raise _CliError(f"telemetry database not found: {db}")
+        raise _CliError("telemetry database not found")
     with TelemetryStore(db) as store:
-        if store.latest_seq(args.run_id) == 0:
-            raise _CliError(f"run {args.run_id} has no telemetry events")
+        runtime, note = store.provenance(args.run_id)
         manifest = flush_bundle(
             store.iter_events(args.run_id),
             Path(args.out),
             args.run_id,
             detail_level=DetailLevel(args.detail_level),
             max_events_per_chunk=args.chunk_size,
+            source_runtime=runtime,
+            openswarm_attestation_note=note,
         )
     _print_json(
         {
@@ -999,7 +1000,9 @@ def _cmd_telemetry_import_openswarm(args: argparse.Namespace) -> int:
         Path(args.out),
         detail_level=DetailLevel(args.detail_level),
     )
-    _print_json({**report.to_json(), "manifest_sha256": manifest.manifest_sha256})
+    _print_json(
+        {**report.to_json(), "run_id": manifest.run_id, "manifest_sha256": manifest.manifest_sha256}
+    )
     return 0
 
 

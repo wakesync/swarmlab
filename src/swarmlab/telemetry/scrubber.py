@@ -15,12 +15,14 @@ Projection rules:
   Free text, unrecognized fields and values of the wrong type are dropped.
 
 Identity fields (``run_id``, ``node_id``, ``vm_id``, ``agent_id``, ``cohort``,
-``model_id``) are validated, not rewritten: sensitive content in them raises
-:class:`TelemetryScrubError`. Every projected event is rehashed.
+``model_id``) are checked for sensitive content. Summary export additionally
+maps free-form identifiers to domain-separated public hashes. Every projected
+event is rehashed.
 """
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
@@ -170,7 +172,12 @@ _PUBLIC: dict[EventKind, dict[str, Any]] = {
             "crashed",
         )
     },
-    EventKind.TOOL_EXEC: {"tool": str, "category": str, "exit_code": int, "duration_ms": int},
+    EventKind.TOOL_EXEC: {
+        "tool": ("bash", "python"),
+        "category": ("shell", "editor"),
+        "exit_code": int,
+        "duration_ms": int,
+    },
     EventKind.LLM_TURN: {
         "prompt_tokens": int,
         "completion_tokens": int,
@@ -327,21 +334,32 @@ def scrub_value(value: object, extra_secrets: Sequence[str] = (), _depth: int = 
     raise TelemetryScrubError(f"unsupported payload value type: {type(value).__name__}")
 
 
-def _public_fields(schema: Mapping[str, Any], payload: Mapping[str, Any]) -> dict[str, Any]:
+def summary_id(field: str, value: str, *, verify: bool = False) -> str:
+    # The numbered run slots are a bounded public vocabulary. Everything else
+    # is domain-separated, including raw input that already resembles a hash.
+    if field == "run_id" and re.fullmatch(r"run-[1-9][0-9]{0,3}", value):
+        return value
+    if verify:
+        if not re.fullmatch(r"id-[0-9a-f]{24}", value):
+            raise TelemetryScrubError("invalid summary identifier")
+        return value
+    return "id-" + hashlib.sha256((field + "\0" + value).encode()).hexdigest()[:24]
+
+
+def _public_fields(
+    schema: Mapping[str, Any], payload: Mapping[str, Any], verify: bool
+) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, rule in schema.items():
         value: object = payload.get(key)
         if isinstance(rule, dict) and isinstance(value, dict):
             out[key] = _public_fields(
-                cast("Mapping[str, Any]", rule), cast("Mapping[str, Any]", value)
+                cast("Mapping[str, Any]", rule), cast("Mapping[str, Any]", value), verify
             )
+        elif rule is str and isinstance(value, str):
+            out[key] = summary_id(key, value, verify=verify)
         elif (
-            (
-                rule is str
-                and isinstance(value, str)
-                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", value)
-            )
-            or (rule is bool and type(value) is bool)
+            (rule is bool and type(value) is bool)
             or (rule is int and type(value) is int)
             or (
                 rule is float
@@ -367,6 +385,8 @@ def project_event_for_export(
     event: SwarmEvent,
     detail_level: DetailLevel | str,
     extra_secrets: Iterable[str] = (),
+    *,
+    verify: bool = False,
 ) -> SwarmEvent:
     """Return the scrubbed, rehashed public projection of ``event``.
 
@@ -376,27 +396,28 @@ def project_event_for_export(
     level = DetailLevel(detail_level)
     secrets = _normalize_extra_secrets(extra_secrets)
     _check_identity(event, secrets)
-    if level is DetailLevel.SUMMARY_ONLY:
-        for field in _IDENTITY_FIELDS:
-            value = getattr(event, field)
-            if value is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", value):
-                raise TelemetryScrubError(f"invalid public identifier in {field}")
+
+    def identity(field: str, value: str | None) -> str | None:
+        if value is None or level is DetailLevel.FULL:
+            return value
+        return summary_id(field, value, verify=verify)
+
     payload: Mapping[str, Any] = event.payload
     if level is DetailLevel.SUMMARY_ONLY:
-        payload = _public_fields(_PUBLIC[event.kind], payload)
+        payload = _public_fields(_PUBLIC[event.kind], payload, verify)
     scrubbed = cast("dict[str, Any]", scrub_value(payload, secrets))
-    if level is DetailLevel.SUMMARY_ONLY:
-        scrubbed = _public_fields(_PUBLIC[event.kind], scrubbed)
     return build_event(
-        run_id=event.run_id,
+        run_id=summary_id("run_id", event.run_id, verify=verify)
+        if level is DetailLevel.SUMMARY_ONLY
+        else event.run_id,
         seq=event.seq,
         tick=event.tick,
         ts_ms=event.ts_ms,
         kind=event.kind,
         payload=scrubbed,
-        node_id=event.node_id,
-        vm_id=event.vm_id,
-        agent_id=event.agent_id,
-        cohort=event.cohort,
-        model_id=event.model_id,
+        node_id=identity("node_id", event.node_id),
+        vm_id=identity("vm_id", event.vm_id),
+        agent_id=identity("agent_id", event.agent_id),
+        cohort=identity("cohort", event.cohort),
+        model_id=identity("model_id", event.model_id),
     )

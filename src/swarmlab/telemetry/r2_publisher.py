@@ -13,16 +13,20 @@ not yet uploaded. The bundle is re-verified with
 :func:`load_and_verify_bundle` before the first byte leaves the machine.
 
 The HTTP transport is injectable (:class:`Transport`) so tests run fully
-offline; the default transport uses ``urllib.request``.
+offline; the default transport opens a direct, address-pinned TLS stream.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
-import urllib.error
+import ipaddress
+import math
+import re
+import socket
+import ssl
 import urllib.parse
-import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -64,22 +68,27 @@ class S3Config:
 
     endpoint: str
     bucket: str
-    access_key_id: str
+    access_key_id: str = field(repr=False)
     secret_access_key: str = field(repr=False)
     region: str = "auto"
     prefix: str = ""
 
+    allow_custom_endpoint: bool = False
+    trusted_endpoint_hosts: tuple[str, ...] = ()
+
     def __post_init__(self) -> None:
-        parsed = urllib.parse.urlsplit(self.endpoint)
-        if (
-            parsed.username is not None
-            or "?" in self.endpoint
-            or "#" in self.endpoint
-            or parsed.scheme != "https"
-            or not parsed.netloc
-            or parsed.path not in {"", "/"}
+        # Accept DNS names only, no alternate authority spellings or nonstandard ports.
+        match = re.fullmatch(r"https://([a-z0-9.-]+)/?", self.endpoint)
+        host = match[1] if match else ""
+        if not re.fullmatch(r"[0-9a-f]{32}\.r2\.cloudflarestorage\.com", host) and not (
+            self.allow_custom_endpoint is True
+            and type(self.trusted_endpoint_hosts) is tuple
+            and host in self.trusted_endpoint_hosts
+            and len(host) <= 253
+            and re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", host)
+            and not host.endswith(".localhost")
         ):
-            raise ValueError("S3 endpoint must be an https:// origin without a path")
+            raise ValueError("untrusted S3 endpoint")
         if not self.bucket or "/" in self.bucket:
             raise ValueError("bucket must be a non-empty name without '/'")
         if not self.access_key_id or not self.secret_access_key:
@@ -105,20 +114,75 @@ class Transport(Protocol):
 
 
 class UrllibTransport:
-    """Default transport backed by ``urllib.request``."""
+    """Direct HTTPS PUT. No proxy discovery, redirects, retries or response bodies."""
 
     def __init__(self, timeout_seconds: float = 60.0) -> None:
+        if not math.isfinite(timeout_seconds) or not 0 < timeout_seconds <= 300:
+            raise ValueError("invalid transport deadline")
         self._timeout = timeout_seconds
 
     def __call__(
         self, method: str, url: str, headers: Mapping[str, str], body: bytes
     ) -> tuple[int, bytes]:
-        request = urllib.request.Request(url, data=body, method=method, headers=dict(headers))
+        loop = asyncio.new_event_loop()
         try:
-            with urllib.request.urlopen(request, timeout=self._timeout) as response:
-                return int(response.status), response.read()
-        except urllib.error.HTTPError as exc:
-            return int(exc.code), exc.read()
+            return loop.run_until_complete(self._send(method, url, headers, body)), b""
+        except Exception:
+            raise PublishError("upload failed") from None
+        finally:
+            # A timed-out resolver may still be finishing in its thread. Closing
+            # this loop does not wait for DNS, and it cannot resume the upload.
+            loop.close()
+
+    async def _send(self, method: str, url: str, headers: Mapping[str, str], body: bytes) -> int:
+        async with asyncio.timeout(self._timeout):
+            parsed = urllib.parse.urlsplit(url)
+            host = parsed.hostname
+            if parsed.scheme != "https" or not host or method != "PUT":
+                raise ValueError("invalid upload request")
+            records = await asyncio.get_running_loop().getaddrinfo(
+                host, 443, type=socket.SOCK_STREAM
+            )
+            addresses = [ipaddress.ip_address(str(record[4][0])) for record in records]
+            if not addresses or any(
+                not ip.is_global or ip.is_multicast or ip.is_reserved for ip in addresses
+            ):
+                raise ValueError("unsafe destination")
+            reader, writer = await asyncio.open_connection(
+                str(addresses[0]),
+                443,
+                ssl=ssl.create_default_context(),
+                server_hostname=host,
+                ssl_handshake_timeout=self._timeout,
+                limit=8192,
+            )
+            try:
+                lines = [
+                    f"PUT {parsed.path} HTTP/1.1",
+                    f"Content-Length: {len(body)}",
+                    "Connection: close",
+                ]
+                for name, value in headers.items():
+                    if not re.fullmatch(r"[a-z0-9-]+", name) or not re.fullmatch(r"[ -~]+", value):
+                        raise ValueError("invalid upload headers")
+                    lines.append(f"{name}: {value}")
+                writer.write(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+                writer.write(body)
+                await writer.drain()
+                match = re.fullmatch(
+                    rb"HTTP/1\.[01] (2[0-9]{2}) [^\r\n]*\r\n", await reader.readline()
+                )
+                if not match:
+                    raise ValueError("upload rejected")
+                for _ in range(100):
+                    line = await reader.readline()
+                    if line == b"\r\n":
+                        return int(match[1])
+                    if not line.endswith(b"\r\n") or b":" not in line:
+                        break
+                raise ValueError("invalid upload response")
+            finally:
+                writer.transport.abort()
 
 
 def _uri_encode(value: str, *, keep_slash: bool) -> str:
@@ -246,9 +310,12 @@ class R2Publisher:
             region=config.region,
             amz_date=amz_date,
         )
-        status, _ = self._transport("PUT", url, headers, body)
-        if not 200 <= status < 300:
-            raise PublishError(f"PUT {key} failed with HTTP {status}")
+        try:
+            status, _ = self._transport("PUT", url, headers, body)
+            if type(status) is not int or not 200 <= status < 300:
+                raise PublishError("upload rejected")
+        except Exception:
+            raise PublishError("upload failed") from None
         return key
 
     def publish_bundle(self, bundle_dir: Path | str, run_id: str) -> PublishResult:
