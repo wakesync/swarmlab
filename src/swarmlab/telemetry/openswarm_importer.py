@@ -24,6 +24,10 @@ The mapping follows the SwarmLab OpenSwarm interop spec, section 5:
 upstream numbers are preserved under ``payload["source"]``. ``tick`` is game
 milliseconds. ``ts_ms`` is ``open.t + event.t`` when ``inputs.jsonl`` carries the
 open clock; otherwise it is game milliseconds and ``source.clock`` says so.
+Gateway spend receipts carry absolute ``at_ms`` timestamps: ``ts_ms`` preserves
+``at_ms`` verbatim, and ``tick`` is derived as ``max(0, at_ms - open.t)`` when
+the sealed open clock is available (or ``0`` when unaligned without an explicit
+relative ``t``).
 
 Public exports drive DVR playback only. They are not OpenSwarm Witness replay
 evidence, and every bundle produced here says so in ``openswarm_attestation_note``.
@@ -319,10 +323,30 @@ def _map_spend(
         and row.get("error") is None
     ):
         return None, "spend:not_settled"
+    has_at_ms = "at_ms" in row
+    has_rel_t = "t" in row
     at_ms = _int_field(row, "at_ms")
-    if at_ms is None:
-        at_ms = _int_field(row, "t")
-    if at_ms is None or at_ms < 0:
+    rel_t = _int_field(row, "t")
+    if (has_at_ms and (at_ms is None or at_ms < 0)) or (has_rel_t and (rel_t is None or rel_t < 0)):
+        return None, "spend:malformed"
+    if at_ms is not None:
+        ts_ms = at_ms
+        spend_clock = "absolute_ms"
+        if rel_t is not None:
+            tick = rel_t
+            tick_clock = "game_ms"
+        elif open_t is not None:
+            tick = max(0, at_ms - open_t)
+            tick_clock = "derived_from_open_ms"
+        else:
+            tick = 0
+            tick_clock = "unaligned"
+    elif rel_t is not None:
+        tick = rel_t
+        ts_ms = rel_t + open_t if open_t is not None else rel_t
+        spend_clock = clock
+        tick_clock = "game_ms"
+    else:
         return None, "spend:malformed"
     payload: dict[str, Any] = {}
     for src, dst in (
@@ -341,15 +365,23 @@ def _map_spend(
         payload["spend_provenance"] = row["spend_provenance"]
     provenance = {
         name: row[name]
-        for name in ("request", "call", "ns", "basis", "status", "route")
+        for name in ("request", "call", "ns", "basis", "status", "route", "at_ms")
         if isinstance(row.get(name), str | int) and not isinstance(row.get(name), bool)
     }
-    payload["source"] = _source("spend.jsonl", index, row_sha, clock=clock, **provenance)
-    ts_ms = at_ms + open_t if open_t is not None else at_ms
+    if rel_t is not None:
+        provenance["t"] = rel_t
+    payload["source"] = _source(
+        "spend.jsonl",
+        index,
+        row_sha,
+        clock=spend_clock,
+        tick_clock=tick_clock,
+        **provenance,
+    )
     return (
         _Draft(
             EventKind.LLM_TURN,
-            at_ms,
+            tick,
             ts_ms,
             payload,
             agent_id=_agent(_str_field(row, "agent")),
@@ -401,7 +433,7 @@ def _drafts(export_dir: Path, report: OpenSwarmImportReport) -> list[_Draft]:
             raise OpenSwarmImportError("import event budget exceeded")
         replay = _load_json_object(sealed["replay.json"]) if "replay.json" in sealed else None
         last_tick = drafts[-1].tick if drafts else 0
-        last_ts = drafts[-1].ts_ms if drafts else 0
+        last_ts = last_tick + open_t if open_t is not None else last_tick
         replay_status: dict[str, Any] = {}
         if replay is not None:
             for key in ("match", "events", "inputs"):

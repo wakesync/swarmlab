@@ -784,9 +784,14 @@ def _make_export(root: Path, *, seal: tuple[str, ...] | None = None) -> Path:
     _write_jsonl(
         root / "spend.jsonl",
         [
-            {"at_ms": 4, "agent": "local/agent-1", "model": "m-1", "status": "start"},
             {
-                "at_ms": 7,
+                "at_ms": 1_700_000_000_004,
+                "agent": "local/agent-1",
+                "model": "m-1",
+                "status": "start",
+            },
+            {
+                "at_ms": 1_700_000_000_007,
                 "agent": "local/agent-1",
                 "model": "m-1",
                 "input_tokens": 100,
@@ -837,6 +842,8 @@ def test_openswarm_import_mapping(tmp_path: Path) -> None:
     assert events[0].ts_ms == 1_700_000_000_000
     llm = [e for e in events if e.kind is EventKind.LLM_TURN]
     assert len(llm) == 1
+    assert llm[0].tick == 7
+    assert llm[0].ts_ms == 1_700_000_000_007
     assert llm[0].payload["prompt_tokens"] == 100
     assert llm[0].payload["latency_ms"] == 300
     assert "cost_usd" not in llm[0].payload
@@ -849,6 +856,9 @@ def test_openswarm_import_mapping(tmp_path: Path) -> None:
     assert score.payload["data"] == {"points": 3}
     close = next(e for e in events if e.payload.get("signal") == "task.post.close")
     assert close.kind is EventKind.ARENA_SIGNAL
+    assert llm[0].seq < close.seq < events[-1].seq
+    assert events[-1].tick == 12
+    assert events[-1].ts_ms == 1_700_000_000_012
     assert report.skipped["events:malformed"] == 2
     assert report.skipped["events:unknown_kind"] == 1
     assert report.skipped["spend:start_row"] == 1
@@ -1302,20 +1312,48 @@ def test_flush_output_error_hides_path(tmp_path: Path, capsys: pytest.CaptureFix
 def test_import_requires_settlement_and_persists_provenance(
     tmp_path: Path, state: str | None, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    open_epoch = 1791949195638
+    close_tick = 50180
+    receipt_at_ms = 1791949195871
     export = _make_export(tmp_path / "export")
+    _write_jsonl(
+        export / "inputs.jsonl",
+        [{"seq": 1, "t": open_epoch, "k": "open"}],
+    )
+    _write_jsonl(
+        export / "events.jsonl",
+        [
+            {
+                "n": 1,
+                "seq": 1,
+                "t": 0,
+                "actor": "world",
+                "kind": "task.post",
+                "data": {"type": "open"},
+            },
+            {
+                "n": 2,
+                "seq": 2,
+                "t": close_tick,
+                "actor": "world",
+                "kind": "task.post",
+                "data": {"type": "close"},
+            },
+        ],
+    )
     (export / "final.json").write_text(json.dumps({"state": state} if state else {}))
     statuses = [None, "pending", "in-flight", "failed", 500, True, 201, "settled", "completed"]
-    rows = [{"at_ms": n, "status": status} for n, status in enumerate(statuses)]
+    rows = [{"at_ms": open_epoch + n, "status": status} for n, status in enumerate(statuses)]
     _write_jsonl(
         export / "spend.jsonl",
         [
             *rows,
-            {"at_ms": 20, "status": 200, "phase": "dispatched"},
-            {"at_ms": 21, "status": 200, "basis": "upstream_error"},
-            {"at_ms": 22, "status": 200, "phase": "settled"},
+            {"at_ms": open_epoch + 20, "status": 200, "phase": "dispatched"},
+            {"at_ms": open_epoch + 21, "status": 200, "basis": "upstream_error"},
+            {"at_ms": open_epoch + 22, "status": 200, "phase": "settled"},
             # OpenSwarm bc9164b collector fixture nanocodex-5-60s/spend.jsonl.
             {
-                "at_ms": 1791949195871,
+                "at_ms": receipt_at_ms,
                 "agent": "local/agent-2",
                 "request": "local/agent-2-9",
                 "route": "/v1/responses",
@@ -1331,16 +1369,27 @@ def test_import_requires_settlement_and_persists_provenance(
         ],
     )
     meta = json.loads((export / "manifest.json").read_bytes())
-    for name in ("final.json", "spend.jsonl"):
+    for name in ("inputs.jsonl", "events.jsonl", "final.json", "spend.jsonl"):
         meta["files"][name]["sha256"] = hashlib.sha256((export / name).read_bytes()).hexdigest()
     (export / "manifest.json").write_text(json.dumps(meta))
     db = tmp_path / "data.db"
     with TelemetryStore(db) as store:
         report = import_openswarm_export(export, store, "input")
         assert report.finished == (state == "closed")
-        assert [e.tick for e in store.iter_events("input") if e.kind is EventKind.LLM_TURN] == [
-            1791949195871,
-        ]
+        imported = list(store.iter_events("input"))
+        llm_events = [e for e in imported if e.kind is EventKind.LLM_TURN]
+        assert len(llm_events) == 1
+        assert llm_events[0].tick == 233
+        assert llm_events[0].ts_ms == receipt_at_ms
+        close_event = next(e for e in imported if e.payload.get("signal") == "task.post.close")
+        assert close_event.tick == close_tick
+        assert close_event.ts_ms == open_epoch + close_tick
+        assert llm_events[0].seq < close_event.seq
+        if state == "closed":
+            assert imported[-1].kind is EventKind.RUN_LIFECYCLE
+            assert imported[-1].payload["phase"] == "finished"
+            assert imported[-1].tick == close_tick
+            assert imported[-1].ts_ms == open_epoch + close_tick
     assert (
         main(["telemetry", "flush", "--db", str(db), "--run-id", "input", "--out", str(tmp_path)])
         == 0
@@ -1353,6 +1402,150 @@ def test_import_requires_settlement_and_persists_provenance(
         store._conn.execute("DELETE FROM run_provenance")
         with pytest.raises(TelemetryStoreError, match="unrecorded"):
             store.provenance("input")
+
+
+def test_openswarm_spend_clock_edge_cases(tmp_path: Path) -> None:
+    open_epoch = 1791949195638
+    close_tick = 50180
+    receipt_at_ms = 1791949195871
+
+    # 1. Without sealed inputs.jsonl (open_t is None), absolute at_ms stays on ts_ms
+    # and tick stays at 0 so the receipt sorts before close without distorting finish.
+    export_no_inputs = _make_export(
+        tmp_path / "no-inputs", seal=("events.jsonl", "spend.jsonl", "final.json")
+    )
+    _write_jsonl(
+        export_no_inputs / "events.jsonl",
+        [
+            {
+                "n": 1,
+                "seq": 1,
+                "t": 0,
+                "actor": "world",
+                "kind": "task.post",
+                "data": {"type": "open"},
+            },
+            {
+                "n": 2,
+                "seq": 2,
+                "t": close_tick,
+                "actor": "world",
+                "kind": "task.post",
+                "data": {"type": "close"},
+            },
+        ],
+    )
+    _write_jsonl(
+        export_no_inputs / "spend.jsonl",
+        [
+            {
+                "at_ms": receipt_at_ms,
+                "agent": "local/agent-2",
+                "model": "gpt-6-luna",
+                "status": 200,
+                "input_tokens": 100,
+                "output_tokens": 10,
+                "ms": 50,
+                "basis": "usage",
+            },
+            {
+                "t": 120,
+                "agent": "local/agent-3",
+                "model": "gpt-6-luna",
+                "status": 200,
+                "phase": "settled",
+                "basis": "usage",
+                "input_tokens": 50,
+                "output_tokens": 5,
+                "ms": 20,
+            },
+            {
+                "at_ms": True,
+                "status": 200,
+                "phase": "settled",
+                "basis": "usage",
+                "input_tokens": 1,
+                "output_tokens": 1,
+                "ms": 1,
+            },
+        ],
+    )
+    meta = json.loads((export_no_inputs / "manifest.json").read_bytes())
+    for name in ("events.jsonl", "spend.jsonl"):
+        meta["files"][name]["sha256"] = hashlib.sha256(
+            (export_no_inputs / name).read_bytes()
+        ).hexdigest()
+    (export_no_inputs / "manifest.json").write_text(json.dumps(meta))
+    with TelemetryStore(":memory:") as store:
+        report = import_openswarm_export(export_no_inputs, store, "unaligned-run")
+        events = list(store.iter_events("unaligned-run"))
+    assert report.clock == "game_ms"
+    assert report.skipped["spend:malformed"] == 1
+    llm = [e for e in events if e.kind is EventKind.LLM_TURN]
+    close_ev = next(e for e in events if e.payload.get("signal") == "task.post.close")
+    assert [(e.tick, e.ts_ms) for e in llm] == [(0, receipt_at_ms), (120, 120)]
+    assert llm[0].payload["source"]["clock"] == "absolute_ms"
+    assert llm[0].payload["source"]["tick_clock"] == "unaligned"
+    assert events[0].kind is EventKind.RUN_LIFECYCLE and events[0].payload["phase"] == "started"
+    assert llm[-1].seq < close_ev.seq < events[-1].seq
+    assert events[-1].tick == close_tick and events[-1].ts_ms == close_tick
+
+    # 2. Pre-open clock skew clamps tick to 0 while keeping absolute ts_ms and finish intact.
+    export_skew = _make_export(tmp_path / "skew")
+    _write_jsonl(export_skew / "inputs.jsonl", [{"seq": 1, "t": open_epoch, "k": "open"}])
+    _write_jsonl(
+        export_skew / "events.jsonl",
+        [
+            {
+                "n": 1,
+                "seq": 1,
+                "t": 0,
+                "actor": "world",
+                "kind": "task.post",
+                "data": {"type": "open"},
+            },
+            {
+                "n": 2,
+                "seq": 2,
+                "t": close_tick,
+                "actor": "world",
+                "kind": "task.post",
+                "data": {"type": "close"},
+            },
+        ],
+    )
+    _write_jsonl(
+        export_skew / "spend.jsonl",
+        [
+            {
+                "at_ms": open_epoch - 8,
+                "agent": "local/agent-2",
+                "model": "gpt-6-luna",
+                "status": 200,
+                "input_tokens": 100,
+                "output_tokens": 10,
+                "ms": 50,
+                "basis": "usage",
+            },
+        ],
+    )
+    meta_skew = json.loads((export_skew / "manifest.json").read_bytes())
+    for name in ("inputs.jsonl", "events.jsonl", "spend.jsonl"):
+        meta_skew["files"][name]["sha256"] = hashlib.sha256(
+            (export_skew / name).read_bytes()
+        ).hexdigest()
+    (export_skew / "manifest.json").write_text(json.dumps(meta_skew))
+    with TelemetryStore(":memory:") as store:
+        import_openswarm_export(export_skew, store, "skew-run")
+        skew_events = list(store.iter_events("skew-run"))
+    skew_llm = next(e for e in skew_events if e.kind is EventKind.LLM_TURN)
+    skew_close = next(e for e in skew_events if e.payload.get("signal") == "task.post.close")
+    assert skew_events[0].payload["phase"] == "started"
+    assert skew_llm.tick == 0
+    assert skew_llm.ts_ms == open_epoch - 8
+    assert skew_llm.seq < skew_close.seq < skew_events[-1].seq
+    assert skew_events[-1].tick == close_tick
+    assert skew_events[-1].ts_ms == open_epoch + close_tick
 
 
 def test_custom_origin_requires_both_options() -> None:
