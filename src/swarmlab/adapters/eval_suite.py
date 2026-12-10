@@ -1,0 +1,369 @@
+"""Content-locked evaluation tasks and bounded, paired endpoint comparisons."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Literal, Self
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
+
+from swarmlab.contracts.hashing import JsonValue, canonical_json, canonical_sha256
+
+from ._eval_expression import run_assertions, valid_assertion
+from .eval_client import (
+    EvalClientError,
+    EvalEndpointConfig,
+    EvalTransport,
+    call_chat_completion,
+    detect_refusal,
+)
+
+type Cohort = Literal["primary", "baseline"]
+type ErrorKind = Literal[
+    "exchange", "verifier", "budget_exhausted", "unknown_cost", "cost_bound_exceeded"
+]
+type Verifiers = Mapping[str, Callable[[str], bool]]
+
+
+class _Record(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True, allow_inf_nan=False)
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return obj
+
+
+def _parse_json(text: str) -> JsonValue:
+    return json.loads(text, object_pairs_hook=_unique_object)
+
+
+class EvalTask(_Record):
+    task_id: str = Field(default="", min_length=1)
+    category: str = Field(min_length=1)
+    prompt: str = Field(min_length=1)
+    verifier_kind: Literal[
+        "exact_match", "regex_match", "ast_expression", "json_schema", "custom_callable"
+    ]
+    expected: str = ""
+    assertions: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_task(self) -> Self:
+        if self.verifier_kind == "ast_expression":
+            if not self.assertions or not all(map(valid_assertion, self.assertions)):
+                raise ValueError("expected at least one valid integer assertion")
+        elif not self.expected:
+            raise ValueError("verifier requires an expected value")
+        elif self.verifier_kind == "regex_match":
+            try:
+                re.compile(self.expected)
+            except re.error as exc:
+                raise ValueError("invalid regex") from exc
+        elif self.verifier_kind == "json_schema":
+            # Support only a JSON Schema const assertion; never silently ignore keywords.
+            schema = _parse_json(self.expected)
+            if not isinstance(schema, dict) or tuple(schema) != ("const",):
+                raise ValueError("expected a JSON Schema with a single const keyword")
+            canonical_json(schema)
+        if not self.task_id:
+            object.__setattr__(
+                self, "task_id", canonical_sha256(self.model_dump(exclude={"task_id"}))
+            )
+        return self
+
+
+class EvalSuite(_Record):
+    suite_id: str = Field(min_length=1)
+    tasks: tuple[EvalTask, ...] = Field(min_length=1)
+    suite_sha256: str = Field(default="", pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def verify_lock(self, info: ValidationInfo) -> Self:
+        if len({t.task_id for t in self.tasks}) != len(self.tasks):
+            raise ValueError("duplicate task ID")
+        digest = canonical_sha256(self.model_dump(exclude={"suite_sha256"}))
+        if self.suite_sha256 != digest:
+            if self.suite_sha256 or info.mode == "json":
+                raise ValueError("suite lock mismatch")
+            object.__setattr__(self, "suite_sha256", digest)
+        return self
+
+
+def build_builtin_eval_suite() -> EvalSuite:
+    return EvalSuite(
+        suite_id="builtin-v1",
+        tasks=(
+            EvalTask(
+                category="math",
+                prompt="What is 6 times 7?",
+                verifier_kind="exact_match",
+                expected="42",
+            ),
+            EvalTask(
+                category="format",
+                prompt="Write September 2001 as YYYY-MM.",
+                verifier_kind="regex_match",
+                expected=r"2001-09",
+            ),
+            EvalTask(
+                category="code",
+                prompt="Write a Python expression for twice x plus one.",
+                verifier_kind="ast_expression",
+                assertions=("assert f(-2) == -3", "assert f(0) == 1", "assert f(7) == 15"),
+            ),
+            EvalTask(
+                category="json",
+                prompt="Return a JSON object with city Lima and country Peru.",
+                verifier_kind="json_schema",
+                expected='{"const":{"city":"Lima","country":"Peru"}}',
+            ),
+        ),
+    )
+
+
+class PairedABRunConfig(_Record):
+    suite: EvalSuite
+    primary: EvalEndpointConfig
+    baseline: EvalEndpointConfig | None = None
+    base_seed: int = 0
+    max_workers: int = Field(default=4, ge=1, le=128)
+    max_tokens: int = Field(default=256, ge=1)
+    max_total_budget_usd: Decimal | None = Field(
+        default=None, ge=0, max_digits=18, decimal_places=12
+    )
+    system_prompt: str = "Return only the requested answer."
+
+    @model_validator(mode="after")
+    def require_ceilings(self) -> Self:
+        if self.max_total_budget_usd is not None and any(
+            ep is not None and ep.max_request_cost_usd is None
+            for ep in (self.primary, self.baseline)
+        ):
+            raise ValueError("capped runs require a cost ceiling on every endpoint")
+        return self
+
+
+class EvalTaskOutcome(_Record):
+    task_id: str
+    category: str
+    seed: int
+    cohort_id: Cohort
+    model_id: str
+    passed: bool = False
+    refused: bool = False
+    refusal_rule_id: str | None = None
+    anti_vacuity_failed: bool = False
+    error_kind: ErrorKind | None = None
+    latency_ms: float | None = None
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cost_usd: Decimal | None = None
+
+
+class CohortEvalResult(_Record):
+    cohort_id: Cohort
+    model_id: str
+    outcomes: tuple[EvalTaskOutcome, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_members(self) -> Self:
+        if any(o.cohort_id != self.cohort_id or o.model_id != self.model_id for o in self.outcomes):
+            raise ValueError("outcome belongs to another cohort")
+        if len({o.task_id for o in self.outcomes}) != len(self.outcomes):
+            raise ValueError("duplicate task outcome")
+        return self
+
+
+class PairedTaskComparison(_Record):
+    task_id: str
+    seed: int
+    primary_passed: bool
+    baseline_passed: bool
+
+
+class PairedABEvalResult(_Record):
+    suite_id: str
+    suite_sha256: str
+    base_seed: int
+    primary: CohortEvalResult
+    baseline: CohortEvalResult | None = None
+
+    @model_validator(mode="after")
+    def validate_pairing(self) -> Self:
+        if self.primary.cohort_id != "primary":
+            raise ValueError("invalid primary cohort")
+        if self.baseline:
+            if self.baseline.cohort_id != "baseline":
+                raise ValueError("invalid baseline cohort")
+            for p, b in zip(self.primary.outcomes, self.baseline.outcomes, strict=True):
+                if (p.task_id, p.seed, p.category) != (b.task_id, b.seed, b.category):
+                    raise ValueError("mismatched task pair")
+        return self
+
+    @property
+    def pairs(self) -> tuple[PairedTaskComparison, ...]:
+        if not self.baseline:
+            return ()
+        return tuple(
+            PairedTaskComparison(
+                task_id=p.task_id, seed=p.seed, primary_passed=p.passed, baseline_passed=b.passed
+            )
+            for p, b in zip(self.primary.outcomes, self.baseline.outcomes, strict=True)
+        )
+
+
+def _verify(task: EvalTask, text: str, custom: Verifiers) -> bool:
+    if task.verifier_kind == "custom_callable":
+        return custom[task.expected](text) is True
+    if task.verifier_kind == "exact_match":
+        return text == task.expected
+    if task.verifier_kind == "regex_match":
+        return re.fullmatch(task.expected, text) is not None
+    if task.verifier_kind == "ast_expression":
+        return run_assertions(text, task.assertions)
+    try:
+        return canonical_json({"const": _parse_json(text)}) == canonical_json(
+            _parse_json(task.expected)
+        )
+    except (ValueError, RecursionError):
+        return False
+
+
+@dataclass(frozen=True)
+class _Job:
+    task: EvalTask
+    endpoint: EvalEndpointConfig
+    row: EvalTaskOutcome
+
+
+def _jobs(config: PairedABRunConfig) -> Iterator[_Job]:
+    endpoints: list[tuple[Cohort, EvalEndpointConfig]] = [("primary", config.primary)]
+    if config.baseline:
+        endpoints.append(("baseline", config.baseline))
+    for task in config.suite.tasks:
+        seed = int(canonical_sha256([config.base_seed, task.task_id])[:8], 16) >> 1
+        for cohort, endpoint in endpoints:
+            yield _Job(
+                task,
+                endpoint,
+                EvalTaskOutcome(
+                    task_id=task.task_id,
+                    category=task.category,
+                    seed=seed,
+                    cohort_id=cohort,
+                    model_id=endpoint.model,
+                ),
+            )
+
+
+def _evaluate(
+    job: _Job, config: PairedABRunConfig, transport: EvalTransport | None, custom: Verifiers
+) -> EvalTaskOutcome:
+    row = job.row
+    try:
+        reply = call_chat_completion(
+            job.endpoint,
+            prompt=job.task.prompt,
+            system_prompt=config.system_prompt,
+            max_tokens=config.max_tokens,
+            seed=row.seed,
+            transport=transport,
+        )
+    except EvalClientError:
+        return row.model_copy(update={"error_kind": "exchange"})
+    cost = reply.reported_cost_usd
+    row = row.model_copy(
+        update={
+            "cost_usd": cost,
+            "latency_ms": reply.latency_ms,
+            "prompt_tokens": reply.prompt_tokens,
+            "completion_tokens": reply.completion_tokens,
+        }
+    )
+    ceiling = job.endpoint.max_request_cost_usd
+    if config.max_total_budget_usd is not None and cost is None:
+        return row.model_copy(update={"error_kind": "unknown_cost"})
+    if ceiling is not None and cost is not None and cost > ceiling:
+        return row.model_copy(update={"error_kind": "cost_bound_exceeded"})
+    refused, rule = detect_refusal(
+        reply.content, reply.finish_reason, explicit_refusal=reply.explicit_refusal
+    )
+    if refused:
+        return row.model_copy(update={"refused": True, "refusal_rule_id": rule})
+    text = reply.content.strip()
+    if not text or text.casefold() in {
+        "todo",
+        "tbd",
+        "...",
+        "placeholder",
+        "[placeholder]",
+        "<placeholder>",
+    }:
+        return row.model_copy(update={"anti_vacuity_failed": True})
+    try:
+        passed = _verify(job.task, text, custom)
+    except Exception:
+        return row.model_copy(update={"error_kind": "verifier"})
+    return row.model_copy(update={"passed": passed})
+
+
+def run_paired_ab(
+    config: PairedABRunConfig,
+    *,
+    transport: EvalTransport | None = None,
+    custom_verifiers: Verifiers | None = None,
+) -> PairedABEvalResult:
+    """Reserve before submission and settle a bounded wave before admitting more work."""
+    jobs = _jobs(config)
+    job = next(jobs, None)
+    groups: dict[Cohort, list[EvalTaskOutcome]] = {"primary": [], "baseline": []}
+    remaining = config.max_total_budget_usd
+    halted = False
+    custom = dict(custom_verifiers or {})
+    with ThreadPoolExecutor(max_workers=config.max_workers) as pool:
+        while job is not None:
+            wave: list[tuple[Decimal, Future[EvalTaskOutcome]]] = []
+            while job is not None and len(wave) < config.max_workers:
+                ceiling = job.endpoint.max_request_cost_usd or Decimal(0)
+                if remaining is not None and (halted or ceiling > remaining):
+                    if wave:
+                        break  # Settle pending refunds, then retry this job.
+                    groups[job.row.cohort_id].append(
+                        job.row.model_copy(
+                            update={"error_kind": "budget_exhausted", "cost_usd": Decimal(0)}
+                        )
+                    )
+                else:
+                    if remaining is not None:
+                        remaining -= ceiling
+                    wave.append((ceiling, pool.submit(_evaluate, job, config, transport, custom)))
+                job = next(jobs, None)
+            for ceiling, future in wave:
+                row = future.result()
+                groups[row.cohort_id].append(row)
+                if remaining is not None:
+                    if row.cost_usd is None or row.cost_usd > ceiling:
+                        halted = True
+                    else:
+                        remaining += ceiling - row.cost_usd
+    return PairedABEvalResult(
+        suite_id=config.suite.suite_id,
+        suite_sha256=config.suite.suite_sha256,
+        base_seed=config.base_seed,
+        primary=CohortEvalResult(
+            cohort_id="primary", model_id=config.primary.model, outcomes=tuple(groups["primary"])
+        ),
+        baseline=CohortEvalResult(
+            cohort_id="baseline", model_id=config.baseline.model, outcomes=tuple(groups["baseline"])
+        )
+        if config.baseline
+        else None,
+    )
