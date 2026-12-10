@@ -404,9 +404,9 @@ def _read_regular(root: Path, path: Path, limit: int) -> bytes:
 def _decompress(data: bytes, limit: int) -> bytes:
     # Accept different deflate encodings, not auxiliary filenames, comments,
     # extra fields, or trailing members outside the canonical content.
-    # Zero flags and timestamp, maximum compression hint. CPython emits
-    # either Unix (3) or unknown (255) for the OS on supported runtimes.
-    if data[:9] != bytes.fromhex("1f8b08000000000002") or data[9:10] not in (b"\x03", b"\xff"):
+    # Zero flags and timestamp, maximum compression hint, and CPython's
+    # deterministic unknown-OS marker (255). Deflate bytes may still vary.
+    if data[:10] != bytes.fromhex("1f8b08000000000002ff"):
         raise BundleVerificationError("invalid gzip header")
     if limit < 0:
         raise BundleVerificationError("invalid gzip or byte budget exceeded")

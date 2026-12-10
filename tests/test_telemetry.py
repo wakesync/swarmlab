@@ -1256,7 +1256,7 @@ def test_verification_accepts_other_compressors_and_caps_events(
         load_and_verify_bundle(tmp_path, "run-1")
 
 
-@pytest.mark.parametrize("offset,value", [(3, 8), (4, 1), (8, 42), (9, 42)])
+@pytest.mark.parametrize("offset,value", [(3, 8), (4, 1), (8, 42), (9, 3)])
 def test_bad_gzip_header_prevents_upload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offset: int, value: int
 ) -> None:
@@ -1278,6 +1278,19 @@ def test_flush_output_error_hides_path(tmp_path: Path, capsys: pytest.CaptureFix
     _store_with_events(db).close()
     args = ["telemetry", "flush", "--db", str(db), "--run-id", "run-1", "--out", str(db)]
     assert main(args) == 1
+    assert capsys.readouterr().err == "error: telemetry filesystem operation failed\n"
+    export = _make_export(tmp_path / "export")
+    import_args = [
+        "telemetry",
+        "import-openswarm",
+        "--export-dir",
+        str(export),
+        "--run-id",
+        "run-1",
+        "--out",
+        str(db),
+    ]
+    assert main(import_args) == 1
     assert capsys.readouterr().err == "error: telemetry filesystem operation failed\n"
 
 
@@ -1404,6 +1417,8 @@ def test_direct_transport_boundary(
         context = kwargs["ssl"]
         assert context.keylog_filename is None and not keylog.exists()
         assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+        assert context.verify_flags & ssl.VERIFY_X509_STRICT
+        assert context.verify_flags & ssl.VERIFY_X509_PARTIAL_CHAIN
         connected.append(address)
         return Peer(), Peer()
 

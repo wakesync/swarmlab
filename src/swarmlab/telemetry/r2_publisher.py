@@ -150,6 +150,7 @@ class UrllibTransport:
                 raise ValueError("unsafe destination")
             # Unlike create_default_context, this never opens SSLKEYLOGFILE.
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN | ssl.VERIFY_X509_STRICT
             context.load_default_certs(ssl.Purpose.SERVER_AUTH)
             reader, writer = await asyncio.open_connection(
                 str(addresses[0]),
