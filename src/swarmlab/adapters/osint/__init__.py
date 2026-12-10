@@ -8,8 +8,17 @@ Provides three fail-closed building blocks:
   evidence graph.
 - ``viewport``: Bounded viewport thumbnail event contract for Chromium microVMs
   with container/dimension validation and single strict URL projection.
+
+Public export models (viewport thumbnails, citation verdicts, evidence graph
+nodes, stats reports, and graph exports) can only be produced by their trusted
+projection boundary (``ViewportThumbnailEvent.from_payload`` and
+``EvidenceGraphOracle``). Direct construction, ``model_validate`` from dicts or
+JSON, and serialization of unsealed or modified instances fail closed with
+:class:`ProvenanceError`, so a format-valid identifier is never accepted as
+proof of projection.
 """
 
+from swarmlab.adapters.osint._provenance import ProvenanceError
 from swarmlab.adapters.osint.citation_oracle import (
     DEFAULT_MIN_SNIPPET_CHARS,
     DEFAULT_MIN_SNIPPET_TOKENS,
@@ -52,6 +61,7 @@ from swarmlab.adapters.osint.egress_proxy import (
     ProxyReceiptLog,
     ReceiptLogTamperedError,
     SafeEgressClient,
+    StreamByteBudget,
     TlsTrustConfig,
     TransportRequest,
     TransportResponse,
@@ -129,11 +139,13 @@ __all__ = [
     "EvidenceGraphOracle",
     "FetchResult",
     "PinnedHttpTransport",
+    "ProvenanceError",
     "ProxyReceipt",
     "ProxyReceiptLog",
     "PublicIdKind",
     "ReceiptLogTamperedError",
     "SafeEgressClient",
+    "StreamByteBudget",
     "ThumbnailMimeType",
     "TlsTrustConfig",
     "TransportRequest",

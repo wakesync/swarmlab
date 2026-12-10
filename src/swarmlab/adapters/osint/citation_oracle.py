@@ -53,6 +53,22 @@ Public export & privacy invariants:
   closed public identifiers (``pub:<kind>:<24-hex>``) on BOTH direct
   construction and serialization (``model_dump``, ``model_dump_json``,
   ``to_canonical_json``).
+- A format-valid identifier or digest is NOT proof of projection. Every public
+  export model carries a trusted projection provenance seal (see
+  ``_provenance``) that only :class:`EvidenceGraphOracle` can issue, bound to
+  every exported field. Direct construction (kwargs, dicts, JSON) fails closed,
+  and serialization re-verifies the seal, so ``model_construct`` and
+  ``model_copy(update=...)`` cannot publish forged or altered values.
+  :class:`EvidenceGraphExport` additionally re-verifies every nested node,
+  verdict, and stats report at construction and at serialization.
+- ``verified_receipt_ids``, ``cited_receipt_ids``, and ``snippet_sha256s`` are
+  canonical lowercase 64-hex SHA-256 values taken from the hash-chain-verified
+  receipt and recomputed from the attested snippet, never copied from
+  caller-supplied citation strings.
+- Token boundaries treat ASCII hyphen-minus, non-breaking hyphen (U+2011), and
+  Unicode minus (U+2212) as compound joiners, and Unicode minus as a numeric
+  sign, so a quote cannot be cut out of a hyphenated compound or strip the sign
+  from a negative number.
 - Free-text redaction via :func:`scrub_secret_text` on claim statements and
   verdict reasons is explicitly best-effort hygiene, NOT a confidentiality
   guarantee.
@@ -68,8 +84,36 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import cast
 
-from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    SerializerFunctionWrapHandler,
+    field_serializer,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
+from swarmlab.adapters.osint._provenance import (
+    ProvenanceSeal as _ProvenanceSeal,
+)
+from swarmlab.adapters.osint._provenance import (
+    issue_provenance_seal as _issue_provenance_seal,
+)
+from swarmlab.adapters.osint._provenance import (
+    trusted_projection_context as _trusted_projection_context,
+)
+from swarmlab.adapters.osint._provenance import (
+    validate_sha256_hex as _validate_sha256_hex,
+)
+from swarmlab.adapters.osint._provenance import (
+    validate_sha256_tuple as _validate_sha256_tuple,
+)
+from swarmlab.adapters.osint._provenance import (
+    verify_provenance_seal as _verify_provenance_seal,
+)
 from swarmlab.adapters.osint.egress_proxy import (
     ProxyReceipt,
     ProxyReceiptLog,
@@ -115,7 +159,10 @@ _RECORD_SEP_SPLIT_RE = re.compile(r"([\n\v\f\x1c\x1d\x1e\x85\u2028\u2029])")
 _EDGE_PUNCT_RE = re.compile(r"^[\s.,;:!?\"'()\[\]{}]+|[\s.,;:!?\"'()\[\]{}]+$")
 _LOWERCASE_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
-_TOKEN_JOINERS: frozenset[str] = frozenset({"-", "/", ".", ",", ":", "@", "+", "'"})
+_TOKEN_JOINERS: frozenset[str] = frozenset(
+    {"-", "\u2011", "\u2212", "/", ".", ",", ":", "@", "+", "'"}
+)
+_SIGN_PREFIXES: frozenset[str] = frozenset({"-", "+", "\u2212"})
 
 
 class CitationStatus(StrEnum):
@@ -188,7 +235,7 @@ def _is_left_token_boundary(haystack: str, idx: int, needle: str) -> bool:
     if _is_token_char(first):
         if _is_token_char(prev):
             return False
-        if prev in ("-", "+") and first.isdigit():
+        if prev in _SIGN_PREFIXES and first.isdigit():
             return False
         if prev == "/":
             return False
@@ -333,8 +380,9 @@ type ClaimVerifier = Callable[[EvidenceClaim, tuple[VerifiedCitation, ...]], boo
 class CitationVerdict(BaseModel):
     """Immutable public verdict emitted by :class:`EvidenceGraphOracle` for each claim.
 
-    Enforces projected closed public identifiers on BOTH direct construction
-    and serialization.
+    Enforces trusted projection provenance, projected closed public identifiers,
+    and canonical 64-hex receipt/claim digests on BOTH construction and
+    serialization.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -354,6 +402,34 @@ class CitationVerdict(BaseModel):
     claim_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     verified_receipt_ids: tuple[str, ...] = Field(default_factory=tuple)
     reason: str
+    _provenance_seal: _ProvenanceSeal | None = PrivateAttr(default=None)
+
+    def _provenance_fields(self) -> tuple[object, ...]:
+        return (
+            self.claim_id,
+            self.run_id,
+            self.topic_id,
+            self.agent_id,
+            self.cohort,
+            self.accepted,
+            self.quote_verified,
+            self.claim_verified,
+            self.verified,
+            str(self.status),
+            self.is_novel,
+            self.credit_awarded,
+            self.claim_fingerprint,
+            self.verified_receipt_ids,
+            self.reason,
+        )
+
+    def verify_provenance(self) -> str:
+        """Verify that this verdict was produced by the trusted oracle projection boundary."""
+        return _verify_provenance_seal(
+            self._provenance_seal,
+            "CitationVerdict",
+            self._provenance_fields(),
+        )
 
     @field_validator("claim_id", mode="before")
     @classmethod
@@ -380,10 +456,28 @@ class CitationVerdict(BaseModel):
     def _validate_cohort(cls, value: object) -> str:
         return validate_public_id(value, kind="cohort")
 
+    @field_validator("claim_fingerprint", mode="before")
+    @classmethod
+    def _validate_claim_fingerprint(cls, value: object) -> str:
+        return _validate_sha256_hex(value, field_name="claim_fingerprint")
+
+    @field_validator("verified_receipt_ids", mode="before")
+    @classmethod
+    def _validate_verified_receipt_ids(cls, value: object) -> tuple[str, ...]:
+        return _validate_sha256_tuple(value, field_name="verified_receipt_ids")
+
     @field_validator("reason")
     @classmethod
     def _scrub_reason(cls, value: str) -> str:
         return scrub_secret_text(value)
+
+    @model_validator(mode="after")
+    def _seal_provenance(self) -> CitationVerdict:
+        self._provenance_seal = _issue_provenance_seal(
+            "CitationVerdict",
+            self._provenance_fields(),
+        )
+        return self
 
     @field_serializer("claim_id")
     def _serialize_claim_id(self, value: str) -> str:
@@ -405,16 +499,34 @@ class CitationVerdict(BaseModel):
     def _serialize_cohort(self, value: str) -> str:
         return validate_public_id(value, kind="cohort")
 
+    @field_serializer("claim_fingerprint")
+    def _serialize_claim_fingerprint(self, value: str) -> str:
+        return _validate_sha256_hex(value, field_name="claim_fingerprint")
+
+    @field_serializer("verified_receipt_ids")
+    def _serialize_verified_receipt_ids(self, value: tuple[str, ...]) -> tuple[str, ...]:
+        return _validate_sha256_tuple(value, field_name="verified_receipt_ids")
+
     @field_serializer("reason")
     def _serialize_reason(self, value: str) -> str:
         return scrub_secret_text(value)
+
+    @model_serializer(mode="wrap")
+    def _serialize_with_provenance(
+        self,
+        handler: SerializerFunctionWrapHandler,
+    ) -> object:
+        serialized = handler(self)
+        self.verify_provenance()
+        return serialized
 
 
 class EvidenceGraphNode(BaseModel):
     """Public verified claim node included in an exported evidence graph.
 
-    Enforces projected closed public identifiers and origin-only public URLs
-    on BOTH direct construction and serialization.
+    Enforces trusted projection provenance, projected closed public identifiers,
+    canonical 64-hex receipt/snippet/URL digests, and origin-only public URLs
+    on BOTH construction and serialization.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -432,6 +544,32 @@ class EvidenceGraphNode(BaseModel):
     cited_url_sha256s: tuple[str, ...] = Field(default_factory=tuple)
     snippet_sha256s: tuple[str, ...]
     submitted_ts_ms: int = Field(ge=0)
+    _provenance_seal: _ProvenanceSeal | None = PrivateAttr(default=None)
+
+    def _provenance_fields(self) -> tuple[object, ...]:
+        return (
+            self.claim_id,
+            self.topic_id,
+            self.agent_id,
+            self.cohort,
+            self.statement,
+            self.claim_fingerprint,
+            self.is_novel,
+            self.credit_awarded,
+            self.cited_receipt_ids,
+            self.cited_urls,
+            self.cited_url_sha256s,
+            self.snippet_sha256s,
+            self.submitted_ts_ms,
+        )
+
+    def verify_provenance(self) -> str:
+        """Verify that this node was produced by the trusted oracle projection boundary."""
+        return _verify_provenance_seal(
+            self._provenance_seal,
+            "EvidenceGraphNode",
+            self._provenance_fields(),
+        )
 
     @field_validator("claim_id", mode="before")
     @classmethod
@@ -458,6 +596,16 @@ class EvidenceGraphNode(BaseModel):
     def _scrub_statement(cls, value: str) -> str:
         return scrub_secret_text(value)
 
+    @field_validator("claim_fingerprint", mode="before")
+    @classmethod
+    def _validate_claim_fingerprint(cls, value: object) -> str:
+        return _validate_sha256_hex(value, field_name="claim_fingerprint")
+
+    @field_validator("cited_receipt_ids", mode="before")
+    @classmethod
+    def _validate_cited_receipt_ids(cls, value: object) -> tuple[str, ...]:
+        return _validate_sha256_tuple(value, field_name="cited_receipt_ids")
+
     @field_validator("cited_urls", mode="before")
     @classmethod
     def _validate_cited_urls(cls, value: object) -> tuple[str, ...]:
@@ -466,15 +614,23 @@ class EvidenceGraphNode(BaseModel):
         items = cast("tuple[object, ...] | list[object]", value)
         return tuple(_enforce_public_origin_url(item) for item in items)
 
-    @field_validator("cited_url_sha256s")
+    @field_validator("cited_url_sha256s", mode="before")
     @classmethod
-    def _validate_cited_url_sha256s(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        for digest in value:
-            if _LOWERCASE_HEX_64_RE.fullmatch(digest) is None:
-                raise ViewportValidationError(
-                    "cited_url_sha256s must contain canonical lowercase 64-hex SHA-256 digests"
-                )
-        return value
+    def _validate_cited_url_sha256s(cls, value: object) -> tuple[str, ...]:
+        return _validate_sha256_tuple(value, field_name="cited_url_sha256s")
+
+    @field_validator("snippet_sha256s", mode="before")
+    @classmethod
+    def _validate_snippet_sha256s(cls, value: object) -> tuple[str, ...]:
+        return _validate_sha256_tuple(value, field_name="snippet_sha256s")
+
+    @model_validator(mode="after")
+    def _seal_provenance(self) -> EvidenceGraphNode:
+        self._provenance_seal = _issue_provenance_seal(
+            "EvidenceGraphNode",
+            self._provenance_fields(),
+        )
+        return self
 
     @field_serializer("claim_id")
     def _serialize_claim_id(self, value: str) -> str:
@@ -496,9 +652,34 @@ class EvidenceGraphNode(BaseModel):
     def _serialize_statement(self, value: str) -> str:
         return scrub_secret_text(value)
 
+    @field_serializer("claim_fingerprint")
+    def _serialize_claim_fingerprint(self, value: str) -> str:
+        return _validate_sha256_hex(value, field_name="claim_fingerprint")
+
+    @field_serializer("cited_receipt_ids")
+    def _serialize_cited_receipt_ids(self, value: tuple[str, ...]) -> tuple[str, ...]:
+        return _validate_sha256_tuple(value, field_name="cited_receipt_ids")
+
     @field_serializer("cited_urls")
     def _serialize_cited_urls(self, value: tuple[str, ...]) -> tuple[str, ...]:
         return tuple(_enforce_public_origin_url(item) for item in value)
+
+    @field_serializer("cited_url_sha256s")
+    def _serialize_cited_url_sha256s(self, value: tuple[str, ...]) -> tuple[str, ...]:
+        return _validate_sha256_tuple(value, field_name="cited_url_sha256s")
+
+    @field_serializer("snippet_sha256s")
+    def _serialize_snippet_sha256s(self, value: tuple[str, ...]) -> tuple[str, ...]:
+        return _validate_sha256_tuple(value, field_name="snippet_sha256s")
+
+    @model_serializer(mode="wrap")
+    def _serialize_with_provenance(
+        self,
+        handler: SerializerFunctionWrapHandler,
+    ) -> object:
+        serialized = handler(self)
+        self.verify_provenance()
+        return serialized
 
 
 class AgentCitationStats(BaseModel):
@@ -519,6 +700,32 @@ class AgentCitationStats(BaseModel):
     verified_precision: float = Field(ge=0.0, le=1.0)
     rejection_rate: float = Field(ge=0.0, le=1.0)
     hallucination_rate: float = Field(ge=0.0, le=1.0)
+    _provenance_seal: _ProvenanceSeal | None = PrivateAttr(default=None)
+
+    def _provenance_fields(self) -> tuple[object, ...]:
+        return (
+            self.agent_id,
+            self.cohort,
+            self.submitted_claims,
+            self.quote_verified_claims,
+            self.verified_claims,
+            self.novel_claims,
+            self.duplicate_claims,
+            self.rejected_claims,
+            self.hallucinated_claims,
+            self.total_credit,
+            self.verified_precision,
+            self.rejection_rate,
+            self.hallucination_rate,
+        )
+
+    def verify_provenance(self) -> str:
+        """Verify that this stats report was produced by the trusted oracle projection boundary."""
+        return _verify_provenance_seal(
+            self._provenance_seal,
+            "AgentCitationStats",
+            self._provenance_fields(),
+        )
 
     @field_validator("agent_id", mode="before")
     @classmethod
@@ -530,6 +737,14 @@ class AgentCitationStats(BaseModel):
     def _validate_cohort(cls, value: object) -> str:
         return validate_public_id(value, kind="cohort")
 
+    @model_validator(mode="after")
+    def _seal_provenance(self) -> AgentCitationStats:
+        self._provenance_seal = _issue_provenance_seal(
+            "AgentCitationStats",
+            self._provenance_fields(),
+        )
+        return self
+
     @field_serializer("agent_id")
     def _serialize_agent_id(self, value: str) -> str:
         return validate_public_id(value, kind="agent")
@@ -537,6 +752,15 @@ class AgentCitationStats(BaseModel):
     @field_serializer("cohort")
     def _serialize_cohort(self, value: str) -> str:
         return validate_public_id(value, kind="cohort")
+
+    @model_serializer(mode="wrap")
+    def _serialize_with_provenance(
+        self,
+        handler: SerializerFunctionWrapHandler,
+    ) -> object:
+        serialized = handler(self)
+        self.verify_provenance()
+        return serialized
 
 
 class CohortCitationStats(BaseModel):
@@ -557,15 +781,58 @@ class CohortCitationStats(BaseModel):
     verified_precision: float = Field(ge=0.0, le=1.0)
     rejection_rate: float = Field(ge=0.0, le=1.0)
     hallucination_rate: float = Field(ge=0.0, le=1.0)
+    _provenance_seal: _ProvenanceSeal | None = PrivateAttr(default=None)
+
+    def _provenance_fields(self) -> tuple[object, ...]:
+        return (
+            self.cohort,
+            self.agent_count,
+            self.submitted_claims,
+            self.quote_verified_claims,
+            self.verified_claims,
+            self.novel_claims,
+            self.duplicate_claims,
+            self.rejected_claims,
+            self.hallucinated_claims,
+            self.total_credit,
+            self.verified_precision,
+            self.rejection_rate,
+            self.hallucination_rate,
+        )
+
+    def verify_provenance(self) -> str:
+        """Verify that this stats report was produced by the trusted oracle projection boundary."""
+        return _verify_provenance_seal(
+            self._provenance_seal,
+            "CohortCitationStats",
+            self._provenance_fields(),
+        )
 
     @field_validator("cohort", mode="before")
     @classmethod
     def _validate_cohort(cls, value: object) -> str:
         return validate_public_id(value, kind="cohort")
 
+    @model_validator(mode="after")
+    def _seal_provenance(self) -> CohortCitationStats:
+        self._provenance_seal = _issue_provenance_seal(
+            "CohortCitationStats",
+            self._provenance_fields(),
+        )
+        return self
+
     @field_serializer("cohort")
     def _serialize_cohort(self, value: str) -> str:
         return validate_public_id(value, kind="cohort")
+
+    @model_serializer(mode="wrap")
+    def _serialize_with_provenance(
+        self,
+        handler: SerializerFunctionWrapHandler,
+    ) -> object:
+        serialized = handler(self)
+        self.verify_provenance()
+        return serialized
 
 
 class EvidenceGraphExport(BaseModel):
@@ -574,10 +841,15 @@ class EvidenceGraphExport(BaseModel):
     Public serialization invariants (enforced on BOTH direct construction and
     serialization via ``model_dump``, ``model_dump_json``, and
     ``to_canonical_json``):
+    - Must be constructed via the trusted oracle projection boundary
+      (:meth:`EvidenceGraphOracle.export_evidence_graph`), with verified
+      provenance across the root export AND every nested node, verdict, and
+      stats report.
     - Exported ``cited_urls`` must be origin-only (``scheme://host[:port]``).
     - All exported IDs/keys (``run_id``, ``claim_id``, ``topic_id``,
       ``agent_id``, ``cohort``) must be projected closed public identifiers
-      (``pub:<kind>:<24-hex>``).
+      (``pub:<kind>:<24-hex>``), and all receipt/snippet/URL digests must be
+      canonical lowercase 64-hex SHA-256 digests.
     - Free-text scrubbing of ``statement`` and ``reason`` is best-effort
       hygiene only, not a confidentiality guarantee.
     """
@@ -597,11 +869,73 @@ class EvidenceGraphExport(BaseModel):
     agent_stats: dict[str, AgentCitationStats]
     cohort_stats: dict[str, CohortCitationStats]
     graph_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    _provenance_seal: _ProvenanceSeal | None = PrivateAttr(default=None)
+
+    def _provenance_fields(self) -> tuple[object, ...]:
+        node_digests = tuple(node.verify_provenance() for node in self.nodes)
+        verdict_digests = tuple(verdict.verify_provenance() for verdict in self.verdicts)
+        agent_digests = tuple(
+            (key, self.agent_stats[key].verify_provenance()) for key in sorted(self.agent_stats)
+        )
+        cohort_digests = tuple(
+            (key, self.cohort_stats[key].verify_provenance()) for key in sorted(self.cohort_stats)
+        )
+        return (
+            self.schema_version,
+            self.run_id,
+            self.receipt_log_head_sha256,
+            self.total_claims,
+            self.verified_novel_claims,
+            self.duplicate_claims,
+            self.rejected_claims,
+            self.total_credit,
+            node_digests,
+            verdict_digests,
+            agent_digests,
+            cohort_digests,
+            self.graph_sha256,
+        )
+
+    def verify_provenance(self) -> str:
+        """Verify trusted projection provenance for this export and all nested reports."""
+        return _verify_provenance_seal(
+            self._provenance_seal,
+            "EvidenceGraphExport",
+            self._provenance_fields(),
+        )
 
     @field_validator("run_id", mode="before")
     @classmethod
     def _validate_run_id(cls, value: object) -> str:
         return validate_public_id(value, kind="run")
+
+    @field_validator("receipt_log_head_sha256", mode="before")
+    @classmethod
+    def _validate_head_sha256(cls, value: object) -> str:
+        return _validate_sha256_hex(value, field_name="receipt_log_head_sha256")
+
+    @field_validator("graph_sha256", mode="before")
+    @classmethod
+    def _validate_graph_sha256(cls, value: object) -> str:
+        return _validate_sha256_hex(value, field_name="graph_sha256")
+
+    @field_validator("nodes")
+    @classmethod
+    def _validate_nodes_provenance(
+        cls, value: tuple[EvidenceGraphNode, ...]
+    ) -> tuple[EvidenceGraphNode, ...]:
+        for node in value:
+            node.verify_provenance()
+        return value
+
+    @field_validator("verdicts")
+    @classmethod
+    def _validate_verdicts_provenance(
+        cls, value: tuple[CitationVerdict, ...]
+    ) -> tuple[CitationVerdict, ...]:
+        for verdict in value:
+            verdict.verify_provenance()
+        return value
 
     @field_validator("agent_stats")
     @classmethod
@@ -614,6 +948,7 @@ class EvidenceGraphExport(BaseModel):
                 raise ViewportValidationError(
                     "agent_stats key must match projected AgentCitationStats.agent_id"
                 )
+            stats.verify_provenance()
         return value
 
     @field_validator("cohort_stats")
@@ -627,11 +962,28 @@ class EvidenceGraphExport(BaseModel):
                 raise ViewportValidationError(
                     "cohort_stats key must match projected CohortCitationStats.cohort"
                 )
+            stats.verify_provenance()
         return value
+
+    @model_validator(mode="after")
+    def _seal_provenance(self) -> EvidenceGraphExport:
+        self._provenance_seal = _issue_provenance_seal(
+            "EvidenceGraphExport",
+            self._provenance_fields(),
+        )
+        return self
 
     @field_serializer("run_id")
     def _serialize_run_id(self, value: str) -> str:
         return validate_public_id(value, kind="run")
+
+    @field_serializer("receipt_log_head_sha256")
+    def _serialize_head_sha256(self, value: str) -> str:
+        return _validate_sha256_hex(value, field_name="receipt_log_head_sha256")
+
+    @field_serializer("graph_sha256")
+    def _serialize_graph_sha256(self, value: str) -> str:
+        return _validate_sha256_hex(value, field_name="graph_sha256")
 
     @field_serializer("agent_stats")
     def _serialize_agent_stats(
@@ -662,6 +1014,15 @@ class EvidenceGraphExport(BaseModel):
                 )
             out[checked] = dumped
         return out
+
+    @model_serializer(mode="wrap")
+    def _serialize_with_provenance(
+        self,
+        handler: SerializerFunctionWrapHandler,
+    ) -> object:
+        serialized = handler(self)
+        self.verify_provenance()
+        return serialized
 
     def to_canonical_json(self) -> str:
         """Render this export as deterministic canonical JSON."""
@@ -733,23 +1094,24 @@ class EvidenceGraphOracle:
         quote_verified: bool = False,
         verified_receipt_ids: tuple[str, ...] = (),
     ) -> CitationVerdict:
-        verdict = CitationVerdict(
-            claim_id=project_public_id("claim", claim.claim_id),
-            run_id=self._public_run_id,
-            topic_id=project_public_id("topic", claim.topic_id),
-            agent_id=project_public_id("agent", claim.agent_id),
-            cohort=project_public_id("cohort", claim.cohort),
-            accepted=False,
-            quote_verified=quote_verified,
-            claim_verified=False,
-            verified=False,
-            status=status,
-            is_novel=False,
-            credit_awarded=0.0,
-            claim_fingerprint=fingerprint,
-            verified_receipt_ids=verified_receipt_ids,
-            reason=scrub_secret_text(reason),
-        )
+        with _trusted_projection_context():
+            verdict = CitationVerdict(
+                claim_id=project_public_id("claim", claim.claim_id),
+                run_id=self._public_run_id,
+                topic_id=project_public_id("topic", claim.topic_id),
+                agent_id=project_public_id("agent", claim.agent_id),
+                cohort=project_public_id("cohort", claim.cohort),
+                accepted=False,
+                quote_verified=quote_verified,
+                claim_verified=False,
+                verified=False,
+                status=status,
+                is_novel=False,
+                credit_awarded=0.0,
+                claim_fingerprint=fingerprint,
+                verified_receipt_ids=verified_receipt_ids,
+                reason=scrub_secret_text(reason),
+            )
         self._verdicts.append(verdict)
         return verdict
 
@@ -917,13 +1279,14 @@ class EvidenceGraphOracle:
                         failure_reason,
                     )
                 verified_citations.append(verified_cite)
-                if citation.receipt_id not in verified_receipt_ids:
-                    verified_receipt_ids.append(citation.receipt_id)
+                verified_receipt_id = verified_cite.receipt.receipt_id
+                if verified_receipt_id not in verified_receipt_ids:
+                    verified_receipt_ids.append(verified_receipt_id)
                 if verified_cite.safe_url not in cited_urls:
                     cited_urls.append(verified_cite.safe_url)
                 if verified_cite.url_sha256 not in cited_url_sha256s:
                     cited_url_sha256s.append(verified_cite.url_sha256)
-                snippet_hashes.append(citation.snippet_sha256)
+                snippet_hashes.append(compute_snippet_sha256(verified_cite.citation.snippet))
 
             if self._claim_verifier is None:
                 return self._reject(
@@ -968,26 +1331,25 @@ class EvidenceGraphOracle:
                 status = CitationStatus.DUPLICATE_CLAIM
                 reason = f"verified duplicate of claim {first_public_claim_id}"
 
-            verdict = CitationVerdict(
-                claim_id=public_claim_id,
-                run_id=self._public_run_id,
-                topic_id=public_topic_id,
-                agent_id=public_agent_id,
-                cohort=public_cohort_id,
-                accepted=True,
-                quote_verified=True,
-                claim_verified=True,
-                verified=True,
-                status=status,
-                is_novel=is_novel,
-                credit_awarded=credit,
-                claim_fingerprint=fingerprint,
-                verified_receipt_ids=tuple(verified_receipt_ids),
-                reason=reason,
-            )
-            self._verdicts.append(verdict)
-            self._nodes.append(
-                EvidenceGraphNode(
+            with _trusted_projection_context():
+                verdict = CitationVerdict(
+                    claim_id=public_claim_id,
+                    run_id=self._public_run_id,
+                    topic_id=public_topic_id,
+                    agent_id=public_agent_id,
+                    cohort=public_cohort_id,
+                    accepted=True,
+                    quote_verified=True,
+                    claim_verified=True,
+                    verified=True,
+                    status=status,
+                    is_novel=is_novel,
+                    credit_awarded=credit,
+                    claim_fingerprint=fingerprint,
+                    verified_receipt_ids=tuple(verified_receipt_ids),
+                    reason=reason,
+                )
+                node = EvidenceGraphNode(
                     claim_id=public_claim_id,
                     topic_id=public_topic_id,
                     agent_id=public_agent_id,
@@ -1002,7 +1364,8 @@ class EvidenceGraphOracle:
                     snippet_sha256s=tuple(snippet_hashes),
                     submitted_ts_ms=claim.submitted_ts_ms,
                 )
-            )
+            self._verdicts.append(verdict)
+            self._nodes.append(node)
             return verdict
 
     def export_evidence_graph(self) -> EvidenceGraphExport:
@@ -1012,15 +1375,14 @@ class EvidenceGraphOracle:
             nodes = tuple(self._nodes)
             head_hash = self._receipt_log.head_chain_sha256
 
-        # Re-enforce strict origin-only URL projection invariant across every exported node.
-        projected_nodes = tuple(
-            node.model_copy(
-                update={
-                    "cited_urls": tuple(_enforce_public_origin_url(url) for url in node.cited_urls)
-                }
-            )
-            for node in nodes
-        )
+        # Re-verify trusted provenance and origin-only URL invariants across every exported item.
+        for verdict in verdicts:
+            verdict.verify_provenance()
+        for node in nodes:
+            node.verify_provenance()
+            for url in node.cited_urls:
+                _enforce_public_origin_url(url)
+        projected_nodes = nodes
 
         agent_buckets: dict[str, list[CitationVerdict]] = {}
         cohort_buckets: dict[str, list[CitationVerdict]] = {}
@@ -1044,58 +1406,63 @@ class EvidenceGraphOracle:
             credit_total += verdict.credit_awarded
 
         agent_stats: dict[str, AgentCitationStats] = {}
-        for agent_id in sorted(agent_buckets):
-            items = agent_buckets[agent_id]
-            submitted = len(items)
-            quote_verified_count = sum(1 for item in items if item.quote_verified)
-            verified = sum(1 for item in items if item.claim_verified)
-            novel = sum(1 for item in items if item.status == CitationStatus.VERIFIED_NOVEL)
-            duplicate = sum(1 for item in items if item.status == CitationStatus.DUPLICATE_CLAIM)
-            rejected = submitted - verified
-            hallucinated = sum(1 for item in items if item.status in _HALLUCINATION_STATUSES)
-            credit = round(sum(item.credit_awarded for item in items), 6)
-            agent_stats[agent_id] = AgentCitationStats(
-                agent_id=agent_id,
-                cohort=items[0].cohort,
-                submitted_claims=submitted,
-                quote_verified_claims=quote_verified_count,
-                verified_claims=verified,
-                novel_claims=novel,
-                duplicate_claims=duplicate,
-                rejected_claims=rejected,
-                hallucinated_claims=hallucinated,
-                total_credit=credit,
-                verified_precision=round(verified / submitted, 6) if submitted else 0.0,
-                rejection_rate=round(rejected / submitted, 6) if submitted else 0.0,
-                hallucination_rate=round(hallucinated / submitted, 6) if submitted else 0.0,
-            )
-
         cohort_stats: dict[str, CohortCitationStats] = {}
-        for cohort in sorted(cohort_buckets):
-            items = cohort_buckets[cohort]
-            submitted = len(items)
-            quote_verified_count = sum(1 for item in items if item.quote_verified)
-            verified = sum(1 for item in items if item.claim_verified)
-            novel = sum(1 for item in items if item.status == CitationStatus.VERIFIED_NOVEL)
-            duplicate = sum(1 for item in items if item.status == CitationStatus.DUPLICATE_CLAIM)
-            rejected = submitted - verified
-            hallucinated = sum(1 for item in items if item.status in _HALLUCINATION_STATUSES)
-            credit = round(sum(item.credit_awarded for item in items), 6)
-            cohort_stats[cohort] = CohortCitationStats(
-                cohort=cohort,
-                agent_count=len(cohort_agents[cohort]),
-                submitted_claims=submitted,
-                quote_verified_claims=quote_verified_count,
-                verified_claims=verified,
-                novel_claims=novel,
-                duplicate_claims=duplicate,
-                rejected_claims=rejected,
-                hallucinated_claims=hallucinated,
-                total_credit=credit,
-                verified_precision=round(verified / submitted, 6) if submitted else 0.0,
-                rejection_rate=round(rejected / submitted, 6) if submitted else 0.0,
-                hallucination_rate=round(hallucinated / submitted, 6) if submitted else 0.0,
-            )
+        with _trusted_projection_context():
+            for agent_id in sorted(agent_buckets):
+                items = agent_buckets[agent_id]
+                submitted = len(items)
+                quote_verified_count = sum(1 for item in items if item.quote_verified)
+                verified = sum(1 for item in items if item.claim_verified)
+                novel = sum(1 for item in items if item.status == CitationStatus.VERIFIED_NOVEL)
+                duplicate = sum(
+                    1 for item in items if item.status == CitationStatus.DUPLICATE_CLAIM
+                )
+                rejected = submitted - verified
+                hallucinated = sum(1 for item in items if item.status in _HALLUCINATION_STATUSES)
+                credit = round(sum(item.credit_awarded for item in items), 6)
+                agent_stats[agent_id] = AgentCitationStats(
+                    agent_id=agent_id,
+                    cohort=items[0].cohort,
+                    submitted_claims=submitted,
+                    quote_verified_claims=quote_verified_count,
+                    verified_claims=verified,
+                    novel_claims=novel,
+                    duplicate_claims=duplicate,
+                    rejected_claims=rejected,
+                    hallucinated_claims=hallucinated,
+                    total_credit=credit,
+                    verified_precision=round(verified / submitted, 6) if submitted else 0.0,
+                    rejection_rate=round(rejected / submitted, 6) if submitted else 0.0,
+                    hallucination_rate=round(hallucinated / submitted, 6) if submitted else 0.0,
+                )
+
+            for cohort in sorted(cohort_buckets):
+                items = cohort_buckets[cohort]
+                submitted = len(items)
+                quote_verified_count = sum(1 for item in items if item.quote_verified)
+                verified = sum(1 for item in items if item.claim_verified)
+                novel = sum(1 for item in items if item.status == CitationStatus.VERIFIED_NOVEL)
+                duplicate = sum(
+                    1 for item in items if item.status == CitationStatus.DUPLICATE_CLAIM
+                )
+                rejected = submitted - verified
+                hallucinated = sum(1 for item in items if item.status in _HALLUCINATION_STATUSES)
+                credit = round(sum(item.credit_awarded for item in items), 6)
+                cohort_stats[cohort] = CohortCitationStats(
+                    cohort=cohort,
+                    agent_count=len(cohort_agents[cohort]),
+                    submitted_claims=submitted,
+                    quote_verified_claims=quote_verified_count,
+                    verified_claims=verified,
+                    novel_claims=novel,
+                    duplicate_claims=duplicate,
+                    rejected_claims=rejected,
+                    hallucinated_claims=hallucinated,
+                    total_credit=credit,
+                    verified_precision=round(verified / submitted, 6) if submitted else 0.0,
+                    rejection_rate=round(rejected / submitted, 6) if submitted else 0.0,
+                    hallucination_rate=round(hallucinated / submitted, 6) if submitted else 0.0,
+                )
 
         payload_for_hash: dict[str, object] = {
             "schema_version": 1,
@@ -1117,18 +1484,19 @@ class EvidenceGraphOracle:
             + canonical_json_bytes(payload_for_hash)
         ).hexdigest()
 
-        return EvidenceGraphExport(
-            schema_version=1,
-            run_id=self._public_run_id,
-            receipt_log_head_sha256=head_hash,
-            total_claims=len(verdicts),
-            verified_novel_claims=novel_total,
-            duplicate_claims=duplicate_total,
-            rejected_claims=rejected_total,
-            total_credit=round(credit_total, 6),
-            nodes=projected_nodes,
-            verdicts=verdicts,
-            agent_stats=agent_stats,
-            cohort_stats=cohort_stats,
-            graph_sha256=graph_sha256,
-        )
+        with _trusted_projection_context():
+            return EvidenceGraphExport(
+                schema_version=1,
+                run_id=self._public_run_id,
+                receipt_log_head_sha256=head_hash,
+                total_claims=len(verdicts),
+                verified_novel_claims=novel_total,
+                duplicate_claims=duplicate_total,
+                rejected_claims=rejected_total,
+                total_credit=round(credit_total, 6),
+                nodes=projected_nodes,
+                verdicts=verdicts,
+                agent_stats=agent_stats,
+                cohort_stats=cohort_stats,
+                graph_sha256=graph_sha256,
+            )

@@ -15,6 +15,12 @@ Investigation Swarm). Every outbound fetch is validated fail-closed:
    request/byte limits are bound to each ``run_id`` and enforced BEFORE DNS
    resolution so over-budget calls never perform unbounded resolver work and
    creating multiple clients for the same ``run_id`` cannot bypass run limits.
+   Response bytes are reserved against the shared tracker before every body
+   read and debited as they stream (:class:`StreamByteBudget`), so concurrent
+   reads cannot exceed the run byte cap and bytes received before a failure
+   stay debited. Resetting a run's tracker is refused while live clients are
+   attached, and a removed tracker is invalidated, so a run never has two
+   active trackers.
 4. DNS resolution runs under the request's single absolute monotonic wall-clock
    deadline; if DNS returns empty or ANY resolved IP is disallowed, the request
    fails closed.
@@ -39,6 +45,7 @@ Investigation Swarm). Every outbound fetch is validated fail-closed:
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import http.client
 import io
@@ -48,9 +55,10 @@ import socket
 import ssl
 import threading
 import time
+import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal, cast
+from typing import Literal, Protocol, cast
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -81,6 +89,7 @@ __all__ = [
     "ProxyReceiptLog",
     "ReceiptLogTamperedError",
     "SafeEgressClient",
+    "StreamByteBudget",
     "TlsTrustConfig",
     "TransportRequest",
     "TransportResponse",
@@ -549,6 +558,146 @@ def default_dns_resolver(hostname: str, port: int) -> tuple[str, ...]:
     return tuple(seen)
 
 
+class _ReadableBodyStream(Protocol):
+    """Minimal readable binary stream interface for bounded streaming body reads."""
+
+    def read(self, size: int = ..., /) -> bytes: ...
+
+
+class StreamByteBudget:
+    """Per-request streaming byte guard debiting a shared :class:`EgressBudgetTracker` live.
+
+    Atomically reserves chunk capacity under the tracker lock BEFORE each
+    stream ``read()`` and reconciles it immediately afterwards, so concurrent
+    reads on the same ``run_id`` can never exceed the run-wide response byte
+    cap. No body byte is ever requested from the stream without a reservation
+    covering it:
+
+    - Bytes returned by a successful read stay permanently debited, including
+      when a later read fails or the response is aborted as oversized.
+    - A read that raises is debited its ENTIRE reservation, because the number
+      of body bytes consumed before the failure is unknowable; this is a
+      fail-closed upper bound on what was actually received.
+    - Once the run budget is exhausted the stream fails closed with
+      :class:`EgressBudgetExceeded` instead of probing for EOF, unless a
+      declared ``Content-Length`` proves the body is already complete. A body
+      of undeclared length that ends exactly on the run cap is therefore
+      rejected rather than read one byte past the cap to confirm EOF.
+
+    Scope: the budget counts response BODY bytes handed to the caller. It does
+    not count status lines, headers, chunked-transfer framing, TLS overhead, or
+    bytes a buffered socket reader has prefetched but not yet delivered.
+    """
+
+    def __init__(
+        self,
+        *,
+        tracker: EgressBudgetTracker,
+        max_bytes_per_run: int,
+        max_response_bytes: int,
+        deadline_monotonic: float,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if max_bytes_per_run < 1:
+            raise ValueError("max_bytes_per_run must be >= 1")
+        if max_response_bytes < 1:
+            raise ValueError("max_response_bytes must be >= 1")
+        self._tracker = tracker
+        self._max_bytes_per_run = max_bytes_per_run
+        self._max_response_bytes = max_response_bytes
+        self._deadline_monotonic = deadline_monotonic
+        self._monotonic = monotonic
+        self._charged_bytes = 0
+
+    @property
+    def charged_bytes(self) -> int:
+        """Return total body bytes already debited to the shared tracker by this stream."""
+        return self._charged_bytes
+
+    @property
+    def max_response_bytes(self) -> int:
+        """Return the per-response byte ceiling enforced by this stream guard."""
+        return self._max_response_bytes
+
+    def check_declared_length(self, declared_length: int) -> None:
+        """Fail fast before reading body bytes if Content-Length violates response or run caps."""
+        if declared_length < 0:
+            return
+        if declared_length > self._max_response_bytes:
+            raise EgressResponseTooLarge(
+                f"declared Content-Length {declared_length} exceeds "
+                f"limit {self._max_response_bytes}"
+            )
+        committed_remaining = self._tracker.committed_remaining_bytes(
+            max_bytes_per_run=self._max_bytes_per_run
+        )
+        if declared_length > committed_remaining:
+            raise EgressBudgetExceeded(
+                f"declared Content-Length {declared_length} exceeds remaining "
+                f"run byte budget ({committed_remaining})"
+            )
+
+    def read_stream(
+        self,
+        stream: _ReadableBodyStream,
+        *,
+        chunk_size_bytes: int,
+        declared_content_length: int | None = None,
+    ) -> bytes:
+        """Read ``stream`` chunk-by-chunk while atomically debiting the shared run tracker."""
+        if chunk_size_bytes < 1:
+            raise ValueError("chunk_size_bytes must be >= 1")
+        if declared_content_length is not None and declared_content_length >= 0:
+            self.check_declared_length(declared_content_length)
+
+        effective_run_cap = min(self._tracker.max_bytes_per_run, self._max_bytes_per_run)
+        chunks = bytearray()
+
+        while True:
+            if self._monotonic() >= self._deadline_monotonic:
+                raise EgressTransportError("total request deadline exceeded during body")
+            if declared_content_length is not None and len(chunks) >= declared_content_length:
+                break
+
+            # At the per-response ceiling, one reserved probe byte tells EOF from overflow.
+            per_resp_room = self._max_response_bytes - len(chunks)
+            want = min(chunk_size_bytes, per_resp_room) if per_resp_room > 0 else 1
+            granted = self._tracker.reserve_bytes(
+                want,
+                max_bytes_per_run=self._max_bytes_per_run,
+                deadline_monotonic=self._deadline_monotonic,
+                monotonic=self._monotonic,
+            )
+            if granted == 0:
+                # Never read a body byte that the run budget cannot cover.
+                raise EgressBudgetExceeded(f"run byte budget exhausted ({effective_run_cap})")
+
+            try:
+                chunk = stream.read(granted)
+            except BaseException:
+                # Bytes received before the failure are unknowable: keep the full reservation.
+                self._tracker.reconcile_bytes(reserved=granted, actual=granted)
+                self._charged_bytes += granted
+                raise
+
+            actual = min(len(chunk), granted)
+            self._tracker.reconcile_bytes(reserved=granted, actual=actual)
+            self._charged_bytes += actual
+            if not chunk:
+                break
+            if len(chunk) > granted:
+                raise EgressBudgetExceeded(
+                    f"stream chunk {len(chunk)} bytes exceeded reserved budget {granted} bytes"
+                )
+            if per_resp_room <= 0:
+                raise EgressResponseTooLarge(
+                    f"streamed response exceeded limit {self._max_response_bytes} bytes"
+                )
+            chunks.extend(chunk)
+
+        return bytes(chunks)
+
+
 @dataclass(frozen=True, slots=True)
 class TransportRequest:
     """Validated, IP-pinned outbound HTTP/HTTPS request passed to the transport."""
@@ -567,6 +716,7 @@ class TransportRequest:
     deadline_monotonic: float
     max_response_bytes: int
     chunk_size_bytes: int
+    byte_budget: StreamByteBudget | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -947,17 +1097,37 @@ class PinnedHttpTransport:
             response = conn.getresponse()
             response_headers = tuple(response.getheaders())
 
+            declared_length: int | None = None
             content_length_raw = response.getheader("Content-Length")
             if content_length_raw is not None:
                 try:
-                    declared_length = int(content_length_raw.strip())
+                    parsed_length = int(content_length_raw.strip())
                 except ValueError:
-                    declared_length = -1
-                if declared_length > request.max_response_bytes:
-                    raise EgressResponseTooLarge(
-                        f"declared Content-Length {declared_length} exceeds "
-                        f"limit {request.max_response_bytes}"
+                    parsed_length = -1
+                if parsed_length >= 0:
+                    declared_length = parsed_length
+
+            if declared_length is not None and declared_length > request.max_response_bytes:
+                raise EgressResponseTooLarge(
+                    f"declared Content-Length {declared_length} exceeds "
+                    f"limit {request.max_response_bytes}"
+                )
+
+            if request.byte_budget is not None:
+                # Run-bound request: every body chunk is reserved against, and debited to, the
+                # shared run tracker while it streams. HEAD responses carry no body to debit.
+                body_bytes = b""
+                if request.method != "HEAD":
+                    body_bytes = request.byte_budget.read_stream(
+                        response,
+                        chunk_size_bytes=request.chunk_size_bytes,
+                        declared_content_length=declared_length,
                     )
+                return TransportResponse(
+                    status_code=response.status,
+                    headers=response_headers,
+                    body=body_bytes,
+                )
 
             chunks = bytearray()
             if request.method != "HEAD":
@@ -1376,10 +1546,42 @@ class EgressBudgetTracker:
         self._max_requests_per_domain = max_requests_per_domain
         self._max_bytes_per_run = max_bytes_per_run
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._total_requests = 0
         self._total_bytes = 0
+        self._reserved_bytes = 0
         self._total_connect_attempts = 0
         self._domain_requests: dict[str, int] = {}
+        self._invalidated = False
+
+    def _assert_active_locked(self) -> None:
+        if self._invalidated:
+            raise EgressPolicyViolation(
+                f"EgressBudgetTracker for run_id {self._run_id!r} has been invalidated"
+            )
+
+    def invalidate(self) -> None:
+        """Permanently invalidate this tracker so every later budget operation fails closed.
+
+        Invalidation is one-way. In-flight streaming reservations can still be
+        reconciled, and any thread waiting for run byte budget is woken to fail.
+        """
+        with self._cond:
+            self._invalidated = True
+            self._cond.notify_all()
+
+    @property
+    def is_active(self) -> bool:
+        """Return True while this tracker has not been invalidated by a run reset."""
+        with self._lock:
+            return not self._invalidated
+
+    @property
+    def live_client_count(self) -> int:
+        """Return the count of live, unclosed SafeEgressClient instances bound to this tracker."""
+        with _RUN_BUDGET_REGISTRY_LOCK:
+            clients = _TRACKER_LIVE_CLIENTS.get(self)
+            return len(clients) if clients is not None else 0
 
     @property
     def run_id(self) -> str:
@@ -1414,6 +1616,12 @@ class EgressBudgetTracker:
             return self._total_bytes
 
     @property
+    def reserved_bytes(self) -> int:
+        """Return total bytes currently reserved by in-flight streaming chunk reads."""
+        with self._lock:
+            return self._reserved_bytes
+
+    @property
     def total_connect_attempts(self) -> int:
         """Return total TCP/transport connect attempts recorded across all clients."""
         with self._lock:
@@ -1424,15 +1632,27 @@ class EgressBudgetTracker:
         with self._lock:
             return self._domain_requests.get(hostname.lower(), 0)
 
-    def remaining_bytes(self, *, max_bytes_per_run: int | None = None) -> int:
-        """Return remaining run-wide response byte budget under effective limits."""
+    def committed_remaining_bytes(self, *, max_bytes_per_run: int | None = None) -> int:
+        """Return remaining run-wide response byte budget based on committed bytes."""
         effective_max_bytes = (
             min(self._max_bytes_per_run, max_bytes_per_run)
             if max_bytes_per_run is not None
             else self._max_bytes_per_run
         )
         with self._lock:
+            self._assert_active_locked()
             return max(0, effective_max_bytes - self._total_bytes)
+
+    def remaining_bytes(self, *, max_bytes_per_run: int | None = None) -> int:
+        """Return remaining unreserved run-wide response byte budget under effective limits."""
+        effective_max_bytes = (
+            min(self._max_bytes_per_run, max_bytes_per_run)
+            if max_bytes_per_run is not None
+            else self._max_bytes_per_run
+        )
+        with self._lock:
+            self._assert_active_locked()
+            return max(0, effective_max_bytes - (self._total_bytes + self._reserved_bytes))
 
     def consume_request(
         self,
@@ -1460,6 +1680,7 @@ class EgressBudgetTracker:
             else self._max_bytes_per_run
         )
         with self._lock:
+            self._assert_active_locked()
             if self._total_bytes >= effective_max_bytes:
                 raise EgressBudgetExceeded(f"run byte budget exhausted ({effective_max_bytes})")
             if self._total_requests >= effective_max_run:
@@ -1472,13 +1693,70 @@ class EgressBudgetTracker:
             self._total_requests += 1
             self._domain_requests[key] = current_domain + 1
 
+    def reserve_bytes(
+        self,
+        requested_bytes: int,
+        *,
+        max_bytes_per_run: int | None = None,
+        deadline_monotonic: float | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> int:
+        """Atomically reserve up to ``requested_bytes`` for an in-flight streaming read.
+
+        Waits on the condition variable when all remaining capacity is only
+        temporarily reserved by concurrent readers, and returns ``0`` once
+        committed bytes have reached the effective run cap.
+        """
+        if requested_bytes < 1:
+            raise ValueError("requested_bytes must be >= 1")
+        effective_max_bytes = (
+            min(self._max_bytes_per_run, max_bytes_per_run)
+            if max_bytes_per_run is not None
+            else self._max_bytes_per_run
+        )
+        with self._cond:
+            while True:
+                self._assert_active_locked()
+                if self._total_bytes >= effective_max_bytes:
+                    return 0
+                available = effective_max_bytes - (self._total_bytes + self._reserved_bytes)
+                if available > 0:
+                    granted = min(requested_bytes, available)
+                    self._reserved_bytes += granted
+                    return granted
+                wait_timeout = 0.05
+                if deadline_monotonic is not None:
+                    remaining = deadline_monotonic - monotonic()
+                    if remaining <= 0.0:
+                        raise EgressTransportError(
+                            "total request deadline exceeded waiting for run byte budget"
+                        )
+                    wait_timeout = min(wait_timeout, remaining)
+                self._cond.wait(timeout=wait_timeout)
+
+    def reconcile_bytes(self, *, reserved: int, actual: int) -> None:
+        """Reconcile a prior streaming reservation, keeping ``actual`` bytes debited."""
+        if reserved < 0 or actual < 0 or actual > reserved:
+            raise ValueError(
+                f"invalid reservation reconciliation: reserved={reserved}, actual={actual}"
+            )
+        with self._cond:
+            self._reserved_bytes = max(0, self._reserved_bytes - reserved)
+            self._total_bytes += actual
+            self._cond.notify_all()
+
     def consume_bytes(
         self,
         byte_count: int,
         *,
         max_bytes_per_run: int | None = None,
     ) -> None:
-        """Atomically check and charge ``byte_count`` against the run-wide byte budget."""
+        """Atomically check and charge already-received ``byte_count`` against the run byte budget.
+
+        Used for bodies returned whole by transports that do not stream through
+        a :class:`StreamByteBudget`. Because those bytes were already received,
+        an over-budget charge debits the run up to its cap and then fails closed.
+        """
         if byte_count < 0:
             raise ValueError("byte_count must be >= 0")
         effective_max_bytes = (
@@ -1486,22 +1764,54 @@ class EgressBudgetTracker:
             if max_bytes_per_run is not None
             else self._max_bytes_per_run
         )
-        with self._lock:
-            if self._total_bytes + byte_count > effective_max_bytes:
+        with self._cond:
+            self._assert_active_locked()
+            in_flight = self._total_bytes + self._reserved_bytes
+            if in_flight + byte_count > effective_max_bytes:
+                self._total_bytes += max(0, effective_max_bytes - in_flight)
+                self._cond.notify_all()
                 raise EgressBudgetExceeded(
-                    f"run byte budget exhausted ({self._total_bytes + byte_count} > "
-                    f"{effective_max_bytes})"
+                    f"run byte budget exhausted ({in_flight + byte_count} > {effective_max_bytes})"
                 )
             self._total_bytes += byte_count
+            self._cond.notify_all()
 
     def record_connect_attempt(self) -> None:
         """Increment explicit connection attempt accounting."""
         with self._lock:
+            self._assert_active_locked()
             self._total_connect_attempts += 1
 
 
 _RUN_BUDGET_REGISTRY_LOCK = threading.Lock()
 _RUN_BUDGET_REGISTRY: dict[str, EgressBudgetTracker] = {}
+_TRACKER_LIVE_CLIENTS: weakref.WeakKeyDictionary[
+    EgressBudgetTracker, weakref.WeakSet[SafeEgressClient]
+] = weakref.WeakKeyDictionary()
+
+
+def _attach_client_locked(tracker: EgressBudgetTracker, client: SafeEgressClient) -> None:
+    if not tracker.is_active:
+        raise EgressPolicyViolation(
+            f"cannot bind invalidated EgressBudgetTracker for run_id {tracker.run_id!r}"
+        )
+    clients = _TRACKER_LIVE_CLIENTS.get(tracker)
+    if clients is None:
+        new_clients: weakref.WeakSet[SafeEgressClient] = weakref.WeakSet()
+        _TRACKER_LIVE_CLIENTS[tracker] = new_clients
+        clients = new_clients
+    clients.add(client)
+
+
+def _detach_client_locked(tracker: EgressBudgetTracker, client: SafeEgressClient) -> None:
+    clients = _TRACKER_LIVE_CLIENTS.get(tracker)
+    if clients is not None:
+        clients.discard(client)
+
+
+def _tracker_live_client_count_locked(tracker: EgressBudgetTracker) -> int:
+    clients = _TRACKER_LIVE_CLIENTS.get(tracker)
+    return len(clients) if clients is not None else 0
 
 
 def get_run_budget_tracker(
@@ -1527,13 +1837,52 @@ def get_run_budget_tracker(
         return tracker
 
 
-def reset_run_budget_tracker(run_id: str | None = None) -> None:
-    """Clear a single run's bound budget tracker (or all trackers when ``run_id`` is None)."""
+def _reset_targets_locked(run_id: str | None) -> list[tuple[str, EgressBudgetTracker]]:
+    if run_id is None:
+        return list(_RUN_BUDGET_REGISTRY.items())
+    tracker = _RUN_BUDGET_REGISTRY.get(run_id)
+    return [] if tracker is None else [(run_id, tracker)]
+
+
+def reset_run_budget_tracker(run_id: str | None = None, *, force: bool = False) -> None:
+    """Clear a single run's bound budget tracker (or all trackers when ``run_id`` is None).
+
+    A ``run_id`` can never have two active trackers at once:
+
+    - By default this fails closed with :class:`EgressPolicyViolation` while any
+      live, unclosed :class:`SafeEgressClient` is still attached to a targeted
+      tracker, leaving the registry untouched.
+    - Every removed tracker is permanently invalidated, so a stale handle can
+      neither spend budget nor be re-bound alongside a fresh tracker.
+    - ``force=True`` skips the live-client refusal and invalidates anyway; any
+      still-attached client then fails closed on its next budget operation.
+    """
+    if not force:
+        with _RUN_BUDGET_REGISTRY_LOCK:
+            needs_gc = any(
+                _tracker_live_client_count_locked(tracker) > 0
+                for _, tracker in _reset_targets_locked(run_id)
+            )
+        if needs_gc:
+            # Released-but-uncollected clients (reference cycles) must not block a reset.
+            gc.collect()
+
     with _RUN_BUDGET_REGISTRY_LOCK:
-        if run_id is None:
-            _RUN_BUDGET_REGISTRY.clear()
-        else:
-            _RUN_BUDGET_REGISTRY.pop(run_id, None)
+        targets = _reset_targets_locked(run_id)
+        if not force:
+            for target_run_id, tracker in targets:
+                live_count = _tracker_live_client_count_locked(tracker)
+                if live_count > 0:
+                    raise EgressPolicyViolation(
+                        f"cannot reset EgressBudgetTracker for run_id {target_run_id!r} while "
+                        f"{live_count} live SafeEgressClient instance(s) remain attached; "
+                        f"close or release all clients first"
+                    )
+        for target_run_id, tracker in targets:
+            # Invalidate before unbinding, under the registry lock, so no client can bind a
+            # fresh tracker for this run while the old one is still able to spend budget.
+            tracker.invalidate()
+            _RUN_BUDGET_REGISTRY.pop(target_run_id, None)
 
 
 def _bind_run_budget_tracker(
@@ -1541,10 +1890,15 @@ def _bind_run_budget_tracker(
     run_id: str,
     policy: EgressPolicy,
     explicit_tracker: EgressBudgetTracker | None,
+    client: SafeEgressClient,
 ) -> EgressBudgetTracker:
     with _RUN_BUDGET_REGISTRY_LOCK:
         existing = _RUN_BUDGET_REGISTRY.get(run_id)
         if explicit_tracker is not None:
+            if not explicit_tracker.is_active:
+                raise EgressPolicyViolation(
+                    f"cannot bind invalidated EgressBudgetTracker for run_id {run_id!r}"
+                )
             if explicit_tracker.run_id != run_id:
                 raise ValueError(
                     f"budget_tracker run_id {explicit_tracker.run_id!r} does not match "
@@ -1555,9 +1909,11 @@ def _bind_run_budget_tracker(
                     f"run_id {run_id!r} already has a bound EgressBudgetTracker; "
                     f"cannot bypass run-wide budgets with a separate tracker"
                 )
+            _attach_client_locked(explicit_tracker, client)
             _RUN_BUDGET_REGISTRY[run_id] = explicit_tracker
             return explicit_tracker
         if existing is not None:
+            _attach_client_locked(existing, client)
             return existing
         tracker = EgressBudgetTracker(
             run_id=run_id,
@@ -1565,6 +1921,7 @@ def _bind_run_budget_tracker(
             max_requests_per_domain=policy.max_requests_per_domain,
             max_bytes_per_run=policy.max_bytes_per_run,
         )
+        _attach_client_locked(tracker, client)
         _RUN_BUDGET_REGISTRY[run_id] = tracker
         return tracker
 
@@ -1656,15 +2013,30 @@ class SafeEgressClient:
     ) -> None:
         self._policy = policy or EgressPolicy()
         self._receipt_log = receipt_log
-        self._budget = _bind_run_budget_tracker(
-            run_id=receipt_log.run_id,
-            policy=self._policy,
-            explicit_tracker=budget_tracker,
-        )
         self._resolver = resolver or default_dns_resolver
         self._monotonic = monotonic or time.monotonic
         self._transport = transport or PinnedHttpTransport(monotonic=self._monotonic)
         self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
+        self._closed = False
+        self._budget = _bind_run_budget_tracker(
+            run_id=receipt_log.run_id,
+            policy=self._policy,
+            explicit_tracker=budget_tracker,
+            client=self,
+        )
+
+    def close(self) -> None:
+        """Detach this client from its run-bound budget tracker and prevent further fetches."""
+        if not self._closed:
+            self._closed = True
+            with _RUN_BUDGET_REGISTRY_LOCK:
+                _detach_client_locked(self._budget, self)
+
+    def __enter__(self) -> SafeEgressClient:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
 
     @property
     def policy(self) -> EgressPolicy:
@@ -1714,10 +2086,11 @@ class SafeEgressClient:
         done = threading.Event()
         result_box: list[Sequence[str]] = []
         error_box: list[BaseException] = []
+        resolver = self._resolver
 
         def _worker() -> None:
             try:
-                result_box.append(self._resolver(hostname, port))
+                result_box.append(resolver(hostname, port))
             except BaseException as exc:
                 error_box.append(exc)
             finally:
@@ -1783,7 +2156,7 @@ class SafeEgressClient:
         headers: Mapping[str, str],
         deadline: float,
         max_response_bytes: int,
-    ) -> tuple[TransportResponse, str, tuple[str, ...]]:
+    ) -> tuple[TransportResponse, str, tuple[str, ...], StreamByteBudget]:
         attempted: list[str] = []
         last_connect_error: EgressConnectError | None = None
 
@@ -1792,6 +2165,13 @@ class SafeEgressClient:
                 raise EgressTransportError("total request deadline exceeded before connect attempt")
             self._budget.record_connect_attempt()
             attempted.append(candidate_ip)
+            byte_budget = StreamByteBudget(
+                tracker=self._budget,
+                max_bytes_per_run=self._policy.max_bytes_per_run,
+                max_response_bytes=max_response_bytes,
+                deadline_monotonic=deadline,
+                monotonic=self._monotonic,
+            )
             req = TransportRequest(
                 method=method,
                 scheme=target.scheme,
@@ -1807,10 +2187,11 @@ class SafeEgressClient:
                 deadline_monotonic=deadline,
                 max_response_bytes=max_response_bytes,
                 chunk_size_bytes=self._policy.chunk_size_bytes,
+                byte_budget=byte_budget,
             )
             try:
                 response = self._transport(req)
-                return response, candidate_ip, tuple(attempted)
+                return response, candidate_ip, tuple(attempted), byte_budget
             except EgressConnectError as exc:
                 last_connect_error = exc
                 continue
@@ -1831,6 +2212,8 @@ class SafeEgressClient:
         method: Literal["GET", "HEAD"] = "GET",
     ) -> FetchResult:
         """Perform an SSRF-safe outbound HTTP/HTTPS fetch and record a ProxyReceipt."""
+        if self._closed:
+            raise EgressPolicyViolation("SafeEgressClient is closed")
         if not agent_id.strip():
             raise ValueError("agent_id must be non-empty")
         if method not in ("GET", "HEAD"):
@@ -1852,40 +2235,30 @@ class SafeEgressClient:
 
             # Enforce run request/byte and exact-hostname budget BEFORE DNS resolution.
             self._consume_budget(current_target.hostname)
-            remaining_run_bytes = self._budget.remaining_bytes(
-                max_bytes_per_run=self._policy.max_bytes_per_run
-            )
-            if remaining_run_bytes <= 0:
-                raise EgressBudgetExceeded("run byte budget exhausted")
             resolved_ips = self._resolve_and_validate_ips(current_target, deadline=deadline)
 
-            effective_max_bytes = min(self._policy.max_response_bytes, remaining_run_bytes)
-            try:
-                response, pinned_ip, hop_attempted = self._dispatch_with_ip_fallback(
-                    method=method,
-                    target=current_target,
-                    resolved_ips=resolved_ips,
-                    headers=current_headers,
-                    deadline=deadline,
-                    max_response_bytes=effective_max_bytes,
-                )
-            except EgressResponseTooLarge as exc:
-                if remaining_run_bytes < self._policy.max_response_bytes:
-                    raise EgressBudgetExceeded(
-                        f"run byte budget exhausted (remaining={remaining_run_bytes})"
-                    ) from exc
-                raise
+            response, pinned_ip, hop_attempted, byte_budget = self._dispatch_with_ip_fallback(
+                method=method,
+                target=current_target,
+                resolved_ips=resolved_ips,
+                headers=current_headers,
+                deadline=deadline,
+                max_response_bytes=self._policy.max_response_bytes,
+            )
             all_attempted_ips.extend(hop_attempted)
+
+            unaccounted_bytes = max(0, len(response.body) - byte_budget.charged_bytes)
+            if unaccounted_bytes > 0:
+                self._budget.consume_bytes(
+                    unaccounted_bytes,
+                    max_bytes_per_run=self._policy.max_bytes_per_run,
+                )
 
             if len(response.body) > self._policy.max_response_bytes:
                 raise EgressResponseTooLarge(
                     f"response body {len(response.body)} bytes exceeds limit "
                     f"{self._policy.max_response_bytes}"
                 )
-            self._budget.consume_bytes(
-                len(response.body),
-                max_bytes_per_run=self._policy.max_bytes_per_run,
-            )
 
             if response.status_code in REDIRECT_STATUS_CODES and self._policy.follow_redirects:
                 if hops >= self._policy.max_redirects:

@@ -3,10 +3,11 @@
 Headless Chromium microVMs emit periodic low-resolution viewport thumbnails as
 ``arena.signal`` events. This module enforces fail-closed validation on MIME
 types, encoded base64 length, static image container structure and intrinsic
-coded dimensions (PNG, JPEG, WebP including ``VP8X`` canvas-vs-coded frame
-agreement and animation rejection), byte size caps (<= 64 KiB), SHA-256
-integrity digests, safe public identifier projection (``pub:<kind>:<24-hex>``),
-and origin-only public URL projection (``scheme://host[:port]``, stripping all
+coded dimensions (PNG including APNG animation rejection, JPEG, and WebP
+including ``VP8X`` canvas-vs-coded frame agreement and animation rejection),
+byte size caps (<= 64 KiB), SHA-256 integrity digests, trusted projection
+provenance, safe public identifier projection (``pub:<kind>:<24-hex>``), and
+origin-only public URL projection (``scheme://host[:port]``, stripping all
 path segments, queries, fragments, and rejecting userinfo).
 
 Note on downstream decoding: validating container headers and intrinsic coded
@@ -34,10 +35,23 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
+    SerializerFunctionWrapHandler,
     field_serializer,
     field_validator,
+    model_serializer,
     model_validator,
 )
+
+from swarmlab.adapters.osint._provenance import (
+    ProvenanceError,
+    ProvenanceSeal,
+    issue_provenance_seal,
+    trusted_projection_context,
+    validate_sha256_hex,
+    verify_provenance_seal,
+)
+from swarmlab.adapters.osint.egress_proxy import ProxyReceiptLog, ReceiptLogTamperedError
 
 __all__ = [
     "ALLOWED_THUMBNAIL_MIME_TYPES",
@@ -74,6 +88,7 @@ PUBLIC_ID_DOMAIN = "swarmlab:osint-public-id:v1"
 REDACTED_VALUE = "REDACTED"
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_PNG_ANIMATION_CHUNKS: frozenset[bytes] = frozenset({b"acTL", b"fcTL", b"fdAT"})
 _JPEG_MAGIC = b"\xff\xd8\xff"
 _B64_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
 _SAFE_OPAQUE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
@@ -430,6 +445,11 @@ def _parse_png_dimensions(payload: bytes) -> tuple[int, int]:
             height = parsed_h
         elif chunk_type == b"IHDR":
             raise ViewportValidationError("duplicate PNG IHDR chunk")
+        elif chunk_type in _PNG_ANIMATION_CHUNKS:
+            raise ViewportValidationError(
+                f"animated PNG (APNG) chunk {chunk_type.decode('ascii')!r} is not supported; "
+                f"static single-frame thumbnails only"
+            )
         elif chunk_type == b"IDAT":
             has_idat = True
         elif chunk_type == b"IEND":
@@ -754,6 +774,9 @@ class ViewportThumbnailEvent(BaseModel):
     Public serialization invariants (enforced on BOTH direct construction and
     serialization via ``model_dump`` / ``model_dump_json`` /
     ``to_arena_signal_payload``):
+    - Must be constructed via the trusted projection boundary
+      (:meth:`from_payload`); direct construction or bypassed serialization
+      with untrusted/forged identifiers fails closed.
     - ``run_id``, ``agent_id``, and ``vm_id`` must be projected closed public
       identifiers (``pub:<kind>:<24-hex>``).
     - ``page_url`` must be origin-only (``scheme://host[:port]``) with zero
@@ -775,6 +798,32 @@ class ViewportThumbnailEvent(BaseModel):
     payload_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     payload_b64: str = Field(min_length=1, max_length=MAX_THUMBNAIL_B64_LENGTH)
     receipt_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    _provenance_seal: ProvenanceSeal | None = PrivateAttr(default=None)
+
+    def _provenance_fields(self) -> tuple[object, ...]:
+        return (
+            self.run_id,
+            self.agent_id,
+            self.vm_id,
+            self.ts_ms,
+            self.page_url,
+            self.page_url_sha256,
+            self.mime_type,
+            self.width,
+            self.height,
+            self.byte_length,
+            self.payload_sha256,
+            self.payload_b64,
+            self.receipt_id,
+        )
+
+    def verify_provenance(self) -> str:
+        """Verify that this event was produced by the trusted projection boundary."""
+        return verify_provenance_seal(
+            self._provenance_seal,
+            "ViewportThumbnailEvent",
+            self._provenance_fields(),
+        )
 
     @field_validator("run_id", mode="before")
     @classmethod
@@ -829,6 +878,22 @@ class ViewportThumbnailEvent(BaseModel):
             reject_non_origin=True,
         )
 
+    @field_serializer("page_url_sha256")
+    def _serialize_page_url_sha256(self, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_sha256_hex(value, field_name="page_url_sha256")
+
+    @field_serializer("payload_sha256")
+    def _serialize_payload_sha256(self, value: str) -> str:
+        return validate_sha256_hex(value, field_name="payload_sha256")
+
+    @field_serializer("receipt_id")
+    def _serialize_receipt_id(self, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_sha256_hex(value, field_name="receipt_id")
+
     @field_validator("payload_b64", mode="before")
     @classmethod
     def _bound_base64_before_decode(cls, value: object) -> str:
@@ -866,7 +931,20 @@ class ViewportThumbnailEvent(BaseModel):
                 f"declared dimensions ({self.width}x{self.height}) do not match "
                 f"intrinsic image dimensions ({validated.width}x{validated.height})"
             )
+        self._provenance_seal = issue_provenance_seal(
+            "ViewportThumbnailEvent",
+            self._provenance_fields(),
+        )
         return self
+
+    @model_serializer(mode="wrap")
+    def _serialize_with_provenance(
+        self,
+        handler: SerializerFunctionWrapHandler,
+    ) -> object:
+        serialized = handler(self)
+        self.verify_provenance()
+        return serialized
 
     @classmethod
     def from_payload(
@@ -882,6 +960,7 @@ class ViewportThumbnailEvent(BaseModel):
         width: int,
         height: int,
         receipt_id: str | None = None,
+        receipt_log: ProxyReceiptLog | None = None,
         max_bytes: int = DEFAULT_MAX_THUMBNAIL_BYTES,
         max_width: int = DEFAULT_MAX_THUMBNAIL_WIDTH,
         max_height: int = DEFAULT_MAX_THUMBNAIL_HEIGHT,
@@ -912,6 +991,35 @@ class ViewportThumbnailEvent(BaseModel):
                 f"thumbnail height {checked_h} outside allowed range 1..{checked_max_h}"
             )
 
+        # A receipt reference is only exported when it resolves, inside a hash-chain-verified
+        # ProxyReceiptLog, to a receipt recorded for this same run and agent.
+        verified_receipt_id: str | None = None
+        if receipt_id is not None:
+            try:
+                checked_receipt_id = validate_sha256_hex(receipt_id, field_name="receipt_id")
+            except ProvenanceError as exc:
+                raise ViewportValidationError(str(exc)) from exc
+            if not isinstance(receipt_log, ProxyReceiptLog):
+                raise ViewportValidationError(
+                    "receipt_id requires a verified ProxyReceiptLog; "
+                    "arbitrary caller-supplied receipt IDs are forbidden"
+                )
+            try:
+                entry = receipt_log.get_verified_entry(checked_receipt_id)
+            except ReceiptLogTamperedError as exc:
+                raise ViewportValidationError(
+                    "receipt_log hash-chain verification failed while binding viewport receipt"
+                ) from exc
+            if entry is None:
+                raise ViewportValidationError(
+                    "receipt_id was not found in verified ProxyReceiptLog"
+                )
+            if entry.receipt.run_id != run_id or entry.receipt.agent_id != agent_id:
+                raise ViewportValidationError(
+                    "verified receipt run_id/agent_id does not match viewport event"
+                )
+            verified_receipt_id = entry.receipt.receipt_id
+
         validated = validate_thumbnail_payload(
             payload,
             mime_type=mime_type,
@@ -933,21 +1041,22 @@ class ViewportThumbnailEvent(BaseModel):
         )
         url_hash = compute_url_sha256(page_url)
         encoded = base64.b64encode(payload).decode("ascii")
-        return cls(
-            run_id=project_public_id("run", run_id),
-            agent_id=project_public_id("agent", agent_id),
-            vm_id=project_public_id("vm", vm_id),
-            ts_ms=checked_ts,
-            page_url=clean_url,
-            page_url_sha256=url_hash,
-            mime_type=validated.mime_type,
-            width=checked_w,
-            height=checked_h,
-            byte_length=validated.byte_length,
-            payload_sha256=validated.payload_sha256,
-            payload_b64=encoded,
-            receipt_id=receipt_id,
-        )
+        with trusted_projection_context():
+            return cls(
+                run_id=project_public_id("run", run_id),
+                agent_id=project_public_id("agent", agent_id),
+                vm_id=project_public_id("vm", vm_id),
+                ts_ms=checked_ts,
+                page_url=clean_url,
+                page_url_sha256=url_hash,
+                mime_type=validated.mime_type,
+                width=checked_w,
+                height=checked_h,
+                byte_length=validated.byte_length,
+                payload_sha256=validated.payload_sha256,
+                payload_b64=encoded,
+                receipt_id=verified_receipt_id,
+            )
 
     def to_arena_signal_payload(self) -> dict[str, object]:
         """Render this thumbnail as a canonical ``arena.signal`` event payload."""

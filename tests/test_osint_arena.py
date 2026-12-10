@@ -43,10 +43,13 @@ from swarmlab.adapters.osint import (
     EvidenceGraphExport,
     EvidenceGraphNode,
     EvidenceGraphOracle,
+    FetchResult,
     PinnedHttpTransport,
+    ProvenanceError,
     ProxyReceiptLog,
     ReceiptLogTamperedError,
     SafeEgressClient,
+    StreamByteBudget,
     TlsTrustConfig,
     TransportRequest,
     TransportResponse,
@@ -67,10 +70,15 @@ from swarmlab.adapters.osint import (
 
 @pytest.fixture(autouse=True)
 def _isolate_run_budget_registry() -> object:
-    """Keep run-scoped budget trackers isolated between independent tests."""
-    reset_run_budget_tracker()
+    """Keep run-scoped budget trackers isolated between independent tests.
+
+    Uses ``force=True`` so a failing test that leaks a live client (for example via its
+    traceback) cannot cascade a reset refusal into every later test. Forced resets still
+    invalidate the old tracker, so isolation never creates two active trackers for a run.
+    """
+    reset_run_budget_tracker(force=True)
     yield
-    reset_run_budget_tracker()
+    reset_run_budget_tracker(force=True)
 
 
 def _make_png(width: int, height: int) -> bytes:
@@ -890,6 +898,448 @@ class TestSafeEgressClientAndReceipts:
                 budget_tracker=EgressBudgetTracker("run-other"),
             )
 
+    def test_concurrent_streaming_reads_enforce_hard_run_byte_cap_offline(self) -> None:
+        """Concurrent streams on the same run_id must never exceed max_bytes_per_run."""
+        run_id = "run-concurrent-byte-cap"
+        cap = 256
+        chunk_size = 64
+        log = ProxyReceiptLog(run_id)
+        policy = EgressPolicy(
+            max_requests_per_run=10,
+            max_requests_per_domain=10,
+            max_bytes_per_run=cap,
+            max_response_bytes=cap,
+            chunk_size_bytes=chunk_size,
+            total_timeout_seconds=5.0,
+        )
+
+        tracker_ref = get_run_budget_tracker(run_id, policy=policy)
+        start_barrier = threading.Barrier(3)
+        first_read_barrier = threading.Barrier(3)
+        max_observed_committed_plus_reserved = 0
+        max_observed_reserved = 0
+        observe_lock = threading.Lock()
+
+        class _SynchronizedMemoryStream:
+            def __init__(self, data: bytes) -> None:
+                self._data = data
+                self._offset = 0
+                self._chunks_served = 0
+
+            def read(self, size: int = -1, /) -> bytes:
+                nonlocal max_observed_committed_plus_reserved, max_observed_reserved
+                if self._chunks_served == 0:
+                    # All three streams sit inside their first read holding a live reservation.
+                    first_read_barrier.wait(timeout=3.0)
+                with observe_lock:
+                    reserved = tracker_ref.reserved_bytes
+                    in_flight = tracker_ref.total_bytes + reserved
+                    max_observed_reserved = max(max_observed_reserved, reserved)
+                    max_observed_committed_plus_reserved = max(
+                        max_observed_committed_plus_reserved, in_flight
+                    )
+                if self._offset >= len(self._data):
+                    return b""
+                n = (
+                    len(self._data) - self._offset
+                    if size < 0
+                    else min(size, len(self._data) - self._offset)
+                )
+                chunk = self._data[self._offset : self._offset + n]
+                self._offset += n
+                self._chunks_served += 1
+                return chunk
+
+        def streaming_transport(req: TransportRequest) -> TransportResponse:
+            assert req.byte_budget is not None
+            start_barrier.wait(timeout=3.0)
+            stream = _SynchronizedMemoryStream(b"B" * 160)
+            body = req.byte_budget.read_stream(stream, chunk_size_bytes=req.chunk_size_bytes)
+            return TransportResponse(200, (("Content-Type", "text/plain"),), body)
+
+        clients = [
+            SafeEgressClient(
+                policy=policy,
+                receipt_log=log,
+                resolver=_public_resolver,
+                transport=streaming_transport,
+                clock_ms=lambda: 1_700_000_002_300,
+            )
+            for _ in range(3)
+        ]
+
+        results: list[FetchResult] = []
+        errors: list[BaseException] = []
+        out_lock = threading.Lock()
+
+        def _worker(idx: int) -> None:
+            try:
+                res = clients[idx].fetch(
+                    f"https://worker-{idx}.example.com/data", agent_id=f"a-{idx}"
+                )
+                with out_lock:
+                    results.append(res)
+            except BaseException as exc:
+                with out_lock:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+            assert not t.is_alive()
+
+        # Three 160-byte bodies (480 bytes) raced a 256-byte run cap. The three first reads
+        # provably overlapped (3 x 64 reserved at once), yet committed + reserved never
+        # exceeded the cap, and every stream that could not finish failed closed.
+        assert max_observed_reserved >= 3 * chunk_size
+        assert max_observed_committed_plus_reserved <= cap
+        assert tracker_ref.total_bytes == cap
+        assert tracker_ref.reserved_bytes == 0
+        # Each stream holds 64 bytes after the overlapping first read (192 committed), so the
+        # 64 bytes left cannot complete any 160-byte body: all three are cut off at the cap.
+        assert results == []
+        assert len(errors) == 3
+        assert all(isinstance(err, EgressBudgetExceeded) for err in errors)
+        assert len(log) == 0
+        for c in clients:
+            c.close()
+
+        # Also verify concurrent within-budget reads wait and reconcile cleanly even when
+        # chunk_size_bytes > max_bytes_per_run.
+        ok_run = "run-concurrent-within-cap"
+        ok_log = ProxyReceiptLog(ok_run)
+        ok_policy = EgressPolicy(
+            max_requests_per_run=10,
+            max_requests_per_domain=10,
+            max_bytes_per_run=100,
+            max_response_bytes=100,
+            chunk_size_bytes=256,
+            total_timeout_seconds=5.0,
+        )
+        ok_gate = threading.Barrier(2)
+
+        class _SimpleStream:
+            def __init__(self, data: bytes) -> None:
+                self._data = data
+                self._offset = 0
+
+            def read(self, size: int = -1, /) -> bytes:
+                if self._offset >= len(self._data):
+                    return b""
+                n = (
+                    len(self._data) - self._offset
+                    if size < 0
+                    else min(size, len(self._data) - self._offset)
+                )
+                out = self._data[self._offset : self._offset + n]
+                self._offset += n
+                return out
+
+        def ok_transport(req: TransportRequest) -> TransportResponse:
+            assert req.byte_budget is not None
+            ok_gate.wait(timeout=3.0)
+            body = req.byte_budget.read_stream(
+                _SimpleStream(b"Z" * 40),
+                chunk_size_bytes=req.chunk_size_bytes,
+            )
+            return TransportResponse(200, (("Content-Type", "text/plain"),), body)
+
+        ok_client_1 = SafeEgressClient(
+            policy=ok_policy,
+            receipt_log=ok_log,
+            resolver=_public_resolver,
+            transport=ok_transport,
+            clock_ms=lambda: 1_700_000_002_350,
+        )
+        ok_client_2 = SafeEgressClient(
+            policy=ok_policy,
+            receipt_log=ok_log,
+            resolver=_public_resolver,
+            transport=ok_transport,
+            clock_ms=lambda: 1_700_000_002_350,
+        )
+        ok_results: list[FetchResult] = []
+        ok_errors: list[BaseException] = []
+
+        def _ok_worker(cli: SafeEgressClient, idx: int) -> None:
+            try:
+                res = cli.fetch(f"https://ok-{idx}.example.com/item", agent_id=f"ok-{idx}")
+                with out_lock:
+                    ok_results.append(res)
+            except BaseException as exc:
+                with out_lock:
+                    ok_errors.append(exc)
+
+        t1 = threading.Thread(target=_ok_worker, args=(ok_client_1, 1))
+        t2 = threading.Thread(target=_ok_worker, args=(ok_client_2, 2))
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        assert not ok_errors
+        assert len(ok_results) == 2
+        assert ok_client_1.total_bytes == 80
+        assert ok_client_1.budget_tracker.reserved_bytes == 0
+        ok_client_1.close()
+        ok_client_2.close()
+
+    def test_stream_byte_budget_never_reads_past_exhausted_run_budget(self) -> None:
+        """No body byte may be read once the run budget cannot cover it."""
+
+        class _CountingStream:
+            def __init__(self, data: bytes) -> None:
+                self._data = data
+                self._offset = 0
+                self.bytes_served = 0
+                self.read_calls = 0
+
+            def read(self, size: int = -1, /) -> bytes:
+                self.read_calls += 1
+                end = len(self._data) if size < 0 else min(len(self._data), self._offset + size)
+                out = self._data[self._offset : end]
+                self._offset = end
+                self.bytes_served += len(out)
+                return out
+
+        def _budget(tracker: EgressBudgetTracker) -> StreamByteBudget:
+            return StreamByteBudget(
+                tracker=tracker,
+                max_bytes_per_run=100,
+                max_response_bytes=1_000,
+                deadline_monotonic=time.monotonic() + 5.0,
+            )
+
+        # A body that exactly fills the run budget succeeds when Content-Length proves it is
+        # complete, without any read beyond the declared length.
+        exact_tracker = EgressBudgetTracker("run-exact-fit-declared", max_bytes_per_run=100)
+        exact_stream = _CountingStream(b"x" * 100)
+        body = _budget(exact_tracker).read_stream(
+            exact_stream, chunk_size_bytes=64, declared_content_length=100
+        )
+        assert len(body) == 100
+        assert exact_tracker.total_bytes == 100
+        assert exact_tracker.reserved_bytes == 0
+        assert exact_stream.bytes_served == 100
+
+        # Without a declared length, EOF cannot be confirmed without reading past the cap, so
+        # the stream fails closed instead of pulling an unbudgeted byte off the wire.
+        blind_tracker = EgressBudgetTracker("run-exact-fit-undeclared", max_bytes_per_run=100)
+        blind_stream = _CountingStream(b"y" * 150)
+        with pytest.raises(EgressBudgetExceeded, match="run byte budget exhausted"):
+            _budget(blind_tracker).read_stream(blind_stream, chunk_size_bytes=64)
+        assert blind_stream.bytes_served == 100
+        assert blind_tracker.total_bytes == 100
+        assert blind_tracker.reserved_bytes == 0
+
+        # A declared length larger than the remaining run budget is refused before any read.
+        declared_tracker = EgressBudgetTracker("run-declared-over-budget", max_bytes_per_run=100)
+        declared_stream = _CountingStream(b"z" * 150)
+        with pytest.raises(EgressBudgetExceeded, match="declared Content-Length"):
+            _budget(declared_tracker).read_stream(
+                declared_stream, chunk_size_bytes=64, declared_content_length=150
+            )
+        assert declared_stream.read_calls == 0
+        assert declared_tracker.total_bytes == 0
+
+    def test_mid_stream_failures_retain_debited_bytes_in_shared_tracker(self) -> None:
+        """IO errors, timeouts, and oversize aborts mid-stream must keep received bytes charged.
+
+        A read that raises is charged its whole reservation, because the bytes pulled off
+        the wire before the failure are unknowable. That is a fail-closed upper bound.
+        """
+        run_id = "run-partial-failure-debit"
+        log = ProxyReceiptLog(run_id)
+        policy = EgressPolicy(
+            max_requests_per_run=10,
+            max_requests_per_domain=10,
+            max_bytes_per_run=350,
+            max_response_bytes=100,
+            chunk_size_bytes=64,
+            total_timeout_seconds=5.0,
+        )
+
+        class _FailingChunkStream:
+            def __init__(self, chunks: tuple[bytes, ...], error: BaseException | None) -> None:
+                self._chunks = list(chunks)
+                self._error = error
+
+            def read(self, size: int = -1, /) -> bytes:
+                if self._chunks:
+                    nxt = self._chunks.pop(0)
+                    if size >= 0 and len(nxt) > size:
+                        self._chunks.insert(0, nxt[size:])
+                        return nxt[:size]
+                    return nxt
+                if self._error is not None:
+                    err = self._error
+                    self._error = None
+                    raise err
+                return b""
+
+        scenarios: list[_FailingChunkStream] = [
+            _FailingChunkStream((b"a" * 40, b"b" * 25), OSError("connection reset mid-body")),
+            _FailingChunkStream((b"c" * 30, b"d" * 20), TimeoutError("read timed out mid-body")),
+            _FailingChunkStream((b"e" * 64, b"f" * 64), None),
+            _FailingChunkStream((b"h" * 64, b"i" * 36), None),
+        ]
+
+        def failing_stream_transport(req: TransportRequest) -> TransportResponse:
+            assert req.byte_budget is not None
+            stream = scenarios.pop(0)
+            try:
+                body = req.byte_budget.read_stream(stream, chunk_size_bytes=req.chunk_size_bytes)
+            except (OSError, TimeoutError) as exc:
+                raise EgressTransportError(f"stream read failed: {exc}") from exc
+            return TransportResponse(200, (("Content-Type", "text/plain"),), body)
+
+        client = SafeEgressClient(
+            policy=policy,
+            receipt_log=log,
+            resolver=_public_resolver,
+            transport=failing_stream_transport,
+            clock_ms=lambda: 1_700_000_002_400,
+        )
+
+        # 1. IO error after 65 received bytes: the 65 stay debited, plus the failing read's
+        #    35-byte reservation (the room left under max_response_bytes=100).
+        with pytest.raises(EgressTransportError, match="connection reset"):
+            client.fetch("https://partial-io.example.com/1", agent_id="agent-1")
+        assert client.total_bytes == 100
+        assert client.total_bytes >= 65
+        assert client.budget_tracker.reserved_bytes == 0
+
+        # 2. Timeout after 50 received bytes: 50 stay debited, plus the failing 50-byte reservation.
+        with pytest.raises(EgressTransportError, match="read timed out"):
+            client.fetch("https://partial-timeout.example.com/2", agent_id="agent-1")
+        assert client.total_bytes == 200
+        assert client.budget_tracker.reserved_bytes == 0
+
+        # 3. Oversize abort: 100 bytes fill max_response_bytes, then one reserved probe byte
+        #    proves overflow. Exactly the 101 bytes read off the stream stay debited.
+        with pytest.raises(EgressResponseTooLarge):
+            client.fetch("https://partial-oversize.example.com/3", agent_id="agent-1")
+        assert client.total_bytes == 301
+        assert client.budget_tracker.reserved_bytes == 0
+
+        # 4. Only 49 bytes of run budget remain, so a 100-byte stream is cut off at the cap
+        #    with exactly those 49 received bytes debited and no byte read past the cap.
+        with pytest.raises(EgressBudgetExceeded, match="run byte budget"):
+            client.fetch("https://partial-final.example.com/4", agent_id="agent-1")
+        assert client.total_bytes == 350
+        assert client.budget_tracker.reserved_bytes == 0
+        assert len(log) == 0
+        assert scenarios == []
+        client.close()
+
+    def test_reset_run_budget_tracker_prevents_split_brain_with_live_clients(self) -> None:
+        """Resetting a run tracker must fail closed while live clients remain attached."""
+        run_id = "run-split-brain-guard"
+        log = ProxyReceiptLog(run_id)
+        policy = EgressPolicy(max_requests_per_run=2, max_bytes_per_run=50)
+        client_a = SafeEgressClient(
+            policy=policy,
+            receipt_log=log,
+            resolver=_public_resolver,
+            transport=lambda _req: TransportResponse(200, (), b"12345"),
+            clock_ms=lambda: 1_700_000_002_500,
+        )
+        old_tracker = client_a.budget_tracker
+        assert old_tracker.is_active is True
+        assert old_tracker.live_client_count == 1
+        client_a.fetch("https://a.example.com/1", agent_id="agent-a")
+        assert old_tracker.total_requests == 1
+        assert old_tracker.total_bytes == 5
+
+        # Attempted reset while client_a is live MUST fail closed (targeted and global)
+        with pytest.raises(EgressPolicyViolation, match="live SafeEgressClient"):
+            reset_run_budget_tracker(run_id)
+        with pytest.raises(EgressPolicyViolation, match="live SafeEgressClient"):
+            reset_run_budget_tracker()
+
+        # Registry remains bound to the same tracker; second client shares it cleanly
+        assert get_run_budget_tracker(run_id) is old_tracker
+        client_b = SafeEgressClient(
+            policy=EgressPolicy(max_requests_per_run=100, max_bytes_per_run=10_000),
+            receipt_log=log,
+            resolver=_public_resolver,
+            transport=lambda _req: TransportResponse(200, (), b"67890"),
+            clock_ms=lambda: 1_700_000_002_501,
+        )
+        assert client_b.budget_tracker is old_tracker
+        assert old_tracker.live_client_count == 2
+
+        # Closing only client_a is not enough while client_b is still attached
+        client_a.close()
+        with pytest.raises(EgressPolicyViolation, match="closed"):
+            client_a.fetch("https://a.example.com/2", agent_id="agent-a")
+        with pytest.raises(EgressPolicyViolation, match="live SafeEgressClient"):
+            reset_run_budget_tracker(run_id)
+
+        # Once all attached clients are closed, reset succeeds and invalidates the old tracker
+        client_b.close()
+        assert old_tracker.live_client_count == 0
+        reset_run_budget_tracker(run_id)
+        assert old_tracker.is_active is False
+
+        # Old detached tracker cannot be reused or re-bound alongside a fresh tracker
+        with pytest.raises(EgressPolicyViolation, match="invalidated"):
+            old_tracker.consume_request("a.example.com")
+        with pytest.raises(EgressPolicyViolation, match="invalidated"):
+            old_tracker.consume_bytes(1)
+        with pytest.raises(EgressPolicyViolation, match="invalidated"):
+            SafeEgressClient(
+                policy=policy,
+                receipt_log=log,
+                budget_tracker=old_tracker,
+            )
+
+        # New client for the same run_id binds cleanly to a brand-new active tracker
+        fresh_client = SafeEgressClient(
+            policy=policy,
+            receipt_log=log,
+            resolver=_public_resolver,
+            transport=lambda _req: TransportResponse(200, (), b"ok"),
+            clock_ms=lambda: 1_700_000_002_502,
+        )
+        assert fresh_client.budget_tracker is not old_tracker
+        assert fresh_client.budget_tracker.is_active is True
+        fresh_client.close()
+
+        # Releasing a client reference without explicit close() also permits reset after GC
+        gc_run_id = "run-split-brain-gc"
+        gc_log = ProxyReceiptLog(gc_run_id)
+        gc_client = SafeEgressClient(
+            policy=policy,
+            receipt_log=gc_log,
+            resolver=_public_resolver,
+            transport=lambda _req: TransportResponse(200, (), b"ok"),
+        )
+        gc_tracker = gc_client.budget_tracker
+        del gc_client
+        reset_run_budget_tracker(gc_run_id)
+        assert gc_tracker.is_active is False
+
+        # force=True resets under a still-live client, but the old tracker is invalidated,
+        # so the live client fails closed instead of spending against a second tracker.
+        forced_run_id = "run-split-brain-forced"
+        forced_log = ProxyReceiptLog(forced_run_id)
+        forced_client = SafeEgressClient(
+            policy=policy,
+            receipt_log=forced_log,
+            resolver=_public_resolver,
+            transport=lambda _req: TransportResponse(200, (), b"ok"),
+        )
+        forced_tracker = forced_client.budget_tracker
+        reset_run_budget_tracker(forced_run_id, force=True)
+        assert forced_tracker.is_active is False
+        with pytest.raises(EgressPolicyViolation, match="invalidated"):
+            forced_client.fetch("https://a.example.com/forced", agent_id="agent-a")
+        assert len(forced_log) == 0
+        assert get_run_budget_tracker(forced_run_id) is not forced_tracker
+        forced_client.close()
+
     def test_oversized_response_rejected(self) -> None:
         log = ProxyReceiptLog("run-oversize")
         policy = EgressPolicy(max_response_bytes=32)
@@ -1189,6 +1639,52 @@ class TestSafeEgressClientAndReceipts:
             )
             with pytest.raises(EgressResponseTooLarge):
                 transport(big_req)
+
+            # Run-bound path (what SafeEgressClient always uses): the real stdlib response
+            # stream is debited to the shared run tracker chunk-by-chunk as it is read.
+            stream_tracker = EgressBudgetTracker("run-pinned-stream-budget", max_bytes_per_run=200)
+
+            def _budgeted(request_target: str) -> TransportRequest:
+                return TransportRequest(
+                    method="GET",
+                    scheme="http",
+                    url=f"http://example.com:{port}{request_target}",
+                    hostname="example.com",
+                    resolved_ip="127.0.0.1",
+                    port=port,
+                    request_target=request_target,
+                    host_header=f"example.com:{port}",
+                    headers={"User-Agent": "test"},
+                    connect_timeout_seconds=2.0,
+                    read_timeout_seconds=2.0,
+                    deadline_monotonic=time.monotonic() + 10.0,
+                    max_response_bytes=128,
+                    chunk_size_bytes=64,
+                    byte_budget=StreamByteBudget(
+                        tracker=stream_tracker,
+                        max_bytes_per_run=200,
+                        max_response_bytes=128,
+                        deadline_monotonic=time.monotonic() + 10.0,
+                    ),
+                )
+
+            budgeted_ok = transport(_budgeted("/small"))
+            assert budgeted_ok.body == b"hello-stream"
+            assert stream_tracker.total_bytes == len(b"hello-stream")
+
+            # Oversized chunked body: aborted at the 128-byte response cap plus one probe byte,
+            # and those 129 received bytes stay debited after the abort.
+            with pytest.raises(EgressResponseTooLarge):
+                transport(_budgeted("/big"))
+            assert stream_tracker.total_bytes == len(b"hello-stream") + 129
+            assert stream_tracker.reserved_bytes == 0
+
+            # Only 59 bytes of run budget remain: the next oversized body is cut off at the run
+            # cap and the tracker lands exactly on, never past, max_bytes_per_run.
+            with pytest.raises(EgressBudgetExceeded, match="run byte budget"):
+                transport(_budgeted("/big"))
+            assert stream_tracker.total_bytes == 200
+            assert stream_tracker.reserved_bytes == 0
 
             expired_req = TransportRequest(
                 method="GET",
@@ -1685,6 +2181,56 @@ class TestCitationOracleAndEvidenceGraph:
         )
         assert v_intra.quote_verified is True
         assert v_intra.status == CitationStatus.VERIFIED_NOVEL
+
+        # Unicode minus (\u2212) and non-breaking hyphen (\u2011) token boundary enforcement
+        unicode_receipt = log.record(
+            agent_id="agent-1",
+            url="https://example.com/unicode-compound",
+            final_url="https://example.com/unicode-compound",
+            resolved_ip="93.184.216.34",
+            status_code=200,
+            ts_ms=6_100,
+            content_type="text/plain",
+            body="Policy flags: anti\u2011slop filter, offset \u2212100 units nominal.".encode(),
+        )
+        # Each partial IS a raw substring of the body; only the token boundary policy rejects it:
+        # cut before a non-breaking hyphen, cut after one, and a number stripped of its minus.
+        for idx, partial_unicode in enumerate(
+            (
+                "Policy flags: anti",
+                "slop filter, offset",
+                "100 units nominal",
+            )
+        ):
+            assert (
+                partial_unicode
+                in "Policy flags: anti\u2011slop filter, offset \u2212100 units nominal."
+            )
+            v_uni_partial = oracle.submit_claim(
+                EvidenceClaim(
+                    claim_id=f"c-unicode-partial-{idx}",
+                    topic_id="unicode-boundaries",
+                    agent_id="agent-1",
+                    statement=partial_unicode,
+                    citations=(CitationRef.from_receipt(unicode_receipt, partial_unicode),),
+                )
+            )
+            assert v_uni_partial.quote_verified is False
+            assert v_uni_partial.status == CitationStatus.UNVERIFIED_SNIPPET
+
+        full_unicode = "Policy flags: anti\u2011slop filter, offset \u2212100 units nominal."
+        v_uni_full = oracle.submit_claim(
+            EvidenceClaim(
+                claim_id="c-unicode-full",
+                topic_id="unicode-boundaries",
+                agent_id="agent-1",
+                statement=full_unicode,
+                citations=(CitationRef.from_receipt(unicode_receipt, full_unicode),),
+            )
+        )
+        assert v_uni_full.quote_verified is True
+        assert v_uni_full.claim_verified is True
+        assert v_uni_full.status == CitationStatus.VERIFIED_NOVEL
 
     def test_trivial_partial_token_cross_line_and_noncanonical_hash_rejected(self) -> None:
         log = ProxyReceiptLog("run-boundaries")
@@ -2409,6 +2955,357 @@ class TestCitationOracleAndEvidenceGraph:
         with pytest.raises(ValueError, match="origin-only"):
             bypassed_export.to_canonical_json()
 
+    def test_direct_public_citation_and_graph_exports_reject_forged_and_untrusted_ids(
+        self,
+    ) -> None:
+        """Direct construction, bypassed serialization, and tampering must fail closed."""
+        log, oracle = self._build_fixture()
+        receipt = log.record(
+            agent_id="agent-trusted",
+            url="https://example.com/public/report?key=secret",
+            final_url="https://example.com/public/report?key=secret",
+            resolved_ip="93.184.216.34",
+            status_code=200,
+            ts_ms=11_000,
+            content_type="text/plain",
+            body=b"Verified telemetry reading: reactor output 880 MW nominal.",
+        )
+        snippet = "Verified telemetry reading: reactor output 880 MW nominal."
+        trusted_verdict = oracle.submit_claim(
+            EvidenceClaim(
+                claim_id="claim-trusted-1",
+                topic_id="telemetry",
+                agent_id="agent-trusted",
+                cohort="cohort-trusted",
+                statement=snippet,
+                citations=(CitationRef.from_receipt(receipt, snippet),),
+                submitted_ts_ms=11_001,
+            )
+        )
+        trusted_export = oracle.export_evidence_graph()
+        assert trusted_verdict.verified is True
+        assert trusted_verdict.verify_provenance()
+        assert trusted_export.verify_provenance()
+        assert trusted_export.to_canonical_json()
+
+        forged_pub_claim = f"pub:claim:{'a' * 24}"
+        forged_pub_run = f"pub:run:{'b' * 24}"
+        forged_pub_topic = f"pub:topic:{'c' * 24}"
+        forged_pub_agent = f"pub:agent:{'d' * 24}"
+        forged_pub_cohort = f"pub:cohort:{'e' * 24}"
+        forged_wire_agent = f"agent_{'a' * 24}"
+        forged_wire_receipt = f"receipt_{'b' * 24}"
+        forged_sha256 = "a" * 64
+
+        # 1. Direct construction MUST fail closed on every public export model. Malformed
+        # receipt references are rejected on format; a fully format-valid forgery passes every
+        # field check and is rejected ONLY because it lacks trusted projection provenance.
+        for bad_receipts, expected_reason in (
+            ((forged_sha256,), "trusted projection boundary"),
+            ((forged_wire_receipt,), "64-hex"),
+            (("raw-secret-receipt-id",), "64-hex"),
+        ):
+            with pytest.raises(ValidationError, match=expected_reason):
+                CitationVerdict(
+                    claim_id=forged_pub_claim,
+                    run_id=forged_pub_run,
+                    topic_id=forged_pub_topic,
+                    agent_id=forged_pub_agent,
+                    cohort=forged_pub_cohort,
+                    accepted=True,
+                    quote_verified=True,
+                    claim_verified=True,
+                    verified=True,
+                    status=CitationStatus.VERIFIED_NOVEL,
+                    is_novel=True,
+                    credit_awarded=1.0,
+                    claim_fingerprint=forged_sha256,
+                    verified_receipt_ids=bad_receipts,
+                    reason="forged",
+                )
+
+        with pytest.raises(ValidationError, match="projected public identifier"):
+            CitationVerdict(
+                claim_id=forged_pub_claim,
+                run_id=forged_pub_run,
+                topic_id=forged_pub_topic,
+                agent_id=forged_wire_agent,
+                cohort=forged_pub_cohort,
+                accepted=True,
+                quote_verified=True,
+                claim_verified=True,
+                verified=True,
+                status=CitationStatus.VERIFIED_NOVEL,
+                is_novel=True,
+                credit_awarded=1.0,
+                claim_fingerprint=forged_sha256,
+                verified_receipt_ids=(forged_sha256,),
+                reason="forged",
+            )
+
+        for bad_receipts, bad_snippets, expected_reason in (
+            ((forged_sha256,), (forged_sha256,), "trusted projection boundary"),
+            ((forged_wire_receipt,), (forged_sha256,), "cited_receipt_ids"),
+            ((forged_sha256,), ("arbitrary-snippet-hash",), "snippet_sha256s"),
+            (("raw-secret-receipt",), (forged_sha256,), "cited_receipt_ids"),
+        ):
+            with pytest.raises(ValidationError, match=expected_reason):
+                EvidenceGraphNode(
+                    claim_id=forged_pub_claim,
+                    topic_id=forged_pub_topic,
+                    agent_id=forged_pub_agent,
+                    cohort=forged_pub_cohort,
+                    statement="forged statement",
+                    claim_fingerprint=forged_sha256,
+                    is_novel=True,
+                    credit_awarded=1.0,
+                    cited_receipt_ids=bad_receipts,
+                    cited_urls=("https://example.com",),
+                    cited_url_sha256s=(forged_sha256,),
+                    snippet_sha256s=bad_snippets,
+                    submitted_ts_ms=1,
+                )
+
+        with pytest.raises(ValidationError, match="trusted projection boundary"):
+            AgentCitationStats(
+                agent_id=forged_pub_agent,
+                cohort=forged_pub_cohort,
+                submitted_claims=1,
+                quote_verified_claims=1,
+                verified_claims=1,
+                novel_claims=1,
+                duplicate_claims=0,
+                rejected_claims=0,
+                hallucinated_claims=0,
+                total_credit=1.0,
+                verified_precision=1.0,
+                rejection_rate=0.0,
+                hallucination_rate=0.0,
+            )
+
+        with pytest.raises(ValidationError, match="trusted projection boundary"):
+            CohortCitationStats(
+                cohort=forged_pub_cohort,
+                agent_count=1,
+                submitted_claims=1,
+                quote_verified_claims=1,
+                verified_claims=1,
+                novel_claims=1,
+                duplicate_claims=0,
+                rejected_claims=0,
+                hallucinated_claims=0,
+                total_credit=1.0,
+                verified_precision=1.0,
+                rejection_rate=0.0,
+                hallucination_rate=0.0,
+            )
+
+        # Wire payloads are not a projection boundary either: re-validating the genuine export's
+        # own dict or JSON, values untouched, fails closed because no seal travels on the wire.
+        with pytest.raises(ValidationError, match="trusted projection boundary"):
+            EvidenceGraphExport.model_validate_json(trusted_export.model_dump_json())
+        with pytest.raises(ValidationError, match="trusted projection boundary"):
+            CitationVerdict.model_validate(trusted_verdict.model_dump())
+        with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+            CitationVerdict.model_validate(
+                {**trusted_verdict.model_dump(), "_provenance_seal": "forged-seal"}
+            )
+
+        # Even passing legitimately oracle-produced nodes/verdicts into direct EvidenceGraphExport()
+        # MUST fail closed because the root export was not produced by the trusted projection boundary.
+        with pytest.raises(ValidationError, match="trusted projection boundary"):
+            EvidenceGraphExport(
+                schema_version=1,
+                run_id=trusted_export.run_id,
+                receipt_log_head_sha256=trusted_export.receipt_log_head_sha256,
+                total_claims=trusted_export.total_claims,
+                verified_novel_claims=trusted_export.verified_novel_claims,
+                duplicate_claims=trusted_export.duplicate_claims,
+                rejected_claims=trusted_export.rejected_claims,
+                total_credit=trusted_export.total_credit,
+                nodes=trusted_export.nodes,
+                verdicts=trusted_export.verdicts,
+                agent_stats=trusted_export.agent_stats,
+                cohort_stats=trusted_export.cohort_stats,
+                graph_sha256=trusted_export.graph_sha256,
+            )
+
+        # 2. model_construct() with format-valid forged IDs or arbitrary receipt/snippet strings
+        # MUST fail closed at serialization boundaries (including nested graph exports).
+        forged_verdict = CitationVerdict.model_construct(
+            claim_id=forged_pub_claim,
+            run_id=forged_pub_run,
+            topic_id=forged_pub_topic,
+            agent_id=forged_pub_agent,
+            cohort=forged_pub_cohort,
+            accepted=True,
+            quote_verified=True,
+            claim_verified=True,
+            verified=True,
+            status=CitationStatus.VERIFIED_NOVEL,
+            is_novel=True,
+            credit_awarded=1.0,
+            claim_fingerprint=forged_sha256,
+            verified_receipt_ids=(forged_sha256,),
+            reason="forged",
+        )
+        with pytest.raises(ValueError, match="lacks trusted projection provenance"):
+            forged_verdict.model_dump()
+        with pytest.raises(ValueError, match="lacks trusted projection provenance"):
+            forged_verdict.model_dump_json()
+        with pytest.raises(ProvenanceError, match="lacks trusted projection provenance"):
+            forged_verdict.verify_provenance()
+
+        bad_receipt_verdict = CitationVerdict.model_construct(
+            claim_id=forged_pub_claim,
+            run_id=forged_pub_run,
+            topic_id=forged_pub_topic,
+            agent_id=forged_pub_agent,
+            cohort=forged_pub_cohort,
+            accepted=True,
+            quote_verified=True,
+            claim_verified=True,
+            verified=True,
+            status=CitationStatus.VERIFIED_NOVEL,
+            is_novel=True,
+            credit_awarded=1.0,
+            claim_fingerprint=forged_sha256,
+            verified_receipt_ids=(forged_wire_receipt,),
+            reason="forged",
+        )
+        with pytest.raises(ValueError, match="64-hex"):
+            bad_receipt_verdict.model_dump()
+
+        forged_node = EvidenceGraphNode.model_construct(
+            claim_id=forged_pub_claim,
+            topic_id=forged_pub_topic,
+            agent_id=forged_pub_agent,
+            cohort=forged_pub_cohort,
+            statement="forged",
+            claim_fingerprint=forged_sha256,
+            is_novel=True,
+            credit_awarded=1.0,
+            cited_receipt_ids=(forged_sha256,),
+            cited_urls=("https://example.com",),
+            cited_url_sha256s=(forged_sha256,),
+            snippet_sha256s=(forged_sha256,),
+            submitted_ts_ms=1,
+        )
+        with pytest.raises(ValueError, match="lacks trusted projection provenance"):
+            forged_node.model_dump()
+        with pytest.raises(ValueError, match="lacks trusted projection provenance"):
+            forged_node.model_dump_json()
+
+        bad_snippet_node = EvidenceGraphNode.model_construct(
+            claim_id=forged_pub_claim,
+            topic_id=forged_pub_topic,
+            agent_id=forged_pub_agent,
+            cohort=forged_pub_cohort,
+            statement="forged",
+            claim_fingerprint=forged_sha256,
+            is_novel=True,
+            credit_awarded=1.0,
+            cited_receipt_ids=(forged_sha256,),
+            cited_urls=("https://example.com",),
+            cited_url_sha256s=(forged_sha256,),
+            snippet_sha256s=("unrestricted-raw-secret",),
+            submitted_ts_ms=1,
+        )
+        with pytest.raises(ValueError, match="64-hex"):
+            bad_snippet_node.model_dump()
+
+        nested_forged_export = EvidenceGraphExport.model_construct(
+            schema_version=1,
+            run_id=forged_pub_run,
+            receipt_log_head_sha256=forged_sha256,
+            total_claims=1,
+            verified_novel_claims=1,
+            duplicate_claims=0,
+            rejected_claims=0,
+            total_credit=1.0,
+            nodes=(forged_node,),
+            verdicts=(forged_verdict,),
+            agent_stats={},
+            cohort_stats={},
+            graph_sha256=forged_sha256,
+        )
+        with pytest.raises(ValueError, match="lacks trusted projection provenance"):
+            nested_forged_export.model_dump()
+        with pytest.raises(ValueError, match="lacks trusted projection provenance"):
+            nested_forged_export.model_dump_json()
+        with pytest.raises(ValueError, match="lacks trusted projection provenance"):
+            nested_forged_export.to_canonical_json()
+
+        # 3. The trusted boundary exports receipt references and digests taken from the verified
+        # receipt and the attested snippet, and an untouched copy keeps its provenance.
+        trusted_node = trusted_export.nodes[0]
+        assert trusted_verdict.verified_receipt_ids == (receipt.receipt_id,)
+        assert trusted_node.cited_receipt_ids == (receipt.receipt_id,)
+        assert trusted_node.snippet_sha256s == (compute_snippet_sha256(snippet),)
+        assert trusted_export.model_copy().to_canonical_json() == trusted_export.to_canonical_json()
+
+        # 4. Post-projection tampering via model_copy(update=...) MUST fail closed on serialization
+        tampered_verdict = trusted_verdict.model_copy(
+            update={"verified_receipt_ids": (forged_sha256,)}
+        )
+        with pytest.raises(ValueError, match="changed after projection"):
+            tampered_verdict.model_dump()
+
+        for tampered_field in ("cited_receipt_ids", "snippet_sha256s"):
+            tampered_node = trusted_node.model_copy(update={tampered_field: (forged_sha256,)})
+            with pytest.raises(ValueError, match="changed after projection"):
+                tampered_node.model_dump()
+            # Nested: a genuinely sealed root export carrying one altered node fails closed.
+            tampered_export = trusted_export.model_copy(update={"nodes": (tampered_node,)})
+            for publish in (
+                tampered_export.model_dump,
+                tampered_export.model_dump_json,
+                tampered_export.to_canonical_json,
+            ):
+                with pytest.raises(ValueError, match="changed after projection"):
+                    publish()
+
+        # Nested: a genuinely sealed root export carrying an unsealed forged node or verdict
+        # fails closed on the nested item, not merely on the root.
+        for nested_update in ({"nodes": (forged_node,)}, {"verdicts": (forged_verdict,)}):
+            smuggled_export = trusted_export.model_copy(update=nested_update)
+            with pytest.raises(ValueError, match="lacks trusted projection provenance"):
+                smuggled_export.to_canonical_json()
+
+        # Nested: swapping in a node that IS genuinely sealed, but by a different oracle run,
+        # still fails closed, because the root seal binds the exact nested reports it projected.
+        other_log = ProxyReceiptLog("run-other-oracle")
+        other_receipt = other_log.record(
+            agent_id="agent-other",
+            url="https://example.org/other",
+            final_url="https://example.org/other",
+            resolved_ip="93.184.216.34",
+            status_code=200,
+            ts_ms=12_000,
+            content_type="text/plain",
+            body=b"Unrelated but genuine source text about harbor traffic.",
+        )
+        other_oracle = EvidenceGraphOracle(
+            run_id="run-other-oracle",
+            receipt_log=other_log,
+            claim_verifier=_trusted_context_claim_verifier,
+        )
+        other_snippet = "Unrelated but genuine source text about harbor traffic."
+        other_oracle.submit_claim(
+            EvidenceClaim(
+                claim_id="claim-other-1",
+                topic_id="harbor",
+                agent_id="agent-other",
+                statement=other_snippet,
+                citations=(CitationRef.from_receipt(other_receipt, other_snippet),),
+            )
+        )
+        foreign_node = other_oracle.export_evidence_graph().nodes[0]
+        assert foreign_node.verify_provenance()
+        swapped_export = trusted_export.model_copy(update={"nodes": (foreign_node,)})
+        with pytest.raises(ValueError, match="changed after projection"):
+            swapped_export.to_canonical_json()
+
 
 class TestViewportThumbnails:
     """Tests for bounded ViewportThumbnailEvent image structure, dimensions, and URL projection."""
@@ -2543,6 +3440,36 @@ class TestViewportThumbnails:
         # PNG with corrupted CRC
         bad_crc_png = PNG_640X480[:-1] + bytes([PNG_640X480[-1] ^ 0xFF])
 
+        # Animated PNG (APNG) chunks (acTL, fcTL, fdAT) with valid CRCs must fail closed
+        def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+            crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+            return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+        base_ihdr = _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 16, 16, 8, 0, 0, 0, 0))
+        base_idat = _png_chunk(b"IDAT", zlib.compress(b"\x00" * (17 * 16)))
+        base_iend = _png_chunk(b"IEND", b"")
+        apng_actl = (
+            b"\x89PNG\r\n\x1a\n"
+            + base_ihdr
+            + _png_chunk(b"acTL", struct.pack(">II", 2, 0))
+            + base_idat
+            + base_iend
+        )
+        apng_fctl = (
+            b"\x89PNG\r\n\x1a\n"
+            + base_ihdr
+            + _png_chunk(b"fcTL", b"\x00" * 26)
+            + base_idat
+            + base_iend
+        )
+        apng_fdat = (
+            b"\x89PNG\r\n\x1a\n"
+            + base_ihdr
+            + base_idat
+            + _png_chunk(b"fdAT", struct.pack(">I", 1) + b"\x00" * 8)
+            + base_iend
+        )
+
         with pytest.raises(ViewportValidationError):
             validate_thumbnail_payload(truncated_png, mime_type="image/png")
         with pytest.raises(ViewportValidationError):
@@ -2565,6 +3492,21 @@ class TestViewportThumbnails:
             validate_thumbnail_payload(bad_sync_vp8, mime_type="image/webp")
         with pytest.raises(ViewportValidationError, match="CRC"):
             validate_thumbnail_payload(bad_crc_png, mime_type="image/png")
+        for apng_payload in (apng_actl, apng_fctl, apng_fdat):
+            with pytest.raises(ViewportValidationError, match="animated PNG"):
+                validate_thumbnail_payload(apng_payload, mime_type="image/png")
+            with pytest.raises(ViewportValidationError, match="animated PNG"):
+                ViewportThumbnailEvent.from_payload(
+                    run_id="run-apng",
+                    agent_id="agent-apng",
+                    vm_id="vm-apng",
+                    ts_ms=1,
+                    page_url="https://example.com",
+                    mime_type="image/png",
+                    payload=apng_payload,
+                    width=16,
+                    height=16,
+                )
 
     def test_magic_byte_mismatch_and_unsupported_mime_rejected(self) -> None:
         with pytest.raises(ViewportValidationError, match="magic header bytes"):
@@ -2847,3 +3789,184 @@ class TestViewportThumbnails:
             bypassed_id_event.model_dump_json()
         with pytest.raises(ValueError, match="projected public identifier"):
             bypassed_id_event.to_arena_signal_payload()
+
+    def test_viewport_export_requires_trusted_provenance_and_verified_receipt(self) -> None:
+        """Direct construction with forged format-valid IDs and unverified receipts must fail closed."""
+        forged_run = f"pub:run:{'1' * 24}"
+        forged_agent = f"pub:agent:{'2' * 24}"
+        forged_vm = f"pub:vm:{'3' * 24}"
+        forged_wire_agent = f"agent_{'4' * 24}"
+        forged_receipt = "f" * 64
+        payload_hash = hashlib.sha256(WEBP_320X240).hexdigest()
+        payload_b64 = base64.b64encode(WEBP_320X240).decode("ascii")
+
+        # 1. Direct construction with format-valid forged IDs passes every field and image
+        # check, and MUST fail closed purely for lacking trusted projection provenance.
+        with pytest.raises(ValidationError, match="trusted projection boundary"):
+            ViewportThumbnailEvent(
+                run_id=forged_run,
+                agent_id=forged_agent,
+                vm_id=forged_vm,
+                ts_ms=10,
+                page_url="https://example.com",
+                mime_type="image/webp",
+                width=320,
+                height=240,
+                byte_length=len(WEBP_320X240),
+                payload_sha256=payload_hash,
+                payload_b64=payload_b64,
+                receipt_id=forged_receipt,
+            )
+
+        with pytest.raises(ValidationError, match="projected public identifier"):
+            ViewportThumbnailEvent.model_validate(
+                {
+                    "run_id": forged_run,
+                    "agent_id": forged_wire_agent,
+                    "vm_id": forged_vm,
+                    "ts_ms": 10,
+                    "page_url": "https://example.com",
+                    "mime_type": "image/webp",
+                    "width": 320,
+                    "height": 240,
+                    "byte_length": len(WEBP_320X240),
+                    "payload_sha256": payload_hash,
+                    "payload_b64": payload_b64,
+                }
+            )
+
+        # 2. model_construct() with format-valid forged IDs MUST fail closed on serialization
+        forged_event = ViewportThumbnailEvent.model_construct(
+            run_id=forged_run,
+            agent_id=forged_agent,
+            vm_id=forged_vm,
+            ts_ms=10,
+            page_url="https://example.com",
+            page_url_sha256=None,
+            mime_type="image/webp",
+            width=320,
+            height=240,
+            byte_length=len(WEBP_320X240),
+            payload_sha256=payload_hash,
+            payload_b64=payload_b64,
+            receipt_id=forged_receipt,
+        )
+        with pytest.raises(ValueError, match="lacks trusted projection provenance"):
+            forged_event.model_dump()
+        with pytest.raises(ValueError, match="lacks trusted projection provenance"):
+            forged_event.model_dump_json()
+        with pytest.raises(ValueError, match="lacks trusted projection provenance"):
+            forged_event.to_arena_signal_payload()
+        with pytest.raises(ProvenanceError, match="lacks trusted projection provenance"):
+            forged_event.verify_provenance()
+
+        # 3. from_payload() rejects unverified/arbitrary receipt_id and cross-run/cross-agent receipts
+        with pytest.raises(ViewportValidationError, match="verified ProxyReceiptLog"):
+            ViewportThumbnailEvent.from_payload(
+                run_id="run-vp-prov",
+                agent_id="agent-vp-prov",
+                vm_id="vm-vp-prov",
+                ts_ms=20,
+                page_url="https://example.com/private",
+                mime_type="image/webp",
+                payload=WEBP_320X240,
+                width=320,
+                height=240,
+                receipt_id=forged_receipt,
+            )
+
+        log = ProxyReceiptLog("run-vp-prov")
+        receipt = log.record(
+            agent_id="agent-vp-prov",
+            url="https://example.com/private",
+            final_url="https://example.com/private",
+            resolved_ip="93.184.216.34",
+            status_code=200,
+            ts_ms=20,
+            content_type="text/plain",
+            body=b"viewport source body",
+        )
+
+        # Cross-agent receipt binding rejected
+        with pytest.raises(ViewportValidationError, match="does not match"):
+            ViewportThumbnailEvent.from_payload(
+                run_id="run-vp-prov",
+                agent_id="agent-other",
+                vm_id="vm-vp-prov",
+                ts_ms=20,
+                page_url="https://example.com/private",
+                mime_type="image/webp",
+                payload=WEBP_320X240,
+                width=320,
+                height=240,
+                receipt_id=receipt.receipt_id,
+                receipt_log=log,
+            )
+
+        # Unknown receipt_id rejected even with a real log
+        with pytest.raises(ViewportValidationError, match="not found"):
+            ViewportThumbnailEvent.from_payload(
+                run_id="run-vp-prov",
+                agent_id="agent-vp-prov",
+                vm_id="vm-vp-prov",
+                ts_ms=20,
+                page_url="https://example.com/private",
+                mime_type="image/webp",
+                payload=WEBP_320X240,
+                width=320,
+                height=240,
+                receipt_id=forged_receipt,
+                receipt_log=log,
+            )
+
+        # Trusted projection boundary with verified receipt succeeds cleanly
+        trusted_event = ViewportThumbnailEvent.from_payload(
+            run_id="run-vp-prov",
+            agent_id="agent-vp-prov",
+            vm_id="vm-vp-prov",
+            ts_ms=20,
+            page_url="https://example.com/private",
+            mime_type="image/webp",
+            payload=WEBP_320X240,
+            width=320,
+            height=240,
+            receipt_id=receipt.receipt_id,
+            receipt_log=log,
+        )
+        assert trusted_event.receipt_id == receipt.receipt_id
+        assert trusted_event.verify_provenance()
+        signal = trusted_event.to_arena_signal_payload()
+        assert signal["receipt_id"] == receipt.receipt_id
+        assert signal["agent_id"] == project_public_id("agent", "agent-vp-prov")
+        assert trusted_event.model_copy().model_dump() == trusted_event.model_dump()
+
+        # A tampered receipt log cannot lend its receipt IDs to a viewport export
+        log._text_by_id[receipt.receipt_id] = "rewritten source body"
+        with pytest.raises(ViewportValidationError, match="hash-chain verification failed"):
+            ViewportThumbnailEvent.from_payload(
+                run_id="run-vp-prov",
+                agent_id="agent-vp-prov",
+                vm_id="vm-vp-prov",
+                ts_ms=20,
+                page_url="https://example.com/private",
+                mime_type="image/webp",
+                payload=WEBP_320X240,
+                width=320,
+                height=240,
+                receipt_id=receipt.receipt_id,
+                receipt_log=log,
+            )
+
+        # The wire format carries no seal: re-validating the genuine event's own dump fails closed
+        with pytest.raises(ValidationError, match="trusted projection boundary"):
+            ViewportThumbnailEvent.model_validate(trusted_event.model_dump())
+        with pytest.raises(ValidationError, match="trusted projection boundary"):
+            ViewportThumbnailEvent.model_validate_json(trusted_event.model_dump_json())
+
+        # Post-projection tampering via model_copy(update=...) MUST fail closed on serialization
+        for tampered_update in ({"agent_id": forged_agent}, {"receipt_id": forged_receipt}):
+            tampered_event = trusted_event.model_copy(update=tampered_update)
+            with pytest.raises(ValueError, match="changed after projection"):
+                tampered_event.model_dump()
+            with pytest.raises(ValueError, match="changed after projection"):
+                tampered_event.to_arena_signal_payload()
