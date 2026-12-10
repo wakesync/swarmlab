@@ -28,11 +28,7 @@ import io
 import json
 import os
 import re
-import secrets as random_secrets
-import struct
-import zlib
 from collections.abc import Iterable, Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -41,6 +37,11 @@ from typing import Any, cast
 from pydantic import ValidationError
 
 from swarmlab.contracts.hashing import canonical_json, canonical_json_bytes
+from swarmlab.telemetry.artifacts import BundleVerificationError
+from swarmlab.telemetry.artifacts import canonical_gzip as _gzip
+from swarmlab.telemetry.artifacts import decode_gzip as _decompress
+from swarmlab.telemetry.artifacts import write_atomic as _write_atomic
+from swarmlab.telemetry.checkpoint import PRIVATE_MARKER
 from swarmlab.telemetry.limits import (
     confined,
     directory_fd,
@@ -88,16 +89,12 @@ MAX_DECOMPRESSED_CHUNK_BYTES = 16 << 20
 MAX_KEYFRAME_BYTES = 4 << 20
 MAX_VERIFIED_EVENTS = 50000
 MAX_BUNDLE_BYTES = 64 << 20
-_CANONICAL_GZIP_HEADER = bytes.fromhex("1f8b08000000000002ff")
+
 _STALE_ARTIFACT = re.compile(r"^[0-9]{6}(?:-[a-f0-9]{64})?\.(?:ndjson|json)\.gz$")
 
 
 class TelemetryLeakError(ValueError):
     """Raised when scrubbed output still contains sensitive content."""
-
-
-class BundleVerificationError(ValueError):
-    """Raised when a bundle on disk fails digest, schema, or ordering checks."""
 
 
 @dataclass(frozen=True)
@@ -122,30 +119,6 @@ def _safe(root: Path, relative: Path) -> Path:
         return confined(root, relative)
     except ValueError as exc:
         raise BundleVerificationError(str(exc)) from None
-
-
-def _gzip(data: bytes) -> bytes:
-    compressor = zlib.compressobj(level=9, method=zlib.DEFLATED, wbits=-zlib.MAX_WBITS)
-    payload = compressor.compress(data) + compressor.flush()
-    trailer = struct.pack("<II", zlib.crc32(data) & 0xFFFFFFFF, len(data) & 0xFFFFFFFF)
-    return _CANONICAL_GZIP_HEADER + payload + trailer
-
-
-def _write_atomic(root: Path, relative: Path, data: bytes) -> None:
-    _safe(root, relative)
-    with directory_fd(root, relative.parent, create=True) as parent:
-        tmp = ".bundle-" + random_secrets.token_hex(16)
-        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp, relative.name, src_dir_fd=parent, dst_dir_fd=parent)
-            os.fsync(parent)
-        finally:
-            with suppress(FileNotFoundError):
-                os.unlink(tmp, dir_fd=parent)
 
 
 def _iter_strings(value: object) -> Iterable[str]:
@@ -296,6 +269,8 @@ def flush_bundle(
     run = run_dir.relative_to(root)
     with directory_fd(root, run, create=True) as parent:
         fcntl.flock(parent, fcntl.LOCK_EX)
+        if PRIVATE_MARKER in os.listdir(parent):
+            raise BundleVerificationError("refusing to publish into a private checkpoint directory")
         return _write_generation(
             root,
             run,
@@ -406,31 +381,14 @@ def _read_regular(root: Path, path: Path, limit: int) -> bytes:
         raise BundleVerificationError(str(exc)) from None
 
 
-def _decompress(data: bytes, limit: int) -> bytes:
-    # Accept different deflate encodings, not auxiliary filenames, comments,
-    # extra fields, or trailing members outside the canonical content.
-    # Zero flags and timestamp, maximum compression hint, and RFC 1952
-    # unknown-OS marker (255). Deflate bytes may still vary.
-    if data[:10] != _CANONICAL_GZIP_HEADER:
-        raise BundleVerificationError("invalid gzip header")
-    if limit < 0:
-        raise BundleVerificationError("invalid gzip or byte budget exceeded")
-    decoder = zlib.decompressobj(wbits=31)
-    try:
-        raw = decoder.decompress(data, limit + 1)
-    except zlib.error:
-        raise BundleVerificationError("invalid gzip") from None
-    if len(raw) > limit or not decoder.eof or decoder.unused_data:
-        raise BundleVerificationError("invalid gzip or byte budget exceeded")
-    return raw
-
-
 def load_and_verify_bundle(bundle_dir: Path | str, run_id: str) -> VerifiedBundle:
     root = Path(bundle_dir)
     run_dir = bundle_run_dir(root, run_id)
     try:
         with directory_fd(root, run_dir.relative_to(root)) as parent:
             fcntl.flock(parent, fcntl.LOCK_SH)
+            if PRIVATE_MARKER in os.listdir(parent):
+                raise BundleVerificationError("private checkpoint is not a public DVR bundle")
             return _verify(root, run_dir, run_id)
     except OSError:
         raise BundleVerificationError("missing or inaccessible bundle") from None

@@ -1,0 +1,417 @@
+"""Offline fault injection: detached coordinator, discarded scratch, retired GPU."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import multiprocessing
+import os
+import shutil
+from concurrent.futures import ThreadPoolExecutor
+from multiprocessing.connection import Connection
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from swarmlab.cli import main
+from swarmlab.cluster.recovery_bundle import export_checkpoint, recover
+from swarmlab.cluster.resume import RoundJournal, RunConfig, Turn
+from swarmlab.cluster.workspace_replay import (
+    WorkspaceOracle,
+    apply_delta,
+    materialize,
+    workspace_digest,
+)
+from swarmlab.telemetry.checkpoint import RecoveryFiles, digest
+from swarmlab.telemetry.flusher import flush_bundle, load_and_verify_bundle
+from swarmlab.telemetry.schema import EventKind, build_event, turn_key, turn_seed
+
+
+def config() -> RunConfig:
+    return RunConfig(
+        run_id="chaos",
+        run_seed=987,
+        agents=tuple(f"agent-{i}" for i in range(8)),
+        budget_cap_micro=72,
+        gpu_sku="A",
+        reproducibility_tier="strict_inference",
+        oracle=WorkspaceOracle(path="work/answer", expected_sha256=digest(b"2\n")),
+    )
+
+
+def finish(j: RoundJournal, agent: str, scratch: Path | None = None) -> Turn:
+    s = j.summary()
+    r = int(s["round_idx"])
+    j.reserve(r, agent, 3)
+    seed = turn_seed(j.config.run_seed, agent, r)
+    prompt = digest(f"{agent}:{r}:{s['board_seq_watermark']}:{s['frontier_sha256']}".encode())
+    key = turn_key(j.config.run_id, agent, r, 0, prompt, seed)
+    tree = j.workspace(agent)
+    if scratch:
+        materialize(tree, scratch)
+        assert (scratch / "work/answer").read_text() == f"{r - 1}\n"
+    old = (
+        "--- /dev/null\n+++ b/work/answer\n@@ -0,0 +1 @@\n"
+        if not r
+        else f"--- a/work/answer\n+++ b/work/answer\n@@ -1 +1 @@\n-{r - 1}\n"
+    )
+    patch = (old + f"+{r}\n").encode()
+    updated = apply_delta(tree, patch)
+    response = f"completion:{key}"
+    t = Turn(
+        round_idx=r,
+        agent_id=agent,
+        prompt_sha256=prompt,
+        turn_key=key,
+        turn_seed=seed,
+        response=response,
+        response_sha256=digest(response.encode()),
+        gpu_sku="A",
+        model_id="mock",
+        provider="local",
+        weights_rev8="abcd1234",
+        engine_oci_digest="sha256:" + digest(b"mock"),
+        batch_invariant_mode=True,
+        finish_reason="stop",
+        attempt_no=1,
+        preemption_count_at_commit=s["losses"],
+        patch_sha256=digest(patch),
+        workspace_sha256=workspace_digest(updated),
+        board_post_draft=f"{agent}:{r}",
+        oracle_verdict=j.config.oracle.verdict(updated),
+        cost_micro=3,
+    )
+    j.stage(t, patch)
+    j.stage(t, patch)
+    return t
+
+
+def drop(j: RoundJournal, bundle: Path) -> None:
+    j.pause("old", "connection reset")
+    m = export_checkpoint(j, bundle)
+    assert not j.replace("wrong", "B", m.manifest_sha256)
+    assert j.replace("replacement", "A", m.manifest_sha256)
+
+
+def crash(root: Path, bundle: Path) -> None:
+    j = RoundJournal(root, config())
+    for r in range(3):
+        for i, agent in enumerate(reversed(j.config.agents)):
+            if (r, i) in ((1, 3), (2, 6)):
+                j.reserve(r, agent, 3)
+                drop(j, bundle)
+                if r == 2:
+                    export_checkpoint(j, bundle)
+                    os._exit(31)  # Real process loss, no close/checkpoint handlers.
+            finish(j, agent)
+        j.seal()
+
+
+def dirty_worker(tree: dict[str, str], scratch: Path, pipe: Connection) -> None:
+    materialize(tree, scratch)
+    (scratch / "work/answer").write_text("partial verification")
+    pipe.send("verifying")
+    pipe.recv()  # Killed by the supervisor before a turn can be staged.
+
+
+def scientific(j: RoundJournal) -> tuple[object, ...]:
+    return (
+        j.summary()["frontier_sha256"],
+        j.board_chain(),
+        tuple(workspace_digest(j.workspace(a)) for a in j.config.agents),
+        tuple(
+            (e.agent_id, e.tick, e.payload)
+            for e in j.events()
+            if e.kind is EventKind.ORACLE_VERDICT
+        ),
+        tuple(
+            (e.tick, e.payload["agent_workspaces"])
+            for e in j.events()
+            if e.payload.get("phase") == "round_checkpoint"
+        ),
+    )
+
+
+def test_cold_resume_round_barriers_and_worker_drop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, bundle = tmp_path / "coordinator", tmp_path / "bundle"
+    baseline = RoundJournal(tmp_path / "baseline", config())
+    for _ in range(3):
+        for agent in baseline.config.agents:
+            finish(baseline, agent)
+        baseline.seal()
+    expected = scientific(baseline)
+    baseline.close()
+    proc = multiprocessing.get_context("spawn").Process(target=crash, args=(root, bundle))
+    proc.start()
+    proc.join(40)
+    assert proc.exitcode == 31
+    shutil.rmtree(root)
+    monkeypatch.chdir(tmp_path)
+    flags = ["resume", "--run-id", "chaos", "--bundle", str(bundle / "manifest.json")]
+    assert main([*flags, "--dry-run"]) == 0 and not Path(".runs/resume").exists()
+    assert main(["verify", "--bundle", str(bundle), "--replay-oracle"]) == 0
+    assert main(flags) == 0
+    j = RoundJournal(Path(".runs/resume/chaos"))
+    s = j.summary()
+    assert s["round_idx"] == 2 and s["spent_micro"] == 66
+    assert s["pending_agents"] == ("agent-0", "agent-1")
+    scratch = tmp_path / "worker"
+    ctx = multiprocessing.get_context("spawn")
+    parent, child = ctx.Pipe()
+    worker = ctx.Process(target=dirty_worker, args=(j.workspace("agent-0"), scratch, child))
+    worker.start()
+    child.close()
+    try:
+        assert parent.poll(10) and parent.recv() == "verifying"
+    finally:
+        worker.kill()
+        worker.join(10)
+        parent.close()
+    assert worker.exitcode is not None and worker.exitcode < 0 and j.summary() == s
+    shutil.rmtree(scratch)
+    for a in s["pending_agents"]:
+        finish(j, a, scratch if a == "agent-0" else None)
+    j.seal()
+    assert scientific(j) == expected
+    assert j.summary()["spent_micro"] == j.config.budget_cap_micro == 72
+    spent = [
+        e.payload["spent_micro"] for e in j.events() if e.payload.get("phase") == "round_checkpoint"
+    ]
+    assert spent == [24, 48, 72]
+    with pytest.raises(ValueError, match="budget cap"):
+        j.reserve(3, "agent-0", 1)
+    j.close()
+    assert main(["resume", "--run-id", "chaos"]) == 0
+
+
+def test_tamper_and_sku_downgrade(tmp_path: Path) -> None:
+    j = RoundJournal(tmp_path / "live", config())
+    t = finish(j, "agent-0")
+    j.pause("old", "lost")
+    bundle = tmp_path / "bundle"
+    m = export_checkpoint(j, bundle)
+    assert not j.replace("new", "B", m.manifest_sha256)
+    assert j.summary()["paused"]
+    assert j.replace("new", "B", m.manifest_sha256, allow_mixed_sku=True)
+    assert j.summary()["tier"] == "execution_exact_mixed_sku"
+    assert any(e.payload.get("phase") == "sku_transition" for e in j.events())
+    j.close()
+    blob = bundle / "blobs" / f"{t.patch_sha256}.diff.gz"
+    orig = blob.read_bytes()
+    blob.write_bytes(orig[:-2])
+    with pytest.raises(ValueError):
+        recover(bundle)
+    blob.write_bytes(orig)
+    manifest = bundle / "manifest.json"
+    raw = manifest.read_bytes()
+    doc = json.loads(raw)
+    doc["event_count"] += 1
+    manifest.write_text(json.dumps(doc))
+    with pytest.raises(ValueError):
+        recover(bundle)
+    manifest.write_bytes(raw)
+    chunk = next((bundle / "chunks").iterdir())
+    chunk.write_bytes(chunk.read_bytes() + b"!")
+    with pytest.raises(ValueError, match="chunk digest"):
+        recover(bundle)
+
+
+@pytest.mark.parametrize("bad", [True, False, -1, float("nan")])
+def test_integer_boundary(bad: Any, tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        RunConfig.model_validate({**config().model_dump(), "budget_cap_micro": bad})
+    with pytest.raises(ValueError):
+        turn_seed(1, "agent", bad)
+    j = RoundJournal(tmp_path / "live", config())
+    with pytest.raises(ValueError):
+        j.reserve(0, "agent-0", bad)
+    with pytest.raises(ValueError):
+        j.reserve(bad, "agent-0", 1)
+    with pytest.raises(ValueError):
+        j.seal()
+    j.close()
+
+
+def test_blob_symlink_and_traversal(tmp_path: Path) -> None:
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    live = tmp_path / "live"
+    live.mkdir()
+    (live / "blobs").symlink_to(target, target_is_directory=True)
+    f = RecoveryFiles(live)
+    with pytest.raises(ValueError):
+        f.put_patch(b"no")
+    with pytest.raises(ValueError):
+        f.patch("../secret")
+    with pytest.raises(ValueError):
+        f.write(Path("../outside"), b"no")
+    assert not list(target.iterdir())
+
+
+def test_private_history_and_public_boundary(tmp_path: Path) -> None:
+    public = tmp_path / "public"
+    bundle = public / "runs" / "chaos"
+    j = RoundJournal(tmp_path / "live", config())
+    try:
+        first = export_checkpoint(j, bundle)
+        finish(j, "agent-0")
+        latest = export_checkpoint(j, bundle)
+        assert latest.barrier_seq == 1 and latest.event_count == 3
+        assert latest.manifest_sha256 != first.manifest_sha256
+        older = tmp_path / "older"
+        before = recover(
+            bundle / "manifests" / (first.manifest_sha256 + ".json"), destination=older
+        )
+        assert before["spent_micro"] == 0 and before["events_verified"] == 1
+        branch = RoundJournal(older)
+        try:
+            with pytest.raises(ValueError, match="rewind"):
+                export_checkpoint(branch, bundle)
+            finish(branch, "agent-1")
+            with pytest.raises(ValueError, match="fork"):
+                export_checkpoint(branch, bundle)
+        finally:
+            branch.close()
+        with pytest.raises(ValueError):
+            load_and_verify_bundle(public, "chaos")
+        for level in ("full", "summary_only"):
+            with pytest.raises(ValueError, match="private checkpoint events"):
+                flush_bundle(j.events()[-1:], tmp_path / "out", "chaos", detail_level=level)
+        with pytest.raises(ValueError, match="private checkpoint directory"):
+            flush_bundle([], public, "chaos", detail_level="full")
+        assert recover(bundle)["manifest_sha256"] == latest.manifest_sha256
+        snapshot = bundle / "snapshots" / (latest.snapshot_sha256 + ".json.gz")
+        snapshot.write_bytes(b"broken")
+        destination = tmp_path / "restored"
+        with pytest.raises(ValueError, match="snapshot mismatch"):
+            recover(bundle, destination=destination)
+        assert not destination.exists()
+    finally:
+        j.close()
+
+
+def test_invalid_stage_does_not_spend_or_mutate_state(tmp_path: Path) -> None:
+    origin = RoundJournal(tmp_path / "origin", config())
+    target = RoundJournal(tmp_path / "target", config())
+    try:
+        t = finish(origin, "agent-0")
+        patch = origin.files.patch(t.patch_sha256)
+        target.reserve(0, t.agent_id, 3)
+        before = target.events()
+        for changes in (
+            {"turn_seed": t.turn_seed ^ 1},
+            {"turn_key": digest(b"another turn")},
+            {"cost_micro": 4},
+            {"cost_micro": True},
+            {"response": "not the recorded completion"},
+            {"gpu_sku": "B"},
+            {"oracle_verdict": "pass"},
+            {"workspace_sha256": digest(b"different tree")},
+        ):
+            with pytest.raises(ValueError):
+                target.stage(t.model_copy(update=changes), patch)
+        with pytest.raises(ValueError):
+            target.stage(t, patch + b"extra")
+        assert target.events() == before and target.workspace(t.agent_id) == {}
+        target.stage(t, patch)
+        assert target.summary()["spent_micro"] == 3
+        assert target.summary()["board_seq_watermark"] == 0 and target.workspace(t.agent_id) == {}
+    finally:
+        origin.close()
+        target.close()
+
+
+def test_concurrent_reservations_cannot_overspend(tmp_path: Path) -> None:
+    root = tmp_path / "live"
+    j = RoundJournal(root, config().model_copy(update={"budget_cap_micro": 3}))
+
+    def reserve(agent: str) -> bool:
+        other = RoundJournal(root)
+        try:
+            other.reserve(0, agent, 2)
+            return True
+        except ValueError as exc:
+            assert "budget cap" in str(exc)
+            return False
+        finally:
+            other.close()
+
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            assert sorted(pool.map(reserve, j.config.agents[:2])) == [False, True]
+        assert j.summary()["reserved_micro"] == 2 and j.summary()["spent_micro"] == 0
+    finally:
+        j.close()
+
+
+def test_terminal_round_has_no_fabricated_work(tmp_path: Path) -> None:
+    j = RoundJournal(tmp_path / "live", config())
+    try:
+        j.reserve(0, "agent-0", 3)
+        j.terminal(0, "agent-0", "refused", 2)
+        j.terminal(0, "agent-0", "refused", 2)
+        for agent in j.config.agents[1:]:
+            j.terminal(0, agent, "budget_exhausted")
+        j.seal()
+        assert j.summary()["spent_micro"] == 2
+        assert not j.board_chain() and not j.workspace("agent-0")
+        assert not any(e.kind is EventKind.ORACLE_VERDICT for e in j.events())
+        export_checkpoint(j, tmp_path / "checkpoint")
+        assert recover(tmp_path / "checkpoint")["pending_agents"] == j.config.agents
+    finally:
+        j.close()
+
+
+def test_interrupted_barrier_is_atomic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    j = RoundJournal(tmp_path / "live", config())
+    for agent in j.config.agents:
+        finish(j, agent)
+    emit = j._emit
+
+    def interrupt(
+        tick: int, kind: EventKind, payload: dict[str, Any], agent: str | None = None
+    ) -> None:
+        emit(tick, kind, payload, agent)
+        if kind is EventKind.ORACLE_VERDICT:
+            raise RuntimeError("interrupted before checkpoint")
+
+    with monkeypatch.context() as m:
+        m.setattr(j, "_emit", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            j.seal()
+    j.close()
+    reopened = RoundJournal(tmp_path / "live")
+    try:
+        assert not reopened.board_chain() and reopened.summary()["round_idx"] == 0
+        assert not reopened.summary()["pending_agents"]
+        reopened.seal()
+        assert reopened.summary()["round_idx"] == 1 and len(reopened.board_chain()) == 8
+    finally:
+        reopened.close()
+
+
+def test_turn_identity_and_v1_compatibility() -> None:
+    assert turn_seed(99, "x", 2, 3) == int.from_bytes(
+        hashlib.sha256(b"99:x:2:3").digest()[:8], "little"
+    )
+    event = build_event(
+        run_id="run",
+        seq=1,
+        tick=0,
+        ts_ms=0,
+        kind="run.lifecycle",
+        payload={"phase": "legacy", "any": "value"},
+    )
+    assert event.payload["any"] == "value"
+    with pytest.raises(ValueError):
+        build_event(
+            run_id="run",
+            seq=1,
+            tick=0,
+            ts_ms=0,
+            kind="run.lifecycle",
+            payload={"phase": "round_checkpoint", "round_idx": True},
+        )

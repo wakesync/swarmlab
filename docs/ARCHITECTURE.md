@@ -45,6 +45,23 @@ Independent researchers and small labs cannot match frontier labs by buying more
 - Thin command-line interface exposing `doctor`, `frontier`, `verify`, `replay`, `board`, `export-trajectories`, `import-flashprove`, and `step` (`propose`, `guard`, `witness`, `record` JSON stdio protocol for `.smithers/workflows/research-loop.ts`).
 - `scripts/gate.py`: hashes `src/`, `tests/`, `scripts/`, and root manifests before and after every gate run, refuses unexpected mutations or bytecode in source directories, delegates step caching to `.smithers/gate-runner.ts` (with `--no-smithers` Python fallback), and writes JSON receipts to `.runs/gates/`.
 
+## Private round recovery (offline Slice 7A)
+
+`cluster.resume.RoundJournal` is a host-side SQLite WAL journal for one run. Use one connection per coordinator thread. Reserve a cost ceiling before dispatch; `stage` checks the turn identity, response hash, guarded text delta, resulting workspace hash and pinned file-digest verdict. Alternatively, record a terminal refusal, budget exhaustion or failure without fabricating a completion. Only `seal` publishes board posts, verdicts and frontier changes, in agent-ID order in one transaction. A staged turn survives a crash without becoming visible in the next round's inputs until the barrier seals. Reserved but unfinished slots stay pending. Accounting covers the host's declared micro-unit ceilings and settled costs, not independently verified provider invoices.
+
+`cluster.recovery_bundle.export_checkpoint(journal, directory)` writes **private** compressed patches, event chunks, a barrier snapshot and an immutable digest-named manifest. `manifest.json` is the atomic latest pointer. Keep the entire directory in access-controlled storage, separate from public DVR data: responses, board drafts and workspace bytes are not redacted. The public flusher and publisher do not accept journal events or a private manifest. Transfer the directory privately before running:
+
+```sh
+swarmlab verify --bundle checkpoint --replay-oracle
+swarmlab resume --run-id example --bundle checkpoint --dry-run
+swarmlab resume --run-id example --bundle checkpoint
+swarmlab resume --run-id example
+```
+
+Verification replays sealed history and the staged tail in disposable storage without inference. Restore installs the journal in `.runs/resume/example` only after validation and never overwrites an existing journal. To pin a generation, supply `checkpoint/manifests/<trusted-sha256>.json`: self-hashes alone do not authenticate the producer or prove freshness. The offline oracle checks a file digest in a `work/` text tree. It runs no bundle commands and does not produce a Witness receipt.
+
+For non-streaming `POST /v1/chat/completions`, supply one 64-hex `Idempotency-Key` or `X-SwarmLab-Turn-Key`. A retry within the same token's replay window returns the completed body; a conflicting payload gets `409`, an in-flight duplicate gets `425`, and an evicted response gets `410` rather than another upstream call. Backend generations fence late responses after retirement. The cache lives in gateway memory: this does not promise provider-side exactly-once billing after an ambiguous transport failure or a gateway restart. This slice does not provision cloud instances, fetch checkpoints from a URL, or attest GPU hardware.
+
 ## Playbooks
 
 Scoped operational playbooks routed from [AGENTS.md](../AGENTS.md):
