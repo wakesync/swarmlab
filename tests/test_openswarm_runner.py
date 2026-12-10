@@ -36,6 +36,8 @@ from swarmlab.sandbox import (
     OpenSwarmJailedRunner,
     OpenSwarmRunnerConfig,
     build_guest_env,
+    build_openswarm_replay_argv,
+    build_openswarm_run_argv,
     compute_command_digest,
     compute_env_digest,
     is_sensitive_env_key,
@@ -257,6 +259,7 @@ def _build_attested_executor(
         rootfs_path=rootfs_path,
         firecracker_bin=sys.executable,
         jailer_bin=sys.executable,
+        verifier_command=(sys.executable, "openswarm-verifier-bridge"),
         cpus=2,
         memory_mib=2048,
         network_disabled=True,
@@ -329,9 +332,65 @@ def test_render_spec_and_firecracker_jailer_builders(tmp_path: Path) -> None:
     req = ExecutionRequest(tmp_path, ("python3", "check.py"), 30, {})
     parsed_spec = tomllib.loads(render_openswarm_spec(req, cfg))
     assert parsed_spec["sandbox"]["kind"] == "firecracker"
-    assert parsed_spec["sandbox"]["network"] == "none"
     assert parsed_spec["sandbox"]["cpus"] == 4
     assert parsed_spec["sandbox"]["memory_mib"] == 4096
+    # Upstream openswarm-proto forbids unknown keys in [sandbox].
+    for forbidden_key in ("network", "chroot_base_dir", "kernel_path", "rootfs_path"):
+        assert forbidden_key not in parsed_spec["sandbox"]
+
+    # Only the pinned upstream mock fixture below is a runnable world, not the bridge fixture.
+    native = Path(__file__).parent / "fixtures/openswarm/native-mock.toml"
+    raw = native.read_bytes()
+    # src/native/specs/nanocodex-5-mock.toml at dmarzzz/OpenSwarm@bc9164b.
+    blob = b"blob " + str(len(raw)).encode() + b"\0" + raw
+    assert hashlib.sha1(blob).hexdigest() == "aba99a2ae2fb0437c6cddf0146999879b16ed172"
+    spec = tomllib.loads(raw.decode())
+    assert set(spec) == {"name", "world", "agents", "sandbox", "gateway"}
+    assert spec["world"] == {"name": "echo", "duration_s": 300}
+    assert spec["sandbox"] == {
+        "kind": "firecracker",
+        "start_parallel": 2,
+        "cpus": 1,
+        "memory_mib": 1024,
+    }
+    assert spec["agents"]["client"] == "nanocodex" and spec["agents"]["count"] > 0
+    assert spec["gateway"] == {"mode": "mock", "models": [spec["agents"]["model"]]}
+    run_argv = build_openswarm_run_argv(
+        native, runs_dir=tmp_path / "runs", evidence_dir=tmp_path / "evidence"
+    )
+    assert run_argv == (
+        "openswarm",
+        "run",
+        "--runs",
+        str(tmp_path / "runs"),
+        "--evidence",
+        str(tmp_path / "evidence"),
+        "--",
+        str(native),
+    )
+    assert build_openswarm_run_argv(native) == ("openswarm", "run", "--", str(native))
+    replay_argv = build_openswarm_replay_argv(tmp_path / "out")
+    assert replay_argv == ("openswarm", "replay", str(tmp_path / "out"))
+
+    # Non-firecracker sandbox_kind cannot claim Firecracker acceptance.
+    docker_cfg = OpenSwarmRunnerConfig(sandbox_kind="docker", verifier_command=(sys.executable,))
+    assert "bridge only" in render_openswarm_spec(req, docker_cfg)
+    assert "bridge only" in render_openswarm_spec(
+        req, OpenSwarmRunnerConfig(sandbox_kind="process")
+    )
+    docker_runner = OpenSwarmJailedRunner(docker_cfg)
+    assert docker_runner.is_available() is False
+
+    # Unconfigured verifier_command fails closed instead of invoking nonexistent openswarm witness.
+    unconfigured_runner = OpenSwarmJailedRunner(cfg)
+    assert unconfigured_runner.is_available() is False
+    with pytest.raises(ValueError):
+        unconfigured_runner.build_runner_command(
+            spec_path=tmp_path / "spec.toml",
+            guest_env_path=tmp_path / "env.json",
+            request=req,
+            vm_id="vm-001",
+        )
 
     runner = OpenSwarmJailedRunner(cfg)
     fc_cfg = runner.build_firecracker_vm_config()
@@ -494,6 +553,7 @@ def test_credential_scrubbing_in_guest_env_and_runner_output(
         rootfs_path=rootfs_path,
         firecracker_bin=sys.executable,
         jailer_bin=sys.executable,
+        verifier_command=(sys.executable, "openswarm-verifier-bridge"),
         slot_id="worker-7",
         require_host_kvm=True,
         run_doctor_check=False,
@@ -718,7 +778,14 @@ def test_hostile_patch_host_path_read_blocked_or_rejected(
     assert receipt_b.verdict != Verdict.PASS
 
 
+# The bridge runs with a sanitized PATH and a different working directory.
+_VERIFIER_ENV = "SWARMLAB_OPENSWARM_VERIFIER"
+
+
 def _real_kvm_skip_reason() -> str | None:
+    bridge = Path(os.environ.get(_VERIFIER_ENV, ""))
+    if not (bridge.is_absolute() and bridge.is_file() and os.access(bridge, os.X_OK)):
+        return f"{_VERIFIER_ENV} must be the absolute path to a trusted executable verifier bridge"
     if not os.access("/dev/kvm", os.R_OK | os.W_OK):
         return "/dev/kvm is not accessible on this host"
     for binary in ("firecracker", "jailer", "openswarm"):
@@ -731,6 +798,19 @@ def _real_kvm_skip_reason() -> str | None:
     if not rootfs or not Path(rootfs).is_file():
         return "SWARMLAB_FIRECRACKER_ROOTFS not configured or missing"
     return None
+
+
+def test_real_kvm_requires_explicit_executable_bridge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(_VERIFIER_ENV, raising=False)
+    assert _VERIFIER_ENV in (_real_kvm_skip_reason() or "")
+    bridge = tmp_path / "trusted bridge"
+    bridge.touch(mode=0o600)
+    monkeypatch.setenv(_VERIFIER_ENV, str(bridge))
+    assert _VERIFIER_ENV in (_real_kvm_skip_reason() or "")
+    bridge.chmod(0o700)
+    assert _VERIFIER_ENV not in (_real_kvm_skip_reason() or "")
 
 
 _KVM_SKIP_REASON = _real_kvm_skip_reason()
@@ -750,6 +830,7 @@ def test_real_kvm_firecracker_microvm_integration(tmp_path: Path) -> None:
     )
     attempt = _make_attempt(base_sha, patch)
     cfg = OpenSwarmRunnerConfig(
+        verifier_command=(os.environ[_VERIFIER_ENV],),
         kernel_path=Path(os.environ["SWARMLAB_FIRECRACKER_KERNEL"]),
         rootfs_path=Path(os.environ["SWARMLAB_FIRECRACKER_ROOTFS"]),
         network_disabled=True,

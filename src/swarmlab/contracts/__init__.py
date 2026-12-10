@@ -1,5 +1,14 @@
 """Layer 0 contracts package."""
 
+from swarmlab.contracts.cohort import (
+    BoardScope,
+    CohortRole,
+    CohortRunPlan,
+    CohortSpec,
+    make_abliterated_vs_stock_plan,
+    make_mixed_board_plan,
+    make_red_blue_plan,
+)
 from swarmlab.contracts.frontier import (
     FrontierDeterminismError,
     compute_frontier,
@@ -61,8 +70,12 @@ from swarmlab.contracts.schema import CORE_CONTRACT_MODELS, export_json_schemas
 __all__ = [
     "CORE_CONTRACT_MODELS",
     "Attempt",
+    "BoardScope",
     "BoardTask",
     "CanonicalizationError",
+    "CohortRole",
+    "CohortRunPlan",
+    "CohortSpec",
     "ContributorCredit",
     "EvidenceLevel",
     "FrontierDeterminismError",
@@ -98,6 +111,9 @@ __all__ = [
     "compute_trajectory_id",
     "export_json_schemas",
     "is_strict_improvement",
+    "make_abliterated_vs_stock_plan",
+    "make_mixed_board_plan",
+    "make_red_blue_plan",
     "max_evidence_level",
     "receipt_id_matches_content",
     "receipt_replay_key",
