@@ -60,6 +60,19 @@ def test_repo_architecture_and_public_hygiene() -> None:
         ("harness", "from swarmlab.dashboard.server import ProxySource", "swarmlab.dashboard"),
         ("adapters", "from ..dashboard import demo", "swarmlab.dashboard"),
         ("cluster", "from swarmlab.dashboard import DashboardServer", "swarmlab.dashboard"),
+        ("contracts", "from swarmlab.telemetry import SwarmEvent", "swarmlab.telemetry"),
+        ("telemetry", "from swarmlab import harness", "swarmlab.harness"),
+        ("telemetry", "import swarmlab.sandbox", "swarmlab.sandbox"),
+        ("telemetry", "from swarmlab.adapters import base", "swarmlab.adapters"),
+        ("telemetry", "from ..dashboard import demo", "swarmlab.dashboard"),
+        ("telemetry", "import swarmlab.cli", "swarmlab.cli"),
+        ("telemetry", "import swarmlab.cluster", "swarmlab.cluster"),
+        ("telemetry", "from .. import future_layer", "swarmlab.future_layer"),
+        ("telemetry", "import subprocess", "subprocess"),
+        ("telemetry", "import multiprocessing", "multiprocessing"),
+        ("telemetry", "from asyncio import subprocess", "asyncio.subprocess"),
+        ("telemetry", "import urllib.request", "urllib"),
+        ("telemetry", "import socket", "socket"),
     ],
 )
 def test_forbidden_import(tmp_path: Path, layer: str, statement: str, blocked: str) -> None:
@@ -80,6 +93,19 @@ def test_allowed_imports(tmp_path: Path) -> None:
         "from swarmlab.cluster.config import FrontierUpdate\n",
     )
     assert check_layer_imports(tmp_path) == []
+
+
+def test_telemetry_network_confined_to_r2_publisher(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "src/swarmlab/telemetry/r2_publisher.py",
+        "import urllib.request\nimport hmac\nfrom swarmlab.contracts import canonical_json\n",
+    )
+    assert check_layer_imports(tmp_path) == []
+    _write(tmp_path, "src/swarmlab/telemetry/r2_publisher.py", "import subprocess\n")
+    assert check_layer_imports(tmp_path) == [
+        "src/swarmlab/telemetry/r2_publisher.py:1: telemetry cannot import subprocess"
+    ]
 
 
 def test_dashboard_layer_registered() -> None:
@@ -177,3 +203,12 @@ def test_docs_report_broken_and_unlinked_pages(tmp_path: Path) -> None:
         "docs/ARCHITECTURE.md:1: broken local link: missing.md",
         "docs/nested/unlinked.md: not linked from README.md, docs/ARCHITECTURE.md, CONTRIBUTING.md",
     ]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    ["import urllib.request", '__import__("socket")', 'importlib.import_module("socket")'],
+)
+def test_nested_publisher_has_no_exemption(tmp_path: Path, statement: str) -> None:
+    _write(tmp_path, "src/swarmlab/telemetry/nested/r2_publisher.py", statement)
+    assert len(check_layer_imports(tmp_path)) == 1

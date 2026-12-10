@@ -1,0 +1,274 @@
+"""SQLite WAL backed append-only SwarmEvent store.
+
+``TelemetryStore`` is the coordinator-side firehose sink. It allocates a strict
+monotonic per-run ``seq`` (1, 2, 3, ...) inside an ``IMMEDIATE`` transaction so
+concurrent writers on the same database never observe gaps or duplicates.
+Every stored row keeps its canonical event JSON and ``event_sha256``; reads
+re-validate the digest, so on-disk tampering surfaces as an error.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Generator, Iterator, Mapping
+from contextlib import contextmanager
+from pathlib import Path
+from types import TracebackType
+from typing import Any, Self
+
+from pydantic import ValidationError
+
+from swarmlab.contracts.hashing import canonical_json
+from swarmlab.telemetry.limits import validation_message
+from swarmlab.telemetry.schema import (
+    EventKind,
+    SourceRuntime,
+    SwarmEvent,
+    build_event,
+    check_attestation,
+)
+
+__all__ = ["TelemetryStore", "TelemetryStoreError"]
+
+
+class TelemetryStoreError(RuntimeError):
+    """Raised when the store is misused or its contents fail validation."""
+
+
+_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS runs (
+        run_id TEXT PRIMARY KEY,
+        next_seq INTEGER NOT NULL CHECK (next_seq >= 1)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS run_provenance (
+        run_id TEXT PRIMARY KEY REFERENCES runs(run_id),
+        source_runtime TEXT NOT NULL,
+        openswarm_attestation_note TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS events (
+        run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE RESTRICT,
+        seq INTEGER NOT NULL CHECK (seq >= 1),
+        tick INTEGER NOT NULL CHECK (tick >= 0),
+        kind TEXT NOT NULL,
+        event_json TEXT NOT NULL,
+        event_sha256 TEXT NOT NULL,
+        PRIMARY KEY (run_id, seq)
+    ) WITHOUT ROWID
+    """,
+)
+
+
+class TelemetryStore:
+    """Append-only, per-run monotonic SwarmEvent store backed by SQLite in WAL mode."""
+
+    def __init__(self, path: Path | str) -> None:
+        self._path = Path(path)
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        # Autocommit mode: transactions are opened explicitly with BEGIN IMMEDIATE.
+        self._conn = sqlite3.connect(str(self._path), isolation_level=None, timeout=30.0)
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        for statement in _SCHEMA:
+            self._conn.execute(statement)
+
+    @property
+    def path(self) -> Path:
+        """Filesystem path of the SQLite database."""
+        return self._path
+
+    def pragma(self, name: str) -> object:
+        """Return the current value of a read-only PRAGMA (for diagnostics and tests)."""
+        if name not in {"journal_mode", "synchronous", "foreign_keys"}:
+            raise TelemetryStoreError(f"unsupported pragma query: {name}")
+        row = self._conn.execute(f"PRAGMA {name}").fetchone()
+        return None if row is None else row[0]
+
+    def close(self) -> None:
+        """Close the underlying connection."""
+        self._conn.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def provenance(self, run_id: str) -> tuple[SourceRuntime, str | None]:
+        row = self._conn.execute(
+            "SELECT source_runtime, openswarm_attestation_note FROM run_provenance WHERE run_id=?",
+            (run_id,),
+        ).fetchone()
+        if row is None:
+            # Pre-provenance databases could hold either native or imported rows.
+            # A missing record is not proof of Firecracker execution.
+            raise TelemetryStoreError("missing run or unrecorded run provenance")
+        try:
+            runtime = SourceRuntime(row[0])
+            check_attestation(runtime, row[1])
+        except ValueError:
+            raise TelemetryStoreError("invalid stored provenance") from None
+        return runtime, row[1]
+
+    @contextmanager
+    def atomic_import(
+        self, run_id: str, runtime: SourceRuntime, note: str | None
+    ) -> Generator[None, None, None]:
+        """Reserve an empty run and commit its rows together or not at all."""
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            check_attestation(runtime, note)
+            if self._conn.execute("SELECT 1 FROM runs WHERE run_id=?", (run_id,)).fetchone():
+                raise TelemetryStoreError("run already imported or has events")
+            self._conn.execute("INSERT INTO runs VALUES (?, 1)", (run_id,))
+            self._conn.execute(
+                "INSERT INTO run_provenance VALUES (?, ?, ?)", (run_id, runtime.value, note)
+            )
+            yield
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def append(
+        self,
+        run_id: str,
+        *,
+        kind: EventKind | str,
+        tick: int,
+        ts_ms: int,
+        payload: Mapping[str, Any] | None = None,
+        node_id: str | None = None,
+        vm_id: str | None = None,
+        agent_id: str | None = None,
+        cohort: str | None = None,
+        model_id: str | None = None,
+    ) -> SwarmEvent:
+        """Allocate the next ``seq`` for ``run_id``, hash, persist, and return the event."""
+        standalone = not self._conn.in_transaction
+        if standalone:
+            self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._conn.execute(
+                "SELECT next_seq FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            seq = 1 if row is None else int(row[0])
+            event = build_event(
+                run_id=run_id,
+                seq=seq,
+                tick=tick,
+                ts_ms=ts_ms,
+                kind=kind,
+                payload=dict(payload) if payload is not None else None,
+                node_id=node_id,
+                vm_id=vm_id,
+                agent_id=agent_id,
+                cohort=cohort,
+                model_id=model_id,
+            )
+            if row is None:
+                self._conn.execute("INSERT INTO runs (run_id, next_seq) VALUES (?, 2)", (run_id,))
+                self._conn.execute(
+                    "INSERT INTO run_provenance VALUES (?, ?, NULL)",
+                    (run_id, SourceRuntime.SWARMLAB_FIRECRACKER.value),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE runs SET next_seq = ? WHERE run_id = ?", (seq + 1, run_id)
+                )
+            self._conn.execute(
+                "INSERT INTO events (run_id, seq, tick, kind, event_json, event_sha256) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    run_id,
+                    seq,
+                    event.tick,
+                    event.kind.value,
+                    canonical_json(event.model_dump(mode="json")),
+                    event.event_sha256,
+                ),
+            )
+        except BaseException:
+            if standalone:
+                self._conn.execute("ROLLBACK")
+            raise
+        if standalone:
+            self._conn.execute("COMMIT")
+        return event
+
+    @staticmethod
+    def _decode(event_json: str, event_sha256: str) -> SwarmEvent:
+        try:
+            event = SwarmEvent.model_validate_json(event_json)
+        except ValidationError as exc:
+            raise TelemetryStoreError(validation_message("stored event", exc)) from None
+        if event.event_sha256 != event_sha256:
+            raise TelemetryStoreError("stored event digest column does not match event body")
+        return event
+
+    def iter_events(
+        self, run_id: str, after_seq: int = 0, limit: int | None = None
+    ) -> Iterator[SwarmEvent]:
+        """Yield validated events for ``run_id`` with ``seq > after_seq`` in seq order."""
+        if after_seq < 0:
+            raise TelemetryStoreError("after_seq must be >= 0")
+        if limit is not None and limit < 0:
+            raise TelemetryStoreError("limit must be >= 0")
+        sql = (
+            "SELECT event_json, event_sha256 FROM events WHERE run_id = ? AND seq > ? ORDER BY seq"
+        )
+        params: tuple[object, ...] = (run_id, after_seq)
+        if limit is not None:
+            sql += " LIMIT ?"
+            params = (*params, limit)
+        rows: list[tuple[str, str]] = self._conn.execute(sql, params).fetchall()
+        for event_json, event_sha256 in rows:
+            yield self._decode(event_json, event_sha256)
+
+    def count_events(self, run_id: str) -> int:
+        """Number of events stored for ``run_id``."""
+        row = self._conn.execute(
+            "SELECT COUNT(*) FROM events WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        return 0 if row is None else int(row[0])
+
+    def latest_seq(self, run_id: str) -> int:
+        """Highest allocated ``seq`` for ``run_id`` (0 when the run has no events)."""
+        row = self._conn.execute(
+            "SELECT MAX(seq) FROM events WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        return 0 if row is None or row[0] is None else int(row[0])
+
+    def run_ids(self) -> tuple[str, ...]:
+        """All run identifiers with at least one allocated ``seq``, sorted."""
+        rows: list[tuple[str]] = self._conn.execute(
+            "SELECT run_id FROM runs ORDER BY run_id"
+        ).fetchall()
+        return tuple(row[0] for row in rows)
+
+    def export_ndjson(self, run_id: str, out_path: Path | str) -> int:
+        """Mirror a run's raw (unscrubbed) events to NDJSON for local debugging.
+
+        This mirror is NOT a public export: it is not scrubbed. Use the flusher
+        for anything that leaves the coordinator.
+        """
+        target = Path(out_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        count = 0
+        with target.open("w", encoding="utf-8", newline="\n") as handle:
+            for event in self.iter_events(run_id):
+                handle.write(json.dumps(event.model_dump(mode="json"), sort_keys=True))
+                handle.write("\n")
+                count += 1
+        return count

@@ -1,0 +1,356 @@
+"""Zero-dependency S3 SigV4 publisher for Cloudflare R2 DVR bundles.
+
+Uploads a verified bundle with path-style ``PUT`` requests signed with AWS
+Signature Version 4 (stdlib ``hmac`` + ``hashlib``). Ordering is the
+consistency contract for readers:
+
+1. every chunk and keyframe, with ``Cache-Control: public, max-age=31536000, immutable``
+   (their names are content-bound by the manifest digests), then
+2. ``manifest.json`` LAST with ``Cache-Control: public, max-age=5``.
+
+A reader that fetches a manifest therefore never references an object that is
+not yet uploaded. The bundle is re-verified with
+:func:`load_and_verify_bundle` before the first byte leaves the machine.
+
+The HTTP transport is injectable (:class:`Transport`) so tests run fully
+offline; the default transport opens a direct, address-pinned TLS stream.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import ipaddress
+import math
+import re
+import socket
+import ssl
+import urllib.parse
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Protocol
+
+from swarmlab.telemetry.flusher import MANIFEST_NAME, load_and_verify_bundle
+
+__all__ = [
+    "IMMUTABLE_CACHE_CONTROL",
+    "MANIFEST_CACHE_CONTROL",
+    "PublishError",
+    "PublishResult",
+    "R2Publisher",
+    "S3Config",
+    "Transport",
+    "UrllibTransport",
+    "sign_v4",
+]
+
+IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable"
+MANIFEST_CACHE_CONTROL = "public, max-age=5"
+_ALGORITHM = "AWS4-HMAC-SHA256"
+_UNRESERVED = "-_.~"
+
+
+class PublishError(RuntimeError):
+    """Raised when an upload fails or the bundle is not publishable."""
+
+
+@dataclass(frozen=True)
+class S3Config:
+    """Endpoint and credentials for an S3-compatible bucket (Cloudflare R2 by default).
+
+    ``endpoint`` is the account endpoint, for example
+    ``https://<account_id>.r2.cloudflarestorage.com``. ``prefix`` is prepended to
+    every object key (``<prefix>/runs/<run_id>/...``).
+    """
+
+    endpoint: str
+    bucket: str
+    access_key_id: str = field(repr=False)
+    secret_access_key: str = field(repr=False)
+    region: str = "auto"
+    prefix: str = ""
+
+    allow_custom_endpoint: bool = False
+    trusted_endpoint_hosts: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        # Accept DNS names only, no alternate authority spellings or nonstandard ports.
+        match = re.fullmatch(r"https://([a-z0-9.-]+)/?", self.endpoint)
+        host = match[1] if match else ""
+        if not re.fullmatch(r"[0-9a-f]{32}\.r2\.cloudflarestorage\.com", host) and not (
+            self.allow_custom_endpoint is True
+            and type(self.trusted_endpoint_hosts) is tuple
+            and host in self.trusted_endpoint_hosts
+            and len(host) <= 253
+            and re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", host)
+            and not host.endswith(".localhost")
+        ):
+            raise ValueError("untrusted S3 endpoint")
+        if not self.bucket or "/" in self.bucket:
+            raise ValueError("bucket must be a non-empty name without '/'")
+        if not self.access_key_id or not self.secret_access_key:
+            raise ValueError("S3 credentials are required")
+
+    @property
+    def host(self) -> str:
+        """Host header value for the endpoint."""
+        return urllib.parse.urlsplit(self.endpoint).netloc
+
+    def object_key(self, relative: str) -> str:
+        """Full object key for a bundle-relative path."""
+        prefix = self.prefix.strip("/")
+        return f"{prefix}/{relative}" if prefix else relative
+
+
+class Transport(Protocol):
+    """Minimal HTTP transport: send one request, return ``(status, body)``."""
+
+    def __call__(
+        self, method: str, url: str, headers: Mapping[str, str], body: bytes
+    ) -> tuple[int, bytes]: ...
+
+
+class UrllibTransport:
+    """Direct HTTPS PUT. No proxy discovery, redirects, retries or response bodies."""
+
+    def __init__(self, timeout_seconds: float = 60.0) -> None:
+        if not math.isfinite(timeout_seconds) or not 0 < timeout_seconds <= 300:
+            raise ValueError("invalid transport deadline")
+        self._timeout = timeout_seconds
+
+    def __call__(
+        self, method: str, url: str, headers: Mapping[str, str], body: bytes
+    ) -> tuple[int, bytes]:
+        loop = asyncio.new_event_loop()
+        try:
+            return loop.run_until_complete(self._send(method, url, headers, body)), b""
+        except Exception:
+            raise PublishError("upload failed") from None
+        finally:
+            # A timed-out resolver may still be finishing in its thread. Closing
+            # this loop does not wait for DNS, and it cannot resume the upload.
+            loop.close()
+
+    async def _send(self, method: str, url: str, headers: Mapping[str, str], body: bytes) -> int:
+        async with asyncio.timeout(self._timeout):
+            parsed = urllib.parse.urlsplit(url)
+            host = parsed.hostname
+            if parsed.scheme != "https" or not host or method != "PUT":
+                raise ValueError("invalid upload request")
+            records = await asyncio.get_running_loop().getaddrinfo(
+                host, 443, type=socket.SOCK_STREAM
+            )
+            addresses = [ipaddress.ip_address(str(record[4][0])) for record in records]
+            if not addresses or any(
+                not ip.is_global or ip.is_multicast or ip.is_reserved for ip in addresses
+            ):
+                raise ValueError("unsafe destination")
+            # Unlike create_default_context, this never opens SSLKEYLOGFILE.
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN | ssl.VERIFY_X509_STRICT
+            context.load_default_certs(ssl.Purpose.SERVER_AUTH)
+            reader, writer = await asyncio.open_connection(
+                str(addresses[0]),
+                443,
+                ssl=context,
+                server_hostname=host,
+                ssl_handshake_timeout=self._timeout,
+                limit=8192,
+            )
+            try:
+                lines = [
+                    f"PUT {parsed.path} HTTP/1.1",
+                    f"Content-Length: {len(body)}",
+                    "Connection: close",
+                ]
+                for name, value in headers.items():
+                    if not re.fullmatch(r"[a-z0-9-]+", name) or not re.fullmatch(r"[ -~]+", value):
+                        raise ValueError("invalid upload headers")
+                    lines.append(f"{name}: {value}")
+                writer.write(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+                writer.write(body)
+                await writer.drain()
+                match = re.fullmatch(
+                    rb"HTTP/1\.[01] (2[0-9]{2}) [^\r\n]*\r\n", await reader.readline()
+                )
+                if not match:
+                    raise ValueError("upload rejected")
+                for _ in range(100):
+                    line = await reader.readline()
+                    if line == b"\r\n":
+                        return int(match[1])
+                    if not line.endswith(b"\r\n") or b":" not in line:
+                        break
+                raise ValueError("invalid upload response")
+            finally:
+                writer.transport.abort()
+
+
+def _uri_encode(value: str, *, keep_slash: bool) -> str:
+    return urllib.parse.quote(value, safe=_UNRESERVED + ("/" if keep_slash else ""))
+
+
+def _hmac(key: bytes, message: str) -> bytes:
+    return hmac.new(key, message.encode("utf-8"), hashlib.sha256).digest()
+
+
+def _canonical_query(query: str) -> str:
+    pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+    encoded = sorted(
+        (_uri_encode(key, keep_slash=False), _uri_encode(value, keep_slash=False))
+        for key, value in pairs
+    )
+    return "&".join(f"{key}={value}" for key, value in encoded)
+
+
+def sign_v4(
+    *,
+    method: str,
+    url: str,
+    headers: Mapping[str, str],
+    payload_sha256: str,
+    access_key_id: str,
+    secret_access_key: str,
+    region: str,
+    amz_date: str,
+    service: str = "s3",
+) -> str:
+    """Return the SigV4 ``Authorization`` header value for a request.
+
+    ``headers`` must already contain ``host``, ``x-amz-date`` and
+    ``x-amz-content-sha256``; every supplied header is signed. ``url`` path
+    segments must already be URI-encoded (S3 does not double-encode).
+    """
+    parsed = urllib.parse.urlsplit(url)
+    lowered = {name.lower().strip(): " ".join(value.split()) for name, value in headers.items()}
+    signed_headers = ";".join(sorted(lowered))
+    canonical_headers = "".join(f"{name}:{lowered[name]}\n" for name in sorted(lowered))
+    canonical_request = "\n".join(
+        (
+            method.upper(),
+            parsed.path or "/",
+            _canonical_query(parsed.query),
+            canonical_headers,
+            signed_headers,
+            payload_sha256,
+        )
+    )
+    date = amz_date[:8]
+    scope = f"{date}/{region}/{service}/aws4_request"
+    string_to_sign = "\n".join(
+        (
+            _ALGORITHM,
+            amz_date,
+            scope,
+            hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
+        )
+    )
+    key = _hmac(("AWS4" + secret_access_key).encode("utf-8"), date)
+    key = _hmac(key, region)
+    key = _hmac(key, service)
+    key = _hmac(key, "aws4_request")
+    signature = hmac.new(key, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+    return (
+        f"{_ALGORITHM} Credential={access_key_id}/{scope}, "
+        f"SignedHeaders={signed_headers}, Signature={signature}"
+    )
+
+
+@dataclass(frozen=True)
+class PublishResult:
+    """Ordered object keys uploaded for one bundle (manifest is always last)."""
+
+    run_id: str
+    uploaded_keys: tuple[str, ...]
+    manifest_sha256: str
+
+
+def _content_type(relative: str) -> str:
+    # Objects are served as opaque gzip (no Content-Encoding) so clients verify the
+    # manifest SHA-256 over the exact stored bytes before decompressing.
+    if relative.endswith(".gz"):
+        return "application/gzip"
+    return "application/json"
+
+
+class R2Publisher:
+    """Publish verified telemetry bundles to an S3-compatible bucket."""
+
+    def __init__(
+        self,
+        config: S3Config,
+        transport: Transport | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._config = config
+        self._transport: Transport = transport if transport is not None else UrllibTransport()
+        self._clock = clock if clock is not None else (lambda: datetime.now(UTC))
+
+    def _put(self, relative: str, body: bytes, extra_headers: Mapping[str, str]) -> str:
+        config = self._config
+        key = config.object_key(relative)
+        path = "/" + _uri_encode(config.bucket, keep_slash=False) + "/"
+        path += _uri_encode(key, keep_slash=True)
+        url = config.endpoint.rstrip("/") + path
+        now = self._clock().astimezone(UTC)
+        amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+        payload_sha256 = hashlib.sha256(body).hexdigest()
+        headers = {
+            "host": config.host,
+            "x-amz-date": amz_date,
+            "x-amz-content-sha256": payload_sha256,
+            **{name.lower(): value for name, value in extra_headers.items()},
+        }
+        headers["authorization"] = sign_v4(
+            method="PUT",
+            url=url,
+            headers=headers,
+            payload_sha256=payload_sha256,
+            access_key_id=config.access_key_id,
+            secret_access_key=config.secret_access_key,
+            region=config.region,
+            amz_date=amz_date,
+        )
+        try:
+            status, _ = self._transport("PUT", url, headers, body)
+            if type(status) is not int or not 200 <= status < 300:
+                raise PublishError("upload rejected")
+        except Exception:
+            raise PublishError("upload failed") from None
+        return key
+
+    def publish_bundle(self, bundle_dir: Path | str, run_id: str) -> PublishResult:
+        """Verify then upload ``run_id``'s bundle: immutable objects first, manifest last."""
+        verified = load_and_verify_bundle(bundle_dir, run_id)
+        uploaded: list[str] = []
+        immutable = [ref.path for ref in verified.manifest.chunks] + [
+            ref.path for ref in verified.manifest.keyframes
+        ]
+        for relative in immutable:
+            body = verified.artifacts[relative]
+            uploaded.append(
+                self._put(
+                    f"runs/{run_id}/{relative}",
+                    body,
+                    {
+                        "cache-control": IMMUTABLE_CACHE_CONTROL,
+                        "content-type": _content_type(relative),
+                    },
+                )
+            )
+        manifest_body = verified.artifacts[MANIFEST_NAME]
+        uploaded.append(
+            self._put(
+                f"runs/{run_id}/{MANIFEST_NAME}",
+                manifest_body,
+                {"cache-control": MANIFEST_CACHE_CONTROL, "content-type": "application/json"},
+            )
+        )
+        return PublishResult(
+            run_id=run_id,
+            uploaded_keys=tuple(uploaded),
+            manifest_sha256=hashlib.sha256(manifest_body).hexdigest(),
+        )

@@ -64,6 +64,19 @@ from swarmlab.sandbox import (
     verify_attempt,
     verify_receipt_integrity,
 )
+from swarmlab.telemetry import (
+    BundleVerificationError,
+    DetailLevel,
+    OpenSwarmImportError,
+    TelemetryLeakError,
+    TelemetryScrubError,
+    TelemetryStore,
+    TelemetryStoreError,
+    flush_bundle,
+    import_openswarm_bundle,
+    load_and_verify_bundle,
+)
+from swarmlab.telemetry.limits import validation_message
 
 _EMPTY_SHA256 = sha256_text("")
 _GUARD_ENV_DIGEST = sha256_text("swarmlab:cli-step-guard:v1")
@@ -937,6 +950,62 @@ def _cmd_step_record(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_telemetry_flush(args: argparse.Namespace) -> int:
+    db = Path(args.db)
+    if not db.is_file():
+        raise _CliError("telemetry database not found")
+    with TelemetryStore(db) as store:
+        runtime, note = store.provenance(args.run_id)
+        manifest = flush_bundle(
+            store.iter_events(args.run_id),
+            Path(args.out),
+            args.run_id,
+            detail_level=DetailLevel(args.detail_level),
+            max_events_per_chunk=args.chunk_size,
+            source_runtime=runtime,
+            openswarm_attestation_note=note,
+        )
+    _print_json(
+        {
+            "run_id": manifest.run_id,
+            "event_count": manifest.event_count,
+            "chunks": len(manifest.chunks),
+            "keyframes": len(manifest.keyframes),
+            "detail_level": manifest.detail_level.value,
+            "manifest_sha256": manifest.manifest_sha256,
+        }
+    )
+    return 0
+
+
+def _cmd_telemetry_verify(args: argparse.Namespace) -> int:
+    verified = load_and_verify_bundle(Path(args.bundle), args.run_id)
+    _print_json(
+        {
+            "ok": True,
+            "run_id": verified.manifest.run_id,
+            "event_count": len(verified.events),
+            "keyframes": len(verified.keyframes),
+            "source_runtime": verified.manifest.source_runtime.value,
+            "manifest_sha256": verified.manifest.manifest_sha256,
+        }
+    )
+    return 0
+
+
+def _cmd_telemetry_import_openswarm(args: argparse.Namespace) -> int:
+    manifest, report = import_openswarm_bundle(
+        Path(args.export_dir),
+        args.run_id,
+        Path(args.out),
+        detail_level=DetailLevel(args.detail_level),
+    )
+    _print_json(
+        {**report.to_json(), "run_id": manifest.run_id, "manifest_sha256": manifest.manifest_sha256}
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="swarmlab",
@@ -1084,6 +1153,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_sr.add_argument("--contributor-id", default="swarmlab-step")
     p_sr.set_defaults(handler=_cmd_step_record)
 
+    # telemetry
+    p_tel = sub.add_parser("telemetry", help="SwarmEvent firehose bundles for DVR playback.")
+    tel_sub = p_tel.add_subparsers(dest="telemetry_command", required=True)
+    detail_choices = [level.value for level in DetailLevel]
+
+    p_tf = tel_sub.add_parser("flush", help="Scrub and flush a run to a gzip chunk bundle.")
+    p_tf.add_argument("--db", required=True, help="TelemetryStore SQLite database path.")
+    p_tf.add_argument("--run-id", required=True, help="Run identifier.")
+    p_tf.add_argument("--out", required=True, help="Bundle output root directory.")
+    p_tf.add_argument("--detail-level", choices=detail_choices, default="summary_only")
+    p_tf.add_argument("--chunk-size", type=int, default=5000, help="Max events per chunk.")
+    p_tf.set_defaults(handler=_cmd_telemetry_flush)
+
+    p_tv = tel_sub.add_parser("verify", help="Verify every digest in a telemetry bundle.")
+    p_tv.add_argument("--bundle", required=True, help="Bundle root directory.")
+    p_tv.add_argument("--run-id", required=True, help="Run identifier.")
+    p_tv.set_defaults(handler=_cmd_telemetry_verify)
+
+    p_ti = tel_sub.add_parser(
+        "import-openswarm", help="Import an OpenSwarm public run export as a DVR bundle."
+    )
+    p_ti.add_argument("--export-dir", required=True, help="OpenSwarm run export directory.")
+    p_ti.add_argument("--run-id", required=True, help="SwarmLab run identifier to assign.")
+    p_ti.add_argument("--out", required=True, help="Bundle output root directory.")
+    p_ti.add_argument("--detail-level", choices=detail_choices, default="summary_only")
+    p_ti.set_defaults(handler=_cmd_telemetry_import_openswarm)
+
     return parser
 
 
@@ -1101,6 +1197,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     try:
+        if args.command == "telemetry":
+            try:
+                return int(handler(args))
+            except OSError:
+                print("error: telemetry filesystem operation failed", file=sys.stderr)
+                return 1
         return int(handler(args))
     except (
         _CliError,
@@ -1109,10 +1211,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         LedgerError,
         ModelAdapterError,
         TaskBoardError,
+        BundleVerificationError,
+        OpenSwarmImportError,
+        TelemetryLeakError,
+        TelemetryScrubError,
+        TelemetryStoreError,
         FileNotFoundError,
         ValueError,
     ) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        message = (
+            validation_message("record", exc) if isinstance(exc, ValidationError) else str(exc)
+        )
+        print(f"error: {message}", file=sys.stderr)
         return 1
 
 
