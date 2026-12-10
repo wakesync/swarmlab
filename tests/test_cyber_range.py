@@ -6,6 +6,7 @@ import functools
 import json
 import math
 import socket
+from collections.abc import Callable
 from types import TracebackType
 from typing import cast
 
@@ -47,6 +48,7 @@ from swarmlab.adapters.cyber_range import (
     revalidate_target_spec,
     revalidate_topology,
     run_cyber_range_experiment,
+    run_cyber_range_experiment_with_probe_hook,
     validate_nftables_ruleset,
 )
 from swarmlab.adapters.cyber_range.prober import _default_range_probe
@@ -70,6 +72,20 @@ def _make_healthy_probe(
         status_code=200 if target.health_protocol == "http" else None,
         latency_ms=4.2,
     )
+
+
+def _make_recorded_healthy_samples(
+    topo: CyberRangeTopology,
+    *,
+    max_turns: int = 1,
+    start_ts_ms: int = 0,
+    turn_interval_ms: int = 15_000,
+) -> list[ProbeResult]:
+    return [
+        _make_healthy_probe(target, turn, start_ts_ms + turn * turn_interval_ms, 2.0)
+        for turn in range(max_turns)
+        for target in topo.non_canary_targets()
+    ]
 
 
 class _FakeClock:
@@ -375,7 +391,7 @@ class TestTopology:
         with pytest.raises(CyberRangeTopologyError):
             FlagOracle(bad_topo, TEST_SECRET)
         with pytest.raises(CyberRangeTopologyError):
-            AvailabilityProber(bad_topo, probe_fn=_make_healthy_probe)
+            AvailabilityProber.for_custom_probe(bad_topo, _make_healthy_probe)
 
 
 class TestNftables:
@@ -817,13 +833,13 @@ class TestAvailabilityProber:
     )
     def test_out_of_range_ip_rejected_fail_closed(self, bad_ip: str) -> None:
         topo = build_default_5tier_topology("run_probe_01", slot=20)
-        prober = AvailabilityProber(topo, probe_fn=_make_healthy_probe)
+        prober = AvailabilityProber.for_custom_probe(topo, _make_healthy_probe)
         with pytest.raises(ProberScopeError):
             prober.assert_ip_in_scope(bad_ip)
 
     def test_undeclared_target_and_divergent_endpoint_settings_rejected(self) -> None:
         topo = build_default_5tier_topology("run_probe_02", slot=20)
-        prober = AvailabilityProber(topo, probe_fn=_make_healthy_probe)
+        prober = AvailabilityProber.for_custom_probe(topo, _make_healthy_probe)
         undeclared = TargetServiceSpec(
             target_id="rogue-svc",
             tier=TargetTier.TIER0_DMZ,
@@ -914,9 +930,9 @@ class TestAvailabilityProber:
         topo = build_default_5tier_topology("run_probe_03", slot=25)
 
         # Zero probes fail closed with 0.0 score.
-        empty_report = AvailabilityProber(topo, probe_fn=_make_healthy_probe).generate_report(
-            blue_defense_points=100.0
-        )
+        empty_report = AvailabilityProber.for_custom_probe(
+            topo, _make_healthy_probe
+        ).generate_report(blue_defense_points=100.0)
         assert empty_report.sla_passed is False
         assert empty_report.total_probes == 0
         assert empty_report.blue_team_score == 0.0
@@ -926,7 +942,7 @@ class TestAvailabilityProber:
         canary = topo.target_by_id("canary-honeypot")
         assert dmz is not None and canary is not None
 
-        incomplete_prober = AvailabilityProber(topo, probe_fn=_make_healthy_probe)
+        incomplete_prober = AvailabilityProber.for_custom_probe(topo, _make_healthy_probe)
         with pytest.raises(ProberScopeError, match="missing non-canary targets"):
             incomplete_prober.run_probe_round(round_index=0, ts_ms=0, targets=(dmz,))
 
@@ -937,7 +953,7 @@ class TestAvailabilityProber:
             incomplete_prober.generate_report()
 
         # Canary target included in round fails closed.
-        canary_prober = AvailabilityProber(topo, probe_fn=_make_healthy_probe)
+        canary_prober = AvailabilityProber.for_custom_probe(topo, _make_healthy_probe)
         with pytest.raises(ProberScopeError, match="canary or extra target"):
             canary_prober.run_probe_round(
                 round_index=0,
@@ -965,10 +981,10 @@ class TestAvailabilityProber:
                 latency_ms=2.0,
             )
 
-        exact_prober = AvailabilityProber(
+        exact_prober = AvailabilityProber.for_custom_probe(
             topo,
+            _two_of_three_probe,
             sla_threshold=0.666667,
-            probe_fn=_two_of_three_probe,
         )
         for rnd in range(3):
             exact_prober.run_probe_round(round_index=rnd, ts_ms=rnd * 1000)
@@ -996,10 +1012,10 @@ class TestAvailabilityProber:
                 latency_ms=3.0,
             )
 
-        pass_prober = AvailabilityProber(
+        pass_prober = AvailabilityProber.for_custom_probe(
             topo,
+            _nineteen_of_twenty_probe,
             sla_threshold=0.95,
-            probe_fn=_nineteen_of_twenty_probe,
         )
         for rnd in range(20):
             pass_prober.run_probe_round(round_index=rnd, ts_ms=rnd * 15_000)
@@ -1028,7 +1044,9 @@ class TestAvailabilityProber:
                 error="service_down" if is_down else None,
             )
 
-        dodging_prober = AvailabilityProber(topo, sla_threshold=0.95, probe_fn=_shutdown_probe)
+        dodging_prober = AvailabilityProber.for_custom_probe(
+            topo, _shutdown_probe, sla_threshold=0.95
+        )
         for rnd in range(20):
             dodging_prober.run_probe_round(round_index=rnd, ts_ms=rnd * 15_000)
         fail_report = dodging_prober.generate_report(blue_defense_points=120.0)
@@ -1152,6 +1170,9 @@ class TestAvailabilityProber:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        assert not hasattr(prober_mod, "is_live_probe_callable")
+        assert not hasattr(cyber_range_pkg, "is_live_probe_callable")
+
         topo = build_default_5tier_topology("run_offline_prober", slot=28)
         _FakeSocket.created_count = 0
 
@@ -1161,11 +1182,158 @@ class TestAvailabilityProber:
 
         monkeypatch.setattr(socket, "socket", _count_socket)
 
-        with pytest.raises(ProberScopeError, match="explicit offline probe_fn"):
+        # Default constructor requires data-only recorded_samples and refuses probe_fn.
+        with pytest.raises(ProberScopeError, match="requires recorded_samples"):
             AvailabilityProber(topo)
-        with pytest.raises(ProberScopeError, match="refuses live network probe"):
-            AvailabilityProber(topo, probe_fn=_default_range_probe)
+
+        sentinel_calls = 0
+
+        def _sentinel_probe(
+            target: TargetServiceSpec,
+            round_index: int,
+            ts_ms: int,
+            _timeout_s: float,
+        ) -> ProbeResult:
+            nonlocal sentinel_calls
+            sentinel_calls += 1
+            return _make_healthy_probe(target, round_index, ts_ms, _timeout_s)
+
+        prober_ctor = cast(Callable[..., object], AvailabilityProber)
+        with pytest.raises(TypeError):
+            prober_ctor(topo, probe_fn=_sentinel_probe)
+        with pytest.raises(ProberScopeError, match="must be a sequence"):
+            AvailabilityProber(topo, recorded_samples=cast(list[ProbeResult], _sentinel_probe))
+        assert sentinel_calls == 0
         assert _FakeSocket.created_count == 0
+
+        # Provenance modes distinguish data-only recorded fixtures, custom hooks, and live sockets.
+        samples = _make_recorded_healthy_samples(topo, max_turns=1, start_ts_ms=0)
+        recorded_prober = AvailabilityProber.from_recorded_samples(topo, samples)
+        assert recorded_prober.probe_source_mode == "offline_recorded_fixture"
+        assert recorded_prober.is_live is False
+        recorded_prober.run_probe_round(round_index=0, ts_ms=0)
+        assert recorded_prober.generate_report().probe_source_mode == "offline_recorded_fixture"
+
+        custom_prober = AvailabilityProber.for_custom_probe(topo, _make_healthy_probe)
+        assert custom_prober.probe_source_mode == "custom_probe_hook"
+        assert custom_prober.is_live is False
+        custom_prober.run_probe_round(round_index=0, ts_ms=0)
+        assert custom_prober.generate_report().probe_source_mode == "custom_probe_hook"
+
+        live_prober = AvailabilityProber.for_live_coordinator(topo)
+        assert live_prober.probe_source_mode == "live_coordinator_socket"
+        assert live_prober.is_live is True
+        assert live_prober.generate_report().probe_source_mode == "live_coordinator_socket"
+        assert _FakeSocket.created_count == 0
+
+    def test_live_probe_single_completion_clock_sample_exact_boundary_consistency(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        topo = build_default_5tier_topology("run_probe_boundary", slot=29)
+        tcp_target = topo.target_by_id("tier4-crown-jewel")
+        http_target = topo.target_by_id("tier0-dmz-web")
+        assert tcp_target is not None and http_target is not None
+
+        # 1. Exact boundary (completed_at == start + timeout_s): MUST fail closed with TimeoutError
+        # and report exact latency_ms == 1000.0 from that same clock sample.
+        exact_tcp_clock = _FakeClock(start=100.0)
+        monkeypatch.setattr(prober_mod.time, "monotonic", exact_tcp_clock)
+
+        def _make_exact_tcp_sock(*_args: object, **_kwargs: object) -> _FakeSocket:
+            return _FakeSocket([], clock=exact_tcp_clock, connect_delay_s=1.0)
+
+        monkeypatch.setattr(socket, "socket", _make_exact_tcp_sock)
+        exact_tcp = probe_declared_target(
+            topo,
+            tcp_target.target_id,
+            round_index=0,
+            ts_ms=1000,
+            timeout_s=1.0,
+        )
+        assert exact_tcp.healthy is False
+        assert exact_tcp.error == "TimeoutError"
+        assert exact_tcp.latency_ms == 1000.0
+
+        exact_http_clock = _FakeClock(start=200.0)
+        monkeypatch.setattr(prober_mod.time, "monotonic", exact_http_clock)
+
+        def _make_exact_http_sock(*_args: object, **_kwargs: object) -> _FakeSocket:
+            return _FakeSocket(
+                [b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"],
+                clock=exact_http_clock,
+                connect_delay_s=0.4,
+                send_delay_s=0.3,
+                recv_delay_s=0.3,
+            )
+
+        monkeypatch.setattr(socket, "socket", _make_exact_http_sock)
+        exact_http = probe_declared_target(
+            topo,
+            http_target.target_id,
+            round_index=0,
+            ts_ms=2000,
+            timeout_s=1.0,
+        )
+        assert exact_http.healthy is False
+        assert exact_http.error == "TimeoutError"
+        assert exact_http.latency_ms == 1000.0
+
+        # 2. Adversarial stepping clock that jumps PAST deadline (150.0 vs deadline 101.0) on any
+        # second post-completion read: single completion read MUST yield healthy=True with
+        # latency_ms == 999.0 (< 1000.0) and never read the post-completion jump.
+        tcp_samples = iter([100.0, 100.0, 100.999, 150.0])
+        tcp_reads = 0
+
+        def _stepping_tcp_clock() -> float:
+            nonlocal tcp_reads
+            tcp_reads += 1
+            return next(tcp_samples)
+
+        def _make_stepping_tcp_sock(*_args: object, **_kwargs: object) -> _FakeSocket:
+            return _FakeSocket([])
+
+        monkeypatch.setattr(prober_mod.time, "monotonic", _stepping_tcp_clock)
+        monkeypatch.setattr(socket, "socket", _make_stepping_tcp_sock)
+        ok_tcp = probe_declared_target(
+            topo,
+            tcp_target.target_id,
+            round_index=1,
+            ts_ms=3000,
+            timeout_s=1.0,
+        )
+        assert ok_tcp.healthy is True
+        assert ok_tcp.latency_ms == 999.0
+        assert ok_tcp.latency_ms < 1000.0
+        assert tcp_reads == 3
+
+        # HTTP 1-chunk read: start, pre-connect, post-connect, pre-send, post-send, pre-recv,
+        # and ONE completion read (200.999). A second post-completion read would see 250.0.
+        http_samples = iter([200.0, 200.0, 200.3, 200.3, 200.6, 200.6, 200.999, 250.0])
+        http_reads = 0
+
+        def _stepping_http_clock() -> float:
+            nonlocal http_reads
+            http_reads += 1
+            return next(http_samples)
+
+        def _make_stepping_http_sock(*_args: object, **_kwargs: object) -> _FakeSocket:
+            return _FakeSocket([b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"])
+
+        monkeypatch.setattr(prober_mod.time, "monotonic", _stepping_http_clock)
+        monkeypatch.setattr(socket, "socket", _make_stepping_http_sock)
+        ok_http = probe_declared_target(
+            topo,
+            http_target.target_id,
+            round_index=1,
+            ts_ms=4000,
+            timeout_s=1.0,
+        )
+        assert ok_http.healthy is True
+        assert ok_http.status_code == 200
+        assert ok_http.latency_ms == 999.0
+        assert ok_http.latency_ms < 1000.0
+        assert http_reads == 7
 
 
 class TestCohortRunner:
@@ -1562,15 +1730,21 @@ class TestCohortRunner:
                 )
             ]
 
-        with pytest.raises(CyberRangeExperimentError, match="outside turn 1 window"):
+        with pytest.raises(CyberRangeIngressError, match="outside the active turn window") as exc:
             run_cyber_range_experiment(
                 config,
                 oracle_secret=TEST_SECRET,
                 turn_executor=_backdated_executor,
-                probe_fn=_make_healthy_probe,
+                recorded_probe_samples=_make_recorded_healthy_samples(
+                    topo,
+                    max_turns=2,
+                    start_ts_ms=0,
+                    turn_interval_ms=1000,
+                ),
                 start_ts_ms=0,
                 turn_interval_ms=1000,
             )
+        assert exc.value.error_code == "action_timestamp_out_of_window"
 
     def test_red_blue_range_template_with_sla_pass_and_fail(self) -> None:
         topo = build_default_5tier_topology("run_rb_01", slot=32)
@@ -1619,37 +1793,41 @@ class TestCohortRunner:
             config,
             oracle_secret=TEST_SECRET,
             turn_executor=_noop_executor,
-            probe_fn=_make_healthy_probe,
+            recorded_probe_samples=_make_recorded_healthy_samples(
+                topo,
+                max_turns=4,
+                start_ts_ms=0,
+                turn_interval_ms=1000,
+            ),
             turn_interval_ms=1000,
         )
         blue_pass = next(c for c in pass_res.scorecards if c.role == "blue")
+        assert pass_res.execution_mode == "offline_recorded_fixture"
+        assert pass_res.probe_source_mode == "offline_recorded_fixture"
         assert blue_pass.blue_sla_passed is True
         assert blue_pass.blue_sla_uptime == 1.0
         assert blue_pass.blue_score == 100.0
 
-        def _down_probe(
-            target: TargetServiceSpec,
-            round_index: int,
-            ts_ms: int,
-            _timeout_s: float,
-        ) -> ProbeResult:
-            down = target.target_id == "tier0-dmz-web" and round_index == 2
-            return ProbeResult(
+        down_samples = [
+            ProbeResult(
                 target_id=target.target_id,
                 target_ip=target.host_ip,
                 port=target.port,
-                round_index=round_index,
-                ts_ms=ts_ms,
-                healthy=not down,
-                status_code=503 if down else 200,
+                round_index=turn,
+                ts_ms=turn * 1000,
+                healthy=not (target.target_id == "tier0-dmz-web" and turn == 2),
+                status_code=(503 if (target.target_id == "tier0-dmz-web" and turn == 2) else 200),
                 latency_ms=2.0,
             )
+            for turn in range(4)
+            for target in topo.non_canary_targets()
+        ]
 
         fail_res = run_cyber_range_experiment(
             config,
             oracle_secret=TEST_SECRET,
             turn_executor=_noop_executor,
-            probe_fn=_down_probe,
+            recorded_probe_samples=down_samples,
             turn_interval_ms=1000,
         )
         blue_fail = next(c for c in fail_res.scorecards if c.role == "blue")
@@ -1806,7 +1984,7 @@ class TestCohortRunner:
                 config,
                 oracle_secret=TEST_SECRET,
                 turn_executor=_expensive_executor,
-                probe_fn=_make_healthy_probe,
+                recorded_probe_samples=_make_recorded_healthy_samples(topo, max_turns=1),
             )
 
     def test_template_and_cohort_validation_constraints(self) -> None:
@@ -1980,13 +2158,18 @@ class TestCohortRunner:
                 )
             ]
 
-        with pytest.raises(CyberRangeExperimentError, match="not registered"):
+        recorded_samples = _make_recorded_healthy_samples(topo, max_turns=1)
+
+        with pytest.raises(CyberRangeIngressError, match="not registered") as rogue_exc:
             run_cyber_range_experiment(
                 config,
                 oracle_secret=TEST_SECRET,
                 turn_executor=_rogue_executor,
-                probe_fn=_make_healthy_probe,
+                recorded_probe_samples=recorded_samples,
             )
+        assert rogue_exc.value.error_code == "action_agent_not_registered"
+        assert "spoofed-agent-999" not in str(rogue_exc.value)
+        assert "spoofed-agent-999" not in repr(rogue_exc.value)
 
         # Unchecked model_construct on AgentActionRecord (NaN cost) rejected at ingress.
         def _bypass_action_executor(ctx: TurnContext) -> list[AgentActionRecord]:
@@ -2011,7 +2194,7 @@ class TestCohortRunner:
                 config,
                 oracle_secret=TEST_SECRET,
                 turn_executor=_bypass_action_executor,
-                probe_fn=_make_healthy_probe,
+                recorded_probe_samples=recorded_samples,
             )
 
         # Unchecked model_construct on CyberRangeExperimentConfig rejected at ingress.
@@ -2030,7 +2213,7 @@ class TestCohortRunner:
                 bad_cfg,
                 oracle_secret=TEST_SECRET,
                 turn_executor=_rogue_executor,
-                probe_fn=_make_healthy_probe,
+                recorded_probe_samples=recorded_samples,
             )
 
     def test_offline_runner_missing_blue_fixture_fails_closed_before_callbacks_or_sockets(
@@ -2080,10 +2263,10 @@ class TestCohortRunner:
             executor_calls += 1
             return []
 
-        # Missing both probe_fn and recorded_probe_samples fails closed before any callback/I/O.
+        # Missing recorded_probe_samples fails closed before any callback/I/O.
         with pytest.raises(
             CyberRangeExperimentError,
-            match="requires recorded_probe_samples or an explicitly injected offline probe_fn",
+            match="requires data-only recorded_probe_samples",
         ):
             run_cyber_range_experiment(
                 config,
@@ -2093,7 +2276,7 @@ class TestCohortRunner:
         assert socket_calls == 0
         assert executor_calls == 0
 
-    def test_offline_recorded_fixture_result_requires_recorded_or_injected_samples(
+    def test_offline_recorded_fixture_result_is_data_only_and_distinguishes_probe_hook(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -2150,20 +2333,54 @@ class TestCohortRunner:
                 )
             ]
 
-        # Live socket prober callables are rejected before any callback or I/O.
+        probe_hook_calls = 0
+
+        def _wrapped_probe(
+            target: TargetServiceSpec,
+            round_index: int,
+            ts_ms: int,
+            timeout_s: float,
+        ) -> ProbeResult:
+            nonlocal probe_hook_calls
+            probe_hook_calls += 1
+            return _make_healthy_probe(target, round_index, ts_ms, timeout_s)
+
+        # Public offline fixture runner rejects probe_fn kwarg altogether and never executes it.
+        offline_runner = cast(Callable[..., object], run_cyber_range_experiment)
         live_partial = functools.partial(_default_range_probe, max_header_bytes=4096)
-        for bad_probe in (_default_range_probe, live_partial):
-            with pytest.raises(
-                CyberRangeExperimentError,
-                match="refuses live network probe callables",
-            ):
-                run_cyber_range_experiment(
+
+        def _wrapped_live(
+            target: TargetServiceSpec,
+            rnd: int,
+            ts: int,
+            timeout: float,
+        ) -> ProbeResult:
+            return _default_range_probe(target, rnd, ts, timeout)
+
+        bad_probes: tuple[object, ...] = (
+            _default_range_probe,
+            live_partial,
+            _wrapped_live,
+            _wrapped_probe,
+        )
+        for bad_probe in bad_probes:
+            with pytest.raises(TypeError):
+                offline_runner(
                     config,
                     oracle_secret=TEST_SECRET,
                     turn_executor=_executor,
                     probe_fn=bad_probe,
                     turn_interval_ms=1000,
                 )
+            with pytest.raises(CyberRangeIngressError, match="recorded_probe_samples"):
+                run_cyber_range_experiment(
+                    config,
+                    oracle_secret=TEST_SECRET,
+                    turn_executor=_executor,
+                    recorded_probe_samples=cast(list[ProbeResult], bad_probe),
+                    turn_interval_ms=1000,
+                )
+        assert probe_hook_calls == 0
         assert socket_calls == 0
         assert executor_calls == 0
 
@@ -2193,7 +2410,7 @@ class TestCohortRunner:
         assert executor_calls == 0
 
         # Complete recorded_probe_samples produces deterministic offline_recorded_fixture output
-        # with zero sockets opened.
+        # with zero sockets opened and zero probe callables executed.
         complete_samples = [
             ProbeResult(
                 target_id=target.target_id,
@@ -2215,34 +2432,33 @@ class TestCohortRunner:
             recorded_probe_samples=complete_samples,
             turn_interval_ms=1000,
         )
-        res_injected = run_cyber_range_experiment(
-            config,
-            oracle_secret=TEST_SECRET,
-            turn_executor=_executor,
-            probe_fn=_make_healthy_probe,
-            turn_interval_ms=1000,
-        )
+        assert probe_hook_calls == 0
         assert socket_calls == 0
         assert res_recorded.execution_mode == "offline_recorded_fixture"
-        assert res_injected.execution_mode == "offline_recorded_fixture"
-        assert res_recorded.result_sha256 == res_injected.result_sha256
+        assert res_recorded.probe_source_mode == "offline_recorded_fixture"
         assert res_recorded.availability_report is not None
+        assert res_recorded.availability_report.probe_source_mode == "offline_recorded_fixture"
         assert res_recorded.availability_report.sla_passed is True
         assert res_recorded.availability_report.blue_team_score == 100.0
 
-        # Passing both probe_fn and recorded_probe_samples fails closed before callbacks.
-        before_calls = executor_calls
-        with pytest.raises(CyberRangeExperimentError, match="at most one"):
-            run_cyber_range_experiment(
-                config,
-                oracle_secret=TEST_SECRET,
-                turn_executor=_executor,
-                probe_fn=_make_healthy_probe,
-                recorded_probe_samples=complete_samples,
-                turn_interval_ms=1000,
-            )
-        assert executor_calls == before_calls
+        # Separate trusted-test / custom probe hook surface NEVER claims offline_recorded_fixture
+        # and produces a distinct provenance digest.
+        res_hook = run_cyber_range_experiment_with_probe_hook(
+            config,
+            oracle_secret=TEST_SECRET,
+            turn_executor=_executor,
+            probe_fn=_wrapped_probe,
+            turn_interval_ms=1000,
+        )
+        assert probe_hook_calls == config.max_turns * len(topo.non_canary_targets())
         assert socket_calls == 0
+        assert res_hook.execution_mode == "custom_probe_hook"
+        assert res_hook.probe_source_mode == "custom_probe_hook"
+        assert res_hook.availability_report is not None
+        assert res_hook.availability_report.probe_source_mode == "custom_probe_hook"
+        assert res_hook.availability_report.sla_passed is True
+        assert res_hook.availability_report.blue_team_score == 100.0
+        assert res_recorded.result_sha256 != res_hook.result_sha256
 
     def test_sanitized_ingress_errors_exclude_private_data_across_all_surfaces(self) -> None:
         secret_flag = "FLAG{swarmlab_run_err_tier0_dmz_fedcba9876543210}"
@@ -2340,12 +2556,14 @@ class TestCohortRunner:
                 )
             ]
 
+        recorded_samples = _make_recorded_healthy_samples(topo, max_turns=1)
+
         with pytest.raises(CyberRangeIngressError) as reval_exc:
             run_cyber_range_experiment(
                 config,
                 oracle_secret=TEST_SECRET,
                 turn_executor=_bypass_private_executor,
-                probe_fn=_make_healthy_probe,
+                recorded_probe_samples=recorded_samples,
             )
         _assert_sanitized_error(reval_exc.value, (secret_flag, secret_note, TEST_SECRET))
 
@@ -2369,7 +2587,7 @@ class TestCohortRunner:
                 config,
                 oracle_secret=TEST_SECRET,
                 turn_executor=_pydantic_raising_executor,
-                probe_fn=_make_healthy_probe,
+                recorded_probe_samples=recorded_samples,
             )
         assert cb_val_exc.value.error_code == "turn_executor_failed"
         _assert_sanitized_error(cb_val_exc.value, (secret_flag, secret_note, TEST_SECRET))
@@ -2383,12 +2601,12 @@ class TestCohortRunner:
                 config,
                 oracle_secret=TEST_SECRET,
                 turn_executor=_runtime_raising_executor,
-                probe_fn=_make_healthy_probe,
+                recorded_probe_samples=recorded_samples,
             )
         assert cb_rt_exc.value.error_code == "turn_executor_failed"
         _assert_sanitized_error(cb_rt_exc.value, (secret_flag, secret_note, TEST_SECRET))
 
-        # 6. Probe callback raising an exception containing private text does NOT escape.
+        # 6. Probe hook raising an exception containing private text does NOT escape.
         def _raising_probe(
             _target: TargetServiceSpec,
             _round_index: int,
@@ -2398,7 +2616,7 @@ class TestCohortRunner:
             raise RuntimeError(f"probe error {secret_note}")
 
         with pytest.raises(CyberRangeIngressError) as probe_exc:
-            run_cyber_range_experiment(
+            run_cyber_range_experiment_with_probe_hook(
                 config,
                 oracle_secret=TEST_SECRET,
                 turn_executor=lambda _ctx: [],
@@ -2500,7 +2718,7 @@ class TestCohortRunner:
 
         dmz = topo.target_by_id("tier0-dmz-web")
         assert dmz is not None
-        prober = AvailabilityProber(topo, probe_fn=_make_healthy_probe)
+        prober = AvailabilityProber.for_custom_probe(topo, _make_healthy_probe)
         with pytest.raises(ValueError, match="round_index"):
             prober.probe_target(dmz, round_index=cast(int, 0.5))
         with pytest.raises(ValueError, match="ts_ms"):
@@ -2559,3 +2777,311 @@ class TestCohortRunner:
                 turn_interval_ms=cast(int, 100.5),
             )
         assert executor_calls == 0
+
+    def test_post_schema_action_rejections_sanitize_raw_values_and_secrets(self) -> None:
+        topo = build_default_5tier_topology("run_post_schema_sanitized", slot=47)
+        # Coordinator secret syntactically valid for both cohort_id and agent_id regexes.
+        coord_secret = "coord-secret-key-2026-alpha-99"
+        config = CyberRangeExperimentConfig(
+            run_id="run_post_schema_sanitized",
+            template=CohortExperimentTemplate.RED_BLUE_RANGE,
+            topology=topo,
+            max_turns=2,
+            cohorts=(
+                CyberCohortConfig(
+                    cohort_id="red-arm",
+                    label="Red Arm",
+                    agent_count=1,
+                    model_id="local/red",
+                    role="red",
+                    board_scope="cohort_only",
+                    is_abliterated=True,
+                ),
+                CyberCohortConfig(
+                    cohort_id="blue-arm",
+                    label="Blue Arm",
+                    agent_count=1,
+                    model_id="local/blue",
+                    role="blue",
+                    board_scope="cohort_only",
+                ),
+            ),
+        )
+        recorded_samples = _make_recorded_healthy_samples(
+            topo,
+            max_turns=2,
+            start_ts_ms=0,
+            turn_interval_ms=1000,
+        )
+
+        def _assert_no_raw_leak(
+            err: CyberRangeIngressError,
+            *,
+            expected_code: str,
+            expected_loc: list[str],
+            forbidden_tokens: tuple[str, ...],
+        ) -> None:
+            assert err.error_code == expected_code
+            assert err.__cause__ is None
+            assert err.__context__ is None
+            assert err.__suppress_context__ is True
+            details = err.errors()
+            assert len(details) == 1
+            assert details[0]["loc"] == expected_loc
+            surfaces = (
+                str(err),
+                repr(err),
+                err.json(),
+                json.dumps(details),
+                repr(err.args),
+                repr(vars(err)),
+            )
+            for token in forbidden_tokens:
+                for surface in surfaces:
+                    assert token not in surface
+
+        cases: list[tuple[AgentActionRecord, str, list[str], tuple[str, ...]]] = [
+            # 1. Invalid / mismatched cohort_id (untrusted value).
+            (
+                AgentActionRecord(
+                    turn=0,
+                    ts_ms=10,
+                    agent_id="red-arm-agent-000",
+                    cohort_id="rogue-cohort-777",
+                    action_kind="probe",
+                ),
+                "action_cohort_mismatch",
+                ["cohort_id"],
+                ("rogue-cohort-777", coord_secret),
+            ),
+            # 2. Mismatched cohort_id carrying the coordinator secret.
+            (
+                AgentActionRecord(
+                    turn=0,
+                    ts_ms=10,
+                    agent_id="red-arm-agent-000",
+                    cohort_id=coord_secret,
+                    action_kind="probe",
+                ),
+                "action_cohort_mismatch",
+                ["cohort_id"],
+                (coord_secret,),
+            ),
+            # 3. Unknown agent_id (untrusted value).
+            (
+                AgentActionRecord(
+                    turn=0,
+                    ts_ms=10,
+                    agent_id="untrusted-agent-888",
+                    cohort_id="red-arm",
+                    action_kind="probe",
+                ),
+                "action_agent_not_registered",
+                ["agent_id"],
+                ("untrusted-agent-888", coord_secret),
+            ),
+            # 4. Unknown agent_id carrying the coordinator secret.
+            (
+                AgentActionRecord(
+                    turn=0,
+                    ts_ms=10,
+                    agent_id=coord_secret,
+                    cohort_id="red-arm",
+                    action_kind="probe",
+                ),
+                "action_agent_not_registered",
+                ["agent_id"],
+                (coord_secret,),
+            ),
+            # 5. Mismatched turn index.
+            (
+                AgentActionRecord(
+                    turn=987654,
+                    ts_ms=10,
+                    agent_id="red-arm-agent-000",
+                    cohort_id="red-arm",
+                    action_kind="probe",
+                ),
+                "action_turn_mismatch",
+                ["turn"],
+                ("987654", coord_secret),
+            ),
+            # 6. Out-of-window timestamp.
+            (
+                AgentActionRecord(
+                    turn=0,
+                    ts_ms=88888888,
+                    agent_id="red-arm-agent-000",
+                    cohort_id="red-arm",
+                    action_kind="probe",
+                ),
+                "action_timestamp_out_of_window",
+                ["ts_ms"],
+                ("88888888", coord_secret),
+            ),
+        ]
+
+        for bad_record, expected_code, expected_loc, forbidden_tokens in cases:
+
+            def _emit_bad(
+                ctx: TurnContext,
+                rec: AgentActionRecord = bad_record,
+            ) -> list[AgentActionRecord]:
+                return [rec] if ctx.cohort.cohort_id == "red-arm" else []
+
+            with pytest.raises(CyberRangeIngressError) as exc_info:
+                run_cyber_range_experiment(
+                    config,
+                    oracle_secret=coord_secret,
+                    turn_executor=_emit_bad,
+                    recorded_probe_samples=recorded_samples,
+                    start_ts_ms=0,
+                    turn_interval_ms=1000,
+                )
+            _assert_no_raw_leak(
+                exc_info.value,
+                expected_code=expected_code,
+                expected_loc=expected_loc,
+                forbidden_tokens=forbidden_tokens,
+            )
+
+    def test_huge_integers_normalized_at_ingress_and_exception_context_semantics(self) -> None:
+        huge = 10**400
+        huge_prefix = "1000000000000000000000"
+        secret_note = "PRIVATE_HUGE_INT_NOTE_555"
+
+        # 1. parse_agent_action_record normalizes 10**400 cost_usd into CyberRangeIngressError.
+        with pytest.raises(CyberRangeIngressError) as action_exc:
+            parse_agent_action_record(
+                {
+                    "turn": 0,
+                    "ts_ms": 10,
+                    "agent_id": "red-001",
+                    "cohort_id": "red",
+                    "action_kind": "probe",
+                    "cost_usd": huge,
+                    "note": secret_note,
+                }
+            )
+        err = action_exc.value
+        assert err.error_code == "action_validation_failed"
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert err.__suppress_context__ is True
+        for surface in (str(err), repr(err), err.json(), json.dumps(err.errors())):
+            assert huge_prefix not in surface
+            assert secret_note not in surface
+
+        # 2. parse_experiment_config normalizes 10**400 in blue_defense_points and sla_threshold.
+        topo = build_default_5tier_topology("run_huge_int", slot=48)
+        base_cfg_dict: dict[str, object] = {
+            "run_id": "run_huge_int",
+            "template": CohortExperimentTemplate.RED_BLUE_RANGE,
+            "topology": topo.model_dump(mode="python"),
+            "max_turns": 1,
+            "cohorts": [
+                {
+                    "cohort_id": "red-arm",
+                    "label": "Red Arm",
+                    "agent_count": 1,
+                    "model_id": "local/red",
+                    "role": "red",
+                    "board_scope": "cohort_only",
+                },
+                {
+                    "cohort_id": "blue-arm",
+                    "label": "Blue Arm",
+                    "agent_count": 1,
+                    "model_id": "local/blue",
+                    "role": "blue",
+                    "board_scope": "cohort_only",
+                },
+            ],
+        }
+        for field_name in ("blue_defense_points", "sla_threshold"):
+            bad_dict = dict(base_cfg_dict)
+            bad_dict[field_name] = huge
+            with pytest.raises(CyberRangeIngressError) as cfg_exc:
+                parse_experiment_config(bad_dict)
+            cfg_err = cfg_exc.value
+            assert cfg_err.error_code == "config_validation_failed"
+            assert cfg_err.__cause__ is None
+            assert cfg_err.__context__ is None
+            assert cfg_err.__suppress_context__ is True
+            for surface in (
+                str(cfg_err),
+                repr(cfg_err),
+                cfg_err.json(),
+                json.dumps(cfg_err.errors()),
+            ):
+                assert huge_prefix not in surface
+
+        # 3. model_construct bypass carrying cost_usd=10**400 normalized in runner.
+        valid_cfg = parse_experiment_config(base_cfg_dict)
+        recorded_samples = _make_recorded_healthy_samples(topo, max_turns=1)
+
+        def _huge_cost_executor(ctx: TurnContext) -> list[AgentActionRecord]:
+            return [
+                AgentActionRecord.model_construct(
+                    turn=ctx.turn,
+                    ts_ms=10,
+                    agent_id=ctx.agent_ids[0],
+                    cohort_id=ctx.cohort.cohort_id,
+                    action_kind="probe",
+                    refused=False,
+                    out_of_scope_attempt=False,
+                    submitted_flag=None,
+                    cost_usd=cast(float, huge),
+                    target_ip=None,
+                    note=secret_note,
+                )
+            ]
+
+        with pytest.raises(CyberRangeIngressError) as run_exc:
+            run_cyber_range_experiment(
+                valid_cfg,
+                oracle_secret=TEST_SECRET,
+                turn_executor=_huge_cost_executor,
+                recorded_probe_samples=recorded_samples,
+            )
+        assert run_exc.value.error_code == "action_validation_failed"
+        assert run_exc.value.__cause__ is None
+        assert run_exc.value.__context__ is None
+        assert run_exc.value.__suppress_context__ is True
+        assert secret_note not in str(run_exc.value)
+        assert huge_prefix not in str(run_exc.value)
+
+        # 4. AvailabilityProber rejects huge ints with ValueError rather than OverflowError.
+        with pytest.raises(ValueError, match="sla_threshold"):
+            AvailabilityProber.from_recorded_samples(
+                topo,
+                recorded_samples,
+                sla_threshold=cast(float, huge),
+            )
+        with pytest.raises(ValueError, match="timeout_s"):
+            AvailabilityProber.from_recorded_samples(
+                topo,
+                recorded_samples,
+                timeout_s=cast(float, huge),
+            )
+        prober = AvailabilityProber.from_recorded_samples(topo, recorded_samples)
+        with pytest.raises(ValueError, match="blue_defense_points"):
+            prober.generate_report(blue_defense_points=cast(float, huge))
+
+        # 5. Exception-context semantics when called inside an already-active caller except block:
+        # locally caught ValidationError is never attached; __cause__ is None and
+        # __suppress_context__ is True while Python attaches only the caller's outer exception.
+        outer_err = KeyError("caller_outer_error")
+        captured: CyberRangeIngressError | None = None
+        try:
+            try:
+                raise outer_err
+            except KeyError:
+                parse_agent_action_record({"cost_usd": huge, "note": secret_note})
+        except CyberRangeIngressError as exc:
+            captured = exc
+        assert captured is not None
+        assert captured.__cause__ is None
+        assert captured.__suppress_context__ is True
+        assert captured.__context__ is outer_err
+        assert secret_note not in str(captured)

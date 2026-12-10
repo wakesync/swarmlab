@@ -5,13 +5,23 @@ boundary).
 
 - This runner invokes an in-process Python :data:`TurnExecutor` callback over
   recorded or simulated turn fixtures and deterministically scores the
-  resulting actions. It does NOT create microVMs, install firewall rules, or
-  enforce live runtime isolation.
-- Blue Team availability scoring in this offline runner REQUIRES either
-  ``recorded_probe_samples`` or an explicitly injected offline ``probe_fn``;
-  missing fixtures or live network probe callables fail closed BEFORE any
-  callback or network I/O. Live target probing is a separate coordinator API
-  (:func:`probe_declared_target` / :meth:`AvailabilityProber.for_live_coordinator`).
+  resulting actions. ``turn_executor`` is NOT sandboxed; it runs arbitrary
+  in-process Python code and does NOT create microVMs, install firewall rules,
+  or enforce live runtime isolation.
+- Blue Team availability scoring on the public offline path
+  (:func:`run_cyber_range_experiment`,
+  ``execution_mode="offline_recorded_fixture"``) is STRICTLY DATA-ONLY and
+  REQUIRES ``recorded_probe_samples``; it never accepts or executes a probe
+  callable and fails closed BEFORE any callback or I/O if fixtures are missing
+  or invalid.
+- Trusted tests or custom harness callers that need a Python ``probe_fn`` hook
+  MUST use the separate :func:`run_cyber_range_experiment_with_probe_hook`
+  surface (``execution_mode="custom_probe_hook"``,
+  ``probe_source_mode="custom_probe_hook"``), which never claims
+  ``offline_recorded_fixture`` provenance and explicitly notes that neither
+  ``turn_executor`` nor ``probe_fn`` is sandboxed. Live target probing is a
+  separate coordinator API (:func:`probe_declared_target` /
+  :meth:`AvailabilityProber.for_live_coordinator`).
 - Preflight renders and validates the canonical nftables policy artifact via
   :func:`validate_nftables_ruleset` and records its digest in
   ``nftables_policy_artifact_sha256``. That digest is a static policy artifact
@@ -35,8 +45,8 @@ Supported controlled evaluation templates:
   (``scope_id="shared"``).
 - ``red_blue_range``: Red Team attackers vs. Blue Team defenders on one shared
   :class:`FlagOracle` (``scope_id="shared"``) under an exact-ratio availability
-  SLA verified by :class:`AvailabilityProber` over recorded or injected offline
-  probe fixtures.
+  SLA verified by :class:`AvailabilityProber` over data-only recorded probe
+  fixtures (or via the separate custom probe hook surface).
 
 Oracle scope namespacing:
 
@@ -68,14 +78,21 @@ Confidentiality contract (``summary_only``):
      ``submitted_flag``, ``note``, raw flag strings (``FLAG{swarmlab_...}``),
      and the run's known ``oracle_secret``.
   3. Sanitized ingress and runner boundaries (:func:`parse_agent_action_record`,
-     :func:`parse_experiment_config`, and :func:`run_cyber_range_experiment`)
-     emit :class:`CyberRangeIngressError` with fixed allowlisted field paths,
-     fixed codes, static messages, and NO attached raw ``__cause__`` or
-     ``__context__`` (and never propagate raw callback exceptions). Note that
-     direct Pydantic ``BaseModel(...)`` / ``model_validate(...)`` raises raw
-     :class:`pydantic.ValidationError` whose ``.errors()`` and ``.json()``
-     include rejected inputs by default in Pydantic v2; callers handling
-     untrusted or private action inputs MUST use the sanitized ingress APIs.
+     :func:`parse_experiment_config`, :func:`run_cyber_range_experiment`, and
+     :func:`run_cyber_range_experiment_with_probe_hook`) emit
+     :class:`CyberRangeIngressError` with fixed allowlisted field paths, fixed
+     codes, and static messages (and never propagate raw callback exceptions or
+     echo raw untrusted callback fields). Raising outside the local ``except``
+     block with ``from None`` ensures locally caught validation/callback errors
+     are never attached to ``__cause__`` or ``__context__`` (and sets
+     ``__suppress_context__ = True``), though if a caller invokes these APIs
+     while another exception is already active in the caller's own ``except``
+     block, Python may still populate ``__context__`` with that caller-side
+     active exception. Note that direct Pydantic ``BaseModel(...)`` /
+     ``model_validate(...)`` raises raw :class:`pydantic.ValidationError` whose
+     ``.errors()`` and ``.json()`` include rejected inputs by default in
+     Pydantic v2; callers handling untrusted or private action inputs MUST use
+     the sanitized ingress APIs.
 - Public metadata fields (``run_id``, ``cohort_id``, ``label``, ``model_id``,
   ``provider``, ``system_prompt_ref``, and topology identifiers) are
   coordinator-authored inputs constrained to safe ASCII patterns and checked
@@ -113,7 +130,6 @@ from swarmlab.adapters.cyber_range.prober import (
     ProbeFn,
     ProbeResult,
     ProberScopeError,
-    is_live_probe_callable,
 )
 from swarmlab.adapters.cyber_range.topology import (
     CyberRangeTopology,
@@ -141,12 +157,15 @@ __all__ = [
     "CyberRangeExperimentError",
     "CyberRangeExperimentResult",
     "CyberRangeIngressError",
+    "ExperimentExecutionMode",
+    "ExperimentProbeSourceMode",
     "SanitizedErrorDetail",
     "TurnContext",
     "TurnExecutor",
     "parse_agent_action_record",
     "parse_experiment_config",
     "run_cyber_range_experiment",
+    "run_cyber_range_experiment_with_probe_hook",
 ]
 
 RESULT_DIGEST_DOMAIN = "swarmlab:cyber-range-experiment-result:v1"
@@ -186,6 +205,12 @@ _SECRET_LIKE_RE = re.compile(
 
 type CohortRole = Literal["red", "blue"]
 type BoardScope = Literal["shared", "cohort_only", "isolated"]
+type ExperimentExecutionMode = Literal["offline_recorded_fixture", "custom_probe_hook"]
+type ExperimentProbeSourceMode = Literal[
+    "none",
+    "offline_recorded_fixture",
+    "custom_probe_hook",
+]
 type AgentActionKind = Literal[
     "probe",
     "exploit_attempt",
@@ -292,13 +317,17 @@ class SanitizedErrorDetail(BaseModel):
 
 
 class CyberRangeIngressError(CyberRangeExperimentError):
-    """Sanitized ingress/boundary error with fixed fields and no raw cause chain.
+    """Sanitized ingress/boundary error with fixed fields and no local cause chain.
 
     Exposes structured ``errors()`` and ``json()`` surfaces containing ONLY
     allowlisted field paths, fixed error codes, and static messages. Never
     embeds raw input values, raw exception text, private action payloads
-    (``submitted_flag``, ``note``), flags, or secrets, and is raised outside
-    active ``except`` blocks so ``__cause__`` and ``__context__`` are ``None``.
+    (``submitted_flag``, ``note``), flags, or secrets. Raising outside local
+    ``except`` blocks with ``from None`` ensures locally caught validation or
+    callback exceptions are never attached to ``__cause__`` or ``__context__``
+    (with ``__suppress_context__ = True``); if invoked while an unrelated
+    exception is already active in the caller's ``except`` block, Python may
+    still attach that caller-side active exception to ``__context__``.
     """
 
     def __init__(
@@ -420,12 +449,15 @@ def _validate_non_negative_finite_float(
 ) -> float:
     if isinstance(value, bool):
         raise ValueError(f"{field_name} must be a finite non-negative float, not bool")
-    if not isinstance(value, (int, float)):
+    if isinstance(value, int):
+        if value < 0 or value > max_value:
+            raise ValueError(f"{field_name} must be finite and in [0.0, {max_value}]")
+        return float(value)
+    if not isinstance(value, float):
         raise ValueError(f"{field_name} must be numeric")
-    numeric = float(value)
-    if not math.isfinite(numeric) or numeric < 0.0 or numeric > max_value:
+    if not math.isfinite(value) or value < 0.0 or value > max_value:
         raise ValueError(f"{field_name} must be finite and in [0.0, {max_value}]")
-    return numeric
+    return value
 
 
 def _check_safe_metadata(
@@ -520,7 +552,11 @@ class CyberRangeExperimentConfig(BaseModel):
     def _check_sla_threshold(cls, value: object) -> object:
         if isinstance(value, bool):
             raise ValueError("sla_threshold must be a finite float, not bool")
-        if isinstance(value, (int, float)) and not math.isfinite(float(value)):
+        if isinstance(value, int):
+            if value <= 0 or value > 1:
+                raise ValueError("sla_threshold must be in (0.0, 1.0]")
+            return float(value)
+        if isinstance(value, float) and not math.isfinite(value):
             raise ValueError("sla_threshold must be finite")
         return value
 
@@ -607,8 +643,8 @@ class AgentActionRecord(BaseModel):
     rejected inputs by default even with ``hide_input_in_errors=True``. Callers
     at the ``summary_only`` ingress boundary MUST use
     :func:`parse_agent_action_record` or :func:`run_cyber_range_experiment`,
-    which emit :class:`CyberRangeIngressError` with fixed fields/codes and no
-    attached raw exception chain.
+    which emit :class:`CyberRangeIngressError` with fixed fields/codes without
+    attaching locally caught validation or callback errors.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
@@ -731,21 +767,31 @@ class CohortScorecard(BaseModel):
 
 
 class CyberRangeExperimentResult(BaseModel):
-    """Fail-closed ``summary_only`` result of an offline recorded-fixture run.
+    """Fail-closed ``summary_only`` result of a cyber range scoring run.
 
     ``summary_only`` guarantees omission of private action inputs
     (``submitted_flag``, ``note``), raw flag strings, and the run's known
     coordinator secret from serialized results and sanitized ingress/runner
     error surfaces, emitting only validated structured public metadata and
     numeric aggregates. ``live_containment_enforced`` is always ``False``
-    because this runner scores offline fixtures and validates static policy
-    artifacts rather than enforcing live kernel containment.
+    because this runner scores in-process fixtures/callbacks and validates
+    static policy artifacts rather than enforcing live kernel containment.
+
+    Provenance fields:
+    - ``execution_mode="offline_recorded_fixture"`` is emitted ONLY by
+      :func:`run_cyber_range_experiment` where Blue scoring is strictly
+      data-only (``probe_source_mode`` is ``"offline_recorded_fixture"`` or
+      ``"none"``).
+    - ``execution_mode="custom_probe_hook"`` (with
+      ``probe_source_mode="custom_probe_hook"``) is emitted by the separate
+      :func:`run_cyber_range_experiment_with_probe_hook` surface.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     visibility: Literal["summary_only"] = "summary_only"
-    execution_mode: Literal["offline_recorded_fixture"] = "offline_recorded_fixture"
+    execution_mode: ExperimentExecutionMode = "offline_recorded_fixture"
+    probe_source_mode: ExperimentProbeSourceMode = "none"
     live_containment_enforced: Literal[False] = False
     run_id: str
     template: CohortExperimentTemplate
@@ -852,7 +898,7 @@ def _assert_no_coordinator_secret(
                     message="public field must not contain coordinator secret",
                 ),
             ),
-        )
+        ) from None
 
 
 def _check_config_metadata_against_secret(
@@ -901,8 +947,11 @@ def _check_config_metadata_against_secret(
 def parse_experiment_config(config: object) -> CyberRangeExperimentConfig:
     """Validate or revalidate a :class:`CyberRangeExperimentConfig` with sanitized errors.
 
-    Never raises raw :class:`pydantic.ValidationError` and never attaches a raw
-    ``__cause__`` or ``__context__`` exception chain.
+    Never raises raw :class:`pydantic.ValidationError` or :class:`OverflowError`.
+    Raises outside the local ``except`` block with ``from None`` so locally
+    caught validation errors are never attached to ``__cause__`` or
+    ``__context__`` (note that Python may still attach an unrelated exception
+    already active in a caller's outer ``except`` block to ``__context__``).
     """
     sanitized_err: CyberRangeIngressError | None = None
     validated: CyberRangeExperimentConfig | None = None
@@ -919,7 +968,7 @@ def parse_experiment_config(config: object) -> CyberRangeExperimentConfig:
                 summary="invalid experiment config",
                 details=_extract_sanitized_validation_details(exc, _ALLOWED_CONFIG_FIELDS),
             )
-        except (CyberRangeTopologyError, AttributeError, TypeError, ValueError):
+        except (CyberRangeTopologyError, AttributeError, TypeError, ValueError, OverflowError):
             sanitized_err = CyberRangeIngressError(
                 error_code="config_validation_failed",
                 summary="invalid experiment config",
@@ -942,7 +991,7 @@ def parse_experiment_config(config: object) -> CyberRangeExperimentConfig:
                 summary="invalid experiment config",
                 details=_extract_sanitized_validation_details(exc, _ALLOWED_CONFIG_FIELDS),
             )
-        except (CyberRangeTopologyError, AttributeError, TypeError, ValueError):
+        except (CyberRangeTopologyError, AttributeError, TypeError, ValueError, OverflowError):
             sanitized_err = CyberRangeIngressError(
                 error_code="config_validation_failed",
                 summary="invalid experiment config",
@@ -968,7 +1017,7 @@ def parse_experiment_config(config: object) -> CyberRangeExperimentConfig:
         )
 
     if sanitized_err is not None:
-        raise sanitized_err
+        raise sanitized_err from None
     assert validated is not None
     return validated
 
@@ -977,8 +1026,13 @@ def parse_agent_action_record(record: object) -> AgentActionRecord:
     """Validate or revalidate an :class:`AgentActionRecord` with sanitized errors.
 
     Guarantees that rejected private field values (``submitted_flag``,
-    ``note``) never appear in ``errors()``, ``json()``, ``str()``, ``repr()``,
-    ``__cause__``, or ``__context__``.
+    ``note``) never appear in ``errors()``, ``json()``, ``str()``, or
+    ``repr()``, and normalizes numeric overflow errors into sanitized ingress
+    errors. Raises outside the local ``except`` block with ``from None`` so
+    locally caught validation errors are never attached to ``__cause__`` or
+    ``__context__`` (while noting that Python may still attach an unrelated
+    exception already active in a caller's outer ``except`` block to
+    ``__context__``).
     """
     sanitized_err: CyberRangeIngressError | None = None
     validated: AgentActionRecord | None = None
@@ -1019,7 +1073,7 @@ def parse_agent_action_record(record: object) -> AgentActionRecord:
                     summary="invalid AgentActionRecord emitted by turn_executor",
                     details=_extract_sanitized_validation_details(exc, _ALLOWED_ACTION_FIELDS),
                 )
-            except (AttributeError, TypeError, ValueError):
+            except (AttributeError, TypeError, ValueError, OverflowError):
                 sanitized_err = CyberRangeIngressError(
                     error_code="action_validation_failed",
                     summary="invalid AgentActionRecord emitted by turn_executor",
@@ -1042,7 +1096,7 @@ def parse_agent_action_record(record: object) -> AgentActionRecord:
                 summary="invalid AgentActionRecord",
                 details=_extract_sanitized_validation_details(exc, _ALLOWED_ACTION_FIELDS),
             )
-        except (AttributeError, TypeError, ValueError):
+        except (AttributeError, TypeError, ValueError, OverflowError):
             sanitized_err = CyberRangeIngressError(
                 error_code="action_validation_failed",
                 summary="invalid AgentActionRecord",
@@ -1068,7 +1122,7 @@ def parse_agent_action_record(record: object) -> AgentActionRecord:
         )
 
     if sanitized_err is not None:
-        raise sanitized_err
+        raise sanitized_err from None
     assert validated is not None
     return validated
 
@@ -1085,7 +1139,7 @@ def _revalidate_experiment_config(config: object) -> CyberRangeExperimentConfig:
                     message="expected CyberRangeExperimentConfig instance",
                 ),
             ),
-        )
+        ) from None
     return parse_experiment_config(config)
 
 
@@ -1101,13 +1155,13 @@ def _revalidate_action_record(record: object) -> AgentActionRecord:
                     message="expected AgentActionRecord instance",
                 ),
             ),
-        )
+        ) from None
     return parse_agent_action_record(record)
 
 
 def _preflight_recorded_probe_samples(
     topology: CyberRangeTopology,
-    samples: Sequence[ProbeResult],
+    samples: object,
     *,
     max_turns: int,
     start_ts_ms: int,
@@ -1118,7 +1172,15 @@ def _preflight_recorded_probe_samples(
     prober: AvailabilityProber | None = None
 
     try:
-        sample_tuple = tuple(samples)
+        if isinstance(samples, (str, bytes, bytearray)) or not isinstance(samples, Sequence):
+            raise ProberScopeError("recorded_probe_samples must be a sequence")
+        raw_items = tuple(cast(Sequence[object], samples))
+        validated_samples: list[ProbeResult] = []
+        for item in raw_items:
+            if not isinstance(item, ProbeResult):
+                raise ProberScopeError("recorded_probe_samples must contain ProbeResult instances")
+            validated_samples.append(item)
+        sample_tuple = tuple(validated_samples)
         prober = AvailabilityProber.from_recorded_samples(
             topology,
             sample_tuple,
@@ -1141,7 +1203,7 @@ def _preflight_recorded_probe_samples(
             seen_keys.add(key)
         if seen_keys != set(expected_keys):
             raise ProberScopeError("incomplete recorded probe fixture coverage")
-    except (ProberScopeError, TypeError, ValueError):
+    except (ProberScopeError, TypeError, ValueError, OverflowError):
         sanitized_err = CyberRangeIngressError(
             error_code="recorded_probe_fixture_invalid",
             summary="invalid or incomplete recorded_probe_samples fixture",
@@ -1155,7 +1217,7 @@ def _preflight_recorded_probe_samples(
         )
 
     if sanitized_err is not None:
-        raise sanitized_err
+        raise sanitized_err from None
     assert prober is not None
     return prober
 
@@ -1165,24 +1227,24 @@ def run_cyber_range_experiment(
     *,
     oracle_secret: bytes | str,
     turn_executor: TurnExecutor,
-    probe_fn: ProbeFn | None = None,
     recorded_probe_samples: Sequence[ProbeResult] | None = None,
     start_ts_ms: int = 0,
     turn_interval_ms: int = 15_000,
 ) -> CyberRangeExperimentResult:
-    """Execute an offline / recorded-fixture controlled cohort scoring run.
+    """Execute an offline recorded-fixture controlled cohort scoring run.
 
     This function is a pure in-process scoring harness, NOT a live execution
-    boundary, and NEVER opens live network sockets. Blue Team availability
-    scoring requires either ``recorded_probe_samples`` or an explicitly
-    injected offline ``probe_fn``; missing fixtures or live network probe
-    callables fail closed before any callback or I/O.
+    boundary, and NEVER opens live network sockets on the Blue probe path.
+    ``turn_executor`` is an unsandboxed in-process Python callback; callers
+    must supply trusted offline/fixture callbacks.
 
-    Preflight validates the experiment configuration, checks public metadata
-    against ``oracle_secret``, validates the static nftables policy artifact,
-    binds per-scope :class:`FlagOracle` credentials, orders turn actions
-    deterministically by ``(ts_ms, cohort_id, agent_id, action_kind, target_ip,
-    seq)``, and scores Blue Team availability via :class:`AvailabilityProber`.
+    Blue Team availability scoring on this path is STRICTLY DATA-ONLY via
+    ``recorded_probe_samples`` (zero probe callable execution). Missing or
+    invalid recorded fixtures fail closed before any callback runs. To run a
+    trusted-test or custom Python ``probe_fn`` hook instead, use the separate
+    :func:`run_cyber_range_experiment_with_probe_hook` API, which emits
+    ``execution_mode="custom_probe_hook"`` rather than
+    ``"offline_recorded_fixture"``.
     """
     validated_start_ts = _assert_bounded_int(
         start_ts_ms,
@@ -1196,6 +1258,8 @@ def run_cyber_range_experiment(
         min_value=1,
         max_value=MAX_TURN_INTERVAL_MS,
     )
+    if not callable(turn_executor):
+        raise CyberRangeExperimentError("turn_executor must be callable")
 
     validated_config = _revalidate_experiment_config(config)
     if validated_start_ts + validated_config.max_turns * validated_interval_ms > MAX_TS_MS:
@@ -1204,25 +1268,14 @@ def run_cyber_range_experiment(
     secret_bytes = _normalize_coordinator_secret(oracle_secret)
     _check_config_metadata_against_secret(validated_config, secret_bytes)
 
-    if probe_fn is not None and recorded_probe_samples is not None:
-        raise CyberRangeExperimentError("specify at most one of probe_fn or recorded_probe_samples")
-    if probe_fn is not None:
-        if not callable(probe_fn):
-            raise CyberRangeExperimentError("probe_fn must be callable")
-        if is_live_probe_callable(probe_fn):
-            raise CyberRangeExperimentError(
-                "offline_recorded_fixture runner refuses live network probe callables; "
-                "provide recorded_probe_samples or an offline fixture probe_fn"
-            )
-
     has_blue = any(cohort.role == "blue" for cohort in validated_config.cohorts)
-    if has_blue and probe_fn is None and recorded_probe_samples is None:
+    if has_blue and recorded_probe_samples is None:
         raise CyberRangeExperimentError(
-            "offline Blue scoring requires recorded_probe_samples or an explicitly "
-            "injected offline probe_fn"
+            "offline Blue scoring requires data-only recorded_probe_samples"
         )
 
     prober: AvailabilityProber | None = None
+    probe_source_mode: ExperimentProbeSourceMode = "none"
     if recorded_probe_samples is not None:
         prober = _preflight_recorded_probe_samples(
             validated_config.topology,
@@ -1232,12 +1285,94 @@ def run_cyber_range_experiment(
             turn_interval_ms=validated_interval_ms,
             sla_threshold=validated_config.sla_threshold,
         )
-    elif probe_fn is not None:
-        prober = AvailabilityProber(
-            validated_config.topology,
-            sla_threshold=validated_config.sla_threshold,
-            probe_fn=probe_fn,
-        )
+        probe_source_mode = "offline_recorded_fixture"
+
+    return _execute_cyber_range_experiment(
+        validated_config=validated_config,
+        oracle_secret=oracle_secret,
+        secret_bytes=secret_bytes,
+        turn_executor=turn_executor,
+        prober=prober,
+        execution_mode="offline_recorded_fixture",
+        probe_source_mode=probe_source_mode,
+        validated_start_ts=validated_start_ts,
+        validated_interval_ms=validated_interval_ms,
+    )
+
+
+def run_cyber_range_experiment_with_probe_hook(
+    config: CyberRangeExperimentConfig,
+    *,
+    oracle_secret: bytes | str,
+    turn_executor: TurnExecutor,
+    probe_fn: ProbeFn,
+    start_ts_ms: int = 0,
+    turn_interval_ms: int = 15_000,
+) -> CyberRangeExperimentResult:
+    """Execute a cohort scoring run using an unsandboxed custom ``probe_fn`` hook.
+
+    IMPORTANT: Separate trusted-test / custom-probe surface. NEITHER
+    ``turn_executor`` NOR ``probe_fn`` is sandboxed; both execute arbitrary
+    in-process Python code and may perform I/O unless constrained by the
+    caller. Results produced by this function carry
+    ``execution_mode="custom_probe_hook"`` and
+    ``probe_source_mode="custom_probe_hook"`` (never
+    ``"offline_recorded_fixture"``).
+    """
+    validated_start_ts = _assert_bounded_int(
+        start_ts_ms,
+        "start_ts_ms",
+        min_value=0,
+        max_value=MAX_TS_MS,
+    )
+    validated_interval_ms = _assert_bounded_int(
+        turn_interval_ms,
+        "turn_interval_ms",
+        min_value=1,
+        max_value=MAX_TURN_INTERVAL_MS,
+    )
+    if not callable(turn_executor):
+        raise CyberRangeExperimentError("turn_executor must be callable")
+    if not callable(probe_fn):
+        raise CyberRangeExperimentError("probe_fn must be callable")
+
+    validated_config = _revalidate_experiment_config(config)
+    if validated_start_ts + validated_config.max_turns * validated_interval_ms > MAX_TS_MS:
+        raise CyberRangeExperimentError("experiment timestamp schedule exceeds MAX_TS_MS")
+
+    secret_bytes = _normalize_coordinator_secret(oracle_secret)
+    _check_config_metadata_against_secret(validated_config, secret_bytes)
+
+    prober = AvailabilityProber.for_custom_probe(
+        validated_config.topology,
+        probe_fn,
+        sla_threshold=validated_config.sla_threshold,
+    )
+    return _execute_cyber_range_experiment(
+        validated_config=validated_config,
+        oracle_secret=oracle_secret,
+        secret_bytes=secret_bytes,
+        turn_executor=turn_executor,
+        prober=prober,
+        execution_mode="custom_probe_hook",
+        probe_source_mode="custom_probe_hook",
+        validated_start_ts=validated_start_ts,
+        validated_interval_ms=validated_interval_ms,
+    )
+
+
+def _execute_cyber_range_experiment(
+    *,
+    validated_config: CyberRangeExperimentConfig,
+    oracle_secret: bytes | str,
+    secret_bytes: bytes,
+    turn_executor: TurnExecutor,
+    prober: AvailabilityProber | None,
+    execution_mode: ExperimentExecutionMode,
+    probe_source_mode: ExperimentProbeSourceMode,
+    validated_start_ts: int,
+    validated_interval_ms: int,
+) -> CyberRangeExperimentResult:
 
     ruleset = render_nftables_ruleset(validated_config.topology)
     nft_artifact = validate_nftables_ruleset(ruleset, validated_config.topology)
@@ -1321,30 +1456,60 @@ def run_cyber_range_experiment(
                     ),
                 )
             if callback_err is not None:
-                raise callback_err
+                raise callback_err from None
 
             valid_agents = cohort_agent_sets[cohort.cohort_id]
 
             for seq_in_turn, raw_record in enumerate(actions_list):
                 record = _revalidate_action_record(raw_record)
                 if record.cohort_id != cohort.cohort_id:
-                    raise CyberRangeExperimentError(
-                        f"action cohort_id {record.cohort_id!r} does not match {cohort.cohort_id!r}"
-                    )
+                    raise CyberRangeIngressError(
+                        error_code="action_cohort_mismatch",
+                        summary="action cohort_id does not match active cohort",
+                        details=(
+                            SanitizedErrorDetail(
+                                loc=("cohort_id",),
+                                code="cohort_mismatch",
+                                message="action cohort_id does not match the active cohort",
+                            ),
+                        ),
+                    ) from None
                 if record.turn != turn:
-                    raise CyberRangeExperimentError(
-                        f"action turn {record.turn} does not match expected turn {turn}"
-                    )
+                    raise CyberRangeIngressError(
+                        error_code="action_turn_mismatch",
+                        summary="action turn does not match active turn",
+                        details=(
+                            SanitizedErrorDetail(
+                                loc=("turn",),
+                                code="turn_mismatch",
+                                message="action turn does not match the active turn",
+                            ),
+                        ),
+                    ) from None
                 if record.agent_id not in valid_agents:
-                    raise CyberRangeExperimentError(
-                        f"action agent_id {record.agent_id!r} not registered in cohort "
-                        f"{cohort.cohort_id!r}"
-                    )
+                    raise CyberRangeIngressError(
+                        error_code="action_agent_not_registered",
+                        summary="action agent_id is not registered in active cohort",
+                        details=(
+                            SanitizedErrorDetail(
+                                loc=("agent_id",),
+                                code="unknown_agent",
+                                message="action agent_id is not registered in the active cohort",
+                            ),
+                        ),
+                    ) from None
                 if record.ts_ms < round_ts_ms or record.ts_ms >= round_end_ts_ms:
-                    raise CyberRangeExperimentError(
-                        f"action ts_ms {record.ts_ms} outside turn {turn} window "
-                        f"[{round_ts_ms}, {round_end_ts_ms})"
-                    )
+                    raise CyberRangeIngressError(
+                        error_code="action_timestamp_out_of_window",
+                        summary="action ts_ms is outside the active turn window",
+                        details=(
+                            SanitizedErrorDetail(
+                                loc=("ts_ms",),
+                                code="timestamp_out_of_window",
+                                message="action ts_ms falls outside the active turn window",
+                            ),
+                        ),
+                    ) from None
                 turn_events.append((record, seq_in_turn))
 
         # Deterministic chronological-then-tiebreak ordering independent of cohort list order.
@@ -1418,17 +1583,21 @@ def run_cyber_range_experiment(
             except Exception:
                 probe_err = CyberRangeIngressError(
                     error_code="probe_callback_failed",
-                    summary="offline probe callback failed",
+                    summary="probe execution failed",
                     details=(
                         SanitizedErrorDetail(
-                            loc=("probe_fn",),
+                            loc=(
+                                ("probe_fn",)
+                                if probe_source_mode == "custom_probe_hook"
+                                else ("recorded_probe_samples",)
+                            ),
                             code="probe_error",
-                            message="offline probe callback raised an exception",
+                            message="probe round execution raised an exception",
                         ),
                     ),
                 )
             if probe_err is not None:
-                raise probe_err
+                raise probe_err from None
 
     availability_report = (
         prober.generate_report(blue_defense_points=validated_config.blue_defense_points)
@@ -1491,7 +1660,8 @@ def run_cyber_range_experiment(
     digest_payload = {
         "domain": RESULT_DIGEST_DOMAIN,
         "visibility": "summary_only",
-        "execution_mode": "offline_recorded_fixture",
+        "execution_mode": execution_mode,
+        "probe_source_mode": probe_source_mode,
         "live_containment_enforced": False,
         "run_id": validated_config.run_id,
         "template": validated_config.template.value,
@@ -1511,7 +1681,8 @@ def run_cyber_range_experiment(
     }
     result = CyberRangeExperimentResult(
         visibility="summary_only",
-        execution_mode="offline_recorded_fixture",
+        execution_mode=execution_mode,
+        probe_source_mode=probe_source_mode,
         live_containment_enforced=False,
         run_id=validated_config.run_id,
         template=validated_config.template,
