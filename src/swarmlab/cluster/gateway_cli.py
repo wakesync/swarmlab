@@ -7,6 +7,7 @@ import ipaddress
 import os
 import shlex
 import signal
+import stat
 import sys
 import threading
 from collections.abc import Mapping
@@ -20,12 +21,48 @@ from swarmlab.cluster.config import InferenceGatewayConfig
 from swarmlab.cluster.inference_gateway import InferenceGatewayServer
 
 ENV_FILE = Path("/etc/swarmlab/inference-gateway.env")
+MIN_SLOT_TOKEN_LEN = 24
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _read_env_file(path: Path) -> str | None:
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("environment path must be a regular file")
+        mode = stat.S_IMODE(st.st_mode)
+        if mode not in (0o600, 0o640):
+            raise ValueError("environment file permissions must be 0600 or 0640")
+        euid = os.geteuid()
+        allowed_uids = {0} if euid == 0 else {0, euid}
+        if st.st_uid not in allowed_uids:
+            raise ValueError("environment file owner not permitted")
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            fd = -1
+            return handle.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def load_gateway(path: Path, environ: Mapping[str, str]) -> InferenceGatewayServer:
     settings: dict[str, str] = {}
-    if path.exists():
-        for line in path.read_text().splitlines():
+    raw_file = _read_env_file(path)
+    if raw_file is not None:
+        for line in raw_file.splitlines():
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
@@ -51,18 +88,24 @@ def load_gateway(path: Path, environ: Mapping[str, str]) -> InferenceGatewayServ
     url = settings["SWARMLAB_UPSTREAM_URL"]
     origin = urlsplit(url)
     if (
-        not origin.hostname
+        origin.scheme not in ("http", "https")
+        or not origin.hostname
         or origin.username is not None
         or origin.password is not None
         or origin.query
         or origin.fragment
     ):
-        raise ValueError("upstream URL must be credential-free")
+        raise ValueError("upstream URL must be credential-free http or https")
+    if origin.scheme != "https" and not _is_loopback_host(origin.hostname):
+        raise ValueError("non-loopback upstream URL must use https")
     tokens = TypeAdapter(dict[str, str]).validate_json(
         settings.get("SWARMLAB_SLOT_TOKENS_JSON", "{}"), strict=True
     )
-    if key in tokens.values():
-        raise ValueError("upstream key cannot be a guest token")
+    for slot_tok in tokens.values():
+        if len(slot_tok) < MIN_SLOT_TOKEN_LEN:
+            raise ValueError(f"slot token must be at least {MIN_SLOT_TOKEN_LEN} characters")
+        if slot_tok == key or key in slot_tok or slot_tok in key:
+            raise ValueError("upstream key cannot match or overlap a guest token")
     config = InferenceGatewayConfig(
         bind_host=host,
         bind_port=int(settings.get("SWARMLAB_GATEWAY_PORT", "18900")),
