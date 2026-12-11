@@ -2603,3 +2603,367 @@ def test_reaper_reclaims_quarantined_uids(root: Path, monkeypatch: pytest.Monkey
         assert 60040 not in p.quarantined_uids
     finally:
         d.close()
+
+
+def test_artifact_cache_atomic_retire_survives_concurrent_repin(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    artifacts_dir = root / "artifacts"
+    cache = firecracker.ArtifactCache(artifacts_dir)
+    kernel = root / "vmlinux"
+    rootfs = root / "rootfs.ext4"
+    kernel.write_bytes(b"kernel-v1")
+    rootfs.write_bytes(b"rootfs-v1")
+    kernel.chmod(0o644)
+    rootfs.chmod(0o644)
+    specs = (
+        ("kernel", kernel, False, "kernel-vmlinux"),
+        ("rootfs", rootfs, False, "rootfs-rootfs.ext4"),
+    )
+
+    gen1, _ = cache.pin(specs, ("test-v1",), scope="s")
+    digest_d = gen1.digest
+    assert gen1.root == artifacts_dir / digest_d
+
+    # Rotate scope "s" to v2 so digest_d is retired while still pinned with count 1.
+    kernel.write_bytes(b"kernel-v2")
+    rootfs.write_bytes(b"rootfs-v2")
+    gen2, _ = cache.pin(specs, ("test-v1",), scope="s")
+    assert gen2.digest != digest_d
+    cache.unpin(gen2.digest)
+
+    # Roll source artifacts back to v1 so a concurrent pin() will re-pin digest_d.
+    kernel.write_bytes(b"kernel-v1")
+    rootfs.write_bytes(b"rootfs-v1")
+
+    # Also plant an orphan leftover .retire-* directory to verify sweep_retired cleans it
+    # without touching the active trash path currently owned by unpin().
+    orphan_retire = artifacts_dir / ".retire-0000000000000000-deadbeef"
+    orphan_retire.mkdir(mode=0o700)
+    (orphan_retire / "stale.txt").write_text("stale")
+
+    entered_delete = threading.Event()
+    allow_delete = threading.Event()
+    deleted_trash_paths: list[Path] = []
+    real_rmtree = firecracker.shutil.rmtree
+
+    def paused_rmtree(path: str | os.PathLike[str], ignore_errors: bool = False) -> None:
+        p_path = Path(path)
+        assert p_path != artifacts_dir / digest_d
+        if p_path.name.startswith(f".retire-{digest_d}-"):
+            deleted_trash_paths.append(p_path)
+            entered_delete.set()
+            assert allow_delete.wait(timeout=10)
+        real_rmtree(path, ignore_errors=ignore_errors)
+
+    monkeypatch.setattr(firecracker.shutil, "rmtree", paused_rmtree)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+        fut = ex.submit(cache.unpin, digest_d)
+        assert entered_delete.wait(timeout=10)
+
+        # unpin() has released _lock and renamed the canonical path to .retire-*,
+        # but has not deleted the trash directory yet.
+        assert len(deleted_trash_paths) == 1
+        active_trash = deleted_trash_paths[0]
+        assert active_trash.exists()
+        assert not (artifacts_dir / digest_d).exists()
+
+        # sweep_retired must clean orphan .retire-* while skipping the active trash path.
+        swept = cache.sweep_retired()
+        assert swept == 1
+        assert not orphan_retire.exists()
+        assert active_trash.exists()
+
+        # Concurrently re-pin the SAME digest_d before deferred trash deletion finishes.
+        gen_repin, _ = cache.pin(specs, ("test-v1",), scope="s")
+        assert gen_repin.digest == digest_d
+        assert gen_repin.root == artifacts_dir / digest_d
+        gen_repin.verify_intact()
+
+        allow_delete.set()
+        fut.result(timeout=10)
+
+    # Deferred trash deletion must only delete the .retire-* path, leaving the re-pinned
+    # canonical directory intact and readable.
+    assert not active_trash.exists()
+    assert gen_repin.root.is_dir()
+    gen_repin.verify_intact()
+    assert gen_repin.files["kernel"].read_bytes() == b"kernel-v1"
+    assert gen_repin.files["rootfs"].read_bytes() == b"rootfs-v1"
+    cache.unpin(digest_d)
+
+
+def test_root_staging_mount_fails_closed_and_charges_nested_tmpfs_memory(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repos = root / "repos"
+    repos.mkdir(mode=0o755, parents=True)
+    p = pool(root, monkeypatch)
+
+    # (a) Default enforce_staging_mount=None under simulated root must abort before _checkout
+    # when mounting the bounded staging tmpfs returns nonzero.
+    d = ClusterWorkerDaemon(
+        port=0,
+        token=TEST_TOKEN,
+        pool=p,
+        repo_root=repos,
+        max_sessions=1,
+        max_staging_mib=128,
+        min_host_free_mem_mib=100,
+        min_ramdisk_free_mib=100,
+        mem_overhead_mib=64,
+    )
+    assert d.enforce_staging_mount is None
+    d.start()
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(worker_daemon.os, "geteuid", lambda: 0)
+            mount_calls: list[list[str]] = []
+
+            def failing_mount(
+                argv: list[str], *args: object, **kwargs: object
+            ) -> subprocess.CompletedProcess[bytes]:
+                mount_calls.append(list(argv))
+                return subprocess.CompletedProcess(argv, 1)
+
+            checkout_called = False
+
+            def spy_checkout(req: worker_daemon._Repo, dest: Path) -> tuple[str | None, str | None]:
+                nonlocal checkout_called
+                checkout_called = True
+                return None, None
+
+            with monkeypatch.context() as mp_mount:
+                mp_mount.setattr(worker_daemon.subprocess, "run", failing_mount)
+                mp_mount.setattr(d, "_checkout", spy_checkout)
+                with (
+                    pytest.raises(
+                        worker_daemon.MirrorError,
+                        match="failed to mount bounded staging filesystem",
+                    ),
+                    d._workspace(worker_daemon._Repo(repo_path=str(repos / "demo.git"))),
+                ):
+                    pass
+            assert len(mount_calls) == 1
+            assert "-t" in mount_calls[0] and "tmpfs" in mount_calls[0]
+            assert not checkout_called
+
+            # Explicit test opt-out (enforce_staging_mount=False) skips mount even as root.
+            d.enforce_staging_mount = False
+            try:
+                with monkeypatch.context() as mp_optout:
+                    mp_optout.setattr(worker_daemon.subprocess, "run", failing_mount)
+                    mp_optout.setattr(d, "_checkout", spy_checkout)
+                    with d._workspace(worker_daemon._Repo(repo_path=str(repos / "demo.git"))):
+                        pass
+                assert len(mount_calls) == 1
+                assert checkout_called
+            finally:
+                d.enforce_staging_mount = None
+
+            # (b) With a disk-backed ramdisk (is_memory_backed_fs -> False) and simulated root,
+            # _reserve_resources must still charge the nested staging tmpfs (2 * 128 = 256 MiB)
+            # against memory headroom.
+            def no_cg(
+                *,
+                cgroup_root: Path = Path("/sys/fs/cgroup"),
+                parent_cgroup: str | None = None,
+                proc_cgroup_path: Path = Path("/proc/self/cgroup"),
+            ) -> tuple[int | None, int | None]:
+                return None, None
+
+            def disk_backed(_path: Path) -> bool:
+                return False
+
+            def plenty_disk(_path: Path) -> tuple[int, int]:
+                return (10000, 10000)
+
+            mp.setattr(worker_daemon, "_is_memory_backed_fs", disk_backed)
+            mp.setattr(worker_daemon, "_read_cgroup_mem_mib", no_cg)
+            mp.setattr(worker_daemon, "_statvfs_mib", plenty_disk)
+            mp.setattr(worker_daemon, "_read_meminfo_mib", lambda: (4096, 600))
+
+            # Without repo: 256 + 64 + 100 = 420 <= 600 -> allowed.
+            mem_no_repo, disk_no_repo = d._reserve_resources(
+                256, 256, include_snapshot_cache=False, has_repo=False
+            )
+            assert mem_no_repo == 320
+            d._release_resources(mem_no_repo, disk_no_repo)
+
+            # With repo as simulated root: 256 + 64 + 256 (nested tmpfs) + 100 = 676 > 600 -> 429.
+            with pytest.raises(
+                worker_daemon._HTTPError, match="insufficient host memory"
+            ) as exc_info:
+                d._reserve_resources(256, 256, include_snapshot_cache=False, has_repo=True)
+            assert exc_info.value.code == 429
+
+            # With 700 MiB available: 676 <= 700 -> allowed, and req_mem includes the 256 MiB staging tmpfs.
+            mp.setattr(worker_daemon, "_read_meminfo_mib", lambda: (4096, 700))
+            mem_with_repo, disk_with_repo = d._reserve_resources(
+                256, 256, include_snapshot_cache=False, has_repo=True
+            )
+            assert mem_with_repo == 576
+            d._release_resources(mem_with_repo, disk_with_repo)
+    finally:
+        d.close()
+
+
+def test_copy_git_dir_streams_scandir_without_draining_oversized_directory(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repos = root / "repos"
+    huge = repos / "huge"
+    huge.mkdir(mode=0o755, parents=True)
+    for idx in range(500):
+        (huge / f"entry_{idx:04d}.txt").write_text("x")
+    harden_tree(repos)
+    repos.chmod(0o755)
+
+    p = pool(root, monkeypatch)
+    d = ClusterWorkerDaemon(port=0, token=TEST_TOKEN, pool=p, repo_root=repos, max_sessions=1)
+    d.start()
+    try:
+        baseline = len(os.listdir("/proc/self/fd"))
+        real_scandir = os.scandir
+        yielded = 0
+
+        class _CountingScandir:
+            def __init__(self, fd: int) -> None:
+                self._inner = real_scandir(fd)
+
+            def __enter__(self) -> _CountingScandir:
+                return self
+
+            def __exit__(
+                self,
+                exc_type: type[BaseException] | None,
+                exc_val: BaseException | None,
+                exc_tb: object,
+            ) -> None:
+                self._inner.close()
+
+            def __iter__(self) -> _CountingScandir:
+                return self
+
+            def __next__(self) -> os.DirEntry[str]:
+                nonlocal yielded
+                entry = next(self._inner)
+                yielded += 1
+                return entry
+
+        def counting_scandir(fd: int) -> _CountingScandir:
+            return _CountingScandir(fd)
+
+        monkeypatch.setattr(worker_daemon.os, "scandir", counting_scandir)
+        mfd, _, _ = d._open_verified_mirror_fd(str(huge))
+        try:
+            with pytest.raises(worker_daemon.MirrorError, match="staging file count budget"):
+                worker_daemon._copy_git_dir_from_fd(
+                    mfd,
+                    root / "huge-dst",
+                    allowed_uids=worker_daemon._trusted_uids(),
+                    max_bytes=16 * 1024 * 1024,
+                    max_files=5,
+                )
+        finally:
+            os.close(mfd)
+        assert yielded <= 6
+        assert len(os.listdir("/proc/self/fd")) == baseline
+    finally:
+        d.close()
+
+
+def test_copy_git_dir_rejects_gitfile_commondir_and_nested_alternates(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Create an outside repository that a redirect file would try to escape to.
+    outside_work = root / "outside-work"
+    outside_work.mkdir(mode=0o755)
+    subprocess.run(["git", "init", "-q", str(outside_work)], check=True)
+    (outside_work / "secret.txt").write_text("outside-secret\n")
+    subprocess.run(["git", "-C", str(outside_work), "add", "."], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(outside_work),
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "user.name=test",
+            "commit",
+            "-qm",
+            "outside",
+        ],
+        check=True,
+    )
+    outside_bare = root / "outside.git"
+    subprocess.run(
+        ["git", "clone", "-q", "--bare", str(outside_work), str(outside_bare)], check=True
+    )
+
+    repos = root / "repos"
+    repos.mkdir(mode=0o755, parents=True)
+
+    # (a) Mirror root with a regular .git file (gitfile redirecting outside repo_root).
+    gitfile_mirror = repos / "gitfile-mirror"
+    gitfile_mirror.mkdir(mode=0o755)
+    (gitfile_mirror / ".git").write_text(f"gitdir: {outside_bare}\n")
+
+    # (b) Bare mirror containing a top-level commondir file.
+    commondir_bare = repos / "commondir.git"
+    subprocess.run(
+        ["git", "clone", "-q", "--bare", str(outside_work), str(commondir_bare)], check=True
+    )
+    (commondir_bare / "commondir").write_text(f"{outside_bare}\n")
+
+    # (c) Bare mirror containing a nested worktrees/*/commondir file.
+    wt_bare = repos / "wt-commondir.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(outside_work), str(wt_bare)], check=True)
+    (wt_bare / "worktrees" / "wt1").mkdir(parents=True)
+    (wt_bare / "worktrees" / "wt1" / "commondir").write_text(f"{outside_bare}\n")
+
+    # (d) Bare mirror containing nested .../objects/info/http-alternates.
+    nested_alt_bare = repos / "nested-alt.git"
+    subprocess.run(
+        ["git", "clone", "-q", "--bare", str(outside_work), str(nested_alt_bare)], check=True
+    )
+    (nested_alt_bare / "modules" / "sub" / "objects" / "info").mkdir(parents=True)
+    (nested_alt_bare / "modules" / "sub" / "objects" / "info" / "http-alternates").write_text(
+        f"{outside_bare}/objects\n"
+    )
+
+    harden_tree(repos)
+    repos.chmod(0o755)
+
+    p = pool(root, monkeypatch)
+    d = ClusterWorkerDaemon(port=0, token=TEST_TOKEN, pool=p, repo_root=repos, max_sessions=1)
+    d.start()
+    try:
+        fetch_called = False
+        real_run = cast(Callable[..., subprocess.CompletedProcess[bytes]], subprocess.run)
+
+        def spy_run(
+            argv: list[str], *args: object, **kwargs: object
+        ) -> subprocess.CompletedProcess[bytes]:
+            nonlocal fetch_called
+            if "fetch" in argv:
+                fetch_called = True
+            return real_run(argv, *args, **kwargs)
+
+        monkeypatch.setattr(worker_daemon.subprocess, "run", spy_run)
+
+        with pytest.raises(ValueError, match=r"\.git"):
+            d._checkout(worker_daemon._Repo(repo_path=str(gitfile_mirror)), root / "dst-gitfile")
+        with pytest.raises(ValueError, match="commondir"):
+            d._checkout(worker_daemon._Repo(repo_path=str(commondir_bare)), root / "dst-commondir")
+        with pytest.raises(ValueError, match="commondir"):
+            d._checkout(worker_daemon._Repo(repo_path=str(wt_bare)), root / "dst-wt-commondir")
+        with pytest.raises(ValueError, match="alternates"):
+            d._checkout(
+                worker_daemon._Repo(repo_path=str(nested_alt_bare)), root / "dst-nested-alt"
+            )
+        assert not fetch_called
+    finally:
+        d.close()

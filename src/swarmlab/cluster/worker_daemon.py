@@ -278,66 +278,84 @@ def _copy_git_dir_from_fd(
         nonlocal total_bytes, total_files
         target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
-            with os.scandir(cur_fd) as entries:
-                names = [entry.name for entry in entries]
+            entries_ctx = os.scandir(cur_fd)
         except OSError as exc:
             raise MirrorError("failed to read pinned mirror directory") from exc
-        for name in names:
-            if name in (".", ".."):
-                continue
-            if not rel_parts and name == "hooks":
-                continue
-            if rel_parts == ("objects", "info") and name in ("alternates", "http-alternates"):
-                raise ValueError("mirror alternates are not permitted")
-            total_files += 1
-            if total_files > max_files:
-                raise MirrorError("mirror exceeds staging file count budget")
-            # Probe whether child is directory or regular file strictly via dir_fd + O_NOFOLLOW.
-            try:
-                child_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=cur_fd)
-            except OSError as exc:
-                raise MirrorError("mirror contains symlink or unreadable entry") from exc
-            try:
-                st = os.fstat(child_fd)
-                if st.st_uid not in allowed_uids:
-                    raise ValueError("mirror descendant owner not permitted")
-                if (st.st_mode & 0o022) != 0:
-                    raise ValueError("mirror descendant permissions too permissive")
-                if stat.S_ISDIR(st.st_mode):
-                    walk_copy(child_fd, target_dir / name, rel_parts=(*rel_parts, name))
-                elif stat.S_ISREG(st.st_mode):
-                    if total_bytes + st.st_size > max_bytes:
-                        raise MirrorError("mirror exceeds staging disk budget")
-                    dst_file = target_dir / name
-                    dst_fd = os.open(
-                        dst_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+        with entries_ctx as entries:
+            it = iter(entries)
+            while True:
+                try:
+                    entry = next(it)
+                except StopIteration:
+                    break
+                except OSError as exc:
+                    raise MirrorError("failed to read pinned mirror directory") from exc
+                name = entry.name
+                if name in (".", ".."):
+                    continue
+                if not rel_parts and name == "hooks":
+                    continue
+                if not rel_parts and name == ".git":
+                    raise ValueError("mirror .git gitfile is not permitted")
+                if name == "commondir":
+                    raise ValueError("mirror commondir is not permitted")
+                if (
+                    len(rel_parts) >= 2
+                    and rel_parts[-2:] == ("objects", "info")
+                    and name in ("alternates", "http-alternates")
+                ):
+                    raise ValueError("mirror alternates are not permitted")
+                total_files += 1
+                if total_files > max_files:
+                    raise MirrorError("mirror exceeds staging file count budget")
+                # Probe whether child is directory or regular file strictly via dir_fd + O_NOFOLLOW.
+                try:
+                    child_fd = os.open(
+                        name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=cur_fd
                     )
-                    try:
-                        while True:
-                            chunk = os.read(child_fd, _COPY_CHUNK_BYTES)
-                            if not chunk:
-                                break
-                            total_bytes += len(chunk)
-                            if total_bytes > max_bytes:
-                                raise MirrorError("mirror exceeds staging disk budget")
-                            view = memoryview(chunk)
-                            written = 0
-                            while written < len(view):
-                                n = os.write(dst_fd, view[written:])
-                                if n <= 0:
-                                    raise OSError("short write staging mirror")
-                                written += n
-                        os.fchmod(dst_fd, 0o400)
-                    except BaseException:
+                except OSError as exc:
+                    raise MirrorError("mirror contains symlink or unreadable entry") from exc
+                try:
+                    st = os.fstat(child_fd)
+                    if st.st_uid not in allowed_uids:
+                        raise ValueError("mirror descendant owner not permitted")
+                    if (st.st_mode & 0o022) != 0:
+                        raise ValueError("mirror descendant permissions too permissive")
+                    if stat.S_ISDIR(st.st_mode):
+                        walk_copy(child_fd, target_dir / name, rel_parts=(*rel_parts, name))
+                    elif stat.S_ISREG(st.st_mode):
+                        if total_bytes + st.st_size > max_bytes:
+                            raise MirrorError("mirror exceeds staging disk budget")
+                        dst_file = target_dir / name
+                        dst_fd = os.open(
+                            dst_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+                        )
+                        try:
+                            while True:
+                                chunk = os.read(child_fd, _COPY_CHUNK_BYTES)
+                                if not chunk:
+                                    break
+                                total_bytes += len(chunk)
+                                if total_bytes > max_bytes:
+                                    raise MirrorError("mirror exceeds staging disk budget")
+                                view = memoryview(chunk)
+                                written = 0
+                                while written < len(view):
+                                    n = os.write(dst_fd, view[written:])
+                                    if n <= 0:
+                                        raise OSError("short write staging mirror")
+                                    written += n
+                            os.fchmod(dst_fd, 0o400)
+                        except BaseException:
+                            os.close(dst_fd)
+                            with contextlib.suppress(OSError):
+                                dst_file.unlink()
+                            raise
                         os.close(dst_fd)
-                        with contextlib.suppress(OSError):
-                            dst_file.unlink()
-                        raise
-                    os.close(dst_fd)
-                else:
-                    raise ValueError("mirror contains non-regular file")
-            finally:
-                os.close(child_fd)
+                    else:
+                        raise ValueError("mirror contains non-regular file")
+                finally:
+                    os.close(child_fd)
 
     # If the mirror is a non-bare working tree containing .git/, stage only .git/.
     git_sub_fd: int | None = None
@@ -345,8 +363,10 @@ def _copy_git_dir_from_fd(
         git_sub_fd = os.open(
             ".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=src_dir_fd
         )
-    except OSError:
+    except FileNotFoundError:
         git_sub_fd = None
+    except OSError as exc:
+        raise ValueError("mirror .git entry must be a directory") from exc
 
     if git_sub_fd is not None:
         try:
@@ -487,6 +507,12 @@ class ClusterWorkerDaemon:
         if not self.capacity.acquire(blocking=False):
             raise _HTTPError(429, "worker at capacity")
 
+    def _needs_staging_tmpfs(self, *, has_repo: bool) -> bool:
+        return has_repo and (
+            self.enforce_staging_mount is True
+            or (self.enforce_staging_mount is None and os.geteuid() == 0)
+        )
+
     def _reserve_resources(
         self,
         mem_mib: int,
@@ -496,7 +522,6 @@ class ClusterWorkerDaemon:
         has_repo: bool = False,
         artifact_stage_mib: int = 0,
     ) -> tuple[int, int]:
-        req_mem = mem_mib + self.mem_overhead_mib
         snapshot_disk = (mem_mib + work_mib) if include_snapshot_cache else 0
         staging_disk = (2 * self.max_staging_mib) if has_repo else 0
         req_disk = work_mib + snapshot_disk + staging_disk + max(0, artifact_stage_mib)
@@ -508,6 +533,12 @@ class ClusterWorkerDaemon:
             )
             ramdisk_total, ramdisk_free = _statvfs_mib(self.pool.ramdisk)
             is_tmpfs = _is_memory_backed_fs(self.pool.ramdisk)
+            nested_staging_mem = (
+                staging_disk
+                if (not is_tmpfs and self._needs_staging_tmpfs(has_repo=has_repo))
+                else 0
+            )
+            req_mem = mem_mib + self.mem_overhead_mib + nested_staging_mem
 
             mem_ceiling = mem_total
             effective_mem_avail = mem_avail
@@ -857,11 +888,7 @@ class ClusterWorkerDaemon:
         with tempfile.TemporaryDirectory(dir=self.pool.ramdisk, prefix="checkout-") as tmp:
             tmp_path = Path(tmp)
             mounted = False
-            want_mount = self.enforce_staging_mount is True or (
-                self.enforce_staging_mount is None
-                and os.geteuid() == 0
-                and bool(req.repo_path or req.repo_url)
-            )
+            want_mount = self._needs_staging_tmpfs(has_repo=bool(req.repo_path or req.repo_url))
             if want_mount:
                 budget_mib = (
                     (2 * self.max_staging_mib)
@@ -869,26 +896,28 @@ class ClusterWorkerDaemon:
                     else self.max_staging_mib
                 )
                 mount_bin = shutil.which("mount") or "/usr/bin/mount"
-                res = subprocess.run(
-                    [
-                        mount_bin,
-                        "-t",
-                        "tmpfs",
-                        "-o",
-                        f"size={budget_mib}m,nr_inodes={self.max_staging_files + 1024},mode=0700,nodev,nosuid,noexec",
-                        "tmpfs",
-                        str(tmp_path),
-                    ],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=10,
-                    check=False,
-                )
-                if res.returncode == 0:
-                    mounted = True
-                elif self.enforce_staging_mount is True:
+                try:
+                    res = subprocess.run(
+                        [
+                            mount_bin,
+                            "-t",
+                            "tmpfs",
+                            "-o",
+                            f"size={budget_mib}m,nr_inodes={self.max_staging_files + 1024},mode=0700,nodev,nosuid,noexec",
+                            "tmpfs",
+                            str(tmp_path),
+                        ],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=10,
+                        check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    raise MirrorError("failed to mount bounded staging filesystem") from exc
+                if res.returncode != 0:
                     raise MirrorError("failed to mount bounded staging filesystem")
+                mounted = True
             try:
                 dest = tmp_path / "repo"
                 sha, source = self._checkout(req, dest)

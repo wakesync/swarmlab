@@ -11,6 +11,7 @@ import http.client
 import json
 import os
 import re
+import secrets
 import select
 import shlex
 import shutil
@@ -517,6 +518,28 @@ class ArtifactCache:
         self._current_by_scope: dict[str, str] = {}
         self._inflight: dict[str, threading.Event] = {}
         self._cached_identities: dict[str, tuple[tuple[int, int, int, int, int], ...]] = {}
+        self._active_trash: set[Path] = set()
+
+    def _retire_locked(self, digest: str) -> Path | None:
+        """Atomically move a retired canonical digest dir to a unique trash path under self._lock."""
+        src = self.artifacts_dir / digest
+        if src.is_symlink() or not src.is_dir():
+            return None
+        trash = self.artifacts_dir / f".retire-{digest}-{secrets.token_hex(8)}"
+        try:
+            src.rename(trash)
+        except OSError:
+            return None
+        self._active_trash.add(trash)
+        return trash
+
+    def _delete_trash(self, trash: Path) -> None:
+        try:
+            if not trash.is_symlink():
+                shutil.rmtree(trash, ignore_errors=True)
+        finally:
+            with self._lock:
+                self._active_trash.discard(trash)
 
     def _dir_usage_bytes(self) -> int:
         if not self.artifacts_dir.is_dir() or self.artifacts_dir.is_symlink():
@@ -604,11 +627,10 @@ class ArtifactCache:
                     if waiter is None:
                         ev = threading.Event()
                         self._inflight[art_digest] = ev
-                        was_pinned = self._pins.get(art_digest, 0) > 0
                         break
                 waiter.wait()
 
-            retire_path: Path | None = None
+            retire_trash: Path | None = None
             try:
                 self.artifacts_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
                 need_stage = True
@@ -617,10 +639,13 @@ class ArtifactCache:
                         gen.verify_intact()
                         need_stage = False
                     except RuntimeError:
-                        if not was_pinned:
-                            shutil.rmtree(target, ignore_errors=True)
-                        else:
-                            raise
+                        corrupt_trash: Path | None = None
+                        with self._lock:
+                            if self._pins.get(art_digest, 0) > 0:
+                                raise
+                            corrupt_trash = self._retire_locked(art_digest)
+                        if corrupt_trash is not None:
+                            self._delete_trash(corrupt_trash)
                 if need_stage:
                     stage = self.artifacts_dir / f".stage-{art_digest[:16]}-{uuid.uuid4().hex[:8]}"
                     stage.mkdir(mode=0o700)
@@ -654,15 +679,15 @@ class ArtifactCache:
                         and prev not in self._inflight
                     ):
                         self._cached_identities.pop(prev, None)
-                        retire_path = self.artifacts_dir / prev
+                        retire_trash = self._retire_locked(prev)
             finally:
                 with self._lock:
                     done = self._inflight.pop(art_digest, None)
                     if done is not None:
                         done.set()
+                if retire_trash is not None:
+                    self._delete_trash(retire_trash)
 
-            if retire_path is not None and not retire_path.is_symlink():
-                shutil.rmtree(retire_path, ignore_errors=True)
             return gen, ordered_hashes
         finally:
             for _, fd, _, _, _ in opened:
@@ -673,7 +698,7 @@ class ArtifactCache:
             self._pins[digest] = self._pins.get(digest, 0) + 1
 
     def unpin(self, digest: str) -> None:
-        to_delete: Path | None = None
+        retire_trash: Path | None = None
         with self._lock:
             remaining = self._pins.get(digest, 0) - 1
             if remaining > 0:
@@ -682,12 +707,12 @@ class ArtifactCache:
                 self._pins.pop(digest, None)
                 if digest not in self._current_by_scope.values() and digest not in self._inflight:
                     self._cached_identities.pop(digest, None)
-                    to_delete = self.artifacts_dir / digest
-        if to_delete is not None and not to_delete.is_symlink():
-            shutil.rmtree(to_delete, ignore_errors=True)
+                    retire_trash = self._retire_locked(digest)
+        if retire_trash is not None:
+            self._delete_trash(retire_trash)
 
     def sweep_retired(self, *, keep_digests: set[str] | None = None) -> int:
-        """Remove stale .stage-* directories and retired unpinned artifact generations."""
+        """Remove stale .stage-* and .retire-* directories and retired unpinned generations."""
         to_remove: list[Path] = []
         with self._lock:
             if not self.artifacts_dir.is_dir() or self.artifacts_dir.is_symlink():
@@ -699,13 +724,25 @@ class ArtifactCache:
             for entry in list(self.artifacts_dir.iterdir()):
                 if entry.is_symlink() or not entry.is_dir():
                     continue
-                if entry.name.startswith(".stage-") and not has_inflight:
-                    to_remove.append(entry)
+                if (entry.name.startswith(".stage-") and not has_inflight) or entry.name.startswith(
+                    ".retire-"
+                ):
+                    if entry not in self._active_trash:
+                        self._active_trash.add(entry)
+                        to_remove.append(entry)
                 elif _SNAPSHOT_KEY_RE.fullmatch(entry.name) and entry.name not in keep:
                     self._cached_identities.pop(entry.name, None)
-                    to_remove.append(entry)
-        for path in to_remove:
-            shutil.rmtree(path, ignore_errors=True)
+                    trash = self._retire_locked(entry.name)
+                    if trash is not None:
+                        to_remove.append(trash)
+        try:
+            for path in to_remove:
+                self._delete_trash(path)
+        finally:
+            if to_remove:
+                with self._lock:
+                    for path in to_remove:
+                        self._active_trash.discard(path)
         return len(to_remove)
 
 
