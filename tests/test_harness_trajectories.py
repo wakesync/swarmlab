@@ -352,6 +352,27 @@ def test_external_command_adapter_stdin_stdout_and_timeout() -> None:
         slow_adapter.propose(problem, "best=0.50")
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        *("xox" + kind + "-123-abc" for kind in "baprs"),
+        "eyJ" + "header.payload.signature",
+        "password=private",
+        'SECRET = "private value"',
+        "Progress:",
+        "\r  Observation:",
+        "remaining tokens=",
+        "<|im_start|>",
+    ],
+)
+def test_scrub_credentials_and_prompt_boundaries(text: str) -> None:
+    scrubbed, count = scrub_text("ordinary text\n" + text)
+    assert count == 1
+    assert scrubbed.strip().endswith("]") and text.strip() not in scrubbed
+    assert "private" not in scrubbed
+    assert scrub_text(scrubbed) == (scrubbed, 0)
+
+
 def test_scrub_text_all_secret_and_pii_patterns() -> None:
     # Construct synthetic test tokens dynamically to avoid tripping static secret scanners.
     openai_key = "sk-" + "a1b2c3d4e5f6g7h8i9j0"
@@ -405,7 +426,7 @@ def test_scrub_text_all_secret_and_pii_patterns() -> None:
         "eyJhbGciOiJIUzI1NiJ9",
         "MIIEfakeBase64MaterialLineOne",
         _HOME + "alice",
-        "/Users/bob.dev",
+        "/Users" + "/bob.dev",
         email,
     ):
         assert raw_secret not in scrubbed
@@ -457,7 +478,7 @@ def test_scrub_trajectory_redacts_patch_and_steps() -> None:
     cleaned = scrub_trajectory(raw_record)
     assert cleaned.scrubbed is True
     assert secret_tok not in cleaned.patch_diff
-    assert "/Users/bob" not in cleaned.patch_diff
+    assert "/Users" + "/bob" not in cleaned.patch_diff
     assert _HOME + "alice" not in cleaned.steps[0].input_summary
     assert secret_tok not in cleaned.steps[0].output_summary
     assert "dev@example.org" not in cleaned.steps[0].output_summary
@@ -918,7 +939,7 @@ def test_scrub_nested_home_paths_idempotent(text: str) -> None:
     assert "alice" not in once
     assert "bob" not in once
     assert _HOME not in once
-    assert "/Users/" not in once
+    assert "/Users" + "/" not in once
 
 
 def test_scrub_trajectory_covers_model_metadata_and_rejects_dirty_ids() -> None:

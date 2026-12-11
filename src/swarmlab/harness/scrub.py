@@ -51,6 +51,26 @@ _SCRUB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         "[REDACTED:github_token]",
     ),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]+"), "[REDACTED:slack_token]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"), "[REDACTED:jwt]"),
+    (
+        re.compile(
+            r"""(?i)\b(?:password|secret)[ \t]*=[ \t]*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&,]+)"""
+        ),
+        "[REDACTED:credential]",
+    ),
+    # These prefixes introduce trusted sections in freehand prompts. Neutralize
+    # them in untrusted text, not in the assembled prompt.
+    (
+        re.compile(
+            r"(?im)(?:^|(?<=\r))[ \t]*(?:(?:task|progress|observation|system|assistant|user)[ \t]*:|remaining[ \t]+tokens=)"
+        ),
+        "[REDACTED:prompt_label]",
+    ),
+    (
+        re.compile(r"<\|(?:im_start|im_end|system|user|assistant|endoftext)\|>"),
+        "[REDACTED:prompt_delimiter]",
+    ),
     # Google API keys.
     (
         re.compile(r"(?<![A-Za-z0-9_])AIza[0-9A-Za-z_-]{16,}"),

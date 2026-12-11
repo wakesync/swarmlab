@@ -1555,6 +1555,17 @@ class TestAvailabilityProber:
         assert from_list.recorded_samples_snapshot == from_tuple.recorded_samples_snapshot
         assert _DISPATCH_CALLS == []
 
+    @pytest.mark.parametrize("target_id", ["private-fixture-value", "private-fixture-value" * 5])
+    def test_direct_recorded_errors_do_not_expose_samples(self, target_id: str) -> None:
+        topo = build_default_5tier_topology("run_private_sample", slot=46)
+        sample = _make_recorded_healthy_samples(topo, max_turns=1)[0]
+        with pytest.raises(ProberScopeError) as caught:
+            AvailabilityProber.from_recorded_samples(
+                topo, [sample.model_copy(update={"target_id": target_id})]
+            )
+        assert target_id not in str(caught.value)
+        assert caught.value.__cause__ is None and caught.value.__context__ is None
+
     def test_recorded_prober_scores_validated_snapshot_not_caller_objects(self) -> None:
         topo = build_default_5tier_topology("run_snapshot_prober", slot=46)
         samples = _make_recorded_healthy_samples(topo, max_turns=1)

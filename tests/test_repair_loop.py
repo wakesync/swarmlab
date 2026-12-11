@@ -299,6 +299,7 @@ def test_attempt_wall_clock_deadline_fails_closed_for_slow_verifier_and_adapter(
     assert outcome.promoted is False
     assert outcome.trajectory.reward_scalar == -0.5
     assert outcome.receipt.failure_reason is not None
+    assert outcome.timed_out_phase == "verification"
     assert "verification" in outcome.receipt.failure_reason
 
     class _SlowAdapter:
@@ -331,6 +332,7 @@ def test_attempt_wall_clock_deadline_fails_closed_for_slow_verifier_and_adapter(
     assert timeout_outcome.promoted is False
     assert timeout_outcome.trajectory.reward_scalar == -0.5
     assert timeout_outcome.receipt.failure_reason is not None
+    assert timeout_outcome.timed_out_phase == "proposal"
     assert "proposal" in timeout_outcome.receipt.failure_reason
 
     # A proposal timeout inside a K-turn repair episode stops immediately so the

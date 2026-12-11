@@ -391,8 +391,13 @@ def main(
             )
             return 1
         if not audit.grpo_export_allowed and not args.allow_unaudited_grpo_export:
+            reason = (
+                "no passes to audit"
+                if audit.status == "no_passes_to_audit"
+                else "no independent auditor supplied"
+            )
             print(
-                "error: Risk 1 post-hoc audit has not been run; supply an independent auditor "
+                f"error: Risk 1 post-hoc audit has not been run ({reason}); supply audited passes "
                 "or pass --allow-unaudited-grpo-export explicitly",
                 file=sys.stderr,
             )

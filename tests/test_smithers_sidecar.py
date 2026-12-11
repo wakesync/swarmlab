@@ -322,11 +322,11 @@ def test_research_loop_caches_guard_and_witness_never_propose(tmp_path: Path) ->
         "with log_file.open('a', encoding='utf-8') as fh:\n"
         "    fh.write(json.dumps({'verb': verb, 'iter': payload.get('iteration_index'), 'turn': payload.get('repair_turn')}) + '\\n')\n"
         "if verb == 'propose':\n"
-        "    out = {'ok': True, 'attempt_id': f\"att-{payload['iteration_index']}-{payload['repair_turn']}\", 'patch_diff': 'diff --git a/x.py b/x.py\\n+x = 1\\n'}\n"
+        "    out = {'ok': True, 'hypothesis': 'new' if log_file.with_suffix('.new').exists() else 'same', 'patch_diff': 'diff --git a/x.py b/x.py\\n+x = 1\\n'}\n"
         "elif verb == 'guard':\n"
         "    out = {'ok': True, 'allowed': True, 'violations': []}\n"
         "elif verb == 'witness':\n"
-        "    out = {'ok': True, 'passed': True, 'score': 1.0, 'verifier_spec': payload['verifier_spec']}\n"
+        "    out = {'ok': True, 'passed': True, 'score': 1.0, 'hypothesis': payload['propose_output']['hypothesis'], 'verifier_spec': payload['verifier_spec']}\n"
         "elif verb == 'record':\n"
         "    out = {'ok': True, 'recorded': True, 'iteration': payload['iteration_index']}\n"
         "else:\n"
@@ -425,6 +425,12 @@ def test_research_loop_caches_guard_and_witness_never_propose(tmp_path: Path) ->
         for verb in ("propose", "guard", "witness", "record")
     }
     assert final_counts == {"propose": 4, "guard": 2, "witness": 2, "record": 4}
+
+    log_path.with_suffix(".new").touch()
+    attributed = run_loop('{"suite":"unit","timeout":60}', iterations=1)["iterations"][0]
+    assert attributed["guard"]["cache_hit"] is True
+    assert attributed["witness"]["cache_hit"] is False
+    assert attributed["witness"]["output"]["hypothesis"] == "new"
 
 
 def _load_gate_module() -> Any:

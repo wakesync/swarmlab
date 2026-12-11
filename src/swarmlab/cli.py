@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import math
 import re
@@ -38,6 +39,7 @@ from swarmlab.contracts import (
     TrajectoryRecord,
     Verdict,
     VerificationReceipt,
+    canonical_sha256,
     check_ledger_invariants,
     compute_attempt_id,
     compute_frontier,
@@ -269,6 +271,7 @@ def _build_attempt(
     model: ModelInfo,
     parent_attempt_id: str | None = None,
     metadata: dict[str, str] | None = None,
+    created_at: datetime | None = None,
 ) -> Attempt:
     draft = Attempt(
         attempt_id="0" * 64,
@@ -280,7 +283,7 @@ def _build_attempt(
         hypothesis=hypothesis,
         patch_diff=patch_diff,
         changed_paths=_extract_changed_paths(patch_diff),
-        created_at=datetime.now(UTC),
+        created_at=created_at or datetime.now(UTC),
         metadata=metadata or {},
     )
     return draft.model_copy(update={"attempt_id": compute_attempt_id(draft)})
@@ -803,8 +806,17 @@ def _cmd_step_record(args: argparse.Namespace) -> int:
         ledger_dir=Path(args.ledger),
         problem_id=problem_id if isinstance(problem_id, str) else None,
     )
-    store.save_problem(problem)
+    problem_path = store.save_problem(problem)
+    # Serialize the read/append decision for this problem, including retries
+    # after a writer stopped between attempt, receipt, and trajectory writes.
+    with problem_path.open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _record_step(args, store, problem, payload)
 
+
+def _record_step(
+    args: argparse.Namespace, store: LedgerStore, problem: ProblemSpec, payload: dict[str, object]
+) -> int:
     propose_out = payload.get("propose_output")
     if not isinstance(propose_out, dict):
         raise _CliError("step record requires object 'propose_output'")
@@ -881,46 +893,49 @@ def _cmd_step_record(args: argparse.Namespace) -> int:
             raise _CliError("witness attempt.attempt_id failed content-ID verification")
         if not verify_receipt_integrity(receipt):
             raise _CliError("witness receipt failed integrity verification")
-    elif guard_allowed is False:
-        raw_hyp = propose_dict.get("hypothesis")
-        hypothesis = (
-            raw_hyp if isinstance(raw_hyp, str) and raw_hyp.strip() else "guard-rejected proposal"
-        )
-        model = _parse_model_info(propose_dict.get("model"), "cli", "step-record")
-        attempt = _build_attempt(
-            problem=problem,
-            patch_diff=propose_patch,
-            hypothesis=hypothesis,
-            contributor_id=args.contributor_id,
-            model=model,
-        )
-        violations = guard_dict.get("violations")
-        reason = (
-            ", ".join(str(v) for v in cast(list[object], violations))
-            if isinstance(violations, list) and violations
-            else "patch rejected by guard"
-        )
-        receipt = _build_guard_rejection_receipt(problem, attempt, reason)
     else:
+        fallback = "witness-error proposal" if guard_allowed else "guard-rejected proposal"
         raw_hyp = propose_dict.get("hypothesis")
-        hypothesis = (
-            raw_hyp if isinstance(raw_hyp, str) and raw_hyp.strip() else "witness-error proposal"
+        hypothesis = raw_hyp if isinstance(raw_hyp, str) and raw_hyp.strip() else fallback
+        raw_parent = propose_dict.get("parent_attempt_id")
+        parent = raw_parent if isinstance(raw_parent, str) and raw_parent.strip() else None
+        replay_key = canonical_sha256(
+            [problem.base_sha, args.contributor_id, propose_dict, guard_dict, witness_dict]
         )
-        model = _parse_model_info(propose_dict.get("model"), "cli", "step-record")
+        previous = next(
+            (a for a in existing_attempts if a.metadata.get("cli_failure_key") == replay_key), None
+        )
         attempt = _build_attempt(
             problem=problem,
             patch_diff=propose_patch,
             hypothesis=hypothesis,
             contributor_id=args.contributor_id,
-            model=model,
+            model=_parse_model_info(propose_dict.get("model"), "cli", "step-record"),
+            parent_attempt_id=parent,
+            metadata={"cli_failure_key": replay_key},
+            created_at=previous.created_at if previous else None,
         )
-        raw_err = witness_dict.get("error") if witness_dict is not None else None
-        err_reason = (
-            raw_err.strip()
-            if isinstance(raw_err, str) and raw_err.strip()
-            else "witness execution failed or produced no receipt after guard allow"
+        if guard_allowed:
+            raw_err = witness_dict.get("error") if witness_dict is not None else None
+            reason = (
+                raw_err.strip()
+                if isinstance(raw_err, str) and raw_err.strip()
+                else "witness execution failed or produced no receipt after guard allow"
+            )
+            receipt = _build_error_receipt(problem, attempt, reason)
+        else:
+            violations = guard_dict.get("violations")
+            reason = (
+                ", ".join(str(v) for v in cast(list[object], violations))
+                if isinstance(violations, list) and violations
+                else "patch rejected by guard"
+            )
+            receipt = _build_guard_rejection_receipt(problem, attempt, reason)
+        # The receipt ID excludes observational timestamps, but save_receipt
+        # compares every byte. Preserve the first observation on partial replays.
+        receipt = next(
+            (r for r in existing_receipts if r.receipt_id == receipt.receipt_id), receipt
         )
-        receipt = _build_error_receipt(problem, attempt, err_reason)
 
     promoted = False
     marginal_delta = 0.0

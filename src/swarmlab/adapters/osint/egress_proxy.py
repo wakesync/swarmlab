@@ -146,6 +146,8 @@ _MAX_INTERIM_RESPONSES = 4
 _MAX_CHUNK_LINE_BYTES = 8192
 _MAX_TRAILER_COUNT = 64
 _MAX_TRAILER_SECTION_BYTES = 16384
+# Independent of the decoded payload budget; shared by every chunk and trailer.
+_MAX_CHUNK_FRAMING_BYTES = 65536
 
 _STATUS_LINE_RE = re.compile(rb"^HTTP/1\.[01] ([1-5][0-9]{2})(?: ([\t\x20-\x7e\x80-\xff]*))?$")
 _TCHAR_PATTERN = rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]"
@@ -818,7 +820,12 @@ def _parse_response_framing(
             token = raw_cl.strip(" \t")
             if not _CONTENT_LENGTH_RE.fullmatch(token):
                 raise EgressTransportError(f"invalid HTTP Content-Length header: {raw_cl!r}")
-            parsed_values.add(int(token))
+            if len(token) > 4300:
+                raise EgressTransportError("HTTP Content-Length exceeds digit limit")
+            try:
+                parsed_values.add(int(token))
+            except ValueError:
+                raise EgressTransportError("HTTP Content-Length exceeds digit limit") from None
         if len(parsed_values) > 1:
             raise EgressTransportError("ambiguous HTTP framing: conflicting Content-Length headers")
         parsed_length = next(iter(parsed_values))
@@ -1346,6 +1353,10 @@ def _read_strict_response_head(
                 )
             headers.append(_parse_strict_header_line(line))
 
+        if status_line.startswith(b"HTTP/1.0 ") and any(
+            key.lower() == "transfer-encoding" for key, _ in headers
+        ):
+            raise EgressTransportError("Transfer-Encoding not permitted on HTTP/1.0 response")
         if status_code == 101:
             raise EgressTransportError("unsupported HTTP 101 Switching Protocols response")
         if 100 <= status_code < 200:
@@ -1390,6 +1401,12 @@ class _StrictChunkedBodyStream:
         self._reader = reader
         self._state: Literal["chunk_size", "chunk_data", "done"] = "chunk_size"
         self._chunk_remaining = 0
+        self._framing_remaining = _MAX_CHUNK_FRAMING_BYTES
+
+    def _line_limit(self, line_cap: int) -> int:
+        if self._framing_remaining < 2:
+            raise EgressIncompleteBodyError("HTTP chunk framing budget exceeded")
+        return min(line_cap, self._framing_remaining - 2)
 
     def _consume_trailers(self) -> None:
         trailer_count = 0
@@ -1401,7 +1418,7 @@ class _StrictChunkedBodyStream:
                     "HTTP chunked trailer section exceeded maximum size "
                     f"({_MAX_TRAILER_SECTION_BYTES} bytes)"
                 )
-            max_line = min(_MAX_HEADER_LINE_BYTES, remaining - 2)
+            max_line = self._line_limit(min(_MAX_HEADER_LINE_BYTES, remaining - 2))
             try:
                 line = self._reader.read_line_crlf(
                     max_line_bytes=max_line,
@@ -1415,6 +1432,7 @@ class _StrictChunkedBodyStream:
                 raise EgressIncompleteBodyError(
                     "incomplete chunked HTTP body: premature EOF before trailer terminator"
                 )
+            self._framing_remaining -= len(line) + 2
             trailer_bytes += len(line) + 2
             if line == b"":
                 return
@@ -1441,7 +1459,7 @@ class _StrictChunkedBodyStream:
                 if self._state == "chunk_size":
                     try:
                         line = self._reader.read_line_crlf(
-                            max_line_bytes=_MAX_CHUNK_LINE_BYTES,
+                            max_line_bytes=self._line_limit(_MAX_CHUNK_LINE_BYTES),
                             read_chunk_bytes=256,
                         )
                     except _HttpLineError as exc:
@@ -1452,6 +1470,7 @@ class _StrictChunkedBodyStream:
                         raise EgressIncompleteBodyError(
                             "incomplete chunked HTTP body: premature EOF before last-chunk"
                         )
+                    self._framing_remaining -= len(line) + 2
                     chunk_size = _parse_strict_chunk_size_line(line)
                     if chunk_size == 0:
                         self._consume_trailers()
@@ -1469,6 +1488,9 @@ class _StrictChunkedBodyStream:
                     )
                 self._chunk_remaining -= len(data)
                 if self._chunk_remaining == 0:
+                    if self._framing_remaining < 2:
+                        raise EgressIncompleteBodyError("HTTP chunk framing budget exceeded")
+                    self._framing_remaining -= 2
                     try:
                         crlf = self._reader.read_exact(2)
                     except _HttpLineError as exc:

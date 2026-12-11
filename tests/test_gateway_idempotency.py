@@ -113,6 +113,21 @@ def test_replay_isolation_and_collisions() -> None:
         assert request(g) == (200, OK) and b.calls == 3
 
 
+def test_billed_oversized_reply_leaves_bounded_tombstone() -> None:
+    backend = Backend()
+    with backend.serve() as url, gateway(url) as g:
+        g.router.slot_bytes = len(OK) - 1
+        g.router.slot_tombstones = 1
+        assert request(g)[0] == 502
+        assert request(g)[0] == 410
+        assert request(g, body=b'{"changed":true}')[0] == 409
+        assert backend.calls == 1
+        assert request(g, key="b" * 64)[0] == 502
+        assert request(g, key="b" * 64)[0] == 410
+        assert request(g)[0] == 502  # The oldest fingerprint is outside the window.
+        assert backend.calls == 3
+
+
 def test_failures_not_cached() -> None:
     b = Backend()
     with b.serve() as url, gateway(url) as g:

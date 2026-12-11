@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from multiprocessing.context import SpawnProcess
+from pathlib import Path
 from unittest.mock import MagicMock, Mock, call
 from urllib.request import Request
 
@@ -318,16 +319,19 @@ def test_emitted_host_header(
     scheme: str,
     suffix: str,
     expected: str,
+    tmp_path: Path,
     local_server: tuple[str, list[str]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     port = int(local_server[0].rsplit(":", 1)[1])
     names: list[str] = []
+    monkeypatch.setenv("SSLKEYLOGFILE", str(tmp_path / "tls.log"))
 
     def wrap(
         context: ssl.SSLContext, sock: socket.socket, *, server_hostname: str
     ) -> socket.socket:
         assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+        assert context.keylog_filename is None
         names.append(server_hostname)
         return sock  # Exercise the real HTTP serialization on the pinned local socket.
 
@@ -338,6 +342,26 @@ def test_emitted_host_header(
     req = Request(f"{scheme}://localhost{suffix}/host")
     assert client._exchange(req, 2, 256, True) == expected.encode()
     assert names == (["localhost"] if scheme == "https" else [])
+
+
+@pytest.mark.parametrize("tls", [True, False])
+def test_no_address_retry_after_connect(tls: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    port = 443 if tls else 80
+    scheme = "https" if tls else "http"
+    sock = MagicMock()
+    monkeypatch.setattr(
+        socket, "getaddrinfo", Mock(return_value=_loopback_answers(port, "127.0.0.1", "127.0.0.2"))
+    )
+    monkeypatch.setattr(socket, "socket", Mock(return_value=sock))
+    if tls:
+        monkeypatch.setattr(
+            ssl.SSLContext, "wrap_socket", Mock(side_effect=ssl.SSLError("handshake"))
+        )
+    else:
+        sock.sendall.side_effect = OSError("post-connect failure")
+    with pytest.raises(ssl.SSLError if tls else OSError):
+        client._exchange(Request(f"{scheme}://localhost/test"), 2, 256, True)
+    sock.connect.assert_called_once_with(("127.0.0.1", port))
 
 
 def test_interrupted_start_reaps_worker(monkeypatch: pytest.MonkeyPatch) -> None:

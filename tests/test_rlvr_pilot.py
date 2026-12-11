@@ -337,9 +337,12 @@ def test_loader_rejects_forged_rewards_ledger_mismatch_leakage_and_unaudited(
         )
 
     # 2. Content-level leakage (held-out reference_solution embedded in train diff) fails closed.
+    marked_solution = "\n".join(
+        "+" + line for line in held_out_tasks[0].reference_solution.splitlines()
+    )
     content_leak = _make_trajectory(
         problem_id=train_ids[0],
-        diff=f"--- a/x.dfy\n+++ b/x.dfy\n@@ -1 +1 @@\n-old\n+{held_out_tasks[0].reference_solution}\n",
+        diff=f"--- a/x.dfy\n+++ b/x.dfy\n@@ -1 +1 @@\n-old\n{marked_solution}\n",
         verdict=Verdict.PASS,
         metric=1.0,
     )
@@ -577,6 +580,18 @@ def test_evaluate_claim_1b_kill_criterion_demo_partial_and_markdown() -> None:
     assert "CLAIM_1B_SUPPORTED" in md
     assert "+37.50 pp" in md
     assert "Evaluation mode" in md
+
+    custom = evaluate_claim_1b_pilot(
+        pre_ok,
+        post_ok,
+        dataset_sha256=ds_sha,
+        train_problem_ids=train,
+        expected_held_out_problem_ids=held,
+        eval_mode="live",
+        verifier_kind="custom_command",
+    )
+    assert custom.status == "CLAIM_1B_NON_EVIDENTIARY"
+    assert "--verifier-cmd" in render_pilot_report_markdown(custom)
 
     # Demo eval with positive lift MUST NOT claim CLAIM_1B_SUPPORTED.
     report_demo = evaluate_claim_1b_pilot(

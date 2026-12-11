@@ -137,6 +137,7 @@ interface DeterministicStepKey {
   readonly problem_id: string;
   readonly base_sha: string;
   readonly patch_diff_sha256: string;
+  readonly propose_output_sha256?: string;
   readonly canonical_verifier_spec: string;
   readonly sandbox_kind: string;
   readonly environment_digest: string;
@@ -532,6 +533,7 @@ function computeDeterministicStepDigest(
   canonicalVerifierSpec: string,
   stepArgv: ReadonlyArray<string>,
   envDigest: string,
+  proposeOutputSha256?: string,
 ): string {
   const key: DeterministicStepKey = {
     schema: STEP_CACHE_SCHEMA_VERSION,
@@ -544,6 +546,7 @@ function computeDeterministicStepDigest(
     environment_digest: input.environment_digest,
     env_digest: envDigest,
     step_argv: [...stepArgv],
+    ...(proposeOutputSha256 ? { propose_output_sha256: proposeOutputSha256 } : {}),
     step_file_digests: digestStepArgvFiles(repoRoot, stepArgv),
   };
   return sha256Hex(canonicalStringify(key));
@@ -878,6 +881,7 @@ async function runWorkflow(input: WorkflowInput): Promise<WorkflowSummary> {
             canonicalVerifierSpec,
             witnessArgv,
             envDigest,
+            sha256Hex(canonicalStringify(proposeExec.output)),
           );
           const cachedWitness = yield* store.get(witnessDigest);
 
@@ -921,6 +925,7 @@ async function runWorkflow(input: WorkflowInput): Promise<WorkflowSummary> {
                     verifier_spec: input.verifier_spec,
                     sandbox_kind: input.sandbox_kind,
                     environment_digest: input.environment_digest,
+                    propose_output: proposeExec.output,
                     guard_output: guardSummary.output,
                   },
                   witnessBudgetMs,

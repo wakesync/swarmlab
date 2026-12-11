@@ -222,21 +222,16 @@ def _assert_no_content_leakage(
     """Reject any trajectory whose diff or step summaries contain held-out source text."""
     if not forbidden_snippets:
         return
-    haystacks: list[tuple[str, str]] = [
-        ("patch_diff", _normalize_for_leak_check(record.patch_diff))
-    ]
+    fields = [("patch_diff", record.patch_diff)]
     for idx, step in enumerate(record.steps):
-        haystacks.append(
-            (f"steps[{idx}].input_summary", _normalize_for_leak_check(step.input_summary))
-        )
-        haystacks.append(
-            (f"steps[{idx}].output_summary", _normalize_for_leak_check(step.output_summary))
-        )
-    for field_name, normalized_haystack in haystacks:
-        if not normalized_haystack:
-            continue
+        fields.append((f"steps[{idx}].input_summary", step.input_summary))
+        fields.append((f"steps[{idx}].output_summary", step.output_summary))
+    for field_name, text in fields:
+        # Keep the original view too: a leading operator can belong to the source.
+        plain = _normalize_for_leak_check(text)
+        unmarked = _normalize_for_leak_check(re.sub(r"(?m)^[+-]", "", text))
         for label, snippet in forbidden_snippets:
-            if snippet in normalized_haystack:
+            if snippet in plain or snippet in unmarked:
                 raise RlvrPilotError(
                     f"held-out content leakage detected at line {lineno} in {field_name} "
                     f"(matched held-out artifact {label!r})"
@@ -244,7 +239,7 @@ def _assert_no_content_leakage(
 
 
 class Risk1AuditAttestation(BaseModel):
-    """Signed/content-bound Risk 1 post-hoc vacuity audit attestation for an RLVR JSONL file."""
+    """Risk 1 JSON attestation bound to the RLVR file by SHA-256, not a digital signature."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -1065,6 +1060,10 @@ def evaluate_claim_1b_pilot(
     if verifier_kind == "demo_string_compare":
         non_evidentiary_reasons.append(
             "verifier_kind='demo_string_compare' is non-evidentiary (real Witness verifier required)"
+        )
+    if eval_mode == "live" and verifier_kind == "custom_command":
+        non_evidentiary_reasons.append(
+            "--verifier-cmd overrides the frozen Dafny verifier; this run is non-evidentiary"
         )
     if not held_out_complete:
         non_evidentiary_reasons.append(
