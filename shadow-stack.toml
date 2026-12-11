@@ -1,0 +1,170 @@
+[project]
+name = "swarmlab"
+watched_paths = [
+  "src",
+  "tests",
+  "scripts",
+  "pyproject.toml",
+  "AGENTS.md",
+  "README.md",
+  "shadow-stack.toml",
+]
+forbidden_artifacts = ["__pycache__", ".pytest_cache", ".ruff_cache"]
+receipts_dir = ".runs/gates"
+cache_dir = ".flows/shadow-stack"
+default_timeout_seconds = 600
+
+[hygiene]
+paths = ["."]
+exclude = [
+  ".git",
+  ".venv",
+  ".build",
+  ".runs",
+  ".flows",
+  ".hypothesis",
+  "node_modules",
+  "dist",
+  "build",
+  "target",
+  "__pycache__",
+  ".pytest_cache",
+  ".ruff_cache",
+  ".mypy_cache",
+]
+forbid_secrets = true
+forbid_home_paths = true
+forbid_em_dash = true
+denylist = []
+
+[vacuity]
+quint_globs = ["specs/**/*.qnt", "packages/**/quint/**/*.qnt"]
+dafny_globs = ["specs/**/*.dfy", "packages/**/dafny/**/*.dfy"]
+command_files = [
+  "shadow-stack.toml",
+  "pyproject.toml",
+  "justfile",
+  ".github/workflows/*.yml",
+  ".github/workflows/*.yaml",
+]
+require_spec_headers = true
+forbid_zero_tests = true
+
+[spec_drift]
+spec_globs = ["specs/**/*.qnt", "specs/**/*.dfy"]
+strict = true
+
+[doom_loop]
+max_retries_per_signature = 2
+max_identical_diff_count = 2
+max_consecutive_same_test_fail = 3
+reviewer_families = ["anthropic", "openai", "google"]
+state_dir = ".runs/doom-loop"
+
+[gates.hygiene]
+commands = [["shadow-stack", "hygiene"]]
+inputs = [
+  "src/**/*",
+  "tests/**/*",
+  "scripts/**/*",
+  "docs/**/*",
+  "board/**/*",
+  "problems/**/*",
+  ".github/**/*",
+  "pyproject.toml",
+  "justfile",
+  "shadow-stack.toml",
+  "*.md",
+]
+allow_cache = false
+timeout_seconds = 60
+
+[gates.vacuity]
+commands = [["shadow-stack", "vacuity"]]
+inputs = [
+  "specs/**/*",
+  "packages/**/quint/**/*.qnt",
+  "packages/**/dafny/**/*.dfy",
+  "shadow-stack.toml",
+  "pyproject.toml",
+  "justfile",
+  ".github/workflows/*.yml",
+  ".github/workflows/*.yaml",
+]
+allow_cache = false
+timeout_seconds = 60
+
+[gates.lint]
+commands = [
+  ["uv", "run", "--locked", "ruff", "check", "src", "tests", "scripts"],
+  ["uv", "run", "--locked", "ruff", "format", "--check", "src", "tests", "scripts"],
+]
+inputs = ["src/**/*", "tests/**/*", "scripts/**/*", "pyproject.toml", "uv.lock"]
+depends_on = ["hygiene", "vacuity"]
+allow_cache = false
+timeout_seconds = 180
+
+[gates.types]
+commands = [["uv", "run", "--locked", "pyright"]]
+inputs = ["src/**/*", "tests/**/*", "scripts/**/*", "pyproject.toml", "uv.lock"]
+depends_on = ["hygiene", "vacuity"]
+allow_cache = false
+timeout_seconds = 300
+
+[gates.test]
+commands = [["uv", "run", "--locked", "pytest"]]
+inputs = [
+  "src/**/*",
+  "tests/**/*",
+  "scripts/**/*",
+  "problems/**/*",
+  "board/**/*",
+  "docs/**/*",
+  ".github/**/*",
+  ".smithers/**/*",
+  ".gitignore",
+  "pyproject.toml",
+  "uv.lock",
+  "*.md",
+]
+depends_on = ["hygiene", "vacuity"]
+allow_cache = false
+timeout_seconds = 600
+
+[gates.arch]
+commands = [["uv", "run", "--locked", "python3", "-B", "scripts/arch_lint.py"]]
+inputs = [
+  "src/**/*",
+  "tests/**/*",
+  "scripts/**/*",
+  "docs/**/*",
+  "board/**/*",
+  ".github/**/*",
+  "pyproject.toml",
+  "uv.lock",
+  "*.md",
+  "*.markdown",
+]
+depends_on = ["hygiene", "vacuity"]
+allow_cache = false
+timeout_seconds = 120
+
+[gates.docs]
+commands = [["uv", "run", "--locked", "python3", "-B", "scripts/docs_check.py"]]
+inputs = ["docs/**/*.md", "board/**/*.md", "*.md", "scripts/docs_check.py"]
+depends_on = ["hygiene", "vacuity"]
+allow_cache = false
+timeout_seconds = 120
+
+[gates.locks]
+commands = [["uv", "run", "--locked", "python3", "-B", "scripts/spec_lock.py"]]
+inputs = [
+  "problems/**/*",
+  "src/**/*",
+  "scripts/spec_lock.py",
+  "pyproject.toml",
+  "uv.lock",
+]
+depends_on = ["hygiene", "vacuity"]
+allow_cache = false
+timeout_seconds = 120
