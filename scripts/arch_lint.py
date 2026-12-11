@@ -42,6 +42,9 @@ FORBIDDEN_IMPORTS = {
     "harness": ("swarmlab.sandbox", "swarmlab.adapters", "swarmlab.dashboard", "swarmlab.cli"),
     "adapters": ("swarmlab.dashboard", "swarmlab.cli"),
     "cluster": ("swarmlab.dashboard", "swarmlab.cli"),
+    # The RLVR bridge composes cluster + harness for external trainers; it never
+    # drives the CLI or the read-only dashboard.
+    "rlvr": ("swarmlab.dashboard", "swarmlab.cli"),
     # The dashboard is a read-only telemetry viewer: stdlib HTTP plus its own package.
     # It may read contracts/cluster schemas but never executes work or drives the CLI.
     "dashboard": (

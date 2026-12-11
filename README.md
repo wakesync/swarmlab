@@ -164,6 +164,7 @@ Additional repository scripts under `scripts/`:
 - `python3 -B scripts/run_arena_benchmark.py`: run Claim 1A multi-model arena and grafting benchmarks.
 - `python3 -B scripts/run_rlvr_pilot.py`: run Claim 1B RLVR/GRPO pilot pipeline and Risk 3 kill-criterion evaluation.
 - `python3 -B scripts/build_frontier_site.py`: export and verify a deterministic, zero-CDN static frontier explorer bundle from a ledger.
+- `python3 -m swarmlab.cluster.fleet_runner --worker URL ... --problem spec.json --ledger DIR --model ID (--episodes N | --daemon) --max-budget-usd X`: run live multi-turn microVM agents across worker daemons with an independent `/v1/verify` Witness, a cluster-wide USD cap, frontier sharing, a JSON status file, and SwarmEvent telemetry.
 
 ## Repository
 
@@ -171,9 +172,10 @@ Additional repository scripts under `scripts/`:
 | --- | --- |
 | `src/swarmlab/contracts/` | Layer 0 frozen Pydantic models, canonical SHA-256 hashing, append-only ledger, invariants, frontier math |
 | `src/swarmlab/sandbox/` | Layer 1A patch guard, Surface B/C anti-vacuity, Docker/local/OpenSwarm backends, independent Witness |
-| `src/swarmlab/harness/` | Layer 1B model adapters, bounded repair loop, multi-model arena, trajectory scrubber/exporter, RLVR pilot, task board |
-| `src/swarmlab/adapters/` | Layer 2 problem-pack adapters (`flashprove`, `dafny-repair-mini`) |
-| `src/swarmlab/cluster/` | Layer 2 multi-node telemetry coordinator (`coordinator.py`) and host-side inference gateway (`inference_gateway.py`) |
+| `src/swarmlab/harness/` | Layer 1B model adapters, bounded repair loop, multi-model arena, live microVM agent (`live_agent.py`), trajectory scrubber/exporter, RLVR pilot, task board |
+| `src/swarmlab/adapters/` | Layer 2 problem-pack adapters (`flashprove`, `dafny-repair-mini`) and real corpus loaders (`real_corpora.py`: any git repo task, full DafnyBench) |
+| `src/swarmlab/cluster/` | Layer 2 multi-node telemetry coordinator (`coordinator.py`), host-side inference gateway (`inference_gateway.py`), live fleet runner (`fleet_runner.py`), and live submission gate (`live_gate.py`) |
+| `src/swarmlab/rlvr/` | Layer 2 RLVR environment server and client (`/env/reset`, `/env/step`, `/env/score`) for `verl` / `prime-rl` multi-turn loops |
 | `src/swarmlab/dashboard/` | Layer 2 read-only dashboard server and deterministic static frontier explorer exporter |
 | `src/swarmlab/cli.py` | Layer 3 thin CLI entrypoint |
 | `problems/` | Frozen problem specifications and locks (`flashprove/`, `dafny-repair-mini/`) |
