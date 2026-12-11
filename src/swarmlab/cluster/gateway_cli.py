@@ -34,7 +34,7 @@ def _is_loopback_host(host: str) -> bool:
 
 
 def _read_env_file(path: Path) -> str | None:
-    flags = os.O_RDONLY | os.O_NOFOLLOW
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
         fd = os.open(path, flags)
     except FileNotFoundError:

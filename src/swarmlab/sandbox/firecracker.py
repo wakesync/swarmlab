@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import fcntl
 import hashlib
 import hmac
 import http.client
@@ -15,14 +16,15 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
+import struct
 import subprocess
 import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
-from functools import lru_cache
 from pathlib import Path
 from typing import Literal, Self, cast
 
@@ -47,6 +49,10 @@ _SNAPSHOT_FILES = ("vmstate", "mem", "work.ext4")
 _VM_ID_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 _CGROUP_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _SNAPSHOT_KEY_RE = re.compile(r"^[0-9a-f]{64}$")
+_SNAPSHOT_GEN_RE = re.compile(r"^gen-[0-9a-f]{16}$")
+_RNDADDENTROPY = 0x40085203
+_RNDRESEEDCRNG = 0x5207
+_COPY_CHUNK_BYTES = 65536
 
 
 class GuestTimeoutError(RuntimeError):
@@ -57,30 +63,299 @@ class GuestTransportError(RuntimeError):
     """Raised when the guest vsock transport returns malformed or truncated data."""
 
 
-def _identity(path: Path) -> tuple[int, ...]:
-    st = path.stat()
-    # Omit st_ctime_ns: hardlinking read-only artifacts into chroots updates st_ctime_ns
-    # (via st_nlink) without modifying file contents.
-    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+def _stat_identity(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
-@lru_cache(maxsize=32)
-def _file_digest(path: Path, identity: tuple[int, ...]) -> str:
-    with path.open("rb") as f:
-        digest = hashlib.file_digest(f, "sha256").hexdigest()
-    if _identity(path) != identity:
-        raise RuntimeError("artifact changed during hashing")
-    return digest
+def _trusted_uids() -> set[int]:
+    euid = os.geteuid()
+    return {0} if euid == 0 else {0, euid}
+
+
+def _validate_trusted_stat(
+    st: os.stat_result,
+    *,
+    executable: bool = False,
+    jailer_uid: int | None = None,
+) -> None:
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("artifact must be a regular file")
+    if st.st_uid not in _trusted_uids():
+        raise ValueError("artifact owner not permitted")
+    if (st.st_mode & 0o022) != 0:
+        raise ValueError("artifact permissions must not be group or world writable")
+    if jailer_uid is not None and st.st_uid == jailer_uid:
+        raise ValueError("artifact must not be owned by jailer uid")
+    if executable and (st.st_mode & 0o100) == 0:
+        raise ValueError("executable artifact missing owner execute permission")
+
+
+def _open_trusted_artifact(
+    path: Path,
+    *,
+    executable: bool = False,
+    jailer_uid: int | None = None,
+) -> tuple[int, os.stat_result]:
+    resolved = path.resolve(strict=True)
+    fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        _validate_trusted_stat(st, executable=executable, jailer_uid=jailer_uid)
+        return fd, st
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _hash_fd(fd: int) -> str:
+    os.lseek(fd, 0, os.SEEK_SET)
+    hasher = hashlib.sha256()
+    while True:
+        chunk = os.read(fd, _COPY_CHUNK_BYTES)
+        if not chunk:
+            break
+        hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _copy_fd_and_hash(src_fd: int, dst: Path, *, mode: int) -> str:
+    os.lseek(src_fd, 0, os.SEEK_SET)
+    dst_fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    hasher = hashlib.sha256()
+    try:
+        while True:
+            chunk = os.read(src_fd, _COPY_CHUNK_BYTES)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            view = memoryview(chunk)
+            written = 0
+            while written < len(view):
+                n = os.write(dst_fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write staging artifact")
+                written += n
+        os.fchmod(dst_fd, mode)
+    except BaseException:
+        os.close(dst_fd)
+        with contextlib.suppress(OSError):
+            dst.unlink()
+        raise
+    os.close(dst_fd)
+    return hasher.hexdigest()
+
+
+def _file_digest(path: Path, *, executable: bool = False) -> str:
+    fd, before = _open_trusted_artifact(path, executable=executable)
+    try:
+        digest = _hash_fd(fd)
+        after = os.fstat(fd)
+        if _stat_identity(before) != _stat_identity(after):
+            raise RuntimeError("artifact changed during hashing")
+        return digest
+    finally:
+        os.close(fd)
 
 
 def _sha256_file(path: Path) -> str:
-    with path.open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("hashed path must be a regular file")
+        return _hash_fd(fd)
+    finally:
+        os.close(fd)
 
 
-def _digest(files: tuple[Path, ...], config: tuple[object, ...]) -> str:
-    parts = [_file_digest(path, _identity(path)) for path in files]
+def _digest(
+    files: tuple[Path, ...],
+    config: tuple[object, ...],
+    *,
+    executable_indices: frozenset[int] = frozenset(),
+) -> str:
+    parts = [
+        _file_digest(path, executable=(idx in executable_indices)) for idx, path in enumerate(files)
+    ]
     return hashlib.sha256(json.dumps([parts, config], separators=(",", ":")).encode()).hexdigest()
+
+
+def _atomic_write_json(path: Path, payload: dict[str, object], *, mode: int = 0o600) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    tmp_name = f".{path.name}.{uuid.uuid4().hex[:8]}.tmp"
+    tmp_path = path.parent / tmp_name
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    try:
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write")
+            written += n
+        os.fchmod(fd, mode)
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+    os.close(fd)
+    os.replace(tmp_path, path)
+
+
+def _read_proc_starttime(pid: int) -> int | None:
+    if pid <= 1:
+        return None
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    if rparen < 0:
+        return None
+    fields = raw[rparen + 2 :].split()
+    if len(fields) <= 19:
+        return None
+    if fields[0] in ("Z", "X"):
+        return None
+    try:
+        return int(fields[19])
+    except ValueError:
+        return None
+
+
+def _is_process_same(pid: int, expected_starttime: int | None) -> bool:
+    if pid <= 1 or expected_starttime is None:
+        return False
+    actual = _read_proc_starttime(pid)
+    return actual is not None and actual == expected_starttime
+
+
+def _read_cgroup_procs(cgroup_dir: Path) -> list[int] | None:
+    if cgroup_dir.is_symlink() or not cgroup_dir.is_dir():
+        return None
+    procs_file = cgroup_dir / "cgroup.procs"
+    if procs_file.is_symlink():
+        return None
+    try:
+        text = procs_file.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    pids: list[int] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            pid = int(line)
+        except ValueError:
+            return None
+        if pid > 1:
+            pids.append(pid)
+    return pids
+
+
+def _is_cgroup_empty(cgroup_dir: Path | None) -> bool:
+    if cgroup_dir is None:
+        return True
+    if cgroup_dir.is_symlink():
+        return False
+    if not cgroup_dir.exists():
+        return True
+    procs = _read_cgroup_procs(cgroup_dir)
+    return procs is not None and len(procs) == 0
+
+
+def _validate_vm_cgroup_path(
+    cgroup_path: Path, cgroup_root: Path, parent_cgroup: str, vm_id: str
+) -> bool:
+    if not _CGROUP_NAME_RE.fullmatch(parent_cgroup) or not _VM_ID_RE.fullmatch(vm_id):
+        return False
+    parent = cgroup_root / parent_cgroup
+    expected = parent / vm_id
+    if cgroup_path != expected:
+        return False
+    return not (parent.is_symlink() or cgroup_path.is_symlink())
+
+
+def _kill_cgroup(cgroup_dir: Path, *, my_pid: int) -> bool:
+    if cgroup_dir.is_symlink():
+        return False
+    if not cgroup_dir.exists():
+        return True
+    if not cgroup_dir.is_dir():
+        return False
+    kill_file = cgroup_dir / "cgroup.kill"
+    if kill_file.exists() and not kill_file.is_symlink():
+        with contextlib.suppress(OSError):
+            kill_file.write_text("1", encoding="utf-8")
+        deadline = time.monotonic() + 0.5
+        while not _is_cgroup_empty(cgroup_dir) and time.monotonic() < deadline:
+            time.sleep(0.02)
+    if _is_cgroup_empty(cgroup_dir):
+        return True
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        procs = _read_cgroup_procs(cgroup_dir)
+        if procs is None:
+            return False
+        if not procs:
+            return True
+        for pid in procs:
+            if pid > 1 and pid != my_pid:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(pid, sig)
+        deadline = time.monotonic() + 0.5
+        while not _is_cgroup_empty(cgroup_dir) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if _is_cgroup_empty(cgroup_dir):
+            return True
+    return _is_cgroup_empty(cgroup_dir)
+
+
+def reseed_guest_crng_ioctl(
+    seed: bytes,
+    *,
+    open_fn: Callable[[str, int], int] = os.open,
+    ioctl_fn: Callable[..., object] = fcntl.ioctl,
+    close_fn: Callable[[int], None] = os.close,
+) -> None:
+    """Inject entropy and force kernel CRNG reseed via privileged ioctls only.
+
+    Never falls back to an unprivileged /dev/urandom write.
+    """
+    if len(seed) < 32:
+        raise ValueError("CRNG seed must be at least 32 bytes")
+    fd = open_fn("/dev/urandom", os.O_WRONLY)
+    try:
+        ioctl_fn(fd, _RNDADDENTROPY, struct.pack("ii", len(seed) * 8, len(seed)) + seed)
+        ioctl_fn(fd, _RNDRESEEDCRNG, 0)
+    finally:
+        close_fn(fd)
+
+
+@dataclass(frozen=True)
+class PinnedArtifactGeneration:
+    root: Path
+    files: dict[str, Path]
+    file_digests: dict[str, str]
+    executable_roles: frozenset[str]
+    digest: str
+
+    def verify_intact(self) -> None:
+        for role, path in self.files.items():
+            expected = self.file_digests[role]
+            try:
+                fd, _ = _open_trusted_artifact(path, executable=(role in self.executable_roles))
+            except (OSError, ValueError) as exc:
+                raise RuntimeError("execution artifacts changed during run") from exc
+            try:
+                actual = _hash_fd(fd)
+            finally:
+                os.close(fd)
+            if not hmac.compare_digest(actual, expected):
+                raise RuntimeError("execution artifacts changed during run")
 
 
 class CommandResult(BaseModel):
@@ -89,6 +364,14 @@ class CommandResult(BaseModel):
     stdout: str
     stderr: str
     elapsed_ms: float = Field(ge=0)
+
+
+class _CrngReseedReply(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    ok: Literal[True]
+    nonce: str = Field(min_length=32)
+    privileged: Literal[True]
+    ioctl: Literal["RNDADDENTROPY+RNDRESEEDCRNG"]
 
 
 class RunReceipt(BaseModel):
@@ -140,10 +423,53 @@ class FirecrackerBackend:
         return _digest(
             (self.runner_bin, self.kernel_path, self.rootfs_path),
             ("oneshot", self.vcpus, self.mem_mib),
+            executable_indices=frozenset({0}),
         )
 
-    def run_receipt(self, request: ExecutionRequest) -> RunReceipt:
-        if not self.is_available() or not request.network_disabled:
+    @contextlib.contextmanager
+    def pin_generation(self) -> Generator[PinnedArtifactGeneration]:
+        """Stage immutable, daemon-owned artifact copies and hash the exact staged bytes."""
+        with tempfile.TemporaryDirectory(prefix="fc-art-") as tmp:
+            gen_dir = Path(tmp)
+            os.chmod(gen_dir, 0o700)
+            specs = (
+                ("runner", self.runner_bin, True, 0o500),
+                ("kernel", self.kernel_path, False, 0o444),
+                ("rootfs", self.rootfs_path, False, 0o444),
+            )
+            files: dict[str, Path] = {}
+            digests: dict[str, str] = {}
+            for role, src, is_exec, mode in specs:
+                fd, before = _open_trusted_artifact(src, executable=is_exec)
+                try:
+                    dst = gen_dir / f"{role}-{src.name}"
+                    file_hash = _copy_fd_and_hash(fd, dst, mode=mode)
+                    after = os.fstat(fd)
+                    if _stat_identity(before) != _stat_identity(after):
+                        raise RuntimeError("artifact changed during staging")
+                finally:
+                    os.close(fd)
+                files[role] = dst
+                digests[role] = file_hash
+            ordered_hashes = [digests["runner"], digests["kernel"], digests["rootfs"]]
+            env_digest = hashlib.sha256(
+                json.dumps(
+                    [ordered_hashes, ("oneshot", self.vcpus, self.mem_mib)],
+                    separators=(",", ":"),
+                ).encode()
+            ).hexdigest()
+            yield PinnedArtifactGeneration(
+                root=gen_dir,
+                files=files,
+                file_digests=digests,
+                executable_roles=frozenset({"runner"}),
+                digest=env_digest,
+            )
+
+    def _exec_pinned_receipt(
+        self, request: ExecutionRequest, pinned: PinnedArtifactGeneration
+    ) -> RunReceipt:
+        if not request.network_disabled:
             raise RuntimeError("isolated runner or images unavailable")
         if not request.command or not request.workdir.is_dir() or request.timeout_seconds <= 0:
             raise ValueError("invalid execution request")
@@ -156,12 +482,12 @@ class FirecrackerBackend:
         ]
         cmd = shlex.join(("env", *guest_env, *request.command))
         argv = (
-            self.runner_bin.resolve(),
+            pinned.files["runner"],
             "--json",
             "--kernel",
-            self.kernel_path.resolve(),
+            pinned.files["kernel"],
             "--rootfs",
-            self.rootfs_path.resolve(),
+            pinned.files["rootfs"],
             "--workspace-dir",
             request.workdir.resolve(),
             "--vcpus",
@@ -201,6 +527,7 @@ class FirecrackerBackend:
             receipt = RunReceipt.model_validate_json(raw)
             if rc != (receipt.exit_code & 255):
                 raise RuntimeError("runner status disagrees with receipt")
+            pinned.verify_intact()
             return receipt
         finally:
             timer.cancel()
@@ -208,11 +535,28 @@ class FirecrackerBackend:
             proc.wait()
             timer.join()
 
+    def run_receipt(
+        self,
+        request: ExecutionRequest,
+        *,
+        pinned: PinnedArtifactGeneration | None = None,
+    ) -> RunReceipt:
+        if not self.is_available() or not request.network_disabled:
+            raise RuntimeError("isolated runner or images unavailable")
+        if pinned is not None:
+            return self._exec_pinned_receipt(request, pinned)
+        with self.pin_generation() as local_pinned:
+            return self._exec_pinned_receipt(request, local_pinned)
+
+    def run_verified_receipt(self, request: ExecutionRequest) -> tuple[RunReceipt, str]:
+        if not self.is_available() or not request.network_disabled:
+            raise RuntimeError("isolated runner or images unavailable")
+        with self.pin_generation() as pinned:
+            receipt = self._exec_pinned_receipt(request, pinned)
+            return receipt, pinned.digest
+
     def run(self, request: ExecutionRequest) -> ExecutionOutput:
-        digest = self.environment_digest()
-        result = self.run_receipt(request)
-        if digest != self.environment_digest():
-            raise RuntimeError("execution artifacts changed during run")
+        result, digest = self.run_verified_receipt(request)
         return ExecutionOutput(
             result.exit_code,
             scrub_credentials(result.stdout),
@@ -327,7 +671,11 @@ class FirecrackerInteractiveSession:
         cgroup_root: Path = DEFAULT_CGROUP_ROOT,
         launcher: Callable[[FirecrackerInteractiveSession], subprocess.Popen[bytes]] | None = None,
         exec_grace_seconds: float = 5.0,
-        on_close: Callable[[], None] | None = None,
+        on_close: Callable[[bool], None] | None = None,
+        record_path: Path | None = None,
+        owner_id: str | None = None,
+        namespace_root: Path | None = None,
+        artifact_digest: str | None = None,
     ) -> None:
         if not _VM_ID_RE.fullmatch(vm_id):
             raise ValueError("invalid vm identifier")
@@ -349,6 +697,10 @@ class FirecrackerInteractiveSession:
         self._launcher = launcher
         self._exec_grace_seconds = exec_grace_seconds
         self._on_close = on_close
+        self._record_path = record_path
+        self._owner_id = owner_id
+        self._namespace_root = namespace_root
+        self.artifact_digest = artifact_digest
 
         if launcher is None:
             if jailer is None or not jailer.is_file() or not os.access(jailer, os.X_OK):
@@ -374,8 +726,30 @@ class FirecrackerInteractiveSession:
         self.boot_ms = 0.0
         self._proc: subprocess.Popen[bytes] | None = None
         self._vmm_pid: int | None = None
+        self._vmm_starttime: int | None = None
         self._bridge: _GatewayBridge | None = None
         self._closed = False
+        self.teardown_clean = False
+
+    def _persist_record(self) -> None:
+        if self._record_path is None or self._owner_id is None or self._namespace_root is None:
+            return
+        record: dict[str, object] = {
+            "version": 1,
+            "owner_id": self._owner_id,
+            "owner_pid": os.getpid(),
+            "owner_starttime": _read_proc_starttime(os.getpid()),
+            "vm_id": self.vm_id,
+            "namespace_root": str(self._namespace_root),
+            "jail_dir": str(self.jail_dir),
+            "run_dir": str(self.run_dir),
+            "cgroup_path": str(self.cgroup_dir) if self.cgroup_dir is not None else None,
+            "jailer_uid": self.jailer_uid,
+            "jailer_gid": self.jailer_gid,
+            "vmm_pid": self._vmm_pid,
+            "vmm_starttime": self._vmm_starttime,
+        }
+        _atomic_write_json(self._record_path, record, mode=0o600)
 
     def jailer_argv(self) -> list[str]:
         if self.jailer is None:
@@ -414,84 +788,149 @@ class FirecrackerInteractiveSession:
     def _read_vmm_pid(self) -> int | None:
         if self._vmm_pid is not None:
             return self._vmm_pid
-        pid_file = self.run_dir / "firecracker.pid"
-        if pid_file.is_file():
-            with contextlib.suppress(OSError, ValueError):
-                pid = int(pid_file.read_text().strip())
-                if pid > 1:
-                    self._vmm_pid = pid
-                    return pid
         if self.cgroup_dir is not None:
-            procs_file = self.cgroup_dir / "cgroup.procs"
-            if procs_file.is_file():
-                with contextlib.suppress(OSError, ValueError):
-                    for line in procs_file.read_text().splitlines():
-                        pid = int(line.strip())
-                        if pid > 1:
-                            self._vmm_pid = pid
-                            return pid
+            procs = _read_cgroup_procs(self.cgroup_dir)
+            if procs:
+                pid_file = self.run_dir / "firecracker.pid"
+                candidate: int | None = None
+                if pid_file.is_file() and not pid_file.is_symlink():
+                    with contextlib.suppress(OSError, ValueError):
+                        parsed = int(pid_file.read_text(encoding="utf-8").strip())
+                        if parsed in procs:
+                            candidate = parsed
+                pid = candidate if candidate is not None else procs[0]
+                self._vmm_pid = pid
+                self._vmm_starttime = _read_proc_starttime(pid)
+                self._persist_record()
+                return pid
+            return None
+        if self._proc is not None and self._proc.pid > 1:
+            self._vmm_pid = self._proc.pid
+            self._vmm_starttime = _read_proc_starttime(self._proc.pid)
+            self._persist_record()
+            return self._vmm_pid
         return None
 
     def _is_alive(self) -> bool:
+        if self.cgroup_dir is not None and self.cgroup_dir.exists():
+            procs = _read_cgroup_procs(self.cgroup_dir)
+            if procs is not None:
+                return len(procs) > 0
         pid = self._read_vmm_pid()
-        if pid is not None:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return False
-            except PermissionError:
-                return True
-            else:
-                return True
+        if pid is not None and self._vmm_starttime is not None:
+            return _is_process_same(pid, self._vmm_starttime)
         if self._proc is not None:
             return self._proc.poll() is None
         return False
 
+    def resident_mem_mib(self) -> int:
+        """Return currently resident memory in MiB for this VM (0 if unknown)."""
+        if self.cgroup_dir is not None and not self.cgroup_dir.is_symlink():
+            mem_cur = self.cgroup_dir / "memory.current"
+            if mem_cur.is_file() and not mem_cur.is_symlink():
+                with contextlib.suppress(OSError, ValueError):
+                    return int(mem_cur.read_text(encoding="utf-8").strip()) >> 20
+        pid = self._vmm_pid
+        if pid is not None and _is_process_same(pid, self._vmm_starttime):
+            with contextlib.suppress(OSError, ValueError, IndexError):
+                parts = Path(f"/proc/{pid}/statm").read_text(encoding="utf-8").split()
+                rss_pages = int(parts[1])
+                page_size = os.sysconf("SC_PAGE_SIZE")
+                return (rss_pages * page_size) >> 20
+        return 0
+
+    def work_disk_allocated_mib(self) -> int:
+        """Return actual allocated blocks in MiB for work.ext4 (0 if sparse/missing)."""
+        disk = self.run_dir / "work.ext4"
+        with contextlib.suppress(OSError):
+            st = os.lstat(disk)
+            if stat.S_ISREG(st.st_mode):
+                return (st.st_blocks * 512) >> 20
+        return 0
+
     def stage_readonly(self, src: Path, name: str) -> Path:
+        jail_uid = self.jailer_uid if self.jailed else None
+        fd, before = _open_trusted_artifact(src, jailer_uid=jail_uid)
         dst = self.run_dir / name
-        if dst.exists() or dst.is_symlink():
-            dst.unlink()
         try:
-            os.link(src, dst)
-        except OSError as exc:
-            if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EACCES):
-                raise
-            shutil.copyfile(src, dst)
-            os.chmod(dst, 0o644)
+            if dst.exists() or dst.is_symlink():
+                dst.unlink()
+            resolved_src = src.resolve(strict=True)
+            try:
+                os.link(resolved_src, dst)
+                dst_st = os.lstat(dst)
+                if (dst_st.st_dev, dst_st.st_ino) != (before.st_dev, before.st_ino):
+                    dst.unlink()
+                    raise RuntimeError("artifact changed during hardlink staging")
+            except OSError as exc:
+                if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EACCES):
+                    raise
+                tmp = self.run_dir / f".{name}.{uuid.uuid4().hex[:8]}.tmp"
+                _copy_fd_and_hash(fd, tmp, mode=0o444)
+                os.replace(tmp, dst)
+        finally:
+            os.close(fd)
         return dst
 
-    def prepare_work_disk(self, snapshot_disk: Path | None, workspace: Path | None) -> Path:
+    def stage_work_disk_private(self, snapshot_disk: Path) -> tuple[Path, str]:
+        """Copy snapshot work disk into a daemon-private staging file and return (path, sha256)."""
+        jail_uid = self.jailer_uid if self.jailed else None
+        fd, before = _open_trusted_artifact(snapshot_disk, jailer_uid=jail_uid)
+        staging = self.run_dir / f".work.ext4.{uuid.uuid4().hex[:8]}.staging"
+        try:
+            digest = _copy_fd_and_hash(fd, staging, mode=0o600)
+            after = os.fstat(fd)
+            if _stat_identity(before) != _stat_identity(after):
+                raise RuntimeError("snapshot work disk changed during staging")
+            return staging, digest
+        except BaseException:
+            with contextlib.suppress(OSError):
+                staging.unlink()
+            raise
+        finally:
+            os.close(fd)
+
+    def handoff_work_disk(self, staging_path: Path) -> Path:
+        """Promote verified work disk staging file and grant jailer access only after verification."""
         disk = self.run_dir / "work.ext4"
+        os.replace(staging_path, disk)
+        if self.jailed:
+            os.chown(disk, self.jailer_uid, self.jailer_gid)
+            os.chmod(disk, 0o600)
+        return disk
+
+    def prepare_work_disk(self, snapshot_disk: Path | None, workspace: Path | None) -> Path:
         if snapshot_disk is not None:
-            shutil.copyfile(snapshot_disk, disk)
-        else:
-            with tempfile.TemporaryDirectory(dir=self.chroot_base, prefix="workpack-") as tmp:
-                repo = Path(tmp) / "repo"
-                if workspace:
-                    shutil.copytree(workspace, repo, symlinks=True)
-                else:
-                    repo.mkdir()
-                tool = shutil.which("mke2fs") or "/usr/sbin/mke2fs"
-                subprocess.run(
-                    [
-                        tool,
-                        "-q",
-                        "-t",
-                        "ext4",
-                        "-b",
-                        "4096",
-                        "-O",
-                        "^has_journal",
-                        "-d",
-                        tmp,
-                        str(disk),
-                        f"{self.work_mib}M",
-                    ],
-                    check=True,
-                    timeout=120,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
+            staging, _ = self.stage_work_disk_private(snapshot_disk)
+            return self.handoff_work_disk(staging)
+        disk = self.run_dir / "work.ext4"
+        with tempfile.TemporaryDirectory(dir=self.chroot_base, prefix="workpack-") as tmp:
+            repo = Path(tmp) / "repo"
+            if workspace:
+                shutil.copytree(workspace, repo, symlinks=True)
+            else:
+                repo.mkdir()
+            tool = shutil.which("mke2fs") or "/usr/sbin/mke2fs"
+            subprocess.run(
+                [
+                    tool,
+                    "-q",
+                    "-t",
+                    "ext4",
+                    "-b",
+                    "4096",
+                    "-O",
+                    "^has_journal",
+                    "-d",
+                    tmp,
+                    str(disk),
+                    f"{self.work_mib}M",
+                ],
+                check=True,
+                timeout=120,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
         if self.jailed:
             os.chown(disk, self.jailer_uid, self.jailer_gid)
             os.chmod(disk, 0o600)
@@ -561,23 +1000,29 @@ class FirecrackerInteractiveSession:
             raise GuestTransportError("invalid guest command reply") from exc
 
     def reseed_entropy(self) -> None:
-        """Mix fresh host randomness into guest CRNG after snapshot restore."""
+        """Require a privileged guest CRNG reseed (RNDADDENTROPY + RNDRESEEDCRNG) after restore.
+
+        Unprivileged /dev/urandom writes do not guarantee an immediate kernel CRNG reseed
+        and are never accepted as a fallback.
+        """
         seed_hex = os.urandom(64).hex()
-        py_code = (
-            "import fcntl, os, struct; "
-            f'data = bytes.fromhex("{seed_hex}"); '
-            'fd = os.open("/dev/urandom", os.O_WRONLY)\n'
-            "try:\n"
-            "  try:\n"
-            '    fcntl.ioctl(fd, 0x40085203, struct.pack("ii", len(data) * 8, len(data)) + data)\n'
-            "  except PermissionError:\n"
-            "    os.write(fd, data)\n"
-            "finally:\n"
-            "  os.close(fd)\n"
-        )
-        result = self.exec("python3 -c " + shlex.quote(py_code), cwd="/tmp", timeout_s=5)
-        if result.exit_code != 0:
-            raise RuntimeError("guest entropy reseed failed")
+        nonce = os.urandom(16).hex()
+        try:
+            raw = self._rpc(
+                {"action": "reseed_crng", "seed_hex": seed_hex, "nonce": nonce},
+                5.0,
+            )
+            reply = _CrngReseedReply.model_validate_json(raw)
+        except (
+            GuestTransportError,
+            GuestTimeoutError,
+            ValidationError,
+            ValueError,
+            OSError,
+        ) as exc:
+            raise RuntimeError("privileged guest CRNG reseed failed") from exc
+        if not hmac.compare_digest(reply.nonce, nonce):
+            raise RuntimeError("privileged guest CRNG reseed nonce mismatch")
 
     def git_diff(self) -> dict[str, object]:
         base = shlex.quote(self.base_sha) if self.base_sha else "$(git mktree </dev/null)"
@@ -601,6 +1046,7 @@ class FirecrackerInteractiveSession:
         }
 
     def launch(self) -> None:
+        self._persist_record()
         if self._launcher is not None:
             self._proc = self._launcher(self)
         else:
@@ -625,6 +1071,7 @@ class FirecrackerInteractiveSession:
                 raise RuntimeError("Firecracker API unavailable")
             time.sleep(0.02)
         self._read_vmm_pid()
+        self._persist_record()
 
     def boot(self) -> None:
         self.stage_readonly(self.kernel, "vmlinux")
@@ -658,6 +1105,7 @@ class FirecrackerInteractiveSession:
 
     def ready(self, *, reseed: bool = False) -> None:
         end = time.monotonic() + 60
+        ready_ok = False
         while self._is_alive() and time.monotonic() < end:
             try:
                 raw = self._rpc(
@@ -671,12 +1119,14 @@ class FirecrackerInteractiveSession:
                 result = CommandResult.model_validate_json(raw)
                 if result.exit_code:
                     raise RuntimeError("guest uid or work drive check failed")
-                if reseed or self.restored_from_snapshot:
-                    self.reseed_entropy()
-                return
+                ready_ok = True
+                break
             except (OSError, ValueError, GuestTransportError, GuestTimeoutError):
                 time.sleep(0.05)
-        raise RuntimeError("vsock guest unavailable")
+        if not ready_ok:
+            raise RuntimeError("vsock guest unavailable")
+        if reseed or self.restored_from_snapshot:
+            self.reseed_entropy()
 
     def bridge(self, port: int, destination: int) -> None:
         uid = self.jailer_uid if self.jailed else None
@@ -689,6 +1139,7 @@ class FirecrackerInteractiveSession:
         if self._closed:
             return
         self._closed = True
+        clean = True
         try:
             if self._bridge:
                 self._bridge.close()
@@ -701,48 +1152,76 @@ class FirecrackerInteractiveSession:
                     deadline = time.monotonic() + 0.5
                     while self._is_alive() and time.monotonic() < deadline:
                         time.sleep(0.02)
-                if self._is_alive():
-                    self._kill_vmm()
+                if self._is_alive() and not self._kill_vmm():
+                    clean = False
                 if self._proc is not None and self._proc.poll() is None:
                     self._proc.terminate()
                     try:
                         self._proc.wait(timeout=1.0)
                     except subprocess.TimeoutExpired:
                         self._proc.kill()
-                        self._proc.wait()
+                        try:
+                            self._proc.wait(timeout=1.0)
+                        except subprocess.TimeoutExpired:
+                            clean = False
                 elif self._proc is not None:
                     with contextlib.suppress(OSError, subprocess.SubprocessError):
                         self._proc.wait(timeout=0.2)
             finally:
                 if self.cgroup_dir is not None:
-                    with contextlib.suppress(OSError):
-                        self.cgroup_dir.rmdir()
-                shutil.rmtree(self.jail_dir, ignore_errors=True)
+                    if not _is_cgroup_empty(self.cgroup_dir):
+                        clean = False
+                    elif self.cgroup_dir.exists() and not self.cgroup_dir.is_symlink():
+                        with contextlib.suppress(OSError):
+                            self.cgroup_dir.rmdir()
+                        if not _is_cgroup_empty(self.cgroup_dir):
+                            clean = False
+                self.teardown_clean = clean
+                if clean:
+                    shutil.rmtree(self.jail_dir, ignore_errors=True)
+                    if self._record_path is not None:
+                        with contextlib.suppress(OSError):
+                            self._record_path.unlink()
                 if self._on_close is not None:
-                    self._on_close()
+                    self._on_close(clean)
 
-    def _kill_vmm(self) -> None:
+    def _kill_vmm(self) -> bool:
         if self.cgroup_dir is not None:
-            kill_file = self.cgroup_dir / "cgroup.kill"
-            if kill_file.exists():
-                with contextlib.suppress(OSError):
-                    kill_file.write_text("1")
-                deadline = time.monotonic() + 1.0
-                while self._is_alive() and time.monotonic() < deadline:
-                    time.sleep(0.02)
-        pid = self._read_vmm_pid()
-        if pid is not None and self._is_alive():
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.kill(pid, signal.SIGTERM)
-            deadline = time.monotonic() + 1.0
-            while self._is_alive() and time.monotonic() < deadline:
-                time.sleep(0.02)
-            if self._is_alive():
+            if not _validate_vm_cgroup_path(
+                self.cgroup_dir, self.cgroup_root, self.parent_cgroup, self.vm_id
+            ):
+                return False
+            return _kill_cgroup(self.cgroup_dir, my_pid=os.getpid())
+        if self._proc is not None and self._proc.poll() is None:
+            self._proc.terminate()
+            try:
+                self._proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                try:
+                    self._proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    return False
+        pid = self._vmm_pid
+        starttime = self._vmm_starttime
+        if pid is not None and starttime is not None and _is_process_same(pid, starttime):
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                if not _is_process_same(pid, starttime):
+                    return True
                 with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.kill(pid, signal.SIGKILL)
+                    os.kill(pid, sig)
                 deadline = time.monotonic() + 1.0
-                while self._is_alive() and time.monotonic() < deadline:
+                while _is_process_same(pid, starttime) and time.monotonic() < deadline:
                     time.sleep(0.02)
+            return not _is_process_same(pid, starttime)
+        return not self._is_alive()
+
+
+@dataclass(frozen=True)
+class _SnapshotPin:
+    key: str
+    generation_id: str
+    path: Path
 
 
 class FirecrackerSnapshotPool:
@@ -766,6 +1245,8 @@ class FirecrackerSnapshotPool:
     ) -> None:
         self.ramdisk = ramdisk.resolve()
         self.snapshots = self.ramdisk / "snapshots"
+        self.records = self.ramdisk / "records"
+        self.artifacts_dir = self.ramdisk / "artifacts"
         self.firecracker = firecracker_bin
         self.kernel = kernel_path
         self.rootfs = rootfs_path
@@ -779,40 +1260,247 @@ class FirecrackerSnapshotPool:
         self.cgroup_root = cgroup_root
         self._launcher = launcher
         self._exec_grace_seconds = exec_grace_seconds
+        self.owner_id = uuid.uuid4().hex
         self.lock = threading.Lock()
         self._used_uids: set[int] = set()
+        self._quarantined_uids: dict[int, Path | None] = {}
+        self._pinned_snapshot_gens: dict[tuple[str, str], int] = {}
+        self._deferred_delete_gens: set[tuple[str, str]] = set()
+        self._artifact_pins: dict[str, int] = {}
+        self._namespace_lock_fd: int | None = None
+
+    def acquire_namespace_lock(self) -> None:
+        """Exclusively lock this worker namespace before sweeping, allocating UIDs, or serving."""
+        with self.lock:
+            if self._namespace_lock_fd is not None:
+                return
+            self.ramdisk.mkdir(mode=0o755, parents=True, exist_ok=True)
+            lock_path = self.ramdisk / ".namespace.lock"
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise RuntimeError("namespace lock path must be a regular file")
+                if st.st_uid not in _trusted_uids():
+                    raise RuntimeError("namespace lock file owner not permitted")
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise RuntimeError("worker namespace is locked by another live daemon") from exc
+                owner_payload = json.dumps(
+                    {
+                        "owner_id": self.owner_id,
+                        "pid": os.getpid(),
+                        "starttime": _read_proc_starttime(os.getpid()),
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, owner_payload)
+                os.fchmod(fd, 0o600)
+                self._namespace_lock_fd = fd
+            except BaseException:
+                os.close(fd)
+                raise
+
+    def release_namespace_lock(self) -> None:
+        with self.lock:
+            fd = self._namespace_lock_fd
+            self._namespace_lock_fd = None
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    def close(self) -> None:
+        self.release_namespace_lock()
+
+    def reclaim_quarantined_uids(self) -> int:
+        """Release quarantined UIDs whose dedicated cgroups are confirmed empty."""
+        reclaimed = 0
+        with self.lock:
+            for uid, cg in list(self._quarantined_uids.items()):
+                if cg is not None and _is_cgroup_empty(cg):
+                    if cg.exists() and not cg.is_symlink():
+                        with contextlib.suppress(OSError):
+                            cg.rmdir()
+                    if not cg.exists() or _is_cgroup_empty(cg):
+                        del self._quarantined_uids[uid]
+                        reclaimed += 1
+        return reclaimed
+
+    @property
+    def quarantined_uids(self) -> frozenset[int]:
+        with self.lock:
+            return frozenset(self._quarantined_uids)
 
     def _alloc_uid_gid(self) -> tuple[int, int]:
+        self.acquire_namespace_lock()
         euid = os.geteuid()
         with self.lock:
             for offset in range(self.uid_pool_size):
                 uid = self.jailer_uid_base + offset
                 gid = self.jailer_gid_base + offset
-                if uid > 0 and gid > 0 and uid != euid and uid not in self._used_uids:
+                if (
+                    uid > 0
+                    and gid > 0
+                    and uid != euid
+                    and uid not in self._used_uids
+                    and uid not in self._quarantined_uids
+                ):
                     self._used_uids.add(uid)
                     return uid, gid
         raise RuntimeError("no available jailer uid slots")
 
-    def _release_uid(self, uid: int) -> None:
+    def _release_uid(self, uid: int, *, clean: bool = True, cgroup_dir: Path | None = None) -> None:
         with self.lock:
             self._used_uids.discard(uid)
+            if clean:
+                self._quarantined_uids.pop(uid, None)
+            else:
+                self._quarantined_uids[uid] = cgroup_dir
+
+    def _artifact_specs(self) -> tuple[tuple[str, Path, bool, str], ...]:
+        specs: list[tuple[str, Path, bool, str]] = []
+        if self._launcher is None and self.jailer is not None and self.jailer.is_file():
+            specs.append(("jailer", self.jailer, True, f"jailer-{self.jailer.name}"))
+        specs.append(("firecracker", self.firecracker, True, self.firecracker.name))
+        specs.append(("kernel", self.kernel, False, "vmlinux"))
+        specs.append(("rootfs", self.rootfs, False, "rootfs.ext4"))
+        return tuple(specs)
 
     def _artifact_files(self) -> tuple[Path, ...]:
-        if self._launcher is None and self.jailer is not None and self.jailer.is_file():
-            return (self.jailer, self.firecracker, self.kernel, self.rootfs)
-        return (self.firecracker, self.kernel, self.rootfs)
+        return tuple(src for _, src, _, _ in self._artifact_specs())
 
     def artifact_digest(self) -> str:
-        return _digest(self._artifact_files(), ("vsockd-artifacts-v2",))
+        specs = self._artifact_specs()
+        exec_indices = frozenset(idx for idx, (_, _, is_exec, _) in enumerate(specs) if is_exec)
+        return _digest(
+            tuple(src for _, src, _, _ in specs),
+            ("vsockd-artifacts-v2",),
+            executable_indices=exec_indices,
+        )
+
+    def _pin_artifacts(self) -> PinnedArtifactGeneration:
+        specs = self._artifact_specs()
+        opened: list[tuple[str, int, os.stat_result, bool, str]] = []
+        try:
+            file_digests: dict[str, str] = {}
+            ordered_hashes: list[str] = []
+            for role, src, is_exec, dst_name in specs:
+                fd, st = _open_trusted_artifact(src, executable=is_exec)
+                opened.append((role, fd, st, is_exec, dst_name))
+                h = _hash_fd(fd)
+                after = os.fstat(fd)
+                if _stat_identity(st) != _stat_identity(after):
+                    raise RuntimeError("artifact changed during hashing")
+                file_digests[role] = h
+                ordered_hashes.append(h)
+            art_digest = hashlib.sha256(
+                json.dumps(
+                    [ordered_hashes, ("vsockd-artifacts-v2",)], separators=(",", ":")
+                ).encode()
+            ).hexdigest()
+            exec_roles = frozenset(role for role, _, _, is_exec, _ in opened if is_exec)
+            target = self.artifacts_dir / art_digest
+            with self.lock:
+                self.artifacts_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                files = {role: target / dst_name for role, _, _, _, dst_name in opened}
+                gen = PinnedArtifactGeneration(
+                    root=target,
+                    files=files,
+                    file_digests=file_digests,
+                    executable_roles=exec_roles,
+                    digest=art_digest,
+                )
+                need_stage = True
+                if target.is_dir() and not target.is_symlink():
+                    try:
+                        gen.verify_intact()
+                        need_stage = False
+                    except RuntimeError:
+                        if self._artifact_pins.get(art_digest, 0) == 0:
+                            shutil.rmtree(target, ignore_errors=True)
+                        else:
+                            raise
+                if need_stage:
+                    stage = self.artifacts_dir / f".stage-{art_digest[:16]}-{uuid.uuid4().hex[:8]}"
+                    stage.mkdir(mode=0o700)
+                    try:
+                        for role, fd, before_st, is_exec, dst_name in opened:
+                            mode = 0o500 if is_exec else 0o444
+                            copied_hash = _copy_fd_and_hash(fd, stage / dst_name, mode=mode)
+                            after_st = os.fstat(fd)
+                            if _stat_identity(before_st) != _stat_identity(
+                                after_st
+                            ) or not hmac.compare_digest(copied_hash, file_digests[role]):
+                                raise RuntimeError("artifact changed during pinning")
+                        try:
+                            stage.rename(target)
+                        except OSError:
+                            shutil.rmtree(stage, ignore_errors=True)
+                            gen.verify_intact()
+                    except BaseException:
+                        shutil.rmtree(stage, ignore_errors=True)
+                        raise
+                self._artifact_pins[art_digest] = self._artifact_pins.get(art_digest, 0) + 1
+                return gen
+        finally:
+            for _, fd, _, _, _ in opened:
+                os.close(fd)
+
+    def _unpin_artifacts(self, digest: str) -> None:
+        with self.lock:
+            remaining = self._artifact_pins.get(digest, 0) - 1
+            if remaining > 0:
+                self._artifact_pins[digest] = remaining
+            else:
+                self._artifact_pins.pop(digest, None)
+
+    def _current_generation_id_locked(self, key: str) -> str | None:
+        key_dir = self.snapshots / key
+        pointer = key_dir / "current.json"
+        if not pointer.is_file() or pointer.is_symlink():
+            return None
+        try:
+            data: object = json.loads(pointer.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        gen_id = cast(dict[str, object], data).get("generation_id")
+        if not isinstance(gen_id, str) or not _SNAPSHOT_GEN_RE.fullmatch(gen_id):
+            return None
+        if (key, gen_id) in self._deferred_delete_gens:
+            return None
+        gen_dir = key_dir / gen_id
+        if not gen_dir.is_dir() or gen_dir.is_symlink():
+            return None
+        return gen_id
+
+    def current_snapshot_dir(self, key: str) -> Path | None:
+        with self.lock:
+            gen_id = self._current_generation_id_locked(key)
+            if gen_id is None:
+                return None
+            return self.snapshots / key / gen_id
 
     def cached(self) -> list[str]:
         if not self.snapshots.exists():
             return []
-        return sorted(
-            p.name
-            for p in self.snapshots.iterdir()
-            if _SNAPSHOT_KEY_RE.fullmatch(p.name) and p.is_dir()
-        )
+        with self.lock:
+            keys: list[str] = []
+            for p in self.snapshots.iterdir():
+                if (
+                    _SNAPSHOT_KEY_RE.fullmatch(p.name)
+                    and p.is_dir()
+                    and not p.is_symlink()
+                    and self._current_generation_id_locked(p.name) is not None
+                ):
+                    keys.append(p.name)
+            return sorted(keys)
 
     def snapshot_disk_usage_mib(self) -> int:
         if not self.snapshots.exists():
@@ -820,13 +1508,13 @@ class FirecrackerSnapshotPool:
         total = 0
         for p in self.snapshots.rglob("*"):
             with contextlib.suppress(OSError):
-                if p.is_file():
+                if p.is_file() and not p.is_symlink():
                     total += p.stat().st_size
         return total >> 20
 
-    def _read_manifest(self, entry: Path) -> dict[str, object] | None:
-        manifest_path = entry / "manifest.json"
-        if not manifest_path.is_file():
+    def _read_manifest(self, gen_dir: Path) -> dict[str, object] | None:
+        manifest_path = gen_dir / "manifest.json"
+        if not manifest_path.is_file() or manifest_path.is_symlink():
             return None
         try:
             data: object = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -836,30 +1524,115 @@ class FirecrackerSnapshotPool:
             return None
         return cast(dict[str, object], data)
 
-    def _evict_locked(self, *, reserve_slots: int = 0) -> int:
+    def _cleanup_empty_key_dir_locked(self, key: str) -> None:
+        key_dir = self.snapshots / key
+        if not key_dir.is_dir() or key_dir.is_symlink():
+            return
+        remaining = list(key_dir.iterdir())
+        if not remaining:
+            with contextlib.suppress(OSError):
+                key_dir.rmdir()
+
+    def _delete_or_defer_gen_locked(self, key: str, gen_id: str) -> None:
+        token = (key, gen_id)
+        if self._pinned_snapshot_gens.get(token, 0) > 0:
+            self._deferred_delete_gens.add(token)
+            return
+        self._deferred_delete_gens.discard(token)
+        shutil.rmtree(self.snapshots / key / gen_id, ignore_errors=True)
+        self._cleanup_empty_key_dir_locked(key)
+
+    def _invalidate_snapshot_generation_locked(self, key: str, gen_id: str) -> None:
+        key_dir = self.snapshots / key
+        pointer = key_dir / "current.json"
+        if pointer.is_file() and not pointer.is_symlink():
+            try:
+                data: object = json.loads(pointer.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = None
+            if (
+                isinstance(data, dict)
+                and cast(dict[str, object], data).get("generation_id") == gen_id
+            ):
+                with contextlib.suppress(OSError):
+                    pointer.unlink()
+        self._delete_or_defer_gen_locked(key, gen_id)
+
+    def _invalidate_snapshot_generation(self, key: str, gen_id: str) -> None:
+        with self.lock:
+            self._invalidate_snapshot_generation_locked(key, gen_id)
+
+    def _pin_snapshot(self, key: str) -> _SnapshotPin | None:
+        with self.lock:
+            gen_id = self._current_generation_id_locked(key)
+            if gen_id is None:
+                return None
+            token = (key, gen_id)
+            self._pinned_snapshot_gens[token] = self._pinned_snapshot_gens.get(token, 0) + 1
+            return _SnapshotPin(key=key, generation_id=gen_id, path=self.snapshots / key / gen_id)
+
+    def _unpin_snapshot(self, pin: _SnapshotPin) -> None:
+        with self.lock:
+            token = (pin.key, pin.generation_id)
+            remaining = self._pinned_snapshot_gens.get(token, 0) - 1
+            if remaining > 0:
+                self._pinned_snapshot_gens[token] = remaining
+                return
+            self._pinned_snapshot_gens.pop(token, None)
+            if token in self._deferred_delete_gens:
+                self._deferred_delete_gens.discard(token)
+                shutil.rmtree(pin.path, ignore_errors=True)
+                self._cleanup_empty_key_dir_locked(pin.key)
+
+    def _evict_locked(self, *, reserve_slots: int = 0, current_artifact: str | None = None) -> int:
         if not self.snapshots.exists():
             return 0
         removed = 0
-        current_artifact = self.artifact_digest()
-        live: list[tuple[int, Path]] = []
-        for entry in list(self.snapshots.iterdir()):
-            if not entry.is_dir() or not _SNAPSHOT_KEY_RE.fullmatch(entry.name):
+        artifact = current_artifact if current_artifact is not None else self.artifact_digest()
+        live: list[tuple[int, str, str]] = []
+        for key_dir in list(self.snapshots.iterdir()):
+            if (
+                not key_dir.is_dir()
+                or key_dir.is_symlink()
+                or not _SNAPSHOT_KEY_RE.fullmatch(key_dir.name)
+            ):
                 continue
-            manifest = self._read_manifest(entry)
-            if manifest is None or manifest.get("artifact_digest") != current_artifact:
-                shutil.rmtree(entry, ignore_errors=True)
+            key = key_dir.name
+            current_gen = self._current_generation_id_locked(key)
+            # Clean any non-current unpinned leftover generation directories.
+            for child in list(key_dir.iterdir()):
+                if (
+                    child.is_dir()
+                    and _SNAPSHOT_GEN_RE.fullmatch(child.name)
+                    and child.name != current_gen
+                ):
+                    self._delete_or_defer_gen_locked(key, child.name)
+            if current_gen is None:
+                if not any(k == key for (k, _) in self._pinned_snapshot_gens):
+                    shutil.rmtree(key_dir, ignore_errors=True)
+                    removed += 1
+                continue
+            gen_dir = key_dir / current_gen
+            manifest = self._read_manifest(gen_dir)
+            if (
+                manifest is None
+                or manifest.get("version") != 2
+                or manifest.get("generation_id") != current_gen
+                or manifest.get("artifact_digest") != artifact
+            ):
+                self._invalidate_snapshot_generation_locked(key, current_gen)
                 removed += 1
                 continue
             try:
-                mtime = (entry / "manifest.json").stat().st_mtime_ns
+                mtime = (gen_dir / "manifest.json").stat().st_mtime_ns
             except OSError:
                 mtime = 0
-            live.append((mtime, entry))
+            live.append((mtime, key, current_gen))
         live.sort(key=lambda item: item[0])
         limit = max(0, self.max_cached - reserve_slots)
         while len(live) > limit:
-            _, oldest = live.pop(0)
-            shutil.rmtree(oldest, ignore_errors=True)
+            _, oldest_key, oldest_gen = live.pop(0)
+            self._invalidate_snapshot_generation_locked(oldest_key, oldest_gen)
             removed += 1
         return removed
 
@@ -867,13 +1640,22 @@ class FirecrackerSnapshotPool:
         with self.lock:
             return self._evict_locked(reserve_slots=reserve_slots)
 
-    def _verify_snapshot_manifest(self, entry: Path, chroot_root: Path) -> bool:
-        manifest = self._read_manifest(entry)
+    def _verify_snapshot_manifest(
+        self,
+        pin: _SnapshotPin,
+        chroot_root: Path,
+        *,
+        expected_artifact_digest: str,
+        staged_work_sha256: str,
+    ) -> bool:
+        manifest = self._read_manifest(pin.path)
         if manifest is None:
             return False
-        if manifest.get("version") != 1:
+        if manifest.get("version") != 2:
             return False
-        if manifest.get("artifact_digest") != self.artifact_digest():
+        if manifest.get("generation_id") != pin.generation_id:
+            return False
+        if manifest.get("artifact_digest") != expected_artifact_digest:
             return False
         files_obj = manifest.get("files")
         if not isinstance(files_obj, dict):
@@ -885,22 +1667,28 @@ class FirecrackerSnapshotPool:
             expected = files.get(name)
             if not isinstance(expected, str):
                 return False
-            target = chroot_root / name
-            if not target.is_file():
-                return False
-            try:
-                actual = _sha256_file(target)
-            except OSError:
-                return False
+            if name == "work.ext4":
+                actual = staged_work_sha256
+            else:
+                target = chroot_root / name
+                if not target.is_file() or target.is_symlink():
+                    return False
+                try:
+                    actual = _sha256_file(target)
+                except (OSError, ValueError):
+                    return False
             if not hmac.compare_digest(actual, expected):
                 return False
         with contextlib.suppress(OSError):
-            os.utime(entry / "manifest.json", None)
+            os.utime(pin.path / "manifest.json", None)
         return True
 
-    def _snapshot(self, vm: FirecrackerInteractiveSession, entry: Path) -> None:
-        with tempfile.TemporaryDirectory(dir=self.snapshots) as tmp:
-            stage = Path(tmp) / "snapshot"
+    def _snapshot(self, vm: FirecrackerInteractiveSession, key: str, artifact_digest: str) -> str:
+        gen_id = f"gen-{uuid.uuid4().hex[:16]}"
+        key_dir = self.snapshots / key
+        key_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=key_dir, prefix=".stage-") as tmp:
+            stage = Path(tmp) / gen_id
             stage.mkdir(mode=0o700)
             vm.api("PATCH", "/vm", {"state": "Paused"})
             try:
@@ -922,103 +1710,166 @@ class FirecrackerSnapshotPool:
                     target = stage / name
                     if vm.jailed and os.geteuid() == 0:
                         os.chown(target, 0, 0)
-                    os.chmod(target, 0o644)
+                    os.chmod(target, 0o444)
                     digests[name] = _sha256_file(target)
-                manifest = {
-                    "version": 1,
-                    "artifact_digest": self.artifact_digest(),
+                manifest: dict[str, object] = {
+                    "version": 2,
+                    "generation_id": gen_id,
+                    "artifact_digest": artifact_digest,
                     "files": digests,
                 }
                 manifest_path = stage / "manifest.json"
-                manifest_path.write_text(
-                    json.dumps(manifest, sort_keys=True, separators=(",", ":")),
-                    encoding="utf-8",
-                )
-                os.chmod(manifest_path, 0o644)
-                stage.rename(entry)
+                _atomic_write_json(manifest_path, manifest, mode=0o444)
+                dest_gen = key_dir / gen_id
+                stage.rename(dest_gen)
+                prev_gen = self._current_generation_id_locked(key)
+                _atomic_write_json(key_dir / "current.json", {"generation_id": gen_id}, mode=0o600)
+                if prev_gen is not None and prev_gen != gen_id:
+                    self._delete_or_defer_gen_locked(key, prev_gen)
             finally:
                 for leftover in ("snap-vmstate", "snap-mem"):
                     with contextlib.suppress(OSError):
                         (vm.run_dir / leftover).unlink()
                 vm.api("PATCH", "/vm", {"state": "Resumed"})
+        return gen_id
+
+    def _read_vm_record(self, path: Path) -> dict[str, object] | None:
+        if path.is_symlink() or not path.is_file():
+            return None
+        try:
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid not in _trusted_uids():
+                return None
+            data: object = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        return cast(dict[str, object], data)
 
     def sweep_orphans(self) -> int:
-        """Kill orphaned Firecracker VMs and remove stale run/chroot/cgroup dirs."""
+        """Safely clean orphaned VMs using exclusively locked daemon-owned VM records.
+
+        Never kills unverified raw PIDs, unrelated cgroups, or VMs owned by a live daemon.
+        """
+        self.acquire_namespace_lock()
         cleaned = 0
-        runs = self.ramdisk / "run"
         my_pid = os.getpid()
+        runs = self.ramdisk / "run"
+        live_jail_dirs: set[Path] = set()
 
-        # 1. Sweep child cgroups under parent_cgroup.
-        parent_cg = self.cgroup_root / self.parent_cgroup
-        if parent_cg.is_dir():
-            for child in list(parent_cg.iterdir()):
-                if not child.is_dir():
+        if self.records.is_dir() and not self.records.is_symlink():
+            for rec_path in list(self.records.iterdir()):
+                record = self._read_vm_record(rec_path)
+                if record is None:
                     continue
-                kill_file = child / "cgroup.kill"
-                if kill_file.exists():
-                    with contextlib.suppress(OSError):
-                        kill_file.write_text("1")
-                procs_file = child / "cgroup.procs"
-                if procs_file.is_file():
-                    with contextlib.suppress(OSError):
-                        for line in procs_file.read_text().splitlines():
-                            with contextlib.suppress(
-                                ValueError, ProcessLookupError, PermissionError
-                            ):
-                                pid = int(line.strip())
-                                if pid > 1 and pid != my_pid:
-                                    os.kill(pid, signal.SIGKILL)
-                time.sleep(0.02)
-                with contextlib.suppress(OSError):
-                    child.rmdir()
-                    cleaned += 1
+                if record.get("version") != 1:
+                    continue
+                if record.get("namespace_root") != str(self.ramdisk):
+                    continue
+                vm_id = record.get("vm_id")
+                owner_id = record.get("owner_id")
+                owner_pid = record.get("owner_pid")
+                owner_starttime = record.get("owner_starttime")
+                if not isinstance(vm_id, str) or not _VM_ID_RE.fullmatch(vm_id):
+                    continue
+                if not isinstance(owner_id, str) or not owner_id:
+                    continue
 
-        # 2. Kill any process whose cwd or root lives inside ramdisk/run.
-        if runs.is_dir():
-            proc_root = Path("/proc")
-            if proc_root.is_dir():
-                for proc_entry in proc_root.iterdir():
-                    if not proc_entry.name.isdigit():
-                        continue
-                    pid = int(proc_entry.name)
-                    if pid <= 1 or pid == my_pid:
-                        continue
-                    for link_name in ("cwd", "root"):
-                        with contextlib.suppress(OSError):
-                            target = Path(os.readlink(proc_entry / link_name))
-                            if target.is_relative_to(runs):
-                                with contextlib.suppress(ProcessLookupError, PermissionError):
-                                    os.kill(pid, signal.SIGKILL)
-                                    cleaned += 1
-                                break
+                # Refuse to signal or delete any VM owned by another live daemon process.
+                if (
+                    owner_id != self.owner_id
+                    and isinstance(owner_pid, int)
+                    and isinstance(owner_starttime, int)
+                    and _is_process_same(owner_pid, owner_starttime)
+                ):
+                    jail_dir_raw = record.get("jail_dir")
+                    if isinstance(jail_dir_raw, str):
+                        live_jail_dirs.add(Path(jail_dir_raw))
+                    continue
 
-            # 3. Kill any PIDs recorded in stale firecracker.pid files, then clean run dirs.
-            for pid_file in runs.rglob("firecracker.pid"):
-                with contextlib.suppress(OSError, ValueError):
-                    pid = int(pid_file.read_text().strip())
-                    if pid > 1 and pid != my_pid:
+                jailer_uid = record.get("jailer_uid")
+                cgroup_raw = record.get("cgroup_path")
+                vmm_pid = record.get("vmm_pid")
+                vmm_starttime = record.get("vmm_starttime")
+                teardown_ok = True
+
+                if isinstance(cgroup_raw, str):
+                    cg_path = Path(cgroup_raw)
+                    if not _validate_vm_cgroup_path(
+                        cg_path, self.cgroup_root, self.parent_cgroup, vm_id
+                    ):
+                        # Unrelated or tampered cgroup path: refuse to signal or delete.
+                        continue
+                    if cg_path.exists():
+                        if not _kill_cgroup(cg_path, my_pid=my_pid):
+                            teardown_ok = False
+                        else:
+                            with contextlib.suppress(OSError):
+                                cg_path.rmdir()
+                            if not _is_cgroup_empty(cg_path):
+                                teardown_ok = False
+                    if not teardown_ok:
+                        if isinstance(jailer_uid, int):
+                            with self.lock:
+                                self._quarantined_uids[jailer_uid] = cg_path
+                        continue
+                elif (
+                    isinstance(vmm_pid, int)
+                    and isinstance(vmm_starttime, int)
+                    and vmm_pid > 1
+                    and vmm_pid != my_pid
+                    and _is_process_same(vmm_pid, vmm_starttime)
+                ):
+                    for sig in (signal.SIGTERM, signal.SIGKILL):
+                        if not _is_process_same(vmm_pid, vmm_starttime):
+                            break
                         with contextlib.suppress(ProcessLookupError, PermissionError):
-                            os.kill(pid, signal.SIGKILL)
-                            cleaned += 1
+                            os.kill(vmm_pid, sig)
+                        deadline = time.monotonic() + 0.5
+                        while (
+                            _is_process_same(vmm_pid, vmm_starttime) and time.monotonic() < deadline
+                        ):
+                            time.sleep(0.02)
+                    if _is_process_same(vmm_pid, vmm_starttime):
+                        teardown_ok = False
+                        if isinstance(jailer_uid, int):
+                            with self.lock:
+                                self._quarantined_uids[jailer_uid] = None
+                        continue
 
-            fc_dir = runs / self.firecracker.name
-            if fc_dir.is_dir():
-                for stale in list(fc_dir.iterdir()):
-                    shutil.rmtree(stale, ignore_errors=True)
-                    cleaned += 1
+                jail_dir_raw = record.get("jail_dir")
+                if isinstance(jail_dir_raw, str):
+                    jail_dir = Path(jail_dir_raw)
+                    if (
+                        not jail_dir.is_symlink()
+                        and jail_dir.is_relative_to(runs)
+                        and jail_dir != runs
+                    ):
+                        shutil.rmtree(jail_dir, ignore_errors=True)
+                with contextlib.suppress(OSError):
+                    rec_path.unlink()
+                cleaned += 1
 
+        # Clean stale temporary checkout/workpack directories owned by this locked namespace.
+        if runs.is_dir() and not runs.is_symlink():
             for stale in list(runs.iterdir()):
-                if stale.name.startswith(("vm-", "workpack-", "fc-")):
+                if (
+                    not stale.is_symlink()
+                    and stale.is_dir()
+                    and stale.name.startswith("workpack-")
+                    and stale not in live_jail_dirs
+                ):
                     shutil.rmtree(stale, ignore_errors=True)
                     cleaned += 1
 
-        # 4. Clean stale checkout temp directories on the ramdisk.
-        if self.ramdisk.is_dir():
+        if self.ramdisk.is_dir() and not self.ramdisk.is_symlink():
             for stale in list(self.ramdisk.iterdir()):
-                if stale.is_dir() and stale.name.startswith("checkout-"):
+                if not stale.is_symlink() and stale.is_dir() and stale.name.startswith("checkout-"):
                     shutil.rmtree(stale, ignore_errors=True)
                     cleaned += 1
 
+        self.reclaim_quarantined_uids()
         return cleaned
 
     def create(
@@ -1035,118 +1886,209 @@ class FirecrackerSnapshotPool:
         vsock_port: int = 18900,
     ) -> FirecrackerInteractiveSession:
         """checkout_identity is supplied only for pristine, immutable checkouts."""
+        self.acquire_namespace_lock()
         start = time.monotonic()
         runs = self.ramdisk / "run"
         runs.mkdir(mode=0o755, parents=True, exist_ok=True)
-        entry = None
-        if use_snapshot and (workspace is None or (checkout_identity and base_sha)):
-            key = _digest(
-                self._artifact_files(),
-                (
-                    "vsockd-v2",
-                    str(self.rootfs.resolve()),
-                    checkout_identity,
-                    base_sha,
-                    vcpus,
-                    mem_mib,
-                    work_mib,
-                ),
+        self.records.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+        pinned_art = self._pin_artifacts()
+        art_released = False
+
+        def release_art() -> None:
+            nonlocal art_released
+            if not art_released:
+                art_released = True
+                self._unpin_artifacts(pinned_art.digest)
+
+        try:
+            snap_key: str | None = None
+            if use_snapshot and (workspace is None or (checkout_identity and base_sha)):
+                snap_key = hashlib.sha256(
+                    json.dumps(
+                        [
+                            [pinned_art.digest],
+                            (
+                                "vsockd-v2",
+                                str(self.rootfs.resolve()),
+                                checkout_identity,
+                                base_sha,
+                                vcpus,
+                                mem_mib,
+                                work_mib,
+                            ),
+                        ],
+                        separators=(",", ":"),
+                    ).encode()
+                ).hexdigest()
+
+            has_snap = snap_key is not None and self.current_snapshot_dir(snap_key) is not None
+            attempts = (
+                ("restore", "boot")
+                if has_snap
+                else (("cache", "boot") if snap_key is not None else ("boot",))
             )
-            entry = self.snapshots / key
-        attempts = (
-            ("restore", "boot")
-            if entry and entry.is_dir()
-            else (("cache", "boot") if entry else ("boot",))
-        )
-        for attempt in attempts:
-            restore = attempt == "restore"
-            vm_id = f"vm-{uuid.uuid4().hex[:16]}"
-            uid, gid = self._alloc_uid_gid()
-            released = False
+            for attempt in attempts:
+                restore = attempt == "restore"
+                vm_id = f"vm-{uuid.uuid4().hex[:16]}"
+                uid, gid = self._alloc_uid_gid()
+                released = False
+                vm_ref: list[FirecrackerInteractiveSession] = []
 
-            def release_uid(allocated: int = uid) -> None:
-                nonlocal released
-                if not released:
-                    released = True
-                    self._release_uid(allocated)
+                def release_uid(
+                    clean: bool = True,
+                    allocated: int = uid,
+                    holder: list[FirecrackerInteractiveSession] = vm_ref,
+                ) -> None:
+                    nonlocal released
+                    if not released:
+                        released = True
+                        cg = holder[0].cgroup_dir if holder else None
+                        self._release_uid(allocated, clean=clean, cgroup_dir=cg)
 
-            vm: FirecrackerInteractiveSession | None = None
-            try:
-                vm = FirecrackerInteractiveSession(
-                    vm_id,
-                    runs,
-                    self.firecracker,
-                    self.kernel,
-                    self.rootfs,
-                    vcpus,
-                    mem_mib,
-                    base_sha,
-                    work_mib=work_mib,
-                    jailer=self.jailer,
-                    jailer_uid=uid,
-                    jailer_gid=gid,
-                    parent_cgroup=self.parent_cgroup,
-                    cgroup_root=self.cgroup_root,
-                    launcher=self._launcher,
-                    exec_grace_seconds=self._exec_grace_seconds,
-                    on_close=release_uid,
-                )
-                if restore and entry:
-                    vm.launch()
-                    vm.stage_readonly(self.kernel, "vmlinux")
-                    vm.stage_readonly(self.rootfs, "rootfs.ext4")
-                    vm.stage_readonly(entry / "vmstate", "vmstate")
-                    vm.stage_readonly(entry / "mem", "mem")
-                    vm.prepare_work_disk(entry / "work.ext4", None)
-                    if not self._verify_snapshot_manifest(entry, vm.run_dir):
-                        with self.lock:
-                            shutil.rmtree(entry, ignore_errors=True)
-                        raise RuntimeError("snapshot integrity check failed")
-                    vm.api(
-                        "PUT",
-                        "/snapshot/load",
-                        {
-                            "snapshot_path": "vmstate",
-                            "mem_backend": {
-                                "backend_type": "File",
-                                "backend_path": "mem",
-                            },
-                            "vsock_override": {"uds_path": "vsock.sock"},
-                            "resume_vm": False,
-                        },
+                vm: FirecrackerInteractiveSession | None = None
+                snap_pin: _SnapshotPin | None = None
+                art_transferred = False
+                try:
+                    if restore and snap_key is not None:
+                        snap_pin = self._pin_snapshot(snap_key)
+                        if snap_pin is None:
+                            raise RuntimeError("snapshot generation unavailable")
+
+                    def on_vm_close(
+                        clean: bool,
+                        uid_cb: Callable[[bool], None] = release_uid,
+                        art_digest: str = pinned_art.digest,
+                    ) -> None:
+                        uid_cb(clean)
+                        self._unpin_artifacts(art_digest)
+
+                    vm = FirecrackerInteractiveSession(
+                        vm_id,
+                        runs,
+                        pinned_art.files["firecracker"],
+                        pinned_art.files["kernel"],
+                        pinned_art.files["rootfs"],
+                        vcpus,
+                        mem_mib,
+                        base_sha,
+                        work_mib=work_mib,
+                        jailer=pinned_art.files.get("jailer"),
+                        jailer_uid=uid,
+                        jailer_gid=gid,
+                        parent_cgroup=self.parent_cgroup,
+                        cgroup_root=self.cgroup_root,
+                        launcher=self._launcher,
+                        exec_grace_seconds=self._exec_grace_seconds,
+                        on_close=on_vm_close,
+                        record_path=self.records / f"{vm_id}.json",
+                        owner_id=self.owner_id,
+                        namespace_root=self.ramdisk,
+                        artifact_digest=pinned_art.digest,
                     )
-                    vm.api("PATCH", "/vm", {"state": "Resumed"})
-                    vm.restored_from_snapshot = True
-                else:
-                    vm.launch()
-                    vm.prepare_work_disk(None, workspace)
-                    vm.boot()
-                vm.ready(reseed=restore)
-                if (
-                    workspace is None
-                    and not restore
-                    and vm.exec("git init -q --template= && sync").exit_code
-                ):
-                    raise RuntimeError("could not initialize empty guest workspace")
-                if entry and attempt == "cache":
+                    vm_ref.append(vm)
+                    art_transferred = True
+                    # Hold an extra pin for the VM itself; outer release_art drops creation pin.
                     with self.lock:
-                        if not entry.exists() and self.max_cached > 0:
-                            self.snapshots.mkdir(mode=0o700, exist_ok=True)
-                            self._evict_locked(reserve_slots=1)
-                            if len(self.cached()) < self.max_cached:
-                                self._snapshot(vm, entry)
-                                vm.ready(reseed=False)
-                if bridge_gateway:
-                    vm.bridge(vsock_port, self.gateway_port)
-                vm.boot_ms = (time.monotonic() - start) * 1000
-                return vm
-            except BaseException as exc:
-                if vm is not None:
-                    vm.close()
-                else:
-                    release_uid()
-                if attempt == "boot" or not isinstance(
-                    exc, (OSError, ValueError, RuntimeError, http.client.HTTPException)
-                ):
-                    raise
-        raise RuntimeError("session boot failed")
+                        self._artifact_pins[pinned_art.digest] = (
+                            self._artifact_pins.get(pinned_art.digest, 0) + 1
+                        )
+
+                    if restore and snap_pin is not None:
+                        vm.launch()
+                        vm.stage_readonly(pinned_art.files["kernel"], "vmlinux")
+                        vm.stage_readonly(pinned_art.files["rootfs"], "rootfs.ext4")
+                        vm.stage_readonly(snap_pin.path / "vmstate", "vmstate")
+                        vm.stage_readonly(snap_pin.path / "mem", "mem")
+                        staging_disk, work_sha = vm.stage_work_disk_private(
+                            snap_pin.path / "work.ext4"
+                        )
+                        try:
+                            if not self._verify_snapshot_manifest(
+                                snap_pin,
+                                vm.run_dir,
+                                expected_artifact_digest=pinned_art.digest,
+                                staged_work_sha256=work_sha,
+                            ):
+                                self._invalidate_snapshot_generation(
+                                    snap_pin.key, snap_pin.generation_id
+                                )
+                                raise RuntimeError("snapshot integrity check failed")
+                            vm.handoff_work_disk(staging_disk)
+                        except BaseException:
+                            with contextlib.suppress(OSError):
+                                staging_disk.unlink()
+                            raise
+                        try:
+                            vm.api(
+                                "PUT",
+                                "/snapshot/load",
+                                {
+                                    "snapshot_path": "vmstate",
+                                    "mem_backend": {
+                                        "backend_type": "File",
+                                        "backend_path": "mem",
+                                    },
+                                    "vsock_override": {"uds_path": "vsock.sock"},
+                                    "resume_vm": False,
+                                },
+                            )
+                            vm.api("PATCH", "/vm", {"state": "Resumed"})
+                        except BaseException:
+                            self._invalidate_snapshot_generation(
+                                snap_pin.key, snap_pin.generation_id
+                            )
+                            raise
+                        vm.restored_from_snapshot = True
+                    else:
+                        vm.launch()
+                        vm.prepare_work_disk(None, workspace)
+                        vm.boot()
+                    vm.ready(reseed=restore)
+                    if (
+                        workspace is None
+                        and not restore
+                        and vm.exec("git init -q --template= && sync").exit_code
+                    ):
+                        raise RuntimeError("could not initialize empty guest workspace")
+                    if snap_key is not None and attempt == "cache":
+                        with self.lock:
+                            if (
+                                self._current_generation_id_locked(snap_key) is None
+                                and self.max_cached > 0
+                            ):
+                                self.snapshots.mkdir(mode=0o700, exist_ok=True)
+                                self._evict_locked(
+                                    reserve_slots=1, current_artifact=pinned_art.digest
+                                )
+                                live_count = sum(
+                                    1
+                                    for p in self.snapshots.iterdir()
+                                    if _SNAPSHOT_KEY_RE.fullmatch(p.name)
+                                    and p.is_dir()
+                                    and self._current_generation_id_locked(p.name) is not None
+                                )
+                                if live_count < self.max_cached:
+                                    self._snapshot(vm, snap_key, pinned_art.digest)
+                                    vm.ready(reseed=False)
+                    if bridge_gateway:
+                        vm.bridge(vsock_port, self.gateway_port)
+                    vm.boot_ms = (time.monotonic() - start) * 1000
+                    return vm
+                except BaseException as exc:
+                    if vm is not None:
+                        vm.close()
+                    else:
+                        release_uid(True)
+                        if art_transferred:
+                            self._unpin_artifacts(pinned_art.digest)
+                    if attempt == "boot" or not isinstance(
+                        exc, (OSError, ValueError, RuntimeError, http.client.HTTPException)
+                    ):
+                        raise
+                finally:
+                    if snap_pin is not None:
+                        self._unpin_snapshot(snap_pin)
+            raise RuntimeError("session boot failed")
+        finally:
+            release_art()

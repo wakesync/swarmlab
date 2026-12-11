@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import socket
 import stat
@@ -48,6 +49,8 @@ from swarmlab.sandbox.patch_guard import inspect_unified_diff
 from swarmlab.sandbox.protocol import ExecutionRequest
 
 MIN_WORKER_TOKEN_BYTES = 32
+_ASCII_DECIMAL_RE = re.compile(r"^[0-9]+$", re.ASCII)
+_COPY_CHUNK_BYTES = 65536
 
 
 class MirrorError(RuntimeError):
@@ -155,11 +158,183 @@ def _read_meminfo_mib() -> tuple[int, int]:
     return total_mib, avail_mib
 
 
+def _read_cgroup_mem_mib() -> tuple[int | None, int]:
+    """Return (memory_max_mib, memory_current_mib) for the current cgroup v2, or (None, 0)."""
+    try:
+        cg_text = Path("/proc/self/cgroup").read_text(encoding="utf-8")
+    except OSError:
+        return None, 0
+    cg_rel: str | None = None
+    for line in cg_text.splitlines():
+        if line.startswith("0::"):
+            cg_rel = line[3:].strip().lstrip("/")
+            break
+    if cg_rel is None:
+        return None, 0
+    cg_dir = Path("/sys/fs/cgroup") / cg_rel if cg_rel else Path("/sys/fs/cgroup")
+    try:
+        raw_max = (cg_dir / "memory.max").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None, 0
+    if raw_max == "max" or not raw_max.isdigit():
+        return None, 0
+    limit_mib = int(raw_max) >> 20
+    current_mib = 0
+    with contextlib.suppress(OSError, ValueError):
+        raw_cur = (cg_dir / "memory.current").read_text(encoding="utf-8").strip()
+        if raw_cur.isdigit():
+            current_mib = int(raw_cur) >> 20
+    return limit_mib, current_mib
+
+
 def _statvfs_mib(path: Path) -> tuple[int, int]:
     st = os.statvfs(path)
     total_mib = (st.f_blocks * st.f_frsize) >> 20
     free_mib = (st.f_bavail * st.f_frsize) >> 20
     return total_mib, free_mib
+
+
+def _is_memory_backed_fs(path: Path) -> bool:
+    """Return True if path resides on a tmpfs or ramfs mount."""
+    try:
+        resolved = path.resolve()
+        mountinfo = Path("/proc/self/mountinfo").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    best_len = -1
+    best_fstype = ""
+    for line in mountinfo.splitlines():
+        head, sep, tail = line.partition(" - ")
+        if not sep:
+            continue
+        head_fields = head.split()
+        tail_fields = tail.split()
+        if len(head_fields) < 5 or not tail_fields:
+            continue
+        mountpoint = (
+            head_fields[4]
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\")
+        )
+        fstype = tail_fields[0]
+        mp_path = Path(mountpoint)
+        if (resolved == mp_path or resolved.is_relative_to(mp_path)) and len(mountpoint) > best_len:
+            best_len = len(mountpoint)
+            best_fstype = fstype
+    return best_fstype in ("tmpfs", "ramfs")
+
+
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    for root_dir, _dirs, files in os.walk(path, followlinks=False):
+        for name in files:
+            entry = Path(root_dir) / name
+            with contextlib.suppress(OSError):
+                st = os.lstat(entry)
+                if stat.S_ISREG(st.st_mode):
+                    total += st.st_size
+    return total
+
+
+def _trusted_uids() -> set[int]:
+    euid = os.geteuid()
+    return {0} if euid == 0 else {0, euid}
+
+
+def _copy_git_dir_from_fd(
+    src_dir_fd: int,
+    dst_dir: Path,
+    *,
+    allowed_uids: set[int],
+    max_bytes: int,
+) -> int:
+    """Copy a validated git directory strictly via dir_fd + O_NOFOLLOW without path reopens."""
+    total_bytes = 0
+
+    def walk_copy(cur_fd: int, target_dir: Path, *, is_top: bool) -> None:
+        nonlocal total_bytes
+        target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        dup_fd = os.dup(cur_fd)
+        try:
+            scandir_it = os.scandir(dup_fd)
+        except OSError as exc:
+            os.close(dup_fd)
+            raise MirrorError("failed to read pinned mirror directory") from exc
+        try:
+            with scandir_it as entries:
+                names = [entry.name for entry in entries]
+        except OSError as exc:
+            raise MirrorError("failed to read pinned mirror directory") from exc
+        for name in names:
+            if name in (".", ".."):
+                continue
+            if is_top and name == "hooks":
+                continue
+            # Probe whether child is directory or regular file strictly via dir_fd + O_NOFOLLOW.
+            try:
+                child_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=cur_fd)
+            except OSError as exc:
+                raise MirrorError("mirror contains symlink or unreadable entry") from exc
+            try:
+                st = os.fstat(child_fd)
+                if st.st_uid not in allowed_uids:
+                    raise ValueError("mirror descendant owner not permitted")
+                if (st.st_mode & 0o022) != 0:
+                    raise ValueError("mirror descendant permissions too permissive")
+                if stat.S_ISDIR(st.st_mode):
+                    walk_copy(child_fd, target_dir / name, is_top=False)
+                elif stat.S_ISREG(st.st_mode):
+                    total_bytes += st.st_size
+                    if total_bytes > max_bytes:
+                        raise MirrorError("mirror exceeds staging disk budget")
+                    dst_file = target_dir / name
+                    dst_fd = os.open(
+                        dst_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+                    )
+                    try:
+                        while True:
+                            chunk = os.read(child_fd, _COPY_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            view = memoryview(chunk)
+                            written = 0
+                            while written < len(view):
+                                n = os.write(dst_fd, view[written:])
+                                if n <= 0:
+                                    raise OSError("short write staging mirror")
+                                written += n
+                        os.fchmod(dst_fd, 0o400)
+                    finally:
+                        os.close(dst_fd)
+                else:
+                    raise ValueError("mirror contains non-regular file")
+            finally:
+                os.close(child_fd)
+
+    # If the mirror is a non-bare working tree containing .git/, stage only .git/.
+    git_sub_fd: int | None = None
+    try:
+        git_sub_fd = os.open(
+            ".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=src_dir_fd
+        )
+    except OSError:
+        git_sub_fd = None
+
+    if git_sub_fd is not None:
+        try:
+            st = os.fstat(git_sub_fd)
+            if st.st_uid not in allowed_uids:
+                raise ValueError("mirror .git owner not permitted")
+            if (st.st_mode & 0o022) != 0:
+                raise ValueError("mirror .git permissions too permissive")
+            walk_copy(git_sub_fd, dst_dir, is_top=True)
+        finally:
+            os.close(git_sub_fd)
+    else:
+        walk_copy(src_dir_fd, dst_dir, is_top=True)
+    return total_bytes
 
 
 class ClusterWorkerDaemon:
@@ -181,6 +356,8 @@ class ClusterWorkerDaemon:
         min_host_free_mem_mib: int = 1024,
         min_ramdisk_free_mib: int = 512,
         mem_overhead_mib: int = 256,
+        max_mem_budget_mib: int | None = None,
+        max_staging_mib: int = 256,
         sweep_on_start: bool = True,
     ) -> None:
         ip = ipaddress.IPv4Address(host)
@@ -193,7 +370,13 @@ class ClusterWorkerDaemon:
         self.token = _validate_token(token)
         if max_sessions < 1 or idle_seconds <= 0:
             raise ValueError("invalid worker limits")
-        if min_host_free_mem_mib < 0 or min_ramdisk_free_mib < 0 or mem_overhead_mib < 0:
+        if (
+            min_host_free_mem_mib < 0
+            or min_ramdisk_free_mib < 0
+            or mem_overhead_mib < 0
+            or max_staging_mib < 1
+            or (max_mem_budget_mib is not None and max_mem_budget_mib < 1)
+        ):
             raise ValueError("invalid resource headroom limits")
         for url in allowed_repo_urls:
             parts = urlsplit(url)
@@ -218,6 +401,8 @@ class ClusterWorkerDaemon:
         self.min_host_free_mem_mib = min_host_free_mem_mib
         self.min_ramdisk_free_mib = min_ramdisk_free_mib
         self.mem_overhead_mib = mem_overhead_mib
+        self.max_mem_budget_mib = max_mem_budget_mib
+        self.max_staging_mib = max_staging_mib
         self.sweep_on_start = sweep_on_start
         self.capacity = threading.BoundedSemaphore(max_sessions)
         self.lock = threading.Lock()
@@ -236,10 +421,15 @@ class ClusterWorkerDaemon:
         return self.server.server_port
 
     def start(self) -> None:
-        if self.sweep_on_start:
-            self.pool.sweep_orphans()
-        self.thread.start()
-        self.reaper.start()
+        self.pool.acquire_namespace_lock()
+        try:
+            if self.sweep_on_start:
+                self.pool.sweep_orphans()
+            self.thread.start()
+            self.reaper.start()
+        except BaseException:
+            self.pool.release_namespace_lock()
+            raise
 
     def close(self) -> None:
         self.stop_event.set()
@@ -251,31 +441,77 @@ class ClusterWorkerDaemon:
             self.reaper.join()
         for sid in list(self.sessions):
             self._delete(sid)
+        self.pool.close()
 
     def _acquire(self) -> None:
         if not self.capacity.acquire(blocking=False):
             raise _HTTPError(429, "worker at capacity")
 
     def _reserve_resources(
-        self, mem_mib: int, work_mib: int, *, include_snapshot_cache: bool
+        self,
+        mem_mib: int,
+        work_mib: int,
+        *,
+        include_snapshot_cache: bool,
+        has_repo: bool = False,
     ) -> tuple[int, int]:
         req_mem = mem_mib + self.mem_overhead_mib
         snapshot_disk = (mem_mib + work_mib) if include_snapshot_cache else 0
-        req_disk = work_mib + snapshot_disk
+        staging_disk = (2 * self.max_staging_mib) if has_repo else 0
+        req_disk = work_mib + snapshot_disk + staging_disk
         with self.lock:
             mem_total, mem_avail = _read_meminfo_mib()
+            cg_limit, cg_current = _read_cgroup_mem_mib()
             ramdisk_total, ramdisk_free = _statvfs_mib(self.pool.ramdisk)
+            is_tmpfs = _is_memory_backed_fs(self.pool.ramdisk)
+
+            mem_ceiling = mem_total
+            effective_mem_avail = mem_avail
+            if cg_limit is not None:
+                mem_ceiling = min(mem_ceiling, cg_limit)
+                effective_mem_avail = min(effective_mem_avail, max(0, cg_limit - cg_current))
+
             active_mem = sum(s.mem_mib + self.mem_overhead_mib for s in self.sessions.values())
+            active_mem_growth = sum(
+                max(0, (s.mem_mib + self.mem_overhead_mib) - s.vm.resident_mem_mib())
+                for s in self.sessions.values()
+            )
             active_work = sum(s.work_mib for s in self.sessions.values())
+            active_work_growth = sum(
+                max(0, s.work_mib - s.vm.work_disk_allocated_mib()) for s in self.sessions.values()
+            )
             snap_usage = self.pool.snapshot_disk_usage_mib()
-            if req_mem + self._reserved_mem_mib + self.min_host_free_mem_mib > mem_avail:
-                raise _HTTPError(429, "insufficient host memory")
+
+            tmpfs_total_mem = (
+                (active_work + snap_usage + self._reserved_ramdisk_mib + req_disk)
+                if is_tmpfs
+                else 0
+            )
+            tmpfs_growth_mem = (
+                (active_work_growth + self._reserved_ramdisk_mib + req_disk) if is_tmpfs else 0
+            )
+
+            total_mem_committed = active_mem + self._reserved_mem_mib + req_mem + tmpfs_total_mem
+            growth_mem_needed = (
+                active_mem_growth + self._reserved_mem_mib + req_mem + tmpfs_growth_mem
+            )
+
             if (
-                active_mem + self._reserved_mem_mib + req_mem + self.min_host_free_mem_mib
-                > mem_total
+                self.max_mem_budget_mib is not None
+                and total_mem_committed > self.max_mem_budget_mib
             ):
+                raise _HTTPError(429, "worker memory budget exceeded")
+            if growth_mem_needed + self.min_host_free_mem_mib > effective_mem_avail:
+                raise _HTTPError(429, "insufficient host memory")
+            if total_mem_committed + self.min_host_free_mem_mib > mem_ceiling:
                 raise _HTTPError(429, "host memory commitment limit exceeded")
-            if req_disk + self._reserved_ramdisk_mib + self.min_ramdisk_free_mib > ramdisk_free:
+            if (
+                active_work_growth
+                + self._reserved_ramdisk_mib
+                + req_disk
+                + self.min_ramdisk_free_mib
+                > ramdisk_free
+            ):
                 raise _HTTPError(429, "insufficient ramdisk space")
             if (
                 active_work
@@ -295,7 +531,8 @@ class ClusterWorkerDaemon:
             self._reserved_mem_mib = max(0, self._reserved_mem_mib - req_mem)
             self._reserved_ramdisk_mib = max(0, self._reserved_ramdisk_mib - req_disk)
 
-    def _verify_mirror_dir(self, raw_path: str) -> tuple[Path, tuple[int, int]]:
+    def _open_verified_mirror_fd(self, raw_path: str) -> tuple[int, Path, tuple[int, int]]:
+        """Validate repo_root ancestors, repo_root, and descendants; return pinned open dir_fd."""
         if "\x00" in raw_path:
             raise ValueError("mirror not permitted")
         candidate = Path(raw_path)
@@ -307,19 +544,41 @@ class ClusterWorkerDaemon:
             raise ValueError("mirror not permitted") from exc
         if not rel.parts or any(part in ("", ".", "..") for part in rel.parts):
             raise ValueError("mirror not permitted")
+
+        allowed_uids = _trusted_uids()
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        root_parts = self.repo_root.parts
+        if not root_parts or root_parts[0] != "/":
+            raise ValueError("mirror root must be absolute")
+
         try:
-            cur_fd = os.open(self.repo_root, flags)
+            cur_fd = os.open("/", flags)
         except OSError as exc:
             raise ValueError("mirror not permitted") from exc
+
         try:
-            st_root = os.fstat(cur_fd)
-            if (st_root.st_mode & 0o002) != 0:
-                raise ValueError("mirror root permissions too permissive")
-            euid = os.geteuid()
-            allowed_uids = {0, euid}
-            if (st_root.st_mode & 0o022) == 0:
-                allowed_uids.add(st_root.st_uid)
+            # Walk ancestors of repo_root down to repo_root itself with O_NOFOLLOW.
+            for idx, part in enumerate(root_parts[1:]):
+                is_repo_root = idx == len(root_parts) - 2
+                try:
+                    next_fd = os.open(part, flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    raise ValueError("mirror not permitted") from exc
+                os.close(cur_fd)
+                cur_fd = next_fd
+                st = os.fstat(cur_fd)
+                if not stat.S_ISDIR(st.st_mode):
+                    raise ValueError("mirror not permitted")
+                if st.st_uid not in allowed_uids:
+                    raise ValueError("mirror root owner not permitted")
+                if is_repo_root:
+                    if (st.st_mode & 0o022) != 0:
+                        raise ValueError("mirror root permissions too permissive")
+                else:
+                    if (st.st_mode & 0o022) != 0 and (st.st_mode & stat.S_ISVTX) == 0:
+                        raise ValueError("mirror parent permissions too permissive")
+
+            # Walk descendant path components strictly under repo_root.
             for part in rel.parts:
                 try:
                     next_fd = os.open(part, flags, dir_fd=cur_fd)
@@ -334,32 +593,42 @@ class ClusterWorkerDaemon:
                     raise ValueError("mirror permissions too permissive")
                 if st.st_uid not in allowed_uids:
                     raise ValueError("mirror owner not permitted")
+
             final_st = os.fstat(cur_fd)
-            mirror_id = (final_st.st_dev, final_st.st_ino)
-        finally:
+            mirror = self.repo_root.joinpath(*rel.parts)
+            return cur_fd, mirror, (final_st.st_dev, final_st.st_ino)
+        except BaseException:
             os.close(cur_fd)
-        mirror = self.repo_root.joinpath(*rel.parts)
-        try:
-            check_st = os.lstat(mirror)
-        except OSError as exc:
-            raise ValueError("mirror not permitted") from exc
-        if (check_st.st_dev, check_st.st_ino) != mirror_id:
-            raise MirrorError("mirror changed during validation")
-        return mirror, mirror_id
+            raise
 
     def _checkout(self, req: _Repo, dest: Path) -> tuple[str | None, str | None]:
         trusted_mirror: list[str] = []
-        mirror_check: tuple[Path, tuple[int, int]] | None = None
+        staged_mirror: Path | None = None
+        checkout_identity: str | None = None
         if req.repo_path is not None:
-            mirror, mirror_id = self._verify_mirror_dir(req.repo_path)
-            mirror_check = (mirror, mirror_id)
-            trusted_mirror = ["-c", f"safe.directory={mirror}"]
-            source = mirror.as_uri()
+            mirror_fd, mirror, _mirror_id = self._open_verified_mirror_fd(req.repo_path)
+            staged_mirror = dest.parent / f".mirror-{uuid.uuid4().hex[:8]}"
+            staged_mirror.mkdir(mode=0o700)
+            try:
+                _copy_git_dir_from_fd(
+                    mirror_fd,
+                    staged_mirror,
+                    allowed_uids=_trusted_uids(),
+                    max_bytes=self.max_staging_mib * 1024 * 1024,
+                )
+            except BaseException:
+                shutil.rmtree(staged_mirror, ignore_errors=True)
+                raise
+            finally:
+                os.close(mirror_fd)
+            trusted_mirror = ["-c", f"safe.directory={staged_mirror}"]
+            fetch_source = staged_mirror.as_uri()
+            checkout_identity = mirror.as_uri()
             proto = "file"
         elif req.repo_url is not None:
             if req.repo_url not in self.urls:
                 raise ValueError("remote not permitted")
-            source, proto = req.repo_url, "https"
+            fetch_source, checkout_identity, proto = req.repo_url, req.repo_url, "https"
         else:
             dest.mkdir()
             return None, None
@@ -398,32 +667,30 @@ class ClusterWorkerDaemon:
                 raise MirrorError("mirror git operation failed") from exc
             return result.stdout.decode().strip()
 
-        dest.mkdir()
-        git("init", "-q", "--template=")
-        git(
-            "fetch",
-            "--depth=1",
-            "--no-tags",
-            "--no-recurse-submodules",
-            "--",
-            source,
-            req.base_sha or "HEAD",
-        )
-        if mirror_check is not None:
-            mirror_path, expected_id = mirror_check
-            try:
-                after_st = os.lstat(mirror_path)
-            except OSError as exc:
-                raise MirrorError("mirror vanished during fetch") from exc
-            if (after_st.st_dev, after_st.st_ino) != expected_id:
-                raise MirrorError("mirror changed during fetch")
-        sha = git("rev-parse", "FETCH_HEAD^{commit}")
-        if req.base_sha and sha != req.base_sha:
-            raise MirrorError("mirror returned the wrong commit")
-        git("checkout", "-q", "--detach", sha)
-        # FETCH_HEAD embeds host paths. The guest needs only the detached commit.
-        (dest / ".git" / "FETCH_HEAD").unlink()
-        return sha, source
+        try:
+            dest.mkdir()
+            git("init", "-q", "--template=")
+            git(
+                "fetch",
+                "--depth=1",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--",
+                fetch_source,
+                req.base_sha or "HEAD",
+            )
+            sha = git("rev-parse", "FETCH_HEAD^{commit}")
+            if req.base_sha and sha != req.base_sha:
+                raise MirrorError("mirror returned the wrong commit")
+            git("checkout", "-q", "--detach", sha)
+            # FETCH_HEAD embeds host paths. The guest needs only the detached commit.
+            (dest / ".git" / "FETCH_HEAD").unlink()
+            if _dir_size_bytes(dest) > self.max_staging_mib * 1024 * 1024:
+                raise MirrorError("checkout exceeds staging disk budget")
+            return sha, checkout_identity
+        finally:
+            if staged_mirror is not None:
+                shutil.rmtree(staged_mirror, ignore_errors=True)
 
     @contextlib.contextmanager
     def _workspace(self, req: _Repo) -> Generator[tuple[Path, str | None, str | None]]:
@@ -442,6 +709,7 @@ class ClusterWorkerDaemon:
                 req.mem_mib,
                 req.work_mib,
                 include_snapshot_cache=req.use_snapshot,
+                has_repo=bool(req.repo_path or req.repo_url),
             )
             with self._workspace(req) as (dest, sha, source):
                 vm = self.pool.create(
@@ -488,7 +756,10 @@ class ClusterWorkerDaemon:
         req_disk = 0
         try:
             req_mem, req_disk = self._reserve_resources(
-                req.mem_mib, 512, include_snapshot_cache=False
+                req.mem_mib,
+                512,
+                include_snapshot_cache=False,
+                has_repo=bool(req.repo_path or req.repo_url),
             )
             with self._workspace(req) as (dest, sha, _):
                 script = req.verify_cmd
@@ -507,18 +778,14 @@ class ClusterWorkerDaemon:
                     name = shlex.quote(Path(patch.name).name)
                     script = f"git apply --index -- {name} && rm -- {name} && (\n{script}\n)"
                 backend = replace(self.backend, vcpus=req.vcpus, mem_mib=req.mem_mib)
-                digest_before = backend.environment_digest()
                 try:
-                    receipt = backend.run_receipt(
+                    receipt, environment_digest = backend.run_verified_receipt(
                         ExecutionRequest(dest, ("bash", "-c", script), req.timeout_s, {})
                     )
                 except ValidationError as exc:
                     raise _HTTPError(502, "invalid runner receipt") from exc
-                digest_after = backend.environment_digest()
-                if digest_before != digest_after:
-                    raise RuntimeError("execution artifacts changed during run")
                 return {
-                    "environment_digest": digest_before,
+                    "environment_digest": environment_digest,
                     "base_sha": sha,
                     "patch_sha256": hashlib.sha256(req.patch.encode("utf-8")).hexdigest(),
                     "verify_cmd_sha256": hashlib.sha256(req.verify_cmd.encode("utf-8")).hexdigest(),
@@ -643,12 +910,18 @@ class ClusterWorkerDaemon:
                         owner.token,
                     ):
                         raise _HTTPError(401, "unauthorized")
-                    if (
-                        self.headers.get("Transfer-Encoding")
-                        or len(self.headers.get_all("Content-Length", [])) > 1
-                    ):
+                    if self.headers.get_all("Transfer-Encoding"):
                         raise _HTTPError(400, "invalid framing")
-                    size = int(self.headers.get("Content-Length", "0"))
+                    cl_headers = self.headers.get_all("Content-Length") or []
+                    if len(cl_headers) > 1:
+                        raise _HTTPError(400, "invalid framing")
+                    if cl_headers:
+                        raw_cl = cl_headers[0]
+                        if not _ASCII_DECIMAL_RE.fullmatch(raw_cl):
+                            raise _HTTPError(400, "invalid framing")
+                        size = int(raw_cl, 10)
+                    else:
+                        size = 0
                     if not 0 <= size <= 2 << 20:
                         raise _HTTPError(413, "invalid request size")
                     body = self.rfile.read(size)
