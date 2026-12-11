@@ -380,6 +380,7 @@ def pool(
     max_cached: int = 4,
     exec_grace_seconds: float = 5.0,
     cgroup_root: Path | None = None,
+    lock_dir: Path | None = None,
 ) -> FirecrackerSnapshotPool:
     b = backend(root)
     executable(
@@ -395,6 +396,7 @@ def pool(
         max_cached=max_cached,
         jailer_bin=None,
         cgroup_root=cgroup_root if cgroup_root is not None else root / "cgroup",
+        lock_dir=lock_dir if lock_dir is not None else root / ".locks",
         launcher=fake_launcher,
         exec_grace_seconds=exec_grace_seconds,
     )
@@ -437,7 +439,7 @@ def init_mirror(
     return bare, sha
 
 
-def test_jailer_fail_closed_and_argv_contract(root: Path) -> None:
+def test_jailer_fail_closed_and_argv_contract(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     b = backend(root)
     fc = executable(root / "firecracker", "#!/bin/sh\nexit 0\n")
     missing_jailer = root / "no-such-jailer"
@@ -470,10 +472,19 @@ def test_jailer_fail_closed_and_argv_contract(root: Path) -> None:
         2,
         1024,
         None,
+        work_mib=512,
         jailer=fake_jailer,
         jailer_uid=other_uid,
         jailer_gid=other_uid,
     )
+
+    def fake_tmpfs(flag: bool) -> Callable[[Path], bool]:
+        def _check(_p: Path) -> bool:
+            return flag
+
+        return _check
+
+    monkeypatch.setattr(firecracker, "is_memory_backed_fs", fake_tmpfs(False))
     argv = session.jailer_argv()
     assert argv[0] == str(fake_jailer.resolve())
     assert "--chroot-base-dir" in argv and str(root.resolve()) in argv
@@ -486,6 +497,11 @@ def test_jailer_fail_closed_and_argv_contract(root: Path) -> None:
     assert "cpu.max=200000 100000" in argv
     assert argv[-3:] == ["--", "--api-sock", "api.sock"]
     assert session.run_dir == root.resolve() / "firecracker" / "vm-test3" / "root"
+
+    # On memory-backed tmpfs/ramfs run dirs, memory.max includes work_mib for shmem writes.
+    monkeypatch.setattr(firecracker, "is_memory_backed_fs", fake_tmpfs(True))
+    tmpfs_argv = session.jailer_argv()
+    assert f"memory.max={(1024 + 512 + 256) * 1024 * 1024}" in tmpfs_argv
 
 
 def test_snapshot_restore_manifest_reseed_eviction_and_isolation(
@@ -603,13 +619,20 @@ def test_restore_rejects_unprivileged_or_eperm_crng_and_falls_back(
         seed_vm.close()
         assert len(p.cached()) == 1
 
-        # EPERM, unprivileged write fallback, and legacy echo must all fail restore -> cold boot.
+        # EPERM, unprivileged write fallback, and legacy echo must all fail restore,
+        # invalidate the failing snapshot generation, and cold boot.
         for bad_mode in ("eperm", "unpriv_fallback", "legacy"):
+            if not p.cached():
+                monkeypatch.delenv("SWARMLAB_TEST_CRNG_MODE", raising=False)
+                reseed_vm = p.create()
+                reseed_vm.close()
+                assert len(p.cached()) == 1
             monkeypatch.setenv("SWARMLAB_TEST_CRNG_MODE", bad_mode)
             vm = p.create()
             try:
                 assert not vm.restored_from_snapshot
                 assert "/snapshot/load" not in (vm.run_dir / "calls").read_text()
+                assert p.cached() == []
             finally:
                 vm.close()
     finally:
@@ -1137,8 +1160,16 @@ def test_admission_control_memory_and_ramdisk(root: Path, monkeypatch: pytest.Mo
 
         return _check
 
+    def no_cg(
+        *,
+        cgroup_root: Path = Path("/sys/fs/cgroup"),
+        parent_cgroup: str | None = None,
+        proc_cgroup_path: Path = Path("/proc/self/cgroup"),
+    ) -> tuple[int | None, int | None]:
+        return None, None
+
     monkeypatch.setattr(worker_daemon, "_is_memory_backed_fs", fake_tmpfs(False))
-    monkeypatch.setattr(worker_daemon, "_read_cgroup_mem_mib", lambda: (None, 0))
+    monkeypatch.setattr(worker_daemon, "_read_cgroup_mem_mib", no_cg)
 
     try:
         # Insufficient MemAvailable rejects with 429.
@@ -1201,7 +1232,20 @@ def test_admission_sequential_partly_resident_simultaneous_and_tmpfs(
     def zero_metric(_self: FirecrackerInteractiveSession) -> int:
         return 0
 
-    monkeypatch.setattr(worker_daemon, "_read_cgroup_mem_mib", lambda: (None, 0))
+    def fixed_cg(
+        limit: int | None, headroom: int | None
+    ) -> Callable[..., tuple[int | None, int | None]]:
+        def _cg(
+            *,
+            cgroup_root: Path = Path("/sys/fs/cgroup"),
+            parent_cgroup: str | None = None,
+            proc_cgroup_path: Path = Path("/proc/self/cgroup"),
+        ) -> tuple[int | None, int | None]:
+            return limit, headroom
+
+        return _cg
+
+    monkeypatch.setattr(worker_daemon, "_read_cgroup_mem_mib", fixed_cg(None, None))
     monkeypatch.setattr(worker_daemon, "_is_memory_backed_fs", fake_tmpfs(False))
     monkeypatch.setattr(FirecrackerInteractiveSession, "resident_mem_mib", zero_metric)
     monkeypatch.setattr(FirecrackerInteractiveSession, "work_disk_allocated_mib", zero_metric)
@@ -1252,9 +1296,9 @@ def test_admission_sequential_partly_resident_simultaneous_and_tmpfs(
 
         # 4. Cgroup v2 memory ceiling below host total is enforced.
         monkeypatch.setattr(worker_daemon, "_read_meminfo_mib", lambda: (32768, 32768))
-        monkeypatch.setattr(worker_daemon, "_read_cgroup_mem_mib", lambda: (3072, 512))
+        monkeypatch.setattr(worker_daemon, "_read_cgroup_mem_mib", fixed_cg(3072, 2560))
         assert api(d, "POST", "/v1/sessions", {"mem_mib": 2560, "use_snapshot": False})[0] == 429
-        monkeypatch.setattr(worker_daemon, "_read_cgroup_mem_mib", lambda: (None, 0))
+        monkeypatch.setattr(worker_daemon, "_read_cgroup_mem_mib", fixed_cg(None, None))
 
         # 5. Simultaneous concurrent admissions against 5 GiB available admit at most one 3 GiB VM.
         monkeypatch.setattr(worker_daemon, "_read_meminfo_mib", lambda: (16384, 5120))
@@ -1498,19 +1542,23 @@ def test_uid_quarantine_on_nonempty_cgroup_teardown(
         b.rootfs_path,
         jailer_bin=fake_jailer,
         cgroup_root=cg_root,
+        lock_dir=root / ".locks",
     )
     try:
         uid1, gid1 = p._alloc_uid_gid()
         vm_id = "vm-quarantine1"
         cg_dir = cg_root / p.parent_cgroup / vm_id
         cg_dir.mkdir(parents=True)
-        # Simulate a stubborn unkillable process remaining in the dedicated cgroup.
+        # Missing cgroup.kill and populated 1 must quarantine UID without calling raw os.kill.
         (cg_dir / "cgroup.procs").write_text("999999\n")
+        (cg_dir / "cgroup.events").write_text("populated 1\nfrozen 0\n")
 
-        def noop_kill(_pid: int, _sig: int) -> None:
-            return None
+        kill_calls: list[tuple[int, int]] = []
 
-        monkeypatch.setattr(firecracker.os, "kill", noop_kill)
+        def record_kill(pid: int, sig: int) -> None:
+            kill_calls.append((pid, sig))
+
+        monkeypatch.setattr(firecracker.os, "kill", record_kill)
         session = FirecrackerInteractiveSession(
             vm_id,
             root / "run",
@@ -1528,6 +1576,7 @@ def test_uid_quarantine_on_nonempty_cgroup_teardown(
             on_close=lambda clean: p._release_uid(uid1, clean=clean, cgroup_dir=cg_dir),
         )
         session.close()
+        assert kill_calls == []
         assert not session.teardown_clean
         assert uid1 in p.quarantined_uids
 
@@ -1536,10 +1585,31 @@ def test_uid_quarantine_on_nonempty_cgroup_teardown(
         assert uid2 != uid1
         p._release_uid(uid2, clean=True)
 
-        # Once the cgroup drains, reclaim_quarantined_uids releases uid1.
+        # Populated descendant (empty direct cgroup.procs, but populated 1) must NOT reclaim.
         (cg_dir / "cgroup.procs").write_text("")
+        (cg_dir / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+        assert p.reclaim_quarantined_uids() == 0
+        assert uid1 in p.quarantined_uids
+
+        # populated 0 without successful rmdir must NOT reclaim.
+        (cg_dir / "cgroup.events").write_text("populated 0\nfrozen 0\n")
+        assert p.reclaim_quarantined_uids() == 0
+        assert uid1 in p.quarantined_uids
+
+        # Simulate cgroupfs rmdir succeeding once populated 0 is confirmed.
+        real_rmdir = os.rmdir
+
+        def cgroupfs_rmdir(path: str | os.PathLike[str]) -> None:
+            target = Path(path)
+            if target == cg_dir:
+                for child in list(target.iterdir()):
+                    child.unlink()
+            real_rmdir(target)
+
+        monkeypatch.setattr(firecracker.os, "rmdir", cgroupfs_rmdir)
         assert p.reclaim_quarantined_uids() == 1
         assert uid1 not in p.quarantined_uids
+        assert not cg_dir.exists()
         uid3, _gid3 = p._alloc_uid_gid()
         assert uid3 == uid1
         p._release_uid(uid3, clean=True)
@@ -1701,5 +1771,835 @@ def test_session_cleanup_on_boot_failure(root: Path, monkeypatch: pytest.MonkeyP
             assert api(d, "POST", "/v1/sessions", {"use_snapshot": False})[0] == 503
         assert api(d, "GET", "/v1/health")[1]["active_sessions"] == 0
         assert not list((root / "run").iterdir())
+    finally:
+        d.close()
+
+
+def test_cgroup_teardown_never_signals_raw_pids_on_kill_failure_or_descendants(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cg_root = root / "cgroup"
+    b = backend(root)
+    fc = executable(root / "firecracker", "#!/bin/sh\nexit 0\n")
+    fake_jailer = executable(root / "jailer", "#!/bin/sh\nexit 0\n")
+    p = FirecrackerSnapshotPool(
+        root,
+        fc,
+        b.kernel_path,
+        b.rootfs_path,
+        jailer_bin=fake_jailer,
+        cgroup_root=cg_root,
+        lock_dir=root / ".locks",
+    )
+    kill_calls: list[tuple[int, int]] = []
+
+    def record_kill(pid: int, sig: int) -> None:
+        kill_calls.append((pid, sig))
+
+    monkeypatch.setattr(firecracker.os, "kill", record_kill)
+    try:
+        # Case 1: cgroup.kill exists but write fails (read-only 0o400) -> 0 os.kill, UID quarantined.
+        uid1, gid1 = p._alloc_uid_gid()
+        vm1 = "vm-killfail1"
+        cg1 = cg_root / p.parent_cgroup / vm1
+        cg1.mkdir(parents=True)
+        (cg1 / "cgroup.procs").write_text("424242\n")
+        (cg1 / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+        (cg1 / "cgroup.kill").write_text("")
+        (cg1 / "cgroup.kill").chmod(0o400)
+        s1 = FirecrackerInteractiveSession(
+            vm1,
+            root / "run",
+            fc,
+            b.kernel_path,
+            b.rootfs_path,
+            1,
+            256,
+            None,
+            jailer=fake_jailer,
+            jailer_uid=uid1,
+            jailer_gid=gid1,
+            parent_cgroup=p.parent_cgroup,
+            cgroup_root=cg_root,
+            on_close=lambda clean: p._release_uid(uid1, clean=clean, cgroup_dir=cg1),
+        )
+        s1.close()
+        assert kill_calls == []
+        assert not s1.teardown_clean
+        assert uid1 in p.quarantined_uids
+
+        # Case 2: direct cgroup.procs empty, but descendant populated (populated 1 in cgroup.events).
+        uid2, gid2 = p._alloc_uid_gid()
+        vm2 = "vm-descpop1"
+        cg2 = cg_root / p.parent_cgroup / vm2
+        cg2.mkdir(parents=True)
+        (cg2 / "cgroup.procs").write_text("")
+        (cg2 / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+        (cg2 / "cgroup.kill").write_text("")
+        s2 = FirecrackerInteractiveSession(
+            vm2,
+            root / "run",
+            fc,
+            b.kernel_path,
+            b.rootfs_path,
+            1,
+            256,
+            None,
+            jailer=fake_jailer,
+            jailer_uid=uid2,
+            jailer_gid=gid2,
+            parent_cgroup=p.parent_cgroup,
+            cgroup_root=cg_root,
+            on_close=lambda clean: p._release_uid(uid2, clean=clean, cgroup_dir=cg2),
+        )
+        s2.close()
+        assert kill_calls == []
+        assert not s2.teardown_clean
+        assert uid2 in p.quarantined_uids
+
+        # Case 3: sweep_orphans on a jailed record with populated descendant never calls os.kill.
+        vm3 = "vm-sweeppop1"
+        cg3 = cg_root / p.parent_cgroup / vm3
+        cg3.mkdir(parents=True)
+        (cg3 / "cgroup.procs").write_text("")
+        (cg3 / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+        p.records.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (p.records / f"{vm3}.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "owner_id": "dead-owner",
+                    "owner_pid": 99999999,
+                    "owner_starttime": 1,
+                    "vm_id": vm3,
+                    "namespace_root": str(p.ramdisk),
+                    "jail_dir": str(root / "run" / fc.name / vm3),
+                    "run_dir": str(root / "run" / fc.name / vm3 / "root"),
+                    "cgroup_path": str(cg3),
+                    "jailer_uid": 60050,
+                    "jailer_gid": 60050,
+                    "vmm_pid": 424242,
+                    "vmm_starttime": 1,
+                }
+            ),
+            encoding="utf-8",
+        )
+        p.sweep_orphans()
+        assert kill_calls == []
+        assert 60050 in p.quarantined_uids
+    finally:
+        p.close()
+
+
+def test_copy_git_dir_from_fd_no_fd_leak_and_rejects_alternates(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repos = root / "repos"
+    work = repos / "multidir"
+    work.mkdir(mode=0o755, parents=True)
+    subprocess.run(["git", "init", "-q", str(work)], check=True)
+    for idx in range(12):
+        sub = work / f"dir_{idx}"
+        sub.mkdir()
+        (sub / f"file_{idx}.txt").write_text(f"payload-{idx}\n")
+        subprocess.run(["git", "-C", str(work), "add", "."], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(work),
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "user.name=test",
+                "commit",
+                "-qm",
+                f"commit-{idx}",
+            ],
+            check=True,
+        )
+    bare = repos / "multidir.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(work), str(bare)], check=True)
+    harden_tree(repos)
+    repos.chmod(0o755)
+
+    p = pool(root, monkeypatch)
+    d = ClusterWorkerDaemon(port=0, token=TEST_TOKEN, pool=p, repo_root=repos, max_sessions=1)
+    d.start()
+    try:
+        # Warm up once, then establish FD baseline across 20 full mirror copies.
+        baseline = len(os.listdir("/proc/self/fd"))
+        for i in range(20):
+            mfd, _mirror, _mid = d._open_verified_mirror_fd(str(bare))
+            dst = root / f"copy-{i}"
+            try:
+                worker_daemon._copy_git_dir_from_fd(
+                    mfd,
+                    dst,
+                    allowed_uids=worker_daemon._trusted_uids(),
+                    max_bytes=16 * 1024 * 1024,
+                )
+            finally:
+                os.close(mfd)
+        assert len(os.listdir("/proc/self/fd")) == baseline
+
+        # Rejected symlink, oversized copy, and objects/info/alternates must also leak 0 FDs.
+        sym_bare = repos / "sym.git"
+        subprocess.run(["git", "clone", "-q", "--bare", str(work), str(sym_bare)], check=True)
+        (sym_bare / "objects" / "badlink").symlink_to("/etc/passwd")
+        harden_tree(sym_bare)
+        mfd, _, _ = d._open_verified_mirror_fd(str(sym_bare))
+        try:
+            with pytest.raises(worker_daemon.MirrorError):
+                worker_daemon._copy_git_dir_from_fd(
+                    mfd,
+                    root / "copy-sym",
+                    allowed_uids=worker_daemon._trusted_uids(),
+                    max_bytes=16 * 1024 * 1024,
+                )
+        finally:
+            os.close(mfd)
+        assert len(os.listdir("/proc/self/fd")) == baseline
+
+        alt_bare = repos / "alt.git"
+        subprocess.run(["git", "clone", "-q", "--bare", str(work), str(alt_bare)], check=True)
+        (alt_bare / "objects" / "info").mkdir(parents=True, exist_ok=True)
+        (alt_bare / "objects" / "info" / "alternates").write_text("/nonexistent/objects\n")
+        harden_tree(alt_bare)
+        mfd, _, _ = d._open_verified_mirror_fd(str(alt_bare))
+        try:
+            with pytest.raises(ValueError, match="alternates"):
+                worker_daemon._copy_git_dir_from_fd(
+                    mfd,
+                    root / "copy-alt",
+                    allowed_uids=worker_daemon._trusted_uids(),
+                    max_bytes=16 * 1024 * 1024,
+                )
+        finally:
+            os.close(mfd)
+        assert len(os.listdir("/proc/self/fd")) == baseline
+    finally:
+        d.close()
+
+
+def test_verify_reuses_shared_ramdisk_artifact_cache_and_accounts_admission(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    p = pool(root, monkeypatch)
+    b = backend(root)
+    # Give rootfs a measurable 2 MiB payload to prove admission accounting and reuse.
+    b.rootfs_path.write_bytes(b"R" * (2 * 1024 * 1024))
+    b.rootfs_path.chmod(0o644)
+    d = ClusterWorkerDaemon(
+        port=0,
+        token=TEST_TOKEN,
+        pool=p,
+        backend=b,
+        max_sessions=2,
+        min_host_free_mem_mib=100,
+        min_ramdisk_free_mib=100,
+        mem_overhead_mib=64,
+    )
+    d.start()
+    try:
+        assert d.backend.artifact_cache is p.artifact_cache
+        pending = d.backend.pending_artifact_stage_mib()
+        assert pending == 3
+
+        def no_cg(
+            *,
+            cgroup_root: Path = Path("/sys/fs/cgroup"),
+            parent_cgroup: str | None = None,
+            proc_cgroup_path: Path = Path("/proc/self/cgroup"),
+        ) -> tuple[int | None, int | None]:
+            return None, None
+
+        def is_tmpfs(_p: Path) -> bool:
+            return True
+
+        def fake_statvfs(total: int, free: int) -> Callable[[Path], tuple[int, int]]:
+            def _stat(_p: Path) -> tuple[int, int]:
+                return total, free
+
+            return _stat
+
+        monkeypatch.setattr(worker_daemon, "_read_cgroup_mem_mib", no_cg)
+        monkeypatch.setattr(worker_daemon, "_is_memory_backed_fs", is_tmpfs)
+        monkeypatch.setattr(worker_daemon, "_read_meminfo_mib", lambda: (4096, 4096))
+
+        # Ramdisk free 614 MiB < work(512) + pending_artifact_stage(3) + min_free(100) = 615 -> 429.
+        monkeypatch.setattr(worker_daemon, "_statvfs_mib", fake_statvfs(4096, 614))
+        code, _ = api(
+            d,
+            "POST",
+            "/v1/verify",
+            {"vcpus": 1, "mem_mib": 256, "verify_cmd": "true"},
+        )
+        assert code == 429
+        assert not p.artifacts_dir.exists() or not list(p.artifacts_dir.iterdir())
+
+        # With sufficient ramdisk free space, /v1/verify stages under pool.artifacts_dir (not /tmp).
+        monkeypatch.setattr(worker_daemon, "_statvfs_mib", fake_statvfs(4096, 2048))
+        c1, r1 = api(
+            d,
+            "POST",
+            "/v1/verify",
+            {"vcpus": 1, "mem_mib": 256, "verify_cmd": "true"},
+        )
+        assert c1 == 200
+        art_dirs = [x for x in p.artifacts_dir.iterdir() if x.is_dir()]
+        assert len(art_dirs) == 1
+        assert d.backend.pending_artifact_stage_mib() == 0
+        assert p.snapshot_disk_usage_mib() >= 2
+
+        # Second verify with different vcpus/mem_mib reuses the exact same staged directory
+        # while recording a distinct environment_digest.
+        c2, r2 = api(
+            d,
+            "POST",
+            "/v1/verify",
+            {"vcpus": 2, "mem_mib": 512, "verify_cmd": "true"},
+        )
+        assert c2 == 200
+        assert [x for x in p.artifacts_dir.iterdir() if x.is_dir()] == art_dirs
+        assert r1["environment_digest"] != r2["environment_digest"]
+    finally:
+        d.close()
+
+
+def test_git_staging_enforced_before_and_during_writes(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repos = root / "repos"
+    repos.mkdir(mode=0o755, parents=True)
+    p = pool(root, monkeypatch)
+    d = ClusterWorkerDaemon(
+        port=0,
+        token=TEST_TOKEN,
+        pool=p,
+        repo_root=repos,
+        max_sessions=1,
+        max_staging_mib=1,
+    )
+    d.start()
+    try:
+        # 1. Oversized mirror copy aborts mid-copy before exceeding max_bytes.
+        big_mirror = repos / "bigcopy"
+        big_mirror.mkdir(mode=0o755)
+        for i in range(5):
+            (big_mirror / f"chunk_{i}.bin").write_bytes(b"X" * 300_000)
+        harden_tree(repos)
+        repos.chmod(0o755)
+        dst_mid = root / "mid-copy-dst"
+        mfd, _, _ = d._open_verified_mirror_fd(str(big_mirror))
+        try:
+            with pytest.raises(worker_daemon.MirrorError, match="staging disk budget"):
+                worker_daemon._copy_git_dir_from_fd(
+                    mfd,
+                    dst_mid,
+                    allowed_uids=worker_daemon._trusted_uids(),
+                    max_bytes=500_000,
+                )
+        finally:
+            os.close(mfd)
+        assert worker_daemon._dir_size_bytes(dst_mid) <= 500_000
+
+        # 2. Highly compressible blob (tiny pack, 2 MiB expanded) rejected by ls-tree BEFORE checkout.
+        bomb_work = repos / "bomb-work"
+        bomb_work.mkdir(mode=0o755)
+        subprocess.run(["git", "init", "-q", str(bomb_work)], check=True)
+        (bomb_work / "zeros.bin").write_bytes(b"\x00" * (2 * 1024 * 1024))
+        subprocess.run(["git", "-C", str(bomb_work), "add", "."], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(bomb_work),
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "user.name=test",
+                "commit",
+                "-qm",
+                "bomb",
+            ],
+            check=True,
+        )
+        bomb_bare = repos / "bomb.git"
+        subprocess.run(["git", "clone", "-q", "--bare", str(bomb_work), str(bomb_bare)], check=True)
+        harden_tree(repos)
+        repos.chmod(0o755)
+
+        checkout_called = False
+        real_run = cast(Callable[..., subprocess.CompletedProcess[bytes]], subprocess.run)
+
+        def spy_run(
+            argv: list[str], *args: object, **kwargs: object
+        ) -> subprocess.CompletedProcess[bytes]:
+            nonlocal checkout_called
+            if "checkout" in argv:
+                checkout_called = True
+            return real_run(argv, *args, **kwargs)
+
+        bomb_dest = root / "bomb-dest"
+        with monkeypatch.context() as mp:
+            mp.setattr(worker_daemon.subprocess, "run", spy_run)
+            with pytest.raises(worker_daemon.MirrorError, match="staging disk budget"):
+                d._checkout(worker_daemon._Repo(repo_path=str(bomb_bare)), bomb_dest)
+        assert not checkout_called
+        assert not (bomb_dest / "zeros.bin").exists()
+
+        # 3. Uncompressible 1.5 MiB blob rejected DURING git fetch by RLIMIT_FSIZE.
+        rand_work = repos / "rand-work"
+        rand_work.mkdir(mode=0o755)
+        subprocess.run(["git", "init", "-q", str(rand_work)], check=True)
+        (rand_work / "rand.bin").write_bytes(os.urandom(1_600_000))
+        subprocess.run(["git", "-C", str(rand_work), "add", "."], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(rand_work),
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "user.name=test",
+                "commit",
+                "-qm",
+                "rand",
+            ],
+            check=True,
+        )
+        rand_bare = repos / "rand.git"
+        subprocess.run(["git", "clone", "-q", "--bare", str(rand_work), str(rand_bare)], check=True)
+        harden_tree(repos)
+        repos.chmod(0o755)
+        # Allow mirror copy to succeed (2 MiB), then cap git fetch via max_staging_mib=1.
+        d2 = ClusterWorkerDaemon(
+            port=0,
+            token=TEST_TOKEN,
+            pool=p,
+            repo_root=repos,
+            allowed_repo_urls=(),
+            max_sessions=1,
+            max_staging_mib=1,
+        )
+        # Direct mirror copy is already bounded at 1 MiB, so mirror copy rejects mid-copy too.
+        with pytest.raises(worker_daemon.MirrorError):
+            d2._checkout(worker_daemon._Repo(repo_path=str(rand_bare)), root / "rand-dest")
+        # Also test git fetch RLIMIT_FSIZE directly by temporarily bypassing mirror copy cap.
+        orig_copy = worker_daemon._copy_git_dir_from_fd
+
+        def generous_copy(
+            src_fd: int,
+            dst_dir: Path,
+            *,
+            allowed_uids: set[int],
+            max_bytes: int,
+            max_files: int = 65536,
+        ) -> int:
+            return orig_copy(
+                src_fd,
+                dst_dir,
+                allowed_uids=allowed_uids,
+                max_bytes=10 * 1024 * 1024,
+                max_files=max_files,
+            )
+
+        with monkeypatch.context() as mp:
+            mp.setattr(worker_daemon, "_copy_git_dir_from_fd", generous_copy)
+            with pytest.raises(worker_daemon.MirrorError):
+                d2._checkout(
+                    worker_daemon._Repo(repo_path=str(rand_bare)), root / "rand-fetch-dest"
+                )
+        d2.server.server_close()
+    finally:
+        d.close()
+
+
+def test_hierarchical_cgroup_v2_memory_headroom(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cg_root = root / "cg"
+    parent_cg = cg_root / "tenant.slice"
+    leaf_cg = parent_cg / "worker.service"
+    leaf_cg.mkdir(parents=True)
+    proc_cg = root / "proc_cgroup"
+    proc_cg.write_text("0::/tenant.slice/worker.service\n", encoding="utf-8")
+
+    # 1. Unlimited leaf (memory.max=max) beneath a nearly full finite parent.
+    (parent_cg / "memory.max").write_text(str(4096 * 1024 * 1024), encoding="utf-8")
+    (parent_cg / "memory.current").write_text(str(3800 * 1024 * 1024), encoding="utf-8")
+    (leaf_cg / "memory.max").write_text("max\n", encoding="utf-8")
+    (leaf_cg / "memory.current").write_text(str(50 * 1024 * 1024), encoding="utf-8")
+    assert worker_daemon._read_cgroup_mem_mib(
+        cgroup_root=cg_root, parent_cgroup="swarmlab-fc", proc_cgroup_path=proc_cg
+    ) == (4096, 296)
+
+    # 2. Finite leaf beneath a tighter finite parent (parent has tighter ceiling and headroom).
+    (parent_cg / "memory.max").write_text(str(2048 * 1024 * 1024), encoding="utf-8")
+    (parent_cg / "memory.current").write_text(str(1800 * 1024 * 1024), encoding="utf-8")
+    (leaf_cg / "memory.max").write_text(str(4096 * 1024 * 1024), encoding="utf-8")
+    (leaf_cg / "memory.current").write_text(str(100 * 1024 * 1024), encoding="utf-8")
+    assert worker_daemon._read_cgroup_mem_mib(
+        cgroup_root=cg_root, parent_cgroup="swarmlab-fc", proc_cgroup_path=proc_cg
+    ) == (2048, 248)
+
+    # 3. Finite leaf with tighter ceiling, parent with tighter remaining headroom from siblings.
+    (parent_cg / "memory.max").write_text(str(4096 * 1024 * 1024), encoding="utf-8")
+    (parent_cg / "memory.current").write_text(str(3800 * 1024 * 1024), encoding="utf-8")
+    (leaf_cg / "memory.max").write_text(str(2048 * 1024 * 1024), encoding="utf-8")
+    (leaf_cg / "memory.current").write_text(str(100 * 1024 * 1024), encoding="utf-8")
+    assert worker_daemon._read_cgroup_mem_mib(
+        cgroup_root=cg_root, parent_cgroup="swarmlab-fc", proc_cgroup_path=proc_cg
+    ) == (2048, 296)
+
+    # 4. Admission enforces unlimited leaf beneath nearly full finite parent via daemon API.
+    (parent_cg / "memory.max").write_text(str(4096 * 1024 * 1024), encoding="utf-8")
+    (parent_cg / "memory.current").write_text(str(3800 * 1024 * 1024), encoding="utf-8")
+    (leaf_cg / "memory.max").write_text("max\n", encoding="utf-8")
+
+    p = pool(root, monkeypatch, cgroup_root=cg_root)
+    d = ClusterWorkerDaemon(
+        port=0,
+        token=TEST_TOKEN,
+        pool=p,
+        max_sessions=2,
+        min_host_free_mem_mib=128,
+        min_ramdisk_free_mib=128,
+        mem_overhead_mib=64,
+    )
+    d.start()
+    try:
+        real_cg = worker_daemon._read_cgroup_mem_mib
+
+        def fake_statvfs_large(_p: Path) -> tuple[int, int]:
+            return 16384, 16384
+
+        def not_tmpfs(_p: Path) -> bool:
+            return False
+
+        def bound_cg(
+            *,
+            cgroup_root: Path = cg_root,
+            parent_cgroup: str | None = None,
+            proc_cgroup_path: Path = proc_cg,
+        ) -> tuple[int | None, int | None]:
+            return real_cg(
+                cgroup_root=cgroup_root,
+                parent_cgroup=parent_cgroup,
+                proc_cgroup_path=proc_cg,
+            )
+
+        monkeypatch.setattr(worker_daemon, "_read_meminfo_mib", lambda: (32768, 32768))
+        monkeypatch.setattr(worker_daemon, "_statvfs_mib", fake_statvfs_large)
+        monkeypatch.setattr(worker_daemon, "_is_memory_backed_fs", not_tmpfs)
+        monkeypatch.setattr(worker_daemon, "_read_cgroup_mem_mib", bound_cg)
+        # Needs 512 + 64 + 128 = 704 MiB > 296 MiB parent headroom -> rejected with 429.
+        assert api(d, "POST", "/v1/sessions", {"mem_mib": 512, "use_snapshot": False})[0] == 429
+    finally:
+        d.close()
+
+
+def test_artifact_generation_gc_on_rotation_and_startup_sweep(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    p = pool(root, monkeypatch)
+    try:
+        p.kernel.write_bytes(b"K-GEN-1")
+        p.kernel.chmod(0o644)
+        vm1 = p.create(use_snapshot=False)
+        gen1 = vm1.artifact_digest
+        assert gen1 is not None and (p.artifacts_dir / gen1).is_dir()
+
+        # Rotate kernel while vm1 is still live -> gen1 stays pinned, gen2 staged alongside it.
+        p.kernel.write_bytes(b"K-GEN-2")
+        p.kernel.chmod(0o644)
+        vm2 = p.create(use_snapshot=False)
+        gen2 = vm2.artifact_digest
+        assert gen2 is not None and gen2 != gen1
+        assert (p.artifacts_dir / gen1).is_dir()
+        assert (p.artifacts_dir / gen2).is_dir()
+
+        # Closing vm1 unpins retired gen1 to zero -> gen1 is removed while live gen2 remains.
+        vm1.close()
+        assert not (p.artifacts_dir / gen1).exists()
+        assert (p.artifacts_dir / gen2).is_dir()
+
+        # Closing vm2 leaves current gen2 cached; rotating to gen3 removes retired gen2 immediately.
+        vm2.close()
+        assert (p.artifacts_dir / gen2).is_dir()
+        p.kernel.write_bytes(b"K-GEN-3")
+        p.kernel.chmod(0o644)
+        vm3 = p.create(use_snapshot=False)
+        gen3 = vm3.artifact_digest
+        assert gen3 is not None and gen3 != gen2
+        assert not (p.artifacts_dir / gen2).exists()
+        assert (p.artifacts_dir / gen3).is_dir()
+        vm3.close()
+
+        # Startup sweep cleans stale .stage-* leftovers and retired generations while keeping current.
+        stale_stage = p.artifacts_dir / ".stage-deadbeef-12345678"
+        stale_stage.mkdir(mode=0o700)
+        retired_orphan = p.artifacts_dir / ("a" * 64)
+        retired_orphan.mkdir(mode=0o700)
+        cleaned = p.sweep_orphans()
+        assert cleaned >= 2
+        assert not stale_stage.exists()
+        assert not retired_orphan.exists()
+        assert (p.artifacts_dir / gen3).is_dir()
+    finally:
+        p.close()
+
+
+def test_host_namespace_lock_blocks_overlapping_uid_and_cgroup_across_ramdisks(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rd1 = root / "rd1"
+    rd2 = root / "rd2"
+    rd3 = root / "rd3"
+    shared_locks = root / "host-locks"
+    for rd in (rd1, rd2, rd3):
+        rd.mkdir(mode=0o755)
+    b1 = backend(rd1)
+    fc1 = executable(rd1 / "firecracker", VM)
+    p1 = FirecrackerSnapshotPool(
+        rd1,
+        fc1,
+        b1.kernel_path,
+        b1.rootfs_path,
+        jailer_bin=None,
+        jailer_uid_base=60000,
+        jailer_gid_base=60000,
+        uid_pool_size=100,
+        parent_cgroup="swarmlab-fc-a",
+        lock_dir=shared_locks,
+        launcher=fake_launcher,
+    )
+    # Different ramdisk, SAME parent_cgroup -> must refuse.
+    p_same_cg = FirecrackerSnapshotPool(
+        rd2,
+        fc1,
+        b1.kernel_path,
+        b1.rootfs_path,
+        jailer_bin=None,
+        jailer_uid_base=61000,
+        jailer_gid_base=61000,
+        uid_pool_size=100,
+        parent_cgroup="swarmlab-fc-a",
+        lock_dir=shared_locks,
+        launcher=fake_launcher,
+    )
+    # Different ramdisk, DIFFERENT parent_cgroup, OVERLAPPING UID range [60050, 60150) -> must refuse.
+    p_overlap_uid = FirecrackerSnapshotPool(
+        rd2,
+        fc1,
+        b1.kernel_path,
+        b1.rootfs_path,
+        jailer_bin=None,
+        jailer_uid_base=60050,
+        jailer_gid_base=60050,
+        uid_pool_size=100,
+        parent_cgroup="swarmlab-fc-b",
+        lock_dir=shared_locks,
+        launcher=fake_launcher,
+    )
+    # Different ramdisk, DIFFERENT parent_cgroup, DISJOINT UID/GID range [60100, 60200) -> allowed.
+    p_disjoint = FirecrackerSnapshotPool(
+        rd3,
+        fc1,
+        b1.kernel_path,
+        b1.rootfs_path,
+        jailer_bin=None,
+        jailer_uid_base=60100,
+        jailer_gid_base=60100,
+        uid_pool_size=100,
+        parent_cgroup="swarmlab-fc-c",
+        lock_dir=shared_locks,
+        launcher=fake_launcher,
+    )
+    p1.acquire_namespace_lock()
+    try:
+        with pytest.raises(RuntimeError, match="parent cgroup is locked"):
+            p_same_cg.acquire_namespace_lock()
+        with pytest.raises(RuntimeError, match="overlaps"):
+            p_overlap_uid.acquire_namespace_lock()
+        p_disjoint.acquire_namespace_lock()
+        p_disjoint.close()
+    finally:
+        p1.close()
+
+    # After p1 releases, p_same_cg can acquire cleanly.
+    p_same_cg.acquire_namespace_lock()
+    p_same_cg.close()
+
+
+def test_pool_lock_not_held_during_slow_snapshot_or_artifact_pin(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    p = pool(root, monkeypatch)
+    try:
+        # 1. Slow snapshot creation must NOT block cached() or teardown of another session.
+        vm_other = p.create(use_snapshot=False)
+        snap_entered = threading.Event()
+        snap_release = threading.Event()
+        orig_snapshot = p._snapshot
+
+        def slow_snapshot(vm: FirecrackerInteractiveSession, key: str, artifact_digest: str) -> str:
+            snap_entered.set()
+            snap_release.wait(timeout=10)
+            return orig_snapshot(vm, key, artifact_digest)
+
+        monkeypatch.setattr(p, "_snapshot", slow_snapshot)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+            fut = ex.submit(p.create, use_snapshot=True)
+            assert snap_entered.wait(timeout=10)
+            t0 = time.monotonic()
+            _ = p.cached()
+            vm_other.close()
+            assert time.monotonic() - t0 < 1.0
+            snap_release.set()
+            vm_snap = fut.result(timeout=15)
+        vm_snap.close()
+        assert len(p.cached()) == 1
+
+        # 2. Slow artifact copy/pin must NOT block cached() either.
+        p.kernel.write_bytes(b"SLOW-COPY-GEN")
+        p.kernel.chmod(0o644)
+        copy_entered = threading.Event()
+        copy_release = threading.Event()
+        orig_copy = firecracker._copy_fd_and_hash
+
+        def slow_copy(src_fd: int, dst: Path, *, mode: int) -> str:
+            copy_entered.set()
+            copy_release.wait(timeout=10)
+            return orig_copy(src_fd, dst, mode=mode)
+
+        monkeypatch.setattr(firecracker, "_copy_fd_and_hash", slow_copy)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+            fut2 = ex.submit(p.create, use_snapshot=False)
+            assert copy_entered.wait(timeout=10)
+            t1 = time.monotonic()
+            _ = p.cached()
+            assert time.monotonic() - t1 < 1.0
+            copy_release.set()
+            vm_new = fut2.result(timeout=15)
+        vm_new.close()
+    finally:
+        p.close()
+
+
+def test_sweep_orphans_rejects_traversal_jail_dir_and_permissive_records_dir(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b = backend(root)
+    fc = executable(root / "firecracker", "#!/bin/sh\nexit 0\n")
+    fake_jailer = executable(root / "jailer", "#!/bin/sh\nexit 0\n")
+    p = FirecrackerSnapshotPool(
+        root,
+        fc,
+        b.kernel_path,
+        b.rootfs_path,
+        jailer_bin=fake_jailer,
+        cgroup_root=root / "cgroup",
+        lock_dir=root / ".locks",
+    )
+    try:
+        # Permissive records directory (0o755) must be rejected by sweep_orphans.
+        p.records.mkdir(mode=0o755, parents=True)
+        p.records.chmod(0o755)
+        with pytest.raises(RuntimeError, match="records directory permissions"):
+            p.sweep_orphans()
+
+        # Tighten records directory to 0o700, then test traversal and symlink jail_dir records.
+        p.records.chmod(0o700)
+        victim = root / "run" / "victim"
+        victim.mkdir(parents=True)
+        (victim / "keep.txt").write_text("safe")
+        (root / "run" / fc.name).mkdir(parents=True, exist_ok=True)
+        traversal_jail = f"{root / 'run' / fc.name}/../victim"
+        (p.records / "vm-trav1.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "owner_id": "dead-owner",
+                    "owner_pid": 99999999,
+                    "owner_starttime": 1,
+                    "vm_id": "vm-trav1",
+                    "namespace_root": str(p.ramdisk),
+                    "jail_dir": traversal_jail,
+                    "run_dir": traversal_jail + "/root",
+                    "cgroup_path": str(root / "cgroup" / p.parent_cgroup / "vm-trav1"),
+                    "jailer_uid": 60030,
+                    "jailer_gid": 60030,
+                    "vmm_pid": None,
+                    "vmm_starttime": None,
+                }
+            ),
+            encoding="utf-8",
+        )
+        sym_target = root / "sym-target"
+        sym_target.mkdir()
+        (sym_target / "keep.txt").write_text("safe")
+        sym_jail = root / "run" / fc.name / "vm-sym1"
+        sym_jail.symlink_to(sym_target)
+        (p.records / "vm-sym1.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "owner_id": "dead-owner",
+                    "owner_pid": 99999999,
+                    "owner_starttime": 1,
+                    "vm_id": "vm-sym1",
+                    "namespace_root": str(p.ramdisk),
+                    "jail_dir": str(sym_jail),
+                    "run_dir": str(sym_jail / "root"),
+                    "cgroup_path": str(root / "cgroup" / p.parent_cgroup / "vm-sym1"),
+                    "jailer_uid": 60031,
+                    "jailer_gid": 60031,
+                    "vmm_pid": None,
+                    "vmm_starttime": None,
+                }
+            ),
+            encoding="utf-8",
+        )
+        p.sweep_orphans()
+        assert (victim / "keep.txt").read_text() == "safe"
+        assert (sym_target / "keep.txt").read_text() == "safe"
+    finally:
+        p.close()
+
+
+def test_reaper_reclaims_quarantined_uids(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cg_root = root / "cgroup"
+    p = pool(root, monkeypatch, cgroup_root=cg_root)
+    cg_dir = cg_root / p.parent_cgroup / "vm-reapq1"
+    cg_dir.mkdir(parents=True)
+    (cg_dir / "cgroup.procs").write_text("99999\n")
+    (cg_dir / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+    p._release_uid(60040, clean=False, cgroup_dir=cg_dir)
+    assert 60040 in p.quarantined_uids
+
+    d = ClusterWorkerDaemon(port=0, token=TEST_TOKEN, pool=p, idle_seconds=0.05)
+    d.start()
+    try:
+        assert 60040 in p.quarantined_uids
+        real_rmdir = os.rmdir
+
+        def cgroupfs_rmdir(path: str | os.PathLike[str]) -> None:
+            target = Path(path)
+            if target == cg_dir:
+                for child in list(target.iterdir()):
+                    child.unlink()
+            real_rmdir(target)
+
+        monkeypatch.setattr(firecracker.os, "rmdir", cgroupfs_rmdir)
+        (cg_dir / "cgroup.procs").write_text("")
+        (cg_dir / "cgroup.events").write_text("populated 0\nfrozen 0\n")
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and 60040 in p.quarantined_uids:
+            time.sleep(0.02)
+        assert 60040 not in p.quarantined_uids
     finally:
         d.close()

@@ -16,6 +16,7 @@ import ipaddress
 import json
 import os
 import re
+import resource
 import shlex
 import shutil
 import signal
@@ -27,7 +28,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -44,6 +45,7 @@ from swarmlab.sandbox.firecracker import (
     FirecrackerSnapshotPool,
     GuestTimeoutError,
     GuestTransportError,
+    is_memory_backed_fs,
 )
 from swarmlab.sandbox.patch_guard import inspect_unified_diff
 from swarmlab.sandbox.protocol import ExecutionRequest
@@ -158,33 +160,82 @@ def _read_meminfo_mib() -> tuple[int, int]:
     return total_mib, avail_mib
 
 
-def _read_cgroup_mem_mib() -> tuple[int | None, int]:
-    """Return (memory_max_mib, memory_current_mib) for the current cgroup v2, or (None, 0)."""
+def _read_cgroup_dir_mem_mib(cg_dir: Path) -> tuple[int, int] | None:
+    """Return (limit_mib, headroom_mib) if cg_dir has a finite memory.max, else None."""
+    if cg_dir.is_symlink() or not cg_dir.is_dir():
+        return None
+    max_file = cg_dir / "memory.max"
+    if max_file.is_symlink():
+        return None
     try:
-        cg_text = Path("/proc/self/cgroup").read_text(encoding="utf-8")
+        raw_max = max_file.read_text(encoding="utf-8").strip()
     except OSError:
-        return None, 0
-    cg_rel: str | None = None
+        return None
+    if raw_max == "max" or not raw_max.isdigit():
+        return None
+    max_bytes = int(raw_max)
+    limit_mib = max_bytes >> 20
+    cur_file = cg_dir / "memory.current"
+    if cur_file.is_symlink():
+        return limit_mib, 0
+    try:
+        raw_cur = cur_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return limit_mib, 0
+    if not raw_cur.isdigit():
+        return limit_mib, 0
+    cur_bytes = int(raw_cur)
+    headroom_mib = max(0, (max_bytes - cur_bytes) >> 20)
+    return limit_mib, headroom_mib
+
+
+def _read_cgroup_mem_mib(
+    *,
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+    parent_cgroup: str | None = None,
+    proc_cgroup_path: Path = Path("/proc/self/cgroup"),
+) -> tuple[int | None, int | None]:
+    """Walk all ancestor cgroups for daemon and VM parent; return (min_limit_mib, min_headroom_mib)."""
+    cg_root = cgroup_root.resolve() if cgroup_root.exists() else cgroup_root
+    start_dirs: list[Path] = []
+    try:
+        cg_text = proc_cgroup_path.read_text(encoding="utf-8")
+    except OSError:
+        cg_text = ""
     for line in cg_text.splitlines():
         if line.startswith("0::"):
             cg_rel = line[3:].strip().lstrip("/")
+            if cg_rel:
+                rel_path = Path(cg_rel)
+                if ".." not in rel_path.parts:
+                    start_dirs.append(cg_root / rel_path)
+            else:
+                start_dirs.append(cg_root)
             break
-    if cg_rel is None:
-        return None, 0
-    cg_dir = Path("/sys/fs/cgroup") / cg_rel if cg_rel else Path("/sys/fs/cgroup")
-    try:
-        raw_max = (cg_dir / "memory.max").read_text(encoding="utf-8").strip()
-    except OSError:
-        return None, 0
-    if raw_max == "max" or not raw_max.isdigit():
-        return None, 0
-    limit_mib = int(raw_max) >> 20
-    current_mib = 0
-    with contextlib.suppress(OSError, ValueError):
-        raw_cur = (cg_dir / "memory.current").read_text(encoding="utf-8").strip()
-        if raw_cur.isdigit():
-            current_mib = int(raw_cur) >> 20
-    return limit_mib, current_mib
+    if parent_cgroup and "/" not in parent_cgroup and parent_cgroup not in (".", ".."):
+        start_dirs.append(cg_root / parent_cgroup)
+
+    visited: set[Path] = set()
+    min_limit: int | None = None
+    min_headroom: int | None = None
+    for start_dir in start_dirs:
+        cur = start_dir
+        while cur == cg_root or cur.is_relative_to(cg_root):
+            if cur not in visited:
+                visited.add(cur)
+                pair = _read_cgroup_dir_mem_mib(cur)
+                if pair is not None:
+                    lim, head = pair
+                    min_limit = lim if min_limit is None else min(min_limit, lim)
+                    min_headroom = head if min_headroom is None else min(min_headroom, head)
+            if cur == cg_root or cur == cur.parent:
+                break
+            cur = cur.parent
+    return min_limit, min_headroom
+
+
+def _is_memory_backed_fs(path: Path) -> bool:
+    return is_memory_backed_fs(path)
 
 
 def _statvfs_mib(path: Path) -> tuple[int, int]:
@@ -192,38 +243,6 @@ def _statvfs_mib(path: Path) -> tuple[int, int]:
     total_mib = (st.f_blocks * st.f_frsize) >> 20
     free_mib = (st.f_bavail * st.f_frsize) >> 20
     return total_mib, free_mib
-
-
-def _is_memory_backed_fs(path: Path) -> bool:
-    """Return True if path resides on a tmpfs or ramfs mount."""
-    try:
-        resolved = path.resolve()
-        mountinfo = Path("/proc/self/mountinfo").read_text(encoding="utf-8")
-    except OSError:
-        return False
-    best_len = -1
-    best_fstype = ""
-    for line in mountinfo.splitlines():
-        head, sep, tail = line.partition(" - ")
-        if not sep:
-            continue
-        head_fields = head.split()
-        tail_fields = tail.split()
-        if len(head_fields) < 5 or not tail_fields:
-            continue
-        mountpoint = (
-            head_fields[4]
-            .replace("\\040", " ")
-            .replace("\\011", "\t")
-            .replace("\\012", "\n")
-            .replace("\\134", "\\")
-        )
-        fstype = tail_fields[0]
-        mp_path = Path(mountpoint)
-        if (resolved == mp_path or resolved.is_relative_to(mp_path)) and len(mountpoint) > best_len:
-            best_len = len(mountpoint)
-            best_fstype = fstype
-    return best_fstype in ("tmpfs", "ramfs")
 
 
 def _dir_size_bytes(path: Path) -> int:
@@ -249,29 +268,30 @@ def _copy_git_dir_from_fd(
     *,
     allowed_uids: set[int],
     max_bytes: int,
+    max_files: int = 65536,
 ) -> int:
     """Copy a validated git directory strictly via dir_fd + O_NOFOLLOW without path reopens."""
     total_bytes = 0
+    total_files = 0
 
-    def walk_copy(cur_fd: int, target_dir: Path, *, is_top: bool) -> None:
-        nonlocal total_bytes
+    def walk_copy(cur_fd: int, target_dir: Path, *, rel_parts: tuple[str, ...]) -> None:
+        nonlocal total_bytes, total_files
         target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        dup_fd = os.dup(cur_fd)
         try:
-            scandir_it = os.scandir(dup_fd)
-        except OSError as exc:
-            os.close(dup_fd)
-            raise MirrorError("failed to read pinned mirror directory") from exc
-        try:
-            with scandir_it as entries:
+            with os.scandir(cur_fd) as entries:
                 names = [entry.name for entry in entries]
         except OSError as exc:
             raise MirrorError("failed to read pinned mirror directory") from exc
         for name in names:
             if name in (".", ".."):
                 continue
-            if is_top and name == "hooks":
+            if not rel_parts and name == "hooks":
                 continue
+            if rel_parts == ("objects", "info") and name in ("alternates", "http-alternates"):
+                raise ValueError("mirror alternates are not permitted")
+            total_files += 1
+            if total_files > max_files:
+                raise MirrorError("mirror exceeds staging file count budget")
             # Probe whether child is directory or regular file strictly via dir_fd + O_NOFOLLOW.
             try:
                 child_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=cur_fd)
@@ -284,10 +304,9 @@ def _copy_git_dir_from_fd(
                 if (st.st_mode & 0o022) != 0:
                     raise ValueError("mirror descendant permissions too permissive")
                 if stat.S_ISDIR(st.st_mode):
-                    walk_copy(child_fd, target_dir / name, is_top=False)
+                    walk_copy(child_fd, target_dir / name, rel_parts=(*rel_parts, name))
                 elif stat.S_ISREG(st.st_mode):
-                    total_bytes += st.st_size
-                    if total_bytes > max_bytes:
+                    if total_bytes + st.st_size > max_bytes:
                         raise MirrorError("mirror exceeds staging disk budget")
                     dst_file = target_dir / name
                     dst_fd = os.open(
@@ -298,6 +317,9 @@ def _copy_git_dir_from_fd(
                             chunk = os.read(child_fd, _COPY_CHUNK_BYTES)
                             if not chunk:
                                 break
+                            total_bytes += len(chunk)
+                            if total_bytes > max_bytes:
+                                raise MirrorError("mirror exceeds staging disk budget")
                             view = memoryview(chunk)
                             written = 0
                             while written < len(view):
@@ -306,8 +328,12 @@ def _copy_git_dir_from_fd(
                                     raise OSError("short write staging mirror")
                                 written += n
                         os.fchmod(dst_fd, 0o400)
-                    finally:
+                    except BaseException:
                         os.close(dst_fd)
+                        with contextlib.suppress(OSError):
+                            dst_file.unlink()
+                        raise
+                    os.close(dst_fd)
                 else:
                     raise ValueError("mirror contains non-regular file")
             finally:
@@ -329,11 +355,11 @@ def _copy_git_dir_from_fd(
                 raise ValueError("mirror .git owner not permitted")
             if (st.st_mode & 0o022) != 0:
                 raise ValueError("mirror .git permissions too permissive")
-            walk_copy(git_sub_fd, dst_dir, is_top=True)
+            walk_copy(git_sub_fd, dst_dir, rel_parts=())
         finally:
             os.close(git_sub_fd)
     else:
-        walk_copy(src_dir_fd, dst_dir, is_top=True)
+        walk_copy(src_dir_fd, dst_dir, rel_parts=())
     return total_bytes
 
 
@@ -358,6 +384,8 @@ class ClusterWorkerDaemon:
         mem_overhead_mib: int = 256,
         max_mem_budget_mib: int | None = None,
         max_staging_mib: int = 256,
+        max_staging_files: int = 65536,
+        enforce_staging_mount: bool | None = None,
         sweep_on_start: bool = True,
     ) -> None:
         ip = ipaddress.IPv4Address(host)
@@ -375,6 +403,7 @@ class ClusterWorkerDaemon:
             or min_ramdisk_free_mib < 0
             or mem_overhead_mib < 0
             or max_staging_mib < 1
+            or max_staging_files < 1
             or (max_mem_budget_mib is not None and max_mem_budget_mib < 1)
         ):
             raise ValueError("invalid resource headroom limits")
@@ -390,7 +419,16 @@ class ClusterWorkerDaemon:
             ):
                 raise ValueError("repo allowlist requires credential-free HTTPS URLs")
         self.pool = pool or FirecrackerSnapshotPool()
-        self.backend = backend or FirecrackerBackend()
+        if backend is None:
+            self.backend = FirecrackerBackend(
+                kernel_path=self.pool.kernel,
+                rootfs_path=self.pool.rootfs,
+                artifact_cache=self.pool.artifact_cache,
+            )
+        elif not backend.uses_custom_artifact_cache:
+            self.backend = replace(backend, artifact_cache=self.pool.artifact_cache)
+        else:
+            self.backend = backend
         self.repo_root = repo_root.resolve()
         self.urls = frozenset(allowed_repo_urls)
         self.patch_paths = patch_paths
@@ -403,6 +441,8 @@ class ClusterWorkerDaemon:
         self.mem_overhead_mib = mem_overhead_mib
         self.max_mem_budget_mib = max_mem_budget_mib
         self.max_staging_mib = max_staging_mib
+        self.max_staging_files = max_staging_files
+        self.enforce_staging_mount = enforce_staging_mount
         self.sweep_on_start = sweep_on_start
         self.capacity = threading.BoundedSemaphore(max_sessions)
         self.lock = threading.Lock()
@@ -454,14 +494,18 @@ class ClusterWorkerDaemon:
         *,
         include_snapshot_cache: bool,
         has_repo: bool = False,
+        artifact_stage_mib: int = 0,
     ) -> tuple[int, int]:
         req_mem = mem_mib + self.mem_overhead_mib
         snapshot_disk = (mem_mib + work_mib) if include_snapshot_cache else 0
         staging_disk = (2 * self.max_staging_mib) if has_repo else 0
-        req_disk = work_mib + snapshot_disk + staging_disk
+        req_disk = work_mib + snapshot_disk + staging_disk + max(0, artifact_stage_mib)
         with self.lock:
             mem_total, mem_avail = _read_meminfo_mib()
-            cg_limit, cg_current = _read_cgroup_mem_mib()
+            cg_limit, cg_headroom = _read_cgroup_mem_mib(
+                cgroup_root=self.pool.cgroup_root,
+                parent_cgroup=self.pool.parent_cgroup,
+            )
             ramdisk_total, ramdisk_free = _statvfs_mib(self.pool.ramdisk)
             is_tmpfs = _is_memory_backed_fs(self.pool.ramdisk)
 
@@ -469,7 +513,8 @@ class ClusterWorkerDaemon:
             effective_mem_avail = mem_avail
             if cg_limit is not None:
                 mem_ceiling = min(mem_ceiling, cg_limit)
-                effective_mem_avail = min(effective_mem_avail, max(0, cg_limit - cg_current))
+            if cg_headroom is not None:
+                effective_mem_avail = min(effective_mem_avail, cg_headroom)
 
             active_mem = sum(s.mem_mib + self.mem_overhead_mib for s in self.sessions.values())
             active_mem_growth = sum(
@@ -481,12 +526,19 @@ class ClusterWorkerDaemon:
                 max(0, s.work_mib - s.vm.work_disk_allocated_mib()) for s in self.sessions.values()
             )
             snap_usage = self.pool.snapshot_disk_usage_mib()
+            extra_art_mem = 0
+            if (
+                self.backend.artifact_cache is not None
+                and self.backend.artifact_cache is not self.pool.artifact_cache
+                and _is_memory_backed_fs(self.backend.artifact_cache.artifacts_dir)
+            ):
+                extra_art_mem = self.backend.artifact_cache.disk_usage_mib()
 
             tmpfs_total_mem = (
                 (active_work + snap_usage + self._reserved_ramdisk_mib + req_disk)
                 if is_tmpfs
                 else 0
-            )
+            ) + extra_art_mem
             tmpfs_growth_mem = (
                 (active_work_growth + self._reserved_ramdisk_mib + req_disk) if is_tmpfs else 0
             )
@@ -601,7 +653,87 @@ class ClusterWorkerDaemon:
             os.close(cur_fd)
             raise
 
+    def _check_fetch_head_tree_budget(
+        self,
+        dest: Path,
+        *,
+        trusted_mirror: list[str],
+        env: dict[str, str],
+        remaining_bytes: int,
+    ) -> None:
+        """Sum FETCH_HEAD tree blob sizes and entry count before checkout writes any files."""
+        argv = [
+            "git",
+            *trusted_mirror,
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-C",
+            str(dest),
+            "ls-tree",
+            "-r",
+            "-l",
+            "-z",
+            "FETCH_HEAD",
+        ]
+        proc = subprocess.Popen(
+            argv,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        total_blobs = 0
+        entry_count = 0
+        buf = bytearray()
+        try:
+            assert proc.stdout is not None
+            with proc.stdout:
+                while True:
+                    chunk = proc.stdout.read(_COPY_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    while True:
+                        nul = buf.find(0)
+                        if nul < 0:
+                            if len(buf) > 1 << 20:
+                                raise MirrorError("repository tree listing entry too large")
+                            break
+                        rec = bytes(buf[:nul])
+                        del buf[: nul + 1]
+                        if not rec:
+                            continue
+                        entry_count += 1
+                        if entry_count > self.max_staging_files:
+                            raise MirrorError("checkout exceeds staging file count budget")
+                        meta, sep, _path = rec.partition(b"\t")
+                        if not sep:
+                            raise MirrorError("malformed git ls-tree record")
+                        parts = meta.decode("ascii", errors="strict").split()
+                        if len(parts) != 4:
+                            raise MirrorError("malformed git ls-tree metadata")
+                        obj_type = parts[1]
+                        size_str = parts[3]
+                        if obj_type == "blob":
+                            if not size_str.isdigit():
+                                raise MirrorError("malformed git blob size")
+                            total_blobs += int(size_str)
+                            if total_blobs > remaining_bytes:
+                                raise MirrorError("checkout exceeds staging disk budget")
+            if buf:
+                raise MirrorError("truncated git ls-tree output")
+            rc = proc.wait(timeout=30)
+            if rc != 0:
+                raise MirrorError("mirror git ls-tree failed")
+        except BaseException:
+            if proc.poll() is None:
+                proc.kill()
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    proc.wait(timeout=5)
+            raise
+
     def _checkout(self, req: _Repo, dest: Path) -> tuple[str | None, str | None]:
+        max_bytes = self.max_staging_mib * 1024 * 1024
         trusted_mirror: list[str] = []
         staged_mirror: Path | None = None
         checkout_identity: str | None = None
@@ -614,7 +746,8 @@ class ClusterWorkerDaemon:
                     mirror_fd,
                     staged_mirror,
                     allowed_uids=_trusted_uids(),
-                    max_bytes=self.max_staging_mib * 1024 * 1024,
+                    max_bytes=max_bytes,
+                    max_files=self.max_staging_files,
                 )
             except BaseException:
                 shutil.rmtree(staged_mirror, ignore_errors=True)
@@ -642,7 +775,16 @@ class ClusterWorkerDaemon:
             "GIT_TERMINAL_PROMPT": "0",
         }
 
-        def git(*args: str) -> str:
+        def make_fsize_limiter(limit_bytes: int) -> Callable[[], None]:
+            capped = max(1, limit_bytes)
+
+            def _apply() -> None:
+                resource.setrlimit(resource.RLIMIT_FSIZE, (capped, capped))
+
+            return _apply
+
+        def git(*args: str, fsize_limit: int | None = None) -> str:
+            preexec = make_fsize_limiter(fsize_limit) if fsize_limit is not None else None
             try:
                 result = subprocess.run(
                     [
@@ -652,6 +794,12 @@ class ClusterWorkerDaemon:
                         "core.hooksPath=/dev/null",
                         "-c",
                         "http.followRedirects=false",
+                        "-c",
+                        "fetch.unpackLimit=1",
+                        "-c",
+                        "transfer.unpackLimit=1",
+                        "-c",
+                        "gc.auto=0",
                         "-C",
                         str(dest),
                         *args,
@@ -662,6 +810,7 @@ class ClusterWorkerDaemon:
                     stderr=subprocess.DEVNULL,
                     timeout=120,
                     check=True,
+                    preexec_fn=preexec,
                 )
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
                 raise MirrorError("mirror git operation failed") from exc
@@ -678,14 +827,25 @@ class ClusterWorkerDaemon:
                 "--",
                 fetch_source,
                 req.base_sha or "HEAD",
+                fsize_limit=max_bytes,
             )
             sha = git("rev-parse", "FETCH_HEAD^{commit}")
             if req.base_sha and sha != req.base_sha:
                 raise MirrorError("mirror returned the wrong commit")
-            git("checkout", "-q", "--detach", sha)
+            fetched_bytes = _dir_size_bytes(dest)
+            if fetched_bytes > max_bytes:
+                raise MirrorError("fetched repository exceeds staging disk budget")
+            remaining_bytes = max_bytes - fetched_bytes
+            self._check_fetch_head_tree_budget(
+                dest,
+                trusted_mirror=trusted_mirror,
+                env=env,
+                remaining_bytes=remaining_bytes,
+            )
+            git("checkout", "-q", "--detach", sha, fsize_limit=max(1, remaining_bytes))
             # FETCH_HEAD embeds host paths. The guest needs only the detached commit.
             (dest / ".git" / "FETCH_HEAD").unlink()
-            if _dir_size_bytes(dest) > self.max_staging_mib * 1024 * 1024:
+            if _dir_size_bytes(dest) > max_bytes:
                 raise MirrorError("checkout exceeds staging disk budget")
             return sha, checkout_identity
         finally:
@@ -695,9 +855,64 @@ class ClusterWorkerDaemon:
     @contextlib.contextmanager
     def _workspace(self, req: _Repo) -> Generator[tuple[Path, str | None, str | None]]:
         with tempfile.TemporaryDirectory(dir=self.pool.ramdisk, prefix="checkout-") as tmp:
-            dest = Path(tmp) / "repo"
-            sha, source = self._checkout(req, dest)
-            yield dest, sha, source
+            tmp_path = Path(tmp)
+            mounted = False
+            want_mount = self.enforce_staging_mount is True or (
+                self.enforce_staging_mount is None
+                and os.geteuid() == 0
+                and bool(req.repo_path or req.repo_url)
+            )
+            if want_mount:
+                budget_mib = (
+                    (2 * self.max_staging_mib)
+                    if req.repo_path is not None
+                    else self.max_staging_mib
+                )
+                mount_bin = shutil.which("mount") or "/usr/bin/mount"
+                res = subprocess.run(
+                    [
+                        mount_bin,
+                        "-t",
+                        "tmpfs",
+                        "-o",
+                        f"size={budget_mib}m,nr_inodes={self.max_staging_files + 1024},mode=0700,nodev,nosuid,noexec",
+                        "tmpfs",
+                        str(tmp_path),
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    mounted = True
+                elif self.enforce_staging_mount is True:
+                    raise MirrorError("failed to mount bounded staging filesystem")
+            try:
+                dest = tmp_path / "repo"
+                sha, source = self._checkout(req, dest)
+                yield dest, sha, source
+            finally:
+                if mounted:
+                    umount_bin = shutil.which("umount") or "/usr/bin/umount"
+                    um = subprocess.run(
+                        [umount_bin, str(tmp_path)],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=10,
+                        check=False,
+                    )
+                    if um.returncode != 0:
+                        subprocess.run(
+                            [umount_bin, "-l", str(tmp_path)],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=10,
+                            check=False,
+                        )
 
     def _create(self, req: _Create) -> dict[str, object]:
         self._acquire()
@@ -710,6 +925,7 @@ class ClusterWorkerDaemon:
                 req.work_mib,
                 include_snapshot_cache=req.use_snapshot,
                 has_repo=bool(req.repo_path or req.repo_url),
+                artifact_stage_mib=self.pool.pending_artifact_stage_mib(),
             )
             with self._workspace(req) as (dest, sha, source):
                 vm = self.pool.create(
@@ -760,6 +976,7 @@ class ClusterWorkerDaemon:
                 512,
                 include_snapshot_cache=False,
                 has_repo=bool(req.repo_path or req.repo_url),
+                artifact_stage_mib=self.backend.pending_artifact_stage_mib(),
             )
             with self._workspace(req) as (dest, sha, _):
                 script = req.verify_cmd
@@ -820,6 +1037,7 @@ class ClusterWorkerDaemon:
                 ids = list(self.sessions)
             for sid in ids:
                 self._delete(sid, expired=True)
+            self.pool.reclaim_quarantined_uids()
 
     def _health(self) -> dict[str, object]:
         _, ram_free_mib = _read_meminfo_mib()
@@ -988,7 +1206,11 @@ def main(argv: list[str] | None = None) -> int:
         token=token,
         allow_insecure_wildcard=args.allow_insecure_wildcard,
         pool=pool,
-        backend=FirecrackerBackend(kernel_path=pool.kernel, rootfs_path=pool.rootfs),
+        backend=FirecrackerBackend(
+            kernel_path=pool.kernel,
+            rootfs_path=pool.rootfs,
+            artifact_cache=pool.artifact_cache,
+        ),
         repo_root=args.repo_root,
         allowed_repo_urls=tuple(args.allow_repo_url),
         max_sessions=args.max_sessions,
