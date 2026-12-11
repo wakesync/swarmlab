@@ -84,9 +84,24 @@ class OutputStats:
         return self.output_bytes
 
 
-def truncate_tool_output(text: str, limit: int = 2000) -> tuple[str, OutputStats]:
+_PROMPT_LABEL = re.compile(
+    r"(?i)(?:^|(?<=[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]))[ \t]*"
+    r"(?:(?:task|progress|observation|system|assistant|user)[ \t]*:|remaining[ \t]+tokens=)"
+)
+_PROMPT_DELIMITER = re.compile(r"<\|(?:im_start|im_end|system|user|assistant|endoftext)\|>")
+_OUTPUT_LIMIT = 2000
+
+
+def neutralize_prompt_labels(text: str) -> str:
+    """Escape freehand section markers only at the untrusted prompt boundary."""
+    return _PROMPT_DELIMITER.sub(
+        "[REDACTED:prompt_delimiter]", _PROMPT_LABEL.sub("[REDACTED:prompt_label]", text)
+    )
+
+
+def truncate_tool_output(text: str, limit: int = _OUTPUT_LIMIT) -> tuple[str, OutputStats]:
     """Bound the whole visible output, including marker, without a tokenizer dependency."""
-    _integer(limit, 1, 2000)
+    _integer(limit, 1, _OUTPUT_LIMIT)
     if type(text) is not str:
         raise ValueError("expected text output")
     data = text.encode()
@@ -142,7 +157,7 @@ class ProgressNotebook:
         text = _bounded_note(text, self._max)
         if any(unicodedata.category(c).startswith("C") for c in text if c not in "\n\t"):
             raise ValueError("invalid notebook character")
-        clean, _ = scrub_text(text)
+        clean = neutralize_prompt_labels(scrub_text(text)[0])
         if len(clean.encode()) > self._max:
             raise ValueError("redacted notebook exceeds size limit")
         return clean
@@ -364,7 +379,15 @@ class FreehandLoopRunner:
             raw = raw.render_refs()
         if type(raw) is not str or len(raw) > 1024 * 1024:
             raise ValueError("expected bounded text observation")
-        return truncate_tool_output(scrub_text(raw)[0])
+        visible, stats = truncate_tool_output(scrub_text(raw)[0])
+        encoded = neutralize_prompt_labels(visible).encode()
+        # Clip only the end: another head/tail splice could expose a fresh label.
+        bounded = encoded[:_OUTPUT_LIMIT].decode(errors="ignore")
+        return bounded, OutputStats(
+            stats.input_bytes,
+            len(bounded.encode()),
+            stats.truncated or len(encoded) > _OUTPUT_LIMIT,
+        )
 
     def _share_check(self, shared: set[str]) -> BoardSharePolicy | None:
         if self._verifier is None or self._sink is None or self._meter.snapshot().exhausted:
@@ -385,7 +408,7 @@ class FreehandLoopRunner:
         _integer(max_turns, 1, 10000)
         if type(task) is not str or not task.strip() or len(task.encode()) > 8192:
             raise ValueError("invalid task")
-        task = scrub_text(task)[0]
+        task = neutralize_prompt_labels(scrub_text(task)[0])
         records: list[FreehandTurnRecord] = []
         shared: set[str] = set()
         observation = ""

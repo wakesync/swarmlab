@@ -147,6 +147,7 @@ _MAX_CHUNK_LINE_BYTES = 8192
 _MAX_TRAILER_COUNT = 64
 _MAX_TRAILER_SECTION_BYTES = 16384
 # Independent of the decoded payload budget; shared by every chunk and trailer.
+# Intentionally cap framing overhead even for legitimate streams (~10k tiny chunks).
 _MAX_CHUNK_FRAMING_BYTES = 65536
 
 _STATUS_LINE_RE = re.compile(rb"^HTTP/1\.[01] ([1-5][0-9]{2})(?: ([\t\x20-\x7e\x80-\xff]*))?$")

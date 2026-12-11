@@ -135,7 +135,11 @@ def _exchange(req: Request, timeout: float, limit: int, allow_local: bool) -> by
             # Never retry a TLS failure or replay a POST after connecting.
             conn: http.client.HTTPConnection
             if url.scheme == "https":
-                context = ssl.create_default_context()
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                context.load_default_certs()
+                context.check_hostname = True
+                context.verify_mode = ssl.CERT_REQUIRED
+                context.minimum_version = ssl.TLSVersion.TLSv1_2
                 cast(_KeylogControl, context).keylog_filename = None
                 conn = http.client.HTTPSConnection(host, port, timeout=remaining, context=context)
                 conn.sock = context.wrap_socket(sock, server_hostname=host)

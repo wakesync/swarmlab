@@ -63,7 +63,11 @@ from swarmlab.harness.model_adapter import (
     _SameOriginRedirectHandler,
 )
 from swarmlab.harness.scrub import ScrubError
-from swarmlab.harness.trajectories import TrajectoryIntegrityError, validate_trajectory_id
+from swarmlab.harness.trajectories import (
+    TrajectoryIntegrityError,
+    prompt_sha256,
+    validate_trajectory_id,
+)
 
 # Synthetic home-path roots, assembled by concatenation so the repository hygiene
 # lint (scripts/arch_lint.py) never sees a literal local home path in source.
@@ -183,6 +187,8 @@ def test_scripted_adapter_fifo_and_exhaustion() -> None:
         updated_at=datetime.now(UTC),
     )
 
+    prompt = model_adapter_module.build_research_prompt(problem, "best=0.50", task)
+    assert prompt_sha256(prompt) == hashlib.sha256(prompt.encode()).hexdigest()
     assert adapter.propose(problem, "best=0.50", task) == p1
     assert adapter.propose(problem, "best=0.65") == p2
     assert adapter.remaining == 0
@@ -359,13 +365,9 @@ def test_external_command_adapter_stdin_stdout_and_timeout() -> None:
         "eyJ" + "header.payload.signature",
         "password=private",
         'SECRET = "private value"',
-        "Progress:",
-        "\r  Observation:",
-        "remaining tokens=",
-        "<|im_start|>",
     ],
 )
-def test_scrub_credentials_and_prompt_boundaries(text: str) -> None:
+def test_scrub_credentials(text: str) -> None:
     scrubbed, count = scrub_text("ordinary text\n" + text)
     assert count == 1
     assert scrubbed.strip().endswith("]") and text.strip() not in scrubbed
@@ -787,6 +789,13 @@ def _mk_pref_record(
     return build_trajectory(
         attempt, receipt, (), "prompt", marginal_delta=0.0, recorded_at=attempt.created_at
     )
+
+
+def test_export_preserves_prompt_like_diff_context() -> None:
+    diff = "@@ -1,3 +1,4 @@\n user: str\n system: dict\n task: build\n+extra: true\n"
+    record = _mk_pref_record("a", verdict=Verdict.FAIL, metric_value=None)
+    assert scrub_text(diff) == (diff, 0)
+    assert scrub_trajectory(record.model_copy(update={"patch_diff": diff})).patch_diff == diff
 
 
 def _pair_set(path: Path) -> set[tuple[str, str]]:

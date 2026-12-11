@@ -60,7 +60,12 @@ def _load_run_arena_module() -> _RunArenaModule:
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
-    spec.loader.exec_module(mod)
+    previous = sys.dont_write_bytecode
+    try:
+        sys.dont_write_bytecode = True
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = previous
     return cast(_RunArenaModule, mod)
 
 

@@ -59,18 +59,6 @@ _SCRUB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         "[REDACTED:credential]",
     ),
-    # These prefixes introduce trusted sections in freehand prompts. Neutralize
-    # them in untrusted text, not in the assembled prompt.
-    (
-        re.compile(
-            r"(?im)(?:^|(?<=\r))[ \t]*(?:(?:task|progress|observation|system|assistant|user)[ \t]*:|remaining[ \t]+tokens=)"
-        ),
-        "[REDACTED:prompt_label]",
-    ),
-    (
-        re.compile(r"<\|(?:im_start|im_end|system|user|assistant|endoftext)\|>"),
-        "[REDACTED:prompt_delimiter]",
-    ),
     # Google API keys.
     (
         re.compile(r"(?<![A-Za-z0-9_])AIza[0-9A-Za-z_-]{16,}"),

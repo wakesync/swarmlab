@@ -299,13 +299,14 @@ def load_and_verify_risk1_audit(
             f"Risk 1 vacuous_pass_rate ({attestation.vacuous_pass_rate:.4f}) exceeds "
             f"max_vacuous_rate ({attestation.max_vacuous_rate:.4f})"
         )
-    if attestation.audited_passes > 0:
-        computed_rate = attestation.vacuous_passes / attestation.audited_passes
-        if not math.isclose(computed_rate, attestation.vacuous_pass_rate, abs_tol=1e-4):
-            raise RlvrPilotError(
-                f"Risk 1 vacuous_pass_rate ({attestation.vacuous_pass_rate}) disagrees with "
-                f"vacuous_passes/audited_passes ({computed_rate:.6f})"
-            )
+    if not attestation.audited_passes:
+        raise RlvrPilotError("zero audited passes; use --allow-unaudited-input without an audit")
+    computed_rate = attestation.vacuous_passes / attestation.audited_passes
+    if not math.isclose(computed_rate, attestation.vacuous_pass_rate, abs_tol=1e-4):
+        raise RlvrPilotError(
+            f"Risk 1 vacuous_pass_rate ({attestation.vacuous_pass_rate}) disagrees with "
+            f"vacuous_passes/audited_passes ({computed_rate:.6f})"
+        )
     return attestation, audit_sha
 
 
@@ -679,10 +680,12 @@ def prepare_grpo_pilot_dataset(
     )
 
     if risk1_audit_path is not None:
-        _, audit_sha = load_and_verify_risk1_audit(
+        attestation, audit_sha = load_and_verify_risk1_audit(
             risk1_audit_path,
             expected_source_sha256=source_sha,
         )
+        if attestation.audited_passes != sum(r.verdict is Verdict.PASS for r in records):
+            raise RlvrPilotError("Risk 1 audited_passes does not match input PASS count")
         audit_status: Risk1InputProvenance = "audited"
         recorded_audit_sha: str | None = audit_sha
         recorded_override = False

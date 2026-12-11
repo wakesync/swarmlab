@@ -937,6 +937,9 @@ def _record_step(
             (r for r in existing_receipts if r.receipt_id == receipt.receipt_id), receipt
         )
 
+    if attempt.parent_attempt_id is not None:
+        validate_lineage([*existing_attempts, attempt])
+
     promoted = False
     marginal_delta = 0.0
     if (

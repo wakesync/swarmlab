@@ -385,6 +385,19 @@ def test_step_record_fail_closed_bindings_and_witness_error(
         "prompt_text": "prompt",
     }
 
+    rc, _, err = _run_record(
+        {
+            "problem_id": problem.problem_id,
+            "propose_output": {**base_propose, "parent_attempt_id": "f" * 64},
+            "guard_output": {"allowed": False},
+        },
+        "missing_parent",
+    )
+    assert rc == 1 and "missing parent" in err
+    assert not LedgerStore(ledger_dir).list_attempts(problem.problem_id)
+    assert main(["frontier", "--ledger", str(ledger_dir), "--problem-id", problem.problem_id]) == 0
+    capsys.readouterr()
+
     # B1a: forged witness attempt swaps patch_diff -> refused.
     swapped_attempt, swapped_receipt = _make_signed_witness_pair(
         problem, patch_diff=good_patch + "\n# tampered\n"

@@ -341,6 +341,7 @@ def test_emitted_host_header(
     )
     req = Request(f"{scheme}://localhost{suffix}/host")
     assert client._exchange(req, 2, 256, True) == expected.encode()
+    assert not (tmp_path / "tls.log").exists()
     assert names == (["localhost"] if scheme == "https" else [])
 
 
