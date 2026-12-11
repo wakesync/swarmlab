@@ -179,7 +179,7 @@ Additional repository scripts under `scripts/`:
 | `problems/` | Frozen problem specifications and locks (`flashprove/`, `dafny-repair-mini/`) |
 | `scripts/` | Gate runner, AST architecture linter, doc checker, spec-lock verifier, benchmark and export runners |
 | `.smithers/` | Durable Smithers gate-runner and research-loop workflow sidecars |
-| `shadow-stack.toml` | Shadow Stack deterministic gate, hygiene, vacuity, spec-drift, and anti-doom-loop configuration |
+| `shadow-stack.toml` | Optional local Shadow Stack gate, hygiene, vacuity, formal spec-drift (`.qnt`/`.dfy`), and anti-doom-loop config (`scripts/gate.py` remains authoritative for CI and sanitized execution; `locks` remains authoritative for JSON problem locks) |
 | `board/` | Git-native YAML task board (`board/tasks/`) and protocol ([board/README.md](board/README.md)) |
 | `docs/` | Architecture, security model, trajectory flywheel, agent guide, and mode-routed playbooks |
 | `tests/` | Unit, Hypothesis property, hostile-sandbox, anti-vacuity, cluster, CLI, and static-export test suites |
@@ -210,7 +210,7 @@ python3 -B scripts/gate.py arch     # AST layer boundaries + public hygiene scan
 python3 -B scripts/gate.py docs     # local Markdown link + index discoverability check
 ```
 
-Keep caches and run outputs out of `src/`, `tests/`, and `scripts/` (`.runs/`, `.build/`, `.venv/`). `just check` runs the full gate suite via [justfile](justfile). When `shadow-stack` is installed, `shadow-stack gate` runs the same gate set alongside `hygiene` and `vacuity` via [shadow-stack.toml](shadow-stack.toml).
+Keep caches and run outputs out of `src/`, `tests/`, and `scripts/` (`.runs/`, `.build/`, `.venv/`). `just check` runs the full gate suite via [justfile](justfile). When `shadow-stack` is installed, `shadow-stack gate` runs the same gate set alongside `hygiene` and `vacuity` via [shadow-stack.toml](shadow-stack.toml); `scripts/gate.py` remains authoritative for CI and sanitized-environment execution, and the `locks` gate (not `shadow-stack drift`, which tracks formal `.qnt`/`.dfy` specs) remains authoritative for JSON problem locks.
 
 ## Contributing
 

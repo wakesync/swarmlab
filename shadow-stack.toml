@@ -11,7 +11,7 @@ watched_paths = [
 ]
 forbidden_artifacts = ["__pycache__", ".pytest_cache", ".ruff_cache"]
 receipts_dir = ".runs/gates"
-cache_dir = ".flows"
+cache_dir = ".flows/shadow-stack"
 default_timeout_seconds = 600
 
 [hygiene]
@@ -76,18 +76,22 @@ inputs = [
   "shadow-stack.toml",
   "*.md",
 ]
+allow_cache = false
 timeout_seconds = 60
 
 [gates.vacuity]
 commands = [["shadow-stack", "vacuity"]]
 inputs = [
   "specs/**/*",
+  "packages/**/quint/**/*.qnt",
+  "packages/**/dafny/**/*.dfy",
   "shadow-stack.toml",
   "pyproject.toml",
   "justfile",
   ".github/workflows/*.yml",
   ".github/workflows/*.yaml",
 ]
+allow_cache = false
 timeout_seconds = 60
 
 [gates.lint]
@@ -95,14 +99,16 @@ commands = [
   ["uv", "run", "--locked", "ruff", "check", "src", "tests", "scripts"],
   ["uv", "run", "--locked", "ruff", "format", "--check", "src", "tests", "scripts"],
 ]
-inputs = ["src/**/*.py", "tests/**/*.py", "scripts/**/*.py", "pyproject.toml", "uv.lock"]
+inputs = ["src/**/*", "tests/**/*", "scripts/**/*", "pyproject.toml", "uv.lock"]
 depends_on = ["hygiene", "vacuity"]
+allow_cache = false
 timeout_seconds = 180
 
 [gates.types]
 commands = [["uv", "run", "--locked", "pyright"]]
-inputs = ["src/**/*.py", "tests/**/*.py", "scripts/**/*.py", "pyproject.toml", "uv.lock"]
+inputs = ["src/**/*", "tests/**/*", "scripts/**/*", "pyproject.toml", "uv.lock"]
 depends_on = ["hygiene", "vacuity"]
+allow_cache = false
 timeout_seconds = 300
 
 [gates.test]
@@ -114,12 +120,15 @@ inputs = [
   "problems/**/*",
   "board/**/*",
   "docs/**/*",
+  ".github/**/*",
   ".smithers/**/*",
+  ".gitignore",
   "pyproject.toml",
   "uv.lock",
   "*.md",
 ]
 depends_on = ["hygiene", "vacuity"]
+allow_cache = false
 timeout_seconds = 600
 
 [gates.arch]
@@ -132,26 +141,30 @@ inputs = [
   "board/**/*",
   ".github/**/*",
   "pyproject.toml",
+  "uv.lock",
   "*.md",
+  "*.markdown",
 ]
 depends_on = ["hygiene", "vacuity"]
+allow_cache = false
 timeout_seconds = 120
 
 [gates.docs]
 commands = [["uv", "run", "--locked", "python3", "-B", "scripts/docs_check.py"]]
 inputs = ["docs/**/*.md", "board/**/*.md", "*.md", "scripts/docs_check.py"]
 depends_on = ["hygiene", "vacuity"]
+allow_cache = false
 timeout_seconds = 120
 
 [gates.locks]
 commands = [["uv", "run", "--locked", "python3", "-B", "scripts/spec_lock.py"]]
 inputs = [
   "problems/**/*",
-  "src/swarmlab/adapters/**/*.py",
-  "src/swarmlab/contracts/**/*.py",
+  "src/**/*",
   "scripts/spec_lock.py",
   "pyproject.toml",
   "uv.lock",
 ]
 depends_on = ["hygiene", "vacuity"]
+allow_cache = false
 timeout_seconds = 120
