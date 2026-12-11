@@ -1046,6 +1046,8 @@ def _experiment_config_raw(config: CyberRangeExperimentConfig) -> dict[str, obje
 def parse_experiment_config(config: object) -> CyberRangeExperimentConfig:
     """Validate or revalidate a :class:`CyberRangeExperimentConfig` with sanitized errors.
 
+    Mapping support is a parsing convenience for trusted decoded data, not a
+    runner entry point. Both experiment runners require an exact config model.
     Never raises raw :class:`pydantic.ValidationError` or :class:`OverflowError`.
     Model instances are revalidated from their raw field storage rather than
     through ``model_dump()``, so malformed runtime field values are not echoed

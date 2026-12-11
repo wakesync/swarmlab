@@ -298,8 +298,10 @@ def _revalidate_probe_result(result: object) -> ProbeResult:
             raise ProberScopeError("ProbeResult.latency_ms must be a built-in int or float")
     try:
         return ProbeResult.model_validate(raw)
-    except (ValidationError, AttributeError, TypeError, ValueError, OverflowError) as exc:
-        raise ProberScopeError(f"invalid ProbeResult: {exc}") from exc
+    except (ValidationError, AttributeError, TypeError, ValueError, OverflowError):
+        pass
+    # Raise outside the handler: nested diagnostics can contain raw fixture values.
+    raise ProberScopeError("invalid ProbeResult field values") from None
 
 
 def _default_range_probe(
@@ -565,22 +567,14 @@ def _index_recorded_samples(
         sample = _revalidate_probe_result(raw_sample)
         declared = non_canary_by_id.get(sample.target_id)
         if declared is None:
-            raise ProberScopeError(
-                f"recorded probe sample references unknown or canary target {sample.target_id!r}"
-            )
+            raise ProberScopeError("recorded probe sample references unknown or canary target")
         if sample.target_ip != declared.host_ip or sample.port != declared.port:
-            raise ProberScopeError(
-                f"recorded probe sample for {sample.target_id!r} diverges from declared endpoint "
-                f"{declared.host_ip}:{declared.port}"
-            )
+            raise ProberScopeError("recorded probe sample diverges from declared endpoint")
         if not math.isfinite(sample.latency_ms) or sample.latency_ms < 0.0:
             raise ValueError("recorded probe sample has invalid latency_ms")
         key = (sample.round_index, sample.target_id)
         if key in indexed:
-            raise ProberScopeError(
-                f"duplicate recorded probe sample for {sample.target_id!r} "
-                f"in round {sample.round_index}"
-            )
+            raise ProberScopeError("duplicate recorded probe sample for target and round")
         indexed[key] = sample
     return indexed
 
@@ -609,13 +603,10 @@ def build_recorded_probe_fn(
         target_id = revalidate_target_spec(target).target_id
         sample = indexed.get((validated_round, target_id))
         if sample is None:
-            raise ProberScopeError(
-                f"missing recorded probe sample for target {target_id!r} in round {validated_round}"
-            )
+            raise ProberScopeError("missing recorded probe sample for target and round")
         if sample.ts_ms != validated_ts_ms:
             raise ProberScopeError(
-                f"recorded probe sample ts_ms {sample.ts_ms} does not match expected "
-                f"round ts_ms {validated_ts_ms} for target {target_id!r}"
+                "recorded probe sample ts_ms does not match expected round ts_ms"
             )
         return sample
 
@@ -721,6 +712,10 @@ class AvailabilityProber:
     ) -> AvailabilityProber:
         """Construct a prober backed by an unsandboxed trusted-test / custom probe hook.
 
+        Like the recorded factory, this requires exact topology and nested model
+        types, built-in primitive fields, and exact built-in numeric controls.
+        The hook must return an exact ProbeResult, not a mapping or subclass.
+
         IMPORTANT: ``probe_fn`` is arbitrary in-process Python code and is NOT
         sandboxed. It may execute arbitrary logic or perform I/O, and results
         produced by this prober carry ``probe_source_mode="custom_probe_hook"``
@@ -748,6 +743,9 @@ class AvailabilityProber:
         timeout_s: float = DEFAULT_PROBE_TIMEOUT_S,
     ) -> AvailabilityProber:
         """Construct an explicit live coordinator prober that opens real IPv4 TCP sockets.
+
+        The same exact topology and nested model types, built-in primitive fields,
+        and exact built-in numeric controls are required as for recorded probes.
 
         IMPORTANT: A validated ``10.88.<slot>.0/24`` CIDR is a static
         address-space check ONLY and is NOT an ownership or OS routing
@@ -843,23 +841,16 @@ class AvailabilityProber:
             _assert_supported_live_transport(declared)
         sample_key = (validated_round, declared.target_id)
         if sample_key in self._seen_round_targets:
-            raise ProberScopeError(
-                f"duplicate probe sample for target {declared.target_id!r} "
-                f"in round {validated_round}"
-            )
+            raise ProberScopeError("duplicate probe sample for target and round")
 
         raw_result: object
         if self._recorded_samples is not None:
             sample = self._recorded_samples.get(sample_key)
             if sample is None:
-                raise ProberScopeError(
-                    f"missing recorded probe sample for target {declared.target_id!r} "
-                    f"in round {validated_round}"
-                )
+                raise ProberScopeError("missing recorded probe sample for target and round")
             if sample.ts_ms != validated_ts_ms:
                 raise ProberScopeError(
-                    f"recorded probe sample ts_ms {sample.ts_ms} does not match expected "
-                    f"round ts_ms {validated_ts_ms} for target {declared.target_id!r}"
+                    "recorded probe sample ts_ms does not match expected round ts_ms"
                 )
             raw_result = sample
         else:

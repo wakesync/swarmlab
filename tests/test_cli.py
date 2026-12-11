@@ -385,6 +385,19 @@ def test_step_record_fail_closed_bindings_and_witness_error(
         "prompt_text": "prompt",
     }
 
+    rc, _, err = _run_record(
+        {
+            "problem_id": problem.problem_id,
+            "propose_output": {**base_propose, "parent_attempt_id": "f" * 64},
+            "guard_output": {"allowed": False},
+        },
+        "missing_parent",
+    )
+    assert rc == 1 and "missing parent" in err
+    assert not LedgerStore(ledger_dir).list_attempts(problem.problem_id)
+    assert main(["frontier", "--ledger", str(ledger_dir), "--problem-id", problem.problem_id]) == 0
+    capsys.readouterr()
+
     # B1a: forged witness attempt swaps patch_diff -> refused.
     swapped_attempt, swapped_receipt = _make_signed_witness_pair(
         problem, patch_diff=good_patch + "\n# tampered\n"
@@ -516,6 +529,22 @@ def test_step_record_fail_closed_bindings_and_witness_error(
     err_rec = cast(dict[str, object], json.loads(out))
     assert err_rec["verdict"] == "error"
     assert err_rec["reward_scalar"] == -0.5
+
+    for allowed in (False, True):
+        failure: dict[str, object] = {
+            "propose_output": base_propose,
+            "guard_output": {"allowed": allowed},
+            "witness_output": None,
+        }
+        rc, out, _ = _run_record(failure, "failure")
+        assert rc == 0
+        first_failure = json.loads(out)
+        assert not first_failure["idempotent_replay"]
+        snapshot = {p: p.read_bytes() for p in ledger_dir.rglob("*.json*")}
+        rc, out, _ = _run_record(failure, "failure_retry")
+        assert rc == 0
+        assert json.loads(out) == {**first_failure, "idempotent_replay": True}
+        assert snapshot == {p: p.read_bytes() for p in ledger_dir.rglob("*.json*")}
 
     # N2: replaying valid record payload twice does not duplicate trajectory.
     valid_payload: dict[str, object] = {

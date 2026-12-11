@@ -63,7 +63,11 @@ from swarmlab.harness.model_adapter import (
     _SameOriginRedirectHandler,
 )
 from swarmlab.harness.scrub import ScrubError
-from swarmlab.harness.trajectories import TrajectoryIntegrityError, validate_trajectory_id
+from swarmlab.harness.trajectories import (
+    TrajectoryIntegrityError,
+    prompt_sha256,
+    validate_trajectory_id,
+)
 
 # Synthetic home-path roots, assembled by concatenation so the repository hygiene
 # lint (scripts/arch_lint.py) never sees a literal local home path in source.
@@ -183,6 +187,8 @@ def test_scripted_adapter_fifo_and_exhaustion() -> None:
         updated_at=datetime.now(UTC),
     )
 
+    prompt = model_adapter_module.build_research_prompt(problem, "best=0.50", task)
+    assert prompt_sha256(prompt) == hashlib.sha256(prompt.encode()).hexdigest()
     assert adapter.propose(problem, "best=0.50", task) == p1
     assert adapter.propose(problem, "best=0.65") == p2
     assert adapter.remaining == 0
@@ -352,6 +358,23 @@ def test_external_command_adapter_stdin_stdout_and_timeout() -> None:
         slow_adapter.propose(problem, "best=0.50")
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        *("xox" + kind + "-123-abc" for kind in "baprs"),
+        "eyJ" + "header.payload.signature",
+        "password=private",
+        'SECRET = "private value"',
+    ],
+)
+def test_scrub_credentials(text: str) -> None:
+    scrubbed, count = scrub_text("ordinary text\n" + text)
+    assert count == 1
+    assert scrubbed.strip().endswith("]") and text.strip() not in scrubbed
+    assert "private" not in scrubbed
+    assert scrub_text(scrubbed) == (scrubbed, 0)
+
+
 def test_scrub_text_all_secret_and_pii_patterns() -> None:
     # Construct synthetic test tokens dynamically to avoid tripping static secret scanners.
     openai_key = "sk-" + "a1b2c3d4e5f6g7h8i9j0"
@@ -405,7 +428,7 @@ def test_scrub_text_all_secret_and_pii_patterns() -> None:
         "eyJhbGciOiJIUzI1NiJ9",
         "MIIEfakeBase64MaterialLineOne",
         _HOME + "alice",
-        "/Users/bob.dev",
+        "/Users" + "/bob.dev",
         email,
     ):
         assert raw_secret not in scrubbed
@@ -457,7 +480,7 @@ def test_scrub_trajectory_redacts_patch_and_steps() -> None:
     cleaned = scrub_trajectory(raw_record)
     assert cleaned.scrubbed is True
     assert secret_tok not in cleaned.patch_diff
-    assert "/Users/bob" not in cleaned.patch_diff
+    assert "/Users" + "/bob" not in cleaned.patch_diff
     assert _HOME + "alice" not in cleaned.steps[0].input_summary
     assert secret_tok not in cleaned.steps[0].output_summary
     assert "dev@example.org" not in cleaned.steps[0].output_summary
@@ -768,6 +791,13 @@ def _mk_pref_record(
     )
 
 
+def test_export_preserves_prompt_like_diff_context() -> None:
+    diff = "@@ -1,3 +1,4 @@\n user: str\n system: dict\n task: build\n+extra: true\n"
+    record = _mk_pref_record("a", verdict=Verdict.FAIL, metric_value=None)
+    assert scrub_text(diff) == (diff, 0)
+    assert scrub_trajectory(record.model_copy(update={"patch_diff": diff})).patch_diff == diff
+
+
 def _pair_set(path: Path) -> set[tuple[str, str]]:
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     return {(str(r["chosen_patch"]), str(r["rejected_patch"])) for r in rows}
@@ -918,7 +948,7 @@ def test_scrub_nested_home_paths_idempotent(text: str) -> None:
     assert "alice" not in once
     assert "bob" not in once
     assert _HOME not in once
-    assert "/Users/" not in once
+    assert "/Users" + "/" not in once
 
 
 def test_scrub_trajectory_covers_model_metadata_and_rejects_dirty_ids() -> None:

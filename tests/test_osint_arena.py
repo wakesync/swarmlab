@@ -13,12 +13,14 @@ import socket
 import ssl
 import struct
 import subprocess
+import sys
 import threading
 import time
 import zlib
 from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import cast
+from unittest.mock import Mock
 
 import pytest
 from hypothesis import given
@@ -74,6 +76,7 @@ from swarmlab.adapters.osint import (
     validate_thumbnail_payload,
     validate_url,
 )
+from swarmlab.adapters.osint import egress_proxy as framing
 
 
 @pytest.fixture(autouse=True)
@@ -1893,6 +1896,8 @@ class TestSafeEgressClientAndReceipts:
         body_payload = b"A" * 2048
 
         class _Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def do_GET(self) -> None:
                 if self.path == "/small":
                     data = b"hello-stream"
@@ -2546,6 +2551,73 @@ class TestSafeEgressClientAndReceipts:
             stop_event.set()
             listener.close()
             server_thread.join(timeout=3.0)
+
+    @staticmethod
+    def _wire_reader(data: bytes) -> framing._BoundedSocketReader:
+        sock = Mock(spec=framing._DeadlineSocket)
+        sock.recv.side_effect = io.BytesIO(data).read
+        return framing._BoundedSocketReader(sock)
+
+    def test_shared_head_budget_across_interim_responses(self) -> None:
+        interim = b"HTTP/1.1 103 Hints\r\n" + (b"X: " + b"a" * 6000 + b"\r\n") * 4 + b"\r\n"
+        final = b"HTTP/1.1 200 OK\r\n\r\n"
+
+        def parse(count: int) -> int:
+            return framing._read_strict_response_head(
+                self._wire_reader(interim * count + final), deadline=2, monotonic=lambda: 1
+            )[0]
+
+        assert parse(2) == 200
+        with pytest.raises(EgressTransportError):
+            parse(3)
+
+    def test_shared_trailer_budget(self) -> None:
+        # Two fields and the blank terminator fit exactly in 16 KiB.
+        field = b"X:" + b"a" * 8187 + b"\r\n"
+        for extra in (b"", b"a"):
+            data = b"0\r\n" + field + field[:-2] + extra + b"\r\n\r\n"
+            stream = framing._StrictChunkedBodyStream(self._wire_reader(data))
+            if extra:
+                with pytest.raises(EgressIncompleteBodyError):
+                    stream.read()
+            else:
+                assert stream.read() == b""
+
+    def test_chunk_line_extension_and_trailers_share_framing_budget(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        data = b"1;x=y\r\na\r\n" * 3 + b"0\r\nX: y\r\n\r\n"
+        for cap in (len(data) - 3, len(data) - 4):
+            monkeypatch.setattr(framing, "_MAX_CHUNK_FRAMING_BYTES", cap)
+            stream = framing._StrictChunkedBodyStream(self._wire_reader(data))
+            assert [stream.read() for _ in range(3)] == [b"a"] * 3
+            if cap == len(data) - 3:
+                assert stream.read() == b""
+            else:
+                with pytest.raises(EgressIncompleteBodyError):
+                    stream.read()
+
+    def test_long_content_length_is_a_typed_framing_error(self) -> None:
+        with pytest.raises(EgressTransportError, match="digit limit"):
+            framing._parse_response_framing(
+                method="GET", status_code=200, headers=(("Content-Length", "9" * 4301),)
+            )
+
+    def test_content_length_respects_lower_interpreter_limit(self) -> None:
+        prior = sys.get_int_max_str_digits()
+        try:
+            sys.set_int_max_str_digits(640)
+            with pytest.raises(EgressTransportError, match="digit limit"):
+                framing._parse_response_framing(
+                    method="HEAD", status_code=200, headers=(("Content-Length", "9" * 641),)
+                )
+        finally:
+            sys.set_int_max_str_digits(prior)
+
+    def test_http_10_rejects_transfer_encoding(self) -> None:
+        reader = self._wire_reader(b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+        with pytest.raises(EgressTransportError, match=r"HTTP/1\.0"):
+            framing._read_strict_response_head(reader, deadline=2, monotonic=lambda: 1)
 
     def test_strict_response_head_and_1xx_handling_offline(self) -> None:
         """Reject defective/oversized response heads and 101 upgrades; skip valid interim 1xx."""

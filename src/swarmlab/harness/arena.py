@@ -39,7 +39,7 @@ from swarmlab.harness.model_adapter import ModelAdapter
 from swarmlab.harness.scrub import scrub_text
 
 ArenaMode = Literal["baseline_single_shot", "single_model_repair", "multi_model_arena"]
-Risk1AuditStatus = Literal["audited", "not_audited"]
+Risk1AuditStatus = Literal["audited", "not_audited", "no_passes_to_audit"]
 
 # Returns True if an independent post-hoc audit classifies a Witness PASS as vacuous.
 PostHocAuditFn = Callable[[ProblemSpec, Attempt, VerificationReceipt], bool]
@@ -707,9 +707,9 @@ class ArenaRunner:
         )
 
         threshold = self._config.risk1_max_vacuous_rate
-        if post_hoc_auditor is None:
+        if post_hoc_auditor is None or audited_passes == 0:
             risk1_audit = Risk1AuditSummary(
-                status="not_audited",
+                status="not_audited" if post_hoc_auditor is None else "no_passes_to_audit",
                 audited_passes=0,
                 vacuous_passes_found=None,
                 vacuous_pass_rate=None,
@@ -719,7 +719,7 @@ class ArenaRunner:
                 grpo_export_allowed=False,
             )
         else:
-            vac_rate = (vacuous_passes_found / audited_passes) if audited_passes > 0 else 0.0
+            vac_rate = vacuous_passes_found / audited_passes
             gate_passed = vac_rate <= threshold
             risk1_audit = Risk1AuditSummary(
                 status="audited",
@@ -802,9 +802,14 @@ def render_benchmark_markdown(report: ArenaBenchmarkReport) -> str:
         else "Single-model pass@1"
     )
     audit = report.risk1_audit
-    if audit.status == "not_audited":
+    if audit.status != "audited":
+        reason = (
+            "no passes to audit"
+            if audit.status == "no_passes_to_audit"
+            else "no independent post-hoc auditor supplied"
+        )
         audit_lines = [
-            "- Post-hoc vacuity audit: `not_audited` (no independent post-hoc auditor supplied)",
+            f"- Post-hoc vacuity audit: `{audit.status}` ({reason})",
             f"- Risk 1 threshold: <= {audit.threshold_rate * 100:.1f}%",
             f"- GRPO export allowed without override: `{audit.grpo_export_allowed}`",
         ]

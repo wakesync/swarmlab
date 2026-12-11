@@ -25,6 +25,7 @@ Research-loop step commands that need configuration should read non-credential `
 ## Cache key scope
 
 - **`env_digest`** is a SHA-256 over the semantic subset of the exact child env (cache-dir and terminal-display keys excluded). It includes `PATH`, `HOME`, `USER`, and proxy vars, so cache entries are per-user and per-machine by design. Only the hash is stored in cache keys and metadata; env values never appear in plaintext. Rotating a secret does not change it (secrets are never in the child env).
+- **`propose_output_sha256`** binds the witness cache to the full canonical proposal passed to the witness, so equal patches cannot reuse a different model's attribution. Guard caching remains patch-based.
 - **`step_file_digests`** (research loop) hashes argv-level file paths only: every argv token, or `--flag=path` value, that resolves to an existing regular file. Each entry records `resolved_path`, which makes cache entries checkout-local and safe against stale hits from another checkout. It does NOT follow imports: helper modules imported by a verifier script, installed packages, containers, and other external verifier dependencies must be reflected through `--environment-digest`.
 - The research-loop step cache schema is `swarmlab-research-step-v4`; v3 entries (keyed without `env_digest`) are never served.
 

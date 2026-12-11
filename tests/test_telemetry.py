@@ -94,6 +94,21 @@ HOSTILE_STRINGS = (
 )
 
 
+@pytest.mark.parametrize("clock", ["game_ms", "derived_from_open_ms", "unaligned", "untrusted"])
+def test_summary_tick_clock(clock: str) -> None:
+    event = build_event(
+        run_id="run-1",
+        seq=1,
+        tick=0,
+        ts_ms=0,
+        kind=EventKind.LLM_TURN,
+        payload={"source": {"tick_clock": clock}},
+    )
+    public = project_event_for_export(event, DetailLevel.SUMMARY_ONLY)
+    assert public.tick == 0
+    assert public.payload["source"] == ({} if clock == "untrusted" else {"tick_clock": clock})
+
+
 def _event(seq: int = 1, kind: EventKind = EventKind.TOOL_EXEC, **payload: Any) -> SwarmEvent:
     return build_event(
         run_id="run-1",

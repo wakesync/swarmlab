@@ -118,6 +118,7 @@ def _dfy_patch(old: str, new: str, path: str = "spec.dfy") -> str:
         ("assume false;", "assume false"),
         ("assume  {:yes} false;", "assume false"),
         ("assume (false);", "assume false"),
+        ('module {:options "--example"} M {}', "{:options}"),
         ("lemma {:axiom} L()", "{:axiom}"),
         ("method {: axiom } M()", "{:axiom}"),
         ("method {:verify false} M()", "{:verify false}"),

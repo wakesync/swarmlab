@@ -157,6 +157,7 @@ _SOURCE = {
     "n": int,
     "t": int,
     "clock": ("game_ms", "absolute_ms"),
+    "tick_clock": ("game_ms", "derived_from_open_ms", "unaligned"),
 }
 _PUBLIC: dict[EventKind, dict[str, Any]] = {
     EventKind.RUN_LIFECYCLE: {

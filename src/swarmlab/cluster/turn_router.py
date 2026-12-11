@@ -186,6 +186,11 @@ class TurnRouter:
                     if not (slot.pending or slot.completed or slot.evicted):
                         del self._slots[key[0]]
 
+    def _remember_eviction(self, slot: _SlotReplay, key: CacheKey, fingerprint: str) -> None:
+        slot.evicted[key] = (fingerprint, time.monotonic() + self.TOMBSTONE_SECONDS)
+        if len(slot.evicted) > self.slot_tombstones:
+            slot.evicted.popitem(last=False)
+
     def finish(self, lease: Lease, key: CacheKey | None, reply: Reply) -> Reply:
         with self.lock:
             if self.backends.get(lease.name) != (lease, True):
@@ -199,17 +204,16 @@ class TurnRouter:
             ):
                 raise RoutingError(502, "incomplete_completion")
             size = len(reply[2]) + sum(len(k) + len(v) for k, v in reply[1].items())
-            if size > self.slot_bytes:
-                raise RoutingError(502, "completion_exceeds_cache_limit")
             slot = self._slots[key[0]]
+            if size > self.slot_bytes:
+                self._remember_eviction(slot, key, slot.pending[key])
+                raise RoutingError(502, "completion_exceeds_cache_limit")
             while (
                 len(slot.completed) >= self.slot_entries
                 or slot.cached_bytes + size > self.slot_bytes
             ):
                 expired, (bound, _, removed) = slot.completed.popitem(last=False)
-                slot.evicted[expired] = (bound, time.monotonic() + self.TOMBSTONE_SECONDS)
-                if len(slot.evicted) > self.slot_tombstones:
-                    slot.evicted.popitem(last=False)
+                self._remember_eviction(slot, expired, bound)
                 slot.cached_bytes -= removed
             slot.completed[key] = (slot.pending[key], reply, size)
             slot.cached_bytes += size

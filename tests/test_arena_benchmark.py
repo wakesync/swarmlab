@@ -60,7 +60,12 @@ def _load_run_arena_module() -> _RunArenaModule:
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
-    spec.loader.exec_module(mod)
+    previous = sys.dont_write_bytecode
+    try:
+        sys.dont_write_bytecode = True
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = previous
     return cast(_RunArenaModule, mod)
 
 
@@ -345,6 +350,41 @@ def test_risk1_kill_switch_duplicate_ids_and_multiround_grafting(tmp_path: Path)
     assert report.risk1_audit.gate_passed is False
     assert report.risk1_audit.grpo_export_frozen is True
     assert report.risk1_audit.grpo_export_allowed is False
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_no_passes_to_audit_requires_export_override(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], override: bool
+) -> None:
+    out = tmp_path / "grpo.jsonl"
+    md = tmp_path / "report.md"
+    rc = _load_run_arena_module().main(
+        [
+            "--mode",
+            "baseline_single_shot",
+            "--split",
+            "train",
+            "--limit",
+            "1",
+            "--backend",
+            "local",
+            "--allow-unsandboxed-reason",
+            "override test",
+            "--demo-scripted",
+            "--ledger",
+            str(tmp_path / "ledger"),
+            "--report-md",
+            str(md),
+            "--export-grpo",
+            str(out),
+            *(["--allow-unaudited-grpo-export"] if override else []),
+        ]
+    )
+    audit = json.loads(capsys.readouterr().out)["risk1_audit"]
+    assert audit["status"] == "no_passes_to_audit" and audit["gate_passed"] is None
+    assert "no passes to audit" in md.read_text()
+    assert rc == (0 if override else 1)
+    assert out.is_file() == override
 
 
 def test_run_arena_benchmark_script_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

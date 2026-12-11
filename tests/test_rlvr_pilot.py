@@ -165,7 +165,7 @@ def _write_risk1_audit(
     source_jsonl: Path,
     *,
     status: str = "audited",
-    audited_passes: int = 10,
+    audited_passes: int = 1,
     vacuous_passes: int = 0,
     vacuous_pass_rate: float = 0.0,
     max_vacuous_rate: float = 0.05,
@@ -230,7 +230,7 @@ def test_prepare_grpo_dataset_advantages_counters_and_integrity(tmp_path: Path) 
     TrajectoryExporter.export_rlvr_jsonl(
         [rec_pass, rec_fail, rec_vacuous, rec_singleton], source_jsonl
     )
-    audit_path = _write_risk1_audit(tmp_path / "risk1_audit.json", source_jsonl)
+    audit_path = _write_risk1_audit(tmp_path / "risk1_audit.json", source_jsonl, audited_passes=2)
 
     out_dir = tmp_path / "prepared"
     manifest, prepared_path, manifest_path = prepare_grpo_pilot_dataset(
@@ -337,9 +337,12 @@ def test_loader_rejects_forged_rewards_ledger_mismatch_leakage_and_unaudited(
         )
 
     # 2. Content-level leakage (held-out reference_solution embedded in train diff) fails closed.
+    marked_solution = "\n".join(
+        "+" + line for line in held_out_tasks[0].reference_solution.splitlines()
+    )
     content_leak = _make_trajectory(
         problem_id=train_ids[0],
-        diff=f"--- a/x.dfy\n+++ b/x.dfy\n@@ -1 +1 @@\n-old\n+{held_out_tasks[0].reference_solution}\n",
+        diff=f"--- a/x.dfy\n+++ b/x.dfy\n@@ -1 +1 @@\n-old\n{marked_solution}\n",
         verdict=Verdict.PASS,
         metric=1.0,
     )
@@ -462,6 +465,16 @@ def test_loader_rejects_forged_rewards_ledger_mismatch_leakage_and_unaudited(
             allowed_train_problem_ids=train_ids,
         )
 
+    for count, message in ((0, "--allow-unaudited-input"), (2, "input PASS count")):
+        audit = _write_risk1_audit(tmp_path / "wrong-count.json", pair_path, audited_passes=count)
+        with pytest.raises(RlvrPilotError, match=message):
+            prepare_grpo_pilot_dataset(
+                pair_path,
+                tmp_path / "blocked",
+                held_out_problem_ids=held_out_ids,
+                risk1_audit_path=audit,
+            )
+
     frozen_audit = _write_risk1_audit(
         tmp_path / "frozen_audit.json",
         pair_path,
@@ -577,6 +590,18 @@ def test_evaluate_claim_1b_kill_criterion_demo_partial_and_markdown() -> None:
     assert "CLAIM_1B_SUPPORTED" in md
     assert "+37.50 pp" in md
     assert "Evaluation mode" in md
+
+    custom = evaluate_claim_1b_pilot(
+        pre_ok,
+        post_ok,
+        dataset_sha256=ds_sha,
+        train_problem_ids=train,
+        expected_held_out_problem_ids=held,
+        eval_mode="live",
+        verifier_kind="custom_command",
+    )
+    assert custom.status == "CLAIM_1B_NON_EVIDENTIARY"
+    assert "--verifier-cmd" in render_pilot_report_markdown(custom)
 
     # Demo eval with positive lift MUST NOT claim CLAIM_1B_SUPPORTED.
     report_demo = evaluate_claim_1b_pilot(

@@ -32,6 +32,7 @@ from swarmlab.harness.model_adapter import ModelAdapter, ModelProposal
 from swarmlab.harness.scrub import scrub_text
 from swarmlab.harness.trajectories import build_trajectory
 
+type TimeoutPhase = Literal["proposal", "verification"]
 type VerifierFn = Callable[[ProblemSpec, Attempt], VerificationReceipt]
 
 _DIFF_HEADER_RE = re.compile(r"^(?:\+\+\+|---)\s+(?:a/|b/)?([^\t\r\n]+)")
@@ -50,7 +51,7 @@ class IterationOutcome:
     trajectory: TrajectoryRecord
     promoted: bool
     marginal_delta: float
-    timed_out_phase: Literal["proposal", "verification"] | None = None
+    timed_out_phase: TimeoutPhase | None = None
 
 
 @dataclass(frozen=True)
@@ -192,7 +193,7 @@ def _make_timeout_receipt(
     problem: ProblemSpec,
     attempt: Attempt,
     duration_seconds: float,
-    phase: str,
+    phase: TimeoutPhase,
 ) -> VerificationReceipt:
     draft = VerificationReceipt(
         receipt_id="0" * 64,
@@ -449,7 +450,7 @@ class ResearchLoop:
         *,
         is_duplicate: bool,
         prior_steps: Sequence[ToolStep],
-        timed_out_phase: Literal["proposal", "verification"] | None = None,
+        timed_out_phase: TimeoutPhase | None = None,
     ) -> IterationOutcome:
         promoted, marginal_delta = _frontier_promotion(
             direction=direction,
@@ -494,7 +495,7 @@ class ResearchLoop:
         extra_metadata: dict[str, str] | None,
         prior_steps: Sequence[ToolStep],
         duration_seconds: float,
-        phase: Literal["proposal", "verification"],
+        phase: TimeoutPhase,
     ) -> IterationOutcome:
         attempt = self._build_attempt(
             problem,
@@ -539,7 +540,7 @@ class ResearchLoop:
             parent_attempt_id=parent_attempt_id,
             extra_metadata=extra_metadata,
         )
-        timed_out_phase: Literal["proposal", "verification"] | None = None
+        timed_out_phase: TimeoutPhase | None = None
         if deadline is None:
             receipt = self._verifier(problem, attempt)
         else:

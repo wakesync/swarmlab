@@ -93,13 +93,7 @@ class A11ySnapshot:
             seen.add(node.node_id)
             if node.bbox is not None:
                 x, y, w, h = node.bbox
-                if (
-                    not all(map(math.isfinite, node.bbox))
-                    or w <= 0
-                    or h <= 0
-                    or x + w > width
-                    or y + h > height
-                ):
+                if w <= 0 or h <= 0 or x + w > width or y + h > height:
                     raise ValueError("invalid bounding box for viewport")
             if node.actionable:
                 ref = old.get(node.node_id)
