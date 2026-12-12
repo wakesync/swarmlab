@@ -889,6 +889,7 @@ def test_worker_http_verify_framing_errors_and_symlink_safety(
         assert set(health) == {
             "ok",
             "node",
+            "daemon_id",
             "vcpus",
             "ram_free_mib",
             "ramdisk_free_mib",
@@ -965,6 +966,7 @@ def test_worker_http_verify_framing_errors_and_symlink_safety(
         assert code == 200, session
         assert set(session) == {
             "node",
+            "daemon_id",
             "session_id",
             "boot_ms",
             "guest_cid",
@@ -1004,6 +1006,8 @@ def test_worker_http_verify_framing_errors_and_symlink_safety(
         code, resp = api(d, "POST", "/v1/verify", dict(verify))
         assert code == 200, resp
         assert set(resp) == {
+            "node",
+            "daemon_id",
             "environment_digest",
             "base_sha",
             "patch_sha256",
@@ -1012,6 +1016,8 @@ def test_worker_http_verify_framing_errors_and_symlink_safety(
         }
         assert len(str(resp["environment_digest"])) == 64
         assert resp["base_sha"] == sha
+        assert resp["daemon_id"] == health["daemon_id"] == session["daemon_id"] == d.daemon_id
+        assert resp["node"] == health["node"] == session["node"]
         assert resp["patch_sha256"] == hashlib.sha256(patch_text.encode()).hexdigest()
         assert resp["verify_cmd_sha256"] == hashlib.sha256(b"false").hexdigest()
         runner_receipt = cast(dict[str, object], resp["runner_receipt"])
