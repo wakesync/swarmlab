@@ -4,14 +4,18 @@
 daemons (``robot-swarm-1..6`` at ``http://10.77.0.X:18910``):
 
 - Health-checks every worker and routes each rollout session to the
-  least-loaded healthy node, then replays the submission on a *different*
-  healthy node when one exists so the Witness microVM is independent of the
-  microVM the agent worked in.
+  least-loaded healthy node, then reserves Witness capacity on a healthy
+  worker whose ``daemon_id`` differs from the work session daemon (and on a
+  different host whenever one is healthy). When no independent daemon is
+  available the episode is deferred: it never falls back to verifying on the
+  work daemon unless ``allow_same_node_witness`` is set for local debugging,
+  in which case receipts are capped at ``LIMITED`` without security acceptance.
 - Enforces a cluster-wide hard USD cap (``max_budget_usd``) through a parent
   :class:`~swarmlab.harness.live_agent.BudgetMeter`; every rollout additionally
   has its own per-run cap.
-- Replays the ledger frontier after every verdict and hands the current best
-  verified metric plus a short hint summary to subsequent workers.
+- Replays the ledger frontier from eligible attested receipts only
+  (security-accepted, at or above ``evidence_floor``) after every verdict and
+  hands the best metric plus a neutralized, untrusted hint to later workers.
 - Writes an atomically replaced JSON status snapshot (``ClusterStateSnapshot``
   compatible ``cluster_state`` block) and a ``SwarmEvent`` telemetry stream
   (SQLite WAL :class:`~swarmlab.telemetry.store.TelemetryStore`), and can serve
@@ -39,7 +43,7 @@ from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -53,14 +57,20 @@ from swarmlab.cluster.config import (
     RolloutTelemetry,
 )
 from swarmlab.cluster.live_gate import PatchGuardGate
+from swarmlab.cluster.service_guard import (
+    BoundedThreadingHTTPServer,
+    bearer_ok,
+    require_safe_bind,
+)
 from swarmlab.contracts import (
+    EvidenceLevel,
     LedgerStore,
     ProblemSpec,
     RecordNotFoundError,
     Verdict,
-    compute_frontier,
 )
 from swarmlab.harness.live_agent import (
+    DEFAULT_EVIDENCE_FLOOR,
     AgentLimits,
     BudgetMeter,
     ChatClient,
@@ -75,6 +85,9 @@ from swarmlab.harness.live_agent import (
     VMShape,
     WorkerError,
     WorkerHealth,
+    compute_trusted_frontier,
+    sanitize_untrusted_hint,
+    validate_worker_token,
 )
 from swarmlab.sandbox.anti_vacuity import AntiVacuityConfig
 from swarmlab.telemetry.schema import RUN_ID_PATTERN, EventKind
@@ -89,6 +102,7 @@ __all__ = [
     "NodeState",
     "build_parser",
     "main",
+    "parse_price_table",
 ]
 
 _NODE_ID_RE = re.compile(r"[^a-z0-9._-]+")
@@ -121,10 +135,19 @@ class NodeState:
     last_error: str | None = None
     last_checked: float = 0.0
     failures: int = 0
+    alias_of: str | None = None
 
     @property
     def node_id(self) -> str:
         return _node_slug(self.health.node if self.health else self.url)
+
+    @property
+    def daemon_id(self) -> str | None:
+        return self.health.daemon_id if self.health else None
+
+    @property
+    def node_name(self) -> str | None:
+        return self.health.node if self.health else None
 
     def load(self) -> tuple[float, int]:
         health = self.health
@@ -135,13 +158,19 @@ class NodeState:
 
     def has_capacity(self) -> bool:
         health = self.health
-        if not self.healthy or health is None:
+        if not self.healthy or health is None or self.alias_of is not None:
             return False
         return max(health.active_sessions, self.inflight) < health.max_sessions
 
 
 class NodePool:
-    """Health-checked worker pool with least-loaded routing and local in-flight accounting."""
+    """Health-checked worker pool with least-loaded routing and local in-flight accounting.
+
+    Nodes are identified by the per-process ``daemon_id`` each worker reports on
+    ``/v1/health``. Two URLs that report the same ``daemon_id`` are aliases of
+    one daemon: only the first is routable, so aliases never pose as an
+    independent Witness.
+    """
 
     def __init__(
         self,
@@ -187,26 +216,77 @@ class NodePool:
                 node.last_error = None if health.ok else "worker reported not ok"
                 node.last_checked = now
                 node.failures = 0 if health.ok else node.failures + 1
+        with self._lock:
+            self._mark_aliases_locked()
+            self._cond.notify_all()
+
+    def _mark_aliases_locked(self) -> None:
+        owners: dict[str, str] = {}
+        for node in self._nodes:
+            node.alias_of = None
+            daemon = node.daemon_id
+            if daemon is None or not node.healthy:
+                continue
+            owner = owners.setdefault(daemon, node.url)
+            if owner != node.url:
+                node.alias_of = owner
+                node.last_error = "alias of another worker URL (same daemon_id)"
 
     def healthy_nodes(self) -> list[NodeState]:
         with self._lock:
-            return [n for n in self._nodes if n.healthy]
+            return [n for n in self._nodes if n.healthy and n.alias_of is None]
 
-    def acquire(self, *, exclude: str | None = None, timeout_s: float = 30.0) -> NodeState | None:
-        """Reserve one in-flight slot on the least-loaded healthy node with capacity."""
+    def _wait(self, choose: Callable[[], NodeState | None], timeout_s: float) -> NodeState | None:
         deadline = time.monotonic() + timeout_s
         while True:
             self.refresh()
             with self._lock:
-                candidates = [n for n in self._nodes if n.has_capacity() and n.url != exclude]
-                if candidates:
-                    best = min(candidates, key=lambda n: (n.load(), n.url))
+                best = choose()
+                if best is not None:
                     best.inflight += 1
                     return best
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return None
                 self._cond.wait(min(remaining, max(0.05, self._ttl / 2)))
+
+    def acquire(self, *, exclude: str | None = None, timeout_s: float = 30.0) -> NodeState | None:
+        """Reserve one in-flight slot on the least-loaded healthy node with capacity."""
+
+        def choose() -> NodeState | None:
+            candidates = [n for n in self._nodes if n.has_capacity() and n.url != exclude]
+            return min(candidates, key=lambda n: (n.load(), n.url)) if candidates else None
+
+        return self._wait(choose, timeout_s)
+
+    def _witness_candidates_locked(self, work: NodeState) -> list[NodeState]:
+        work_daemon = work.daemon_id
+        if work_daemon is None:
+            return []
+        candidates = [
+            n
+            for n in self._nodes
+            if n.has_capacity()
+            and n.daemon_id is not None
+            and n.daemon_id != work_daemon
+            and n.url != work.url
+        ]
+        distinct_hosts = [n for n in candidates if n.node_name != work.node_name]
+        return distinct_hosts or candidates
+
+    def acquire_witness(self, work: NodeState, *, timeout_s: float = 30.0) -> NodeState | None:
+        """Reserve capacity on a healthy daemon independent of ``work``.
+
+        The Witness must report a different ``daemon_id`` than the work node,
+        and a different host name whenever any such host is available. Returns
+        None (fail closed) when no independent daemon has capacity in time.
+        """
+
+        def choose() -> NodeState | None:
+            candidates = self._witness_candidates_locked(work)
+            return min(candidates, key=lambda n: (n.load(), n.url)) if candidates else None
+
+        return self._wait(choose, timeout_s)
 
     def release(self, node: NodeState, *, failed: bool = False) -> None:
         with self._lock:
@@ -217,13 +297,11 @@ class NodePool:
                 node.last_checked = 0.0
             self._cond.notify_all()
 
-    def pick_witness(self, session_url: str) -> NodeState | None:
-        """Least-loaded healthy node other than ``session_url`` (falls back to any healthy)."""
+    def pick_witness(self, work: NodeState) -> NodeState | None:
+        """Least-loaded independent daemon for ``work`` without reserving capacity."""
         with self._lock:
-            healthy = [n for n in self._nodes if n.healthy]
-            others = [n for n in healthy if n.url != session_url]
-            pool = others or healthy
-            return min(pool, key=lambda n: (n.load(), n.url)) if pool else None
+            candidates = self._witness_candidates_locked(work)
+            return min(candidates, key=lambda n: (n.load(), n.url)) if candidates else None
 
 
 # ---------------------------------------------------------------------------
@@ -256,8 +334,12 @@ class FleetConfig:
     max_budget_usd: float = 5.0
     limits: AgentLimits = field(default_factory=AgentLimits)
     shape: VMShape = field(default_factory=VMShape)
-    worker_token: str | None = None
+    worker_token: str | None = field(default=None, repr=False)
     worker_timeout_s: float = 30.0
+    allow_same_node_witness: bool = False
+    evidence_floor: EvidenceLevel = DEFAULT_EVIDENCE_FLOOR
+    journal_dir: Path | None = None
+    require_worker_token: bool = True
     status_path: Path | None = None
     telemetry_db: Path | None = None
     run_id: str = "fleet"
@@ -277,6 +359,8 @@ class FleetConfig:
             raise ValueError("max_budget_usd must be finite and non-negative")
         if not re.fullmatch(RUN_ID_PATTERN, self.run_id):
             raise ValueError("run_id must match the SwarmEvent run id pattern")
+        if self.require_worker_token:
+            validate_worker_token(self.worker_token)
 
 
 @dataclass
@@ -288,6 +372,7 @@ class FleetSummary:
     rejected: int = 0
     errors: int = 0
     promoted: int = 0
+    deferred: int = 0
     cost_usd: float = 0.0
     stop_reason: str = ""
     verdicts: dict[str, int] = field(default_factory=dict[str, int])
@@ -302,6 +387,7 @@ class FleetSummary:
             "rejected": self.rejected,
             "errors": self.errors,
             "promoted": self.promoted,
+            "deferred": self.deferred,
             "cost_usd": round(self.cost_usd, 8),
             "stop_reason": self.stop_reason,
             "verdicts": dict(sorted(self.verdicts.items())),
@@ -473,7 +559,9 @@ class FleetRunner:
         with self._ledger_lock:
             attempts = store.list_attempts(problem.problem_id)
             receipts = store.list_receipts(problem.problem_id)
-        snapshot = compute_frontier(problem, attempts, receipts)
+        snapshot = compute_trusted_frontier(
+            problem, attempts, receipts, self._config.evidence_floor
+        )
         summary = ""
         contributor = None
         delta = 0.0
@@ -487,7 +575,7 @@ class FleetRunner:
                 diff = best.patch_diff
                 if len(diff) > _HINT_DIFF_CHARS:
                     diff = diff[:_HINT_DIFF_CHARS] + "\n...[diff truncated]"
-                summary = (
+                summary = sanitize_untrusted_hint(
                     f"best attempt {best.attempt_id[:16]} by {best.contributor_id} "
                     f"(metric {snapshot.best_metric}): {best.hypothesis[:600]}\n"
                     f"verified diff:\n{diff}"
@@ -649,82 +737,120 @@ class FleetRunner:
             # Not even one call fit: either the cluster or the per-run cap is too small.
             self.stop("budget exhausted before first call")
 
+    def _defer(self, reason: str) -> None:
+        with self._lock:
+            self._summary.episodes_started -= 1
+            self._summary.deferred += 1
+            self._consecutive_errors += 1
+            too_many = self._consecutive_errors >= self._config.max_consecutive_errors
+        if too_many:
+            self.stop(reason)
+        else:
+            self._stop.wait(self._config.idle_backoff_s)
+
     def run_episode(self, index: int, slot: str) -> LiveRunOutcome | None:
         with self._lock:
             task = next(self._task_cycle)
         problem = task.problem
         node = self._pool.acquire(timeout_s=self._config.acquire_timeout_s)
         if node is None:
-            with self._lock:
-                self._summary.episodes_started -= 1
-                self._consecutive_errors += 1
-                too_many = self._consecutive_errors >= self._config.max_consecutive_errors
-            if too_many:
-                self.stop("no healthy worker capacity")
-            else:
-                self._stop.wait(self._config.idle_backoff_s)
+            self._defer("no healthy worker capacity")
             return None
-        witness = self._pool.pick_witness(node.url) or node
-        llm = self._config.llm_factory(index)
-        model_name = llm.model_info.model_name
+        witness: NodeState | None = None
         rollout_id = f"{self._config.run_id}-{index:06d}"
-        agent_id = f"{slot}-{index:06d}"
-        active = _ActiveRollout(
-            rollout_id=rollout_id,
-            node_id=node.node_id,
-            problem_id=problem.problem_id,
-            worker_slot=slot,
-            model_name=model_name,
-            started=time.monotonic(),
-        )
-        with self._lock:
-            self._active[rollout_id] = active
-
-        def on_event(kind: str, payload: dict[str, object]) -> None:
-            with self._lock:
-                if kind == "llm.turn":
-                    active.phase = RolloutPhase.PATCHING
-                    tokens = payload.get("prompt_tokens", 0), payload.get("completion_tokens", 0)
-                    active.tokens += sum(t for t in tokens if isinstance(t, int))
-                elif kind == "tool.exec":
-                    active.phase = RolloutPhase.COMPILING
-                    active.last_line = f"{payload.get('tool')} exit={payload.get('exit_code')}"
-                elif kind == "oracle.started":
-                    active.phase = RolloutPhase.WITNESS_VM
-                    attempt_id = payload.get("attempt_id")
-                    active.attempt_id = attempt_id if isinstance(attempt_id, str) else None
-                elif kind == "oracle.verdict":
-                    active.phase = RolloutPhase.RECORDED
-                    active.last_line = f"verdict={payload.get('verdict')}"
-            self._emit(
-                kind,
-                {"rollout_id": rollout_id, "problem_id": problem.problem_id, **payload},
-                node_id=node.node_id,
-                agent_id=agent_id,
-                model_id=model_name,
-            )
-
-        hint = self.frontier_hint(problem.problem_id)
-        agent = LiveMicroVMAgent(
-            problem=problem,
-            llm=llm,
-            worker=node.client,
-            witness=witness.client,
-            gate=task.gate,
-            ledger_root=self._config.ledger_root,
-            contributor_id=f"fleet-{_node_slug(model_name)}",
-            limits=self._config.limits,
-            shape=self._config.shape,
-            source=task.source,
-            budget=self._budget,
-            tool_mode=self._config.tool_mode,
-            parent_attempt_id=hint.best_attempt_id if hint else None,
-            on_event=on_event,
-            ledger_lock=self._ledger_lock,
-        )
         failed = False
+        node_released = False
         try:
-            outcome = agent.run(hint)
+            if self._config.allow_same_node_witness:
+                witness = self._pool.acquire_witness(node, timeout_s=0.0)
+            else:
+                witness = self._pool.acquire_witness(node, timeout_s=self._config.acquire_timeout_s)
+                if witness is None:
+                    # Release the work slot before backing off so capacity never leaks.
+                    self._pool.release(node)
+                    node_released = True
+                    self._defer("no independent witness daemon")
+                    return None
+            witness_client = witness.client if witness is not None else node.client
+            llm = self._config.llm_factory(index)
+            model_name = llm.model_info.model_name
+            agent_id = f"{slot}-{index:06d}"
+            active = _ActiveRollout(
+                rollout_id=rollout_id,
+                node_id=node.node_id,
+                problem_id=problem.problem_id,
+                worker_slot=slot,
+                model_name=model_name,
+                started=time.monotonic(),
+            )
+            with self._lock:
+                self._active[rollout_id] = active
+
+            def on_event(kind: str, payload: dict[str, object]) -> None:
+                with self._lock:
+                    if kind == "llm.turn":
+                        active.phase = RolloutPhase.PATCHING
+                        tokens = (
+                            payload.get("prompt_tokens", 0),
+                            payload.get("completion_tokens", 0),
+                        )
+                        active.tokens += sum(t for t in tokens if isinstance(t, int))
+                    elif kind == "tool.exec":
+                        active.phase = RolloutPhase.COMPILING
+                        active.last_line = f"{payload.get('tool')} exit={payload.get('exit_code')}"
+                    elif kind == "oracle.started":
+                        active.phase = RolloutPhase.WITNESS_VM
+                        attempt_id = payload.get("attempt_id")
+                        active.attempt_id = attempt_id if isinstance(attempt_id, str) else None
+                    elif kind == "oracle.verdict":
+                        active.phase = RolloutPhase.RECORDED
+                        active.last_line = f"verdict={payload.get('verdict')}"
+                self._emit(
+                    kind,
+                    {"rollout_id": rollout_id, "problem_id": problem.problem_id, **payload},
+                    node_id=node.node_id,
+                    agent_id=agent_id,
+                    model_id=model_name,
+                )
+
+            hint = self.frontier_hint(problem.problem_id)
+            journal_dir = self._config.journal_dir
+            agent = LiveMicroVMAgent(
+                problem=problem,
+                llm=llm,
+                worker=node.client,
+                witness=witness_client,
+                gate=task.gate,
+                ledger_root=self._config.ledger_root,
+                contributor_id=f"fleet-{_node_slug(model_name)}",
+                limits=self._config.limits,
+                shape=self._config.shape,
+                source=task.source,
+                budget=self._budget,
+                tool_mode=self._config.tool_mode,
+                parent_attempt_id=hint.best_attempt_id if hint else None,
+                on_event=on_event,
+                ledger_lock=self._ledger_lock,
+                allow_same_node_witness=self._config.allow_same_node_witness,
+                journal_path=(
+                    journal_dir / f"{rollout_id}.jsonl" if journal_dir is not None else None
+                ),
+                evidence_floor=self._config.evidence_floor,
+                sensitive_values=tuple(v for v in (self._config.worker_token,) if v),
+            )
+            try:
+                outcome = agent.run(hint)
+                failed = outcome.status == "worker_error"
+            except Exception as exc:
+                failed = True
+                outcome = LiveRunOutcome(
+                    status="worker_error",
+                    turns=0,
+                    cost_usd=0.0,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    error=f"agent crashed: {type(exc).__name__}",
+                )
         except Exception as exc:
             failed = True
             outcome = LiveRunOutcome(
@@ -733,13 +859,15 @@ class FleetRunner:
                 cost_usd=0.0,
                 prompt_tokens=0,
                 completion_tokens=0,
-                error=f"agent crashed: {type(exc).__name__}",
+                error=f"episode setup failed: {type(exc).__name__}",
             )
         finally:
             with self._lock:
                 self._active.pop(rollout_id, None)
-        failed = failed or outcome.status == "worker_error"
-        self._pool.release(node, failed=failed)
+            if witness is not None:
+                self._pool.release(witness)
+            if not node_released:
+                self._pool.release(node, failed=failed)
         self._account(problem, outcome)
         self._budget_stop_check(outcome)
         self.write_status()
@@ -850,8 +978,17 @@ class FleetRunner:
 
     # -- dashboard endpoint ----------------------------------------------
 
-    def serve_status(self, host: str = "127.0.0.1", port: int = 18930) -> _StatusServer:
-        server = _StatusServer(self, host, port)
+    def serve_status(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 18930,
+        *,
+        auth_token: str | None = None,
+        max_connections: int = 16,
+    ) -> _StatusServer:
+        server = _StatusServer(
+            self, host, port, auth_token=auth_token, max_connections=max_connections
+        )
         server.start()
         self._status_server = server
         return server
@@ -860,7 +997,16 @@ class FleetRunner:
 class _StatusServer:
     """Read-only ``/api/state`` + ``/api/events`` (SSE) endpoint for the dashboard proxy."""
 
-    def __init__(self, runner: FleetRunner, host: str, port: int) -> None:
+    def __init__(
+        self,
+        runner: FleetRunner,
+        host: str,
+        port: int,
+        *,
+        auth_token: str | None = None,
+        max_connections: int = 16,
+    ) -> None:
+        self._token = require_safe_bind(host, auth_token, service="fleet status server")
         self._runner = runner
         self._stop = threading.Event()
         owner = self
@@ -882,6 +1028,9 @@ class _StatusServer:
 
             def do_GET(self) -> None:
                 path = self.path.split("?", 1)[0]
+                if not bearer_ok(self.headers.get("Authorization"), owner._token):
+                    self._json(401, {"error": "unauthorized"})
+                    return
                 if path == "/healthz":
                     self._json(200, {"ok": True})
                 elif path == "/api/state":
@@ -906,13 +1055,18 @@ class _StatusServer:
                 except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
                     return
 
-        self._httpd = ThreadingHTTPServer((host, port), Handler)
-        self._httpd.daemon_threads = True
+        self._httpd = BoundedThreadingHTTPServer(
+            (host, port), Handler, max_connections=max_connections
+        )
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
 
     @property
     def port(self) -> int:
         return int(self._httpd.server_address[1])
+
+    @property
+    def httpd(self) -> BoundedThreadingHTTPServer:
+        return self._httpd
 
     def state_payload(self) -> dict[str, object]:
         return cast(dict[str, object], self._runner.cluster_state().model_dump(mode="json"))
@@ -976,9 +1130,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--model", action="append", required=True, help="Model id (repeat to rotate)."
     )
     parser.add_argument("--api-key-env", default="OPENROUTER_API_KEY")
-    parser.add_argument("--price-in", type=float, default=3.0, help="USD per 1M prompt tokens.")
     parser.add_argument(
-        "--price-out", type=float, default=15.0, help="USD per 1M completion tokens."
+        "--price",
+        action="append",
+        default=[],
+        metavar="MODEL=IN,OUT",
+        help="Verified USD per 1M prompt,completion token ceiling for one model (repeat). "
+        "Every paid model needs its own entry; unknown paid models fail closed.",
+    )
+    parser.add_argument(
+        "--free-model",
+        action="append",
+        default=[],
+        help="Model id that is an explicitly free route (repeat). ':free' ids are free too.",
     )
     parser.add_argument("--max-tokens", type=int, default=4096)
     parser.add_argument("--tool-mode", choices=("native", "json"), default="native")
@@ -992,7 +1156,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--exec-timeout-s", type=int, default=120)
     parser.add_argument("--vcpus", type=int, default=2)
     parser.add_argument("--mem-mib", type=int, default=2048)
-    parser.add_argument("--work-mib", type=int, default=1024)
+    parser.add_argument(
+        "--work-mib",
+        type=int,
+        default=512,
+        help="Guest /work ext4 size for sessions and Witness replays (32..4096).",
+    )
+    parser.add_argument(
+        "--allow-same-node-witness",
+        action="store_true",
+        help="Single-node debugging only: receipts are capped at LIMITED, never accepted.",
+    )
+    parser.add_argument("--journal-dir", type=Path, default=None)
+    parser.add_argument("--status-token-env", default="SWARMLAB_STATUS_TOKEN")
+    parser.add_argument("--status-max-connections", type=int, default=16)
     parser.add_argument("--worker-token-env", default="SWARMLAB_WORKER_TOKEN")
     parser.add_argument("--hostile-cmd", action="append", default=[], help="Surface C command.")
     parser.add_argument("--required-ensures", action="append", default=[])
@@ -1020,7 +1197,30 @@ def _make_gate(args: argparse.Namespace) -> PatchGuardGate:
     )
 
 
+def parse_price_table(entries: Sequence[str]) -> dict[str, ModelPricing]:
+    """Parse ``MODEL=IN,OUT`` ceilings (USD per 1M tokens). Duplicates are rejected."""
+    table: dict[str, ModelPricing] = {}
+    for entry in entries:
+        model, sep, rest = entry.rpartition("=")
+        parts = rest.split(",")
+        if not sep or not model or len(parts) != 2:
+            raise ValueError(f"invalid --price entry {entry!r}; expected MODEL=IN,OUT")
+        if model in table:
+            raise ValueError(f"duplicate --price entry for {model!r}")
+        try:
+            table[model] = ModelPricing(float(parts[0]), float(parts[1]))
+        except ValueError:
+            raise ValueError(f"invalid --price entry {entry!r}") from None
+    return table
+
+
 def config_from_args(args: argparse.Namespace) -> FleetConfig:
+    models = cast(list[str], args.model)
+    prices = parse_price_table(cast(list[str], args.price))
+    free = set(cast(list[str], args.free_model))
+    for model in models:
+        if model not in prices and model not in free and not model.endswith(":free"):
+            raise ValueError(f"no verified --price ceiling for paid model {model!r}")
     gate = _make_gate(args)
     tasks: list[FleetTask] = []
     for path in cast(list[Path], args.problem):
@@ -1030,18 +1230,18 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
         else:
             source = RepoSource.from_problem(problem)
         tasks.append(FleetTask(problem=problem, source=source, gate=gate))
-    models = cast(list[str], args.model)
-    pricing = ModelPricing(float(args.price_in), float(args.price_out))
     llm_url = str(args.llm_url)
     api_key_env = str(args.api_key_env) if args.api_key_env else None
     max_tokens = int(args.max_tokens)
 
     def llm_factory(index: int) -> ChatClient:
+        model = models[index % len(models)]
         return OpenAICompatibleLLMClient(
             llm_url,
-            models[index % len(models)],
+            model,
             api_key_env=api_key_env,
-            pricing=pricing,
+            pricing=prices.get(model),
+            is_free_route=model in free,
             max_tokens=max_tokens,
         )
 
@@ -1065,6 +1265,8 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
             vcpus=int(args.vcpus), mem_mib=int(args.mem_mib), work_mib=int(args.work_mib)
         ),
         worker_token=os.environ.get(token_env) or None,
+        allow_same_node_witness=bool(args.allow_same_node_witness),
+        journal_dir=args.journal_dir,
         status_path=args.status_path,
         telemetry_db=args.telemetry_db,
         run_id=run_id,
@@ -1089,7 +1291,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         signal.signal(signal.SIGTERM, handle_signal)
     server = None
     if args.status_port is not None:
-        server = runner.serve_status(str(args.status_host), int(args.status_port))
+        status_token = os.environ.get(str(args.status_token_env)) or None
+        try:
+            server = runner.serve_status(
+                str(args.status_host),
+                int(args.status_port),
+                auth_token=status_token,
+                max_connections=int(args.status_max_connections),
+            )
+        except ValueError as exc:
+            sys.stderr.write(f"error: {exc}\n")
+            return 2
         sys.stderr.write(f"fleet status on http://{args.status_host}:{server.port}/api/state\n")
     try:
         summary = runner.run()

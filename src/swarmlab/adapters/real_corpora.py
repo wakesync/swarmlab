@@ -22,11 +22,12 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Literal, cast
+from typing import IO, Literal, cast
 
 from swarmlab.contracts import MetricDirection, ProblemSpec, VerifierSpec
 from swarmlab.sandbox.anti_vacuity import AntiVacuityConfig, strip_dafny_comments
@@ -35,10 +36,12 @@ __all__ = [
     "DAFNYBENCH_FROZEN_PATHS",
     "DAFNYBENCH_METRIC_KEY",
     "DAFNYBENCH_PROJECT_FILE",
+    "UNMATERIALIZED_BASE_PREFIX",
     "DafnyBenchEntry",
     "RealCorpusError",
     "build_dafnybench_anti_vacuity",
     "extract_ensures_clauses",
+    "is_unmaterialized_base",
     "load_dafnybench_jsonl",
     "load_git_repo_task",
     "materialize_dafnybench_repo",
@@ -285,7 +288,7 @@ def _make_entry(
             "not use assume, {:axiom}, {:verify false}, or decreases *."
         ),
         repo_url=repo_url,
-        base_sha=digest[:40],
+        base_sha=UNMATERIALIZED_BASE_PREFIX + digest[:40],
         allowed_paths=(file_path,),
         frozen_paths=DAFNYBENCH_FROZEN_PATHS,
         verifier=VerifierSpec(
@@ -310,67 +313,237 @@ def _make_entry(
     )
 
 
+UNMATERIALIZED_BASE_PREFIX = "unmaterialized-"
+_MAX_JSONL_ROWS = 1_000_000
+_MAX_JSONL_LINE_BYTES = 8 * 1024 * 1024
+_MAX_JSON_ARRAY_BYTES = 64 * 1024 * 1024
+_MAX_DIRECTORY_FILES = 100_000
+_READ_CHUNK = 65536
+_DFY_NAME_RE = re.compile(r"^[A-Za-z0-9_+.@-]{1,200}\.dfy$")
+
+
+def is_unmaterialized_base(base_sha: str) -> bool:
+    """True for the placeholder pin of an entry that has no real commit yet."""
+    return base_sha.startswith(UNMATERIALIZED_BASE_PREFIX)
+
+
+def _open_dir_nofollow(parent_fd: int, name: str) -> int:
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except OSError as exc:
+        raise RealCorpusError(f"dataset directory {name!r} is not a plain directory") from exc
+    return fd
+
+
+def _read_regular_at(dir_fd: int, name: str, limit: int) -> bytes:
+    """Read a regular, non-symlink file under ``dir_fd`` with a streaming byte cap."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except OSError as exc:
+        raise RealCorpusError(f"dataset file {name!r} is not a readable regular file") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RealCorpusError(f"dataset file {name!r} is not a regular file")
+        if st.st_size > limit:
+            raise RealCorpusError(f"dataset file {name!r} exceeds {limit} bytes")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, _READ_CHUNK)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise RealCorpusError(f"dataset file {name!r} exceeds {limit} bytes")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _read_text_at(dir_fd: int, name: str, limit: int = _MAX_SOURCE_BYTES) -> str:
+    return _read_regular_at(dir_fd, name, limit).decode("utf-8", errors="replace")
+
+
+def _list_dfy(dir_fd: int) -> list[str]:
+    names: list[str] = []
+    with os.scandir(dir_fd) as entries:
+        for entry in entries:
+            if len(names) >= _MAX_DIRECTORY_FILES:
+                raise RealCorpusError("dataset directory has too many files")
+            if entry.name.lower().endswith(".dfy") and _DFY_NAME_RE.fullmatch(entry.name):
+                names.append(entry.name)
+    return sorted(names)
+
+
+def _open_dataset_root(root: Path) -> int:
+    try:
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise RealCorpusError("DafnyBench directory must be a plain directory") from exc
+    return fd
+
+
+def _try_subdir(parent_fd: int, *parts: str) -> int | None:
+    fd = parent_fd
+    opened: list[int] = []
+    try:
+        for part in parts:
+            try:
+                st = os.stat(part, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return None
+            if stat.S_ISLNK(st.st_mode):
+                raise RealCorpusError(f"dataset directory {part!r} must not be a symlink")
+            if not stat.S_ISDIR(st.st_mode):
+                return None
+            fd = _open_dir_nofollow(fd, part)
+            opened.append(fd)
+        result = opened.pop() if opened else None
+        return result
+    finally:
+        for extra in opened:
+            os.close(extra)
+
+
 def _iter_json_rows(path: Path) -> Iterator[dict[str, object]]:
-    if path.stat().st_size > _MAX_DATASET_BYTES:
-        raise RealCorpusError(f"dataset file exceeds {_MAX_DATASET_BYTES} bytes: {path.name}")
-    text = path.read_text(encoding="utf-8")
-    stripped = text.lstrip()
-    if stripped.startswith("["):
-        try:
-            data: object = json.loads(text)
-        except ValueError as exc:
-            raise RealCorpusError(f"invalid JSON in {path.name}: {exc}") from None
-        if not isinstance(data, list):
-            raise RealCorpusError(f"expected a JSON array in {path.name}")
-        for index, row in enumerate(cast(list[object], data)):
-            if not isinstance(row, dict):
-                raise RealCorpusError(f"{path.name} row {index} is not an object")
-            yield cast(dict[str, object], row)
-        return
-    for line_no, line in enumerate(text.splitlines(), 1):
-        if not line.strip():
+    """Stream JSON array or JSONL rows with byte, line, row and nesting bounds."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        raise RealCorpusError(f"dataset file is not a readable regular file: {path.name}") from exc
+    with os.fdopen(fd, "rb") as handle:
+        st = os.fstat(handle.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise RealCorpusError(f"dataset path is not a regular file: {path.name}")
+        if st.st_size > _MAX_DATASET_BYTES:
+            raise RealCorpusError(f"dataset file exceeds {_MAX_DATASET_BYTES} bytes: {path.name}")
+        head = handle.read(_READ_CHUNK)
+        if head.lstrip().startswith(b"["):
+            yield from _iter_json_array(handle, head, path.name)
+            return
+        yield from _iter_jsonl(handle, head, path.name)
+
+
+def _decode_row(raw: bytes, where: str) -> dict[str, object]:
+    try:
+        obj: object = json.loads(raw.decode("utf-8"))
+    except RecursionError:
+        raise RealCorpusError(f"{where}: JSON nesting too deep") from None
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise RealCorpusError(f"invalid JSON at {where}: {type(exc).__name__}") from None
+    if not isinstance(obj, dict):
+        raise RealCorpusError(f"{where} is not an object")
+    return cast(dict[str, object], obj)
+
+
+def _iter_json_array(handle: IO[bytes], head: bytes, name: str) -> Iterator[dict[str, object]]:
+    data = bytearray(head)
+    while True:
+        chunk = handle.read(_READ_CHUNK)
+        if not chunk:
+            break
+        data.extend(chunk)
+        if len(data) > _MAX_JSON_ARRAY_BYTES:
+            raise RealCorpusError(
+                f"JSON array dataset exceeds {_MAX_JSON_ARRAY_BYTES} bytes; use JSONL: {name}"
+            )
+    try:
+        parsed: object = json.loads(bytes(data).decode("utf-8"))
+    except RecursionError:
+        raise RealCorpusError(f"{name}: JSON nesting too deep") from None
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise RealCorpusError(f"invalid JSON in {name}: {type(exc).__name__}") from None
+    if not isinstance(parsed, list):
+        raise RealCorpusError(f"expected a JSON array in {name}")
+    rows = cast(list[object], parsed)
+    if len(rows) > _MAX_JSONL_ROWS:
+        raise RealCorpusError(f"{name} exceeds {_MAX_JSONL_ROWS} rows")
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise RealCorpusError(f"{name} row {index} is not an object")
+        yield cast(dict[str, object], row)
+
+
+def _iter_jsonl(handle: IO[bytes], head: bytes, name: str) -> Iterator[dict[str, object]]:
+    buffer = bytearray(head)
+    line_no = 0
+    rows = 0
+    eof = False
+    while True:
+        newline = buffer.find(b"\n")
+        if newline < 0 and not eof:
+            if len(buffer) > _MAX_JSONL_LINE_BYTES:
+                raise RealCorpusError(f"{name} line {line_no + 1} exceeds the line size limit")
+            chunk = handle.read(_READ_CHUNK)
+            if chunk:
+                buffer.extend(chunk)
+            else:
+                eof = True
             continue
-        try:
-            row_obj: object = json.loads(line)
-        except ValueError as exc:
-            raise RealCorpusError(f"invalid JSONL in {path.name} line {line_no}: {exc}") from None
-        if not isinstance(row_obj, dict):
-            raise RealCorpusError(f"{path.name} line {line_no} is not an object")
-        yield cast(dict[str, object], row_obj)
+        if newline < 0:
+            line, buffer = bytes(buffer), bytearray()
+        else:
+            line = bytes(buffer[:newline])
+            del buffer[: newline + 1]
+        line_no += 1
+        if len(line) > _MAX_JSONL_LINE_BYTES:
+            raise RealCorpusError(f"{name} line {line_no} exceeds the line size limit")
+        if line.strip():
+            rows += 1
+            if rows > _MAX_JSONL_ROWS:
+                raise RealCorpusError(f"{name} exceeds {_MAX_JSONL_ROWS} rows")
+            yield _decode_row(line, f"{name} line {line_no}")
+        if eof and not buffer:
+            return
 
 
 def _iter_directory(root: Path) -> Iterator[tuple[str, str, str, str | None]]:
-    """Yield ``(raw_id, file_name, hints_removed, ground_truth)`` from a directory dataset."""
-    hints_dir = next(
-        (d for d in (root / "hints_removed", root / "dataset" / "hints_removed") if d.is_dir()),
-        None,
-    )
-    truth_dir = next(
-        (d for d in (root / "ground_truth", root / "dataset" / "ground_truth") if d.is_dir()),
-        None,
-    )
-    if hints_dir is None and truth_dir is None:
-        for path in sorted(root.rglob("*.dfy")):
-            if path.is_file() and not path.is_symlink():
-                text = path.read_text(encoding="utf-8", errors="replace")
-                yield path.stem, path.name, text, None
-        return
-    truths: dict[str, Path] = {}
-    if truth_dir is not None:
-        for path in sorted(truth_dir.glob("*.dfy")):
-            truths[path.stem] = path
-    if hints_dir is None:
-        for stem, path in sorted(truths.items()):
-            text = path.read_text(encoding="utf-8", errors="replace")
-            yield stem, path.name, text, text
-        return
-    for path in sorted(hints_dir.glob("*.dfy")):
-        if not path.is_file() or path.is_symlink():
-            continue
-        stem = re.sub(r"_no_hints$", "", path.stem)
-        truth_path = truths.get(stem)
-        truth = truth_path.read_text(encoding="utf-8", errors="replace") if truth_path else None
-        yield stem, path.name, path.read_text(encoding="utf-8", errors="replace"), truth
+    """Yield ``(raw_id, file_name, hints_removed, ground_truth)`` from a directory dataset.
+
+    Every directory component and leaf file is opened with ``O_NOFOLLOW`` relative
+    to the dataset root, so symlinks at any level are rejected, and every read is
+    bounded while streaming.
+    """
+    root_fd = _open_dataset_root(root)
+    fds: list[int] = [root_fd]
+    try:
+        hints_fd = _try_subdir(root_fd, "hints_removed")
+        if hints_fd is None:
+            hints_fd = _try_subdir(root_fd, "dataset", "hints_removed")
+        truth_fd = _try_subdir(root_fd, "ground_truth")
+        if truth_fd is None:
+            truth_fd = _try_subdir(root_fd, "dataset", "ground_truth")
+        for fd in (hints_fd, truth_fd):
+            if fd is not None:
+                fds.append(fd)
+        if hints_fd is None and truth_fd is None:
+            for name in _list_dfy(root_fd):
+                yield name[:-4], name, _read_text_at(root_fd, name), None
+            return
+        truths: dict[str, str] = {}
+        if truth_fd is not None:
+            for name in _list_dfy(truth_fd):
+                truths[name[:-4]] = name
+        if hints_fd is None:
+            assert truth_fd is not None
+            for stem, name in sorted(truths.items()):
+                text = _read_text_at(truth_fd, name)
+                yield stem, name, text, text
+            return
+        for name in _list_dfy(hints_fd):
+            stem = re.sub(r"_no_hints$", "", name[:-4])
+            truth_name = truths.get(stem)
+            truth = (
+                _read_text_at(truth_fd, truth_name)
+                if truth_name is not None and truth_fd is not None
+                else None
+            )
+            yield stem, name, _read_text_at(hints_fd, name), truth
+    finally:
+        for fd in fds:
+            os.close(fd)
 
 
 def load_dafnybench_jsonl(
@@ -387,8 +560,11 @@ def load_dafnybench_jsonl(
     ``file``/``filename``), ``hints_removed`` (or ``program``/``input``), and
     optional ``ground_truth`` (or ``solution``/``output``). Rows without a
     hints-removed program fall back to the ground truth. Duplicate task ids are
-    rejected. ``base_sha`` is a deterministic content pin until
-    :func:`materialize_dafnybench_repo` re-pins it to a real commit.
+    rejected. Until :func:`materialize_dafnybench_repo` re-pins an entry to a real
+    commit, ``base_sha`` is ``unmaterialized-<content digest>``, which is never a
+    valid commit id, so live runners refuse it (:func:`is_unmaterialized_base`).
+    Directory datasets reject symlinks at every level; JSONL is streamed with
+    line, row and byte bounds, and excessive nesting is an input error.
     """
     source = Path(path)
     if limit is not None and limit < 1:
@@ -413,6 +589,8 @@ def load_dafnybench_jsonl(
         entries.append(entry)
         return limit is not None and len(entries) >= limit
 
+    if source.is_symlink():
+        raise RealCorpusError("DafnyBench path must not be a symlink")
     if source.is_dir():
         for raw_id, file_name, hints, truth in _iter_directory(source):
             if add(raw_id, file_name, hints, truth):
@@ -452,6 +630,19 @@ def build_dafnybench_anti_vacuity(
     )
 
 
+def _validated_entry_path(file_path: str) -> PurePosixPath:
+    rel = PurePosixPath(file_path)
+    if (
+        rel.is_absolute()
+        or len(rel.parts) != 2
+        or rel.parts[0] != "src"
+        or not _DFY_NAME_RE.fullmatch(rel.parts[1])
+        or rel.parts[1] in (".", "..")
+    ):
+        raise RealCorpusError(f"entry file path is not a safe src/<name>.dfy path: {file_path!r}")
+    return rel
+
+
 def materialize_dafnybench_repo(entry: DafnyBenchEntry, dest_dir: Path) -> DafnyBenchEntry:
     """Seed a fresh git repo for ``entry`` and return the entry re-pinned to its commit.
 
@@ -459,18 +650,28 @@ def materialize_dafnybench_repo(entry: DafnyBenchEntry, dest_dir: Path) -> Dafny
     ``verifier/dfyconfig.toml``. ``dest_dir`` must be absent or empty; place it
     under the worker repo root so ``RepoSource(repo_path=...)`` is permitted.
     """
+    rel = _validated_entry_path(entry.file_path)
+    if len(entry.hints_removed.encode("utf-8")) > _MAX_SOURCE_BYTES:
+        raise RealCorpusError(f"entry source exceeds {_MAX_SOURCE_BYTES} bytes")
+    if dest_dir.is_symlink():
+        raise RealCorpusError("destination must not be a symlink")
     repo = dest_dir.resolve()
     if repo.exists() and (not repo.is_dir() or any(repo.iterdir())):
         raise RealCorpusError("destination must be absent or an empty directory")
-    target = repo / entry.file_path
+    repo.mkdir(parents=True, exist_ok=True)
+    target = repo.joinpath(*rel.parts)
+    if not target.resolve().is_relative_to(repo):
+        raise RealCorpusError("entry path escapes the destination repository")
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(entry.hints_removed, encoding="utf-8")
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(entry.hints_removed)
     project = repo / DAFNYBENCH_PROJECT_FILE
     project.parent.mkdir(parents=True, exist_ok=True)
     include = os.path.relpath(target, project.parent).replace(os.sep, "/")
     project.write_text(f"includes = [{json.dumps(include)}]\n", encoding="utf-8")
     _git(repo, "init", "-q", "-b", "main")
-    _git(repo, "add", entry.file_path, DAFNYBENCH_PROJECT_FILE)
+    _git(repo, "add", "--", rel.as_posix(), DAFNYBENCH_PROJECT_FILE)
     _git(
         repo,
         "-c",
