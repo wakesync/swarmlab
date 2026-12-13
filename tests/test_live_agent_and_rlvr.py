@@ -2477,6 +2477,22 @@ def _verdict_receipt(
     )
 
 
+@pytest.mark.parametrize(
+    ("direction", "worse"),
+    [(MetricDirection.MAXIMIZE, 0.5), (MetricDirection.MINIMIZE, 1.5)],
+)
+@pytest.mark.parametrize("equal", [True, False])
+def test_non_improving_pass_reward(
+    problem: ProblemSpec, direction: MetricDirection, worse: float, equal: bool
+) -> None:
+    verifier = problem.verifier.model_copy(update={"direction": direction})
+    task = problem.model_copy(update={"verifier": verifier})
+    metric = 1.0 if equal else worse
+    assert learning_reward(task, _verdict_receipt(task, Verdict.PASS, metric)) == 0.1
+    unset = task.model_copy(update={"baseline_metric": None})
+    assert learning_reward(unset, _verdict_receipt(unset, Verdict.PASS, metric)) == 1.0
+
+
 def test_learning_reward_is_a_pure_function_of_receipt_and_baseline(problem: ProblemSpec) -> None:
     assert problem.baseline_metric == 1.0
     assert learning_reward(problem, _verdict_receipt(problem, Verdict.ERROR)) is None

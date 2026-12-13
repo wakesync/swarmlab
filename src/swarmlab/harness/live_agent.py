@@ -2065,7 +2065,10 @@ def learning_reward(
     baseline = problem.baseline_metric
     delta = compute_marginal_delta(problem.verifier.direction, baseline, receipt.metric_value)
     return compute_reward_scalar(
-        Verdict.PASS, delta, reference_best=baseline if delta > 0 else None, promoted=True
+        Verdict.PASS,
+        delta,
+        reference_best=baseline if delta > 0 else None,
+        promoted=baseline is None,
     )
 
 
