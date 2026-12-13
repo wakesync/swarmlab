@@ -74,6 +74,13 @@ DEFAULT_REPO_URL = "https://github.com/wakesync/flashprove"
 DEFAULT_BASELINE_RESULT_ID = "cpu-verifier-inline-limbs"
 DEFAULT_BASELINE_METRIC_NAME = "verify_wall_candidate_j1"
 DEFAULT_BASELINE_METRIC = 2.145
+# Upstream ``DEFAULT_TOTAL_TIMEOUT_S`` is 900 s. The Witness deadline sits 300 s
+# above it so a run near the upstream budget ends with upstream's own diagnostic
+# FAIL instead of racing the Witness kill (interpreter and gate startup, guest
+# boot). Fleet callers must forward this value: the worker daemon's /v1/verify
+# ``timeout_s`` defaults to 120 s.
+UPSTREAM_TOTAL_TIMEOUT_SECONDS = 900
+DEFAULT_TIMEOUT_SECONDS = 1200
 
 # The generic Witness only requires a finite metric. Lock the pack-specific
 # validator into argv so it runs before scoring, without a SwarmLab install
@@ -727,7 +734,7 @@ def build_flashprove_cpu_verifier_problem(
     baseline_metric: float | None = DEFAULT_BASELINE_METRIC,
     repo_url: str = DEFAULT_REPO_URL,
     verifier_command: tuple[str, ...] | None = None,
-    timeout_seconds: int = 900,
+    timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
 ) -> ProblemSpec:
     """Build the frozen ``flashprove-cpu-verifier`` problem at ``base_sha``.
 

@@ -6,6 +6,9 @@
   "use strict";
 
   var SVG_NS = "http://www.w3.org/2000/svg";
+  /* Must equal static_export.SCHEMA_VERSION. The exporter checks this line and
+   * refuses to write a bundle whose viewer and data disagree. */
+  var EXPECTED_SCHEMA_VERSION = 2;
   var VERDICT_LABEL = {
     pass: "PASS",
     fail: "FAIL",
@@ -177,10 +180,12 @@
       sub.push("  no baseline");
     }
     root.appendChild(kpi("Best metric", fmt(t.best_metric), sub));
+    /* verified_oracle_passes is tier-independent: attempts with at least one
+     * verified oracle PASS. It reads the same in both tiers. */
     root.appendChild(kpi(
-      "Verified oracle E4 passes",
+      "Verified oracle E4 attempts",
       String(t.verified_oracle_passes),
-      "of " + t.passed_attempts + " counted passes",
+      "with an E4 PASS; " + t.passed_attempts + " passed in this tier",
       "ok"
     ));
     var stats = tierStats();
@@ -511,8 +516,29 @@
     });
   }
 
+  /* Refuse, never partially render, data from another exporter version. Older
+   * data lacks is_verified_oracle and carries a verified tier computed by
+   * security acceptance alone, so its credit cannot be repaired client side. */
+  function refuseVersion(found) {
+    var badge = $("status");
+    badge.className = "badge badge-bad";
+    badge.textContent = "VERSION MISMATCH";
+    $("main").hidden = true;
+    showBanner(
+      "This viewer needs frontier data schema v" + EXPECTED_SCHEMA_VERSION + " but loaded " +
+        (typeof found === "number" ? "v" + found : "data with no schema version") +
+        ". Re-export the bundle with the current exporter, or hard-refresh this page to drop a cached viewer.",
+      "schema_version " + String(found)
+    );
+  }
+
   function start(data) {
-    if (!data || !Array.isArray(data.problems)) { throw new Error("malformed frontier.json"); }
+    if (!data || typeof data !== "object") { throw new Error("malformed frontier.json"); }
+    if (data.schema_version !== EXPECTED_SCHEMA_VERSION) {
+      refuseVersion(data.schema_version);
+      return;
+    }
+    if (!Array.isArray(data.problems)) { throw new Error("malformed frontier.json"); }
     state.data = data;
     state.tier = data.default_trust_tier === "verified_oracle" ? "verified_oracle" : "all";
     if (data.title) {

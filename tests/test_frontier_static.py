@@ -8,7 +8,9 @@ import json
 import math
 import os
 import re
+import shutil
 import stat
+import subprocess
 import sys
 import threading
 from collections.abc import Callable
@@ -489,7 +491,7 @@ def test_static_ui_hygiene(ledger: Path, tmp_path: Path) -> None:
     assert "__SWARMLAB_TITLE__" not in html
     for tag in re.findall(r"<(?:script|link)\b[^>]*>", html):
         assert "http://" not in tag and "https://" not in tag
-    assert 'src="./explorer.js"' in html and 'href="./styles.css"' in html
+    assert 'src="./explorer.js?v=' in html and 'href="./styles.css"' in html
     assert "@import" not in css and "url(http" not in css
     assert "./data/frontier.json" in js
     for banned in (
@@ -1017,25 +1019,227 @@ def test_display_metadata_is_bounded_but_ids_are_not(tmp_path: Path) -> None:
     assert p["problem_id"] == "bounded"
 
 
-def test_explorer_derives_verdict_stats_from_active_tier() -> None:
-    js = (ROOT / "src" / "swarmlab" / "dashboard" / "static_explorer" / "explorer.js").read_text(
-        encoding="utf-8"
+HARNESS = ROOT / "tests" / "js" / "explorer_harness.cjs"
+EXPLORER_JS = ROOT / "src" / "swarmlab" / "dashboard" / "static_explorer" / "explorer.js"
+
+
+def _run_explorer(tmp_path: Path, data: dict[str, Any], *tiers: str) -> list[dict[str, Any]]:
+    """Execute the real explorer.js against ``data`` in node with a DOM shim."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    data_path = tmp_path / "frontier-under-test.json"
+    data_path.write_text(json.dumps(data), encoding="utf-8")
+    proc = subprocess.run(
+        [node, str(HARNESS), str(EXPLORER_JS), str(data_path), *tiers],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
     )
+    assert proc.returncode == 0, proc.stderr
+    return cast(list[dict[str, Any]], json.loads(proc.stdout))
 
-    def body(name: str) -> str:
-        start = js.index(f"function {name}(")
-        nxt = js.find("\n  function ", start + 1)
-        return js[start : nxt if nxt != -1 else len(js)]
 
-    assert "r.is_verified_oracle === true" in body("rowsForTier")
-    stats = body("tierStats")
-    assert "rowsForTier()" in stats and "negative_verdicts" in stats
-    for name in ("renderKpis", "renderVerdicts"):
-        assert "tierStats()" in body(name), name
-    assert "rowsForTier()" in body("renderLedger")
-    # Problem-wide counts must not leak into tier-scoped widgets.
+def _mixed_tier_ledger(root: Path) -> tuple[str, str]:
+    """One attempt with an accepted LIMITED PASS, another with an E4 PASS."""
+    store = LedgerStore(root)
+    problem = _problem("mixed", MetricDirection.MINIMIZE, 100.0)
+    limited_attempt = _attempt(problem.problem_id, "alice", GPT, 1, "fast path")
+    oracle_attempt = _attempt(problem.problem_id, "bob", CLAUDE, 2, "slow path")
+    store.save_problem(problem)
+    store.save_attempt(limited_attempt)
+    store.save_attempt(oracle_attempt)
+    draft = _receipt(limited_attempt, Verdict.PASS, 1, metric=50.0, sandbox=FC, accepted=True)
+    limited = draft.model_copy(update={"evidence_level": EvidenceLevel.LIMITED})
+    limited = limited.model_copy(update={"receipt_id": compute_receipt_id(limited)})
+    oracle = _receipt(oracle_attempt, Verdict.PASS, 2, metric=80.0, sandbox=FC, accepted=True)
+    store.save_receipt(limited)
+    store.save_receipt(oracle)
+    return limited.receipt_id, oracle.receipt_id
+
+
+def test_explorer_tier_widgets_never_read_problem_wide_counts() -> None:
+    js = EXPLORER_JS.read_text(encoding="utf-8")
     assert "p.verdict_counts" not in js
     assert "p.negative_results" not in js
+
+
+def _kpi(snap: dict[str, Any], label: str) -> list[str]:
+    return next(k for k in snap["kpis"] if k[0] == label)
+
+
+def test_explorer_executes_v2_bundle_and_verified_tier_excludes_accepted_limited(
+    tmp_path: Path,
+) -> None:
+    limited_id, oracle_id = _mixed_tier_ledger(tmp_path / "ledger")
+    payload = build_frontier_payload(tmp_path / "ledger")
+    assert payload["schema_version"] == static_export_mod.SCHEMA_VERSION == 2
+    initial, verified, back = _run_explorer(tmp_path, payload, "verified_oracle", "all")
+
+    assert initial["status"] == "LEDGER VERIFIED"
+    assert initial["banner_hidden"] is True and initial["main_hidden"] is False
+    # All tier: both PASS rows, limited point styled as limited, oracle as E4.
+    assert len(initial["ledger_rows"]) == 2
+    styles = {p["receipt_id"]: (p["tag"], p["cls"].split()) for p in initial["points"]}
+    assert styles[limited_id][0] == "rect" and "pt-lim" in styles[limited_id][1]
+    assert "pt-e4" not in styles[limited_id][1]
+    assert styles[oracle_id][0] == "circle" and "pt-e4" in styles[oracle_id][1]
+
+    # Verified tier: the security-accepted LIMITED receipt is gone everywhere.
+    assert len(verified["ledger_rows"]) == 1
+    assert all(limited_id[:10] not in " ".join(row) for row in verified["ledger_rows"])
+    assert [p["receipt_id"] for p in verified["points"]] == [oracle_id]
+    assert verified["pills"][0] == "ALL1"
+
+    # N2: the E4 KPI reads the same in both tiers for the same ledger.
+    label = "Verified oracle E4 attempts"
+    assert _kpi(initial, label)[1] == _kpi(verified, label)[1] == _kpi(back, label)[1] == "1"
+    assert back == initial
+
+
+def test_explorer_point_styling_requires_verified_oracle_flag(tmp_path: Path) -> None:
+    """An E4-level, security-accepted point still renders as limited without the flag."""
+    _mixed_tier_ledger(tmp_path / "ledger")
+    payload = build_frontier_payload(tmp_path / "ledger")
+    points = payload["problems"][0]["tiers"]["all"]["points"]
+    oracle = next(p for p in points if p["is_verified_oracle"])
+    # The old rule (evidence_level >= 4 and security_acceptance) would call this E4.
+    oracle["is_verified_oracle"] = False
+    assert oracle["evidence_level"] == 4 and oracle["security_acceptance"] is True
+    (snap,) = _run_explorer(tmp_path, payload)
+    styles = {p["receipt_id"]: (p["tag"], p["cls"]) for p in snap["points"]}
+    tag, cls = styles[oracle["receipt_id"]]
+    assert tag == "rect" and "pt-lim" in cls.split() and "pt-e4" not in cls.split()
+
+
+@pytest.mark.parametrize("version", [1, None, 3, "2"])
+def test_explorer_refuses_other_schema_versions(tmp_path: Path, version: object) -> None:
+    _mixed_tier_ledger(tmp_path / "ledger")
+    payload = build_frontier_payload(tmp_path / "ledger")
+    if version is None:
+        del payload["schema_version"]
+    else:
+        payload["schema_version"] = version
+    if version == 1:
+        # A real v1 bundle: no is_verified_oracle on rows or points.
+        for problem in payload["problems"]:
+            for row in problem["rows"]:
+                del row["is_verified_oracle"]
+            for tier in problem["tiers"].values():
+                for point in tier["points"]:
+                    del point["is_verified_oracle"]
+    (snap,) = _run_explorer(tmp_path, payload)
+    assert snap["status"] == "VERSION MISMATCH"
+    assert snap["main_hidden"] is True and snap["banner_hidden"] is False
+    assert "Re-export" in snap["banner"] and "hard-refresh" in snap["banner"]
+    assert snap["kpis"] == [] and snap["ledger_rows"] == [] and snap["points"] == []
+
+
+def test_all_and_verified_tier_e4_counts_agree_after_replay(tmp_path: Path) -> None:
+    """A limited PASS later replayed at E4 counts once in both tiers."""
+    store = LedgerStore(tmp_path)
+    problem = _problem("replayed", MetricDirection.MINIMIZE, 100.0)
+    attempt = _attempt(problem.problem_id, "alice", GPT, 1, "fast path")
+    store.save_problem(problem)
+    store.save_attempt(attempt)
+    store.save_receipt(_receipt(attempt, Verdict.PASS, 1, metric=50.0, sandbox=SandboxKind.DOCKER))
+    store.save_receipt(_receipt(attempt, Verdict.PASS, 3, metric=80.0, sandbox=FC, accepted=True))
+    view = _problem_payload(build_frontier_payload(tmp_path), problem.problem_id)
+    every, verified = view["tiers"]["all"], view["tiers"]["verified_oracle"]
+    assert every["verified_oracle_passes"] == verified["verified_oracle_passes"] == 1
+    # The All tier still counts and plots the earliest PASS, which is not E4.
+    assert [p["is_verified_oracle"] for p in every["points"]] == [False]
+
+
+def test_index_html_cache_busts_explorer_js(ledger: Path, tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    export_static_frontier(ledger, out)
+    html = (out / "index.html").read_text(encoding="utf-8")
+    js = (out / "explorer.js").read_bytes()
+    token = f"2-{hashlib.sha256(js).hexdigest()[:16]}"
+    assert static_export_mod.asset_version(js) == token
+    assert f'<script src="./explorer.js?v={token}" defer></script>' in html
+    assert "__SWARMLAB_ASSET_VERSION__" not in html
+    assert re.findall(r'explorer\.js[^"]*', html) == [f"explorer.js?v={token}"]
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["schema_version"] == 2
+    data = json.loads((out / "data" / "frontier.json").read_text(encoding="utf-8"))
+    assert data["schema_version"] == 2
+
+
+def _rewrite_bundle(out: Path, rel: str, data: bytes) -> None:
+    """Replace one bundle file and re-sign the manifest so only consistency can fail."""
+    (out / rel).write_bytes(data)
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    manifest["files"][rel] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    (out / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def test_verify_rejects_mixed_version_bundles(ledger: Path, tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    export_static_frontier(ledger, out)
+    raw = {rel: (out / rel).read_bytes() for rel in ("index.html", "explorer.js", DATA)}
+
+    old_data = json.loads(raw[DATA])
+    old_data["schema_version"] = 1
+    _rewrite_bundle(out, DATA, json.dumps(old_data).encode())
+    assert verify_static_bundle(out) == [f"{DATA}: unsupported schema_version"]
+
+    flagless = json.loads(raw[DATA])
+    del flagless["problems"][0]["rows"][0]["is_verified_oracle"]
+    _rewrite_bundle(out, DATA, json.dumps(flagless).encode())
+    assert verify_static_bundle(out) == [f"{DATA}: rows or points lack is_verified_oracle"]
+    _rewrite_bundle(out, DATA, raw[DATA])
+
+    old_js = raw["explorer.js"].replace(
+        b"var EXPECTED_SCHEMA_VERSION = 2;", b"var EXPECTED_SCHEMA_VERSION = 1;"
+    )
+    _rewrite_bundle(out, "explorer.js", old_js)
+    problems = verify_static_bundle(out)
+    assert "explorer.js: viewer schema version does not match the exporter" in problems
+    assert "index.html: script tag is not cache-busted for this explorer.js" in problems
+    _rewrite_bundle(out, "explorer.js", raw["explorer.js"])
+
+    stale_html = re.sub(rb'explorer\.js\?v=[^"]+', b"explorer.js", raw["index.html"])
+    _rewrite_bundle(out, "index.html", stale_html)
+    assert verify_static_bundle(out) == [
+        "index.html: script tag is not cache-busted for this explorer.js"
+    ]
+    _rewrite_bundle(out, "index.html", raw["index.html"])
+    assert verify_static_bundle(out) == []
+
+
+DATA = "data/frontier.json"
+
+
+def test_exporter_refuses_to_write_mismatched_bundle(
+    ledger: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assets = tmp_path / "assets"
+    shutil.copytree(static_export_mod.ASSET_DIR, assets)
+    js = assets / "explorer.js"
+    js.write_text(
+        js.read_text(encoding="utf-8").replace(
+            "var EXPECTED_SCHEMA_VERSION = 2;", "var EXPECTED_SCHEMA_VERSION = 1;"
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(static_export_mod, "ASSET_DIR", assets)
+    with pytest.raises(StaticExportError, match="viewer schema version"):
+        export_static_frontier(ledger, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_v1_bundle_is_replaceable_but_not_current(ledger: Path, tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    export_static_frontier(ledger, out)
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    manifest["schema_version"] = 1
+    (out / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    assert verify_static_bundle(out) == ["manifest.json: unsupported schema_version"]
+    export_static_frontier(ledger, out)
+    assert verify_static_bundle(out) == []
 
 
 def test_cli_verify_only(ledger: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

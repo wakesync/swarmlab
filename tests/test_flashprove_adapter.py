@@ -426,7 +426,8 @@ def test_default_problem_spec_shape() -> None:
     assert (verifier.metric_key, verifier.parse_mode) == ("verify_wall_s", "json_stdout")
     assert verifier.command == fp.DEFAULT_VERIFIER_COMMAND
     assert verifier.command[-3:] == ("python3", "-B", "scripts/verify_cpu_hotpath.py")
-    assert verifier.timeout_seconds == 900
+    assert verifier.timeout_seconds == fp.DEFAULT_TIMEOUT_SECONDS == 1200
+    assert verifier.timeout_seconds >= fp.UPSTREAM_TOTAL_TIMEOUT_SECONDS + 120
 
 
 @pytest.mark.parametrize(
