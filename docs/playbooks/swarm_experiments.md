@@ -20,7 +20,7 @@ Both tasks are scripted controls, not estimates of model performance. Budget and
 
 Each round covers every seed from `shared_seed` through `shared_seed + agents_per_cohort - 1`. Separate databases keep the two shared arms independent. Even rounds propose a trap unless a signed coordinator failure rules it out. A ridge finding improves the next proposal. Only Fork & Compound can extend the previous round's best immutable workspace.
 
-The verifier takes trusted synthetic outcomes, not unsigned agent self-reports. It orders by round then seed. Pass and repeated dead-end rates use all episodes as denominator; only verified results contribute to the numerator. Frontier advances strictly beat the running best starting at baseline. Lift averages direction-adjusted differences of per-seed best scores. Dead-end reductions subtract each shared rate from Solo's rate.
+The verifier takes trusted synthetic outcomes, not unsigned agent self-reports. It orders by round then seed. Pass and repeated dead-end rates use all episodes as denominator; only verified results contribute to the numerator. Frontier advances strictly beat the running best starting at baseline, in the reported metric and the configured direction; the first winner keeps ties. Every row's parent must equal the expected value exactly, nulls included: the pre-round verified frontier for Fork & Compound (None until one exists), always None for Solo and Whisper Board. The runner picks parents with the same rule. Baselines with magnitude 2^53 or more are rejected because they cannot resolve unit improvements. Lift averages direction-adjusted differences of per-seed best scores. Dead-end reductions subtract each shared rate from Solo's rate.
 
 ## Evidence relay
 

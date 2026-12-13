@@ -2,13 +2,14 @@
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from swarmlab.adapters.osint.citation_oracle import CitationStatus, EvidenceGraphExport
 from swarmlab.adapters.osint.egress_proxy import ReceiptLogTamperedError
 from swarmlab.cluster import experiments as ex
-from swarmlab.cluster.board import BoardPost, verify_post
+from swarmlab.cluster.board import BoardPost, BoardStore, verify_post
 from swarmlab.cluster.fleet_board import BoardEpisode, FleetBoard
 from swarmlab.contracts import canonical_json, sha256_text
 
@@ -99,6 +100,133 @@ def test_invalid_rows(
     rows[i] = rows[i].model_copy(update={field: value})
     with pytest.raises(ValueError):
         ex.verify_collaborative_lift(lift.plan, rows)
+
+
+def test_required_parent(lift: ex.CollaborativeLiftReport) -> None:
+    rows = list(lift.outcomes)
+    forks = [i for i, r in enumerate(rows) if r.parent_episode_id is not None]
+    assert forks
+    assert all(rows[i].cohort_id == "fork_and_compound" for i in forks)
+    for i in forks:
+        cleared = list(rows)
+        cleared[i] = rows[i].model_copy(update={"parent_episode_id": None})
+        with pytest.raises(ValueError):
+            ex.verify_collaborative_lift(lift.plan, cleared)
+    every = [r.model_copy(update={"parent_episode_id": None}) for r in rows]
+    with pytest.raises(ValueError):
+        ex.verify_collaborative_lift(lift.plan, every)
+    # Round 0 has no frontier yet: a null parent is the only valid inheritance.
+    first = [r for r in rows if r.cohort_id == "fork_and_compound" and r.round_index == 0]
+    assert first and all(r.parent_episode_id is None for r in first)
+    assert ex.verify_collaborative_lift(lift.plan, rows) == lift.verdict
+
+
+def test_no_frontier_round(tmp_path: Path) -> None:
+    # One agent per arm: round 0 fails, so round 1 still forks from no frontier.
+    cfg = ex.CollaborativeLiftConfig(agents_per_cohort=1, rounds=2)
+    report = ex.run_collaborative_lift_offline(cfg, tmp_path)
+    forks = [r for r in report.outcomes if r.cohort_id == "fork_and_compound"]
+    assert all(r.parent_episode_id is None for r in forks if r.round_index == 0)
+    assert all(not r.passed for r in forks if r.round_index == 0)
+    assert all(r.parent_episode_id is None and r.passed for r in forks if r.round_index == 1)
+    assert ex.verify_collaborative_lift(report.plan, report.outcomes) == report.verdict
+
+
+@pytest.mark.parametrize("direction", ["maximize", "minimize"])
+@pytest.mark.parametrize("baseline", [1e15, -1e15, 2.0**52])
+def test_large_baseline(tmp_path: Path, baseline: float, direction: ex.Direction) -> None:
+    cfg = ex.CollaborativeLiftConfig(baseline_metric=baseline, direction=direction)
+    report = ex.run_collaborative_lift_offline(cfg, tmp_path)
+    assert report.verdict.fork_vs_solo_lift > report.verdict.whisper_vs_solo_lift > 0
+    assert any(r.parent_episode_id for r in report.outcomes)
+
+
+@pytest.mark.parametrize("baseline", [1e20, -1e20, 2.0**53])
+def test_unresolvable_baseline(lift: ex.CollaborativeLiftReport, baseline: float) -> None:
+    with pytest.raises(ValueError):
+        ex.CollaborativeLiftConfig(baseline_metric=baseline)
+    with pytest.raises(ValueError):
+        ex.verify_collaborative_lift(lift.plan, lift.outcomes, baseline_metric=baseline)
+
+
+def test_solo_never_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Attribute every reader call (even ones returning nothing) to the open episode.
+    current: list[str] = []
+    calls: dict[str, int] = {}
+    opened, notes, posts = FleetBoard.open_episode, FleetBoard.read_notes, BoardStore.read_posts
+
+    def open_episode(board: FleetBoard, **kwargs: Any) -> BoardEpisode:
+        current[:] = [kwargs["agent_id"]]
+        calls.setdefault(kwargs["agent_id"], 0)
+        return opened(board, **kwargs)
+
+    def count() -> None:
+        calls[current[0]] += 1
+
+    def read_notes(board: FleetBoard, episode: BoardEpisode) -> tuple[BoardPost, ...]:
+        count()
+        return notes(board, episode)
+
+    def read_posts(store: BoardStore, *args: Any, **kwargs: Any) -> tuple[BoardPost, ...]:
+        count()
+        return posts(store, *args, **kwargs)
+
+    monkeypatch.setattr(FleetBoard, "open_episode", open_episode)
+    monkeypatch.setattr(FleetBoard, "read_notes", read_notes)
+    monkeypatch.setattr(BoardStore, "read_posts", read_posts)
+    report = ex.run_collaborative_lift_offline(ex.CollaborativeLiftConfig(), tmp_path)
+    solo = [e for e in calls if e.startswith("solo-")]
+    assert len(solo) == 12 and all(calls[e] == 0 for e in solo)
+    assert all(calls[e] > 0 for e in calls if not e.startswith("solo-"))
+    assert all(r.board_reads == 0 for r in report.outcomes if r.cohort_id == "solo")
+
+
+def _scored(lift: ex.CollaborativeLiftReport, offset: dict[str, float]) -> list[ex.EpisodeOutcome]:
+    return [
+        r.model_copy(
+            update={
+                "metric": float(r.seed) + offset[r.cohort_id],
+                "parent_episode_id": None,
+                "passed": True,
+                "dead_end": None,
+            }
+        )
+        for r in lift.outcomes
+    ]
+
+
+def test_scorer_imposes_no_ordering(lift: ex.CollaborativeLiftReport) -> None:
+    # Same per-seed scores in every arm: tied lift. Forks inherit nothing here.
+    rows = _reparent(_scored(lift, dict.fromkeys((c.cohort_id for c in lift.plan.cohorts), 0.0)))
+    tied = ex.verify_collaborative_lift(lift.plan, rows)
+    assert tied.whisper_vs_solo_lift == tied.fork_vs_solo_lift == tied.fork_vs_whisper_lift == 0
+    # Solo beats both shared arms: negative lift is reported, not clamped.
+    worse = {"solo": 0.0, "whisper_board": -2.0, "fork_and_compound": -1.0}
+    rows = _reparent(_scored(lift, worse))
+    neg = ex.verify_collaborative_lift(lift.plan, rows)
+    assert neg.whisper_vs_solo_lift == -2
+    assert neg.fork_vs_solo_lift == -1
+    assert neg.fork_vs_whisper_lift == 1
+    solo, whisper, fork = neg.cohorts
+    assert solo.frontier_best > fork.frontier_best > whisper.frontier_best
+
+
+def _reparent(rows: list[ex.EpisodeOutcome]) -> list[ex.EpisodeOutcome]:
+    """Recompute the exact fork inheritance the verifier expects, round by round."""
+    out: list[ex.EpisodeOutcome] = []
+    best, frontier = 0.0, None
+    for index in sorted({r.round_index for r in rows}):
+        parent = frontier
+        for r in rows:
+            if r.round_index != index:
+                continue
+            if r.cohort_id != "fork_and_compound":
+                out.append(r)
+                continue
+            out.append(r.model_copy(update={"parent_episode_id": parent}))
+            if r.metric is not None and r.metric > best:
+                best, frontier = r.metric, r.episode_id
+    return out
 
 
 def test_unpaired(lift: ex.CollaborativeLiftReport) -> None:

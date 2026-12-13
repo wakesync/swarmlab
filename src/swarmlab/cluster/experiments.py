@@ -31,6 +31,7 @@ from .fleet_board import FleetBoard, FleetBoardConfig
 
 _ARMS = ("solo", "whisper_board", "fork_and_compound")
 type Direction = Literal["maximize", "minimize"]
+_MAX_EXACT_BASELINE = float(2**53)
 
 
 class _Record(BaseModel):
@@ -84,6 +85,9 @@ class CollaborativeLiftConfig(_Config):
 
     @model_validator(mode="after")
     def validate_plan(self) -> CollaborativeLiftConfig:
+        # Unit improvements must stay distinguishable from the baseline in float64.
+        if not abs(self.baseline_metric) < _MAX_EXACT_BASELINE:
+            raise ValueError("baseline_metric magnitude cannot resolve unit improvements")
         self.plan()
         return self
 
@@ -201,9 +205,9 @@ def verify_collaborative_lift(
                 item = slots.get((index, seed))
                 if item is None:
                     raise ValueError("missing paired seed or round")
-                if item.parent_episode_id is not None and (
-                    arm != "fork_and_compound" or item.parent_episode_id != parent
-                ):
+                # Exact inheritance, nulls included: forks must cite the pre-round frontier.
+                expected = parent if arm == "fork_and_compound" else None
+                if item.parent_episode_id != expected:
                     raise ValueError("invalid parent frontier")
                 if not item.verified:
                     continue
@@ -250,10 +254,11 @@ def _simulate(
     history: list[BoardPost] = []
     arm = spec.cohort_id
     sign = 1 if config.direction == "maximize" else -1
+    # Same frontier rule as the verifier: strict, direction-aware, first winner on ties.
+    best = config.baseline_metric
+    frontier: str | None = None
     for index in range(config.rounds):
-        parent = None
-        if arm == "fork_and_compound" and workspaces:
-            parent = max(workspaces, key=lambda key: sum(workspaces[key]))
+        parent = frontier if arm == "fork_and_compound" else None
         for slot in range(spec.agent_count):
             seed = config.shared_seed + slot
             eid = f"{arm}-{index}-{slot}"
@@ -284,6 +289,8 @@ def _simulate(
                     workspace = (*base, 1 + seed % 3 + 4 * hint)
                     workspaces[eid] = workspace
                     metric = config.baseline_metric + sign * sum(workspace)
+                    if sign * metric > sign * best:
+                        best, frontier = metric, eid
                     post = board.store.post_message(
                         ep.token, "ridge", channel="findings", tags=("finding",)
                     )
