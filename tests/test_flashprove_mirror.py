@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import subprocess
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from swarmlab.adapters import flashprove_mirror
 from swarmlab.adapters.flashprove import DEFAULT_VERIFIER_COMMAND
 from swarmlab.adapters.flashprove_mirror import (
     REQUIRED,
@@ -49,10 +53,10 @@ def commit(repo: Path) -> str:
 
 
 @pytest.fixture
-def repo(tmp_path: Path) -> Path:
+def repo(tmp_path: Path, request: pytest.FixtureRequest) -> Path:
     repo = tmp_path / "source"
     repo.mkdir()
-    git(repo, "init", "-q")
+    git(repo, "init", "-q", "--object-format=" + getattr(request, "param", "sha1"))
     for name in (
         *REQUIRED,
         "blocks/base.h",
@@ -101,11 +105,20 @@ def test_export(repo: Path, tmp_path: Path) -> None:
         normalize_metrics(stdout, {"verify_wall_s": 1})
 
 
-@pytest.mark.parametrize("attack", ["digest", "lean", "mode", "link", "content", "missing", "pin"])
+@pytest.mark.parametrize(
+    "attack",
+    ["digest", "lean", "mode", "link", "content", "missing", "pin", "hardlink", "extra", "nan"],
+)
 def test_audit(repo: Path, tmp_path: Path, attack: str) -> None:
     sha = git(repo, "rev-parse", "HEAD")
     root = tmp_path / "pack"
     receipt = build_narrow_mirror(repo, root, base_sha=sha)
+    if attack == "hardlink":
+        os.link(root / SCRIPT, tmp_path / "outside")
+    if attack == "extra":
+        (root / "verifier/extra.cpp").touch()
+    if attack == "nan":
+        receipt = replace(receipt, stage_seconds=float("nan"))
     if attack == "digest":
         receipt = replace(receipt, tree_sha256="0" * 64)
     if attack == "lean":
@@ -130,7 +143,7 @@ def test_audit(repo: Path, tmp_path: Path, attack: str) -> None:
     [
         MirrorBudget(max_file_count=1),
         MirrorBudget(max_total_bytes=1),
-        MirrorBudget(max_stage_seconds=0),
+        MirrorBudget(max_stage_seconds=1e-9),
         MirrorBudget(forbidden_prefixes=("prover/",)),
     ],
 )
@@ -172,3 +185,102 @@ def test_invalid_source(repo: Path, tmp_path: Path, bad: str) -> None:
     with pytest.raises(FlashProveMirrorError):
         build_narrow_mirror(repo, tmp_path / "pack", base_sha=sha)
     assert not (tmp_path / "pack").exists()
+
+
+@pytest.mark.parametrize(
+    "prefixes",
+    ["", "/", "lean/", ("",), ("/",), ("../lean",), ("/lean",), ("a\\b",), ("a\0b",), ("a/../b",)],
+)
+def test_bad_prefixes(prefixes):
+    with pytest.raises(FlashProveMirrorError):
+        MirrorBudget(forbidden_prefixes=prefixes)
+
+
+@pytest.mark.parametrize("field", ["max_file_count", "max_total_bytes", "max_stage_seconds"])
+@pytest.mark.parametrize("value", [True, -1, 0, float("nan"), float("inf")])
+def test_bad_budget(field, value):
+    with pytest.raises(FlashProveMirrorError):
+        MirrorBudget(**{field: value})
+
+
+@pytest.mark.parametrize("value", [True, -1, 1.0, float("nan"), float("inf")])
+def test_bad_counter(value):
+    with pytest.raises(FlashProveMirrorError, match="proxy counter"):
+        normalize_metrics(json.dumps(METRICS).encode() + b"\n", {"ops": value})
+
+
+@pytest.mark.parametrize("directory", [".", "examples/accepted-proof/ivk"])
+def test_modes(repo, tmp_path, directory):
+    root = tmp_path / "pack"
+    sha = git(repo, "rev-parse", "HEAD")
+    old = os.umask(0o002)
+    try:
+        receipt = build_narrow_mirror(repo, root, base_sha=sha)
+    finally:
+        os.umask(old)
+    for path in (root, *root.rglob("*")):
+        if path.is_dir():
+            assert stat.S_IMODE(path.stat().st_mode) == 0o755
+    verify_narrow_mirror(root, receipt, base_sha=sha)
+    (root / directory).chmod(0o775)
+    with pytest.raises(FlashProveMirrorError, match="directory mode"):
+        verify_narrow_mirror(root, receipt, base_sha=sha)
+
+
+@pytest.mark.parametrize("repo", ["sha256"], indirect=True)
+def test_sha256(repo, tmp_path, monkeypatch):
+    sha = git(repo, "rev-parse", "HEAD")
+    assert len(sha) == 64
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "missing"))
+    root = tmp_path / "pack"
+    with pytest.raises(FlashProveMirrorError):
+        build_narrow_mirror(repo, root, base_sha=sha[:40])
+    receipt = build_narrow_mirror(repo, root, base_sha=sha)
+    verify_narrow_mirror(root, receipt, base_sha=sha)
+
+
+@pytest.mark.parametrize("seconds", [9, 11])
+def test_publication_clock(repo, tmp_path, monkeypatch, seconds):
+    root = tmp_path / "pack"
+    sha = git(repo, "rev-parse", "HEAD")
+    clock = SimpleNamespace(monotonic=lambda: seconds if (root / SCRIPT).exists() else 0)
+    monkeypatch.setattr(flashprove_mirror, "time", clock)
+    if seconds <= 10:
+        assert build_narrow_mirror(repo, root, base_sha=sha).stage_seconds == seconds
+    else:
+        with pytest.raises(FlashProveMirrorError, match="budget"):
+            build_narrow_mirror(repo, root, base_sha=sha)
+        assert not root.exists()
+
+
+def test_pack_contract():
+    ref = "research/performance/real/results/differential-final"
+    cases = (
+        "honest key-middle leaf-middle policy-invalid proof-middle proof-truncated "
+        "reply-token request-token wrong-id"
+    )
+    examples = "accepted-proof accepted-proof-clipped-gap full-size full-size-clipped-gap"
+    files = (
+        "SHA256SUMS example.proof example.req example.y ID.txt config/policy.txt "
+        "config/KL.bin config/layout.txt ivk/key.bin ivk/leaf/0.bin"
+    )
+    assert set(REQUIRED) == {
+        "scripts/verify_cpu_hotpath.py",
+        "verifier/build.sh",
+        "verifier/src/cp_verify.cpp",
+        "prover/hiding/token_plan.h",
+        "examples/rejected-proofs/altered_copies.tsv",
+        "examples/rejected-proofs/try_altered_copies.py",
+        f"{ref}/results.json",
+        *(f"{ref}/{case}-stock.stdout" for case in cases.split()),
+        *(f"examples/{case}/{name}" for case in examples.split() for name in files.split()),
+    }
+
+
+@pytest.mark.skipif(not os.getenv("FLASHPROVE_REPO"), reason="set FLASHPROVE_REPO to local clone")
+def test_real_pack(tmp_path):
+    sha = "55c9c0dd892d41b34d6a92bac29ca11c002a817b"
+    root = tmp_path / "pack"
+    receipt = build_narrow_mirror(Path(os.environ["FLASHPROVE_REPO"]), root, base_sha=sha)
+    assert receipt.stage_seconds <= 10
+    verify_narrow_mirror(root, receipt, base_sha=sha)

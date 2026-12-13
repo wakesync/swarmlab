@@ -51,7 +51,10 @@ verify_problem_lock(problem, Path("problems/flashprove/lock.json"))
 
 Use `build_narrow_mirror(repo, destination, base_sha=problem.base_sha)` from
 `swarmlab.adapters.flashprove_mirror` with a trusted local Git repository and
-an absent destination in a private parent. It exports committed blobs only,
+an absent destination in a private, exclusive parent. Supply the full lowercase
+commit ID (40 hex digits for SHA-1 or 64 for SHA-256). The export and audit
+require `0755` directories, including the root. Staging time includes publication
+and temporary directory cleanup. The mirror contains committed blobs only,
 including `blocks/` headers and the pinned differential references required by
 `55c9c0dd`. This is a plain tree, not a Git remote or a replacement for a
 worker that requires Git history. All links in selected trees are rejected.

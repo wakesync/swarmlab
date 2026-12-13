@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -92,9 +94,28 @@ class MirrorBudget:
     max_stage_seconds: float = 10.0
     forbidden_prefixes: tuple[str, ...] = ("lean/",)
 
+    def __post_init__(self) -> None:
+        for limit in (self.max_file_count, self.max_total_bytes):
+            if type(limit) is not int or limit <= 0:
+                raise FlashProveMirrorError("expected positive integer budget")
+        seconds = self.max_stage_seconds
+        if type(seconds) not in (int, float) or not 0 < seconds < math.inf:
+            raise FlashProveMirrorError("invalid staging deadline")
+        if type(self.forbidden_prefixes) is not tuple or any(
+            type(p) is not str
+            or "\\" in p
+            or "\0" in p
+            or any(part in ("", ".", "..") for part in p.removesuffix("/").split("/"))
+            for p in self.forbidden_prefixes
+        ):
+            raise FlashProveMirrorError("invalid forbidden prefixes")
+
     def check(self, count: int, size: int, elapsed: float) -> None:
         if not (
-            0 <= count <= self.max_file_count
+            type(count) is int
+            and type(size) is int
+            and type(elapsed) in (int, float)
+            and 0 <= count <= self.max_file_count
             and 0 <= size <= self.max_total_bytes
             and 0 <= elapsed <= self.max_stage_seconds < math.inf
         ):
@@ -137,18 +158,45 @@ def _allowed(name: str, directory: bool, budget: MirrorBudget) -> bool:
 
 
 def _pin(sha: str) -> None:
-    if not re.fullmatch("[0-9a-f]{40}", sha):
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", sha):
         raise FlashProveMirrorError("expected full commit SHA")
 
 
+def _file_digest(path: Path, info: os.stat_result) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb", buffering=0) as stream:
+        opened = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or opened.st_nlink != 1
+            or opened.st_size != info.st_size
+            or opened.st_mode != info.st_mode
+            or not os.path.samestat(info, opened)
+        ):
+            raise FlashProveMirrorError("file changed during audit")
+        digest = hashlib.sha256()
+        remaining = info.st_size
+        while remaining:
+            chunk = stream.read(min(remaining, 256 << 10))
+            if not chunk:
+                raise FlashProveMirrorError("short audit read")
+            digest.update(chunk)
+            remaining -= len(chunk)
+        if stream.read(1) != b"":
+            raise FlashProveMirrorError("file grew during audit")
+        return digest.hexdigest()
+
+
 def _audit(root: Path, sha: str, budget: MirrorBudget, start: float) -> MirrorManifest:
-    if root.is_symlink() or not root.is_dir():
-        raise FlashProveMirrorError("invalid mirror root")
     records: dict[str, tuple[int, str]] = {}
     total = 0
     pending = [root]
     while pending:
-        for path in pending.pop().iterdir():
+        parent = pending.pop()
+        mode = parent.lstat().st_mode
+        if not stat.S_ISDIR(mode) or stat.S_IMODE(mode) != 0o755:
+            raise FlashProveMirrorError("unsafe directory mode")
+        for path in parent.iterdir():
             name = path.relative_to(root).as_posix()
             info = path.lstat()
             directory = stat.S_ISDIR(info.st_mode)
@@ -164,8 +212,7 @@ def _audit(root: Path, sha: str, budget: MirrorBudget, start: float) -> MirrorMa
                 raise FlashProveMirrorError(f"unsafe entry {name}")
             total += info.st_size
             budget.check(len(records) + 1, total, time.monotonic() - start)
-            with path.open("rb") as stream:
-                records[name] = (mode, hashlib.file_digest(stream, "sha256").hexdigest())
+            records[name] = (mode, _file_digest(path, info))
     missing = set(REQUIRED) - records.keys()
     if (
         missing
@@ -218,17 +265,24 @@ def build_narrow_mirror(
         return subprocess.run(
             ["git", "--no-replace-objects", *args],
             cwd=repo,
+            env={
+                "PATH": os.environ.get("PATH", os.defpath),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+            },
             input=data,
             capture_output=True,
             check=True,
             timeout=budget.max_stage_seconds - (time.monotonic() - start),
         ).stdout
 
+    reserved = False
     try:
         if (
             destination.exists()
             or destination.is_symlink()
-            or git("cat-file", "-t", base_sha) != b"commit\n"
+            or git("rev-parse", "--verify", "--quiet", "--end-of-options", f"{base_sha}^{{commit}}")
+            != base_sha.encode() + b"\n"
         ):
             raise FlashProveMirrorError("expected absent destination and pinned commit")
         listing = git(
@@ -261,7 +315,9 @@ def build_narrow_mirror(
         offset = 0
         with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
             root = Path(tmp) / "pack"
-            root.mkdir()
+            root.mkdir(mode=0o755)
+            root.chmod(0o755)
+            directories = {root}
             for name, oid, permissions, length in entries:
                 header = oid + b" blob " + str(length).encode() + b"\n"
                 if not blobs.startswith(header, offset):
@@ -271,17 +327,36 @@ def build_narrow_mirror(
                 if blobs[end : end + 1] != b"\n":
                     raise FlashProveMirrorError("short blob")
                 path = root / name
-                path.parent.mkdir(parents=True, exist_ok=True)
+                parent = root
+                for part in name.split("/")[:-1]:
+                    parent /= part
+                    if parent not in directories:
+                        parent.mkdir(mode=0o755)
+                        parent.chmod(0o755)
+                        directories.add(parent)
                 with path.open("xb") as output:
                     output.write(memoryview(blobs)[offset:end])
                 path.chmod(permissions)
                 offset = end + 1
                 budget.check(len(entries), total, time.monotonic() - start)
             receipt = _audit(root, base_sha, budget, start)
+            # Reserve exclusively so a late-arriving empty directory isn't replaced.
+            destination.mkdir(mode=0o700)
+            reserved = True
             root.rename(destination)
-            return receipt
+        elapsed = time.monotonic() - start
+        budget.check(receipt.file_count, receipt.total_bytes, elapsed)
+        receipt = replace(receipt, stage_seconds=elapsed)
+        reserved = False
+        return receipt
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         raise FlashProveMirrorError("git export failed or exceeded deadline") from exc
+    finally:
+        if reserved:
+            try:
+                shutil.rmtree(destination)
+            except OSError as exc:
+                raise FlashProveMirrorError("failed to remove incomplete mirror") from exc
 
 
 def normalize_metrics(stdout: bytes, counters: Mapping[str, int]) -> dict[str, int | float]:
