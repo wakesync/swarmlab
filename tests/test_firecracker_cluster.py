@@ -134,7 +134,8 @@ def test_runner_contract_and_changed_digest(root: Path) -> None:
         root, ("echo", "a; b", "x'y"), 10, {"LC_ALL": "C", "PASSWORD": "bad"}
     )
     result = b.run(request)
-    assert result.returncode == 7 and result.security_acceptance and not result.timed_out
+    assert result.returncode == 7 and not result.timed_out
+    assert not b.security_acceptance and not result.security_acceptance
     assert json.loads(result.stdout) == ["env", "LC_ALL=C", *request.command]
     (root / "kernel").write_bytes(b"update")
     assert result.environment_digest != b.run(request).environment_digest
