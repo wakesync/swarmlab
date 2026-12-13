@@ -477,6 +477,7 @@ class ClusterWorkerDaemon:
         self.capacity = threading.BoundedSemaphore(max_sessions)
         self.lock = threading.Lock()
         self.sessions: dict[str, _Slot] = {}
+        self.active_verifies = 0
         self._reserved_mem_mib = 0
         self._reserved_ramdisk_mib = 0
         self.stop_event = threading.Event()
@@ -1010,6 +1011,8 @@ class ClusterWorkerDaemon:
         if not self.runner_supports_work_mib and req.work_mib != LEGACY_RUNNER_WORK_MIB:
             raise _HTTPError(400, f"legacy runner requires work_mib={LEGACY_RUNNER_WORK_MIB}")
         self._acquire()
+        with self.lock:
+            self.active_verifies += 1
         req_mem = 0
         req_disk = 0
         try:
@@ -1056,8 +1059,11 @@ class ClusterWorkerDaemon:
                     "patch_sha256": hashlib.sha256(req.patch.encode("utf-8")).hexdigest(),
                     "verify_cmd_sha256": hashlib.sha256(req.verify_cmd.encode("utf-8")).hexdigest(),
                     "runner_receipt": receipt.model_dump(),
+                    "security_acceptance": backend.security_acceptance,
                 }
         finally:
+            with self.lock:
+                self.active_verifies -= 1
             if req_mem or req_disk:
                 self._release_resources(req_mem, req_disk)
             self.capacity.release()
@@ -1101,6 +1107,7 @@ class ClusterWorkerDaemon:
         _, ramdisk_free_mib = _statvfs_mib(self.pool.ramdisk)
         with self.lock:
             count = len(self.sessions)
+            verifies = self.active_verifies
         return {
             "ok": True,
             "node": self.node,
@@ -1109,6 +1116,7 @@ class ClusterWorkerDaemon:
             "ram_free_mib": ram_free_mib,
             "ramdisk_free_mib": ramdisk_free_mib,
             "active_sessions": count,
+            "active_verifies": verifies,
             "max_sessions": self.max_sessions,
             "snapshots_cached": self.pool.cached(),
         }

@@ -361,9 +361,13 @@ def test_real_daemon_envelope_and_identity(cluster: Cluster) -> None:
         parse_verify_envelope(cast(dict[str, object], {"runner_receipt": {}}))
 
 
+@pytest.mark.parametrize("accepted", [False, True])
 def test_live_agent_intended_new_file_verified_on_independent_daemon(
-    cluster: Cluster, tmp_path: Path
+    cluster: Cluster, tmp_path: Path, accepted: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    if accepted:
+        # Simulate a jailer-capable backend, including dataclasses.replace copies.
+        monkeypatch.setattr(FirecrackerBackend, "security_acceptance", property(lambda _: True))
     script: list[tuple[str, dict[str, object]]] = [
         ("write_file", {"path": "value.txt", "content": "9\n"}),
         ("write_file", {"path": "notes/plan.txt", "content": "raised to nine\n"}),
@@ -377,8 +381,9 @@ def test_live_agent_intended_new_file_verified_on_independent_daemon(
     assert "+++ b/notes/plan.txt" in outcome.attempt.patch_diff
     receipt = outcome.receipt
     assert receipt.verdict is Verdict.PASS and receipt.metric_value == 9.0
-    assert receipt.security_acceptance is True
-    assert receipt.evidence_level is EvidenceLevel.VERIFIED_ORACLE
+    assert receipt.security_acceptance is accepted
+    expected = EvidenceLevel.VERIFIED_ORACLE if accepted else EvidenceLevel.LIMITED
+    assert receipt.evidence_level is expected
     assert receipt.replayed_from_base_sha == cluster.sha
     assert outcome.session_daemon_id == cluster.daemons[0].daemon_id
     assert outcome.witness_daemon_id == cluster.daemons[1].daemon_id

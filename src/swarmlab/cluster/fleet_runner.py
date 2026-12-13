@@ -180,6 +180,7 @@ class NodePool:
         timeout_s: float = 30.0,
         health_ttl_s: float = 5.0,
         client_factory: Callable[[str], RemoteWorkerClient] | None = None,
+        witness_host: str | None = None,
     ) -> None:
         if not urls:
             raise ValueError("at least one worker URL is required")
@@ -190,7 +191,12 @@ class NodePool:
         factory = client_factory or default_factory
         self._nodes = [NodeState(url=u, client=factory(u)) for u in dict.fromkeys(urls)]
         self._lock = threading.Lock()
-        self._ttl = health_ttl_s
+        # Leave a selection window after each asynchronous probe, even at TTL zero.
+        self._ttl = max(0.05, health_ttl_s)
+        self._checking: dict[str, threading.Event] = {}
+        self.witness_host = witness_host.strip().lower() if witness_host is not None else None
+        if self.witness_host == "":
+            raise ValueError("empty witness host")
         self._cond = threading.Condition(self._lock)
 
     @property
@@ -198,27 +204,42 @@ class NodePool:
         return tuple(self._nodes)
 
     def refresh(self, *, force: bool = False) -> None:
-        now = time.monotonic()
-        for node in self._nodes:
-            if not force and now - node.last_checked < self._ttl:
-                continue
-            try:
-                health = node.client.health()
-            except WorkerError as exc:
-                with self._lock:
-                    node.healthy, node.last_error = False, str(exc)
-                    node.failures += 1
-                    node.last_checked = now
-                continue
-            with self._lock:
-                node.health = health
-                node.healthy = health.ok
-                node.last_error = None if health.ok else "worker reported not ok"
-                node.last_checked = now
-                node.failures = 0 if health.ok else node.failures + 1
+        for done in self.schedule_health(force):
+            done.wait()
+
+    def schedule_health(self, force: bool = False) -> list[threading.Event]:
+        """Coalesce concurrent probes per URL; only explicit refresh waits for all."""
+        pending: list[threading.Event] = []
         with self._lock:
-            self._mark_aliases_locked()
-            self._cond.notify_all()
+            now = time.monotonic()
+            for node in self._nodes:
+                if node.url in self._checking:
+                    pending.append(self._checking[node.url])
+                elif force or not node.last_checked or now - node.last_checked >= self._ttl:
+                    done = self._checking[node.url] = threading.Event()
+                    pending.append(done)
+                    threading.Thread(target=self._probe, args=(node,), daemon=True).start()
+        return pending
+
+    def _probe(self, node: NodeState) -> None:
+        health = None
+        error = "health probe failed"
+        try:
+            health = node.client.health()
+            error = "worker reported not ok"
+        except WorkerError as exc:
+            error = str(exc)
+        finally:
+            with self._lock:
+                if health is not None:
+                    node.health = health
+                node.healthy = health is not None and health.ok
+                node.last_error = None if node.healthy else error
+                node.last_checked = time.monotonic()
+                node.failures = 0 if node.healthy else node.failures + 1
+                self._mark_aliases_locked()
+                self._checking.pop(node.url).set()
+                self._cond.notify_all()
 
     def _mark_aliases_locked(self) -> None:
         owners: dict[str, str] = {}
@@ -242,7 +263,7 @@ class NodePool:
         """Choose and reserve the entire request under one lock, or hold nothing."""
         deadline = time.monotonic() + timeout_s
         while True:
-            self.refresh()
+            self.schedule_health()
             with self._lock:
                 best = choose()
                 if best:
@@ -254,15 +275,76 @@ class NodePool:
                     return ()
                 self._cond.wait(min(remaining, max(0.05, self._ttl / 2)))
 
+    def _work_ready(self, node: NodeState) -> bool:
+        return (
+            node.url not in self._checking
+            and node.has_capacity()
+            and (
+                self.witness_host is None
+                or bool(node.node_name and node.node_name.strip().lower() != self.witness_host)
+            )
+        )
+
     def acquire(self, *, exclude: str | None = None, timeout_s: float = 30.0) -> NodeState | None:
         """Reserve one in-flight slot on the least-loaded healthy node with capacity."""
 
         def choose() -> tuple[NodeState, ...]:
-            candidates = [n for n in self._nodes if n.has_capacity() and n.url != exclude]
+            candidates = [n for n in self._nodes if self._work_ready(n) and n.url != exclude]
             return (min(candidates, key=lambda n: (n.load(), n.url)),) if candidates else ()
 
         nodes = self._wait(choose, timeout_s)
         return nodes[0] if nodes else None
+
+    def acquire_research(
+        self, *, timeout_s: float, allow_same_node_witness: bool
+    ) -> tuple[NodeState, NodeState | None] | None:
+        # Only a disjoint lane can safely wait for replay while holding work.
+        if self.witness_host is None:
+            return self.acquire_pair(
+                timeout_s=timeout_s, allow_same_node_witness=allow_same_node_witness
+            )
+        work = self.acquire(timeout_s=timeout_s)
+        return (work, None) if work is not None else None
+
+    def lane_busy(self) -> bool:
+        with self._lock:
+            return self.witness_host is not None and any(
+                (n.node_name or "").strip().lower() == self.witness_host and self._lane_node_busy(n)
+                for n in self._nodes
+            )
+
+    @staticmethod
+    def _lane_node_busy(n: NodeState) -> bool:
+        # In-process reservations, plus advisory sessions and one-shot verifies that
+        # other schedulers started, as last seen by the health probe.
+        h = n.health if n.healthy else None
+        return bool(n.inflight or (h and (h.active_sessions or h.active_verifies)))
+
+    def wait_for_lane(
+        self,
+        work: NodeState,
+        timeout_s: float,
+        stopped: Callable[[], bool],
+        deadline_s: float | None = None,
+    ) -> NodeState:
+        end = None if deadline_s is None else time.monotonic() + max(0.0, deadline_s)
+        while not stopped():
+            step = max(0.05, timeout_s)
+            if end is not None:
+                if (left := end - time.monotonic()) <= 0:
+                    raise WorkerError("independent witness lane wait deadline exceeded")
+                step = min(step, left)
+            witness = self.acquire_witness(work, timeout_s=step)
+            if witness is not None:
+                return witness
+            if not self.lane_busy():
+                # A release may have raced the timeout. Retry before failing closed.
+                witness = self.acquire_witness(work, timeout_s=0.05)
+                if witness is not None:
+                    return witness
+                if not self.lane_busy():
+                    break
+        raise WorkerError("independent witness lane unavailable")
 
     def acquire_pair(
         self, *, timeout_s: float, allow_same_node_witness: bool = False
@@ -271,13 +353,13 @@ class NodePool:
 
         def choose() -> tuple[NodeState, ...]:
             available = sorted(
-                (n for n in self._nodes if n.has_capacity()), key=lambda n: (n.load(), n.url)
+                (n for n in self._nodes if self._work_ready(n)), key=lambda n: (n.load(), n.url)
             )
             for work in available:
                 witnesses = self._witness_candidates_locked(work)
                 if witnesses:
                     return work, min(witnesses, key=lambda n: (n.load(), n.url))
-            if available and allow_same_node_witness:
+            if available and allow_same_node_witness and self.witness_host is None:
                 return (available[0],)
             return ()
 
@@ -293,11 +375,21 @@ class NodePool:
         candidates = [
             n
             for n in self._nodes
-            if n.has_capacity()
+            if n.url not in self._checking
+            and n.has_capacity()
             and n.daemon_id is not None
             and n.daemon_id != work_daemon
             and n.url != work.url
         ]
+        if self.witness_host is not None:
+            lane = [
+                n for n in self._nodes if (n.node_name or "").strip().lower() == self.witness_host
+            ]
+            if not work.node_name or work.node_name.strip().lower() == self.witness_host:
+                return []
+            if any(self._lane_node_busy(n) for n in lane):
+                return []
+            return [n for n in candidates if n in lane]
         distinct_hosts = [n for n in candidates if n.node_name != work.node_name]
         return distinct_hosts or candidates
 
@@ -365,6 +457,7 @@ class FleetConfig:
     worker_token: str | None = field(default=None, repr=False)
     worker_timeout_s: float = 30.0
     allow_same_node_witness: bool = False
+    witness_host: str | None = None
     evidence_floor: EvidenceLevel = DEFAULT_EVIDENCE_FLOOR
     journal_dir: Path | None = None
     require_worker_token: bool = True
@@ -542,8 +635,16 @@ class FleetRunner:
     ) -> None:
         self._config = config
         self._pool = pool or NodePool(
-            config.worker_urls, token=config.worker_token, timeout_s=config.worker_timeout_s
+            config.worker_urls,
+            token=config.worker_token,
+            timeout_s=config.worker_timeout_s,
+            witness_host=config.witness_host,
         )
+        if (
+            config.witness_host is not None
+            and self._pool.witness_host != config.witness_host.strip().lower()
+        ):
+            raise ValueError("pool does not enforce configured witness host")
         self._budget = BudgetMeter(config.max_budget_usd)
         self._stop = threading.Event()
         self._lock = threading.Lock()
@@ -765,12 +866,15 @@ class FleetRunner:
             # Not even one call fit: either the cluster or the per-run cap is too small.
             self.stop("budget exhausted before first call")
 
-    def _defer(self, reason: str) -> None:
+    def _defer(self, reason: str, *, backpressure: bool = False) -> None:
         with self._lock:
             self._summary.episodes_started -= 1
             self._summary.deferred += 1
-            self._consecutive_errors += 1
-            too_many = self._consecutive_errors >= self._config.max_consecutive_errors
+            if not backpressure:
+                self._consecutive_errors += 1
+            too_many = (
+                not backpressure and self._consecutive_errors >= self._config.max_consecutive_errors
+            )
         if too_many:
             self.stop(reason)
         else:
@@ -780,7 +884,7 @@ class FleetRunner:
         with self._lock:
             task = next(self._task_cycle)
         problem = task.problem
-        pair = self._pool.acquire_pair(
+        pair = self._pool.acquire_research(
             timeout_s=self._config.acquire_timeout_s,
             allow_same_node_witness=self._config.allow_same_node_witness,
         )
@@ -788,14 +892,23 @@ class FleetRunner:
             self._defer(
                 "no independent witness daemon"
                 if self._pool.healthy_nodes()
-                else "no healthy worker capacity"
+                else "no healthy worker capacity",
+                backpressure=self._pool.lane_busy(),
             )
             return None
         node, witness = pair
         rollout_id = f"{self._config.run_id}-{index:06d}"
         failed = False
         try:
-            witness_client = witness.client if witness is not None else node.client
+
+            def witness_client() -> RemoteWorkerClient:
+                nonlocal witness
+                if witness is None and self._pool.witness_host is not None:
+                    witness = self._pool.wait_for_lane(
+                        node, self._config.acquire_timeout_s, self._stop.is_set
+                    )
+                return witness.client if witness is not None else node.client
+
             llm = self._config.llm_factory(index)
             model_name = llm.model_info.model_name
             agent_id = f"{slot}-{index:06d}"
@@ -948,7 +1061,7 @@ class FleetRunner:
         config = self._config
         if config.telemetry_db is not None:
             self._telemetry = _TelemetryWriter(config.telemetry_db, config.run_id)
-        self._pool.refresh(force=True)
+        self._pool.schedule_health(force=True)
         self._emit(
             "run.lifecycle",
             {
@@ -994,7 +1107,7 @@ class FleetRunner:
     def _status_ticker(self, stop: threading.Event) -> None:
         while not stop.wait(5.0):
             try:
-                self._pool.refresh()
+                self._pool.schedule_health()
                 self.write_status()
             except OSError:
                 continue
@@ -1190,6 +1303,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Single-node debugging only: receipts are capped at LIMITED, never accepted.",
     )
+    parser.add_argument(
+        "--witness-host",
+        help="Reserve this reported node name exclusively for one replay at a time per pool.",
+    )
     parser.add_argument("--journal-dir", type=Path, default=None)
     parser.add_argument("--status-token-env", default="SWARMLAB_STATUS_TOKEN")
     parser.add_argument("--status-max-connections", type=int, default=16)
@@ -1290,6 +1407,7 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
         ),
         worker_token=os.environ.get(token_env) or None,
         allow_same_node_witness=bool(args.allow_same_node_witness),
+        witness_host=args.witness_host,
         journal_dir=args.journal_dir,
         status_path=args.status_path,
         telemetry_db=args.telemetry_db,
