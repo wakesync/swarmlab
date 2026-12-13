@@ -51,6 +51,10 @@ class BoardValidationError(BoardError):
     """Raised when a post body, channel, tag, or read bound is invalid."""
 
 
+class BoardIntegrityError(BoardError):
+    """Raised when a stored post fails Ed25519 verification against the run pubkey."""
+
+
 class SlotIdentity(BaseModel):
     """Server-bound agent identity associated with an ephemeral slot token."""
 
@@ -721,6 +725,48 @@ class BoardStore:
                 event_ts=now_ts,
             )
 
+    def post_coordinator_note(
+        self,
+        body: str,
+        *,
+        channel: str,
+        tags: Sequence[str],
+        cohort_id: str = "coordinator",
+        board_scope: BoardScope = "shared",
+        node_id: str = "coordinator",
+    ) -> BoardPost:
+        """Publish an unpinned coordinator-signed post scoped like an ordinary cohort post.
+
+        Used for receipt-backed projections such as FAILURE dead ends: they obey the
+        reader's board scope (an isolated control never sees them), unlike milestones.
+        """
+        _ensure_utf8_text(node_id, "node_id")
+        _ensure_utf8_text(cohort_id, "cohort_id")
+        if not node_id.strip() or len(node_id) > 128:
+            raise BoardValidationError("node_id must be 1..128 non-blank characters")
+        if not cohort_id.strip() or len(cohort_id) > 64:
+            raise BoardValidationError("cohort_id must be 1..64 non-blank characters")
+        if board_scope not in ("shared", "cohort_only", "isolated"):
+            raise BoardValidationError(f"invalid board_scope: {board_scope!r}")
+        valid_channel, valid_tags = self._validate_channel_and_tags(channel, tags)
+        valid_body, norm_digest = self._validate_body(body)
+        now_ts = self._clock()
+        with self._write_tx():
+            return self._insert_signed_post_in_tx(
+                agent_id="coordinator",
+                vm_id="coordinator",
+                cohort_id=cohort_id,
+                node_id=node_id,
+                role="investigator",
+                board_scope=board_scope,
+                channel=valid_channel,
+                tags=valid_tags,
+                body=valid_body,
+                norm_digest=norm_digest,
+                pinned=False,
+                event_ts=now_ts,
+            )
+
     def _is_spectator(self, token: str | None) -> bool:
         if token is None or self._spectator_digest is None:
             return False
@@ -745,9 +791,16 @@ class BoardStore:
         """Latest ordinary posts plus matching milestones, ascending; explicit cursors page forward."""
         # Authorize and read in one snapshot, including concurrent lease transitions.
         with self._transaction(write=False):
-            return self._read_posts(
+            posts = self._read_posts(
                 slot_token_or_spectator, channel, tag, since_seq, limit, include_pinned
             )
+        # No unsigned read path: every returned post must verify against the run key.
+        # Verification runs outside the snapshot so it never blocks writers.
+        pubkey = self.pubkey_hex
+        for post in posts:
+            if post.run_id != self.run_id or not verify_post(post, pubkey):
+                raise BoardIntegrityError(f"board post seq {post.seq} failed signature check")
+        return posts
 
     def _read_posts(
         self,
@@ -864,6 +917,7 @@ __all__ = [
     "BoardAuthError",
     "BoardCheckpoint",
     "BoardError",
+    "BoardIntegrityError",
     "BoardPost",
     "BoardRateLimitError",
     "BoardStore",
