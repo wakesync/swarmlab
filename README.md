@@ -201,6 +201,7 @@ Mode-routed operational playbooks via [AGENTS.md](AGENTS.md):
 - [docs/playbooks/adapter-build.md](docs/playbooks/adapter-build.md): authoring problem packs, hostile mutants, and `lock.json`.
 - [docs/playbooks/adversarial-review.md](docs/playbooks/adversarial-review.md): cross-family `interrogate` review protocol.
 - [docs/playbooks/gate-triage.md](docs/playbooks/gate-triage.md): diagnosing `gate.py` and Smithers failures without weakening checks.
+- [docs/playbooks/swarm_experiments.md](docs/playbooks/swarm_experiments.md): offline Collaborative Lift and Evidence Relay experiment harnesses.
 
 ## Development
 
