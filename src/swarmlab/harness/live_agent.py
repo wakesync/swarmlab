@@ -26,7 +26,9 @@ guard is injected through the :class:`SubmissionGate` protocol. The concrete
 gate lives in :mod:`swarmlab.cluster.live_gate`. The gate is a required
 constructor argument: there is no code path that skips it.
 
-Trust model: ``security_acceptance=True`` is stamped only when the Witness run
+Unjailed one-shot Firecracker is not security accepted. Every replay must
+report explicit boolean backend acceptance, or evidence is capped at LIMITED.
+``security_acceptance=True`` also requires that the independent Witness run
 came from the worker ``/v1/verify`` endpoint and its attestation fields report
 ``network_mode == "none"``, ``rootfs_read_only`` and ``guest_uid == 1000``.
 Any mismatch fails closed as ``Verdict.ERROR``. ``VERIFIED_ORACLE`` additionally

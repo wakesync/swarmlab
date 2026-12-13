@@ -81,6 +81,7 @@ Every receipt records `sandbox_kind` and `security_acceptance`. The backends in 
 
 | `sandbox_kind` | Backend | `security_acceptance` | Use |
 | --- | --- | --- | --- |
+| `openswarm_firecracker` | Unjailed one-shot Firecracker, local or remote | `False`, not security accepted | Limited evidence only |
 | `openswarm_firecracker` | Jailed Firecracker microVM via `dmarzzz/OpenSwarm`, deployed by the operator | `True` permitted | Production verification of untrusted code |
 | `docker` | `--network=none`, `--read-only`, `--cap-drop=ALL`, bounded tmpfs, CPU, memory, and PIDs | Must be `False` | Development and CI defense in depth. Not hostile-code containment |
 | `local_process` | Hermetic temp checkout, clean environment, timeout | Must be `False` | Trusted local development only. Fails closed |

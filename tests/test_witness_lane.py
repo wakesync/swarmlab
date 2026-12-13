@@ -2,7 +2,23 @@ import threading
 from unittest.mock import Mock
 
 from swarmlab.cluster.fleet_runner import NodePool
-from swarmlab.harness.live_agent import RemoteWorkerClient, WorkerHealth
+from swarmlab.harness.live_agent import RemoteWorkerClient, WorkerError, WorkerHealth
+
+
+def test_failed_probe_recovers_after_failed_release() -> None:
+    probe = Mock(spec=RemoteWorkerClient)
+    ok = client("worker").health()
+    probe.health.side_effect = [ok, WorkerError("offline"), ok]
+    pool = NodePool(["worker"], client_factory=lambda _: probe)
+    pool.refresh()
+    node = pool.acquire(timeout_s=0)
+    assert node is not None
+    pool.refresh(force=True)
+    assert not node.healthy and pool.acquire(timeout_s=0) is None
+    pool.release(node, failed=True)
+    assert node.last_checked == 0
+    pool.refresh()
+    assert pool.acquire(timeout_s=0) is node and probe.health.call_count == 3
 
 
 def client(name: str) -> RemoteWorkerClient:

@@ -2654,6 +2654,11 @@ def test_fleet_cli_uses_repo_path_as_gate_mirror(
         "--repo-path",
         problem.repo_url,
     ]
+    lane = config_from_args(build_parser().parse_args([*base, "--witness-host", "Replay"]))
+    assert lane.witness_host == "Replay"
+    assert FleetRunner(lane)._pool.witness_host == "replay"
+    with pytest.raises(ValueError, match="configured witness host"):
+        FleetRunner(lane, pool=NodePool(lane.worker_urls))
     plain = config_from_args(build_parser().parse_args(base)).tasks[0].gate
     assert isinstance(plain, PatchGuardGate)
     assert plain.anti_vacuity is None and plain.mirror is None

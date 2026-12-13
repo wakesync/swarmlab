@@ -1013,6 +1013,7 @@ def test_worker_http_verify_framing_errors_and_symlink_safety(
             "base_sha",
             "patch_sha256",
             "verify_cmd_sha256",
+            "security_acceptance",
             "runner_receipt",
         }
         assert len(str(resp["environment_digest"])) == 64
