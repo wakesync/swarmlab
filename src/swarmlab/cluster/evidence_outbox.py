@@ -25,6 +25,11 @@ TERMINAL = ("decided", "settled_with_conflict", "released_with_conflict")
 MAX_BATCH = 16  # §7.3: at most 16 objects per request
 
 
+# Local send queue (outbox_queue): unjournaled, grants nothing, only orders requests.
+PRUNE = "DELETE FROM outbox_queue WHERE id NOT IN (SELECT id FROM outbox WHERE status='pending')"
+TAIL = "SELECT COALESCE(MAX(seq),0) FROM outbox_queue"
+
+
 class ProtocolError(ValueError):
     """Issuer reply outside the contract. Nothing was applied; rows stay eligible."""
 
@@ -50,17 +55,7 @@ class Outbox:
     def step(self, peer: Callable[..., dict[str, Any]]) -> set[str]:
         s = self.store
         require(not self.retired)
-        # E first across classes. Within a class, least-offered first, so held rows rotate
-        # and every pending row of a class is offered within ceil(pending/16) completed
-        # steps. A row with no offers entry (including every row of an older DB) counts 0.
-        rows = {
-            r["id"]: r
-            for r in s.sql(
-                "SELECT outbox.* FROM outbox LEFT JOIN outbox_offers USING(id) WHERE status='pending'"
-                " ORDER BY kind!='commit', COALESCE(offered,0), outbox.rowid LIMIT ?",
-                (MAX_BATCH,),
-            )
-        }
+        rows = self.batch()
         head = s.head()
         require(s.supervisor.checkpoint(s.epoch, head))
         reply = peer(self.anchor, head, [r["wire"] for r in rows.values()])
@@ -125,22 +120,59 @@ class Outbox:
                     self.alerts.add(oid)
             elif status != "stored":
                 self.alerts.add(oid)
-        self.offered(rows)
+        self.rotate(rows)
         return allowed
 
-    def offered(self, rows: dict[str, sqlite3.Row]):
-        """Count one completed offer per row. Only reached after a fully applied reply, so a
-        timeout, lost reply or protocol error resends the same rows in the same order."""
+    def batch(self) -> dict[str, sqlite3.Row]:
+        """Pick the next batch: E first across classes, FIFO by queue position within a class.
+
+        Pending rows without a queue position (new arrivals, or every row of a DB from before
+        outbox_queue) are appended at the tail in insertion order, so no row is ever placed
+        ahead of an already queued row of its class. This is the only queue change before a
+        completed reply. A retry after any incomplete exchange therefore never reorders the
+        still pending rows of the failed request, and a full batch of E rows is resent
+        identically even when new rows arrived in between. A new arrival can only take a
+        slot it is entitled to: the end of a batch that was not full, or, for a new E row,
+        behind the queued E rows and ahead of the rows of the other classes (E first)."""
         db = self.store.db
         with db:
             db.execute("BEGIN IMMEDIATE")
+            db.execute(PRUNE)
+            tail = db.execute(TAIL).fetchone()[0]
+            fresh = db.execute(
+                "SELECT id FROM outbox WHERE status='pending'"
+                " AND id NOT IN (SELECT id FROM outbox_queue) ORDER BY rowid"
+            ).fetchall()
             db.executemany(
-                "INSERT INTO outbox_offers(id,offered) VALUES(?,1)"
-                " ON CONFLICT(id) DO UPDATE SET offered=offered+1",
-                [(oid,) for oid in rows],
+                "INSERT INTO outbox_queue(id,seq) VALUES(?,?)",
+                [(r[0], tail + i) for i, r in enumerate(fresh, 1)],
             )
-            db.execute(
-                "DELETE FROM outbox_offers WHERE id NOT IN (SELECT id FROM outbox WHERE status='pending')"
+            return {
+                r["id"]: r
+                for r in db.execute(
+                    "SELECT outbox.* FROM outbox JOIN outbox_queue USING(id)"
+                    " WHERE status='pending' ORDER BY kind!='commit', seq LIMIT ?",
+                    (MAX_BATCH,),
+                )
+            }
+
+    def rotate(self, rows: dict[str, sqlite3.Row]):
+        """Move offered rows that are still pending to the tail, in batch order.
+
+        Only reached after a fully applied reply. Rows that arrived during the exchange are
+        not queued yet, so they join behind the rotated rows on the next step. No row ever
+        gains a row ahead of it in its class, and each completed step that does not offer an
+        E row clears 16 E rows from ahead of it. So an E row at rank k among pending E rows
+        (when appended or rotated) is offered within ceil(k/16) completed steps, whatever
+        arrives later. Other classes keep the same FIFO order in the slots E leaves free."""
+        db = self.store.db
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(PRUNE)
+            tail = db.execute(TAIL).fetchone()[0]
+            db.executemany(
+                "UPDATE outbox_queue SET seq=? WHERE id=?",
+                [(tail + i, oid) for i, oid in enumerate(rows, 1)],
             )
 
     def binding(self, row: sqlite3.Row) -> tuple[str, str]:

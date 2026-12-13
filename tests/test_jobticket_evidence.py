@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import random
 import sqlite3
 from collections.abc import Callable
 from typing import Any
@@ -411,12 +412,14 @@ class Evidence(Fixture):
         # Bound: row 17 reaches the peer on completed step ceil(17/16) = 2.
         self.assertEqual(calls[2][0], last)
         self.assertEqual(len(calls[2]), 16)
+        self.assertEqual(calls[2], [last, *commits[:15]])
         for _ in range(3):
             self.assertEqual(self.client.step(send), set())
-        # Held rows are re-offered: each was offered in the first completed step and again
-        # within the next ceil(16/16) = 1 step after the last E row was acked.
-        self.assertEqual(set(calls[3]), held)
-        self.assertEqual(set(calls[4]), held)
+        # Held rows keep rotating in FIFO order: row 16 was not in the last batch, so it is
+        # ahead of the 15 rows that were just moved to the tail.
+        self.assertEqual(calls[3], [commits[15], *commits[:15]])
+        self.assertEqual(calls[3], calls[4])
+        self.assertEqual(calls[3], calls[5])
         # E first: U is never sent while 16 E rows are pending.
         self.assertFalse(any(receipt in w for w in calls))
         status = dict(self.s.sql("SELECT id,status FROM outbox").fetchall())
@@ -427,20 +430,333 @@ class Evidence(Fixture):
             self.s.sql("SELECT count(*) FROM outbox WHERE ack IS NOT NULL").fetchone()[0], 0
         )
 
-    def test_offers_legacy_db(self):
-        # An outbox DB from before outbox_offers opens cleanly, every row counts as unoffered.
+    def test_queue_legacy_db(self):
+        # An outbox DB from before outbox_queue opens cleanly: pending rows are queued in
+        # insertion order on the first step. A leftover outbox_offers table is ignored.
         self.commit()
         self.s.finalize(load("u1"), Signer("receipt"))
-        self.s.sql("DROP TABLE outbox_offers")
+        self.s.sql("DROP TABLE outbox_queue")
+        self.s.sql("CREATE TABLE outbox_offers(id TEXT PRIMARY KEY,offered INTEGER NOT NULL)")
+        self.s.sql("INSERT INTO outbox_offers SELECT id,9 FROM outbox WHERE kind='commit'")
         self.s.db.close()
         self.s = self.connect(self.s.epoch)
         self.addCleanup(self.s.db.close)
         self.client.store = self.s
-        self.assertEqual(self.client.step(self.peer), {load("d1")["commit"]})
-        self.assertEqual(
-            self.s.sql("SELECT count(*) FROM outbox WHERE status!='acked'").fetchone()[0], 0
-        )
-        self.assertEqual(self.s.sql("SELECT count(*) FROM outbox_offers").fetchone()[0], 0)
+        self.assertEqual(self.s.sql("SELECT count(*) FROM outbox_queue").fetchone()[0], 0)
+        calls: list[list[str]] = []
+
+        def send(a: Any, h: Any, w: list[str]):
+            calls.append(w)
+            return self.peer(a, h, w)
+
+        self.assertEqual(self.client.step(send), {load("d1")["commit"]})
+        self.assertEqual(calls, [self.outbox_wires("acked")])
+        self.assertEqual(self.outbox_wires(), [])
+        self.assertEqual(self.s.sql("SELECT count(*) FROM outbox_queue").fetchone()[0], 0)
+
+    def arrive(self, start: int, n: int = 16) -> list[str]:
+        """Commit n further K, returning their E wires in arrival order."""
+        wires: list[str] = []
+        for i in range(start, start + n):
+            p, _ = self.extra(i)
+            wires.append(
+                self.s.sql(
+                    "SELECT wire FROM outbox WHERE ticket_id=? AND kind='commit'", (ticket_id(p),)
+                ).fetchone()[0]
+            )
+        return wires
+
+    def holding(self, held: set[str], calls: list[list[str]]):
+        """Issuer reply: conflict_held for wires in held and for non-E rows, else stored."""
+
+        def send(a: Any, h: Any, w: list[str]) -> dict[str, Any]:
+            calls.append(w)
+            self.assertLessEqual(len(w), 16)
+            results: list[dict[str, Any]] = []
+            for value in w:
+                tag = value.split(".")[0]
+                oid = digest(tag, decode(value, tag)[0])
+                status = "conflict_held" if value in held or tag != "sce1" else "stored"
+                results.append(dict(id=oid, status=status))
+            return dict(continuity="ok", hw=None, results=results, fork_quarantined=False)
+
+        return send
+
+    def outbox_wires(self, status: str = "pending") -> list[str]:
+        """Wires of outbox rows in the given status, in insertion order."""
+        return [
+            r[0]
+            for r in self.s.sql("SELECT wire FROM outbox WHERE status=? ORDER BY rowid", (status,))
+        ]
+
+    def queued(self) -> list[str]:
+        """Wires in local queue order."""
+        return [
+            r[0]
+            for r in self.s.sql("SELECT wire FROM outbox JOIN outbox_queue USING(id) ORDER BY seq")
+        ]
+
+    def test_sustained_arrivals_keep_retry_first(self):
+        # One E held once, then accepted. 16 fresh E rows arrive before each later step.
+        # The held row keeps its place ahead of every later arrival.
+        original = self.commit()
+        held = {original}
+        calls: list[list[str]] = []
+        send = self.holding(held, calls)
+        self.assertEqual(self.client.step(send), set())
+        held.clear()
+        fresh: list[str] = []
+        for n in range(4):
+            fresh += self.arrive(0x100 + 16 * n)
+            acked = self.client.step(send)
+            self.assertEqual(len(acked), 16)
+            # Accepted on the very next completed step, never after.
+            self.assertEqual(load("d1")["commit"] in acked, n == 0)
+        self.assertEqual(calls[0], [original])
+        self.assertEqual(calls[1], [original, *fresh[:15]])
+        # Strict FIFO afterwards: nothing overtakes, one row is left for the next step.
+        self.assertEqual([w for c in calls[1:] for w in c], [original, *fresh[:63]])
+        self.assertEqual(self.outbox_wires(), fresh[63:])
+
+    def test_arrival_during_exchange_queues_behind_held(self):
+        # Rows that arrive while a request is in flight join behind the rows it rotates.
+        original = self.commit()
+        held = {original}
+        calls: list[list[str]] = []
+        fresh: list[str] = []
+        inner = self.holding(held, calls)
+
+        def send(a: Any, h: Any, w: list[str]):
+            if not fresh:
+                fresh.extend(self.arrive(0x100))
+            return inner(a, h, w)
+
+        self.assertEqual(self.client.step(send), set())
+        held.clear()
+        self.assertIn(load("d1")["commit"], self.client.step(send))
+        self.assertEqual(calls, [[original], [original, *fresh[:15]]])
+        self.assertEqual(self.outbox_wires(), fresh[15:])
+
+    def test_sustained_arrivals_repeated_hold(self):
+        # 16 E rows held forever while 16 fresh E rows arrive before every later step.
+        # Both make FIFO progress: an E row at rank k is offered within ceil(k/16) steps.
+        first = [self.commit(), *self.arrive(0x100, 15)]
+        calls: list[list[str]] = []
+        send = self.holding(set(first), calls)
+        self.assertEqual(self.client.step(send), set())
+        w: list[list[str]] = []
+        acked: list[int] = []
+        for n in range(5):
+            w.append(self.arrive(0x1000 + 0x100 * n))
+            acked.append(len(self.client.step(send)))
+        # Step 2: held rows again (ranks 1..16), w[0] waits at ranks 17..32.
+        # Step 3: w[0]. Step 4: held rows (rotated to ranks 17..32 behind w[0]).
+        # Step 5: w[1] (appended at ranks 33..48 before step 3). Step 6: w[2].
+        self.assertEqual(calls, [first, first, w[0], first, w[1], w[2]])
+        self.assertEqual(acked, [0, 16, 0, 16, 16])
+        # Held rows were rotated on step 4 to ranks 33..48, behind w[1] and w[2] and ahead
+        # of the later arrivals, so they are offered again on step 4 + ceil(48/16) = 7.
+        self.assertEqual(self.queued(), [*first, *w[3], *w[4]])
+        self.assertEqual(self.client.step(send), set())
+        self.assertEqual(calls[6], first)
+        self.assertEqual(self.queued(), [*w[3], *w[4], *first])
+        self.assertEqual(self.outbox_wires(), [*first, *w[3], *w[4]])
+
+    def test_retry_ignores_same_class_arrival(self):
+        # A full batch of E rows is resent byte for byte after a lost reply or a protocol
+        # error, even when further E rows arrive before the retry.
+        batch = [self.commit(), *self.arrive(0x100, 15)]
+        calls: list[list[str]] = []
+        inner = self.holding(set(batch), calls)
+
+        def send(a: Any, h: Any, w: list[str]):
+            reply = inner(a, h, w)
+            if len(calls) in (1, 3):
+                raise TimeoutError
+            if len(calls) == 4:
+                del reply["fork_quarantined"]
+            return reply
+
+        # Never offered before: lost reply, a 17th E row arrives, identical retry.
+        self.assertRaises(TimeoutError, self.client.step, send)
+        late = self.arrive(0x200, 1)
+        self.assertEqual(self.client.step(send), set())
+        self.assertEqual(calls, [batch, batch])
+        # Previously offered rows: the next batch is the 17th row plus 15 rotated rows.
+        # Two failed attempts with an arrival before each retry leave it unchanged.
+        expect = [late[0], *batch[:15]]
+        self.assertRaises(TimeoutError, self.client.step, send)
+        late += self.arrive(0x201, 1)
+        self.assertRaises(ProtocolError, self.client.step, send)
+        late += self.arrive(0x202, 1)
+        self.assertEqual(len(self.client.step(send)), 1)
+        self.assertEqual(calls[2:], [expect, expect, expect])
+        # The arrivals were queued at the tail in arrival order, behind the row that was
+        # already waiting and ahead of the rows rotated by the completed reply.
+        self.assertEqual(len(self.client.step(send)), 2)
+        self.assertEqual(calls[5], [batch[15], late[1], late[2], *batch[:13]])
+
+    def test_incomplete_exchange_keeps_order(self):
+        # No incomplete exchange moves a queued row, whatever arrives in between.
+        commits = [self.commit(), *self.arrive(0x100)]
+        calls: list[list[str]] = []
+        inner = self.holding(set(commits[:16]), calls)
+        mode = ["ok"]
+
+        def send(a: Any, h: Any, w: list[str]) -> dict[str, Any]:
+            reply = inner(a, h, w)
+            if mode[0] == "timeout":
+                raise TimeoutError
+            if mode[0] == "stale":
+                n, chain = self.s.head()
+                return dict(
+                    continuity="stale_anchor",
+                    hw=dict(epoch=self.s.epoch, lsn=n, chain=chain),
+                    results=[],
+                )
+            if mode[0] == "flag":
+                del reply["fork_quarantined"]
+            if mode[0] == "short":
+                reply["results"].pop()
+            if mode[0] == "status":
+                reply["results"][-1]["status"] = "unknown"
+            if mode[0] == "continuity":
+                reply["continuity"] = "unknown"
+            if mode[0] == "partial":
+                self.sup.epoch = -1  # the first ack commits, then its checkpoint fails
+            if mode[0] == "fork":
+                return dict(continuity="fork_quarantined")
+            return reply
+
+        self.assertEqual(self.client.step(send), set())
+        expect = [commits[16], *commits[:15]]
+        late: list[str] = []
+        for i, name in enumerate(("timeout", "stale", "flag", "short", "status", "continuity")):
+            with self.subTest(name=name):
+                mode[0] = name
+                if name == "stale":
+                    self.assertEqual(self.client.step(send), set())
+                else:
+                    self.assertRaises(ValueError if i > 1 else TimeoutError, self.client.step, send)
+                self.assertEqual(calls[-1], expect)
+                self.assertEqual(self.queued(), [commits[16], *commits[:16], *late])
+                late += self.arrive(0x200 + i, 1)
+        # Partial failure while applying results: row 17 is acknowledged, then the step
+        # fails. The rows that were sent with it are not rotated behind the waiting rows.
+        mode[0] = "partial"
+        self.assertRaises(ValueError, self.client.step, send)
+        self.sup.epoch = self.s.epoch
+        self.assertEqual(calls[-1], expect)
+        self.assertEqual(self.outbox_wires("acked"), [commits[16]])
+        mode[0] = "ok"
+        self.assertEqual(self.client.step(send), set())
+        self.assertEqual(calls[-1], commits[:16])
+        self.assertEqual(self.queued(), [*late, *commits[:16]])
+        # Fork quarantine at the continuity level retires the client and moves nothing.
+        mode[0] = "fork"
+        self.assertEqual(self.client.step(send), set())
+        self.assertTrue(self.client.retired)
+        self.assertEqual(calls[-1], [*late, *commits[:10]])
+        self.assertEqual(self.queued(), [*late, *commits[:16]])
+
+    def test_queue_matches_fifo_model(self):
+        # Seeded random arrivals (E and U), holds and lost replies against a list model of
+        # the queue. Every request must equal the model batch, and every E row must be
+        # offered within ceil(rank/16) completed steps of being queued or rotated.
+        rng = random.Random(39)
+        model: list[str] = []  # wires in queue order
+        kinds: dict[str, str] = {}
+        due: dict[str, int] = {}  # E wire -> last completed step by which it must be offered
+        done = 0  # completed steps
+        calls: list[list[str]] = []
+        held: set[str] = set()
+        lost = [False]
+
+        def send(a: Any, h: Any, w: list[str]) -> dict[str, Any]:
+            held.clear()
+            held.update(x for x in w if rng.random() < 0.5)
+            reply = self.holding(held, calls)(a, h, w)
+            if lost[0]:
+                raise TimeoutError
+            return reply
+
+        def rank(wire: str) -> int:
+            return sum(kinds[x] == "commit" for x in model[: model.index(wire) + 1])
+
+        serial = 0x100
+        for _ in range(26):
+            for _ in range(rng.choice((0, 0, 1, 5, 16, 20))):
+                serial += 1
+                p, execution = self.extra(serial)
+                if rng.random() < 0.2:
+                    u = load("u1") | {"ticket": ticket_id(p), "exec": execution}
+                    self.s.finalize(u, Signer("receipt"))
+            for r in self.s.sql(
+                "SELECT wire,kind FROM outbox WHERE status='pending' ORDER BY rowid"
+            ):
+                if r["wire"] not in kinds:
+                    kinds[r["wire"]] = r["kind"]
+                    model.append(r["wire"])
+                    if r["kind"] == "commit":
+                        due[r["wire"]] = done + -(-rank(r["wire"]) // 16)
+            batch = sorted(model, key=lambda x: kinds[x] != "commit")[:16]
+            lost[0] = rng.random() < 0.3
+            if lost[0]:
+                self.assertRaises(TimeoutError, self.client.step, send)
+                self.assertEqual(calls[-1], batch)
+                continue
+            acked = self.client.step(send)
+            done += 1
+            self.assertEqual(calls[-1], batch)
+            self.assertEqual(len(acked), sum(kinds[x] == "commit" and x not in held for x in batch))
+            for x in batch:
+                model.remove(x)
+                if kinds[x] == "commit":
+                    self.assertLessEqual(done, due.pop(x))
+            for x in batch:
+                if x in held or kinds[x] != "commit":
+                    model.append(x)
+                    if kinds[x] == "commit":
+                        due[x] = done + -(-rank(x) // 16)
+            self.assertEqual(self.queued(), model)
+        self.assertGreater(done, 12)
+        self.assertGreater(len(kinds), 100)
+        self.assertGreater(len(model), 16)
+
+    def test_retry_cross_class_arrival(self):
+        # E first still applies on a retry: a new E row goes behind the queued E rows and
+        # ahead of the queued U row. Rows that were sent keep their relative order.
+        first = self.commit()
+        self.s.finalize(load("u1"), Signer("receipt"))
+        receipt = self.receipt_row()["wire"]
+        calls: list[list[str]] = []
+
+        def send(a: Any, h: Any, w: list[str]):
+            calls.append(w)
+            if len(calls) == 1:
+                raise TimeoutError
+            return self.peer(a, h, w)
+
+        self.assertRaises(TimeoutError, self.client.step, send)
+        late = self.arrive(0x100, 1)
+        self.client.step(send)
+        self.assertEqual(calls, [[first, receipt], [first, late[0], receipt]])
+        self.assertEqual(self.outbox_wires(), [])
+
+    def test_queue_unjournaled(self):
+        # Queue positions move without touching the journal chain or any journaled row.
+        commits = [self.commit(), *self.arrive(0x100)]
+        calls: list[list[str]] = []
+        send = self.holding(set(commits), calls)
+        head, snapshot = self.s.head(), self.s.snapshot()
+        self.assertFalse(any(table == "outbox_queue" for table, _ in snapshot))
+        self.assertEqual(self.client.step(send), set())
+        self.assertEqual(self.queued(), [commits[16], *commits[:16]])
+        self.assertEqual(self.client.step(send), set())
+        self.assertEqual(self.queued(), [commits[15], commits[16], *commits[:15]])
+        self.assertEqual(self.s.head(), head)
+        self.assertEqual(self.s.snapshot(), snapshot)
+        self.assertEqual(self.outbox_wires(), commits)
 
     def mixed(self, replay: bool, batch_flag: bool = True):
         """E1 for open K1 first, then a K2 object, with the pin retired after object 1."""

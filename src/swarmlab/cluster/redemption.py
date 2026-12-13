@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS commit_evidence(ticket_id TEXT PRIMARY KEY,id UNIQUE,
 CREATE TABLE IF NOT EXISTS transitions(lsn INTEGER PRIMARY KEY,event);
 CREATE TABLE IF NOT EXISTS receipts(ticket_id TEXT PRIMARY KEY,id UNIQUE,wire);
 CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY,ticket_id,kind,wire,status,ack,UNIQUE(ticket_id,kind));
-CREATE TABLE IF NOT EXISTS outbox_offers(id TEXT PRIMARY KEY,offered INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS outbox_queue(id TEXT PRIMARY KEY,seq INTEGER NOT NULL UNIQUE);
 """
 DOMAIN = b"swarmlab.journal-chain.v1\n"
 
@@ -98,8 +98,8 @@ class Store:
 
     def snapshot(self):
         # Reference implementation: derive the write set from stable row images.
-        # outbox_offers is local send scheduling only (no evidence, no authority) and
-        # is deliberately outside the journal.
+        # outbox_queue is local send scheduling only (FIFO positions, no evidence, no
+        # authority) and is deliberately outside the journal.
         result: dict[tuple[str, tuple[Any, ...]], str] = {}
         for table in (
             "writer",
