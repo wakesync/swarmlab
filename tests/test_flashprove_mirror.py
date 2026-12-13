@@ -7,6 +7,7 @@ import subprocess
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -191,26 +192,28 @@ def test_invalid_source(repo: Path, tmp_path: Path, bad: str) -> None:
     "prefixes",
     ["", "/", "lean/", ("",), ("/",), ("../lean",), ("/lean",), ("a\\b",), ("a\0b",), ("a/../b",)],
 )
-def test_bad_prefixes(prefixes):
+def test_bad_prefixes(prefixes: Any) -> None:
     with pytest.raises(FlashProveMirrorError):
         MirrorBudget(forbidden_prefixes=prefixes)
 
 
 @pytest.mark.parametrize("field", ["max_file_count", "max_total_bytes", "max_stage_seconds"])
 @pytest.mark.parametrize("value", [True, -1, 0, float("nan"), float("inf")])
-def test_bad_budget(field, value):
+def test_bad_budget(field: str, value: Any) -> None:
+    kwargs: dict[str, Any] = {field: value}
     with pytest.raises(FlashProveMirrorError):
-        MirrorBudget(**{field: value})
+        MirrorBudget(**kwargs)
 
 
 @pytest.mark.parametrize("value", [True, -1, 1.0, float("nan"), float("inf")])
-def test_bad_counter(value):
+def test_bad_counter(value: Any) -> None:
+    counters: dict[str, Any] = {"ops": value}
     with pytest.raises(FlashProveMirrorError, match="proxy counter"):
-        normalize_metrics(json.dumps(METRICS).encode() + b"\n", {"ops": value})
+        normalize_metrics(json.dumps(METRICS).encode() + b"\n", counters)
 
 
 @pytest.mark.parametrize("directory", [".", "examples/accepted-proof/ivk"])
-def test_modes(repo, tmp_path, directory):
+def test_modes(repo: Path, tmp_path: Path, directory: str) -> None:
     root = tmp_path / "pack"
     sha = git(repo, "rev-parse", "HEAD")
     old = os.umask(0o002)
@@ -228,7 +231,7 @@ def test_modes(repo, tmp_path, directory):
 
 
 @pytest.mark.parametrize("repo", ["sha256"], indirect=True)
-def test_sha256(repo, tmp_path, monkeypatch):
+def test_sha256(repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     sha = git(repo, "rev-parse", "HEAD")
     assert len(sha) == 64
     monkeypatch.setenv("GIT_DIR", str(tmp_path / "missing"))
@@ -240,10 +243,16 @@ def test_sha256(repo, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("seconds", [9, 11])
-def test_publication_clock(repo, tmp_path, monkeypatch, seconds):
+def test_publication_clock(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seconds: int
+) -> None:
     root = tmp_path / "pack"
     sha = git(repo, "rev-parse", "HEAD")
-    clock = SimpleNamespace(monotonic=lambda: seconds if (root / SCRIPT).exists() else 0)
+
+    def fake_monotonic() -> int:
+        return seconds if (root / SCRIPT).exists() else 0
+
+    clock = SimpleNamespace(monotonic=fake_monotonic)
     monkeypatch.setattr(flashprove_mirror, "time", clock)
     if seconds <= 10:
         assert build_narrow_mirror(repo, root, base_sha=sha).stage_seconds == seconds
@@ -253,7 +262,7 @@ def test_publication_clock(repo, tmp_path, monkeypatch, seconds):
         assert not root.exists()
 
 
-def test_pack_contract():
+def test_pack_contract() -> None:
     ref = "research/performance/real/results/differential-final"
     cases = (
         "honest key-middle leaf-middle policy-invalid proof-middle proof-truncated "
@@ -278,7 +287,7 @@ def test_pack_contract():
 
 
 @pytest.mark.skipif(not os.getenv("FLASHPROVE_REPO"), reason="set FLASHPROVE_REPO to local clone")
-def test_real_pack(tmp_path):
+def test_real_pack(tmp_path: Path) -> None:
     sha = "55c9c0dd892d41b34d6a92bac29ca11c002a817b"
     root = tmp_path / "pack"
     receipt = build_narrow_mirror(Path(os.environ["FLASHPROVE_REPO"]), root, base_sha=sha)

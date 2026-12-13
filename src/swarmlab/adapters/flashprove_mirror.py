@@ -157,7 +157,7 @@ def _allowed(name: str, directory: bool, budget: MirrorBudget) -> bool:
     return any(p.startswith(name + "/") for p in INCLUDE) if directory else name in INCLUDE
 
 
-def _pin(sha: str) -> None:
+def _pin(sha: object) -> None:
     if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", sha):
         raise FlashProveMirrorError("expected full commit SHA")
 
