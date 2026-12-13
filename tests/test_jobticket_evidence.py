@@ -151,6 +151,53 @@ class Evidence(Fixture):
         self.client.step(self.peer)
         self.assertEqual(self.s.sql("SELECT state FROM admissions").fetchone()[0], "settled")
 
+    def receipt_row(self):
+        u = load("u1")
+        return self.s.sql(
+            "SELECT status,wire,ack FROM outbox WHERE id=?", (digest("sur1", u),)
+        ).fetchone()
+
+    def rewrite(self, change: Any):
+        """Wrap the peer, letting change(result) rewrite the U result in place."""
+        uid = digest("sur1", load("u1"))
+
+        def send(a: Any, h: Any, w: list[str]):
+            reply = self.peer(a, h, w)
+            for result in reply["results"]:
+                if result["id"] == uid:
+                    change(result)
+            return reply
+
+        return send
+
+    def test_conflict_without_d(self):
+        self.commit()
+        self.s.finalize(load("u1"), Signer("receipt"))
+        before = self.receipt_row()
+
+        def drop(result: dict[str, Any]):
+            result["status"] = "settled_with_conflict"
+            del result["d"]
+
+        self.client.step(self.rewrite(drop))
+        self.assertEqual(tuple(self.receipt_row()), ("pending", before["wire"], None))
+        self.assertEqual(self.s.sql("SELECT state FROM admissions").fetchone()[0], "finalized")
+        self.assertIn(digest("sur1", load("u1")), self.client.alerts)
+        self.client.step(self.rewrite(lambda r: r.update(status="settled_with_conflict")))
+        row = self.receipt_row()
+        self.assertEqual((row["status"], row["wire"]), ("acked", before["wire"]))
+        self.assertEqual(decode(row["ack"], "ssa1")[0], load("d1"))
+        self.assertEqual(self.s.sql("SELECT state FROM admissions").fetchone()[0], "settled")
+
+    def test_conflict_secondary_parks(self):
+        self.commit()
+        self.s.finalize(load("u1"), Signer("receipt"))
+        other = wire("ssa1", load("d1") | {"evidence": "f" * 64}, "ack")
+        self.client.step(self.rewrite(lambda r: r.update(status="settled_with_conflict", d=other)))
+        self.assertEqual(self.receipt_row()["status"], "quarantined")
+        self.assertEqual(self.s.sql("SELECT state FROM admissions").fetchone()[0], "finalized")
+        self.assertIn(digest("sur1", load("u1")), self.client.alerts)
+
     def extra(self, i: int):
         """Commit a further K (distinct nonce and exec). Returns its payload and exec."""
         p = self.p | {"nonce": f"{i:032x}"}

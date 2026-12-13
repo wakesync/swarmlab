@@ -21,6 +21,7 @@ STATUSES = {
     "released_with_conflict",
     "invalid",
 }
+TERMINAL = ("decided", "settled_with_conflict", "released_with_conflict")
 MAX_BATCH = 16  # §7.3: at most 16 objects per request
 
 
@@ -83,32 +84,62 @@ class Outbox:
                         )
                     )
                 allowed.add(oid)
-            elif status in ("decided", "settled_with_conflict", "released_with_conflict"):
+            elif status in TERMINAL:
                 if status != "decided":
                     self.alerts.add(oid)
                 try:
-                    self.ack(row, result["d"])
+                    d = self.check(row, result.get("d"))
                 except (ValueError, KeyError):
+                    # Unusable D: log only, the row stays eligible with the same bytes.
                     self.alerts.add(oid)
-                    if status != "decided" and not self.retired:
-                        with s.tx("N", "park"):
-                            cas(
-                                s.sql(
-                                    "UPDATE outbox SET status='quarantined' WHERE id=? AND status='pending'",
-                                    (oid,),
-                                )
+                    continue
+                if self.matches(row, d):
+                    try:
+                        self.ack(row, d, result["d"])
+                    except (ValueError, KeyError):
+                        # Failed W6 check or local transaction: nothing changed, stays eligible.
+                        self.alerts.add(oid)
+                elif status != "decided" and not self.retired:
+                    # Verified terminal D for another object of this K: this row is the
+                    # conflicting secondary submission. Park it for operator review.
+                    self.alerts.add(oid)
+                    with s.tx("N", "park"):
+                        cas(
+                            s.sql(
+                                "UPDATE outbox SET status='quarantined' WHERE id=? AND status='pending' AND wire=?",
+                                (oid, row["wire"]),
                             )
+                        )
+                else:
+                    self.alerts.add(oid)
             elif status != "stored":
                 self.alerts.add(oid)
         return allowed
 
-    def ack(self, row: sqlite3.Row, wire: str):
-        s = self.store
+    def binding(self, row: sqlite3.Row) -> tuple[str, str]:
+        table = "tombstones" if row["kind"] == "nonredemption" else "admissions"
+        found = self.store.sql(
+            "SELECT issuer_id,nonce FROM " + table + " WHERE ticket_id=?", (row["ticket_id"],)
+        ).fetchone()
+        require(found)
+        return found[0], found[1]
+
+    def check(self, row: sqlite3.Row, wire: Any) -> dict[str, Any]:
+        """Verify D under the pinned ACK key and bind it to this row's K. Writes nothing."""
         d, sig = decode(wire, "ssa1")
         key = self.pins[d["iss"], d["kid"]]
         require(verify(key, signed_bytes("ssa1", d), sig))
+        require((d["iss"], d["nonce"]) == self.binding(row) and d["ticket"] == row["ticket_id"])
+        return d
+
+    @staticmethod
+    def matches(row: sqlite3.Row, d: dict[str, Any]) -> bool:
+        return d["evidence"] == row["id"]
+
+    def ack(self, row: sqlite3.Row, d: dict[str, Any], wire: str):
+        s = self.store
         tid = row["ticket_id"]
-        require(d["ticket"] == tid and d["evidence"] == row["id"])
+        require(d["evidence"] == row["id"])
         with s.tx("N", "W6"):
             if row["kind"] == "receipt":
                 require(d["path"] == "settled")
