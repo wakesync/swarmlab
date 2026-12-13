@@ -87,6 +87,7 @@ from swarmlab.harness.live_agent import (
     build_live_task_prompt,
     compute_trusted_frontier,
     find_sensitive_content,
+    learning_reward,
     openai_tool_schemas,
     parse_json_action,
     sha256_utf8,
@@ -2389,3 +2390,198 @@ def test_rlvr_masks_unavailable_diff(
         assert scored["reward"] is None and scored["trainable"] is False
         assert not any(w.verifies for w in workers)
         assert client.score(eid) == scored
+
+
+# -- coverage for c6cb8ff paths that landed without a dedicated test ----------
+
+
+def test_node_pool_acquire_pair_is_all_or_nothing(workers: list[FakeWorker]) -> None:
+    for worker in workers:
+        worker.max_sessions = 1
+    pool = NodePool([w.url for w in workers])
+    pool.refresh(force=True)
+    pair = pool.acquire_pair(timeout_s=0)
+    assert pair is not None
+    work, witness = pair
+    assert witness is not None and witness.daemon_id != work.daemon_id
+    assert [n.inflight for n in pool.nodes] == [1, 1]
+    assert pool.acquire_pair(timeout_s=0) is None
+    assert pool.acquire_pair(timeout_s=0, allow_same_node_witness=True) is None
+    pool.release(witness)
+    # One free daemon is work capacity without a Witness: the request holds nothing.
+    assert pool.acquire_pair(timeout_s=0) is None
+    assert sorted(n.inflight for n in pool.nodes) == [0, 1]
+    solo = pool.acquire_pair(timeout_s=0, allow_same_node_witness=True)
+    assert solo is not None and solo[0] is witness and solo[1] is None
+    pool.release(solo[0])
+    pool.release(work)
+    assert all(n.inflight == 0 for n in pool.nodes)
+
+    # Two URLs for one daemon are aliases and never form a pair.
+    workers[1].daemon_id = workers[0].daemon_id
+    pool.refresh(force=True)
+    assert pool.acquire_pair(timeout_s=0) is None
+    assert all(n.inflight == 0 for n in pool.nodes)
+
+
+def _verdict_receipt(
+    problem: ProblemSpec, verdict: Verdict, metric: float | None = None, *, trusted: bool = True
+) -> VerificationReceipt:
+    return VerificationReceipt(
+        receipt_id="0" * 64,
+        attempt_id="a" * 64,
+        problem_id=problem.problem_id,
+        verdict=verdict,
+        metric_value=metric,
+        evidence_level=EvidenceLevel.VERIFIED_ORACLE if trusted else EvidenceLevel.LIMITED,
+        sandbox_kind=SandboxKind.OPENSWARM_FIRECRACKER,
+        security_acceptance=trusted,
+        stdout_sha256="0" * 64,
+        stderr_sha256="0" * 64,
+        duration_seconds=0.1,
+        environment_digest="d" * 64,
+        replayed_from_base_sha=problem.base_sha,
+        verified_at=datetime.now(UTC),
+    )
+
+
+def test_learning_reward_is_a_pure_function_of_receipt_and_baseline(problem: ProblemSpec) -> None:
+    assert problem.baseline_metric == 1.0
+    assert learning_reward(problem, _verdict_receipt(problem, Verdict.ERROR)) is None
+    assert learning_reward(problem, _verdict_receipt(problem, Verdict.FAIL)) == 0.0
+    assert learning_reward(problem, _verdict_receipt(problem, Verdict.TIMEOUT)) == -0.5
+    for rejected in (Verdict.REJECTED_HOSTILE, Verdict.REJECTED_VACUOUS):
+        assert learning_reward(problem, _verdict_receipt(problem, rejected)) == -1.0
+    # A PASS without security acceptance is masked, never a positive reward.
+    untrusted = _verdict_receipt(problem, Verdict.PASS, 6.0, trusted=False)
+    assert learning_reward(problem, untrusted) is None
+    assert learning_reward(problem, _verdict_receipt(problem, Verdict.PASS, 1.5)) == 1.5
+    assert learning_reward(problem, _verdict_receipt(problem, Verdict.PASS, 6.0)) == 2.0
+    unset = problem.model_copy(update={"baseline_metric": None})
+    assert learning_reward(unset, _verdict_receipt(unset, Verdict.PASS, 6.0)) == 1.0
+
+
+def test_live_gate_reports_unreconstructable_workspace_as_error(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    repo = Path(problem.repo_url)
+    (repo / "value.txt").write_text("5\n")
+    patch = _git(repo, "diff")
+    _git(repo, "checkout", "-q", "--", "value.txt")
+    policy = AntiVacuityConfig()
+    remote = problem.model_copy(update={"repo_url": "https://example.invalid/toy.git"})
+
+    # No local mirror for a remote problem: an infrastructure error, not a policy verdict.
+    blind = PatchGuardGate(policy).inspect(remote, patch)
+    assert not blind.ok and blind.verdict is Verdict.ERROR
+    assert "could not reconstruct" in (blind.reason or "")
+    assert PatchGuardGate(policy, mirror=repo).inspect(remote, patch).ok
+    # A patch that does not apply to the pinned base is not reconstructable either.
+    stale = PatchGuardGate(policy).inspect(problem, patch.replace("-1\n", "-9\n"))
+    assert not stale.ok and stale.verdict is Verdict.ERROR
+    # Without an anti-vacuity policy the gate never needs the mirror.
+    assert PatchGuardGate().inspect(remote, patch).ok
+    assert not _git(repo, "status", "--short")
+
+    # Through /env/score the error is masked and nothing reaches a Witness.
+    gate = PatchGuardGate(policy, mirror=tmp_path / "no-such-mirror")
+    with _rlvr_server(tmp_path, problem, workers, gate) as server:
+        client = RLVREnvClient(server.url, token=ENV_TOKEN)
+        eid = cast(str, client.reset("toy")["env_id"])
+        client.step(eid, tool_call("write_file", path="value.txt", content="5\n"))
+        scored = client.score(eid)
+        client.close(eid)
+    assert scored["verdict"] == "error"
+    assert scored["reward"] is None and scored["trainable"] is False
+    assert cast(dict[str, Any], scored["anti_vacuity"])["state"] == "not_run"
+    assert not any(w.verifies for w in workers)
+
+
+def test_fleet_cli_uses_repo_path_as_gate_mirror(
+    tmp_path: Path, problem: ProblemSpec, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = tmp_path / "problem.json"
+    spec.write_text(problem.model_dump_json())
+    monkeypatch.setenv("SWARMLAB_WORKER_TOKEN", WORKER_TOKEN)
+    base = [
+        "--worker",
+        "http://10.0.0.1:1",
+        "--problem",
+        str(spec),
+        "--ledger",
+        str(tmp_path / "ledger"),
+        "--model",
+        "m",
+        "--free-model",
+        "m",
+        "--episodes",
+        "1",
+        "--max-budget-usd",
+        "1",
+        "--repo-path",
+        problem.repo_url,
+    ]
+    plain = config_from_args(build_parser().parse_args(base)).tasks[0].gate
+    assert isinstance(plain, PatchGuardGate)
+    assert plain.anti_vacuity is None and plain.mirror is None
+    policy_args = [*base, "--required-ensures", "ensures r > 0"]
+    guarded = config_from_args(build_parser().parse_args(policy_args)).tasks[0].gate
+    assert isinstance(guarded, PatchGuardGate)
+    assert guarded.anti_vacuity is not None and guarded.mirror == Path(problem.repo_url)
+
+
+def test_rlvr_stop_during_score_releases_session_when_score_returns(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    in_verify, finish_verify = threading.Event(), threading.Event()
+    scores: list[dict[str, object]] = []
+
+    def hold_verify(body: dict[str, Any], envelope: dict[str, Any]) -> None:
+        in_verify.set()
+        assert finish_verify.wait(30)
+
+    server = _rlvr_server(tmp_path, problem, workers, PatchGuardGate())
+    server.start()
+    eid = cast(str, server.reset("toy")["env_id"])
+    server.step(eid, {"tool": "write_file", "args": {"path": "value.txt", "content": "5\n"}})
+    for worker in workers:
+        worker.on_verify = hold_verify
+    scorer = threading.Thread(target=lambda: scores.append(server.score(eid)))
+    scorer.start()
+    try:
+        assert in_verify.wait(30)
+        # stop() cannot take the busy env: it gives up on it and returns.
+        server.stop()
+        assert eid in server._envs and sum(len(w.sessions) for w in workers) == 1
+    finally:
+        finish_verify.set()
+        scorer.join(timeout=30)
+    # The in-flight score finishes its own cleanup once the server is stopping.
+    assert scores and scores[0]["verdict"] == "pass"
+    assert not server._envs and server.pending_envs == 0
+    assert all(n.inflight == 0 for n in server._pool.nodes)
+    assert all(not w.sessions for w in workers)
+
+
+def test_rlvr_reaper_collects_env_left_closing_by_busy_delete(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    with _rlvr_server(tmp_path, problem, workers, PatchGuardGate()) as server:
+        eid = cast(str, server.reset("toy")["env_id"])
+        env = server._envs[eid]
+        assert env.lock.acquire(timeout=5)  # stands in for an operation in flight
+        try:
+            with pytest.raises(RLVREnvError) as busy:
+                server.close(eid)
+            assert busy.value.status == 409 and env.closing
+            assert server.reap_stale() == []
+        finally:
+            env.lock.release()
+        with pytest.raises(RLVREnvError) as gone:
+            server.step(eid, {"tool": "bash", "args": {"cmd": "true"}})
+        assert gone.value.status == 410
+        # Not idle (well inside the TTL) but closing: the reaper finishes the DELETE.
+        assert server.reap_stale() == [eid]
+        assert not server._envs and server.pending_envs == 0
+        assert all(n.inflight == 0 for n in server._pool.nodes)
+    assert all(not w.sessions for w in workers)
