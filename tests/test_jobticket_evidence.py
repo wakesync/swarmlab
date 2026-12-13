@@ -151,6 +151,51 @@ class Evidence(Fixture):
         self.client.step(self.peer)
         self.assertEqual(self.s.sql("SELECT state FROM admissions").fetchone()[0], "settled")
 
+    def extra(self, i: int):
+        """Commit a further K (distinct nonce and exec). Returns its payload and exec."""
+        p = self.p | {"nonce": f"{i:032x}"}
+        tid = ticket_id(p)
+        self.s.hold(p, load("r1") | {"ticket": tid}, self.attempt)
+        execution = f"{i:032x}"
+        self.s.commit(p, self.attempt, execution, lambda p, r: True)
+        return p, execution
+
+    def test_batch_bound(self):
+        self.commit()
+        self.s.finalize(load("u1"), Signer("receipt"))
+        for i in range(1, 16):
+            self.extra(0x100 + i)
+        stored = dict(self.s.sql("SELECT id,wire FROM outbox").fetchall())
+        kinds = dict(self.s.sql("SELECT wire,kind FROM outbox").fetchall())
+        self.assertEqual(len(stored), 17)
+        calls: list[list[str]] = []
+
+        def send(a: Any, h: Any, w: list[str]):
+            self.assertLessEqual(len(w), 16)
+            calls.append(w)
+            if len(calls) == 1:
+                raise TimeoutError
+            return self.peer(a, h, w)
+
+        self.assertRaises(TimeoutError, self.client.step, send)
+        self.assertEqual(len(self.client.step(send)), 16)
+        self.assertEqual(self.client.step(send), set())
+        self.assertEqual([len(w) for w in calls], [16, 16, 1])
+        self.assertEqual(calls[0], calls[1])
+        self.assertEqual([kinds[w] for w in calls[1]], ["commit"] * 16)
+        self.assertEqual(kinds[calls[2][0]], "receipt")
+        self.assertEqual(sorted(calls[1] + calls[2]), sorted(stored.values()))
+        self.assertEqual(dict(self.s.sql("SELECT id,wire FROM outbox").fetchall()), stored)
+        self.assertEqual(
+            self.s.sql("SELECT count(*) FROM outbox WHERE status!='acked'").fetchone()[0], 0
+        )
+        self.assertEqual(
+            self.s.sql(
+                "SELECT state FROM admissions WHERE ticket_id=?", (load("u1")["ticket"],)
+            ).fetchone()[0],
+            "settled",
+        )
+
     def mixed(self, replay: bool):
         self.commit()
         p = self.p | {"nonce": "1" * 32}

@@ -21,6 +21,7 @@ STATUSES = {
     "released_with_conflict",
     "invalid",
 }
+MAX_BATCH = 16  # §7.3: at most 16 objects per request
 
 
 class Outbox:
@@ -47,7 +48,8 @@ class Outbox:
         rows = {
             r["id"]: r
             for r in s.sql(
-                "SELECT * FROM outbox WHERE status='pending' ORDER BY kind!='commit', rowid"
+                "SELECT * FROM outbox WHERE status='pending' ORDER BY kind!='commit', rowid LIMIT ?",
+                (MAX_BATCH,),
             )
         }
         head = s.head()
