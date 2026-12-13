@@ -79,3 +79,4 @@ Scoped operational playbooks routed from [AGENTS.md](../AGENTS.md):
 - [docs/playbooks/adapter-build.md](playbooks/adapter-build.md)
 - [docs/playbooks/adversarial-review.md](playbooks/adversarial-review.md)
 - [docs/playbooks/gate-triage.md](playbooks/gate-triage.md)
+- [docs/playbooks/swarm_experiments.md](playbooks/swarm_experiments.md)
