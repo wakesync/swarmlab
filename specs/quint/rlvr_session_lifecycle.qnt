@@ -35,7 +35,7 @@ module rlvr_session_lifecycle {
   }
 
   action reset(n: int, buggy: bool, uninterrupted: bool): bool = all {
-    s.status == "serving", registryFree, s.slots.get(n) == 0,
+    buggy or s.status == "serving", registryFree, s.slots.get(n) == 0,
     buggy or s.slots.get(peer(n)) == 0,
     // Fixed admission atomically reserves a distinct witness with work.
     val w = if (buggy) 0 else peer(n)
@@ -99,11 +99,11 @@ module rlvr_session_lifecycle {
   action step = stepWith(false)
   action buggyStep = stepWith(true)
 
-  // Slot progress, not scheduler fairness. Do not rely on a pending create
-  // failing or an unrelated episode being discarded to free the peer.
-  val inv_no_slot_deadlock = active == Set() or active.exists(n => canGrade(n))
-  val inv_no_stranded_session_on_shutdown = s.status == "stopped" implies and {
-    live == Set(), pending == Set(), s.closing == Set(), nodes.forall(n => s.slots.get(n) == 0)
+  // Require two published owners, not temporary pending contention.
+  val inv_no_slot_deadlock = s.status != "serving" or active != nodes or active.exists(n => canGrade(n))
+  val inv_no_stranded_session_on_shutdown = s.status == "stopped" implies live == Set()
+  val inv_shutdown_drained = s.status == "stopped" implies and {
+    pending == Set(), s.closing == Set(), nodes.forall(n => s.slots.get(n) == 0)
   }
   val inv_no_lock_order_inversion = s.closing.forall(n => not(busy(n) and s.registryOwner == n))
   val inv_capacity_bounds = nodes.forall(n => {

@@ -22,6 +22,7 @@ FIXED = {
             "inv_no_slot_deadlock",
             "inv_no_stranded_session_on_shutdown",
             "inv_no_lock_order_inversion",
+            "inv_shutdown_drained",
             "inv_capacity_bounds",
         ),
         ("scored", "closeDuringScore", "stopDuringCreate", "stopped"),
@@ -34,8 +35,20 @@ FIXED = {
             "inv_single_settlement",
             "inv_capacity_accounting",
             "inv_deadlines",
+            "inv_launch_authority",
+            "inv_receipt_identity",
         ),
-        ("afterExpiry", "recovered", "redelivered", "timedOut", "crashedWithVM"),
+        (
+            "afterExpiry",
+            "recovered",
+            "redelivered",
+            "timedOut",
+            "crashedWithVM",
+            "staleLaunchRejected",
+            "staleReceiptRejected",
+            "redeliveredAfterRestart",
+            "crashedDuringClosing",
+        ),
     ),
 }
 # Quint 0.33.1 only prints individual names for multiple invariants. Pair each
@@ -44,6 +57,8 @@ CONTROLS = (
     (RLVR, "buggyStep", 8, "inv_no_slot_deadlock", "inv_capacity_bounds"),
     (RLVR, "buggyStep", 1043, "inv_no_stranded_session_on_shutdown", "inv_capacity_bounds"),
     (RLVR, "buggyStep", 555, "inv_no_lock_order_inversion", "inv_capacity_bounds"),
+    (TICKET, "unfencedStep", 35, "inv_launch_authority", "inv_capacity_accounting"),
+    (TICKET, "wrongReceiptStep", 35, "inv_receipt_identity", "inv_capacity_accounting"),
     (TICKET, "buggyStep", 35, "inv_commit_before_launch", "inv_capacity_accounting"),
     (TICKET, "doubleSettleStep", 35, "inv_single_settlement", "inv_capacity_accounting"),
 )
@@ -83,6 +98,10 @@ def failure(proc: subprocess.CompletedProcess[str]) -> int:
 
 
 def check(quint: str) -> int:
+    version = invoke(quint, "--version")
+    if version.returncode or version.stdout.strip() != "0.33.1":
+        print("Expected Quint 0.33.1", file=sys.stderr)
+        return failure(version)
     for path in sorted((ROOT / SPECS).glob("*.qnt")):
         proc = invoke(quint, "typecheck", str(path.relative_to(ROOT)))
         if proc.returncode != 0:
@@ -107,9 +126,8 @@ def check(quint: str) -> int:
         print("  coverage", *(f"{name}={count}" for name, count in counts))
 
     for model, step, seed, target, capacity in CONTROLS:
-        proc = invoke(
-            quint, *simulation(model, seed), f"--step={step}", "--invariants", target, capacity
-        )
+        checks = FIXED[model][0] if model == TICKET else (target, capacity)
+        proc = invoke(quint, *simulation(model, seed), f"--step={step}", "--invariants", *checks)
         violations = re.findall(r"^\s*\N{CROSS MARK} (\w+)$", proc.stdout, re.MULTILINE)
         if (
             proc.returncode != 1

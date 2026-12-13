@@ -45,6 +45,8 @@ def test_missing_quint_is_not_a_passing_receipt(tmp_path: Path) -> None:
 
 def test_lifecycle_simulations() -> None:
     if not (shutil.which("quint") or shutil.which(str(Path.home() / ".npm-global/bin/quint"))):
+        if os.environ.get("CI"):
+            pytest.fail("Quint CLI unavailable in CI")
         pytest.skip("Quint CLI unavailable")
     result = run_check()
     assert result.returncode == 0, result.stdout + result.stderr
@@ -61,6 +63,8 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {RLVR} inv_no_slot_deadlock step=buggyStep seed=8 exit=1",
         f"PASS counterexample {RLVR} inv_no_stranded_session_on_shutdown step=buggyStep seed=1043 exit=1",
         f"PASS counterexample {RLVR} inv_no_lock_order_inversion step=buggyStep seed=555 exit=1",
+        f"PASS counterexample {TICKET} inv_launch_authority step=unfencedStep seed=35 exit=1",
+        f"PASS counterexample {TICKET} inv_receipt_identity step=wrongReceiptStep seed=35 exit=1",
         f"PASS counterexample {TICKET} inv_commit_before_launch step=buggyStep seed=35 exit=1",
         f"PASS counterexample {TICKET} inv_single_settlement step=doubleSettleStep seed=35 exit=1",
     }

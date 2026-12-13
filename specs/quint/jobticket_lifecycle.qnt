@@ -1,4 +1,7 @@
 // JobTicket v2: one durable writer, two different nonces, one execution slot.
+// Sampled safety only. Trust durable storage and witness continuity (no rollback).
+// Defer multi-party issuer accounting, unused-grant expiry reconciliation and
+// concurrent same-nonce 409 handling to the JobTicket implementation.
 module jobticket_lifecycle {
   type Key = (str, int)
   pure val ticketKeys = Set(("issuer", 1), ("issuer", 2))
@@ -9,19 +12,27 @@ module jobticket_lifecycle {
 
   // launches, premature, settlements and returns count external effects,
   // including those which have not been acknowledged to the daemon.
+  type Attempt = { key: Key, attemptEpoch: int, execId: int }
+  type Receipt = { key: Key, execId: int }
   type Ticket = {
     phase: str, heldAt: int, deadline: int, committedAt: int,
+    execId: int, paidId: int, paidEpoch: int,
     launches: int, premature: bool, deliveries: int, settlements: int, returns: int
   }
   pure val issued = {
     phase: "issued", heldAt: -1, deadline: -1, committedAt: -1,
+    execId: 0, paidId: 0, paidEpoch: -1,
     launches: 0, premature: false, deliveries: 0, settlements: 0, returns: 0
   }
   type State = {
+    epoch: int, pending: Set[Attempt], receipts: Set[Receipt],
+    rejectedLaunch: bool, rejectedReceipt: bool, duplicate: bool, killed: bool,
     online: bool, now: int, tickets: Key -> Ticket, slots: Set[Key], vms: Set[Key]
   }
   var s: State
   action init = s' = {
+    epoch: 0, pending: Set(), receipts: Set(),
+    rejectedLaunch: false, rejectedReceipt: false, duplicate: false, killed: false,
     online: true, now: 0, tickets: ticketKeys.mapBy(_ => issued), slots: Set(), vms: Set()
   }
 
@@ -41,9 +52,9 @@ module jobticket_lifecycle {
     else t
   }
   action restart = all {
-    not(s.online),
+    not(s.online), s.epoch < 4,
     val journal = ticketKeys.mapBy(k => recover(k))
-    s' = { ...s, online: true, tickets: journal,
+    s' = { ...s, epoch: s.epoch + 1, online: true, tickets: journal,
            vms: s.vms.filter(k => journal.get(k).phase == "running"),
            slots: ticketKeys.filter(k => needsSlot(journal.get(k))) }
   }
@@ -61,11 +72,39 @@ module jobticket_lifecycle {
     s.now < exp + budget,
     val journal = ticketKeys.mapBy(k => advance(s.tickets.get(k)))
     s' = { ...s, now: s.now + 1, tickets: journal,
+           killed: s.killed or s.vms.exists(k => s.now + 1 == s.tickets.get(k).deadline),
            vms: s.vms.filter(k => s.now + 1 < s.tickets.get(k).deadline),
            slots: s.slots.filter(k => journal.get(k).phase != "released") }
   }
 
-  action handle(k: Key, lateCommit: bool, doublePay: bool): bool = {
+  action rejectStaleLaunch(a: Attempt): bool =
+    s' = { ...s, pending: s.pending.exclude(Set(a)), rejectedLaunch: s.rejectedLaunch or a.attemptEpoch < s.epoch }
+
+  // Restart invalidates authority, not messages already in transit.
+  action complete(a: Attempt, unfenced: bool): bool = {
+    val t = s.tickets.get(a.key)
+    val valid = a.attemptEpoch == s.epoch and a.execId == t.execId and
+                t.phase == "committed" and s.now < t.deadline
+    val bypass = unfenced and a.attemptEpoch < s.epoch and t.phase == "pending_review" and
+                 s.slots != Set() and s.vms == Set() and s.now < t.deadline
+    if (valid or bypass)
+      s' = { ...s, pending: s.pending.exclude(Set(a)), vms: s.vms.union(Set(a.key)) }
+    else rejectStaleLaunch(a)
+  }
+
+  action deliver(r: Receipt, mode: str): bool = {
+    val t = s.tickets.get(r.key)
+    val duplicate = t.phase == "settled"
+    val paid = if (duplicate and mode != "double") t else
+      { ...settle(t), paidId: r.execId, paidEpoch: s.epoch }
+    if (r.execId != t.execId and mode != "wrong")
+      s' = { ...s, rejectedReceipt: true, receipts: s.receipts.exclude(Set(r)) }
+    else s' = { ...s, duplicate: s.duplicate or (duplicate and t.paidEpoch < s.epoch),
+                tickets: s.tickets.set(r.key, paid.with("deliveries", t.deliveries + 1)) }
+  }
+
+  action handle(k: Key, mode: str): bool = {
+    val lateCommit = mode == "late"
     val t = s.tickets.get(k)
     val hasVM = s.vms.contains(k)
     val freed = s.slots.exclude(Set(k))
@@ -73,7 +112,7 @@ module jobticket_lifecycle {
       // Admission is a compare-and-set. All other presentations return
       // status or a saved result without changing the durable record.
       all { t.phase == "issued", admissible(s.now), s.slots == Set(),
-            val held = { ...t, phase: "held", heldAt: s.now, deadline: s.now + budget }
+            val held = { ...t, execId: 10 * s.epoch + k._2, phase: "held", heldAt: s.now, deadline: s.now + budget }
             s' = { ...s, tickets: s.tickets.set(k, held), slots: Set(k) } },
       all { t.phase != "issued", s' = s },
       all { t.phase == "held", not(hasVM),
@@ -82,39 +121,48 @@ module jobticket_lifecycle {
             val committed = { ...t, phase: "committed", committedAt: s.now }
             s' = s.with("tickets", s.tickets.set(k, committed)) },
       // The launch-capable call is distinct from both durable writes.
-      all { t.phase == (if (lateCommit) "held" else "committed"), not(hasVM), s.now < t.deadline,
+      all { t.phase == (if (lateCommit) "held" else "committed"), not(hasVM), t.launches == 0, s.now < t.deadline,
             val called = { ...t, launches: t.launches + 1, premature: t.premature or t.committedAt < 0 }
-            s' = { ...s, tickets: s.tickets.set(k, called), vms: s.vms.union(Set(k)) } },
+            val a = { key: k, attemptEpoch: s.epoch, execId: t.execId }
+            s' = { ...s, tickets: s.tickets.set(k, called), pending: s.pending.union(Set(a)) } },
       all { t.phase == "committed", hasVM,
             s' = s.with("tickets", s.tickets.set(k, t.with("phase", "running"))) },
       // Failed launch or ordinary completion. Neither permits admission again.
       all { Set("committed", "running").contains(t.phase),
             s' = s.with("tickets", s.tickets.set(k, t.with("phase", "closing"))) },
       all { t.phase == "closing",
+            // Network can deliver a conflicting identity alongside the genuine receipt.
+            val messages = Set({ key: k, execId: t.execId }, { key: k, execId: t.execId + 1 })
             s' = { ...s, tickets: s.tickets.set(k, t.with("phase", "finalized")),
-                   slots: freed, vms: s.vms.exclude(Set(k)) } },
-      // Duplicate delivery returns the prior settlement, even after restart.
-      all { Set("finalized", "settled").contains(t.phase),
-            val result = if (t.phase == "settled" and not(doublePay)) t else settle(t)
-            val recorded = result.with("deliveries", t.deliveries + 1)
-            s' = s.with("tickets", s.tickets.set(k, recorded)) }
+                   receipts: s.receipts.union(messages), slots: freed, vms: s.vms.exclude(Set(k)) } }
     }
   }
 
-  action stepWith(lateCommit: bool, doublePay: bool): bool = {
+  action stepWith(mode: str): bool = {
     nondet k = ticketKeys.oneOf()
-    nondet fault = 1.to(10).oneOf()
+    nondet fault = 1.to(8).oneOf()
     any {
       tick, restart,
-      all { s.online, fault == 1, s' = { ...s, online: false, slots: Set() } },
-      all { s.online, handle(k, lateCommit, doublePay) },
+      all { s.online, s.epoch < 4, fault == 1, s' = { ...s, online: false, slots: Set() } },
+      all { s.online, handle(k, mode) },
+      all { s.online, nondet a = s.pending.oneOf() complete(a, mode == "unfenced") },
+      all { s.online, nondet r = s.receipts.oneOf() deliver(r, mode) },
       s' = s
     }
   }
-  action step = stepWith(false, false)
-  action buggyStep = stepWith(true, false)
-  action doubleSettleStep = stepWith(false, true)
+  action step = stepWith("fixed")
+  action buggyStep = stepWith("late")
+  action doubleSettleStep = stepWith("double")
+  action unfencedStep = stepWith("unfenced")
+  action wrongReceiptStep = stepWith("wrong")
 
+  val inv_launch_authority = s.vms.forall(k =>
+    Set("committed", "running", "closing").contains(s.tickets.get(k).phase) and
+    (not(s.online) or s.slots.contains(k)))
+  val inv_receipt_identity = ticketKeys.forall(k => {
+    val t = s.tickets.get(k)
+    t.settlements > 0 implies t.paidId == t.execId
+  })
   val inv_commit_before_launch = ticketKeys.forall(k => not(s.tickets.get(k).premature))
   val inv_at_most_one_launch = ticketKeys.forall(k => s.tickets.get(k).launches <= 1)
   val inv_no_release_after_commit = ticketKeys.forall(k => {
@@ -128,8 +176,7 @@ module jobticket_lifecycle {
   })
   val inv_capacity_accounting = and {
     s.slots.size() <= 1, s.vms.size() <= 1,
-    s.online implies (s.slots == ticketKeys.filter(k => needsSlot(s.tickets.get(k))) and
-                      s.vms.subseteq(s.slots))
+    s.online implies (s.slots == ticketKeys.filter(k => needsSlot(s.tickets.get(k))))
   }
   val inv_deadlines = ticketKeys.forall(k => {
     val t = s.tickets.get(k)
@@ -141,9 +188,10 @@ module jobticket_lifecycle {
   val afterExpiry = s.now >= exp and s.vms != Set()
   val recovered = s.online and ticketKeys.exists(k => s.tickets.get(k).phase == "pending_review")
   val redelivered = ticketKeys.exists(k => s.tickets.get(k).deliveries > 1)
-  val timedOut = ticketKeys.exists(k => {
-    val t = s.tickets.get(k)
-    t.phase == "closing" and t.launches == 1 and s.now == t.deadline
-  })
+  val timedOut = s.killed
+  val staleLaunchRejected = s.rejectedLaunch
+  val staleReceiptRejected = s.rejectedReceipt
+  val redeliveredAfterRestart = s.duplicate
+  val crashedDuringClosing = not(s.online) and ticketKeys.exists(k => s.tickets.get(k).phase == "closing")
   val crashedWithVM = not(s.online) and s.vms != Set()
 }

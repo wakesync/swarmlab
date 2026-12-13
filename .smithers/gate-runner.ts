@@ -18,6 +18,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -199,6 +200,16 @@ function buildGateEnv(repoRoot: string): GateExecutionEnv {
     RUFF_CACHE_DIR: path.join(repoRoot, ".build", "ruff"),
     UV_CACHE_DIR: process.env.UV_CACHE_DIR || path.join(repoRoot, ".build", "uv"),
   });
+}
+
+function detectQuintVersion(repoRoot: string, env: NodeJS.ProcessEnv): string {
+  const fallback = path.join(env.HOME || homedir(), ".npm-global/bin/quint");
+  for (const cli of ["quint", fallback]) {
+    const result = spawnSync(cli, ["--version"], { cwd: repoRoot, env, encoding: "utf8", timeout: 5000 });
+    if (result.status === 0) return `present:${result.stdout.trim()}`;
+    if ((result.error as NodeJS.ErrnoException)?.code !== "ENOENT") return "broken";
+  }
+  return "absent";
 }
 
 function detectUvVersion(repoRoot: string, env: NodeJS.ProcessEnv): string {
@@ -399,6 +410,7 @@ async function computeInputDigest(
   gate: GateRequest,
   pythonVersion: string,
   uvVersion: string,
+  quintVersion: string | null,
   envDigest: string,
 ): Promise<ReadSetDigest> {
   if (!isGateName(gate.name)) {
@@ -441,6 +453,7 @@ async function computeInputDigest(
     gate: gate.name,
     python_version: pythonVersion,
     uv_version: uvVersion,
+    quint_version: quintVersion,
     node_version: process.version,
     env_digest: envDigest,
     uv_lock_sha256: uvLock ?? null,
@@ -599,6 +612,7 @@ async function runGates(request: RunnerRequest): Promise<RunnerResponse> {
           gate,
           request.python_version,
           uvVersion,
+          gate.name === "test" ? detectQuintVersion(repoRoot, gateEnv) : null,
           envDigest,
         ),
       );
