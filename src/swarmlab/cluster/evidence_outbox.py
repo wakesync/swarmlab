@@ -106,7 +106,7 @@ class Outbox:
                     except (ValueError, KeyError):
                         # Failed W6 check or local transaction: nothing changed, stays eligible.
                         self.alerts.add(oid)
-                elif status != "decided" and not self.retired:
+                elif status != "decided" and d["path"] != "conflict_held" and not self.retired:
                     # Verified terminal D for another object of this K: this row is the
                     # conflicting secondary submission. Park it for operator review.
                     self.alerts.add(oid)

@@ -223,6 +223,12 @@ class Evidence(Fixture):
     def test_conflict_secondary_parks(self):
         self.commit()
         self.s.finalize(load("u1"), Signer("receipt"))
+        held = {k: v for k, v in load("d1").items() if k not in ("commit", "exec")}
+        informational = wire("ssa1", held | {"path": "conflict_held", "evidence": "f" * 64}, "ack")
+        self.client.step(
+            self.rewrite(lambda r: r.update(status="settled_with_conflict", d=informational))
+        )
+        self.assertEqual(self.receipt_row()["status"], "pending")
         other = wire("ssa1", load("d1") | {"evidence": "f" * 64}, "ack")
         self.client.step(self.rewrite(lambda r: r.update(status="settled_with_conflict", d=other)))
         self.assertEqual(self.receipt_row()["status"], "quarantined")
