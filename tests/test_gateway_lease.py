@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -206,33 +207,66 @@ class FakeAuthority:
 # ---------------------------------------------------------------------------
 
 
+NONCE = "0123456789abcdef" * 2
+OTHER_NONCE = "fedcba9876543210" * 2
+
+
+def lease_for(episode: str, *args: Any) -> GatewaySlotLease:
+    lease = GatewaySlotLease("fleet-a", "run", episode, 1, *args)
+    return GatewaySlotLease(**{**lease.__dict__, "nonce": NONCE})
+
+
 def test_turn_key_is_deterministic_hex_and_domain_separated() -> None:
-    key = derive_turn_key("run", "ep-1", 0)
-    assert key == derive_turn_key("run", "ep-1", 0)
+    key = derive_turn_key("run", "ep-1", 0, nonce=NONCE)
+    assert key == derive_turn_key("run", "ep-1", 0, nonce=NONCE)
     assert len(key) == 64 and all(c in "0123456789abcdef" for c in key)
     distinct = {
         key,
-        derive_turn_key("run", "ep-1", 1),
-        derive_turn_key("run", "ep-2", 0),
-        derive_turn_key("run2", "ep-1", 0),
-        derive_turn_key("ru", "nep-1", 0),
-        derive_turn_key("run", "ep-10", 0),
+        derive_turn_key("run", "ep-1", 1, nonce=NONCE),
+        derive_turn_key("run", "ep-2", 0, nonce=NONCE),
+        derive_turn_key("run2", "ep-1", 0, nonce=NONCE),
+        derive_turn_key("ru", "nep-1", 0, nonce=NONCE),
+        derive_turn_key("run", "ep-10", 0, nonce=NONCE),
+        derive_turn_key("run", "ep-1", 0, nonce=OTHER_NONCE),
     }
-    assert len(distinct) == 6
-    for bad in (("", "e", 0), ("r", "", 0), ("r", "e", -1)):
+    assert len(distinct) == 7
+    bad_args: tuple[tuple[Any, ...], ...] = (
+        ("", "e", 0),
+        ("r", "", 0),
+        ("r", "e", -1),
+        ("r", "e", True),
+        ("r", "e", 1.0),
+        ("r", "e", "1"),
+    )
+    for bad in bad_args:
         with pytest.raises(ValueError):
-            derive_turn_key(*bad)
+            derive_turn_key(*bad, nonce=NONCE)
+    for bad_nonce in ("", "ab", NONCE.upper(), NONCE + "0"):
+        with pytest.raises(ValueError):
+            derive_turn_key("r", "e", 0, nonce=bad_nonce)
+
+
+def test_pool_nonce_is_random_per_pool_and_bound_into_leases() -> None:
+    first = GatewaySlotPool(FakeAuthority(), run_id="run")
+    second = GatewaySlotPool(FakeAuthority(), run_id="run")
+    assert first.nonce != second.nonce and len(first.nonce) == 32
+    a = first.acquire("slot-00", "run-000000")
+    b = second.acquire("slot-00", "run-000000")
+    assert a.nonce == first.nonce and b.nonce == second.nonce
+    assert a.turn_key(0) != b.turn_key(0)
+    assert first.nonce not in repr(a)
     with pytest.raises(ValueError):
-        derive_turn_key("r", "e", True)
+        GatewaySlotPool(FakeAuthority(), run_id="run", nonce="short")
+    assert GatewaySlotPool(FakeAuthority(), run_id="run", nonce=NONCE).nonce == NONCE
 
 
 def test_lease_headers_carry_turn_key_attempt_and_optional_limits() -> None:
-    lease = GatewaySlotLease("fleet-a", "run", "run-000001", 1, "secret-token")
+    lease = lease_for("run-000001", "secret-token")
     assert lease.headers(3) == {
-        TURN_KEY_HEADER: derive_turn_key("run", "run-000001", 3),
+        TURN_KEY_HEADER: derive_turn_key("run", "run-000001", 3, nonce=NONCE),
         ATTEMPT_ID_HEADER: "run-000001",
     }
-    limited = GatewaySlotLease("fleet-a", "run", "e" * 300, 1, "t", 42.5, 9000)
+    limited = lease_for("e" * 300, "t", 42.5, 9000)
     headers = limited.headers(0)
     assert headers[DEADLINE_HEADER] == "42.5" and headers[TOKEN_BUDGET_HEADER] == "9000"
     assert headers[ATTEMPT_ID_HEADER] == "e" * 128
@@ -259,12 +293,45 @@ def test_pool_leases_are_exclusive_reset_and_released_idempotently() -> None:
     assert pool.release(first) is False and pool.is_active(second)
 
 
+def test_two_pools_on_one_authority_cannot_hold_the_same_slot() -> None:
+    authority = FakeAuthority()
+    pool_a = GatewaySlotPool(authority, run_id="run")
+    pool_b = GatewaySlotPool(authority, run_id="run")
+    held = pool_a.acquire("slot-00", "a")
+    with pytest.raises(GatewayLeaseError, match="already leased"):
+        pool_b.acquire("slot-00", "b")
+    # B's refusal must not touch the slot A is using.
+    assert authority.resets == ["fleet-slot-00"] and pool_a.is_active(held)
+    other = pool_b.acquire("slot-01", "b")
+    assert pool_a.release(held) is True
+    taken = pool_b.acquire("slot-00", "b2")
+    with pytest.raises(GatewayLeaseError, match="already leased"):
+        pool_a.acquire("slot-00", "a2")
+    assert pool_b.release(taken) and pool_b.release(other)
+    # A separate authority is a separate gateway: no cross-talk.
+    assert GatewaySlotPool(FakeAuthority(), run_id="run").acquire("slot-00", "c")
+
+
+def test_dropped_pool_frees_its_claims() -> None:
+    import gc
+
+    authority = FakeAuthority()
+    pool = GatewaySlotPool(authority, run_id="run")
+    pool.acquire("slot-00", "leaked")
+    del pool
+    gc.collect()
+    assert GatewaySlotPool(authority, run_id="run").acquire("slot-00", "next")
+
+
 def test_pool_fails_closed_on_bad_ids_reset_failure_and_missing_tokens() -> None:
     authority = FakeAuthority(fail_reset=True)
     pool = GatewaySlotPool(authority, run_id="run")
     with pytest.raises(GatewayLeaseError, match="setup failed"):
         pool.acquire("slot-00", "ep")
     assert pool.active_leases() == ()
+    # A failed setup leaves no claim behind for other pools on the authority.
+    authority.fail_reset = False
+    assert GatewaySlotPool(authority, run_id="run").acquire("slot-00", "ep")
     with pytest.raises(GatewayLeaseError, match="invalid"):
         GatewaySlotPool(FakeAuthority(), run_id="run").acquire("bad slot", "ep")
     with pytest.raises(GatewayLeaseError, match="episode_id"):
@@ -316,7 +383,7 @@ class Recorder:
 
 
 def test_turn_advances_only_on_success_and_ambiguous_retry_reuses_key() -> None:
-    lease = GatewaySlotLease("fleet-a", "run", "ep", 1, "tok")
+    lease = lease_for("ep", "tok")
     rec = Recorder(failures=[LLMClientError("timed out")])
     sleeps: list[float] = []
     client = GatewayChatClient(
@@ -334,7 +401,7 @@ def test_turn_advances_only_on_success_and_ambiguous_retry_reuses_key() -> None:
 
 
 def test_definite_rejection_and_exhausted_retries_do_not_advance_turn() -> None:
-    lease = GatewaySlotLease("fleet-a", "run", "ep", 1, "tok")
+    lease = lease_for("ep", "tok")
     rec = Recorder(failures=[LLMClientError("HTTP 429", billing="not_billed")])
     client = GatewayChatClient(lease, rec.make, retries=3, retry_backoff_s=0.0)
     rec.armed = True
@@ -355,6 +422,24 @@ def test_definite_rejection_and_exhausted_retries_do_not_advance_turn() -> None:
     assert all(h[TURN_KEY_HEADER] == lease.turn_key(0) for _, h in rec.built)
     with pytest.raises(ValueError):
         GatewayChatClient(lease, rec.make, retries=-1)
+
+
+def test_gateway_deadline_expired_504_is_definite_not_retried() -> None:
+    lease = lease_for("ep", "tok")
+    expired = LLMClientError("chat completions returned HTTP 504: attempt_deadline_exceeded")
+    assert expired.billing == "ambiguous"
+    rec = Recorder(failures=[expired])
+    sleeps: list[float] = []
+    client = GatewayChatClient(lease, rec.make, retries=3, retry_backoff_s=1.0, sleep=sleeps.append)
+    rec.armed = True
+    with pytest.raises(LLMClientError, match="attempt_deadline_exceeded"):
+        client.complete([])
+    # One probe plus one send: no retry, no backoff, turn unchanged.
+    assert len(rec.built) == 2 and sleeps == [] and client.turn == 0
+    # An upstream 504 timeout from the gateway is still ambiguous and retried.
+    rec.failures = [LLMClientError("chat completions returned HTTP 504: upstream_timeout")]
+    client.complete([])
+    assert client.turn == 1 and sleeps == [1.0] and len(rec.built) == 4
 
 
 def test_client_refuses_to_send_after_lease_release() -> None:
@@ -424,7 +509,11 @@ def test_fleet_leases_one_slot_per_episode_and_releases_it(tmp_path: Path) -> No
     assert attempts == {f"gw-run-{i:06d}" for i in range(4)}
     for _, token, headers in built:
         assert token in authority.tokens.values()
-        assert headers[TURN_KEY_HEADER] == derive_turn_key("gw-run", headers[ATTEMPT_ID_HEADER], 0)
+        assert headers[TURN_KEY_HEADER] == derive_turn_key(
+            "gw-run", headers[ATTEMPT_ID_HEADER], 0, nonce=slots.nonce
+        )
+    # The per-runner turn-key nonce is part of the run's recorded metadata.
+    assert runner.status()["gateway_nonce"] == slots.nonce
     # Every acquire and every release re-arms the slot budget.
     assert len(authority.resets) == 8
     assert set(authority.resets) <= {"fleet-slot-00", "fleet-slot-01"}
@@ -585,6 +674,49 @@ def test_six_agents_two_episodes_each_through_real_gateway(tmp_path: Path) -> No
     assert all(e.status_code == 200 for e in events)
     slots = runner.gateway_slots
     assert slots is not None and slots.active_leases() == ()
+
+
+@pytest.mark.slow
+def test_sequential_runners_reusing_run_id_never_replay_each_other(tmp_path: Path) -> None:
+    """Two runners with the same run_id on one long-lived gateway each call upstream."""
+    upstream = Upstream()
+    with upstream.serve() as url, real_gateway(url, token_budget=100_000) as gateway:
+        factory = openai_gateway_client_factory(
+            lambda: gateway.url + "/v1", [MODEL], max_tokens=64, timeout_s=10.0
+        )
+        nonces: list[str] = []
+        for run in range(2):
+            config = fleet_config(
+                tmp_path / f"r{run}", GatewayRoute(gateway, factory), run_id="same-run"
+            )
+            runner = FleetRunner(config, pool=fake_pool())
+            summary = runner.run()
+            assert summary.verdicts == {"no_patch": 1}, summary.to_dict()
+            slots = runner.gateway_slots
+            assert slots is not None
+            nonces.append(slots.nonce)
+        events = gateway.telemetry_events()
+    # Same slot, same token, same episode id and turn: only the nonce differs.
+    assert nonces[0] != nonces[1]
+    assert upstream.calls == 4
+    assert len(events) == 4 and all(e.status_code == 200 for e in events)
+    assert {e.attempt_id for e in events} == {"same-run-000000"}
+
+
+@pytest.mark.slow
+def test_real_gateway_deadline_504_is_not_retried() -> None:
+    """Pins the gateway's 504 text the client matches on to the real server."""
+    upstream = Upstream()
+    with upstream.serve() as url, real_gateway(url, token_budget=100_000) as gateway:
+        factory = openai_gateway_client_factory(gateway.url + "/v1", [MODEL], max_tokens=64)
+        pool = GatewaySlotPool(gateway, run_id="dl", deadline_s=0.2, retry_backoff_s=0.0)
+        client = pool.chat_client(pool.acquire("slot-00", "dl-0"), lambda t, h: factory(0, t, h))
+        client.complete([{"role": "user", "content": "go"}])
+        time.sleep(0.4)
+        with pytest.raises(LLMClientError, match="attempt_deadline_exceeded"):
+            client.complete([{"role": "user", "content": "again"}])
+        codes = [e.status_code for e in gateway.telemetry_events()]
+    assert codes == [200, 504] and upstream.calls == 1 and client.turn == 1
 
 
 @pytest.mark.slow

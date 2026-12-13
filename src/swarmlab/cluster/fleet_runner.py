@@ -825,6 +825,7 @@ class FleetRunner:
             "mode": "daemon" if self._config.daemon else "episodes",
             "episodes_target": None if self._config.daemon else self._config.episodes,
             "concurrency": self._config.concurrency,
+            "gateway_nonce": self._gateway_slots.nonce if self._gateway_slots else None,
             "budget": {
                 "cap_usd": self._budget.cap_usd,
                 "spent_usd": round(self._budget.spent_usd, 8),

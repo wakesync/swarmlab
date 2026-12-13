@@ -5,11 +5,14 @@ InferenceGatewayServer`, every concurrent episode needs its own gateway slot so
 agents never share one slot's wall clock or token budget. This module provides:
 
 - :func:`derive_turn_key`: a deterministic, domain-separated 64-hex
-  ``X-SwarmLab-Turn-Key`` for one ``(run_id, episode_id, turn)``. A retried turn
-  sends the same key, so the gateway replays the completed reply (or answers
-  ``425`` while it is still in flight) instead of making a second upstream call.
+  ``X-SwarmLab-Turn-Key`` for one ``(run_id, runner nonce, episode_id, turn)``.
+  The nonce is random per pool, so two runners that reuse a ``run_id`` never
+  share keys. Within one runner a retried turn sends the same key, so the
+  gateway replays a completed reply (or answers ``425`` while the original is
+  still in flight) instead of making a second upstream call.
 - :class:`GatewaySlotPool`: host-side lease bookkeeping. ``acquire`` gives one
-  episode exclusive use of one gateway slot and re-arms its deadline and token
+  episode exclusive use of one gateway slot (across every pool in the process
+  that shares the authority) and re-arms its deadline and token
   counters through the host-only ``reset_slot_budget``. ``release`` is
   idempotent and never raises, so it is safe on every exit path.
 - :class:`GatewayChatClient`: a :class:`~swarmlab.harness.live_agent.ChatClient`
@@ -29,8 +32,10 @@ import hashlib
 import json
 import math
 import re
+import secrets
 import threading
 import time
+import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol
@@ -65,28 +70,39 @@ ATTEMPT_ID_HEADER = "X-SwarmLab-Attempt-Id"
 DEADLINE_HEADER = "X-SwarmLab-Deadline-Seconds"
 TOKEN_BUDGET_HEADER = "X-SwarmLab-Token-Budget"
 
-_TURN_KEY_DOMAIN = "swarmlab-turn-key/v1"
+_TURN_KEY_DOMAIN = "swarmlab-turn-key/v2"
 _SLOT_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _MAX_ATTEMPT_LABEL = 128
+_NONCE_RE = re.compile(r"[0-9a-f]{32}")
+# The gateway's own refusal of an expired slot deadline (inference_gateway.py
+# answers 504 with error "attempt_deadline_exceeded" before any upstream call),
+# as rendered by OpenAICompatibleLLMClient. Retrying it can only fail again.
+_DEADLINE_EXPIRED = "HTTP 504: attempt_deadline_exceeded"
 
 
 class GatewayLeaseError(RuntimeError):
     """A gateway slot could not be leased (already leased, invalid id, or reset failed)."""
 
 
-def derive_turn_key(run_id: str, episode_id: str, turn: int) -> str:
-    """Deterministic 64-hex turn key for one episode turn.
+def derive_turn_key(run_id: str, episode_id: str, turn: int, *, nonce: str) -> str:
+    """Deterministic 64-hex turn key for one episode turn of one runner.
 
     The key is a SHA-256 over a canonical JSON array with a version domain, so
-    distinct ``(run_id, episode_id, turn)`` triples never collide by string
-    concatenation and the same triple always yields the same key.
+    distinct ``(run_id, nonce, episode_id, turn)`` tuples never collide by
+    string concatenation and the same tuple always yields the same key.
+    ``nonce`` is the 32-hex per-runner value from :class:`GatewaySlotPool`; it
+    keeps two runners apart even when they reuse ``run_id``.
     """
     if not run_id or not episode_id:
         raise ValueError("run_id and episode_id must be non-empty")
-    if isinstance(turn, bool) or turn < 0:
+    if not isinstance(nonce, str) or not _NONCE_RE.fullmatch(nonce):
+        raise ValueError("nonce must be 32 lowercase hex characters")
+    if not isinstance(turn, int) or isinstance(turn, bool) or turn < 0:
         raise ValueError("turn must be a non-negative integer")
     material = json.dumps(
-        [_TURN_KEY_DOMAIN, run_id, episode_id, turn], separators=(",", ":"), ensure_ascii=True
+        [_TURN_KEY_DOMAIN, run_id, nonce, episode_id, turn],
+        separators=(",", ":"),
+        ensure_ascii=True,
     )
     return hashlib.sha256(material.encode("ascii")).hexdigest()
 
@@ -112,9 +128,10 @@ class GatewaySlotLease:
     token: str = field(repr=False)
     deadline_s: float | None = None
     token_budget: int | None = None
+    nonce: str = field(default="", repr=False)
 
     def turn_key(self, turn: int) -> str:
-        return derive_turn_key(self.run_id, self.episode_id, turn)
+        return derive_turn_key(self.run_id, self.episode_id, turn, nonce=self.nonce)
 
     def headers(self, turn: int) -> dict[str, str]:
         """Non-credential request headers for one turn (the token goes in ``Authorization``)."""
@@ -201,8 +218,42 @@ def openai_gateway_client_factory(
     return factory
 
 
+# Process-wide slot claims per authority object, so two pools (for example two
+# FleetRunners) on one gateway can never hold the same slot at once. Keyed by
+# id(authority); each entry also holds the authority, so its id cannot be reused
+# while any claim exists. Values map slot_id to the owning pool's nonce.
+_CLAIMS_LOCK = threading.Lock()
+_CLAIMS: dict[int, tuple[object, dict[str, str]]] = {}
+
+
+def _claim(authority: object, slot_id: str, owner: str) -> bool:
+    with _CLAIMS_LOCK:
+        _, slots = _CLAIMS.setdefault(id(authority), (authority, {}))
+        return slots.setdefault(slot_id, owner) == owner
+
+
+def _unclaim(key: int, owner: str, slot_id: str | None = None) -> None:
+    """Drop ``owner``'s claim on ``slot_id`` (or all of its claims) for one authority."""
+    with _CLAIMS_LOCK:
+        entry = _CLAIMS.get(key)
+        if entry is None:
+            return
+        slots = entry[1]
+        for slot in [slot_id] if slot_id is not None else list(slots):
+            if slots.get(slot) == owner:
+                del slots[slot]
+        if not slots:
+            del _CLAIMS[key]
+
+
 class GatewaySlotPool:
-    """Lease gateway slots to episodes, one active lease per slot."""
+    """Lease gateway slots to episodes, one active lease per slot.
+
+    Exclusivity is per authority, not per pool: another pool on the same
+    authority gets ``already leased`` for a slot this pool holds. Each pool
+    draws a random 32-hex ``nonce`` that goes into every turn key, so replies
+    the gateway cached for one runner never answer another runner's turns.
+    """
 
     def __init__(
         self,
@@ -215,9 +266,13 @@ class GatewaySlotPool:
         mint_missing_tokens: bool = True,
         turn_retries: int = 1,
         retry_backoff_s: float = 1.0,
+        nonce: str | None = None,
     ) -> None:
         if not run_id:
             raise ValueError("run_id must be non-empty")
+        if nonce is not None and not _NONCE_RE.fullmatch(nonce):
+            raise ValueError("nonce must be 32 lowercase hex characters")
+        self._nonce = nonce if nonce is not None else secrets.token_hex(16)
         self._turn_retries = turn_retries
         self._retry_backoff_s = retry_backoff_s
         self._authority = authority
@@ -230,6 +285,8 @@ class GatewaySlotPool:
         self._active: dict[str, GatewaySlotLease] = {}
         self._tokens: dict[str, str] = {}
         self._generations: dict[str, int] = {}
+        # A pool dropped with leases still active frees its claims when collected.
+        weakref.finalize(self, _unclaim, id(authority), self._nonce)
 
     @classmethod
     def for_route(cls, route: GatewayRoute, *, run_id: str) -> GatewaySlotPool:
@@ -242,6 +299,11 @@ class GatewaySlotPool:
             turn_retries=route.turn_retries,
             retry_backoff_s=route.retry_backoff_s,
         )
+
+    @property
+    def nonce(self) -> str:
+        """Random per-pool turn-key nonce, recorded in the fleet status."""
+        return self._nonce
 
     def slot_id_for(self, worker_slot: str) -> str:
         slot_id = f"{self._prefix}{worker_slot}"
@@ -268,7 +330,7 @@ class GatewaySlotPool:
             raise GatewayLeaseError("episode_id must be non-empty")
         slot_id = self.slot_id_for(worker_slot)
         with self._lock:
-            if slot_id in self._active:
+            if slot_id in self._active or not _claim(self._authority, slot_id, self._nonce):
                 raise GatewayLeaseError("gateway slot is already leased")
             try:
                 token = self._token_locked(slot_id)
@@ -276,8 +338,10 @@ class GatewaySlotPool:
                 # episode. Late settlements from a previous epoch are dropped.
                 self._authority.reset_slot_budget(slot_id)
             except GatewayLeaseError:
+                _unclaim(id(self._authority), self._nonce, slot_id)
                 raise
             except Exception as exc:
+                _unclaim(id(self._authority), self._nonce, slot_id)
                 raise GatewayLeaseError(
                     f"gateway slot setup failed: {type(exc).__name__}"
                 ) from None
@@ -291,6 +355,7 @@ class GatewaySlotPool:
                 token=token,
                 deadline_s=self._deadline_s,
                 token_budget=self._token_budget,
+                nonce=self._nonce,
             )
             self._active[slot_id] = lease
             return lease
@@ -310,6 +375,7 @@ class GatewaySlotPool:
             # The next acquire re-arms the slot anyway; release must not fail.
             with contextlib.suppress(Exception):
                 self._authority.reset_slot_budget(lease.slot_id)
+            _unclaim(id(self._authority), self._nonce, lease.slot_id)
             return True
 
     def active_leases(self) -> tuple[GatewaySlotLease, ...]:
@@ -332,7 +398,11 @@ class GatewayChatClient:
     An ambiguous transport failure (timeout, dropped connection, 5xx) is retried
     up to ``retries`` times with the *same* turn key, so the gateway returns the
     completed reply or refuses the duplicate instead of calling upstream again.
-    Definite rejections (``billing="not_billed"``) are not retried. The retry
+    The guarantee is no double billing, not convergence: a retry that finds the
+    original still in flight gets ``425`` and ends the episode.
+    Definite rejections (``billing="not_billed"``) are not retried, and neither
+    is the gateway's ``504 attempt_deadline_exceeded`` (refused before any
+    upstream call, so a retry can only fail again). The retry
     waits ``retry_backoff_s`` first so a still-running original can finish and be
     replayed (a duplicate that arrives while it is in flight gets ``425``, which
     surfaces as a definite rejection, never a second upstream call). Each attempt
@@ -400,7 +470,11 @@ class GatewayChatClient:
                 try:
                     completion = client.complete(messages, tools=tools, budget=budget)
                 except LLMClientError as exc:
-                    if exc.billing != "ambiguous" or attempt >= self._retries:
+                    if (
+                        exc.billing != "ambiguous"
+                        or attempt >= self._retries
+                        or _DEADLINE_EXPIRED in str(exc)
+                    ):
                         raise
                     attempt += 1
                     if self._backoff:
