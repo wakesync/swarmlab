@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Typecheck the lifecycle specs and replay seeded simulations and negative controls."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SPECS = Path("specs/quint")
+RLVR = "rlvr_session_lifecycle"
+TICKET = "jobticket_lifecycle"
+SAMPLES = 2000
+STEPS = 40
+FIXED = {
+    RLVR: (
+        (
+            "inv_no_slot_deadlock",
+            "inv_no_stranded_session_on_shutdown",
+            "inv_no_lock_order_inversion",
+            "inv_shutdown_drained",
+            "inv_capacity_bounds",
+        ),
+        ("scored", "closeDuringScore", "stopDuringCreate", "stopped"),
+    ),
+    TICKET: (
+        (
+            "inv_commit_before_launch",
+            "inv_at_most_one_launch",
+            "inv_no_release_after_commit",
+            "inv_single_settlement",
+            "inv_capacity_accounting",
+            "inv_deadlines",
+            "inv_launch_authority",
+            "inv_receipt_identity",
+        ),
+        (
+            "afterExpiry",
+            "recovered",
+            "redelivered",
+            "timedOut",
+            "crashedWithVM",
+            "staleLaunchRejected",
+            "staleReceiptRejected",
+            "redeliveredAfterRestart",
+            "crashedDuringClosing",
+        ),
+    ),
+}
+# Quint 0.33.1 only prints individual names for multiple invariants. Pair each
+# expected failure with a real capacity check that must NOT fail.
+CONTROLS = (
+    (RLVR, "buggyStep", 8, "inv_no_slot_deadlock", "inv_capacity_bounds"),
+    (RLVR, "buggyStep", 1043, "inv_no_stranded_session_on_shutdown", "inv_capacity_bounds"),
+    (RLVR, "buggyStep", 555, "inv_no_lock_order_inversion", "inv_capacity_bounds"),
+    (TICKET, "unfencedStep", 35, "inv_launch_authority", "inv_capacity_accounting"),
+    (TICKET, "wrongReceiptStep", 35, "inv_receipt_identity", "inv_capacity_accounting"),
+    (TICKET, "buggyStep", 35, "inv_commit_before_launch", "inv_capacity_accounting"),
+    (TICKET, "doubleSettleStep", 35, "inv_single_settlement", "inv_capacity_accounting"),
+)
+
+
+def invoke(quint: str, *args: str) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ, NO_COLOR="1")
+    env.pop("FORCE_COLOR", None)
+    return subprocess.run(
+        [quint, *args],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=90,
+        check=False,
+    )
+
+
+def simulation(model: str, seed: int) -> list[str]:
+    return [
+        "run",
+        str(SPECS / f"{model}.qnt"),
+        "--backend=rust",
+        "--n-threads=1",
+        f"--seed={seed}",
+        f"--max-samples={SAMPLES}",
+        f"--max-steps={STEPS}",
+        "--verbosity=1",
+    ]
+
+
+def failure(proc: subprocess.CompletedProcess[str]) -> int:
+    print(f"FAIL (exit {proc.returncode}): {' '.join(proc.args)}\n{proc.stdout}", file=sys.stderr)
+    return 1
+
+
+def check(quint: str) -> int:
+    version = invoke(quint, "--version")
+    if version.returncode or version.stdout.strip() != "0.33.1":
+        print("Expected Quint 0.33.1", file=sys.stderr)
+        return failure(version)
+    for path in sorted((ROOT / SPECS).glob("*.qnt")):
+        proc = invoke(quint, "typecheck", str(path.relative_to(ROOT)))
+        if proc.returncode != 0:
+            return failure(proc)
+        print("PASS typecheck", path.name)
+
+    for model, (invariants, witnesses) in FIXED.items():
+        proc = invoke(
+            quint, *simulation(model, 35), "--invariants", *invariants, "--witnesses", *witnesses
+        )
+        if proc.returncode != 0 or "[ok] No violation found" not in proc.stdout:
+            return failure(proc)
+        # Guard against vacuous success, e.g. a model that can only stutter.
+        counts = re.findall(
+            rf"^(\w+) was witnessed in ([1-9]\d*) trace\(s\) out of {SAMPLES} explored",
+            proc.stdout,
+            re.MULTILINE,
+        )
+        if set(dict(counts)) != set(witnesses):
+            return failure(proc)
+        print(f"PASS fixed {model} seed=35 samples={SAMPLES} steps={STEPS}", *invariants)
+        print("  coverage", *(f"{name}={count}" for name, count in counts))
+
+    for model, step, seed, target, capacity in CONTROLS:
+        checks = FIXED[model][0] if model == TICKET else (target, capacity)
+        proc = invoke(quint, *simulation(model, seed), f"--step={step}", "--invariants", *checks)
+        violations = re.findall(r"^\s*\N{CROSS MARK} (\w+)$", proc.stdout, re.MULTILINE)
+        if (
+            proc.returncode != 1
+            or "[violation]" not in proc.stdout
+            or "error: Invariant violated" not in proc.stdout
+            or violations != [target]
+        ):
+            return failure(proc)
+        print(f"PASS counterexample {model} {target} step={step} seed={seed} exit=1")
+    return 0
+
+
+def main() -> int:
+    quint = shutil.which("quint") or shutil.which(str(Path.home() / ".npm-global/bin/quint"))
+    if not quint:
+        print("Quint not found on PATH or in ~/.npm-global/bin", file=sys.stderr)
+        return 127
+    try:
+        return check(quint)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"FAIL running Quint: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

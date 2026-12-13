@@ -1465,3 +1465,31 @@ def test_research_loop_solution_found_vs_ok(tmp_path: Path) -> None:
     assert rejected["status"] == "NO_PATCH_PASSED_GUARD"
     assert rejected["ok"] is False
     assert rejected["solution_found"] is False
+
+
+@requires_smithers
+def test_quint_version_changes_test_digest(tmp_path: Path) -> None:
+    repo = _create_temp_repo(tmp_path, with_smithers=True)
+    cli = tmp_path / "quint"
+    request = {
+        "root": str(repo),
+        "flows_dir": str(tmp_path / "flows"),
+        "python_version": "3.12",
+        "timeout_ms": 5000,
+        "gates": [{"name": "test", "commands": [[sys.executable, "-B", "-V"]]}],
+    }
+    digests: set[str] = set()
+    for version in ("0.33.1", "0.33.2"):
+        cli.write_text(f"#!/bin/sh\necho {version}\n", encoding="utf-8")
+        cli.chmod(0o755)
+        result = subprocess.run(
+            ["node", str(repo / ".smithers/gate-runner.ts")],
+            cwd=repo,
+            input=json.dumps(request),
+            capture_output=True,
+            text=True,
+            check=True,
+            env=dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}"),
+        )
+        digests.add(json.loads(result.stdout)["gates"][0]["input_digest"])
+    assert len(digests) == 2

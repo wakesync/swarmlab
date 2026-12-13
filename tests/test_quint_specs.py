@@ -1,0 +1,70 @@
+"""Exercise the checked-in models via the same command used for local receipts."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SPECS = ROOT / "specs/quint"
+RLVR = "rlvr_session_lifecycle"
+TICKET = "jobticket_lifecycle"
+
+
+def run_check(env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-B", "scripts/check_quint.py"],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("model", [RLVR, TICKET])
+def test_lifecycle_spec_exists(model: str) -> None:
+    path = SPECS / f"{model}.qnt"
+    assert path.is_file()
+    assert f"module {model} " in path.read_text(encoding="utf-8")
+
+
+def test_missing_quint_is_not_a_passing_receipt(tmp_path: Path) -> None:
+    env = dict(os.environ, HOME=str(tmp_path), PATH=str(tmp_path))
+    result = run_check(env)
+    assert result.returncode == 127
+    assert "Quint not found" in result.stderr
+    assert not result.stdout
+
+
+def test_lifecycle_simulations() -> None:
+    if not (shutil.which("quint") or shutil.which(str(Path.home() / ".npm-global/bin/quint"))):
+        if os.environ.get("CI"):
+            pytest.fail("Quint CLI unavailable in CI")
+        pytest.skip("Quint CLI unavailable")
+    result = run_check()
+    assert result.returncode == 0, result.stdout + result.stderr
+    lines = result.stdout.splitlines()
+    for path in SPECS.glob("*.qnt"):
+        assert f"PASS typecheck {path.name}" in lines
+    for model in (RLVR, TICKET):
+        prefix = f"PASS fixed {model} seed=35 samples=2000 steps=40 "
+        receipt = next(line for line in lines if line.startswith(prefix))
+        source = (SPECS / f"{model}.qnt").read_text(encoding="utf-8")
+        invariants = set(re.findall(r"\bval (inv_\w+)\s*=", source))
+        assert invariants and set(receipt.removeprefix(prefix).split()) == invariants
+    assert {line for line in lines if line.startswith("PASS counterexample")} == {
+        f"PASS counterexample {RLVR} inv_no_slot_deadlock step=buggyStep seed=8 exit=1",
+        f"PASS counterexample {RLVR} inv_no_stranded_session_on_shutdown step=buggyStep seed=1043 exit=1",
+        f"PASS counterexample {RLVR} inv_no_lock_order_inversion step=buggyStep seed=555 exit=1",
+        f"PASS counterexample {TICKET} inv_launch_authority step=unfencedStep seed=35 exit=1",
+        f"PASS counterexample {TICKET} inv_receipt_identity step=wrongReceiptStep seed=35 exit=1",
+        f"PASS counterexample {TICKET} inv_commit_before_launch step=buggyStep seed=35 exit=1",
+        f"PASS counterexample {TICKET} inv_single_settlement step=doubleSettleStep seed=35 exit=1",
+    }
