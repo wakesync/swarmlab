@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import tempfile
+import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -89,6 +90,83 @@ class IssuerTests(Ledger):
         self.assertRaises(ValueError, self.issuer.issue, OWNER, "b" * 32, SPEC)
         self.assertEqual(self.issuer.issue(OWNER, KEY, SPEC), values[0])
         self.assertEqual(self.rows("SELECT cpu,mem FROM tickets"), [(1800000, 1843200000)])
+
+    def test_distinct_key_quota_race(self):
+        # Independent reservations compete for the last outstanding/daily slot.
+        self.issuer.quota(OWNER, (1, MAX, MAX), (1, MAX, MAX))
+        n = 16
+        barrier = threading.Barrier(n)
+
+        def issue(i: int) -> str | None:
+            barrier.wait()
+            try:
+                return self.issuer.issue(OWNER, format(i, "032x"), SPEC)
+            except ValueError:
+                return None
+
+        with ThreadPoolExecutor(n) as pool:
+            values = list(pool.map(issue, range(n)))
+        granted = [v for v in values if v]
+        self.assertEqual(len(granted), 1)
+        self.assertEqual(values.count(None), n - 1)
+        self.assertEqual(self.rows("SELECT count(*),count(wire) FROM tickets"), [(1, 1)])
+        self.assertEqual(self.rows("SELECT wire FROM tickets"), [(granted[0],)])
+
+    def test_unpublished_hold_reclaimed(self):
+        # Signer failure leaves wire NULL. No client retry follows.
+        self.issuer.quota(OWNER, (1, MAX, MAX), (1, MAX, MAX))
+        with patch.object(self.ticket.signer, "sign", side_effect=RuntimeError):
+            self.assertRaises(RuntimeError, self.issuer.issue, OWNER, KEY, SPEC)
+        self.assertEqual(self.rows("SELECT state,wire FROM tickets"), [("open", None)])
+        self.assertRaises(ValueError, self.issuer.issue, OWNER, "b" * 32, SPEC)
+        self.now = T["exp"]
+        fresh = self.issuer.issue(OWNER, "b" * 32, SPEC)
+        self.assertEqual(
+            self.rows("SELECT request_key,state,wire IS NULL FROM tickets ORDER BY request_key"),
+            [(KEY, "cancelled", 1), ("b" * 32, "open", 0)],
+        )
+        # The idempotency record survives: same terms refused, changed terms still 409.
+        self.assertRaises(ValueError, self.issuer.issue, OWNER, KEY, SPEC)
+        self.assertRaises(ChangedSpec, self.issuer.issue, OWNER, KEY, SPEC | dict(profile="x"))
+        self.assertEqual(
+            self.rows("SELECT state,wire FROM tickets WHERE request_key='" + KEY + "'"),
+            [("cancelled", None)],
+        )
+        self.assertEqual(self.issuer.issue(OWNER, "b" * 32, SPEC), fresh)
+        self.assertRaises(ValueError, self.issuer.issue, OWNER, "c" * 32, SPEC)
+
+    def test_late_signer_after_cancel(self):
+        self.issuer.quota(OWNER, (1, MAX, MAX), (1, MAX, MAX))
+        real = Signer("ticket")
+
+        def slow(message: bytes) -> bytes:
+            self.now = T["exp"] + 1
+            return real.sign(message)
+
+        with (
+            patch("secrets.token_hex", return_value=T["nonce"]),
+            patch.object(self.ticket.signer, "sign", side_effect=slow),
+        ):
+            self.assertRaises(ValueError, self.issuer.issue, OWNER, KEY, SPEC)
+        self.assertEqual(self.rows("SELECT state,wire FROM tickets"), [("cancelled", None)])
+        decision = self.issuer.decision(AUD, ticket_id(T))
+        self.assertEqual((decision["status"], decision["d"]), ("cancelled", None))
+        self.assertRaises(ValueError, self.issuer.issue, OWNER, KEY, SPEC)
+        self.issuer.issue(OWNER, "b" * 32, SPEC)
+        self.assertEqual(
+            self.rows("SELECT state,wire IS NULL FROM tickets ORDER BY request_key"),
+            [("cancelled", 1), ("open", 0)],
+        )
+        # Evidence for a never-published ticket is refused outright.
+        self.issuer.batch(AUD, None, HEAD, [])
+        self.assertEqual(self.send(E)["status"], "invalid")
+
+    def test_published_not_reclaimed(self):
+        self.issuer.quota(OWNER, (1, MAX, MAX), (MAX, MAX, MAX))
+        self.grant()
+        self.now = T["exp"] + 1
+        self.assertRaises(ValueError, self.issuer.issue, OWNER, "b" * 32, SPEC)
+        self.assertEqual(self.rows("SELECT state FROM tickets"), [("open",)])
 
     def test_denied(self):
         for change in (

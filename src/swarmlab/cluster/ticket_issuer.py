@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 import secrets
 import sqlite3
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,8 +44,10 @@ CREATE TABLE IF NOT EXISTS history(aud REFERENCES pins,lsn,epoch,chain,PRIMARY K
 CREATE TABLE IF NOT EXISTS entitlements(owner,aud REFERENCES pins,work,manifest,version,limits_blob,PRIMARY KEY(owner,aud,work));
 CREATE TABLE IF NOT EXISTS caps(scope TEXT PRIMARY KEY,n,cpu,mem,day_n,day_cpu,day_mem);
 -- One issuer: nonce alone is unique. The ticket row is also its quota hold.
+-- 'cancelled' is terminal: an expired hold that was never published (wire IS NULL).
 CREATE TABLE IF NOT EXISTS tickets(tid TEXT PRIMARY KEY,nonce UNIQUE,owner,request_key,spec,aud REFERENCES pins,manifest,version,payload,wire,exp,day,cpu,mem,state DEFAULT 'open',cid,reason,retry DEFAULT 0,
- UNIQUE(owner,request_key), CHECK(state IN ('open','conflict_held','settled','released')),
+ UNIQUE(owner,request_key), CHECK(state IN ('open','conflict_held','settled','released','cancelled')),
+ CHECK(state!='cancelled' OR wire IS NULL),
  CHECK((state='conflict_held')=(cid IS NOT NULL AND reason IS NOT NULL)));
 CREATE TABLE IF NOT EXISTS evidence(tid TEXT PRIMARY KEY REFERENCES tickets,oid UNIQUE,tag,execution,wire,
  CHECK((tag='sce1' AND execution IS NOT NULL) OR (tag='snr1' AND execution IS NULL)));
@@ -75,6 +77,14 @@ class ChangedSpec(ValueError):
     """Idempotency key already used for different terms."""
 
 
+class StrandedAck(RuntimeError):
+    """A pending_sign ACK names a kid whose signer is not in the key ring."""
+
+
+class _NeedsWrite(Exception):
+    """A read-only pass found a state change; rerun under BEGIN IMMEDIATE."""
+
+
 def position(x: Obj, head: bool):
     fields(x, "lsn chain epoch" if head else "lsn chain")
     require(type(x["chain"]) is str and re.fullmatch("[0-9a-f]{64}", x["chain"]))
@@ -101,10 +111,23 @@ def measured(u: Obj, p: Obj) -> bool:
 
 
 class TicketIssuer:
-    def __init__(self, path: Path, ticket: ManagedKey, ack: ManagedKey, clock: Callable[[], int]):
+    def __init__(
+        self,
+        path: Path,
+        ticket: ManagedKey,
+        ack: ManagedKey,
+        clock: Callable[[], int],
+        retired_acks: Iterable[ManagedKey] = (),
+    ):
+        """`ack` signs new decisions. `retired_acks` only finish W5b for pending
+        rows frozen under an earlier ACK kid; each must already be on this ledger.
+        """
         self.path, self.ticket, self.ack, self.clock = path, ticket, ack, clock
-        require(ticket.public != ack.public and ticket.kid != ack.kid)
-        for key in (ticket, ack):
+        retired = tuple(retired_acks)
+        self.acks = {k.kid: k for k in (*retired, ack)}
+        require(len(self.acks) == len(retired) + 1 and ticket.kid not in self.acks)
+        require(len({ticket.public, *(k.public for k in self.acks.values())}) == len(self.acks) + 1)
+        for key in (ticket, *self.acks.values()):
             require(len(key.public) == 32 and re.fullmatch(ID, key.kid))
         with closing(sqlite3.connect(path)) as db:
             require(db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal")
@@ -125,6 +148,19 @@ class TicketIssuer:
                     db.execute(
                         "INSERT INTO issuer_keys VALUES(?,?,?)", (key.kid, purpose, key.public)
                     )
+            for key in retired:
+                prior = db.execute(
+                    "SELECT purpose,pub FROM issuer_keys WHERE kid=?", (key.kid,)
+                ).fetchone()
+                require(prior and tuple(prior) == ("ack", key.public))
+            # Fail closed: refuse a rotation that would strand a frozen W5a payload.
+            for table in ("settlements", "conflict_acks"):
+                for (raw,) in db.execute(
+                    f"SELECT payload FROM {table} WHERE sign_state='pending_sign'"
+                ).fetchall():
+                    kid = strict(raw)["kid"]
+                    if kid not in self.acks:
+                        raise StrandedAck(f"pending {table} ACK needs retired kid {kid!r}")
 
     @contextmanager
     def tx(self, write: bool = True) -> Generator[sqlite3.Connection]:
@@ -147,10 +183,16 @@ class TicketIssuer:
             re.fullmatch(f"swarmlab:{ID}:{ID}:[0-9a-f]{{16}}", aud) and aud.split(":")[2] != "queue"
         )
         require(re.fullmatch("[0-9a-f]{64}", channel) and type(skew) is int and 0 <= skew <= 30)
-        require(len({self.ticket.public, self.ack.public, evidence[1], receipt[1]}) == 4)
+        managed = {self.ticket.public, *(k.public for k in self.acks.values())}
+        require(len(managed | {evidence[1], receipt[1]}) == len(managed) + 2)
         for kid, key in (evidence, receipt):
             require(re.fullmatch(ID, kid) and len(key) == 32)
         with self.tx() as db:
+            require(
+                not db.execute(
+                    "SELECT 1 FROM issuer_keys WHERE pub IN (?,?)", (evidence[1], receipt[1])
+                ).fetchone()
+            )
             db.execute(
                 "INSERT INTO pins VALUES(?,?,?,?,?,?,?,?,'active',NULL)",
                 (aud, aud.split(":")[-1], channel, *evidence, *receipt, skew),
@@ -202,7 +244,7 @@ class TicketIssuer:
             require(cap)
             for offset, predicate, args in [
                 (1, "state IN ('open','conflict_held')", ()),
-                (4, "day=? AND state!='released'", (day,)),
+                (4, "day=? AND state NOT IN ('released','cancelled')", (day,)),
             ]:
                 totals = db.execute(
                     "SELECT count(*),coalesce(sum(cpu),0),coalesce(sum(mem),0) FROM tickets WHERE "
@@ -212,6 +254,22 @@ class TicketIssuer:
                 ).fetchone()
                 require(all(totals[i] + v <= cap[offset + i] for i, v in enumerate((1, cpu, mem))))
 
+    def sweep(self):
+        """Explicit expiry sweep for unpublished holds."""
+        with self.tx() as db:
+            self._reclaim(db, self.clock())
+
+    @staticmethod
+    def _reclaim(db: sqlite3.Connection, now: int):
+        """Cancel expired holds that were never published. A published ticket is
+        never reclaimed on expiry alone; it waits for evidence or a query answer.
+        The row stays, so its idempotency key keeps refusing reuse.
+        """
+        db.execute(
+            "UPDATE tickets SET state='cancelled' WHERE state='open' AND wire IS NULL AND exp<=?",
+            (now,),
+        )
+
     def issue(self, owner: str, key: str, spec: Obj) -> str:
         fields(spec, "aud work profile limits net")
         require(re.fullmatch("[0-9a-f]{32,128}", key))
@@ -220,7 +278,11 @@ class TicketIssuer:
         terms = strict(raw_spec)
         aud = terms["aud"]
         require(type(aud) is str)
+        # Committed separately so a refusal below never rolls back the cancel.
+        self.sweep()
         with self.tx() as db:
+            now = self.clock()
+            self._reclaim(db, now)
             pin = self._pin(db, aud)
             ent = db.execute(
                 "SELECT * FROM entitlements WHERE owner=? AND aud=? AND work=?",
@@ -235,11 +297,11 @@ class TicketIssuer:
             if prior:
                 if prior["wire"]:
                     return prior["wire"]
+                require(prior["state"] == "open")
                 require(prior["manifest"] == ent["manifest"] and prior["version"] == ent["version"])
                 require(all(terms["limits"][k] <= strict(ent["limits_blob"])[k] for k in LIMITS))
                 raw = prior["payload"]
             else:
-                now = self.clock()
                 p: Obj = dict(
                     v=1,
                     iss=ISS,
@@ -282,6 +344,9 @@ class TicketIssuer:
                     ),
                 )
         wire = self.ticket.wire("sjt1", raw)
+        # A slow signer may return after its hold expired. Commit the cancel on
+        # its own, so the refusal below cannot roll it back.
+        self.sweep()
         with self.tx() as db:
             require(self._pin(db, aud)["status"] == "active")
             require(
@@ -291,8 +356,13 @@ class TicketIssuer:
                 ).fetchone()
                 == ent
             )
-            db.execute("UPDATE tickets SET wire=? WHERE payload=? AND wire IS NULL", (wire, raw))
-            return db.execute("SELECT wire FROM tickets WHERE payload=?", (raw,)).fetchone()[0]
+            db.execute(
+                "UPDATE tickets SET wire=? WHERE payload=? AND wire IS NULL AND state='open'",
+                (wire, raw),
+            )
+            saved = db.execute("SELECT wire FROM tickets WHERE payload=?", (raw,)).fetchone()[0]
+            require(saved)
+            return saved
 
     @staticmethod
     def _pin(db: sqlite3.Connection, aud: str) -> sqlite3.Row:
@@ -319,44 +389,60 @@ class TicketIssuer:
         position(head, True)
         if anchor is not None:
             position(anchor, False)
-        with self.tx() as db:
-            pin = self._pin(db, aud)
-            status = pin["status"]
-            hw = self._history(db, aud, pin["lsn"])
-            reply: Obj = dict(hw=hw, results=[], queries=[])
-            known = self._history(db, aud, head["lsn"])
-            fork = known is not None and known != head
-            if not hw:
-                fork = anchor is not None
-            elif anchor is not None:
-                hist = self._history(db, aud, anchor["lsn"])
-                fork = bool(
-                    fork
-                    or not hist
-                    or hist["chain"] != anchor["chain"]
-                    or anchor["lsn"] > hw["lsn"]
-                    or head["lsn"] < anchor["lsn"]
-                    or head["epoch"] < hist["epoch"]
-                )
-            if status in STOP or fork:
-                if status not in STOP:
-                    status = "quarantined_fork"
-                    db.execute("UPDATE pins SET status=? WHERE aud=?", (status, aud))
-                return reply | dict(continuity="fork_quarantined", error="pin_" + status)
-            if hw and (anchor is None or anchor["lsn"] < hw["lsn"]):
-                return reply | dict(continuity="stale_anchor")
-            if head != hw:
-                cas(
-                    db.execute(
-                        "UPDATE pins SET lsn=? WHERE aud=? AND lsn IS ?",
-                        (head["lsn"], aud, pin["lsn"]),
-                    )
-                )
+        # P2-a: a matching replay needs no write, so it never takes the write lock.
+        with self.tx(False) as db:
+            reply = self._continuity(db, aud, anchor, head, False)
+        if reply is None:
+            with self.tx() as db:
+                reply = self._continuity(db, aud, anchor, head, True)
+        require(reply is not None)
+        return reply or {}
+
+    def _continuity(
+        self, db: sqlite3.Connection, aud: str, anchor: Obj | None, head: Obj, write: bool
+    ) -> Obj | None:
+        """Returns None when a write is required; rerun inside BEGIN IMMEDIATE."""
+        pin = self._pin(db, aud)
+        status = pin["status"]
+        hw = self._history(db, aud, pin["lsn"])
+        reply: Obj = dict(hw=hw, results=[], queries=[])
+        known = self._history(db, aud, head["lsn"])
+        fork = known is not None and known != head
+        if not hw:
+            fork = anchor is not None
+        elif anchor is not None:
+            hist = self._history(db, aud, anchor["lsn"])
+            fork = bool(
+                fork
+                or not hist
+                or hist["chain"] != anchor["chain"]
+                or anchor["lsn"] > hw["lsn"]
+                or head["lsn"] < anchor["lsn"]
+                or head["epoch"] < hist["epoch"]
+            )
+        if status in STOP or fork:
+            if status not in STOP:
+                if not write:
+                    return None
+                status = "quarantined_fork"
+                db.execute("UPDATE pins SET status=? WHERE aud=?", (status, aud))
+            return reply | dict(continuity="fork_quarantined", error="pin_" + status)
+        if hw and (anchor is None or anchor["lsn"] < hw["lsn"]):
+            return reply | dict(continuity="stale_anchor")
+        if head != hw:
+            if not write:
+                return None
+            cas(
                 db.execute(
-                    "INSERT INTO history VALUES(?,?,?,?)",
-                    (aud, head["lsn"], head["epoch"], head["chain"]),
+                    "UPDATE pins SET lsn=? WHERE aud=? AND lsn IS ?",
+                    (head["lsn"], aud, pin["lsn"]),
                 )
-            return reply | dict(continuity="ok", hw=head, fork_quarantined=False)
+            )
+            db.execute(
+                "INSERT INTO history VALUES(?,?,?,?)",
+                (aud, head["lsn"], head["epoch"], head["chain"]),
+            )
+        return reply | dict(continuity="ok", hw=head, fork_quarantined=False)
 
     def _finish(self, tid: str, cid: str | None) -> str:
         # W5b is the only write permitted on decision retrieval, even after retirement.
@@ -369,7 +455,11 @@ class TicketIssuer:
             if row["sign_state"] == "ready":
                 return row["d"]
             raw = row["payload"]
-        wire = self.ack.wire("ssa1", raw)
+        # The frozen payload names its signer; never rewrite it to the active kid.
+        signer = self.acks.get(strict(raw)["kid"])
+        if signer is None:
+            raise StrandedAck("pending ACK signer unavailable")
+        wire = signer.wire("ssa1", raw)
         with self.tx() as db:
             db.execute(
                 f"UPDATE {table} SET d=?,sign_state='ready' WHERE {where} AND payload=? AND sign_state='pending_sign'",
@@ -382,7 +472,7 @@ class TicketIssuer:
     @staticmethod
     def _status(db: sqlite3.Connection, t: sqlite3.Row) -> str:
         state = t["state"]
-        if state in ("open", "conflict_held"):
+        if state in ("open", "conflict_held", "cancelled"):
             return state
         conflict = db.execute(
             "SELECT 1 FROM conflicts WHERE tid=? AND reason!='missing_commit'", (t["tid"],)
@@ -401,7 +491,7 @@ class TicketIssuer:
             hold_state=t["state"],
             pin_status=pin["status"],
             status=status,
-            d=None if status == "open" else self._finish(tid, t["cid"]),
+            d=None if status in ("open", "cancelled") else self._finish(tid, t["cid"]),
         )
 
     def _verify(self, pin: sqlite3.Row, t: sqlite3.Row, tag: str, x: Obj, sig: bytes, epoch: int):
@@ -438,7 +528,25 @@ class TicketIssuer:
         x: Obj,
         oid: str,
         wire: str,
+        write: bool = True,
     ) -> tuple[str, str | None]:
+        """With write=False no DML runs: an idempotent no-op is skipped after a
+        probe, and any real change raises _NeedsWrite (P2-a).
+        """
+
+        def dml(
+            sql: str,
+            args: tuple[Any, ...],
+            probe: tuple[str, str] | None = None,
+            exact: bool = False,
+        ):
+            if write:
+                cursor = db.execute(sql, args)
+                if exact:
+                    cas(cursor)
+            elif not (probe and db.execute(probe[0], (probe[1],)).fetchone()):
+                raise _NeedsWrite
+
         tid = t["tid"]
         state = t["state"]
         stopped = pin["status"] in STOP
@@ -478,33 +586,33 @@ class TicketIssuer:
         )
         if reason:
             cid = sha((oid + ":" + reason).encode())
-            db.execute(
-                "INSERT OR IGNORE INTO conflicts VALUES(?,?,?,?,?)", (cid, tid, oid, reason, wire)
+            dml(
+                "INSERT OR IGNORE INTO conflicts VALUES(?,?,?,?,?)",
+                (cid, tid, oid, reason, wire),
+                ("SELECT 1 FROM conflicts WHERE cid=?", cid),
             )
             if reason in ("contradictory_evidence", "wrong_exec") and pin["status"] == "active":
-                db.execute("UPDATE pins SET status='quarantined_conflict' WHERE aud=?", (t["aud"],))
+                dml("UPDATE pins SET status='quarantined_conflict' WHERE aud=?", (t["aud"],))
             if terminal:
                 return state + "_with_conflict", None
             if state == "conflict_held":
                 return state, t["cid"]
             if reason != "missing_commit":
-                cas(
-                    db.execute(
-                        "UPDATE tickets SET state='conflict_held',cid=?,reason=? WHERE tid=? AND state='open'",
-                        (cid, reason, tid),
-                    )
+                dml(
+                    "UPDATE tickets SET state='conflict_held',cid=?,reason=? WHERE tid=? AND state='open'",
+                    (cid, reason, tid),
+                    exact=True,
                 )
-            db.execute(
+            dml(
                 "INSERT OR IGNORE INTO conflict_acks(cid,payload) VALUES(?,?)",
                 (cid, canonical_bytes(d | dict(path="conflict_held"))),
+                ("SELECT 1 FROM conflict_acks WHERE cid=?", cid),
             )
             return "conflict_held", cid
         if tag != "sur1":
             if e:
                 return "duplicate", None
-            db.execute(
-                "INSERT INTO evidence VALUES(?,?,?,?,?)", (tid, oid, tag, x.get("exec"), wire)
-            )
+            dml("INSERT INTO evidence VALUES(?,?,?,?,?)", (tid, oid, tag, x.get("exec"), wire))
             if tag == "sce1":
                 return "stored", None
             d.update(path="released")
@@ -514,11 +622,10 @@ class TicketIssuer:
             a = x["used"]
             cpu = a["elapsed_ms"] * a["vcpus"]
             mem = a["elapsed_ms"] * a["mem_mib"]
-        cas(
-            db.execute(
-                "UPDATE tickets SET state=?,cpu=?,mem=? WHERE tid=? AND state='open'",
-                (d["path"], cpu, mem, tid),
-            )
+        dml(
+            "UPDATE tickets SET state=?,cpu=?,mem=? WHERE tid=? AND state='open'",
+            (d["path"], cpu, mem, tid),
+            exact=True,
         )
         db.execute(
             "INSERT INTO settlements(tid,oid,wire,payload) VALUES(?,?,?,?)",
@@ -535,14 +642,23 @@ class TicketIssuer:
         except (ValueError, TypeError, KeyError):
             return dict(id=sha(wire.encode()), status="invalid")
         tid = x["ticket"]
-        with self.tx() as db:
-            pin = self._pin(db, aud)
-            t = db.execute("SELECT * FROM tickets WHERE tid=?", (tid,)).fetchone()
-            try:
-                self._verify(pin, t, tag, x, sig, epoch)
-            except ValueError:
-                return dict(id=oid, status="invalid")
-            status, cid = self._apply(db, pin, t, tag, x, oid, wire)
+        # Read-only first: a matching replay is answered without a write lock.
+        outcome: tuple[str, str | None] | None = None
+        for write in (False, True):
+            with self.tx(write) as db:
+                pin = self._pin(db, aud)
+                t = db.execute("SELECT * FROM tickets WHERE tid=?", (tid,)).fetchone()
+                try:
+                    self._verify(pin, t, tag, x, sig, epoch)
+                except ValueError:
+                    return dict(id=oid, status="invalid")
+                try:
+                    outcome = self._apply(db, pin, t, tag, x, oid, wire, write)
+                except _NeedsWrite:
+                    continue
+            break
+        require(outcome)
+        status, cid = outcome or ("", None)
         result: Obj = dict(id=oid, status=status)
         if status not in ("stored", "duplicate", "fork_quarantined"):
             result["d"] = self._finish(tid, cid)

@@ -2,18 +2,24 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
+from collections.abc import Generator
+from contextlib import contextmanager
 from http.client import HTTPConnection
-from threading import Thread
+from threading import Lock, Thread
+from typing import Any
 from unittest.mock import patch
 
+from swarmlab.cluster import ed25519 as ed
 from swarmlab.cluster.evidence_outbox import Outbox
 from swarmlab.cluster.redemption import Store
-from swarmlab.cluster.ticket_issuer import Obj
+from swarmlab.cluster.ticket_issuer import ManagedKey, Obj, StrandedAck, TicketIssuer
 from swarmlab.cluster.ticket_issuer_http import server
 from swarmlab.cluster.ticket_verify import Pin, admit
-from swarmlab.contracts.ticket import decode, ticket_id
+from swarmlab.contracts.ticket import decode, signed_bytes, ticket_id
 from test_jobticket_codec import load
+from test_jobticket_evidence import wire
 from test_jobticket_issuer import (
     ANCHOR,
     AUD,
@@ -33,8 +39,42 @@ from test_jobticket_issuer import (
 )
 from test_jobticket_redemption import Signer, Supervisor
 
+
+class RawSigner:
+    def __init__(self, seed: bytes):
+        self.seed = seed
+
+    def sign(self, message: bytes) -> bytes:
+        return ed.sign(self.seed, message)
+
+
 NODE = "/swarmlab/node/"
 GET = "/swarmlab/tickets/" + ticket_id(T) + "/decision"
+WRITE = re.compile(r"\s*(BEGIN\s+(IMMEDIATE|EXCLUSIVE)|INSERT|UPDATE|DELETE|REPLACE)\b", re.I)
+
+
+@contextmanager
+def traced() -> Generator[list[str]]:
+    """Record every statement on every issuer connection opened in scope."""
+    seen: list[str] = []
+    lock = Lock()
+    connect = sqlite3.connect
+
+    def record(sql: str):
+        with lock:
+            seen.append(sql)
+
+    def tracing(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        db = connect(*args, **kwargs)
+        db.set_trace_callback(record)
+        return db
+
+    with patch("swarmlab.cluster.ticket_issuer.sqlite3.connect", side_effect=tracing):
+        yield seen
+
+
+def writes(seen: list[str]) -> list[str]:
+    return [s for s in seen if WRITE.match(s)]
 
 
 class Integration(Ledger):
@@ -163,15 +203,26 @@ class Integration(Ledger):
             return self.call(GET)["d"]
 
         v = version()
-        saved = fetch()
+        with traced() as seen:
+            saved = fetch()
+        # The tracer sees the single W5b write, so its silence below is meaningful.
+        self.assertTrue(any(s.startswith("UPDATE " + table) for s in writes(seen)))
         self.assertEqual(version(), v + 1)
         self.assertEqual(
             self.rows("SELECT payload,sign_state,d FROM " + table), [(raw, "ready", saved)]
         )
         if not conflict:
             self.assertEqual(saved, D)
-        self.assertEqual(fetch(), saved)
-        self.assertEqual(self.call(GET)["d"], saved)
+        with traced() as seen:
+            self.assertEqual(fetch(), saved)
+            self.assertEqual(self.call(GET)["d"], saved)
+            r = self.call(NODE + "evidence", dict(anchor=ANCHOR, head=HEAD, objects=[obj]))
+            self.assertEqual(r["results"][0]["d"], saved)
+            # Matching commit evidence replay after the decision.
+            r = self.call(NODE + "evidence", dict(anchor=ANCHOR, head=HEAD, objects=[E]))
+            self.assertEqual(r["results"][0]["d"], saved)
+        self.assertTrue(seen)
+        self.assertEqual(writes(seen), [])
         self.assertEqual(version(), v + 1)
         self.assertEqual(before, self.rows("SELECT * FROM tickets"))
         self.assertEqual(pin, self.issuer.hw(AUD))
@@ -184,6 +235,55 @@ class Integration(Ledger):
 
     def test_conflict_recovery(self):
         self.pending(False, True)
+
+    def test_ack_rotation_pending(self):
+        # Crash between W5a and W5b, then restart with a rotated active ACK kid.
+        self.grant()
+        self.send(E)
+        with patch.object(self.ack.signer, "sign", side_effect=RuntimeError("halt")):
+            self.assertRaises(RuntimeError, self.send, U)
+        old = self.ack
+        rotated = bytes(range(0xA0, 0xC0))
+        new = ManagedKey("sa-2027-01-a", ed.public_key_from_seed(rotated), RawSigner(rotated))
+        frozen = self.rows("SELECT payload,sign_state FROM settlements")
+        # (a) Without the old signer: fail closed, ledger untouched.
+        self.assertRaises(StrandedAck, TicketIssuer, self.path, self.ticket, new, lambda: self.now)
+        self.assertEqual(
+            self.rows("SELECT kid FROM issuer_keys ORDER BY kid"), [(old.kid,), (T["kid"],)]
+        )
+        # A retired key must already be on the ledger with purpose ack.
+        self.assertRaises(
+            ValueError,
+            TicketIssuer,
+            self.path,
+            self.ticket,
+            new,
+            lambda: self.now,
+            [ManagedKey("sa-forged", pub("receipt"), Signer("receipt"))],
+        )
+        # (b) With the old signer retained in the ring: W5b completes on the frozen bytes.
+        self.ack = new
+        self.issuer = TicketIssuer(self.path, self.ticket, new, lambda: self.now, [old])
+        self.start()
+        self.assertEqual(self.rows("SELECT payload,sign_state FROM settlements"), frozen)
+        self.assertEqual(self.call(GET)["d"], D)
+        self.assertEqual(decode(D, "ssa1")[0]["kid"], old.kid)
+        r = self.call(NODE + "evidence", dict(anchor=ANCHOR, head=HEAD, objects=[U]))
+        self.assertEqual(r["results"][0]["d"], D)
+        self.assertEqual(
+            self.rows("SELECT payload,sign_state,d FROM settlements"), [(frozen[0][0], "ready", D)]
+        )
+        # New decisions sign under the new active kid.
+        other = decode(self.issuer.issue(OWNER, "b" * 32, SPEC))[0]
+        u = wire("sur1", load("u1") | dict(ticket=ticket_id(other)), "receipt")
+        d = self.call(NODE + "evidence", dict(anchor=ANCHOR, head=HEAD, objects=[u]))["results"][0][
+            "d"
+        ]
+        p, sig = decode(d, "ssa1")
+        self.assertEqual((p["kid"], p["path"]), (new.kid, "conflict_held"))
+        self.assertTrue(ed.verify(new.public, signed_bytes("ssa1", p), sig))
+        # Dropping the old signer again is fine once nothing is pending on it.
+        TicketIssuer(self.path, self.ticket, new, lambda: self.now)
 
     def test_grant_recovery(self):
         with patch.object(self.ticket.signer, "sign", side_effect=RuntimeError):
