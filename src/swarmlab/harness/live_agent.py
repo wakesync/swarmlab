@@ -49,6 +49,7 @@ import socket
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -2317,17 +2318,41 @@ UNTRUSTED_BOARD_BEGIN = "<<<untrusted-board-notes>>>"
 UNTRUSTED_BOARD_END = "<<<end-untrusted-board-notes>>>"
 
 
+# Any spelling of a fence marker: case-insensitive, with or without the angle
+# brackets, with arbitrary punctuation or spacing between the words. Runs after
+# NFKC normalization and format-character stripping, so fullwidth and
+# zero-width variants collapse onto this ASCII form first.
+_FENCE_MARKER_RE = re.compile(
+    r"(?i)(?:[<>][ \t]*)*(?:(?:begin|end)[\W_]*)?untrusted[\W_]*(?:board|frontier)[\W_]*notes"
+    r"(?:[ \t]*[<>])*"
+)
+# Three or more angle brackets (optionally spaced) read like a fence delimiter.
+_ANGLE_RUN_RE = re.compile(r"[<>](?:[ \t]*[<>]){2,}")
+
+
+def _strip_format_chars(text: str) -> str:
+    """NFKC-normalize and drop Unicode ``Cf`` characters (zero-width, bidi controls)."""
+    normalized = unicodedata.normalize("NFKC", text)
+    return "".join(ch for ch in normalized if unicodedata.category(ch) != "Cf")
+
+
 def sanitize_untrusted_hint(text: str, limit: int = 4000) -> str:
-    """Neutralize prompt labels/delimiters and fence markers in shared agent prose."""
-    cleaned = neutralize_prompt_labels(_scrubbed(text, limit))
-    for marker in (
-        UNTRUSTED_HINT_BEGIN,
-        UNTRUSTED_HINT_END,
-        UNTRUSTED_BOARD_BEGIN,
-        UNTRUSTED_BOARD_END,
-    ):
-        cleaned = cleaned.replace(marker, "[REDACTED:fence]")
-    return cleaned
+    """Neutralize prompt labels/delimiters and fence markers in shared agent prose.
+
+    The text is NFKC-normalized and stripped of format characters before any
+    matching, so case, fullwidth, zero-width and bidi variants of a fence
+    marker cannot survive. Any marker spelling becomes ``[REDACTED:fence]`` and
+    any remaining run of three or more angle brackets is rewritten to
+    single-angle quotation marks, so untrusted text can never close the fence
+    it is placed in. The fences themselves stay fixed strings (no per-prompt
+    nonce) so task prompts remain deterministic for replay and hashing.
+    """
+    cleaned = neutralize_prompt_labels(_scrubbed(_strip_format_chars(text), limit))
+    cleaned = _FENCE_MARKER_RE.sub("[REDACTED:fence]", cleaned)
+    return _ANGLE_RUN_RE.sub(
+        lambda m: "".join("\u2039" if ch == "<" else "\u203a" for ch in m.group(0) if ch in "<>"),
+        cleaned,
+    )
 
 
 def build_live_system_prompt(problem: ProblemSpec, *, tool_mode: str) -> str:

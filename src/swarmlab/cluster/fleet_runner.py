@@ -34,6 +34,7 @@ import math
 import os
 import queue
 import re
+import secrets
 import signal
 import sys
 import tempfile
@@ -57,7 +58,7 @@ from swarmlab.cluster.config import (
     RolloutPhase,
     RolloutTelemetry,
 )
-from swarmlab.cluster.fleet_board import BoardEpisode, FleetBoard, FleetBoardConfig
+from swarmlab.cluster.fleet_board import BoardEpisode, FleetBoard, FleetBoardConfig, board_slug
 from swarmlab.cluster.fleet_dvr import (
     FLEET_EVENT_KINDS,
     board_post_event,
@@ -505,6 +506,11 @@ class FleetConfig:
             validate_worker_token(self.worker_token)
         if self.board is not None and self.concurrency > self.board.max_slots_per_node:
             raise ValueError("concurrency exceeds board max_slots_per_node")
+        if self.board is not None and (
+            len(self.run_id) > 64 or board_slug(self.run_id) != self.run_id
+        ):
+            # Validate, never normalize: "Fleet.A" and "fleet-a" must not share a board.
+            raise ValueError("with a board, run_id must match ^[a-z0-9][a-z0-9_-]*$ (max 64)")
 
 
 @dataclass
@@ -665,6 +671,14 @@ class FleetRunner:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._ledger_lock = threading.Lock()
+        # Serializes ledger read, frontier snapshot, in-memory write, change check,
+        # step allocation and emission so a stale snapshot can never be published
+        # after (or overwrite) a newer one. Reentrant: _account holds it across
+        # _refresh_frontier and _emit_frontier.
+        self._frontier_lock = threading.RLock()
+        # Per-process generation: episode identity (rollout, agent, vm, lease) is
+        # unique across restarts of the same run_id, with or without a board.
+        self.generation = secrets.token_hex(4)
         self._summary = FleetSummary()
         self._active: dict[str, _ActiveRollout] = {}
         self._frontiers: dict[str, _Frontier] = {}
@@ -712,6 +726,10 @@ class FleetRunner:
     # -- frontier ---------------------------------------------------------
 
     def _refresh_frontier(self, problem: ProblemSpec) -> _Frontier:
+        with self._frontier_lock:
+            return self._refresh_frontier_locked(problem)
+
+    def _refresh_frontier_locked(self, problem: ProblemSpec) -> _Frontier:
         store = LedgerStore(self._config.ledger_root)
         with self._ledger_lock:
             attempts = store.list_attempts(problem.problem_id)
@@ -921,8 +939,8 @@ class FleetRunner:
         with self._lock:
             task = next(self._task_cycle)
         problem = task.problem
-        rollout_id = f"{self._config.run_id}-{index:06d}"
-        agent_id = f"{slot}-{index:06d}"
+        rollout_id = f"{self._config.run_id}-{self.generation}-{index:06d}"
+        agent_id = f"{slot}-{self.generation}-{index:06d}"
         vm_id = episode_vm_id(rollout_id)
         cohort = self._cohort_id()
         lease: GatewaySlotLease | None = None
@@ -1142,10 +1160,11 @@ class FleetRunner:
         if too_many:
             self.stop("too many consecutive errors")
         if outcome.receipt is not None:
-            before = self.frontier_hint(problem.problem_id)
-            frontier = self._refresh_frontier(problem)
-            if before is None or frontier.best_attempt_id != before.best_attempt_id:
-                self._emit_frontier(problem.problem_id, frontier)
+            with self._frontier_lock:
+                before = self.frontier_hint(problem.problem_id)
+                frontier = self._refresh_frontier(problem)
+                if before is None or frontier.best_attempt_id != before.best_attempt_id:
+                    self._emit_frontier(problem.problem_id, frontier)
 
     def _worker_loop(self, slot: str) -> None:
         while not self._stop.is_set():
@@ -1160,6 +1179,7 @@ class FleetRunner:
         self._board_start()
         if config.telemetry_db is not None:
             try:
+                self._seed_frontier_step(config.telemetry_db)
                 self._telemetry = _TelemetryWriter(config.telemetry_db, config.run_id)
             except BaseException:
                 self._board_stop()
@@ -1218,20 +1238,34 @@ class FleetRunner:
         board = self._config.board
         return board.cohort_id if board is not None else "fleet"
 
+    def _seed_frontier_step(self, path: Path) -> None:
+        """Continue FRONTIER_UPDATE steps after the last one persisted for this run."""
+        last = 0
+        with TelemetryStore(path) as store:
+            for event in store.iter_events(self._config.run_id):
+                if event.kind is not EventKind.FRONTIER_UPDATE:
+                    continue
+                step = event.payload.get("step")
+                if isinstance(step, int) and not isinstance(step, bool):
+                    last = max(last, step)
+        with self._frontier_lock:
+            self._frontier_step = max(self._frontier_step, last)
+
     def _emit_frontier(self, problem_id: str, frontier: _Frontier) -> None:
-        with self._lock:
+        # Step allocation and enqueue are one atomic unit (emit is put_nowait),
+        # so step order always equals telemetry seq order.
+        with self._frontier_lock:
             self._frontier_step += 1
-            step = self._frontier_step
-        self._emit(
-            "frontier.update",
-            frontier_event(
-                problem_id=problem_id,
-                best_metric=frontier.best_metric,
-                best_attempt_id=frontier.best_attempt_id,
-                marginal_delta=frontier.marginal_delta,
-                step=step,
-            ),
-        )
+            self._emit(
+                "frontier.update",
+                frontier_event(
+                    problem_id=problem_id,
+                    best_metric=frontier.best_metric,
+                    best_attempt_id=frontier.best_attempt_id,
+                    marginal_delta=frontier.marginal_delta,
+                    step=self._frontier_step,
+                ),
+            )
 
     @property
     def board(self) -> FleetBoard | None:
@@ -1257,7 +1291,7 @@ class FleetRunner:
             return None, ""
         slot_index = int(slot.rsplit("-", 1)[-1])
         episode = board.open_episode(
-            lease_id=f"{rollout_id}-{board.generation}",
+            lease_id=rollout_id,
             agent_id=agent_id,
             vm_id=vm_id,
             node_id=node_id,
@@ -1291,9 +1325,11 @@ class FleetRunner:
         try:
             attempt, receipt = outcome.attempt, outcome.receipt
             if attempt is not None and receipt is not None:
-                finding = board.post_finding(episode, attempt)
-                if finding is not None:
-                    posted.append(finding)
+                # Text from an attempt rejected for cheating is never rebroadcast.
+                if receipt.verdict is not Verdict.REJECTED_HOSTILE:
+                    finding = board.post_finding(episode, attempt)
+                    if finding is not None:
+                        posted.append(finding)
                 try:
                     failure = board.post_failure(episode, attempt, receipt)
                 except BoardError:
@@ -1306,7 +1342,8 @@ class FleetRunner:
             kind = "failures" if "failure" in post.tags else "findings"
             with self._lock:
                 self._board_stats[kind] += 1
-            payload, identity = board_post_event(post)
+            # Envelope node_id is the DVR node id, matching VM_LIFECYCLE for this VM.
+            payload, identity = board_post_event(post, node_id=episode.node_id)
             self._emit("board.post", {"problem_id": problem_id, **payload}, **identity)
 
     def board_stats(self) -> dict[str, int]:

@@ -1,31 +1,49 @@
 """Signed-board wiring for the fleet: findings, receipt-backed FAILURE dead ends, reads.
 
 Every fleet episode gets a coordinator slot lease and an ephemeral board slot
-bound to the same ``(run, node, cohort, agent, vm)`` identity the DVR stream
-uses. Before the first prompt the agent receives the board posts its cohort
-scope can see; every returned post has already passed Ed25519 verification
-against the run pubkey inside :meth:`BoardStore.read_posts` (there is no
-unsigned read path), and :meth:`FleetBoard.read_notes` re-verifies the page
-against the configured trusted key so a store opened with the wrong key fails
-closed instead of silently trusting it.
+bound to the episode's ``(run, node, cohort, agent, vm)`` identity. The run,
+cohort, agent and vm ids are the exact values the DVR stream uses. The board
+node id equals the DVR node id whenever that id is already a coordinator slug;
+otherwise (for example an IP or FQDN with dots) it is an injective slug of it,
+and the DVR projection of board posts carries the original DVR node id, so
+``BOARD_POST`` and ``VM_LIFECYCLE`` events for one VM always agree.
+
+Before the first prompt the agent receives the board posts its cohort scope can
+see. Every returned post has already passed Ed25519 verification against the
+run pubkey inside :meth:`BoardStore.read_posts` (there is no unsigned read
+path). :meth:`FleetBoard.read_notes` checks the page again at the adapter
+boundary, so a replaced or bypassed store layer cannot hand the agent unsigned
+or foreign-key posts. A store opened with the wrong key is refused earlier, at
+bind time, by the persisted run pubkey.
+
+Verification proves authorship and integrity of each returned post, not
+completeness: anyone with write access to the board database can delete posts
+(including FAILURE dead ends) and later readers proceed without them. The
+board database must therefore stay coordinator-private.
 
 After the Witness verdict:
 
 - ``FINDING`` (agent, unverified): the agent's own hypothesis, posted through
-  its slot token so it is rate limited and attributed to that agent.
+  its slot token so it is rate limited and attributed to that agent. Skipped
+  for ``rejected_hostile`` attempts so text that tried to cheat the verifier is
+  never rebroadcast.
 - ``FAILURE`` (coordinator projection, receipt-backed): a terminal scientific
   dead end, posted only for Witness verdicts ``fail`` / ``rejected_hostile`` /
   ``rejected_vacuous``. Infrastructure outcomes (``error``, ``timeout``,
-  worker/LLM errors) are not scientific evidence and are never posted.
+  worker/LLM errors) are not scientific evidence and are never posted. The
+  coordinator signature attests the receipt fields only; the agent hypothesis
+  is quoted as untrusted text and omitted entirely for ``rejected_hostile``.
 
 Both are scoped to the fleet cohort's ``board_scope`` so an ``isolated``
 control cohort sees neither other agents' findings nor coordinator dead ends.
+Rendered notes escape square brackets in bodies, so note text cannot forge the
+``- [KIND #seq origin]`` structure the formatter adds.
 """
 
 from __future__ import annotations
 
+import hashlib
 import re
-import secrets
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -50,6 +68,7 @@ __all__ = [
     "BoardEpisode",
     "FleetBoard",
     "FleetBoardConfig",
+    "board_node_id",
     "board_slug",
     "format_board_notes",
 ]
@@ -61,6 +80,10 @@ _SLUG_RE = re.compile(r"[^a-z0-9_-]+")
 _HYPOTHESIS_CHARS = 400
 _REASON_CHARS = 200
 _NOTE_CHARS = 280
+# Whole-note budget for the rendered list. Stays below the 4000-char bound the
+# prompt sanitizer applies, so that bound never cuts a note in the middle.
+_NOTES_BUDGET = 3500
+_COORDINATOR = "coordinator"
 
 type Sanitizer = Callable[[str, int], str]
 
@@ -71,6 +94,17 @@ def board_slug(text: str, limit: int = 64) -> str:
     if not slug[0].isalnum():
         slug = "n" + slug
     return slug[:limit]
+
+
+def board_node_id(node_id: str) -> str:
+    """Coordinator node id for a DVR node id: identity when valid, else an injective slug.
+
+    Distinct DVR node ids (``10.0.0.1`` vs ``10-0-0-1``) never share a board node.
+    """
+    if len(node_id) <= 128 and board_slug(node_id, 128) == node_id:
+        return node_id
+    digest = hashlib.sha256(node_id.encode("utf-8")).hexdigest()[:12]
+    return f"{board_slug(node_id, 115)}-{digest}"
 
 
 @dataclass(frozen=True)
@@ -105,7 +139,11 @@ class FleetBoardConfig:
 
 @dataclass
 class BoardEpisode:
-    """One episode's lease + board slot. ``token`` is never logged or emitted."""
+    """One episode's lease + board slot. ``token`` is never logged or emitted.
+
+    ``node_id`` is the DVR node id; ``board_node_id`` is the coordinator slug
+    the lease, slot and signed posts carry (equal when the DVR id is a slug).
+    """
 
     lease_id: str
     agent_id: str
@@ -113,32 +151,52 @@ class BoardEpisode:
     node_id: str
     cohort_id: str
     token: str = field(repr=False)
+    board_node_id: str = ""
     posts: list[BoardPost] = field(default_factory=list[BoardPost])
 
 
+def _escape_structure(text: str) -> str:
+    """Make note text unable to forge the ``- [KIND #seq origin]`` prefix."""
+    return text.replace("[", "(").replace("]", ")")
+
+
 def format_board_notes(posts: tuple[BoardPost, ...], sanitize: Sanitizer) -> str:
-    """Compact, length-bounded note list; bodies are re-sanitized as untrusted text."""
-    lines: list[str] = []
-    for post in posts:
+    """Compact, length-bounded note list; bodies are re-sanitized as untrusted text.
+
+    Each body is sanitized, bounded to ``_NOTE_CHARS`` and stripped of square
+    brackets. Whole notes are kept newest first until ``_NOTES_BUDGET`` is
+    reached, then rendered in ascending seq order; no note is ever cut.
+    """
+    kept: list[str] = []
+    used = 0
+    for post in sorted(posts, key=lambda p: p.seq, reverse=True):
         kind = "FAILURE" if "failure" in post.tags else "FINDING"
         if "milestone" in post.tags:
             kind = "MILESTONE"
-        origin = "coordinator" if post.agent_id == "coordinator" else "agent"
+        origin = _COORDINATOR if post.agent_id == _COORDINATOR else "agent"
+        # Collapse again after sanitizing: the truncation marker adds newlines.
         body = sanitize(" ".join(post.body.split()), _NOTE_CHARS)
-        lines.append(f"- [{kind} #{post.seq} {origin}] {body}")
-    return "\n".join(lines)
+        body = _escape_structure(" ".join(body.split()))
+        line = f"- [{kind} #{post.seq} {origin}] {body}"
+        cost = len(line) + (1 if kept else 0)
+        if used + cost > _NOTES_BUDGET:
+            break
+        kept.append(line)
+        used += cost
+    kept.reverse()
+    return "\n".join(kept)
 
 
 class FleetBoard:
     """Thread-safe lease + signed-board adapter shared by all fleet worker slots."""
 
     def __init__(self, config: FleetBoardConfig, run_id: str, sanitize: Sanitizer) -> None:
+        # Validate, never normalize: two distinct fleet run ids must never share a board.
+        if len(run_id) > 64 or board_slug(run_id) != run_id:
+            raise ValueError("board run_id must match ^[a-z0-9][a-z0-9_-]*$ (max 64 chars)")
         self._config = config
         self._sanitize = sanitize
-        self.run_id = board_slug(run_id)
-        # Lease ids are primary keys that survive restarts of the same run: a fresh
-        # generation per process keeps a resumed run from colliding with old leases.
-        self.generation = secrets.token_hex(4)
+        self.run_id = run_id
         self._lock = threading.Lock()
         self._placed: set[str] = set()
         self._coord = CoordinatorStateStore(config.db_path)
@@ -191,8 +249,13 @@ class FleetBoard:
     def open_episode(
         self, *, lease_id: str, agent_id: str, vm_id: str, node_id: str, slot_index: int
     ) -> BoardEpisode:
-        """Lease ``slot_index`` on ``node_id`` and bind a board slot token to it."""
-        node = board_slug(node_id, 128)
+        """Lease ``slot_index`` on ``node_id`` and bind a board slot token to it.
+
+        ``lease_id``, ``agent_id`` and ``vm_id`` must be unique per episode
+        across restarts of the run (the fleet runner embeds a per-process
+        generation in all three).
+        """
+        node = board_node_id(node_id)
         if slot_index >= self._config.max_slots_per_node:
             raise ValueError("slot_index exceeds max_slots_per_node")
         self._ensure_placement(node)
@@ -223,9 +286,10 @@ class FleetBoard:
             lease_id=lease_id,
             agent_id=agent_id,
             vm_id=vm_id,
-            node_id=node,
+            node_id=node_id,
             cohort_id=self._config.cohort_id,
             token=token,
+            board_node_id=node,
         )
 
     def close_episode(self, episode: BoardEpisode, *, failed: bool = False) -> None:
@@ -237,10 +301,14 @@ class FleetBoard:
     def read_notes(self, episode: BoardEpisode) -> tuple[BoardPost, ...]:
         """Scope-filtered posts for ``episode``, verified against the trusted run key.
 
-        Raises :class:`BoardIntegrityError` when any post fails verification.
+        The store verifies every post; the page is checked again here so the
+        adapter never trusts the store layer it was handed. Raises
+        :class:`BoardIntegrityError` when any post fails verification.
         """
         posts = self._board.read_posts(episode.token, limit=self._config.read_limit)
-        if not verify_page(posts, self.pubkey_hex):
+        if any(post.run_id != self.run_id for post in posts) or not verify_page(
+            posts, self.pubkey_hex
+        ):
             raise BoardIntegrityError("board page failed verification against trusted key")
         return posts
 
@@ -270,7 +338,6 @@ class FleetBoard:
         """Coordinator-signed, receipt-backed dead end; ``None`` for non-terminal verdicts."""
         if receipt.verdict not in FAILURE_VERDICTS:
             return None
-        hypothesis = self._sanitize(" ".join(attempt.hypothesis.split()), _HYPOTHESIS_CHARS)
         reason = self._sanitize(" ".join((receipt.failure_reason or "").split()), _REASON_CHARS)
         parts = [
             f"dead end: attempt {attempt.attempt_id[:16]}",
@@ -281,14 +348,20 @@ class FleetBoard:
             parts.append(f"metric={receipt.metric_value}")
         if reason:
             parts.append(f"reason={reason}")
-        body = " ".join(parts) + (f": {hypothesis}" if hypothesis else "")
+        body = " ".join(parts)
+        if receipt.verdict is not Verdict.REJECTED_HOSTILE:
+            # The coordinator signs the receipt fields, not the agent's prose: quote it.
+            hypothesis = self._sanitize(" ".join(attempt.hypothesis.split()), _HYPOTHESIS_CHARS)
+            if hypothesis.strip():
+                quoted = hypothesis.replace('"', "'")
+                body += f' untrusted_agent_hypothesis="{quoted}"'
         post = self._board.post_coordinator_note(
             body,
             channel=FAILURES_CHANNEL,
             tags=("failure", receipt.verdict.value.replace("_", "-")),
             cohort_id=self._config.cohort_id,
             board_scope=self._config.board_scope,
-            node_id=episode.node_id,
+            node_id=episode.board_node_id or board_node_id(episode.node_id),
         )
         episode.posts.append(post)
         return post

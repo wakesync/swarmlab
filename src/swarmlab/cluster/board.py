@@ -401,6 +401,9 @@ class BoardStore:
         slot_token: str | None = None,
     ) -> str:
         """Register an ephemeral VM slot token bound to a unique active agent_id in this run."""
+        if agent_id == "coordinator" or vm_id == "coordinator":
+            # Reserved for coordinator-signed posts; no slot may ever author as it.
+            raise BoardValidationError("agent_id and vm_id 'coordinator' are reserved")
         try:
             identity = SlotIdentity(
                 run_id=self.run_id,

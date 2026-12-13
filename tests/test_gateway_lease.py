@@ -770,7 +770,7 @@ def test_fleet_leases_one_slot_per_episode_and_releases_it(tmp_path: Path) -> No
     assert summary.episodes_finished == 4 and summary.verdicts == {"no_patch": 4}
     assert direct == [] and slots.active_leases() == ()
     attempts = {h[ATTEMPT_ID_HEADER] for _, _, h in built}
-    assert attempts == {f"gw-run-{i:06d}" for i in range(4)}
+    assert attempts == {f"gw-run-{runner.generation}-{i:06d}" for i in range(4)}
     for _, token, headers in built:
         assert token in authority.tokens.values()
         assert headers[TURN_KEY_HEADER] == derive_turn_key(
@@ -968,7 +968,10 @@ def test_six_agents_two_episodes_each_through_real_gateway(tmp_path: Path) -> No
     assert upstream.calls == 24
     assert len(set(upstream.session_keys)) == 6
     assert {e.slot_id for e in events} == {f"fleet-slot-{i:02d}" for i in range(6)}
-    assert {e.attempt_id for e in events} == {f"gw-run-{i:06d}" for i in range(12)}
+    # Episode ids carry the runner's per-process generation (PR #43 restart identity).
+    assert {e.attempt_id for e in events} == {
+        f"gw-run-{runner.generation}-{i:06d}" for i in range(12)
+    }
     assert all(e.status_code == 200 for e in events)
     slots = runner.gateway_slots
     assert slots is not None and slots.active_leases() == ()
@@ -983,6 +986,7 @@ def test_sequential_runners_reusing_run_id_never_replay_each_other(tmp_path: Pat
             lambda: gateway.url + "/v1", [MODEL], max_tokens=64, timeout_s=10.0
         )
         nonces: list[str] = []
+        generations: list[str] = []
         for run in range(2):
             config = fleet_config(
                 tmp_path / f"r{run}", GatewayRoute(gateway, factory), run_id="same-run"
@@ -993,12 +997,15 @@ def test_sequential_runners_reusing_run_id_never_replay_each_other(tmp_path: Pat
             slots = runner.gateway_slots
             assert slots is not None
             nonces.append(slots.nonce)
+            generations.append(runner.generation)
         events = gateway.telemetry_events()
-    # Same slot, same token, same episode id and turn: only the nonce differs.
+    # Same slot, token and turn index: the nonce differs, and so does the episode
+    # id (each runner process embeds its own generation since PR #43).
     assert nonces[0] != nonces[1]
+    assert generations[0] != generations[1]
     assert upstream.calls == 4
     assert len(events) == 4 and all(e.status_code == 200 for e in events)
-    assert {e.attempt_id for e in events} == {"same-run-000000"}
+    assert {e.attempt_id for e in events} == {f"same-run-{g}-000000" for g in generations}
 
 
 @pytest.mark.slow

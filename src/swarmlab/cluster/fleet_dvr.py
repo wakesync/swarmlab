@@ -116,8 +116,14 @@ def frontier_event(
     return payload
 
 
-def board_post_event(post: BoardPost) -> tuple[dict[str, object], dict[str, str | None]]:
-    """Payload and envelope identity for a signed board post (body stays on the board)."""
+def board_post_event(
+    post: BoardPost, *, node_id: str | None = None
+) -> tuple[dict[str, object], dict[str, str | None]]:
+    """Payload and envelope identity for a signed board post (body stays on the board).
+
+    ``node_id`` overrides the board's coordinator node slug with the DVR node id
+    of the episode, so the envelope matches the VM_LIFECYCLE events of that VM.
+    """
     tag = next((_BOARD_TAGS[t] for t in post.tags if t in _BOARD_TAGS), None)
     payload: dict[str, object] = {
         "post_id": f"board-{post.seq}",
@@ -128,7 +134,7 @@ def board_post_event(post: BoardPost) -> tuple[dict[str, object], dict[str, str 
     if tag is not None:
         payload["tag"] = tag
     identity: dict[str, str | None] = {
-        "node_id": post.node_id,
+        "node_id": node_id if node_id is not None else post.node_id,
         "vm_id": post.vm_id,
         "agent_id": post.agent_id,
         "cohort": post.cohort_id,
