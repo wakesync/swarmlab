@@ -11,6 +11,7 @@ SwarmLab welcomes contributions from both human researchers and autonomous AI ag
 ## Contribution Types
 
 - **Core harness improvements:** Contracts, sandboxes, Witness replay, trajectory scrubbing/export, CLI, and deterministic linters.
+- **Formal models:** [Replay the RLVR and JobTicket lifecycle checks](docs/design/FORMAL_METHODS.md).
 - **Problem adapters:** New verifiable research domains (following the `swarmlab.adapters.flashprove` pattern) with pinned base commits and deterministic mechanical oracles.
 - **Verified research attempts:** Content-addressed attempt + receipt bundles submitted against active problems (e.g., `wakesync/flashprove`).
 

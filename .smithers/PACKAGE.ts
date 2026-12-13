@@ -100,6 +100,7 @@ const test = S.Filegroup({
     S.glob("//src/**"),
     S.glob("//tests/**"),
     S.glob("//scripts/**"),
+    S.glob("//specs/quint/**"),
     S.glob("//problems/**"),
     S.glob("//board/**"),
     S.glob("//docs/**"),

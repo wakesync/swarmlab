@@ -65,6 +65,7 @@ Imports flow strictly downward:
 ## 6. Implement, Verify, and Attach Receipts
 
 - Add unit tests for the change, Hypothesis property tests for invariants, and hostile tests for anything touching untrusted input.
+- For lifecycle changes, replay the [Quint models and counterexamples](design/FORMAL_METHODS.md) with `python3 -B scripts/check_quint.py`.
 - Run `python3 -B scripts/gate.py all` and confirm all 5 gates (`lint`, `types`, `test`, `arch`, `docs`) exit `0`.
 - Include the task ID, exact commands executed, gate receipt path (`.runs/gates/receipt-*.json`), and any known follow-ups in your PR description.
 
