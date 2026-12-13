@@ -229,6 +229,98 @@ class Evidence(Fixture):
         self.assertEqual(self.s.sql("SELECT state FROM admissions").fetchone()[0], "finalized")
         self.assertIn(digest("sur1", load("u1")), self.client.alerts)
 
+    def answer(self, d: str, status: str = "decided"):
+        """Issuer reply: E rows stored, every other row gets the given D."""
+
+        def send(a: Any, h: Any, w: list[str]):
+            results = []
+            for value in w:
+                tag = value.split(".")[0]
+                oid = digest(tag, decode(value, tag)[0])
+                if tag == "sce1":
+                    results.append(dict(id=oid, status="stored"))
+                else:
+                    results.append(dict(id=oid, status=status, d=d))
+            return dict(continuity="ok", hw=None, results=results, fork_quarantined=False)
+
+        return send
+
+    def test_w6_rejects(self):
+        self.commit()
+        self.s.finalize(load("u1"), Signer("receipt"))
+        d = load("d1")
+        good = wire("ssa1", d, "ack")
+        payload = good.rsplit(".", 1)[0]
+        settled = {k: v for k, v in d.items() if k not in ("commit", "exec")}
+        before = self.receipt_row()
+        bad = {
+            "bad signature": payload + "." + good.rsplit(".", 1)[1][::-1],
+            "foreign signature": encode(d, ed.sign(seed("ack"), b"other"), "ssa1"),
+            "wrong key": wire("ssa1", d, "receipt"),
+            "unknown kid": wire("ssa1", d | {"kid": "sa-other"}, "ack"),
+            "evidence": wire("ssa1", d | {"evidence": "e" * 64}, "ack"),
+            "path": wire("ssa1", settled | {"path": "released"}, "ack"),
+            "commit": wire("ssa1", d | {"commit": "c" * 64}, "ack"),
+            "exec": wire("ssa1", d | {"exec": "e" * 32}, "ack"),
+            "ticket": wire("ssa1", d | {"ticket": "a" * 64}, "ack"),
+            "conflict_held path": wire("ssa1", settled | {"path": "conflict_held"}, "ack"),
+            "missing": None,
+        }
+        for status in ("decided", "settled_with_conflict"):
+            for name, value in bad.items():
+                if name == "evidence" and status != "decided":
+                    continue  # a verified D for other evidence parks, see test_conflict_secondary_parks
+                with self.subTest(name=name, status=status):
+                    self.client.alerts.clear()
+                    self.client.step(self.answer(value, status))  # type: ignore[arg-type]
+                    self.assertEqual(tuple(self.receipt_row()), ("pending", before["wire"], None))
+                    self.assertEqual(
+                        self.s.sql("SELECT state FROM admissions").fetchone()[0], "finalized"
+                    )
+                    self.assertIn(d["evidence"], self.client.alerts)
+        self.client.step(self.answer(good))
+        self.assertEqual(tuple(self.receipt_row()), ("acked", before["wire"], good))
+        self.assertEqual(self.s.sql("SELECT state FROM admissions").fetchone()[0], "settled")
+
+    def test_w6_released(self):
+        self.now = self.p["exp"] + 1
+        n = decode(self.s.release(self.p), "snr1")[0]
+        nid = digest("snr1", n)
+        row = self.s.sql("SELECT wire FROM outbox WHERE id=?", (nid,)).fetchone()[0]
+        base = {k: v for k, v in load("d1").items() if k not in ("commit", "exec")}
+        released = base | {"path": "released", "evidence": nid}
+        for value in (
+            wire("ssa1", released | {"evidence": "e" * 64}, "ack"),
+            wire("ssa1", released, "receipt"),
+            wire("ssa1", load("d1") | {"evidence": nid}, "ack"),
+            wire("ssa1", released | {"nonce": "f" * 32}, "ack"),
+        ):
+            self.client.step(self.answer(value))
+            self.assertEqual(
+                tuple(
+                    self.s.sql("SELECT status,wire,ack FROM outbox WHERE id=?", (nid,)).fetchone()
+                ),
+                ("pending", row, None),
+            )
+        good = wire("ssa1", released, "ack")
+        self.client.step(self.answer(good))
+        self.assertEqual(
+            tuple(self.s.sql("SELECT status,wire,ack FROM outbox WHERE id=?", (nid,)).fetchone()),
+            ("acked", row, good),
+        )
+
+    def test_released_conflict_secondary_parks(self):
+        self.now = self.p["exp"] + 1
+        nid = digest("snr1", decode(self.s.release(self.p), "snr1")[0])
+        base = {k: v for k, v in load("d1").items() if k not in ("commit", "exec")}
+        other = wire("ssa1", base | {"path": "released", "evidence": "e" * 64}, "ack")
+        self.client.step(self.answer(other, "released_with_conflict"))
+        self.assertEqual(
+            self.s.sql("SELECT status FROM outbox WHERE id=?", (nid,)).fetchone()[0], "quarantined"
+        )
+        self.assertIn(nid, self.client.alerts)
+        self.assertEqual(self.client.step(self.answer(other)), set())
+
     def extra(self, i: int):
         """Commit a further K (distinct nonce and exec). Returns its payload and exec."""
         p = self.p | {"nonce": f"{i:032x}"}
