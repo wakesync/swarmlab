@@ -895,6 +895,7 @@ def test_worker_http_verify_framing_errors_and_symlink_safety(
             "ram_free_mib",
             "ramdisk_free_mib",
             "active_sessions",
+            "active_verifies",
             "max_sessions",
             "snapshots_cached",
         }
@@ -1004,7 +1005,18 @@ def test_worker_http_verify_framing_errors_and_symlink_safety(
             "patch": patch_text,
             "verify_cmd": "false",
         }
+        seen: list[object] = []
+        real_run = FirecrackerBackend.run_verified_receipt
+
+        def observed(self: FirecrackerBackend, req: object) -> object:
+            seen.append(d._health()["active_verifies"])
+            return real_run(self, req)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(FirecrackerBackend, "run_verified_receipt", observed)
         code, resp = api(d, "POST", "/v1/verify", dict(verify))
+        monkeypatch.setattr(FirecrackerBackend, "run_verified_receipt", real_run)
+        # Health exposes in-flight one-shot verifies to other schedulers.
+        assert seen == [1] and api(d, "GET", "/v1/health")[1]["active_verifies"] == 0
         assert code == 200, resp
         assert set(resp) == {
             "node",

@@ -1,5 +1,5 @@
 import threading
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from swarmlab.cluster.fleet_runner import NodePool
 from swarmlab.harness.live_agent import RemoteWorkerClient, WorkerError, WorkerHealth
@@ -75,3 +75,49 @@ def test_stalled_probe_does_not_block_cold_pair_selection() -> None:
     finally:
         resume.set()
         thread.join(2)
+
+
+def test_lane_with_active_verify_from_another_scheduler_is_busy() -> None:
+    def fleet(verifies: int) -> NodePool:
+        def factory(name: str) -> RemoteWorkerClient:
+            if name != "a":
+                return client(name)
+            mock = Mock(spec=RemoteWorkerClient)
+            mock.health.return_value = WorkerHealth(
+                True, "a", "a", 4, 512, 512, 0, 4, (), active_verifies=verifies
+            )
+            return mock
+
+        pool = NodePool(["a", "b"], witness_host="a", client_factory=factory)
+        pool.refresh()
+        return pool
+
+    busy = fleet(1)
+    work = busy.acquire(timeout_s=0)
+    assert work is not None and work.node_name == "b"
+    assert busy.lane_busy() and busy.acquire_witness(work, timeout_s=0) is None
+    assert busy.acquire_pair(timeout_s=0) is None
+    assert [n.inflight for n in busy.nodes] == [0, 1]
+    idle = fleet(0)
+    assert not idle.lane_busy()
+    pair = idle.acquire_pair(timeout_s=0)
+    assert pair and pair[1] and pair[1].node_name == "a"
+
+
+def test_health_parses_optional_active_verifies() -> None:
+    worker = RemoteWorkerClient("http://127.0.0.1:1")
+    base: dict[str, object] = {
+        "ok": True,
+        "node": "a",
+        "daemon_id": "d",
+        "vcpus": 1,
+        "ram_free_mib": 1,
+        "ramdisk_free_mib": 1,
+        "active_sessions": 0,
+        "max_sessions": 1,
+        "snapshots_cached": [],
+    }
+    with patch.object(RemoteWorkerClient, "_request", return_value=base):
+        assert worker.health().active_verifies == 0
+    with patch.object(RemoteWorkerClient, "_request", return_value={**base, "active_verifies": 2}):
+        assert worker.health().active_verifies == 2

@@ -75,6 +75,10 @@ The Witness does not trust the contributor's workspace. For every attempt it mus
 
 Anyone can replay the same `base_sha`, patch, and verifier and compare hashes. A receipt that cannot be reproduced is not evidence.
 
+### Dedicated Witness Host Scheduling
+
+With a dedicated Witness host configured (`witness_host`), a `NodePool` reserves that host for one replay at a time, atomically within its own process. Worker `/v1/health` also reports `active_sessions` and `active_verifies` (one-shot `/v1/verify` runs in flight), and the pool treats a dedicated host whose last health probe shows either count above zero as busy. This gives other schedulers advisory visibility only. Two schedulers can still place overlapping replays on the same host inside one health polling window, because each one acts on its last probe. Run one scheduler per dedicated Witness host when strict serialization matters. Waiting for a busy host is bounded: the RLVR server's `witness_wait_deadline_s` (default 120 s) ends the score as `error` with no reward and no reservation held.
+
 ## Layer 3: Sandbox Trust Tiers
 
 Every receipt records `sandbox_kind` and `security_acceptance`. The backends in the table below are Layer 1 components. The invariants listed after the table are Layer 0 schema validation in `VerificationReceipt`, so an inconsistent label combination cannot be constructed or serialized.

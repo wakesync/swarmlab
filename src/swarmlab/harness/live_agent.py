@@ -370,6 +370,8 @@ class WorkerHealth:
     active_sessions: int
     max_sessions: int
     snapshots_cached: tuple[str, ...]
+    # Advisory: one-shot /v1/verify runs in flight. Older daemons omit it (0).
+    active_verifies: int = 0
 
     @property
     def free_slots(self) -> int:
@@ -690,6 +692,9 @@ class RemoteWorkerClient:
                 active_sessions=_get_int(obj, "active_sessions"),
                 max_sessions=_get_int(obj, "max_sessions"),
                 snapshots_cached=_get_str_list(obj, "snapshots_cached"),
+                active_verifies=(
+                    _get_int(obj, "active_verifies") if "active_verifies" in obj else 0
+                ),
             )
         )
 

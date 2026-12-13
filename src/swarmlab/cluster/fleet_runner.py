@@ -309,10 +309,16 @@ class NodePool:
     def lane_busy(self) -> bool:
         with self._lock:
             return self.witness_host is not None and any(
-                (n.node_name or "").strip().lower() == self.witness_host
-                and (n.inflight or (n.healthy and n.health and n.health.active_sessions))
+                (n.node_name or "").strip().lower() == self.witness_host and self._lane_node_busy(n)
                 for n in self._nodes
             )
+
+    @staticmethod
+    def _lane_node_busy(n: NodeState) -> bool:
+        # In-process reservations, plus advisory sessions and one-shot verifies that
+        # other schedulers started, as last seen by the health probe.
+        h = n.health if n.healthy else None
+        return bool(n.inflight or (h and (h.active_sessions or h.active_verifies)))
 
     def wait_for_lane(
         self,
@@ -381,9 +387,7 @@ class NodePool:
             ]
             if not work.node_name or work.node_name.strip().lower() == self.witness_host:
                 return []
-            if any(
-                n.inflight or (n.healthy and n.health and n.health.active_sessions) for n in lane
-            ):
+            if any(self._lane_node_busy(n) for n in lane):
                 return []
             return [n for n in candidates if n in lane]
         distinct_hosts = [n for n in candidates if n.node_name != work.node_name]
