@@ -190,6 +190,7 @@ class RLVREnvServer:
         max_connections: int = 64,
         allow_same_node_witness: bool = False,
         witness_timeout_s: float = 30.0,
+        witness_wait_deadline_s: float = 120.0,
         evidence_floor: EvidenceLevel = DEFAULT_EVIDENCE_FLOOR,
     ) -> None:
         if not tasks:
@@ -206,6 +207,9 @@ class RLVREnvServer:
         self._pending = 0
         self._allow_same_node_witness = allow_same_node_witness
         self._witness_timeout_s = witness_timeout_s
+        # Overall bound on waiting for a busy dedicated lane at score time. On
+        # expiry the score fails closed as ERROR and the env lock is released.
+        self._witness_wait_deadline_s = witness_wait_deadline_s
         self._evidence_floor = evidence_floor
         self._ttl = idle_ttl_s
         self._tool_mode: Literal["native", "json"] = tool_mode
@@ -563,7 +567,10 @@ class RLVREnvServer:
         def witness_client() -> RemoteWorkerClient:
             if self._pool.witness_host is not None:
                 env.witness = self._pool.wait_for_lane(
-                    env.node, self._witness_timeout_s, lambda: self._stopping or env.closing
+                    env.node,
+                    self._witness_timeout_s,
+                    lambda: self._stopping or env.closing,
+                    deadline_s=self._witness_wait_deadline_s,
                 )
             return (env.witness or env.node).client
 

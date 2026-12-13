@@ -2223,6 +2223,38 @@ def test_rlvr_lane_reserved_only_at_score(
     assert all(not n.inflight for n in pool.nodes)
 
 
+def test_rlvr_busy_lane_wait_deadline_fails_closed(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    # An external session that never drains keeps the dedicated lane busy forever.
+    workers[1].sessions["external"] = tmp_path
+    pool = NodePool([w.url for w in workers], witness_host=workers[1].node)
+    task = FleetTask(problem, RepoSource.from_problem(problem))
+    with RLVREnvServer(
+        {"toy": task},
+        pool,
+        tmp_path / "l",
+        port=0,
+        witness_timeout_s=0.05,
+        witness_wait_deadline_s=0.5,
+    ) as server:
+        client = RLVREnvClient(server.url)
+        env_id = cast(str, client.reset("toy")["env_id"])
+        client.step(env_id, tool_call("write_file", path="value.txt", content="5\n"))
+        result: dict[str, object] = {}
+        scorer = threading.Thread(target=lambda: result.update(client.score(env_id)), daemon=True)
+        scorer.start()
+        scorer.join(5.0)
+        assert not scorer.is_alive(), "score() waited past the lane deadline"
+        scored = result
+        assert scored["verdict"] == "error" and scored["reward"] is None
+        assert scored["security_acceptance"] is False and not workers[1].verifies
+        assert sum(n.inflight for n in pool.nodes) == 1
+        assert client.close(env_id)["ok"] is True
+        assert all(not n.inflight for n in pool.nodes) and not server._envs
+        assert set(workers[1].sessions) == {"external"} and not workers[0].sessions
+
+
 def test_rlvr_reserves_independent_witness_at_reset(
     tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
 ) -> None:

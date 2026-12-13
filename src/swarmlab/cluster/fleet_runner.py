@@ -315,10 +315,20 @@ class NodePool:
             )
 
     def wait_for_lane(
-        self, work: NodeState, timeout_s: float, stopped: Callable[[], bool]
+        self,
+        work: NodeState,
+        timeout_s: float,
+        stopped: Callable[[], bool],
+        deadline_s: float | None = None,
     ) -> NodeState:
+        end = None if deadline_s is None else time.monotonic() + max(0.0, deadline_s)
         while not stopped():
-            witness = self.acquire_witness(work, timeout_s=max(0.05, timeout_s))
+            step = max(0.05, timeout_s)
+            if end is not None:
+                if (left := end - time.monotonic()) <= 0:
+                    raise WorkerError("independent witness lane wait deadline exceeded")
+                step = min(step, left)
+            witness = self.acquire_witness(work, timeout_s=step)
             if witness is not None:
                 return witness
             if not self.lane_busy():
