@@ -60,6 +60,7 @@ from swarmlab.contracts.invariants import check_ledger_invariants
 from swarmlab.contracts.ledger import LedgerError, LedgerStore
 from swarmlab.contracts.models import (
     Attempt,
+    EvidenceLevel,
     FrontierSnapshot,
     ProblemSpec,
     Verdict,
@@ -283,6 +284,14 @@ def _verdict_counts(receipts: Sequence[VerificationReceipt]) -> dict[str, int]:
     return counts
 
 
+def _is_verified_oracle(receipt: VerificationReceipt) -> bool:
+    return (
+        receipt.verdict is Verdict.PASS
+        and receipt.security_acceptance is True
+        and receipt.evidence_level == EvidenceLevel.VERIFIED_ORACLE
+    )
+
+
 def _counted_passes(
     attempts_by_id: Mapping[str, Attempt], receipts: Sequence[VerificationReceipt]
 ) -> dict[str, VerificationReceipt]:
@@ -370,6 +379,7 @@ def _tier_view(
                 "model_family": attempt.model.family,
                 "receipt_id": receipt.receipt_id,
                 "sandbox_kind": receipt.sandbox_kind.value,
+                "is_verified_oracle": _is_verified_oracle(receipt),
                 "security_acceptance": receipt.security_acceptance,
                 "verified_at": _iso(receipt.verified_at),
             }
@@ -400,7 +410,7 @@ def _tier_view(
         "receipts_considered": len(receipts),
         "total_attempts": snapshot.total_attempts,
         "total_marginal_delta": math.fsum(e.marginal_delta for e in snapshot.frontier_history),
-        "verified_oracle_passes": sum(1 for r in counted.values() if r.security_acceptance),
+        "verified_oracle_passes": sum(1 for r in counted.values() if _is_verified_oracle(r)),
         "zero_credit_passes": snapshot.passed_attempts - len(snapshot.frontier_history),
     }
 
@@ -412,7 +422,7 @@ def _problem_payload(
     require_security_acceptance: bool,
 ) -> dict[str, Any]:
     attempts_by_id = {a.attempt_id: a for a in attempts}
-    verified_receipts = [r for r in receipts if r.security_acceptance is True]
+    verified_receipts = [r for r in receipts if _is_verified_oracle(r)]
     snap_all = verify_frontier_determinism(problem, attempts, receipts, permutations=8, seed=0)
     snap_verified = verify_frontier_determinism(
         problem, attempts, verified_receipts, permutations=8, seed=0
@@ -449,6 +459,7 @@ def _problem_payload(
                 "parent_attempt_id": attempt.parent_attempt_id,
                 "receipt_id": receipt.receipt_id,
                 "sandbox_kind": receipt.sandbox_kind.value,
+                "is_verified_oracle": _is_verified_oracle(receipt),
                 "security_acceptance": receipt.security_acceptance,
                 "verdict": receipt.verdict.value,
                 "verified_at": _iso(receipt.verified_at),

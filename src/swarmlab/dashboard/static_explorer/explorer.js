@@ -78,7 +78,7 @@
   function rowsForTier() {
     var p = problem();
     if (state.tier === "verified_oracle") {
-      return p.rows.filter(function (r) { return r.security_acceptance === true; });
+      return p.rows.filter(function (r) { return r.is_verified_oracle === true; });
     }
     return p.rows;
   }
@@ -299,7 +299,7 @@
 
     var nodes = [];
     points.forEach(function (pt, idx) {
-      var e4 = pt.evidence_level >= 4 && pt.security_acceptance;
+      var e4 = pt.is_verified_oracle === true;
       var base = "pt " + (e4 ? "pt-e4" : "pt-lim") + (pt.frontier_advance ? " adv" : "");
       var px = x(times[idx]), py = y(pt.metric_value);
       var node = e4

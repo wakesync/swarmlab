@@ -303,6 +303,43 @@ def test_trust_tier_separation(ledger: Path) -> None:
     assert scoped["verification"]["problems_checked"] == ["score-max"]
 
 
+def test_accepted_limited_never_counts_as_verified_oracle(tmp_path: Path) -> None:
+    store = LedgerStore(tmp_path)
+    problem = _problem("mixed", MetricDirection.MINIMIZE, 100.0)
+    attempt = _attempt(problem.problem_id, "alice", GPT, 1, "fast path")
+    store.save_problem(problem)
+    store.save_attempt(attempt)
+    draft = _receipt(attempt, Verdict.PASS, 1, metric=50.0, sandbox=FC, accepted=True)
+    limited = draft.model_copy(update={"evidence_level": EvidenceLevel.LIMITED})
+    store.save_receipt(limited.model_copy(update={"receipt_id": compute_receipt_id(limited)}))
+    store.save_receipt(_receipt(attempt, Verdict.FAIL, 2, sandbox=FC, accepted=True, failure="bad"))
+
+    payload = build_frontier_payload(tmp_path, require_security_acceptance=True)
+    view = _problem_payload(payload, problem.problem_id)
+    every = view["tiers"]["all"]
+    verified = view["tiers"]["verified_oracle"]
+    assert every["verified_oracle_passes"] == verified["verified_oracle_passes"] == 0
+    assert every["passed_attempts"] == 1 and every["best_metric"] == 50.0
+    assert every["points"][0]["is_verified_oracle"] is False
+    assert verified["receipts_considered"] == verified["passed_attempts"] == 0
+    assert verified["points"] == verified["frontier_history"] == []
+    assert verified["best_metric"] == 100.0
+    assert view["rows"][0]["marginal_delta"] == 50.0
+    for row in view["rows"]:
+        assert row["security_acceptance"] is True and row["is_verified_oracle"] is False
+        assert row["marginal_delta_verified"] == 0.0
+
+    # A later E4 replay of the same attempt starts from the original baseline.
+    oracle = _receipt(attempt, Verdict.PASS, 3, metric=80.0, sandbox=FC, accepted=True)
+    store.save_receipt(oracle)
+    view = _problem_payload(build_frontier_payload(tmp_path), problem.problem_id)
+    verified = view["tiers"]["verified_oracle"]
+    assert verified["receipts_considered"] == verified["verified_oracle_passes"] == 1
+    assert verified["points"][0]["receipt_id"] == oracle.receipt_id
+    assert view["rows"][2]["is_verified_oracle"] is True
+    assert [r["marginal_delta_verified"] for r in view["rows"]] == [0.0, 0.0, 20.0]
+
+
 def test_anti_sybil_credit(ledger: Path) -> None:
     payload = build_frontier_payload(ledger)
     mini = _problem_payload(payload, "latency-min")
@@ -990,6 +1027,7 @@ def test_explorer_derives_verdict_stats_from_active_tier() -> None:
         nxt = js.find("\n  function ", start + 1)
         return js[start : nxt if nxt != -1 else len(js)]
 
+    assert "r.is_verified_oracle === true" in body("rowsForTier")
     stats = body("tierStats")
     assert "rowsForTier()" in stats and "negative_verdicts" in stats
     for name in ("renderKpis", "renderVerdicts"):

@@ -8,21 +8,22 @@ Target repository: <https://github.com/wakesync/flashprove>.
 
 Goal: reduce the median single-thread wall time of stored-proof verification in the CPU verifier (`verify_wall_s`, direction `minimize`) without changing what the verifier accepts.
 
-The frozen verifier command is `python3 -B scripts/verify_cpu_hotpath.py`. It must:
+FlashProve ships [`scripts/verify_cpu_hotpath.py`](https://github.com/wakesync/flashprove/blob/55c9c0dd892d41b34d6a92bac29ca11c002a817b/scripts/verify_cpu_hotpath.py). The pack runs `python3 -B scripts/verify_cpu_hotpath.py` through a [locked stdout check](../../src/swarmlab/adapters/_flashprove_verifier.py) embedded in the verifier command. The Witness timeout is 900 seconds, matching the upstream default job budget. The guest needs no SwarmLab installation.
 
-1. Verify every stored proof and require the expected verdict.
-2. Require byte-identical verifier output on the differential cases.
-3. Require all 10 altered proofs to be rejected.
-4. Print exactly one JSON line, for example `{"verify_wall_s": 2.145, "altered_rejected": 10, "differential_identical": 9}`.
+The upstream script builds `cp_verify` with the pinned `verifier/build.sh`, verifies 4 stored proofs, compares timing-free normalized output against 9 frozen differential references, and requires all 10 altered proofs to be rejected. It times `-j 1` verification of `examples/accepted-proof` by default, with one warmup and five timed runs. Upstream also supports held-out proofs with trusted references.
 
-Any failed check exits nonzero, which the Witness records as `fail`.
+Success requires exit zero and one flat numeric JSON line. The pack validates the full schema at `55c9c0dd` before forwarding anything to the Witness:
 
-Status: `scripts/verify_cpu_hotpath.py` is the contract for the wrapper, not a file that exists in FlashProve today. Until a FlashProve commit ships it, a Witness replay of this problem against the real repository ends in `fail` or `error`, never a score. The replay path is exercised offline in `tests/test_flashprove_adapter.py` against a small synthetic repository with the same layout.
+- `verify_wall_s` is the finite, strictly positive median in seconds, between `verify_wall_min_s` and `verify_wall_max_s`. `verify_cpu_s` and `build_wall_s` are diagnostic times.
+- Integer counts must be `stored_proofs_verified=4`, `differential_identical=9`, and `altered_rejected=10`. There is no `altered_total` field.
+- `bench_reps` must be an integer from 1 to 100. The pack requires `pinned=1` even though upstream offers an unpinned opt-out. `heldout_used` is 1 for a positive `heldout_pool_size` and 0 otherwise.
+
+Malformed, duplicate, missing, extra, or non-finite fields and failed checks produce no score. Upstream failures exit nonzero with a diagnostic on stderr and empty stdout. CPU affinity does not establish isolation or E4 evidence. The outer Witness must enforce isolation, resource limits, and teardown. [Offline tests](../../tests/test_flashprove_adapter.py) exercise the contract against a synthetic repository, not a hardware baseline.
 
 ## Boundaries
 
 - Editable (`allowed_paths`): `verifier/**`, `prover/**`.
-- Frozen (`frozen_paths`): `tests/**`, `research/**`, `scripts/**`, `run_suite.py`, `run_suite_test.py`, `examples/**`, `scales/**`, `problems/**`, plus the nested fixture trees `verifier/tests/**`, `prover/tests/**`, and `prover/examples/**`. The nested entries exist because the broad `verifier/**` and `prover/**` globs would otherwise reach known answers and stored configurations.
+- Frozen (`frozen_paths`): `tests/**`, `research/**`, `scripts/**`, `run_suite.py`, `run_suite_test.py`, `examples/**`, `scales/**`, `problems/**`, the pinned build recipe `verifier/build.sh`, plus the nested fixture trees `verifier/tests/**`, `prover/tests/**`, and `prover/examples/**`. The nested entries exist because the broad `verifier/**` and `prover/**` globs would otherwise reach known answers and stored configurations.
 
 The patch guard rejects any patch that touches a frozen path or the verifier command target as `rejected_hostile`, before anything runs.
 
@@ -34,13 +35,13 @@ The default `baseline_metric` is `2.145` s: the `verify_wall_candidate_j1` media
 
 `lock.json` pins a canonical SHA-256 over `problem_id`, `repo_url`, `direction`, `allowed_paths`, `frozen_paths`, `baseline_metric`, and the full `verifier` spec. Title, description, tags, and `base_sha` are not pinned, so prose edits and base bumps keep the lock. Any change to the verifier or the boundaries breaks it.
 
-Check the lock:
+Check all pack locks with `uv run --locked python3 -B scripts/spec_lock.py`. To verify just this pack:
 
 ```python
 from pathlib import Path
 from swarmlab.adapters.flashprove import build_flashprove_cpu_verifier_problem, verify_problem_lock
 
-problem = build_flashprove_cpu_verifier_problem(base_sha="<40-char FlashProve commit>")
+problem = build_flashprove_cpu_verifier_problem(base_sha="55c9c0dd892d41b34d6a92bac29ca11c002a817b")
 verify_problem_lock(problem, Path("problems/flashprove/lock.json"))
 ```
 
