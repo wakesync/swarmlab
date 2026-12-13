@@ -268,6 +268,7 @@ class FakeWorker:
                     str(body["verify_cmd"]).encode("utf-8")
                 ).hexdigest(),
                 "runner_receipt": receipt,
+                "security_acceptance": True,
             }
             envelope.update(self.envelope_override)
             if self.on_verify is not None:
@@ -1338,6 +1339,26 @@ def test_hostile_replay_envelope_is_checked_too(
     assert outcome.receipt is not None and outcome.receipt.verdict is Verdict.ERROR
     assert "hostile mutant #0" in (outcome.receipt.failure_reason or "")
     assert outcome.receipt.security_acceptance is False
+
+
+@pytest.mark.parametrize("value", [None, 1, "true", False])
+@pytest.mark.parametrize("hostile", [False, True])
+def test_remote_acceptance_requires_explicit_true(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], value: object, hostile: bool
+) -> None:
+    def change(body: dict[str, Any], envelope: dict[str, Any]) -> None:
+        if (body["verify_cmd"] == "false") == hostile:
+            if value is None:
+                del envelope["security_acceptance"]
+            else:
+                envelope["security_acceptance"] = value
+
+    workers[1].on_verify = change
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",),)))
+    receipt = _live(problem, tmp_path, workers[0], workers[1], gate=gate).run().receipt
+    assert receipt is not None and receipt.verdict is Verdict.PASS
+    assert receipt.security_acceptance is False
+    assert receipt.evidence_level is EvidenceLevel.LIMITED
 
 
 def test_verified_receipt_persists_daemon_environment_digest(

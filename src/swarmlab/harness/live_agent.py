@@ -445,6 +445,7 @@ class RemoteVerifyResult:
     patch_sha256: str
     verify_cmd_sha256: str
     runner: RunnerReceipt
+    security_acceptance: bool = False
 
     @property
     def run_id(self) -> str:
@@ -566,7 +567,7 @@ def parse_verify_envelope(obj: Mapping[str, object]) -> RemoteVerifyResult:
         "verify_cmd_sha256",
         "runner_receipt",
     }
-    if set(obj) != expected:
+    if set(obj) - {"security_acceptance"} != expected:
         raise ValueError("verify envelope fields do not match the daemon contract")
     raw = _as_dict(obj.get("runner_receipt"), "runner_receipt")
     runner = RunnerReceipt(
@@ -592,6 +593,7 @@ def parse_verify_envelope(obj: Mapping[str, object]) -> RemoteVerifyResult:
         patch_sha256=_get_str(obj, "patch_sha256"),
         verify_cmd_sha256=_get_str(obj, "verify_cmd_sha256"),
         runner=runner,
+        security_acceptance=obj.get("security_acceptance") is True,
     )
 
 
@@ -1864,7 +1866,11 @@ def verify_with_remote_witness(
     hostile = gate.hostile_commands
     forbidden = None if allow_same_node_witness else session_daemon_id
 
+    backend_accepted = True
+
     def attest(result: RemoteVerifyResult, command: str, expected: str | None) -> str | None:
+        nonlocal backend_accepted
+        backend_accepted = backend_accepted and result.security_acceptance is True
         reason = check_verify_envelope(
             result,
             expected_base_sha=problem.base_sha,
@@ -1976,7 +1982,9 @@ def verify_with_remote_witness(
         and session_daemon_id is not None
         and primary.daemon_id == session_daemon_id
     )
-    security_acceptance = attested and not same_daemon and not allow_same_node_witness
+    security_acceptance = (
+        attested and backend_accepted and not same_daemon and not allow_same_node_witness
+    )
     evidence = max_evidence_level(verdict, SandboxKind.OPENSWARM_FIRECRACKER, security_acceptance)
     if evidence is EvidenceLevel.VERIFIED_ORACLE and not hostile:
         evidence = EvidenceLevel.LIMITED

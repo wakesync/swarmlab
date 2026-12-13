@@ -1056,6 +1056,7 @@ class ClusterWorkerDaemon:
                     "patch_sha256": hashlib.sha256(req.patch.encode("utf-8")).hexdigest(),
                     "verify_cmd_sha256": hashlib.sha256(req.verify_cmd.encode("utf-8")).hexdigest(),
                     "runner_receipt": receipt.model_dump(),
+                    "security_acceptance": backend.security_acceptance,
                 }
         finally:
             if req_mem or req_disk:
