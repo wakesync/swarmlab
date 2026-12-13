@@ -1,0 +1,34 @@
+{
+  "t1": {
+    "ticket_id": "586ef3ea950873af47e46cc390b5ed6947d689a583d0301635604c67bc71d71f",
+    "sig_hex": "4fdb853ea26469d2483b3e2e2b4a9bb9fb08d1423d677948bd17435d4e651965144c3e37b9e0e13628484c7db9e660d5deb7db32b45ef03cecbd8c2fd61edb03",
+    "sig_b64url": "T9uFPqJkadJIOz4uK0qbufsI0UI9Z3lIvRdDXU5lGWUUTD43ueDhNihITH255mDV3rfbMrRe8DzsvYwv1h7bAw"
+  },
+  "t2": {
+    "ticket_id": "00c6f1ef274deb18d9c6d81f2a0e2054f9a939d29abd25c5f15743f90e3b50de",
+    "sig_hex": "2ea21f9a9a95f05fe736a32dc5fe6b16359da52f17888658078e0640108eccf52394460fc9d6948e369c03824b4874d945d0fd6135d0786c0f97b7d2c80f870a"
+  },
+  "u1": {
+    "receipt_id": "8b21476fab45939a5bb7018ab0f47ff10d77d841a2a7c251ead3af87112ea397",
+    "sig_hex": "ef392d4c760441543b6256dd5f256f253a7105a73900ac00402d4b078c4991615cb357582b93e628c721c7c0d9a146b1ee912e2f79302d3fb206d0b0a1263307"
+  },
+  "r1": {
+    "request_digest": "3845b4e99c017abf506bbc1fea7923d573a5b13df074af27dbf4ed09853878db",
+    "launch_digest": "fc31fbedaaed32c80ddce3e1a324cbbd0e8c9cc4d2b05690b6d9595c7268e383"
+  },
+  "e1": {
+    "evidence_id": "942ea78ed5cbd30b32b166e873d09c7f3c4d51c0d922383a7d2d4ca9e343be40",
+    "sig_hex": "d4250f684682aa68060b0987aafa3b15f1559ecc3cac00fa037f150c6aa7515463897b57cf7d51073ee0f031c5dee663178adae5cf2290e160d8a2e88d83150f",
+    "sig_b64url": "1CUPaEaCqmgGCwmHqvo7FfFVnsw8rAD6A38VDGqnUVRjiXtXz31RBz7g8DHF3uZjF4ra5c8ikOFg2KLojYMVDw"
+  },
+  "n1": {
+    "evidence_id": "5ea2de8e84ef92ee5982732a5c70789b4c1e47fd36668f87d4ab55ccb79ed3b7",
+    "sig_hex": "856977b4115cfeeb8df59654adf25d5d9147e9aeda543ba4b04d90a1993da3e344257659cf7d8f7e25b100b4bc8e2e22a9791ab1a1f933517b01bb317d43d706",
+    "sig_b64url": "hWl3tBFc_uuN9ZZUrfJdXZFH6a7aVDuksE2QoZk9o-NEJXZZz32PfiWxALS8ji4iqXkasaH5M1F7AbsxfUPXBg"
+  },
+  "d1": {
+    "ack_id": "94057db890fe4764ea56aedc8ac3fc24c1edb6a4351333231fa854797f2b9320",
+    "sig_hex": "dfd0995a4a0bbe38b60e5d97d5be961844e1555fe66b9e839076337017060d5df000f9a44ba8ad0f47a2936c2e89aec6b244e8afa2453354e14c932cfb327a07",
+    "sig_b64url": "39CZWkoLvji2Dl2X1b6WGEThVV_ma56DkHYzcBcGDV3wAPmkS6itD0eik2wuia7GskTor6JFM1ThTJMs-zJ6Bw"
+  }
+}
