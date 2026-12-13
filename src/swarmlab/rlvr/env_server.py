@@ -26,15 +26,14 @@ Capacity and exposure invariants:
   atomically under the server lock before any remote VM is allocated, and it
   is released only after the remote delete completes (or creation fails).
 - The Witness runs on a worker daemon whose ``daemon_id`` differs from the
-  session daemon. When none is healthy, ``/env/score`` returns ``503``
-  instead of verifying on the session daemon. ``allow_same_node_witness`` is a
+  session daemon. Both slots are reserved at reset, which returns ``503``
+  when a pair is unavailable. ``allow_same_node_witness`` is a
   single-node debugging override capped at ``LIMITED`` without acceptance.
 - A non-loopback bind without an auth token is refused at construction, and
   concurrent HTTP connections are bounded (excess connections get ``503``).
 
-Rewards come exclusively from Witness receipts through
-:func:`swarmlab.harness.trajectories.compute_reward_scalar` (bounded
-``[-1.0, 2.0]``), never from the policy's own claims.
+The learning reward uses the fixed task baseline, not ledger order. Witness
+errors are masked (null reward, trainable false). Frontier credit is metadata.
 
 :class:`RLVREnvClient` is the stdlib Python client, and
 :func:`verifiers_rollout_adapter` is the drop-in rollout hook (see its
@@ -45,7 +44,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import math
 import re
 import threading
 import time
@@ -71,12 +69,14 @@ from swarmlab.harness.live_agent import (
     AgentLimits,
     DiffResult,
     MicroVMToolbox,
+    SessionInfo,
     VMShape,
     WorkerError,
     build_live_attempt,
     build_live_system_prompt,
     build_live_task_prompt,
     find_sensitive_content,
+    learning_reward,
     openai_tool_schemas,
     parse_json_action,
     record_live_attempt,
@@ -158,6 +158,8 @@ class EnvSession:
     steps: list[ToolStep] = field(default_factory=list[ToolStep])
     transcript: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
     scored: dict[str, object] | None = None
+    witness: NodeState | None = None
+    closing: bool = False
     closed: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
     daemon_id: str = ""
@@ -210,6 +212,7 @@ class RLVREnvServer:
         self._envs: dict[str, EnvSession] = {}
         self._lock = threading.Lock()
         self._ledger_lock = threading.Lock()
+        self._stopping = False
         self._stop = threading.Event()
         self._httpd = BoundedThreadingHTTPServer(
             (host, port), self._handler(), max_connections=max_connections
@@ -234,6 +237,8 @@ class RLVREnvServer:
         self._reaper.start()
 
     def stop(self) -> None:
+        with self._lock:
+            self._stopping = True
         self._stop.set()
         self._httpd.shutdown()
         self._httpd.server_close()
@@ -263,7 +268,9 @@ class RLVREnvServer:
         """Close idle environments, rechecking freshness under the lock before each close."""
         now = time.monotonic()
         with self._lock:
-            candidates = [e for e, s in self._envs.items() if now - s.touched > self._ttl]
+            candidates = [
+                e for e, s in self._envs.items() if s.closing or now - s.touched > self._ttl
+            ]
         reaped: list[str] = []
         for env_id in candidates:
             try:
@@ -280,6 +287,8 @@ class RLVREnvServer:
             raise RLVREnvError("invalid env_id", 400)
         with self._lock:
             env = self._envs.get(env_id)
+            if env is not None and env.closing:
+                raise RLVREnvError("environment closing", 410)
         if env is None:
             raise RLVREnvError("unknown env_id", 404)
         return env
@@ -291,6 +300,8 @@ class RLVREnvServer:
 
     def _reserve_slot(self) -> None:
         with self._lock:
+            if self._stopping:
+                raise RLVREnvError("server stopping", 503)
             if len(self._envs) + self._pending >= self._max_envs:
                 raise RLVREnvError("environment capacity exhausted", 429)
             self._pending += 1
@@ -305,29 +316,60 @@ class RLVREnvServer:
             raise RLVREnvError("unknown task_id", 404)
         self._reserve_slot()
         registered = False
+        pair: tuple[NodeState, NodeState | None] | None = None
+        session: SessionInfo | None = None
         try:
-            return self._reset_reserved(task_id, task, mark=lambda: None)
-        except _Registered as done:
-            registered = True
-            return done.payload
+            pair = self._pool.acquire_pair(
+                timeout_s=self._witness_timeout_s,
+                allow_same_node_witness=self._allow_same_node_witness,
+            )
+            if pair is None:
+                raise RLVREnvError("no worker and witness capacity", 503)
+            node, witness = pair
+            try:
+                session = node.client.create_session(
+                    task.source, task.problem.base_sha, self._shape
+                )
+            except WorkerError as exc:
+                raise RLVREnvError(f"session allocation failed: {exc}", 502) from None
+            env, payload = self._build_env(task_id, task, node, session)
+            env.witness = witness
+            with self._lock:
+                # Daemonic HTTP handlers can outlive server_close().
+                if self._stopping:
+                    raise RLVREnvError("server stopping", 503)
+                self._envs[env.env_id] = env
+                self._pending -= 1
+                registered = True
+            return payload
         finally:
             if not registered:
-                self._release_slot()
+                try:
+                    if pair is not None:
+                        self._release_session(
+                            pair[0], session.session_id if session else None, pair[1]
+                        )
+                finally:
+                    self._release_slot()
 
-    def _reset_reserved(
-        self, task_id: str, task: FleetTask, *, mark: Callable[[], None]
-    ) -> dict[str, object]:
-        node = self._pool.acquire(timeout_s=30.0)
-        if node is None:
-            raise RLVREnvError("no healthy worker capacity", 503)
+    def _release_session(
+        self, node: NodeState, session_id: str | None, witness: NodeState | None
+    ) -> bool:
+        ok = False
         try:
-            session = node.client.create_session(task.source, task.problem.base_sha, self._shape)
-        except WorkerError as exc:
-            self._pool.release(node, failed=True)
-            raise RLVREnvError(f"session allocation failed: {exc}", 502) from None
-        except BaseException:
-            self._pool.release(node, failed=True)
-            raise
+            if session_id is not None:
+                ok = node.client.delete_session(session_id)
+        except WorkerError:
+            return False
+        finally:
+            self._pool.release(node, failed=not ok)
+            if witness is not None:
+                self._pool.release(witness)
+        return ok
+
+    def _build_env(
+        self, task_id: str, task: FleetTask, node: NodeState, session: SessionInfo
+    ) -> tuple[EnvSession, dict[str, object]]:
         env_id = uuid.uuid4().hex
         system_prompt = build_live_system_prompt(task.problem, tool_mode=self._tool_mode)
         task_prompt = build_live_task_prompt(task.problem)
@@ -370,19 +412,21 @@ class RLVREnvServer:
             "tool_names": list(TOOL_NAMES),
             "max_turns": env.max_turns,
         }
-        with self._lock:
-            # The pending slot becomes the live slot atomically.
-            self._pending = max(0, self._pending - 1)
-            self._envs[env_id] = env
-        mark()
-        raise _Registered(payload)
+        return env, payload
+
+    def _finish_operation(self, env: EnvSession) -> None:
+        env.lock.release()
+        # If shutdown timed out on this operation, finish its cleanup now.
+        if self._stop.is_set():
+            with contextlib.suppress(RLVREnvError):
+                self.close(env.env_id)
 
     def step(self, env_id: str, action: object) -> dict[str, object]:
         env = self._get(env_id)
         if not env.lock.acquire(timeout=1.0):
             raise RLVREnvError("environment busy", 409)
         try:
-            if env.closed:
+            if env.closed or env.closing:
                 raise RLVREnvError("environment closed", 410)
             env.touched = time.monotonic()
             if env.done:
@@ -392,11 +436,10 @@ class RLVREnvServer:
                     "done": True,
                     "info": {"turn": env.turns, "error": "episode_done"},
                 }
-            env.turns += 1
             parsed = parse_env_action(action)
             if parsed is None:
                 observation = "error: no valid tool call; use one of " + ", ".join(TOOL_NAMES)
-                info: dict[str, object] = {"turn": env.turns, "error": "invalid_action"}
+                info: dict[str, object] = {"error": "invalid_action"}
                 ok, exit_code, duration = False, None, 0
                 name, args = "invalid_action", {}
             else:
@@ -407,11 +450,13 @@ class RLVREnvServer:
                     raise RLVREnvError(f"worker error: {exc}", 502) from None
                 observation, ok = result.observation, result.ok
                 exit_code, duration = result.exit_code, result.duration_ms
-                info = {"turn": env.turns, "tool": name, "ok": ok, "exit_code": exit_code}
+                info = {"tool": name, "ok": ok, "exit_code": exit_code}
                 if result.finished:
                     env.done = True
                     env.finish_summary = result.summary
                     info["finished"] = True
+            env.turns += 1
+            info["turn"] = env.turns
             env.steps.append(
                 ToolStep(
                     step_index=len(env.steps),
@@ -430,80 +475,68 @@ class RLVREnvServer:
                 info["truncated"] = True
             return {"observation": observation, "reward": 0.0, "done": env.done, "info": info}
         finally:
-            env.lock.release()
+            self._finish_operation(env)
 
     def score(self, env_id: str) -> dict[str, object]:
         env = self._get(env_id)
         if not env.lock.acquire(timeout=5.0):
             raise RLVREnvError("environment busy", 409)
         try:
+            if env.closed or env.closing:
+                raise RLVREnvError("environment closed", 410)
             if env.scored is not None:
                 return env.scored
-            if env.closed:
-                raise RLVREnvError("environment closed", 410)
             env.touched = time.monotonic()
             try:
                 diff = env.node.client.diff(env.session_id)
-            except WorkerError as exc:
-                raise RLVREnvError(f"worker error: {exc}", 502) from None
-            env.session_base_sha = diff.base_sha
-            scored = self._score_diff(env, diff)
+            except WorkerError:
+                scored = self._unverified_score(
+                    env, "worker_error", None, "session diff unavailable"
+                )
+            else:
+                env.session_base_sha = diff.base_sha
+                scored = self._score_diff(env, diff)
             env.done = True
+            scored["learning_reward"] = scored["reward"]
+            scored["trainable"] = scored["reward"] is not None
             env.scored = scored
+            if env.witness is not None:
+                self._pool.release(env.witness)
+                env.witness = None
             return scored
         finally:
-            env.lock.release()
+            self._finish_operation(env)
+
+    @staticmethod
+    def _unverified_score(
+        env: EnvSession, status: str, reward: float | None, reason: str
+    ) -> dict[str, object]:
+        return {
+            "env_id": env.env_id,
+            "reward": reward,
+            "verdict": None,
+            "status": status,
+            "metric_value": None,
+            "failure_reason": reason,
+            "anti_vacuity": {"checked": False, "state": "not_run", "ok": None, "reason": reason},
+        }
 
     def _score_diff(self, env: EnvSession, diff: DiffResult) -> dict[str, object]:
-        if not diff.diff.strip():
-            return {
-                "env_id": env.env_id,
-                "reward": 0.0,
-                "verdict": None,
-                "status": "no_patch",
-                "metric_value": None,
-                "anti_vacuity": {
-                    "checked": False,
-                    "state": "not_run",
-                    "ok": None,
-                    "reason": "empty diff",
-                },
-            }
-        leak = find_sensitive_content(diff.diff)
-        if leak is not None:
-            return {
-                "env_id": env.env_id,
-                "reward": -1.0,
-                "verdict": None,
-                "status": "sensitive_patch",
-                "metric_value": None,
-                "failure_reason": f"patch contains sensitive content ({leak}); not persisted",
-                "anti_vacuity": {
-                    "checked": False,
-                    "state": "not_run",
-                    "ok": None,
-                    "reason": "sensitive patch rejected before verification",
-                },
-            }
-        witness: NodeState | None = None
-        if self._allow_same_node_witness:
-            witness = self._pool.acquire_witness(env.node, timeout_s=0.0)
-        else:
-            witness = self._pool.acquire_witness(env.node, timeout_s=self._witness_timeout_s)
-            if witness is None:
-                raise RLVREnvError("no independent witness daemon available", 503)
-        try:
-            return self._score_with_witness(env, diff, witness)
-        finally:
-            if witness is not None:
-                self._pool.release(witness)
-
-    def _score_with_witness(
-        self, env: EnvSession, diff: DiffResult, witness: NodeState | None
-    ) -> dict[str, object]:
         problem = env.task.problem
         if diff.base_sha != problem.base_sha:
-            raise RLVREnvError("session diff base does not match the pinned base", 502)
+            return self._unverified_score(
+                env, "worker_error", None, "session diff base does not match the pinned base"
+            )
+        if not diff.diff.strip():
+            return self._unverified_score(env, "no_patch", 0.0, "empty diff")
+        leak = find_sensitive_content(diff.diff)
+        if leak is not None:
+            return self._unverified_score(
+                env,
+                "sensitive_patch",
+                -1.0,
+                f"patch contains sensitive content ({leak}); not persisted",
+            )
         attempt = build_live_attempt(
             problem,
             contributor_id=f"rlvr-{env.model.model_name}",
@@ -522,7 +555,7 @@ class RLVREnvServer:
             problem,
             attempt,
             gate=env.task.gate,
-            witness=(witness or env.node).client,
+            witness=(env.witness or env.node).client,
             source=env.task.source,
             session_daemon_id=env.daemon_id,
             session_base_sha=diff.base_sha,
@@ -558,10 +591,12 @@ class RLVREnvServer:
                 },
                 evidence_floor=self._evidence_floor,
             )
-        reward = recorded.trajectory.reward_scalar
+        reward = learning_reward(problem, receipt, self._evidence_floor)
         gate_rejected = not trace.gate.ok
         vacuous = receipt.verdict is Verdict.REJECTED_VACUOUS
-        if gate_rejected:
+        if receipt.verdict is Verdict.ERROR:
+            state = "not_run"
+        elif gate_rejected:
             state = "rejected_static"
         elif trace.verifier_ran:
             state = "rejected_vacuous" if vacuous else "ok"
@@ -570,7 +605,8 @@ class RLVREnvServer:
             state = "not_run"
         return {
             "env_id": env.env_id,
-            "reward": reward if math.isfinite(reward) else 0.0,
+            "reward": reward,
+            "frontier_credit": recorded.trajectory.reward_scalar,
             "verdict": receipt.verdict.value,
             "status": "scored",
             "metric_value": receipt.metric_value,
@@ -620,27 +656,31 @@ class RLVREnvServer:
                 if only_if_stale:
                     return False
                 raise RLVREnvError("unknown env_id", 404)
+            if not only_if_stale:
+                env.closing = True
+        if not env.lock.acquire(timeout=0.0 if only_if_stale else 1.0):
             if only_if_stale:
-                fresh = time.monotonic() - env.touched <= self._ttl
-                if fresh or not env.lock.acquire(blocking=False):
-                    return False
-            else:
-                env.lock.acquire()
-            del self._envs[env_id]
-            self._pending += 1
-        ok = True
+                return False
+            raise RLVREnvError("environment busy; retry close", 409)
         try:
-            env.closed = True
+            with self._lock:
+                if self._envs.get(env_id) is not env:
+                    return False
+                if (
+                    only_if_stale
+                    and not env.closing
+                    and time.monotonic() - env.touched <= self._ttl
+                ):
+                    return False
+                env.closed = True
+                del self._envs[env_id]
+                self._pending += 1
             try:
-                env.node.client.delete_session(env.session_id)
-            except WorkerError:
-                ok = False
+                return self._release_session(env.node, env.session_id, env.witness)
             finally:
-                self._pool.release(env.node, failed=not ok)
+                self._release_slot()
         finally:
             env.lock.release()
-            self._release_slot()
-        return ok
 
     def health(self) -> dict[str, object]:
         with self._lock:
@@ -749,14 +789,6 @@ class RLVREnvServer:
         return Handler
 
 
-class _Registered(Exception):
-    """Internal: the reserved slot was converted into a live environment."""
-
-    def __init__(self, payload: dict[str, object]) -> None:
-        super().__init__("registered")
-        self.payload = payload
-
-
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args: object, **kwargs: object) -> None:
         return None
@@ -855,7 +887,8 @@ def verifiers_rollout_adapter(
     ``policy(messages)`` returns either assistant text (JSON action protocol)
     or an assistant message dict (``{"role": "assistant", "content": ...,
     "tool_calls": [...]}``). The return value has ``prompt``, ``completion``
-    (OpenAI chat messages), ``reward`` (Witness-verified scalar), and ``info``
+    (OpenAI chat messages), ``reward`` (null on infrastructure failures),
+    ``trainable`` (drop the sample when false), and ``info``
     (the full ``/env/score`` payload including the anti-vacuity audit).
 
     Exact integration hook (no ML dependency inside SwarmLab)::
@@ -871,17 +904,19 @@ def verifiers_rollout_adapter(
             out = await asyncio.to_thread(verifiers_rollout_adapter, env, task, policy)
             return out["completion"], {"reward": out["reward"], **out["info"]}
 
-        # verl: AgentLoopBase.run -> same call, write out["reward"] into reward_tensor
+        # verl: only write out["reward"] into reward_tensor when out["trainable"]
     """
-    reset = client.reset(task_id)
-    env_id = cast(str, reset["env_id"])
-    limit = max_turns or cast(int, reset.get("max_turns", 24))
-    prompt: list[dict[str, object]] = [
-        {"role": "system", "content": cast(str, reset["system_prompt"])},
-        {"role": "user", "content": cast(str, reset["observation"])},
-    ]
+    env_id: str | None = None
+    prompt: list[dict[str, object]] = []
     completion: list[dict[str, object]] = []
     try:
+        reset = client.reset(task_id)
+        env_id = cast(str, reset["env_id"])
+        limit = max_turns or cast(int, reset.get("max_turns", 24))
+        prompt = [
+            {"role": "system", "content": cast(str, reset["system_prompt"])},
+            {"role": "user", "content": cast(str, reset["observation"])},
+        ]
         for _ in range(limit):
             reply = policy([*prompt, *completion])
             message: dict[str, object]
@@ -919,14 +954,25 @@ def verifiers_rollout_adapter(
             if done:
                 break
         scored = client.score(env_id)
+    except RLVREnvError as exc:
+        if exc.status < 500:
+            raise
+        scored = {
+            "error": _scrub(str(exc)),
+            "status": exc.status,
+            "trainable": False,
+            "reward": None,
+        }
     finally:
-        with contextlib.suppress(RLVREnvError):
-            client.close(env_id)
-    reward = scored.get("reward", 0.0)
+        if env_id is not None:
+            with contextlib.suppress(RLVREnvError):
+                client.close(env_id)
+    reward = scored.get("reward")
     return {
         "task_id": task_id,
         "prompt": prompt,
         "completion": completion,
-        "reward": float(reward) if isinstance(reward, (int, float)) else 0.0,
+        "reward": reward,
+        "trainable": scored.get("trainable", reward is not None),
         "info": scored,
     }

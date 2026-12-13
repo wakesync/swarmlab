@@ -1923,6 +1923,7 @@ def test_rlvr_reaper_rechecks_freshness_and_not_run_on_transport_failure(
         audit = cast(dict[str, Any], scored["anti_vacuity"])
         assert audit["state"] == "not_run" and audit["checked"] is False and audit["ok"] is None
         assert scored["security_acceptance"] is False
+        assert scored["reward"] is None and scored["trainable"] is False
 
 
 def test_services_refuse_unauthenticated_public_binds_and_bound_connections(
@@ -2064,6 +2065,8 @@ def test_dafnybench_refuses_ground_truth_as_task(tmp_path: Path) -> None:
     with pytest.raises(RealCorpusError, match="no Dafny program"):
         load_dafnybench_jsonl(empty_row)
 
+
+def test_dafnybench_refuses_truth_only_directories(tmp_path: Path) -> None:
     for layout in (("ground_truth",), ("dataset", "ground_truth")):
         root = tmp_path / ("dir-" + "-".join(layout))
         truth_dir = root.joinpath(*layout)
@@ -2072,7 +2075,8 @@ def test_dafnybench_refuses_ground_truth_as_task(tmp_path: Path) -> None:
         with pytest.raises(RealCorpusError, match="no hints_removed"):
             load_dafnybench_jsonl(root)
 
-    # Normal rows and directories are unchanged: the task is the hints-removed program.
+
+def test_dafnybench_materializes_only_hints_removed(tmp_path: Path) -> None:
     hints = DAFNY_TRUTH.replace("  if x < 0 { y := -x; } else { y := x; }\n", "  y := x;\n")
     assert hints != DAFNY_TRUTH
     normal = tmp_path / "normal.jsonl"
@@ -2099,3 +2103,232 @@ def test_dafnybench_refuses_ground_truth_as_task(tmp_path: Path) -> None:
     assert dir_entry.hints_removed == hints and dir_entry.ground_truth == DAFNY_TRUTH
     pinned = materialize_dafnybench_repo(dir_entry, tmp_path / "ok-materialized")
     assert (tmp_path / "ok-materialized" / pinned.file_path).read_text() == hints
+
+
+def test_rlvr_reserves_independent_witness_at_reset(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    for worker in workers:
+        worker.max_sessions = 1
+    pool = NodePool([w.url for w in workers])
+    task = FleetTask(problem, RepoSource.from_problem(problem))
+    with RLVREnvServer({"toy": task}, pool, tmp_path / "l", port=0, witness_timeout_s=0) as server:
+        client = RLVREnvClient(server.url)
+        first = cast(str, client.reset("toy")["env_id"])
+        with pytest.raises(RLVREnvError) as busy:
+            client.reset("toy")
+        assert busy.value.status == 503 and server.pending_envs == 0
+        client.step(first, tool_call("write_file", path="value.txt", content="5\n"))
+        assert client.score(first)["verdict"] == "pass"
+        assert sum(n.inflight for n in pool.nodes) == 1
+    assert all(n.inflight == 0 for n in pool.nodes)
+
+
+@pytest.mark.parametrize("abort", ["shutdown", "prompt"])
+def test_rlvr_aborted_http_reset_releases_session(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+    abort: str,
+) -> None:
+    server = _rlvr_server(tmp_path, problem, workers, PatchGuardGate())
+    started, resume = threading.Event(), threading.Event()
+    original_create = RemoteWorkerClient.create_session
+    original_delete = RemoteWorkerClient.delete_session
+    deleted: list[str] = []
+    statuses: list[int] = []
+
+    def create(self: RemoteWorkerClient, *args: Any, **kwargs: Any) -> Any:
+        session = original_create(self, *args, **kwargs)
+        started.set()
+        assert resume.wait(10)
+        return session
+
+    def delete(self: RemoteWorkerClient, session_id: str) -> bool:
+        deleted.append(session_id)
+        return original_delete(self, session_id)
+
+    def prompt(problem: ProblemSpec) -> str:
+        raise RuntimeError("prompt failed")
+
+    def reset() -> None:
+        try:
+            RLVREnvClient(server.url, token=ENV_TOKEN).reset("toy")
+        except RLVREnvError as exc:
+            statuses.append(exc.status)
+
+    monkeypatch.setattr(RemoteWorkerClient, "create_session", create)
+    monkeypatch.setattr(RemoteWorkerClient, "delete_session", delete)
+    if abort == "prompt":
+        monkeypatch.setattr("swarmlab.rlvr.env_server.build_live_task_prompt", prompt)
+    server.start()
+    thread = threading.Thread(target=reset)
+    thread.start()
+    try:
+        assert started.wait(5)
+        if abort == "shutdown":
+            server.stop()
+        resume.set()
+        thread.join(timeout=5)
+        assert len(deleted) == 1 and not any(w.sessions for w in workers)
+        assert statuses == ([503] if abort == "shutdown" else [500])
+        assert server.pending_envs == 0 and not server._envs
+        assert all(n.inflight == 0 for n in server._pool.nodes)
+    finally:
+        resume.set()
+        thread.join(timeout=5)
+        if abort != "shutdown":
+            server.stop()
+
+
+def test_rlvr_learning_reward_independent_of_frontier(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    with _rlvr_server(tmp_path, problem, workers, PatchGuardGate()) as server:
+        client = RLVREnvClient(server.url, token=ENV_TOKEN)
+        scores: list[dict[str, object]] = []
+        for _ in range(2):
+            eid = cast(str, client.reset("toy")["env_id"])
+            client.step(eid, tool_call("write_file", path="value.txt", content="6\n"))
+            scores.append(client.score(eid))
+            client.close(eid)
+        assert scores[0]["reward"] == scores[1]["reward"] == 2.0
+        assert all(s["learning_reward"] == s["reward"] and s["trainable"] for s in scores)
+        assert scores[0]["frontier_credit"] == 2.0 and scores[1]["frontier_credit"] == 0.0
+
+
+def test_rlvr_masks_witness_error(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    for worker in workers:
+        worker.envelope_override["base_sha"] = "f" * 40
+    with _rlvr_server(tmp_path, problem, workers, PatchGuardGate()) as server:
+        client = RLVREnvClient(server.url, token=ENV_TOKEN)
+        rollout = verifiers_rollout_adapter(
+            client,
+            "toy",
+            lambda _: json.dumps(
+                {"tool": "write_file", "args": {"path": "value.txt", "content": "5\n"}}
+            ),
+            max_turns=1,
+        )
+        info = cast(dict[str, object], rollout["info"])
+        assert info["verdict"] == "error"
+        for result in (info, rollout):
+            assert result["reward"] is None and result["trainable"] is False
+
+
+def test_rlvr_close_busy_env_does_not_block_registry(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    with _rlvr_server(tmp_path, problem, workers, PatchGuardGate()) as server:
+        a, b = (cast(str, server.reset("toy")["env_id"]) for _ in range(2))
+        env = server._get(a)
+        outcomes: list[int] = []
+        ready = threading.Event()
+
+        def close() -> None:
+            try:
+                server.close(a)
+            except RLVREnvError as exc:
+                outcomes.append(exc.status)
+
+        def probe() -> None:
+            if server.health()["active_envs"] == 2 and server._get(b).env_id == b:
+                ready.set()
+
+        closer = threading.Thread(target=close)
+        reader = threading.Thread(target=probe)
+        with env.lock:
+            closer.start()
+            deadline = time.monotonic() + 0.25
+            while not getattr(env, "closing", False) and time.monotonic() < deadline:
+                time.sleep(0.001)
+            reader.start()
+            assert ready.wait(0.4)
+            with pytest.raises(RLVREnvError) as closed:
+                server.score(a)
+            assert closed.value.status == 410
+            closer.join(timeout=2)
+            assert outcomes == [409]
+        reader.join(timeout=2)
+        assert server.close(a)["session_released"] is True
+
+
+def test_rlvr_failed_exec_and_unavailable_rollout(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def reject(*args: Any, **kwargs: Any) -> None:
+        raise WorkerError("not started", status=400)
+
+    def unavailable(*args: Any, **kwargs: Any) -> None:
+        raise RLVREnvError("retry later", 503)
+
+    with _rlvr_server(tmp_path, problem, workers, PatchGuardGate()) as server:
+        client = RLVREnvClient(server.url, token=ENV_TOKEN)
+        eid = cast(str, client.reset("toy")["env_id"])
+        env = server._get(eid)
+        monkeypatch.setattr(env.toolbox, "execute", reject)
+        with pytest.raises(RLVREnvError) as failure:
+            client.step(eid, tool_call("bash", cmd="true"))
+        assert failure.value.status == 502 and env.turns == 0 and not env.transcript
+        client.close(eid)
+        for method in ("score", "reset"):
+            monkeypatch.setattr(client, method, unavailable)
+            rollout = verifiers_rollout_adapter(client, "toy", lambda _: '{"tool":"finish"}')
+            assert rollout["reward"] is None and rollout["trainable"] is False
+            assert cast(dict[str, object], rollout["info"])["error"] == "retry later"
+            assert not server._envs
+
+
+def test_live_gate_rejects_multiline_ensures_weakening(problem: ProblemSpec) -> None:
+    repo = Path(problem.repo_url)
+    source = repo / "spec.dfy"
+    base = "method M(x: int) returns (r: int)\n  ensures r ==\n    x + 1\n{ r := x; }\n"
+    source.write_text(base)
+    _git(repo, "commit", "-qam", "multiline spec")
+    pinned = problem.model_copy(update={"base_sha": _git(repo, "rev-parse", "HEAD").strip()})
+    gate = PatchGuardGate(AntiVacuityConfig(required_ensures=("ensures r == x + 1",)))
+    source.write_text(base.replace("    x + 1", "    r"))
+    weakened = _git(repo, "diff")
+    source.write_text(base.replace("r := x;", "r := x + 1;"))
+    valid = _git(repo, "diff")
+    decision = gate.inspect(pinned, weakened)
+    assert decision.verdict is Verdict.REJECTED_VACUOUS and not decision.ok
+    assert "missing from workspace" in (decision.reason or "")
+    assert gate.inspect(pinned, valid).ok
+    assert _git(repo, "diff") == valid and not _git(repo, "diff", "--cached")
+
+
+@pytest.mark.parametrize("cheat", ["requires false", "{:extern}"])
+def test_live_gate_rejects_dafny_cheats(problem: ProblemSpec, cheat: str) -> None:
+    repo = Path(problem.repo_url)
+    source = repo / "spec.dfy"
+    source.write_text(source.read_text().replace("  ensures", f"  {cheat}\n  ensures"))
+    decision = PatchGuardGate(AntiVacuityConfig()).inspect(problem, _git(repo, "diff"))
+    assert decision.verdict is Verdict.REJECTED_VACUOUS and not decision.ok
+    assert cheat in (decision.reason or "")
+
+
+@pytest.mark.parametrize("failure", ["transport", "pinned_base"])
+def test_rlvr_masks_unavailable_diff(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    def unavailable(self: RemoteWorkerClient, session_id: str) -> DiffResult:
+        if failure == "transport":
+            raise WorkerError("unavailable", status=502)
+        return DiffResult("untrusted", ("value.txt",), "f" * 40)
+
+    with _rlvr_server(tmp_path, problem, workers, PatchGuardGate()) as server:
+        monkeypatch.setattr(RemoteWorkerClient, "diff", unavailable)
+        client = RLVREnvClient(server.url, token=ENV_TOKEN)
+        eid = cast(str, client.reset("toy")["env_id"])
+        scored = client.score(eid)
+        assert scored["reward"] is None and scored["trainable"] is False
+        assert not any(w.verifies for w in workers)
+        assert client.score(eid) == scored

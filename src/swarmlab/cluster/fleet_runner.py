@@ -3,8 +3,8 @@
 ``FleetRunner`` fans ``LiveMicroVMAgent`` rollouts out over a pool of worker
 daemons (``robot-swarm-1..6`` at ``http://10.77.0.X:18910``):
 
-- Health-checks every worker and routes each rollout session to the
-  least-loaded healthy node, then reserves Witness capacity on a healthy
+- Health-checks workers and atomically reserves a session on the
+  least-loaded healthy node together with Witness capacity on a healthy
   worker whose ``daemon_id`` differs from the work session daemon (and on a
   different host whenever one is healthy). When no independent daemon is
   available the episode is deferred: it never falls back to verifying on the
@@ -236,28 +236,55 @@ class NodePool:
         with self._lock:
             return [n for n in self._nodes if n.healthy and n.alias_of is None]
 
-    def _wait(self, choose: Callable[[], NodeState | None], timeout_s: float) -> NodeState | None:
+    def _wait(
+        self, choose: Callable[[], tuple[NodeState, ...]], timeout_s: float
+    ) -> tuple[NodeState, ...]:
+        """Choose and reserve the entire request under one lock, or hold nothing."""
         deadline = time.monotonic() + timeout_s
         while True:
             self.refresh()
             with self._lock:
                 best = choose()
-                if best is not None:
-                    best.inflight += 1
+                if best:
+                    for node in best:
+                        node.inflight += 1
                     return best
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    return None
+                    return ()
                 self._cond.wait(min(remaining, max(0.05, self._ttl / 2)))
 
     def acquire(self, *, exclude: str | None = None, timeout_s: float = 30.0) -> NodeState | None:
         """Reserve one in-flight slot on the least-loaded healthy node with capacity."""
 
-        def choose() -> NodeState | None:
+        def choose() -> tuple[NodeState, ...]:
             candidates = [n for n in self._nodes if n.has_capacity() and n.url != exclude]
-            return min(candidates, key=lambda n: (n.load(), n.url)) if candidates else None
+            return (min(candidates, key=lambda n: (n.load(), n.url)),) if candidates else ()
 
-        return self._wait(choose, timeout_s)
+        nodes = self._wait(choose, timeout_s)
+        return nodes[0] if nodes else None
+
+    def acquire_pair(
+        self, *, timeout_s: float, allow_same_node_witness: bool = False
+    ) -> tuple[NodeState, NodeState | None] | None:
+        """Reserve a work slot and an independent replay slot without partial holds."""
+
+        def choose() -> tuple[NodeState, ...]:
+            available = sorted(
+                (n for n in self._nodes if n.has_capacity()), key=lambda n: (n.load(), n.url)
+            )
+            for work in available:
+                witnesses = self._witness_candidates_locked(work)
+                if witnesses:
+                    return work, min(witnesses, key=lambda n: (n.load(), n.url))
+            if available and allow_same_node_witness:
+                return (available[0],)
+            return ()
+
+        nodes = self._wait(choose, timeout_s)
+        if not nodes:
+            return None
+        return nodes[0], nodes[1] if len(nodes) == 2 else None
 
     def _witness_candidates_locked(self, work: NodeState) -> list[NodeState]:
         work_daemon = work.daemon_id
@@ -282,11 +309,12 @@ class NodePool:
         None (fail closed) when no independent daemon has capacity in time.
         """
 
-        def choose() -> NodeState | None:
+        def choose() -> tuple[NodeState, ...]:
             candidates = self._witness_candidates_locked(work)
-            return min(candidates, key=lambda n: (n.load(), n.url)) if candidates else None
+            return (min(candidates, key=lambda n: (n.load(), n.url)),) if candidates else ()
 
-        return self._wait(choose, timeout_s)
+        nodes = self._wait(choose, timeout_s)
+        return nodes[0] if nodes else None
 
     def release(self, node: NodeState, *, failed: bool = False) -> None:
         with self._lock:
@@ -752,25 +780,21 @@ class FleetRunner:
         with self._lock:
             task = next(self._task_cycle)
         problem = task.problem
-        node = self._pool.acquire(timeout_s=self._config.acquire_timeout_s)
-        if node is None:
-            self._defer("no healthy worker capacity")
+        pair = self._pool.acquire_pair(
+            timeout_s=self._config.acquire_timeout_s,
+            allow_same_node_witness=self._config.allow_same_node_witness,
+        )
+        if pair is None:
+            self._defer(
+                "no independent witness daemon"
+                if self._pool.healthy_nodes()
+                else "no healthy worker capacity"
+            )
             return None
-        witness: NodeState | None = None
+        node, witness = pair
         rollout_id = f"{self._config.run_id}-{index:06d}"
         failed = False
-        node_released = False
         try:
-            if self._config.allow_same_node_witness:
-                witness = self._pool.acquire_witness(node, timeout_s=0.0)
-            else:
-                witness = self._pool.acquire_witness(node, timeout_s=self._config.acquire_timeout_s)
-                if witness is None:
-                    # Release the work slot before backing off so capacity never leaks.
-                    self._pool.release(node)
-                    node_released = True
-                    self._defer("no independent witness daemon")
-                    return None
             witness_client = witness.client if witness is not None else node.client
             llm = self._config.llm_factory(index)
             model_name = llm.model_info.model_name
@@ -866,8 +890,7 @@ class FleetRunner:
                 self._active.pop(rollout_id, None)
             if witness is not None:
                 self._pool.release(witness)
-            if not node_released:
-                self._pool.release(node, failed=failed)
+            self._pool.release(node, failed=failed)
         self._account(problem, outcome)
         self._budget_stop_check(outcome)
         self.write_status()
@@ -1193,7 +1216,8 @@ def _make_gate(args: argparse.Namespace) -> PatchGuardGate:
             required_ensures=tuple(ensures),
             hostile_commands=tuple(("bash", "-c", cmd) for cmd in hostile),
             expected_targets=tuple(targets),
-        )
+        ),
+        mirror=Path(args.repo_path) if args.repo_path else None,
     )
 
 

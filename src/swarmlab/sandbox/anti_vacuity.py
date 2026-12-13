@@ -308,6 +308,8 @@ def _normalize(text: str) -> str:
 
 _CHEATS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("assume false", re.compile(r"\bassume\b(?:\s*\{[^{}]*\})*[\s(]*false\b")),
+    ("requires false", re.compile(r"\brequires\b(?:\s*\{[^{}]*\})*[\s(]*false\b")),
+    ("{:extern} attribute", re.compile(r"\{\s*:\s*extern\b")),
     ("{:options} attribute", re.compile(r"\{\s*:\s*options\b")),
     ("{:axiom} attribute", re.compile(r"\{\s*:\s*axiom\b")),
     ("{:verify false} attribute", re.compile(r"\{\s*:\s*verify\s+false\s*\}")),

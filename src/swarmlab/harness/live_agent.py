@@ -80,7 +80,7 @@ from swarmlab.contracts.frontier import FrontierSnapshot
 from swarmlab.contracts.invariants import max_evidence_level
 from swarmlab.harness.freehand import neutralize_prompt_labels
 from swarmlab.harness.scrub import scrub_text
-from swarmlab.harness.trajectories import build_trajectory
+from swarmlab.harness.trajectories import build_trajectory, compute_reward_scalar
 
 __all__ = [
     "DEFAULT_EVIDENCE_FLOOR",
@@ -128,6 +128,7 @@ __all__ = [
     "eligible_receipts",
     "find_sensitive_content",
     "is_eligible_receipt",
+    "learning_reward",
     "openai_tool_schemas",
     "parse_json_action",
     "parse_verify_envelope",
@@ -2046,6 +2047,25 @@ def is_eligible_receipt(
         receipt.security_acceptance
         and receipt.sandbox_kind is SandboxKind.OPENSWARM_FIRECRACKER
         and receipt.evidence_level >= floor
+    )
+
+
+def learning_reward(
+    problem: ProblemSpec,
+    receipt: VerificationReceipt,
+    floor: EvidenceLevel = DEFAULT_EVIDENCE_FLOOR,
+) -> float | None:
+    """Score against the fixed task baseline, never the arrival-ordered ledger frontier."""
+    if receipt.verdict is Verdict.ERROR:
+        return None
+    if receipt.verdict is not Verdict.PASS:
+        return compute_reward_scalar(receipt.verdict)
+    if not is_eligible_receipt(receipt, floor) or receipt.metric_value is None:
+        return None
+    baseline = problem.baseline_metric
+    delta = compute_marginal_delta(problem.verifier.direction, baseline, receipt.metric_value)
+    return compute_reward_scalar(
+        Verdict.PASS, delta, reference_best=baseline if delta > 0 else None, promoted=True
     )
 
 

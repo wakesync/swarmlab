@@ -70,6 +70,7 @@ def bearer_ok(header: str | None, token: bytes | None) -> bool:
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):
     """``ThreadingHTTPServer`` that rejects connections beyond ``max_connections``."""
 
+    # server_close does not join handlers. Resource owners must fence publication during stop.
     daemon_threads = True
 
     def __init__(
