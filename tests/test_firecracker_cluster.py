@@ -134,7 +134,8 @@ def test_runner_contract_and_changed_digest(root: Path) -> None:
         root, ("echo", "a; b", "x'y"), 10, {"LC_ALL": "C", "PASSWORD": "bad"}
     )
     result = b.run(request)
-    assert result.returncode == 7 and result.security_acceptance and not result.timed_out
+    assert result.returncode == 7 and not result.timed_out
+    assert not b.security_acceptance and not result.security_acceptance
     assert json.loads(result.stdout) == ["env", "LC_ALL=C", *request.command]
     (root / "kernel").write_bytes(b"update")
     assert result.environment_digest != b.run(request).environment_digest
@@ -894,6 +895,7 @@ def test_worker_http_verify_framing_errors_and_symlink_safety(
             "ram_free_mib",
             "ramdisk_free_mib",
             "active_sessions",
+            "active_verifies",
             "max_sessions",
             "snapshots_cached",
         }
@@ -1003,7 +1005,18 @@ def test_worker_http_verify_framing_errors_and_symlink_safety(
             "patch": patch_text,
             "verify_cmd": "false",
         }
+        seen: list[object] = []
+        real_run = FirecrackerBackend.run_verified_receipt
+
+        def observed(self: FirecrackerBackend, req: object) -> object:
+            seen.append(d._health()["active_verifies"])
+            return real_run(self, req)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(FirecrackerBackend, "run_verified_receipt", observed)
         code, resp = api(d, "POST", "/v1/verify", dict(verify))
+        monkeypatch.setattr(FirecrackerBackend, "run_verified_receipt", real_run)
+        # Health exposes in-flight one-shot verifies to other schedulers.
+        assert seen == [1] and api(d, "GET", "/v1/health")[1]["active_verifies"] == 0
         assert code == 200, resp
         assert set(resp) == {
             "node",
@@ -1012,6 +1025,7 @@ def test_worker_http_verify_framing_errors_and_symlink_safety(
             "base_sha",
             "patch_sha256",
             "verify_cmd_sha256",
+            "security_acceptance",
             "runner_receipt",
         }
         assert len(str(resp["environment_digest"])) == 64
