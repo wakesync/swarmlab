@@ -35,6 +35,8 @@ from swarmlab.contracts.models import SandboxKind
 from swarmlab.sandbox.openswarm import scrub_credentials
 from swarmlab.sandbox.protocol import ExecutionOutput, ExecutionRequest
 
+# Fixed /work size in the legacy one-shot runner without --work-mib.
+LEGACY_RUNNER_WORK_MIB = 512
 RAMDISK = Path("/mnt/ramdisk/openswarm")
 KERNEL = RAMDISK / "vmlinux-6.1.102"
 ROOTFS = RAMDISK / "flashprove-rootfs.ext4"

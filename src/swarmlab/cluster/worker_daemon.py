@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import re
 import resource
@@ -40,6 +41,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from swarmlab.adapters.flashprove import DEFAULT_ALLOWED_PATHS, DEFAULT_FROZEN_PATHS
 from swarmlab.sandbox.firecracker import (
+    LEGACY_RUNNER_WORK_MIB,
     RAMDISK,
     FirecrackerBackend,
     FirecrackerInteractiveSession,
@@ -87,7 +89,7 @@ class _Create(_Repo):
 
 
 class _Verify(_Repo):
-    work_mib: int = Field(default=512, ge=32, le=4096)
+    work_mib: int = Field(default=LEGACY_RUNNER_WORK_MIB, ge=32, le=4096)
     patch: str = Field(default="", max_length=1048576)
     verify_cmd: str = Field(min_length=1, max_length=65536)
     timeout_s: int = Field(default=120, ge=1, le=1800)
@@ -1005,6 +1007,8 @@ class ClusterWorkerDaemon:
         Output is daemon-attested execution metadata, not frontier evidence until a trusted
         Witness independently replays and binds the problem specification.
         """
+        if not self.runner_supports_work_mib and req.work_mib != LEGACY_RUNNER_WORK_MIB:
+            raise _HTTPError(400, f"legacy runner requires work_mib={LEGACY_RUNNER_WORK_MIB}")
         self._acquire()
         req_mem = 0
         req_disk = 0
@@ -1078,11 +1082,19 @@ class ClusterWorkerDaemon:
 
     def _reap(self) -> None:
         while not self.stop_event.wait(min(5, self.idle_seconds / 2)):
-            with self.lock:
-                ids = list(self.sessions)
-            for sid in ids:
+            self._reap_once()
+
+    def _reap_once(self) -> None:
+        with self.lock:
+            ids = list(self.sessions)
+        for sid in ids:
+            try:
                 self._delete(sid, expired=True)
-            self.pool.reclaim_quarantined_uids()
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "expired VM cleanup failed: %s", type(exc).__name__
+                )
+        self.pool.reclaim_quarantined_uids()
 
     def _health(self) -> dict[str, object]:
         _, ram_free_mib = _read_meminfo_mib()
