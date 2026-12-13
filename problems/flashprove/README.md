@@ -46,3 +46,27 @@ verify_problem_lock(problem, Path("problems/flashprove/lock.json"))
 ```
 
 `verify_problem_lock` raises `FlashProveAdapterError` on a malformed lock, a different `problem_id`, or a differing `spec_sha256`. To change the spec on purpose, regenerate the file with `render_problem_lock(problem)` in the same pull request and say why.
+
+## Narrow CPU export
+
+Use `build_narrow_mirror(repo, destination, base_sha=problem.base_sha)` from
+`swarmlab.adapters.flashprove_mirror` with a trusted local Git repository and
+an absent destination in a private, exclusive parent. Supply the full lowercase
+commit ID (40 hex digits for SHA-1 or 64 for SHA-256). The export and audit
+require `0755` directories, including the root. Staging time includes publication
+and temporary directory cleanup. The mirror contains committed blobs only,
+including `blocks/` headers and the pinned differential references required by
+`55c9c0dd`. This is a plain tree, not a Git remote or a replacement for a
+worker that requires Git history. All links in selected trees are rejected.
+
+Keep the returned `MirrorManifest` and its `to_json()` receipt outside the
+export. Call `verify_narrow_mirror(destination, manifest, base_sha=problem.base_sha)`
+on an idle, unmodified copy before patching. Supply the same `budget=MirrorBudget(...)`
+to both calls (defaults: 128 MiB, 5,000 files, 10 seconds, no `lean/`). The digest
+covers relative names, modes and file hashes, not elapsed time. Trust the receipt
+separately: the audit cannot authenticate a replaced receipt or measure network
+transfer. Local staging time is not a six-node benchmark.
+
+`normalize_metrics(stdout, {"instructions": 123, "ops": 45})` accepts optional
+counter keys separately from successful verifier stdout. Only `verify_wall_s`
+is primary; `proxy_*` fields are diagnostics, never Witness E4 receipts.
