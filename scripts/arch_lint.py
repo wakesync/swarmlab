@@ -17,21 +17,22 @@ from pathlib import Path
 # and the internal packages listed for it; any other `swarmlab.*` import fails.
 # Keys are layers (package directories, or root module stems such as `cli`).
 # Order follows docs/ARCHITECTURE.md, lowest layer first.
+# The table is exactly the current import graph: tests/test_arch_matrix.py fails
+# on any listed edge the code does not use, so a new edge is a deliberate,
+# reviewed widening and a removed one must tighten the table.
 ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
     # Layer 0: models, hashing, ledger, frontier math. Depends on nothing internal.
     "contracts": frozenset(),
     # Telemetry is a domain-agnostic firehose over contracts only.
     "telemetry": frozenset({"swarmlab.contracts"}),
-    # Layer 1: sandbox and harness are siblings over contracts (and telemetry).
+    # Layer 1: sandbox and harness are siblings over contracts only.
     # The live agent talks to workers over HTTP and never imports the sandbox.
-    "sandbox": frozenset({"swarmlab.contracts", "swarmlab.telemetry"}),
-    "harness": frozenset({"swarmlab.contracts", "swarmlab.telemetry"}),
+    "sandbox": frozenset({"swarmlab.contracts"}),
+    "harness": frozenset({"swarmlab.contracts"}),
     # Layer 2: problem packs, cluster runtime, read-only dashboard. Problem packs
     # never reach into the cluster runtime (cluster composes adapters, not the
     # reverse), and the dashboard never executes work.
-    "adapters": frozenset(
-        {"swarmlab.contracts", "swarmlab.telemetry", "swarmlab.sandbox", "swarmlab.harness"}
-    ),
+    "adapters": frozenset({"swarmlab.contracts", "swarmlab.sandbox"}),
     "cluster": frozenset(
         {
             "swarmlab.contracts",
@@ -41,19 +42,10 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
             "swarmlab.adapters",
         }
     ),
-    "dashboard": frozenset({"swarmlab.contracts", "swarmlab.telemetry", "swarmlab.cluster"}),
+    "dashboard": frozenset({"swarmlab.contracts"}),
     # The RLVR bridge composes cluster + harness for external trainers. Nothing
     # below Layer 3 may import it.
-    "rlvr": frozenset(
-        {
-            "swarmlab.contracts",
-            "swarmlab.telemetry",
-            "swarmlab.sandbox",
-            "swarmlab.harness",
-            "swarmlab.adapters",
-            "swarmlab.cluster",
-        }
-    ),
+    "rlvr": frozenset({"swarmlab.contracts", "swarmlab.harness", "swarmlab.cluster"}),
     # Layer 3: thin CLI and the package root.
     "cli": frozenset(
         {
@@ -64,8 +56,6 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
             "swarmlab.harness",
             "swarmlab.adapters",
             "swarmlab.cluster",
-            "swarmlab.dashboard",
-            "swarmlab.rlvr",
         }
     ),
     "__init__": frozenset(),
@@ -209,6 +199,28 @@ def _root_names(src: Path) -> set[str]:
     return {p.stem for p in base.glob("*.py")} | {
         p.name for p in base.iterdir() if p.is_dir() and p.name not in SKIP_DIRS
     }
+
+
+def internal_import_graph(root: Path) -> dict[str, set[str]]:
+    """Internal edges each layer actually imports (own layer excluded).
+
+    Uses the same parser and target mapping as :func:`check_layer_imports`, so
+    tests can hold ``ALLOWED_INTERNAL_IMPORTS`` to exactly the real graph.
+    """
+    src = root / "src"
+    graph: dict[str, set[str]] = {}
+    for path in sorted((src / "swarmlab").rglob("*.py")):
+        parts = path.relative_to(src).parts
+        if any(part in SKIP_DIRS for part in parts):
+            continue
+        layer = parts[1] if len(parts) > 2 else path.stem
+        edges = graph.setdefault(layer, set())
+        package = ".".join(parts[:-1])
+        for node in ast.walk(ast.parse(path.read_bytes(), filename=str(path))):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                names = tuple(_import_names(node, package))
+                edges |= _internal_targets(node, names) - {f"swarmlab.{layer}"}
+    return graph
 
 
 def check_layer_imports(root: Path) -> list[str]:

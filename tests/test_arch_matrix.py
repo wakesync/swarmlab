@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 _LINT = run_path(str(ROOT / "scripts" / "arch_lint.py"))
 check_layer_imports = cast(Callable[[Path], list[str]], _LINT["check_layer_imports"])
 MATRIX = cast(dict[str, frozenset[str]], _LINT["ALLOWED_INTERNAL_IMPORTS"])
+internal_import_graph = cast(Callable[[Path], dict[str, set[str]]], _LINT["internal_import_graph"])
 
 LOWER_THAN_RLVR = ("contracts", "telemetry", "sandbox", "harness", "adapters", "cluster")
 
@@ -28,6 +29,29 @@ def test_matrix_registers_every_real_top_level_module() -> None:
     }
     assert real <= set(MATRIX), sorted(real - set(MATRIX))
     assert "rlvr" in MATRIX
+
+
+def test_matrix_has_no_unused_edges() -> None:
+    """Every allowlisted edge is used by real code: the table is the import graph."""
+    real = internal_import_graph(ROOT)
+    unused = {
+        layer: sorted(allowed - real.get(layer, set()))
+        for layer, allowed in MATRIX.items()
+        if allowed - real.get(layer, set())
+    }
+    assert unused == {}
+    # The other direction (no real edge outside the table) is the lint itself.
+    assert check_layer_imports(ROOT) == []
+
+
+def test_internal_import_graph_sees_relative_and_root_imports(tmp_path: Path) -> None:
+    _write(tmp_path, "src/swarmlab/cli.py", "from swarmlab import __version__\n")
+    _write(tmp_path, "src/swarmlab/cluster/sub/x.py", "from ...harness import live_agent\n")
+    _write(tmp_path, "src/swarmlab/cluster/y.py", "from . import x\nimport swarmlab.contracts\n")
+    assert internal_import_graph(tmp_path) == {
+        "cli": {"swarmlab"},
+        "cluster": {"swarmlab.harness", "swarmlab.contracts"},
+    }
 
 
 def test_matrix_is_acyclic_and_only_names_registered_layers() -> None:
@@ -111,7 +135,7 @@ def test_matrix_allows_listed_dependencies(tmp_path: Path) -> None:
     _write(
         tmp_path,
         "src/swarmlab/cli.py",
-        "from swarmlab import __version__\nfrom swarmlab.rlvr import RLVREnvServer\n",
+        "from swarmlab import __version__\nfrom swarmlab.cluster import fleet_runner\n",
     )
     assert check_layer_imports(tmp_path) == []
 
