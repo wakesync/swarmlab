@@ -1,0 +1,656 @@
+"""Per-episode gateway slot leases and deterministic turn keys in the fleet (audit C-04)."""
+
+from __future__ import annotations
+
+import json
+import threading
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from swarmlab.cluster.config import InferenceGatewayConfig
+from swarmlab.cluster.fleet_runner import FleetConfig, FleetRunner, FleetTask, NodePool
+from swarmlab.cluster.gateway_lease import (
+    ATTEMPT_ID_HEADER,
+    DEADLINE_HEADER,
+    TOKEN_BUDGET_HEADER,
+    TURN_KEY_HEADER,
+    GatewayChatClient,
+    GatewayLeaseError,
+    GatewayRoute,
+    GatewaySlotLease,
+    GatewaySlotPool,
+    derive_turn_key,
+    openai_gateway_client_factory,
+)
+from swarmlab.cluster.inference_gateway import InferenceGatewayServer
+from swarmlab.contracts import MetricDirection, ModelInfo, ProblemSpec, VerifierSpec
+from swarmlab.harness.live_agent import (
+    BudgetMeter,
+    ChatClient,
+    ChatCompletion,
+    ChatToolCall,
+    DiffResult,
+    ExecResult,
+    LLMClientError,
+    LLMUsage,
+    OpenAICompatibleLLMClient,
+    RemoteWorkerClient,
+    RepoSource,
+    SessionInfo,
+    VMShape,
+    WorkerHealth,
+)
+
+WORKER_TOKEN = "worker-token-0123456789abcdef0123"
+MODEL = "gw-model:free"
+
+
+# ---------------------------------------------------------------------------
+# Fakes
+# ---------------------------------------------------------------------------
+
+
+class FakeWorkerClient(RemoteWorkerClient):
+    """In-process worker: sessions always succeed and produce an empty diff."""
+
+    def __init__(self, url: str, node: str) -> None:
+        super().__init__(url)
+        self.node = node
+        self.lock = threading.Lock()
+        self.active = 0
+        self.created = 0
+
+    def health(self) -> WorkerHealth:
+        with self.lock:
+            active = self.active
+        return WorkerHealth(
+            ok=True,
+            node=self.node,
+            daemon_id=f"daemon-{self.node}",
+            vcpus=12,
+            ram_free_mib=10_000,
+            ramdisk_free_mib=10_000,
+            active_sessions=active,
+            max_sessions=16,
+            snapshots_cached=(),
+        )
+
+    def create_session(
+        self, source: RepoSource | None, base_sha: str | None, shape: VMShape | None = None
+    ) -> SessionInfo:
+        with self.lock:
+            self.active += 1
+            self.created += 1
+            sid = f"s{self.created}"
+        return SessionInfo(sid, self.node, f"daemon-{self.node}", 3, 1.0, True)
+
+    def exec(
+        self, session_id: str, cmd: str, *, cwd: str = "/work/repo", timeout_s: int = 120
+    ) -> ExecResult:
+        return ExecResult(0, "ok\n", "", 1.0)
+
+    def diff(self, session_id: str) -> DiffResult:
+        return DiffResult("", (), None)
+
+    def delete_session(self, session_id: str) -> bool:
+        with self.lock:
+            self.active -= 1
+        return True
+
+
+def fake_pool() -> NodePool:
+    nodes = {"http://10.0.0.1:1": "n1", "http://10.0.0.2:1": "n2"}
+    return NodePool(list(nodes), client_factory=lambda url: FakeWorkerClient(url, nodes[url]))
+
+
+def toy_problem() -> ProblemSpec:
+    return ProblemSpec(
+        problem_id="gw-toy",
+        title="toy",
+        description="toy",
+        repo_url="mirror/toy",
+        base_sha="a" * 40,
+        allowed_paths=("value.txt",),
+        verifier=VerifierSpec(
+            command=("python3", "check.py"),
+            metric_key="score",
+            direction=MetricDirection.MAXIMIZE,
+        ),
+    )
+
+
+def _stub_llm(index: int) -> ChatClient:
+    return StubChat()
+
+
+def fleet_config(tmp_path: Path, gateway: GatewayRoute | None, **kwargs: Any) -> FleetConfig:
+    problem = toy_problem()
+    base: dict[str, Any] = {
+        "tasks": (FleetTask(problem, RepoSource(repo_path="mirror/toy")),),
+        "worker_urls": ("http://10.0.0.1:1", "http://10.0.0.2:1"),
+        "llm_factory": _stub_llm,
+        "ledger_root": tmp_path / "ledger",
+        "concurrency": 1,
+        "episodes": 1,
+        "max_budget_usd": 1.0,
+        "worker_token": WORKER_TOKEN,
+        "run_id": "gw-run",
+        "idle_backoff_s": 0.0,
+        "acquire_timeout_s": 0.5,
+        "gateway": gateway,
+    }
+    base.update(kwargs)
+    return FleetConfig(**base)
+
+
+@dataclass
+class StubChat:
+    """ChatClient that finishes immediately, recording the headers it was built with."""
+
+    headers: Mapping[str, str] = field(default_factory=dict[str, str])
+    token: str = ""
+    raise_in_complete: BaseException | None = None
+    calls: int = 0
+    model_info: ModelInfo = field(
+        default_factory=lambda: ModelInfo(family="test", model_name=MODEL, inference_mode="api")
+    )
+
+    def complete(
+        self,
+        messages: Sequence[Mapping[str, object]],
+        *,
+        tools: Sequence[Mapping[str, object]] | None = None,
+        budget: BudgetMeter | None = None,
+    ) -> ChatCompletion:
+        self.calls += 1
+        if self.raise_in_complete is not None:
+            raise self.raise_in_complete
+        return ChatCompletion(
+            content=None,
+            tool_calls=(ChatToolCall("c1", "finish", {"summary": "done"}, ""),),
+            usage=LLMUsage(10, 1, 11, 0.0, "free"),
+            finish_reason="tool_calls",
+            latency_ms=1,
+            model=MODEL,
+        )
+
+
+@dataclass
+class FakeAuthority:
+    tokens: dict[str, str] = field(default_factory=dict[str, str])
+    resets: list[str] = field(default_factory=list[str])
+    fail_reset: bool = False
+
+    def issue_slot_token(self, slot_id: str, *, token: str | None = None) -> str:
+        value = token or f"tok-{slot_id}-0123456789abcdef0123"
+        self.tokens[slot_id] = value
+        return value
+
+    def slot_token(self, slot_id: str) -> str:
+        return self.tokens[slot_id]
+
+    def reset_slot_budget(self, slot_id: str) -> None:
+        if self.fail_reset:
+            raise RuntimeError("reset failed")
+        self.resets.append(slot_id)
+
+
+# ---------------------------------------------------------------------------
+# Turn keys and lease bookkeeping
+# ---------------------------------------------------------------------------
+
+
+def test_turn_key_is_deterministic_hex_and_domain_separated() -> None:
+    key = derive_turn_key("run", "ep-1", 0)
+    assert key == derive_turn_key("run", "ep-1", 0)
+    assert len(key) == 64 and all(c in "0123456789abcdef" for c in key)
+    distinct = {
+        key,
+        derive_turn_key("run", "ep-1", 1),
+        derive_turn_key("run", "ep-2", 0),
+        derive_turn_key("run2", "ep-1", 0),
+        derive_turn_key("ru", "nep-1", 0),
+        derive_turn_key("run", "ep-10", 0),
+    }
+    assert len(distinct) == 6
+    for bad in (("", "e", 0), ("r", "", 0), ("r", "e", -1)):
+        with pytest.raises(ValueError):
+            derive_turn_key(*bad)
+    with pytest.raises(ValueError):
+        derive_turn_key("r", "e", True)
+
+
+def test_lease_headers_carry_turn_key_attempt_and_optional_limits() -> None:
+    lease = GatewaySlotLease("fleet-a", "run", "run-000001", 1, "secret-token")
+    assert lease.headers(3) == {
+        TURN_KEY_HEADER: derive_turn_key("run", "run-000001", 3),
+        ATTEMPT_ID_HEADER: "run-000001",
+    }
+    limited = GatewaySlotLease("fleet-a", "run", "e" * 300, 1, "t", 42.5, 9000)
+    headers = limited.headers(0)
+    assert headers[DEADLINE_HEADER] == "42.5" and headers[TOKEN_BUDGET_HEADER] == "9000"
+    assert headers[ATTEMPT_ID_HEADER] == "e" * 128
+    assert "secret-token" not in repr(lease)
+    assert all("secret-token" not in v for v in lease.headers(0).values())
+
+
+def test_pool_leases_are_exclusive_reset_and_released_idempotently() -> None:
+    authority = FakeAuthority()
+    pool = GatewaySlotPool(authority, run_id="run")
+    first = pool.acquire("slot-00", "run-000000")
+    assert first.slot_id == "fleet-slot-00" and first.generation == 1
+    assert authority.resets == ["fleet-slot-00"]
+    with pytest.raises(GatewayLeaseError, match="already leased"):
+        pool.acquire("slot-00", "run-000001")
+    other = pool.acquire("slot-01", "run-000002")
+    assert pool.active_leases() == (first, other)
+    assert pool.release(first) is True
+    assert pool.release(first) is False
+    assert pool.release(None) is False
+    second = pool.acquire("slot-00", "run-000003")
+    assert second.generation == 2 and second.token == first.token
+    assert authority.resets == ["fleet-slot-00", "fleet-slot-01", "fleet-slot-00", "fleet-slot-00"]
+    assert pool.release(first) is False and pool.is_active(second)
+
+
+def test_pool_fails_closed_on_bad_ids_reset_failure_and_missing_tokens() -> None:
+    authority = FakeAuthority(fail_reset=True)
+    pool = GatewaySlotPool(authority, run_id="run")
+    with pytest.raises(GatewayLeaseError, match="setup failed"):
+        pool.acquire("slot-00", "ep")
+    assert pool.active_leases() == ()
+    with pytest.raises(GatewayLeaseError, match="invalid"):
+        GatewaySlotPool(FakeAuthority(), run_id="run").acquire("bad slot", "ep")
+    with pytest.raises(GatewayLeaseError, match="episode_id"):
+        GatewaySlotPool(FakeAuthority(), run_id="run").acquire("slot-00", "")
+    strict = GatewaySlotPool(FakeAuthority(), run_id="run", mint_missing_tokens=False)
+    with pytest.raises(GatewayLeaseError, match="no registered token"):
+        strict.acquire("slot-00", "ep")
+    # Release swallows authority failures so it is safe on every exit path.
+    flaky = FakeAuthority()
+    pool = GatewaySlotPool(flaky, run_id="run")
+    lease = pool.acquire("slot-00", "ep")
+    flaky.fail_reset = True
+    assert pool.release(lease) is True and pool.active_leases() == ()
+
+
+def test_route_validation() -> None:
+    authority = FakeAuthority()
+    cases: tuple[dict[str, Any], ...] = (
+        {"slot_prefix": "bad prefix"},
+        {"deadline_s": 0.0},
+        {"deadline_s": float("inf")},
+        {"token_budget": 0},
+        {"turn_retries": 6},
+        {"retry_backoff_s": -1.0},
+    )
+    for kwargs in cases:
+        with pytest.raises(ValueError):
+            GatewayRoute(authority, lambda i, t, h: StubChat(), **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# GatewayChatClient turn semantics
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Recorder:
+    built: list[tuple[str, dict[str, str]]] = field(
+        default_factory=list[tuple[str, dict[str, str]]]
+    )
+    failures: list[BaseException] = field(default_factory=list[BaseException])
+    # The client builds one probe for model_info at construction; arm afterwards.
+    armed: bool = False
+
+    def make(self, token: str, headers: Mapping[str, str]) -> ChatClient:
+        self.built.append((token, dict(headers)))
+        error = self.failures.pop(0) if self.failures and self.armed else None
+        return StubChat(headers=headers, token=token, raise_in_complete=error)
+
+
+def test_turn_advances_only_on_success_and_ambiguous_retry_reuses_key() -> None:
+    lease = GatewaySlotLease("fleet-a", "run", "ep", 1, "tok")
+    rec = Recorder(failures=[LLMClientError("timed out")])
+    sleeps: list[float] = []
+    client = GatewayChatClient(
+        lease, rec.make, retries=1, retry_backoff_s=0.25, sleep=sleeps.append
+    )
+    rec.armed = True
+    assert client.model_info.model_name == MODEL and client.turn == 0
+    client.complete([])
+    assert client.turn == 1 and sleeps == [0.25]
+    keys = [h[TURN_KEY_HEADER] for _, h in rec.built[1:]]
+    assert keys == [lease.turn_key(0), lease.turn_key(0)]
+    client.complete([])
+    assert rec.built[-1][1][TURN_KEY_HEADER] == lease.turn_key(1)
+    assert all(token == "tok" for token, _ in rec.built)
+
+
+def test_definite_rejection_and_exhausted_retries_do_not_advance_turn() -> None:
+    lease = GatewaySlotLease("fleet-a", "run", "ep", 1, "tok")
+    rec = Recorder(failures=[LLMClientError("HTTP 429", billing="not_billed")])
+    client = GatewayChatClient(lease, rec.make, retries=3, retry_backoff_s=0.0)
+    rec.armed = True
+    with pytest.raises(LLMClientError, match="429"):
+        client.complete([])
+    assert client.turn == 0 and len(rec.built) == 2
+    rec.armed = False
+    client = GatewayChatClient(lease, rec.make, retries=1, retry_backoff_s=0.0)
+    rec.failures = [LLMClientError("lost"), LLMClientError("lost again")]
+    rec.armed = True
+    with pytest.raises(LLMClientError, match="again"):
+        client.complete([])
+    assert client.turn == 0
+    client.complete([])
+    assert client.turn == 1
+    # Two probes, one rejected send, two ambiguous sends, one success: all turn 0.
+    assert len(rec.built) == 6
+    assert all(h[TURN_KEY_HEADER] == lease.turn_key(0) for _, h in rec.built)
+    with pytest.raises(ValueError):
+        GatewayChatClient(lease, rec.make, retries=-1)
+
+
+def test_client_refuses_to_send_after_lease_release() -> None:
+    pool = GatewaySlotPool(FakeAuthority(), run_id="run")
+    lease = pool.acquire("slot-00", "ep")
+    rec = Recorder()
+    client = pool.chat_client(lease, rec.make)
+    client.complete([])
+    pool.release(lease)
+    with pytest.raises(LLMClientError, match="no longer active") as info:
+        client.complete([])
+    assert info.value.billing == "not_billed"
+    assert len(rec.built) == 2
+
+
+# ---------------------------------------------------------------------------
+# Fleet integration: lease lifecycle on every exit path
+# ---------------------------------------------------------------------------
+
+
+def stub_route(
+    authority: FakeAuthority, built: list[tuple[int, str, dict[str, str]]], **kwargs: Any
+) -> GatewayRoute:
+    def factory(index: int, token: str, headers: Mapping[str, str]) -> ChatClient:
+        built.append((index, token, dict(headers)))
+        return StubChat(headers=headers, token=token)
+
+    return GatewayRoute(authority, factory, **kwargs)
+
+
+def test_direct_endpoint_mode_is_unchanged(tmp_path: Path) -> None:
+    calls: list[int] = []
+
+    def factory(index: int) -> ChatClient:
+        calls.append(index)
+        return StubChat()
+
+    runner = FleetRunner(fleet_config(tmp_path, None, llm_factory=factory), pool=fake_pool())
+    assert runner.gateway_slots is None
+    summary = runner.run()
+    assert summary.episodes_finished == 1 and calls == [0]
+
+
+def test_fleet_leases_one_slot_per_episode_and_releases_it(tmp_path: Path) -> None:
+    authority = FakeAuthority()
+    built: list[tuple[int, str, dict[str, str]]] = []
+    direct: list[int] = []
+
+    def direct_llm(index: int) -> ChatClient:
+        direct.append(index)
+        return StubChat()
+
+    config = fleet_config(
+        tmp_path,
+        stub_route(authority, built),
+        llm_factory=direct_llm,
+        concurrency=2,
+        episodes=4,
+    )
+    runner = FleetRunner(config, pool=fake_pool())
+    summary = runner.run()
+    slots = runner.gateway_slots
+    assert slots is not None
+    assert summary.episodes_finished == 4 and summary.verdicts == {"no_patch": 4}
+    assert direct == [] and slots.active_leases() == ()
+    attempts = {h[ATTEMPT_ID_HEADER] for _, _, h in built}
+    assert attempts == {f"gw-run-{i:06d}" for i in range(4)}
+    for _, token, headers in built:
+        assert token in authority.tokens.values()
+        assert headers[TURN_KEY_HEADER] == derive_turn_key("gw-run", headers[ATTEMPT_ID_HEADER], 0)
+    # Every acquire and every release re-arms the slot budget.
+    assert len(authority.resets) == 8
+    assert set(authority.resets) <= {"fleet-slot-00", "fleet-slot-01"}
+
+
+@pytest.mark.parametrize("failure", ["factory", "complete", "no_capacity", "acquire_raises"])
+def test_lease_released_on_every_exit_path(
+    tmp_path: Path, failure: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    authority = FakeAuthority()
+
+    def factory(index: int, token: str, headers: Mapping[str, str]) -> ChatClient:
+        if failure == "factory":
+            raise RuntimeError("client init failed")
+        if failure == "complete":
+            return StubChat(raise_in_complete=RuntimeError("model crashed"))
+        return StubChat()
+
+    pool = fake_pool()
+    if failure == "no_capacity":
+        pool = NodePool(["http://10.0.0.9:1"], client_factory=lambda u: FakeWorkerClient(u, "n9"))
+    route = GatewayRoute(authority, factory)
+    config = fleet_config(tmp_path, route, max_consecutive_errors=1, acquire_timeout_s=0.05)
+    runner = FleetRunner(config, pool=pool)
+    if failure == "acquire_raises":
+
+        def boom(**kwargs: object) -> None:
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(pool, "acquire_pair", boom)
+        with pytest.raises(KeyboardInterrupt):
+            runner.run_episode(0, "slot-00")
+    else:
+        runner.run()
+    slots = runner.gateway_slots
+    assert slots is not None and slots.active_leases() == ()
+    assert authority.resets and len(authority.resets) % 2 == 0
+    if failure in ("factory", "complete"):
+        assert runner.summary.errors == 1
+        assert all(n.inflight == 0 for n in pool.nodes)
+    if failure == "no_capacity":
+        assert runner.summary.deferred == 1
+
+
+def test_busy_gateway_slot_defers_episode(tmp_path: Path) -> None:
+    authority = FakeAuthority()
+    built: list[tuple[int, str, dict[str, str]]] = []
+    runner = FleetRunner(
+        fleet_config(tmp_path, stub_route(authority, built), max_consecutive_errors=1),
+        pool=fake_pool(),
+    )
+    slots = runner.gateway_slots
+    assert slots is not None
+    held = slots.acquire("slot-00", "someone-else")
+    assert runner.run_episode(0, "slot-00") is None
+    assert runner.summary.deferred == 1 and built == []
+    assert slots.active_leases() == (held,)
+    assert all(n.inflight == 0 for n in runner.pool.nodes)
+
+
+# ---------------------------------------------------------------------------
+# End to end through a real InferenceGatewayServer
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Upstream:
+    """Fake OpenAI upstream: one bash call, then finish. Records gateway session keys."""
+
+    usage_tokens: int = 5000
+    calls: int = 0
+    session_keys: list[str] = field(default_factory=list[str])
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def reply(self, body: dict[str, Any]) -> bytes:
+        messages = body.get("messages", [])
+        if len(messages) <= 2:
+            call_id, name, args = "c1", "bash", {"cmd": "true"}
+        else:
+            call_id, name, args = "c2", "finish", {"summary": "done"}
+        function = {"name": name, "arguments": json.dumps(args)}
+        call = {"id": call_id, "type": "function", "function": function}
+        message = {"role": "assistant", "content": None, "tool_calls": [call]}
+        return json.dumps(
+            {
+                "model": body.get("model"),
+                "choices": [{"message": message, "finish_reason": "tool_calls"}],
+                "usage": {
+                    "prompt_tokens": self.usage_tokens - 10,
+                    "completion_tokens": 10,
+                    "total_tokens": self.usage_tokens,
+                },
+            }
+        ).encode()
+
+    @contextmanager
+    def serve(self) -> Generator[str]:
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                with owner.lock:
+                    owner.calls += 1
+                    owner.session_keys.append(self.headers.get("X-SwarmLab-Session-Key", ""))
+                data = owner.reply(json.loads(raw))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+
+def real_gateway(upstream_url: str, *, token_budget: int) -> InferenceGatewayServer:
+    return InferenceGatewayServer(
+        InferenceGatewayConfig(
+            upstream_base_url=upstream_url,
+            bind_port=0,
+            default_token_budget=token_budget,
+        ),
+        upstream_api_key="dummy-upstream-key",
+    )
+
+
+@pytest.mark.slow
+def test_six_agents_two_episodes_each_through_real_gateway(tmp_path: Path) -> None:
+    upstream = Upstream()
+    # Two calls of 5000 tokens fit one episode; a second episode on the same slot
+    # only fits because the lease re-arms the slot budget.
+    with upstream.serve() as url, real_gateway(url, token_budget=12_000) as gateway:
+        factory = openai_gateway_client_factory(
+            lambda: gateway.url + "/v1", [MODEL], max_tokens=64, timeout_s=10.0
+        )
+        config = fleet_config(tmp_path, GatewayRoute(gateway, factory), concurrency=6, episodes=12)
+        runner = FleetRunner(config, pool=fake_pool())
+        summary = runner.run()
+        events = gateway.telemetry_events()
+    assert summary.episodes_finished == 12, summary.to_dict()
+    assert summary.verdicts == {"no_patch": 12} and summary.errors == 0
+    assert upstream.calls == 24
+    assert len(set(upstream.session_keys)) == 6
+    assert {e.slot_id for e in events} == {f"fleet-slot-{i:02d}" for i in range(6)}
+    assert {e.attempt_id for e in events} == {f"gw-run-{i:06d}" for i in range(12)}
+    assert all(e.status_code == 200 for e in events)
+    slots = runner.gateway_slots
+    assert slots is not None and slots.active_leases() == ()
+
+
+@pytest.mark.slow
+def test_shared_slot_without_lease_exhausts_budget_control(tmp_path: Path) -> None:
+    """Negative control: direct mode with one shared slot token hits the shared budget."""
+    upstream = Upstream()
+    with upstream.serve() as url, real_gateway(url, token_budget=12_000) as gateway:
+        token = gateway.issue_slot_token("shared")
+
+        def llm(index: int) -> ChatClient:
+            return OpenAICompatibleLLMClient(
+                gateway.url + "/v1", MODEL, api_key=token, max_tokens=64, timeout_s=10.0
+            )
+
+        config = fleet_config(tmp_path, None, llm_factory=llm, episodes=2)
+        summary = FleetRunner(config, pool=fake_pool()).run()
+    # Episode 0 spends 10k of the shared 12k; episode 1's second call is refused.
+    assert summary.verdicts == {"no_patch": 1, "llm_error": 1}
+    assert upstream.calls == 3
+
+
+@pytest.mark.slow
+def test_retried_turn_replays_without_second_upstream_call() -> None:
+    upstream = Upstream()
+    with upstream.serve() as url, real_gateway(url, token_budget=100_000) as gateway:
+        factory = openai_gateway_client_factory(gateway.url + "/v1", [MODEL], max_tokens=64)
+        pool = GatewaySlotPool(gateway, run_id="replay", retry_backoff_s=0.0)
+        lease = pool.acquire("slot-00", "replay-000000")
+        lost = {"armed": True}
+
+        def make(token: str, headers: Mapping[str, str]) -> ChatClient:
+            inner = factory(0, token, headers)
+
+            class LoseFirstReply:
+                model_info = inner.model_info
+
+                def complete(
+                    self,
+                    messages: Sequence[Mapping[str, object]],
+                    *,
+                    tools: Sequence[Mapping[str, object]] | None = None,
+                    budget: BudgetMeter | None = None,
+                ) -> ChatCompletion:
+                    completion = inner.complete(messages, tools=tools, budget=budget)
+                    if lost["armed"]:
+                        lost["armed"] = False
+                        raise LLMClientError("connection lost after send")
+                    return completion
+
+            return LoseFirstReply()
+
+        client = pool.chat_client(lease, make)
+        messages: list[dict[str, object]] = [{"role": "user", "content": "go"}]
+        first = client.complete(messages)
+        assert upstream.calls == 1 and client.turn == 1
+        assert first.tool_calls[0].name == "bash"
+        # A fresh client for the same episode (worker respawn) replays turn 0.
+        pool.release(lease)
+        again = pool.acquire("slot-00", "replay-000000")
+        respawned = pool.chat_client(again, lambda t, h: factory(0, t, h))
+        replay = respawned.complete(messages)
+        assert upstream.calls == 1 and replay.tool_calls == first.tool_calls
+        assert respawned.turn == 1
+        # A different payload under the same turn key is refused, not forwarded.
+        conflicting = pool.chat_client(again, lambda t, h: factory(0, t, h))
+        with pytest.raises(LLMClientError, match="409") as info:
+            conflicting.complete([*messages, {"role": "user", "content": "x"}])
+        assert info.value.billing == "not_billed" and conflicting.turn == 0
+        assert upstream.calls == 1
