@@ -59,6 +59,7 @@ from swarmlab.cluster.config import (
 from swarmlab.cluster.gateway_lease import (
     GatewayLeaseError,
     GatewayRoute,
+    GatewaySlotBusyError,
     GatewaySlotLease,
     GatewaySlotPool,
 )
@@ -817,7 +818,7 @@ class FleetRunner:
     def status(self) -> dict[str, object]:
         with self._lock:
             summary = self._summary.to_dict()
-        return {
+        status: dict[str, object] = {
             "schema": "swarmlab.fleet-status.v1",
             "run_id": self._config.run_id,
             "started_at": self._started_at,
@@ -825,7 +826,6 @@ class FleetRunner:
             "mode": "daemon" if self._config.daemon else "episodes",
             "episodes_target": None if self._config.daemon else self._config.episodes,
             "concurrency": self._config.concurrency,
-            "gateway_nonce": self._gateway_slots.nonce if self._gateway_slots else None,
             "budget": {
                 "cap_usd": self._budget.cap_usd,
                 "spent_usd": round(self._budget.spent_usd, 8),
@@ -846,6 +846,10 @@ class FleetRunner:
             ],
             "cluster_state": self.cluster_state().model_dump(mode="json"),
         }
+        # Gateway runs only, so direct-mode v1 status keys stay unchanged.
+        if self._gateway_slots is not None:
+            status["gateway_nonce"] = self._gateway_slots.nonce
+        return status
 
     def write_status(self) -> None:
         path = self._config.status_path
@@ -908,6 +912,10 @@ class FleetRunner:
         if self._gateway_slots is not None:
             try:
                 lease = self._gateway_slots.acquire(slot, rollout_id)
+            except GatewaySlotBusyError:
+                # Ordinary contention, like a busy witness lane: wait, do not count it.
+                self._defer("gateway slot busy", backpressure=True)
+                return None
             except GatewayLeaseError:
                 self._defer("gateway slot unavailable")
                 return None

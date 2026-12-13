@@ -24,6 +24,7 @@ from swarmlab.cluster.gateway_lease import (
     GatewayChatClient,
     GatewayLeaseError,
     GatewayRoute,
+    GatewaySlotBusyError,
     GatewaySlotLease,
     GatewaySlotPool,
     derive_turn_key,
@@ -252,6 +253,29 @@ def test_turn_key_is_deterministic_hex_and_domain_separated() -> None:
             derive_turn_key("r", "e", 0, nonce=bad_nonce)
 
 
+def test_turn_key_rejects_non_string_and_surrogate_identifiers() -> None:
+    bad_ids = cast(tuple[str, ...], (0, 1, True, False, None, ["r"], ("r",), b"r"))
+    for bad in bad_ids:
+        with pytest.raises(ValueError, match="non-empty string"):
+            derive_turn_key(bad, "e", 0, nonce=NONCE)
+        with pytest.raises(ValueError, match="non-empty string"):
+            derive_turn_key("r", bad, 0, nonce=NONCE)
+    # ensure_ascii would render the pair and the scalar alike; refuse surrogates.
+    pair = "\ud83d\ude00"
+    for bad in (pair, "x\ud800", "\udfff"):
+        with pytest.raises(ValueError, match="surrogate"):
+            derive_turn_key(bad, "e", 0, nonce=NONCE)
+        with pytest.raises(ValueError, match="surrogate"):
+            derive_turn_key("r", bad, 0, nonce=NONCE)
+    scalar = "\U0001f600"
+    key = derive_turn_key(scalar, scalar, 0, nonce=NONCE)
+    assert len(key) == 64 and key != derive_turn_key("r", scalar, 0, nonce=NONCE)
+    with pytest.raises(ValueError, match="run_id"):
+        GatewaySlotPool(FakeAuthority(), run_id=pair)
+    with pytest.raises(GatewayLeaseError, match="episode_id"):
+        GatewaySlotPool(FakeAuthority(), run_id="run").acquire("slot-00", pair)
+
+
 def test_pool_nonce_is_random_per_pool_and_bound_into_leases() -> None:
     first = GatewaySlotPool(FakeAuthority(), run_id="run")
     second = GatewaySlotPool(FakeAuthority(), run_id="run")
@@ -327,6 +351,91 @@ def test_dropped_pool_frees_its_claims() -> None:
     del pool
     gc.collect()
     assert GatewaySlotPool(authority, run_id="run").acquire("slot-00", "next")
+
+
+def test_shared_explicit_nonce_never_shares_slot_ownership() -> None:
+    import gc
+
+    authority = FakeAuthority()
+    first = GatewaySlotPool(authority, run_id="run-a", nonce=NONCE)
+    second = GatewaySlotPool(authority, run_id="run-b", nonce=NONCE)
+    held = first.acquire("slot-00", "a")
+    with pytest.raises(GatewaySlotBusyError, match="already leased"):
+        second.acquire("slot-00", "b")
+    assert authority.resets == ["fleet-slot-00"]
+    assert first.is_active(held)
+    # Collecting an unused sibling with the same nonce leaves the claim alone.
+    del second
+    gc.collect()
+    with pytest.raises(GatewaySlotBusyError):
+        GatewaySlotPool(authority, run_id="run-c", nonce=NONCE).acquire("slot-00", "c")
+    assert authority.resets == ["fleet-slot-00"] and first.is_active(held)
+    assert first.release(held)
+    assert GatewaySlotPool(authority, run_id="run-d", nonce=NONCE).acquire("slot-00", "d")
+
+
+def test_gc_finalizer_never_deadlocks_on_the_claims_lock() -> None:
+    import gc
+
+    from swarmlab.cluster import gateway_lease
+
+    authority = FakeAuthority()
+    # Deterministic: collect a cyclic dropped pool on a thread that already
+    # holds _CLAIMS_LOCK, as the cyclic GC can when it fires inside _claim.
+    done = threading.Event()
+
+    def collect_while_locked() -> None:
+        with gateway_lease._CLAIMS_LOCK:
+            dropped = GatewaySlotPool(authority, run_id="dropped")
+            cycle: list[object] = [dropped]
+            cycle.append(cycle)
+            del dropped, cycle
+            gc.collect()
+        done.set()
+
+    holder = threading.Thread(target=collect_while_locked, daemon=True)
+    holder.start()
+    holder.join(timeout=10)
+    assert done.is_set(), "finalizer re-entered _CLAIMS_LOCK"
+
+    live = GatewaySlotPool(authority, run_id="live")
+    rival = GatewaySlotPool(authority, run_id="rival")
+    errors: list[BaseException] = []
+
+    def churn() -> None:
+        try:
+            for i in range(1500):
+                # A dropped pool reachable only through a cycle: freed by the
+                # cyclic GC, which can fire inside _claim or _unclaim.
+                dropped = GatewaySlotPool(authority, run_id="dropped")
+                dropped.acquire(f"d-{i % 7}", "x")
+                cycle: list[object] = [dropped]
+                cycle.append(cycle)
+                del dropped, cycle
+                lease = live.acquire("slot-00", f"ep-{i}")
+                try:
+                    rival.acquire("slot-00", "steal")
+                except GatewaySlotBusyError:
+                    pass
+                else:
+                    raise AssertionError("claim not enforced")
+                live.release(lease)
+        except BaseException as exc:
+            errors.append(exc)
+
+    old = gc.get_threshold()
+    gc.set_threshold(1)
+    try:
+        worker = threading.Thread(target=churn, daemon=True)
+        worker.start()
+        worker.join(timeout=60)
+    finally:
+        gc.set_threshold(*old)
+    assert not worker.is_alive(), "acquire/release wedged on _CLAIMS_LOCK"
+    assert errors == []
+    gc.collect()
+    # Every dropped pool's claims were drained, so its slots are free again.
+    assert rival.acquire("d-0", "after") and rival.acquire("slot-00", "after")
 
 
 def test_pool_fails_closed_on_bad_ids_reset_failure_and_missing_tokens() -> None:
@@ -461,6 +570,126 @@ def test_client_refuses_to_send_after_lease_release() -> None:
     assert len(rec.built) == 2
 
 
+def test_release_during_client_construction_keeps_slot_until_attempt_ends() -> None:
+    """Astra R1 repro: the factory releases X and tries to acquire Y mid-attempt."""
+    authority = FakeAuthority()
+    pool = GatewaySlotPool(authority, run_id="run")
+    rival = GatewaySlotPool(authority, run_id="run")
+    x = pool.acquire("slot-00", "x")
+    order: list[str] = []
+    armed = {"on": False}
+
+    def make(token: str, headers: Mapping[str, str]) -> ChatClient:
+        if armed["on"]:
+            armed["on"] = False
+            order.append("start")
+            assert pool.release(x) is True and not pool.is_active(x)
+            assert pool.release(x) is False
+            for contender in (pool, rival):
+                try:
+                    contender.acquire("slot-00", "y")
+                    order.append("Y acquired")
+                except GatewaySlotBusyError:
+                    order.append("Y busy")
+            # The slot is still X's: no reset happened during the attempt.
+            assert authority.resets == ["fleet-slot-00"]
+        stub = StubChat(headers=headers, token=token)
+        return _OrderedChat(stub, order)
+
+    client = pool.chat_client(x, make)
+    armed["on"] = True
+    client.complete([])
+    assert order == ["start", "Y busy", "Y busy", "X sent"]
+    # Drained after X's attempt: one reset, then the slot is free.
+    assert authority.resets == ["fleet-slot-00", "fleet-slot-00"]
+    assert pool.active_leases() == ()
+    with pytest.raises(LLMClientError, match="no longer active"):
+        client.complete([])
+    y = rival.acquire("slot-00", "y")
+    assert rival.is_active(y) and len(authority.resets) == 3
+
+
+@dataclass
+class _OrderedChat:
+    inner: StubChat
+    order: list[str]
+
+    @property
+    def model_info(self) -> ModelInfo:
+        return self.inner.model_info
+
+    def complete(
+        self,
+        messages: Sequence[Mapping[str, object]],
+        *,
+        tools: Sequence[Mapping[str, object]] | None = None,
+        budget: BudgetMeter | None = None,
+    ) -> ChatCompletion:
+        self.order.append("X sent")
+        return self.inner.complete(messages, tools=tools, budget=budget)
+
+
+def test_concurrent_release_waits_for_pinned_attempt_before_handoff() -> None:
+    authority = FakeAuthority()
+    pool = GatewaySlotPool(authority, run_id="run")
+    x = pool.acquire("slot-00", "x")
+    entered = threading.Event()
+    proceed = threading.Event()
+    armed = {"on": False}
+
+    def make(token: str, headers: Mapping[str, str]) -> ChatClient:
+        if armed["on"]:
+            entered.set()
+            assert proceed.wait(10)
+        return StubChat(headers=headers, token=token)
+
+    client = pool.chat_client(x, make)
+    armed["on"] = True
+    results: list[object] = []
+    thread = threading.Thread(target=lambda: results.append(client.complete([])))
+    thread.start()
+    try:
+        assert entered.wait(10)
+        started = time.monotonic()
+        assert pool.release(x) is True
+        assert time.monotonic() - started < 1.0  # release never blocks on the pin
+        assert not pool.is_active(x) and pool.active_leases() == ()
+        with pytest.raises(GatewaySlotBusyError):
+            pool.acquire("slot-00", "y")
+        assert authority.resets == ["fleet-slot-00"]
+    finally:
+        proceed.set()
+        thread.join(10)
+    assert not thread.is_alive() and len(results) == 1
+    assert authority.resets == ["fleet-slot-00", "fleet-slot-00"]
+    y = pool.acquire("slot-00", "y")
+    assert pool.is_active(y) and authority.resets == ["fleet-slot-00"] * 3
+
+
+def test_retry_re_pins_and_refuses_a_lease_closed_mid_attempt() -> None:
+    authority = FakeAuthority()
+    pool = GatewaySlotPool(authority, run_id="run", turn_retries=3, retry_backoff_s=0.0)
+    lease = pool.acquire("slot-00", "ep")
+    built: list[str] = []
+    armed = {"on": False}
+
+    def make(token: str, headers: Mapping[str, str]) -> ChatClient:
+        if not armed["on"]:
+            return StubChat()
+        built.append(headers[TURN_KEY_HEADER])
+        pool.release(lease)
+        return StubChat(raise_in_complete=LLMClientError("connection reset"))
+
+    client = pool.chat_client(lease, make)
+    armed["on"] = True
+    with pytest.raises(LLMClientError, match="no longer active") as info:
+        client.complete([])
+    assert info.value.billing == "not_billed"
+    assert len(built) == 1 and client.turn == 0
+    assert authority.resets == ["fleet-slot-00", "fleet-slot-00"]
+    assert pool.acquire("slot-00", "next")
+
+
 # ---------------------------------------------------------------------------
 # Fleet integration: lease lifecycle on every exit path
 # ---------------------------------------------------------------------------
@@ -487,6 +716,35 @@ def test_direct_endpoint_mode_is_unchanged(tmp_path: Path) -> None:
     assert runner.gateway_slots is None
     summary = runner.run()
     assert summary.episodes_finished == 1 and calls == [0]
+    # Direct-mode v1 status keys are exactly the ones on main.
+    assert set(runner.status()) == DIRECT_STATUS_KEYS
+
+
+DIRECT_STATUS_KEYS = {
+    "schema",
+    "run_id",
+    "started_at",
+    "updated_at",
+    "mode",
+    "episodes_target",
+    "concurrency",
+    "budget",
+    "summary",
+    "nodes",
+    "cluster_state",
+}
+
+
+def test_gateway_nonce_is_reported_only_for_gateway_runs(tmp_path: Path) -> None:
+    direct = FleetRunner(fleet_config(tmp_path / "d", None), pool=fake_pool()).status()
+    assert "gateway_nonce" not in direct and set(direct) == DIRECT_STATUS_KEYS
+    runner = FleetRunner(
+        fleet_config(tmp_path / "g", stub_route(FakeAuthority(), [])), pool=fake_pool()
+    )
+    gateway = runner.status()
+    slots = runner.gateway_slots
+    assert slots is not None and gateway["gateway_nonce"] == slots.nonce
+    assert set(gateway) == DIRECT_STATUS_KEYS | {"gateway_nonce"}
 
 
 def test_fleet_leases_one_slot_per_episode_and_releases_it(tmp_path: Path) -> None:
@@ -578,6 +836,40 @@ def test_busy_gateway_slot_defers_episode(tmp_path: Path) -> None:
     assert runner.summary.deferred == 1 and built == []
     assert slots.active_leases() == (held,)
     assert all(n.inflight == 0 for n in runner.pool.nodes)
+    # Contention is backpressure: even a threshold of one does not stop the fleet.
+    assert runner.summary.stop_reason == "" and not runner._stop.is_set()
+
+
+def test_busy_gateway_slot_backs_off_then_resumes(tmp_path: Path) -> None:
+    authority = FakeAuthority()
+    built: list[tuple[int, str, dict[str, str]]] = []
+    config = fleet_config(
+        tmp_path, stub_route(authority, built), max_consecutive_errors=1, idle_backoff_s=0.01
+    )
+    runner = FleetRunner(config, pool=fake_pool())
+    slots = runner.gateway_slots
+    assert slots is not None
+    # Another runner on the same gateway holds slot-00 for a while.
+    other = GatewaySlotPool(authority, run_id="other")
+    held = other.acquire("slot-00", "someone-else")
+    timer = threading.Timer(0.3, other.release, args=(held,))
+    timer.start()
+    try:
+        summary = runner.run()
+    finally:
+        timer.cancel()
+    assert summary.deferred >= 1 and summary.episodes_finished == 1
+    assert summary.verdicts == {"no_patch": 1}
+    assert summary.stop_reason == "episodes complete" and len(built) >= 1
+
+
+def test_gateway_setup_failure_still_trips_the_error_stop(tmp_path: Path) -> None:
+    authority = FakeAuthority(fail_reset=True)
+    config = fleet_config(tmp_path, stub_route(authority, []), max_consecutive_errors=1)
+    runner = FleetRunner(config, pool=fake_pool())
+    summary = runner.run()
+    assert summary.stop_reason == "gateway slot unavailable"
+    assert summary.episodes_finished == 0 and summary.deferred == 1
 
 
 # ---------------------------------------------------------------------------
