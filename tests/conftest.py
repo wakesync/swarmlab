@@ -70,9 +70,8 @@ def is_slow(nodeid: str) -> bool:
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Give every item exactly one speed marker; an explicit ``slow`` mark wins."""
+    """Give every item exactly one speed marker; an explicit ``slow`` or ``fast`` mark wins."""
     for item in items:
-        explicit_slow = item.get_closest_marker("slow") is not None
-        if explicit_slow:
+        if item.get_closest_marker("slow") or item.get_closest_marker("fast"):
             continue
         item.add_marker(pytest.mark.slow if is_slow(item.nodeid) else pytest.mark.fast)

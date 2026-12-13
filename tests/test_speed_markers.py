@@ -37,6 +37,32 @@ def test_every_item_gets_exactly_one_speed_marker(request: pytest.FixtureRequest
     assert len(names & {"fast", "slow"}) == 1
 
 
+class _Item:
+    """Just enough of pytest.Item for pytest_collection_modifyitems."""
+
+    def __init__(self, nodeid: str, *explicit: str) -> None:
+        self.nodeid = nodeid
+        self.marks = set(explicit)
+
+    def get_closest_marker(self, name: str) -> object:
+        return name if name in self.marks else None
+
+    def add_marker(self, mark: pytest.MarkDecorator) -> None:
+        self.marks.add(mark.name)
+
+
+@pytest.mark.parametrize("explicit", ["fast", "slow"])
+@pytest.mark.parametrize(
+    "nodeid",
+    ["tests/test_firecracker_cluster.py::test_x", "tests/test_contracts_ledger.py::test_x"],
+)
+def test_explicit_marker_wins_over_table(explicit: str, nodeid: str) -> None:
+    modify = run_path(str(ROOT / "tests" / "conftest.py"))["pytest_collection_modifyitems"]
+    item = _Item(nodeid, explicit)
+    modify(None, [item])
+    assert item.marks == {explicit}
+
+
 @pytest.mark.slow
 def test_markers_registered_and_fast_subset_excludes_slow() -> None:
     """``-m fast`` and ``-m slow`` partition the collected suite (strict markers)."""
