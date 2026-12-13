@@ -24,13 +24,18 @@ import re
 import shlex
 import stat
 import subprocess
+import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import IO, Literal, cast
 
 from swarmlab.contracts import MetricDirection, ProblemSpec, VerifierSpec
-from swarmlab.sandbox.anti_vacuity import AntiVacuityConfig, strip_dafny_comments
+from swarmlab.sandbox.anti_vacuity import (
+    AntiVacuityConfig,
+    check_workspace_anti_vacuity,
+    strip_dafny_comments,
+)
 
 __all__ = [
     "DAFNYBENCH_FROZEN_PATHS",
@@ -570,11 +575,13 @@ def load_dafnybench_jsonl(
     source = Path(path)
     if limit is not None and limit < 1:
         raise RealCorpusError("limit must be >= 1")
+    skipped = 0
     entries: list[DafnyBenchEntry] = []
     seen: set[str] = set()
     command = tuple(verifier_command) if verifier_command is not None else None
 
     def add(raw_id: str, file_name: str, hints: str, truth: str | None) -> bool:
+        nonlocal skipped
         entry = _make_entry(
             raw_id=raw_id,
             file_name=file_name,
@@ -587,6 +594,11 @@ def load_dafnybench_jsonl(
         if entry.task_id in seen:
             raise RealCorpusError(f"duplicate DafnyBench task id {entry.task_id!r}")
         seen.add(entry.task_id)
+        if not check_workspace_anti_vacuity(
+            {entry.file_path: entry.hints_removed}, build_dafnybench_anti_vacuity(entry)
+        ).ok:
+            skipped += 1
+            return False
         entries.append(entry)
         return limit is not None and len(entries) >= limit
 
@@ -615,6 +627,11 @@ def load_dafnybench_jsonl(
                 break
     else:
         raise RealCorpusError(f"DafnyBench path not found: {source.name}")
+    if skipped:
+        reason = f"Skipped {skipped} DafnyBench input(s) failing base anti-vacuity checks"
+        if not entries:
+            raise RealCorpusError(reason)
+        warnings.warn(reason, stacklevel=2)
     if not entries:
         raise RealCorpusError("DafnyBench dataset is empty")
     return tuple(entries)

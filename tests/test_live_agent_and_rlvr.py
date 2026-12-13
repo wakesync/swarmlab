@@ -998,6 +998,26 @@ def test_rlvr_env_reset_step_score_close(
     _replay_ok(tmp_path / "rlvr-ledger", problem.problem_id, capsys)
 
 
+def test_rlvr_masks_inherited_violation(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    repo = Path(problem.repo_url)
+    source = repo / "spec.dfy"
+    source.write_text(source.read_text().replace("r :=", "assume false; r :="))
+    _git(repo, "commit", "-qam", "invalid input")
+    pinned = problem.model_copy(update={"base_sha": _git(repo, "rev-parse", "HEAD").strip()})
+    gate = PatchGuardGate(AntiVacuityConfig())
+    with _rlvr_server(tmp_path, pinned, workers, gate) as server:
+        client = RLVREnvClient(server.url, token=ENV_TOKEN)
+        eid = cast(str, client.reset("toy")["env_id"])
+        client.step(eid, tool_call("write_file", path="value.txt", content="5\n"))
+        scored = client.score(eid)
+        client.close(eid)
+    assert scored["verdict"] == "error"
+    assert scored["reward"] is None and scored["trainable"] is False
+    assert not any(w.verifies for w in workers)
+
+
 def test_rlvr_env_anti_vacuity_rejections(
     tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
 ) -> None:
@@ -1018,7 +1038,7 @@ def test_rlvr_env_anti_vacuity_rejections(
         scored = client.score(env_id)
         client.close(env_id)
     assert scored["verdict"] == "rejected_vacuous"
-    assert scored["reward"] == -1.0
+    assert scored["reward"] == -1.0 and scored["trainable"] is True
     audit = cast(dict[str, Any], scored["anti_vacuity"])
     assert audit["vacuous"] is True and audit["ok"] is False
     assert sum(len(w.verifies) for w in workers) == 0
@@ -1104,6 +1124,18 @@ def test_load_git_repo_task(repo: tuple[Path, str]) -> None:
             verify_command="true",
             allowed_paths=["../escape"],
         )
+
+
+def test_dafnybench_skips_inherited_violation(tmp_path: Path) -> None:
+    rows = [
+        {"id": "bad", "hints_removed": "method Bad() { assume false; }"},
+        {"id": "clean", "hints_removed": DAFNY_HINTS},
+    ]
+    path = tmp_path / "tasks.jsonl"
+    path.write_text("\n".join(map(json.dumps, rows)))
+    with pytest.warns(UserWarning, match="Skipped 1 DafnyBench input.*anti-vacuity"):
+        entries = load_dafnybench_jsonl(path, limit=1)
+    assert [entry.hints_removed for entry in entries] == [DAFNY_HINTS]
 
 
 def test_load_dafnybench_jsonl_and_directory(tmp_path: Path) -> None:
