@@ -29,7 +29,7 @@ from swarmlab.contracts.ticket import (
 )
 
 from . import ed25519
-from .evidence_outbox import Outbox
+from .evidence_outbox import MAX_BATCH, Outbox
 from .redemption import Store, cas, packed, sha
 from .supervisor import Data, Position, SupervisorClient, bt
 from .ticket_verify import Pin, Policy, admit
@@ -91,6 +91,7 @@ def signer(seed: str):
 
 class TicketEnforcer:
     def __init__(self, config: Data, clock: Callable[[], int] = lambda: int(time.time())):
+        self.dirty = True
         self.config = c = config
         self.clock = clock
         self.owner = c["owner"]
@@ -163,12 +164,13 @@ class TicketEnforcer:
         sup.prefix = self.prefix
         sup.current = s.head
         self.prefix(sup.cp)
-        if not sup.floor <= s.epoch < MAX:
+        if sup.cp != s.head() or not sup.floor == s.epoch < MAX:
             self.retire()
+        self.boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         with s.tx("T", "takeover"):
             s.sql(
                 "UPDATE writer SET epoch=epoch+1,fence_acked=0,admission_open=0,boot_id=?,sup_boot=?",
-                (Path("/proc/sys/kernel/random/boot_id").read_text().strip(), sup.boot),
+                (self.boot_id, sup.boot),
             )
         s.epoch += 1
         ack = sup.fence(s.epoch, s.head())
@@ -176,9 +178,10 @@ class TicketEnforcer:
             require(ack == (s.epoch, sup.boot))
             s.sql("UPDATE writer SET fence_acked=1")
         hw = self.relay.send("hw")
-        if hw.get("pin_status") != "active":
+        require(hw.get("status") == "ok")
+        if hw.get("pin_status") == "retired":
             self.retire()
-        require(hw["status"] == "ok")
+        require(hw.get("pin_status") == "active")
         try:
             self.out.prefix(hw["hw"])
         finally:
@@ -191,20 +194,27 @@ class TicketEnforcer:
         for i in sup.inventory:
             if i["state"] == "running":
                 sup.call("ADOPT", s.epoch, s.head(), exec=i["exec"])
-                self.wait(sup.call("STOP", s.epoch, s.head(), exec=i["exec"]))
+                inventory[i["exec"]] = self.wait(
+                    sup.call("STOP", s.epoch, s.head(), exec=i["exec"])
+                )
         for row in s.sql(
             "SELECT * FROM admissions WHERE state IN ('held','committed','running','closing')"
         ).fetchall():
             event = s.sql(
                 "SELECT event FROM transitions WHERE event LIKE ?", (row["attempt"] + ":%",)
             ).fetchone()
-            p, start = json.loads(event[0][33:])
+            p, start, *boots = json.loads(event[0][33:])
             if row["state"] == "held":
                 s.release(p, row["attempt"])
             else:
                 item = inventory.get(row["execution_id"])
-                zero = row["state"] == "committed" and (not item or item["fate"] == "never_started")
-                self.finish(p, start, {"fate": "never_started" if zero else "ambiguous_maybe_ran"})
+                if not item:
+                    dispatched = s.sql(
+                        "SELECT 1 FROM transitions WHERE event=?", ("dispatch:" + row["attempt"],)
+                    ).fetchone()
+                    zero = boots and row["state"] == "committed" and not dispatched
+                    item = {"fate": "never_started" if zero else "ambiguous_maybe_ran"}
+                self.finish(p, start, item, boots != [self.boot_id])
         for row in s.sql(
             "SELECT ticket_id FROM tombstones WHERE sign_state='pending_sign'"
         ).fetchall():
@@ -212,9 +222,29 @@ class TicketEnforcer:
         s.recovering = False
         with s.tx("O", "open"):
             s.sql("UPDATE writer SET admission_open=1")
+        self.dirty = False
+
+    def ensure_ready(self):
+        require(not self.retirement.exists())
+        if self.dirty or self.sup.rpc(op="STATUS")["sup_boot"] != self.sup.boot:
+            self.dirty = True
+            # Only the live writer can attest a just-committed, unacknowledged tx.
+            if self.s.head()[0] == self.sup.cp[0] + 1:
+                peer = SupervisorClient(self.sup.path, self.sup.key)
+                if peer.floor == self.s.epoch and peer.cp == self.sup.cp:
+                    peer.prefix = self.prefix
+                    peer.current = self.s.head
+                    require(peer.checkpoint(self.s.epoch, self.s.head()))
+            old = self.s
+            try:
+                self.start()
+            finally:
+                if self.s is not old:
+                    old.db.close()
 
     def channel(self, path: str, objects: list[str], **extra: Any) -> Data:
         s = self.s
+        retries = 0
         while True:
             require(not self.out.retired and not self.retirement.exists())
             head = s.head()
@@ -235,7 +265,9 @@ class TicketEnforcer:
                 if self.out.retired:
                     self.retire()
             if reply["continuity"] == "stale_anchor":
-                require(reply["hw"])
+                require(reply["hw"] and retries < 3)
+                time.sleep(0.05 * 2**retries)
+                retries += 1
                 continue
             require(reply["continuity"] == "ok" and reply["hw"] == body["head"])
             if path != "evidence":
@@ -257,6 +289,7 @@ class TicketEnforcer:
                 self.retire()
 
     def poll(self):
+        self.ensure_ready()
         s = self.s
         self.flush()
         for query in self.channel("poll", [])["queries"]:
@@ -289,11 +322,11 @@ class TicketEnforcer:
 
     def wait(self, item: Data) -> Data:
         while item["state"] == "running":
-            time.sleep(0.05)
+            time.sleep(0.25)
             item = self.sup.call("WAIT", self.s.epoch, self.s.head(), exec=item["exec"])
         return item
 
-    def finish(self, p: Data, start: int, item: Data):
+    def finish(self, p: Data, start: int, item: Data, reboot: bool = False):
         s, tid = self.s, ticket_id(p)
         guard = "R" if s.recovering else "N"
         row = s.sql("SELECT * FROM admissions WHERE ticket_id=?", (tid,)).fetchone()
@@ -306,8 +339,8 @@ class TicketEnforcer:
             sql = "UPDATE admissions SET state='closing' WHERE ticket_id=? AND owner_epoch=? AND state IN ('committed','running','closing')"
             cas(s.sql(sql, (tid, s.epoch)))
         end = item.get("stopped_bt_ms") or bt()
-        elapsed = max(0, end - start)
-        run = end - item["started_bt_ms"] if item.get("started_bt_ms") else 0
+        elapsed = 0 if reboot else max(0, end - start)
+        run = 0 if reboot else max(0, end - (item.get("started_bt_ms") or end))
         used = dict(
             vcpus=0 if zero else r["vcpus"],
             mem_mib=0 if zero else r["mem_mib"],
@@ -333,7 +366,7 @@ class TicketEnforcer:
             profile=r["profile"],
             used=used,
             exit="operator_failure" if unknown else "launch_failed" if zero else fate,
-            measure="unknown" if unknown else "complete",
+            measure="unknown" if unknown or reboot else "complete",
         )
         if fate == "ok":
             u["result"] = sha(packed({"code": item["code"]}))
@@ -346,6 +379,18 @@ class TicketEnforcer:
         return dict(exit=u["exit"], receipt=wire)
 
     def execute(self, raw: bytes) -> Data:
+        self.ensure_ready()
+        try:
+            return self.run(raw)
+        except Exception:
+            if self.dirty and not self.retirement.exists():
+                try:
+                    self.ensure_ready()
+                except Exception:
+                    self.dirty = True  # Admission stays closed until reconciliation succeeds.
+            raise
+
+    def run(self, raw: bytes) -> Data:
         s = self.s
         require(not self.out.retired and not self.retirement.exists())
         body = json.loads(raw)
@@ -363,8 +408,17 @@ class TicketEnforcer:
         attempt, x = secrets.token_hex(16), secrets.token_hex(16)
         start = bt()
         deadline = start + 1000 * min(p["limits"]["runtime_s"], r["timeout_s"])
-        s.hold_event = attempt + ":" + packed([p, start]).decode()
-        s.hold(p, r, attempt)
+        pending = s.sql("SELECT count(*) FROM outbox WHERE status='pending'").fetchone()[0]
+        require(pending < 8 * MAX_BATCH)
+        s.hold_event = attempt + ":" + packed([p, start, self.boot_id]).decode()
+        self.dirty = True
+        try:
+            s.hold(p, r, attempt)
+        except Exception:
+            self.dirty = bool(
+                s.sql("SELECT 1 FROM admissions WHERE attempt=?", (attempt,)).fetchone()
+            )
+            raise
         try:
             s.commit(p, attempt, x, lambda grant, req: check(req) == grant)
         except Exception:
@@ -377,7 +431,11 @@ class TicketEnforcer:
         tid = ticket_id(p)
         oid = s.sql("SELECT id FROM commit_evidence WHERE ticket_id=?", (tid,)).fetchone()[0]
         try:
-            require(oid in self.flush())
+            for _ in range(8):
+                if oid in self.flush():
+                    break
+            else:
+                raise ValueError("commit not acknowledged")
         except Exception:
             # No CREATE has been dispatched. A lost E response is retried by
             # the outbox, never interpreted as authority to launch later.
@@ -387,6 +445,8 @@ class TicketEnforcer:
         permit = s.sql(
             "SELECT launch_digest FROM permits WHERE execution_id=? AND epoch=?", (x, s.epoch)
         ).fetchone()
+        with s.tx("N", "dispatch:" + attempt):
+            pass
         item = self.sup.call(
             "CREATE",
             s.epoch,
@@ -402,6 +462,7 @@ class TicketEnforcer:
                 sql = "UPDATE admissions SET state='running' WHERE execution_id=? AND owner_epoch=? AND state='committed'"
                 cas(s.sql(sql, (x, s.epoch)))
         result = self.finish(p, start, self.wait(item))
+        self.dirty = False
         self.flush()
         return result
 
@@ -409,7 +470,9 @@ class TicketEnforcer:
         if self.tls:
             if not isinstance(connection, ssl.SSLSocket):
                 raise ValueError("mTLS required")
-            require(sha(connection.getpeercert(True) or b"") == self.config["client_sha256"])
+            require(
+                sha(connection.getpeercert(True) or b"") == self.config["client_sha256"].lower()
+            )
         try:
             return self.pool.submit(self.execute, raw).result()
         except sqlite3.IntegrityError as exc:

@@ -2,15 +2,19 @@
 
 Only the operator supplies argv. The verifier receives a normalized request on
 stdin and must not fork. Unconfirmed process death blocks supervisor restart.
-The watchdog survives worker loss, not supervisor loss. Use a private directory
+Mask sleep.target on production hosts: BOOTTIME counts suspend but the watchdog
+cannot run while suspended. Use a private directory
 and the same UID for the supervisor and journal writer in this local profile.
 """
 
+import ctypes
+import errno
 import fcntl
 import hmac
 import json
 import os
 import secrets
+import signal
 import socket
 import socketserver
 import sqlite3
@@ -38,6 +42,36 @@ def mac(key: bytes, data: Data) -> str:
     return hmac.digest(key, packed(data), "sha256").hex()
 
 
+def identity(pid: int) -> str | None:
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+    except FileNotFoundError:
+        return None
+    return None if fields[0] == "Z" else fields[19]
+
+
+def teardown(pid: int, ticks: str):
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = libc.pidfd_open(pid, 0)
+    if fd < 0:
+        if ctypes.get_errno() == errno.ESRCH:
+            return
+        raise OSError(ctypes.get_errno(), "pidfd_open")
+    try:
+        if identity(pid) == ticks:
+            if libc.pidfd_send_signal(fd, signal.SIGKILL, None, 0):
+                if ctypes.get_errno() == errno.ESRCH:
+                    return
+                raise OSError(ctypes.get_errno(), "pidfd_send_signal")
+            for _ in range(100):
+                if identity(pid) != ticks:
+                    return
+                time.sleep(0.01)
+            raise RuntimeError("unconfirmed teardown")
+    finally:
+        os.close(fd)
+
+
 class SupervisorServer(socketserver.UnixStreamServer):
     def __init__(
         self,
@@ -51,7 +85,9 @@ class SupervisorServer(socketserver.UnixStreamServer):
         allow_unverified_host_for_tests: bool = False,
     ):
         if not allow_unverified_host_for_tests:
-            require(Path("/sys/power/state").read_text().strip() == "")
+            power = Path("/sys/power/state")
+            if power.exists() and power.read_text().strip():
+                require(Path("/etc/systemd/system/sleep.target").resolve() == Path("/dev/null"))
         self.lead = int(enforcement_lead_s * 1000)
         require(self.lead > 0 and len(key) >= 32 and argv)
         self.key, self.argv = key, argv
@@ -64,6 +100,7 @@ class SupervisorServer(socketserver.UnixStreamServer):
         require(self.sql("PRAGMA journal_mode=WAL").fetchone()[0] == "wal")
         self.sql("PRAGMA synchronous=FULL")
         self.db.executescript("""
+        CREATE TABLE IF NOT EXISTS children(exec PRIMARY KEY,pid,ticks,boot);
         CREATE TABLE IF NOT EXISTS sup_meta(sup_boot,fence,ready,cp_lsn,cp_chain,inc);
         CREATE TABLE IF NOT EXISTS creates(exec PRIMARY KEY,ticket_id UNIQUE,epoch,
             launch_digest,state,fate,deadline_bt_ms,kill_bt_ms,started_bt_ms,stopped_bt_ms,
@@ -81,11 +118,17 @@ class SupervisorServer(socketserver.UnixStreamServer):
             self.sql(
                 "UPDATE creates SET state='failed',fate='never_started' WHERE state='intent_recorded'"
             )
-        unresolved = "SELECT 1 FROM creates WHERE state IN ('spawn_armed','running')"
-        if self.sql(unresolved).fetchone():
-            self.db.close()
-            self.lease.close()
-            raise RuntimeError("unconfirmed teardown; supervisor offline")
+        self.host_boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        with self.db:
+            for row in self.sql("SELECT * FROM creates WHERE state='running'").fetchall():
+                child = self.sql("SELECT * FROM children WHERE exec=?", (row["exec"],)).fetchone()
+                require(child is not None)
+                if child["boot"] == self.host_boot and child["ticks"]:
+                    teardown(child["pid"], child["ticks"])
+            self.sql(
+                "UPDATE creates SET state='gone',fate='ambiguous_maybe_ran' "
+                "WHERE state IN ('spawn_armed','running')"
+            )
         self.active: dict[str, subprocess.Popen[bytes]] = {}
         self.path = path
         path.unlink(missing_ok=True)
@@ -113,7 +156,8 @@ class SupervisorServer(socketserver.UnixStreamServer):
             require(q["anchor"] == cp and (head == cp or head[0] > cp[0]))
             x = q.get("exec", "")
             with self.db:
-                self.sql("UPDATE sup_meta SET fence=?,cp_lsn=?,cp_chain=?", (epoch, *head))
+                if head != cp or epoch != m["fence"]:
+                    self.sql("UPDATE sup_meta SET fence=?,cp_lsn=?,cp_chain=?", (epoch, *head))
                 if op == "CREATE":
                     r = q["request"]
                     launch = dict(
@@ -158,6 +202,13 @@ class SupervisorServer(socketserver.UnixStreamServer):
             return
         with self.db:
             self.sql("UPDATE creates SET state='spawn_armed' WHERE exec=?", (x,))
+        parent = os.getpid()
+        prctl = ctypes.CDLL(None).prctl
+
+        def bind_parent():
+            if prctl(1, signal.SIGKILL, 0, 0, 0) or os.getppid() != parent:
+                os._exit(127)
+
         start = bt()
         try:
             require(start < kill)
@@ -167,11 +218,13 @@ class SupervisorServer(socketserver.UnixStreamServer):
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 env={},
+                start_new_session=True,
+                preexec_fn=bind_parent,
             )
         except (OSError, ValueError):
             with self.db:
                 self.sql(
-                    "UPDATE creates SET state='gone',fate='ambiguous_maybe_ran' WHERE exec=?", (x,)
+                    "UPDATE creates SET state='failed',fate='never_started' WHERE exec=?", (x,)
                 )
             return
         self.active[x] = p
@@ -203,6 +256,9 @@ class SupervisorServer(socketserver.UnixStreamServer):
 
         threading.Thread(target=watch, daemon=True).start()
         with self.db:
+            self.sql(
+                "INSERT INTO children VALUES(?,?,?,?)", (x, p.pid, identity(p.pid), self.host_boot)
+            )
             self.sql("UPDATE creates SET state='running',started_bt_ms=? WHERE exec=?", (start, x))
 
     def server_close(self):

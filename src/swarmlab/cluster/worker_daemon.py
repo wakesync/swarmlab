@@ -22,6 +22,7 @@ import shlex
 import shutil
 import signal
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -484,11 +485,12 @@ class ClusterWorkerDaemon:
         self._reserved_mem_mib = 0
         self._reserved_ramdisk_mib = 0
         self.stop_event = threading.Event()
+        self.handshakes: set[ssl.SSLSocket] = set()
         self.ticket_enforcer = ticket_enforcer
         self.server = _Server((host, port), self._handler(), 2 * max_sessions + 8)
         if ticket_enforcer and ticket_enforcer.tls:
             self.server.socket = ticket_enforcer.tls.wrap_socket(
-                self.server.socket, server_side=True
+                self.server.socket, server_side=True, do_handshake_on_connect=False
             )
         self.thread = threading.Thread(
             target=self.server.serve_forever, kwargs={"poll_interval": 0.1}
@@ -512,6 +514,10 @@ class ClusterWorkerDaemon:
 
     def close(self) -> None:
         self.stop_event.set()
+        with self.lock:
+            for sock in self.handshakes:
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
         if self.thread.is_alive():
             self.server.shutdown()
             self.thread.join()
@@ -1097,12 +1103,18 @@ class ClusterWorkerDaemon:
             self.capacity.release()
 
     def _reap(self) -> None:
-        while not self.stop_event.wait(min(5, self.idle_seconds / 2)):
-            self._reap_once()
-            if self.ticket_enforcer:
-                enforcer = self.ticket_enforcer
-                with contextlib.suppress(OSError, ValueError, KeyError):
+        interval = min(5, self.idle_seconds / 2)
+        delay = interval
+        while not self.stop_event.wait(delay):
+            try:
+                self._reap_once()
+                if self.ticket_enforcer:
+                    enforcer = self.ticket_enforcer
                     enforcer.pool.submit(enforcer.poll).result()
+                delay = interval
+            except Exception as exc:
+                logging.getLogger(__name__).warning("worker poll failed: %s", type(exc).__name__)
+                delay = min(30, delay * 2)
 
     def _reap_once(self) -> None:
         with self.lock:
@@ -1194,6 +1206,20 @@ class ClusterWorkerDaemon:
                 self.read_deadline = threading.Timer(15, expire)
                 self.read_deadline.start()
                 try:
+                    sock = self.connection
+                    if isinstance(sock, ssl.SSLSocket):
+                        with owner.lock:
+                            if owner.stop_event.is_set():
+                                return
+                            owner.handshakes.add(sock)
+                        try:
+                            sock.settimeout(10)
+                            sock.do_handshake()
+                        except OSError:
+                            return
+                        finally:
+                            with owner.lock:
+                                owner.handshakes.discard(sock)
                     super().handle()
                 finally:
                     self.read_deadline.cancel()
@@ -1310,7 +1336,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.require_ticket:
         if not args.ticket_config:
             parser.error("--require-ticket needs --ticket-config")
-        config = json.loads(args.ticket_config.read_bytes())
+        with args.ticket_config.open("rb") as source:
+            info = os.fstat(source.fileno())
+            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+                parser.error("ticket config requires worker ownership and mode 0600")
+            config = json.load(source)
         if "client_ca" not in config:
             parser.error("protected worker requires mTLS")
         enforcer = TicketEnforcer(config)
