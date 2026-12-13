@@ -33,7 +33,9 @@ Capacity and exposure invariants:
   concurrent HTTP connections are bounded (excess connections get ``503``).
 
 The learning reward uses the fixed task baseline, not ledger order. Witness
-errors are masked (null reward, trainable false). Frontier credit is metadata.
+errors are masked (null reward, trainable false). Order-dependent frontier
+credit (``frontier_reward``, ``marginal_delta``, ``promoted``) is reported only
+under ``info`` and is never a training signal.
 
 :class:`RLVREnvClient` is the stdlib Python client, and
 :func:`verifiers_rollout_adapter` is the drop-in rollout hook (see its
@@ -606,15 +608,18 @@ class RLVREnvServer:
         return {
             "env_id": env.env_id,
             "reward": reward,
-            "frontier_credit": recorded.trajectory.reward_scalar,
+            # Order-dependent ledger bookkeeping. Never a training signal.
+            "info": {
+                "frontier_reward": recorded.trajectory.reward_scalar,
+                "marginal_delta": recorded.marginal_delta,
+                "promoted": recorded.promoted,
+            },
             "verdict": receipt.verdict.value,
             "status": "scored",
             "metric_value": receipt.metric_value,
             "metrics": dict(receipt.metrics),
             "evidence_level": int(receipt.evidence_level),
             "security_acceptance": receipt.security_acceptance,
-            "promoted": recorded.promoted,
-            "marginal_delta": recorded.marginal_delta,
             "attempt_id": attempt.attempt_id,
             "receipt_id": receipt.receipt_id,
             "trajectory_id": recorded.trajectory.trajectory_id,

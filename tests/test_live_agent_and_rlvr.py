@@ -2118,6 +2118,9 @@ def test_rlvr_reserves_independent_witness_at_reset(
         with pytest.raises(RLVREnvError) as busy:
             client.reset("toy")
         assert busy.value.status == 503 and server.pending_envs == 0
+        # Backpressure retains nothing: one live session, one env, one reserved pair.
+        assert sum(len(w.sessions) for w in workers) == 1 and len(server._envs) == 1
+        assert sum(n.inflight for n in pool.nodes) == 2
         client.step(first, tool_call("write_file", path="value.txt", content="5\n"))
         assert client.score(first)["verdict"] == "pass"
         assert sum(n.inflight for n in pool.nodes) == 1
@@ -2195,7 +2198,14 @@ def test_rlvr_learning_reward_independent_of_frontier(
             client.close(eid)
         assert scores[0]["reward"] == scores[1]["reward"] == 2.0
         assert all(s["learning_reward"] == s["reward"] and s["trainable"] for s in scores)
-        assert scores[0]["frontier_credit"] == 2.0 and scores[1]["frontier_credit"] == 0.0
+        first, second = (cast(dict[str, Any], s["info"]) for s in scores)
+        assert first["frontier_reward"] == 2.0 and first["promoted"] is True
+        assert second["frontier_reward"] == 0.0 and second["promoted"] is False
+        assert second["marginal_delta"] == 0.0
+        for scored in scores:
+            assert not {"frontier_credit", "frontier_reward", "promoted", "marginal_delta"} & set(
+                scored
+            )
 
 
 def test_rlvr_masks_witness_error(
@@ -2219,41 +2229,88 @@ def test_rlvr_masks_witness_error(
             assert result["reward"] is None and result["trainable"] is False
 
 
-def test_rlvr_close_busy_env_does_not_block_registry(
+class _SignalLock:
+    """Lock proxy that reports when another thread starts waiting on a held lock."""
+
+    def __init__(self, inner: threading.Lock, contended: threading.Event) -> None:
+        self._inner = inner
+        self._contended = contended
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if self._inner.locked():
+            self._contended.set()
+        return self._inner.acquire(blocking, timeout)
+
+    def release(self) -> None:
+        self._inner.release()
+
+
+def test_rlvr_delete_during_score_does_not_block_server(
     tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
 ) -> None:
-    with _rlvr_server(tmp_path, problem, workers, PatchGuardGate()) as server:
-        a, b = (cast(str, server.reset("toy")["env_id"]) for _ in range(2))
-        env = server._get(a)
-        outcomes: list[int] = []
-        ready = threading.Event()
+    """R2 O-B4: DELETE overlapping an in-flight Witness replay never freezes the server."""
+    in_verify, finish_verify = threading.Event(), threading.Event()
+    contended, probed = threading.Event(), threading.Event()
+    scores: list[dict[str, object]] = []
+    delete_status: list[int] = []
+    seen: list[object] = []
 
-        def close() -> None:
+    def hold_verify(body: dict[str, Any], envelope: dict[str, Any]) -> None:
+        in_verify.set()
+        assert finish_verify.wait(30)
+
+    with _rlvr_server(tmp_path, problem, workers, PatchGuardGate()) as server:
+        client = RLVREnvClient(server.url, token=ENV_TOKEN)
+        a, b = (cast(str, client.reset("toy")["env_id"]) for _ in range(2))
+        client.step(a, tool_call("write_file", path="value.txt", content="5\n"))
+        env = server._get(a)
+        cast(Any, env).lock = _SignalLock(env.lock, contended)
+        for worker in workers:
+            worker.on_verify = hold_verify
+
+        def score() -> None:
+            scores.append(client.score(a))
+
+        def delete() -> None:
             try:
-                server.close(a)
+                client.close(a)
             except RLVREnvError as exc:
-                outcomes.append(exc.status)
+                delete_status.append(exc.status)
 
         def probe() -> None:
-            if server.health()["active_envs"] == 2 and server._get(b).env_id == b:
-                ready.set()
+            seen.append(client.health()["active_envs"])
+            seen.append(server._get(b).env_id)
+            seen.append(client.step(b, tool_call("bash", cmd="true"))["done"])
+            probed.set()
 
-        closer = threading.Thread(target=close)
-        reader = threading.Thread(target=probe)
-        with env.lock:
-            closer.start()
-            deadline = time.monotonic() + 0.25
-            while not getattr(env, "closing", False) and time.monotonic() < deadline:
-                time.sleep(0.001)
-            reader.start()
-            assert ready.wait(0.4)
-            with pytest.raises(RLVREnvError) as closed:
-                server.score(a)
-            assert closed.value.status == 410
-            closer.join(timeout=2)
-            assert outcomes == [409]
-        reader.join(timeout=2)
-        assert server.close(a)["session_released"] is True
+        scorer = threading.Thread(target=score)
+        deleter = threading.Thread(target=delete)
+        scorer.start()
+        try:
+            assert in_verify.wait(30)
+            deleter.start()
+            # The DELETE is now waiting for the env lock that the replay holds.
+            assert contended.wait(30)
+            threading.Thread(target=probe, daemon=True).start()
+            # Under the old lock order this blocks until the replay finishes.
+            assert probed.wait(30)
+            assert seen == [2, b, False]
+            with pytest.raises(RLVREnvError) as gone:
+                client.step(a, tool_call("bash", cmd="true"))
+            assert gone.value.status == 410
+            deleter.join(timeout=30)
+            assert delete_status == [409]
+        finally:
+            finish_verify.set()
+            scorer.join(timeout=30)
+            if deleter.ident is not None:
+                deleter.join(timeout=30)
+        assert scores and scores[0]["verdict"] == "pass"
+        assert client.close(a)["session_released"] is True
+        client.close(b)
+        assert server.pending_envs == 0 and not server._envs
+        assert all(n.inflight == 0 for n in server._pool.nodes)
+    assert all(not w.sessions for w in workers)
 
 
 def test_rlvr_failed_exec_and_unavailable_rollout(
