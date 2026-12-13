@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
-from swarmlab.cluster.evidence_outbox import Outbox
+from swarmlab.cluster.evidence_outbox import Outbox, ProtocolError
 from swarmlab.contracts.ticket import (
     canonical_bytes,
     decode,
@@ -437,6 +437,33 @@ class Evidence(Fixture):
     def test_retire_open_object_signal(self):
         # Per-object fork_quarantined only: the batch flag is false.
         self.mixed(False, batch_flag=False)
+
+    def test_batch_flag_required(self):
+        self.commit()
+        before = dict(self.s.sql("SELECT id,wire FROM outbox").fetchall())
+        head = self.s.head()
+        for value in (None, 0, "false"):
+            with self.subTest(value=value):
+
+                def send(a: Any, h: Any, w: list[str], value: Any = value):
+                    reply = self.peer(a, h, w)
+                    if value is None:
+                        del reply["fork_quarantined"]
+                    else:
+                        reply["fork_quarantined"] = value
+                    return reply
+
+                with self.assertRaisesRegex(ProtocolError, "fork_quarantined"):
+                    self.client.step(send)
+                self.assertFalse(self.client.retired)
+                self.assertEqual(self.s.head(), head)
+                self.assertEqual(
+                    dict(
+                        self.s.sql("SELECT id,wire FROM outbox WHERE status='pending'").fetchall()
+                    ),
+                    before,
+                )
+        self.assertEqual(self.client.step(self.peer), set(before))
 
     def test_empty_stale(self):
         n, chain = self.s.head()

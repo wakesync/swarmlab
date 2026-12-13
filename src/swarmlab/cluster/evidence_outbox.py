@@ -25,6 +25,10 @@ TERMINAL = ("decided", "settled_with_conflict", "released_with_conflict")
 MAX_BATCH = 16  # §7.3: at most 16 objects per request
 
 
+class ProtocolError(ValueError):
+    """Issuer reply outside the contract. Nothing was applied; rows stay eligible."""
+
+
 class Outbox:
     def __init__(self, store: Store, pins: dict[tuple[str, str], bytes]):
         self.store = store
@@ -61,6 +65,9 @@ class Outbox:
         if continuity == "fork_quarantined":
             self.retired = True
             return set()
+        if continuity == "ok" and type(reply.get("fork_quarantined")) is not bool:
+            # Required batch field (docs/design/jobticket-v7-p2-resolutions.md, P2-b).
+            raise ProtocolError("issuer reply lacks required boolean fork_quarantined")
         self.prefix(reply["hw"])
         if continuity == "stale_anchor":
             require(reply["hw"] and not reply["results"])
