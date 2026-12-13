@@ -579,7 +579,7 @@ def test_fleet_without_board_is_unchanged_and_still_projects_vm_ids(
 ) -> None:
     prompts: list[str] = []
     runner = _run_fleet(tmp_path, problem, workers, [3], concurrency=1, board=None, prompts=prompts)
-    assert runner.board is None and runner.status()["board"] is None
+    assert runner.board is None and "board" not in runner.status()
     assert "untrusted-board-notes" not in prompts[0]
     with TelemetryStore(tmp_path / "telemetry.db") as store:
         vm_events = [e for e in store.iter_events("fleet-dvr") if e.kind is EventKind.VM_LIFECYCLE]
