@@ -811,6 +811,55 @@ class ScriptedChat:
         )
 
 
+def test_lane_parallel_research_and_busy_backpressure(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    barrier = threading.Barrier(4, timeout=4)
+    counts: list[int] = []
+
+    class ParallelChat(ScriptedChat):
+        def complete(self, *args: Any, **kwargs: Any) -> ChatCompletion:
+            if not self.calls:
+                assert not lane.inflight
+                barrier.wait()
+            return super().complete(*args, **kwargs)
+
+    def slow_verify(body: dict[str, Any], envelope: dict[str, Any]) -> None:
+        time.sleep(0.15)
+        counts.append(runner._consecutive_errors)
+
+    workers[1].on_verify = slow_verify
+    config = FleetConfig(
+        tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+        worker_urls=tuple(w.url for w in workers),
+        llm_factory=lambda i: ParallelChat(i + 2),
+        ledger_root=tmp_path / "ledger",
+        concurrency=4,
+        episodes=4,
+        max_budget_usd=5.0,
+        worker_token=WORKER_TOKEN,
+        witness_host=workers[1].node,
+        max_consecutive_errors=1,
+        acquire_timeout_s=0.08,
+        idle_backoff_s=0.01,
+    )
+    runner = FleetRunner(config)
+    lane = next(n for n in runner._pool.nodes if n.url == workers[1].url)
+    summary = runner.run()
+    assert summary.passed == 4 and summary.stop_reason == "episodes complete"
+    assert counts == [0] * 4 and not lane.inflight
+
+    # A fifth claimant while all work slots wait on the lane must not self-stop.
+    stalled = FleetRunner(config)
+    stalled._pool.refresh()
+    pair = stalled._pool.acquire_pair(timeout_s=1)
+    assert pair and pair[1]
+    held = [stalled._pool.acquire(timeout_s=0) for _ in range(3)]
+    assert all(held)
+    assert stalled.run_episode(5, "overflow") is None
+    assert stalled._consecutive_errors == 0 and not stalled._stop.is_set()
+
+
 def test_fleet_runner_fans_out_and_updates_frontier(
     tmp_path: Path,
     problem: ProblemSpec,
@@ -2157,6 +2206,21 @@ def test_dafnybench_materializes_only_hints_removed(tmp_path: Path) -> None:
     assert dir_entry.hints_removed == hints and dir_entry.ground_truth == DAFNY_TRUTH
     pinned = materialize_dafnybench_repo(dir_entry, tmp_path / "ok-materialized")
     assert (tmp_path / "ok-materialized" / pinned.file_path).read_text() == hints
+
+
+def test_rlvr_lane_reserved_only_at_score(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    pool = NodePool([w.url for w in workers], witness_host=workers[1].node)
+    task = FleetTask(problem, RepoSource.from_problem(problem))
+    with RLVREnvServer({"toy": task}, pool, tmp_path / "l", port=0) as server:
+        client = RLVREnvClient(server.url)
+        first = cast(str, client.reset("toy")["env_id"])
+        assert sum(n.inflight for n in pool.nodes) == 1
+        client.step(first, tool_call("write_file", path="value.txt", content="5\n"))
+        assert client.score(first)["verdict"] == "pass"
+        assert not workers[0].verifies and workers[1].verifies
+    assert all(not n.inflight for n in pool.nodes)
 
 
 def test_rlvr_reserves_independent_witness_at_reset(

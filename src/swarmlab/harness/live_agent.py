@@ -1830,7 +1830,7 @@ def verify_with_remote_witness(
     attempt: Attempt,
     *,
     gate: SubmissionGate,
-    witness: RemoteWorkerClient,
+    witness: RemoteWorkerClient | Callable[[], RemoteWorkerClient],
     source: RepoSource,
     session_daemon_id: str | None,
     session_base_sha: str | None,
@@ -1906,6 +1906,8 @@ def verify_with_remote_witness(
         failure = "witness unavailable: work session daemon identity unknown"
     else:
         try:
+            if callable(witness):
+                witness = witness()
             preflight = witness.health()
             if forbidden is not None and preflight.daemon_id == forbidden:
                 raise _WitnessRejected("witness daemon is the work session daemon")
@@ -2447,7 +2449,7 @@ class LiveMicroVMAgent:
         problem: ProblemSpec,
         llm: ChatClient,
         worker: RemoteWorkerClient,
-        witness: RemoteWorkerClient,
+        witness: RemoteWorkerClient | Callable[[], RemoteWorkerClient],
         gate: SubmissionGate,
         ledger_root: Path,
         contributor_id: str | None = None,

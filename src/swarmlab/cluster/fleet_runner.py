@@ -295,6 +295,41 @@ class NodePool:
         nodes = self._wait(choose, timeout_s)
         return nodes[0] if nodes else None
 
+    def acquire_research(
+        self, *, timeout_s: float, allow_same_node_witness: bool
+    ) -> tuple[NodeState, NodeState | None] | None:
+        # Only a disjoint lane can safely wait for replay while holding work.
+        if self.witness_host is None:
+            return self.acquire_pair(
+                timeout_s=timeout_s, allow_same_node_witness=allow_same_node_witness
+            )
+        work = self.acquire(timeout_s=timeout_s)
+        return (work, None) if work is not None else None
+
+    def lane_busy(self) -> bool:
+        with self._lock:
+            return self.witness_host is not None and any(
+                (n.node_name or "").strip().lower() == self.witness_host
+                and (n.inflight or (n.healthy and n.health and n.health.active_sessions))
+                for n in self._nodes
+            )
+
+    def wait_for_lane(
+        self, work: NodeState, timeout_s: float, stopped: Callable[[], bool]
+    ) -> NodeState:
+        while not stopped():
+            witness = self.acquire_witness(work, timeout_s=max(0.05, timeout_s))
+            if witness is not None:
+                return witness
+            if not self.lane_busy():
+                # A release may have raced the timeout. Retry before failing closed.
+                witness = self.acquire_witness(work, timeout_s=0.05)
+                if witness is not None:
+                    return witness
+                if not self.lane_busy():
+                    break
+        raise WorkerError("independent witness lane unavailable")
+
     def acquire_pair(
         self, *, timeout_s: float, allow_same_node_witness: bool = False
     ) -> tuple[NodeState, NodeState | None] | None:
@@ -336,7 +371,9 @@ class NodePool:
             ]
             if not work.node_name or work.node_name.strip().lower() == self.witness_host:
                 return []
-            if any(n.inflight or (n.health and n.health.active_sessions) for n in lane):
+            if any(
+                n.inflight or (n.healthy and n.health and n.health.active_sessions) for n in lane
+            ):
                 return []
             return [n for n in candidates if n in lane]
         distinct_hosts = [n for n in candidates if n.node_name != work.node_name]
@@ -815,12 +852,15 @@ class FleetRunner:
             # Not even one call fit: either the cluster or the per-run cap is too small.
             self.stop("budget exhausted before first call")
 
-    def _defer(self, reason: str) -> None:
+    def _defer(self, reason: str, *, backpressure: bool = False) -> None:
         with self._lock:
             self._summary.episodes_started -= 1
             self._summary.deferred += 1
-            self._consecutive_errors += 1
-            too_many = self._consecutive_errors >= self._config.max_consecutive_errors
+            if not backpressure:
+                self._consecutive_errors += 1
+            too_many = (
+                not backpressure and self._consecutive_errors >= self._config.max_consecutive_errors
+            )
         if too_many:
             self.stop(reason)
         else:
@@ -830,7 +870,7 @@ class FleetRunner:
         with self._lock:
             task = next(self._task_cycle)
         problem = task.problem
-        pair = self._pool.acquire_pair(
+        pair = self._pool.acquire_research(
             timeout_s=self._config.acquire_timeout_s,
             allow_same_node_witness=self._config.allow_same_node_witness,
         )
@@ -838,14 +878,23 @@ class FleetRunner:
             self._defer(
                 "no independent witness daemon"
                 if self._pool.healthy_nodes()
-                else "no healthy worker capacity"
+                else "no healthy worker capacity",
+                backpressure=self._pool.lane_busy(),
             )
             return None
         node, witness = pair
         rollout_id = f"{self._config.run_id}-{index:06d}"
         failed = False
         try:
-            witness_client = witness.client if witness is not None else node.client
+
+            def witness_client() -> RemoteWorkerClient:
+                nonlocal witness
+                if witness is None and self._pool.witness_host is not None:
+                    witness = self._pool.wait_for_lane(
+                        node, self._config.acquire_timeout_s, self._stop.is_set
+                    )
+                return witness.client if witness is not None else node.client
+
             llm = self._config.llm_factory(index)
             model_name = llm.model_info.model_name
             agent_id = f"{slot}-{index:06d}"

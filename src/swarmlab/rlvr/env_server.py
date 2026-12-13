@@ -71,6 +71,7 @@ from swarmlab.harness.live_agent import (
     AgentLimits,
     DiffResult,
     MicroVMToolbox,
+    RemoteWorkerClient,
     SessionInfo,
     VMShape,
     WorkerError,
@@ -321,7 +322,7 @@ class RLVREnvServer:
         pair: tuple[NodeState, NodeState | None] | None = None
         session: SessionInfo | None = None
         try:
-            pair = self._pool.acquire_pair(
+            pair = self._pool.acquire_research(
                 timeout_s=self._witness_timeout_s,
                 allow_same_node_witness=self._allow_same_node_witness,
             )
@@ -497,7 +498,12 @@ class RLVREnvServer:
                 )
             else:
                 env.session_base_sha = diff.base_sha
-                scored = self._score_diff(env, diff)
+                try:
+                    scored = self._score_diff(env, diff)
+                finally:
+                    if self._pool.witness_host is not None and env.witness is not None:
+                        self._pool.release(env.witness)
+                        env.witness = None
             env.done = True
             scored["learning_reward"] = scored["reward"]
             scored["trainable"] = scored["reward"] is not None
@@ -553,11 +559,19 @@ class RLVREnvServer:
                 "session_daemon_id": env.daemon_id,
             },
         )
+
+        def witness_client() -> RemoteWorkerClient:
+            if self._pool.witness_host is not None:
+                env.witness = self._pool.wait_for_lane(
+                    env.node, self._witness_timeout_s, lambda: self._stopping or env.closing
+                )
+            return (env.witness or env.node).client
+
         receipt, trace = verify_with_remote_witness(
             problem,
             attempt,
             gate=env.task.gate,
-            witness=(env.witness or env.node).client,
+            witness=witness_client,
             source=env.task.source,
             session_daemon_id=env.daemon_id,
             session_base_sha=diff.base_sha,
