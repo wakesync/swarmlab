@@ -33,6 +33,7 @@ class Peer:
         self.stored: set[str] = set()
         self.retire_after_first = False
         self.calls: list[list[str]] = []
+        self.batch_flag = True
 
     def freeze(self, d: dict[str, Any]):
         self.sql(
@@ -87,7 +88,12 @@ class Peer:
             results.append(dict(id=oid, **result))
             if self.retire_after_first:
                 self.retired = True
-        return dict(continuity="ok", hw=None, results=results, fork_quarantined=self.retired)
+        return dict(
+            continuity="ok",
+            hw=None,
+            results=results,
+            fork_quarantined=self.retired and self.batch_flag,
+        )
 
 
 class Evidence(Fixture):
@@ -268,19 +274,20 @@ class Evidence(Fixture):
             "settled",
         )
 
-    def mixed(self, replay: bool):
+    def mixed(self, replay: bool, batch_flag: bool = True):
+        """E1 for open K1 first, then a K2 object, with the pin retired after object 1."""
         self.commit()
         p = self.p | {"nonce": "1" * 32}
         tid = ticket_id(p)
         self.s.hold(p, load("r1") | {"ticket": tid}, self.attempt)
         execution = "b" * 32
         self.s.commit(p, self.attempt, execution, lambda p, r: True)
+        eid = self.s.sql("SELECT id FROM commit_evidence WHERE ticket_id=?", (tid,)).fetchone()[0]
+        uid = None
         if replay:
             u = load("u1") | {"ticket": tid, "exec": execution}
             self.s.finalize(u, Signer("receipt"))
-            eid = self.s.sql("SELECT id FROM commit_evidence WHERE ticket_id=?", (tid,)).fetchone()[
-                0
-            ]
+            uid = digest("sur1", u)
             with self.s.tx("N", "prior stored E2"):
                 self.s.sql("UPDATE outbox SET status='acked' WHERE id=?", (eid,))
             self.peer.freeze(
@@ -290,34 +297,54 @@ class Evidence(Fixture):
                     "ticket": tid,
                     "exec": execution,
                     "commit": eid,
-                    "evidence": digest("sur1", u),
+                    "evidence": uid,
                 }
             )
+        second = uid if replay else eid
+        before = dict(self.s.sql("SELECT id,wire FROM outbox").fetchall())
         self.peer.retire_after_first = True
+        self.peer.batch_flag = batch_flag
 
         def send(a: Any, h: Any, w: list[str]):
             reply = self.peer(a, h, w)
-            self.assertTrue(reply["fork_quarantined"])
+            self.assertEqual(reply["fork_quarantined"], batch_flag)
             self.assertEqual(
-                [x["status"] for x in reply["results"]],
-                ["stored", "decided" if replay else "fork_quarantined"],
+                [(x["id"], x["status"]) for x in reply["results"]],
+                [
+                    (load("d1")["commit"], "stored"),
+                    (second, "decided" if replay else "fork_quarantined"),
+                ],
             )
             return reply
 
-        self.assertFalse(self.client.step(send))
+        self.assertEqual(self.client.step(send), set())
         self.assertTrue(self.client.retired)
-        self.assertEqual(
-            self.s.sql("SELECT status FROM outbox WHERE id=?", (load("d1")["commit"],)).fetchone()[
-                0
-            ],
-            "pending",
-        )
+        self.assertRaises(ValueError, self.client.step, send)
+        self.assertEqual(len(self.peer.calls), 1)
+        outbox = {
+            r[0]: (r[1], r[2], r[3]) for r in self.s.sql("SELECT id,status,wire,ack FROM outbox")
+        }
+        self.assertEqual({k: v[1] for k, v in outbox.items()}, before)
+        self.assertEqual(outbox[load("d1")["commit"]][0], "pending")
+        state = self.s.sql("SELECT state FROM admissions WHERE ticket_id=?", (tid,)).fetchone()[0]
+        if replay:
+            saved = self.peer.decision(tid)
+            self.assertEqual(outbox[second][0::2], ("acked", saved))
+            self.assertEqual(state, "settled")
+        else:
+            self.assertEqual(outbox[second], ("pending", before[second], None))
+            self.assertEqual(state, "committed")
 
     def test_retire_replay(self):
+        # Batch flag only: no per-object fork_quarantined in the results.
         self.mixed(True)
 
     def test_retire_open(self):
         self.mixed(False)
+
+    def test_retire_open_object_signal(self):
+        # Per-object fork_quarantined only: the batch flag is false.
+        self.mixed(False, batch_flag=False)
 
     def test_empty_stale(self):
         n, chain = self.s.head()
