@@ -56,6 +56,13 @@ from swarmlab.cluster.config import (
     RolloutPhase,
     RolloutTelemetry,
 )
+from swarmlab.cluster.gateway_lease import (
+    GatewayLeaseError,
+    GatewayRoute,
+    GatewaySlotBusyError,
+    GatewaySlotLease,
+    GatewaySlotPool,
+)
 from swarmlab.cluster.live_gate import PatchGuardGate
 from swarmlab.cluster.service_guard import (
     BoundedThreadingHTTPServer,
@@ -468,6 +475,9 @@ class FleetConfig:
     acquire_timeout_s: float = 60.0
     idle_backoff_s: float = 5.0
     max_consecutive_errors: int = 20
+    # Gateway-backed inference (audit C-04): one leased gateway slot per episode
+    # plus deterministic per-turn keys. None keeps direct-endpoint behaviour.
+    gateway: GatewayRoute | None = None
 
     def __post_init__(self) -> None:
         if not self.tasks:
@@ -660,6 +670,11 @@ class FleetRunner:
         self._telemetry: _TelemetryWriter | None = None
         self._started_at = _now_iso()
         self._status_server: _StatusServer | None = None
+        self._gateway_slots: GatewaySlotPool | None = (
+            GatewaySlotPool.for_route(config.gateway, run_id=config.run_id)
+            if config.gateway is not None
+            else None
+        )
         for task in config.tasks:
             self._refresh_frontier(task.problem)
 
@@ -674,6 +689,10 @@ class FleetRunner:
     @property
     def pool(self) -> NodePool:
         return self._pool
+
+    @property
+    def gateway_slots(self) -> GatewaySlotPool | None:
+        return self._gateway_slots
 
     def stop(self, reason: str = "stopped") -> None:
         with self._lock:
@@ -799,7 +818,7 @@ class FleetRunner:
     def status(self) -> dict[str, object]:
         with self._lock:
             summary = self._summary.to_dict()
-        return {
+        status: dict[str, object] = {
             "schema": "swarmlab.fleet-status.v1",
             "run_id": self._config.run_id,
             "started_at": self._started_at,
@@ -827,6 +846,10 @@ class FleetRunner:
             ],
             "cluster_state": self.cluster_state().model_dump(mode="json"),
         }
+        # Gateway runs only, so direct-mode v1 status keys stay unchanged.
+        if self._gateway_slots is not None:
+            status["gateway_nonce"] = self._gateway_slots.nonce
+        return status
 
     def write_status(self) -> None:
         path = self._config.status_path
@@ -884,11 +907,28 @@ class FleetRunner:
         with self._lock:
             task = next(self._task_cycle)
         problem = task.problem
-        pair = self._pool.acquire_research(
-            timeout_s=self._config.acquire_timeout_s,
-            allow_same_node_witness=self._config.allow_same_node_witness,
-        )
+        rollout_id = f"{self._config.run_id}-{index:06d}"
+        lease: GatewaySlotLease | None = None
+        if self._gateway_slots is not None:
+            try:
+                lease = self._gateway_slots.acquire(slot, rollout_id)
+            except GatewaySlotBusyError:
+                # Ordinary contention, like a busy witness lane: wait, do not count it.
+                self._defer("gateway slot busy", backpressure=True)
+                return None
+            except GatewayLeaseError:
+                self._defer("gateway slot unavailable")
+                return None
+        try:
+            pair = self._pool.acquire_research(
+                timeout_s=self._config.acquire_timeout_s,
+                allow_same_node_witness=self._config.allow_same_node_witness,
+            )
+        except BaseException:
+            self._release_gateway_lease(lease)
+            raise
         if pair is None:
+            self._release_gateway_lease(lease)
             self._defer(
                 "no independent witness daemon"
                 if self._pool.healthy_nodes()
@@ -897,7 +937,6 @@ class FleetRunner:
             )
             return None
         node, witness = pair
-        rollout_id = f"{self._config.run_id}-{index:06d}"
         failed = False
         try:
 
@@ -909,7 +948,7 @@ class FleetRunner:
                     )
                 return witness.client if witness is not None else node.client
 
-            llm = self._config.llm_factory(index)
+            llm = self._episode_llm(index, lease)
             model_name = llm.model_info.model_name
             agent_id = f"{slot}-{index:06d}"
             active = _ActiveRollout(
@@ -999,6 +1038,7 @@ class FleetRunner:
                 error=f"episode setup failed: {type(exc).__name__}",
             )
         finally:
+            self._release_gateway_lease(lease)
             with self._lock:
                 self._active.pop(rollout_id, None)
             if witness is not None:
@@ -1008,6 +1048,19 @@ class FleetRunner:
         self._budget_stop_check(outcome)
         self.write_status()
         return outcome
+
+    def _episode_llm(self, index: int, lease: GatewaySlotLease | None) -> ChatClient:
+        route = self._config.gateway
+        if lease is None or route is None or self._gateway_slots is None:
+            return self._config.llm_factory(index)
+        factory = route.client_factory
+        return self._gateway_slots.chat_client(
+            lease, lambda token, headers: factory(index, token, headers)
+        )
+
+    def _release_gateway_lease(self, lease: GatewaySlotLease | None) -> None:
+        if lease is not None and self._gateway_slots is not None:
+            self._gateway_slots.release(lease)
 
     def _account(self, problem: ProblemSpec, outcome: LiveRunOutcome) -> None:
         verdict = outcome.verdict

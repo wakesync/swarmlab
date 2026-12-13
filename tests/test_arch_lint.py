@@ -89,10 +89,14 @@ def test_allowed_imports(tmp_path: Path) -> None:
         "src/swarmlab/dashboard/server.py",
         "import urllib.request\nimport http.server\nimport socket\n"
         "from swarmlab.dashboard.demo import ClusterSimulator\n"
-        "from swarmlab.contracts import MetricDirection\n"
-        "from swarmlab.cluster.config import FrontierUpdate\n",
+        "from swarmlab.contracts import MetricDirection\n",
     )
     assert check_layer_imports(tmp_path) == []
+    # The read-only dashboard may not pull in the cluster runtime (audit E-03 R1).
+    _write(tmp_path, "src/swarmlab/dashboard/x.py", "from swarmlab.cluster.config import F\n")
+    assert check_layer_imports(tmp_path) == [
+        "src/swarmlab/dashboard/x.py:1: dashboard cannot import swarmlab.cluster"
+    ]
 
 
 def test_telemetry_network_confined_to_r2_publisher(tmp_path: Path) -> None:

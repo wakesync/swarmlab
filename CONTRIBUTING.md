@@ -22,4 +22,5 @@ SwarmLab welcomes contributions from both human researchers and autonomous AI ag
 - Architecture boundary and public hygiene checks pass.
 - Unit, edge-case, and (where applicable) Hypothesis property or hostile tests cover the change.
 - `python3 scripts/gate.py all` exits `0` with clean receipts.
+- For quick local iteration, `uv run --locked pytest -m fast` runs the offline subset (about 30s). `tests/conftest.py` marks every test `fast` or `slow`. Mark a new VM, daemon, subprocess, wall-clock or loopback HTTP test with `@pytest.mark.slow`. The gate always runs both.
 - PR description records exact commands run, gate results, and any known limits.

@@ -11,6 +11,57 @@ from importlib.util import resolve_name
 from io import StringIO
 from pathlib import Path
 
+# Fail-closed allowed-dependency matrix over SwarmLab's own packages (audit E-03).
+# Every top-level module under src/swarmlab/ must be registered here: an unknown
+# package or root module is itself a violation. A layer may import only itself
+# and the internal packages listed for it; any other `swarmlab.*` import fails.
+# Keys are layers (package directories, or root module stems such as `cli`).
+# Order follows docs/ARCHITECTURE.md, lowest layer first.
+# The table is exactly the current import graph: tests/test_arch_matrix.py fails
+# on any listed edge the code does not use, so a new edge is a deliberate,
+# reviewed widening and a removed one must tighten the table.
+ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
+    # Layer 0: models, hashing, ledger, frontier math. Depends on nothing internal.
+    "contracts": frozenset(),
+    # Telemetry is a domain-agnostic firehose over contracts only.
+    "telemetry": frozenset({"swarmlab.contracts"}),
+    # Layer 1: sandbox and harness are siblings over contracts only.
+    # The live agent talks to workers over HTTP and never imports the sandbox.
+    "sandbox": frozenset({"swarmlab.contracts"}),
+    "harness": frozenset({"swarmlab.contracts"}),
+    # Layer 2: problem packs, cluster runtime, read-only dashboard. Problem packs
+    # never reach into the cluster runtime (cluster composes adapters, not the
+    # reverse), and the dashboard never executes work.
+    "adapters": frozenset({"swarmlab.contracts", "swarmlab.sandbox"}),
+    "cluster": frozenset(
+        {
+            "swarmlab.contracts",
+            "swarmlab.telemetry",
+            "swarmlab.sandbox",
+            "swarmlab.harness",
+            "swarmlab.adapters",
+        }
+    ),
+    "dashboard": frozenset({"swarmlab.contracts"}),
+    # The RLVR bridge composes cluster + harness for external trainers. Nothing
+    # below Layer 3 may import it.
+    "rlvr": frozenset({"swarmlab.contracts", "swarmlab.harness", "swarmlab.cluster"}),
+    # Layer 3: thin CLI and the package root.
+    "cli": frozenset(
+        {
+            "swarmlab",
+            "swarmlab.contracts",
+            "swarmlab.telemetry",
+            "swarmlab.sandbox",
+            "swarmlab.harness",
+            "swarmlab.adapters",
+            "swarmlab.cluster",
+        }
+    ),
+    "__init__": frozenset(),
+}
+
+# Stdlib and third-party deny lists that apply on top of the internal matrix.
 FORBIDDEN_IMPORTS = {
     "contracts": (
         "swarmlab.sandbox",
@@ -115,14 +166,76 @@ def _import_names(node: ast.Import | ast.ImportFrom, package: str) -> Iterator[s
     yield from (f"{module}.{alias.name}" for alias in node.names)
 
 
+def _internal_targets(node: ast.Import | ast.ImportFrom, names: tuple[str, ...]) -> set[str]:
+    """Top-level SwarmLab packages an import statement reaches.
+
+    ``from swarmlab import x`` reaches ``swarmlab.x`` (a subpackage or module);
+    dunder names and ``*`` (``from swarmlab import __version__``) and a bare
+    ``import swarmlab`` reach the package root ``swarmlab`` itself.
+    """
+    targets: set[str] = set()
+    if isinstance(node, ast.Import):
+        for name in names:
+            if name == "swarmlab":
+                targets.add("swarmlab")
+            elif name.startswith("swarmlab."):
+                targets.add(".".join(name.split(".")[:2]))
+        return targets
+    module, *imported = names
+    if module == "swarmlab":
+        for name in imported:
+            leaf = name.split(".")[1]
+            root_only = leaf == "*" or (leaf.startswith("__") and leaf.endswith("__"))
+            targets.add("swarmlab" if root_only else f"swarmlab.{leaf}")
+    elif module.startswith("swarmlab."):
+        targets.add(".".join(module.split(".")[:2]))
+    return targets
+
+
+def _root_names(src: Path) -> set[str]:
+    base = src / "swarmlab"
+    if not base.is_dir():
+        return set()
+    return {p.stem for p in base.glob("*.py")} | {
+        p.name for p in base.iterdir() if p.is_dir() and p.name not in SKIP_DIRS
+    }
+
+
+def internal_import_graph(root: Path) -> dict[str, set[str]]:
+    """Internal edges each layer actually imports (own layer excluded).
+
+    Uses the same parser and target mapping as :func:`check_layer_imports`, so
+    tests can hold ``ALLOWED_INTERNAL_IMPORTS`` to exactly the real graph.
+    """
+    src = root / "src"
+    graph: dict[str, set[str]] = {}
+    for path in sorted((src / "swarmlab").rglob("*.py")):
+        parts = path.relative_to(src).parts
+        if any(part in SKIP_DIRS for part in parts):
+            continue
+        layer = parts[1] if len(parts) > 2 else path.stem
+        edges = graph.setdefault(layer, set())
+        package = ".".join(parts[:-1])
+        for node in ast.walk(ast.parse(path.read_bytes(), filename=str(path))):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                names = tuple(_import_names(node, package))
+                edges |= _internal_targets(node, names) - {f"swarmlab.{layer}"}
+    return graph
+
+
 def check_layer_imports(root: Path) -> list[str]:
     """Report imports from prohibited layers and restricted calls in contracts."""
     violations: list[str] = []
     src = root / "src"
+    for name in sorted(_root_names(src) - set(ALLOWED_INTERNAL_IMPORTS)):
+        violations.append(f"src/swarmlab/{name}: unregistered layer {name}")
     for path in sorted((src / "swarmlab").rglob("*.py")):
         relative = path.relative_to(root)
         parts = path.relative_to(src).parts
+        if any(part in SKIP_DIRS for part in parts):
+            continue
         layer = parts[1] if len(parts) > 2 else path.stem
+        allowed = ALLOWED_INTERNAL_IMPORTS.get(layer)
         forbidden = FORBIDDEN_IMPORTS.get(layer, ())
         if (
             layer in NETWORK_ALLOWED_FILES
@@ -148,17 +261,16 @@ def check_layer_imports(root: Path) -> list[str]:
             except ImportError:
                 violations.append(f"{relative}:{node.lineno}: invalid relative import")
                 continue
-            if layer == "telemetry":
-                internal = {
-                    ".".join(target.split(".")[:2])
-                    for target in names
-                    if target.startswith("swarmlab.")
-                }
-                if isinstance(node, ast.Import) and "swarmlab" in names:
-                    internal.add("swarmlab")
-                for other in sorted(internal - {"swarmlab.telemetry", "swarmlab.contracts"}):
-                    violations.append(f"{relative}:{node.lineno}: telemetry cannot import {other}")
+            internal = _internal_targets(node, names)
+            reported: set[str] = set()
+            if allowed is not None:
+                own = f"swarmlab.{layer}"
+                for other in sorted(internal - allowed - {own}):
+                    reported.add(other)
+                    violations.append(f"{relative}:{node.lineno}: {layer} cannot import {other}")
             for name in forbidden:
+                if name in reported:
+                    continue
                 if any(target == name or target.startswith(f"{name}.") for target in names):
                     violations.append(f"{relative}:{node.lineno}: {layer} cannot import {name}")
     return violations
