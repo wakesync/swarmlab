@@ -53,6 +53,8 @@ from swarmlab.sandbox.firecracker import (
 from swarmlab.sandbox.patch_guard import inspect_unified_diff
 from swarmlab.sandbox.protocol import ExecutionRequest
 
+from .worker_ticket import TicketEnforcer
+
 MIN_WORKER_TOKEN_BYTES = 32
 MAX_STAGING_MIB = 4096
 MAX_STAGING_FILES = 1_048_576
@@ -414,6 +416,7 @@ class ClusterWorkerDaemon:
         enforce_staging_mount: bool | None = None,
         sweep_on_start: bool = True,
         runner_supports_work_mib: bool = False,
+        ticket_enforcer: TicketEnforcer | None = None,
     ) -> None:
         ip = ipaddress.IPv4Address(host)
         private = ip.is_loopback or any(
@@ -481,7 +484,12 @@ class ClusterWorkerDaemon:
         self._reserved_mem_mib = 0
         self._reserved_ramdisk_mib = 0
         self.stop_event = threading.Event()
+        self.ticket_enforcer = ticket_enforcer
         self.server = _Server((host, port), self._handler(), 2 * max_sessions + 8)
+        if ticket_enforcer and ticket_enforcer.tls:
+            self.server.socket = ticket_enforcer.tls.wrap_socket(
+                self.server.socket, server_side=True
+            )
         self.thread = threading.Thread(
             target=self.server.serve_forever, kwargs={"poll_interval": 0.1}
         )
@@ -513,6 +521,8 @@ class ClusterWorkerDaemon:
         for sid in list(self.sessions):
             self._delete(sid)
         self.pool.close()
+        if self.ticket_enforcer:
+            self.ticket_enforcer.close()
 
     def _acquire(self) -> None:
         if not self.capacity.acquire(blocking=False):
@@ -1089,6 +1099,10 @@ class ClusterWorkerDaemon:
     def _reap(self) -> None:
         while not self.stop_event.wait(min(5, self.idle_seconds / 2)):
             self._reap_once()
+            if self.ticket_enforcer:
+                enforcer = self.ticket_enforcer
+                with contextlib.suppress(OSError, ValueError, KeyError):
+                    enforcer.pool.submit(enforcer.poll).result()
 
     def _reap_once(self) -> None:
         with self.lock:
@@ -1124,6 +1138,8 @@ class ClusterWorkerDaemon:
     def _route(self, method: str, path: str, raw: bytes) -> dict[str, object]:
         if (method, path) == ("GET", "/v1/health"):
             return self._health()
+        if self.ticket_enforcer:
+            raise _HTTPError(403, "protected worker")
         if (method, path) == ("POST", "/v1/sessions"):
             return self._create(_Create.model_validate_json(raw))
         if (method, path) == ("POST", "/v1/verify"):
@@ -1212,7 +1228,14 @@ class ClusterWorkerDaemon:
                     if len(body) != size:
                         raise _HTTPError(400, "incomplete request")
                     self.read_deadline.cancel()
-                    payload = owner._route(self.command, self.path, body)
+                    protected = owner.ticket_enforcer
+                    if protected and (self.command, self.path) == ("POST", "/v1/verify"):
+                        try:
+                            payload = protected.verify(body, self.connection)
+                        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                            raise _HTTPError(403, "ticket rejected") from exc
+                    else:
+                        payload = owner._route(self.command, self.path, body)
                 except _HTTPError as exc:
                     code, payload = exc.code, {"error": str(exc)}
                 except GuestTimeoutError:
@@ -1280,7 +1303,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Forward the /v1/verify work_mib to the one-shot runner as --work-mib.",
     )
+    parser.add_argument("--require-ticket", action="store_true")
+    parser.add_argument("--ticket-config", type=Path)
     args = parser.parse_args(argv)
+    enforcer = None
+    if args.require_ticket:
+        if not args.ticket_config:
+            parser.error("--require-ticket needs --ticket-config")
+        config = json.loads(args.ticket_config.read_bytes())
+        if "client_ca" not in config:
+            parser.error("protected worker requires mTLS")
+        enforcer = TicketEnforcer(config)
     if not 1 <= args.max_staging_mib <= MAX_STAGING_MIB:
         parser.error(f"--max-staging-mib must be within 1..{MAX_STAGING_MIB}")
     if not 1 <= args.max_staging_files <= MAX_STAGING_FILES:
@@ -1305,6 +1338,7 @@ def main(argv: list[str] | None = None) -> int:
         args.host,
         args.port,
         token=token,
+        ticket_enforcer=enforcer,
         allow_insecure_wildcard=args.allow_insecure_wildcard,
         pool=pool,
         backend=FirecrackerBackend(

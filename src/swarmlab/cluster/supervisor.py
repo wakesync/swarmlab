@@ -1,0 +1,280 @@
+"""Local trusted single-process verifier, not systemd/cgroup containment.
+
+Only the operator supplies argv. The verifier receives a normalized request on
+stdin and must not fork. Unconfirmed process death blocks supervisor restart.
+The watchdog survives worker loss, not supervisor loss. Use a private directory
+and the same UID for the supervisor and journal writer in this local profile.
+"""
+
+import fcntl
+import hmac
+import json
+import os
+import secrets
+import socket
+import socketserver
+import sqlite3
+import struct
+import subprocess
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from swarmlab.contracts.ticket import digest, request_digest, require
+
+from .redemption import DOMAIN, packed, sha
+
+Data = dict[str, Any]
+Position = tuple[int, str]
+
+
+def bt() -> int:
+    return time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
+
+
+def mac(key: bytes, data: Data) -> str:
+    return hmac.digest(key, packed(data), "sha256").hex()
+
+
+class SupervisorServer(socketserver.UnixStreamServer):
+    def __init__(
+        self,
+        path: Path,
+        db: Path,
+        inc: str,
+        key: bytes,
+        argv: tuple[str, ...],
+        enforcement_lead_s: float = 2,
+        *,
+        allow_unverified_host_for_tests: bool = False,
+    ):
+        if not allow_unverified_host_for_tests:
+            require(Path("/sys/power/state").read_text().strip() == "")
+        self.lead = int(enforcement_lead_s * 1000)
+        require(self.lead > 0 and len(key) >= 32 and argv)
+        self.key, self.argv = key, argv
+        self.lock = threading.RLock()
+        self.lease = db.open("a+b")
+        fcntl.flock(self.lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.db = sqlite3.connect(db, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.sql = self.db.execute
+        require(self.sql("PRAGMA journal_mode=WAL").fetchone()[0] == "wal")
+        self.sql("PRAGMA synchronous=FULL")
+        self.db.executescript("""
+        CREATE TABLE IF NOT EXISTS sup_meta(sup_boot,fence,ready,cp_lsn,cp_chain,inc);
+        CREATE TABLE IF NOT EXISTS creates(exec PRIMARY KEY,ticket_id UNIQUE,epoch,
+            launch_digest,state,fate,deadline_bt_ms,kill_bt_ms,started_bt_ms,stopped_bt_ms,
+            overrun_ms,code);
+        """)
+        boot = secrets.token_hex(16)
+        with self.db:
+            if not self.sql("SELECT 1 FROM sup_meta").fetchone():
+                self.sql(
+                    "INSERT INTO sup_meta VALUES(?,0,0,0,?,?)",
+                    (boot, sha(DOMAIN + inc.encode()), inc),
+                )
+            require(self.meta()["inc"] == inc)
+            self.sql("UPDATE sup_meta SET sup_boot=?, ready=0", (boot,))
+            self.sql(
+                "UPDATE creates SET state='failed',fate='never_started' WHERE state='intent_recorded'"
+            )
+        unresolved = "SELECT 1 FROM creates WHERE state IN ('spawn_armed','running')"
+        if self.sql(unresolved).fetchone():
+            self.db.close()
+            self.lease.close()
+            raise RuntimeError("unconfirmed teardown; supervisor offline")
+        self.active: dict[str, subprocess.Popen[bytes]] = {}
+        self.path = path
+        path.unlink(missing_ok=True)
+        super().__init__(str(path), Handler)
+        path.chmod(0o600)
+        with self.db:
+            self.sql("UPDATE sup_meta SET ready=1")
+
+    def meta(self) -> Data:
+        return dict(self.sql("SELECT * FROM sup_meta").fetchone())
+
+    def dispatch(self, q: Data) -> Data:
+        with self.lock:
+            m = self.meta()
+            op = q["op"]
+            cp = [m["cp_lsn"], m["cp_chain"]]
+            if op == "STATUS":
+                return dict(m, cp=cp)
+            epoch = q["epoch"]
+            require(m["ready"] and q["boot"] == m["sup_boot"])
+            require(epoch > m["fence"] if op == "FENCE" else epoch == m["fence"])
+            if q["anchor"][0] < cp[0]:
+                return dict(error="STALE_ANCHOR", cp=cp)
+            head = q["head"]
+            require(q["anchor"] == cp and (head == cp or head[0] > cp[0]))
+            x = q.get("exec", "")
+            with self.db:
+                self.sql("UPDATE sup_meta SET fence=?,cp_lsn=?,cp_chain=?", (epoch, *head))
+                if op == "CREATE":
+                    r = q["request"]
+                    launch = dict(
+                        epoch=epoch,
+                        exec=x,
+                        ticket=r["ticket"],
+                        manifest=r["manifest"],
+                        request=request_digest(r),
+                    )
+                    require(digest("launch", launch) == q["launch_digest"])
+                    require(0 < q["commit_pos"][0] <= head[0] and not self.active)
+                    deadline = q["deadline"]
+                    self.sql(
+                        "INSERT INTO creates VALUES(?,?,?,?,'intent_recorded',NULL,?,?,NULL,NULL,0,NULL)",
+                        (x, r["ticket"], epoch, q["launch_digest"], deadline, deadline - self.lead),
+                    )
+            if op == "FENCE":
+                inventory = [dict(row) for row in self.sql("SELECT * FROM creates")]
+                return dict(
+                    op="FENCE_ACK", epoch=epoch, boot=q["boot"], cp=head, inventory=inventory
+                )
+            if op == "CHECKPOINT":
+                return dict(cp=head)
+            if op == "CREATE":
+                self.spawn(q)
+            elif op == "STOP" and x in self.active:
+                self.active[x].kill()
+            elif op == "ADOPT":
+                with self.db:
+                    self.sql("UPDATE creates SET epoch=? WHERE exec=?", (epoch, x))
+            else:
+                require(op in ("WAIT", "STOP"))
+            return dict(self.sql("SELECT * FROM creates WHERE exec=?", (x,)).fetchone())
+
+    def spawn(self, q: Data):
+        x, kill = q["exec"], q["deadline"] - self.lead
+        if bt() >= kill:
+            with self.db:
+                self.sql(
+                    "UPDATE creates SET state='failed',fate='never_started' WHERE exec=?", (x,)
+                )
+            return
+        with self.db:
+            self.sql("UPDATE creates SET state='spawn_armed' WHERE exec=?", (x,))
+        start = bt()
+        try:
+            require(start < kill)
+            p = subprocess.Popen(
+                self.argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env={},
+            )
+        except (OSError, ValueError):
+            with self.db:
+                self.sql(
+                    "UPDATE creates SET state='gone',fate='ambiguous_maybe_ran' WHERE exec=?", (x,)
+                )
+            return
+        self.active[x] = p
+
+        def watch():
+            timeout = False
+            data = packed(q["request"])
+            while True:
+                remaining = kill - bt()
+                if remaining <= 0:
+                    timeout = True
+                    p.kill()
+                    p.wait()
+                    break
+                try:
+                    p.communicate(data, timeout=min(0.1, remaining / 1000))
+                    break
+                except subprocess.TimeoutExpired:
+                    data = None
+            end = bt()
+            over = max(0, end - q["deadline"])
+            fate = "timeout" if timeout or over else ("ok" if p.returncode == 0 else "job_error")
+            with self.lock, self.db:
+                self.sql(
+                    "UPDATE creates SET state='exited',fate=?,stopped_bt_ms=?,overrun_ms=?,code=? WHERE exec=?",
+                    (fate, end, over, p.returncode, x),
+                )
+                del self.active[x]
+
+        threading.Thread(target=watch, daemon=True).start()
+        with self.db:
+            self.sql("UPDATE creates SET state='running',started_bt_ms=? WHERE exec=?", (start, x))
+
+    def server_close(self):
+        super().server_close()
+        with self.lock:
+            require(not self.active)
+            self.db.close()
+            self.lease.close()
+            self.path.unlink(missing_ok=True)
+
+
+class Handler(socketserver.StreamRequestHandler):
+    def handle(self):
+        server = self.server
+        assert isinstance(server, SupervisorServer)
+        sock: socket.socket = self.request
+        sock.settimeout(5)
+        creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        require(struct.unpack("3i", creds)[1] == os.getuid())
+        q = json.loads(self.rfile.readline(65536))
+        require(hmac.compare_digest(q.pop("mac"), mac(server.key, q)))
+        try:
+            reply = server.dispatch(q)
+        except (ValueError, sqlite3.Error, KeyError, TypeError):
+            reply = {"error": "refused"}
+        reply["challenge"] = q["challenge"]
+        reply["mac"] = mac(server.key, reply)
+        self.wfile.write(packed(reply) + b"\n")
+
+
+class SupervisorClient:
+    def __init__(self, path: Path, key: bytes):
+        self.path, self.key = path, key
+        status = self.rpc(op="STATUS")
+        require(status["ready"])
+        self.boot, self.floor = status["sup_boot"], status["fence"]
+        self.cp: Position = (status["cp"][0], status["cp"][1])
+        self.inventory: list[Data] = []
+        self.prefix: Callable[[Position], None]
+        self.current: Callable[[], Position]
+
+    def rpc(self, **q: Any) -> Data:
+        q["challenge"] = secrets.token_hex(16)
+        q["mac"] = mac(self.key, q)
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(10)
+            sock.connect(str(self.path))
+            sock.sendall(packed(q) + b"\n")
+            with sock.makefile("rb") as stream:
+                reply = json.loads(stream.readline())
+        require(hmac.compare_digest(reply.pop("mac"), mac(self.key, reply)))
+        require(reply["challenge"] == q["challenge"])
+        return reply
+
+    def call(self, op: str, epoch: int, head: Position, **kw: Any) -> Data:
+        while True:
+            self.prefix(self.cp)
+            if head[0] < self.cp[0]:
+                head = self.current()
+            reply = self.rpc(op=op, epoch=epoch, head=head, anchor=self.cp, boot=self.boot, **kw)
+            if reply.get("error") != "STALE_ANCHOR":
+                require("error" not in reply)
+                self.cp = head
+                return reply
+            self.cp = (reply["cp"][0], reply["cp"][1])
+
+    def checkpoint(self, epoch: int, head: Position) -> bool:
+        self.prefix(head)
+        return self.call("CHECKPOINT", epoch, head)["cp"][0] >= head[0]
+
+    def fence(self, epoch: int, head: Position) -> tuple[int, str]:
+        ack = self.call("FENCE", epoch, head)
+        require(ack["op"] == "FENCE_ACK" and ack["cp"] == list(self.cp))
+        self.inventory = ack["inventory"]
+        return ack["epoch"], ack["boot"]

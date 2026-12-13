@@ -1,0 +1,255 @@
+import json
+import threading
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+
+from swarmlab.cluster.supervisor import Data, SupervisorServer
+from swarmlab.cluster.worker_daemon import ClusterWorkerDaemon
+from swarmlab.cluster.worker_ticket import TicketEnforcer
+from swarmlab.contracts import ticket as t
+from test_jobticket_codec import ed, load, seed
+
+TOKEN = "a" * 40
+
+
+def grant(p: Data):
+    return t.encode(p, ed.sign(seed("ticket"), t.ticket_signed_bytes(p)))
+
+
+def body(p: Data) -> Data:
+    r = load("r1") | {"ticket": t.ticket_id(p)}
+    digest = t.request_digest(r)
+    del r["owner"]
+    return dict(ticket=grant(p), request=r, request_digest=digest)
+
+
+class Issuer(BaseHTTPRequestHandler):
+    state: Data
+
+    def respond(self, data: Data):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps(data).encode())
+
+    def do_GET(self):
+        assert self.path == "/swarmlab/node/hw"
+        self.respond(dict(status="ok", pin_status="active", hw=self.state.get("hw")))
+
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.state["hw"] = data["head"]
+        results: list[Data] = []
+        for wire in data["objects"]:
+            tag = wire[:4]
+            obj, sig = t.decode(wire, tag)
+            key = "receipt" if tag == "sur1" else "evidence"
+            assert ed.verify(ed.public_key_from_seed(seed(key)), t.signed_bytes(tag, obj), sig)
+            self.state[tag] = obj
+            if tag == "sce1" and "expire" in self.state:
+                self.state["now"] = self.state["expire"]
+            results.append(dict(id=t.digest(tag, obj), status="stored"))
+        if "answers" in data:
+            self.state["answers"] = data["answers"]
+        self.respond(
+            dict(
+                continuity="ok",
+                hw=data["head"],
+                fork_quarantined=self.state.get("fork", False),
+                results=results,
+                queries=self.state.get("queries", []),
+            )
+        )
+
+
+@pytest.fixture
+def rig(tmp_path: Path):
+    Issuer.state = {}
+    http = HTTPServer(("127.0.0.1", 0), Issuer)
+    p = load("t1")
+    c: Data = dict(
+        socket=str(tmp_path / "sock"),
+        journal=str(tmp_path / "worker.db"),
+        hmac="aa" * 32,
+        issuer_url=f"http://127.0.0.1:{http.server_port}",
+        owner=p["sub"],
+        audience=p["aud"],
+        revisions=[list(p["work"][k] for k in ("repo", "commit", "workload"))],
+        manifest=load("r1")["manifest"],
+        ceilings=p["limits"],
+        kid=p["kid"],
+        public_key=ed.public_key_from_seed(seed("ticket")).hex(),
+        start=0,
+        cutoff=p["exp"],
+        verify_until=p["exp"] + 500,
+        receipt_seed=seed("receipt").hex(),
+        receipt_kid=load("u1")["kid"],
+        evidence_seed=seed("evidence").hex(),
+        evidence_kid=load("e1")["kid"],
+        ack_key=ed.public_key_from_seed(seed("ack")).hex(),
+        ack_kid=load("d1")["kid"],
+    )
+    sup = SupervisorServer(
+        Path(c["socket"]),
+        tmp_path / "supervisor.db",
+        p["aud"].split(":")[-1],
+        bytes.fromhex(c["hmac"]),
+        ("/bin/sleep", "0.4"),
+        allow_unverified_host_for_tests=True,
+    )
+    for server in (http, sup):
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+    worker = TicketEnforcer(c, lambda: Issuer.state.get("now", p["iat"]))
+    daemon = ClusterWorkerDaemon(
+        port=0, token=TOKEN, pool=MagicMock(), backend=MagicMock(), ticket_enforcer=worker
+    )
+    daemon.start()
+
+    def post(data: Data, path: str = "/v1/verify"):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{daemon.port}" + path,
+            json.dumps(data).encode(),
+            {"X-Swarmlab-Worker-Token": TOKEN},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as response:
+                return response.status
+        except urllib.error.HTTPError as exc:
+            return exc.code
+
+    try:
+        yield p, worker, sup, post
+    finally:
+        daemon.close()
+        for server in (http, sup):
+            server.shutdown()
+            server.server_close()
+
+
+def test_default_legacy_route(monkeypatch: pytest.MonkeyPatch):
+    daemon = ClusterWorkerDaemon(port=0, token=TOKEN, pool=MagicMock(), backend=MagicMock())
+    try:
+        assert daemon.ticket_enforcer is None
+        verify = MagicMock(return_value={"ok": True})
+        monkeypatch.setattr(daemon, "_verify", verify)
+        monkeypatch.setattr(
+            "swarmlab.cluster.worker_daemon._Verify.model_validate_json", MagicMock()
+        )
+        assert daemon._route("POST", "/v1/verify", b"{}") == {"ok": True}
+        verify.assert_called_once()
+    finally:
+        daemon.close()
+
+
+def test_protected(rig: Any):
+    p, _, sup, post = rig
+    assert post({}, "/v1/sessions") == post({}, "/v1/sessions/x/exec") == 403
+    valid = body(p)
+    for invalid in (
+        {},
+        valid | {"ticket": valid["ticket"] + "x"},
+        valid | {"request_digest": "0" * 64},
+        body(p | {"aud": p["aud"].replace("robot", "other")}),
+    ):
+        assert post(invalid) == 403
+    Issuer.state["now"] = p["exp"]
+    assert post(valid) == 403
+    assert not sup.sql("SELECT * FROM creates").fetchall()
+    Issuer.state["now"] = p["iat"]
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(pool.map(post, [valid, valid])) == [200, 403]
+    assert post(valid) == 403
+    assert len(sup.sql("SELECT * FROM creates").fetchall()) == 1
+    assert Issuer.state["sce1"]["exec"] == Issuer.state["sur1"]["exec"]
+    assert Issuer.state["sur1"]["exit"] == "ok"
+
+
+def test_timeout(rig: Any):
+    p, _, sup, post = rig
+    sup.lead = 599750
+    assert post(body(p)) == 200
+    assert Issuer.state["sur1"]["exit"] == "timeout"
+    assert Issuer.state["sur1"]["used"]["overrun_ms"] == 0
+
+
+def test_after_exp(rig: Any):
+    p, _, _, post = rig
+    Issuer.state["expire"] = p["exp"] + 1
+    assert post(body(p)) == 200
+    assert Issuer.state["sur1"]["ts"] > p["exp"]
+
+
+@pytest.mark.parametrize("cut", ["held", "committed", "running", "closing"])
+def test_restart(rig: Any, cut: str, monkeypatch: pytest.MonkeyPatch):
+    p, worker, sup, _ = rig
+
+    def interrupt(*args: Any, **kwargs: Any):
+        raise InterruptedError
+
+    if cut == "held":
+        monkeypatch.setattr(worker.s, "commit", interrupt)
+        monkeypatch.setattr(worker.s, "release", interrupt)
+    elif cut == "committed":
+        monkeypatch.setattr(worker, "flush", interrupt)
+        monkeypatch.setattr(worker, "finish", interrupt)
+    elif cut == "running":
+        monkeypatch.setattr(worker, "wait", interrupt)
+    else:
+        monkeypatch.setattr(worker, "receipt", MagicMock(sign=interrupt))
+    with pytest.raises(InterruptedError):
+        worker.pool.submit(worker.execute, json.dumps(body(p)).encode()).result()
+    replacement = TicketEnforcer(worker.config, worker.clock)
+    try:
+        replacement.pool.submit(replacement.flush).result()
+        if cut == "held":
+            assert Issuer.state["snr1"]["reason"] == "released_precommit"
+        elif cut == "committed":
+            assert Issuer.state["sur1"]["exit"] == "launch_failed"
+            assert Issuer.state["sur1"]["used"]["mem_mib"] == 0
+        else:
+            assert Issuer.state["sur1"]["measure"] == "unknown"
+        count = len(sup.sql("SELECT * FROM creates").fetchall())
+        assert count == int(cut in ("running", "closing"))
+        reply = worker.sup.rpc(op="CREATE", epoch=1, boot=worker.sup.boot)
+        assert reply["error"] == "refused"
+    finally:
+        replacement.close()
+
+
+@pytest.mark.parametrize("source", ["issuer", "supervisor"])
+def test_rollback(rig: Any, source: str):
+    _, worker, sup, _ = rig
+    if source == "issuer":
+        Issuer.state["hw"] = dict(epoch=1, lsn=100, chain="0" * 64)
+    else:
+        with sup.lock, sup.db:
+            sup.sql("UPDATE sup_meta SET cp_lsn=100")
+    with pytest.raises(ValueError):
+        TicketEnforcer(worker.config, worker.clock)
+    assert worker.retirement.exists()
+
+
+def test_poll(rig: Any):
+    p, worker, _, post = rig
+    Issuer.state["queries"] = [dict(q="q1", ticket=grant(p))]
+    worker.pool.submit(worker.poll).result()
+    assert Issuer.state["answers"][0]["status"] == "not_expired"
+    Issuer.state["now"] = p["exp"]
+    worker.pool.submit(worker.poll).result()
+    assert Issuer.state["snr1"]["reason"] == "expired_unpresented"
+    Issuer.state["now"] = p["iat"]
+    assert post(body(p)) == 403
+
+
+def test_quarantine(rig: Any):
+    p, worker, sup, post = rig
+    Issuer.state["fork"] = True
+    assert post(body(p)) == 403
+    assert worker.retirement.exists()
+    assert not sup.sql("SELECT * FROM creates").fetchall()
