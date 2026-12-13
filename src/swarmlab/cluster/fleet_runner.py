@@ -34,6 +34,7 @@ import math
 import os
 import queue
 import re
+import secrets
 import signal
 import sys
 import tempfile
@@ -49,12 +50,21 @@ from typing import Any, Literal, cast
 
 import yaml
 
+from swarmlab.cluster.board import BoardError, BoardIntegrityError, BoardPost
 from swarmlab.cluster.config import (
     ClusterStateSnapshot,
     FrontierUpdate,
     NodeTelemetry,
     RolloutPhase,
     RolloutTelemetry,
+)
+from swarmlab.cluster.fleet_board import BoardEpisode, FleetBoard, FleetBoardConfig, board_slug
+from swarmlab.cluster.fleet_dvr import (
+    FLEET_EVENT_KINDS,
+    board_post_event,
+    episode_vm_id,
+    frontier_event,
+    project_fleet_payload,
 )
 from swarmlab.cluster.gateway_lease import (
     GatewayLeaseError,
@@ -475,6 +485,8 @@ class FleetConfig:
     acquire_timeout_s: float = 60.0
     idle_backoff_s: float = 5.0
     max_consecutive_errors: int = 20
+    # Signed board wiring (findings + coordinator FAILURE dead ends). None = no board.
+    board: FleetBoardConfig | None = None
     # Gateway-backed inference (audit C-04): one leased gateway slot per episode
     # plus deterministic per-turn keys. None keeps direct-endpoint behaviour.
     gateway: GatewayRoute | None = None
@@ -492,6 +504,13 @@ class FleetConfig:
             raise ValueError("run_id must match the SwarmEvent run id pattern")
         if self.require_worker_token:
             validate_worker_token(self.worker_token)
+        if self.board is not None and self.concurrency > self.board.max_slots_per_node:
+            raise ValueError("concurrency exceeds board max_slots_per_node")
+        if self.board is not None and (
+            len(self.run_id) > 64 or board_slug(self.run_id) != self.run_id
+        ):
+            # Validate, never normalize: "Fleet.A" and "fleet-a" must not share a board.
+            raise ValueError("with a board, run_id must match ^[a-z0-9][a-z0-9_-]*$ (max 64)")
 
 
 @dataclass
@@ -531,16 +550,8 @@ class FleetSummary:
 # ---------------------------------------------------------------------------
 
 
-_EVENT_KINDS: dict[str, EventKind] = {
-    "vm.session": EventKind.VM_LIFECYCLE,
-    "llm.turn": EventKind.LLM_TURN,
-    "tool.exec": EventKind.TOOL_EXEC,
-    "oracle.started": EventKind.ORACLE_VERDICT,
-    "oracle.verdict": EventKind.ORACLE_VERDICT,
-    "frontier.update": EventKind.FRONTIER_UPDATE,
-    "run.lifecycle": EventKind.RUN_LIFECYCLE,
-    "metric.sample": EventKind.METRIC_SAMPLE,
-}
+# Typed fleet -> SwarmEvent v1 mapping lives in fleet_dvr (DVR projection contract).
+_EVENT_KINDS: dict[str, EventKind] = FLEET_EVENT_KINDS
 
 
 class _TelemetryWriter:
@@ -588,10 +599,11 @@ class _TelemetryWriter:
                         kind=_EVENT_KINDS.get(kind, EventKind.METRIC_SAMPLE),
                         tick=elapsed_ms // 1000,
                         ts_ms=int(time.time() * 1000),
-                        payload={"event": kind, **payload},
+                        payload={"event": kind, **project_fleet_payload(kind, payload)},
                         node_id=identity.get("node_id"),
                         vm_id=identity.get("vm_id"),
                         agent_id=identity.get("agent_id"),
+                        cohort=identity.get("cohort"),
                         model_id=identity.get("model_id"),
                     )
                 except Exception:
@@ -659,6 +671,14 @@ class FleetRunner:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._ledger_lock = threading.Lock()
+        # Serializes ledger read, frontier snapshot, in-memory write, change check,
+        # step allocation and emission so a stale snapshot can never be published
+        # after (or overwrite) a newer one. Reentrant: _account holds it across
+        # _refresh_frontier and _emit_frontier.
+        self._frontier_lock = threading.RLock()
+        # Per-process generation: episode identity (rollout, agent, vm, lease) is
+        # unique across restarts of the same run_id, with or without a board.
+        self.generation = secrets.token_hex(4)
         self._summary = FleetSummary()
         self._active: dict[str, _ActiveRollout] = {}
         self._frontiers: dict[str, _Frontier] = {}
@@ -670,6 +690,9 @@ class FleetRunner:
         self._telemetry: _TelemetryWriter | None = None
         self._started_at = _now_iso()
         self._status_server: _StatusServer | None = None
+        self._frontier_step = 0
+        self._board: FleetBoard | None = None
+        self._board_stats: dict[str, int] = {"findings": 0, "failures": 0, "reads": 0}
         self._gateway_slots: GatewaySlotPool | None = (
             GatewaySlotPool.for_route(config.gateway, run_id=config.run_id)
             if config.gateway is not None
@@ -703,6 +726,10 @@ class FleetRunner:
     # -- frontier ---------------------------------------------------------
 
     def _refresh_frontier(self, problem: ProblemSpec) -> _Frontier:
+        with self._frontier_lock:
+            return self._refresh_frontier_locked(problem)
+
+    def _refresh_frontier_locked(self, problem: ProblemSpec) -> _Frontier:
         store = LedgerStore(self._config.ledger_root)
         with self._ledger_lock:
             attempts = store.list_attempts(problem.problem_id)
@@ -849,6 +876,11 @@ class FleetRunner:
         # Gateway runs only, so direct-mode v1 status keys stay unchanged.
         if self._gateway_slots is not None:
             status["gateway_nonce"] = self._gateway_slots.nonce
+        # Like gateway_nonce: board status appears only when a board is configured,
+        # so direct no-board status keys stay exactly the v1 set.
+        board_status = self._board_status()
+        if board_status is not None:
+            status["board"] = board_status
         return status
 
     def write_status(self) -> None:
@@ -907,7 +939,10 @@ class FleetRunner:
         with self._lock:
             task = next(self._task_cycle)
         problem = task.problem
-        rollout_id = f"{self._config.run_id}-{index:06d}"
+        rollout_id = f"{self._config.run_id}-{self.generation}-{index:06d}"
+        agent_id = f"{slot}-{self.generation}-{index:06d}"
+        vm_id = episode_vm_id(rollout_id)
+        cohort = self._cohort_id()
         lease: GatewaySlotLease | None = None
         if self._gateway_slots is not None:
             try:
@@ -938,6 +973,27 @@ class FleetRunner:
             return None
         node, witness = pair
         failed = False
+        board_episode: BoardEpisode | None = None
+        board_notes = ""
+        try:
+            board_episode, board_notes = self._board_open(
+                rollout_id, agent_id, vm_id, node.node_id, slot
+            )
+        except Exception as exc:
+            # Fail closed: never run an agent on unverified or unauthorized board state.
+            self._release_gateway_lease(lease)
+            if witness is not None:
+                self._pool.release(witness)
+            self._pool.release(node)
+            with self._lock:
+                self._summary.episodes_started -= 1
+            reason = (
+                "board integrity failure"
+                if isinstance(exc, BoardIntegrityError)
+                else f"board unavailable: {type(exc).__name__}"
+            )
+            self.stop(reason)
+            return None
         try:
 
             def witness_client() -> RemoteWorkerClient:
@@ -950,7 +1006,6 @@ class FleetRunner:
 
             llm = self._episode_llm(index, lease)
             model_name = llm.model_info.model_name
-            agent_id = f"{slot}-{index:06d}"
             active = _ActiveRollout(
                 rollout_id=rollout_id,
                 node_id=node.node_id,
@@ -981,15 +1036,28 @@ class FleetRunner:
                     elif kind == "oracle.verdict":
                         active.phase = RolloutPhase.RECORDED
                         active.last_line = f"verdict={payload.get('verdict')}"
+                extra: dict[str, object] = {}
+                if kind in ("oracle.started", "oracle.verdict"):
+                    # Witness placement is recorded separately from research placement.
+                    extra["witness_node_id"] = (
+                        witness.node_id if witness is not None else node.node_id
+                    )
                 self._emit(
                     kind,
-                    {"rollout_id": rollout_id, "problem_id": problem.problem_id, **payload},
+                    {
+                        "rollout_id": rollout_id,
+                        "problem_id": problem.problem_id,
+                        **payload,
+                        **extra,
+                    },
                     node_id=node.node_id,
+                    vm_id=vm_id,
                     agent_id=agent_id,
+                    cohort=cohort,
                     model_id=model_name,
                 )
 
-            hint = self.frontier_hint(problem.problem_id)
+            hint = self._with_board_notes(self.frontier_hint(problem.problem_id), board_notes)
             journal_dir = self._config.journal_dir
             agent = LiveMicroVMAgent(
                 problem=problem,
@@ -1044,6 +1112,8 @@ class FleetRunner:
             if witness is not None:
                 self._pool.release(witness)
             self._pool.release(node, failed=failed)
+        if board_episode is not None:
+            self._board_after(board_episode, problem.problem_id, outcome, failed=failed)
         self._account(problem, outcome)
         self._budget_stop_check(outcome)
         self.write_status()
@@ -1090,18 +1160,11 @@ class FleetRunner:
         if too_many:
             self.stop("too many consecutive errors")
         if outcome.receipt is not None:
-            before = self.frontier_hint(problem.problem_id)
-            frontier = self._refresh_frontier(problem)
-            if before is None or frontier.best_attempt_id != before.best_attempt_id:
-                self._emit(
-                    "frontier.update",
-                    {
-                        "problem_id": problem.problem_id,
-                        "best_metric": frontier.best_metric,
-                        "best_attempt_id": frontier.best_attempt_id,
-                        "marginal_delta": frontier.marginal_delta,
-                    },
-                )
+            with self._frontier_lock:
+                before = self.frontier_hint(problem.problem_id)
+                frontier = self._refresh_frontier(problem)
+                if before is None or frontier.best_attempt_id != before.best_attempt_id:
+                    self._emit_frontier(problem.problem_id, frontier)
 
     def _worker_loop(self, slot: str) -> None:
         while not self._stop.is_set():
@@ -1112,13 +1175,21 @@ class FleetRunner:
 
     def run(self) -> FleetSummary:
         config = self._config
+        # Board first: a wrong key or foreign database fails closed before any thread starts.
+        self._board_start()
         if config.telemetry_db is not None:
-            self._telemetry = _TelemetryWriter(config.telemetry_db, config.run_id)
+            try:
+                self._seed_frontier_step(config.telemetry_db)
+                self._telemetry = _TelemetryWriter(config.telemetry_db, config.run_id)
+            except BaseException:
+                self._board_stop()
+                raise
         self._pool.schedule_health(force=True)
         self._emit(
             "run.lifecycle",
             {
-                "phase": "fleet_started",
+                "phase": "started",
+                "fleet_phase": "fleet_started",
                 "concurrency": config.concurrency,
                 "nodes": len(self._pool.nodes),
                 "healthy_nodes": len(self._pool.healthy_nodes()),
@@ -1151,11 +1222,144 @@ class FleetRunner:
                         "episodes complete" if not config.daemon else "stopped"
                     )
                 final = self._summary.to_dict()
-            self._emit("run.lifecycle", {"phase": "fleet_finished", "summary": final})
+            self._emit(
+                "run.lifecycle",
+                {"phase": "finished", "fleet_phase": "fleet_finished", "summary": final},
+            )
             self.write_status()
             if self._telemetry is not None:
                 self._telemetry.close()
+            self._board_stop()
         return self._summary
+
+    # -- DVR projection + signed board (fleet_dvr / fleet_board) ------------
+
+    def _cohort_id(self) -> str:
+        board = self._config.board
+        return board.cohort_id if board is not None else "fleet"
+
+    def _seed_frontier_step(self, path: Path) -> None:
+        """Continue FRONTIER_UPDATE steps after the last one persisted for this run."""
+        last = 0
+        with TelemetryStore(path) as store:
+            for event in store.iter_events(self._config.run_id):
+                if event.kind is not EventKind.FRONTIER_UPDATE:
+                    continue
+                step = event.payload.get("step")
+                if isinstance(step, int) and not isinstance(step, bool):
+                    last = max(last, step)
+        with self._frontier_lock:
+            self._frontier_step = max(self._frontier_step, last)
+
+    def _emit_frontier(self, problem_id: str, frontier: _Frontier) -> None:
+        # Step allocation and enqueue are one atomic unit (emit is put_nowait),
+        # so step order always equals telemetry seq order.
+        with self._frontier_lock:
+            self._frontier_step += 1
+            self._emit(
+                "frontier.update",
+                frontier_event(
+                    problem_id=problem_id,
+                    best_metric=frontier.best_metric,
+                    best_attempt_id=frontier.best_attempt_id,
+                    marginal_delta=frontier.marginal_delta,
+                    step=self._frontier_step,
+                ),
+            )
+
+    @property
+    def board(self) -> FleetBoard | None:
+        return self._board
+
+    def _board_start(self) -> None:
+        config = self._config.board
+        if config is None or self._board is not None:
+            return
+        self._board = FleetBoard(config, self._config.run_id, sanitize_untrusted_hint)
+
+    def _board_stop(self) -> None:
+        board, self._board = self._board, None
+        if board is not None:
+            board.close()
+
+    def _board_open(
+        self, rollout_id: str, agent_id: str, vm_id: str, node_id: str, slot: str
+    ) -> tuple[BoardEpisode | None, str]:
+        """Lease + slot + verified scope-filtered read; raises BoardError to fail closed."""
+        board = self._board
+        if board is None:
+            return None, ""
+        slot_index = int(slot.rsplit("-", 1)[-1])
+        episode = board.open_episode(
+            lease_id=rollout_id,
+            agent_id=agent_id,
+            vm_id=vm_id,
+            node_id=node_id,
+            slot_index=slot_index,
+        )
+        try:
+            posts = board.read_notes(episode)
+        except BaseException:
+            board.close_episode(episode, failed=True)
+            raise
+        with self._lock:
+            self._board_stats["reads"] += 1
+        return episode, board.notes_text(posts)
+
+    @staticmethod
+    def _with_board_notes(hint: FrontierHint | None, notes: str) -> FrontierHint | None:
+        if not notes:
+            return hint
+        if hint is None:
+            return FrontierHint(None, None, "", board_notes=notes)
+        return FrontierHint(hint.best_metric, hint.best_attempt_id, hint.summary, notes)
+
+    def _board_after(
+        self, episode: BoardEpisode, problem_id: str, outcome: LiveRunOutcome, *, failed: bool
+    ) -> None:
+        """Post the agent FINDING and any receipt-backed FAILURE, then release the slot."""
+        board = self._board
+        if board is None:
+            return
+        posted: list[BoardPost] = []
+        try:
+            attempt, receipt = outcome.attempt, outcome.receipt
+            if attempt is not None and receipt is not None:
+                # Text from an attempt rejected for cheating is never rebroadcast.
+                if receipt.verdict is not Verdict.REJECTED_HOSTILE:
+                    finding = board.post_finding(episode, attempt)
+                    if finding is not None:
+                        posted.append(finding)
+                try:
+                    failure = board.post_failure(episode, attempt, receipt)
+                except BoardError:
+                    failure = None
+                if failure is not None:
+                    posted.append(failure)
+        finally:
+            board.close_episode(episode, failed=failed)
+        for post in posted:
+            kind = "failures" if "failure" in post.tags else "findings"
+            with self._lock:
+                self._board_stats[kind] += 1
+            # Envelope node_id is the DVR node id, matching VM_LIFECYCLE for this VM.
+            payload, identity = board_post_event(post, node_id=episode.node_id)
+            self._emit("board.post", {"problem_id": problem_id, **payload}, **identity)
+
+    def board_stats(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._board_stats)
+
+    def _board_status(self) -> dict[str, object] | None:
+        config = self._config.board
+        if config is None:
+            return None
+        return {
+            "cohort_id": config.cohort_id,
+            "board_scope": config.board_scope,
+            "pubkey_hex": config.keypair.public_key_hex,
+            **self.board_stats(),
+        }
 
     def _status_ticker(self, stop: threading.Event) -> None:
         while not stop.wait(5.0):

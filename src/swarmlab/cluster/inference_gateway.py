@@ -28,6 +28,7 @@ from typing import IO, cast
 
 from .board import (
     BoardAuthError,
+    BoardIntegrityError,
     BoardRateLimitError,
     BoardStore,
     BoardValidationError,
@@ -546,6 +547,9 @@ class _InferenceGatewayHandler(BaseHTTPRequestHandler):
             return
         except BoardValidationError as exc:
             self._send_json(400, {"error": str(exc)})
+            return
+        except BoardIntegrityError:
+            self._send_json(500, {"error": "board_integrity_failure"})
             return
         self._send_json(
             200,
