@@ -10,6 +10,7 @@ from swarmlab.rlvr.env_server import (
 )
 from swarmlab.rlvr.spot_gpu_bridge import (
     GRPOGroupBatch,
+    SamplingParams,
     SpotGPUGRPOBridge,
     TokenAlignmentError,
     TokenizedTrajectory,
@@ -28,6 +29,7 @@ __all__ = [
     "RLVREnvClient",
     "RLVREnvError",
     "RLVREnvServer",
+    "SamplingParams",
     "SpotGPUGRPOBridge",
     "TokenAlignmentError",
     "TokenPolicyFn",

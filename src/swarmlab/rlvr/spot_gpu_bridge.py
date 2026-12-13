@@ -6,7 +6,7 @@ import statistics
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from http.client import HTTPException
 from typing import IO, Any, cast
 
@@ -38,13 +38,56 @@ def _number(value: object) -> float:
 
 
 @dataclass(frozen=True)
+class SamplingParams:
+    """Non-neutral sampling requires a server that echoes processed_logprobs."""
+
+    temperature: float = 1.0
+    top_p: float = 1.0
+    top_k: int = -1
+    min_p: float = 0.0
+    repetition_penalty: float = 1.0
+    processed_logprobs: bool = False
+
+    def __post_init__(self) -> None:
+        if not (
+            _number(self.temperature) >= 0
+            and 0 < _number(self.top_p) <= 1
+            and type(self.top_k) is int
+            and (self.top_k == -1 or self.top_k > 0)
+            and 0 <= _number(self.min_p) <= 1
+            and _number(self.repetition_penalty) > 0
+            and type(self.processed_logprobs) is bool
+        ):
+            raise ValueError("invalid sampling parameters")
+        settings = (self.temperature, self.top_p, self.top_k, self.min_p, self.repetition_penalty)
+        if settings != (1, 1, -1, 0, 1) and not self.processed_logprobs:
+            raise ValueError("non-neutral sampling requires processed_logprobs")
+
+    def payload(self) -> dict[str, object]:
+        fields = asdict(self)
+        if fields.pop("processed_logprobs"):
+            fields["logprobs_mode"] = "processed_logprobs"
+        return fields
+
+
+def _logprob(value: object) -> float:
+    result = _number(value)
+    if result > 1e-8:
+        raise TokenAlignmentError("positive logprob")
+    return result
+
+
+@dataclass(frozen=True)
 class TokenizedTurn:
     message: Mapping[str, object]
     completion_token_ids: IDs
     completion_logprobs: tuple[float, ...]
     prompt_token_ids: IDs | None = None
+    finish_reason: str | None = None
 
     def __post_init__(self) -> None:
+        if self.finish_reason is not None and type(self.finish_reason) is not str:
+            raise TokenAlignmentError("invalid finish reason")
         _ids(self.completion_token_ids)
         if self.prompt_token_ids is not None:
             _ids(self.prompt_token_ids)
@@ -53,7 +96,7 @@ class TokenizedTurn:
         if len(self.completion_token_ids) != len(self.completion_logprobs):
             raise TokenAlignmentError("completion length mismatch")
         object.__setattr__(
-            self, "completion_logprobs", tuple(map(_number, self.completion_logprobs))
+            self, "completion_logprobs", tuple(map(_logprob, self.completion_logprobs))
         )
 
 
@@ -69,6 +112,8 @@ class TokenizedTrajectory:
     prompt: Messages = ()
     completion: Messages = ()
     stop_reason: str = "unknown"
+    sampling_params: SamplingParams | None = None
+    finish_reasons: tuple[str | None, ...] = ()
 
     def __post_init__(self) -> None:
         _ids(self.token_ids)
@@ -77,7 +122,7 @@ class TokenizedTrajectory:
         n = len(self.prompt_token_ids)
         if self.token_ids[:n] != self.prompt_token_ids or any(self.loss_mask[:n]):
             raise TokenAlignmentError("invalid prompt prefix")
-        probs = tuple(map(_number, self.sampling_logprobs))
+        probs = tuple(map(_logprob, self.sampling_logprobs))
         if not len(self.token_ids) == len(probs) == len(self.loss_mask):
             raise TokenAlignmentError("trajectory length mismatch")
         for mask, prob in zip(self.loss_mask, probs, strict=True):
@@ -114,7 +159,18 @@ def align_multiturn_tokens(
         probs.extend(turn.completion_logprobs)
         mask.extend([0] * size + [1] * len(turn.completion_token_ids))
     initial = turns[0].prompt_token_ids if turns else ()
-    return TokenizedTrajectory(task_id, initial or (), ids, tuple(probs), tuple(mask))
+    return TokenizedTrajectory(
+        task_id,
+        initial or (),
+        ids,
+        tuple(probs),
+        tuple(mask),
+        finish_reasons=tuple(turn.finish_reason for turn in turns),
+    )
+
+
+class _PolicyResponseError(TokenAlignmentError):
+    """Malformed wire response, as distinct from a drifting prompt."""
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -128,10 +184,12 @@ def _array(value: object) -> list[Any]:
     return cast(list[Any], value)
 
 
-def _parse(raw: bytes) -> TokenizedTurn:
+def _parse(raw: bytes, params: SamplingParams) -> TokenizedTurn:
     try:
         data = json.loads(raw)
         json.dumps(data, allow_nan=False)
+        if params.processed_logprobs and data.get("logprobs_mode") != "processed_logprobs":
+            raise TokenAlignmentError("unconfirmed processed logprobs")
         (choice,) = _array(data["choices"])
         message = choice["message"]
         content = message.get("content")
@@ -150,9 +208,10 @@ def _parse(raw: bytes) -> TokenizedTurn:
             tuple(_array(choice.get("token_ids", choice.get("completion_token_ids")))),
             tuple(item["logprob"] for item in _array(choice["logprobs"]["content"])),
             None if prompt is None else tuple(_array(prompt)),
+            choice.get("finish_reason"),
         )
     except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
-        raise TokenAlignmentError("invalid policy response or token alignment") from None
+        raise _PolicyResponseError("invalid policy response or token alignment") from None
 
 
 class VLLMPolicyClient:
@@ -165,6 +224,7 @@ class VLLMPolicyClient:
         timeout_s: float = 120,
         max_response_bytes: int = 8 << 20,
         tools: Messages = (),
+        sampling_params: SamplingParams = SamplingParams(),
     ) -> None:
         url = base_url.rstrip("/").removesuffix("/v1")
         if not url.startswith(("http://", "https://")) or _number(timeout_s) <= 0:
@@ -174,6 +234,7 @@ class VLLMPolicyClient:
         self.url = url + "/v1/chat/completions"
         self.model = model
         self.tools = tools
+        self.sampling_params = sampling_params
         self._token = token
         self._timeout = timeout_s
         self._limit = max_response_bytes
@@ -181,6 +242,7 @@ class VLLMPolicyClient:
 
     def __call__(self, messages: Messages) -> TokenizedTurn:
         payload: dict[str, object] = {
+            **self.sampling_params.payload(),
             "model": self.model,
             "messages": messages,
             "logprobs": True,
@@ -197,21 +259,22 @@ class VLLMPolicyClient:
                 raw = cast(IO[bytes], response).read(self._limit + 1)
         except urllib.error.HTTPError as exc:
             exc.close()
-            raise RLVREnvError("policy HTTP failure", exc.code) from None
+            raise RLVREnvError("policy HTTP failure", 503) from None
         except (OSError, HTTPException):
             raise RLVREnvError("policy unavailable", 503) from None
         if len(raw) > self._limit:
-            raise TokenAlignmentError("oversized policy response")
-        return _parse(raw)
+            raise _PolicyResponseError("oversized policy response")
+        return _parse(raw, self.sampling_params)
 
 
 @dataclass
 class SpotGPUGRPOBridge:
-    """Encode only new observation messages (including template boundaries) for local policies."""
+    """Templates must preserve reasoning history or supply only new observation encodings."""
 
     client: RLVREnvClient
     policy: TokenPolicyFn
     encode_observation: Callable[[Messages], IDs] | None = None
+    train_on_truncated: bool = False
 
     def rollout(self, task_id: str, *, max_turns: int | None = None) -> TokenizedTrajectory:
         turns: list[TokenizedTurn] = []
@@ -219,7 +282,22 @@ class SpotGPUGRPOBridge:
         cursor = 0
         prompt_size = 0
 
+        failure: str | None = None
+
         def sample(messages: Messages) -> Mapping[str, object]:
+            nonlocal failure
+            try:
+                return aligned_sample(messages)
+            except _PolicyResponseError:
+                failure = "policy_error"
+            except TokenAlignmentError:
+                failure = "token_alignment_error"
+            except (RLVREnvError, OSError, HTTPException, ValueError, OverflowError):
+                failure = "policy_error"
+            # Let the adapter preserve the aligned message history and close the env.
+            raise RLVREnvError(failure, 503) from None
+
+        def aligned_sample(messages: Messages) -> Mapping[str, object]:
             nonlocal prefix, cursor, prompt_size
             if not cursor:
                 prompt_size = len(messages)
@@ -243,19 +321,36 @@ class SpotGPUGRPOBridge:
         score = cast(dict[str, object], record.get("info", {}))
         reward = score.get("learning_reward")
         valid = score.get("trainable") is True and score.get("reward") is not None
-        trainable = valid and reward is not None
+        reason = "scored" if valid and reward is not None else "env_untrainable"
+        status = score.get("status")
+        if not record or (isinstance(status, int) and status >= 500):
+            reason = "infrastructure_error"
+        if not self.train_on_truncated and any(t.finish_reason == "length" for t in turns):
+            reason = "truncated"
+        reason = failure or reason
+        trainable = reason == "scored"
+        params = self.policy.sampling_params if isinstance(self.policy, VLLMPolicyClient) else None
+        completion = cast(Messages, record.get("completion", ()))
         return replace(
             align_multiturn_tokens(turns, task_id=task_id),
             prompt=cast(Messages, record.get("prompt", ())),
-            completion=cast(Messages, record.get("completion", ()))[: cursor - prompt_size],
+            completion=completion[: max(0, cursor - prompt_size)] if turns else (),
+            sampling_params=params,
             trainable=trainable,
             reward=_number(reward) if trainable else None,
-            stop_reason="scored" if trainable else "infrastructure_error",
+            stop_reason=reason,
         )
 
 
 def _info(traj: TokenizedTrajectory) -> dict[str, object]:
-    return {} if traj.trainable else {"error": "untrainable rollout"}
+    info: dict[str, object] = {
+        "sampling_params": traj.sampling_params.payload() if traj.sampling_params else None,
+        "finish_reasons": list(traj.finish_reasons),
+        "stop_reason": traj.stop_reason,
+    }
+    if not traj.trainable:
+        info["error"] = "untrainable rollout"
+    return info
 
 
 def to_verifiers_record(traj: TokenizedTrajectory) -> dict[str, object]:
@@ -295,7 +390,8 @@ class GRPOGroupBatch:
 
 def build_grpo_group(trajectories: Sequence[TokenizedTrajectory]) -> GRPOGroupBatch:
     rows = tuple(trajectories)
-    if len({(t.task_id, t.prompt_token_ids) for t in rows if t.trainable}) > 1:
+    prompts = {t.prompt_token_ids for t in rows if t.prompt_token_ids}
+    if len({t.task_id for t in rows}) > 1 or len(prompts) > 1:
         raise TokenAlignmentError("group mixes prompts or tasks")
     rewards = [_number(t.reward) for t in rows if t.trainable]
     scale = max(map(abs, rewards), default=0.0) or 1.0
