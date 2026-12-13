@@ -527,11 +527,11 @@ def _iter_directory(root: Path) -> Iterator[tuple[str, str, str, str | None]]:
             for name in _list_dfy(truth_fd):
                 truths[name[:-4]] = name
         if hints_fd is None:
-            assert truth_fd is not None
-            for stem, name in sorted(truths.items()):
-                text = _read_text_at(truth_fd, name)
-                yield stem, name, text, text
-            return
+            # Never hand the solved program to the agent as the problem.
+            raise RealCorpusError(
+                "DafnyBench directory has ground_truth/ but no hints_removed/; refusing to "
+                "use solved programs as tasks"
+            )
         for name in _list_dfy(hints_fd):
             stem = re.sub(r"_no_hints$", "", name[:-4])
             truth_name = truths.get(stem)
@@ -558,8 +558,9 @@ def load_dafnybench_jsonl(
 
     Row keys: ``test_ID`` (or ``id``/``task_id``), ``test_file`` (or
     ``file``/``filename``), ``hints_removed`` (or ``program``/``input``), and
-    optional ``ground_truth`` (or ``solution``/``output``). Rows without a
-    hints-removed program fall back to the ground truth. Duplicate task ids are
+    optional ``ground_truth`` (or ``solution``/``output``). Rows or directories
+    without a hints-removed program are refused (``RealCorpusError``): the ground
+    truth is never used as the task, since it already verifies. Duplicate task ids are
     rejected. Until :func:`materialize_dafnybench_repo` re-pins an entry to a real
     commit, ``base_sha`` is ``unmaterialized-<content digest>``, which is never a
     valid commit id, so live runners refuse it (:func:`is_unmaterialized_base`).
@@ -599,9 +600,13 @@ def load_dafnybench_jsonl(
         for index, row in enumerate(_iter_json_rows(source)):
             hints = _row_text(row, "hints_removed", "program", "input", "body")
             truth = _row_text(row, "ground_truth", "solution", "output")
-            program = hints or truth
-            if program is None:
-                raise RealCorpusError(f"row {index} has no Dafny program")
+            if hints is None:
+                # Falling back to ground truth would hand the agent a solved task.
+                reason = "only a ground truth" if truth is not None else "no Dafny program"
+                raise RealCorpusError(
+                    f"row {index} has {reason}; a hints_removed program is required"
+                )
+            program = hints
             file_name = _row_text(row, "test_file", "file", "filename", "file_name")
             raw_id = _row_text(row, "test_ID", "test_id", "id", "task_id") or str(index)
             name = file_name or f"{raw_id}.dfy"

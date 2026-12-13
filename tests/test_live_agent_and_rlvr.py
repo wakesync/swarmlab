@@ -2034,3 +2034,68 @@ def test_materialize_revalidates_entry_path(tmp_path: Path) -> None:
     assert not (tmp_path / "escape.dfy").exists()
     pinned = materialize_dafnybench_repo(entry, tmp_path / "ok")
     assert re.fullmatch(r"[0-9a-f]{40}", pinned.problem.base_sha)
+
+
+def test_dafnybench_refuses_ground_truth_as_task(tmp_path: Path) -> None:
+    """R2 O-B1: a solved program is never materialized as the problem."""
+    truth_only = tmp_path / "truth-only.jsonl"
+    truth_only.write_text(
+        json.dumps({"test_ID": "1", "test_file": "Inc.dfy", "ground_truth": DAFNY_TRUTH}) + "\n"
+    )
+    with pytest.raises(RealCorpusError, match="only a ground truth"):
+        load_dafnybench_jsonl(truth_only)
+    for alias in ("solution", "output"):
+        aliased = tmp_path / f"truth-{alias}.jsonl"
+        aliased.write_text(json.dumps({"test_ID": "1", alias: DAFNY_TRUTH}) + "\n")
+        with pytest.raises(RealCorpusError, match="only a ground truth"):
+            load_dafnybench_jsonl(aliased)
+    # One truth-only row poisons the whole file rather than being silently skipped.
+    mixed = tmp_path / "mixed.jsonl"
+    mixed.write_text(
+        json.dumps({"test_ID": "1", "hints_removed": DAFNY_HINTS, "ground_truth": DAFNY_TRUTH})
+        + "\n"
+        + json.dumps({"test_ID": "2", "ground_truth": DAFNY_TRUTH})
+        + "\n"
+    )
+    with pytest.raises(RealCorpusError, match="row 1 has only a ground truth"):
+        load_dafnybench_jsonl(mixed)
+    empty_row = tmp_path / "empty-row.jsonl"
+    empty_row.write_text(json.dumps({"test_ID": "1"}) + "\n")
+    with pytest.raises(RealCorpusError, match="no Dafny program"):
+        load_dafnybench_jsonl(empty_row)
+
+    for layout in (("ground_truth",), ("dataset", "ground_truth")):
+        root = tmp_path / ("dir-" + "-".join(layout))
+        truth_dir = root.joinpath(*layout)
+        truth_dir.mkdir(parents=True)
+        (truth_dir / "Abs.dfy").write_text(DAFNY_TRUTH)
+        with pytest.raises(RealCorpusError, match="no hints_removed"):
+            load_dafnybench_jsonl(root)
+
+    # Normal rows and directories are unchanged: the task is the hints-removed program.
+    hints = DAFNY_TRUTH.replace("  if x < 0 { y := -x; } else { y := x; }\n", "  y := x;\n")
+    assert hints != DAFNY_TRUTH
+    normal = tmp_path / "normal.jsonl"
+    normal.write_text(
+        json.dumps(
+            {
+                "test_ID": "7",
+                "test_file": "Abs.dfy",
+                "hints_removed": hints,
+                "ground_truth": DAFNY_TRUTH,
+            }
+        )
+        + "\n"
+    )
+    entry = load_dafnybench_jsonl(normal)[0]
+    assert entry.hints_removed == hints and entry.ground_truth == DAFNY_TRUTH
+    assert entry.required_ensures == ("ensures y >= 0", "ensures y == x || y == -x")
+    dataset = tmp_path / "ok-dir"
+    (dataset / "ground_truth").mkdir(parents=True)
+    (dataset / "hints_removed").mkdir()
+    (dataset / "ground_truth" / "Abs.dfy").write_text(DAFNY_TRUTH)
+    (dataset / "hints_removed" / "Abs_no_hints.dfy").write_text(hints)
+    dir_entry = load_dafnybench_jsonl(dataset)[0]
+    assert dir_entry.hints_removed == hints and dir_entry.ground_truth == DAFNY_TRUTH
+    pinned = materialize_dafnybench_repo(dir_entry, tmp_path / "ok-materialized")
+    assert (tmp_path / "ok-materialized" / pinned.file_path).read_text() == hints
