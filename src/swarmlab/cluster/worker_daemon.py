@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import re
 import resource
@@ -33,12 +34,14 @@ from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import FrameType
+from typing import cast
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from swarmlab.adapters.flashprove import DEFAULT_ALLOWED_PATHS, DEFAULT_FROZEN_PATHS
 from swarmlab.sandbox.firecracker import (
+    LEGACY_RUNNER_WORK_MIB,
     RAMDISK,
     FirecrackerBackend,
     FirecrackerInteractiveSession,
@@ -51,6 +54,8 @@ from swarmlab.sandbox.patch_guard import inspect_unified_diff
 from swarmlab.sandbox.protocol import ExecutionRequest
 
 MIN_WORKER_TOKEN_BYTES = 32
+MAX_STAGING_MIB = 4096
+MAX_STAGING_FILES = 1_048_576
 _ASCII_DECIMAL_RE = re.compile(r"^[0-9]+$", re.ASCII)
 _COPY_CHUNK_BYTES = 65536
 
@@ -84,6 +89,7 @@ class _Create(_Repo):
 
 
 class _Verify(_Repo):
+    work_mib: int = Field(default=LEGACY_RUNNER_WORK_MIB, ge=32, le=4096)
     patch: str = Field(default="", max_length=1048576)
     verify_cmd: str = Field(min_length=1, max_length=65536)
     timeout_s: int = Field(default=120, ge=1, le=1800)
@@ -407,6 +413,7 @@ class ClusterWorkerDaemon:
         max_staging_files: int = 65536,
         enforce_staging_mount: bool | None = None,
         sweep_on_start: bool = True,
+        runner_supports_work_mib: bool = False,
     ) -> None:
         ip = ipaddress.IPv4Address(host)
         private = ip.is_loopback or any(
@@ -454,6 +461,8 @@ class ClusterWorkerDaemon:
         self.patch_paths = patch_paths
         self.frozen_paths = frozen_paths
         self.node = socket.gethostname()
+        # Per-process identity so clients can prove two URLs are distinct daemons.
+        self.daemon_id = uuid.uuid4().hex
         self.max_sessions = max_sessions
         self.idle_seconds = idle_seconds
         self.min_host_free_mem_mib = min_host_free_mem_mib
@@ -464,6 +473,7 @@ class ClusterWorkerDaemon:
         self.max_staging_files = max_staging_files
         self.enforce_staging_mount = enforce_staging_mount
         self.sweep_on_start = sweep_on_start
+        self.runner_supports_work_mib = runner_supports_work_mib
         self.capacity = threading.BoundedSemaphore(max_sessions)
         self.lock = threading.Lock()
         self.sessions: dict[str, _Slot] = {}
@@ -978,6 +988,7 @@ class ClusterWorkerDaemon:
             return {
                 "session_id": sid,
                 "node": self.node,
+                "daemon_id": self.daemon_id,
                 "boot_ms": vm.boot_ms,
                 "guest_cid": vm.guest_cid,
                 "restored_from_snapshot": vm.restored_from_snapshot,
@@ -996,13 +1007,15 @@ class ClusterWorkerDaemon:
         Output is daemon-attested execution metadata, not frontier evidence until a trusted
         Witness independently replays and binds the problem specification.
         """
+        if not self.runner_supports_work_mib and req.work_mib != LEGACY_RUNNER_WORK_MIB:
+            raise _HTTPError(400, f"legacy runner requires work_mib={LEGACY_RUNNER_WORK_MIB}")
         self._acquire()
         req_mem = 0
         req_disk = 0
         try:
             req_mem, req_disk = self._reserve_resources(
                 req.mem_mib,
-                512,
+                req.work_mib,
                 include_snapshot_cache=False,
                 has_repo=bool(req.repo_path or req.repo_url),
                 artifact_stage_mib=self.backend.pending_artifact_stage_mib(),
@@ -1023,7 +1036,12 @@ class ClusterWorkerDaemon:
                         patch.write(req.patch)
                     name = shlex.quote(Path(patch.name).name)
                     script = f"git apply --index -- {name} && rm -- {name} && (\n{script}\n)"
-                backend = replace(self.backend, vcpus=req.vcpus, mem_mib=req.mem_mib)
+                backend = replace(
+                    self.backend,
+                    vcpus=req.vcpus,
+                    mem_mib=req.mem_mib,
+                    work_mib=req.work_mib if self.runner_supports_work_mib else None,
+                )
                 try:
                     receipt, environment_digest = backend.run_verified_receipt(
                         ExecutionRequest(dest, ("bash", "-c", script), req.timeout_s, {})
@@ -1031,6 +1049,8 @@ class ClusterWorkerDaemon:
                 except ValidationError as exc:
                     raise _HTTPError(502, "invalid runner receipt") from exc
                 return {
+                    "node": self.node,
+                    "daemon_id": self.daemon_id,
                     "environment_digest": environment_digest,
                     "base_sha": sha,
                     "patch_sha256": hashlib.sha256(req.patch.encode("utf-8")).hexdigest(),
@@ -1062,11 +1082,19 @@ class ClusterWorkerDaemon:
 
     def _reap(self) -> None:
         while not self.stop_event.wait(min(5, self.idle_seconds / 2)):
-            with self.lock:
-                ids = list(self.sessions)
-            for sid in ids:
+            self._reap_once()
+
+    def _reap_once(self) -> None:
+        with self.lock:
+            ids = list(self.sessions)
+        for sid in ids:
+            try:
                 self._delete(sid, expired=True)
-            self.pool.reclaim_quarantined_uids()
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "expired VM cleanup failed: %s", type(exc).__name__
+                )
+        self.pool.reclaim_quarantined_uids()
 
     def _health(self) -> dict[str, object]:
         _, ram_free_mib = _read_meminfo_mib()
@@ -1076,6 +1104,7 @@ class ClusterWorkerDaemon:
         return {
             "ok": True,
             "node": self.node,
+            "daemon_id": self.daemon_id,
             "vcpus": os.cpu_count() or 1,
             "ram_free_mib": ram_free_mib,
             "ramdisk_free_mib": ramdisk_free_mib,
@@ -1214,7 +1243,42 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-sessions", type=int, default=4)
     parser.add_argument("--idle-seconds", type=int, default=600)
     parser.add_argument("--ramdisk", type=Path, default=RAMDISK)
+    parser.add_argument(
+        "--patch-path",
+        action="append",
+        default=None,
+        help="Allowed patch path pattern (repeat). Defaults to the FlashProve allowlist.",
+    )
+    parser.add_argument(
+        "--frozen-path",
+        action="append",
+        default=None,
+        help="Frozen path pattern (repeat). Defaults to the FlashProve frozen list.",
+    )
+    parser.add_argument(
+        "--max-staging-mib",
+        type=int,
+        default=256,
+        help=f"Per-checkout staging budget in MiB (1..{MAX_STAGING_MIB}).",
+    )
+    parser.add_argument(
+        "--max-staging-files",
+        type=int,
+        default=65536,
+        help=f"Per-checkout staging file count budget (1..{MAX_STAGING_FILES}).",
+    )
+    parser.add_argument(
+        "--runner-work-mib",
+        action="store_true",
+        help="Forward the /v1/verify work_mib to the one-shot runner as --work-mib.",
+    )
     args = parser.parse_args(argv)
+    if not 1 <= args.max_staging_mib <= MAX_STAGING_MIB:
+        parser.error(f"--max-staging-mib must be within 1..{MAX_STAGING_MIB}")
+    if not 1 <= args.max_staging_files <= MAX_STAGING_FILES:
+        parser.error(f"--max-staging-files must be within 1..{MAX_STAGING_FILES}")
+    patch_paths = tuple(cast(list[str], args.patch_path or [])) or DEFAULT_ALLOWED_PATHS
+    frozen_paths = tuple(cast(list[str], args.frozen_path or [])) or DEFAULT_FROZEN_PATHS
     token = os.environ.get("SWARMLAB_WORKER_TOKEN", "")
     try:
         _validate_token(token)
@@ -1244,6 +1308,11 @@ def main(argv: list[str] | None = None) -> int:
         allowed_repo_urls=tuple(args.allow_repo_url),
         max_sessions=args.max_sessions,
         idle_seconds=args.idle_seconds,
+        patch_paths=patch_paths,
+        frozen_paths=frozen_paths,
+        max_staging_mib=args.max_staging_mib,
+        max_staging_files=args.max_staging_files,
+        runner_supports_work_mib=bool(args.runner_work_mib),
     )
     stopped = threading.Event()
 

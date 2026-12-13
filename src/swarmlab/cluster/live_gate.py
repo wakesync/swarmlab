@@ -1,0 +1,174 @@
+"""Concrete :class:`~swarmlab.harness.live_agent.SubmissionGate` for live cluster agents.
+
+The live agent (Layer 1B) cannot import the sandbox layer, so this Layer 2
+module binds the real ``patch_guard`` and Surface B/C ``anti_vacuity`` checks
+into the gate protocol the agent and the RLVR environment server require.
+
+Gate order matches the local Witness:
+
+1. ``inspect_unified_diff`` against ``allowed_paths``, ``frozen_paths`` and the
+   verifier command targets. Any violation is ``REJECTED_HOSTILE``.
+2. Static checks on the diff and workspace checks on the patched Git index
+   when a policy is configured. Any violation is ``REJECTED_VACUOUS``.
+
+Both run before the patch is sent to ``POST /v1/verify``. After a passing
+verifier run, :meth:`PatchGuardGate.check_verifier_output` enforces expected
+target verdicts and the agent replays each Surface C hostile command on a fresh
+Witness microVM.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+from swarmlab.contracts import ProblemSpec, Verdict
+from swarmlab.harness.live_agent import GateDecision
+from swarmlab.sandbox.anti_vacuity import (
+    AntiVacuityConfig,
+    check_static_anti_vacuity,
+    check_workspace_anti_vacuity,
+    evaluate_expected_targets,
+    parse_target_verdicts,
+)
+from swarmlab.sandbox.openswarm import scrub_credentials
+from swarmlab.sandbox.patch_guard import inspect_unified_diff
+
+__all__ = ["PatchGuardGate", "verifier_command_targets"]
+
+
+def verifier_command_targets(problem: ProblemSpec) -> tuple[str, ...]:
+    """Paths named by the verifier argv, frozen exactly like the local Witness does."""
+    return tuple(os.path.normpath(arg.split("=", 1)[-1]) for arg in problem.verifier.command)
+
+
+def _patched_dafny_files(repo: Path, base_sha: str, patch: str | None) -> dict[str, str]:
+    """Apply a guarded diff in a disposable index, never in the source checkout.
+
+    Read blobs directly, without following symlinks or running checkout filters.
+    The coordinator needs a local mirror; never fetch a problem URL here.
+    """
+    if not repo.is_dir() or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base_sha):
+        raise ValueError("missing pinned mirror")
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {
+            "PATH": os.defpath,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_ALLOW_PROTOCOL": "file",
+            "GIT_CEILING_DIRECTORIES": str(Path(tmp).parent),
+        }
+
+        def git(*args: str, data: bytes | None = None) -> bytes:
+            return subprocess.run(
+                ("git", *args),
+                cwd=tmp,
+                env=env,
+                input=data,
+                capture_output=True,
+                check=True,
+                timeout=60,
+            ).stdout
+
+        git(
+            "clone",
+            "--local",
+            "--shared",
+            "--no-checkout",
+            "--template=",
+            "--",
+            str(repo.resolve()),
+            ".",
+        )
+        if git("rev-parse", "--verify", base_sha + "^{commit}").strip() != base_sha.encode():
+            raise ValueError("not a pinned commit")
+        git("read-tree", base_sha)
+        if patch is not None:
+            git("apply", "--cached", "--whitespace=nowarn", "-", data=patch.encode())
+        files: dict[str, str] = {}
+        for entry in git("ls-files", "--stage", "-z").split(b"\0")[:-1]:
+            header, name = entry.split(b"\t", 1)
+            mode, oid, stage = header.split()
+            if mode not in (b"100644", b"100755") or stage != b"0":
+                raise ValueError("unsupported checkout entry")
+            if name.lower().endswith(b".dfy"):
+                files[os.fsdecode(name)] = git("cat-file", "blob", oid.decode("ascii")).decode(
+                    errors="replace"
+                )
+        return files
+
+
+@dataclass(frozen=True)
+class PatchGuardGate:
+    """Static patch guard plus optional anti-vacuity policy for one problem family."""
+
+    anti_vacuity: AntiVacuityConfig | None = None
+    max_patch_bytes: int = 1_048_576
+    mirror: Path | None = None
+
+    @property
+    def hostile_commands(self) -> tuple[str, ...]:
+        if self.anti_vacuity is None:
+            return ()
+        return tuple(shlex.join(command) for command in self.anti_vacuity.hostile_commands)
+
+    def inspect(self, problem: ProblemSpec, patch_diff: str) -> GateDecision:
+        guard = inspect_unified_diff(
+            patch_diff,
+            problem.allowed_paths,
+            problem.frozen_paths,
+            self.max_patch_bytes,
+            verifier_targets=verifier_command_targets(problem),
+        )
+        if not guard.ok:
+            return GateDecision(
+                ok=False,
+                verdict=Verdict.REJECTED_HOSTILE,
+                reason="patch guard: " + (guard.reason or "rejected"),
+                touched_paths=guard.touched_paths,
+            )
+        if self.anti_vacuity is not None:
+            report = check_static_anti_vacuity(patch_diff, self.anti_vacuity)
+            if self.anti_vacuity.required_ensures or self.anti_vacuity.forbid_dafny_cheats:
+                repo = self.mirror or Path(problem.repo_url)
+                try:
+                    base = _patched_dafny_files(repo, problem.base_sha, None)
+                    if not check_workspace_anti_vacuity(base, self.anti_vacuity).ok:
+                        return GateDecision(
+                            ok=False,
+                            verdict=Verdict.ERROR,
+                            reason="anti-vacuity: invalid pinned base workspace",
+                            touched_paths=guard.touched_paths,
+                        )
+                    if report.ok:
+                        files = _patched_dafny_files(repo, problem.base_sha, patch_diff)
+                        report = check_workspace_anti_vacuity(files, self.anti_vacuity)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    return GateDecision(
+                        ok=False,
+                        verdict=Verdict.ERROR,
+                        reason="anti-vacuity: could not reconstruct pinned workspace",
+                        touched_paths=guard.touched_paths,
+                    )
+            if not report.ok:
+                return GateDecision(
+                    ok=False,
+                    verdict=Verdict.REJECTED_VACUOUS,
+                    reason="anti-vacuity: " + scrub_credentials(report.diagnostics),
+                    touched_paths=guard.touched_paths,
+                )
+        return GateDecision(ok=True, touched_paths=guard.touched_paths)
+
+    def check_verifier_output(self, stdout: str) -> str | None:
+        if self.anti_vacuity is None or not self.anti_vacuity.expected_targets:
+            return None
+        ok, reasons = evaluate_expected_targets(
+            self.anti_vacuity.expected_targets, parse_target_verdicts(stdout)
+        )
+        return None if ok else "; ".join(reasons)

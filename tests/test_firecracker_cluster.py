@@ -889,6 +889,7 @@ def test_worker_http_verify_framing_errors_and_symlink_safety(
         assert set(health) == {
             "ok",
             "node",
+            "daemon_id",
             "vcpus",
             "ram_free_mib",
             "ramdisk_free_mib",
@@ -965,6 +966,7 @@ def test_worker_http_verify_framing_errors_and_symlink_safety(
         assert code == 200, session
         assert set(session) == {
             "node",
+            "daemon_id",
             "session_id",
             "boot_ms",
             "guest_cid",
@@ -1004,6 +1006,8 @@ def test_worker_http_verify_framing_errors_and_symlink_safety(
         code, resp = api(d, "POST", "/v1/verify", dict(verify))
         assert code == 200, resp
         assert set(resp) == {
+            "node",
+            "daemon_id",
             "environment_digest",
             "base_sha",
             "patch_sha256",
@@ -1012,6 +1016,8 @@ def test_worker_http_verify_framing_errors_and_symlink_safety(
         }
         assert len(str(resp["environment_digest"])) == 64
         assert resp["base_sha"] == sha
+        assert resp["daemon_id"] == health["daemon_id"] == session["daemon_id"] == d.daemon_id
+        assert resp["node"] == health["node"] == session["node"]
         assert resp["patch_sha256"] == hashlib.sha256(patch_text.encode()).hexdigest()
         assert resp["verify_cmd_sha256"] == hashlib.sha256(b"false").hexdigest()
         runner_receipt = cast(dict[str, object], resp["runner_receipt"])
@@ -1723,6 +1729,9 @@ def test_gateway_cli_signal_and_no_secret_errors(root: Path) -> None:
     env = {
         "PATH": os.defpath,
         "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPATH": os.environ.get(
+            "PYTHONPATH", str(Path(__file__).resolve().parents[1] / "src")
+        ),
         "SWARMLAB_UPSTREAM_URL": "http://127.0.0.1:1",
         "SWARMLAB_POOL_API_KEY": "sensitive-fixture",
         "SWARMLAB_GATEWAY_PORT": str(port),
@@ -2967,3 +2976,53 @@ def test_copy_git_dir_rejects_gitfile_commondir_and_nested_alternates(
         assert not fetch_called
     finally:
         d.close()
+
+
+@pytest.mark.parametrize("size", [32, 2048])
+def test_legacy_verify_rejects_nondefault_work_before_reservation(
+    root: Path, monkeypatch: pytest.MonkeyPatch, size: int
+) -> None:
+    daemon = ClusterWorkerDaemon(port=0, token=TEST_TOKEN, pool=pool(root, monkeypatch))
+    acquired = threading.Event()
+    original = daemon._acquire
+
+    def track_acquire() -> None:
+        acquired.set()
+        original()
+
+    monkeypatch.setattr(daemon, "_acquire", track_acquire)
+    daemon.start()
+    try:
+        code, _ = api(daemon, "POST", "/v1/verify", {"verify_cmd": "true", "work_mib": size})
+        assert not acquired.is_set()
+        assert code == 400
+        assert daemon._reserved_mem_mib == daemon._reserved_ramdisk_mib == 0
+    finally:
+        daemon.close()
+
+
+def test_reaper_survives_one_failing_vm_close(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    daemon = ClusterWorkerDaemon(
+        port=0, token=TEST_TOKEN, pool=pool(root, monkeypatch), max_sessions=2
+    )
+    daemon.start()
+    try:
+        for _ in range(2):
+            assert api(daemon, "POST", "/v1/sessions", {"use_snapshot": False})[0] == 200
+        first, second = daemon.sessions.values()
+        close = first.vm.close
+
+        def broken_close() -> None:
+            close()
+            raise RuntimeError("isolated cleanup failure")
+
+        monkeypatch.setattr(first.vm, "close", broken_close)
+        first.touched = second.touched = time.monotonic() - daemon.idle_seconds - 1
+        daemon._reap_once()
+        assert not daemon.sessions
+        assert daemon.capacity.acquire(blocking=False)
+        assert daemon.capacity.acquire(blocking=False)
+        daemon.capacity.release()
+        daemon.capacity.release()
+    finally:
+        daemon.close()

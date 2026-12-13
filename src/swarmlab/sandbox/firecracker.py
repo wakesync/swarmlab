@@ -35,6 +35,8 @@ from swarmlab.contracts.models import SandboxKind
 from swarmlab.sandbox.openswarm import scrub_credentials
 from swarmlab.sandbox.protocol import ExecutionOutput, ExecutionRequest
 
+# Fixed /work size in the legacy one-shot runner without --work-mib.
+LEGACY_RUNNER_WORK_MIB = 512
 RAMDISK = Path("/mnt/ramdisk/openswarm")
 KERNEL = RAMDISK / "vmlinux-6.1.102"
 ROOTFS = RAMDISK / "flashprove-rootfs.ext4"
@@ -800,6 +802,8 @@ class FirecrackerBackend:
     mem_mib: int = 2048
     kill_grace_seconds: float = 240.0
     artifact_cache_dir: Path | None = None
+    # Guest /work size forwarded as --work-mib only when the installed runner supports it.
+    work_mib: int | None = None
     artifact_cache: ArtifactCache | None = field(default=None, repr=False, compare=False)
     uses_custom_artifact_cache: bool = field(init=False, default=False, repr=False, compare=False)
     sandbox_kind: SandboxKind = field(init=False, default=SandboxKind.OPENSWARM_FIRECRACKER)
@@ -833,10 +837,14 @@ class FirecrackerBackend:
             p.is_file() for p in (self.runner_bin, self.kernel_path, self.rootfs_path)
         ) and os.access(self.runner_bin, os.X_OK)
 
+    def _shape_key(self) -> tuple[object, ...]:
+        base: tuple[object, ...] = ("oneshot", self.vcpus, self.mem_mib)
+        return base if self.work_mib is None else (*base, "work_mib", self.work_mib)
+
     def environment_digest(self) -> str:
         return _digest(
             (self.runner_bin, self.kernel_path, self.rootfs_path),
-            ("oneshot", self.vcpus, self.mem_mib),
+            self._shape_key(),
             executable_indices=frozenset({0}),
         )
 
@@ -851,7 +859,7 @@ class FirecrackerBackend:
         )
         env_digest = hashlib.sha256(
             json.dumps(
-                [ordered_hashes, ("oneshot", self.vcpus, self.mem_mib)],
+                [ordered_hashes, self._shape_key()],
                 separators=(",", ":"),
             ).encode()
         ).hexdigest()
@@ -895,6 +903,7 @@ class FirecrackerBackend:
             str(self.vcpus),
             "--mem-mib",
             str(self.mem_mib),
+            *(("--work-mib", str(self.work_mib)) if self.work_mib is not None else ()),
             "--timeout",
             str(request.timeout_seconds),
             "--",
