@@ -13,7 +13,7 @@ This module does three things:
 3. Builds the frozen ``flashprove-cpu-verifier`` :class:`ProblemSpec` and pins it
    with a content-addressed lock (``problems/flashprove/lock.json``).
 
-The module is pure apart from reading the YAML or lock file a caller names.
+The module reads only the bundled stdout gate and caller-supplied YAML or lock files.
 It never prints, never runs subprocesses, and never touches the network.
 """
 
@@ -74,12 +74,25 @@ DEFAULT_REPO_URL = "https://github.com/wakesync/flashprove"
 DEFAULT_BASELINE_RESULT_ID = "cpu-verifier-inline-limbs"
 DEFAULT_BASELINE_METRIC_NAME = "verify_wall_candidate_j1"
 DEFAULT_BASELINE_METRIC = 2.145
+# Upstream ``DEFAULT_TOTAL_TIMEOUT_S`` is 900 s. The Witness deadline sits 300 s
+# above it so a run near the upstream budget ends with upstream's own diagnostic
+# FAIL instead of racing the Witness kill (interpreter and gate startup, guest
+# boot). Fleet callers must forward this value: the worker daemon's /v1/verify
+# ``timeout_s`` defaults to 120 s.
+UPSTREAM_TOTAL_TIMEOUT_SECONDS = 900
+DEFAULT_TIMEOUT_SECONDS = 1200
 
-# The frozen wrapper verifies the stored proofs, checks byte-identical verifier
-# output on the differential cases, requires all 10 altered proofs to be
-# rejected, and prints one JSON line:
-#   {"verify_wall_s": <median_s>, "altered_rejected": 10, "differential_identical": 9}
-DEFAULT_VERIFIER_COMMAND: tuple[str, ...] = ("python3", "-B", "scripts/verify_cpu_hotpath.py")
+# The generic Witness only requires a finite metric. Lock the pack-specific
+# validator into argv so it runs before scoring, without a SwarmLab install
+# in the FlashProve guest or an upward import from the Witness.
+_STDOUT_GATE = Path(__file__).with_name("_flashprove_verifier.py").read_text(encoding="utf-8")
+_GATE_COMMAND = ("python3", "-I", "-B", "-c", _STDOUT_GATE)
+DEFAULT_VERIFIER_COMMAND: tuple[str, ...] = (
+    *_GATE_COMMAND,
+    "python3",
+    "-B",
+    "scripts/verify_cpu_hotpath.py",
+)
 
 # Editable: verifier and prover implementation only.
 DEFAULT_ALLOWED_PATHS: tuple[str, ...] = ("verifier/**", "prover/**")
@@ -96,6 +109,7 @@ DEFAULT_FROZEN_PATHS: tuple[str, ...] = (
     "examples/**",
     "scales/**",
     "problems/**",
+    "verifier/build.sh",
     "verifier/tests/**",
     "prover/tests/**",
     "prover/examples/**",
@@ -720,12 +734,13 @@ def build_flashprove_cpu_verifier_problem(
     baseline_metric: float | None = DEFAULT_BASELINE_METRIC,
     repo_url: str = DEFAULT_REPO_URL,
     verifier_command: tuple[str, ...] | None = None,
-    timeout_seconds: int = 120,
+    timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
 ) -> ProblemSpec:
     """Build the frozen ``flashprove-cpu-verifier`` problem at ``base_sha``.
 
     ``baseline_metric`` is an imported claim used only as a reference point; the
-    frontier starts from Witness receipts, not from this number.
+    frontier starts at this number when supplied. A custom ``verifier_command``
+    replaces the upstream child command, not the locked stdout gate.
     """
     base_sha_obj = cast(object, base_sha)
     if not isinstance(base_sha_obj, str) or not _SHA_RE.fullmatch(base_sha_obj):
@@ -759,15 +774,18 @@ def build_flashprove_cpu_verifier_problem(
         tokens = tuple(cast(tuple[object, ...] | list[object], cmd_obj))
         if not tokens or any(not isinstance(tok, str) or not tok.strip() for tok in tokens):
             raise FlashProveAdapterError("verifier_command tokens must be non-empty strings")
-        command = cast(tuple[str, ...], tokens)
+        child = cast(tuple[str, ...], tokens)
+        command = (
+            child if child[: len(_GATE_COMMAND)] == _GATE_COMMAND else (*_GATE_COMMAND, *child)
+        )
     try:
         return ProblemSpec(
             problem_id=PROBLEM_ID,
             title="FlashProve CPU verifier hot path",
             description=(
                 "Reduce median single-thread wall time of stored-proof verification in the"
-                " FlashProve CPU verifier. The frozen wrapper requires every stored proof to"
-                " verify, byte-identical verifier output on the differential cases, and"
+                " FlashProve CPU verifier. The frozen wrapper requires all 4 stored proofs to"
+                " verify, identical timing-free normalized output on 9 differential cases, and"
                 " rejection of all 10 altered proofs before it reports verify_wall_s."
             ),
             repo_url=repo_url_obj,

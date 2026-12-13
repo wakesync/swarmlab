@@ -23,6 +23,13 @@ Guarantees:
   sibling directory and switched into place with a single atomic directory
   exchange (``renameat2`` ``RENAME_EXCHANGE`` on Linux, ``renamex_np``
   ``RENAME_SWAP`` on macOS) so readers never observe an absent output path.
+- **One schema version per bundle.** ``data/frontier.json``, the viewer's
+  ``EXPECTED_SCHEMA_VERSION`` and the manifest must all equal
+  :data:`SCHEMA_VERSION`, and ``index.html`` loads ``explorer.js?v=<token>``
+  with a token derived from the schema version and the script's hash. The
+  exporter refuses to write a mismatched bundle and :func:`verify_static_bundle`
+  reports one. The viewer refuses any other data version rather than rendering
+  it partially.
 - **Byte-identical rebuilds.** No wall-clock time is read. JSON is serialized
   with sorted keys, so rebuilding from the same ledger yields identical bytes
   across the whole output tree. ``manifest.json`` records the SHA-256 and size
@@ -60,6 +67,7 @@ from swarmlab.contracts.invariants import check_ledger_invariants
 from swarmlab.contracts.ledger import LedgerError, LedgerStore
 from swarmlab.contracts.models import (
     Attempt,
+    EvidenceLevel,
     FrontierSnapshot,
     ProblemSpec,
     Verdict,
@@ -69,18 +77,28 @@ from swarmlab.contracts.models import (
 __all__ = [
     "BUNDLE_FILES",
     "BUNDLE_KIND",
+    "REPLACEABLE_SCHEMA_VERSIONS",
     "SCHEMA_VERSION",
     "StaticExportError",
     "StaticExportLeakError",
     "StaticExportManifest",
     "StaticExportResult",
+    "asset_version",
     "build_frontier_payload",
     "export_static_frontier",
     "scan_export_for_leaks",
     "verify_static_bundle",
 ]
 
-SCHEMA_VERSION = 1
+# Schema 2 adds ``is_verified_oracle`` to every row and point and makes the
+# viewer refuse any other version. Bump it whenever the viewer starts depending
+# on a payload field an older exporter did not write.
+SCHEMA_VERSION = 2
+# A clean bundle written by an earlier exporter may be replaced in place, but it
+# never verifies as current and the viewer refuses to render it.
+REPLACEABLE_SCHEMA_VERSIONS = frozenset({1, SCHEMA_VERSION})
+ASSET_VERSION_TOKEN = "__SWARMLAB_ASSET_VERSION__"
+_JS_SCHEMA_DECL = re.compile(r"\bvar EXPECTED_SCHEMA_VERSION = (\d+);")
 BUNDLE_KIND = "swarmlab.frontier_static_explorer"
 ASSET_DIR = Path(__file__).resolve().parent / "static_explorer"
 ASSET_FILES = ("index.html", "styles.css", "explorer.js")
@@ -283,6 +301,14 @@ def _verdict_counts(receipts: Sequence[VerificationReceipt]) -> dict[str, int]:
     return counts
 
 
+def _is_verified_oracle(receipt: VerificationReceipt) -> bool:
+    return (
+        receipt.verdict is Verdict.PASS
+        and receipt.security_acceptance is True
+        and receipt.evidence_level == EvidenceLevel.VERIFIED_ORACLE
+    )
+
+
 def _counted_passes(
     attempts_by_id: Mapping[str, Attempt], receipts: Sequence[VerificationReceipt]
 ) -> dict[str, VerificationReceipt]:
@@ -306,6 +332,7 @@ def _tier_view(
     snapshot: FrontierSnapshot,
     attempts_by_id: Mapping[str, Attempt],
     receipts: Sequence[VerificationReceipt],
+    verified_oracle_attempts: int,
 ) -> dict[str, Any]:
     counted = _counted_passes(attempts_by_id, receipts)
     advance_by_receipt = {e.receipt_id: e for e in snapshot.frontier_history}
@@ -370,6 +397,7 @@ def _tier_view(
                 "model_family": attempt.model.family,
                 "receipt_id": receipt.receipt_id,
                 "sandbox_kind": receipt.sandbox_kind.value,
+                "is_verified_oracle": _is_verified_oracle(receipt),
                 "security_acceptance": receipt.security_acceptance,
                 "verified_at": _iso(receipt.verified_at),
             }
@@ -400,7 +428,7 @@ def _tier_view(
         "receipts_considered": len(receipts),
         "total_attempts": snapshot.total_attempts,
         "total_marginal_delta": math.fsum(e.marginal_delta for e in snapshot.frontier_history),
-        "verified_oracle_passes": sum(1 for r in counted.values() if r.security_acceptance),
+        "verified_oracle_passes": verified_oracle_attempts,
         "zero_credit_passes": snapshot.passed_attempts - len(snapshot.frontier_history),
     }
 
@@ -412,7 +440,12 @@ def _problem_payload(
     require_security_acceptance: bool,
 ) -> dict[str, Any]:
     attempts_by_id = {a.attempt_id: a for a in attempts}
-    verified_receipts = [r for r in receipts if r.security_acceptance is True]
+    verified_receipts = [r for r in receipts if _is_verified_oracle(r)]
+    # One definition for both tiers: attempts with at least one finite verified
+    # oracle PASS receipt. Counting E4 among the All tier's earliest passes
+    # instead would read 0 there and 1 in the Verified tier when a limited PASS
+    # is later replayed at E4.
+    verified_oracle_attempts = len(_counted_passes(attempts_by_id, verified_receipts))
     snap_all = verify_frontier_determinism(problem, attempts, receipts, permutations=8, seed=0)
     snap_verified = verify_frontier_determinism(
         problem, attempts, verified_receipts, permutations=8, seed=0
@@ -449,6 +482,7 @@ def _problem_payload(
                 "parent_attempt_id": attempt.parent_attempt_id,
                 "receipt_id": receipt.receipt_id,
                 "sandbox_kind": receipt.sandbox_kind.value,
+                "is_verified_oracle": _is_verified_oracle(receipt),
                 "security_acceptance": receipt.security_acceptance,
                 "verdict": receipt.verdict.value,
                 "verified_at": _iso(receipt.verified_at),
@@ -479,8 +513,10 @@ def _problem_payload(
         "rows": rows,
         "tags": _labels(problem.tags),
         "tiers": {
-            TRUST_ALL: _tier_view(snap_all, attempts_by_id, receipts),
-            TRUST_VERIFIED: _tier_view(snap_verified, attempts_by_id, verified_receipts),
+            TRUST_ALL: _tier_view(snap_all, attempts_by_id, receipts, verified_oracle_attempts),
+            TRUST_VERIFIED: _tier_view(
+                snap_verified, attempts_by_id, verified_receipts, verified_oracle_attempts
+            ),
         },
         "title": _label(problem.title),
         "unreceipted_attempts": unverified,
@@ -591,11 +627,74 @@ def _render_bundle(payload: Mapping[str, Any]) -> dict[str, bytes]:
     escaped = (
         title.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
     )
-    files["index.html"] = html.replace("__SWARMLAB_TITLE__", escaped).encode("utf-8")
+    html = html.replace("__SWARMLAB_TITLE__", escaped)
+    html = html.replace(ASSET_VERSION_TOKEN, asset_version(files["explorer.js"]))
+    files["index.html"] = html.encode("utf-8")
     files[DATA_FILE] = _dump_json(payload).encode("utf-8")
+    mismatch = _consistency_problems(files)
+    if mismatch:
+        raise StaticExportError("bundle version mismatch: " + "; ".join(mismatch))
     manifest = _manifest_for(files)
     files[MANIFEST_FILE] = _dump_json(manifest.to_json()).encode("utf-8")
     return files
+
+
+def asset_version(explorer_js: bytes) -> str:
+    """Cache-busting token for the viewer script: schema version plus a content hash.
+
+    ``index.html`` loads ``explorer.js?v=<token>``, so a browser or CDN copy of an
+    older viewer is never paired with newer data under the same URL.
+    """
+    return f"{SCHEMA_VERSION}-{hashlib.sha256(explorer_js).hexdigest()[:16]}"
+
+
+def _has_tier_flags(problem: object) -> bool:
+    if not isinstance(problem, dict):
+        return False
+    fields = cast(dict[str, object], problem)
+    rows = fields.get("rows")
+    tiers = fields.get("tiers")
+    if not isinstance(rows, list) or not isinstance(tiers, dict):
+        return False
+    items: list[object] = list(cast(list[object], rows))
+    for tier in cast(dict[str, object], tiers).values():
+        points = cast(dict[str, object], tier).get("points") if isinstance(tier, dict) else None
+        if not isinstance(points, list):
+            return False
+        items.extend(cast(list[object], points))
+    return all(
+        isinstance(item, dict)
+        and isinstance(cast(dict[str, object], item).get("is_verified_oracle"), bool)
+        for item in items
+    )
+
+
+def _consistency_problems(files: Mapping[str, bytes]) -> list[str]:
+    """Reject a bundle whose viewer, page, and data do not share one schema version."""
+    problems: list[str] = []
+    try:
+        js = files["explorer.js"].decode("utf-8")
+        html = files["index.html"].decode("utf-8")
+        data: object = json.loads(files[DATA_FILE].decode("utf-8"))
+    except (KeyError, UnicodeDecodeError, ValueError):
+        return ["bundle files are not readable as UTF-8 text and JSON"]
+    declared = _JS_SCHEMA_DECL.findall(js)
+    if declared != [str(SCHEMA_VERSION)]:
+        problems.append("explorer.js: viewer schema version does not match the exporter")
+    src = f'src="./explorer.js?v={asset_version(files["explorer.js"])}"'
+    if html.count("explorer.js") != 1 or src not in html:
+        problems.append("index.html: script tag is not cache-busted for this explorer.js")
+    payload = cast(dict[str, object], data) if isinstance(data, dict) else {}
+    version = payload.get("schema_version")
+    if type(version) is not int or version != SCHEMA_VERSION:
+        problems.append(f"{DATA_FILE}: unsupported schema_version")
+    else:
+        found = payload.get("problems")
+        if not isinstance(found, list) or not all(
+            _has_tier_flags(p) for p in cast(list[object], found)
+        ):
+            problems.append(f"{DATA_FILE}: rows or points lack is_verified_oracle")
+    return problems
 
 
 def _manifest_for(files: Mapping[str, bytes]) -> StaticExportManifest:
@@ -634,7 +733,9 @@ def _read_regular_bytes(path: Path) -> bytes:
         os.close(fd)
 
 
-def _load_manifest(root: Path) -> tuple[dict[str, object] | None, list[str]]:
+def _load_manifest(
+    root: Path, accepted_versions: frozenset[int] = frozenset({SCHEMA_VERSION})
+) -> tuple[dict[str, object] | None, list[str]]:
     """Read and schema-check an exporter manifest, never following a symlink."""
     manifest_path = root / MANIFEST_FILE
     try:
@@ -658,7 +759,7 @@ def _load_manifest(root: Path) -> tuple[dict[str, object] | None, list[str]]:
     if manifest.get("bundle_kind") != BUNDLE_KIND:
         problems.append(f"{MANIFEST_FILE}: not a swarmlab frontier bundle")
     version = manifest.get("schema_version")
-    if type(version) is not int or version != SCHEMA_VERSION:
+    if type(version) is not int or version not in accepted_versions:
         problems.append(f"{MANIFEST_FILE}: unsupported schema_version")
     if frozenset(manifest) != MANIFEST_KEYS:
         problems.append(f"{MANIFEST_FILE}: unexpected top-level keys")
@@ -773,7 +874,7 @@ def _check_replaceable(output_dir: Path) -> bool:
                 return True
         problems = _layout_problems(output_dir)
         if not problems:
-            _manifest, manifest_problems = _load_manifest(output_dir)
+            _manifest, manifest_problems = _load_manifest(output_dir, REPLACEABLE_SCHEMA_VERSIONS)
             problems = manifest_problems
     except StaticExportError:
         raise
@@ -984,6 +1085,7 @@ def _verify_bundle(root: Path) -> list[str]:
     if manifest is None:
         return problems
     listed = cast(dict[str, dict[str, object]], manifest["files"])
+    contents: dict[str, bytes] = {}
     for rel in BUNDLE_FILES:
         target = root / rel
         try:
@@ -999,9 +1101,12 @@ def _verify_bundle(root: Path) -> list[str]:
             else:
                 problems.append(f"{rel}: unreadable ({type(exc).__name__})")
             continue
+        contents[rel] = data
         entry = listed[rel]
         if entry.get("bytes") != len(data):
             problems.append(f"{rel}: size mismatch")
         if entry.get("sha256") != hashlib.sha256(data).hexdigest():
             problems.append(f"{rel}: sha256 mismatch")
+    if not problems:
+        problems.extend(_consistency_problems(contents))
     return problems

@@ -24,6 +24,7 @@ from swarmlab.contracts import (
     compute_frontier,
     compute_receipt_id,
     sha256_text,
+    verify_frontier_determinism,
 )
 
 T0 = datetime(2026, 1, 1, tzinfo=UTC)
@@ -81,7 +82,14 @@ def _attempt(contributor: str, hypothesis: str) -> Attempt:
 
 
 def _receipt(
-    attempt: Attempt, verdict: Verdict, metric: float | None, seconds: int, nonce: str
+    attempt: Attempt,
+    verdict: Verdict,
+    metric: float | None,
+    seconds: int,
+    nonce: str,
+    *,
+    accepted: bool = False,
+    level: EvidenceLevel = EvidenceLevel.REPLICATED,
 ) -> VerificationReceipt:
     value = metric if verdict is Verdict.PASS else None
     stdout = sha256_text(f"stdout:{nonce}")
@@ -93,9 +101,9 @@ def _receipt(
         problem_id=attempt.problem_id,
         verdict=verdict,
         metric_value=value,
-        evidence_level=EvidenceLevel.REPLICATED,
-        sandbox_kind=SandboxKind.DOCKER,
-        security_acceptance=False,
+        evidence_level=level,
+        sandbox_kind=SandboxKind.OPENSWARM_FIRECRACKER if accepted else SandboxKind.DOCKER,
+        security_acceptance=accepted,
         stdout_sha256=stdout,
         stderr_sha256=stderr,
         duration_seconds=0.0,
@@ -160,6 +168,50 @@ def test_permutation_invariance(data: st.DataObject, scenario: Scenario) -> None
         [*scenario.receipts, *shuffled_receipts],
     )
     assert doubled == reference
+
+
+@SETTINGS
+@given(
+    data=st.data(),
+    secure=st.booleans(),
+    minimum=st.none() | st.sampled_from(list(EvidenceLevel)),
+    seed=st.integers(),
+)
+def test_filtered_frontier_matches_prefiltered_permutations(
+    data: st.DataObject, secure: bool, minimum: EvidenceLevel | None, seed: int
+) -> None:
+    problem = _problem(MetricDirection.MINIMIZE, 50.0)
+    attempts = [_attempt(name, name) for name in HONEST]
+    receipts = [
+        _receipt(
+            data.draw(st.sampled_from(attempts)),
+            Verdict.PASS,
+            data.draw(integer_metrics),
+            i // 2,
+            str(i),
+            accepted=data.draw(st.booleans()),
+            level=data.draw(st.sampled_from(list(EvidenceLevel))),
+        )
+        for i in range(8)
+    ]
+    eligible = [
+        r
+        for r in receipts
+        if (not secure or r.security_acceptance)
+        and (minimum is None or r.evidence_level >= minimum)
+    ]
+    expected = compute_frontier(problem, attempts, eligible)
+    assert (
+        verify_frontier_determinism(
+            problem,
+            attempts,
+            receipts,
+            seed=seed,
+            require_security_acceptance=secure,
+            min_evidence_level=minimum,
+        )
+        == expected
+    )
 
 
 @SETTINGS

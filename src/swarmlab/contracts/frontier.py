@@ -13,7 +13,7 @@ Replay rules:
 3. Only ``Verdict.PASS`` receipts with a finite ``metric_value`` can move the
    frontier. ``FAIL``, ``ERROR``, ``TIMEOUT``, ``REJECTED_HOSTILE``, and
    ``REJECTED_VACUOUS`` earn ``0.0``.
-4. Only the earliest PASS receipt per ``attempt_id`` counts, ordered by
+4. Only the earliest eligible PASS receipt per ``attempt_id`` counts, ordered by
    ``(verified_at in UTC, receipt_id)``. Replaying an attempt through the
    verifier again can never earn credit twice.
 5. Counted receipts are replayed in ``(verified_at in UTC, receipt_id)``
@@ -86,6 +86,7 @@ from swarmlab.contracts.ledger import LedgerIntegrityError, LedgerStore
 from swarmlab.contracts.models import (
     Attempt,
     ContributorCredit,
+    EvidenceLevel,
     FrontierEntry,
     FrontierSnapshot,
     MetricDirection,
@@ -209,8 +210,16 @@ def compute_frontier(
     problem: ProblemSpec,
     attempts: Sequence[Attempt],
     receipts: Sequence[VerificationReceipt],
+    *,
+    require_security_acceptance: bool = False,
+    min_evidence_level: EvidenceLevel | None = None,
 ) -> FrontierSnapshot:
-    """Replay ``receipts`` against ``problem`` and return the frontier snapshot."""
+    """Replay the earliest eligible finite PASS per attempt.
+
+    By default include exploratory results. Trust filters apply after integrity
+    checks but before selecting a winner for each attempt. Excluded receipts
+    earn no passes or credit; their attempts still count toward totals.
+    """
     direction = problem.verifier.direction
     baseline = problem.baseline_metric
     if baseline is not None:
@@ -219,7 +228,7 @@ def compute_frontier(
     attempts_by_id = _dedupe_attempts(problem.problem_id, attempts)
     receipts_by_id = _dedupe_receipts(problem.problem_id, receipts)
 
-    # Earliest finite PASS receipt per attempt; later replays never count.
+    # A weaker earlier replay must not displace a later eligible PASS.
     first_pass: dict[str, VerificationReceipt] = {}
     for receipt in sorted(receipts_by_id.values(), key=receipt_replay_key):
         if receipt.attempt_id not in attempts_by_id:
@@ -227,6 +236,10 @@ def compute_frontier(
         if receipt.verdict is not Verdict.PASS or receipt.metric_value is None:
             continue
         if not math.isfinite(receipt.metric_value):
+            continue
+        if require_security_acceptance and receipt.security_acceptance is not True:
+            continue
+        if min_evidence_level is not None and receipt.evidence_level < min_evidence_level:
             continue
         first_pass.setdefault(receipt.attempt_id, receipt)
 
@@ -297,6 +310,8 @@ def verify_frontier_determinism(
     *,
     permutations: int = 8,
     seed: int = 0,
+    require_security_acceptance: bool = False,
+    min_evidence_level: EvidenceLevel | None = None,
 ) -> FrontierSnapshot:
     """Recompute the frontier under permuted inputs and require identical output.
 
@@ -306,7 +321,19 @@ def verify_frontier_determinism(
     """
     if permutations < 0:
         raise ValueError("permutations must be >= 0")
-    reference = compute_frontier(problem, attempts, receipts)
+
+    def replay(
+        ordered_attempts: Sequence[Attempt], ordered_receipts: Sequence[VerificationReceipt]
+    ) -> FrontierSnapshot:
+        return compute_frontier(
+            problem,
+            ordered_attempts,
+            ordered_receipts,
+            require_security_acceptance=require_security_acceptance,
+            min_evidence_level=min_evidence_level,
+        )
+
+    reference = replay(attempts, receipts)
     rng = random.Random(seed)
     orders: list[tuple[list[Attempt], list[VerificationReceipt]]] = [
         (list(reversed(attempts)), list(reversed(receipts)))
@@ -318,7 +345,7 @@ def verify_frontier_determinism(
         rng.shuffle(shuffled_receipts)
         orders.append((shuffled_attempts, shuffled_receipts))
     for index, (ordered_attempts, ordered_receipts) in enumerate(orders):
-        candidate = compute_frontier(problem, ordered_attempts, ordered_receipts)
+        candidate = replay(ordered_attempts, ordered_receipts)
         if candidate != reference:
             raise FrontierDeterminismError(
                 f"frontier differs under input permutation #{index} for problem "

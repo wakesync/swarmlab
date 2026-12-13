@@ -971,6 +971,48 @@ def test_frontier_skips_non_finite_pass_metrics() -> None:
     assert snap.passed_attempts == 1
 
 
+def test_frontier_trust_filters_precede_first_pass_selection() -> None:
+    problem = _problem(baseline=10.0)
+    alice, bob = _attempt("alice", "a"), _attempt("bob", "b")
+    attempts = [alice, bob]
+    accepted = {"sandbox_kind": SandboxKind.OPENSWARM_FIRECRACKER, "security_acceptance": True}
+    limited = _receipt(alice, Verdict.PASS, 2.0, 1).model_copy(
+        update={**accepted, "evidence_level": EvidenceLevel.LIMITED}
+    )
+    dev = _receipt(bob, Verdict.PASS, 1.0, 2)
+    oracle = _receipt(bob, Verdict.PASS, 6.0, 3).model_copy(
+        update={**accepted, "evidence_level": EvidenceLevel.VERIFIED_ORACLE}
+    )
+    receipts = [limited, dev, oracle]
+    assert compute_frontier(problem, attempts, receipts).best_metric == 1.0
+    secure = compute_frontier(problem, attempts, receipts, require_security_acceptance=True)
+    assert secure.best_metric == 2.0 and secure.passed_attempts == 2
+    evidence = compute_frontier(
+        problem, attempts, receipts, min_evidence_level=EvidenceLevel.VERIFIED_ORACLE
+    )
+    assert evidence.total_attempts == 2 and evidence.passed_attempts == 1
+    assert evidence.credits[0].total_marginal_delta == 0.0
+    assert evidence.credits[1].total_marginal_delta == 4.0
+    assert [e.receipt_id for e in evidence.frontier_history] == [oracle.receipt_id]
+    assert (
+        verify_frontier_determinism(
+            problem,
+            attempts,
+            receipts,
+            require_security_acceptance=True,
+            min_evidence_level=EvidenceLevel.VERIFIED_ORACLE,
+        )
+        == evidence
+    )
+
+    # A filtered record cannot conceal a conflicting receipt ID.
+    conflict = limited.model_copy(update={"receipt_id": oracle.receipt_id})
+    with pytest.raises(LedgerIntegrityError):
+        compute_frontier(
+            problem, attempts, [conflict, oracle], min_evidence_level=EvidenceLevel.VERIFIED_ORACLE
+        )
+
+
 def test_verify_frontier_determinism() -> None:
     problem = _problem(baseline=10.0)
     attempts = [_attempt(f"c{i % 3}", f"h{i}") for i in range(12)]
@@ -996,7 +1038,7 @@ def test_verify_frontier_determinism_detects_order_dependence(
     real = frontier_module.compute_frontier
 
     def order_dependent(
-        p: ProblemSpec, attempts: list[Attempt], rs: list[VerificationReceipt]
+        p: ProblemSpec, attempts: list[Attempt], rs: list[VerificationReceipt], **_filters: object
     ) -> object:
         snap = real(p, attempts, rs)
         return snap.model_copy(update={"best_attempt_id": attempts[0].attempt_id})

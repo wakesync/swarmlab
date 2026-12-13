@@ -22,6 +22,7 @@ import yaml
 from pydantic import ValidationError
 
 from swarmlab.adapters import flashprove as fp
+from swarmlab.adapters._flashprove_verifier import MAX_STDOUT, parse_verifier_stdout
 from swarmlab.adapters.flashprove import (
     FlashProveAdapterError,
     FlashProveBaseline,
@@ -423,8 +424,10 @@ def test_default_problem_spec_shape() -> None:
     verifier = problem.verifier
     assert verifier.direction is MetricDirection.MINIMIZE
     assert (verifier.metric_key, verifier.parse_mode) == ("verify_wall_s", "json_stdout")
-    assert verifier.command == ("python3", "-B", "scripts/verify_cpu_hotpath.py")
-    assert verifier.timeout_seconds == 120
+    assert verifier.command == fp.DEFAULT_VERIFIER_COMMAND
+    assert verifier.command[-3:] == ("python3", "-B", "scripts/verify_cpu_hotpath.py")
+    assert verifier.timeout_seconds == fp.DEFAULT_TIMEOUT_SECONDS == 1200
+    assert verifier.timeout_seconds >= fp.UPSTREAM_TOTAL_TIMEOUT_SECONDS + 120
 
 
 @pytest.mark.parametrize(
@@ -438,6 +441,7 @@ def test_default_problem_spec_shape() -> None:
         "examples/accepted-proof/example.proof",
         "scales/small/config.txt",
         "problems/flashprove/lock.json",
+        "verifier/build.sh",
         "verifier/tests/known_answers/kit.txt",
         "prover/examples/target_small_f2/KL.bin",
         "prover/tests/configurations/pinned/KL.bin",
@@ -572,6 +576,99 @@ def test_lock_fails_closed_on_tampered_fields(tmp_path: Path) -> None:
         verify_problem_lock(_problem(), tmp_path / "missing.json")
 
 
+# Frozen verifier output (FlashProve 55c9c0dd)
+
+_SUCCESS: dict[str, int | float] = {
+    "verify_wall_s": 2.145,
+    "verify_cpu_s": 2.1,
+    "altered_rejected": 10,
+    "differential_identical": 9,
+    "stored_proofs_verified": 4,
+    "bench_reps": 5,
+    "verify_wall_min_s": 2.0,
+    "verify_wall_max_s": 2.3,
+    "build_wall_s": 12.0,
+    "pinned": 1,
+    "heldout_used": 0,
+    "heldout_pool_size": 0,
+}
+
+
+@pytest.mark.parametrize("pool_size", [0, 1, 6])
+def test_verifier_accepts_shipped_success_schema(pool_size: int) -> None:
+    data = {**_SUCCESS, "heldout_used": int(pool_size > 0), "heldout_pool_size": pool_size}
+    assert parse_verifier_stdout((json.dumps(data) + "\n").encode()) == data
+
+
+@pytest.mark.parametrize("missing", sorted(_SUCCESS))
+def test_verifier_rejects_missing_field(missing: str) -> None:
+    data = _SUCCESS.copy()
+    del data[missing]
+    with pytest.raises(ValueError):
+        parse_verifier_stdout(json.dumps(data).encode())
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("verify_wall_s", 0),
+        ("verify_wall_s", -1),
+        ("verify_wall_s", float("nan")),
+        ("verify_wall_s", float("inf")),
+        ("verify_wall_s", True),
+        ("verify_wall_s", "2.145"),
+        ("verify_wall_s", None),
+        ("verify_wall_min_s", 3),
+        ("verify_wall_max_s", 1),
+        ("verify_cpu_s", float("-inf")),
+        ("build_wall_s", -0.1),
+        ("altered_rejected", 9),
+        ("altered_rejected", 11),
+        ("altered_rejected", 10.0),
+        ("altered_rejected", "10"),
+        ("altered_rejected", True),
+        ("altered_total", 11),
+        ("differential_identical", 8),
+        ("differential_identical", 10),
+        ("stored_proofs_verified", 3),
+        ("stored_proofs_verified", [4]),
+        ("pinned", 0),
+        ("pinned", True),
+        ("bench_reps", 0),
+        ("bench_reps", 101),
+        ("heldout_used", 1),
+        ("heldout_pool_size", -1),
+        ("heldout_pool_size", 1),
+    ],
+)
+def test_verifier_rejects_hostile_metrics(key: str, value: object) -> None:
+    data = {**_SUCCESS, key: value}
+    if key == "verify_wall_s":
+        data["verify_wall_min_s"] = 0
+    with pytest.raises(ValueError):
+        parse_verifier_stdout(json.dumps(data).encode())
+
+
+def test_verifier_rejects_ambiguous_or_malformed_stdout() -> None:
+    valid = json.dumps(_SUCCESS).encode()
+    for bad in (
+        b"",
+        b"[]",
+        b"null",
+        b"{",
+        b"\xff",
+        valid + b"\n" + valid,
+        valid + b"\n\n",
+        valid + b" " * MAX_STDOUT,
+        valid.replace(b"2.145", b"1e999"),
+        b'{"altered_rejected": 9,' + valid[1:],
+        b'{"verify_wall_s": 0,' + valid[1:],
+        json.dumps(_SUCCESS, indent=2).encode(),
+    ):
+        with pytest.raises(ValueError):
+            parse_verifier_stdout(bad)
+
+
 # Offline Witness replay over a synthetic flashprove-cpu-verifier layout
 
 _LIMBS = textwrap.dedent(
@@ -628,6 +725,7 @@ _WRAPPER = textwrap.dedent(
         bytes(64),
     ]
     ops = [0]
+    stored = sum(limbs.verify(case, reference(case), [0]) for case in (proof, b"a", b"b", b"c"))
     if not limbs.verify(proof, claimed, ops):
         sys.exit("stored proof rejected")
     rejected = sum(1 for bad in altered if not limbs.verify(bad, claimed, [0]))
@@ -637,8 +735,11 @@ _WRAPPER = textwrap.dedent(
     identical = sum(1 for c in cases if limbs.digest(c, [0]) == reference(c))
     if identical != 9:
         sys.exit("differential mismatch")
-    print(json.dumps({"verify_wall_s": ops[0] / 1000, "altered_rejected": rejected,
-                      "differential_identical": identical}))
+    wall = ops[0] / 1000
+    print(json.dumps({"verify_wall_s": wall, "verify_wall_min_s": wall, "verify_wall_max_s": wall,
+                      "verify_cpu_s": wall, "build_wall_s": 0, "bench_reps": 1, "pinned": 1,
+                      "heldout_used": 0, "heldout_pool_size": 0, "stored_proofs_verified": stored,
+                      "altered_rejected": rejected, "differential_identical": identical}))
     """
 )
 
@@ -701,6 +802,33 @@ def _attempt(problem: ProblemSpec, patch: str) -> Attempt:
         patch_diff=patch,
         created_at=datetime.now(UTC),
     )
+
+
+@pytest.mark.parametrize(
+    ("payload", "exit_code"),
+    [
+        (json.dumps({**_SUCCESS, "altered_rejected": 9}), 0),
+        (json.dumps({**_SUCCESS, "verify_wall_s": 0, "verify_wall_min_s": 0}), 0),
+        ('{"verify_wall_s": 0.1}', 0),
+        (" " * (MAX_STDOUT + 1), 0),
+        (json.dumps(_SUCCESS), 1),
+    ],
+    ids=["altered-accepted", "zero-wall", "missing-checks", "oversized", "failed-child"],
+)
+def test_witness_rejects_invalid_flashprove_stdout(
+    synthetic: tuple[_Repo, ProblemSpec], payload: str, exit_code: int
+) -> None:
+    repo, _ = synthetic
+    # Simulate an upstream regression in the base checkout, not a patch to a frozen path.
+    script = repo.root / "scripts/verify_cpu_hotpath.py"
+    script.write_text(f"print({payload!r})\nraise SystemExit({exit_code})\n", encoding="utf-8")
+    repo.git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qam", "bad")
+    problem = build_flashprove_cpu_verifier_problem(repo.git("rev-parse", "HEAD"))
+    patch = repo.diff_for("verifier/limbs.py", _LIMBS + "\n# no-op\n")
+    backend = LocalProcessBackend("offline synthetic fixture in a temporary directory")
+    receipt = verify_attempt(problem, _attempt(problem, patch), repo.root, backend)
+    assert receipt.verdict is Verdict.FAIL
+    assert receipt.metric_value is None and not receipt.metrics
 
 
 def test_witness_replay_smoke(synthetic: tuple[_Repo, ProblemSpec]) -> None:
