@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Callable
 from typing import Any
 
 from swarmlab.cluster.evidence_outbox import Outbox, ProtocolError
@@ -42,10 +43,10 @@ class Peer:
         )
         self.quota += 1
 
-    def decision(self, tid: str):
+    def decision(self, tid: str) -> str:
         row = self.sql("SELECT payload,state,wire FROM decisions WHERE ticket=?", (tid,)).fetchone()
         if not row:
-            return None
+            raise KeyError(tid)
         payload, state, saved = row
         if state == "ready":
             return saved
@@ -188,7 +189,7 @@ class Evidence(Fixture):
             "SELECT status,wire,ack FROM outbox WHERE id=?", (digest("sur1", u),)
         ).fetchone()
 
-    def rewrite(self, change: Any):
+    def rewrite(self, change: Callable[[dict[str, Any]], None]):
         """Wrap the peer, letting change(result) rewrite the U result in place."""
         uid = digest("sur1", load("u1"))
 
@@ -235,11 +236,11 @@ class Evidence(Fixture):
         self.assertEqual(self.s.sql("SELECT state FROM admissions").fetchone()[0], "finalized")
         self.assertIn(digest("sur1", load("u1")), self.client.alerts)
 
-    def answer(self, d: str, status: str = "decided"):
+    def answer(self, d: str | None, status: str = "decided"):
         """Issuer reply: E rows stored, every other row gets the given D."""
 
-        def send(a: Any, h: Any, w: list[str]):
-            results = []
+        def send(a: Any, h: Any, w: list[str]) -> dict[str, Any]:
+            results: list[dict[str, Any]] = []
             for value in w:
                 tag = value.split(".")[0]
                 oid = digest(tag, decode(value, tag)[0])
@@ -278,7 +279,7 @@ class Evidence(Fixture):
                     continue  # a verified D for other evidence parks, see test_conflict_secondary_parks
                 with self.subTest(name=name, status=status):
                     self.client.alerts.clear()
-                    self.client.step(self.answer(value, status))  # type: ignore[arg-type]
+                    self.client.step(self.answer(value, status))
                     self.assertEqual(tuple(self.receipt_row()), ("pending", before["wire"], None))
                     self.assertEqual(
                         self.s.sql("SELECT state FROM admissions").fetchone()[0], "finalized"
