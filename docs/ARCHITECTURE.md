@@ -64,6 +64,8 @@ For non-streaming `POST /v1/chat/completions`, supply one 64-hex `Idempotency-Ke
 
 ## Playbooks
 
+- [JobTicket v7 replay and continuity](design/jobticket-v7-p2-resolutions.md)
+
 Scoped operational playbooks routed from [AGENTS.md](../AGENTS.md):
 
 - [docs/playbooks/research-attempt.md](playbooks/research-attempt.md)

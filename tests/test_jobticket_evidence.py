@@ -1,0 +1,216 @@
+from __future__ import annotations
+
+import sqlite3
+from typing import Any
+
+from swarmlab.cluster.evidence_outbox import Outbox
+from swarmlab.contracts.ticket import (
+    canonical_bytes,
+    decode,
+    digest,
+    encode,
+    signed_bytes,
+    strict,
+    ticket_id,
+)
+from test_jobticket_codec import ed, load, seed
+from test_jobticket_redemption import Fixture, Signer
+
+
+def wire(tag: str, p: dict[str, Any], key: str):
+    return encode(p, Signer(key).sign(signed_bytes(tag, p)), tag)
+
+
+class Peer:
+    """In-process issuer double. W5 commits independently of W5b."""
+
+    def __init__(self):
+        self.db = sqlite3.connect(":memory:", isolation_level=None)
+        self.sql = self.db.execute
+        self.sql("CREATE TABLE decisions(ticket PRIMARY KEY,payload,state,wire)")
+        self.quota = 0
+        self.retired = False
+        self.stored: set[str] = set()
+        self.retire_after_first = False
+
+    def freeze(self, d: dict[str, Any]):
+        self.sql(
+            "INSERT INTO decisions VALUES(?,?,'pending_sign',NULL)",
+            (d["ticket"], canonical_bytes(d)),
+        )
+        self.quota += 1
+
+    def decision(self, tid: str):
+        row = self.sql("SELECT payload,state,wire FROM decisions WHERE ticket=?", (tid,)).fetchone()
+        if not row:
+            return None
+        payload, state, saved = row
+        if state == "ready":
+            return saved
+        value = wire("ssa1", strict(payload), "ack")
+        self.sql(
+            "UPDATE decisions SET state='ready',wire=? WHERE ticket=? AND payload=? AND state='pending_sign'",
+            (value, tid, payload),
+        )
+        return self.sql("SELECT wire FROM decisions WHERE ticket=?", (tid,)).fetchone()[0]
+
+    def __call__(self, anchor: Any, head: tuple[int, str], wires: list[str]) -> dict[str, Any]:
+        if self.retired:
+            return {"continuity": "fork_quarantined"}
+        results: list[dict[str, Any]] = []
+        for value in wires:
+            tag = value.split(".")[0]
+            obj, _ = decode(value, tag)
+            tid = obj["ticket"]
+            oid = digest(tag, obj)
+            match = self.sql("SELECT payload FROM decisions WHERE ticket=?", (tid,)).fetchone()
+            if match and strict(match[0])["evidence"] == oid:
+                result = dict(status="decided", d=self.decision(tid))
+            elif self.retired:
+                result = dict(status="fork_quarantined")
+            elif tag == "sce1":
+                result = dict(status="duplicate" if oid in self.stored else "stored")
+                self.stored.add(oid)
+            elif (
+                tag == "sur1"
+                and load("d1")["commit"] in self.stored
+                and oid == load("d1")["evidence"]
+            ):
+                self.freeze(load("d1"))
+                result = dict(status="decided", d=self.decision(tid))
+            else:
+                result = dict(status="conflict_held")
+            results.append(dict(id=oid, **result))
+            if self.retire_after_first:
+                self.retired = True
+        return dict(continuity="ok", hw=None, results=results, fork_quarantined=self.retired)
+
+
+class Evidence(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.peer = Peer()
+        self.addCleanup(self.peer.db.close)
+        d = load("d1")
+        self.client = Outbox(self.s, {(d["iss"], d["kid"]): ed.public_key_from_seed(seed("ack"))})
+
+    def test_signature_only(self):
+        d = load("d1")
+        for replay in (False, True):
+            peer = Peer()
+            self.addCleanup(peer.db.close)
+            peer.freeze(d)
+
+            def fetch(peer: Peer = peer, replay: bool = replay):
+                if replay:
+                    return peer(None, (0, ""), [wire("sur1", load("u1"), "receipt")])["results"][0][
+                        "d"
+                    ]
+                return peer.decision(d["ticket"])
+
+            before = peer.db.total_changes
+            first = fetch()
+            self.assertEqual(peer.db.total_changes, before + 1)
+            self.assertEqual(first, fetch())
+            self.assertEqual(peer.db.total_changes, before + 1)
+            self.assertEqual(peer.quota, 1)
+            self.assertEqual(peer.stored, set())
+            self.assertEqual(
+                peer.sql("SELECT payload FROM decisions").fetchone()[0], canonical_bytes(d)
+            )
+
+    def test_retry(self):
+        self.commit()
+        self.s.finalize(load("u1"), Signer("receipt"))
+        calls: list[list[str]] = []
+
+        def drop(a: Any, h: Any, w: list[str]):
+            calls.append(w)
+            reply = self.peer(a, h, w)
+            if len(calls) == 1:
+                raise TimeoutError
+            return reply
+
+        self.assertRaises(TimeoutError, self.client.step, drop)
+        self.client.step(drop)
+        self.assertEqual(calls[0], calls[1])
+        self.assertEqual(self.peer.quota, 1)
+        self.assertEqual(self.s.sql("SELECT state FROM admissions").fetchone()[0], "settled")
+
+    def test_invalid_d(self):
+        self.commit()
+        self.s.finalize(load("u1"), Signer("receipt"))
+
+        def corrupt(a: Any, h: Any, w: list[str]):
+            reply = self.peer(a, h, w)
+            reply["results"][1]["d"] = wire("ssa1", load("d1") | {"nonce": "0" * 32}, "ack")
+            return reply
+
+        self.client.step(corrupt)
+        self.assertEqual(self.s.sql("SELECT state FROM admissions").fetchone()[0], "finalized")
+        self.client.step(self.peer)
+        self.assertEqual(self.s.sql("SELECT state FROM admissions").fetchone()[0], "settled")
+
+    def mixed(self, replay: bool):
+        self.commit()
+        p = self.p | {"nonce": "1" * 32}
+        tid = ticket_id(p)
+        self.s.hold(p, load("r1") | {"ticket": tid}, self.attempt)
+        execution = "b" * 32
+        self.s.commit(p, self.attempt, execution, lambda p, r: True)
+        if replay:
+            u = load("u1") | {"ticket": tid, "exec": execution}
+            self.s.finalize(u, Signer("receipt"))
+            eid = self.s.sql("SELECT id FROM commit_evidence WHERE ticket_id=?", (tid,)).fetchone()[
+                0
+            ]
+            with self.s.tx("N", "prior stored E2"):
+                self.s.sql("UPDATE outbox SET status='acked' WHERE id=?", (eid,))
+            self.peer.freeze(
+                load("d1")
+                | {
+                    "nonce": p["nonce"],
+                    "ticket": tid,
+                    "exec": execution,
+                    "commit": eid,
+                    "evidence": digest("sur1", u),
+                }
+            )
+        self.peer.retire_after_first = True
+
+        def send(a: Any, h: Any, w: list[str]):
+            reply = self.peer(a, h, w)
+            self.assertTrue(reply["fork_quarantined"])
+            self.assertEqual(
+                [x["status"] for x in reply["results"]],
+                ["stored", "decided" if replay else "fork_quarantined"],
+            )
+            return reply
+
+        self.assertFalse(self.client.step(send))
+        self.assertTrue(self.client.retired)
+        self.assertEqual(
+            self.s.sql("SELECT status FROM outbox WHERE id=?", (load("d1")["commit"],)).fetchone()[
+                0
+            ],
+            "pending",
+        )
+
+    def test_retire_replay(self):
+        self.mixed(True)
+
+    def test_retire_open(self):
+        self.mixed(False)
+
+    def test_empty_stale(self):
+        n, chain = self.s.head()
+        hw: dict[str, Any] = dict(epoch=3, lsn=n, chain=chain)
+
+        def stale(*args: Any):
+            return dict(continuity="stale_anchor", hw=hw, results=[])
+
+        self.client.step(stale)
+        self.assertEqual(self.client.anchor, hw)
+        hw["chain"] = "0" * 64
+        self.assertRaises(ValueError, self.client.step, stale)
+        self.assertTrue(self.client.retired)
