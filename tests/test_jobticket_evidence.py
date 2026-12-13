@@ -373,6 +373,75 @@ class Evidence(Fixture):
             "settled",
         )
 
+    def test_held_batch_rotates(self):
+        # 17 E rows, peer holds the first 16 and stores the 17th, plus one U row behind them.
+        self.commit()
+        self.s.finalize(load("u1"), Signer("receipt"))
+        for i in range(1, 17):
+            self.extra(0x100 + i)
+        rows = self.s.sql("SELECT id,wire,kind FROM outbox ORDER BY rowid").fetchall()
+        before = {r["id"]: r["wire"] for r in rows}
+        commits = [r["wire"] for r in rows if r["kind"] == "commit"]
+        receipt = next(r["wire"] for r in rows if r["kind"] == "receipt")
+        self.assertEqual(len(commits), 17)
+        held, last = set(commits[:16]), commits[16]
+        calls: list[list[str]] = []
+        drop = {2}
+
+        def send(a: Any, h: Any, w: list[str]):
+            calls.append(w)
+            self.assertLessEqual(len(w), 16)
+            results: list[dict[str, Any]] = []
+            for value in w:
+                tag = value.split(".")[0]
+                oid = digest(tag, decode(value, tag)[0])
+                status = "conflict_held" if value in held or tag != "sce1" else "stored"
+                results.append(dict(id=oid, status=status))
+            if len(calls) in drop:
+                raise TimeoutError
+            return dict(continuity="ok", hw=None, results=results, fork_quarantined=False)
+
+        lid = next(k for k, v in before.items() if v == last)
+        self.assertEqual(self.client.step(send), set())
+        self.assertEqual(calls[0], commits[:16])
+        # Lost reply on the second request: the retry is byte-identical.
+        self.assertRaises(TimeoutError, self.client.step, send)
+        self.assertEqual(self.client.step(send), {lid})
+        self.assertEqual(calls[1], calls[2])
+        # Bound: row 17 reaches the peer on completed step ceil(17/16) = 2.
+        self.assertEqual(calls[2][0], last)
+        self.assertEqual(len(calls[2]), 16)
+        for _ in range(3):
+            self.assertEqual(self.client.step(send), set())
+        # Held rows are re-offered: each was offered in the first completed step and again
+        # within the next ceil(16/16) = 1 step after the last E row was acked.
+        self.assertEqual(set(calls[3]), held)
+        self.assertEqual(set(calls[4]), held)
+        # E first: U is never sent while 16 E rows are pending.
+        self.assertFalse(any(receipt in w for w in calls))
+        status = dict(self.s.sql("SELECT id,status FROM outbox").fetchall())
+        self.assertEqual(status.pop(lid), "acked")
+        self.assertEqual(set(status.values()), {"pending"})
+        self.assertEqual(dict(self.s.sql("SELECT id,wire FROM outbox").fetchall()), before)
+        self.assertEqual(
+            self.s.sql("SELECT count(*) FROM outbox WHERE ack IS NOT NULL").fetchone()[0], 0
+        )
+
+    def test_offers_legacy_db(self):
+        # An outbox DB from before outbox_offers opens cleanly, every row counts as unoffered.
+        self.commit()
+        self.s.finalize(load("u1"), Signer("receipt"))
+        self.s.sql("DROP TABLE outbox_offers")
+        self.s.db.close()
+        self.s = self.connect(self.s.epoch)
+        self.addCleanup(self.s.db.close)
+        self.client.store = self.s
+        self.assertEqual(self.client.step(self.peer), {load("d1")["commit"]})
+        self.assertEqual(
+            self.s.sql("SELECT count(*) FROM outbox WHERE status!='acked'").fetchone()[0], 0
+        )
+        self.assertEqual(self.s.sql("SELECT count(*) FROM outbox_offers").fetchone()[0], 0)
+
     def mixed(self, replay: bool, batch_flag: bool = True):
         """E1 for open K1 first, then a K2 object, with the pin retired after object 1."""
         self.commit()

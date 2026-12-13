@@ -50,10 +50,14 @@ class Outbox:
     def step(self, peer: Callable[..., dict[str, Any]]) -> set[str]:
         s = self.store
         require(not self.retired)
+        # E first across classes. Within a class, least-offered first, so held rows rotate
+        # and every pending row of a class is offered within ceil(pending/16) completed
+        # steps. A row with no offers entry (including every row of an older DB) counts 0.
         rows = {
             r["id"]: r
             for r in s.sql(
-                "SELECT * FROM outbox WHERE status='pending' ORDER BY kind!='commit', rowid LIMIT ?",
+                "SELECT outbox.* FROM outbox LEFT JOIN outbox_offers USING(id) WHERE status='pending'"
+                " ORDER BY kind!='commit', COALESCE(offered,0), outbox.rowid LIMIT ?",
                 (MAX_BATCH,),
             )
         }
@@ -121,7 +125,23 @@ class Outbox:
                     self.alerts.add(oid)
             elif status != "stored":
                 self.alerts.add(oid)
+        self.offered(rows)
         return allowed
+
+    def offered(self, rows: dict[str, sqlite3.Row]):
+        """Count one completed offer per row. Only reached after a fully applied reply, so a
+        timeout, lost reply or protocol error resends the same rows in the same order."""
+        db = self.store.db
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            db.executemany(
+                "INSERT INTO outbox_offers(id,offered) VALUES(?,1)"
+                " ON CONFLICT(id) DO UPDATE SET offered=offered+1",
+                [(oid,) for oid in rows],
+            )
+            db.execute(
+                "DELETE FROM outbox_offers WHERE id NOT IN (SELECT id FROM outbox WHERE status='pending')"
+            )
 
     def binding(self, row: sqlite3.Row) -> tuple[str, str]:
         table = "tombstones" if row["kind"] == "nonredemption" else "admissions"
