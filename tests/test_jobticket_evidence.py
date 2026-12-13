@@ -32,6 +32,7 @@ class Peer:
         self.retired = False
         self.stored: set[str] = set()
         self.retire_after_first = False
+        self.calls: list[list[str]] = []
 
     def freeze(self, d: dict[str, Any]):
         self.sql(
@@ -57,6 +58,7 @@ class Peer:
     def __call__(self, anchor: Any, head: tuple[int, str], wires: list[str]) -> dict[str, Any]:
         if self.retired:
             return {"continuity": "fork_quarantined"}
+        self.calls.append(wires)
         results: list[dict[str, Any]] = []
         for value in wires:
             tag = value.split(".")[0]
@@ -64,7 +66,9 @@ class Peer:
             tid = obj["ticket"]
             oid = digest(tag, obj)
             match = self.sql("SELECT payload FROM decisions WHERE ticket=?", (tid,)).fetchone()
-            if match and strict(match[0])["evidence"] == oid:
+            saved = strict(match[0]) if match else {}
+            if oid in (saved.get("evidence"), saved.get("commit")):
+                # §7.1: E replayed after settlement returns the stored settled D.
                 result = dict(status="decided", d=self.decision(tid))
             elif self.retired:
                 result = dict(status="fork_quarantined")
@@ -123,19 +127,40 @@ class Evidence(Fixture):
         self.commit()
         self.s.finalize(load("u1"), Signer("receipt"))
         calls: list[list[str]] = []
+        replies: list[dict[str, Any]] = []
 
         def drop(a: Any, h: Any, w: list[str]):
             calls.append(w)
-            reply = self.peer(a, h, w)
+            replies.append(self.peer(a, h, w))
             if len(calls) == 1:
                 raise TimeoutError
-            return reply
+            return replies[-1]
 
         self.assertRaises(TimeoutError, self.client.step, drop)
-        self.client.step(drop)
+        self.assertEqual(self.client.step(drop), set())
         self.assertEqual(calls[0], calls[1])
+        d = load("d1")
+        self.assertEqual(
+            [(x["id"], x["status"]) for x in replies[0]["results"]],
+            [(d["commit"], "stored"), (d["evidence"], "decided")],
+        )
+        self.assertEqual(
+            [(x["id"], x["status"]) for x in replies[1]["results"]],
+            [(d["commit"], "decided"), (d["evidence"], "decided")],
+        )
+        saved = self.peer.decision(d["ticket"])
+        self.assertTrue(all(x["d"] == saved for x in replies[1]["results"]))
+        self.assertEqual(decode(saved, "ssa1")[0], d)
         self.assertEqual(self.peer.quota, 1)
         self.assertEqual(self.s.sql("SELECT state FROM admissions").fetchone()[0], "settled")
+        self.assertEqual(
+            [
+                tuple(r)
+                for r in self.s.sql("SELECT id,status,ack FROM outbox ORDER BY kind!='commit'")
+            ],
+            [(d["commit"], "acked", saved), (d["evidence"], "acked", saved)],
+        )
+        self.assertEqual(self.client.alerts, set())
 
     def test_invalid_d(self):
         self.commit()

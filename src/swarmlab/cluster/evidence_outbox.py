@@ -134,14 +134,25 @@ class Outbox:
 
     @staticmethod
     def matches(row: sqlite3.Row, d: dict[str, Any]) -> bool:
+        if row["kind"] == "commit":
+            # §7.1: E replayed after settlement gets the stored settled D, keyed by D.commit.
+            return d["path"] == "settled" and d["commit"] == row["id"]
         return d["evidence"] == row["id"]
 
     def ack(self, row: sqlite3.Row, d: dict[str, Any], wire: str):
         s = self.store
         tid = row["ticket_id"]
-        require(d["evidence"] == row["id"])
+        require(self.matches(row, d))
         with s.tx("N", "W6"):
-            if row["kind"] == "receipt":
+            if row["kind"] == "commit":
+                # Terminal for this E row only. Never a CREATE authorization.
+                require(
+                    s.sql(
+                        "SELECT 1 FROM admissions WHERE ticket_id=? AND issuer_id=? AND nonce=? AND execution_id=? AND state IN ('finalized','settled') AND EXISTS(SELECT 1 FROM receipts WHERE ticket_id=? AND id=?)",
+                        (tid, d["iss"], d["nonce"], d["exec"], tid, d["evidence"]),
+                    ).fetchone()
+                )
+            elif row["kind"] == "receipt":
                 require(d["path"] == "settled")
                 cas(
                     s.sql(
