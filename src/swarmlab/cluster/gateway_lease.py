@@ -38,7 +38,7 @@ import time
 import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Protocol, cast
 
 from swarmlab.harness.live_agent import (
     BudgetMeter,
@@ -95,9 +95,12 @@ def derive_turn_key(run_id: str, episode_id: str, turn: int, *, nonce: str) -> s
     """
     if not run_id or not episode_id:
         raise ValueError("run_id and episode_id must be non-empty")
-    if not isinstance(nonce, str) or not _NONCE_RE.fullmatch(nonce):
+    # Runtime checks on caller input that the annotations cannot enforce.
+    raw_nonce = cast(object, nonce)
+    raw_turn = cast(object, turn)
+    if not isinstance(raw_nonce, str) or not _NONCE_RE.fullmatch(raw_nonce):
         raise ValueError("nonce must be 32 lowercase hex characters")
-    if not isinstance(turn, int) or isinstance(turn, bool) or turn < 0:
+    if not isinstance(raw_turn, int) or isinstance(raw_turn, bool) or raw_turn < 0:
         raise ValueError("turn must be a non-negative integer")
     material = json.dumps(
         [_TURN_KEY_DOMAIN, run_id, nonce, episode_id, turn],

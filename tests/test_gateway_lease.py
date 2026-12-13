@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -211,9 +211,12 @@ NONCE = "0123456789abcdef" * 2
 OTHER_NONCE = "fedcba9876543210" * 2
 
 
-def lease_for(episode: str, *args: Any) -> GatewaySlotLease:
-    lease = GatewaySlotLease("fleet-a", "run", episode, 1, *args)
-    return GatewaySlotLease(**{**lease.__dict__, "nonce": NONCE})
+def lease_for(
+    episode: str, token: str, deadline_s: float | None = None, token_budget: int | None = None
+) -> GatewaySlotLease:
+    return GatewaySlotLease(
+        "fleet-a", "run", episode, 1, token, deadline_s, token_budget, nonce=NONCE
+    )
 
 
 def test_turn_key_is_deterministic_hex_and_domain_separated() -> None:
@@ -230,13 +233,16 @@ def test_turn_key_is_deterministic_hex_and_domain_separated() -> None:
         derive_turn_key("run", "ep-1", 0, nonce=OTHER_NONCE),
     }
     assert len(distinct) == 7
-    bad_args: tuple[tuple[Any, ...], ...] = (
-        ("", "e", 0),
-        ("r", "", 0),
-        ("r", "e", -1),
-        ("r", "e", True),
-        ("r", "e", 1.0),
-        ("r", "e", "1"),
+    bad_args = cast(
+        tuple[tuple[str, str, int], ...],
+        (
+            ("", "e", 0),
+            ("r", "", 0),
+            ("r", "e", -1),
+            ("r", "e", True),
+            ("r", "e", 1.0),
+            ("r", "e", "1"),
+        ),
     )
     for bad in bad_args:
         with pytest.raises(ValueError):
