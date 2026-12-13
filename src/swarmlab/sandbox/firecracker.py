@@ -807,7 +807,8 @@ class FirecrackerBackend:
     artifact_cache: ArtifactCache | None = field(default=None, repr=False, compare=False)
     uses_custom_artifact_cache: bool = field(init=False, default=False, repr=False, compare=False)
     sandbox_kind: SandboxKind = field(init=False, default=SandboxKind.OPENSWARM_FIRECRACKER)
-    security_acceptance: bool = field(init=False, default=True)
+    # Guest isolation fields do not attest host jailer execution.
+    security_acceptance: bool = field(init=False, default=False)
 
     def __post_init__(self) -> None:
         self.uses_custom_artifact_cache = (
@@ -974,7 +975,7 @@ class FirecrackerBackend:
             result.total_ms / 1000,
             result.timed_out,
             self.sandbox_kind,
-            True,
+            False,
             None,
             digest,
         )

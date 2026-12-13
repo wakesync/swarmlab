@@ -26,7 +26,9 @@ guard is injected through the :class:`SubmissionGate` protocol. The concrete
 gate lives in :mod:`swarmlab.cluster.live_gate`. The gate is a required
 constructor argument: there is no code path that skips it.
 
-Trust model: ``security_acceptance=True`` is stamped only when the Witness run
+Unjailed one-shot Firecracker is not security accepted. Every replay must
+report explicit boolean backend acceptance, or evidence is capped at LIMITED.
+``security_acceptance=True`` also requires that the independent Witness run
 came from the worker ``/v1/verify`` endpoint and its attestation fields report
 ``network_mode == "none"``, ``rootfs_read_only`` and ``guest_uid == 1000``.
 Any mismatch fails closed as ``Verdict.ERROR``. ``VERIFIED_ORACLE`` additionally
@@ -368,6 +370,8 @@ class WorkerHealth:
     active_sessions: int
     max_sessions: int
     snapshots_cached: tuple[str, ...]
+    # Advisory: one-shot /v1/verify runs in flight. Older daemons omit it (0).
+    active_verifies: int = 0
 
     @property
     def free_slots(self) -> int:
@@ -445,6 +449,7 @@ class RemoteVerifyResult:
     patch_sha256: str
     verify_cmd_sha256: str
     runner: RunnerReceipt
+    security_acceptance: bool = False
 
     @property
     def run_id(self) -> str:
@@ -566,7 +571,7 @@ def parse_verify_envelope(obj: Mapping[str, object]) -> RemoteVerifyResult:
         "verify_cmd_sha256",
         "runner_receipt",
     }
-    if set(obj) != expected:
+    if set(obj) - {"security_acceptance"} != expected:
         raise ValueError("verify envelope fields do not match the daemon contract")
     raw = _as_dict(obj.get("runner_receipt"), "runner_receipt")
     runner = RunnerReceipt(
@@ -592,6 +597,7 @@ def parse_verify_envelope(obj: Mapping[str, object]) -> RemoteVerifyResult:
         patch_sha256=_get_str(obj, "patch_sha256"),
         verify_cmd_sha256=_get_str(obj, "verify_cmd_sha256"),
         runner=runner,
+        security_acceptance=obj.get("security_acceptance") is True,
     )
 
 
@@ -686,6 +692,9 @@ class RemoteWorkerClient:
                 active_sessions=_get_int(obj, "active_sessions"),
                 max_sessions=_get_int(obj, "max_sessions"),
                 snapshots_cached=_get_str_list(obj, "snapshots_cached"),
+                active_verifies=(
+                    _get_int(obj, "active_verifies") if "active_verifies" in obj else 0
+                ),
             )
         )
 
@@ -1828,7 +1837,7 @@ def verify_with_remote_witness(
     attempt: Attempt,
     *,
     gate: SubmissionGate,
-    witness: RemoteWorkerClient,
+    witness: RemoteWorkerClient | Callable[[], RemoteWorkerClient],
     source: RepoSource,
     session_daemon_id: str | None,
     session_base_sha: str | None,
@@ -1864,7 +1873,11 @@ def verify_with_remote_witness(
     hostile = gate.hostile_commands
     forbidden = None if allow_same_node_witness else session_daemon_id
 
+    backend_accepted = True
+
     def attest(result: RemoteVerifyResult, command: str, expected: str | None) -> str | None:
+        nonlocal backend_accepted
+        backend_accepted = backend_accepted and result.security_acceptance is True
         reason = check_verify_envelope(
             result,
             expected_base_sha=problem.base_sha,
@@ -1900,6 +1913,8 @@ def verify_with_remote_witness(
         failure = "witness unavailable: work session daemon identity unknown"
     else:
         try:
+            if callable(witness):
+                witness = witness()
             preflight = witness.health()
             if forbidden is not None and preflight.daemon_id == forbidden:
                 raise _WitnessRejected("witness daemon is the work session daemon")
@@ -1976,7 +1991,9 @@ def verify_with_remote_witness(
         and session_daemon_id is not None
         and primary.daemon_id == session_daemon_id
     )
-    security_acceptance = attested and not same_daemon and not allow_same_node_witness
+    security_acceptance = (
+        attested and backend_accepted and not same_daemon and not allow_same_node_witness
+    )
     evidence = max_evidence_level(verdict, SandboxKind.OPENSWARM_FIRECRACKER, security_acceptance)
     if evidence is EvidenceLevel.VERIFIED_ORACLE and not hostile:
         evidence = EvidenceLevel.LIMITED
@@ -2439,7 +2456,7 @@ class LiveMicroVMAgent:
         problem: ProblemSpec,
         llm: ChatClient,
         worker: RemoteWorkerClient,
-        witness: RemoteWorkerClient,
+        witness: RemoteWorkerClient | Callable[[], RemoteWorkerClient],
         gate: SubmissionGate,
         ledger_root: Path,
         contributor_id: str | None = None,

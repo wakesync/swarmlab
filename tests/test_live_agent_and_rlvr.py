@@ -268,6 +268,7 @@ class FakeWorker:
                     str(body["verify_cmd"]).encode("utf-8")
                 ).hexdigest(),
                 "runner_receipt": receipt,
+                "security_acceptance": True,
             }
             envelope.update(self.envelope_override)
             if self.on_verify is not None:
@@ -810,6 +811,55 @@ class ScriptedChat:
         )
 
 
+def test_lane_parallel_research_and_busy_backpressure(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    barrier = threading.Barrier(4, timeout=4)
+    counts: list[int] = []
+
+    class ParallelChat(ScriptedChat):
+        def complete(self, *args: Any, **kwargs: Any) -> ChatCompletion:
+            if not self.calls:
+                assert not lane.inflight
+                barrier.wait()
+            return super().complete(*args, **kwargs)
+
+    def slow_verify(body: dict[str, Any], envelope: dict[str, Any]) -> None:
+        time.sleep(0.15)
+        counts.append(runner._consecutive_errors)
+
+    workers[1].on_verify = slow_verify
+    config = FleetConfig(
+        tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+        worker_urls=tuple(w.url for w in workers),
+        llm_factory=lambda i: ParallelChat(i + 2),
+        ledger_root=tmp_path / "ledger",
+        concurrency=4,
+        episodes=4,
+        max_budget_usd=5.0,
+        worker_token=WORKER_TOKEN,
+        witness_host=workers[1].node,
+        max_consecutive_errors=1,
+        acquire_timeout_s=0.08,
+        idle_backoff_s=0.01,
+    )
+    runner = FleetRunner(config)
+    lane = next(n for n in runner._pool.nodes if n.url == workers[1].url)
+    summary = runner.run()
+    assert summary.passed == 4 and summary.stop_reason == "episodes complete"
+    assert counts == [0] * 4 and not lane.inflight
+
+    # A fifth claimant while all work slots wait on the lane must not self-stop.
+    stalled = FleetRunner(config)
+    stalled._pool.refresh()
+    pair = stalled._pool.acquire_pair(timeout_s=1)
+    assert pair and pair[1]
+    held = [stalled._pool.acquire(timeout_s=0) for _ in range(3)]
+    assert all(held)
+    assert stalled.run_episode(5, "overflow") is None
+    assert stalled._consecutive_errors == 0 and not stalled._stop.is_set()
+
+
 def test_fleet_runner_fans_out_and_updates_frontier(
     tmp_path: Path,
     problem: ProblemSpec,
@@ -1338,6 +1388,26 @@ def test_hostile_replay_envelope_is_checked_too(
     assert outcome.receipt is not None and outcome.receipt.verdict is Verdict.ERROR
     assert "hostile mutant #0" in (outcome.receipt.failure_reason or "")
     assert outcome.receipt.security_acceptance is False
+
+
+@pytest.mark.parametrize("value", [None, 1, "true", False])
+@pytest.mark.parametrize("hostile", [False, True])
+def test_remote_acceptance_requires_explicit_true(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], value: object, hostile: bool
+) -> None:
+    def change(body: dict[str, Any], envelope: dict[str, Any]) -> None:
+        if (body["verify_cmd"] == "false") == hostile:
+            if value is None:
+                del envelope["security_acceptance"]
+            else:
+                envelope["security_acceptance"] = value
+
+    workers[1].on_verify = change
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",),)))
+    receipt = _live(problem, tmp_path, workers[0], workers[1], gate=gate).run().receipt
+    assert receipt is not None and receipt.verdict is Verdict.PASS
+    assert receipt.security_acceptance is False
+    assert receipt.evidence_level is EvidenceLevel.LIMITED
 
 
 def test_verified_receipt_persists_daemon_environment_digest(
@@ -2138,6 +2208,53 @@ def test_dafnybench_materializes_only_hints_removed(tmp_path: Path) -> None:
     assert (tmp_path / "ok-materialized" / pinned.file_path).read_text() == hints
 
 
+def test_rlvr_lane_reserved_only_at_score(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    pool = NodePool([w.url for w in workers], witness_host=workers[1].node)
+    task = FleetTask(problem, RepoSource.from_problem(problem))
+    with RLVREnvServer({"toy": task}, pool, tmp_path / "l", port=0) as server:
+        client = RLVREnvClient(server.url)
+        first = cast(str, client.reset("toy")["env_id"])
+        assert sum(n.inflight for n in pool.nodes) == 1
+        client.step(first, tool_call("write_file", path="value.txt", content="5\n"))
+        assert client.score(first)["verdict"] == "pass"
+        assert not workers[0].verifies and workers[1].verifies
+    assert all(not n.inflight for n in pool.nodes)
+
+
+def test_rlvr_busy_lane_wait_deadline_fails_closed(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    # An external session that never drains keeps the dedicated lane busy forever.
+    workers[1].sessions["external"] = tmp_path
+    pool = NodePool([w.url for w in workers], witness_host=workers[1].node)
+    task = FleetTask(problem, RepoSource.from_problem(problem))
+    with RLVREnvServer(
+        {"toy": task},
+        pool,
+        tmp_path / "l",
+        port=0,
+        witness_timeout_s=0.05,
+        witness_wait_deadline_s=0.5,
+    ) as server:
+        client = RLVREnvClient(server.url)
+        env_id = cast(str, client.reset("toy")["env_id"])
+        client.step(env_id, tool_call("write_file", path="value.txt", content="5\n"))
+        result: dict[str, object] = {}
+        scorer = threading.Thread(target=lambda: result.update(client.score(env_id)), daemon=True)
+        scorer.start()
+        scorer.join(5.0)
+        assert not scorer.is_alive(), "score() waited past the lane deadline"
+        scored = result
+        assert scored["verdict"] == "error" and scored["reward"] is None
+        assert scored["security_acceptance"] is False and not workers[1].verifies
+        assert sum(n.inflight for n in pool.nodes) == 1
+        assert client.close(env_id)["ok"] is True
+        assert all(not n.inflight for n in pool.nodes) and not server._envs
+        assert set(workers[1].sessions) == {"external"} and not workers[0].sessions
+
+
 def test_rlvr_reserves_independent_witness_at_reset(
     tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
 ) -> None:
@@ -2569,6 +2686,11 @@ def test_fleet_cli_uses_repo_path_as_gate_mirror(
         "--repo-path",
         problem.repo_url,
     ]
+    lane = config_from_args(build_parser().parse_args([*base, "--witness-host", "Replay"]))
+    assert lane.witness_host == "Replay"
+    assert FleetRunner(lane)._pool.witness_host == "replay"
+    with pytest.raises(ValueError, match="configured witness host"):
+        FleetRunner(lane, pool=NodePool(lane.worker_urls))
     plain = config_from_args(build_parser().parse_args(base)).tasks[0].gate
     assert isinstance(plain, PatchGuardGate)
     assert plain.anti_vacuity is None and plain.mirror is None

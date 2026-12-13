@@ -454,7 +454,7 @@ def test_lease_released_on_every_exit_path(
         def boom(**kwargs: object) -> None:
             raise KeyboardInterrupt
 
-        monkeypatch.setattr(pool, "acquire_pair", boom)
+        monkeypatch.setattr(pool, "acquire_research", boom)
         with pytest.raises(KeyboardInterrupt):
             runner.run_episode(0, "slot-00")
     else:
