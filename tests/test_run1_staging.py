@@ -1,0 +1,849 @@
+"""Run 1 staging fixes: jailed Witness verify, OpenAI output-cap field, signed-board CLI."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+
+from swarmlab.cluster.fleet_runner import (
+    FleetRunner,
+    build_parser,
+    config_from_args,
+)
+from swarmlab.cluster.worker_daemon import ClusterWorkerDaemon
+from swarmlab.contracts import EvidenceLevel, MetricDirection, ProblemSpec, VerifierSpec
+from swarmlab.contracts.hashing import canonical_sha256
+from swarmlab.harness.live_agent import (
+    DEFAULT_EVIDENCE_FLOOR,
+    FrontierHint,
+    ModelPricing,
+    OpenAICompatibleLLMClient,
+    parse_verify_envelope,
+)
+from swarmlab.sandbox.firecracker import (
+    CommandResult,
+    FirecrackerInteractiveSession,
+    FirecrackerSnapshotPool,
+    GuestTimeoutError,
+    GuestTransportError,
+    RunReceipt,
+)
+from test_firecracker_cluster import TEST_TOKEN, api, init_mirror, pool
+
+pytestmark = pytest.mark.slow
+
+PATCH = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-before\n+after\n"
+
+
+# ---------------------------------------------------------------------------
+# 1. Jailed Witness verification
+# ---------------------------------------------------------------------------
+
+
+class CreateSpy:
+    """Wrap ``FirecrackerSnapshotPool.create`` to record calls and tweak the session."""
+
+    def __init__(
+        self,
+        p: FirecrackerSnapshotPool,
+        *,
+        jailed: bool = True,
+        clean: bool = True,
+        timeout: bool = False,
+        artifact_digest: str | None = None,
+        setup_fail_vm: int | None = None,
+        setup_timeout: bool = False,
+        setup_sleep_s: float = 0.0,
+        create_error: BaseException | None = None,
+        exec_error: BaseException | None = None,
+        verify_exit: Callable[[str], int] | None = None,
+    ) -> None:
+        self.real = p.create
+        self.jailed = jailed
+        self.clean = clean
+        self.timeout = timeout
+        self.artifact_digest = artifact_digest
+        # Fault injection: per-VM setup failure / timeout, VM create and exec failures,
+        # and a verifier exit code chosen from the guest command text.
+        self.setup_fail_vm = setup_fail_vm
+        self.setup_timeout = setup_timeout
+        self.setup_sleep_s = setup_sleep_s
+        self.create_error = create_error
+        self.exec_error = exec_error
+        self.verify_exit = verify_exit
+        self.calls: list[dict[str, Any]] = []
+        self.patch_modes: list[int] = []
+        self.patch_texts: list[str] = []
+        self.patch_applies: list[bool] = []
+        self.vms: list[FirecrackerInteractiveSession] = []
+        self.exec_cmds: list[tuple[str, str, int]] = []
+
+    def __call__(
+        self, workspace: Path | None = None, **kwargs: Any
+    ) -> FirecrackerInteractiveSession:
+        self.calls.append({"workspace": workspace, **kwargs})
+        if self.create_error is not None:
+            raise self.create_error
+        if workspace is not None:
+            for path in workspace.glob(".swarmlab-patch-*.diff"):
+                self.patch_modes.append(stat.S_IMODE(path.stat().st_mode))
+                self.patch_texts.append(path.read_text(encoding="utf-8"))
+                check = subprocess.run(
+                    ["git", "-C", str(workspace), "apply", "--check", "--index", "--", path.name],
+                    capture_output=True,
+                    check=False,
+                    env={"PATH": os.defpath, "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1"},
+                )
+                self.patch_applies.append(check.returncode == 0)
+        vm = self.real(workspace, **kwargs)
+        if self.artifact_digest is not None:
+            vm.artifact_digest = self.artifact_digest
+        real_close = vm.close
+        real_exec = vm.exec
+        index = len(self.vms)
+
+        def close() -> None:
+            real_close()
+            # The fake launcher never runs the jailer. Report the jailed state only after
+            # the real teardown so the unjailed cleanup path stays in charge.
+            vm.jailed = self.jailed
+            if not self.clean:
+                vm.teardown_clean = False
+
+        def exec_(cmd: str, cwd: str = "/work/repo", timeout_s: int = 120) -> Any:
+            self.exec_cmds.append((cmd, cwd, timeout_s))
+            if "git apply --index" in cmd:
+                if self.setup_sleep_s:
+                    time.sleep(self.setup_sleep_s)
+                if self.setup_timeout:
+                    close()
+                    raise GuestTimeoutError("guest command timed out")
+                if self.setup_fail_vm == index:
+                    return CommandResult(
+                        exit_code=128, stdout="", stderr="index.lock", elapsed_ms=1.0
+                    )
+                return real_exec(cmd, cwd, timeout_s)
+            if self.exec_error is not None:
+                raise self.exec_error
+            if self.timeout:
+                close()
+                raise GuestTimeoutError("guest command timed out")
+            res = real_exec(cmd, cwd, timeout_s)
+            if self.verify_exit is not None:
+                res = res.model_copy(update={"exit_code": self.verify_exit(cmd)})
+            return res
+
+        vm.close = close  # type: ignore[method-assign]
+        vm.exec = exec_  # type: ignore[method-assign]
+        self.vms.append(vm)
+        return vm
+
+
+@pytest.fixture
+def jailed_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[Callable[..., tuple[ClusterWorkerDaemon, CreateSpy, Path, str]]]:
+    daemons: list[ClusterWorkerDaemon] = []
+    tmps: list[tempfile.TemporaryDirectory[str]] = []
+
+    def make(
+        *, jailed_verify: bool = True, **spy_kwargs: Any
+    ) -> tuple[ClusterWorkerDaemon, CreateSpy, Path, str]:
+        tmp = tempfile.TemporaryDirectory(prefix="fc-")
+        tmps.append(tmp)
+        root = Path(tmp.name)
+        root.chmod(0o700)
+        p = pool(root, monkeypatch)
+        mirror = root / "repos" / "mirror"
+        bare, sha = init_mirror(mirror)
+        spy = CreateSpy(p, **spy_kwargs)
+        monkeypatch.setattr(p, "create", spy)
+        d = ClusterWorkerDaemon(
+            port=0,
+            token=TEST_TOKEN,
+            pool=p,
+            repo_root=mirror.parent,
+            max_sessions=2,
+            min_host_free_mem_mib=0,
+            min_ramdisk_free_mib=0,
+            patch_paths=("a.txt",),
+            frozen_paths=("frozen.txt",),
+            jailed_verify=jailed_verify,
+        )
+        d.start()
+        daemons.append(d)
+        return d, spy, bare, sha
+
+    yield make
+    for d in daemons:
+        d.close()
+    for tmp in tmps:
+        tmp.cleanup()
+
+
+def _verify(
+    d: ClusterWorkerDaemon, bare: Path, sha: str, **extra: object
+) -> tuple[int, dict[str, object]]:
+    body: dict[str, object] = {
+        "repo_path": str(bare),
+        "base_sha": sha,
+        "vcpus": 1,
+        "mem_mib": 256,
+        "verify_cmd": "python3 check.py",
+        **extra,
+    }
+    return api(d, "POST", "/v1/verify", body)
+
+
+def test_jailed_verify_clean_run_is_security_accepted(jailed_env: Any) -> None:
+    d, spy, bare, sha = jailed_env()
+    code, body = _verify(d, bare, sha, patch=PATCH, work_mib=1024, timeout_s=77)
+    assert code == 200, body
+    assert body["security_acceptance"] is True
+    assert body["base_sha"] == sha
+    # Fresh, cold, gateway-free VM sized natively to the requested work disk.
+    (call,) = spy.calls
+    assert call["use_snapshot"] is False and call["bridge_gateway"] is False
+    assert call["work_mib"] == 1024 and call["vcpus"] == 1 and call["mem_mib"] == 256
+    assert call["base_sha"] == sha
+    # Patch staged world-readable for guest uid 1000 and applies cleanly to the checkout.
+    assert spy.patch_modes == [0o644]
+    assert spy.patch_texts == [PATCH]
+    assert spy.patch_applies == [True]
+    # Setup (apply + remove the staged patch) is its own checked guest command; the
+    # verifier never shares its exit status and gets only the remaining budget.
+    (setup, verify) = spy.exec_cmds
+    assert setup[0].startswith("bash -c ") and "git apply --index -- .swarmlab-patch-" in setup[0]
+    assert "rm -f -- .swarmlab-patch-" in setup[0] and "test ! -e" in setup[0]
+    assert setup[1] == "/work/repo" and setup[2] == 77
+    assert "git apply" not in verify[0] and "python3 check.py" in verify[0]
+    assert verify[1] == "/work/repo" and 1 <= verify[2] <= 76
+    receipt = RunReceipt.model_validate(body["runner_receipt"])
+    assert receipt.network_mode == "none" and receipt.rootfs_read_only
+    assert receipt.guest_uid == 1000 and receipt.network_interfaces == 0
+    assert receipt.firecracker_rc == 0 and not receipt.timed_out and receipt.exit_code == 0
+    vm = spy.vms[0]
+    assert vm.teardown_clean
+    assert body["environment_digest"] == canonical_sha256(
+        ["jailed-verify-v1", vm.artifact_digest, 1, 256, 1024]
+    )
+    parsed = parse_verify_envelope(body)
+    assert parsed.security_acceptance is True
+
+
+def test_jailed_flag_off_never_accepts_and_unjailed_vm_is_not_accepted(jailed_env: Any) -> None:
+    # Default (flag off) keeps the legacy work_mib guard and never touches the pool.
+    d, spy, bare, sha = jailed_env(jailed_verify=False)
+    code, _ = _verify(d, bare, sha, work_mib=1024)
+    assert code == 400
+    assert spy.calls == []
+    # Flag on but the VMM did not run under the jailer: honest False.
+    d2, spy2, bare2, sha2 = jailed_env(jailed=False)
+    code2, body2 = _verify(d2, bare2, sha2)
+    assert code2 == 200
+    assert body2["security_acceptance"] is False
+    assert len(spy2.calls) == 1
+
+
+def test_jailed_verify_unclean_teardown_is_not_accepted(jailed_env: Any) -> None:
+    d, spy, bare, sha = jailed_env(clean=False)
+    code, body = _verify(d, bare, sha)
+    assert code == 200
+    assert body["security_acceptance"] is False
+    assert spy.vms[0].teardown_clean is False
+
+
+def test_jailed_verify_timeout_receipt(jailed_env: Any) -> None:
+    d, spy, bare, sha = jailed_env(timeout=True)
+    code, body = _verify(d, bare, sha, timeout_s=5)
+    assert code == 200, body
+    receipt = RunReceipt.model_validate(body["runner_receipt"])
+    assert receipt.timed_out and receipt.exit_code == 124 and receipt.firecracker_rc == 124
+    assert receipt.stdout == "" and receipt.stderr == "verifier timed out"
+    assert spy.vms[0].teardown_clean
+    assert d.active_verifies == 0
+
+
+def test_jailed_verify_rejects_hostile_patch_before_boot(jailed_env: Any) -> None:
+    d, spy, bare, sha = jailed_env()
+    hostile = "--- a/frozen.txt\n+++ b/frozen.txt\n@@ -0,0 +1 @@\n+x\n"
+    code, _ = _verify(d, bare, sha, patch=hostile)
+    assert code == 400
+    # A patch without a pinned checkout is also refused.
+    code2, _ = api(d, "POST", "/v1/verify", {"mem_mib": 256, "verify_cmd": "true", "patch": PATCH})
+    assert code2 == 400
+    assert spy.calls == []
+    assert d.active_verifies == 0
+    assert d._reserved_mem_mib == 0 and d._reserved_ramdisk_mib == 0
+
+
+def test_jailed_verify_requires_valid_artifact_digest(jailed_env: Any) -> None:
+    d, spy, bare, sha = jailed_env(artifact_digest="not-a-digest")
+    code, body = _verify(d, bare, sha)
+    assert code == 502
+    assert "security_acceptance" not in body
+    assert spy.vms[0].teardown_clean
+
+
+def _assert_daemon_idle(d: ClusterWorkerDaemon) -> None:
+    assert d.active_verifies == 0
+    assert d._reserved_mem_mib == 0 and d._reserved_ramdisk_mib == 0
+    # Every capacity slot is back: max_sessions acquisitions succeed, one more fails.
+    for _ in range(d.max_sessions):
+        assert d.capacity.acquire(blocking=False)
+    assert not d.capacity.acquire(blocking=False)
+    for _ in range(d.max_sessions):
+        d.capacity.release()
+
+
+def test_jailed_setup_failure_is_worker_error_not_verifier_fail(jailed_env: Any) -> None:
+    d, spy, bare, sha = jailed_env(setup_fail_vm=0)
+    code, body = _verify(d, bare, sha, patch=PATCH)
+    assert code == 500, body
+    assert body == {"error": "jailed verify setup failed"}
+    assert "runner_receipt" not in body and "security_acceptance" not in body
+    # The verifier command never ran after the failed setup.
+    assert len(spy.exec_cmds) == 1 and "git apply" in spy.exec_cmds[0][0]
+    assert spy.vms[0].teardown_clean
+    _assert_daemon_idle(d)
+
+
+def test_jailed_setup_timeout_and_budget_exhaustion(jailed_env: Any) -> None:
+    d, spy, bare, sha = jailed_env(setup_timeout=True)
+    code, body = _verify(d, bare, sha, patch=PATCH, timeout_s=5)
+    assert code == 504 and body == {"error": "jailed verify setup timed out"}
+    assert len(spy.exec_cmds) == 1
+    _assert_daemon_idle(d)
+    # Setup that eats the whole budget aborts before the verifier, never with timeout 0.
+    d2, spy2, bare2, sha2 = jailed_env(setup_sleep_s=1.05)
+    code2, body2 = _verify(d2, bare2, sha2, patch=PATCH, timeout_s=1)
+    assert code2 == 504 and "budget" in str(body2["error"])
+    assert len(spy2.exec_cmds) == 1
+    _assert_daemon_idle(d2)
+    # Partial budget use: the verifier gets only what is left.
+    d3, spy3, bare3, sha3 = jailed_env(setup_sleep_s=1.05)
+    code3, _ = _verify(d3, bare3, sha3, patch=PATCH, timeout_s=10)
+    assert code3 == 200
+    assert spy3.exec_cmds[1][2] == 8
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        {"create_error": RuntimeError("boot failed")},
+        {"exec_error": GuestTransportError("vsock dropped")},
+    ],
+    ids=["create", "exec"],
+)
+def test_jailed_create_and_exec_failures_release_everything(
+    jailed_env: Any, fault: dict[str, BaseException]
+) -> None:
+    d, spy, bare, sha = jailed_env(**fault)
+    for _ in range(d.max_sessions + 1):
+        code, body = _verify(d, bare, sha, patch=PATCH)
+        assert code in (502, 503), body
+        assert "runner_receipt" not in body
+        _assert_daemon_idle(d)
+    # Every booted VM was torn down; nothing is left in the pool run tree.
+    assert not list(d.pool.ramdisk.glob("checkout-*"))
+    assert not list(d.pool.ramdisk.rglob("workpack-*"))
+    assert all(vm.teardown_clean for vm in spy.vms)
+    assert all(not vm.jail_dir.exists() for vm in spy.vms)
+    if "create_error" in fault:
+        assert spy.vms == []
+    else:
+        assert len(spy.vms) == d.max_sessions + 1
+    # Slots are reused: once the fault clears, a fresh verify succeeds on the same daemon.
+    spy.create_error = None
+    spy.exec_error = None
+    code, body = _verify(d, bare, sha, patch=PATCH)
+    assert code == 200, body
+    _assert_daemon_idle(d)
+
+
+def test_witness_mutant_setup_failure_is_error_not_pass(jailed_env: Any) -> None:
+    """Primary passes, then the hostile-mutant VM fails setup: Witness must say ERROR."""
+    from swarmlab.cluster.live_gate import PatchGuardGate
+    from swarmlab.contracts import ModelInfo, Verdict
+    from swarmlab.harness.live_agent import (
+        DiffResult,
+        RemoteWorkerClient,
+        RepoSource,
+        build_live_attempt,
+        verify_with_remote_witness,
+    )
+    from swarmlab.sandbox.anti_vacuity import AntiVacuityConfig
+
+    # Primary verifier exits 0; the hostile mutant would exit 1 (a real rejection) if it ran.
+    def mutant_rejects(cmd: str) -> int:
+        return 1 if "false" in cmd else 0
+
+    d, spy, bare, sha = jailed_env(setup_fail_vm=1, verify_exit=mutant_rejects)
+    problem = ProblemSpec(
+        problem_id="toy-exit",
+        title="toy",
+        description="exit code",
+        repo_url=str(bare),
+        base_sha=sha,
+        allowed_paths=("a.txt",),
+        verifier=VerifierSpec(
+            command=("python3", "check.py"),
+            timeout_seconds=30,
+            metric_key="ok",
+            direction=MetricDirection.MAXIMIZE,
+            parse_mode="exit_code",
+        ),
+    )
+    attempt = build_live_attempt(
+        problem,
+        contributor_id="t",
+        model=ModelInfo(family="t", model_name="t"),
+        hypothesis="h",
+        diff=DiffResult(PATCH, ("a.txt",), sha),
+        metadata={},
+    )
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",),)))
+    receipt, _trace = verify_with_remote_witness(
+        problem,
+        attempt,
+        gate=gate,
+        witness=RemoteWorkerClient(f"http://127.0.0.1:{d.port}", token=TEST_TOKEN),
+        source=RepoSource(repo_path=str(bare)),
+        session_daemon_id="0" * 32,
+        session_base_sha=sha,
+    )
+    # Primary ran to completion on VM 0; the mutant VM 1 aborted in setup.
+    assert len(spy.vms) == 2
+    assert receipt.verdict is Verdict.ERROR, receipt.failure_reason
+    assert receipt.verdict is not Verdict.PASS
+    assert receipt.security_acceptance is False
+    assert receipt.failure_reason == "witness transport error"
+    assert receipt.evidence_level is EvidenceLevel.UNTESTED
+    _assert_daemon_idle(d)
+
+
+_REAL_SMOKE_ENV = "SWARMLAB_JAILED_SMOKE"
+
+
+def _real_jailed_skip_reason() -> str | None:
+    import shutil
+
+    if os.environ.get(_REAL_SMOKE_ENV) != "1":
+        return f"set {_REAL_SMOKE_ENV}=1 on a Firecracker host to run the real jailed smoke"
+    if not os.access("/dev/kvm", os.R_OK | os.W_OK):
+        return "/dev/kvm is not accessible on this host"
+    for binary in ("firecracker", "jailer", "mke2fs"):
+        if not shutil.which(binary) and not Path(f"/usr/local/bin/{binary}").exists():
+            return f"required binary {binary!r} not found"
+    for var in ("SWARMLAB_FIRECRACKER_KERNEL", "SWARMLAB_FIRECRACKER_ROOTFS"):
+        if not Path(os.environ.get(var, "/nonexistent")).is_file():
+            return f"{var} not configured or missing"
+    if os.geteuid() == 1000:
+        return "daemon uid must differ from guest uid 1000 for this smoke"
+    return None
+
+
+@pytest.mark.skipif(_real_jailed_skip_reason() is not None, reason=_real_jailed_skip_reason() or "")
+def test_real_jailed_verify_applies_patch_as_guest_uid() -> None:
+    """Real KVM + jailer + golden image: the guest (uid 1000, daemon uid differs) applies
+    the staged patch, the temp patch file is gone, and the verifier sees the change."""
+    import shutil
+
+    from swarmlab.harness.live_agent import RemoteWorkerClient, RepoSource
+
+    root = Path(tempfile.mkdtemp(prefix="fc-real-", dir=os.environ.get("SWARMLAB_SMOKE_RAMDISK")))
+    try:
+        root.chmod(0o700)
+        mirror = root / "repos" / "mirror"
+        bare, sha = init_mirror(mirror)
+        pool_real = FirecrackerSnapshotPool(
+            ramdisk=root / "ramdisk",
+            kernel_path=Path(os.environ["SWARMLAB_FIRECRACKER_KERNEL"]),
+            rootfs_path=Path(os.environ["SWARMLAB_FIRECRACKER_ROOTFS"]),
+            firecracker_bin=Path(shutil.which("firecracker") or "/usr/local/bin/firecracker"),
+            jailer_bin=Path(shutil.which("jailer") or "/usr/local/bin/jailer"),
+        )
+        d = ClusterWorkerDaemon(
+            port=0,
+            token=TEST_TOKEN,
+            pool=pool_real,
+            repo_root=mirror.parent,
+            max_sessions=1,
+            patch_paths=("a.txt",),
+            frozen_paths=("frozen.txt",),
+            jailed_verify=True,
+        )
+        d.start()
+        try:
+            check = (
+                'test "$(id -u)" = 1000 && test "$(cat a.txt)" = after'
+                " && ! ls -A | grep -q swarmlab-patch"
+                " && git diff --cached --name-only | grep -qx a.txt"
+                " && echo smoke-ok"
+            )
+            client = RemoteWorkerClient(f"http://127.0.0.1:{d.port}", token=TEST_TOKEN)
+            receipt = client.verify(
+                RepoSource(repo_path=str(bare)), sha, PATCH, check, timeout_s=120
+            )
+            assert receipt.exit_code == 0, receipt.stderr
+            assert "smoke-ok" in receipt.stdout
+            assert receipt.security_acceptance is True
+            _assert_daemon_idle(d)
+        finally:
+            d.close()
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_worker_main_exposes_jailed_verify_flag() -> None:
+    env = {"PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1"}
+    res = subprocess.run(
+        [sys.executable, "-B", "-m", "swarmlab.cluster.worker_daemon", "--help"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert res.returncode == 0
+    assert "--jailed-verify" in res.stdout and "--require-ticket" in res.stdout
+
+
+# ---------------------------------------------------------------------------
+# 2. OpenAI max_completion_tokens
+# ---------------------------------------------------------------------------
+
+
+def _client(url: str, model: str, **kwargs: Any) -> OpenAICompatibleLLMClient:
+    return OpenAICompatibleLLMClient(
+        url, model, pricing=ModelPricing(1.0, 2.0), max_tokens=321, **kwargs
+    )
+
+
+@pytest.mark.parametrize(
+    ("url", "model", "field"),
+    [
+        ("https://api.openai.com/v1", "gpt-5.4", "max_completion_tokens"),
+        ("https://API.OpenAI.com/v1/chat/completions", "GPT-5.4-mini", "max_completion_tokens"),
+        ("https://api.openai.com/v1", "openai/o3-mini", "max_completion_tokens"),
+        ("https://api.openai.com/v1", "o1", "max_completion_tokens"),
+        ("https://api.openai.com/v1", "o4-mini", "max_completion_tokens"),
+        ("https://api.openai.com/v1", "gpt-4.1", "max_tokens"),
+        ("https://api.anthropic.com/v1", "claude-opus-5-5", "max_tokens"),
+        ("https://openrouter.ai/api/v1", "openai/gpt-5.4", "max_tokens"),
+        ("http://127.0.0.1:18811/openai/v1", "gpt-5.4", "max_tokens"),
+    ],
+)
+def test_max_tokens_field_auto(url: str, model: str, field: str) -> None:
+    payload = _client(url, model).build_payload([{"role": "user", "content": "hi"}], None)
+    assert payload[field] == 321
+    other = "max_tokens" if field == "max_completion_tokens" else "max_completion_tokens"
+    assert other not in payload
+
+
+def test_max_tokens_field_override_and_reservation_unchanged() -> None:
+    messages = [{"role": "user", "content": "hi"}]
+    forced = _client("https://openrouter.ai/api/v1", "m", max_tokens_field="max_completion_tokens")
+    assert forced.build_payload(messages, None)["max_completion_tokens"] == 321
+    legacy = _client("https://api.openai.com/v1", "gpt-5.4", max_tokens_field="max_tokens")
+    assert legacy.build_payload(messages, None)["max_tokens"] == 321
+    # Reservation still bounds the full output ceiling regardless of the field name.
+    auto = _client("https://api.openai.com/v1", "gpt-5.4")
+    assert auto.estimate_max_cost(messages) >= 321 * 2.0 / 1_000_000
+    with pytest.raises(ValueError, match="max_tokens_field"):
+        _client("https://api.openai.com/v1", "gpt-5.4", max_tokens_field=cast(Any, "tokens"))
+
+
+# ---------------------------------------------------------------------------
+# 3. Signed-board CLI wiring
+# ---------------------------------------------------------------------------
+
+
+def _fleet_args(tmp_path: Path, *extra: str) -> list[str]:
+    spec = tmp_path / "problem.json"
+    problem = ProblemSpec(
+        problem_id="toy-score",
+        title="toy",
+        description="maximize",
+        repo_url=str(tmp_path / "mirror"),
+        base_sha="a" * 40,
+        allowed_paths=("value.txt",),
+        verifier=VerifierSpec(
+            command=("python3", "check.py"),
+            timeout_seconds=30,
+            metric_key="score",
+            direction=MetricDirection.MAXIMIZE,
+        ),
+    )
+    spec.write_text(problem.model_dump_json())
+    return [
+        "--worker",
+        "http://10.0.0.1:1",
+        "--problem",
+        str(spec),
+        "--ledger",
+        str(tmp_path / "ledger"),
+        "--model",
+        "m",
+        "--free-model",
+        "m",
+        "--episodes",
+        "1",
+        "--max-budget-usd",
+        "1",
+        *extra,
+    ]
+
+
+@pytest.fixture
+def worker_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SWARMLAB_WORKER_TOKEN", "worker-token-0123456789abcdef0123")
+    monkeypatch.delenv("SWARMLAB_BOARD_SEED", raising=False)
+
+
+def test_fleet_cli_no_board_unchanged(tmp_path: Path, worker_token: None) -> None:
+    config = config_from_args(build_parser().parse_args(_fleet_args(tmp_path)))
+    assert config.board is None
+    assert config.share_frontier_summary is True
+    assert config.evidence_floor == DEFAULT_EVIDENCE_FLOOR
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [("--board-scope", "isolated"), ("--cohort-id", "arm-a")],
+)
+def test_fleet_cli_board_flags_require_board_db(
+    tmp_path: Path, worker_token: None, extra: tuple[str, str]
+) -> None:
+    with pytest.raises(ValueError, match="require --board-db"):
+        config_from_args(build_parser().parse_args(_fleet_args(tmp_path, *extra)))
+
+
+def test_fleet_cli_board_defaults_and_scopes(tmp_path: Path, worker_token: None) -> None:
+    db = tmp_path / "board.sqlite3"
+    config = config_from_args(
+        build_parser().parse_args(_fleet_args(tmp_path, "--board-db", str(db)))
+    )
+    assert config.board is not None
+    assert config.board.db_path == db
+    assert config.board.cohort_id == "default"
+    assert config.board.board_scope == "shared"
+    assert config.share_frontier_summary is False
+    # Default run id is board-slug safe so FleetConfig accepts it.
+    assert config.run_id == config.run_id.lower()
+
+    iso = config_from_args(
+        build_parser().parse_args(
+            _fleet_args(
+                tmp_path,
+                "--board-db",
+                str(db),
+                "--board-scope",
+                "isolated",
+                "--cohort-id",
+                "arm-iso",
+                "--run-id",
+                "run1-iso",
+            )
+        )
+    )
+    assert iso.board is not None and iso.board.board_scope == "isolated"
+    assert iso.board.cohort_id == "arm-iso" and iso.share_frontier_summary is False
+
+    art = config_from_args(
+        build_parser().parse_args(
+            _fleet_args(tmp_path, "--board-db", str(db), "--board-scope", "shared_artifacts")
+        )
+    )
+    assert art.board is not None and art.board.board_scope == "shared"
+    assert art.share_frontier_summary is True
+
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(_fleet_args(tmp_path, "--board-scope", "cohort_only"))
+    with pytest.raises(ValueError, match="cohort_id"):
+        config_from_args(
+            build_parser().parse_args(
+                _fleet_args(tmp_path, "--board-db", str(db), "--cohort-id", "Bad.Id")
+            )
+        )
+
+
+def test_fleet_cli_board_seed_and_evidence_floor(
+    tmp_path: Path, worker_token: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = str(tmp_path / "board.sqlite3")
+    monkeypatch.setenv("SWARMLAB_BOARD_SEED", "11" * 32)
+    a = config_from_args(build_parser().parse_args(_fleet_args(tmp_path, "--board-db", db)))
+    b = config_from_args(build_parser().parse_args(_fleet_args(tmp_path, "--board-db", db)))
+    assert a.board is not None and b.board is not None
+    assert a.board.keypair.public_key_hex == b.board.keypair.public_key_hex
+    monkeypatch.setenv("SWARMLAB_BOARD_SEED", "zz")
+    with pytest.raises(ValueError, match="64-hex"):
+        config_from_args(build_parser().parse_args(_fleet_args(tmp_path, "--board-db", db)))
+    monkeypatch.delenv("SWARMLAB_BOARD_SEED")
+    floor = config_from_args(
+        build_parser().parse_args(_fleet_args(tmp_path, "--evidence-floor", "verified_oracle"))
+    )
+    assert floor.evidence_floor == EvidenceLevel.VERIFIED_ORACLE
+    assert floor.board is None
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(_fleet_args(tmp_path, "--evidence-floor", "untested"))
+
+
+@pytest.mark.parametrize(
+    ("flag", "field"),
+    [
+        (None, "max_tokens"),
+        ("auto", "max_tokens"),
+        ("max_completion_tokens", "max_completion_tokens"),
+        ("max_tokens", "max_tokens"),
+    ],
+)
+def test_fleet_cli_max_tokens_field_reaches_request_payload(
+    tmp_path: Path, worker_token: None, flag: str | None, field: str
+) -> None:
+    # A compatible proxy (not api.openai.com) needs an explicit override for gpt-5.
+    extra = ["--llm-url", "http://127.0.0.1:18811/openai/v1", "--max-tokens", "777"]
+    if flag is not None:
+        extra += ["--max-tokens-field", flag]
+    args = build_parser().parse_args(_fleet_args(tmp_path, *extra))
+    config = config_from_args(args)
+    client = config.llm_factory(0)
+    assert isinstance(client, OpenAICompatibleLLMClient)
+    payload = client.build_payload([{"role": "user", "content": "hi"}], None)
+    assert payload[field] == 777
+    other = "max_tokens" if field == "max_completion_tokens" else "max_completion_tokens"
+    assert other not in payload
+
+
+def test_fleet_cli_max_tokens_field_auto_on_openai_and_rejects_unknown(
+    tmp_path: Path, worker_token: None
+) -> None:
+    args = _fleet_args(tmp_path, "--llm-url", "https://api.openai.com/v1")
+    args[args.index("--model") + 1] = "gpt-5.4"
+    args[args.index("--free-model") + 1] = "gpt-5.4"
+    client = config_from_args(build_parser().parse_args(args)).llm_factory(0)
+    assert isinstance(client, OpenAICompatibleLLMClient)
+    assert "max_completion_tokens" in client.build_payload([{"role": "user", "content": "x"}], None)
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(_fleet_args(tmp_path, "--max-tokens-field", "tokens"))
+    help_text = build_parser().format_help()
+    assert "--max-tokens-field" in help_text
+
+
+def test_board_key_binding_is_per_run_id_not_per_db(
+    tmp_path: Path, worker_token: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from swarmlab.cluster.board import BoardValidationError
+
+    db = str(tmp_path / "board.sqlite3")
+
+    def runner_for(*extra: str) -> FleetRunner:
+        config = config_from_args(
+            build_parser().parse_args(_fleet_args(tmp_path, "--board-db", db, *extra))
+        )
+        return FleetRunner(config)
+
+    monkeypatch.setenv("SWARMLAB_BOARD_SEED", "22" * 32)
+    first = runner_for("--run-id", "run1-a")
+    first._board_start()
+    first._board_stop()
+    # Same run id + same seed resumes the board.
+    resumed = runner_for("--run-id", "run1-a")
+    resumed._board_start()
+    resumed._board_stop()
+    # Same run id + ephemeral key (seed unset) is refused, fail closed.
+    monkeypatch.delenv("SWARMLAB_BOARD_SEED")
+    with pytest.raises(BoardValidationError, match="pubkey"):
+        runner_for("--run-id", "run1-a")._board_start()
+    # Same run id + a different seed is refused too.
+    monkeypatch.setenv("SWARMLAB_BOARD_SEED", "33" * 32)
+    with pytest.raises(BoardValidationError, match="pubkey"):
+        runner_for("--run-id", "run1-a")._board_start()
+    # A different run id in the SAME database opens a fresh run (key is per run id).
+    monkeypatch.delenv("SWARMLAB_BOARD_SEED")
+    other = runner_for("--run-id", "run1-b")
+    other._board_start()
+    other._board_stop()
+    # Default (no --run-id) is a fresh timestamp run, not a refusal, even with no seed.
+    fresh = runner_for()
+    assert fresh._config.run_id.startswith("fleet-")
+    fresh._board_start()
+    fresh._board_stop()
+    help_text = build_parser().format_help()
+    assert "per --run-id" in " ".join(help_text.split())
+
+
+def test_status_distinguishes_sharing_arms_without_key_material(
+    tmp_path: Path, worker_token: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed = "44" * 32
+    monkeypatch.setenv("SWARMLAB_BOARD_SEED", seed)
+    db = str(tmp_path / "board.sqlite3")
+    statuses: dict[str, dict[str, object]] = {}
+    for arm in ("isolated", "shared_notes", "shared_artifacts"):
+        config = config_from_args(
+            build_parser().parse_args(
+                _fleet_args(
+                    tmp_path,
+                    "--board-db",
+                    db,
+                    "--board-scope",
+                    arm,
+                    "--evidence-floor",
+                    "replicated",
+                )
+            )
+        )
+        status = FleetRunner(config).status()
+        text = json.dumps(status, sort_keys=True)
+        assert seed not in text and "seed" not in text.lower()
+        assert config.board is not None
+        assert config.board.keypair.public_key_hex in text
+        statuses[arm] = cast(dict[str, object], status["board"])
+        assert status["evidence_floor"] == "replicated"
+    notes, artifacts = statuses["shared_notes"], statuses["shared_artifacts"]
+    assert notes["board_scope"] == artifacts["board_scope"] == "shared"
+    assert notes["board_arm"] == "shared_notes" and notes["share_frontier_summary"] is False
+    assert artifacts["board_arm"] == "shared_artifacts"
+    assert artifacts["share_frontier_summary"] is True
+    assert notes != artifacts
+    assert statuses["isolated"]["board_arm"] == "isolated"
+    assert statuses["isolated"]["board_scope"] == "isolated"
+    assert all(s["evidence_floor"] == "replicated" for s in statuses.values())
+    # Default floor is recorded for board runs too.
+    default = config_from_args(build_parser().parse_args(_fleet_args(tmp_path, "--board-db", db)))
+    assert FleetRunner(default).status()["evidence_floor"] == DEFAULT_EVIDENCE_FLOOR.name.lower()
+    # A plain direct run with the default floor keeps the v1 key set (no floor key).
+    plain = config_from_args(build_parser().parse_args(_fleet_args(tmp_path)))
+    assert "evidence_floor" not in FleetRunner(plain).status()
+
+
+def test_notes_only_arm_withholds_frontier_summary(tmp_path: Path, worker_token: None) -> None:
+    db = str(tmp_path / "board.sqlite3")
+    config = config_from_args(build_parser().parse_args(_fleet_args(tmp_path, "--board-db", db)))
+    runner = FleetRunner(config)
+    problem = config.tasks[0].problem
+    hint = FrontierHint(5.0, "att-1", "earlier agent diff text")
+
+    def fake_hint(_pid: str) -> FrontierHint:
+        return hint
+
+    runner.frontier_hint = fake_hint  # type: ignore[method-assign]
+    withheld = runner._episode_frontier_hint(problem)
+    assert withheld == FrontierHint(5.0, "att-1", "", "")
+    plain = config_from_args(build_parser().parse_args(_fleet_args(tmp_path)))
+    runner2 = FleetRunner(plain)
+    runner2.frontier_hint = fake_hint  # type: ignore[method-assign]
+    assert runner2._episode_frontier_hint(problem) is hint
+    assert withheld is not None and json.dumps(withheld.summary) == '""'

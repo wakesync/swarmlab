@@ -1048,6 +1048,26 @@ def wire_prompt_token_upper_bound(body: bytes, message_count: int) -> int:
     return len(body) + _FRAMING_TOKENS + _PER_MESSAGE_TOKENS * max(0, message_count)
 
 
+_MAX_COMPLETION_TOKENS_MODEL_PREFIXES = ("gpt-5", "o1", "o3", "o4")
+
+
+def _auto_max_tokens_field(url: str, model: str) -> str:
+    """Pick the output-cap field name for an endpoint and model.
+
+    OpenAI's first-party API rejects ``max_tokens`` for reasoning-era models
+    (``gpt-5*``, ``o1``, ``o3``, ``o4``) and requires ``max_completion_tokens``.
+    Every other OpenAI-compatible endpoint keeps the classic ``max_tokens``.
+    """
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    if host != "api.openai.com":
+        return "max_tokens"
+    name = model.strip().lower()
+    name = name.removeprefix("openai/")
+    if name.startswith(_MAX_COMPLETION_TOKENS_MODEL_PREFIXES):
+        return "max_completion_tokens"
+    return "max_tokens"
+
+
 class OpenAICompatibleLLMClient:
     """Stdlib ``/v1/chat/completions`` client with exact usage and hard budget caps.
 
@@ -1085,9 +1105,12 @@ class OpenAICompatibleLLMClient:
         temperature: float | None = None,
         extra_headers: Mapping[str, str] | None = None,
         max_response_bytes: int = _MAX_LLM_RESPONSE_BYTES,
+        max_tokens_field: Literal["auto", "max_tokens", "max_completion_tokens"] = "auto",
     ) -> None:
         if not model.strip():
             raise ValueError("model must be non-empty")
+        if max_tokens_field not in {"auto", "max_tokens", "max_completion_tokens"}:
+            raise ValueError(f"unsupported max_tokens_field {max_tokens_field!r}")
         if timeout_s <= 0 or max_tokens <= 0 or max_response_bytes <= 0:
             raise ValueError("timeout_s, max_tokens and max_response_bytes must be positive")
         self._url = _resolve_completions_url(base_url)
@@ -1106,6 +1129,11 @@ class OpenAICompatibleLLMClient:
         self._pricing = pricing or ModelPricing(0.0, 0.0)
         self._timeout_s = timeout_s
         self._max_tokens = max_tokens
+        self._max_tokens_field: str = (
+            _auto_max_tokens_field(self._url, model)
+            if max_tokens_field == "auto"
+            else max_tokens_field
+        )
         self._temperature = temperature
         self._max_response_bytes = max_response_bytes
         headers = dict(extra_headers or {})
@@ -1187,7 +1215,7 @@ class OpenAICompatibleLLMClient:
         payload: dict[str, object] = {
             "model": self._model,
             "messages": [dict(m) for m in messages],
-            "max_tokens": self._max_tokens,
+            self._max_tokens_field: self._max_tokens,
         }
         if tools:
             payload["tools"] = [dict(t) for t in tools]
