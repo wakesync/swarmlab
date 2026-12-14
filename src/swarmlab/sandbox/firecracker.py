@@ -1329,6 +1329,9 @@ class FirecrackerInteractiveSession:
                 shutil.copytree(workspace, repo, symlinks=True)
             else:
                 repo.mkdir()
+            # -d preserves the packing tree's ownership. The golden guest init recursively
+            # chowns /work/repo to 1000:1000 before starting vsockd. The jailer chown
+            # below grants access to the disk file only, not to the Git index inside it.
             tool = shutil.which("mke2fs") or "/usr/sbin/mke2fs"
             subprocess.run(
                 [

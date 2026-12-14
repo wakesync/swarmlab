@@ -15,6 +15,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import resource
@@ -1125,10 +1126,10 @@ class ClusterWorkerDaemon:
             timed_out = False
             vm_wall_ms = 0.0
             base_sha: str | None = None
+            setup: str | None = None
             try:
                 with self._workspace(req) as (dest, sha, source):
                     base_sha = sha
-                    script = req.verify_cmd
                     if req.patch:
                         if not sha:
                             raise ValueError("patch rejected")
@@ -1141,12 +1142,15 @@ class ClusterWorkerDaemon:
                             delete=False,
                         ) as patch:
                             patch.write(req.patch)
-                        # mke2fs -d copies host modes into work.ext4. NamedTemporaryFile
-                        # creates 0600 files owned by the daemon uid, which guest uid 1000
-                        # cannot read, so the guest-side git apply would fail.
+                        # Keep the patch readable across UIDs. Git index writes and patch
+                        # removal also require the guest init's checkout ownership handoff;
+                        # the checked setup below fails closed if either operation fails.
                         os.chmod(patch.name, 0o644)
                         name = shlex.quote(Path(patch.name).name)
-                        script = f"git apply --index -- {name} && rm -- {name} && (\n{script}\n)"
+                        setup = (
+                            f"set -eu; git apply --index -- {name}; rm -f -- {name}; "
+                            f"test ! -e {name}"
+                        )
                     vm = self.pool.create(
                         dest if source else None,
                         base_sha=sha,
@@ -1157,12 +1161,15 @@ class ClusterWorkerDaemon:
                         use_snapshot=False,
                         bridge_gateway=False,
                     )
+                verify_timeout_s = req.timeout_s
+                if setup is not None:
+                    verify_timeout_s = self._jailed_setup(vm, setup, req.timeout_s)
                 exec_start = time.monotonic()
                 try:
                     result = vm.exec(
-                        f"bash -c {shlex.quote(script)}",
+                        f"bash -c {shlex.quote(req.verify_cmd)}",
                         cwd="/work/repo",
-                        timeout_s=req.timeout_s,
+                        timeout_s=verify_timeout_s,
                     )
                 except GuestTimeoutError:
                     timed_out = True
@@ -1224,6 +1231,28 @@ class ClusterWorkerDaemon:
             if req_mem or req_disk:
                 self._release_resources(req_mem, req_disk)
             self.capacity.release()
+
+    @staticmethod
+    def _jailed_setup(vm: FirecrackerInteractiveSession, setup: str, timeout_s: int) -> int:
+        """Apply the staged patch as its own checked guest command; return the verifier budget.
+
+        Setup never shares an exit status with the verifier: a failed or timed-out apply
+        (stale context, unwritable index, leftover patch file) is a worker error, never a
+        verifier FAIL. Otherwise the Witness would read a hostile-mutant setup failure as
+        the expected mutant rejection. The verifier gets only the remaining budget.
+        """
+        setup_start = time.monotonic()
+        try:
+            res = vm.exec(f"bash -c {shlex.quote(setup)}", cwd="/work/repo", timeout_s=timeout_s)
+        except GuestTimeoutError as exc:
+            raise _HTTPError(504, "jailed verify setup timed out") from exc
+        if res.exit_code != 0:
+            raise _HTTPError(500, "jailed verify setup failed")
+        # Round setup up so setup plus verifier never exceeds the requested budget.
+        remaining = timeout_s - math.ceil(time.monotonic() - setup_start)
+        if remaining < 1:
+            raise _HTTPError(504, "jailed verify setup exhausted the timeout budget")
+        return remaining
 
     def _delete(self, sid: str, *, expired: bool = False) -> None:
         with self.lock:
