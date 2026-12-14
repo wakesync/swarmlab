@@ -41,6 +41,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from swarmlab.adapters.flashprove import DEFAULT_ALLOWED_PATHS, DEFAULT_FROZEN_PATHS
+from swarmlab.contracts.hashing import canonical_sha256
 from swarmlab.sandbox.firecracker import (
     LEGACY_RUNNER_WORK_MIB,
     RAMDISK,
@@ -49,6 +50,7 @@ from swarmlab.sandbox.firecracker import (
     FirecrackerSnapshotPool,
     GuestTimeoutError,
     GuestTransportError,
+    RunReceipt,
     is_memory_backed_fs,
 )
 from swarmlab.sandbox.patch_guard import inspect_unified_diff
@@ -60,6 +62,7 @@ MIN_WORKER_TOKEN_BYTES = 32
 MAX_STAGING_MIB = 4096
 MAX_STAGING_FILES = 1_048_576
 _ASCII_DECIMAL_RE = re.compile(r"^[0-9]+$", re.ASCII)
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 _COPY_CHUNK_BYTES = 65536
 
 
@@ -418,6 +421,7 @@ class ClusterWorkerDaemon:
         sweep_on_start: bool = True,
         runner_supports_work_mib: bool = False,
         ticket_enforcer: TicketEnforcer | None = None,
+        jailed_verify: bool = False,
     ) -> None:
         ip = ipaddress.IPv4Address(host)
         private = ip.is_loopback or any(
@@ -478,6 +482,7 @@ class ClusterWorkerDaemon:
         self.enforce_staging_mount = enforce_staging_mount
         self.sweep_on_start = sweep_on_start
         self.runner_supports_work_mib = runner_supports_work_mib
+        self.jailed_verify = jailed_verify
         self.capacity = threading.BoundedSemaphore(max_sessions)
         self.lock = threading.Lock()
         self.sessions: dict[str, _Slot] = {}
@@ -1024,6 +1029,8 @@ class ClusterWorkerDaemon:
         Output is daemon-attested execution metadata, not frontier evidence until a trusted
         Witness independently replays and binds the problem specification.
         """
+        if self.jailed_verify:
+            return self._verify_jailed(req)
         if not self.runner_supports_work_mib and req.work_mib != LEGACY_RUNNER_WORK_MIB:
             raise _HTTPError(400, f"legacy runner requires work_mib={LEGACY_RUNNER_WORK_MIB}")
         self._acquire()
@@ -1077,6 +1084,140 @@ class ClusterWorkerDaemon:
                     "runner_receipt": receipt.model_dump(),
                     "security_acceptance": backend.security_acceptance,
                 }
+        finally:
+            with self.lock:
+                self.active_verifies -= 1
+            if req_mem or req_disk:
+                self._release_resources(req_mem, req_disk)
+            self.capacity.release()
+
+    def _verify_jailed(self, req: _Verify) -> dict[str, object]:
+        """Run one-shot verification inside a fresh jailed Firecracker microVM.
+
+        The VM is cold booted (never restored from a snapshot), has no gateway bridge and
+        no network interface, and runs the verifier as guest uid 1000 on a read-only
+        rootfs. ``security_acceptance`` is True only when the VM really ran under the
+        jailer and its teardown was verified clean. The output is still daemon-attested
+        execution metadata until a trusted Witness binds the problem specification.
+        """
+        has_repo = bool(req.repo_path or req.repo_url)
+        if req.patch and (
+            not has_repo
+            or not inspect_unified_diff(req.patch, self.patch_paths, self.frozen_paths).ok
+        ):
+            raise ValueError("patch rejected")
+        self._acquire()
+        with self.lock:
+            self.active_verifies += 1
+        req_mem = 0
+        req_disk = 0
+        vm: FirecrackerInteractiveSession | None = None
+        try:
+            req_mem, req_disk = self._reserve_resources(
+                req.mem_mib,
+                req.work_mib,
+                include_snapshot_cache=False,
+                has_repo=has_repo,
+                artifact_stage_mib=self.pool.pending_artifact_stage_mib(),
+            )
+            start = time.monotonic()
+            result = None
+            timed_out = False
+            vm_wall_ms = 0.0
+            base_sha: str | None = None
+            try:
+                with self._workspace(req) as (dest, sha, source):
+                    base_sha = sha
+                    script = req.verify_cmd
+                    if req.patch:
+                        if not sha:
+                            raise ValueError("patch rejected")
+                        with tempfile.NamedTemporaryFile(
+                            dir=dest,
+                            mode="w",
+                            encoding="utf-8",
+                            prefix=".swarmlab-patch-",
+                            suffix=".diff",
+                            delete=False,
+                        ) as patch:
+                            patch.write(req.patch)
+                        # mke2fs -d copies host modes into work.ext4. NamedTemporaryFile
+                        # creates 0600 files owned by the daemon uid, which guest uid 1000
+                        # cannot read, so the guest-side git apply would fail.
+                        os.chmod(patch.name, 0o644)
+                        name = shlex.quote(Path(patch.name).name)
+                        script = f"git apply --index -- {name} && rm -- {name} && (\n{script}\n)"
+                    vm = self.pool.create(
+                        dest if source else None,
+                        base_sha=sha,
+                        checkout_identity=source,
+                        vcpus=req.vcpus,
+                        mem_mib=req.mem_mib,
+                        work_mib=req.work_mib,
+                        use_snapshot=False,
+                        bridge_gateway=False,
+                    )
+                exec_start = time.monotonic()
+                try:
+                    result = vm.exec(
+                        f"bash -c {shlex.quote(script)}",
+                        cwd="/work/repo",
+                        timeout_s=req.timeout_s,
+                    )
+                except GuestTimeoutError:
+                    timed_out = True
+                vm_wall_ms = (time.monotonic() - exec_start) * 1000
+            finally:
+                if vm is not None:
+                    vm.close()
+            if vm is None:
+                raise _HTTPError(503, "jailed verify did not boot")
+            total_ms = (time.monotonic() - start) * 1000
+            artifact_digest = vm.artifact_digest
+            if not isinstance(artifact_digest, str) or not _HEX64_RE.fullmatch(artifact_digest):
+                raise _HTTPError(502, "invalid VM artifact digest")
+            if timed_out or result is None:
+                exit_code, stdout, stderr, fc_rc = 124, "", "verifier timed out", 124
+                timed_out = True
+            else:
+                exit_code, stdout, stderr, fc_rc = (
+                    result.exit_code,
+                    result.stdout,
+                    result.stderr,
+                    0,
+                )
+                vm_wall_ms = max(vm_wall_ms, result.elapsed_ms)
+            try:
+                receipt = RunReceipt(
+                    run_id=vm.vm_id,
+                    node=self.node,
+                    exit_code=exit_code,
+                    stdout=stdout,
+                    stderr=stderr,
+                    vm_wall_ms=vm_wall_ms,
+                    total_ms=max(total_ms, vm_wall_ms),
+                    timed_out=timed_out,
+                    network_mode="none",
+                    rootfs_read_only=True,
+                    guest_uid=1000,
+                    network_interfaces=0,
+                    firecracker_rc=fc_rc,
+                )
+            except ValidationError as exc:
+                raise _HTTPError(502, "invalid runner receipt") from exc
+            environment_digest = canonical_sha256(
+                ["jailed-verify-v1", artifact_digest, req.vcpus, req.mem_mib, req.work_mib]
+            )
+            return {
+                "node": self.node,
+                "daemon_id": self.daemon_id,
+                "environment_digest": environment_digest,
+                "base_sha": base_sha,
+                "patch_sha256": hashlib.sha256(req.patch.encode("utf-8")).hexdigest(),
+                "verify_cmd_sha256": hashlib.sha256(req.verify_cmd.encode("utf-8")).hexdigest(),
+                "runner_receipt": receipt.model_dump(),
+                "security_acceptance": bool(vm.jailed and vm.teardown_clean),
+            }
         finally:
             with self.lock:
                 self.active_verifies -= 1
@@ -1329,6 +1470,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Forward the /v1/verify work_mib to the one-shot runner as --work-mib.",
     )
+    parser.add_argument(
+        "--jailed-verify",
+        action="store_true",
+        help="Run /v1/verify in a fresh jailed microVM from the session pool instead of the "
+        "unjailed one-shot runner.",
+    )
     parser.add_argument("--require-ticket", action="store_true")
     parser.add_argument("--ticket-config", type=Path)
     args = parser.parse_args(argv)
@@ -1385,6 +1532,7 @@ def main(argv: list[str] | None = None) -> int:
         max_staging_mib=args.max_staging_mib,
         max_staging_files=args.max_staging_files,
         runner_supports_work_mib=bool(args.runner_work_mib),
+        jailed_verify=bool(args.jailed_verify),
     )
     stopped = threading.Event()
 

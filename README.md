@@ -164,8 +164,8 @@ Additional repository scripts under `scripts/`:
 - `python3 -B scripts/run_arena_benchmark.py`: run Claim 1A multi-model arena and grafting benchmarks.
 - `python3 -B scripts/run_rlvr_pilot.py`: run Claim 1B RLVR/GRPO pilot pipeline and Risk 3 kill-criterion evaluation.
 - `python3 -B scripts/build_frontier_site.py`: export and verify a deterministic, zero-CDN static frontier explorer bundle from a ledger.
-- `python3 -m swarmlab.cluster.fleet_runner --worker URL ... --problem spec.json --ledger DIR --model ID --price ID=IN,OUT (--episodes N | --daemon) --max-budget-usd X [--work-mib 2048]`: run live multi-turn microVM agents across worker daemons with an independent-daemon `/v1/verify` Witness, a cluster-wide upper-bound USD cap, trusted frontier sharing, a JSON status file, and SwarmEvent telemetry. Requires `SWARMLAB_WORKER_TOKEN`.
-- `python3 -m swarmlab.cluster.worker_daemon [--max-staging-mib 1024] [--max-staging-files 131072] [--patch-path P ...] [--frozen-path P ...] [--runner-work-mib]`: node-local Firecracker worker; raise the staging budget for large mirrors (for example FlashProve, about 672 MiB working tree).
+- `python3 -m swarmlab.cluster.fleet_runner --worker URL ... --problem spec.json --ledger DIR --model ID --price ID=IN,OUT (--episodes N | --daemon) --max-budget-usd X [--work-mib 2048] [--board-db PATH [--board-scope isolated|shared_notes|shared_artifacts] [--cohort-id ID]] [--evidence-floor limited|replicated|verified_oracle]`: run live multi-turn microVM agents across worker daemons with an independent-daemon `/v1/verify` Witness, a cluster-wide upper-bound USD cap, trusted frontier sharing, a JSON status file, and SwarmEvent telemetry. Requires `SWARMLAB_WORKER_TOKEN`.
+- `python3 -m swarmlab.cluster.worker_daemon [--max-staging-mib 1024] [--max-staging-files 131072] [--patch-path P ...] [--frozen-path P ...] [--runner-work-mib] [--jailed-verify]`: node-local Firecracker worker; raise the staging budget for large mirrors (for example FlashProve, about 672 MiB working tree). `--jailed-verify` runs `/v1/verify` in a fresh jailed microVM so a clean replay can report `security_acceptance=True`.
 
 ## Repository
 

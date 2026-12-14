@@ -58,6 +58,7 @@ from swarmlab.cluster.config import (
     RolloutPhase,
     RolloutTelemetry,
 )
+from swarmlab.cluster.ed25519 import generate_keypair, keypair_from_seed
 from swarmlab.cluster.fleet_board import BoardEpisode, FleetBoard, FleetBoardConfig, board_slug
 from swarmlab.cluster.fleet_dvr import (
     FLEET_EVENT_KINDS,
@@ -487,6 +488,10 @@ class FleetConfig:
     max_consecutive_errors: int = 20
     # Signed board wiring (findings + coordinator FAILURE dead ends). None = no board.
     board: FleetBoardConfig | None = None
+    # False withholds the verified frontier diff summary (earlier agents' text) from
+    # prompts, so an isolated or notes-only board arm cannot read other agents' work
+    # through the frontier hint. Trusted best_metric and parent lineage still flow.
+    share_frontier_summary: bool = True
     # Gateway-backed inference (audit C-04): one leased gateway slot per episode
     # plus deterministic per-turn keys. None keeps direct-endpoint behaviour.
     gateway: GatewayRoute | None = None
@@ -1057,7 +1062,7 @@ class FleetRunner:
                     model_id=model_name,
                 )
 
-            hint = self._with_board_notes(self.frontier_hint(problem.problem_id), board_notes)
+            hint = self._with_board_notes(self._episode_frontier_hint(problem), board_notes)
             journal_dir = self._config.journal_dir
             agent = LiveMicroVMAgent(
                 problem=problem,
@@ -1305,6 +1310,12 @@ class FleetRunner:
         with self._lock:
             self._board_stats["reads"] += 1
         return episode, board.notes_text(posts)
+
+    def _episode_frontier_hint(self, problem: ProblemSpec) -> FrontierHint | None:
+        hint = self.frontier_hint(problem.problem_id)
+        if hint is None or self._config.share_frontier_summary:
+            return hint
+        return FrontierHint(hint.best_metric, hint.best_attempt_id, "", hint.board_notes)
 
     @staticmethod
     def _with_board_notes(hint: FrontierHint | None, notes: str) -> FrontierHint | None:
@@ -1576,7 +1587,82 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--status-port", type=int, default=None, help="Serve /api/state + SSE.")
     parser.add_argument("--status-host", default="127.0.0.1")
     parser.add_argument("--run-id", default=None)
+    parser.add_argument(
+        "--board-db",
+        type=Path,
+        default=None,
+        help="Signed board SQLite database (coordinator-private). Omit for no board.",
+    )
+    parser.add_argument(
+        "--board-scope",
+        choices=BOARD_SCOPE_CHOICES,
+        default=None,
+        help="Board arm (requires --board-db, default shared_notes): isolated sees no other "
+        "agent's notes or frontier text, shared_notes shares signed board notes only, "
+        "shared_artifacts also shares the verified frontier diff summary.",
+    )
+    parser.add_argument(
+        "--cohort-id",
+        default=None,
+        help="Board cohort id slug (requires --board-db, default 'default').",
+    )
+    parser.add_argument(
+        "--board-key-env",
+        default="SWARMLAB_BOARD_SEED",
+        help="Env var holding a 64-hex Ed25519 run key seed. Unset means an ephemeral key, "
+        "which a restart against the same --board-db refuses (fail closed).",
+    )
+    parser.add_argument(
+        "--evidence-floor",
+        choices=tuple(EVIDENCE_FLOOR_CHOICES),
+        default=None,
+        help="Minimum evidence level a receipt needs to move the trusted frontier.",
+    )
     return parser
+
+
+BOARD_SCOPE_CHOICES = ("isolated", "shared_notes", "shared_artifacts")
+# CLI arm name -> (signed board read scope, share verified frontier summary text).
+_BOARD_ARMS: dict[str, tuple[Literal["isolated", "shared"], bool]] = {
+    "isolated": ("isolated", False),
+    "shared_notes": ("shared", False),
+    "shared_artifacts": ("shared", True),
+}
+EVIDENCE_FLOOR_CHOICES: dict[str, EvidenceLevel] = {
+    "limited": EvidenceLevel.LIMITED,
+    "replicated": EvidenceLevel.REPLICATED,
+    "verified_oracle": EvidenceLevel.VERIFIED_ORACLE,
+}
+
+
+def _board_from_args(args: argparse.Namespace) -> tuple[FleetBoardConfig | None, bool]:
+    """Build the signed-board config from CLI flags. Returns (board, share_frontier_summary)."""
+    db = cast(Path | None, getattr(args, "board_db", None))
+    scope = cast(str | None, getattr(args, "board_scope", None))
+    cohort = cast(str | None, getattr(args, "cohort_id", None))
+    if db is None:
+        if scope is not None or cohort is not None:
+            raise ValueError("--board-scope and --cohort-id require --board-db")
+        return None, True
+    arm = scope or "shared_notes"
+    if arm not in _BOARD_ARMS:
+        raise ValueError(f"invalid --board-scope {arm!r}")
+    board_scope, share_summary = _BOARD_ARMS[arm]
+    key_env = str(getattr(args, "board_key_env", "") or "")
+    raw_seed = os.environ.get(key_env, "").strip() if key_env else ""
+    if raw_seed:
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", raw_seed):
+            raise ValueError(f"{key_env} must be a 64-hex Ed25519 seed")
+        keypair = keypair_from_seed(bytes.fromhex(raw_seed))
+    else:
+        keypair = generate_keypair()
+    board = FleetBoardConfig(
+        db_path=Path(db),
+        keypair=keypair,
+        cohort_id="default" if cohort is None else cohort,
+        board_scope=board_scope,
+    )
+    return board, share_summary
 
 
 def _make_gate(args: argparse.Namespace) -> PatchGuardGate:
@@ -1644,7 +1730,19 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
         )
 
     token_env = str(args.worker_token_env)
-    run_id = args.run_id or datetime.now(UTC).strftime("fleet-%Y%m%dT%H%M%SZ")
+    board, share_summary = _board_from_args(args)
+    floor_name = cast(str | None, getattr(args, "evidence_floor", None))
+    if floor_name is not None and floor_name not in EVIDENCE_FLOOR_CHOICES:
+        raise ValueError(f"invalid --evidence-floor {floor_name!r}")
+    run_id = args.run_id or datetime.now(UTC).strftime(
+        "fleet-%Y%m%dt%H%M%Sz" if board is not None else "fleet-%Y%m%dT%H%M%SZ"
+    )
+    extra: dict[str, Any] = {}
+    if board is not None:
+        extra["board"] = board
+        extra["share_frontier_summary"] = share_summary
+    if floor_name is not None:
+        extra["evidence_floor"] = EVIDENCE_FLOOR_CHOICES[floor_name]
     return FleetConfig(
         tasks=tuple(tasks),
         worker_urls=tuple(cast(list[str], args.worker)),
@@ -1670,6 +1768,7 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
         telemetry_db=args.telemetry_db,
         run_id=run_id,
         tool_mode=cast(Literal["native", "json"], args.tool_mode),
+        **extra,
     )
 
 

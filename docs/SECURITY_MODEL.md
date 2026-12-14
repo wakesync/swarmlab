@@ -87,6 +87,7 @@ Every receipt records `sandbox_kind` and `security_acceptance`. The backends in 
 | --- | --- | --- | --- |
 | `openswarm_firecracker` | Unjailed one-shot Firecracker, local or remote | `False`, not security accepted | Limited evidence only |
 | `openswarm_firecracker` | Jailed Firecracker microVM via `dmarzzz/OpenSwarm`, deployed by the operator | `True` permitted | Production verification of untrusted code |
+| `openswarm_firecracker` | Worker `/v1/verify` with `--jailed-verify`: fresh cold-booted jailed microVM, no snapshot, no gateway bridge, guest uid 1000 | `True` only when the VM ran under the jailer and teardown was verified clean | Witness replay that can advance the trusted frontier |
 | `docker` | `--network=none`, `--read-only`, `--cap-drop=ALL`, bounded tmpfs, CPU, memory, and PIDs | Must be `False` | Development and CI defense in depth. Not hostile-code containment |
 | `local_process` | Hermetic temp checkout, clean environment, timeout | Must be `False` | Trusted local development only. Fails closed |
 
