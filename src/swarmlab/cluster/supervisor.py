@@ -90,6 +90,8 @@ class SupervisorServer(socketserver.UnixStreamServer):
                 require(Path("/etc/systemd/system/sleep.target").resolve() == Path("/dev/null"))
         self.lead = int(enforcement_lead_s * 1000)
         require(self.lead > 0 and len(key) >= 32 and argv)
+        # An ignored or handled SIGCHLD lets a child be reaped behind the watcher's back.
+        require(signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL)
         self.key, self.argv = key, argv
         self.lock = threading.RLock()
         self.lease = db.open("a+b")
@@ -254,11 +256,14 @@ class SupervisorServer(socketserver.UnixStreamServer):
                 )
                 del self.active[x]
 
-        threading.Thread(target=watch, daemon=True).start()
+        # Only watch() reaps p (SIGCHLD is default). Until it starts, even an exited child still
+        # owns p.pid (as a zombie, recorded as no ticks), so these are never a reused PID's ticks.
+        try:
+            ticks = identity(p.pid)
+        finally:
+            threading.Thread(target=watch, daemon=True).start()
         with self.db:
-            self.sql(
-                "INSERT INTO children VALUES(?,?,?,?)", (x, p.pid, identity(p.pid), self.host_boot)
-            )
+            self.sql("INSERT INTO children VALUES(?,?,?,?)", (x, p.pid, ticks, self.host_boot))
             self.sql("UPDATE creates SET state='running',started_bt_ms=? WHERE exec=?", (start, x))
 
     def server_close(self):

@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import shutil
 import socket
 import sqlite3
@@ -12,11 +13,13 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
+from swarmlab.cluster import supervisor
 from swarmlab.cluster.supervisor import Data, SupervisorServer, identity, teardown
 from swarmlab.cluster.worker_daemon import ClusterWorkerDaemon, main
 from swarmlab.cluster.worker_ticket import TicketEnforcer
@@ -360,6 +363,95 @@ def test_child_identity():
         assert child.poll() is None
         teardown(child.pid, ticks)
         assert child.wait(timeout=1) < 0
+
+
+def parent(pid: int) -> int | None:
+    try:
+        return int(Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[1])
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+
+@pytest.fixture
+def watchers(monkeypatch: pytest.MonkeyPatch):
+    started: list[threading.Thread] = []
+
+    class Watcher(threading.Thread):
+        def start(self):
+            started.append(self)
+            super().start()
+
+    fake = SimpleNamespace(Thread=Watcher, RLock=threading.RLock)
+    monkeypatch.setattr(supervisor, "threading", fake)
+    return started
+
+
+def settle(done: Any):
+    end = time.monotonic() + 5
+    while not done() and time.monotonic() < end:
+        time.sleep(0.001)
+
+
+@pytest.mark.parametrize("argv", ["/bin/cat", "/bin/true"])
+def test_child_ticks_before_reap(
+    rig: Any, watchers: list[threading.Thread], monkeypatch: pytest.MonkeyPatch, argv: str
+):
+    p, _, sup, post = rig
+    seen: list[tuple[int, bool, bool, str | None]] = []
+
+    def lookup(pid: int) -> str | None:
+        late = bool(watchers)
+        if late:
+            # A running watcher reaps the fast child, so the PID is free for a new owner.
+            settle(lambda: parent(pid) != os.getpid())
+        elif argv == "/bin/true":
+            # Nothing can reap yet: the exited child stays a zombie that still owns the PID.
+            settle(lambda: not identity(pid))
+        owned = parent(pid) == os.getpid()
+        ticks = identity(pid) if owned else "reused"
+        seen.append((pid, late, owned, ticks))
+        return ticks
+
+    monkeypatch.setattr(supervisor, "identity", lookup)
+    monkeypatch.setattr(sup, "argv", (argv,))
+    assert post(body(p)) == 200
+    with sup.lock:
+        child = sup.sql("SELECT * FROM children").fetchone()
+        state = sup.sql("SELECT state,fate FROM creates").fetchone()
+    assert seen == [(child["pid"], False, True, child["ticks"])] and len(watchers) == 1
+    assert bool(child["ticks"]) == (argv == "/bin/cat") and child["boot"] == sup.host_boot
+    assert tuple(state) == ("exited", "ok")
+
+
+def test_child_ticks_error_keeps_watchdog(
+    rig: Any, watchers: list[threading.Thread], monkeypatch: pytest.MonkeyPatch
+):
+    _, _, sup, _ = rig
+    monkeypatch.setattr(supervisor, "identity", MagicMock(side_effect=OSError))
+    monkeypatch.setattr(sup, "argv", ("/bin/cat",))
+    with sup.lock, pytest.raises(OSError):
+        sup.spawn(dict(exec="a" * 32, deadline=supervisor.bt() + 60_000, request={}))
+    assert len(watchers) == 1
+    watchers[0].join(5)
+    assert not watchers[0].is_alive() and not sup.active
+    assert not sup.sql("SELECT * FROM children").fetchall()
+
+
+def test_sigchld_must_be_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    def fake_getsignal(_sig: int) -> Any:
+        return supervisor.signal.SIG_IGN
+
+    monkeypatch.setattr(supervisor.signal, "getsignal", fake_getsignal)
+    with pytest.raises(ValueError):
+        SupervisorServer(
+            tmp_path / "sock",
+            tmp_path / "supervisor.db",
+            "inc",
+            b"a" * 32,
+            ("/bin/true",),
+            allow_unverified_host_for_tests=True,
+        )
+    assert not (tmp_path / "supervisor.db").exists()
 
 
 def test_reaper(caplog: pytest.LogCaptureFixture):
