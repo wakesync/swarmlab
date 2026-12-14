@@ -1,0 +1,533 @@
+import hashlib
+import json
+import os
+import shutil
+import socket
+import sqlite3
+import ssl
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+
+from swarmlab.cluster import supervisor
+from swarmlab.cluster.supervisor import Data, SupervisorServer, identity, teardown
+from swarmlab.cluster.worker_daemon import ClusterWorkerDaemon, main
+from swarmlab.cluster.worker_ticket import TicketEnforcer
+from swarmlab.contracts import ticket as t
+from test_jobticket_codec import ed, load, seed
+
+TOKEN = "a" * 40
+
+
+def grant(p: Data):
+    return t.encode(p, ed.sign(seed("ticket"), t.ticket_signed_bytes(p)))
+
+
+def body(p: Data) -> Data:
+    r = load("r1") | {"ticket": t.ticket_id(p)}
+    digest = t.request_digest(r)
+    del r["owner"]
+    return dict(ticket=grant(p), request=r, request_digest=digest)
+
+
+class Issuer(BaseHTTPRequestHandler):
+    state: Data
+
+    def respond(self, data: Data):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps(data).encode())
+
+    def do_GET(self):
+        assert self.path == "/swarmlab/node/hw"
+        default = dict(status="ok", pin_status="active", hw=self.state.get("hw"))
+        self.respond(self.state.get("startup", default))
+
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.state["hw"] = data["head"]
+        results: list[Data] = []
+        for wire in data["objects"]:
+            tag = wire[:4]
+            obj, sig = t.decode(wire, tag)
+            key = "receipt" if tag == "sur1" else "evidence"
+            assert ed.verify(ed.public_key_from_seed(seed(key)), t.signed_bytes(tag, obj), sig)
+            self.state[tag] = obj
+            if tag == "sce1" and "expire" in self.state:
+                self.state["now"] = self.state["expire"]
+            results.append(dict(id=t.digest(tag, obj), status="stored"))
+        if "answers" in data:
+            self.state["answers"] = data["answers"]
+        self.respond(
+            dict(
+                continuity="ok",
+                hw=data["head"],
+                fork_quarantined=self.state.get("fork", False),
+                results=results,
+                queries=self.state.get("queries", []),
+            )
+        )
+
+
+@pytest.fixture
+def rig(tmp_path: Path):
+    Issuer.state = {}
+    http = HTTPServer(("127.0.0.1", 0), Issuer)
+    p = load("t1")
+    c: Data = dict(
+        socket=str(tmp_path / "sock"),
+        journal=str(tmp_path / "worker.db"),
+        hmac="aa" * 32,
+        issuer_url=f"http://127.0.0.1:{http.server_port}",
+        owner=p["sub"],
+        audience=p["aud"],
+        revisions=[list(p["work"][k] for k in ("repo", "commit", "workload"))],
+        manifest=load("r1")["manifest"],
+        ceilings=p["limits"],
+        kid=p["kid"],
+        public_key=ed.public_key_from_seed(seed("ticket")).hex(),
+        start=0,
+        cutoff=p["exp"],
+        verify_until=p["exp"] + 500,
+        receipt_seed=seed("receipt").hex(),
+        receipt_kid=load("u1")["kid"],
+        evidence_seed=seed("evidence").hex(),
+        evidence_kid=load("e1")["kid"],
+        ack_key=ed.public_key_from_seed(seed("ack")).hex(),
+        ack_kid=load("d1")["kid"],
+    )
+    sup = SupervisorServer(
+        Path(c["socket"]),
+        tmp_path / "supervisor.db",
+        p["aud"].split(":")[-1],
+        bytes.fromhex(c["hmac"]),
+        ("/bin/sleep", "0.4"),
+        allow_unverified_host_for_tests=True,
+    )
+    for server in (http, sup):
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+    worker = TicketEnforcer(c, lambda: Issuer.state.get("now", p["iat"]))
+    daemon = ClusterWorkerDaemon(
+        port=0, token=TOKEN, pool=MagicMock(), backend=MagicMock(), ticket_enforcer=worker
+    )
+    daemon.start()
+
+    def post(data: Data, path: str = "/v1/verify", method: str = "POST"):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{daemon.port}" + path,
+            json.dumps(data).encode(),
+            {"X-Swarmlab-Worker-Token": TOKEN},
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as response:
+                return response.status
+        except urllib.error.HTTPError as exc:
+            return exc.code
+
+    try:
+        yield p, worker, sup, post
+    finally:
+        daemon.close()
+        for server in (http, sup):
+            server.shutdown()
+            server.server_close()
+
+
+def test_default_legacy_route(monkeypatch: pytest.MonkeyPatch):
+    daemon = ClusterWorkerDaemon(port=0, token=TOKEN, pool=MagicMock(), backend=MagicMock())
+    try:
+        assert daemon.ticket_enforcer is None
+        verify = MagicMock(return_value={"ok": True})
+        monkeypatch.setattr(daemon, "_verify", verify)
+        monkeypatch.setattr(
+            "swarmlab.cluster.worker_daemon._Verify.model_validate_json", MagicMock()
+        )
+        assert daemon._route("POST", "/v1/verify", b"{}") == {"ok": True}
+        verify.assert_called_once()
+    finally:
+        daemon.close()
+
+
+def test_protected(rig: Any):
+    p, _, sup, post = rig
+    assert post({}, "/v1/sessions") == post({}, "/v1/sessions/x/exec") == 403
+    assert post({}, "/v1/verify?x=1") == post({}, "/v1/verify/") == 403
+    assert post({}, method="GET") == post({}, method="DELETE") == 403
+    valid = body(p)
+    for invalid in (
+        {},
+        valid | {"ticket": valid["ticket"] + "x"},
+        valid | {"request_digest": "0" * 64},
+        body(p | {"aud": p["aud"].replace("robot", "other")}),
+    ):
+        assert post(invalid) == 403
+    Issuer.state["now"] = p["exp"]
+    assert post(valid) == 403
+    assert not sup.sql("SELECT * FROM creates").fetchall()
+    Issuer.state["now"] = p["iat"]
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(pool.map(post, [valid, valid])) == [200, 403]
+    assert post(valid) == 403
+    assert len(sup.sql("SELECT * FROM creates").fetchall()) == 1
+    assert Issuer.state["sce1"]["exec"] == Issuer.state["sur1"]["exec"]
+    assert Issuer.state["sur1"]["exit"] == "ok"
+
+
+def test_timeout(rig: Any):
+    p, _, sup, post = rig
+    sup.lead = 599750
+    assert post(body(p)) == 200
+    assert Issuer.state["sur1"]["exit"] == "timeout"
+    assert Issuer.state["sur1"]["used"]["overrun_ms"] == 0
+
+
+def test_after_exp(rig: Any):
+    p, _, _, post = rig
+    Issuer.state["expire"] = p["exp"] + 1
+    assert post(body(p)) == 200
+    assert Issuer.state["sur1"]["ts"] > p["exp"]
+
+
+@pytest.mark.parametrize("cut", ["held", "committed", "running", "closing"])
+def test_restart(rig: Any, cut: str, monkeypatch: pytest.MonkeyPatch):
+    p, worker, sup, _ = rig
+
+    def interrupt(*args: Any, **kwargs: Any):
+        raise InterruptedError
+
+    if cut == "held":
+        monkeypatch.setattr(worker.s, "commit", interrupt)
+        monkeypatch.setattr(worker.s, "release", interrupt)
+    elif cut == "committed":
+        monkeypatch.setattr(worker, "flush", interrupt)
+        monkeypatch.setattr(worker, "finish", interrupt)
+    elif cut == "running":
+        monkeypatch.setattr(worker, "wait", interrupt)
+    else:
+        monkeypatch.setattr(worker, "receipt", MagicMock(sign=interrupt))
+    with pytest.raises(InterruptedError):
+        worker.pool.submit(worker.execute, json.dumps(body(p)).encode()).result()
+    replacement = TicketEnforcer(worker.config, worker.clock)
+    try:
+        replacement.pool.submit(replacement.flush).result()
+        if cut == "held":
+            assert Issuer.state["snr1"]["reason"] == "released_precommit"
+        elif cut == "committed":
+            assert Issuer.state["sur1"]["exit"] == "launch_failed"
+            assert Issuer.state["sur1"]["used"]["mem_mib"] == 0
+        else:
+            assert Issuer.state["sur1"]["exit"] in ("ok", "job_error")
+        count = len(sup.sql("SELECT * FROM creates").fetchall())
+        assert count == int(cut in ("running", "closing"))
+        r = load("r1") | {"ticket": t.ticket_id(p)}
+        launch = dict(epoch=1, exec="a" * 32, ticket=r["ticket"], manifest=r["manifest"])
+        launch["request"] = t.request_digest(r)
+        reply = worker.sup.rpc(
+            op="CREATE",
+            epoch=1,
+            boot=worker.sup.boot,
+            head=replacement.sup.cp,
+            anchor=replacement.sup.cp,
+            exec="a" * 32,
+            request=r,
+            deadline=1,
+            commit_pos=replacement.sup.cp,
+            launch_digest=t.digest("launch", launch),
+        )
+        assert reply["error"] == "refused"
+    finally:
+        replacement.close()
+
+
+@pytest.mark.parametrize("source", ["issuer", "supervisor"])
+def test_rollback(rig: Any, source: str):
+    _, worker, sup, _ = rig
+    if source == "issuer":
+        Issuer.state["hw"] = dict(epoch=1, lsn=100, chain="0" * 64)
+    else:
+        with sup.lock, sup.db:
+            sup.sql("UPDATE sup_meta SET cp_lsn=100")
+    with pytest.raises(ValueError):
+        TicketEnforcer(worker.config, worker.clock)
+    assert worker.retirement.exists()
+
+
+def test_poll(rig: Any):
+    p, worker, _, post = rig
+    Issuer.state["queries"] = [dict(q="q1", ticket=grant(p))]
+    worker.pool.submit(worker.poll).result()
+    assert Issuer.state["answers"][0]["status"] == "not_expired"
+    Issuer.state["now"] = p["exp"]
+    worker.pool.submit(worker.poll).result()
+    assert Issuer.state["snr1"]["reason"] == "expired_unpresented"
+    Issuer.state["now"] = p["iat"]
+    assert post(body(p)) == 403
+
+
+def test_quarantine(rig: Any):
+    p, worker, sup, post = rig
+    Issuer.state["fork"] = True
+    assert post(body(p)) == 403
+    assert worker.retirement.exists()
+    assert not sup.sql("SELECT * FROM creates").fetchall()
+
+
+@pytest.mark.parametrize("status", [None, "verify-only", "retired"])
+def test_rotation(rig: Any, status: str | None):
+    _, worker, _, _ = rig
+    Issuer.state["startup"] = dict(status="ok", **({"pin_status": status} if status else {}))
+    with pytest.raises(ValueError):
+        TicketEnforcer(worker.config, worker.clock)
+    assert worker.retirement.exists() == (status == "retired")
+    if status != "retired":
+        Issuer.state.clear()
+        TicketEnforcer(worker.config, worker.clock).close()
+
+
+@pytest.mark.parametrize("lsn", [0, 2])
+def test_old_checkpoint(rig: Any, lsn: int):
+    _, worker, sup, _ = rig
+    with sqlite3.connect(worker.config["journal"]) as db:
+        chain = db.execute("SELECT chain FROM journal_chain WHERE lsn=?", (lsn,)).fetchone()[0]
+    with sup.lock, sup.db:
+        sup.sql("UPDATE sup_meta SET cp_lsn=?,cp_chain=?,fence=?", (lsn, chain, int(lsn > 0)))
+    with pytest.raises(ValueError):
+        TicketEnforcer(worker.config, worker.clock)
+    assert worker.retirement.exists()
+
+
+def test_lost_create(rig: Any, monkeypatch: pytest.MonkeyPatch):
+    p, worker, sup, post = rig
+    original = worker.sup.call
+
+    def lost(op: str, *args: Any, **kwargs: Any):
+        result = original(op, *args, **kwargs)
+        if op == "CREATE":
+            with sup.lock, sup.db:
+                sup.sql("UPDATE sup_meta SET sup_boot='new'")
+            raise TimeoutError
+        return result
+
+    monkeypatch.setattr(worker.sup, "call", lost)
+    assert post(body(p)) == 503
+    worker.pool.submit(worker.poll).result()
+    assert Issuer.state["sur1"]["exit"] != "launch_failed"
+    assert not worker.dirty
+
+
+def test_hold_checkpoint_error(rig: Any, monkeypatch: pytest.MonkeyPatch):
+    p, worker, _, post = rig
+    monkeypatch.setattr(worker.sup, "checkpoint", MagicMock(side_effect=TimeoutError))
+    assert post(body(p)) == 503
+    worker.pool.submit(worker.poll).result()
+    assert Issuer.state["snr1"]["reason"] == "released_precommit"
+    assert not worker.dirty
+
+
+def test_stale_anchor(rig: Any, monkeypatch: pytest.MonkeyPatch):
+    _, worker, _, _ = rig
+    lsn, chain = worker.sup.cp
+    hw = dict(epoch=1, lsn=lsn, chain=chain)
+    send = MagicMock(return_value=dict(continuity="stale_anchor", hw=hw))
+    monkeypatch.setattr(worker.relay, "send", send)
+    with pytest.raises(ValueError):
+        worker.pool.submit(worker.poll).result()
+    assert send.call_count == 4
+
+
+def test_conflict(rig: Any, monkeypatch: pytest.MonkeyPatch):
+    _, worker, _, _ = rig
+    error = urllib.error.HTTPError("http://localhost", 409, "conflict", MagicMock(), None)
+    monkeypatch.setattr(worker.relay.http, "open", MagicMock(side_effect=error))
+    with pytest.raises(ValueError):
+        worker.pool.submit(worker.poll).result()
+    assert worker.retirement.exists()
+
+
+def test_child_identity():
+    with subprocess.Popen(["/bin/sleep", "5"]) as child:
+        ticks = identity(child.pid)
+        assert ticks
+        teardown(child.pid, "different")
+        assert child.poll() is None
+        teardown(child.pid, ticks)
+        assert child.wait(timeout=1) < 0
+
+
+def parent(pid: int) -> int | None:
+    try:
+        return int(Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[1])
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+
+@pytest.fixture
+def watchers(monkeypatch: pytest.MonkeyPatch):
+    started: list[threading.Thread] = []
+
+    class Watcher(threading.Thread):
+        def start(self):
+            started.append(self)
+            super().start()
+
+    fake = SimpleNamespace(Thread=Watcher, RLock=threading.RLock)
+    monkeypatch.setattr(supervisor, "threading", fake)
+    return started
+
+
+def settle(done: Any):
+    end = time.monotonic() + 5
+    while not done() and time.monotonic() < end:
+        time.sleep(0.001)
+
+
+@pytest.mark.parametrize("argv", ["/bin/cat", "/bin/true"])
+def test_child_ticks_before_reap(
+    rig: Any, watchers: list[threading.Thread], monkeypatch: pytest.MonkeyPatch, argv: str
+):
+    p, _, sup, post = rig
+    seen: list[tuple[int, bool, bool, str | None]] = []
+
+    def lookup(pid: int) -> str | None:
+        late = bool(watchers)
+        if late:
+            # A running watcher reaps the fast child, so the PID is free for a new owner.
+            settle(lambda: parent(pid) != os.getpid())
+        elif argv == "/bin/true":
+            # Nothing can reap yet: the exited child stays a zombie that still owns the PID.
+            settle(lambda: not identity(pid))
+        owned = parent(pid) == os.getpid()
+        ticks = identity(pid) if owned else "reused"
+        seen.append((pid, late, owned, ticks))
+        return ticks
+
+    monkeypatch.setattr(supervisor, "identity", lookup)
+    monkeypatch.setattr(sup, "argv", (argv,))
+    assert post(body(p)) == 200
+    with sup.lock:
+        child = sup.sql("SELECT * FROM children").fetchone()
+        state = sup.sql("SELECT state,fate FROM creates").fetchone()
+    assert seen == [(child["pid"], False, True, child["ticks"])] and len(watchers) == 1
+    assert bool(child["ticks"]) == (argv == "/bin/cat") and child["boot"] == sup.host_boot
+    assert tuple(state) == ("exited", "ok")
+
+
+def test_child_ticks_error_keeps_watchdog(
+    rig: Any, watchers: list[threading.Thread], monkeypatch: pytest.MonkeyPatch
+):
+    _, _, sup, _ = rig
+    monkeypatch.setattr(supervisor, "identity", MagicMock(side_effect=OSError))
+    monkeypatch.setattr(sup, "argv", ("/bin/cat",))
+    with sup.lock, pytest.raises(OSError):
+        sup.spawn(dict(exec="a" * 32, deadline=supervisor.bt() + 60_000, request={}))
+    assert len(watchers) == 1
+    watchers[0].join(5)
+    assert not watchers[0].is_alive() and not sup.active
+    assert not sup.sql("SELECT * FROM children").fetchall()
+
+
+def test_sigchld_must_be_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    def fake_getsignal(_sig: int) -> Any:
+        return supervisor.signal.SIG_IGN
+
+    monkeypatch.setattr(supervisor.signal, "getsignal", fake_getsignal)
+    with pytest.raises(ValueError):
+        SupervisorServer(
+            tmp_path / "sock",
+            tmp_path / "supervisor.db",
+            "inc",
+            b"a" * 32,
+            ("/bin/true",),
+            allow_unverified_host_for_tests=True,
+        )
+    assert not (tmp_path / "supervisor.db").exists()
+
+
+def test_reaper(caplog: pytest.LogCaptureFixture):
+    daemon = MagicMock()
+    daemon.idle_seconds = 1
+    daemon.stop_event.wait.side_effect = [False, False, False, True]
+    submit = daemon.ticket_enforcer.pool.submit
+    submit.return_value.result.side_effect = [sqlite3.Error(), TypeError(), None]
+    ClusterWorkerDaemon._reap(daemon)
+    assert submit.call_count == 3 and "TypeError" in caplog.text and "Error" in caplog.text
+
+
+def test_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    config = tmp_path / "config"
+    config.write_text("{}")
+    for mode, reason in [(0o644, "0600"), (0o600, "mTLS")]:
+        config.chmod(mode)
+        with pytest.raises(SystemExit):
+            main(["--require-ticket", "--ticket-config", str(config)])
+        assert reason in capsys.readouterr().err
+
+
+def test_tls(rig: Any, tmp_path: Path):
+    p, worker, _, _ = rig
+    if not shutil.which("openssl"):
+        pytest.skip("offline certificate generation requires openssl")
+    cert, key = tmp_path / "cert", tmp_path / "key"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH, cafile=cert)
+    ctx.load_cert_chain(cert, key)
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    worker.tls = ctx
+    daemon = ClusterWorkerDaemon(
+        port=0, token=TOKEN, pool=MagicMock(), backend=MagicMock(), ticket_enforcer=worker
+    )
+    daemon.start()
+    client = ssl.create_default_context(cafile=cert)
+    req = urllib.request.Request(
+        f"https://127.0.0.1:{daemon.port}/v1/verify",
+        json.dumps(body(p)).encode(),
+        {"X-Swarmlab-Worker-Token": TOKEN},
+    )
+    with socket.create_connection(("127.0.0.1", daemon.port)):
+        try:
+            with pytest.raises(OSError):
+                urllib.request.urlopen(req, context=client, timeout=3)
+            client.load_cert_chain(cert, key)
+            worker.config["client_sha256"] = "0" * 64
+            with pytest.raises(urllib.error.HTTPError) as error:
+                urllib.request.urlopen(req, context=client, timeout=3)
+            assert error.value.code == 403
+            der = ssl.PEM_cert_to_DER_cert(cert.read_text())
+            worker.config["client_sha256"] = hashlib.sha256(der).hexdigest().upper()
+            with urllib.request.urlopen(req, context=client, timeout=4) as response:
+                assert response.status == 200
+        finally:
+            daemon.ticket_enforcer = None  # fixture owns worker shutdown
+            start = time.monotonic()
+            daemon.close()
+            assert time.monotonic() - start < 2
