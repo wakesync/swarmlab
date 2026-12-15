@@ -49,6 +49,16 @@ verify_problem_lock(problem, Path("problems/flashprove/lock.json"))
 
 ## Narrow CPU export
 
+Use Git 2.30+ for `rev-parse --end-of-options`. The SHA-256 test also needs
+`git init --object-format=sha256` (introduced in Git 2.29) and skips if that
+feature is unavailable.
+
+Run the mirror under the same UID that owns the trusted source clone. The
+export ignores global and system Git configuration, including `safe.directory`
+exceptions. If Git reports dubious ownership, the export stops without retrying.
+Use a trusted clone owned by the mirror account rather than overriding Git's
+ownership check.
+
 Use `build_narrow_mirror(repo, destination, base_sha=problem.base_sha)` from
 `swarmlab.adapters.flashprove_mirror` with a trusted local Git repository and
 an absent destination in a private, exclusive parent. Supply the full lowercase

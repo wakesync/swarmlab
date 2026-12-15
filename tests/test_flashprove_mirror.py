@@ -57,7 +57,17 @@ def commit(repo: Path) -> str:
 def repo(tmp_path: Path, request: pytest.FixtureRequest) -> Path:
     repo = tmp_path / "source"
     repo.mkdir()
-    git(repo, "init", "-q", "--object-format=" + getattr(request, "param", "sha1"))
+    if getattr(request, "param", None) == "sha256":
+        probe = subprocess.run(
+            ["git", "init", "-q", "--object-format=sha256"], cwd=repo, capture_output=True
+        )
+        if probe.returncode == 129 or (
+            probe.returncode and b"unknown hash algorithm" in probe.stderr.lower()
+        ):
+            pytest.skip("Git lacks init --object-format=sha256 support (requires Git 2.29+)")
+        probe.check_returncode()
+    else:
+        git(repo, "init", "-q")
     for name in (
         *REQUIRED,
         "blocks/base.h",
@@ -77,6 +87,26 @@ def repo(tmp_path: Path, request: pytest.FixtureRequest) -> Path:
     (repo / SCRIPT).write_text(f"print({json.dumps(METRICS)!r})")
     commit(repo)
     return repo
+
+
+@pytest.mark.parametrize(
+    ("code", "stderr", "message"),
+    [
+        (128, b"fatal: detected dubious ownership", "dubious ownership.*same UID"),
+        (1, b"", r"pinned commit.*Git 2\.30.*--end-of-options"),
+    ],
+)
+def test_git_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int, stderr: bytes, message: str
+) -> None:
+    def refuse(args: list[str], **kwargs: Any) -> None:
+        raise subprocess.CalledProcessError(code, args, stderr=stderr)
+
+    monkeypatch.setattr(subprocess, "run", refuse)
+    root = tmp_path / "pack"
+    with pytest.raises(FlashProveMirrorError, match=message):
+        build_narrow_mirror(tmp_path, root, base_sha="a" * 40)
+    assert not root.exists()
 
 
 def test_export(repo: Path, tmp_path: Path) -> None:
