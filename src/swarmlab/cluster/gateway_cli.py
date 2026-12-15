@@ -9,7 +9,7 @@ import shlex
 import signal
 import stat
 import sys
-import threading
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from types import FrameType
@@ -118,17 +118,25 @@ def load_gateway(path: Path, environ: Mapping[str, str]) -> InferenceGatewayServ
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env-file", type=Path, default=ENV_FILE)
+    parser.add_argument("--announce-ready", action="store_true", help="Print READY after startup")
     args = parser.parse_args()
-    stop = threading.Event()
+    stopping = False
 
     def on_stop(_sig: int, _frame: FrameType | None) -> None:
-        stop.set()
+        # Event.set() could re-enter the non-reentrant lock held by Event.wait().
+        nonlocal stopping
+        stopping = True
 
     signal.signal(signal.SIGTERM, on_stop)
     signal.signal(signal.SIGINT, on_stop)
     try:
         with load_gateway(args.env_file, os.environ):
-            stop.wait()
+            if args.announce_ready and not stopping:
+                sys.stdout.write("READY\n")
+                sys.stdout.flush()
+            # Leave shutdown to the context manager, outside the signal handler.
+            while not stopping:
+                time.sleep(0.05)
     except (KeyError, ValueError, OSError):
         # Pydantic validation messages may include the raw input. Never log them.
         sys.stderr.write(
