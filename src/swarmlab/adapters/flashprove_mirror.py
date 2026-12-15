@@ -1,4 +1,7 @@
-"""Export raw pinned FlashProve blobs, never checkout filters or working files."""
+"""Export raw pinned FlashProve blobs, never checkout filters or working files.
+
+Requires Git 2.30+ with rev-parse --end-of-options and a trusted same-UID source.
+"""
 
 from __future__ import annotations
 
@@ -350,6 +353,20 @@ def build_narrow_mirror(
         reserved = False
         return receipt
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        if isinstance(exc, subprocess.CalledProcessError):
+            stderr = exc.stderr or b""
+            if b"dubious ownership" in stderr or b"unsafe repository" in stderr:
+                raise FlashProveMirrorError(
+                    "Git refused the source (dubious ownership); use a trusted clone "
+                    "owned by the same UID as the mirror process"
+                ) from exc
+            if b"end-of-options" in stderr or (
+                exc.returncode == 1 and "--end-of-options" in exc.cmd
+            ):
+                raise FlashProveMirrorError(
+                    "Cannot verify pinned commit; check the source revision and use "
+                    "Git 2.30+ with rev-parse --end-of-options"
+                ) from exc
         raise FlashProveMirrorError("git export failed or exceeded deadline") from exc
     finally:
         if reserved:
