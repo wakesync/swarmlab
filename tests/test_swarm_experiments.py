@@ -102,6 +102,18 @@ def test_invalid_rows(
         ex.verify_collaborative_lift(lift.plan, rows)
 
 
+def test_failed_metric(lift: ex.CollaborativeLiftReport) -> None:
+    first, *rest = lift.outcomes
+    assert not first.passed and first.metric is None
+    assert ex.verify_collaborative_lift(lift.plan, lift.outcomes) == lift.verdict
+    bad = first.model_copy(update={"metric": 1.23})
+    with pytest.raises(ValueError, match="failed episode must have a null metric"):
+        ex.verify_collaborative_lift(lift.plan, [bad, *rest])
+    passed = bad.model_copy(update={"passed": True, "dead_end": None})
+    verdict = ex.verify_collaborative_lift(lift.plan, [passed, *rest])
+    assert verdict.cohorts[0].pass_rate > lift.verdict.cohorts[0].pass_rate
+
+
 def test_required_parent(lift: ex.CollaborativeLiftReport) -> None:
     rows = list(lift.outcomes)
     forks = [i for i, r in enumerate(rows) if r.parent_episode_id is not None]
@@ -139,6 +151,26 @@ def test_large_baseline(tmp_path: Path, baseline: float, direction: ex.Direction
     report = ex.run_collaborative_lift_offline(cfg, tmp_path)
     assert report.verdict.fork_vs_solo_lift > report.verdict.whisper_vs_solo_lift > 0
     assert any(r.parent_episode_id for r in report.outcomes)
+
+
+@pytest.mark.parametrize("rounds", [2, 5])
+@pytest.mark.parametrize(("sign", "direction"), [(1, "maximize"), (-1, "minimize")])
+def test_workspace_headroom(
+    tmp_path: Path, rounds: int, sign: int, direction: ex.Direction
+) -> None:
+    limit = 2.0**53 - 7 * rounds
+    cfg = ex.CollaborativeLiftConfig(
+        rounds=rounds, baseline_metric=sign * (limit - 1), direction=direction
+    )
+    report = ex.run_collaborative_lift_offline(cfg, tmp_path)
+    assert report.verdict.cohorts[2].frontier_best == sign * (2.0**53 - 1)
+    for baseline in (sign * limit, sign * (limit + 1)):
+        with pytest.raises(ValueError, match="baseline_metric"):
+            ex.CollaborativeLiftConfig(rounds=rounds, baseline_metric=baseline, direction=direction)
+        with pytest.raises(ValueError, match="baseline_metric"):
+            ex.verify_collaborative_lift(
+                report.plan, report.outcomes, baseline_metric=baseline, direction=direction
+            )
 
 
 @pytest.mark.parametrize("baseline", [1e20, -1e20, 2.0**53])
