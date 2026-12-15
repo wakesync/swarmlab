@@ -56,6 +56,8 @@ class CreateSpy:
     def __init__(
         self,
         p: FirecrackerSnapshotPool,
+        monkeypatch: pytest.MonkeyPatch,
+        guest_reply: CommandResult | None = None,
         *,
         jailed: bool = True,
         clean: bool = True,
@@ -68,6 +70,8 @@ class CreateSpy:
         exec_error: BaseException | None = None,
         verify_exit: Callable[[str], int] | None = None,
     ) -> None:
+        self.patch = monkeypatch
+        self.guest_reply = guest_reply
         self.real = p.create
         self.jailed = jailed
         self.clean = clean
@@ -122,6 +126,8 @@ class CreateSpy:
 
         def exec_(cmd: str, cwd: str = "/work/repo", timeout_s: int = 120) -> Any:
             self.exec_cmds.append((cmd, cwd, timeout_s))
+            if self.guest_reply is not None:
+                return self.guest_reply
             if "git apply --index" in cmd:
                 if self.setup_sleep_s:
                     time.sleep(self.setup_sleep_s)
@@ -143,8 +149,8 @@ class CreateSpy:
                 res = res.model_copy(update={"exit_code": self.verify_exit(cmd)})
             return res
 
-        vm.close = close  # type: ignore[method-assign]
-        vm.exec = exec_  # type: ignore[method-assign]
+        self.patch.setattr(vm, "close", close)
+        self.patch.setattr(vm, "exec", exec_)
         self.vms.append(vm)
         return vm
 
@@ -166,7 +172,7 @@ def jailed_env(
         p = pool(root, monkeypatch)
         mirror = root / "repos" / "mirror"
         bare, sha = init_mirror(mirror)
-        spy = CreateSpy(p, **spy_kwargs)
+        spy = CreateSpy(p, monkeypatch, **spy_kwargs)
         monkeypatch.setattr(p, "create", spy)
         d = ClusterWorkerDaemon(
             port=0,
@@ -261,6 +267,29 @@ def test_jailed_verify_unclean_teardown_is_not_accepted(jailed_env: Any) -> None
     assert code == 200
     assert body["security_acceptance"] is False
     assert spy.vms[0].teardown_clean is False
+
+
+@pytest.mark.parametrize(
+    ("rc", "ms", "timeout"),
+    [(124, 5000, True), (137, 5001, True), (1, 1, False), (124, 1, False), (137, 4999, False)],
+)
+def test_guest_timeout(jailed_env: Any, rc: int, ms: int, timeout: bool) -> None:
+    reply = CommandResult(exit_code=rc, elapsed_ms=float(ms), stdout="", stderr="")
+    d, _, bare, sha = jailed_env(guest_reply=reply)
+    code, body = _verify(d, bare, sha, timeout_s=5)
+    assert code == 200, body
+    receipt = RunReceipt.model_validate(body["runner_receipt"])
+    assert receipt.timed_out is timeout
+    assert receipt.exit_code == (124 if timeout else rc)
+    assert receipt.firecracker_rc == (124 if timeout else 0)
+
+
+def test_guest_setup_timeout(jailed_env: Any) -> None:
+    reply = CommandResult(exit_code=137, elapsed_ms=5000.0, stdout="", stderr="")
+    d, spy, bare, sha = jailed_env(guest_reply=reply)
+    code, body = _verify(d, bare, sha, patch=PATCH, timeout_s=5)
+    assert code == 504 and body == {"error": "jailed verify setup timed out"}
+    assert len(spy.exec_cmds) == 1
 
 
 def test_jailed_verify_timeout_receipt(jailed_env: Any) -> None:
@@ -505,6 +534,31 @@ def test_real_jailed_verify_applies_patch_as_guest_uid() -> None:
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_ticket_conflict(capsys: pytest.CaptureFixture[str]) -> None:
+    from unittest.mock import Mock
+
+    from swarmlab.cluster.worker_daemon import main
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--require-ticket", "--jailed-verify"])
+    assert exc.value.code == 2
+    assert "--jailed-verify cannot be combined with --require-ticket" in capsys.readouterr().err
+    with pytest.raises(ValueError, match="--require-ticket"):
+        ClusterWorkerDaemon(token=TEST_TOKEN, jailed_verify=True, ticket_enforcer=Mock())
+
+
+def test_jailed_health(jailed_env: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    from swarmlab.harness.live_agent import RemoteWorkerClient
+
+    d, _, _, _ = jailed_env()
+    client = RemoteWorkerClient(f"http://127.0.0.1:{d.port}", token=TEST_TOKEN)
+    assert client.health().jailed_verify
+    legacy = d._health()
+    del legacy["jailed_verify"]
+    monkeypatch.setattr(d, "_health", lambda: legacy)
+    assert not client.health().jailed_verify
+
+
 def test_worker_main_exposes_jailed_verify_flag() -> None:
     env = {"PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1"}
     res = subprocess.run(
@@ -533,6 +587,34 @@ def _client(url: str, model: str, **kwargs: Any) -> OpenAICompatibleLLMClient:
 @pytest.mark.parametrize(
     ("url", "model", "field"),
     [
+        *[
+            (url, model, "max_completion_tokens")
+            for url in ("https://api.openai.com/v1", "https://team.openai.azure.com/v1")
+            for model in (
+                "gpt-6",
+                "openai/GPT-6.3-astra",
+                "gpt-6.2-sol",
+                "gpt-40",
+                "gpt-4.10",
+                "future",
+                "o3",
+            )
+        ],
+        *[
+            ("https://team.openai.azure.com/v1", model, "max_tokens")
+            for model in (
+                "gpt-3.5-turbo",
+                "gpt-4",
+                "openai/GPT-4o-mini",
+                "gpt-4.1-mini",
+                "chatgpt-4o-latest",
+                "davinci-002",
+                "curie",
+                "babbage",
+                "ada",
+            )
+        ],
+        ("https://team.openai.azure.com.example/v1", "gpt-6", "max_tokens"),
         ("https://api.openai.com/v1", "gpt-5.4", "max_completion_tokens"),
         ("https://API.OpenAI.com/v1/chat/completions", "GPT-5.4-mini", "max_completion_tokens"),
         ("https://api.openai.com/v1", "openai/o3-mini", "max_completion_tokens"),
@@ -609,6 +691,17 @@ def _fleet_args(tmp_path: Path, *extra: str) -> list[str]:
 def worker_token(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SWARMLAB_WORKER_TOKEN", "worker-token-0123456789abcdef0123")
     monkeypatch.delenv("SWARMLAB_BOARD_SEED", raising=False)
+
+
+def test_board_run_id(
+    tmp_path: Path, worker_token: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = _fleet_args(tmp_path, "--board-db", str(tmp_path / "board.db"), "--run-id", "bad.id")
+    with pytest.raises(ValueError, match="--run-id"):
+        config_from_args(build_parser().parse_args(args))
+    args[-1] = "run1"
+    config_from_args(build_parser().parse_args(args))
+    assert "ephemeral key" in capsys.readouterr().err
 
 
 def test_fleet_cli_no_board_unchanged(tmp_path: Path, worker_token: None) -> None:
@@ -829,7 +922,9 @@ def test_status_distinguishes_sharing_arms_without_key_material(
     assert "evidence_floor" not in FleetRunner(plain).status()
 
 
-def test_notes_only_arm_withholds_frontier_summary(tmp_path: Path, worker_token: None) -> None:
+def test_notes_only_arm_withholds_frontier_summary(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, worker_token: None
+) -> None:
     db = str(tmp_path / "board.sqlite3")
     config = config_from_args(build_parser().parse_args(_fleet_args(tmp_path, "--board-db", db)))
     runner = FleetRunner(config)
@@ -839,11 +934,11 @@ def test_notes_only_arm_withholds_frontier_summary(tmp_path: Path, worker_token:
     def fake_hint(_pid: str) -> FrontierHint:
         return hint
 
-    runner.frontier_hint = fake_hint  # type: ignore[method-assign]
+    monkeypatch.setattr(runner, "frontier_hint", fake_hint)
     withheld = runner._episode_frontier_hint(problem)
     assert withheld == FrontierHint(5.0, "att-1", "", "")
     plain = config_from_args(build_parser().parse_args(_fleet_args(tmp_path)))
     runner2 = FleetRunner(plain)
-    runner2.frontier_hint = fake_hint  # type: ignore[method-assign]
+    monkeypatch.setattr(runner2, "frontier_hint", fake_hint)
     assert runner2._episode_frontier_hint(problem) is hint
     assert withheld is not None and json.dumps(withheld.summary) == '""'

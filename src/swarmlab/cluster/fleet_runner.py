@@ -1565,7 +1565,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=MAX_TOKENS_FIELD_CHOICES,
         default="auto",
         help="Request field carrying --max-tokens. auto sends max_completion_tokens to "
-        "api.openai.com reasoning-era models and max_tokens elsewhere; force "
+        "OpenAI and Azure OpenAI except legacy models, and max_tokens elsewhere; force "
         "max_completion_tokens for compatible proxies that require it.",
     )
     parser.add_argument("--tool-mode", choices=("native", "json"), default="native")
@@ -1623,7 +1623,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Board arm (requires --board-db, default shared_notes): isolated sees no other "
         "agent's notes or frontier text, shared_notes shares signed board notes only, "
-        "shared_artifacts also shares the verified frontier diff summary.",
+        "shared_artifacts also shares the verified frontier diff summary. Trusted best_metric and "
+        "parent lineage flow across all arms.",
     )
     parser.add_argument(
         "--cohort-id",
@@ -1686,6 +1687,8 @@ def _board_from_args(args: argparse.Namespace) -> tuple[FleetBoardConfig | None,
     if arm not in _BOARD_ARMS:
         raise ValueError(f"invalid --board-scope {arm!r}")
     board_scope, share_summary = _BOARD_ARMS[arm]
+    if args.run_id is not None and board_slug(args.run_id) != args.run_id:
+        raise ValueError("--run-id must be a lowercase board slug of at most 64 characters")
     key_env = str(getattr(args, "board_key_env", "") or "")
     raw_seed = os.environ.get(key_env, "").strip() if key_env else ""
     if raw_seed:
@@ -1693,6 +1696,11 @@ def _board_from_args(args: argparse.Namespace) -> tuple[FleetBoardConfig | None,
             raise ValueError(f"{key_env} must be a 64-hex Ed25519 seed")
         keypair = keypair_from_seed(bytes.fromhex(raw_seed))
     else:
+        if args.run_id is not None:
+            sys.stderr.write(
+                "warning: explicit --run-id with --board-db uses an ephemeral key; "
+                "set the --board-key-env seed before starting to allow resume.\n"
+            )
         keypair = generate_keypair()
     board = FleetBoardConfig(
         db_path=Path(db),

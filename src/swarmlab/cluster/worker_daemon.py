@@ -46,6 +46,7 @@ from swarmlab.contracts.hashing import canonical_sha256
 from swarmlab.sandbox.firecracker import (
     LEGACY_RUNNER_WORK_MIB,
     RAMDISK,
+    CommandResult,
     FirecrackerBackend,
     FirecrackerInteractiveSession,
     FirecrackerSnapshotPool,
@@ -107,6 +108,11 @@ class _Exec(BaseModel):
     cmd: str = Field(min_length=1, max_length=65535)
     cwd: str = Field(default="/work/repo", min_length=1, max_length=4096)
     timeout_s: int = Field(default=120, ge=1, le=1800)
+
+
+def _guest_timed_out(result: CommandResult, timeout_s: int) -> bool:
+    # vsock replies have no timeout bit. Fast exits with these codes are ordinary failures.
+    return result.exit_code in (124, 137) and result.elapsed_ms >= timeout_s * 1000
 
 
 class _HTTPError(Exception):
@@ -424,6 +430,8 @@ class ClusterWorkerDaemon:
         ticket_enforcer: TicketEnforcer | None = None,
         jailed_verify: bool = False,
     ) -> None:
+        if jailed_verify and ticket_enforcer is not None:
+            raise ValueError("--jailed-verify cannot be combined with --require-ticket")
         ip = ipaddress.IPv4Address(host)
         private = ip.is_loopback or any(
             ip in ipaddress.IPv4Network(net)
@@ -1171,6 +1179,7 @@ class ClusterWorkerDaemon:
                         cwd="/work/repo",
                         timeout_s=verify_timeout_s,
                     )
+                    timed_out = _guest_timed_out(result, verify_timeout_s)
                 except GuestTimeoutError:
                     timed_out = True
                 vm_wall_ms = (time.monotonic() - exec_start) * 1000
@@ -1246,6 +1255,8 @@ class ClusterWorkerDaemon:
             res = vm.exec(f"bash -c {shlex.quote(setup)}", cwd="/work/repo", timeout_s=timeout_s)
         except GuestTimeoutError as exc:
             raise _HTTPError(504, "jailed verify setup timed out") from exc
+        if _guest_timed_out(res, timeout_s):
+            raise _HTTPError(504, "jailed verify setup timed out")
         if res.exit_code != 0:
             raise _HTTPError(500, "jailed verify setup failed")
         # Round setup up so setup plus verifier never exceeds the requested budget.
@@ -1313,6 +1324,7 @@ class ClusterWorkerDaemon:
             "ramdisk_free_mib": ramdisk_free_mib,
             "active_sessions": count,
             "active_verifies": verifies,
+            "jailed_verify": bool(self.jailed_verify),
             "max_sessions": self.max_sessions,
             "snapshots_cached": self.pool.cached(),
         }
@@ -1509,6 +1521,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ticket-config", type=Path)
     args = parser.parse_args(argv)
     enforcer = None
+    if args.require_ticket and args.jailed_verify:
+        parser.error("--jailed-verify cannot be combined with --require-ticket")
     if args.require_ticket:
         if not args.ticket_config:
             parser.error("--require-ticket needs --ticket-config")
