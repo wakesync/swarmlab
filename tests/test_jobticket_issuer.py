@@ -9,7 +9,15 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from swarmlab.cluster.ticket_issuer import ISS, SCHEMA, ChangedSpec, ManagedKey, Obj, TicketIssuer
+from swarmlab.cluster.ticket_issuer import (
+    ISS,
+    SCHEMA,
+    SCHEMA_VERSION,
+    ChangedSpec,
+    ManagedKey,
+    Obj,
+    TicketIssuer,
+)
 from swarmlab.cluster.ticket_verify import Policy
 from swarmlab.contracts.ticket import MAX, decode, ticket_id
 from test_jobticket_codec import ed, load, seed
@@ -144,8 +152,40 @@ class IssuerTests(Ledger):
         self.path = self.path.with_name("legacy.db")
         with closing(sqlite3.connect(self.path)) as db:
             db.executescript(legacy)
-        with self.assertRaisesRegex(RuntimeError, "incompatible tickets schema"):
+        with self.assertRaisesRegex(RuntimeError, "unversioned issuer"):
             self.restart()
+
+    def test_schema_version_and_reformatted_ddl(self):
+        self.assertEqual(self.rows("PRAGMA user_version"), [(SCHEMA_VERSION,)])
+        self.path = self.path.with_name("formatted.db")
+        with closing(sqlite3.connect(self.path)) as db:
+            db.executescript(SCHEMA.replace("tickets(tid", "tickets( /* id */ tid"))
+            db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        self.restart()
+        self.restart()
+
+    def test_reject_partial_and_future_without_changes(self):
+        for version, error in [
+            (0, "unversioned issuer"),
+            (99, "unsupported issuer user_version 99"),
+        ]:
+            with self.subTest(version=version):
+                self.path = self.path.with_name(f"partial-{version}.db")
+                with closing(sqlite3.connect(self.path)) as db:
+                    db.execute("CREATE TABLE unrelated(x)")
+                    db.execute(f"PRAGMA user_version = {version}")
+                before = self.path.read_bytes()
+                with self.assertRaisesRegex(RuntimeError, error):
+                    self.restart()
+                self.assertEqual(self.path.read_bytes(), before)
+
+    def test_schema_initialization_rolls_back(self):
+        self.path = self.path.with_name("failed.db")
+        with patch("swarmlab.cluster.ticket_issuer.SCHEMA", SCHEMA + "INVALID;"):
+            self.assertRaises(sqlite3.OperationalError, self.restart)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (0,))
+            self.assertEqual(db.execute("SELECT name FROM sqlite_master").fetchall(), [])
 
     def test_expiry_between_sweep_and_publish(self):
         self.issuer.quota(OWNER, (1, MAX, MAX), (1, MAX, MAX))
@@ -180,6 +220,39 @@ class IssuerTests(Ledger):
         with patch.object(self.ack.signer, "sign", side_effect=race):
             self.assertEqual(self.send(U)["d"], D)
         self.assertEqual(self.rows("SELECT d FROM settlements"), [(D,)])
+
+    def test_invalid_saved_ack_rejected_on_race_and_replay(self):
+        self.grant()
+        self.send(E)
+        self.assertEqual(self.send(U)["d"], D)
+        payload = load("d1")
+        sign = self.ack.signer.sign
+        for kind, invalid in [
+            ("signature", wire("ssa1", payload, "ticket")),
+            ("payload", wire("ssa1", payload | dict(ts=payload["ts"] + 1), "ack")),
+        ]:
+            with self.subTest(kind=kind):
+                with self.issuer.tx() as db:
+                    db.execute("UPDATE settlements SET sign_state='pending_sign',d=NULL")
+
+                def race(message: bytes, invalid: str = invalid) -> bytes:
+                    with self.issuer.tx() as db:
+                        db.execute("UPDATE settlements SET sign_state='ready',d=?", (invalid,))
+                    return sign(message)
+
+                with patch.object(self.ack.signer, "sign", side_effect=race) as signer:
+                    self.assertRaises(ValueError, self.issuer.decision, AUD, ticket_id(T))
+                    signer.assert_called_once()
+                self.assertEqual(self.rows("SELECT d FROM settlements"), [(invalid,)])
+                self.assertRaises(ValueError, self.issuer.decision, AUD, ticket_id(T))
+
+    def test_ready_ack_needs_only_retired_public_key(self):
+        self.grant()
+        self.send(E)
+        self.assertEqual(self.send(U)["d"], D)
+        replacement = ManagedKey("new-ack", ed.public_key_from_seed(bytes(32)), Signer("ack"))
+        rotated = TicketIssuer(self.path, self.ticket, replacement, lambda: self.now)
+        self.assertEqual(rotated.decision(AUD, ticket_id(T))["d"], D)
 
     def test_late_signer_after_cancel(self):
         self.issuer.quota(OWNER, (1, MAX, MAX), (1, MAX, MAX))
