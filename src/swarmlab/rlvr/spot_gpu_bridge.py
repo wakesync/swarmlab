@@ -92,6 +92,9 @@ class TokenizedTurn:
     sampling_params: SamplingParams | None = None
 
     def __post_init__(self) -> None:
+        params = cast(object, self.sampling_params)
+        if params is not None and not isinstance(params, SamplingParams):
+            raise TypeError("sampling_params must be SamplingParams or None")
         if self.finish_reason is not None and type(self.finish_reason) is not str:
             raise TokenAlignmentError("invalid finish reason")
         _ids(self.completion_token_ids)
@@ -108,6 +111,11 @@ class TokenizedTurn:
 
 @dataclass(frozen=True)
 class TokenizedTrajectory:
+    """Aligned tokens with a uniform-only sampling_params summary.
+
+    Empty or heterogeneous turns yield None. See turn_sampling_params for each turn.
+    """
+
     task_id: str
     prompt_token_ids: IDs
     token_ids: IDs
@@ -321,7 +329,10 @@ class SpotGPUGRPOBridge:
             if not cursor:
                 prompt_size = len(messages)
             if turn.prompt_token_ids is None and self.encode_observation is not None:
-                delta = self.encode_observation(messages[cursor:])
+                try:
+                    delta = self.encode_observation(messages[cursor:])
+                except Exception:
+                    raise RLVREnvError("observation encoding failed", 503) from None
                 _ids(delta)
                 turn = replace(turn, prompt_token_ids=prefix + delta)
             observation = _delta(prefix, turn)
