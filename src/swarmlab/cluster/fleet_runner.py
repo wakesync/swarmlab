@@ -297,15 +297,12 @@ class NodePool:
                     return ()
                 self._cond.wait(min(remaining, max(0.05, self._ttl / 2)))
 
+    def _work_host(self, node: NodeState) -> bool:
+        name = (node.node_name or "").strip().lower()
+        return self.witness_host is None or bool(name and name != self.witness_host)
+
     def _work_ready(self, node: NodeState) -> bool:
-        return (
-            node.url not in self._checking
-            and node.has_capacity()
-            and (
-                self.witness_host is None
-                or bool(node.node_name and node.node_name.strip().lower() != self.witness_host)
-            )
-        )
+        return node.url not in self._checking and node.has_capacity() and self._work_host(node)
 
     def acquire(self, *, exclude: str | None = None, timeout_s: float = 30.0) -> NodeState | None:
         """Reserve one in-flight slot on the least-loaded healthy node with capacity."""
@@ -317,11 +314,30 @@ class NodePool:
         nodes = self._wait(choose, timeout_s)
         return nodes[0] if nodes else None
 
-    def has_jailed_witness(self) -> bool:
+    def has_jailed_witness(self, timeout_s: float = 0.0) -> bool:
+        deadline = time.monotonic() + timeout_s
+        force = False
+        while True:
+            for done in self.schedule_health(force):
+                if not done.wait(max(0.0, deadline - time.monotonic()) if timeout_s else None):
+                    return False
+            with self._lock:
+                if self._jailed_pair_locked():
+                    return True
+                if all(n.healthy for n in self._nodes):
+                    return False  # Definitive capability or topology mismatch.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.5, remaining / 2 if not force else remaining))
+            if time.monotonic() >= deadline:
+                return False
+            force = True
+
+    def _jailed_pair_locked(self) -> bool:
         # Dedicated lanes are reserved lazily. Check capability, not current capacity,
         # before paying for research; a busy lane can still serve the eventual replay.
-        self.refresh()
-        nodes = self.healthy_nodes()
+        nodes = [n for n in self._nodes if n.healthy and n.alias_of is None]
         return any(
             w.health is not None
             and w.health.jailed_verify is True
@@ -329,11 +345,7 @@ class NodePool:
                 self.witness_host is None
                 or (w.node_name or "").strip().lower() == self.witness_host
             )
-            and any(
-                n.daemon_id != w.daemon_id
-                and (n.node_name or "").strip().lower() != self.witness_host
-                for n in nodes
-            )
+            and any(n.daemon_id != w.daemon_id and self._work_host(n) for n in nodes)
             for w in nodes
         )
 
@@ -350,10 +362,12 @@ class NodePool:
         work = self.acquire(timeout_s=timeout_s)
         return (work, None) if work is not None else None
 
-    def lane_busy(self) -> bool:
+    def lane_busy(self, *, require_jailed: bool = False) -> bool:
         with self._lock:
             return self.witness_host is not None and any(
-                (n.node_name or "").strip().lower() == self.witness_host and self._lane_node_busy(n)
+                (n.node_name or "").strip().lower() == self.witness_host
+                and (not require_jailed or (n.healthy and n.health and n.health.jailed_verify))
+                and self._lane_node_busy(n)
                 for n in self._nodes
             )
 
@@ -373,6 +387,8 @@ class NodePool:
         *,
         require_jailed: bool = False,
     ) -> NodeState:
+        if require_jailed and deadline_s is None:
+            deadline_s = timeout_s
         end = None if deadline_s is None else time.monotonic() + max(0.0, deadline_s)
         while not stopped():
             step = max(0.05, timeout_s)
@@ -383,12 +399,12 @@ class NodePool:
             witness = self.acquire_witness(work, timeout_s=step, require_jailed=require_jailed)
             if witness is not None:
                 return witness
-            if not self.lane_busy():
+            if not self.lane_busy(require_jailed=require_jailed):
                 # A release may have raced the timeout. Retry before failing closed.
                 witness = self.acquire_witness(work, timeout_s=0.05, require_jailed=require_jailed)
                 if witness is not None:
                     return witness
-                if not self.lane_busy():
+                if not self.lane_busy(require_jailed=require_jailed):
                     break
         raise WorkerError("independent witness lane unavailable")
 
@@ -996,7 +1012,7 @@ class FleetRunner:
         vm_id = episode_vm_id(rollout_id)
         cohort = self._cohort_id()
         strict = self._config.evidence_floor == EvidenceLevel.VERIFIED_ORACLE
-        if strict and not self._pool.has_jailed_witness():
+        if strict and not self._pool.has_jailed_witness(self._config.acquire_timeout_s):
             self.stop(_JAIL_ERROR)
             with self._lock:
                 self._summary.episodes_started = max(0, self._summary.episodes_started - 1)
@@ -1027,7 +1043,7 @@ class FleetRunner:
                 "no independent witness daemon"
                 if self._pool.healthy_nodes()
                 else "no healthy worker capacity",
-                backpressure=self._pool.lane_busy(),
+                backpressure=self._pool.lane_busy(require_jailed=strict),
             )
             return None
         node, witness = pair
@@ -1058,15 +1074,32 @@ class FleetRunner:
             def witness_client() -> RemoteWorkerClient:
                 nonlocal witness
                 if witness is None and self._pool.witness_host is not None:
-                    witness = self._pool.wait_for_lane(
-                        node,
-                        self._config.acquire_timeout_s,
-                        self._stop.is_set,
-                        require_jailed=strict,
-                    )
+                    try:
+                        witness = self._pool.wait_for_lane(
+                            node,
+                            self._config.acquire_timeout_s,
+                            self._stop.is_set,
+                            require_jailed=strict,
+                        )
+                    except WorkerError as exc:
+                        if not strict or self._stop.is_set():
+                            raise
+                        self.stop(_JAIL_ERROR)
+                        raise WorkerError(_JAIL_ERROR) from exc
                 if strict:
                     # A daemon may have restarted since the research reservation.
-                    health = witness.client.health() if witness is not None else None
+                    deadline = time.monotonic() + self._config.acquire_timeout_s
+                    health = None
+                    while witness is not None and not self._stop.is_set():
+                        try:
+                            health = witness.client.health()
+                        except WorkerError:
+                            health = None
+                        if health and health.ok:
+                            break
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or self._stop.wait(min(0.5, remaining)):
+                            break
                     if (
                         not health
                         or not health.ok

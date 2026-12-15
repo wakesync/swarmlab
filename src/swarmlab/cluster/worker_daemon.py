@@ -33,6 +33,7 @@ import time
 import uuid
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field, replace
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import FrameType
@@ -86,15 +87,21 @@ class _VMConfig(BaseModel):
 
 def _vm_isolation(vm: FirecrackerInteractiveSession) -> tuple[bool, int]:
     """Read the VMM's effective configuration before untrusted execution or teardown."""
-    with contextlib.closing(_UnixHTTP(vm.run_dir / "api.sock")) as api:
-        api.request("GET", "/vm/config")
-        with api.getresponse() as response:
-            if response.status != 200:
-                raise _HTTPError(502, "VM configuration unavailable")
-            try:
-                config = _VMConfig.model_validate_json(response.read())
-            except ValidationError as exc:
-                raise _HTTPError(502, "invalid VM configuration") from exc
+    limit = 64 * 1024
+    try:
+        with contextlib.closing(_UnixHTTP(vm.run_dir / "api.sock")) as api:
+            api.request("GET", "/vm/config")
+            with api.getresponse() as response:
+                if response.status != 200:
+                    raise _HTTPError(502, "VM configuration unavailable")
+                payload = response.read(limit + 1)
+                if len(payload) > limit:
+                    raise _HTTPError(502, "invalid VM configuration")
+                config = _VMConfig.model_validate_json(payload)
+    except (OSError, HTTPException) as exc:
+        raise _HTTPError(502, "VM configuration unavailable") from exc
+    except ValidationError as exc:
+        raise _HTTPError(502, "invalid VM configuration") from exc
     roots = [drive for drive in config.drives if drive.is_root_device]
     if len(roots) != 1 or not roots[0].is_read_only or config.interfaces:
         raise _HTTPError(502, "unexpected VM isolation configuration")
@@ -1132,7 +1139,13 @@ class ClusterWorkerDaemon:
                     )
                 except ValidationError as exc:
                     raise _HTTPError(502, "invalid runner receipt") from exc
-                if failure is not None and failure in receipt.stderr:
+                if (
+                    failure is not None
+                    and receipt.exit_code == 125
+                    and not receipt.timed_out
+                    and receipt.stdout == ""
+                    and receipt.stderr == f"{failure}\n"
+                ):
                     raise _HTTPError(500, "legacy verify setup failed")
                 return {
                     "node": self.node,
