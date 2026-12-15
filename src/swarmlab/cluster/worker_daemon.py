@@ -1072,7 +1072,10 @@ class ClusterWorkerDaemon:
                     ) as patch:
                         patch.write(req.patch)
                     name = shlex.quote(Path(patch.name).name)
-                    script = f"git apply --index -- {name} && rm -- {name} && (\n{script}\n)"
+                    script = (
+                        "git update-index --refresh && "
+                        f"git apply --index -- {name} && rm -- {name} && (\n{script}\n)"
+                    )
                 backend = replace(
                     self.backend,
                     vcpus=req.vcpus,
@@ -1157,8 +1160,11 @@ class ClusterWorkerDaemon:
                         # the checked setup below fails closed if either operation fails.
                         os.chmod(patch.name, 0o644)
                         name = shlex.quote(Path(patch.name).name)
+                        # mke2fs -d and guest chown -R invalidate index stat entries.
+                        # Refresh clean entries without -q so dirty files abort setup.
                         setup = (
-                            f"set -eu; git apply --index -- {name}; rm -f -- {name}; "
+                            "set -eu; git update-index --refresh; "
+                            f"git apply --index -- {name}; rm -f -- {name}; "
                             f"test ! -e {name}"
                         )
                     vm = self.pool.create(

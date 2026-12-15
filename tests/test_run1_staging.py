@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -213,6 +214,43 @@ def _verify(
         **extra,
     }
     return api(d, "POST", "/v1/verify", body)
+
+
+def test_jailed_patch_refreshes_stale_index(jailed_env: Any, tmp_path: Path) -> None:
+    d, spy, bare, sha = jailed_env()
+    code, body = _verify(d, bare, sha, patch=PATCH)
+    assert code == 200, body
+    setup = shlex.split(spy.exec_cmds[0][0])
+    repo = tmp_path / "guest"
+    subprocess.run(["git", "clone", str(bare), str(repo)], check=True)
+    subprocess.run(["git", "checkout", sha], cwd=repo, check=True)
+    patch = repo / setup[-1].split()[-1]
+    patch.write_text(PATCH)
+    tracked = repo / "a.txt"
+    replacement = repo / "replacement"
+    replacement.write_bytes(tracked.read_bytes())
+    os.replace(replacement, tracked)
+    raw = subprocess.run(
+        ["git", "apply", "--index", "--", patch.name],
+        cwd=repo,
+        capture_output=True,
+        env={**os.environ, "LC_ALL": "C"},
+    )
+    assert raw.returncode != 0 and b"does not match index" in raw.stderr
+    subprocess.run(setup, cwd=repo, check=True)
+    assert tracked.read_text() == "after\n" and not patch.exists()
+    assert subprocess.check_output(["git", "show", ":a.txt"], cwd=repo) == b"after\n"
+
+    # An unrelated dirty file must stop setup before the applicable patch runs.
+    subprocess.run(["git", "reset", "--hard", sha], cwd=repo, check=True)
+    patch.write_text(PATCH)
+    other = repo / "other.txt"
+    other.write_text("clean\n")
+    subprocess.run(["git", "add", other.name], cwd=repo, check=True)
+    other.write_text("dirty\n")
+    assert subprocess.run(["git", "update-index", "--refresh"], cwd=repo).returncode == 1
+    assert subprocess.run(setup, cwd=repo).returncode != 0
+    assert tracked.read_text() == "before\n" and patch.exists()
 
 
 def test_jailed_verify_clean_run_is_security_accepted(jailed_env: Any) -> None:
