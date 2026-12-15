@@ -33,6 +33,7 @@ import time
 import uuid
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field, replace
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import FrameType
@@ -53,6 +54,7 @@ from swarmlab.sandbox.firecracker import (
     GuestTimeoutError,
     GuestTransportError,
     RunReceipt,
+    _UnixHTTP,  # pyright: ignore[reportPrivateUsage]  # same transport as VM boot
     is_memory_backed_fs,
 )
 from swarmlab.sandbox.patch_guard import inspect_unified_diff
@@ -66,6 +68,44 @@ MAX_STAGING_FILES = 1_048_576
 _ASCII_DECIMAL_RE = re.compile(r"^[0-9]+$", re.ASCII)
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 _COPY_CHUNK_BYTES = 65536
+
+
+# swarm-guest-init hands the checkout to this guest user. ready() checks id -u
+# before the pool returns the VM; this is unrelated to the host jailer UID.
+_VSOCK_GUEST_UID = 1000
+
+
+class _Drive(BaseModel):
+    is_root_device: bool = Field(strict=True)
+    is_read_only: bool = Field(strict=True)
+
+
+class _VMConfig(BaseModel):
+    drives: list[_Drive]
+    interfaces: list[object] = Field(alias="network-interfaces")
+
+
+def _vm_isolation(vm: FirecrackerInteractiveSession) -> tuple[bool, int]:
+    """Read the VMM's effective configuration before untrusted execution or teardown."""
+    limit = 64 * 1024
+    try:
+        with contextlib.closing(_UnixHTTP(vm.run_dir / "api.sock")) as api:
+            api.request("GET", "/vm/config")
+            with api.getresponse() as response:
+                if response.status != 200:
+                    raise _HTTPError(502, "VM configuration unavailable")
+                payload = response.read(limit + 1)
+                if len(payload) > limit:
+                    raise _HTTPError(502, "invalid VM configuration")
+                config = _VMConfig.model_validate_json(payload)
+    except (OSError, HTTPException) as exc:
+        raise _HTTPError(502, "VM configuration unavailable") from exc
+    except ValidationError as exc:
+        raise _HTTPError(502, "invalid VM configuration") from exc
+    roots = [drive for drive in config.drives if drive.is_root_device]
+    if len(roots) != 1 or not roots[0].is_read_only or config.interfaces:
+        raise _HTTPError(502, "unexpected VM isolation configuration")
+    return roots[0].is_read_only, len(config.interfaces)
 
 
 class MirrorError(RuntimeError):
@@ -1058,6 +1098,7 @@ class ClusterWorkerDaemon:
                 artifact_stage_mib=self.backend.pending_artifact_stage_mib(),
             )
             with self._workspace(req) as (dest, sha, _):
+                failure: str | None = None
                 script = req.verify_cmd
                 if req.patch:
                     if (
@@ -1067,14 +1108,24 @@ class ClusterWorkerDaemon:
                         ).ok
                     ):
                         raise ValueError("patch rejected")
-                    with tempfile.NamedTemporaryFile(
-                        dir=dest, mode="w", encoding="utf-8", delete=False
-                    ) as patch:
-                        patch.write(req.patch)
+                    try:
+                        with tempfile.NamedTemporaryFile(
+                            dir=dest, mode="w", encoding="utf-8", delete=False
+                        ) as patch:
+                            patch.write(req.patch)
+                        os.chmod(patch.name, 0o644)
+                    except OSError as exc:
+                        raise _HTTPError(500, "legacy verify setup failed") from exc
                     name = shlex.quote(Path(patch.name).name)
+                    # The one-shot runner cannot persist a checkout across invocations.
+                    # Keep Git in the guest, suppress setup output and tag only setup
+                    # errors, never infer them from a verifier's numeric exit status.
+                    failure = f"swarmlab-setup-failed-{uuid.uuid4().hex}"
                     script = (
-                        "git update-index --refresh && "
-                        f"git apply --index -- {name} && rm -- {name} && (\n{script}\n)"
+                        "if ! (set -u; git update-index --refresh && "
+                        f"git apply --index -- {name} && rm -- {name} && test ! -e {name}"
+                        f") >/dev/null 2>&1; then echo {failure} >&2; exit 125; fi\n"
+                        f"exec bash -c {shlex.quote(req.verify_cmd)}"
                     )
                 backend = replace(
                     self.backend,
@@ -1088,6 +1139,14 @@ class ClusterWorkerDaemon:
                     )
                 except ValidationError as exc:
                     raise _HTTPError(502, "invalid runner receipt") from exc
+                if (
+                    failure is not None
+                    and receipt.exit_code == 125
+                    and not receipt.timed_out
+                    and receipt.stdout == ""
+                    and receipt.stderr == f"{failure}\n"
+                ):
+                    raise _HTTPError(500, "legacy verify setup failed")
                 return {
                     "node": self.node,
                     "daemon_id": self.daemon_id,
@@ -1177,6 +1236,7 @@ class ClusterWorkerDaemon:
                         use_snapshot=False,
                         bridge_gateway=False,
                     )
+                root_read_only, nic_count = _vm_isolation(vm)
                 verify_timeout_s = req.timeout_s
                 if setup is not None:
                     verify_timeout_s = self._jailed_setup(vm, setup, req.timeout_s)
@@ -1223,10 +1283,10 @@ class ClusterWorkerDaemon:
                     vm_wall_ms=vm_wall_ms,
                     total_ms=max(total_ms, vm_wall_ms),
                     timed_out=timed_out,
-                    network_mode="none",
-                    rootfs_read_only=True,
-                    guest_uid=1000,
-                    network_interfaces=0,
+                    network_mode="none",  # _vm_isolation rejects any configured NIC
+                    rootfs_read_only=root_read_only,
+                    guest_uid=_VSOCK_GUEST_UID,
+                    network_interfaces=nic_count,
                     firecracker_rc=fc_rc,
                 )
             except ValidationError as exc:

@@ -344,6 +344,18 @@ class Vsock(socketserver.StreamRequestHandler):
         self.wfile.write(json.dumps(res).encode() + b'\\n')
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args): pass
+    def do_GET(self):
+        if self.path != '/vm/config':
+            self.send_error(404); return
+        calls = [json.loads(line) for line in Path('calls').read_text().splitlines()]
+        config = {'drives': [b for _, p, b in calls if p.startswith('/drives/')],
+                  'network-interfaces': [b for _, p, b in calls if p.startswith('/network-interfaces/')]}
+        status, payload = 200, json.dumps(config)
+        if Path('config-reply').exists():
+            status, payload = json.loads(Path('config-reply').read_text())
+            if not status: return
+        self.send_response(status); self.end_headers()
+        self.wfile.write(payload.encode())
     def api(self):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         with open('calls', 'a') as f:

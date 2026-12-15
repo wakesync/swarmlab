@@ -75,6 +75,7 @@ class CreateSpy:
         self.patch = monkeypatch
         self.guest_reply = guest_reply
         self.real = p.create
+        self.config_reply: tuple[int, str] | None = None
         self.jailed = jailed
         self.clean = clean
         self.timeout = timeout
@@ -113,6 +114,8 @@ class CreateSpy:
                 )
                 self.patch_applies.append(check.returncode == 0)
         vm = self.real(workspace, **kwargs)
+        if self.config_reply is not None:
+            (vm.run_dir / "config-reply").write_text(json.dumps(self.config_reply))
         if self.artifact_digest is not None:
             vm.artifact_digest = self.artifact_digest
         real_close = vm.close
@@ -214,6 +217,35 @@ def _verify(
         **extra,
     }
     return api(d, "POST", "/v1/verify", body)
+
+
+_ROOT = {"is_root_device": True, "is_read_only": True}
+_CONFIG = {"drives": [_ROOT], "network-interfaces": []}
+
+
+@pytest.mark.parametrize(
+    ("status", "payload"),
+    [
+        (200, json.dumps({**_CONFIG, "drives": [{**_ROOT, "is_read_only": False}]})),
+        (200, json.dumps({**_CONFIG, "network-interfaces": [{}]})),
+        (200, json.dumps({**_CONFIG, "drives": []})),
+        (200, json.dumps({**_CONFIG, "drives": [_ROOT, _ROOT]})),
+        (200, json.dumps({**_CONFIG, "drives": [{**_ROOT, "is_read_only": 1}]})),
+        (500, json.dumps(_CONFIG)),
+        (200, "{"),
+        (200, json.dumps(_CONFIG) + " " * 65536),
+        (0, ""),  # disconnect without an HTTP response
+    ],
+    ids=["rw", "nic", "missing", "duplicate", "type", "status", "json", "size", "disconnect"],
+)
+def test_vm_isolation_rejected(jailed_env: Any, status: int, payload: str) -> None:
+    d, spy, bare, sha = jailed_env()
+    spy.config_reply = status, payload
+    code, body = _verify(d, bare, sha, patch=PATCH)
+    assert code == 502, body
+    assert not spy.exec_cmds and spy.vms[0].teardown_clean
+    assert not spy.vms[0].run_dir.exists()
+    _assert_daemon_idle(d)
 
 
 def test_jailed_patch_refreshes_stale_index(jailed_env: Any, tmp_path: Path) -> None:
@@ -1055,3 +1087,297 @@ def test_notes_only_arm_withholds_frontier_summary(
     monkeypatch.setattr(runner2, "frontier_hint", fake_hint)
     assert runner2._episode_frontier_hint(problem) is hint
     assert withheld is not None and json.dumps(withheld.summary) == '""'
+
+
+@pytest.mark.parametrize("lane", [False, True])
+@pytest.mark.parametrize(
+    ("floor", "jailed", "allowed"),
+    [("verified_oracle", False, False), ("verified_oracle", True, True), ("limited", False, True)],
+)
+def test_fleet_witness_capability(
+    tmp_path: Path,
+    worker_token: None,
+    monkeypatch: pytest.MonkeyPatch,
+    lane: bool,
+    floor: str,
+    jailed: bool,
+    allowed: bool,
+) -> None:
+    from swarmlab.cluster import fleet_runner
+    from swarmlab.harness.live_agent import LiveRunOutcome, RemoteWorkerClient, WorkerHealth
+
+    args = _fleet_args(
+        tmp_path, "--worker", "http://10.0.0.2:1", "--evidence-floor", floor, "--concurrency", "1"
+    )
+    if lane:
+        args.extend(["--witness-host", "witness"])
+    runner = FleetRunner(config_from_args(build_parser().parse_args(args)))
+    work, witness = runner.pool.nodes
+    for node, name, enabled in [(work, "research", lane), (witness, "witness", jailed)]:
+        health = WorkerHealth(True, name, name, 4, 512, 512, 0, 4, (), jailed_verify=enabled)
+        monkeypatch.setattr(node.client, "health", lambda h=health: h)
+    dispatched: list[RemoteWorkerClient] = []
+
+    class Agent:
+        def __init__(self, **kwargs: Any) -> None:
+            self.witness = kwargs["witness"]
+
+        def run(self, hint: object) -> LiveRunOutcome:
+            dispatched.append(self.witness())
+            return LiveRunOutcome("no_patch", 1, 0.0, 0, 0)
+
+    monkeypatch.setattr(fleet_runner, "LiveMicroVMAgent", Agent)
+    summary = runner.run()
+    if allowed:
+        assert dispatched == [witness.client] and summary.episodes_finished == 1
+    else:
+        assert not dispatched and summary.episodes_started == summary.episodes_finished == 0
+        assert "verified_oracle" in summary.stop_reason and "--jailed-verify" in summary.stop_reason
+    assert not any(n.inflight for n in runner.pool.nodes)
+
+
+def test_strict_lane_contention(
+    tmp_path: Path, worker_token: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+    from threading import Barrier, Event
+
+    from swarmlab.cluster import fleet_runner
+    from swarmlab.harness.live_agent import LiveRunOutcome, WorkerHealth
+
+    args = _fleet_args(
+        tmp_path,
+        "--worker",
+        "http://10.0.0.2:1",
+        "--witness-host",
+        "witness",
+        "--evidence-floor",
+        "verified_oracle",
+        "--concurrency",
+        "2",
+        "--episodes",
+        "2",
+    )
+    config = config_from_args(build_parser().parse_args(args))
+    runner = FleetRunner(replace(config, acquire_timeout_s=0.15))
+    work, witness = runner.pool.nodes
+    research = WorkerHealth(True, "research", "research", 4, 512, 512, 0, 4, ())
+    jailed = WorkerHealth(True, "witness", "witness", 4, 512, 512, 0, 4, (), jailed_verify=True)
+    monkeypatch.setattr(work.client, "health", lambda: research)
+    monkeypatch.setattr(witness.client, "health", lambda: jailed)
+    ready = Barrier(2, timeout=5)
+    held = Event()
+    queued = Event()
+    completed: list[int] = []
+
+    class Agent:
+        def __init__(self, **kwargs: Any) -> None:
+            self.witness = kwargs["witness"]
+
+        def run(self, hint: object) -> LiveRunOutcome:
+            slot = ready.wait()
+            if slot == 0:
+                assert self.witness() is witness.client
+                held.set()
+                assert queued.wait(5)
+                time.sleep(0.45)
+            else:
+                assert held.wait(5)
+                queued.set()
+                assert self.witness() is witness.client
+            completed.append(slot)
+            return LiveRunOutcome("no_patch", 1, 0.0, 0, 0)
+
+    monkeypatch.setattr(fleet_runner, "LiveMicroVMAgent", Agent)
+
+    def factory(config: object) -> FleetRunner:
+        return runner
+
+    def ignore_signal(*args: object) -> None:
+        pass
+
+    monkeypatch.setattr(fleet_runner, "FleetRunner", factory)
+    monkeypatch.setattr(fleet_runner.signal, "signal", ignore_signal)
+    assert fleet_runner.main(args) == 0
+    assert completed == [0, 1]
+    assert not any(n.inflight for n in runner.pool.nodes)
+
+
+@pytest.mark.parametrize("mode", ["shared", "lane", "busy", "idle", "offline"])
+def test_witness_restart(
+    tmp_path: Path, worker_token: None, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    from dataclasses import replace
+
+    from swarmlab.cluster import fleet_runner
+    from swarmlab.harness.live_agent import LiveRunOutcome, WorkerError, WorkerHealth
+
+    args = _fleet_args(
+        tmp_path,
+        "--worker",
+        "http://10.0.0.2:1",
+        "--evidence-floor",
+        "verified_oracle",
+        "--concurrency",
+        "1",
+    )
+    if mode != "shared":
+        args.extend(["--witness-host", "witness"])
+    config = config_from_args(build_parser().parse_args(args))
+    runner = FleetRunner(replace(config, acquire_timeout_s=0.25))
+    work, witness = runner.pool.nodes
+    changed = False
+    rejected: list[str] = []
+
+    def health() -> WorkerHealth:
+        if changed and mode == "offline":
+            raise WorkerError("offline")
+        return WorkerHealth(
+            True,
+            "witness",
+            "witness",
+            4,
+            512,
+            512,
+            int(mode == "busy" or (not changed and mode in {"idle", "offline"})),
+            4,
+            (),
+            jailed_verify=not changed,
+        )
+
+    research = WorkerHealth(True, "research", "research", 4, 512, 512, 0, 4, ())
+    monkeypatch.setattr(work.client, "health", lambda: research)
+    monkeypatch.setattr(witness.client, "health", health)
+
+    class Agent:
+        def __init__(self, **kwargs: Any) -> None:
+            self.witness = kwargs["witness"]
+
+        def run(self, hint: object) -> LiveRunOutcome:
+            nonlocal changed
+            changed = True
+            if mode in {"busy", "idle", "offline"}:
+                assert runner.pool.lane_busy(require_jailed=True)
+                monkeypatch.setattr(runner.pool, "_ttl", 0.05)
+            with pytest.raises(WorkerError) as exc:
+                self.witness()
+            rejected.append(str(exc.value))
+            return LiveRunOutcome("no_patch", 1, 0.0, 0, 0)
+
+    monkeypatch.setattr(fleet_runner, "LiveMicroVMAgent", Agent)
+
+    def factory(config: object) -> FleetRunner:
+        return runner
+
+    def ignore_signal(*args: object) -> None:
+        pass
+
+    monkeypatch.setattr(fleet_runner, "FleetRunner", factory)
+    monkeypatch.setattr(fleet_runner.signal, "signal", ignore_signal)
+    assert fleet_runner.main(args) == 2
+    assert rejected == [fleet_runner._JAIL_ERROR]
+    assert not any(n.inflight for n in runner.pool.nodes)
+
+
+@pytest.mark.parametrize("offline", ["research", "witness", "persistent"])
+def test_witness_probe_grace(monkeypatch: pytest.MonkeyPatch, offline: str) -> None:
+    from swarmlab.cluster.fleet_runner import NodePool
+    from swarmlab.harness.live_agent import WorkerError, WorkerHealth
+
+    pool_ = NodePool(
+        ["http://10.0.0.1:1", "http://10.0.0.2:1"], token="x" * 32, witness_host="witness"
+    )
+    calls = {"research": 0, "witness": 0}
+
+    def probe(name: str) -> WorkerHealth:
+        calls[name] += 1
+        if offline == "persistent" or (name == offline and calls[name] == 1):
+            raise WorkerError("offline")
+        return WorkerHealth(
+            True, name, name, 4, 512, 512, 0, 4, (), jailed_verify=name == "witness"
+        )
+
+    for node, name in zip(pool_.nodes, calls, strict=True):
+        monkeypatch.setattr(node.client, "health", lambda n=name: probe(n))
+    assert pool_.has_jailed_witness(0.3) is (offline != "persistent")
+    assert min(calls.values()) >= 2
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (b'{"exit_code":124,"stdout":"","stderr":"timeout","elapsed_ms":5000}\n', 124),
+        (b'{"exit_code":-9,"stdout":"","stderr":"","elapsed_ms":4999}\n', 124),
+        (b'{"exit_code":-9,"stdout":"","stderr":"","elapsed_ms":10}\n', -9),
+    ],
+)
+def test_raw_vsock_agent_reply(
+    jailed_env: Any, monkeypatch: pytest.MonkeyPatch, raw: bytes, expected: int
+) -> None:
+    original = FirecrackerInteractiveSession._rpc
+
+    def rpc(vm: FirecrackerInteractiveSession, request: dict[str, object], timeout: float) -> bytes:
+        if "python3 check.py" in str(request.get("cmd")):
+            return raw
+        return original(vm, request, timeout)
+
+    monkeypatch.setattr(FirecrackerInteractiveSession, "_rpc", rpc)
+    d, _, bare, sha = jailed_env()
+    code, body = _verify(d, bare, sha, timeout_s=5)
+    assert code == 200, body
+    receipt = RunReceipt.model_validate(body["runner_receipt"])
+    assert receipt.exit_code == expected
+    assert receipt.timed_out is (expected == 124)
+    assert receipt.firecracker_rc == (124 if expected == 124 else 0)
+    _assert_daemon_idle(d)
+
+
+@pytest.mark.parametrize("case", ["broken", "dirty", "verifier"])
+def test_legacy_setup_is_not_a_verdict(
+    jailed_env: Any, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    from swarmlab.sandbox.firecracker import FirecrackerBackend
+    from swarmlab.sandbox.protocol import ExecutionRequest
+
+    d, _, bare, sha = jailed_env(jailed_verify=False)
+    d.backend.runner_bin = d.pool.ramdisk / "runner"
+    ran: list[bool] = []
+
+    def run(backend: FirecrackerBackend, req: ExecutionRequest) -> tuple[RunReceipt, str]:
+        # Execute only this test's fixed shell program against the disposable clone.
+        if case == "dirty":
+            other = req.workdir / "other.txt"
+            other.write_text("clean\n")
+            subprocess.run(["git", "add", other.name], cwd=req.workdir, check=True)
+            other.write_text("modified\n")
+        proc = subprocess.run(
+            req.command, cwd=req.workdir, capture_output=True, text=True, timeout=5
+        )
+        ran.append((req.workdir / "ran").exists())
+        return RunReceipt(
+            run_id="test",
+            node="mock",
+            exit_code=proc.returncode,
+            stdout=proc.stdout,
+            stderr=proc.stderr,
+            vm_wall_ms=1,
+            total_ms=2,
+            timed_out=False,
+            network_mode="none",
+            rootfs_read_only=True,
+            guest_uid=1000,
+            network_interfaces=0,
+            firecracker_rc=0,
+        ), "a" * 64
+
+    monkeypatch.setattr(FirecrackerBackend, "run_verified_receipt", run)
+    patch = PATCH.replace("-before", "-stale") if case == "broken" else PATCH
+    code, body = _verify(d, bare, sha, patch=patch, verify_cmd="touch ran; cat a.txt; exit 125")
+    if case == "verifier":
+        assert code == 200 and ran == [True], body
+        receipt = RunReceipt.model_validate(body["runner_receipt"])
+        assert receipt.exit_code == 125 and receipt.stdout == "after\n"
+    else:
+        assert code == 500 and body == {"error": "legacy verify setup failed"}, body
+        assert ran == [False]
+    _assert_daemon_idle(d)
