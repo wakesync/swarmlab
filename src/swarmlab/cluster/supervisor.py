@@ -14,6 +14,7 @@ import hmac
 import json
 import os
 import secrets
+import shutil
 import signal
 import socket
 import socketserver
@@ -92,6 +93,10 @@ class SupervisorServer(socketserver.UnixStreamServer):
         require(self.lead > 0 and len(key) >= 32 and argv)
         # An ignored or handled SIGCHLD lets a child be reaped behind the watcher's back.
         require(signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL)
+        setpriv = shutil.which("setpriv")
+        if not setpriv:
+            raise FileNotFoundError("supervisor requires util-linux setpriv on PATH")
+        self.setpriv = os.path.abspath(setpriv)
         self.key, self.argv = key, argv
         self.lock = threading.RLock()
         self.lease = db.open("a+b")
@@ -194,6 +199,19 @@ class SupervisorServer(socketserver.UnixStreamServer):
                 require(op in ("WAIT", "STOP"))
             return dict(self.sql("SELECT * FROM creates WHERE exec=?", (x,)).fetchone())
 
+    def _launcher(self, parent_pid: int) -> tuple[str, ...]:
+        # Check for reparenting after arming PDEATHSIG, before exec.
+        return (
+            self.setpriv,
+            "--pdeathsig",
+            "KILL",
+            "--",
+            "/bin/sh",
+            "-c",
+            'test "$PPID" = "$0" || exit 127; exec "$@"',
+            str(parent_pid),
+        )
+
     def spawn(self, q: Data):
         x, kill = q["exec"], q["deadline"] - self.lead
         if bt() >= kill:
@@ -205,18 +223,8 @@ class SupervisorServer(socketserver.UnixStreamServer):
         with self.db:
             self.sql("UPDATE creates SET state='spawn_armed' WHERE exec=?", (x,))
         # Linux binds PDEATHSIG to the spawning thread: keep dispatch on the
-        # long-lived serve_forever thread. Require util-linux setpriv; never
-        # launch unbound. Check for reparenting after arming, before exec.
-        launcher = (
-            "/usr/bin/setpriv",
-            "--pdeathsig",
-            "KILL",
-            "--",
-            "/bin/sh",
-            "-c",
-            'test "$PPID" = "$0" || exit 127; exec "$@"',
-            str(os.getpid()),
-        )
+        # long-lived serve_forever thread.
+        launcher = self._launcher(os.getpid())
 
         start = bt()
         try:
