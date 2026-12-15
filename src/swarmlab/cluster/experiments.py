@@ -31,7 +31,7 @@ from .fleet_board import FleetBoard, FleetBoardConfig
 
 _ARMS = ("solo", "whisper_board", "fork_and_compound")
 type Direction = Literal["maximize", "minimize"]
-_MAX_EXACT_BASELINE = float(2**53)
+_MAX_ROUND_GAIN = 1 + 2 + 4  # 1 + seed % 3 + 4 * hint
 
 
 class _Record(BaseModel):
@@ -85,8 +85,8 @@ class CollaborativeLiftConfig(_Config):
 
     @model_validator(mode="after")
     def validate_plan(self) -> CollaborativeLiftConfig:
-        # Unit improvements must stay distinguishable from the baseline in float64.
-        if not abs(self.baseline_metric) < _MAX_EXACT_BASELINE:
+        # Forks extend only the pre-round frontier, never another slot in this round.
+        if not abs(self.baseline_metric) + self.rounds * _MAX_ROUND_GAIN < 2**53:
             raise ValueError("baseline_metric magnitude cannot resolve unit improvements")
         self.plan()
         return self
@@ -158,17 +158,6 @@ def verify_collaborative_lift(
 ) -> CollaborativeLiftVerdict:
     plan = CohortRunPlan.model_validate(vars(plan))
     first = plan.cohorts[0]
-    config = CollaborativeLiftConfig(
-        agents_per_cohort=first.agent_count,
-        model_id=first.model_id,
-        provider=first.provider,
-        shared_seed=plan.shared_seed,
-        max_budget_usd=plan.max_budget_usd,
-        baseline_metric=baseline_metric,
-        direction=direction,
-    )
-    if plan != config.plan():
-        raise ValueError("cohort parity or scope mismatch")
     sign = 1 if direction == "maximize" else -1
     seeds = range(plan.shared_seed, plan.shared_seed + first.agent_count)
     grouped: dict[str, dict[tuple[int, int], EpisodeOutcome]] = {arm: {} for arm in _ARMS}
@@ -183,6 +172,8 @@ def verify_collaborative_lift(
             raise ValueError("duplicate episode or isolated board read")
         if row.passed and (row.metric is None or row.dead_end is not None):
             raise ValueError("inconsistent pass")
+        if not row.passed and row.metric is not None:
+            raise ValueError("failed episode must have a null metric")
         ids.add(row.episode_id)
         grouped[arm][key] = row
 
@@ -191,6 +182,18 @@ def verify_collaborative_lift(
     rounds, remainder = divmod(len(grouped["solo"]), len(seeds))
     if remainder or not rounds:
         raise ValueError("missing seed coverage")
+    config = CollaborativeLiftConfig(
+        agents_per_cohort=first.agent_count,
+        rounds=rounds,
+        model_id=first.model_id,
+        provider=first.provider,
+        shared_seed=plan.shared_seed,
+        max_budget_usd=plan.max_budget_usd,
+        baseline_metric=baseline_metric,
+        direction=direction,
+    )
+    if plan != config.plan():
+        raise ValueError("cohort parity or scope mismatch")
     for arm, slots in grouped.items():
         if len(slots) != rounds * len(seeds):
             raise ValueError("unpaired cohort")
