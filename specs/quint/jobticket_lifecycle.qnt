@@ -80,7 +80,9 @@ module jobticket_lifecycle {
   action rejectStaleLaunch(a: Attempt): bool =
     s' = { ...s, pending: s.pending.exclude(Set(a)), rejectedLaunch: s.rejectedLaunch or a.attemptEpoch < s.epoch }
 
-  // Restart invalidates authority, not messages already in transit.
+  // Single launch per nonce: pending_review is terminal, never re-committed.
+  // Phase alone therefore fences restart here. Epoch and execId express the
+  // protocol contract, not independently tested guards against re-launch.
   action complete(a: Attempt, unfenced: bool): bool = {
     val t = s.tickets.get(a.key)
     val valid = a.attemptEpoch == s.epoch and a.execId == t.execId and
@@ -143,7 +145,9 @@ module jobticket_lifecycle {
     nondet fault = 1.to(8).oneOf()
     any {
       tick, restart,
-      all { s.online, s.epoch < 4, fault == 1, s' = { ...s, online: false, slots: Set() } },
+      all { s.online, s.epoch < 4,
+            // Sample crashes more often while a launch is in flight.
+            fault == 1 or s.pending != Set(), s' = { ...s, online: false, slots: Set() } },
       all { s.online, handle(k, mode) },
       all { s.online, nondet a = s.pending.oneOf() complete(a, mode == "unfenced") },
       all { s.online, nondet r = s.receipts.oneOf() deliver(r, mode) },

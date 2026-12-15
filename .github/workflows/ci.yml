@@ -39,8 +39,6 @@ jobs:
           path: ~/.quint
           key: quint-${{ runner.os }}-${{ runner.arch }}-0.33.1
       - run: npm install -g @informalsystems/quint@0.33.1
-      - name: Check Quint lifecycle models
-        run: python3 -B scripts/check_quint.py
       - run: uv sync --locked
       - name: Install Smithers sidecar dependencies
         working-directory: .smithers

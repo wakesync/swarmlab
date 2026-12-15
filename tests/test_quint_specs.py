@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -44,11 +43,8 @@ def test_missing_quint_is_not_a_passing_receipt(tmp_path: Path) -> None:
 
 
 def test_lifecycle_simulations() -> None:
-    if not (shutil.which("quint") or shutil.which(str(Path.home() / ".npm-global/bin/quint"))):
-        if os.environ.get("CI"):
-            pytest.fail("Quint CLI unavailable in CI")
-        pytest.skip("Quint CLI unavailable")
     result = run_check()
+    print(result.stdout, end="")
     assert result.returncode == 0, result.stdout + result.stderr
     lines = result.stdout.splitlines()
     for path in SPECS.glob("*.qnt"):

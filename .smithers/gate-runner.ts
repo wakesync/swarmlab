@@ -33,7 +33,7 @@ import { EXISTENCE_SENSITIVE_GATES, GATE_NAMES, Package, type GateName } from ".
 import { Workspace } from "./WORKSPACE.ts";
 
 // Mirrors the hygiene contract in scripts/gate.py.
-const WATCHED_DIRS = ["src", "tests", "scripts"] as const;
+const WATCHED_DIRS = ["src", "tests", "scripts", "specs/quint"] as const;
 const WATCHED_FILES = ["pyproject.toml", "AGENTS.md", "README.md"] as const;
 const FORBIDDEN_ARTIFACTS = new Set(["__pycache__", ".pytest_cache", ".ruff_cache"]);
 
@@ -612,7 +612,7 @@ async function runGates(request: RunnerRequest): Promise<RunnerResponse> {
           gate,
           request.python_version,
           uvVersion,
-          gate.name === "test" ? detectQuintVersion(repoRoot, gateEnv) : null,
+          gate.name === "test" || gate.name === "quint" ? detectQuintVersion(repoRoot, gateEnv) : null,
           envDigest,
         ),
       );
@@ -641,7 +641,9 @@ async function runGates(request: RunnerRequest): Promise<RunnerResponse> {
         continue;
       }
 
-      if (input.declared) {
+      // A version probe cannot establish that the Rust evaluator still works.
+      const cacheable = input.declared && gate.name !== "quint";
+      if (cacheable) {
         const cached = yield* store.get(input.digest);
         const cachedCommands = Option.isSome(cached)
           ? parseCachedCommands(cached.value.result, gate.name)
@@ -679,7 +681,7 @@ async function runGates(request: RunnerRequest): Promise<RunnerResponse> {
       const gateOk = verdict === "PASSED";
 
       // Only a PASSED gate over an unchanged tree is ever stored.
-      if (gateOk && input.declared) {
+      if (gateOk && cacheable) {
         eventSeq += 1;
         const stored = yield* Effect.exit(
           store.put({
