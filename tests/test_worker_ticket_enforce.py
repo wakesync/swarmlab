@@ -363,6 +363,34 @@ def test_lost_create(rig: Any, monkeypatch: pytest.MonkeyPatch):
     assert not worker.dirty
 
 
+def test_stored_checkpoint_outage(rig: Any, monkeypatch: pytest.MonkeyPatch):
+    p, worker, sup, _ = rig
+    checkpoint = supervisor.SupervisorClient.checkpoint
+
+    def outage(client: supervisor.SupervisorClient, epoch: int, head: supervisor.Position):
+        if "sce1" in Issuer.state:
+            raise TimeoutError
+        return checkpoint(client, epoch, head)
+
+    def exercise():
+        with pytest.raises(TimeoutError):
+            worker.execute(json.dumps(body(p)).encode())
+        pending = worker.s.head()
+        assert pending[0] == sup.meta()["cp_lsn"] + 1
+        with pytest.raises(OSError, match="checkpoint pending"), worker.s.tx("N", "cleanup"):
+            pytest.fail("cleanup admitted")
+        assert worker.s.head() == pending
+
+    with monkeypatch.context() as patch:
+        patch.setattr(supervisor.SupervisorClient, "checkpoint", outage)
+        worker.pool.submit(exercise).result()
+    worker.pool.submit(worker.poll).result()
+    assert worker.pool.submit(worker.s.head).result() == worker.sup.cp
+    assert not worker.retirement.exists() and not worker.dirty
+    assert Issuer.state["sur1"]["exit"] == "launch_failed"
+    assert not sup.sql("SELECT * FROM creates").fetchall()
+
+
 def test_hold_checkpoint_error(rig: Any, monkeypatch: pytest.MonkeyPatch):
     p, worker, _, post = rig
     monkeypatch.setattr(worker.sup, "checkpoint", MagicMock(side_effect=TimeoutError))

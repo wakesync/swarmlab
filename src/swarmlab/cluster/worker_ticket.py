@@ -55,6 +55,10 @@ class Journal(Store):
         if self.recovering and event in ("release", "sign N"):
             guard = "R"
         with super().tx(guard, event):
+            # Under BEGIN IMMEDIATE, never stack cleanup on an unacknowledged commit.
+            assert isinstance(self.supervisor, SupervisorClient)
+            if self.head() != self.supervisor.cp:
+                raise OSError("journal checkpoint pending")
             yield
 
 
@@ -186,6 +190,7 @@ class TicketEnforcer:
             ).fetchone() or (None, None)
             if not isinstance(tx, str) or len(tx) != 64:
                 raise ValueError("invalid pending transaction digest")
+            # Verify chain order, not row images: the local writer owns tx_digest.
             expected = sha(
                 DOMAIN + bytes.fromhex(sup.cp[1]) + n.to_bytes(8, "big") + bytes.fromhex(tx)
             )
@@ -261,7 +266,11 @@ class TicketEnforcer:
 
     def ensure_ready(self):
         require(not self.retirement.exists())
-        if self.dirty or self.sup.rpc(op="STATUS")["sup_boot"] != self.sup.boot:
+        if (
+            self.dirty
+            or self.s.head() != self.sup.cp
+            or self.sup.rpc(op="STATUS")["sup_boot"] != self.sup.boot
+        ):
             self.dirty = True
             old = self.s
             try:
@@ -467,7 +476,7 @@ class TicketEnforcer:
         except Exception:
             # No CREATE has been dispatched. A lost E response is retried by
             # the outbox, never interpreted as authority to launch later.
-            if not self.out.retired:
+            if not self.out.retired and s.head() == self.sup.cp:
                 self.finish(p, start, {"fate": "never_started"})
             raise
         permit = s.sql(
