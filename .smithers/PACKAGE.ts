@@ -1,7 +1,7 @@
 import { Smithers as S } from "@smthrs/targets";
 
 /**
- * Narrowed read-set declarations for the five SwarmLab gates.
+ * Narrowed read-set declarations for the SwarmLab gates.
  *
  * Each gate is a Smithers `Filegroup`: a named set of declared files and globs.
  * `gate-runner.ts` reads the declared inputs back through `S.Target.metadata`,
@@ -15,7 +15,7 @@ import { Smithers as S } from "@smthrs/targets";
  * A read-set must cover everything the gate reads. An entry missing here is a
  * stale cached PASS, so widen a set whenever a gate starts reading more.
  */
-export const GATE_NAMES = ["lint", "types", "test", "arch", "docs", "locks"] as const;
+export const GATE_NAMES = ["lint", "types", "test", "quint", "arch", "docs", "locks"] as const;
 export type GateName = (typeof GATE_NAMES)[number];
 
 /**
@@ -114,5 +114,5 @@ const test = S.Filegroup({
 });
 
 export const Package = S.Package({
-  targets: { docs, arch, lint, types, test, locks },
+  targets: { docs, arch, lint, types, test, quint: test, locks },
 });

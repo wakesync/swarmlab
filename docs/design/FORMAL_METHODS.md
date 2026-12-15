@@ -13,9 +13,10 @@ python3 -B scripts/check_quint.py
 The [runner](../../scripts/check_quint.py) searches `PATH` and `~/.npm-global/bin`.
 It requires both fixed runs to pass, every coverage witness to occur, and each
 negative control to exit 1 naming only its intended invariant. The Rust backend
-may need to download its evaluator on first use. Only the [pytest integration
-check](../../tests/test_quint_specs.py) skips locally when Quint is absent. CI installs and runs the pinned CLI before
-the gates; missing Quint in CI or a version mismatch fails the check.
+may need to download its evaluator on first use. CI installs the pinned CLI. `python3 -B scripts/gate.py all` runs the
+[simulation test](../../tests/test_quint_specs.py) in the uncached `quint` gate
+and deselects only that test from the general pytest command. Standalone pytest
+still runs it. Missing Quint or a version mismatch fails the check.
 
 ## RLVR: PR #35, first review (20ea52c)
 
@@ -85,6 +86,12 @@ than launching again. A known running VM can resume under its original deadline.
 
 Dispatch queues `(key, attemptEpoch, execId)` before VM materialization.
 Restart increments the epoch before admission (no further crashes at four).
+Each nonce permits one launch call. `pending_review` is terminal: operator
+re-approval and relaunch are outside this model. Thus phase alone excludes
+old attempts; the epoch and execution ID comparisons record the intended
+contract, not independently verified fences. The negative control bypasses
+phase too. To sample delayed completions more often, crashes are eligible on
+every scheduling draw with pending attempts, otherwise on one in eight.
 `rejectStaleLaunch` consumes delayed invalid attempts. `unfencedStep` admits
 one after another key takes the slot, violating `inv_launch_authority`.
 Receipt messages carry `(key, execId)` independently of the delivery epoch.
@@ -101,8 +108,8 @@ these runs do not establish issuer conservation or ACK behavior.
 ## Replay
 
 These Bash commands reproduce the fixed checks and seven **expected failures**.
-Keep the capacity check alongside each negative target so Quint names the
-violation. Remove `--verbosity=1` to inspect the state sequences.
+The abbreviated ticket replays below pair each target with capacity so Quint
+names the violation. The gate checks all eight ticket invariants per control. Remove `--verbosity=1` to inspect the state sequences.
 
 ```bash
 r=specs/quint/rlvr_session_lifecycle.qnt

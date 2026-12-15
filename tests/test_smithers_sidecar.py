@@ -101,6 +101,10 @@ def _create_temp_repo(tmp_path: Path, *, with_smithers: bool = True) -> Path:
         encoding="utf-8",
     )
 
+    (repo / "tests" / "test_quint_specs.py").write_text(
+        "def test_lifecycle_simulations() -> None:\n    assert True\n", encoding="utf-8"
+    )
+
     if with_smithers:
         target_sidecar = repo / ".smithers"
         (target_sidecar / "workflows").mkdir(parents=True)
@@ -183,7 +187,7 @@ def test_no_smithers_python_fallback(tmp_path: Path) -> None:
     assert receipt["orchestrator"] == "python-fallback"
 
     by_name = _gates_by_name(receipt)
-    assert set(by_name.keys()) == {"lint", "types", "test", "arch", "docs"}
+    assert set(by_name.keys()) == {"lint", "types", "test", "quint", "arch", "docs"}
     for gate in by_name.values():
         assert gate["ok"] is True
         assert gate["orchestrator"] == "python-fallback"
@@ -207,11 +211,11 @@ def test_auto_fallback_when_sidecar_deps_absent(tmp_path: Path) -> None:
 
 @requires_smithers
 def test_smithers_cold_warm_and_narrowed_docs_invalidation(tmp_path: Path) -> None:
-    """Smithers caches passing gates, hits 100% on warm runs, and respects narrowed read-sets."""
+    """Smithers caches passing gates except Quint and respects narrowed read-sets."""
     repo = _create_temp_repo(tmp_path, with_smithers=True)
     flows_dir = tmp_path / "isolated-flows"
 
-    # 1. Cold run: all 5 gates execute fresh and populate SQLite step cache.
+    # 1. Cold run: all gates execute fresh.
     proc1, receipt1 = _run_gate_cli(repo, ["all"], flows_dir=flows_dir)
     assert proc1.returncode == 0, f"stdout:\n{proc1.stdout}\nstderr:\n{proc1.stderr}"
     assert receipt1["ok"] is True
@@ -219,7 +223,10 @@ def test_smithers_cold_warm_and_narrowed_docs_invalidation(tmp_path: Path) -> No
     assert (flows_dir / "step-cache.sqlite").is_file()
 
     gates1 = _gates_by_name(receipt1)
-    assert set(gates1.keys()) == {"lint", "types", "test", "arch", "docs"}
+    assert set(gates1.keys()) == {"lint", "types", "test", "quint", "arch", "docs"}
+    node = "tests/test_quint_specs.py::test_lifecycle_simulations"
+    assert gates1["quint"]["commands"][0]["cmd"].count(node) == 1
+    assert f"--deselect={node}" in gates1["test"]["commands"][0]["cmd"]
     for gate in gates1.values():
         assert gate["ok"] is True
         assert gate["orchestrator"] == "smithers"
@@ -227,7 +234,7 @@ def test_smithers_cold_warm_and_narrowed_docs_invalidation(tmp_path: Path) -> No
         assert isinstance(gate["input_digest"], str)
         assert len(gate["input_digest"]) == 64
 
-    # 2. Warm unchanged run: 100% cache hit in under 5 seconds.
+    # 2. Warm unchanged run: only Quint runs again.
     t0 = time.monotonic()
     proc2, receipt2 = _run_gate_cli(repo, ["all"], flows_dir=flows_dir)
     warm_elapsed = time.monotonic() - t0
@@ -240,7 +247,7 @@ def test_smithers_cold_warm_and_narrowed_docs_invalidation(tmp_path: Path) -> No
     for name, gate in gates2.items():
         assert gate["ok"] is True
         assert gate["orchestrator"] == "smithers"
-        assert gate["cache_hit"] is True, f"Expected cache hit for {name}"
+        assert gate["cache_hit"] is (name != "quint"), name
         assert gate["input_digest"] == gates1[name]["input_digest"]
 
     # 3. Edit ONLY docs/GUIDE.md: invalidates docs, arch, test; keeps lint and types cached.

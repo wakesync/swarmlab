@@ -33,7 +33,8 @@ from pathlib import Path
 from typing import Literal, TypedDict, cast
 
 ROOT = Path(__file__).resolve().parent.parent
-WATCHED_DIRS = ("src", "tests", "scripts")
+WATCHED_DIRS = ("src", "tests", "scripts", "specs/quint")
+QUINT_TEST = "tests/test_quint_specs.py::test_lifecycle_simulations"
 WATCHED_FILES = ("pyproject.toml", "AGENTS.md", "README.md")
 FORBIDDEN_ARTIFACTS = ("__pycache__", ".pytest_cache", ".ruff_cache")
 SIDECAR = ROOT / ".smithers"
@@ -175,6 +176,7 @@ def _gate_commands() -> dict[str, list[list[str]]]:
         "types": [
             ["uv", "run", "--locked", "pyright"],
         ],
+        "quint": [["uv", "run", "--locked", "pytest", "-s", QUINT_TEST]],
         "test": [
             ["uv", "run", "--locked", "pytest"],
         ],
@@ -642,6 +644,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     targets = list(gates.keys()) if args.target == "all" else [args.target]
+    if "test" in targets and "quint" in targets:
+        gates["test"][0].append(f"--deselect={QUINT_TEST}")
     timeout_seconds = _gate_timeout_seconds()
     receipt_dir = ROOT / ".runs" / "gates"
     receipt_dir.mkdir(parents=True, exist_ok=True)

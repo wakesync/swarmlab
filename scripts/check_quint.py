@@ -51,16 +51,16 @@ FIXED = {
         ),
     ),
 }
-# Quint 0.33.1 only prints individual names for multiple invariants. Pair each
-# expected failure with a real capacity check that must NOT fail.
+# Quint names violations only for multiple checks. Pair RLVR targets with
+# capacity; ticket controls check every fixed invariant. Require exactly one failure.
 CONTROLS = (
-    (RLVR, "buggyStep", 8, "inv_no_slot_deadlock", "inv_capacity_bounds"),
-    (RLVR, "buggyStep", 1043, "inv_no_stranded_session_on_shutdown", "inv_capacity_bounds"),
-    (RLVR, "buggyStep", 555, "inv_no_lock_order_inversion", "inv_capacity_bounds"),
-    (TICKET, "unfencedStep", 35, "inv_launch_authority", "inv_capacity_accounting"),
-    (TICKET, "wrongReceiptStep", 35, "inv_receipt_identity", "inv_capacity_accounting"),
-    (TICKET, "buggyStep", 35, "inv_commit_before_launch", "inv_capacity_accounting"),
-    (TICKET, "doubleSettleStep", 35, "inv_single_settlement", "inv_capacity_accounting"),
+    (RLVR, "buggyStep", 8, "inv_no_slot_deadlock"),
+    (RLVR, "buggyStep", 1043, "inv_no_stranded_session_on_shutdown"),
+    (RLVR, "buggyStep", 555, "inv_no_lock_order_inversion"),
+    (TICKET, "unfencedStep", 35, "inv_launch_authority"),
+    (TICKET, "wrongReceiptStep", 35, "inv_receipt_identity"),
+    (TICKET, "buggyStep", 35, "inv_commit_before_launch"),
+    (TICKET, "doubleSettleStep", 35, "inv_single_settlement"),
 )
 
 
@@ -125,8 +125,8 @@ def check(quint: str) -> int:
         print(f"PASS fixed {model} seed=35 samples={SAMPLES} steps={STEPS}", *invariants)
         print("  coverage", *(f"{name}={count}" for name, count in counts))
 
-    for model, step, seed, target, capacity in CONTROLS:
-        checks = FIXED[model][0] if model == TICKET else (target, capacity)
+    for model, step, seed, target in CONTROLS:
+        checks = FIXED[model][0] if model == TICKET else (target, "inv_capacity_bounds")
         proc = invoke(quint, *simulation(model, seed), f"--step={step}", "--invariants", *checks)
         violations = re.findall(r"^\s*\N{CROSS MARK} (\w+)$", proc.stdout, re.MULTILINE)
         if (
