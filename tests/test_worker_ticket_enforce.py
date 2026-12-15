@@ -533,6 +533,31 @@ def test_child_ticks_error_keeps_watchdog(
     assert not sup.sql("SELECT * FROM children").fetchall()
 
 
+def test_setpriv_required_before_startup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(FileNotFoundError, match="setpriv"):
+        SupervisorServer(
+            tmp_path / "sock",
+            tmp_path / "supervisor.db",
+            "inc",
+            b"a" * 32,
+            ("/bin/true",),
+            allow_unverified_host_for_tests=True,
+        )
+    assert not list(tmp_path.iterdir())
+
+
+def test_setpriv_parent_guard(rig: Any, monkeypatch: pytest.MonkeyPatch):
+    _, _, sup, _ = rig
+    monkeypatch.setenv("PATH", "")
+    # A mismatched parent simulates reparenting before setpriv armed PDEATHSIG.
+    for pid, expected in [(os.getpid(), 0), (0, 127)]:
+        command = (*sup._launcher(pid), "/bin/true")
+        assert os.path.isabs(command[0])
+        result = subprocess.run(command, env={}, start_new_session=True, timeout=3)
+        assert result.returncode == expected
+
+
 def test_sigchld_must_be_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     def fake_getsignal(_sig: int) -> Any:
         return supervisor.signal.SIG_IGN
@@ -580,6 +605,44 @@ def test_handshake_deadline(monkeypatch: pytest.MonkeyPatch, error: type[Excepti
         pytest.raises(OSError, match="handshake interrupted"),
     ):
         sock.do_handshake()
+
+
+def test_close_during_tls_handshake(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    errors: list[threading.ExceptHookArgs] = []
+    monkeypatch.setattr(threading, "excepthook", errors.append)
+    entered = threading.Event()
+    handlers: list[threading.Thread] = []
+
+    class ObservedSocket(WorkerSocket):
+        def do_handshake(self, block: bool = False) -> None:
+            handlers.append(threading.current_thread())
+            entered.set()
+            super().do_handshake(block)
+
+    worker = MagicMock()
+    worker.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    worker.tls.sslsocket_class = ObservedSocket
+    daemon = ClusterWorkerDaemon(
+        port=0, token=TOKEN, pool=MagicMock(), backend=MagicMock(), ticket_enforcer=worker
+    )
+    with socket.socket() as client:
+        client.settimeout(3)
+        daemon.start()
+        try:
+            client.connect(("127.0.0.1", daemon.port))
+            assert entered.wait(3)
+            with daemon.lock:
+                (sock,) = daemon.handshakes
+                assert sock.getpeername() == client.getsockname()
+        finally:
+            daemon.close()
+        handlers[0].join(3)
+        assert not handlers[0].is_alive() and not daemon.handshakes
+        assert client.recv(1) == b""
+    assert not errors
+    assert "Traceback" not in capsys.readouterr().err
 
 
 def test_tls(rig: Any, tmp_path: Path):
