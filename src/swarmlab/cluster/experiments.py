@@ -86,8 +86,16 @@ class CollaborativeLiftConfig(_Config):
     @model_validator(mode="after")
     def validate_plan(self) -> CollaborativeLiftConfig:
         # Forks extend only the pre-round frontier, never another slot in this round.
-        if not abs(self.baseline_metric) + self.rounds * _MAX_ROUND_GAIN < 2**53:
-            raise ValueError("baseline_metric magnitude cannot resolve unit improvements")
+        # Compare exactly at the boundary. Fractional scores need spacing <= 0.5
+        # so rounding cannot collapse adjacent unit gains into a tie.
+        numerator, denominator = abs(self.baseline_metric).as_integer_ratio()
+        limit = 2**53 if denominator == 1 else 2**52
+        max_delta = self.rounds * _MAX_ROUND_GAIN
+        if numerator + max_delta * denominator >= limit * denominator:
+            raise ValueError(
+                "abs(baseline_metric) + 7 * rounds must be below 2**53 for integers "
+                "or 2**52 for non-integers"
+            )
         self.plan()
         return self
 

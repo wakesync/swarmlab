@@ -1,6 +1,7 @@
 """Offline showcase controls and adversarial replay checks."""
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -171,6 +172,59 @@ def test_workspace_headroom(
             ex.verify_collaborative_lift(
                 report.plan, report.outcomes, baseline_metric=baseline, direction=direction
             )
+
+
+@pytest.mark.parametrize("rounds", [1, 2, 5])
+@pytest.mark.parametrize(("sign", "direction"), [(1, "maximize"), (-1, "minimize")])
+def test_fractional_headroom(
+    tmp_path: Path, rounds: int, sign: int, direction: ex.Direction
+) -> None:
+    limit = 2**52 - 7 * rounds
+    baseline = sign * (limit - 0.5)
+    cfg = ex.CollaborativeLiftConfig(rounds=rounds, baseline_metric=baseline, direction=direction)
+    report = ex.run_collaborative_lift_offline(cfg, tmp_path)
+    assert report.verdict.cohorts[2].frontier_best == sign * (2**52 - 0.5)
+    replay = ex.verify_collaborative_lift(
+        report.plan, report.outcomes, baseline_metric=baseline, direction=direction
+    )
+    assert replay == report.verdict
+    for bad in (sign * (limit + 0.5), sign * (2**52 - 0.5)):
+        with pytest.raises(ValueError, match=r"baseline_metric.*2\*\*52"):
+            ex.CollaborativeLiftConfig(rounds=rounds, baseline_metric=bad, direction=direction)
+        with pytest.raises(ValueError, match=r"baseline_metric.*2\*\*52"):
+            ex.verify_collaborative_lift(
+                report.plan, report.outcomes, baseline_metric=bad, direction=direction
+            )
+
+
+@pytest.mark.parametrize("baseline", [0.1, 0.3, 12.34, 100.1, 1000.1, 1e-300, -12.34])
+def test_decimal_baseline(
+    tmp_path: Path, lift: ex.CollaborativeLiftReport, baseline: float
+) -> None:
+    direction: ex.Direction = "minimize" if baseline < 0 else "maximize"
+    cfg = ex.CollaborativeLiftConfig(rounds=4, baseline_metric=baseline, direction=direction)
+    report = ex.run_collaborative_lift_offline(cfg, tmp_path)
+    actual = ex.verify_collaborative_lift(
+        report.plan, report.outcomes, baseline_metric=baseline, direction=direction
+    )
+    assert actual == report.verdict
+    for arm, reference in zip(actual.cohorts, lift.verdict.cohorts, strict=True):
+        assert arm.unique_frontier_advances == reference.unique_frontier_advances
+    tolerance = math.ulp(actual.cohorts[2].frontier_best)
+    assert abs(actual.fork_vs_solo_lift - lift.verdict.fork_vs_solo_lift) <= tolerance
+
+
+@pytest.mark.parametrize("baseline", [2**52 - 28 - 0.5, 2**51 - 28 - 0.25, 2**52 - 0.25])
+def test_exact_frontier_steps(
+    tmp_path: Path, lift: ex.CollaborativeLiftReport, baseline: float
+) -> None:
+    # The last input already rounds to the integer 2**52 before validation.
+    cfg = ex.CollaborativeLiftConfig(rounds=4, baseline_metric=baseline)
+    verdict = ex.run_collaborative_lift_offline(cfg, tmp_path).verdict
+    cohorts = tuple(
+        c.model_copy(update={"frontier_best": c.frontier_best - baseline}) for c in verdict.cohorts
+    )
+    assert verdict.model_copy(update={"cohorts": cohorts}) == lift.verdict
 
 
 @pytest.mark.parametrize("baseline", [1e20, -1e20, 2.0**53])
