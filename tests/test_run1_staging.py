@@ -1136,7 +1136,74 @@ def test_fleet_witness_capability(
     assert not any(n.inflight for n in runner.pool.nodes)
 
 
-@pytest.mark.parametrize("mode", ["shared", "lane", "busy", "idle"])
+def test_strict_lane_contention(
+    tmp_path: Path, worker_token: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+    from threading import Barrier, Event
+
+    from swarmlab.cluster import fleet_runner
+    from swarmlab.harness.live_agent import LiveRunOutcome, WorkerHealth
+
+    args = _fleet_args(
+        tmp_path,
+        "--worker",
+        "http://10.0.0.2:1",
+        "--witness-host",
+        "witness",
+        "--evidence-floor",
+        "verified_oracle",
+        "--concurrency",
+        "2",
+        "--episodes",
+        "2",
+    )
+    config = config_from_args(build_parser().parse_args(args))
+    runner = FleetRunner(replace(config, acquire_timeout_s=0.15))
+    work, witness = runner.pool.nodes
+    research = WorkerHealth(True, "research", "research", 4, 512, 512, 0, 4, ())
+    jailed = WorkerHealth(True, "witness", "witness", 4, 512, 512, 0, 4, (), jailed_verify=True)
+    monkeypatch.setattr(work.client, "health", lambda: research)
+    monkeypatch.setattr(witness.client, "health", lambda: jailed)
+    ready = Barrier(2, timeout=5)
+    held = Event()
+    queued = Event()
+    completed: list[int] = []
+
+    class Agent:
+        def __init__(self, **kwargs: Any) -> None:
+            self.witness = kwargs["witness"]
+
+        def run(self, hint: object) -> LiveRunOutcome:
+            slot = ready.wait()
+            if slot == 0:
+                assert self.witness() is witness.client
+                held.set()
+                assert queued.wait(5)
+                time.sleep(0.45)
+            else:
+                assert held.wait(5)
+                queued.set()
+                assert self.witness() is witness.client
+            completed.append(slot)
+            return LiveRunOutcome("no_patch", 1, 0.0, 0, 0)
+
+    monkeypatch.setattr(fleet_runner, "LiveMicroVMAgent", Agent)
+
+    def factory(config: object) -> FleetRunner:
+        return runner
+
+    def ignore_signal(*args: object) -> None:
+        pass
+
+    monkeypatch.setattr(fleet_runner, "FleetRunner", factory)
+    monkeypatch.setattr(fleet_runner.signal, "signal", ignore_signal)
+    assert fleet_runner.main(args) == 0
+    assert completed == [0, 1]
+    assert not any(n.inflight for n in runner.pool.nodes)
+
+
+@pytest.mark.parametrize("mode", ["shared", "lane", "busy", "idle", "offline"])
 def test_witness_restart(
     tmp_path: Path, worker_token: None, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
@@ -1163,6 +1230,8 @@ def test_witness_restart(
     rejected: list[str] = []
 
     def health() -> WorkerHealth:
+        if changed and mode == "offline":
+            raise WorkerError("offline")
         return WorkerHealth(
             True,
             "witness",
@@ -1170,7 +1239,7 @@ def test_witness_restart(
             4,
             512,
             512,
-            int(changed and mode == "busy"),
+            int(mode == "busy" or (not changed and mode in {"idle", "offline"})),
             4,
             (),
             jailed_verify=not changed,
@@ -1187,9 +1256,9 @@ def test_witness_restart(
         def run(self, hint: object) -> LiveRunOutcome:
             nonlocal changed
             changed = True
-            if mode in {"busy", "idle"}:
-                runner.pool.refresh(force=True)
-                assert not runner.pool.lane_busy(require_jailed=True)
+            if mode in {"busy", "idle", "offline"}:
+                assert runner.pool.lane_busy(require_jailed=True)
+                monkeypatch.setattr(runner.pool, "_ttl", 0.05)
             with pytest.raises(WorkerError) as exc:
                 self.witness()
             rejected.append(str(exc.value))

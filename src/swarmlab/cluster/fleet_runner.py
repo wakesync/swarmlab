@@ -215,6 +215,7 @@ class NodePool:
         self._lock = threading.Lock()
         # Leave a selection window after each asynchronous probe, even at TTL zero.
         self._ttl = max(0.05, health_ttl_s)
+        self._probe_timeout_s = timeout_s
         self._checking: dict[str, threading.Event] = {}
         self.witness_host = witness_host.strip().lower() if witness_host is not None else None
         if self.witness_host == "":
@@ -315,17 +316,19 @@ class NodePool:
         return nodes[0] if nodes else None
 
     def has_jailed_witness(self, timeout_s: float = 0.0) -> bool:
-        deadline = time.monotonic() + timeout_s
-        force = False
+        # No retry budget means one fresh pass bounded by the client timeout.
+        once = timeout_s <= 0
+        deadline = time.monotonic() + (self._probe_timeout_s if once else timeout_s)
+        force = once
         while True:
             for done in self.schedule_health(force):
-                if not done.wait(max(0.0, deadline - time.monotonic()) if timeout_s else None):
+                if not done.wait(max(0.0, deadline - time.monotonic())):
                     return False
             with self._lock:
                 if self._jailed_pair_locked():
                     return True
-                if all(n.healthy for n in self._nodes):
-                    return False  # Definitive capability or topology mismatch.
+                if once or all(n.healthy for n in self._nodes):
+                    return False
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
@@ -366,7 +369,10 @@ class NodePool:
         with self._lock:
             return self.witness_host is not None and any(
                 (n.node_name or "").strip().lower() == self.witness_host
-                and (not require_jailed or (n.healthy and n.health and n.health.jailed_verify))
+                and (
+                    not require_jailed
+                    or (n.healthy and n.health and n.health.jailed_verify is True)
+                )
                 and self._lane_node_busy(n)
                 for n in self._nodes
             )
@@ -387,8 +393,7 @@ class NodePool:
         *,
         require_jailed: bool = False,
     ) -> NodeState:
-        if require_jailed and deadline_s is None:
-            deadline_s = timeout_s
+        # A healthy busy lane can outlast many acquisition windows.
         end = None if deadline_s is None else time.monotonic() + max(0.0, deadline_s)
         while not stopped():
             step = max(0.05, timeout_s)
