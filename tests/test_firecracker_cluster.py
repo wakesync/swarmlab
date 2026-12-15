@@ -887,7 +887,9 @@ def test_worker_http_verify_framing_errors_and_symlink_safety(
     try:
         assert api(d, "GET", "/v1/health", token="no")[0] == 401
         health = api(d, "GET", "/v1/health")[1]
+        assert health["jailed_verify"] is False
         assert set(health) == {
+            "jailed_verify",
             "ok",
             "node",
             "daemon_id",

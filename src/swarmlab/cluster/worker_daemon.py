@@ -46,6 +46,7 @@ from swarmlab.contracts.hashing import canonical_sha256
 from swarmlab.sandbox.firecracker import (
     LEGACY_RUNNER_WORK_MIB,
     RAMDISK,
+    CommandResult,
     FirecrackerBackend,
     FirecrackerInteractiveSession,
     FirecrackerSnapshotPool,
@@ -107,6 +108,13 @@ class _Exec(BaseModel):
     cmd: str = Field(min_length=1, max_length=65535)
     cwd: str = Field(default="/work/repo", min_length=1, max_length=4096)
     timeout_s: int = Field(default=120, ge=1, le=1800)
+
+
+def _guest_timed_out(result: CommandResult, timeout_s: int, host_wall_ms: float) -> bool:
+    # vsock replies have no timeout bit. Fast exits with these codes are ordinary failures.
+    elapsed = max(result.elapsed_ms, host_wall_ms)
+    threshold_ms = max(0.0, timeout_s * 1000.0 - min(250.0, timeout_s * 100.0))
+    return (result.exit_code in (124, 137) or result.exit_code < 0) and elapsed >= threshold_ms
 
 
 class _HTTPError(Exception):
@@ -424,6 +432,8 @@ class ClusterWorkerDaemon:
         ticket_enforcer: TicketEnforcer | None = None,
         jailed_verify: bool = False,
     ) -> None:
+        if jailed_verify and ticket_enforcer is not None:
+            raise ValueError("--jailed-verify cannot be combined with --require-ticket")
         ip = ipaddress.IPv4Address(host)
         private = ip.is_loopback or any(
             ip in ipaddress.IPv4Network(net)
@@ -1062,7 +1072,10 @@ class ClusterWorkerDaemon:
                     ) as patch:
                         patch.write(req.patch)
                     name = shlex.quote(Path(patch.name).name)
-                    script = f"git apply --index -- {name} && rm -- {name} && (\n{script}\n)"
+                    script = (
+                        "git update-index --refresh && "
+                        f"git apply --index -- {name} && rm -- {name} && (\n{script}\n)"
+                    )
                 backend = replace(
                     self.backend,
                     vcpus=req.vcpus,
@@ -1147,8 +1160,11 @@ class ClusterWorkerDaemon:
                         # the checked setup below fails closed if either operation fails.
                         os.chmod(patch.name, 0o644)
                         name = shlex.quote(Path(patch.name).name)
+                        # mke2fs -d and guest chown -R invalidate index stat entries.
+                        # Refresh clean entries without -q so dirty files abort setup.
                         setup = (
-                            f"set -eu; git apply --index -- {name}; rm -f -- {name}; "
+                            "set -eu; git update-index --refresh; "
+                            f"git apply --index -- {name}; rm -f -- {name}; "
                             f"test ! -e {name}"
                         )
                     vm = self.pool.create(
@@ -1172,8 +1188,11 @@ class ClusterWorkerDaemon:
                         timeout_s=verify_timeout_s,
                     )
                 except GuestTimeoutError:
+                    vm_wall_ms = (time.monotonic() - exec_start) * 1000
                     timed_out = True
-                vm_wall_ms = (time.monotonic() - exec_start) * 1000
+                else:
+                    vm_wall_ms = (time.monotonic() - exec_start) * 1000
+                    timed_out = _guest_timed_out(result, verify_timeout_s, vm_wall_ms)
             finally:
                 if vm is not None:
                     vm.close()
@@ -1246,10 +1265,13 @@ class ClusterWorkerDaemon:
             res = vm.exec(f"bash -c {shlex.quote(setup)}", cwd="/work/repo", timeout_s=timeout_s)
         except GuestTimeoutError as exc:
             raise _HTTPError(504, "jailed verify setup timed out") from exc
+        setup_s = time.monotonic() - setup_start
+        if _guest_timed_out(res, timeout_s, setup_s * 1000):
+            raise _HTTPError(504, "jailed verify setup timed out")
         if res.exit_code != 0:
             raise _HTTPError(500, "jailed verify setup failed")
         # Round setup up so setup plus verifier never exceeds the requested budget.
-        remaining = timeout_s - math.ceil(time.monotonic() - setup_start)
+        remaining = timeout_s - math.ceil(setup_s)
         if remaining < 1:
             raise _HTTPError(504, "jailed verify setup exhausted the timeout budget")
         return remaining
@@ -1313,6 +1335,7 @@ class ClusterWorkerDaemon:
             "ramdisk_free_mib": ramdisk_free_mib,
             "active_sessions": count,
             "active_verifies": verifies,
+            "jailed_verify": bool(self.jailed_verify),
             "max_sessions": self.max_sessions,
             "snapshots_cached": self.pool.cached(),
         }
@@ -1509,6 +1532,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ticket-config", type=Path)
     args = parser.parse_args(argv)
     enforcer = None
+    if args.require_ticket and args.jailed_verify:
+        parser.error("--jailed-verify cannot be combined with --require-ticket")
     if args.require_ticket:
         if not args.ticket_config:
             parser.error("--require-ticket needs --ticket-config")

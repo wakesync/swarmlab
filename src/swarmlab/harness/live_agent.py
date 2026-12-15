@@ -373,6 +373,7 @@ class WorkerHealth:
     snapshots_cached: tuple[str, ...]
     # Advisory: one-shot /v1/verify runs in flight. Older daemons omit it (0).
     active_verifies: int = 0
+    jailed_verify: bool = False
 
     @property
     def free_slots(self) -> int:
@@ -693,6 +694,7 @@ class RemoteWorkerClient:
                 active_sessions=_get_int(obj, "active_sessions"),
                 max_sessions=_get_int(obj, "max_sessions"),
                 snapshots_cached=_get_str_list(obj, "snapshots_cached"),
+                jailed_verify=_get_bool(obj, "jailed_verify") if "jailed_verify" in obj else False,
                 active_verifies=(
                     _get_int(obj, "active_verifies") if "active_verifies" in obj else 0
                 ),
@@ -1048,24 +1050,23 @@ def wire_prompt_token_upper_bound(body: bytes, message_count: int) -> int:
     return len(body) + _FRAMING_TOKENS + _PER_MESSAGE_TOKENS * max(0, message_count)
 
 
-_MAX_COMPLETION_TOKENS_MODEL_PREFIXES = ("gpt-5", "o1", "o3", "o4")
+_LEGACY_TOKEN_MODEL = re.compile(
+    r"(?:gpt-3\.5|gpt-35-turbo|gpt-4|gpt-4o|gpt-4\.1|chatgpt-4o|davinci|curie|babbage|ada)(?:-|$)"
+)
 
 
 def _auto_max_tokens_field(url: str, model: str) -> str:
-    """Pick the output-cap field name for an endpoint and model.
+    """Default OpenAI and Azure OpenAI to max_completion_tokens except legacy families.
 
-    OpenAI's first-party API rejects ``max_tokens`` for reasoning-era models
-    (``gpt-5*``, ``o1``, ``o3``, ``o4``) and requires ``max_completion_tokens``.
-    Every other OpenAI-compatible endpoint keeps the classic ``max_tokens``.
+    Other compatible endpoints retain max_tokens regardless of model name.
     """
-    host = (urllib.parse.urlsplit(url).hostname or "").lower()
-    if host != "api.openai.com":
+    host = (urllib.parse.urlsplit(url).hostname or "").rstrip(".")
+    if host != "api.openai.com" and not host.endswith(
+        (".openai.azure.com", ".cognitiveservices.azure.com", ".services.ai.azure.com")
+    ):
         return "max_tokens"
-    name = model.strip().lower()
-    name = name.removeprefix("openai/")
-    if name.startswith(_MAX_COMPLETION_TOKENS_MODEL_PREFIXES):
-        return "max_completion_tokens"
-    return "max_tokens"
+    name = model.strip().lower().removeprefix("openai/")
+    return "max_tokens" if _LEGACY_TOKEN_MODEL.match(name) else "max_completion_tokens"
 
 
 class OpenAICompatibleLLMClient:
