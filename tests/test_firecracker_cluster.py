@@ -9,6 +9,7 @@ import hashlib
 import http.client
 import json
 import os
+import selectors
 import socket
 import stat
 import subprocess
@@ -1739,9 +1740,6 @@ def test_gateway_file_and_environment(root: Path) -> None:
 
 
 def test_gateway_cli_signal_and_no_secret_errors(root: Path) -> None:
-    with socket.socket() as temp:
-        temp.bind(("127.0.0.1", 0))
-        port = temp.getsockname()[1]
     env = {
         "PATH": os.defpath,
         "PYTHONDONTWRITEBYTECODE": "1",
@@ -1750,27 +1748,24 @@ def test_gateway_cli_signal_and_no_secret_errors(root: Path) -> None:
         ),
         "SWARMLAB_UPSTREAM_URL": "http://127.0.0.1:1",
         "SWARMLAB_POOL_API_KEY": "sensitive-fixture",
-        "SWARMLAB_GATEWAY_PORT": str(port),
+        "SWARMLAB_GATEWAY_PORT": "0",
     }
     command = [
         sys.executable,
         "-B",
         "-m",
         "swarmlab.cluster.gateway_cli",
+        "--announce-ready",
         "--env-file",
         str(root / "env"),
     ]
     with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         try:
-            deadline = time.monotonic() + 15
-            while True:
-                try:
-                    with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-                        break
-                except OSError:
-                    if time.monotonic() > deadline or proc.poll() is not None:
-                        pytest.fail("gateway did not start")
-                    time.sleep(0.05)
+            assert proc.stdout is not None
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                assert selector.select(timeout=30), "gateway did not announce readiness"
+                assert proc.stdout.readline() == b"READY\n"
             proc.terminate()
             assert proc.communicate(timeout=30) == (b"", b"")
             assert proc.returncode == 0
