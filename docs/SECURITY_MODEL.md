@@ -79,6 +79,12 @@ Anyone can replay the same `base_sha`, patch, and verifier and compare hashes. A
 
 With a dedicated Witness host configured (`witness_host`), a `NodePool` reserves that host for one replay at a time, atomically within its own process. Worker `/v1/health` also reports `active_sessions` and `active_verifies` (one-shot `/v1/verify` runs in flight), and the pool treats a dedicated host whose last health probe shows either count above zero as busy. This gives other schedulers advisory visibility only. Two schedulers can still place overlapping replays on the same host inside one health polling window, because each one acts on its last probe. Run one scheduler per dedicated Witness host when strict serialization matters. Waiting for a busy host is bounded: the RLVR server's `witness_wait_deadline_s` (default 120 s) ends the score as `error` with no reward and no reservation held.
 
+For `--evidence-floor verified_oracle`, the fleet requires a healthy independent
+Witness with `jailed_verify=true` before research starts. A missing flag counts
+as false. Research workers need not enable it. The fleet checks the selected
+Witness again before replay. Health is a scheduling signal, not proof of
+isolation or a substitute for receipt validation.
+
 ## Layer 3: Sandbox Trust Tiers
 
 Every receipt records `sandbox_kind` and `security_acceptance`. The backends in the table below are Layer 1 components. The invariants listed after the table are Layer 0 schema validation in `VerificationReceipt`, so an inconsistent label combination cannot be constructed or serialized.
@@ -90,6 +96,14 @@ Every receipt records `sandbox_kind` and `security_acceptance`. The backends in 
 | `openswarm_firecracker` | Worker `/v1/verify` with `--jailed-verify`: fresh cold-booted jailed microVM, no snapshot, no gateway bridge, guest uid 1000 | `True` only when the VM ran under the jailer and teardown was verified clean | Witness replay that can advance the trusted frontier |
 | `docker` | `--network=none`, `--read-only`, `--cap-drop=ALL`, bounded tmpfs, CPU, memory, and PIDs | Must be `False` | Development and CI defense in depth. Not hostile-code containment |
 | `local_process` | Hermetic temp checkout, clean environment, timeout | Must be `False` | Trusted local development only. Fails closed |
+
+Before setup, the jailed worker reads Firecracker's `GET /vm/config` and
+requires one read-only root drive and no network interfaces. The worker also
+disables the optional vsock gateway bridge. The golden guest init hands the
+checkout to UID 1000 and launches the command service for that user. The pool
+checks `id -u` at readiness, not for each command. This guest UID is independent
+of the host jailer UID. Changes to the boot or guest-init contract must update
+the daemon checks and `RunReceipt` validation together.
 
 Layer 0 enforced invariants:
 

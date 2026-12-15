@@ -164,6 +164,16 @@ class CreateSpy:
 def jailed_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[Callable[..., tuple[ClusterWorkerDaemon, CreateSpy, Path, str]]]:
+    from unittest.mock import MagicMock
+
+    # The fake Firecracker server only implements PUT. Supply the cold-boot GET reply.
+    api_client = MagicMock()
+    response = api_client.return_value.getresponse.return_value.__enter__.return_value
+    response.status = 200
+    response.read.return_value = (
+        b'{"drives":[{"is_root_device":true,"is_read_only":true}],"network-interfaces":[]}'
+    )
+    monkeypatch.setattr("swarmlab.cluster.worker_daemon._UnixHTTP", api_client)
     daemons: list[ClusterWorkerDaemon] = []
     tmps: list[tempfile.TemporaryDirectory[str]] = []
 
@@ -1055,3 +1065,130 @@ def test_notes_only_arm_withholds_frontier_summary(
     monkeypatch.setattr(runner2, "frontier_hint", fake_hint)
     assert runner2._episode_frontier_hint(problem) is hint
     assert withheld is not None and json.dumps(withheld.summary) == '""'
+
+
+@pytest.mark.parametrize("lane", [False, True])
+@pytest.mark.parametrize(
+    ("floor", "jailed", "allowed"),
+    [("verified_oracle", False, False), ("verified_oracle", True, True), ("limited", False, True)],
+)
+def test_fleet_witness_capability(
+    tmp_path: Path,
+    worker_token: None,
+    monkeypatch: pytest.MonkeyPatch,
+    lane: bool,
+    floor: str,
+    jailed: bool,
+    allowed: bool,
+) -> None:
+    from swarmlab.cluster import fleet_runner
+    from swarmlab.harness.live_agent import LiveRunOutcome, RemoteWorkerClient, WorkerHealth
+
+    args = _fleet_args(
+        tmp_path, "--worker", "http://10.0.0.2:1", "--evidence-floor", floor, "--concurrency", "1"
+    )
+    if lane:
+        args.extend(["--witness-host", "witness"])
+    runner = FleetRunner(config_from_args(build_parser().parse_args(args)))
+    work, witness = runner.pool.nodes
+    for node, name, enabled in [(work, "research", False), (witness, "witness", jailed)]:
+        health = WorkerHealth(True, name, name, 4, 512, 512, 0, 4, (), jailed_verify=enabled)
+        monkeypatch.setattr(node.client, "health", lambda h=health: h)
+    dispatched: list[RemoteWorkerClient] = []
+
+    class Agent:
+        def __init__(self, **kwargs: Any) -> None:
+            self.witness = kwargs["witness"]
+
+        def run(self, hint: object) -> LiveRunOutcome:
+            dispatched.append(self.witness())
+            return LiveRunOutcome("no_patch", 1, 0.0, 0, 0)
+
+    monkeypatch.setattr(fleet_runner, "LiveMicroVMAgent", Agent)
+    summary = runner.run()
+    if allowed:
+        assert dispatched == [witness.client] and summary.episodes_finished == 1
+    else:
+        assert not dispatched and summary.episodes_started == summary.episodes_finished == 0
+        assert "verified_oracle" in summary.stop_reason and "--jailed-verify" in summary.stop_reason
+    assert not any(n.inflight for n in runner.pool.nodes)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (b'{"exit_code":124,"stdout":"","stderr":"timeout","elapsed_ms":5000}\n', 124),
+        (b'{"exit_code":-9,"stdout":"","stderr":"","elapsed_ms":4999}\n', 124),
+        (b'{"exit_code":-9,"stdout":"","stderr":"","elapsed_ms":10}\n', -9),
+    ],
+)
+def test_raw_vsock_agent_reply(
+    jailed_env: Any, monkeypatch: pytest.MonkeyPatch, raw: bytes, expected: int
+) -> None:
+    original = FirecrackerInteractiveSession._rpc
+
+    def rpc(vm: FirecrackerInteractiveSession, request: dict[str, object], timeout: float) -> bytes:
+        if "python3 check.py" in str(request.get("cmd")):
+            return raw
+        return original(vm, request, timeout)
+
+    monkeypatch.setattr(FirecrackerInteractiveSession, "_rpc", rpc)
+    d, _, bare, sha = jailed_env()
+    code, body = _verify(d, bare, sha, timeout_s=5)
+    assert code == 200, body
+    receipt = RunReceipt.model_validate(body["runner_receipt"])
+    assert receipt.exit_code == expected
+    assert receipt.timed_out is (expected == 124)
+    assert receipt.firecracker_rc == (124 if expected == 124 else 0)
+    _assert_daemon_idle(d)
+
+
+@pytest.mark.parametrize("case", ["broken", "dirty", "verifier"])
+def test_legacy_setup_is_not_a_verdict(
+    jailed_env: Any, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    from swarmlab.sandbox.firecracker import FirecrackerBackend
+    from swarmlab.sandbox.protocol import ExecutionRequest
+
+    d, _, bare, sha = jailed_env(jailed_verify=False)
+    d.backend.runner_bin = d.pool.ramdisk / "runner"
+    ran: list[bool] = []
+
+    def run(backend: FirecrackerBackend, req: ExecutionRequest) -> tuple[RunReceipt, str]:
+        # Execute only this test's fixed shell program against the disposable clone.
+        if case == "dirty":
+            other = req.workdir / "other.txt"
+            other.write_text("clean\n")
+            subprocess.run(["git", "add", other.name], cwd=req.workdir, check=True)
+            other.write_text("modified\n")
+        proc = subprocess.run(
+            req.command, cwd=req.workdir, capture_output=True, text=True, timeout=5
+        )
+        ran.append((req.workdir / "ran").exists())
+        return RunReceipt(
+            run_id="test",
+            node="mock",
+            exit_code=proc.returncode,
+            stdout=proc.stdout,
+            stderr=proc.stderr,
+            vm_wall_ms=1,
+            total_ms=2,
+            timed_out=False,
+            network_mode="none",
+            rootfs_read_only=True,
+            guest_uid=1000,
+            network_interfaces=0,
+            firecracker_rc=0,
+        ), "a" * 64
+
+    monkeypatch.setattr(FirecrackerBackend, "run_verified_receipt", run)
+    patch = PATCH.replace("-before", "-stale") if case == "broken" else PATCH
+    code, body = _verify(d, bare, sha, patch=patch, verify_cmd="touch ran; cat a.txt; exit 125")
+    if case == "verifier":
+        assert code == 200 and ran == [True], body
+        receipt = RunReceipt.model_validate(body["runner_receipt"])
+        assert receipt.exit_code == 125 and receipt.stdout == "after\n"
+    else:
+        assert code == 500 and body == {"error": "legacy verify setup failed"}, body
+        assert ran == [False]
+    _assert_daemon_idle(d)
