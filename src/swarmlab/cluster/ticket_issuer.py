@@ -37,6 +37,7 @@ Obj = dict[str, Any]
 ISS = "steward-grants"
 PROFILE = "fp-verify-v1"
 STOP = ("retired", "quarantined_fork")
+SCHEMA_VERSION = 1
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS issuer_keys(kid TEXT PRIMARY KEY,purpose,pub UNIQUE);
 CREATE TABLE IF NOT EXISTS pins(aud TEXT PRIMARY KEY,inc UNIQUE,channel UNIQUE,ekid,epub,rkid,rpub,skew,status,lsn);
@@ -129,21 +130,27 @@ class TicketIssuer:
         require(len({ticket.public, *(k.public for k in self.acks.values())}) == len(self.acks) + 1)
         for key in (ticket, *self.acks.values()):
             require(len(key.public) == 32 and re.fullmatch(ID, key.kid))
-        with closing(sqlite3.connect(path)) as db:
-            # SQLite leaves existing CHECK constraints untouched on CREATE IF NOT EXISTS.
-            existing = db.execute(
-                "SELECT sql FROM sqlite_master WHERE type='table' AND name='tickets' COLLATE NOCASE"
-            ).fetchone()
-            if existing:
-                expected = (
-                    "CREATE TABLE tickets"
-                    + SCHEMA.split("CREATE TABLE IF NOT EXISTS tickets", 1)[1].split(";", 1)[0]
-                )
-                if existing[0] != expected:
-                    raise RuntimeError("incompatible tickets schema: cancelled checks required")
-            require(db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal")
-            db.executescript(SCHEMA)
         with self.tx() as db:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version == 0:
+                if db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+                    raise RuntimeError(
+                        "unversioned issuer database is not empty; migration required"
+                    )
+                # executescript would implicitly commit the initialization transaction.
+                statement = ""
+                for line in SCHEMA.splitlines(keepends=True):
+                    statement += line
+                    if sqlite3.complete_statement(statement):
+                        db.execute(statement)
+                        statement = ""
+                if statement.strip():
+                    raise RuntimeError("incomplete issuer schema statement")
+                db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            elif version != SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"unsupported issuer user_version {version}; expected {SCHEMA_VERSION}"
+                )
             for purpose, key in [("ticket", ticket), ("ack", ack)]:
                 prior = db.execute(
                     "SELECT purpose,pub FROM issuer_keys WHERE kid=?", (key.kid,)
@@ -172,6 +179,10 @@ class TicketIssuer:
                     kid = strict(raw)["kid"]
                     if kid not in self.acks:
                         raise StrandedAck(f"pending {table} ACK needs retired kid {kid!r}")
+
+        # Journal mode persists and cannot be changed inside the transaction.
+        with closing(sqlite3.connect(path, timeout=30)) as db:
+            require(db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal")
 
     @contextmanager
     def tx(self, write: bool = True) -> Generator[sqlite3.Connection]:
@@ -459,6 +470,19 @@ class TicketIssuer:
             )
         return reply | dict(continuity="ok", hw=head, fork_quarantined=False)
 
+    @staticmethod
+    def _verify_stored_ack(db: sqlite3.Connection, row: sqlite3.Row) -> str:
+        wire = row["d"]
+        require(isinstance(wire, str))
+        payload, signature = decode(wire, "ssa1")
+        require(canonical_bytes(payload) == row["payload"])
+        # Ready ACKs outlive their private signers, but not their registered public keys.
+        key = db.execute(
+            "SELECT pub FROM issuer_keys WHERE purpose='ack' AND kid=?", (payload["kid"],)
+        ).fetchone()
+        require(key and verify(key[0], signed_bytes("ssa1", payload), signature))
+        return wire
+
     def _finish(self, tid: str, cid: str | None) -> str:
         # W5b is the only write permitted on decision retrieval, even after retirement.
         table, where, key = (
@@ -469,8 +493,7 @@ class TicketIssuer:
             row = db.execute(query, (key,)).fetchone()
             require(row)
             if row["sign_state"] == "ready":
-                require(row["d"])
-                return row["d"]
+                return self._verify_stored_ack(db, row)
             require(row["sign_state"] == "pending_sign")
             raw = row["payload"]
         # The frozen payload names its signer; never rewrite it to the active kid.
@@ -485,13 +508,9 @@ class TicketIssuer:
             )
             saved = db.execute(query, (key,)).fetchone()
             require(saved and saved["sign_state"] == "ready" and saved["payload"] == raw)
-            require(saved["d"])
-            if saved["d"] != wire:
-                # A concurrent signer may have used different randomness for the same ACK.
-                payload, signature = decode(saved["d"], "ssa1")
-                require(canonical_bytes(payload) == raw)
-                require(verify(signer.public, signed_bytes("ssa1", payload), signature))
-            return saved["d"]
+            if saved["d"] == wire:
+                return wire  # ManagedKey.wire already verified our signature.
+            return self._verify_stored_ack(db, saved)
 
     @staticmethod
     def _status(db: sqlite3.Connection, t: sqlite3.Row) -> str:
