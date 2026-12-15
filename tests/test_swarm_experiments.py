@@ -173,6 +173,25 @@ def test_workspace_headroom(
             )
 
 
+@pytest.mark.parametrize("baseline", [2**52 - 0.5, -(2**52 - 0.5), 2**51 - 0.25, 0.1])
+def test_fractional_headroom_rejected(baseline: float) -> None:
+    with pytest.raises(ValueError, match="baseline_metric magnitude"):
+        ex.CollaborativeLiftConfig(rounds=1, baseline_metric=baseline)
+
+
+@pytest.mark.parametrize("baseline", [2**52 - 28 - 0.5, 2**51 - 28 - 0.25, 2**52 - 0.25])
+def test_exact_frontier_steps(
+    tmp_path: Path, lift: ex.CollaborativeLiftReport, baseline: float
+) -> None:
+    # The last input already rounds to the integer 2**52 before validation.
+    cfg = ex.CollaborativeLiftConfig(rounds=4, baseline_metric=baseline)
+    verdict = ex.run_collaborative_lift_offline(cfg, tmp_path).verdict
+    cohorts = tuple(
+        c.model_copy(update={"frontier_best": c.frontier_best - baseline}) for c in verdict.cohorts
+    )
+    assert verdict.model_copy(update={"cohorts": cohorts}) == lift.verdict
+
+
 @pytest.mark.parametrize("baseline", [1e20, -1e20, 2.0**53])
 def test_unresolvable_baseline(lift: ex.CollaborativeLiftReport, baseline: float) -> None:
     with pytest.raises(ValueError):
