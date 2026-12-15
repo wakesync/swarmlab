@@ -110,9 +110,11 @@ class _Exec(BaseModel):
     timeout_s: int = Field(default=120, ge=1, le=1800)
 
 
-def _guest_timed_out(result: CommandResult, timeout_s: int) -> bool:
+def _guest_timed_out(result: CommandResult, timeout_s: int, host_wall_ms: float) -> bool:
     # vsock replies have no timeout bit. Fast exits with these codes are ordinary failures.
-    return result.exit_code in (124, 137) and result.elapsed_ms >= timeout_s * 1000
+    elapsed = max(result.elapsed_ms, host_wall_ms)
+    threshold_ms = max(0.0, timeout_s * 1000.0 - min(250.0, timeout_s * 100.0))
+    return (result.exit_code in (124, 137) or result.exit_code < 0) and elapsed >= threshold_ms
 
 
 class _HTTPError(Exception):
@@ -1179,10 +1181,12 @@ class ClusterWorkerDaemon:
                         cwd="/work/repo",
                         timeout_s=verify_timeout_s,
                     )
-                    timed_out = _guest_timed_out(result, verify_timeout_s)
                 except GuestTimeoutError:
+                    vm_wall_ms = (time.monotonic() - exec_start) * 1000
                     timed_out = True
-                vm_wall_ms = (time.monotonic() - exec_start) * 1000
+                else:
+                    vm_wall_ms = (time.monotonic() - exec_start) * 1000
+                    timed_out = _guest_timed_out(result, verify_timeout_s, vm_wall_ms)
             finally:
                 if vm is not None:
                     vm.close()
@@ -1255,12 +1259,13 @@ class ClusterWorkerDaemon:
             res = vm.exec(f"bash -c {shlex.quote(setup)}", cwd="/work/repo", timeout_s=timeout_s)
         except GuestTimeoutError as exc:
             raise _HTTPError(504, "jailed verify setup timed out") from exc
-        if _guest_timed_out(res, timeout_s):
+        setup_s = time.monotonic() - setup_start
+        if _guest_timed_out(res, timeout_s, setup_s * 1000):
             raise _HTTPError(504, "jailed verify setup timed out")
         if res.exit_code != 0:
             raise _HTTPError(500, "jailed verify setup failed")
         # Round setup up so setup plus verifier never exceeds the requested budget.
-        remaining = timeout_s - math.ceil(time.monotonic() - setup_start)
+        remaining = timeout_s - math.ceil(setup_s)
         if remaining < 1:
             raise _HTTPError(504, "jailed verify setup exhausted the timeout budget")
         return remaining

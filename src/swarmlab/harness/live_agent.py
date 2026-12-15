@@ -1051,7 +1051,7 @@ def wire_prompt_token_upper_bound(body: bytes, message_count: int) -> int:
 
 
 _LEGACY_TOKEN_MODEL = re.compile(
-    r"(?:gpt-3\.5|gpt-4|gpt-4o|gpt-4\.1|chatgpt-4o|davinci|curie|babbage|ada)(?:-|$)"
+    r"(?:gpt-3\.5|gpt-35-turbo|gpt-4|gpt-4o|gpt-4\.1|chatgpt-4o|davinci|curie|babbage|ada)(?:-|$)"
 )
 
 
@@ -1060,8 +1060,10 @@ def _auto_max_tokens_field(url: str, model: str) -> str:
 
     Other compatible endpoints retain max_tokens regardless of model name.
     """
-    host = (urllib.parse.urlsplit(url).hostname or "").lower()
-    if host != "api.openai.com" and not host.endswith(".openai.azure.com"):
+    host = (urllib.parse.urlsplit(url).hostname or "").rstrip(".")
+    if host != "api.openai.com" and not host.endswith(
+        (".openai.azure.com", ".cognitiveservices.azure.com", ".services.ai.azure.com")
+    ):
         return "max_tokens"
     name = model.strip().lower().removeprefix("openai/")
     return "max_tokens" if _LEGACY_TOKEN_MODEL.match(name) else "max_completion_tokens"

@@ -66,6 +66,7 @@ class CreateSpy:
         setup_fail_vm: int | None = None,
         setup_timeout: bool = False,
         setup_sleep_s: float = 0.0,
+        verify_reply: CommandResult | None = None,
         create_error: BaseException | None = None,
         exec_error: BaseException | None = None,
         verify_exit: Callable[[str], int] | None = None,
@@ -82,6 +83,7 @@ class CreateSpy:
         self.setup_fail_vm = setup_fail_vm
         self.setup_timeout = setup_timeout
         self.setup_sleep_s = setup_sleep_s
+        self.verify_reply = verify_reply
         self.create_error = create_error
         self.exec_error = exec_error
         self.verify_exit = verify_exit
@@ -139,6 +141,8 @@ class CreateSpy:
                         exit_code=128, stdout="", stderr="index.lock", elapsed_ms=1.0
                     )
                 return real_exec(cmd, cwd, timeout_s)
+            if self.verify_reply is not None:
+                return self.verify_reply
             if self.exec_error is not None:
                 raise self.exec_error
             if self.timeout:
@@ -271,7 +275,17 @@ def test_jailed_verify_unclean_teardown_is_not_accepted(jailed_env: Any) -> None
 
 @pytest.mark.parametrize(
     ("rc", "ms", "timeout"),
-    [(124, 5000, True), (137, 5001, True), (1, 1, False), (124, 1, False), (137, 4999, False)],
+    [
+        (124, 5000, True),
+        (137, 5001, True),
+        (1, 1, False),
+        (124, 1, False),
+        (124, 4999, True),
+        (137, 4999, True),
+        (-9, 5000, True),
+        (137, 2000, False),
+        (-9, 100, False),
+    ],
 )
 def test_guest_timeout(jailed_env: Any, rc: int, ms: int, timeout: bool) -> None:
     reply = CommandResult(exit_code=rc, elapsed_ms=float(ms), stdout="", stderr="")
@@ -282,6 +296,47 @@ def test_guest_timeout(jailed_env: Any, rc: int, ms: int, timeout: bool) -> None
     assert receipt.timed_out is timeout
     assert receipt.exit_code == (124 if timeout else rc)
     assert receipt.firecracker_rc == (124 if timeout else 0)
+
+
+def test_guest_timeout_host_clock(jailed_env: Any) -> None:
+    def delayed_exit(cmd: str) -> int:
+        time.sleep(0.95)
+        return 124
+
+    d, _, bare, sha = jailed_env(verify_exit=delayed_exit)
+    code, body = _verify(d, bare, sha, timeout_s=1)
+    assert code == 200, body
+    receipt = RunReceipt.model_validate(body["runner_receipt"])
+    assert receipt.timed_out is True and receipt.vm_wall_ms >= 900
+    _assert_daemon_idle(d)
+
+
+def test_fast_setup_exit_124(jailed_env: Any) -> None:
+    reply = CommandResult(exit_code=124, elapsed_ms=10.0, stdout="", stderr="")
+    d, spy, bare, sha = jailed_env(guest_reply=reply)
+    code, body = _verify(d, bare, sha, patch=PATCH, timeout_s=5)
+    assert code == 500 and body == {"error": "jailed verify setup failed"}
+    assert len(spy.exec_cmds) == 1
+    _assert_daemon_idle(d)
+
+
+def test_fast_setup_exhausts_one_second(jailed_env: Any) -> None:
+    d, spy, bare, sha = jailed_env()
+    code, body = _verify(d, bare, sha, patch=PATCH, timeout_s=1)
+    assert code == 504 and "budget" in str(body["error"])
+    assert len(spy.exec_cmds) == 1
+    _assert_daemon_idle(d)
+
+
+def test_guest_timeout_after_setup(jailed_env: Any) -> None:
+    reply = CommandResult(exit_code=124, elapsed_ms=3999.0, stdout="", stderr="timeout")
+    d, spy, bare, sha = jailed_env(verify_reply=reply)
+    code, body = _verify(d, bare, sha, patch=PATCH, timeout_s=5)
+    assert code == 200, body
+    assert [cmd[2] for cmd in spy.exec_cmds] == [5, 4]
+    receipt = RunReceipt.model_validate(body["runner_receipt"])
+    assert receipt.timed_out is True and receipt.exit_code == receipt.firecracker_rc == 124
+    _assert_daemon_idle(d)
 
 
 def test_guest_setup_timeout(jailed_env: Any) -> None:
@@ -528,6 +583,13 @@ def test_real_jailed_verify_applies_patch_as_guest_uid() -> None:
             assert "smoke-ok" in receipt.stdout
             assert receipt.security_acceptance is True
             _assert_daemon_idle(d)
+            receipt = client.verify(
+                RepoSource(repo_path=str(bare)), sha, "", "sleep 10", timeout_s=2
+            )
+            assert receipt.timed_out is True
+            assert receipt.exit_code == receipt.runner.firecracker_rc == 124
+            assert receipt.security_acceptance is True
+            _assert_daemon_idle(d)
         finally:
             d.close()
     finally:
@@ -614,6 +676,11 @@ def _client(url: str, model: str, **kwargs: Any) -> OpenAICompatibleLLMClient:
                 "ada",
             )
         ],
+        ("https://api.openai.com./v1", "o3", "max_completion_tokens"),
+        ("https://team.cognitiveservices.azure.com/v1", "o3", "max_completion_tokens"),
+        ("https://team.services.ai.azure.com/v1", "o3", "max_completion_tokens"),
+        ("https://team.openai.azure.us/v1", "o3", "max_tokens"),
+        ("https://team.openai.azure.com/v1", "gpt-35-turbo", "max_tokens"),
         ("https://team.openai.azure.com.example/v1", "gpt-6", "max_tokens"),
         ("https://api.openai.com/v1", "gpt-5.4", "max_completion_tokens"),
         ("https://API.OpenAI.com/v1/chat/completions", "GPT-5.4-mini", "max_completion_tokens"),
@@ -694,7 +761,10 @@ def worker_token(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_board_run_id(
-    tmp_path: Path, worker_token: None, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    worker_token: None,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     args = _fleet_args(tmp_path, "--board-db", str(tmp_path / "board.db"), "--run-id", "bad.id")
     with pytest.raises(ValueError, match="--run-id"):
@@ -702,6 +772,11 @@ def test_board_run_id(
     args[-1] = "run1"
     config_from_args(build_parser().parse_args(args))
     assert "ephemeral key" in capsys.readouterr().err
+    config_from_args(build_parser().parse_args(args[:-2]))
+    assert "ephemeral key" not in capsys.readouterr().err
+    monkeypatch.setenv("SWARMLAB_BOARD_SEED", "ab" * 32)
+    config_from_args(build_parser().parse_args(args))
+    assert "ephemeral key" not in capsys.readouterr().err
 
 
 def test_fleet_cli_no_board_unchanged(tmp_path: Path, worker_token: None) -> None:
