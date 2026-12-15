@@ -3,6 +3,8 @@
 from typing import Any
 from unittest.mock import Mock
 
+import pytest
+
 from swarmlab.rlvr import (
     SamplingParams,
     SpotGPUGRPOBridge,
@@ -25,6 +27,49 @@ def test_backend_failure_is_local_to_rollout(env: Mock) -> None:
     assert failed.stop_reason == "policy_error" and failed.reward is None
     assert not failed.trainable and healthy.trainable
     assert build_grpo_group([failed, healthy]).advantages == (None, 0)
+
+
+def test_encoder_failure_is_local_to_rollout(env: Mock) -> None:
+    turn = TokenizedTurn({"content": "ok"}, (2,), (-0.1,))
+    encoder = Mock(side_effect=[RuntimeError("encoder"), (1,)])
+    bridge = SpotGPUGRPOBridge(env, lambda _: turn, encode_observation=encoder)
+    failed = bridge.rollout("x")
+    env.close.assert_called_once_with("e")
+    env.step.assert_not_called()
+    healthy = bridge.rollout("x")
+    assert failed.stop_reason == "policy_error" and failed.reward is None
+    assert not failed.trainable and healthy.trainable
+    assert build_grpo_group([failed, healthy]).advantages == (None, 0)
+
+
+def _malformed_policy(_: object) -> TokenizedTurn:
+    params: Any = {"top_k": 3}
+    return TokenizedTurn({"content": "bad"}, (2,), (-0.1,), (1,), sampling_params=params)
+
+
+def test_turn_rejects_raw_sampling_params() -> None:
+    with pytest.raises(TypeError, match="sampling_params"):
+        _malformed_policy(())
+
+
+def test_malformed_sampling_params_fail_at_policy_boundary(env: Mock) -> None:
+    failed = SpotGPUGRPOBridge(env, _malformed_policy).rollout("x")
+    env.close.assert_called_once_with("e")
+    env.step.assert_not_called()
+    assert failed.stop_reason == "policy_error" and not failed.trainable
+    assert failed.sampling_params is None and failed.turn_sampling_params == ()
+    assert to_verifiers_record(failed)["reward"] is None
+
+
+@pytest.mark.parametrize("callback", ["policy", "encoder"])
+def test_callback_interrupt_propagates(env: Mock, callback: str) -> None:
+    policy = Mock(return_value=TokenizedTurn({"content": "ok"}, (2,), (-0.1,)))
+    encoder = Mock(return_value=(1,))
+    interrupting = policy if callback == "policy" else encoder
+    interrupting.side_effect = KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        SpotGPUGRPOBridge(env, policy, encode_observation=encoder).rollout("x")
+    env.close.assert_called_once_with("e")
 
 
 def test_invalid_turn_is_not_prompt_drift(env: Mock) -> None:
