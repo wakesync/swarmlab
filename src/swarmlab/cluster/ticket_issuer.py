@@ -130,6 +130,17 @@ class TicketIssuer:
         for key in (ticket, *self.acks.values()):
             require(len(key.public) == 32 and re.fullmatch(ID, key.kid))
         with closing(sqlite3.connect(path)) as db:
+            # SQLite leaves existing CHECK constraints untouched on CREATE IF NOT EXISTS.
+            existing = db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='tickets' COLLATE NOCASE"
+            ).fetchone()
+            if existing:
+                expected = (
+                    "CREATE TABLE tickets"
+                    + SCHEMA.split("CREATE TABLE IF NOT EXISTS tickets", 1)[1].split(";", 1)[0]
+                )
+                if existing[0] != expected:
+                    raise RuntimeError("incompatible tickets schema: cancelled checks required")
             require(db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal")
             db.executescript(SCHEMA)
         with self.tx() as db:
@@ -356,13 +367,17 @@ class TicketIssuer:
                 ).fetchone()
                 == ent
             )
-            db.execute(
-                "UPDATE tickets SET wire=? WHERE payload=? AND wire IS NULL AND state='open'",
-                (wire, raw),
+            now = self.clock()
+            published = db.execute(
+                "UPDATE tickets SET wire=? WHERE payload=? AND wire IS NULL AND state='open' AND exp > ?",
+                (wire, raw, now),
             )
+            if not published.rowcount:
+                self._reclaim(db, now)
             saved = db.execute("SELECT wire FROM tickets WHERE payload=?", (raw,)).fetchone()[0]
-            require(saved)
-            return saved
+        # Commit cancellation before refusing; a concurrent publisher may have won instead.
+        require(saved)
+        return saved
 
     @staticmethod
     def _pin(db: sqlite3.Connection, aud: str) -> sqlite3.Row:
@@ -452,8 +467,11 @@ class TicketIssuer:
         query = f"SELECT * FROM {table} WHERE {where}"
         with self.tx(False) as db:
             row = db.execute(query, (key,)).fetchone()
+            require(row)
             if row["sign_state"] == "ready":
+                require(row["d"])
                 return row["d"]
+            require(row["sign_state"] == "pending_sign")
             raw = row["payload"]
         # The frozen payload names its signer; never rewrite it to the active kid.
         signer = self.acks.get(strict(raw)["kid"])
@@ -466,7 +484,13 @@ class TicketIssuer:
                 (wire, key, raw),
             )
             saved = db.execute(query, (key,)).fetchone()
-            require(saved["payload"] == raw and saved["d"] == wire)
+            require(saved and saved["sign_state"] == "ready" and saved["payload"] == raw)
+            require(saved["d"])
+            if saved["d"] != wire:
+                # A concurrent signer may have used different randomness for the same ACK.
+                payload, signature = decode(saved["d"], "ssa1")
+                require(canonical_bytes(payload) == raw)
+                require(verify(signer.public, signed_bytes("ssa1", payload), signature))
             return saved["d"]
 
     @staticmethod

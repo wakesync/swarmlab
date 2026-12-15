@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from swarmlab.cluster.ticket_issuer import ISS, ChangedSpec, ManagedKey, Obj, TicketIssuer
+from swarmlab.cluster.ticket_issuer import ISS, SCHEMA, ChangedSpec, ManagedKey, Obj, TicketIssuer
 from swarmlab.cluster.ticket_verify import Policy
 from swarmlab.contracts.ticket import MAX, decode, ticket_id
 from test_jobticket_codec import ed, load, seed
@@ -134,6 +136,50 @@ class IssuerTests(Ledger):
         )
         self.assertEqual(self.issuer.issue(OWNER, "b" * 32, SPEC), fresh)
         self.assertRaises(ValueError, self.issuer.issue, OWNER, "c" * 32, SPEC)
+
+    def test_pre_cancelled_schema_refused(self):
+        legacy = SCHEMA.replace(",'cancelled'", "").replace(
+            " CHECK(state!='cancelled' OR wire IS NULL),", ""
+        )
+        self.path = self.path.with_name("legacy.db")
+        with closing(sqlite3.connect(self.path)) as db:
+            db.executescript(legacy)
+        with self.assertRaisesRegex(RuntimeError, "incompatible tickets schema"):
+            self.restart()
+
+    def test_expiry_between_sweep_and_publish(self):
+        self.issuer.quota(OWNER, (1, MAX, MAX), (1, MAX, MAX))
+        sweep = self.issuer.sweep
+
+        def advance():
+            sweep()
+            if self.rows("SELECT exp FROM tickets"):
+                self.now = T["exp"]
+
+        with patch.object(self.issuer, "sweep", side_effect=advance):
+            self.assertRaises(ValueError, self.issuer.issue, OWNER, KEY, SPEC)
+        self.assertEqual(self.rows("SELECT state,wire FROM tickets"), [("cancelled", None)])
+        self.issuer.issue(OWNER, "b" * 32, SPEC)
+
+    def test_concurrent_ack_signatures(self):
+        self.grant()
+        self.send(E)
+        sign = self.ack.signer.sign
+        scalar, prefix = ed._expand_seed(seed("ack"))
+
+        def race(message: bytes) -> bytes:
+            # Let another W5b win while this caller is outside the transaction.
+            with patch.object(self.ack.signer, "sign", side_effect=sign):
+                self.assertEqual(self.issuer.decision(AUD, ticket_id(T))["d"], D)
+            with patch.object(ed, "_expand_seed", return_value=(scalar, prefix[::-1])):
+                other = sign(message)
+            self.assertNotEqual(other, decode(D, "ssa1")[1])
+            self.assertTrue(ed.verify(self.ack.public, message, other))
+            return other
+
+        with patch.object(self.ack.signer, "sign", side_effect=race):
+            self.assertEqual(self.send(U)["d"], D)
+        self.assertEqual(self.rows("SELECT d FROM settlements"), [(D,)])
 
     def test_late_signer_after_cancel(self):
         self.issuer.quota(OWNER, (1, MAX, MAX), (1, MAX, MAX))
