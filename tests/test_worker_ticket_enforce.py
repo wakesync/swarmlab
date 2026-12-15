@@ -22,7 +22,7 @@ import pytest
 from swarmlab.cluster import supervisor
 from swarmlab.cluster.supervisor import Data, SupervisorServer, identity, teardown
 from swarmlab.cluster.worker_daemon import ClusterWorkerDaemon, main
-from swarmlab.cluster.worker_ticket import TicketEnforcer
+from swarmlab.cluster.worker_ticket import TicketEnforcer, WorkerSocket
 from swarmlab.contracts import ticket as t
 from test_jobticket_codec import ed, load, seed
 
@@ -307,6 +307,43 @@ def test_old_checkpoint(rig: Any, lsn: int):
     assert worker.retirement.exists()
 
 
+@pytest.mark.parametrize("cut", ["normal", "takeover", "tamper", "unavailable"])
+def test_pending_checkpoint(rig: Any, monkeypatch: pytest.MonkeyPatch, cut: str):
+    _, worker, sup, _ = rig
+
+    def commit():
+        s = worker.s
+        if cut == "takeover":
+            with s.tx("T", "takeover"):
+                s.sql("UPDATE writer SET epoch=epoch+1,fence_acked=0,admission_open=0")
+        else:
+            monkeypatch.setattr(worker.sup, "checkpoint", MagicMock(side_effect=TimeoutError))
+            with pytest.raises(TimeoutError), s.tx("N", "pending"):
+                pass
+        if cut == "tamper":
+            s.sql("UPDATE journal_chain SET chain=? WHERE lsn=?", ("0" * 64, s.head()[0]))
+        return list(s.head())
+
+    pending = worker.pool.submit(commit).result()
+    dispatch = MagicMock(wraps=sup.dispatch)
+    monkeypatch.setattr(sup, "dispatch", dispatch)
+    if cut == "unavailable":
+        monkeypatch.setattr(
+            supervisor.SupervisorClient, "checkpoint", MagicMock(return_value=False)
+        )
+    if cut in ("tamper", "unavailable"):
+        with pytest.raises(ValueError):
+            TicketEnforcer(worker.config, worker.clock)
+        assert worker.retirement.exists() == (cut == "tamper")
+        assert sup.meta()["cp_lsn"] == pending[0] - 1
+        return
+    TicketEnforcer(worker.config, worker.clock).close()
+    calls = [c.args[0] for c in dispatch.call_args_list if c.args[0]["op"] != "STATUS"]
+    assert calls[0]["op"] == ("FENCE" if cut == "takeover" else "CHECKPOINT")
+    assert calls[0]["head"] == calls[1]["anchor"] == pending
+    assert not worker.retirement.exists()
+
+
 def test_lost_create(rig: Any, monkeypatch: pytest.MonkeyPatch):
     p, worker, sup, post = rig
     original = worker.sup.call
@@ -324,6 +361,34 @@ def test_lost_create(rig: Any, monkeypatch: pytest.MonkeyPatch):
     worker.pool.submit(worker.poll).result()
     assert Issuer.state["sur1"]["exit"] != "launch_failed"
     assert not worker.dirty
+
+
+def test_stored_checkpoint_outage(rig: Any, monkeypatch: pytest.MonkeyPatch):
+    p, worker, sup, _ = rig
+    checkpoint = supervisor.SupervisorClient.checkpoint
+
+    def outage(client: supervisor.SupervisorClient, epoch: int, head: supervisor.Position):
+        if "sce1" in Issuer.state:
+            raise TimeoutError
+        return checkpoint(client, epoch, head)
+
+    def exercise():
+        with pytest.raises(TimeoutError):
+            worker.execute(json.dumps(body(p)).encode())
+        pending = worker.s.head()
+        assert pending[0] == sup.meta()["cp_lsn"] + 1
+        with pytest.raises(OSError, match="checkpoint pending"), worker.s.tx("N", "cleanup"):
+            pytest.fail("cleanup admitted")
+        assert worker.s.head() == pending
+
+    with monkeypatch.context() as patch:
+        patch.setattr(supervisor.SupervisorClient, "checkpoint", outage)
+        worker.pool.submit(exercise).result()
+    worker.pool.submit(worker.poll).result()
+    assert worker.pool.submit(worker.s.head).result() == worker.sup.cp
+    assert not worker.retirement.exists() and not worker.dirty
+    assert Issuer.state["sur1"]["exit"] == "launch_failed"
+    assert not sup.sql("SELECT * FROM creates").fetchall()
 
 
 def test_hold_checkpoint_error(rig: Any, monkeypatch: pytest.MonkeyPatch):
@@ -353,6 +418,37 @@ def test_conflict(rig: Any, monkeypatch: pytest.MonkeyPatch):
     with pytest.raises(ValueError):
         worker.pool.submit(worker.poll).result()
     assert worker.retirement.exists()
+
+
+def test_restart_with_surviving_child(tmp_path: Path):
+    def start():
+        return SupervisorServer(
+            tmp_path / "sock",
+            tmp_path / "db",
+            "inc",
+            b"a" * 32,
+            ("/bin/true",),
+            allow_unverified_host_for_tests=True,
+        )
+
+    with subprocess.Popen(["/bin/sleep", "10"]) as child:
+        try:
+            # Model a survivor independently of the old supervisor's watchdog.
+            with start() as old, old.db:
+                old.sql("INSERT INTO creates(exec,state) VALUES('x','running')")
+                old.sql(
+                    "INSERT INTO children VALUES('x',?,?,?)",
+                    (child.pid, identity(child.pid), old.host_boot),
+                )
+            assert child.poll() is None
+            with start() as new:
+                assert child.wait(timeout=1) == -supervisor.signal.SIGKILL
+                assert tuple(new.sql("SELECT state,fate FROM creates").fetchone()) == (
+                    "gone",
+                    "ambiguous_maybe_ran",
+                )
+        finally:
+            child.kill()
 
 
 def test_child_identity():
@@ -474,10 +570,21 @@ def test_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
         assert reason in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("error", [AttributeError, ValueError])
+def test_handshake_deadline(monkeypatch: pytest.MonkeyPatch, error: type[Exception]):
+    monkeypatch.setattr(ssl.SSLSocket, "do_handshake", MagicMock(side_effect=error))
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.sslsocket_class = WorkerSocket
+    with (
+        ctx.wrap_socket(socket.socket(), server_side=True, do_handshake_on_connect=False) as sock,
+        pytest.raises(OSError, match="handshake interrupted"),
+    ):
+        sock.do_handshake()
+
+
 def test_tls(rig: Any, tmp_path: Path):
     p, worker, _, _ = rig
-    if not shutil.which("openssl"):
-        pytest.skip("offline certificate generation requires openssl")
+    assert shutil.which("openssl"), "mTLS coverage requires the openssl CLI"
     cert, key = tmp_path / "cert", tmp_path / "key"
     subprocess.run(
         [
@@ -500,6 +607,7 @@ def test_tls(rig: Any, tmp_path: Path):
         capture_output=True,
     )
     ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH, cafile=cert)
+    ctx.sslsocket_class = WorkerSocket
     ctx.load_cert_chain(cert, key)
     ctx.verify_mode = ssl.CERT_REQUIRED
     worker.tls = ctx
