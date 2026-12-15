@@ -30,9 +30,18 @@ from swarmlab.contracts.ticket import (
 
 from . import ed25519
 from .evidence_outbox import MAX_BATCH, Outbox
-from .redemption import Store, cas, packed, sha
+from .redemption import DOMAIN, Store, cas, packed, sha
 from .supervisor import Data, Position, SupervisorClient, bt
 from .ticket_verify import Pin, Policy, admit
+
+
+class WorkerSocket(ssl.SSLSocket):
+    def do_handshake(self, block: bool = False) -> None:
+        try:
+            super().do_handshake(block)
+        except (AttributeError, ValueError) as exc:
+            # The handler deadline can close the socket and clear _sslobj.
+            raise OSError("TLS handshake interrupted") from exc
 
 
 class Journal(Store):
@@ -99,6 +108,7 @@ class TicketEnforcer:
         client = None
         if "client_ca" in c:
             self.tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH, cafile=c["client_ca"])
+            self.tls.sslsocket_class = WorkerSocket
             self.tls.minimum_version = ssl.TLSVersion.TLSv1_3
             self.tls.verify_mode = ssl.CERT_REQUIRED
             self.tls.load_cert_chain(c["cert"], c["key"])
@@ -164,7 +174,32 @@ class TicketEnforcer:
         sup.prefix = self.prefix
         sup.current = s.head
         self.prefix(sup.cp)
-        if sup.cp != s.head() or not sup.floor == s.epoch < MAX:
+        head = s.head()
+        if head != sup.cp:
+            # Store.tx commits locally before its RPC. Only one write can be pending.
+            n, chain = head
+            if n != sup.cp[0] + 1:
+                self.retire()
+            tx, event = s.sql(
+                "SELECT tx_digest,event FROM journal_chain JOIN transitions USING(lsn) WHERE lsn=?",
+                (n,),
+            ).fetchone() or (None, None)
+            if not isinstance(tx, str) or len(tx) != 64:
+                raise ValueError("invalid pending transaction digest")
+            expected = sha(
+                DOMAIN + bytes.fromhex(sup.cp[1]) + n.to_bytes(8, "big") + bytes.fromhex(tx)
+            )
+            if chain != expected:
+                self.retire()
+            if event == "takeover":
+                require(s.epoch == sup.floor + 1 and s.epoch < MAX)
+                require(s.sql("SELECT fence_acked FROM writer").fetchone()[0] == 0)
+                require(sup.fence(s.epoch, head) == (s.epoch, sup.boot))
+                sup.floor = s.epoch
+            else:
+                require(s.epoch == sup.floor and sup.checkpoint(s.epoch, head))
+            require(sup.cp == head)
+        if not sup.floor == s.epoch < MAX:
             self.retire()
         self.boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         with s.tx("T", "takeover"):
@@ -228,13 +263,6 @@ class TicketEnforcer:
         require(not self.retirement.exists())
         if self.dirty or self.sup.rpc(op="STATUS")["sup_boot"] != self.sup.boot:
             self.dirty = True
-            # Only the live writer can attest a just-committed, unacknowledged tx.
-            if self.s.head()[0] == self.sup.cp[0] + 1:
-                peer = SupervisorClient(self.sup.path, self.sup.key)
-                if peer.floor == self.s.epoch and peer.cp == self.sup.cp:
-                    peer.prefix = self.prefix
-                    peer.current = self.s.head
-                    require(peer.checkpoint(self.s.epoch, self.s.head()))
             old = self.s
             try:
                 self.start()

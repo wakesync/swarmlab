@@ -204,24 +204,30 @@ class SupervisorServer(socketserver.UnixStreamServer):
             return
         with self.db:
             self.sql("UPDATE creates SET state='spawn_armed' WHERE exec=?", (x,))
-        parent = os.getpid()
-        prctl = ctypes.CDLL(None).prctl
-
-        def bind_parent():
-            if prctl(1, signal.SIGKILL, 0, 0, 0) or os.getppid() != parent:
-                os._exit(127)
+        # Linux binds PDEATHSIG to the spawning thread: keep dispatch on the
+        # long-lived serve_forever thread. Require util-linux setpriv; never
+        # launch unbound. Check for reparenting after arming, before exec.
+        launcher = (
+            "/usr/bin/setpriv",
+            "--pdeathsig",
+            "KILL",
+            "--",
+            "/bin/sh",
+            "-c",
+            'test "$PPID" = "$0" || exit 127; exec "$@"',
+            str(os.getpid()),
+        )
 
         start = bt()
         try:
             require(start < kill)
             p = subprocess.Popen(
-                self.argv,
+                launcher + self.argv,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 env={},
                 start_new_session=True,
-                preexec_fn=bind_parent,
             )
         except (OSError, ValueError):
             with self.db:
@@ -332,7 +338,8 @@ class SupervisorClient:
 
     def checkpoint(self, epoch: int, head: Position) -> bool:
         self.prefix(head)
-        return self.call("CHECKPOINT", epoch, head)["cp"][0] >= head[0]
+        ack = self.call("CHECKPOINT", epoch, head)
+        return ack["cp"] == list(self.cp) and self.cp[0] >= head[0]
 
     def fence(self, epoch: int, head: Position) -> tuple[int, str]:
         ack = self.call("FENCE", epoch, head)
