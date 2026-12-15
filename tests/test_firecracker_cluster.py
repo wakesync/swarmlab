@@ -10,6 +10,7 @@ import http.client
 import json
 import os
 import selectors
+import signal
 import socket
 import stat
 import subprocess
@@ -1739,7 +1740,8 @@ def test_gateway_file_and_environment(root: Path) -> None:
         load_gateway(path, {"SWARMLAB_MAX_BUDGET_USD": "5"})
 
 
-def test_gateway_cli_signal_and_no_secret_errors(root: Path) -> None:
+@pytest.fixture
+def gateway_cli(root: Path) -> tuple[list[str], dict[str, str]]:
     env = {
         "PATH": os.defpath,
         "PYTHONDONTWRITEBYTECODE": "1",
@@ -1759,6 +1761,18 @@ def test_gateway_cli_signal_and_no_secret_errors(root: Path) -> None:
         "--env-file",
         str(root / "env"),
     ]
+    return command, env
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+def test_gateway_cli_signal_and_no_secret_errors(
+    gateway_cli: tuple[list[str], dict[str, str]], sig: signal.Signals
+) -> None:
+    command, env = gateway_cli
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        address = probe.getsockname()
+        env["SWARMLAB_GATEWAY_PORT"] = str(address[1])
     with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         try:
             assert proc.stdout is not None
@@ -1766,12 +1780,40 @@ def test_gateway_cli_signal_and_no_secret_errors(root: Path) -> None:
                 selector.register(proc.stdout, selectors.EVENT_READ)
                 assert selector.select(timeout=30), "gateway did not announce readiness"
                 assert proc.stdout.readline() == b"READY\n"
-            proc.terminate()
+            with socket.create_connection(address, timeout=5):
+                pass
+            proc.send_signal(sig)
             assert proc.communicate(timeout=30) == (b"", b"")
             assert proc.returncode == 0
         finally:
             if proc.poll() is None:
                 proc.kill()
+
+
+def test_gateway_cli_sigterm_before_ready(gateway_cli: tuple[list[str], dict[str, str]]) -> None:
+    command, env = gateway_cli
+    # Deliver a real signal during startup, without racing interpreter imports.
+    startup = """
+import signal
+from swarmlab.cluster import gateway_cli
+load = gateway_cli.load_gateway
+def interrupt(*args):
+    signal.raise_signal(signal.SIGTERM)
+    return load(*args)
+gateway_cli.load_gateway = interrupt
+raise SystemExit(gateway_cli.main())
+"""
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", startup, *command[4:]],
+        env=env,
+        capture_output=True,
+        timeout=30,
+    )
+    assert (result.returncode, result.stdout, result.stderr) == (0, b"", b"")
+
+
+def test_gateway_cli_invalid_settings(gateway_cli: tuple[list[str], dict[str, str]]) -> None:
+    command, env = gateway_cli
     invalid = subprocess.run(
         command,
         env={**env, "SWARMLAB_GATEWAY_HOST": "sensitive-fixture"},
