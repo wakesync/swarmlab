@@ -2380,6 +2380,58 @@ def test_rlvr_lane_reserved_only_at_score(
     assert all(not n.inflight for n in pool.nodes)
 
 
+@pytest.mark.parametrize("action", ["stop", "close"])
+def test_rlvr_wakes_witness_wait(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    workers[1].sessions["external"] = tmp_path
+    pool = NodePool([w.url for w in workers], witness_host=workers[1].node)
+    task = FleetTask(problem, RepoSource.from_problem(problem))
+    server = RLVREnvServer({"toy": task}, pool, tmp_path / "l", port=0, witness_timeout_s=30)
+    server.start()
+    try:
+        client = RLVREnvClient(server.url)
+        env_id = cast(str, client.reset("toy")["env_id"])
+        client.step(env_id, tool_call("write_file", path="value.txt", content="5\n"))
+        waiting = threading.Event()
+        wait = pool._cond.wait
+
+        def observed_wait(timeout: float | None = None) -> bool:
+            waiting.set()
+            return wait(timeout)
+
+        monkeypatch.setattr(pool._cond, "wait", observed_wait)
+        result: dict[str, object] = {}
+        scorer = threading.Thread(target=lambda: result.update(server.score(env_id)), daemon=True)
+        scorer.start()
+        assert waiting.wait(5)
+        if action == "stop":
+            # Check before stop's subsequent close can mask a missing wakeup.
+            shutdown = server._httpd.shutdown
+
+            def checked_shutdown() -> None:
+                scorer.join(1)
+                shutdown()
+                assert not scorer.is_alive()
+
+            monkeypatch.setattr(server._httpd, "shutdown", checked_shutdown)
+            server.stop()
+        else:
+            server.close(env_id)
+        scorer.join(1)
+        assert not scorer.is_alive()
+        assert result["verdict"] == "error" and result["reward"] is None
+        assert not workers[1].verifies and not workers[0].sessions
+        assert all(not n.inflight for n in pool.nodes) and not server._envs
+    finally:
+        if server._thread.is_alive():
+            server.stop()
+
+
 def test_rlvr_busy_lane_wait_deadline_fails_closed(
     tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
 ) -> None:
