@@ -293,10 +293,21 @@ class FleetBoard:
         )
 
     def close_episode(self, episode: BoardEpisode, *, failed: bool = False) -> None:
+        revoke_error: Exception | None = None
         try:
             self._board.revoke_slot(episode.token)
+        except Exception as exc:
+            revoke_error = exc
+            raise
         finally:
-            self._coord.release_lease(episode.lease_id, state="failed" if failed else "released")
+            try:
+                self._coord.release_lease(
+                    episode.lease_id, state="failed" if failed else "released"
+                )
+            except Exception as exc:
+                if revoke_error is not None:
+                    exc.add_note(f"revoke_slot also failed: {revoke_error!r}")
+                raise
 
     # -- reads -------------------------------------------------------------
 
