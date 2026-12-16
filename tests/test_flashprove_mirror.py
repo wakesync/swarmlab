@@ -67,7 +67,7 @@ def repo(tmp_path: Path, request: pytest.FixtureRequest) -> Path:
             pytest.skip("Git lacks init --object-format=sha256 support (requires Git 2.29+)")
         probe.check_returncode()
     else:
-        git(repo, "init", "-q")
+        git(repo, "init", "-q", "--object-format=sha1")
     for name in (
         *REQUIRED,
         "blocks/base.h",
@@ -92,20 +92,56 @@ def repo(tmp_path: Path, request: pytest.FixtureRequest) -> Path:
 @pytest.mark.parametrize(
     ("code", "stderr", "message"),
     [
-        (128, b"fatal: detected dubious ownership", "dubious ownership.*same UID"),
-        (1, b"", r"pinned commit.*Git 2\.30.*--end-of-options"),
+        (
+            128,
+            b"fatal: detected dubious ownership in repository at '/private'",
+            "dubious ownership.*same UID",
+        ),
+        (
+            128,
+            b"fatal: unsafe repository ('/private' is owned by someone else)",
+            "dubious ownership.*same UID",
+        ),
+        (
+            128,
+            b"fatal: cannot open /private/end-of-options",
+            "^git export failed or exceeded deadline$",
+        ),
+        (
+            128,
+            b"fatal: cannot open /private/dubious ownership",
+            "^git export failed or exceeded deadline$",
+        ),
+        (
+            128,
+            b"fatal: cannot open /private/unsafe repository",
+            "^git export failed or exceeded deadline$",
+        ),
+        (None, b"fatal: timeout /private", "^git export failed or exceeded deadline$"),
+        (1, b"", r"^pinned commit not found in source.*Git < 2\.30.*--end-of-options"),
     ],
 )
 def test_git_diagnostics(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int, stderr: bytes, message: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int | None, stderr: bytes, message: str
 ) -> None:
     def refuse(args: list[str], **kwargs: Any) -> None:
+        if code is None:
+            raise subprocess.TimeoutExpired(args, 1, stderr=stderr)
         raise subprocess.CalledProcessError(code, args, stderr=stderr)
 
     monkeypatch.setattr(subprocess, "run", refuse)
     root = tmp_path / "pack"
-    with pytest.raises(FlashProveMirrorError, match=message):
+    with pytest.raises(FlashProveMirrorError, match=message) as error:
         build_narrow_mirror(tmp_path, root, base_sha="a" * 40)
+    assert "/private" not in str(error.value)
+    assert not root.exists()
+
+
+def test_absent_pin(repo: Path, tmp_path: Path) -> None:
+    assert len(git(repo, "rev-parse", "HEAD")) == 40
+    root = tmp_path / "pack"
+    with pytest.raises(FlashProveMirrorError, match=r"^pinned commit not found in source"):
+        build_narrow_mirror(repo, root, base_sha="a" * 40)
     assert not root.exists()
 
 

@@ -355,17 +355,20 @@ def build_narrow_mirror(
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         if isinstance(exc, subprocess.CalledProcessError):
             stderr = exc.stderr or b""
-            if b"dubious ownership" in stderr or b"unsafe repository" in stderr:
+            if stderr.startswith(
+                (
+                    b"fatal: detected dubious ownership in repository at ",
+                    b"fatal: unsafe repository ",
+                )
+            ):
                 raise FlashProveMirrorError(
                     "Git refused the source (dubious ownership); use a trusted clone "
                     "owned by the same UID as the mirror process"
                 ) from exc
-            if b"end-of-options" in stderr or (
-                exc.returncode == 1 and "--end-of-options" in exc.cmd
-            ):
+            if exc.returncode == 1 and "--end-of-options" in exc.cmd:
                 raise FlashProveMirrorError(
-                    "Cannot verify pinned commit; check the source revision and use "
-                    "Git 2.30+ with rev-parse --end-of-options"
+                    "pinned commit not found in source "
+                    "(or Git < 2.30 lacks `rev-parse --end-of-options`)"
                 ) from exc
         raise FlashProveMirrorError("git export failed or exceeded deadline") from exc
     finally:
