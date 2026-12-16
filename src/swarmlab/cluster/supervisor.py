@@ -14,16 +14,18 @@ import hmac
 import json
 import os
 import secrets
-import shutil
 import signal
 import socket
 import socketserver
 import sqlite3
+import stat
 import struct
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +35,38 @@ from .redemption import DOMAIN, packed, sha
 
 Data = dict[str, Any]
 Position = tuple[int, str]
+
+
+_SETPRIV_PATHS = ("/usr/bin/setpriv", "/bin/setpriv")
+
+
+@cache
+def _resolve_setpriv() -> str:
+    # Never search the supervisor's inherited PATH, even for the capability probe.
+    for candidate in _SETPRIV_PATHS if sys.platform == "linux" else ():
+        try:
+            path = os.path.realpath(candidate, strict=True)
+            if path not in _SETPRIV_PATHS:
+                continue
+            info = os.stat(path)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != 0
+                or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+                or not os.access(path, os.X_OK)
+            ):
+                continue
+            probe = subprocess.run(
+                [path, "--pdeathsig", "KILL", "--", "/bin/true"],
+                env={},
+                capture_output=True,
+                timeout=3,
+            )
+            if probe.returncode == 0:
+                return path
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    raise FileNotFoundError("supervisor requires trusted util-linux setpriv with --pdeathsig")
 
 
 def bt() -> int:
@@ -93,10 +127,7 @@ class SupervisorServer(socketserver.UnixStreamServer):
         require(self.lead > 0 and len(key) >= 32 and argv)
         # An ignored or handled SIGCHLD lets a child be reaped behind the watcher's back.
         require(signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL)
-        setpriv = shutil.which("setpriv")
-        if not setpriv:
-            raise FileNotFoundError("supervisor requires util-linux setpriv on PATH")
-        self.setpriv = os.path.abspath(setpriv)
+        self.setpriv = _resolve_setpriv()
         self.key, self.argv = key, argv
         self.lock = threading.RLock()
         self.lease = db.open("a+b")

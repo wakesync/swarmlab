@@ -1,16 +1,20 @@
 import hashlib
 import json
 import os
+import select
 import shutil
+import signal
 import socket
 import sqlite3
 import ssl
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -534,7 +538,8 @@ def test_child_ticks_error_keeps_watchdog(
 
 
 def test_setpriv_required_before_startup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("PATH", str(tmp_path))
+    supervisor._resolve_setpriv.cache_clear()
+    monkeypatch.setattr(supervisor, "_SETPRIV_PATHS", ())
     with pytest.raises(FileNotFoundError, match="setpriv"):
         SupervisorServer(
             tmp_path / "sock",
@@ -545,6 +550,39 @@ def test_setpriv_required_before_startup(tmp_path: Path, monkeypatch: pytest.Mon
             allow_unverified_host_for_tests=True,
         )
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux parent-death signal")
+def test_setpriv_pdeathsig(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("PATH", "")
+    supervisor._resolve_setpriv.cache_clear()
+    try:
+        path = supervisor._resolve_setpriv()
+    except FileNotFoundError as exc:
+        pytest.skip(str(exc))
+    # Only the exec'd child writes readiness. Keep stdout open until it dies.
+    helper = """
+import os, subprocess, sys
+from swarmlab.cluster.supervisor import SupervisorServer
+sup = SupervisorServer.__new__(SupervisorServer)
+sup.setpriv = sys.argv[1]
+child = subprocess.Popen((*sup._launcher(os.getpid()), sys.executable, '-c',
+                          'import time; print(1, flush=True); time.sleep(30)'))
+child.wait()
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", helper, path], stdout=subprocess.PIPE, start_new_session=True
+    ) as parent:
+        try:
+            pipe = parent.stdout
+            assert pipe is not None
+            assert select.select([pipe], [], [], 5)[0] and pipe.readline() == b"1\n"
+            parent.kill()
+            assert parent.wait(timeout=3) == -signal.SIGKILL
+            assert select.select([pipe], [], [], 3)[0] and pipe.read(1) == b""
+        finally:
+            with suppress(ProcessLookupError):
+                os.killpg(parent.pid, signal.SIGKILL)
 
 
 def test_setpriv_parent_guard(rig: Any, monkeypatch: pytest.MonkeyPatch):
@@ -633,6 +671,21 @@ def test_close_during_tls_handshake(
         try:
             client.connect(("127.0.0.1", daemon.port))
             assert entered.wait(3)
+            # The silent peer cannot complete TLS. Wait for the stdlib handshake
+            # frame and, on Linux, a sleeping thread in the underlying I/O wait.
+            handler = handlers[0]
+            assert handler.ident is not None
+            deadline = time.monotonic() + 3
+            while True:
+                frame = sys._current_frames().get(handler.ident)
+                if frame and frame.f_code is ssl.SSLSocket.do_handshake.__code__:
+                    if sys.platform != "linux":
+                        break
+                    status = Path(f"/proc/self/task/{handler.native_id}/status")
+                    if "State:\tS" in status.read_text():
+                        break
+                assert time.monotonic() < deadline, "TLS handler did not block"
+                time.sleep(0.005)
             with daemon.lock:
                 (sock,) = daemon.handshakes
                 assert sock.getpeername() == client.getsockname()
