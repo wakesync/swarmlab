@@ -1777,27 +1777,114 @@ def gateway_cli(root: Path) -> tuple[list[str], dict[str, str]]:
     return command, env
 
 
-@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+_STARTUP_ERROR = (
+    "Gateway startup failed. Check bind address, credentials, slot tokens and upstream settings. "
+    "Local USD limits are not supported.\n"
+)
+
+
+def test_gateway_cli_occupied_port(gateway_cli: tuple[list[str], dict[str, str]]) -> None:
+    command, env = gateway_cli
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        env["SWARMLAB_GATEWAY_PORT"] = str(listener.getsockname()[1])
+        gateway = load_gateway(Path(command[-1]), env)
+        with pytest.raises(OSError) as exc:
+            gateway.start()
+        assert exc.value.errno == errno.EADDRINUSE
+        result = subprocess.run(
+            [*command, "--announce-port"], env=env, capture_output=True, timeout=30
+        )
+        assert (result.returncode, result.stdout, result.stderr) == (
+            1,
+            b"",
+            _STARTUP_ERROR.encode(),
+        )
+
+
+@pytest.mark.parametrize("failure", ["selector", "socketpair", "thread"])
+def test_gateway_cli_startup_unwinds_listener(
+    gateway_cli: tuple[list[str], dict[str, str]],
+    failure: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from swarmlab.cluster import gateway_cli as cli
+    from swarmlab.cluster.inference_gateway import (
+        InferenceGatewayServer,
+        _GatewayThreadingHTTPServer,
+    )
+
+    command, env = gateway_cli
+    gateway = load_gateway(Path(command[-1]), env)
+
+    def load(*args: object) -> InferenceGatewayServer:
+        return gateway
+
+    addresses: list[tuple[str, int]] = []
+    activate = _GatewayThreadingHTTPServer.server_activate
+
+    def fail(*args: object) -> None:
+        raise OSError("sensitive-fixture")
+
+    def inject(server: _GatewayThreadingHTTPServer) -> None:
+        activate(server)
+        addresses.append(server.socket.getsockname())
+        # Inject only after the CLI's independent signal selector is installed.
+        if failure == "selector":
+            patch.setattr(selectors, "DefaultSelector", fail)
+        elif failure == "socketpair":
+            patch.setattr(socket, "socketpair", fail)
+        else:
+            patch.setattr(threading.Thread, "start", fail)
+
+    for via_cli in (False, True):
+        with monkeypatch.context() as patch:
+            patch.setattr(_GatewayThreadingHTTPServer, "server_activate", inject)
+            if via_cli:
+                patch.setattr(sys, "argv", [*command[3:], "--announce-port"])
+                patch.setattr(cli, "load_gateway", load)
+                assert cli.main() == 1
+                assert capsys.readouterr() == ("", _STARTUP_ERROR)
+            else:
+                with pytest.raises(OSError, match="sensitive-fixture"):
+                    gateway.start()
+            assert gateway._httpd is None and gateway._thread is None
+            with socket.socket() as probe:
+                probe.bind(addresses.pop())
+
+
+@pytest.mark.parametrize(
+    ("sig", "announce_port"),
+    [(signal.SIGTERM, False), (signal.SIGTERM, True), (signal.SIGINT, True)],
+)
 def test_gateway_cli_signal_and_no_secret_errors(
-    gateway_cli: tuple[list[str], dict[str, str]], sig: signal.Signals
+    gateway_cli: tuple[list[str], dict[str, str]], sig: signal.Signals, announce_port: bool
 ) -> None:
     command, env = gateway_cli
-    # Bind port 0 inside the gateway and read the real port back, so no other
-    # process can grab a probed port between close and bind.
-    command = [*command, "--announce-port"]
+    if announce_port:
+        command.append("--announce-port")
     with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         try:
             assert proc.stdout is not None
+            output = b""
+            deadline = time.monotonic() + 30
             with selectors.DefaultSelector() as selector:
                 selector.register(proc.stdout, selectors.EVENT_READ)
-                assert selector.select(timeout=30), "gateway did not announce readiness"
-                port_line = proc.stdout.readline()
-                assert port_line.startswith(b"PORT ") and port_line.endswith(b"\n")
-                assert proc.stdout.readline() == b"READY\n"
-            port = int(port_line.removeprefix(b"PORT "))
-            assert port > 0
-            with socket.create_connection(("127.0.0.1", port), timeout=5):
-                pass
+                while output.count(b"\n") < (2 if announce_port else 1):
+                    remaining = deadline - time.monotonic()
+                    assert remaining > 0 and selector.select(remaining), output
+                    chunk = os.read(proc.stdout.fileno(), 4096)
+                    assert chunk, output
+                    output += chunk
+            if announce_port:
+                port = int(output.partition(b"\n")[0].removeprefix(b"PORT "))
+                assert output == f"PORT {port}\nREADY\n".encode()
+                with socket.create_connection(("127.0.0.1", port), timeout=5):
+                    pass
+            else:
+                assert output == b"READY\n"
             proc.send_signal(sig)
             assert proc.communicate(timeout=30) == (b"", b"")
             assert proc.returncode == 0
@@ -1918,6 +2005,40 @@ def test_gateway_cli_off_main_thread_reports_signal_diagnostic(
     assert {sig: signal.getsignal(sig) for sig in handlers} == handlers
 
 
+def _bounded_calls(*calls: Callable[[], None]) -> None:
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(len(calls), timeout=3)
+
+    def run(call: Callable[[], None]) -> None:
+        try:
+            barrier.wait()
+            call()
+        except BaseException as error:
+            errors.append(error)
+
+    workers = [threading.Thread(target=run, args=(call,), daemon=True) for call in calls]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=5)
+        assert not worker.is_alive(), "gateway lifecycle call hung"
+    if errors:
+        raise errors[0]
+
+
+def test_inference_gateway_concurrent_shutdown(
+    gateway_cli: tuple[list[str], dict[str, str]],
+) -> None:
+    command, env = gateway_cli
+    gateway = load_gateway(Path(command[-1]), env)
+    gateway.start()
+    httpd = gateway._httpd
+    assert httpd is not None
+    _bounded_calls(*([httpd.shutdown] * 8))
+    _bounded_calls(gateway.stop)
+    _bounded_calls(httpd.shutdown)
+
+
 def _thread_context_switches(native_id: int) -> int:
     status = Path(f"/proc/self/task/{native_id}/status").read_text(encoding="utf-8")
     return sum(
@@ -1941,8 +2062,9 @@ def test_inference_gateway_server_thread_idles_without_polling(root: Path) -> No
         thread = gateway._thread
         assert thread is not None and thread.native_id is not None
         # Prove the loop is live before sampling idle wakeups.
-        with socket.create_connection(("127.0.0.1", gateway.server_port), timeout=5):
-            pass
+        with socket.create_connection(("127.0.0.1", gateway.server_port), timeout=5) as client:
+            client.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            assert client.recv(1024).startswith(b"HTTP/")
         time.sleep(0.2)
         before = _thread_context_switches(thread.native_id)
         time.sleep(1.0)
@@ -1951,7 +2073,7 @@ def test_inference_gateway_server_thread_idles_without_polling(root: Path) -> No
         assert idle_wakeups <= 2, idle_wakeups
     finally:
         started = time.monotonic()
-        gateway.stop()
+        _bounded_calls(gateway.stop)
         elapsed = time.monotonic() - started
     assert elapsed < 0.5, elapsed
     assert not thread.is_alive()
@@ -1965,11 +2087,10 @@ def test_inference_gateway_shutdown_without_serve_loop_does_not_hang(root: Path)
     path.chmod(0o600)
     gateway = load_gateway(path, {"SWARMLAB_POOL_API_KEY": "k", "SWARMLAB_GATEWAY_PORT": "0"})
     httpd = _GatewayThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler, gateway)
-    try:
-        httpd.shutdown()  # Never served: must return immediately.
-        httpd.serve_forever()  # Already shut down: must not start serving.
-    finally:
-        httpd.server_close()
+    _bounded_calls(httpd.shutdown)
+    _bounded_calls(httpd.serve_forever)
+    _bounded_calls(httpd.server_close)
+    _bounded_calls(httpd.shutdown)
 
 
 def test_gateway_cli_invalid_settings(gateway_cli: tuple[list[str], dict[str, str]]) -> None:
