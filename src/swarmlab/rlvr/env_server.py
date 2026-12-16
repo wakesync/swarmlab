@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import re
 import threading
 import time
@@ -150,7 +151,14 @@ def parse_env_action(action: object) -> tuple[str, dict[str, object]] | None:
 
 
 def _mirror_generation(mirror: Path) -> tuple[tuple[int, int, int] | None, ...] | None:
-    # Track mirror replacement and object/pack/ref changes from fetch, gc and prune.
+    """Bounded invalidation hint, not a recursive inventory.
+
+    Stamping the mirror, objects, objects/pack and packed-refs catches mirror
+    replacement, pack/ref updates from fetch or gc, and new fan-out directories.
+    Adding or pruning loose objects inside an existing objects/xx/ changes only
+    that directory's mtime. A cached success may then miss a missing object,
+    but base_sha is content-addressed and inspect() runs uncached on each patch.
+    """
     stamps: list[tuple[int, int, int] | None] = []
     try:
         root = mirror / ".git" if (mirror / ".git").is_dir() else mirror
@@ -170,6 +178,7 @@ def _mirror_generation(mirror: Path) -> tuple[tuple[int, int, int] | None, ...] 
 
 @dataclass
 class _PreflightEntry:
+    consecutive_transients: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
     generation: tuple[tuple[int, int, int] | None, ...] | None = None
 
@@ -365,7 +374,18 @@ class RLVREnvServer:
             if generation is not None and entry.generation == generation:
                 return
             entry.generation = None
-            task.preflight()
+            try:
+                task.preflight()
+            except TransientPreflightError:
+                entry.consecutive_transients += 1
+                logging.getLogger(__name__).warning(
+                    "transient preflight 503 consecutive=%d", entry.consecutive_transients
+                )
+                raise
+            except ValueError:
+                entry.consecutive_transients = 0
+                raise
+            entry.consecutive_transients = 0
             entry.generation = generation
 
     def reset(self, task_id: str) -> dict[str, object]:

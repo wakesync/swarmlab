@@ -169,7 +169,8 @@ class PatchGuardGate:
         """Any anti-vacuity policy conservatively requires a local pinned mirror.
 
         Even when no Dafny reconstruction is expected, validate the pin before
-        reserving rollout capacity.
+        reserving rollout capacity. The env server may cache this availability
+        check, never the patch-specific decision from inspect().
         """
         policy = self.anti_vacuity
         if policy is None:
