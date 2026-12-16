@@ -2548,6 +2548,7 @@ class LiveRunOutcome:
     submitted_reason: str | None = None
     tool_calls: int = 0
     unknown_calls: list[str] = field(default_factory=list[str])
+    consecutive_unknown_execs: int = 0
     messages: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
 
     @property
@@ -2705,9 +2706,6 @@ class LiveMicroVMAgent:
                 outcome.cost_usd += completion.usage.cost_usd
                 outcome.prompt_tokens += completion.usage.prompt_tokens
                 outcome.completion_tokens += completion.usage.completion_tokens
-                finished = self._handle_completion(
-                    completion, messages, steps, toolbox, outcome, turn
-                )
                 self._emit(
                     "llm.turn",
                     {
@@ -2719,6 +2717,9 @@ class LiveMicroVMAgent:
                         "latency_ms": completion.latency_ms,
                         "tool_calls": [c.name for c in completion.tool_calls],
                     },
+                )
+                finished = self._handle_completion(
+                    completion, messages, steps, toolbox, outcome, turn
                 )
                 if finished:
                     break
@@ -2812,6 +2813,9 @@ class LiveMicroVMAgent:
             outcome.tool_calls += 1
             if result.unknown:
                 outcome.unknown_calls.append(call_id)
+                outcome.consecutive_unknown_execs += 1
+            else:
+                outcome.consecutive_unknown_execs = 0
             steps.append(
                 ToolStep(
                     step_index=len(steps),
@@ -2840,6 +2844,28 @@ class LiveMicroVMAgent:
                 )
             else:
                 observations.append(f"Observation from {call.name}:\n{result.observation}")
+            if outcome.consecutive_unknown_execs >= 2:
+                # A live guest can also return 502 for oversized replies. Probe outside
+                # the model toolbox so the diagnostic never enters the exec journal.
+                try:
+                    self._worker.exec(
+                        toolbox.session_id, "true", timeout_s=min(5, limits.exec_timeout_s)
+                    )
+                except WorkerError as exc:
+                    for skipped in calls[index + 1 :]:
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": skipped.call_id,
+                                "content": "Skipped: microVM session unreachable",
+                            }
+                        )
+                    if observations:
+                        messages.append({"role": "user", "content": "\n\n".join(observations)})
+                    raise WorkerError(
+                        "microVM session unreachable after repeated unknown tool outcomes"
+                    ) from exc
+                outcome.consecutive_unknown_execs = 0
             if result.finished:
                 finished = True
                 outcome.submitted_reason = result.summary

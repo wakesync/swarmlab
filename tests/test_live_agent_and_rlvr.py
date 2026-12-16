@@ -2944,3 +2944,57 @@ def test_rlvr_reaper_collects_env_left_closing_by_busy_delete(
         assert not server._envs and server.pending_envs == 0
         assert all(n.inflight == 0 for n in server._pool.nodes)
     assert all(not w.sessions for w in workers)
+
+
+@pytest.mark.parametrize("alive", [False, True])
+def test_repeated_unknown_probes_session(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+    alive: bool,
+) -> None:
+    commands: list[str] = []
+    events: list[str] = []
+    original = RemoteWorkerClient.exec
+
+    def lost(self: RemoteWorkerClient, session_id: str, cmd: str, **kw: Any) -> Any:
+        commands.append(cmd)
+        if cmd == "true":
+            assert kw["timeout_s"] <= 5
+            if alive:
+                return original(self, session_id, cmd, **kw)
+        raise WorkerError("HTTP 502: upstream guest or mirror failure")
+
+    complete = ScriptedSteps.complete
+
+    def batch(self: ScriptedSteps, *args: Any, **kwargs: Any) -> ChatCompletion:
+        reply = complete(self, *args, **kwargs)
+        if self.calls == 2:
+            extra = ChatToolCall("extra", "bash", {"cmd": "third"}, '{"cmd":"third"}')
+            return dataclasses.replace(reply, tool_calls=(*reply.tool_calls, extra))
+        return reply
+
+    monkeypatch.setattr(ScriptedSteps, "complete", batch)
+    monkeypatch.setattr(RemoteWorkerClient, "exec", lost)
+    script: list[tuple[str, dict[str, object]]] = [
+        ("bash", {"cmd": "first"}),
+        ("bash", {"cmd": "second"}),
+        ("finish", {}),
+    ]
+
+    def record(kind: str, payload: dict[str, object]) -> None:
+        events.append(kind)
+
+    outcome = _live(problem, tmp_path, workers[0], workers[1], script=script, on_event=record).run()
+    assert events.count("llm.turn") == outcome.turns
+    assert any(m.get("tool_call_id") == "extra" for m in outcome.messages)
+    if alive:
+        assert commands == ["first", "second", "true", "third"]
+        assert outcome.turns == 3 and outcome.status == "no_patch"
+        assert len(outcome.unknown_calls) == 3
+    else:
+        assert commands == ["first", "second", "true"]
+        assert outcome.turns == 2 and outcome.status == "worker_error"
+        assert outcome.error == "microVM session unreachable after repeated unknown tool outcomes"
+        assert len(outcome.unknown_calls) == 2

@@ -1087,6 +1087,7 @@ class FirecrackerInteractiveSession:
         owner_id: str | None = None,
         namespace_root: Path | None = None,
         artifact_digest: str | None = None,
+        snapshot_memory: bool = False,
     ) -> None:
         if not _VM_ID_RE.fullmatch(vm_id):
             raise ValueError("invalid vm identifier")
@@ -1133,6 +1134,7 @@ class FirecrackerInteractiveSession:
 
         # Unlike kernel vhost-vsock, each FC UDS has an independent CID namespace.
         self.guest_cid = 3
+        self.snapshot_memory = snapshot_memory
         self.restored_from_snapshot = False
         self.boot_ms = 0.0
         self._proc: subprocess.Popen[bytes] | None = None
@@ -1166,7 +1168,11 @@ class FirecrackerInteractiveSession:
         if self.jailer is None:
             raise RuntimeError("jailer is not configured")
         tmpfs_work_mib = self.work_mib if is_memory_backed_fs(self.chroot_base) else 0
-        mem_limit_bytes = (self.mem_mib + tmpfs_work_mib + 256) * 1024 * 1024
+        # Admission reserves mem_mib + mem_overhead_mib and budgets tmpfs snapshot
+        # disk separately. Cache/restore memcgs can charge snapshot file pages
+        # alongside guest RAM or private COW pages; this ceiling is not a reservation.
+        guest_mib = self.mem_mib * (2 if self.snapshot_memory else 1)
+        mem_limit_bytes = (guest_mib + tmpfs_work_mib + 512) * 1024 * 1024
         pids_limit = max(64, self.vcpus * 4 + 32)
         cpu_quota = self.vcpus * 100000
         return [
@@ -2546,6 +2552,7 @@ class FirecrackerSnapshotPool:
                         owner_id=self.owner_id,
                         namespace_root=self.ramdisk,
                         artifact_digest=pinned_art.digest,
+                        snapshot_memory=attempt in ("cache", "restore"),
                     )
                     vm_ref.append(vm)
                     art_transferred = True
