@@ -1529,3 +1529,38 @@ def test_quint_version_changes_test_digest(tmp_path: Path) -> None:
         )
         digests.add(json.loads(result.stdout)["gates"][0]["input_digest"])
     assert len(digests) == 2
+
+
+@requires_smithers
+def test_empty_python_version_bypasses_warm_sidecar_cache(tmp_path: Path) -> None:
+    repo = _create_temp_repo(tmp_path, with_smithers=True)
+    flows_dir = tmp_path / "flows"
+
+    def run(python_version: str) -> dict[str, Any]:
+        request = {
+            "root": str(repo),
+            "flows_dir": str(flows_dir),
+            "python_version": python_version,
+            "timeout_ms": 5000,
+            "gates": [{"name": "lint", "commands": [[sys.executable, "-B", "-V"]]}],
+        }
+        result = subprocess.run(
+            ["node", str(repo / ".smithers/gate-runner.ts")],
+            cwd=repo,
+            input=json.dumps(request),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        gate = cast(dict[str, Any], json.loads(result.stdout)["gates"][0])
+        assert gate["ok"] is True
+        return gate
+
+    assert run("3.12")["cache_hit"] is False
+    assert run("3.12")["cache_hit"] is True
+    with contextlib.closing(sqlite3.connect(flows_dir / "step-cache.sqlite")) as db:
+        query = "SELECT * FROM flows_step_cache"
+        warm_rows = db.execute(query).fetchall()
+        assert len(warm_rows) == 1
+        assert run("")["cache_hit"] is False
+        assert db.execute(query).fetchall() == warm_rows
