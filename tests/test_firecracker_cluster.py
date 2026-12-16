@@ -3326,9 +3326,9 @@ def test_legacy_verify_rejects_nondefault_work_before_reservation(
     acquired = threading.Event()
     original = daemon._acquire
 
-    def track_acquire() -> None:
+    def track_acquire(*, verify: bool) -> None:
         acquired.set()
-        original()
+        original(verify=verify)
 
     monkeypatch.setattr(daemon, "_acquire", track_acquire)
     daemon.start()
@@ -3364,5 +3364,129 @@ def test_reaper_survives_one_failing_vm_close(root: Path, monkeypatch: pytest.Mo
         assert daemon.capacity.acquire(blocking=False)
         daemon.capacity.release()
         daemon.capacity.release()
+    finally:
+        daemon.close()
+
+
+@pytest.mark.parametrize("jailed", [False, True])
+def test_exclusive_verify_admission(
+    root: Path, monkeypatch: pytest.MonkeyPatch, jailed: bool
+) -> None:
+    daemon = ClusterWorkerDaemon(
+        port=0,
+        token=TEST_TOKEN,
+        pool=pool(root, monkeypatch),
+        backend=backend(root),
+        max_sessions=4,
+        jailed_verify=jailed,
+        exclusive_verify=True,
+    )
+    verify: dict[str, object] = {"verify_cmd": "true"}
+    busy = (429, {"error": "exclusive verify busy"})
+    daemon.start()
+    try:
+        entered = threading.Event()
+        release = threading.Event()
+
+        def fail_reservation(*args: object, **kwargs: object) -> None:
+            entered.set()
+            release.wait(5)
+            raise ValueError("simulated failure")
+
+        for verifying in (True, False):
+            entered.clear()
+            release.clear()
+            with monkeypatch.context() as m, concurrent.futures.ThreadPoolExecutor(1) as executor:
+                m.setattr(daemon, "_reserve_resources", fail_reservation)
+                pending = executor.submit(
+                    api,
+                    daemon,
+                    "POST",
+                    "/v1/verify" if verifying else "/v1/sessions",
+                    verify if verifying else {},
+                )
+                try:
+                    assert entered.wait(2)
+                    assert api(daemon, "POST", "/v1/verify", verify) == busy
+                    if verifying:
+                        assert api(daemon, "POST", "/v1/sessions", {}) == (
+                            429,
+                            {"error": "exclusive verify active"},
+                        )
+                finally:
+                    release.set()
+                assert pending.result()[0] == 400
+            assert daemon.active_verifies == daemon._admitted_sessions == 0
+        code, session = api(daemon, "POST", "/v1/sessions", {"use_snapshot": False})
+        assert code == 200, session
+        assert api(daemon, "POST", "/v1/verify", verify) == busy
+        assert api(daemon, "DELETE", f"/v1/sessions/{session['session_id']}")[0] == 200
+        assert api(daemon, "POST", "/v1/verify", verify)[0] == 200
+        assert daemon.active_verifies == daemon._admitted_sessions == 0
+    finally:
+        daemon.close()
+
+
+@pytest.mark.parametrize("reason", ["delete", "expiry", "timeout", "broken_close"])
+def test_exclusive_verify_during_teardown(
+    root: Path, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    daemon = ClusterWorkerDaemon(
+        port=0,
+        token=TEST_TOKEN,
+        pool=pool(root, monkeypatch),
+        backend=backend(root),
+        max_sessions=3,
+        exclusive_verify=True,
+    )
+    entered, release = threading.Event(), threading.Event()
+    verify: dict[str, object] = {"verify_cmd": "true"}
+    daemon.start()
+    try:
+        code, session = api(daemon, "POST", "/v1/sessions", {"use_snapshot": False})
+        assert code == 200, session
+        sid = str(session["session_id"])
+        slot = daemon.sessions[sid]
+        close = slot.vm.close
+
+        def blocked_close() -> None:
+            entered.set()
+            assert release.wait(10)
+            close()
+            if reason == "broken_close":
+                raise RuntimeError("close failed")
+
+        def timeout() -> None:
+            raise GuestTimeoutError("timed out")
+
+        def teardown() -> None:
+            path = f"/v1/sessions/{sid}"
+            if reason == "expiry":
+                slot.touched -= daemon.idle_seconds + 1
+                daemon._reap_once()
+            elif reason == "timeout":
+                with pytest.raises(GuestTimeoutError):
+                    daemon._route("POST", path + "/diff", b"{}")
+            elif reason == "broken_close":
+                with pytest.raises(RuntimeError, match="close failed"):
+                    daemon._delete(sid)
+            else:
+                assert api(daemon, "DELETE", path)[0] == 200
+
+        monkeypatch.setattr(slot.vm, "close", blocked_close)
+        monkeypatch.setattr(slot.vm, "git_diff", timeout)
+        with concurrent.futures.ThreadPoolExecutor(1) as executor:
+            pending = executor.submit(teardown)
+            try:
+                assert entered.wait(3) and not daemon.sessions
+                assert api(daemon, "POST", "/v1/verify", verify) == (
+                    429,
+                    {"error": "exclusive verify busy"},
+                )
+            finally:
+                release.set()
+            pending.result()
+        assert daemon._admitted_sessions == 0
+        assert api(daemon, "POST", "/v1/verify", verify)[0] == 200
     finally:
         daemon.close()

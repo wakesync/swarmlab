@@ -228,12 +228,15 @@ class NodePool:
     def nodes(self) -> tuple[NodeState, ...]:
         return tuple(self._nodes)
 
-    def refresh(self, *, force: bool = False) -> None:
+    def refresh(self, force: bool = False, *, timeout_s: float | None = None) -> None:
+        """Wait one shared budget; unfinished probes retain ownership of their URLs."""
+        deadline = time.monotonic() + (self._probe_timeout_s if timeout_s is None else timeout_s)
         for done in self.schedule_health(force):
-            done.wait()
+            if not done.wait(max(0.0, deadline - time.monotonic())):
+                break
 
     def schedule_health(self, force: bool = False, *, grace: bool = False) -> list[threading.Event]:
-        """Coalesce concurrent probes per URL; only explicit refresh waits for all."""
+        """Coalesce concurrent probes per URL; return completion events."""
         pending: list[threading.Event] = []
         with self._lock:
             now = time.monotonic()
@@ -255,7 +258,12 @@ class NodePool:
                 ):
                     done = self._checking[node.url] = threading.Event()
                     pending.append(done)
-                    threading.Thread(target=self._probe, args=(node,), daemon=True).start()
+                    try:
+                        threading.Thread(target=self._probe, args=(node,), daemon=True).start()
+                    except BaseException:
+                        self._checking.pop(node.url, None)
+                        done.set()
+                        raise
         return pending
 
     def _probe(self, node: NodeState) -> None:
@@ -264,7 +272,7 @@ class NodePool:
         try:
             health = node.client.health()
             error = "worker reported not ok"
-        except WorkerError as exc:
+        except Exception as exc:
             error = str(exc)
         finally:
             with self._lock:
@@ -293,6 +301,10 @@ class NodePool:
     def healthy_nodes(self) -> list[NodeState]:
         with self._lock:
             return [n for n in self._nodes if n.healthy and n.alias_of is None]
+
+    def has_healthy_work(self) -> bool:
+        with self._lock:
+            return any(n.healthy and n.alias_of is None and self._work_host(n) for n in self._nodes)
 
     def wake_waiters(self) -> None:
         """Notify under the same lock as the stop check so a wakeup cannot be lost."""
@@ -624,6 +636,8 @@ class FleetConfig:
     launch_stagger_s: float = 0.0
 
     def __post_init__(self) -> None:
+        if self.witness_host is not None and self.allow_same_node_witness:
+            raise ValueError("witness_host conflicts with allow_same_node_witness")
         if not self.tasks:
             raise ValueError("at least one task is required")
         if (
@@ -803,6 +817,8 @@ class FleetRunner:
             timeout_s=config.worker_timeout_s,
             witness_host=config.witness_host,
         )
+        if self._pool.witness_host is not None and config.allow_same_node_witness:
+            raise ValueError("witness_host conflicts with allow_same_node_witness")
         if (
             config.witness_host is not None
             and self._pool.witness_host != config.witness_host.strip().lower()
@@ -1122,11 +1138,10 @@ class FleetRunner:
             raise
         if pair is None:
             self._release_gateway_lease(lease)
+            healthy_work = self._pool.has_healthy_work()
             self._defer(
-                "no independent witness daemon"
-                if self._pool.healthy_nodes()
-                else "no healthy worker capacity",
-                backpressure=self._pool.lane_busy(require_jailed=strict),
+                "no independent witness daemon" if healthy_work else "no healthy worker capacity",
+                backpressure=healthy_work and self._pool.lane_busy(require_jailed=strict),
             )
             return None
         node, witness = pair
@@ -1388,14 +1403,21 @@ class FleetRunner:
         config = self._config
         # Board first: a wrong key or foreign database fails closed before any thread starts.
         self._board_start()
-        if config.telemetry_db is not None:
-            try:
+        try:
+            if config.telemetry_db is not None:
                 self._seed_frontier_step(config.telemetry_db)
                 self._telemetry = _TelemetryWriter(config.telemetry_db, config.run_id)
-            except BaseException:
+            return self._run_fleet()
+        finally:
+            try:
+                if self._telemetry is not None:
+                    self._telemetry.close()
+            finally:
                 self._board_stop()
-                raise
-        self._pool.schedule_health(force=True)
+
+    def _run_fleet(self) -> FleetSummary:
+        config = self._config
+        self._pool.refresh(force=True, timeout_s=min(2.0, max(0.05, config.acquire_timeout_s)))
         self._emit(
             "run.lifecycle",
             {
@@ -1435,9 +1457,6 @@ class FleetRunner:
                 {"phase": "finished", "fleet_phase": "fleet_finished", "summary": final},
             )
             self.write_status()
-            if self._telemetry is not None:
-                self._telemetry.close()
-            self._board_stop()
         return self._summary
 
     # -- DVR projection + signed board (fleet_dvr / fleet_board) ------------
@@ -1793,7 +1812,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--witness-host",
-        help="Reserve this reported node name exclusively for one replay at a time per pool.",
+        help="Reserve this worker's self-reported hostname exclusively for one replay at a time per pool.",
     )
     parser.add_argument("--journal-dir", type=Path, default=None)
     parser.add_argument("--status-token-env", default="SWARMLAB_STATUS_TOKEN")

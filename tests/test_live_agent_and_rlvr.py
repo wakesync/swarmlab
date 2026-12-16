@@ -32,6 +32,7 @@ from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -862,6 +863,16 @@ def test_lane_parallel_research_and_busy_backpressure(
     assert stalled.run_episode(5, "overflow") is None
     assert stalled._consecutive_errors == 0 and not stalled._stop.is_set()
 
+    dead = FleetRunner(
+        dataclasses.replace(config, worker_urls=("http://127.0.0.1:1", workers[1].url))
+    )
+    workers[1].sessions["external"] = tmp_path
+    dead.pool.refresh()
+    assert dead.pool.lane_busy(require_jailed=False)
+    assert dead.run_episode(6, "offline") is None
+    assert dead._consecutive_errors == 1 and dead._stop.is_set()
+    assert dead._summary.stop_reason == "no healthy worker capacity"
+
 
 def test_fleet_runner_fans_out_and_updates_frontier(
     tmp_path: Path,
@@ -900,6 +911,15 @@ def test_fleet_runner_fans_out_and_updates_frontier(
         hints.append(hint.best_metric if hint else None)
         return hint
 
+    started: list[object] = []
+    emit = runner._emit
+
+    def observe(kind: str, payload: dict[str, object], **identity: str | None) -> None:
+        if payload.get("fleet_phase") == "fleet_started":
+            started.append(payload["healthy_nodes"])
+        emit(kind, payload, **identity)
+
+    monkeypatch.setattr(runner, "_emit", observe)
     monkeypatch.setattr(runner, "frontier_hint", spy)
     server = runner.serve_status(port=0)
     try:
@@ -909,6 +929,7 @@ def test_fleet_runner_fans_out_and_updates_frontier(
     finally:
         server.stop()
 
+    assert started == [2]
     assert summary.episodes_finished == 4
     assert summary.passed == 4
     assert summary.best[problem.problem_id] == 9.0
@@ -2971,6 +2992,12 @@ def test_fleet_cli_uses_repo_path_as_gate_mirror(
         problem.repo_url,
     ]
     lane = config_from_args(build_parser().parse_args([*base, "--witness-host", "Replay"]))
+    with pytest.raises(ValueError, match="witness_host conflicts"):
+        config_from_args(
+            build_parser().parse_args(
+                [*base, "--witness-host", "Replay", "--allow-same-node-witness"]
+            )
+        )
     assert lane.witness_host == "Replay"
     assert FleetRunner(lane)._pool.witness_host == "replay"
     with pytest.raises(ValueError, match="configured witness host"):
@@ -3017,6 +3044,75 @@ def test_rlvr_stop_during_score_releases_session_when_score_returns(
     assert not server._envs and server.pending_envs == 0
     assert all(n.inflight == 0 for n in server._pool.nodes)
     assert all(not w.sessions for w in workers)
+
+
+def test_injected_witness_lane_rejects_same_node_override(
+    tmp_path: Path, problem: ProblemSpec
+) -> None:
+    pool = NodePool(["http://a", "http://b"], witness_host="a")
+    task = FleetTask(problem, Mock(spec=RepoSource))
+    config = FleetConfig(
+        (task,),
+        ("http://a", "http://b"),
+        Mock(),
+        tmp_path,
+        require_worker_token=False,
+        allow_same_node_witness=True,
+    )
+    conflict = "witness_host conflicts with allow_same_node_witness"
+    with pytest.raises(ValueError, match=conflict):
+        FleetRunner(config, pool=pool)
+    with pytest.raises(ValueError, match=conflict):
+        RLVREnvServer({"toy": task}, pool, tmp_path, port=0, allow_same_node_witness=True)
+
+
+def test_fleet_partial_probe_start_failure(tmp_path: Path, problem: ProblemSpec) -> None:
+    release = threading.Event()
+    probe = Mock(spec=RemoteWorkerClient)
+
+    def stall() -> None:
+        release.wait(5)
+        raise WorkerError("offline")
+
+    probe.health.side_effect = stall
+    pool = NodePool(["a", "b"], client_factory=lambda _: probe)
+    config = FleetConfig(
+        (FleetTask(problem, Mock(spec=RepoSource)),),
+        ("a", "b"),
+        Mock(),
+        tmp_path,
+        require_worker_token=False,
+        telemetry_db=tmp_path / "events.db",
+    )
+    runner = FleetRunner(config, pool=pool)
+    start = threading.Thread.start
+    started: list[threading.Thread] = []
+
+    def start_once(thread: threading.Thread) -> None:
+        if started:
+            raise RuntimeError("thread limit")
+        start(thread)
+        started.append(thread)
+
+    try:
+        with (
+            patch.object(runner, "_board_start") as board_start,
+            patch.object(runner, "_board_stop") as board_stop,
+            patch("swarmlab.cluster.fleet_runner._TelemetryWriter") as writer,
+            patch.object(threading.Thread, "start", start_once),
+            pytest.raises(RuntimeError, match="thread limit"),
+        ):
+            runner.run()
+        board_start.assert_called_once()
+        board_stop.assert_called_once()
+        writer.return_value.close.assert_called_once()
+        assert set(pool._checking) == {"a"}
+        done = pool._checking["a"]
+    finally:
+        release.set()
+        for thread in started:
+            thread.join(2)
+    assert done.is_set() and not pool._checking
 
 
 def test_rlvr_reaper_collects_env_left_closing_by_busy_delete(
