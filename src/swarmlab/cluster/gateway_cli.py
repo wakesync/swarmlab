@@ -11,6 +11,7 @@ import signal
 import socket
 import stat
 import sys
+import threading
 from collections.abc import Mapping
 from contextlib import ExitStack
 from pathlib import Path
@@ -121,7 +122,19 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env-file", type=Path, default=ENV_FILE)
     parser.add_argument("--announce-ready", action="store_true", help="Print READY after startup")
+    parser.add_argument(
+        "--announce-port",
+        action="store_true",
+        help="Print 'PORT <n>' with the bound port once listening (before READY)",
+    )
     args = parser.parse_args()
+    if threading.current_thread() is not threading.main_thread():
+        # signal.signal() and set_wakeup_fd() only work on the main thread. Say so
+        # instead of letting the ValueError look like a configuration failure.
+        sys.stderr.write(
+            "Gateway CLI must run on the main thread to install SIGTERM/SIGINT handlers.\n"
+        )
+        return 2
     stopping = False
 
     def on_stop(_sig: int, _frame: FrameType | None) -> None:
@@ -129,41 +142,49 @@ def main() -> int:
         nonlocal stopping
         stopping = True
 
-    try:
-        with ExitStack() as stack:
-            for sig in (signal.SIGTERM, signal.SIGINT):
-                previous = signal.signal(sig, on_stop)
-                stack.callback(signal.signal, sig, previous)
+    with ExitStack() as stack:
+        # Signal plumbing is installed outside the masked startup block below so
+        # its errors are never reported as bind or credential failures.
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            previous = signal.signal(sig, on_stop)
+            stack.callback(signal.signal, sig, previous)
 
-            # A socket pair also works with socket-only selectors. The wakeup byte
-            # covers signals between checking stopping and entering select().
-            reader, writer = socket.socketpair()
-            stack.callback(reader.close)
-            stack.callback(writer.close)
-            reader.setblocking(False)
-            writer.setblocking(False)
-            selector = stack.enter_context(selectors.DefaultSelector())
-            selector.register(reader, selectors.EVENT_READ)
-            old_fd = signal.set_wakeup_fd(writer.fileno(), warn_on_full_buffer=False)
-            stack.callback(signal.set_wakeup_fd, old_fd)
+        # A socket pair also works with socket-only selectors. The wakeup byte
+        # covers signals between checking stopping and entering select().
+        reader, writer = socket.socketpair()
+        stack.callback(reader.close)
+        stack.callback(writer.close)
+        reader.setblocking(False)
+        writer.setblocking(False)
+        selector = stack.enter_context(selectors.DefaultSelector())
+        selector.register(reader, selectors.EVENT_READ)
+        old_fd = signal.set_wakeup_fd(writer.fileno(), warn_on_full_buffer=False)
+        stack.callback(signal.set_wakeup_fd, old_fd)
 
-            stack.enter_context(load_gateway(args.env_file, os.environ))
-            if args.announce_ready and not stopping:
-                sys.stdout.write("READY\n")
-                sys.stdout.flush()
-            # Leave shutdown to the context manager, outside the signal handler.
-            while not stopping:
-                try:
-                    if selector.select():
-                        reader.recv(4096)  # Drain unrelated handled signals too.
-                except (InterruptedError, BlockingIOError):
-                    continue
-    except (KeyError, ValueError, OSError):
-        # Pydantic validation messages may include the raw input. Never log them.
-        sys.stderr.write(
-            "Gateway startup failed. Check bind address, credentials, slot tokens and upstream settings. Local USD limits are not supported.\n"
-        )
-        return 1
+        try:
+            with load_gateway(args.env_file, os.environ) as gateway:
+                if not stopping:
+                    announce = ""
+                    if args.announce_port:
+                        announce += f"PORT {gateway.server_port}\n"
+                    if args.announce_ready:
+                        announce += "READY\n"
+                    if announce:
+                        sys.stdout.write(announce)
+                        sys.stdout.flush()
+                # Leave shutdown to the context manager, outside the signal handler.
+                while not stopping:
+                    try:
+                        if selector.select():
+                            reader.recv(4096)  # Drain unrelated handled signals too.
+                    except (InterruptedError, BlockingIOError):
+                        continue
+        except (KeyError, ValueError, OSError):
+            # Pydantic validation messages may include the raw input. Never log them.
+            sys.stderr.write(
+                "Gateway startup failed. Check bind address, credentials, slot tokens and upstream settings. Local USD limits are not supported.\n"
+            )
+            return 1
     return 0
 
 

@@ -11,6 +11,7 @@ import os
 import posixpath
 import re
 import secrets
+import selectors
 import socket
 import ssl
 import threading
@@ -386,6 +387,14 @@ def _read_bounded_with_deadline(
 
 
 class _GatewayThreadingHTTPServer(ThreadingHTTPServer):
+    """Threading HTTP server whose accept loop sleeps until a connection or shutdown.
+
+    The stdlib ``serve_forever(poll_interval)`` wakes every ``poll_interval`` just to
+    check its shutdown flag. Here ``shutdown()`` writes a byte to a socket pair the
+    loop selects on, so an idle gateway has no periodic wakeups and shutdown is
+    still immediate.
+    """
+
     allow_reuse_address = True
     daemon_threads = True
 
@@ -397,6 +406,75 @@ class _GatewayThreadingHTTPServer(ThreadingHTTPServer):
     ) -> None:
         self.gateway = gateway
         super().__init__(server_address, handler_cls)
+        self._wake_reader, self._wake_writer = socket.socketpair()
+        self._wake_reader.setblocking(False)
+        self._wake_writer.setblocking(False)
+        self._stop_requested = threading.Event()
+        # Set while no serve loop runs, so shutdown() never waits on a loop that
+        # was never entered (matches BaseServer.shutdown semantics).
+        self._serving_done = threading.Event()
+        self._serving_done.set()
+        self._serve_lock = threading.Lock()
+
+    def serve_forever(self, poll_interval: float | None = None) -> None:
+        # poll_interval=None blocks in select() until a connection or wakeup byte.
+        with self._serve_lock:
+            if self._stop_requested.is_set():
+                return
+            self._serving_done.clear()
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(self, selectors.EVENT_READ)
+                selector.register(self._wake_reader, selectors.EVENT_READ)
+                while not self._stop_requested.is_set():
+                    ready = selector.select(poll_interval)
+                    if self._stop_requested.is_set():
+                        break
+                    for key, _events in ready:
+                        if key.fileobj is self._wake_reader:
+                            self._drain_wakeups()
+                        else:
+                            self._accept_one()
+                    self.service_actions()
+        finally:
+            self._serving_done.set()
+
+    def _accept_one(self) -> None:
+        # Mirrors socketserver.BaseServer._handle_request_noblock (not in typeshed).
+        try:
+            request, client_address = self.get_request()
+        except OSError:
+            return
+        if not self.verify_request(request, client_address):
+            self.shutdown_request(request)
+            return
+        try:
+            self.process_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+            self.shutdown_request(request)
+        except BaseException:
+            self.shutdown_request(request)
+            raise
+
+    def _drain_wakeups(self) -> None:
+        with contextlib.suppress(BlockingIOError, InterruptedError):
+            while self._wake_reader.recv(4096):
+                pass
+
+    def shutdown(self) -> None:
+        """Stop serve_forever() and wait for it, like ``BaseServer.shutdown``."""
+        with self._serve_lock:
+            self._stop_requested.set()
+        # A full buffer already guarantees a pending wakeup.
+        with contextlib.suppress(BlockingIOError, InterruptedError):
+            self._wake_writer.send(b"\0")
+        self._serving_done.wait()
+
+    def server_close(self) -> None:
+        super().server_close()
+        self._wake_reader.close()
+        self._wake_writer.close()
 
 
 class _InferenceGatewayHandler(BaseHTTPRequestHandler):
@@ -1031,7 +1109,6 @@ class InferenceGatewayServer:
         )
         self._thread = threading.Thread(
             target=self._httpd.serve_forever,
-            kwargs={"poll_interval": 0.1},
             name="swarmlab-inference-gateway",
             daemon=True,
         )
