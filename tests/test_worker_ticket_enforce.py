@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import platform
 import select
 import shutil
 import signal
@@ -560,6 +561,8 @@ def setpriv_probe(monkeypatch: pytest.MonkeyPatch):
         ("/usr/bin/setpriv", 1000, 0o100755),
         ("/usr/bin/setpriv", 0, 0o100775),
         ("/usr/bin/setpriv", 0, 0o100757),
+        ("/usr/bin/setpriv", 0, 0o040755),
+        ("/usr/bin/setpriv", 0, 0o100644),
     ],
 )
 def test_setpriv_rejects_untrusted_target(
@@ -568,6 +571,7 @@ def test_setpriv_rejects_untrusted_target(
     fs, probe = setpriv_probe
     fs.path.realpath.return_value = path
     fs.stat.return_value = SimpleNamespace(st_uid=uid, st_mode=mode)
+    fs.access.return_value = bool(mode & 0o111)
     with pytest.raises(FileNotFoundError, match="setpriv"):
         supervisor._resolve_setpriv()
     probe.assert_not_called()
@@ -697,6 +701,26 @@ def test_handshake_deadline(monkeypatch: pytest.MonkeyPatch, error: type[Excepti
         sock.do_handshake()
 
 
+def _in_socket_wait(task: Path) -> bool:
+    try:
+        if "State:\tS" not in (task / "status").read_text():
+            return False
+        wait = (task / "wchan").read_text().strip()
+    except OSError:
+        wait = "0"
+    if wait and wait != "0":
+        # Accept compiler suffixes such as do_poll.constprop.0.
+        return "poll" in wait or "recv" in wait or wait in {"sk_wait_data", "wait_woken"}
+
+    # Hidden wait channel: rule out a lock wait on known Linux syscall ABIs.
+    try:
+        syscall = (task / "syscall").read_text().split()
+    except OSError:
+        return True  # Restricted procfs: rely on the handshake frame.
+    futex = {"x86_64": "202", "aarch64": "98", "riscv64": "98", "i686": "240", "armv7l": "240"}
+    return not syscall or syscall[0] not in ("running", futex.get(platform.machine()), "449")
+
+
 def test_close_during_tls_handshake(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
@@ -733,20 +757,8 @@ def test_close_during_tls_handshake(
                 if frame and frame.f_code is ssl.SSLSocket.do_handshake.__code__:
                     if sys.platform != "linux":
                         break
-                    status = Path(f"/proc/self/task/{handler.native_id}/status")
-                    if "State:\tS" in status.read_text():
-                        try:
-                            wait = status.with_name("wchan").read_text().strip()
-                        except (PermissionError, FileNotFoundError):
-                            break  # Kernel does not expose wait channels.
-                        # Accept compiler suffixes such as do_poll.constprop.0.
-                        if (
-                            wait == "0"
-                            or "poll" in wait
-                            or "recv" in wait
-                            or wait == "sk_wait_data"
-                        ):
-                            break
+                    if _in_socket_wait(Path(f"/proc/self/task/{handler.native_id}")):
+                        break
                 assert time.monotonic() < deadline, "TLS handler did not block"
                 time.sleep(0.005)
             with daemon.lock:
