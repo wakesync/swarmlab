@@ -290,6 +290,7 @@ class RLVREnvServer:
     def stop(self) -> None:
         with self._lock:
             self._stopping = True
+        self._pool.wake_waiters()
         self._stop.set()
         self._httpd.shutdown()
         self._httpd.server_close()
@@ -769,6 +770,9 @@ class RLVREnvServer:
                 raise RLVREnvError("unknown env_id", 404)
             if not only_if_stale:
                 env.closing = True
+        if not only_if_stale:
+            # A scorer may hold env.lock while waiting for the witness lane.
+            self._pool.wake_waiters()
         if not env.lock.acquire(timeout=0.0 if only_if_stale else 1.0):
             if only_if_stale:
                 return False

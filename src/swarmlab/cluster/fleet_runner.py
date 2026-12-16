@@ -212,6 +212,8 @@ class NodePool:
 
         factory = client_factory or default_factory
         self._nodes = [NodeState(url=u, client=factory(u)) for u in dict.fromkeys(urls)]
+        # SIGINT/SIGTERM can interrupt the main thread while it holds this lock.
+        # runner.stop() -> wake_waiters() must be able to reacquire it.
         self._lock = threading.RLock()
         # Leave a selection window after each asynchronous probe, even at TTL zero.
         self._ttl = max(0.05, health_ttl_s)

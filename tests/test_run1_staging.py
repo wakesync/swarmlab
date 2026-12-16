@@ -1292,6 +1292,22 @@ def test_witness_restart(
     assert not any(n.inflight for n in runner.pool.nodes)
 
 
+def test_stop_reenters_pool_lock(tmp_path: Path, worker_token: None) -> None:
+    from threading import Thread
+
+    runner = FleetRunner(config_from_args(build_parser().parse_args(_fleet_args(tmp_path))))
+
+    def interrupted() -> None:
+        with runner.pool._lock:
+            runner.stop()
+
+    thread = Thread(target=interrupted, daemon=True)
+    thread.start()
+    thread.join(1)
+    assert not thread.is_alive(), "stop deadlocked reacquiring the pool lock"
+    assert runner._stop.is_set() and runner._launch_done.is_set()
+
+
 def test_stop_wakes_witness_wait(
     tmp_path: Path, worker_token: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
