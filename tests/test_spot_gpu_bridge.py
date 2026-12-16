@@ -1,7 +1,7 @@
 """Regression tests for policy isolation and request-time sampling metadata."""
 
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -13,6 +13,7 @@ from swarmlab.rlvr import (
     build_grpo_group,
     to_verifiers_record,
 )
+from swarmlab.rlvr.env_server import verifiers_rollout_adapter
 from test_rlvr_spot_gpu_bridge import _reply
 from test_rlvr_spot_gpu_bridge import env as env
 from test_rlvr_spot_gpu_bridge import gpu as gpu
@@ -47,7 +48,15 @@ def test_later_encoder_failure_exports_only_aligned_turn(env: Mock) -> None:
     params = SamplingParams()
     turn = TokenizedTurn({"content": "ok"}, (2,), (-0.1,), sampling_params=params)
     encoder = Mock(side_effect=[(1,), RuntimeError("encoder")])
-    row = SpotGPUGRPOBridge(env, lambda _: turn, encode_observation=encoder).rollout("x")
+    bridge = SpotGPUGRPOBridge(env, lambda _: turn, encode_observation=encoder)
+    adapter_record: dict[str, object] = {}
+
+    def capture_adapter(*args: Any, **kwargs: Any) -> dict[str, object]:
+        adapter_record.update(verifiers_rollout_adapter(*args, **kwargs))
+        return adapter_record
+
+    with patch("swarmlab.rlvr.spot_gpu_bridge.verifiers_rollout_adapter", capture_adapter):
+        row = bridge.rollout("x")
 
     env.close.assert_called_once_with("e")
     env.step.assert_called_once()
@@ -55,10 +64,17 @@ def test_later_encoder_failure_exports_only_aligned_turn(env: Mock) -> None:
     assert row.turn_sampling_params == (params,)
     record = to_verifiers_record(row)
     assert record["reward"] is None
+    assert record["prompt"] == [
+        {"role": "system", "content": "s"},
+        {"role": "user", "content": "o"},
+    ]
     assert record["completion"] == [{"role": "assistant", "content": "ok"}]
     assert record["prompt_ids"] == [1] and record["completion_ids"] == [2]
     info = record["info"]
     assert isinstance(info, dict) and info["stop_reason"] == row.stop_reason
+    assert info["error"] == "untrainable rollout"
+    adapter_info = adapter_record["info"]
+    assert isinstance(adapter_info, dict) and adapter_info["status"] == 503
     assert info["turn_sampling_params"] == [params.payload()]
 
 
