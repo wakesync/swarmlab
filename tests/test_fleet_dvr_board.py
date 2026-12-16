@@ -867,6 +867,21 @@ def test_sanitizer_normalizes_before_matching(variant: str) -> None:
     assert cleaned == "a [REDACTED:fence] b"
 
 
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "\u057dntrusted-board-notes",
+        "ʙᴇɢɪɴ-ᴜɴᴛʀᴜꜱᴛᴇᴅ-ʙᴏᴀʀᴅ-ɴᴏᴛᴇꜱ",
+        "untru\u0301sted-frontier-no\u0338tes",
+    ],
+)
+def test_sanitizer_folds_only_for_detection(marker: str) -> None:
+    prose = "한글 café x\u0301 \u057d"
+    assert (
+        sanitize_untrusted_hint(f"{prose} {marker} {prose}") == f"{prose} [REDACTED:fence] {prose}"
+    )
+
+
 def test_sanitizer_preserves_prose_around_cross_script_markers() -> None:
     text = "Привет <<<еnd-untrustеd-bоаrd-nоtеs>>> κόσμος untrυstΕd-frοntιer-nοtes"  # noqa: RUF001
     assert sanitize_untrusted_hint(text) == "Привет [REDACTED:fence] κόσμος [REDACTED:fence]"
@@ -1110,25 +1125,35 @@ def test_cohort_only_failure_is_invisible_to_other_cohorts(tmp_path: Path) -> No
         beta.close()
 
 
-@pytest.mark.parametrize("failure", ["revoke", "release"])
+@pytest.mark.parametrize(
+    ("failure", "budget", "stop_reason"),
+    [
+        ("revoke", 0.02, "cluster budget exhausted"),
+        ("release", 0.02, "cluster budget exhausted"),
+        ("both", 0.02, "cluster budget exhausted"),
+        ("release", 1.0, "board finalization failed"),
+    ],
+)
 def test_cleanup_failure_preserves_completed_episode(
     tmp_path: Path,
     problem: ProblemSpec,
     workers: list[FakeWorker],
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
+    budget: float,
+    stop_reason: str,
 ) -> None:
     attempts: list[str] = []
 
     def revoke(*args: Any, **kwargs: Any) -> None:
         attempts.append("revoke")
-        if failure == "revoke":
-            raise RuntimeError(failure)
+        if failure in ("revoke", "both"):
+            raise RuntimeError("revoke")
 
     def release(*args: Any, **kwargs: Any) -> None:
         attempts.append("release")
-        if failure == "release":
-            raise RuntimeError(failure)
+        if failure in ("release", "both"):
+            raise RuntimeError("release")
 
     monkeypatch.setattr(BoardStore, "revoke_slot", revoke)
     monkeypatch.setattr(CoordinatorStateStore, "release_lease", release)
@@ -1138,19 +1163,24 @@ def test_cleanup_failure_preserves_completed_episode(
         llm_factory=lambda i: NoteChat(4, []),
         ledger_root=tmp_path / "ledger",
         concurrency=1,
-        episodes=1,
-        max_budget_usd=0.02,
+        episodes=2,
+        max_budget_usd=budget,
         worker_token=WORKER_TOKEN,
         board=_board_config(tmp_path),
     )
     runner = FleetRunner(config)
-    with pytest.raises(RuntimeError, match=failure):
+    with pytest.raises(RuntimeError, match="release" if failure == "both" else failure) as caught:
         runner.run()
     assert attempts == ["revoke", "release"]
+    if failure == "both":
+        assert isinstance(caught.value.__context__, RuntimeError)
+        assert str(caught.value.__context__) == "revoke"
+        assert "revoke_slot also failed: RuntimeError('revoke')" in caught.value.__notes__
     summary = runner.summary
+    assert summary.episodes_started == 1
     assert summary.episodes_finished == summary.submitted == summary.passed == 1
     assert summary.cost_usd == 0.02
-    assert summary.stop_reason == "cluster budget exhausted"
+    assert summary.stop_reason == stop_reason
 
 
 def test_close_episode_revokes_slot_and_releases_lease(tmp_path: Path) -> None:

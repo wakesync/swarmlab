@@ -2361,23 +2361,24 @@ _FENCE_MARKER_RE = re.compile(
 _ANGLE_RUN_RE = re.compile(r"[<>](?:[ \t]*[<>]){2,}")
 
 
-# One code point per replacement keeps match offsets aligned with the source.
+# Confusables for the fence alphabet, including Latin small capitals.
 _FENCE_FOLD = str.maketrans(
     {
         ord(ch): latin
         for latin, variants in {
-            "a": "\u0430\u0410\u03b1\u0391",
-            "b": "\u0412\u0392\u03b2\u042c",
-            "d": "\u0501",
-            "e": "\u0435\u0415\u0395\u03b5",
-            "f": "\u03dc\u0492",
-            "i": "\u0456\u0406\u0399\u03b9",
-            "n": "\u039d\u0578",
-            "o": "\u043e\u041e\u03bf\u039f",
-            "r": "\u0433\u0413",
-            "s": "\u0455\u0405",
-            "t": "\u0442\u0422\u03c4\u03a4",
-            "u": "\u03c5\u054d",
+            "a": "\u0430\u0410\u03b1\u0391\u1d00",
+            "b": "\u0412\u0392\u03b2\u042c\u0299",
+            "d": "\u0501\u1d05",
+            "e": "\u0435\u0415\u0395\u03b5\u1d07",
+            "f": "\u03dc\u0492\ua730",
+            "g": "\u0262",
+            "i": "\u0456\u0406\u0399\u03b9\u026a",
+            "n": "\u039d\u0578\u0274",
+            "o": "\u043e\u041e\u03bf\u039f\u1d0f",
+            "r": "\u0433\u0413\u0280",
+            "s": "\u0455\u0405\ua731",
+            "t": "\u0442\u0422\u03c4\u03a4\u1d1b",
+            "u": "\u03c5\u054d\u057d\u1d1c",
         }.items()
         for ch in variants
     }
@@ -2403,11 +2404,21 @@ def sanitize_untrusted_hint(text: str, limit: int = 4000) -> str:
     """
     cleaned = neutralize_prompt_labels(_scrubbed(_strip_format_chars(text), limit))
     # Match on a folded copy, never transliterate surrounding prose.
+    # Decomposition can expand characters and stripping accents can shrink
+    # them. Track source offsets so redactions still slice the original prose.
+    folded: list[str] = []
+    offsets: list[int] = []
+    for index, char in enumerate(cleaned):
+        for base in unicodedata.normalize("NFKD", char):
+            if not unicodedata.combining(base):
+                folded.append(base)
+                offsets.append(index)
+    offsets.append(len(cleaned))
     parts: list[str] = []
     start = 0
-    for marker in _FENCE_MARKER_RE.finditer(cleaned.translate(_FENCE_FOLD)):
-        parts.extend((cleaned[start : marker.start()], "[REDACTED:fence]"))
-        start = marker.end()
+    for marker in _FENCE_MARKER_RE.finditer("".join(folded).translate(_FENCE_FOLD)):
+        parts.extend((cleaned[start : offsets[marker.start()]], "[REDACTED:fence]"))
+        start = offsets[marker.end()]
     cleaned = "".join(parts) + cleaned[start:]
     return _ANGLE_RUN_RE.sub(
         lambda m: "".join("\u2039" if ch == "<" else "\u203a" for ch in m.group(0) if ch in "<>"),
