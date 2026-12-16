@@ -1056,7 +1056,7 @@ def test_rlvr_masks_inherited_violation(
     source.write_text(source.read_text().replace("r :=", "assume false; r :="))
     _git(repo, "commit", "-qam", "invalid input")
     pinned = problem.model_copy(update={"base_sha": _git(repo, "rev-parse", "HEAD").strip()})
-    gate = PatchGuardGate(AntiVacuityConfig())
+    gate = PatchGuardGate(AntiVacuityConfig(required_ensures=("ensures r > 0",)))
     with _rlvr_server(tmp_path, pinned, workers, gate) as server:
         client = RLVREnvClient(server.url, token=ENV_TOKEN)
         eid = cast(str, client.reset("toy")["env_id"])
@@ -2516,6 +2516,8 @@ def test_live_gate_rejects_dafny_cheats(problem: ProblemSpec, cheat: str) -> Non
     decision = PatchGuardGate(AntiVacuityConfig()).inspect(problem, _git(repo, "diff"))
     assert decision.verdict is Verdict.REJECTED_VACUOUS and not decision.ok
     assert cheat in (decision.reason or "")
+    blind = PatchGuardGate(AntiVacuityConfig(), mirror=repo / "absent")
+    assert blind.inspect(problem, _git(repo, "diff")).verdict is Verdict.REJECTED_VACUOUS
 
 
 @pytest.mark.parametrize("failure", ["transport", "pinned_base"])
@@ -2532,10 +2534,22 @@ def test_rlvr_masks_unavailable_diff(
         return DiffResult("untrusted", ("value.txt",), "f" * 40)
 
     with _rlvr_server(tmp_path, problem, workers, PatchGuardGate()) as server:
-        monkeypatch.setattr(RemoteWorkerClient, "diff", unavailable)
         client = RLVREnvClient(server.url, token=ENV_TOKEN)
         eid = cast(str, client.reset("toy")["env_id"])
+        client.step(eid, tool_call("write_file", path="value.txt", content="5\n"))
+        with monkeypatch.context() as mp:
+            mp.setattr(RemoteWorkerClient, "diff", unavailable)
+            if failure == "transport":
+                with pytest.raises(RLVREnvError) as error:
+                    client.score(eid)
+                assert error.value.status == 502
+                assert not any(w.verifies for w in workers)
+            else:
+                client.score(eid)
         scored = client.score(eid)
+        if failure == "transport":
+            assert scored["trainable"] is True and client.score(eid) == scored
+            return
         assert scored["reward"] is None and scored["trainable"] is False
         assert not any(w.verifies for w in workers)
         assert client.score(eid) == scored
@@ -2633,7 +2647,7 @@ def test_live_gate_reports_unreconstructable_workspace_as_error(
     (repo / "value.txt").write_text("5\n")
     patch = _git(repo, "diff")
     _git(repo, "checkout", "-q", "--", "value.txt")
-    policy = AntiVacuityConfig()
+    policy = AntiVacuityConfig(required_ensures=("ensures r > 0",))
     remote = problem.model_copy(update={"repo_url": "https://example.invalid/toy.git"})
 
     # No local mirror for a remote problem: an infrastructure error, not a policy verdict.
@@ -2648,18 +2662,40 @@ def test_live_gate_reports_unreconstructable_workspace_as_error(
     assert PatchGuardGate().inspect(remote, patch).ok
     assert not _git(repo, "status", "--short")
 
-    # Through /env/score the error is masked and nothing reaches a Witness.
     gate = PatchGuardGate(policy, mirror=tmp_path / "no-such-mirror")
     with _rlvr_server(tmp_path, problem, workers, gate) as server:
-        client = RLVREnvClient(server.url, token=ENV_TOKEN)
-        eid = cast(str, client.reset("toy")["env_id"])
-        client.step(eid, tool_call("write_file", path="value.txt", content="5\n"))
-        scored = client.score(eid)
-        client.close(eid)
-    assert scored["verdict"] == "error"
-    assert scored["reward"] is None and scored["trainable"] is False
-    assert cast(dict[str, Any], scored["anti_vacuity"])["state"] == "not_run"
+        with pytest.raises(RLVREnvError, match="--repo-path") as error:
+            server.reset("toy")
+        assert error.value.status == 503 and server.pending_envs == 0
     assert not any(w.verifies for w in workers)
+
+
+@pytest.mark.parametrize("mode", ["120000", "160000"])
+def test_gate_tree_preflight(problem: ProblemSpec, mode: str) -> None:
+    repo = Path(problem.repo_url)
+    oid = (
+        problem.base_sha if mode == "160000" else _git(repo, "rev-parse", "HEAD:value.txt").strip()
+    )
+    _git(repo, "update-index", "--add", "--cacheinfo", f"{mode},{oid},link")
+    _git(repo, "commit", "-qm", "unsupported entry")
+    pinned = problem.model_copy(update={"base_sha": _git(repo, "rev-parse", "HEAD").strip()})
+    plain = pinned.model_copy(update={"allowed_paths": ("value.txt",)})
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",),)))
+    gate.preflight(plain)
+    (repo / "value.txt").write_text("5\n")
+    patch = _git(repo, "diff", "--", "value.txt")
+    assert gate.inspect(plain, patch).ok and gate.hostile_commands == ("false",)
+    required = PatchGuardGate(AntiVacuityConfig(required_ensures=("ensures r > 0",)))
+    with pytest.raises(ValueError, match=mode):
+        required.preflight(plain)
+    assert required.inspect(plain, patch).verdict is Verdict.ERROR
+    with pytest.raises(ValueError, match=mode):
+        gate.preflight(pinned)
+    source = repo / "spec.dfy"
+    source.write_text(source.read_text().replace(":= 1", ":= 2"))
+    dafny = _git(repo, "diff", "--", "spec.dfy")
+    assert gate.inspect(pinned, dafny).verdict is Verdict.ERROR
+    assert gate.inspect(plain, dafny).verdict is Verdict.REJECTED_HOSTILE
 
 
 def test_fleet_cli_uses_repo_path_as_gate_mirror(

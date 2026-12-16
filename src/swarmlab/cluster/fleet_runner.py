@@ -519,6 +519,10 @@ class FleetTask:
     gate: SubmissionGate = field(default_factory=PatchGuardGate)
     weight: int = 1
 
+    def preflight(self) -> None:
+        if isinstance(self.gate, PatchGuardGate):
+            self.gate.preflight(self.problem)
+
 
 type LLMFactory = Callable[[int], ChatClient]
 
@@ -723,6 +727,8 @@ class FleetRunner:
         *,
         pool: NodePool | None = None,
     ) -> None:
+        for task in config.tasks:
+            task.preflight()
         self._config = config
         self._pool = pool or NodePool(
             config.worker_urls,

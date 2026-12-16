@@ -321,6 +321,10 @@ class RLVREnvServer:
         task = self._tasks.get(task_id)
         if task is None:
             raise RLVREnvError("unknown task_id", 404)
+        try:
+            task.preflight()
+        except ValueError as exc:
+            raise RLVREnvError(str(exc), 503) from None
         self._reserve_slot()
         registered = False
         pair: tuple[NodeState, NodeState | None] | None = None
@@ -496,7 +500,9 @@ class RLVREnvServer:
             env.touched = time.monotonic()
             try:
                 diff = env.node.client.diff(env.session_id)
-            except WorkerError:
+            except WorkerError as exc:
+                if exc.status is None or exc.status >= 500 or exc.status in (408, 429):
+                    raise RLVREnvError("session diff unavailable; retry score", 502) from None
                 scored = self._unverified_score(
                     env, "worker_error", None, "session diff unavailable"
                 )

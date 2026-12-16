@@ -19,6 +19,7 @@ Witness microVM.
 
 from __future__ import annotations
 
+import fnmatch
 import os
 import re
 import shlex
@@ -47,7 +48,31 @@ def verifier_command_targets(problem: ProblemSpec) -> tuple[str, ...]:
     return tuple(os.path.normpath(arg.split("=", 1)[-1]) for arg in problem.verifier.command)
 
 
-def _patched_dafny_files(repo: Path, base_sha: str, patch: str | None) -> dict[str, str]:
+def _dafny_target(entries: list[bytes], allowed_paths: tuple[str, ...]) -> bool:
+    """Predict reconstruction from declared targets and editable pinned sources."""
+    patterns = tuple(p.rstrip("/").casefold() for p in allowed_paths)
+    if any(p.endswith((".dfy", "*")) for p in patterns):
+        return True
+    for entry in entries:
+        if entry.lower().endswith(b".dfy"):
+            path = Path(os.fsdecode(entry.split(b"\t", 1)[1]))
+            if any(
+                fnmatch.fnmatchcase(str(parent).casefold(), pattern)
+                for parent in (path, *path.parents)
+                for pattern in patterns
+            ):
+                return True
+    return False
+
+
+def _patched_dafny_files(
+    repo: Path,
+    base_sha: str,
+    patch: str | None,
+    *,
+    preflight: bool = False,
+    optional_targets: tuple[str, ...] | None = None,
+) -> dict[str, str]:
     """Apply a guarded diff in a disposable index, never in the source checkout.
 
     Read blobs directly, without following symlinks or running checkout filters.
@@ -91,13 +116,20 @@ def _patched_dafny_files(repo: Path, base_sha: str, patch: str | None) -> dict[s
         git("read-tree", base_sha)
         if patch is not None:
             git("apply", "--cached", "--whitespace=nowarn", "-", data=patch.encode())
+        entries = git("ls-files", "--stage", "-z").split(b"\0")[:-1]
+        if (
+            preflight
+            and optional_targets is not None
+            and not _dafny_target(entries, optional_targets)
+        ):
+            return {}
         files: dict[str, str] = {}
-        for entry in git("ls-files", "--stage", "-z").split(b"\0")[:-1]:
+        for entry in entries:
             header, name = entry.split(b"\t", 1)
             mode, oid, stage = header.split()
             if mode not in (b"100644", b"100755") or stage != b"0":
-                raise ValueError("unsupported checkout entry")
-            if name.lower().endswith(b".dfy"):
+                raise ValueError(f"unsupported checkout mode {mode.decode()} (symlink/gitlink)")
+            if not preflight and name.lower().endswith(b".dfy"):
                 files[os.fsdecode(name)] = git("cat-file", "blob", oid.decode("ascii")).decode(
                     errors="replace"
                 )
@@ -111,6 +143,27 @@ class PatchGuardGate:
     anti_vacuity: AntiVacuityConfig | None = None
     max_patch_bytes: int = 1_048_576
     mirror: Path | None = None
+
+    def preflight(self, problem: ProblemSpec) -> None:
+        """Validate the coordinator mirror before reserving rollout capacity."""
+        policy = self.anti_vacuity
+        if policy is None:
+            return
+        targets = problem.allowed_paths if policy.forbid_dafny_cheats else ()
+        try:
+            _patched_dafny_files(
+                self.mirror or Path(problem.repo_url),
+                problem.base_sha,
+                None,
+                preflight=True,
+                optional_targets=None if policy.required_ensures else targets,
+            )
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            detail = str(exc) if isinstance(exc, ValueError) else "unreadable pinned commit"
+            raise ValueError(
+                f"gate preflight: {detail}; supply --repo-path or a local repo_url containing "
+                f"{problem.base_sha}; Dafny reconstruction requires regular files only"
+            ) from None
 
     @property
     def hostile_commands(self) -> tuple[str, ...]:
@@ -135,7 +188,13 @@ class PatchGuardGate:
             )
         if self.anti_vacuity is not None:
             report = check_static_anti_vacuity(patch_diff, self.anti_vacuity)
-            if self.anti_vacuity.required_ensures or self.anti_vacuity.forbid_dafny_cheats:
+            if report.ok and (
+                self.anti_vacuity.required_ensures
+                or (
+                    self.anti_vacuity.forbid_dafny_cheats
+                    and any(path.lower().endswith(".dfy") for path in guard.touched_paths)
+                )
+            ):
                 repo = self.mirror or Path(problem.repo_url)
                 try:
                     base = _patched_dafny_files(repo, problem.base_sha, None)
@@ -146,9 +205,8 @@ class PatchGuardGate:
                             reason="anti-vacuity: invalid pinned base workspace",
                             touched_paths=guard.touched_paths,
                         )
-                    if report.ok:
-                        files = _patched_dafny_files(repo, problem.base_sha, patch_diff)
-                        report = check_workspace_anti_vacuity(files, self.anti_vacuity)
+                    files = _patched_dafny_files(repo, problem.base_sha, patch_diff)
+                    report = check_workspace_anti_vacuity(files, self.anti_vacuity)
                 except (OSError, ValueError, subprocess.SubprocessError):
                     return GateDecision(
                         ok=False,
