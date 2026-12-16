@@ -52,6 +52,7 @@ from swarmlab.cluster.fleet_runner import (
     config_from_args,
     parse_price_table,
 )
+from swarmlab.cluster.fleet_runner import main as fleet_main
 from swarmlab.cluster.live_gate import PatchGuardGate
 from swarmlab.contracts import (
     EvidenceLevel,
@@ -1048,6 +1049,18 @@ def test_rlvr_env_reset_step_score_close(
     _replay_ok(tmp_path / "rlvr-ledger", problem.problem_id, capsys)
 
 
+def test_gate_masks_inherited_violation_on_plain_edit(problem: ProblemSpec) -> None:
+    repo = Path(problem.repo_url)
+    source = repo / "spec.dfy"
+    source.write_text(source.read_text().replace("r :=", "assume false; r :="))
+    _git(repo, "commit", "-qam", "invalid input")
+    pinned = problem.model_copy(update={"base_sha": _git(repo, "rev-parse", "HEAD").strip()})
+    (repo / "value.txt").write_text("5\n")
+    decision = PatchGuardGate(AntiVacuityConfig()).inspect(pinned, _git(repo, "diff"))
+    assert not decision.ok and decision.verdict is Verdict.ERROR
+    assert "invalid pinned base" in (decision.reason or "")
+
+
 def test_rlvr_masks_inherited_violation(
     tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
 ) -> None:
@@ -1056,7 +1069,7 @@ def test_rlvr_masks_inherited_violation(
     source.write_text(source.read_text().replace("r :=", "assume false; r :="))
     _git(repo, "commit", "-qam", "invalid input")
     pinned = problem.model_copy(update={"base_sha": _git(repo, "rev-parse", "HEAD").strip()})
-    gate = PatchGuardGate(AntiVacuityConfig(required_ensures=("ensures r > 0",)))
+    gate = PatchGuardGate(AntiVacuityConfig())
     with _rlvr_server(tmp_path, pinned, workers, gate) as server:
         client = RLVREnvClient(server.url, token=ENV_TOKEN)
         eid = cast(str, client.reset("toy")["env_id"])
@@ -2520,7 +2533,7 @@ def test_live_gate_rejects_dafny_cheats(problem: ProblemSpec, cheat: str) -> Non
     assert blind.inspect(problem, _git(repo, "diff")).verdict is Verdict.REJECTED_VACUOUS
 
 
-@pytest.mark.parametrize("failure", ["transport", "pinned_base"])
+@pytest.mark.parametrize("failure", ["transport", "gateway", "missing", "pinned_base"])
 def test_rlvr_masks_unavailable_diff(
     tmp_path: Path,
     problem: ProblemSpec,
@@ -2528,9 +2541,11 @@ def test_rlvr_masks_unavailable_diff(
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
 ) -> None:
+    retryable = failure in ("transport", "gateway")
+
     def unavailable(self: RemoteWorkerClient, session_id: str) -> DiffResult:
-        if failure == "transport":
-            raise WorkerError("unavailable", status=502)
+        if failure != "pinned_base":
+            raise WorkerError("unavailable", status={"gateway": 502, "missing": 404}.get(failure))
         return DiffResult("untrusted", ("value.txt",), "f" * 40)
 
     with _rlvr_server(tmp_path, problem, workers, PatchGuardGate()) as server:
@@ -2539,17 +2554,18 @@ def test_rlvr_masks_unavailable_diff(
         client.step(eid, tool_call("write_file", path="value.txt", content="5\n"))
         with monkeypatch.context() as mp:
             mp.setattr(RemoteWorkerClient, "diff", unavailable)
-            if failure == "transport":
+            if retryable:
                 with pytest.raises(RLVREnvError) as error:
                     client.score(eid)
                 assert error.value.status == 502
                 assert not any(w.verifies for w in workers)
             else:
-                client.score(eid)
+                assert client.score(eid)["status"] == "worker_error"
         scored = client.score(eid)
-        if failure == "transport":
+        if retryable:
             assert scored["trainable"] is True and client.score(eid) == scored
             return
+        assert scored["status"] == "worker_error"
         assert scored["reward"] is None and scored["trainable"] is False
         assert not any(w.verifies for w in workers)
         assert client.score(eid) == scored
@@ -2681,10 +2697,19 @@ def test_gate_tree_preflight(problem: ProblemSpec, mode: str) -> None:
     pinned = problem.model_copy(update={"base_sha": _git(repo, "rev-parse", "HEAD").strip()})
     plain = pinned.model_copy(update={"allowed_paths": ("value.txt",)})
     gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",),)))
+    assert gate.hostile_commands == ("false",)
+    with pytest.raises(ValueError, match=mode):
+        gate.preflight(plain)
+    _git(repo, "rm", "--cached", "spec.dfy")
+    _git(repo, "commit", "-qm", "non-Dafny base")
+    _git(repo, "add", "-N", "spec.dfy")
+    pinned = pinned.model_copy(update={"base_sha": _git(repo, "rev-parse", "HEAD").strip()})
+    plain = pinned.model_copy(update={"allowed_paths": ("value.txt",)})
+    gate = PatchGuardGate(AntiVacuityConfig())
     gate.preflight(plain)
     (repo / "value.txt").write_text("5\n")
     patch = _git(repo, "diff", "--", "value.txt")
-    assert gate.inspect(plain, patch).ok and gate.hostile_commands == ("false",)
+    assert gate.inspect(plain, patch).ok
     required = PatchGuardGate(AntiVacuityConfig(required_ensures=("ensures r > 0",)))
     with pytest.raises(ValueError, match=mode):
         required.preflight(plain)
@@ -2699,7 +2724,10 @@ def test_gate_tree_preflight(problem: ProblemSpec, mode: str) -> None:
 
 
 def test_fleet_cli_uses_repo_path_as_gate_mirror(
-    tmp_path: Path, problem: ProblemSpec, monkeypatch: pytest.MonkeyPatch
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    problem: ProblemSpec,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     spec = tmp_path / "problem.json"
     spec.write_text(problem.model_dump_json())
@@ -2731,6 +2759,8 @@ def test_fleet_cli_uses_repo_path_as_gate_mirror(
     assert isinstance(plain, PatchGuardGate)
     assert plain.anti_vacuity is None and plain.mirror is None
     policy_args = [*base, "--required-ensures", "ensures r > 0"]
+    assert fleet_main([*policy_args, "--repo-path", str(tmp_path / "missing")]) == 2
+    assert "error: gate preflight" in capsys.readouterr().err
     guarded = config_from_args(build_parser().parse_args(policy_args)).tasks[0].gate
     assert isinstance(guarded, PatchGuardGate)
     assert guarded.anti_vacuity is not None and guarded.mirror == Path(problem.repo_url)

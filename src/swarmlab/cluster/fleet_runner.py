@@ -1952,10 +1952,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(list(argv) if argv is not None else None)
     try:
         config = config_from_args(args)
+        runner = FleetRunner(config)
     except (OSError, ValueError) as exc:
         sys.stderr.write(f"error: {exc}\n")
         return 2
-    runner = FleetRunner(config)
 
     def handle_signal(signum: int, frame: Any) -> None:
         runner.stop(f"signal {signum}")

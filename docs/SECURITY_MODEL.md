@@ -4,7 +4,7 @@ SwarmLab accepts code and claims from anyone, human or agent. This document stat
 
 ## Cluster policy gates and RLVR retries
 
-For any anti-vacuity policy, give the coordinator a local Git mirror containing the exact `base_sha` via `--repo-path` or a local `repo_url`. Worker access to a remote URL is not enough. Fleet startup and RLVR reset check the pin before allocating workers. Required `ensures` clauses, declared Dafny targets and broad wildcard targets can require a regular-file-only tree. Use a compatible pinned commit for these tasks; symlinks and submodules are not followed. At submission, non-Dafny diffs without required clauses skip workspace reconstruction, not static checks or Witness replay.
+For any anti-vacuity policy, give the coordinator a local Git mirror containing the exact `base_sha` via `--repo-path` or a local `repo_url`. Worker access to a remote URL is not enough. Fleet startup and RLVR reset check the pin before allocating workers. Required `ensures` clauses, pinned Dafny sources (including frozen files), declared Dafny targets and broad wildcard targets can require a regular-file-only tree. Use a compatible pinned commit for these tasks; symlinks and submodules are not followed. With cheat checks enabled, submission skips full reconstruction only if neither the pin nor the diff contains `.dfy` paths and no clauses are required. Static checks still run first. An inherited violation masks the sample before Witness replay.
 
 Retry `/env/score` on the same environment after a diff transport 502. Do not replay a tool command to recover a score. RLVR keeps the exec journal in memory, not as a durable restart log. A command with an unknown outcome may have changed the workspace and is not automatically rerun.
 
