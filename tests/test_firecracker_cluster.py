@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import cast
 
@@ -1776,24 +1777,114 @@ def gateway_cli(root: Path) -> tuple[list[str], dict[str, str]]:
     return command, env
 
 
-@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+_STARTUP_ERROR = (
+    "Gateway startup failed. Check bind address, credentials, slot tokens and upstream settings. "
+    "Local USD limits are not supported.\n"
+)
+
+
+def test_gateway_cli_occupied_port(gateway_cli: tuple[list[str], dict[str, str]]) -> None:
+    command, env = gateway_cli
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        env["SWARMLAB_GATEWAY_PORT"] = str(listener.getsockname()[1])
+        gateway = load_gateway(Path(command[-1]), env)
+        with pytest.raises(OSError) as exc:
+            gateway.start()
+        assert exc.value.errno == errno.EADDRINUSE
+        result = subprocess.run(
+            [*command, "--announce-port"], env=env, capture_output=True, timeout=30
+        )
+        assert (result.returncode, result.stdout, result.stderr) == (
+            1,
+            b"",
+            _STARTUP_ERROR.encode(),
+        )
+
+
+@pytest.mark.parametrize("failure", ["selector", "socketpair", "thread"])
+def test_gateway_cli_startup_unwinds_listener(
+    gateway_cli: tuple[list[str], dict[str, str]],
+    failure: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from swarmlab.cluster import gateway_cli as cli
+    from swarmlab.cluster.inference_gateway import (
+        InferenceGatewayServer,
+        _GatewayThreadingHTTPServer,
+    )
+
+    command, env = gateway_cli
+    gateway = load_gateway(Path(command[-1]), env)
+
+    def load(*args: object) -> InferenceGatewayServer:
+        return gateway
+
+    addresses: list[tuple[str, int]] = []
+    activate = _GatewayThreadingHTTPServer.server_activate
+
+    def fail(*args: object) -> None:
+        raise OSError("sensitive-fixture")
+
+    def inject(server: _GatewayThreadingHTTPServer) -> None:
+        activate(server)
+        addresses.append(server.socket.getsockname())
+        # Inject only after the CLI's independent signal selector is installed.
+        if failure == "selector":
+            patch.setattr(selectors, "DefaultSelector", fail)
+        elif failure == "socketpair":
+            patch.setattr(socket, "socketpair", fail)
+        else:
+            patch.setattr(threading.Thread, "start", fail)
+
+    for via_cli in (False, True):
+        with monkeypatch.context() as patch:
+            patch.setattr(_GatewayThreadingHTTPServer, "server_activate", inject)
+            if via_cli:
+                patch.setattr(sys, "argv", [*command[3:], "--announce-port"])
+                patch.setattr(cli, "load_gateway", load)
+                assert cli.main() == 1
+                assert capsys.readouterr() == ("", _STARTUP_ERROR)
+            else:
+                with pytest.raises(OSError, match="sensitive-fixture"):
+                    gateway.start()
+            assert gateway._httpd is None and gateway._thread is None
+            with socket.socket() as probe:
+                probe.bind(addresses.pop())
+
+
+@pytest.mark.parametrize(
+    ("sig", "announce_port"),
+    [(signal.SIGTERM, False), (signal.SIGTERM, True), (signal.SIGINT, True)],
+)
 def test_gateway_cli_signal_and_no_secret_errors(
-    gateway_cli: tuple[list[str], dict[str, str]], sig: signal.Signals
+    gateway_cli: tuple[list[str], dict[str, str]], sig: signal.Signals, announce_port: bool
 ) -> None:
     command, env = gateway_cli
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        address = probe.getsockname()
-        env["SWARMLAB_GATEWAY_PORT"] = str(address[1])
+    if announce_port:
+        command.append("--announce-port")
     with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         try:
             assert proc.stdout is not None
+            output = b""
+            deadline = time.monotonic() + 30
             with selectors.DefaultSelector() as selector:
                 selector.register(proc.stdout, selectors.EVENT_READ)
-                assert selector.select(timeout=30), "gateway did not announce readiness"
-                assert proc.stdout.readline() == b"READY\n"
-            with socket.create_connection(address, timeout=5):
-                pass
+                while output.count(b"\n") < (2 if announce_port else 1):
+                    remaining = deadline - time.monotonic()
+                    assert remaining > 0 and selector.select(remaining), output
+                    chunk = os.read(proc.stdout.fileno(), 4096)
+                    assert chunk, output
+                    output += chunk
+            if announce_port:
+                port = int(output.partition(b"\n")[0].removeprefix(b"PORT "))
+                assert output == f"PORT {port}\nREADY\n".encode()
+                with socket.create_connection(("127.0.0.1", port), timeout=5):
+                    pass
+            else:
+                assert output == b"READY\n"
             proc.send_signal(sig)
             assert proc.communicate(timeout=30) == (b"", b"")
             assert proc.returncode == 0
@@ -1822,6 +1913,184 @@ raise SystemExit(gateway_cli.main())
         timeout=30,
     )
     assert (result.returncode, result.stdout, result.stderr) == (0, b"", b"")
+
+
+# Each script delivers a real SIGTERM at a different pre-READY point, then checks
+# from inside the process that no gateway thread survived and the port is closed.
+_PRE_READY_EPILOGUE = """
+import socket, sys, threading
+status = gateway_cli.main()
+left = [t.name for t in threading.enumerate() if t is not threading.main_thread()]
+assert not left, left
+for port in ports:
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+    except ConnectionRefusedError:
+        pass
+    else:
+        raise AssertionError("gateway still listening")
+raise SystemExit(status)
+"""
+
+_SIGTERM_AFTER_LISTEN = """
+import signal
+from swarmlab.cluster import gateway_cli
+from swarmlab.cluster.inference_gateway import InferenceGatewayServer
+ports = []
+start = InferenceGatewayServer.start
+def start_then_signal(self):
+    start(self)
+    ports.append(self.server_port)
+    # socketserver binds and listens in its constructor, so the port is live here.
+    assert self.server_port > 0 and self._thread.is_alive()
+    signal.raise_signal(signal.SIGTERM)
+InferenceGatewayServer.start = start_then_signal
+"""
+
+_SIGTERM_BEFORE_WAKEUP_FD = """
+import signal
+from swarmlab.cluster import gateway_cli
+ports = []
+set_wakeup_fd = signal.set_wakeup_fd
+calls = []
+def signal_then_set(fd, **kwargs):
+    calls.append(fd)
+    if len(calls) == 1:
+        assert signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL
+        signal.raise_signal(signal.SIGTERM)
+    return set_wakeup_fd(fd, **kwargs)
+signal.set_wakeup_fd = signal_then_set
+"""
+
+
+@pytest.mark.parametrize(
+    "prologue",
+    [_SIGTERM_AFTER_LISTEN, _SIGTERM_BEFORE_WAKEUP_FD],
+    ids=["after-start-listening", "between-handler-and-wakeup-fd"],
+)
+def test_gateway_cli_sigterm_pre_ready_windows(
+    gateway_cli: tuple[list[str], dict[str, str]], prologue: str
+) -> None:
+    command, env = gateway_cli
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", prologue + _PRE_READY_EPILOGUE, *command[4:]],
+        env=env,
+        capture_output=True,
+        timeout=30,
+    )
+    assert (result.returncode, result.stdout, result.stderr) == (0, b"", b"")
+
+
+def test_gateway_cli_off_main_thread_reports_signal_diagnostic(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from swarmlab.cluster import gateway_cli
+
+    def unreachable(*_args: object) -> None:
+        raise AssertionError("gateway must not load off the main thread")
+
+    monkeypatch.setattr(gateway_cli, "load_gateway", unreachable)
+    monkeypatch.setattr(sys, "argv", ["gateway_cli", "--announce-ready"])
+    handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    results: list[int] = []
+    worker = threading.Thread(target=lambda: results.append(gateway_cli.main()))
+    worker.start()
+    worker.join(timeout=30)
+    assert not worker.is_alive()
+    assert results == [2]
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "main thread" in err
+    assert "Gateway startup failed" not in err
+    assert {sig: signal.getsignal(sig) for sig in handlers} == handlers
+
+
+def _bounded_calls(*calls: Callable[[], None]) -> None:
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(len(calls), timeout=3)
+
+    def run(call: Callable[[], None]) -> None:
+        try:
+            barrier.wait()
+            call()
+        except BaseException as error:
+            errors.append(error)
+
+    workers = [threading.Thread(target=run, args=(call,), daemon=True) for call in calls]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=5)
+        assert not worker.is_alive(), "gateway lifecycle call hung"
+    if errors:
+        raise errors[0]
+
+
+def test_inference_gateway_concurrent_shutdown(
+    gateway_cli: tuple[list[str], dict[str, str]],
+) -> None:
+    command, env = gateway_cli
+    gateway = load_gateway(Path(command[-1]), env)
+    gateway.start()
+    httpd = gateway._httpd
+    assert httpd is not None
+    _bounded_calls(*([httpd.shutdown] * 8))
+    _bounded_calls(gateway.stop)
+    _bounded_calls(httpd.shutdown)
+
+
+def _thread_context_switches(native_id: int) -> int:
+    status = Path(f"/proc/self/task/{native_id}/status").read_text(encoding="utf-8")
+    return sum(
+        int(line.split(":", 1)[1])
+        for line in status.splitlines()
+        if line.startswith(("voluntary_ctxt_switches:", "nonvoluntary_ctxt_switches:"))
+    )
+
+
+@pytest.mark.skipif(not Path("/proc/self/task").is_dir(), reason="needs Linux procfs")
+def test_inference_gateway_server_thread_idles_without_polling(root: Path) -> None:
+    from swarmlab.cluster.inference_gateway import InferenceGatewayServer
+
+    path = root / "gateway.env"
+    path.write_text("SWARMLAB_UPSTREAM_URL=http://127.0.0.1:1\n", encoding="utf-8")
+    path.chmod(0o600)
+    gateway = load_gateway(path, {"SWARMLAB_POOL_API_KEY": "k", "SWARMLAB_GATEWAY_PORT": "0"})
+    assert isinstance(gateway, InferenceGatewayServer)
+    gateway.start()
+    try:
+        thread = gateway._thread
+        assert thread is not None and thread.native_id is not None
+        # Prove the loop is live before sampling idle wakeups.
+        with socket.create_connection(("127.0.0.1", gateway.server_port), timeout=5) as client:
+            client.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            assert client.recv(1024).startswith(b"HTTP/")
+        time.sleep(0.2)
+        before = _thread_context_switches(thread.native_id)
+        time.sleep(1.0)
+        idle_wakeups = _thread_context_switches(thread.native_id) - before
+        # poll_interval=0.1 produced ~10 wakeups/s here.
+        assert idle_wakeups <= 2, idle_wakeups
+    finally:
+        started = time.monotonic()
+        _bounded_calls(gateway.stop)
+        elapsed = time.monotonic() - started
+    assert elapsed < 0.5, elapsed
+    assert not thread.is_alive()
+
+
+def test_inference_gateway_shutdown_without_serve_loop_does_not_hang(root: Path) -> None:
+    from swarmlab.cluster.inference_gateway import _GatewayThreadingHTTPServer
+
+    path = root / "gateway.env"
+    path.write_text("SWARMLAB_UPSTREAM_URL=http://127.0.0.1:1\n", encoding="utf-8")
+    path.chmod(0o600)
+    gateway = load_gateway(path, {"SWARMLAB_POOL_API_KEY": "k", "SWARMLAB_GATEWAY_PORT": "0"})
+    httpd = _GatewayThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler, gateway)
+    _bounded_calls(httpd.shutdown)
+    _bounded_calls(httpd.serve_forever)
+    _bounded_calls(httpd.server_close)
+    _bounded_calls(httpd.shutdown)
 
 
 def test_gateway_cli_invalid_settings(gateway_cli: tuple[list[str], dict[str, str]]) -> None:

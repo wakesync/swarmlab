@@ -11,6 +11,7 @@ import os
 import posixpath
 import re
 import secrets
+import selectors
 import socket
 import ssl
 import threading
@@ -386,6 +387,14 @@ def _read_bounded_with_deadline(
 
 
 class _GatewayThreadingHTTPServer(ThreadingHTTPServer):
+    """Threading HTTP server whose accept loop sleeps until a connection or shutdown.
+
+    The stdlib ``serve_forever(poll_interval)`` wakes every ``poll_interval`` just to
+    check its shutdown flag. Here ``shutdown()`` writes a byte to a socket pair the
+    loop selects on, so an idle gateway has no periodic wakeups and shutdown is
+    still immediate.
+    """
+
     allow_reuse_address = True
     daemon_threads = True
 
@@ -396,7 +405,91 @@ class _GatewayThreadingHTTPServer(ThreadingHTTPServer):
         gateway: InferenceGatewayServer,
     ) -> None:
         self.gateway = gateway
+        # TCPServer calls our server_close even if binding fails.
+        self._wake_reader: socket.socket | None = None
+        self._wake_writer: socket.socket | None = None
+        self._selector: selectors.BaseSelector | None = None
+        self._stop_requested = threading.Event()
+        # Set while no serve loop runs, so shutdown() never waits on a loop that
+        # was never entered (matches BaseServer.shutdown semantics).
+        self._serving_done = threading.Event()
+        self._serving_done.set()
+        self._serve_lock = threading.Lock()
         super().__init__(server_address, handler_cls)
+        try:
+            self._wake_reader, self._wake_writer = socket.socketpair()
+            self._wake_reader.setblocking(False)
+            self._wake_writer.setblocking(False)
+            # Complete all fallible setup before start() can advertise readiness.
+            self._selector = selectors.DefaultSelector()
+            self._selector.register(self, selectors.EVENT_READ)
+            self._selector.register(self._wake_reader, selectors.EVENT_READ)
+        except BaseException:
+            self.server_close()
+            raise
+
+    def serve_forever(self, poll_interval: float | None = None) -> None:
+        # poll_interval=None blocks in select() until a connection or wakeup byte.
+        with self._serve_lock:
+            if self._stop_requested.is_set():
+                return
+            selector = self._selector
+            assert selector is not None
+            self._serving_done.clear()
+        try:
+            while not self._stop_requested.is_set():
+                ready = selector.select(poll_interval)
+                if self._stop_requested.is_set():
+                    break
+                for key, _events in ready:
+                    if key.fileobj is self:
+                        self._accept_one()
+                self.service_actions()
+        finally:
+            self._serving_done.set()
+
+    def _accept_one(self) -> None:
+        # Mirrors socketserver.BaseServer._handle_request_noblock (not in typeshed).
+        try:
+            request, client_address = self.get_request()
+        except OSError:
+            return
+        if not self.verify_request(request, client_address):
+            self.shutdown_request(request)
+            return
+        try:
+            self.process_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+            self.shutdown_request(request)
+        except BaseException:
+            self.shutdown_request(request)
+            raise
+
+    def shutdown(self) -> None:
+        """Stop the one-shot serve loop, including before thread entry."""
+        with self._serve_lock:
+            if not self._stop_requested.is_set():
+                self._stop_requested.set()
+                if self._wake_writer is not None and not self._serving_done.is_set():
+                    # A full buffer already guarantees a pending wakeup.
+                    with contextlib.suppress(BlockingIOError):
+                        self._wake_writer.send(b"\0")
+        self._serving_done.wait()
+
+    def server_close(self) -> None:
+        self.shutdown()
+        with self._serve_lock:
+            if self._selector is not None:
+                self._selector.close()
+                self._selector = None
+            if self._wake_reader is not None:
+                self._wake_reader.close()
+                self._wake_reader = None
+            if self._wake_writer is not None:
+                self._wake_writer.close()
+                self._wake_writer = None
+            super().server_close()
 
 
 class _InferenceGatewayHandler(BaseHTTPRequestHandler):
@@ -1024,18 +1117,23 @@ class InferenceGatewayServer:
     def start(self) -> None:
         if self._httpd is not None:
             return
-        self._httpd = _GatewayThreadingHTTPServer(
+        httpd = _GatewayThreadingHTTPServer(
             (self.config.bind_host, self.config.bind_port),
             _InferenceGatewayHandler,
             self,
         )
-        self._thread = threading.Thread(
-            target=self._httpd.serve_forever,
-            kwargs={"poll_interval": 0.1},
-            name="swarmlab-inference-gateway",
-            daemon=True,
-        )
-        self._thread.start()
+        try:
+            thread = threading.Thread(
+                target=httpd.serve_forever,
+                name="swarmlab-inference-gateway",
+                daemon=True,
+            )
+            thread.start()
+        except BaseException:
+            httpd.server_close()
+            raise
+        self._httpd = httpd
+        self._thread = thread
 
     def stop(self) -> None:
         httpd = self._httpd
