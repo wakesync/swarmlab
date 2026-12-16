@@ -167,6 +167,8 @@ class TicketIssuer:
                 raise RuntimeError(
                     f"unsupported issuer user_version {version}; expected {SCHEMA_VERSION}"
                 )
+            # Lightweight v1 guard: required tables and column names only. A hand-built
+            # DB stamped v1 is not checked for CHECK, UNIQUE or FOREIGN KEY constraints.
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             for table, columns in _REQUIRED_COLUMNS.items():
                 if table not in tables:
@@ -209,6 +211,8 @@ class TicketIssuer:
         # Journal mode persists and cannot be changed inside the transaction.
         # Concurrent openers can get SQLITE_BUSY on the WAL lock upgrade
         # without invoking SQLite's busy handler. Retry only that transition.
+        # A final attempt near the 30s deadline can still spend 30s in SQLite's
+        # busy handler (connect timeout), so the transition can take about 60s.
         deadline = time.monotonic() + 30
         with closing(sqlite3.connect(path, timeout=30)) as db:
             while True:
