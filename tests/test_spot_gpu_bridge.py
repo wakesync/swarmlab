@@ -37,9 +37,29 @@ def test_encoder_failure_is_local_to_rollout(env: Mock) -> None:
     env.close.assert_called_once_with("e")
     env.step.assert_not_called()
     healthy = bridge.rollout("x")
-    assert failed.stop_reason == "policy_error" and failed.reward is None
+    assert failed.stop_reason == "observation_encoding_error" and failed.reward is None
     assert not failed.trainable and healthy.trainable
     assert build_grpo_group([failed, healthy]).advantages == (None, 0)
+
+
+def test_later_encoder_failure_exports_only_aligned_turn(env: Mock) -> None:
+    env.step.return_value = {"done": False, "observation": "next"}
+    params = SamplingParams()
+    turn = TokenizedTurn({"content": "ok"}, (2,), (-0.1,), sampling_params=params)
+    encoder = Mock(side_effect=[(1,), RuntimeError("encoder")])
+    row = SpotGPUGRPOBridge(env, lambda _: turn, encode_observation=encoder).rollout("x")
+
+    env.close.assert_called_once_with("e")
+    env.step.assert_called_once()
+    assert row.stop_reason == "observation_encoding_error" and not row.trainable
+    assert row.turn_sampling_params == (params,)
+    record = to_verifiers_record(row)
+    assert record["reward"] is None
+    assert record["completion"] == [{"role": "assistant", "content": "ok"}]
+    assert record["prompt_ids"] == [1] and record["completion_ids"] == [2]
+    info = record["info"]
+    assert isinstance(info, dict) and info["stop_reason"] == row.stop_reason
+    assert info["turn_sampling_params"] == [params.payload()]
 
 
 def _malformed_policy(_: object) -> TokenizedTurn:
@@ -62,12 +82,15 @@ def test_malformed_sampling_params_fail_at_policy_boundary(env: Mock) -> None:
 
 
 @pytest.mark.parametrize("callback", ["policy", "encoder"])
-def test_callback_interrupt_propagates(env: Mock, callback: str) -> None:
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+def test_callback_interrupt_propagates(
+    env: Mock, callback: str, interrupt: type[BaseException]
+) -> None:
     policy = Mock(return_value=TokenizedTurn({"content": "ok"}, (2,), (-0.1,)))
     encoder = Mock(return_value=(1,))
     interrupting = policy if callback == "policy" else encoder
-    interrupting.side_effect = KeyboardInterrupt
-    with pytest.raises(KeyboardInterrupt):
+    interrupting.side_effect = interrupt
+    with pytest.raises(interrupt):
         SpotGPUGRPOBridge(env, policy, encode_observation=encoder).rollout("x")
     env.close.assert_called_once_with("e")
 
