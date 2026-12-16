@@ -126,6 +126,9 @@ def _create_temp_repo(tmp_path: Path, *, with_smithers: bool = True) -> Path:
                 SIDECAR_NODE_MODULES, target_is_directory=True
             )
 
+    # Key the first run on the project interpreter, not PATH's python3 before
+    # uv run creates .venv. Leave the Smithers cache cold.
+    subprocess.run(["uv", "venv", "--python", sys.executable], cwd=repo, check=True)
     return repo
 
 
@@ -235,7 +238,9 @@ def test_smithers_cold_warm_and_narrowed_docs_invalidation(tmp_path: Path) -> No
         assert len(gate["input_digest"]) == 64
 
     # 2. Warm unchanged run: only Quint runs again.
+    started = time.monotonic()
     proc2, receipt2 = _run_gate_cli(repo, ["all"], flows_dir=flows_dir)
+    warm_seconds = time.monotonic() - started
     assert proc2.returncode == 0, f"stdout:\n{proc2.stdout}\nstderr:\n{proc2.stderr}"
     assert receipt2["ok"] is True
     assert receipt2["orchestrator"] == "smithers"
@@ -244,7 +249,12 @@ def test_smithers_cold_warm_and_narrowed_docs_invalidation(tmp_path: Path) -> No
     assert gates2.keys() == gates1.keys()
     # Budget cache lookups only, not the uncached Quint pytest subprocess.
     cached_seconds = sum(g["duration_seconds"] for name, g in gates2.items() if name != "quint")
-    assert cached_seconds < 5.0
+    assert cached_seconds < 5.0, f"Warm cache lookups took {cached_seconds:.2f}s (budget: 5s)"
+    # Gates run serially, so subtract only Quint and retain sidecar startup overhead.
+    non_quint_seconds = warm_seconds - gates2["quint"]["duration_seconds"]
+    assert non_quint_seconds < 10.0, (
+        f"Warm run including startup took {non_quint_seconds:.2f}s excluding Quint (budget: 10s)"
+    )
     for name, gate in gates2.items():
         assert gate["ok"] is True
         assert gate["orchestrator"] == "smithers"
