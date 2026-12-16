@@ -37,7 +37,7 @@ const WATCHED_DIRS = ["src", "tests", "scripts", "specs/quint"] as const;
 const WATCHED_FILES = ["pyproject.toml", "AGENTS.md", "README.md"] as const;
 const FORBIDDEN_ARTIFACTS = new Set(["__pycache__", ".pytest_cache", ".ruff_cache"]);
 
-const CACHE_SCHEMA_VERSION = "swarmlab-gate-cache-v3";
+const CACHE_SCHEMA_VERSION = "swarmlab-gate-cache-v4";
 const MAX_CACHED_STREAM_CHARS = 65_536;
 const MAX_COMMAND_BUFFER_BYTES = 64 * 1024 * 1024;
 const DEFAULT_COMMAND_TIMEOUT_MS = 600_000;
@@ -642,7 +642,8 @@ async function runGates(request: RunnerRequest): Promise<RunnerResponse> {
       }
 
       // A version probe cannot establish that the Rust evaluator still works.
-      const cacheable = input.declared && gate.name !== "quint";
+      // An unresolved interpreter must neither read nor populate the cache.
+      const cacheable = request.python_version !== "" && input.declared && gate.name !== "quint";
       if (cacheable) {
         const cached = yield* store.get(input.digest);
         const cachedCommands = Option.isSome(cached)
