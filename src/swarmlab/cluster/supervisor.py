@@ -43,11 +43,13 @@ _SETPRIV_PATHS = ("/usr/bin/setpriv", "/bin/setpriv")
 @cache
 def _resolve_setpriv() -> str:
     # Never search the supervisor's inherited PATH, even for the capability probe.
+    seen: set[str] = set()
     for candidate in _SETPRIV_PATHS if sys.platform == "linux" else ():
         try:
             path = os.path.realpath(candidate, strict=True)
-            if path not in _SETPRIV_PATHS:
+            if path not in _SETPRIV_PATHS or path in seen:
                 continue
+            seen.add(path)
             info = os.stat(path)
             if (
                 not stat.S_ISREG(info.st_mode)
@@ -59,6 +61,7 @@ def _resolve_setpriv() -> str:
             probe = subprocess.run(
                 [path, "--pdeathsig", "KILL", "--", "/bin/true"],
                 env={},
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=3,
             )

@@ -537,6 +537,58 @@ def test_child_ticks_error_keeps_watchdog(
     assert not sup.sql("SELECT * FROM children").fetchall()
 
 
+@pytest.fixture
+def setpriv_probe(monkeypatch: pytest.MonkeyPatch):
+    supervisor._resolve_setpriv.cache_clear()
+    monkeypatch.setattr(supervisor, "sys", SimpleNamespace(platform="linux"))
+    # Keep the fake filesystem local to the supervisor, not pytest itself.
+    fs = MagicMock()
+    fs.path.realpath.return_value = "/usr/bin/setpriv"
+    fs.stat.return_value = SimpleNamespace(st_uid=0, st_mode=0o100755)
+    fs.access.return_value = True
+    monkeypatch.setattr(supervisor, "os", fs)
+    probe = MagicMock(return_value=subprocess.CompletedProcess([], 0))
+    monkeypatch.setattr(subprocess, "run", probe)
+    yield fs, probe
+    supervisor._resolve_setpriv.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "path,uid,mode",
+    [
+        ("/tmp/setpriv", 0, 0o100755),
+        ("/usr/bin/setpriv", 1000, 0o100755),
+        ("/usr/bin/setpriv", 0, 0o100775),
+        ("/usr/bin/setpriv", 0, 0o100757),
+    ],
+)
+def test_setpriv_rejects_untrusted_target(
+    setpriv_probe: tuple[MagicMock, MagicMock], path: str, uid: int, mode: int
+):
+    fs, probe = setpriv_probe
+    fs.path.realpath.return_value = path
+    fs.stat.return_value = SimpleNamespace(st_uid=uid, st_mode=mode)
+    with pytest.raises(FileNotFoundError, match="setpriv"):
+        supervisor._resolve_setpriv()
+    probe.assert_not_called()
+
+
+@pytest.mark.parametrize("timeout", [False, True], ids=["nonzero", "timeout"])
+def test_setpriv_probes_usrmerge_aliases_once(
+    setpriv_probe: tuple[MagicMock, MagicMock], timeout: bool
+):
+    fs, probe = setpriv_probe
+    if timeout:
+        probe.side_effect = subprocess.TimeoutExpired("setpriv", 3)
+    else:
+        probe.return_value.returncode = 1
+    with pytest.raises(FileNotFoundError, match="setpriv"):
+        supervisor._resolve_setpriv()
+    assert fs.path.realpath.call_count == 2
+    probe.assert_called_once()
+    assert probe.call_args.kwargs["stdin"] == subprocess.DEVNULL
+
+
 def test_setpriv_required_before_startup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     supervisor._resolve_setpriv.cache_clear()
     monkeypatch.setattr(supervisor, "_SETPRIV_PATHS", ())
@@ -683,7 +735,18 @@ def test_close_during_tls_handshake(
                         break
                     status = Path(f"/proc/self/task/{handler.native_id}/status")
                     if "State:\tS" in status.read_text():
-                        break
+                        try:
+                            wait = status.with_name("wchan").read_text().strip()
+                        except (PermissionError, FileNotFoundError):
+                            break  # Kernel does not expose wait channels.
+                        # Accept compiler suffixes such as do_poll.constprop.0.
+                        if (
+                            wait == "0"
+                            or "poll" in wait
+                            or "recv" in wait
+                            or wait == "sk_wait_data"
+                        ):
+                            break
                 assert time.monotonic() < deadline, "TLS handler did not block"
                 time.sleep(0.005)
             with daemon.lock:
