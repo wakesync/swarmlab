@@ -355,8 +355,9 @@ def build_narrow_mirror(
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         if isinstance(exc, subprocess.CalledProcessError):
             stderr = exc.stderr or b""
-            if stderr.startswith(
-                (
+            if any(
+                stderr.startswith(prefix) or b"\n" + prefix in stderr
+                for prefix in (
                     b"fatal: detected dubious ownership in repository at ",
                     b"fatal: unsafe repository ",
                 )
