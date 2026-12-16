@@ -315,15 +315,24 @@ class NodePool:
         nodes = self._wait(choose, timeout_s)
         return nodes[0] if nodes else None
 
-    def has_jailed_witness(self, timeout_s: float = 0.0) -> bool:
+    def has_jailed_witness(
+        self,
+        timeout_s: float = 0.0,
+        *,
+        force: bool = False,
+        stopped: Callable[[], bool] = lambda: False,
+    ) -> bool:
         # No retry budget means one fresh pass bounded by the client timeout.
         once = timeout_s <= 0
         deadline = time.monotonic() + (self._probe_timeout_s if once else timeout_s)
-        force = once
-        while True:
+        force = force or once
+        while not stopped():
             for done in self.schedule_health(force):
-                if not done.wait(max(0.0, deadline - time.monotonic())):
-                    return False
+                while not done.is_set():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or stopped():
+                        return False
+                    done.wait(min(0.05, remaining))
             with self._lock:
                 if self._jailed_pair_locked():
                     return True
@@ -332,10 +341,15 @@ class NodePool:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
-            time.sleep(min(0.5, remaining / 2 if not force else remaining))
+            retry = time.monotonic() + min(0.5, remaining / 2 if not force else remaining)
+            while (delay := retry - time.monotonic()) > 0:
+                if stopped():
+                    return False
+                time.sleep(min(0.05, delay))
             if time.monotonic() >= deadline:
                 return False
             force = True
+        return False
 
     def _jailed_pair_locked(self) -> bool:
         # Dedicated lanes are reserved lazily. Check capability, not current capacity,
@@ -405,8 +419,19 @@ class NodePool:
             if witness is not None:
                 return witness
             if not self.lane_busy(require_jailed=require_jailed):
+                # A failed probe can hide a busy lane for the entire health TTL.
+                # Never pass an expired budget as zero (a full client-timeout pass).
+                if require_jailed:
+                    grace = timeout_s if end is None else min(timeout_s, end - time.monotonic())
+                    if grace <= 0 or not self.has_jailed_witness(
+                        grace, force=True, stopped=stopped
+                    ):
+                        break
                 # A release may have raced the timeout. Retry before failing closed.
-                witness = self.acquire_witness(work, timeout_s=0.05, require_jailed=require_jailed)
+                retry = 0.05 if end is None else min(0.05, end - time.monotonic())
+                if stopped() or retry <= 0:
+                    break
+                witness = self.acquire_witness(work, timeout_s=retry, require_jailed=require_jailed)
                 if witness is not None:
                     return witness
                 if not self.lane_busy(require_jailed=require_jailed):
