@@ -7,7 +7,7 @@ import subprocess
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -94,6 +94,11 @@ def repo(tmp_path: Path, request: pytest.FixtureRequest) -> Path:
     [
         (
             128,
+            b"warning: earlier warning\nfatal: detected dubious ownership in repository at '/private'",
+            "dubious ownership.*same UID",
+        ),
+        (
+            128,
             b"fatal: detected dubious ownership in repository at '/private'",
             "dubious ownership.*same UID",
         ),
@@ -134,6 +139,29 @@ def test_git_diagnostics(
     with pytest.raises(FlashProveMirrorError, match=message) as error:
         build_narrow_mirror(tmp_path, root, base_sha="a" * 40)
     assert "/private" not in str(error.value)
+    assert not root.exists()
+
+
+def test_real_git_ownership_refusal(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sha = git(repo, "rev-parse", "HEAD")
+    real_run = subprocess.run
+
+    def assume_different_owner(
+        args: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[bytes]:
+        kwargs["env"]["GIT_TEST_ASSUME_DIFFERENT_OWNER"] = "1"
+        result = cast(subprocess.CompletedProcess[bytes], real_run(args, **kwargs))
+        if result.returncode == 0 and "rev-parse" in args:
+            pytest.skip("Git accepted the source despite GIT_TEST_ASSUME_DIFFERENT_OWNER=1")
+        return result
+
+    monkeypatch.setattr(subprocess, "run", assume_different_owner)
+    root = tmp_path / "pack"
+    with pytest.raises(FlashProveMirrorError, match=r"dubious ownership.*same UID") as error:
+        build_narrow_mirror(repo, root, base_sha=sha)
+    assert str(repo) not in str(error.value)
     assert not root.exists()
 
 
