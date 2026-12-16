@@ -27,5 +27,5 @@ Every problem adapter must make oracle gaming detectable before credit or positi
 ## 4. Verification Before PR
 
 1. Remove any stray `__pycache__` directories under `src/`, `tests/`, and `scripts/`.
-2. Run `python3 -B scripts/gate.py all` and confirm all 5 gates (`lint`, `types`, `test`, `arch`, `docs`) exit `0`.
+2. Run `python3 -B scripts/gate.py all` and confirm all 7 gates (`lint`, `types`, `quint`, `test`, `arch`, `docs`, `locks`) exit `0`.
 3. Include the gate receipt path and exact command output in your PR description.

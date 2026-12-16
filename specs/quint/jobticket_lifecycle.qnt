@@ -147,7 +147,8 @@ module jobticket_lifecycle {
       tick, restart,
       all { s.online, s.epoch < 4,
             // Sample crashes more often while a launch is in flight.
-            fault == 1 or s.pending != Set(), s' = { ...s, online: false, slots: Set() } },
+            fault == 1 or (s.pending != Set() and fault <= 4),
+            s' = { ...s, online: false, slots: Set() } },
       all { s.online, handle(k, mode) },
       all { s.online, nondet a = s.pending.oneOf() complete(a, mode == "unfenced") },
       all { s.online, nondet r = s.receipts.oneOf() deliver(r, mode) },
