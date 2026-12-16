@@ -212,7 +212,7 @@ class NodePool:
 
         factory = client_factory or default_factory
         self._nodes = [NodeState(url=u, client=factory(u)) for u in dict.fromkeys(urls)]
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         # Leave a selection window after each asynchronous probe, even at TTL zero.
         self._ttl = max(0.05, health_ttl_s)
         self._probe_timeout_s = timeout_s
@@ -230,7 +230,7 @@ class NodePool:
         for done in self.schedule_health(force):
             done.wait()
 
-    def schedule_health(self, force: bool = False) -> list[threading.Event]:
+    def schedule_health(self, force: bool = False, *, grace: bool = False) -> list[threading.Event]:
         """Coalesce concurrent probes per URL; only explicit refresh waits for all."""
         pending: list[threading.Event] = []
         with self._lock:
@@ -238,7 +238,19 @@ class NodePool:
             for node in self._nodes:
                 if node.url in self._checking:
                     pending.append(self._checking[node.url])
-                elif force or not node.last_checked or now - node.last_checked >= self._ttl:
+                elif (
+                    (
+                        force
+                        and (
+                            not grace
+                            or self.witness_host is None
+                            or not self._work_host(node)
+                            or not node.healthy
+                        )
+                    )
+                    or not node.last_checked
+                    or now - node.last_checked >= self._ttl
+                ):
                     done = self._checking[node.url] = threading.Event()
                     pending.append(done)
                     threading.Thread(target=self._probe, args=(node,), daemon=True).start()
@@ -280,14 +292,24 @@ class NodePool:
         with self._lock:
             return [n for n in self._nodes if n.healthy and n.alias_of is None]
 
+    def wake_waiters(self) -> None:
+        """Notify under the same lock as the stop check so a wakeup cannot be lost."""
+        with self._cond:
+            self._cond.notify_all()
+
     def _wait(
-        self, choose: Callable[[], tuple[NodeState, ...]], timeout_s: float
+        self,
+        choose: Callable[[], tuple[NodeState, ...]],
+        timeout_s: float,
+        stopped: Callable[[], bool] = lambda: False,
     ) -> tuple[NodeState, ...]:
         """Choose and reserve the entire request under one lock, or hold nothing."""
         deadline = time.monotonic() + timeout_s
         while True:
             self.schedule_health()
             with self._lock:
+                if stopped():
+                    return ()
                 best = choose()
                 if best:
                     for node in best:
@@ -327,7 +349,7 @@ class NodePool:
         deadline = time.monotonic() + (self._probe_timeout_s if once else timeout_s)
         force = force or once
         while not stopped():
-            for done in self.schedule_health(force):
+            for done in self.schedule_health(force, grace=not once):
                 while not done.is_set():
                     remaining = deadline - time.monotonic()
                     if remaining <= 0 or stopped():
@@ -415,7 +437,9 @@ class NodePool:
                 if (left := end - time.monotonic()) <= 0:
                     raise WorkerError("independent witness lane wait deadline exceeded")
                 step = min(step, left)
-            witness = self.acquire_witness(work, timeout_s=step, require_jailed=require_jailed)
+            witness = self.acquire_witness(
+                work, timeout_s=step, require_jailed=require_jailed, stopped=stopped
+            )
             if witness is not None:
                 return witness
             if not self.lane_busy(require_jailed=require_jailed):
@@ -431,7 +455,9 @@ class NodePool:
                 retry = 0.05 if end is None else min(0.05, end - time.monotonic())
                 if stopped() or retry <= 0:
                     break
-                witness = self.acquire_witness(work, timeout_s=retry, require_jailed=require_jailed)
+                witness = self.acquire_witness(
+                    work, timeout_s=retry, require_jailed=require_jailed, stopped=stopped
+                )
                 if witness is not None:
                     return witness
                 if not self.lane_busy(require_jailed=require_jailed):
@@ -498,7 +524,12 @@ class NodePool:
         return distinct_hosts or candidates
 
     def acquire_witness(
-        self, work: NodeState, *, timeout_s: float = 30.0, require_jailed: bool = False
+        self,
+        work: NodeState,
+        *,
+        timeout_s: float = 30.0,
+        require_jailed: bool = False,
+        stopped: Callable[[], bool] = lambda: False,
     ) -> NodeState | None:
         """Reserve capacity on a healthy daemon independent of ``work``.
 
@@ -511,7 +542,7 @@ class NodePool:
             candidates = self._witness_candidates_locked(work, require_jailed)
             return (min(candidates, key=lambda n: (n.load(), n.url)),) if candidates else ()
 
-        nodes = self._wait(choose, timeout_s)
+        nodes = self._wait(choose, timeout_s, stopped)
         return nodes[0] if nodes else None
 
     def release(self, node: NodeState, *, failed: bool = False) -> None:
@@ -831,6 +862,7 @@ class FleetRunner:
             if not self._summary.stop_reason:
                 self._summary.stop_reason = reason
         self._stop.set()
+        self._pool.wake_waiters()
         self._launch_done.set()
 
     # -- frontier ---------------------------------------------------------

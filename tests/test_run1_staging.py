@@ -1292,6 +1292,49 @@ def test_witness_restart(
     assert not any(n.inflight for n in runner.pool.nodes)
 
 
+def test_stop_wakes_witness_wait(
+    tmp_path: Path, worker_token: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from threading import Event, Thread
+
+    from swarmlab.harness.live_agent import WorkerError, WorkerHealth
+
+    args = _fleet_args(tmp_path, "--witness-host", "witness")
+    runner = FleetRunner(config_from_args(build_parser().parse_args(args)))
+    pool = runner.pool
+    work = pool.nodes[0]
+    health = WorkerHealth(True, "research", "research", 4, 512, 512, 0, 4, ())
+    monkeypatch.setattr(work.client, "health", lambda: health)
+    pool.refresh()
+    waiting = Event()
+    wait = pool._cond.wait
+
+    def observed_wait(timeout: float | None = None) -> bool:
+        waiting.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(pool._cond, "wait", observed_wait)
+    errors: list[str] = []
+
+    def acquire() -> None:
+        try:
+            pool.wait_for_lane(work, 30, runner._stop.is_set)
+        except WorkerError as exc:
+            errors.append(str(exc))
+
+    thread = Thread(target=acquire, daemon=True)
+    thread.start()
+    try:
+        assert waiting.wait(5)
+        runner.stop()
+        thread.join(1)
+        assert not thread.is_alive()
+        assert errors == ["independent witness lane unavailable"]
+        assert work.inflight == 0
+    finally:
+        runner.stop()
+
+
 def test_zero_budget_witness_probes_once(monkeypatch: pytest.MonkeyPatch) -> None:
     from threading import Event, Thread
 
@@ -1300,12 +1343,14 @@ def test_zero_budget_witness_probes_once(monkeypatch: pytest.MonkeyPatch) -> Non
 
     pool = NodePool(["http://10.0.0.1:1", "http://10.0.0.2:1"], token="x" * 32, timeout_s=0.1)
     gate = Event()
+    entered = [Event(), Event()]
     calls = [0, 0]
     results: list[bool] = []
 
     def probe(index: int) -> None:
         calls[index] += 1
-        gate.wait()
+        entered[index].set()
+        gate.wait(10)
         raise WorkerError("offline")
 
     for index, node in enumerate(pool.nodes):
@@ -1313,7 +1358,8 @@ def test_zero_budget_witness_probes_once(monkeypatch: pytest.MonkeyPatch) -> Non
     thread = Thread(target=lambda: results.append(pool.has_jailed_witness(0.0)))
     thread.start()
     try:
-        thread.join(1)
+        assert all(event.wait(5) for event in entered)
+        thread.join(5)
         assert not thread.is_alive()
         assert results == [False]
         assert calls == [1, 1]
@@ -1366,7 +1412,10 @@ def test_witness_probe_grace(monkeypatch: pytest.MonkeyPatch, offline: str) -> N
     for node, name in zip(pool_.nodes, calls, strict=True):
         monkeypatch.setattr(node.client, "health", lambda n=name: probe(n))
     assert pool_.has_jailed_witness(0.3) is (offline != "persistent")
-    assert min(calls.values()) >= 2
+    if offline == "witness":
+        assert calls == {"research": 1, "witness": 2}
+    else:
+        assert min(calls.values()) >= 2
 
 
 @pytest.mark.parametrize(
