@@ -167,6 +167,7 @@ class IssuerTests(Ledger):
     def test_reject_partial_and_future_without_changes(self):
         for version, error in [
             (0, "unversioned issuer"),
+            (-1, "unsupported issuer user_version -1"),
             (99, "unsupported issuer user_version 99"),
         ]:
             with self.subTest(version=version):
@@ -178,6 +179,34 @@ class IssuerTests(Ledger):
                 with self.assertRaisesRegex(RuntimeError, error):
                     self.restart()
                 self.assertEqual(self.path.read_bytes(), before)
+
+    def test_incomplete_v1_schema_rejected_on_open(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("DROP TABLE conflict_acks")
+            with self.assertRaisesRegex(
+                RuntimeError, "issuer schema v1: missing table conflict_acks"
+            ):
+                self.restart()
+            db.execute("CREATE TABLE conflict_acks(cid, payload, sign_state)")
+            with self.assertRaisesRegex(RuntimeError, "conflict_acks missing columns .*'d'"):
+                self.restart()
+
+    def test_concurrent_fresh_open(self):
+        self.path = self.path.with_name("race.db")
+        start = threading.Barrier(4, timeout=10)
+
+        def open_issuer() -> TicketIssuer:
+            start.wait()
+            return TicketIssuer(self.path, self.ticket, self.ack, lambda: self.now)
+
+        with ThreadPoolExecutor(max_workers=start.parties) as pool:
+            futures = [pool.submit(open_issuer) for _ in range(start.parties)]
+            for future in futures:
+                future.result()
+        self.restart()
+        self.assertEqual(self.rows("PRAGMA integrity_check"), [("ok",)])
+        self.assertEqual(self.rows("PRAGMA user_version"), [(SCHEMA_VERSION,)])
+        self.assertEqual(self.rows("SELECT count(*) FROM issuer_keys"), [(2,)])
 
     def test_schema_initialization_rolls_back(self):
         self.path = self.path.with_name("failed.db")
