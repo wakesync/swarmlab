@@ -2368,26 +2368,92 @@ _FENCE_MARKER_RE = re.compile(
 _ANGLE_RUN_RE = re.compile(r"[<>](?:[ \t]*[<>]){2,}")
 
 
-# Confusables for the fence alphabet, including Latin small capitals.
+# UTS #39 confusables.txt v18.0.0 (2026-08-06), https://www.unicode.org/Public/security/latest/
+# Group single ASCII fence-letter targets by lowercase letter. Keep only single
+# non-ASCII, non-mark NFKD source bases (Python UCD 15.1), sorted by code point.
+# The regex handles ASCII case. Don't casefold source glyphs: distinct shapes
+# can share a lowercase form. Never expand skeletons or translate ASCII.
 _FENCE_FOLD = str.maketrans(
     {
         ord(ch): latin
         for latin, variants in {
-            "a": "\u0430\u0410\u03b1\u0391\u1d00",
-            "b": "\u0412\u0392\u03b2\u042c\u0299",
-            "d": "\u0501\u1d05",
-            "e": "\u0435\u0415\u0395\u03b5\u1d07",
-            "f": "\u03dc\u0492\ua730",
-            "g": "\u0262",
-            "i": "\u0456\u0406\u0399\u03b9\u026a",
-            "n": "\u039d\u0578\u0274",
-            "o": "\u043e\u041e\u03bf\u039f\u1d0f",
-            "r": "\u0433\u0413\u0280",
-            "s": "\u0455\u0405\ua731",
-            "t": "\u0442\u0422\u03c4\u03a4\u1d1b",
-            "u": "\u03c5\u054d\u057d\u1d1c",
+            "a": (
+                "\u0251\u0391\u03b1\u0410\u0430\u13aa\u15c5\u237a\ua4ee\uab64\U000102a0"
+                "\U00016f40\U0001ccd6\U0001df5a\U0001df6a"
+            ),
+            "b": (
+                "\u0184\u0392\u0412\u042c\u07d5\u13cf\u13f4\u1472\u15af\u15f7\u2c82\ua4d0"
+                "\ua557\ua7b4\U00010282\U000102a1\U00010301\U0001031c\U00016eb6\U0001ccd7"
+                "\U0001d207"
+            ),
+            "d": ("\u0501\u13a0\u13e7\u146f\u15de\u15ea\ua4d2\ua4d3\U0001018b\U0001ccd9"),
+            "e": (
+                "\u0395\u0415\u0435\u04bd\u13ac\u212e\u22ff\u2d39\ua4f0\ua5cb\uab32"
+                "\U00010286\U000118a6\U000118ae\U0001ccda\U0001df81"
+            ),
+            "f": (
+                "\u0192\u0284\u03dc\u0584\u07d3\u15b4\u1e9d\ua4dd\ua798\ua799\uab35"
+                "\U0001017e\U00010287\U000102a5\U00010525\U000118a2\U000118c2\U0001ccdb"
+                "\U0001d213"
+            ),
+            "g": ("\u018d\u0261\u050c\u0581\u13c0\u13f3\u1d83\ua4d6\U0001ccdc"),
+            "i": (
+                "\xa1\u0131\u0269\u026a\u03b9\u0456\u0582\u13a5\u2373\u2c93\ua647\uab75\U000118c3"
+            ),
+            "n": ("\u039d\u0578\u057c\u2c9a\ua4e0\U00010513\U00011abe\U0001cce3"),
+            "o": (
+                "\u039f\u03bf\u03c3\u03ed\u041e\u043e\u0555\u0585\u05e1\u0647\u0665\u06be"
+                "\u06c1\u06d5\u06f5\u07c0\u07cb\u0840\u0966\u09e6\u0a66\u0ae6\u0b20\u0b66"
+                "\u0be6\u0c66\u0ce6\u0d20\u0d66\u0e50\u0ed0\u101d\u1040\u10ff\u110b\u11bc"
+                "\u12d0\u17e0\u1a45\u1a80\u1a90\u1c82\u1cbf\u1d0f\u1d11\u2c9e\u2c9f\u2d54"
+                "\u3007\ua4f3\uab3d\U00010292\U000102ab\U0001030f\U00010404\U0001042c"
+                "\U000104c2\U000104ea\U00010516\U0001092c\U00010c17\U00010d07\U00011124"
+                "\U000114d0\U000118b5\U000118c8\U000118d7\U000118e0\U00011de0\U00016ae9"
+                "\U0001cce4\U0001ccf0\U0001e140\U0001e2f0"
+            ),
+            "r": (
+                "\u01a6\u024c\u0433\u13a1\u13d2\u1587\u1d26\u2c85\ua4e3\uab47\uab48\uab81"
+                "\U000104b4\U00016a19\U00016f35\U0001cce7\U0001d216"
+            ),
+            "s": (
+                "\u01bd\u0405\u0455\u054f\u0d1f\u10bd\u10fd\u13d5\u13da\u1cbd\ua4e2\ua576"
+                "\ua731\uabaa\U00010296\U00010420\U00010448\U000118c1\U00016ad6\U00016f3a"
+                "\U0001cce8"
+            ),
+            "t": (
+                "\u03a4\u0422\u07e0\u13a2\u22a4\u27d9\u2ca6\u3112\u4e05\ua4d4\ua50b"
+                "\U00010297\U000102b1\U00010315\U000118bc\U00016f0a\U0001cce9\U0001d373"
+                "\U0001f768"
+            ),
+            "u": (
+                "\u028b\u03c5\u054d\u057d\u1200\u144c\u1d1c\u222a\u22c3\ua4f4\ua79f\uab4e"
+                "\uab52\U000104ce\U000104f6\U000118b8\U000118d8\U00016f42\U0001ccea"
+            ),
         }.items()
         for ch in variants
+    }
+)
+# Preserve previously recognized small capitals and script-specific lookalikes
+# whose UTS skeleton isn't a single ASCII fence letter.
+_FENCE_FOLD.update(
+    {
+        ord("\u1d00"): "a",
+        ord("\u0299"): "b",
+        ord("\u03b2"): "b",
+        ord("\u1d05"): "d",
+        ord("\u03b5"): "e",
+        ord("\u1d07"): "e",
+        ord("\u0492"): "f",
+        ord("\ua730"): "f",
+        ord("\u0262"): "g",
+        ord("\u0399"): "i",
+        ord("\u0406"): "i",
+        ord("\u0274"): "n",
+        ord("\u0280"): "r",
+        ord("\u0413"): "r",
+        ord("\u03c4"): "t",
+        ord("\u0442"): "t",
+        ord("\u1d1b"): "t",
     }
 )
 
@@ -2417,7 +2483,7 @@ def sanitize_untrusted_hint(text: str, limit: int = 4000) -> str:
     offsets: list[int] = []
     for index, char in enumerate(cleaned):
         for base in unicodedata.normalize("NFKD", char):
-            if not unicodedata.combining(base):
+            if not unicodedata.category(base).startswith("M"):
                 folded.append(base)
                 offsets.append(index)
     offsets.append(len(cleaned))
