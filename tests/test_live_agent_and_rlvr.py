@@ -9,6 +9,7 @@ and a loopback fake OpenAI-compatible server returns scripted tool calls with
 from __future__ import annotations
 
 import dataclasses
+import errno
 import hashlib
 import json
 import math
@@ -25,6 +26,7 @@ import urllib.error
 import urllib.request
 import uuid
 from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1002,6 +1004,91 @@ def _rlvr_server(
         port=0,
         auth_token=ENV_TOKEN,
     )
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        subprocess.TimeoutExpired("git", 60),
+        OSError(errno.ENOSPC, "disk full"),
+        subprocess.CalledProcessError(
+            128, "git", stderr=b"fatal: write error: No space left on device"
+        ),
+    ],
+)
+def test_rlvr_transient_preflight(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Exception,
+) -> None:
+    def fail(*args: object, **kwargs: object) -> None:
+        raise failure
+
+    with _rlvr_server(tmp_path, problem, workers, PatchGuardGate(AntiVacuityConfig())) as server:
+        client = RLVREnvClient(server.url, token=ENV_TOKEN)
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocess, "run", fail)
+            with pytest.raises(RLVREnvError) as error:
+                client.reset("toy")
+            assert error.value.status == 503
+            record = verifiers_rollout_adapter(
+                client, "toy", lambda _: pytest.fail("policy called")
+            )
+            assert record["trainable"] is False and record["reward"] is None
+            assert server.pending_envs == 0 and not any(w.sessions for w in workers)
+        server.close(cast(str, server.reset("toy")["env_id"]))
+
+
+def test_rlvr_repaired_mirror(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    mirror = tmp_path / "repaired"
+    mirror.mkdir()
+    gate = PatchGuardGate(AntiVacuityConfig(), mirror=mirror)
+    with _rlvr_server(tmp_path, problem, workers, gate) as server:
+        with pytest.raises(RLVREnvError) as error:
+            server.reset("toy")
+        assert error.value.status == 422
+        _git(mirror, "init", "--bare", "-q")
+        with pytest.raises(RLVREnvError, match="unreadable pinned commit") as missing:
+            server.reset("toy")
+        assert missing.value.status == 422
+        _git(mirror, "fetch", problem.repo_url, "HEAD:refs/heads/main")
+        server.close(cast(str, server.reset("toy")["env_id"]))
+
+
+def test_rlvr_caches_pinned_preflight(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = 0
+    original = PatchGuardGate.preflight
+
+    def count(gate: PatchGuardGate, spec: ProblemSpec) -> None:
+        nonlocal calls
+        calls += 1
+        original(gate, spec)
+
+    monkeypatch.setattr(PatchGuardGate, "preflight", count)
+    with _rlvr_server(tmp_path, problem, workers, PatchGuardGate(AntiVacuityConfig())) as server:
+        barrier = threading.Barrier(2)
+
+        def reset() -> None:
+            barrier.wait(timeout=5)
+            server.close(cast(str, server.reset("toy")["env_id"]))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(reset) for _ in range(2)]
+            for future in futures:
+                future.result()
+        assert calls == 1
+        (Path(problem.repo_url) / "new-file").touch()
+        server.close(cast(str, server.reset("toy")["env_id"]))
+        assert calls == 2
+        (Path(problem.repo_url) / ".git/objects/new-dir").mkdir()
+        server.close(cast(str, server.reset("toy")["env_id"]))
+        assert calls == 3
 
 
 def test_rlvr_env_reset_step_score_close(
@@ -2533,7 +2620,10 @@ def test_live_gate_rejects_dafny_cheats(problem: ProblemSpec, cheat: str) -> Non
     assert blind.inspect(problem, _git(repo, "diff")).verdict is Verdict.REJECTED_VACUOUS
 
 
-@pytest.mark.parametrize("failure", ["transport", "gateway", "missing", "pinned_base"])
+@pytest.mark.parametrize(
+    "failure",
+    ["transport", "gateway", "busy", "missing", "pinned_base", "size", "json", "contract"],
+)
 def test_rlvr_masks_unavailable_diff(
     tmp_path: Path,
     problem: ProblemSpec,
@@ -2541,11 +2631,13 @@ def test_rlvr_masks_unavailable_diff(
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
 ) -> None:
-    retryable = failure in ("transport", "gateway")
+    retryable = failure in ("transport", "gateway", "busy")
 
     def unavailable(self: RemoteWorkerClient, session_id: str) -> DiffResult:
         if failure != "pinned_base":
-            raise WorkerError("unavailable", status={"gateway": 502, "missing": 404}.get(failure))
+            raise WorkerError(
+                "unavailable", status={"gateway": 502, "missing": 404, "busy": 409}.get(failure)
+            )
         return DiffResult("untrusted", ("value.txt",), "f" * 40)
 
     with _rlvr_server(tmp_path, problem, workers, PatchGuardGate()) as server:
@@ -2553,16 +2645,31 @@ def test_rlvr_masks_unavailable_diff(
         eid = cast(str, client.reset("toy")["env_id"])
         client.step(eid, tool_call("write_file", path="value.txt", content="5\n"))
         with monkeypatch.context() as mp:
-            mp.setattr(RemoteWorkerClient, "diff", unavailable)
+            if failure in ("size", "json", "contract"):
+
+                def bad_response(response: Any, limit: int) -> bytes:
+                    if failure == "size":
+                        raise ValueError("response exceeds size limit")
+                    return b"{" if failure == "json" else b"{}"
+
+                mp.setattr("swarmlab.harness.live_agent._read_bounded", bad_response)
+            else:
+                mp.setattr(RemoteWorkerClient, "diff", unavailable)
             if retryable:
                 with pytest.raises(RLVREnvError) as error:
                     client.score(eid)
                 assert error.value.status == 502
+                step = client.step(eid, tool_call("write_file", path="value.txt", content="9\n"))
+                assert (
+                    step["done"] is True
+                    and cast(dict[str, object], step["info"])["error"] == "episode_done"
+                )
                 assert not any(w.verifies for w in workers)
             else:
                 assert client.score(eid)["status"] == "worker_error"
         scored = client.score(eid)
         if retryable:
+            assert scored["metric_value"] == 5.0
             assert scored["trainable"] is True and client.score(eid) == scored
             return
         assert scored["status"] == "worker_error"
@@ -2682,7 +2789,11 @@ def test_live_gate_reports_unreconstructable_workspace_as_error(
     with _rlvr_server(tmp_path, problem, workers, gate) as server:
         with pytest.raises(RLVREnvError, match="--repo-path") as error:
             server.reset("toy")
-        assert error.value.status == 503 and server.pending_envs == 0
+        assert error.value.status == 422 and server.pending_envs == 0
+        client = RLVREnvClient(server.url, token=ENV_TOKEN)
+        with pytest.raises(RLVREnvError) as hard_failure:
+            verifiers_rollout_adapter(client, "toy", lambda _: pytest.fail("policy called"))
+        assert hard_failure.value.status == 422
     assert not any(w.verifies for w in workers)
 
 

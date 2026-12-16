@@ -22,6 +22,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import stat
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -47,6 +48,10 @@ def verifier_command_targets(problem: ProblemSpec) -> tuple[str, ...]:
     return tuple(os.path.normpath(arg.split("=", 1)[-1]) for arg in problem.verifier.command)
 
 
+class TransientPreflightError(RuntimeError):
+    """Mirror verification could not complete; retry without changing the task."""
+
+
 def _patched_dafny_files(
     repo: Path,
     base_sha: str,
@@ -61,7 +66,11 @@ def _patched_dafny_files(
     Read blobs directly, without following symlinks or running checkout filters.
     The coordinator needs a local mirror; never fetch a problem URL here.
     """
-    if not repo.is_dir() or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base_sha):
+    try:
+        mode = repo.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        raise ValueError("missing pinned mirror") from None
+    if not stat.S_ISDIR(mode) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base_sha):
         raise ValueError("missing pinned mirror")
     with tempfile.TemporaryDirectory() as tmp:
         env = {
@@ -74,15 +83,45 @@ def _patched_dafny_files(
         }
 
         def git(*args: str, data: bytes | None = None) -> bytes:
-            return subprocess.run(
-                ("git", *args),
-                cwd=tmp,
-                env=env,
-                input=data,
-                capture_output=True,
-                check=True,
-                timeout=60,
-            ).stdout
+            try:
+                return subprocess.run(
+                    ("git", *args),
+                    cwd=tmp,
+                    env=env,
+                    input=data,
+                    capture_output=True,
+                    check=True,
+                    timeout=60,
+                ).stdout
+            except subprocess.CalledProcessError as exc:
+                # Quiet verification returns 1 for a missing/non-commit object.
+                # Clone also uses 128 for I/O failures, so require a repo diagnostic.
+                stderr = exc.stderr or b""
+                if (
+                    args[0] == "rev-parse"
+                    and exc.returncode == 1
+                    and (not stderr or b"expected commit type" in stderr)
+                ):
+                    raise ValueError("unreadable pinned commit") from None
+                if (
+                    args[0] == "clone"
+                    and exc.returncode == 128
+                    and any(
+                        line.startswith(
+                            (
+                                b"fatal: repository '" + args[-2].encode() + b"' does not exist",
+                                b"fatal: not a git repository",
+                                b"fatal: bad config line",
+                                b"fatal: unsupported repository format",
+                                b"fatal: Expected git repo version",
+                                b"fatal: unknown repository extension",
+                            )
+                        )
+                        for line in stderr.splitlines()
+                    )
+                ):
+                    raise ValueError("invalid pinned mirror") from None
+                raise
 
         git(
             "clone",
@@ -94,7 +133,10 @@ def _patched_dafny_files(
             str(repo.resolve()),
             ".",
         )
-        if git("rev-parse", "--verify", base_sha + "^{commit}").strip() != base_sha.encode():
+        if (
+            git("rev-parse", "--verify", "--quiet", base_sha + "^{commit}").strip()
+            != base_sha.encode()
+        ):
             raise ValueError("not a pinned commit")
         git("read-tree", base_sha)
         if patch is not None:
@@ -124,7 +166,11 @@ class PatchGuardGate:
     mirror: Path | None = None
 
     def preflight(self, problem: ProblemSpec) -> None:
-        """Validate the coordinator mirror before reserving rollout capacity."""
+        """Any anti-vacuity policy conservatively requires a local pinned mirror.
+
+        Even when no Dafny reconstruction is expected, validate the pin before
+        reserving rollout capacity.
+        """
         policy = self.anti_vacuity
         if policy is None:
             return
@@ -140,10 +186,11 @@ class PatchGuardGate:
                 skip_if_no_dafny=not policy.required_ensures and not declared_dafny,
                 pin_only=not policy.required_ensures and not policy.forbid_dafny_cheats,
             )
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            detail = str(exc) if isinstance(exc, ValueError) else "unreadable pinned commit"
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise TransientPreflightError("gate preflight temporarily unavailable") from exc
+        except ValueError as exc:
             raise ValueError(
-                f"gate preflight: {detail}; supply --repo-path or a local repo_url containing "
+                f"gate preflight: {exc}; supply --repo-path or a local repo_url containing "
                 f"{problem.base_sha}; Dafny reconstruction requires regular files only"
             ) from None
 
