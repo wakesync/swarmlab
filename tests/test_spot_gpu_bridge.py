@@ -43,6 +43,16 @@ def test_encoder_failure_is_local_to_rollout(env: Mock) -> None:
     assert build_grpo_group([failed, healthy]).advantages == (None, 0)
 
 
+@pytest.mark.parametrize("ids", [[1], (-1,), (1.0,)])
+def test_malformed_encoder_ids_are_token_alignment_errors(env: Mock, ids: object) -> None:
+    turn = TokenizedTurn({"content": "ok"}, (2,), (-0.1,))
+    encoder = Mock(return_value=ids)
+    bridge = SpotGPUGRPOBridge(env, lambda _: turn, encode_observation=encoder)
+    failed = bridge.rollout("x")
+    assert failed.stop_reason == "token_alignment_error"
+    env.step.assert_not_called()
+
+
 def test_later_encoder_failure_exports_only_aligned_turn(env: Mock) -> None:
     env.step.return_value = {"done": False, "observation": "next"}
     params = SamplingParams()

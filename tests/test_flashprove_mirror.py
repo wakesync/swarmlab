@@ -104,6 +104,11 @@ def repo(tmp_path: Path, request: pytest.FixtureRequest) -> Path:
         ),
         (
             128,
+            b"warning: earlier warning\nfatal: unsafe repository ('/private' is owned by someone else)",
+            "dubious ownership.*same UID",
+        ),
+        (
+            128,
             b"fatal: unsafe repository ('/private' is owned by someone else)",
             "dubious ownership.*same UID",
         ),
