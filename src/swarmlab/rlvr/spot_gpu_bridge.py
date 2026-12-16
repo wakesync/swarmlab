@@ -21,6 +21,10 @@ class TokenAlignmentError(ValueError):
     """The sampled sequence cannot be reconstructed exactly."""
 
 
+class _ObservationEncodingError(Exception):
+    """The observation callback raised before returning token IDs."""
+
+
 def _ids(values: IDs) -> None:
     if type(values) is not tuple or any(type(i) is not int or i < 0 for i in values):
         raise TokenAlignmentError("invalid token IDs")
@@ -317,6 +321,8 @@ class SpotGPUGRPOBridge:
                 raise RLVREnvError(failure, 503)
             try:
                 return aligned_sample(messages, turn)
+            except _ObservationEncodingError:
+                failure = "observation_encoding_error"
             except TokenAlignmentError:
                 failure = "token_alignment_error"
             except (RLVREnvError, OSError, HTTPException, ValueError, OverflowError):
@@ -332,7 +338,7 @@ class SpotGPUGRPOBridge:
                 try:
                     delta = self.encode_observation(messages[cursor:])
                 except Exception:
-                    raise RLVREnvError("observation encoding failed", 503) from None
+                    raise _ObservationEncodingError from None
                 _ids(delta)
                 turn = replace(turn, prompt_token_ids=prefix + delta)
             observation = _delta(prefix, turn)
