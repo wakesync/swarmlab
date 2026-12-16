@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 import secrets
 import sqlite3
+import time
 from collections.abc import Callable, Generator, Iterable
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -38,6 +39,21 @@ ISS = "steward-grants"
 PROFILE = "fp-verify-v1"
 STOP = ("retired", "quarantined_fork")
 SCHEMA_VERSION = 1
+_REQUIRED_COLUMNS = {
+    "issuer_keys": "kid purpose pub",
+    "pins": "aud inc channel ekid epub rkid rpub skew status lsn",
+    "history": "aud lsn epoch chain",
+    "entitlements": "owner aud work manifest version limits_blob",
+    "caps": "scope n cpu mem day_n day_cpu day_mem",
+    "tickets": (
+        "tid nonce owner request_key spec aud manifest version payload wire exp day cpu mem "
+        "state cid reason retry"
+    ),
+    "evidence": "tid oid tag execution wire",
+    "settlements": "tid oid wire payload sign_state d",
+    "conflicts": "cid tid oid reason wire",
+    "conflict_acks": "cid payload sign_state d",
+}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS issuer_keys(kid TEXT PRIMARY KEY,purpose,pub UNIQUE);
 CREATE TABLE IF NOT EXISTS pins(aud TEXT PRIMARY KEY,inc UNIQUE,channel UNIQUE,ekid,epub,rkid,rpub,skew,status,lsn);
@@ -151,6 +167,16 @@ class TicketIssuer:
                 raise RuntimeError(
                     f"unsupported issuer user_version {version}; expected {SCHEMA_VERSION}"
                 )
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for table, columns in _REQUIRED_COLUMNS.items():
+                if table not in tables:
+                    raise RuntimeError(f"issuer schema v{SCHEMA_VERSION}: missing table {table}")
+                actual = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
+                missing = set(columns.split()) - actual
+                if missing:
+                    raise RuntimeError(
+                        f"issuer schema v{SCHEMA_VERSION}: {table} missing columns {sorted(missing)}"
+                    )
             for purpose, key in [("ticket", ticket), ("ack", ack)]:
                 prior = db.execute(
                     "SELECT purpose,pub FROM issuer_keys WHERE kid=?", (key.kid,)
@@ -181,8 +207,18 @@ class TicketIssuer:
                         raise StrandedAck(f"pending {table} ACK needs retired kid {kid!r}")
 
         # Journal mode persists and cannot be changed inside the transaction.
+        # Concurrent openers can get SQLITE_BUSY on the WAL lock upgrade
+        # without invoking SQLite's busy handler. Retry only that transition.
+        deadline = time.monotonic() + 30
         with closing(sqlite3.connect(path, timeout=30)) as db:
-            require(db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal")
+            while True:
+                try:
+                    require(db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
 
     @contextmanager
     def tx(self, write: bool = True) -> Generator[sqlite3.Connection]:
@@ -493,6 +529,9 @@ class TicketIssuer:
             row = db.execute(query, (key,)).fetchone()
             require(row)
             if row["sign_state"] == "ready":
+                # Fail closed. Only an operator may reset a confirmed bad d to NULL
+                # with sign_state='pending_sign' after verifying the frozen payload.
+                # See docs/design/jobticket-v7-p2-resolutions.md for recovery.
                 return self._verify_stored_ack(db, row)
             require(row["sign_state"] == "pending_sign")
             raw = row["payload"]
