@@ -124,7 +124,11 @@ class PatchGuardGate:
     mirror: Path | None = None
 
     def preflight(self, problem: ProblemSpec) -> None:
-        """Validate the coordinator mirror before reserving rollout capacity."""
+        """Any anti-vacuity policy conservatively requires a local pinned mirror.
+
+        Even when no Dafny reconstruction is expected, validate the pin before
+        reserving rollout capacity.
+        """
         policy = self.anti_vacuity
         if policy is None:
             return

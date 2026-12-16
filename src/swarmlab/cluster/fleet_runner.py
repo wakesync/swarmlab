@@ -520,6 +520,7 @@ class FleetTask:
     weight: int = 1
 
     def preflight(self) -> None:
+        """SubmissionGate has no preflight hook; non-PatchGuardGate gates skip this check."""
         if isinstance(self.gate, PatchGuardGate):
             self.gate.preflight(self.problem)
 

@@ -123,6 +123,7 @@ __all__ = [
     "WitnessTrace",
     "WorkerError",
     "WorkerHealth",
+    "WorkerProtocolError",
     "build_live_attempt",
     "build_live_system_prompt",
     "build_live_task_prompt",
@@ -358,6 +359,10 @@ class WorkerError(RuntimeError):
     def __init__(self, message: str, status: int | None = None) -> None:
         super().__init__(message)
         self.status = status
+
+
+class WorkerProtocolError(WorkerError):
+    """Deterministic local validation or response failure, not a transport outage."""
 
 
 @dataclass(frozen=True)
@@ -668,18 +673,20 @@ class RemoteWorkerClient:
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise WorkerError(f"worker unreachable: {type(exc).__name__}") from None
         except ValueError as exc:
-            raise WorkerError(f"worker response rejected: {_diagnostic(str(exc))}") from None
+            raise WorkerProtocolError(
+                f"worker response rejected: {_diagnostic(str(exc))}"
+            ) from None
         try:
             return _as_dict(json.loads(raw.decode("utf-8")), "worker response")
         except (UnicodeDecodeError, ValueError):
-            raise WorkerError("worker returned invalid JSON") from None
+            raise WorkerProtocolError("worker returned invalid JSON") from None
 
     @staticmethod
     def _parse[T](build: Callable[[], T]) -> T:
         try:
             return build()
         except ValueError as exc:
-            raise WorkerError(f"worker response violates contract: {exc}") from None
+            raise WorkerProtocolError(f"worker response violates contract: {exc}") from None
 
     def health(self) -> WorkerHealth:
         obj = self._request("GET", "/v1/health")
@@ -734,7 +741,7 @@ class RemoteWorkerClient:
     @staticmethod
     def _session_path(session_id: str, suffix: str = "") -> str:
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id):
-            raise WorkerError("invalid session id")
+            raise WorkerProtocolError("invalid session id")
         return f"/v1/sessions/{session_id}{suffix}"
 
     def exec(

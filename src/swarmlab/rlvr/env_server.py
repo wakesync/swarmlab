@@ -59,6 +59,7 @@ from pathlib import Path
 from typing import IO, Literal, cast
 
 from swarmlab.cluster.fleet_runner import FleetTask, NodePool, NodeState
+from swarmlab.cluster.live_gate import PatchGuardGate
 from swarmlab.cluster.service_guard import (
     BoundedThreadingHTTPServer,
     bearer_ok,
@@ -75,6 +76,7 @@ from swarmlab.harness.live_agent import (
     SessionInfo,
     VMShape,
     WorkerError,
+    WorkerProtocolError,
     build_live_attempt,
     build_live_system_prompt,
     build_live_task_prompt,
@@ -140,6 +142,12 @@ def parse_env_action(action: object) -> tuple[str, dict[str, object]] | None:
     if not isinstance(name, str) or not isinstance(raw_args, dict):
         return None
     return name, cast(dict[str, object], raw_args)
+
+
+@dataclass
+class _PreflightEntry:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    generation: tuple[int, int, int] | None = None
 
 
 @dataclass
@@ -218,6 +226,7 @@ class RLVREnvServer:
         )
         self._envs: dict[str, EnvSession] = {}
         self._lock = threading.Lock()
+        self._preflights: dict[tuple[object, ...], _PreflightEntry] = {}
         self._ledger_lock = threading.Lock()
         self._stopping = False
         self._stop = threading.Event()
@@ -317,14 +326,36 @@ class RLVREnvServer:
         with self._lock:
             self._pending = max(0, self._pending - 1)
 
+    def _preflight(self, task: FleetTask) -> None:
+        gate, problem = task.gate, task.problem
+        if not isinstance(gate, PatchGuardGate) or gate.anti_vacuity is None:
+            return
+        mirror = gate.mirror or Path(problem.repo_url)
+        # Different policies and declared paths can require stronger tree checks.
+        key = (mirror, problem.base_sha, gate.anti_vacuity, tuple(problem.allowed_paths))
+        with self._lock:
+            entry = self._preflights.setdefault(key, _PreflightEntry())
+        # Serialize only identical checks, never hold the server lock over git I/O.
+        with entry.lock:
+            try:
+                stat = mirror.stat()
+                generation = (stat.st_dev, stat.st_ino, stat.st_mtime_ns)
+            except OSError:
+                generation = None  # Let the gate diagnose missing mirrors.
+            if generation is not None and entry.generation == generation:
+                return
+            entry.generation = None
+            task.preflight()
+            entry.generation = generation
+
     def reset(self, task_id: str) -> dict[str, object]:
         task = self._tasks.get(task_id)
         if task is None:
             raise RLVREnvError("unknown task_id", 404)
         try:
-            task.preflight()
+            self._preflight(task)
         except ValueError as exc:
-            raise RLVREnvError(str(exc), 503) from None
+            raise RLVREnvError(str(exc), 422) from None
         self._reserve_slot()
         registered = False
         pair: tuple[NodeState, NodeState | None] | None = None
@@ -498,10 +529,13 @@ class RLVREnvServer:
             if env.scored is not None:
                 return env.scored
             env.touched = time.monotonic()
+            env.done = True  # Freeze steps even if the diff needs a retry.
             try:
                 diff = env.node.client.diff(env.session_id)
             except WorkerError as exc:
-                if exc.status is None or exc.status >= 500 or exc.status in (408, 429):
+                if not isinstance(exc, WorkerProtocolError) and (
+                    exc.status is None or exc.status >= 500 or exc.status in (408, 409, 429)
+                ):
                     raise RLVREnvError("session diff unavailable; retry score", 502) from None
                 scored = self._unverified_score(
                     env, "worker_error", None, "session diff unavailable"
@@ -514,7 +548,6 @@ class RLVREnvServer:
                     if self._pool.witness_host is not None and env.witness is not None:
                         self._pool.release(env.witness)
                         env.witness = None
-            env.done = True
             scored["learning_reward"] = scored["reward"]
             scored["trainable"] = scored["reward"] is not None
             env.scored = scored
