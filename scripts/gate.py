@@ -21,7 +21,6 @@ import errno
 import hashlib
 import json
 import os
-import platform
 import re
 import shutil
 import signal
@@ -464,15 +463,38 @@ def _flows_dir() -> Path:
     return Path(override).resolve() if override else ROOT / ".flows"
 
 
-def _venv_python_version() -> str:
-    """Version of the interpreter the gates run under, which keys the step cache."""
-    cfg = ROOT / ".venv" / "pyvenv.cfg"
-    if cfg.is_file():
-        for line in cfg.read_text(encoding="utf-8", errors="replace").splitlines():
-            key, sep, value = line.partition("=")
-            if sep and key.strip() in ("version_info", "version") and value.strip():
-                return value.strip()
-    return platform.python_version()
+def _venv_python_version(timeout_seconds: float) -> str | None:
+    """Resolve the gate interpreter before lookup, never the launcher's Python."""
+    env = _gate_env()
+    if not (ROOT / "uv.lock").is_file():
+        return None
+    # Explicit interpreter requests can cause uv to replace an existing environment.
+    cfg = ROOT / env.get("UV_PROJECT_ENVIRONMENT", ".venv") / "pyvenv.cfg"
+    if not env.get("UV_PYTHON") and not (ROOT / ".python-version").exists():
+        try:
+            for line in cfg.read_text(encoding="utf-8").splitlines():
+                key, _, value = line.partition("=")
+                if key.strip() in ("version_info", "version") and re.fullmatch(
+                    r"\d+\.\d+\.\d+", value.strip()
+                ):
+                    return value.strip()
+        except (OSError, UnicodeError):
+            pass
+
+    # On a fresh checkout let the same locked invocation provision the project.
+    probe = "import platform; print(platform.python_version())"
+    try:
+        code, stdout, _, timed_out = _run_with_process_group_timeout(
+            ["uv", "run", "--locked", "python", "-B", "-c", probe],
+            cwd=ROOT,
+            env=env,
+            timeout_seconds=timeout_seconds,
+        )
+    except OSError:
+        return None
+    if timed_out or code or not re.fullmatch(r"\d+\.\d+\.\d+", stdout.strip()):
+        return None
+    return stdout.strip()
 
 
 def _parse_runner_gates(stdout: str, targets: list[str]) -> list[GateResult] | None:
@@ -586,11 +608,12 @@ def _run_gates_smithers(
         ]
         return dirty, ""
 
+    python_version = _venv_python_version(timeout_seconds)
     timeout_ms = max(1, int(timeout_seconds * 1000))
     request = {
         "root": str(ROOT),
         "flows_dir": str(_flows_dir()),
-        "python_version": _venv_python_version(),
+        "python_version": python_version or "",
         "timeout_ms": timeout_ms,
         "gates": [{"name": name, "commands": gates[name]} for name in targets],
     }

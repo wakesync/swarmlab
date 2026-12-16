@@ -4,9 +4,10 @@ These are executable design models, not tests of a running daemon. A failing tra
 exhibits a reachable state in the model. A passing `quint run` is bounded sampling,
 not an exhaustive proof or a guarantee of fair scheduling.
 
-From the repository root, with Node.js and Quint 0.33.1 (`npm install -g @informalsystems/quint@0.33.1`):
+With Node.js installed, install Quint 0.33.1 and run the checks from the repository root:
 
 ```sh
+npm install -g @informalsystems/quint@0.33.1
 python3 -B scripts/check_quint.py
 ```
 
@@ -14,7 +15,8 @@ The [runner](../../scripts/check_quint.py) searches `PATH` and `~/.npm-global/bi
 It requires both fixed runs to pass, every coverage witness to occur, and each
 negative control to exit 1 naming only its intended invariant. The Rust backend
 may need to download its evaluator on first use. CI installs the pinned CLI.
-`python3 -B scripts/gate.py all` runs the
+
+The full gate command (`python3 -B scripts/gate.py all`) runs the
 [simulation test](../../tests/test_quint_specs.py) in the uncached `quint` gate
 and deselects only that test from the general pytest command. Standalone pytest
 still runs it. Missing Quint or a version mismatch fails the check.

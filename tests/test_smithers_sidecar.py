@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -216,6 +217,8 @@ def test_smithers_cold_warm_and_narrowed_docs_invalidation(tmp_path: Path) -> No
     flows_dir = tmp_path / "isolated-flows"
 
     # 1. Cold run: all gates execute fresh.
+    venv = repo / ".venv"
+    assert not venv.exists()
     proc1, receipt1 = _run_gate_cli(repo, ["all"], flows_dir=flows_dir)
     assert proc1.returncode == 0, f"stdout:\n{proc1.stdout}\nstderr:\n{proc1.stderr}"
     assert receipt1["ok"] is True
@@ -234,8 +237,19 @@ def test_smithers_cold_warm_and_narrowed_docs_invalidation(tmp_path: Path) -> No
         assert isinstance(gate["input_digest"], str)
         assert len(gate["input_digest"]) == 64
 
+    actual = subprocess.check_output(
+        [str(venv / "bin/python"), "-B", "-c", "import platform; print(platform.python_version())"],
+        text=True,
+    ).strip()
+    with contextlib.closing(sqlite3.connect(flows_dir / "step-cache.sqlite")) as db:
+        rows = db.execute("SELECT meta_json FROM flows_step_cache").fetchall()
+        assert len(rows) == len(gates1) - 1
+        assert all(json.loads(row[0])["python_version"] == actual for row in rows)
+
     # 2. Warm unchanged run: only Quint runs again.
+    started = time.monotonic()
     proc2, receipt2 = _run_gate_cli(repo, ["all"], flows_dir=flows_dir)
+    warm_seconds = time.monotonic() - started
     assert proc2.returncode == 0, f"stdout:\n{proc2.stdout}\nstderr:\n{proc2.stderr}"
     assert receipt2["ok"] is True
     assert receipt2["orchestrator"] == "smithers"
@@ -244,12 +258,26 @@ def test_smithers_cold_warm_and_narrowed_docs_invalidation(tmp_path: Path) -> No
     assert gates2.keys() == gates1.keys()
     # Budget cache lookups only, not the uncached Quint pytest subprocess.
     cached_seconds = sum(g["duration_seconds"] for name, g in gates2.items() if name != "quint")
-    assert cached_seconds < 5.0
+    assert cached_seconds < 5.0, f"Warm cache lookups took {cached_seconds:.2f}s (budget: 5s)"
+    # Flags and digest equality prove hits; this catches gross startup regressions.
+    non_quint_seconds = warm_seconds - gates2["quint"]["duration_seconds"]
+    assert non_quint_seconds < 10.0, (
+        f"Warm run including startup took {non_quint_seconds:.2f}s excluding Quint (budget: 10s)"
+    )
     for name, gate in gates2.items():
         assert gate["ok"] is True
         assert gate["orchestrator"] == "smithers"
         assert gate["cache_hit"] is (name != "quint"), name
         assert gate["input_digest"] == gates1[name]["input_digest"]
+
+    # A cache-only target must still resolve the interpreter after environment removal.
+    shutil.rmtree(venv)
+    proc, rebuilt = _run_gate_cli(repo, ["lint"], flows_dir=flows_dir)
+    assert proc.returncode == 0, proc.stderr
+    assert (venv / "pyvenv.cfg").is_file()
+    lint = _gates_by_name(rebuilt)["lint"]
+    assert lint["cache_hit"] is True
+    assert lint["input_digest"] == gates1["lint"]["input_digest"]
 
     # 3. Edit ONLY docs/GUIDE.md: invalidates docs, arch, test; keeps lint and types cached.
     guide = repo / "docs" / "GUIDE.md"
