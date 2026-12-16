@@ -339,6 +339,8 @@ class SpotGPUGRPOBridge:
                     delta = self.encode_observation(messages[cursor:])
                 except Exception:
                     raise _ObservationEncodingError from None
+                # Exceptions from encode_observation become observation_encoding_error;
+                # malformed IDs rejected by _ids remain token_alignment_error.
                 _ids(delta)
                 turn = replace(turn, prompt_token_ids=prefix + delta)
             observation = _delta(prefix, turn)
