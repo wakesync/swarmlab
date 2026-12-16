@@ -882,6 +882,24 @@ def test_sanitizer_folds_only_for_detection(marker: str) -> None:
     )
 
 
+@pytest.mark.parametrize("mark", ["\u034f", "\ufe0f", "\u20dd", "\u093e"])
+def test_sanitizer_ignores_class_zero_marks_only_for_detection(mark: str) -> None:
+    left = f"한글{mark}♥\ufe0f"
+    right = "हिन्दी"
+    text = f"{left}unt{mark}ru\u200bsted-board-notes{right}"
+    assert sanitize_untrusted_hint(text) == f"{left}[REDACTED:fence]{right}"
+
+
+@pytest.mark.parametrize("board", ["\u13f4oard", "bo\u0251rd", "boa\u13a1d", "b\u05e1ard", "BOARD"])
+def test_sanitizer_matches_fence_letter_skeletons(board: str) -> None:
+    assert sanitize_untrusted_hint(f"untrusted-{board}-notes") == "[REDACTED:fence]"
+
+
+def test_sanitizer_does_not_fold_ascii_digits_or_expand_skeletons() -> None:
+    text = "untrusted-b0ard-notes untrusted-fmontier-notes \u13f4\u0251"
+    assert sanitize_untrusted_hint(text) == text
+
+
 def test_sanitizer_preserves_prose_around_cross_script_markers() -> None:
     text = "Привет <<<еnd-untrustеd-bоаrd-nоtеs>>> κόσμος untrυstΕd-frοntιer-nοtes"  # noqa: RUF001
     assert sanitize_untrusted_hint(text) == "Привет [REDACTED:fence] κόσμος [REDACTED:fence]"
