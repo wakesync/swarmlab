@@ -1022,6 +1022,7 @@ def test_rlvr_transient_preflight(
     workers: list[FakeWorker],
     monkeypatch: pytest.MonkeyPatch,
     failure: Exception,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     def fail(*args: object, **kwargs: object) -> None:
         raise failure
@@ -1039,6 +1040,17 @@ def test_rlvr_transient_preflight(
             assert record["trainable"] is False and record["reward"] is None
             assert server.pending_envs == 0 and not any(w.sessions for w in workers)
         server.close(cast(str, server.reset("toy")["env_id"]))
+        # Force another check after recovery rather than hitting the success cache.
+        (Path(problem.repo_url) / "new-file").touch()
+        monkeypatch.setattr(subprocess, "run", fail)
+        with pytest.raises(RLVREnvError) as repeated:
+            server.reset("toy")
+        assert repeated.value.status == 503
+        assert [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == "swarmlab.rlvr.env_server" and r.levelname == "WARNING"
+        ] == [f"transient preflight 503 consecutive={n}" for n in (1, 2, 1)]
 
 
 def test_rlvr_repaired_mirror(
