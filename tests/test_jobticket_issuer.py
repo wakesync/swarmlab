@@ -6,7 +6,9 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from functools import partial
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from swarmlab.cluster.ticket_issuer import (
@@ -181,15 +183,52 @@ class IssuerTests(Ledger):
                 self.assertEqual(self.path.read_bytes(), before)
 
     def test_incomplete_v1_schema_rejected_on_open(self):
+        self.ack = ManagedKey("new-ack", ed.public_key_from_seed(bytes(32)), Signer("ack"))
+        keys = "SELECT * FROM issuer_keys ORDER BY kid"
+        before = self.rows(keys)
         with closing(sqlite3.connect(self.path)) as db:
             db.execute("DROP TABLE conflict_acks")
             with self.assertRaisesRegex(
                 RuntimeError, "issuer schema v1: missing table conflict_acks"
             ):
                 self.restart()
+            self.assertEqual(self.rows(keys), before)
             db.execute("CREATE TABLE conflict_acks(cid, payload, sign_state)")
             with self.assertRaisesRegex(RuntimeError, "conflict_acks missing columns .*'d'"):
                 self.restart()
+            self.assertEqual(self.rows(keys), before)
+
+    def check_wal_transition(self, code: int, message: str):
+        self.path = self.path.with_name("fresh.db")
+        error = sqlite3.OperationalError(message)
+        error.sqlite_errorcode = code
+        attempts = 0
+
+        class Connection(sqlite3.Connection):
+            def execute(self, sql: str, parameters: Any = (), /):
+                nonlocal attempts
+                if sql == "PRAGMA journal_mode=WAL":
+                    attempts += 1
+                    if attempts == 1:
+                        raise error
+                return super().execute(sql, parameters)
+
+        with patch("sqlite3.connect", partial(sqlite3.connect, factory=Connection)):
+            if code == sqlite3.SQLITE_BUSY:
+                self.restart()
+                self.assertEqual(attempts, 2)
+                self.assertEqual(self.rows("PRAGMA journal_mode"), [("wal",)])
+            else:
+                with self.assertRaises(sqlite3.OperationalError) as caught:
+                    self.restart()
+                self.assertIs(caught.exception, error)
+                self.assertEqual(attempts, 1)
+
+    def test_wal_transition_retries_busy(self):
+        self.check_wal_transition(sqlite3.SQLITE_BUSY, "database is locked")
+
+    def test_wal_transition_propagates_io_error(self):
+        self.check_wal_transition(sqlite3.SQLITE_IOERR, "disk I/O error")
 
     def test_concurrent_fresh_open(self):
         self.path = self.path.with_name("race.db")
