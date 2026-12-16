@@ -1,5 +1,8 @@
 import threading
+import time
 from unittest.mock import Mock, patch
+
+import pytest
 
 from swarmlab.cluster.fleet_runner import NodePool
 from swarmlab.harness.live_agent import RemoteWorkerClient, WorkerError, WorkerHealth
@@ -121,3 +124,38 @@ def test_health_parses_optional_active_verifies() -> None:
         assert worker.health().active_verifies == 0
     with patch.object(RemoteWorkerClient, "_request", return_value={**base, "active_verifies": 2}):
         assert worker.health().active_verifies == 2
+
+
+@pytest.mark.parametrize("timeout", [None, 0.02])
+def test_refresh_bounds_wait_without_forgetting_probe(timeout: float | None) -> None:
+    release = threading.Event()
+    probe = Mock(spec=RemoteWorkerClient)
+
+    def stalled() -> WorkerHealth:
+        release.wait(3)
+        raise RuntimeError("bad response")
+
+    probe.health.side_effect = stalled
+    pool = NodePool(["a"], timeout_s=0.1, client_factory=lambda _: probe)
+    try:
+        start = time.monotonic()
+        pool.refresh(timeout_s=timeout)
+        assert time.monotonic() - start < 1
+        done = pool._checking["a"]
+        assert pool.schedule_health(force=True) == [done]
+    finally:
+        release.set()
+    assert done.wait(1) and not pool._checking
+    assert not pool.nodes[0].healthy and pool.nodes[0].last_error == "bad response"
+
+
+def test_probe_start_failure_allows_retry() -> None:
+    pool = NodePool(["a"], client_factory=client)
+    with (
+        patch.object(threading.Thread, "start", side_effect=RuntimeError("thread limit")),
+        pytest.raises(RuntimeError, match="thread limit"),
+    ):
+        pool.refresh()
+    assert not pool._checking
+    pool.refresh()
+    assert pool.has_healthy_work()

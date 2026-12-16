@@ -862,6 +862,16 @@ def test_lane_parallel_research_and_busy_backpressure(
     assert stalled.run_episode(5, "overflow") is None
     assert stalled._consecutive_errors == 0 and not stalled._stop.is_set()
 
+    dead = FleetRunner(
+        dataclasses.replace(config, worker_urls=("http://127.0.0.1:1", workers[1].url))
+    )
+    workers[1].sessions["external"] = tmp_path
+    dead.pool.refresh()
+    assert dead.pool.lane_busy(require_jailed=False)
+    assert dead.run_episode(6, "offline") is None
+    assert dead._consecutive_errors == 1 and dead._stop.is_set()
+    assert dead._summary.stop_reason == "no healthy worker capacity"
+
 
 def test_fleet_runner_fans_out_and_updates_frontier(
     tmp_path: Path,
@@ -900,6 +910,15 @@ def test_fleet_runner_fans_out_and_updates_frontier(
         hints.append(hint.best_metric if hint else None)
         return hint
 
+    started: list[object] = []
+    emit = runner._emit
+
+    def observe(kind: str, payload: dict[str, object], **identity: str | None) -> None:
+        if payload.get("fleet_phase") == "fleet_started":
+            started.append(payload["healthy_nodes"])
+        emit(kind, payload, **identity)
+
+    monkeypatch.setattr(runner, "_emit", observe)
     monkeypatch.setattr(runner, "frontier_hint", spy)
     server = runner.serve_status(port=0)
     try:
@@ -909,6 +928,7 @@ def test_fleet_runner_fans_out_and_updates_frontier(
     finally:
         server.stop()
 
+    assert started == [2]
     assert summary.episodes_finished == 4
     assert summary.passed == 4
     assert summary.best[problem.problem_id] == 9.0
@@ -2971,6 +2991,12 @@ def test_fleet_cli_uses_repo_path_as_gate_mirror(
         problem.repo_url,
     ]
     lane = config_from_args(build_parser().parse_args([*base, "--witness-host", "Replay"]))
+    with pytest.raises(ValueError, match="witness_host conflicts"):
+        config_from_args(
+            build_parser().parse_args(
+                [*base, "--witness-host", "Replay", "--allow-same-node-witness"]
+            )
+        )
     assert lane.witness_host == "Replay"
     assert FleetRunner(lane)._pool.witness_host == "replay"
     with pytest.raises(ValueError, match="configured witness host"):

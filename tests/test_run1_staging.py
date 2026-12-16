@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -1561,8 +1562,8 @@ def test_finite_stagger_wakes_on_last_claim(
     )
     runner = FleetRunner(config_from_args(args))
 
-    def no_health(force: bool = False) -> None:
-        pass
+    def no_health(force: bool = False) -> list[threading.Event]:
+        return []
 
     def quick_episode(index: int, slot: str) -> None:
         time.sleep(0.02)

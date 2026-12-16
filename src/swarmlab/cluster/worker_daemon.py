@@ -471,6 +471,7 @@ class ClusterWorkerDaemon:
         runner_supports_work_mib: bool = False,
         ticket_enforcer: TicketEnforcer | None = None,
         jailed_verify: bool = False,
+        exclusive_verify: bool = False,
     ) -> None:
         if jailed_verify and ticket_enforcer is not None:
             raise ValueError("--jailed-verify cannot be combined with --require-ticket")
@@ -537,6 +538,8 @@ class ClusterWorkerDaemon:
         self.capacity = threading.BoundedSemaphore(max_sessions)
         self.lock = threading.Lock()
         self.sessions: dict[str, _Slot] = {}
+        self.exclusive_verify = exclusive_verify
+        self._creating_sessions = 0
         self.active_verifies = 0
         self._reserved_mem_mib = 0
         self._reserved_ramdisk_mib = 0
@@ -586,9 +589,20 @@ class ClusterWorkerDaemon:
         if self.ticket_enforcer:
             self.ticket_enforcer.close()
 
-    def _acquire(self) -> None:
-        if not self.capacity.acquire(blocking=False):
-            raise _HTTPError(429, "worker at capacity")
+    def _acquire(self, *, verify: bool) -> None:
+        # Publish admission before dropping the lock, including the VM boot window.
+        with self.lock:
+            if self.exclusive_verify:
+                if verify and (self.active_verifies or self.sessions or self._creating_sessions):
+                    raise _HTTPError(429, "exclusive verify busy")
+                if not verify and self.active_verifies:
+                    raise _HTTPError(429, "exclusive verify active")
+            if not self.capacity.acquire(blocking=False):
+                raise _HTTPError(429, "worker at capacity")
+            if verify:
+                self.active_verifies += 1
+            else:
+                self._creating_sessions += 1
 
     def _needs_staging_tmpfs(self, *, has_repo: bool) -> bool:
         return has_repo and (
@@ -1027,7 +1041,7 @@ class ClusterWorkerDaemon:
                         )
 
     def _create(self, req: _Create) -> dict[str, object]:
-        self._acquire()
+        self._acquire(verify=False)
         req_mem = 0
         req_disk = 0
         vm: FirecrackerInteractiveSession | None = None
@@ -1052,13 +1066,7 @@ class ClusterWorkerDaemon:
                     vsock_port=req.vsock_port,
                 )
             sid = uuid.uuid4().hex
-            with self.lock:
-                self.sessions[sid] = _Slot(vm, mem_mib=req.mem_mib, work_mib=req.work_mib)
-                self._reserved_mem_mib = max(0, self._reserved_mem_mib - req_mem)
-                self._reserved_ramdisk_mib = max(0, self._reserved_ramdisk_mib - req_disk)
-                req_mem = 0
-                req_disk = 0
-            return {
+            response: dict[str, object] = {
                 "session_id": sid,
                 "node": self.node,
                 "daemon_id": self.daemon_id,
@@ -1066,13 +1074,25 @@ class ClusterWorkerDaemon:
                 "guest_cid": vm.guest_cid,
                 "restored_from_snapshot": vm.restored_from_snapshot,
             }
+            with self.lock:
+                self.sessions[sid] = _Slot(vm, mem_mib=req.mem_mib, work_mib=req.work_mib)
+                self._reserved_mem_mib = max(0, self._reserved_mem_mib - req_mem)
+                self._reserved_ramdisk_mib = max(0, self._reserved_ramdisk_mib - req_disk)
+                req_mem = 0
+                req_disk = 0
+            return response
         except BaseException:
-            if vm is not None:
-                vm.close()
-            if req_mem or req_disk:
-                self._release_resources(req_mem, req_disk)
-            self.capacity.release()
+            try:
+                if vm is not None:
+                    vm.close()
+            finally:
+                if req_mem or req_disk:
+                    self._release_resources(req_mem, req_disk)
+                self.capacity.release()
             raise
+        finally:
+            with self.lock:
+                self._creating_sessions -= 1
 
     def _verify(self, req: _Verify) -> dict[str, object]:
         """Run one-shot verification and return daemon-attested metadata plus raw runner receipt.
@@ -1084,9 +1104,7 @@ class ClusterWorkerDaemon:
             return self._verify_jailed(req)
         if not self.runner_supports_work_mib and req.work_mib != LEGACY_RUNNER_WORK_MIB:
             raise _HTTPError(400, f"legacy runner requires work_mib={LEGACY_RUNNER_WORK_MIB}")
-        self._acquire()
-        with self.lock:
-            self.active_verifies += 1
+        self._acquire(verify=True)
         req_mem = 0
         req_disk = 0
         try:
@@ -1179,9 +1197,7 @@ class ClusterWorkerDaemon:
             or not inspect_unified_diff(req.patch, self.patch_paths, self.frozen_paths).ok
         ):
             raise ValueError("patch rejected")
-        self._acquire()
-        with self.lock:
-            self.active_verifies += 1
+        self._acquire(verify=True)
         req_mem = 0
         req_disk = 0
         vm: FirecrackerInteractiveSession | None = None
@@ -1550,6 +1566,11 @@ def main(argv: list[str] | None = None) -> int:
         default=18900,
         help="host loopback port for guest inference streams",
     )
+    parser.add_argument(
+        "--exclusive-verify",
+        action="store_true",
+        help="Exclude other verifies and sessions during replay on this daemon.",
+    )
     parser.add_argument("--max-sessions", type=int, default=4)
     parser.add_argument("--idle-seconds", type=int, default=600)
     parser.add_argument("--ramdisk", type=Path, default=RAMDISK)
@@ -1647,6 +1668,7 @@ def main(argv: list[str] | None = None) -> int:
         max_staging_files=args.max_staging_files,
         runner_supports_work_mib=bool(args.runner_work_mib),
         jailed_verify=bool(args.jailed_verify),
+        exclusive_verify=args.exclusive_verify,
     )
     stopped = threading.Event()
 
