@@ -571,9 +571,12 @@ def test_setpriv_rejects_untrusted_target(
     fs, probe = setpriv_probe
     fs.path.realpath.return_value = path
     fs.stat.return_value = SimpleNamespace(st_uid=uid, st_mode=mode)
+    fs.X_OK = os.X_OK
     fs.access.return_value = bool(mode & 0o111)
     with pytest.raises(FileNotFoundError, match="setpriv"):
         supervisor._resolve_setpriv()
+    if mode == 0o100644:
+        fs.access.assert_called_once_with(path, os.X_OK)
     probe.assert_not_called()
 
 
@@ -717,8 +720,56 @@ def _in_socket_wait(task: Path) -> bool:
         syscall = (task / "syscall").read_text().split()
     except OSError:
         return True  # Restricted procfs: rely on the handshake frame.
-    futex = {"x86_64": "202", "aarch64": "98", "riscv64": "98", "i686": "240", "armv7l": "240"}
-    return not syscall or syscall[0] not in ("running", futex.get(platform.machine()), "449")
+    # Only 32-bit ABIs have a separate futex_time64 syscall.
+    futex = {
+        "x86_64": ("202",),
+        "aarch64": ("98",),
+        "riscv64": ("98",),
+        "i686": ("240", "422"),
+        "armv6l": ("240", "422"),
+        "armv7l": ("240", "422"),
+        "armv8l": ("240", "422"),
+    }
+    return not syscall or syscall[0] not in ("running", "449", *futex.get(platform.machine(), ()))
+
+
+@pytest.mark.parametrize(
+    "machine,wchan,syscall,expected",
+    [
+        ("x86_64", "do_poll.constprop.0", "202", True),
+        ("x86_64", "futex_wait_queue", "45", False),
+        ("x86_64", "0", "202", False),
+        ("x86_64", "0", "45", True),
+        ("aarch64", "", "98", False),
+        ("aarch64", "", "207", True),
+        ("riscv64", None, "98", False),
+        ("riscv64", None, "207", True),
+        ("x86_64", "0", "422", True),
+        ("x86_64", "0", "449", False),
+        ("x86_64", "0", "running", False),
+        ("x86_64", "0", None, True),
+        *(
+            (arch, "0", nr, False)
+            for arch in ("i686", "armv6l", "armv7l", "armv8l")
+            for nr in ("240", "422")
+        ),
+    ],
+)
+def test_in_socket_wait(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    machine: str,
+    wchan: str | None,
+    syscall: str | None,
+    expected: bool,
+):
+    monkeypatch.setattr(platform, "machine", lambda: machine)
+    (tmp_path / "status").write_text("State:\tS (sleeping)\n")
+    if wchan is not None:
+        (tmp_path / "wchan").write_text(wchan)
+    if syscall is not None:
+        (tmp_path / "syscall").write_text(syscall if syscall == "running" else f"{syscall} 0x1 0x2")
+    assert _in_socket_wait(tmp_path) is expected
 
 
 def test_close_during_tls_handshake(

@@ -217,6 +217,8 @@ class IssuerTests(Ledger):
                 nonlocal attempts
                 if sql == "PRAGMA journal_mode=WAL":
                     attempts += 1
+                    if attempts > 2:
+                        raise AssertionError("WAL retry exceeded the simulated deadline")
                     if persistent or attempts == 1:
                         raise error
                 return super().execute(sql, parameters)
