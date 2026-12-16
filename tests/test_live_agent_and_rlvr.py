@@ -9,6 +9,7 @@ and a loopback fake OpenAI-compatible server returns scripted tool calls with
 from __future__ import annotations
 
 import dataclasses
+import errno
 import hashlib
 import json
 import math
@@ -25,6 +26,7 @@ import urllib.error
 import urllib.request
 import uuid
 from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1004,6 +1006,59 @@ def _rlvr_server(
     )
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [
+        subprocess.TimeoutExpired("git", 60),
+        OSError(errno.ENOSPC, "disk full"),
+        subprocess.CalledProcessError(
+            128, "git", stderr=b"fatal: write error: No space left on device"
+        ),
+    ],
+)
+def test_rlvr_transient_preflight(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Exception,
+) -> None:
+    def fail(*args: object, **kwargs: object) -> None:
+        raise failure
+
+    with _rlvr_server(tmp_path, problem, workers, PatchGuardGate(AntiVacuityConfig())) as server:
+        client = RLVREnvClient(server.url, token=ENV_TOKEN)
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocess, "run", fail)
+            with pytest.raises(RLVREnvError) as error:
+                client.reset("toy")
+            assert error.value.status == 503
+            record = verifiers_rollout_adapter(
+                client, "toy", lambda _: pytest.fail("policy called")
+            )
+            assert record["trainable"] is False and record["reward"] is None
+            assert server.pending_envs == 0 and not any(w.sessions for w in workers)
+        server.close(cast(str, server.reset("toy")["env_id"]))
+
+
+def test_rlvr_repaired_mirror(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    mirror = tmp_path / "repaired"
+    mirror.mkdir()
+    gate = PatchGuardGate(AntiVacuityConfig(), mirror=mirror)
+    with _rlvr_server(tmp_path, problem, workers, gate) as server:
+        with pytest.raises(RLVREnvError) as error:
+            server.reset("toy")
+        assert error.value.status == 422
+        _git(mirror, "init", "--bare", "-q")
+        with pytest.raises(RLVREnvError, match="unreadable pinned commit") as missing:
+            server.reset("toy")
+        assert missing.value.status == 422
+        _git(mirror, "fetch", problem.repo_url, "HEAD:refs/heads/main")
+        server.close(cast(str, server.reset("toy")["env_id"]))
+
+
 def test_rlvr_caches_pinned_preflight(
     tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1017,12 +1072,23 @@ def test_rlvr_caches_pinned_preflight(
 
     monkeypatch.setattr(PatchGuardGate, "preflight", count)
     with _rlvr_server(tmp_path, problem, workers, PatchGuardGate(AntiVacuityConfig())) as server:
-        for _ in range(2):
+        barrier = threading.Barrier(2)
+
+        def reset() -> None:
+            barrier.wait(timeout=5)
             server.close(cast(str, server.reset("toy")["env_id"]))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(reset) for _ in range(2)]
+            for future in futures:
+                future.result()
         assert calls == 1
         (Path(problem.repo_url) / "new-file").touch()
         server.close(cast(str, server.reset("toy")["env_id"]))
         assert calls == 2
+        (Path(problem.repo_url) / ".git/objects/new-dir").mkdir()
+        server.close(cast(str, server.reset("toy")["env_id"]))
+        assert calls == 3
 
 
 def test_rlvr_env_reset_step_score_close(

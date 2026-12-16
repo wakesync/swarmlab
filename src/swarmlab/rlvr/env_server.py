@@ -29,6 +29,11 @@ Capacity and exposure invariants:
   session daemon. Both slots are reserved at reset, which returns ``503``
   when a pair is unavailable. ``allow_same_node_witness`` is a
   single-node debugging override capped at ``LIMITED`` without acceptance.
+- /env/reset returns 422 for permanent task or mirror misconfiguration and 503 for
+  transient preflight or capacity failures. verifiers_rollout_adapter re-raises
+  422 and masks 503 as untrainable.
+- The first /env/score freezes the episode (done = True). Later /env/step calls
+  return episode_done even across a 502 score retry.
 - A non-loopback bind without an auth token is refused at construction, and
   concurrent HTTP connections are bounded (excess connections get ``503``).
 
@@ -59,7 +64,7 @@ from pathlib import Path
 from typing import IO, Literal, cast
 
 from swarmlab.cluster.fleet_runner import FleetTask, NodePool, NodeState
-from swarmlab.cluster.live_gate import PatchGuardGate
+from swarmlab.cluster.live_gate import PatchGuardGate, TransientPreflightError
 from swarmlab.cluster.service_guard import (
     BoundedThreadingHTTPServer,
     bearer_ok,
@@ -144,10 +149,29 @@ def parse_env_action(action: object) -> tuple[str, dict[str, object]] | None:
     return name, cast(dict[str, object], raw_args)
 
 
+def _mirror_generation(mirror: Path) -> tuple[tuple[int, int, int] | None, ...] | None:
+    # Track mirror replacement and object/pack/ref changes from fetch, gc and prune.
+    stamps: list[tuple[int, int, int] | None] = []
+    try:
+        root = mirror / ".git" if (mirror / ".git").is_dir() else mirror
+        for path in (mirror, root / "objects", root / "objects/pack", root / "packed-refs"):
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                if path == mirror:
+                    return None
+                stamps.append(None)
+            else:
+                stamps.append((info.st_dev, info.st_ino, info.st_mtime_ns))
+    except OSError:
+        return None  # Bypass cache; let the gate diagnose the mirror.
+    return tuple(stamps)
+
+
 @dataclass
 class _PreflightEntry:
     lock: threading.Lock = field(default_factory=threading.Lock)
-    generation: tuple[int, int, int] | None = None
+    generation: tuple[tuple[int, int, int] | None, ...] | None = None
 
 
 @dataclass
@@ -337,11 +361,7 @@ class RLVREnvServer:
             entry = self._preflights.setdefault(key, _PreflightEntry())
         # Serialize only identical checks, never hold the server lock over git I/O.
         with entry.lock:
-            try:
-                stat = mirror.stat()
-                generation = (stat.st_dev, stat.st_ino, stat.st_mtime_ns)
-            except OSError:
-                generation = None  # Let the gate diagnose missing mirrors.
+            generation = _mirror_generation(mirror)
             if generation is not None and entry.generation == generation:
                 return
             entry.generation = None
@@ -354,6 +374,8 @@ class RLVREnvServer:
             raise RLVREnvError("unknown task_id", 404)
         try:
             self._preflight(task)
+        except TransientPreflightError as exc:
+            raise RLVREnvError(str(exc), 503) from None
         except ValueError as exc:
             raise RLVREnvError(str(exc), 422) from None
         self._reserve_slot()

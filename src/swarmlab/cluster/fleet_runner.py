@@ -74,7 +74,7 @@ from swarmlab.cluster.gateway_lease import (
     GatewaySlotLease,
     GatewaySlotPool,
 )
-from swarmlab.cluster.live_gate import PatchGuardGate
+from swarmlab.cluster.live_gate import PatchGuardGate, TransientPreflightError
 from swarmlab.cluster.service_guard import (
     BoundedThreadingHTTPServer,
     bearer_ok,
@@ -1954,6 +1954,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         config = config_from_args(args)
         runner = FleetRunner(config)
+    except TransientPreflightError as exc:
+        sys.stderr.write(f"error: {exc}; retry later\n")
+        return 1
     except (OSError, ValueError) as exc:
         sys.stderr.write(f"error: {exc}\n")
         return 2
