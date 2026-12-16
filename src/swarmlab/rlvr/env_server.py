@@ -50,6 +50,7 @@ docstring for the exact ``verl`` / ``prime-rl`` integration).
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import re
@@ -104,6 +105,7 @@ __all__ = [
     "verifiers_rollout_adapter",
 ]
 
+_LOG = logging.getLogger(__name__)
 _MAX_REQUEST_BYTES = 2 * 1024 * 1024
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _ENV_ID_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -378,9 +380,11 @@ class RLVREnvServer:
                 task.preflight()
             except TransientPreflightError:
                 entry.consecutive_transients += 1
-                logging.getLogger(__name__).warning(
-                    "transient preflight 503 consecutive=%d", entry.consecutive_transients
-                )
+                count = entry.consecutive_transients
+                # Warn on the first failure and each doubling of the streak.
+                if count & (count - 1) == 0:
+                    tag = hashlib.sha256(repr(key).encode()).hexdigest()[:12]
+                    _LOG.warning("transient preflight 503 key=%s consecutive=%d", tag, count)
                 raise
             except ValueError:
                 entry.consecutive_transients = 0

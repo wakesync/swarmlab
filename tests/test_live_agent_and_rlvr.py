@@ -1038,6 +1038,10 @@ def test_rlvr_transient_preflight(
                 client, "toy", lambda _: pytest.fail("policy called")
             )
             assert record["trainable"] is False and record["reward"] is None
+            for _ in range(3):
+                with pytest.raises(RLVREnvError) as retry:
+                    server.reset("toy")
+                assert retry.value.status == 503
             assert server.pending_envs == 0 and not any(w.sessions for w in workers)
         server.close(cast(str, server.reset("toy")["env_id"]))
         # Force another check after recovery rather than hitting the success cache.
@@ -1046,11 +1050,52 @@ def test_rlvr_transient_preflight(
         with pytest.raises(RLVREnvError) as repeated:
             server.reset("toy")
         assert repeated.value.status == 503
-        assert [
-            r.getMessage()
-            for r in caplog.records
-            if r.name == "swarmlab.rlvr.env_server" and r.levelname == "WARNING"
-        ] == [f"transient preflight 503 consecutive={n}" for n in (1, 2, 1)]
+        warnings = _preflight_warnings(caplog)
+        assert problem.repo_url not in "\n".join(warnings)
+        key = (
+            Path(problem.repo_url),
+            problem.base_sha,
+            AntiVacuityConfig(),
+            tuple(problem.allowed_paths),
+        )
+        tag = hashlib.sha256(repr(key).encode()).hexdigest()[:12]
+        assert warnings == [
+            f"transient preflight 503 key={tag} consecutive={n}" for n in (1, 2, 4, 1)
+        ]
+
+
+def _preflight_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "swarmlab.rlvr.env_server" and r.levelname == "WARNING"
+    ]
+
+
+def test_rlvr_preflight_422_resets_transient_streak(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from swarmlab.cluster.live_gate import TransientPreflightError
+
+    failures = iter(
+        (TransientPreflightError("first"), ValueError("invalid"), TransientPreflightError("next"))
+    )
+
+    def fail(task: FleetTask) -> None:
+        raise next(failures)
+
+    monkeypatch.setattr(FleetTask, "preflight", fail)
+    with _rlvr_server(tmp_path, problem, workers, PatchGuardGate(AntiVacuityConfig())) as server:
+        for status in (503, 422, 503):
+            with pytest.raises(RLVREnvError) as error:
+                server.reset("toy")
+            assert error.value.status == status
+    first, second = _preflight_warnings(caplog)
+    assert first == second and second.endswith(" consecutive=1")
 
 
 def test_rlvr_repaired_mirror(
