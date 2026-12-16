@@ -1447,3 +1447,36 @@ def test_legacy_setup_is_not_a_verdict(
         assert code == 500 and body == {"error": "legacy verify setup failed"}, body
         assert ran == [False]
     _assert_daemon_idle(d)
+
+
+def test_fleet_large_board_stagger(
+    tmp_path: Path, worker_token: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = build_parser().parse_args(
+        _fleet_args(
+            tmp_path,
+            "--board-db",
+            str(tmp_path / "board.db"),
+            "--concurrency",
+            "300",
+            "--launch-stagger-s",
+            "0.25",
+        )
+    )
+    config = config_from_args(args)
+    assert config.board is not None and config.board.max_slots_per_node == config.concurrency == 300
+    runner = FleetRunner(config)
+    waits: list[float] = []
+
+    def stop(delay: float) -> bool:
+        waits.append(delay)
+        return True
+
+    monkeypatch.setattr(runner._stop, "wait", stop)
+    monkeypatch.setattr(runner, "_claim_episode", lambda: pytest.fail("claimed while stopping"))
+    runner._worker_loop(299)
+    assert waits == [74.75]
+    for invalid in (-1.0, float("inf"), float("nan")):
+        args.launch_stagger_s = invalid
+        with pytest.raises(ValueError, match="launch_stagger_s"):
+            config_from_args(args)

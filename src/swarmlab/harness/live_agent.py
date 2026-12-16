@@ -2541,6 +2541,7 @@ class LiveRunOutcome:
     submitted_reason: str | None = None
     tool_calls: int = 0
     unknown_calls: list[str] = field(default_factory=list[str])
+    consecutive_unknown_execs: int = 0
     messages: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
 
     @property
@@ -2805,6 +2806,9 @@ class LiveMicroVMAgent:
             outcome.tool_calls += 1
             if result.unknown:
                 outcome.unknown_calls.append(call_id)
+                outcome.consecutive_unknown_execs += 1
+            else:
+                outcome.consecutive_unknown_execs = 0
             steps.append(
                 ToolStep(
                     step_index=len(steps),
@@ -2833,6 +2837,10 @@ class LiveMicroVMAgent:
                 )
             else:
                 observations.append(f"Observation from {call.name}:\n{result.observation}")
+            if outcome.consecutive_unknown_execs >= 2:
+                raise WorkerError(
+                    "microVM session unreachable after repeated unknown tool outcomes"
+                )
             if result.finished:
                 finished = True
                 outcome.submitted_reason = result.summary

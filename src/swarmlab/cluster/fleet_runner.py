@@ -587,10 +587,13 @@ class FleetConfig:
     # Gateway-backed inference (audit C-04): one leased gateway slot per episode
     # plus deterministic per-turn keys. None keeps direct-endpoint behaviour.
     gateway: GatewayRoute | None = None
+    launch_stagger_s: float = 0.0
 
     def __post_init__(self) -> None:
         if not self.tasks:
             raise ValueError("at least one task is required")
+        if not math.isfinite(self.launch_stagger_s) or self.launch_stagger_s < 0:
+            raise ValueError("launch_stagger_s must be finite and nonnegative")
         if self.concurrency < 1:
             raise ValueError("concurrency must be >= 1")
         if not self.daemon and (self.episodes is None or self.episodes < 1):
@@ -1324,7 +1327,11 @@ class FleetRunner:
                 if before is None or frontier.best_attempt_id != before.best_attempt_id:
                     self._emit_frontier(problem.problem_id, frontier)
 
-    def _worker_loop(self, slot: str) -> None:
+    def _worker_loop(self, slot_index: int) -> None:
+        delay = slot_index * self._config.launch_stagger_s
+        if delay > 0 and self._stop.wait(delay):
+            return
+        slot = f"slot-{slot_index:02d}"
         while not self._stop.is_set():
             index = self._claim_episode()
             if index is None:
@@ -1365,10 +1372,7 @@ class FleetRunner:
             with ThreadPoolExecutor(
                 max_workers=config.concurrency, thread_name_prefix="fleet-agent"
             ) as executor:
-                futures = [
-                    executor.submit(self._worker_loop, f"slot-{i:02d}")
-                    for i in range(config.concurrency)
-                ]
+                futures = [executor.submit(self._worker_loop, i) for i in range(config.concurrency)]
                 for future in futures:
                     future.result()
         finally:
@@ -1717,6 +1721,9 @@ def build_parser() -> argparse.ArgumentParser:
         "max_completion_tokens for compatible proxies that require it.",
     )
     parser.add_argument("--tool-mode", choices=("native", "json"), default="native")
+    parser.add_argument(
+        "--launch-stagger-s", type=float, default=0.0, help="Seconds between initial worker starts"
+    )
     parser.add_argument("--concurrency", type=int, default=6)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--episodes", type=int, help="Run exactly N episodes, then exit.")
@@ -1851,6 +1858,7 @@ def _board_from_args(args: argparse.Namespace) -> tuple[FleetBoardConfig | None,
             )
         keypair = generate_keypair()
     board = FleetBoardConfig(
+        max_slots_per_node=max(64, int(args.concurrency)),
         db_path=Path(db),
         keypair=keypair,
         cohort_id="default" if cohort is None else cohort,
@@ -1950,6 +1958,7 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
         llm_factory=llm_factory,
         ledger_root=Path(args.ledger),
         concurrency=int(args.concurrency),
+        launch_stagger_s=float(args.launch_stagger_s),
         episodes=None if args.daemon else int(args.episodes),
         daemon=bool(args.daemon),
         max_budget_usd=float(args.max_budget_usd),

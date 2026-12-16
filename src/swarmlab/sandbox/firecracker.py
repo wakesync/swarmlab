@@ -1166,7 +1166,9 @@ class FirecrackerInteractiveSession:
         if self.jailer is None:
             raise RuntimeError("jailer is not configured")
         tmpfs_work_mib = self.work_mib if is_memory_backed_fs(self.chroot_base) else 0
-        mem_limit_bytes = (self.mem_mib + tmpfs_work_mib + 256) * 1024 * 1024
+        # The memcg can charge both the shared snapshot file and a full guest's
+        # worth of anonymous COW pages. Host admission is handled separately.
+        mem_limit_bytes = (2 * self.mem_mib + tmpfs_work_mib + 512) * 1024 * 1024
         pids_limit = max(64, self.vcpus * 4 + 32)
         cpu_quota = self.vcpus * 100000
         return [

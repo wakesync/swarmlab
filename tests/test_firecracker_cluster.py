@@ -508,7 +508,7 @@ def test_jailer_fail_closed_and_argv_contract(root: Path, monkeypatch: pytest.Mo
     assert "--gid" in argv and str(other_uid) in argv
     assert "--cgroup-version" in argv and "2" in argv
     assert "--new-pid-ns" in argv
-    assert f"memory.max={(1024 + 256) * 1024 * 1024}" in argv
+    assert f"memory.max={(2 * 1024 + 512) * 1024 * 1024}" in argv
     assert "pids.max=64" in argv
     assert "cpu.max=200000 100000" in argv
     assert argv[-3:] == ["--", "--api-sock", "api.sock"]
@@ -517,7 +517,7 @@ def test_jailer_fail_closed_and_argv_contract(root: Path, monkeypatch: pytest.Mo
     # On memory-backed tmpfs/ramfs run dirs, memory.max includes work_mib for shmem writes.
     monkeypatch.setattr(firecracker, "is_memory_backed_fs", fake_tmpfs(True))
     tmpfs_argv = session.jailer_argv()
-    assert f"memory.max={(1024 + 512 + 256) * 1024 * 1024}" in tmpfs_argv
+    assert f"memory.max={(2 * 1024 + 512 + 512) * 1024 * 1024}" in tmpfs_argv
 
 
 def test_snapshot_restore_manifest_reseed_eviction_and_isolation(

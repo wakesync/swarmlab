@@ -2821,3 +2821,30 @@ def test_rlvr_reaper_collects_env_left_closing_by_busy_delete(
         assert not server._envs and server.pending_envs == 0
         assert all(n.inflight == 0 for n in server._pool.nodes)
     assert all(not w.sessions for w in workers)
+
+
+def test_repeated_unknown_stops_episode(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands: list[str] = []
+    original = RemoteWorkerClient.exec
+
+    def lost(self: RemoteWorkerClient, session_id: str, cmd: str, **kw: Any) -> Any:
+        commands.append(cmd)
+        if cmd == "true":
+            return original(self, session_id, cmd, **kw)
+        raise WorkerError("HTTP 502: upstream guest or mirror failure")
+
+    monkeypatch.setattr(RemoteWorkerClient, "exec", lost)
+    script: list[tuple[str, dict[str, object]]] = [
+        ("bash", {"cmd": cmd}) for cmd in ("first", "true", "second", "third", "never")
+    ]
+    outcome = _live(problem, tmp_path, workers[0], workers[1], script=script).run()
+    assert commands == ["first", "true", "second", "third"]
+    assert outcome.turns == 4 and outcome.status == "worker_error"
+    assert outcome.error == "microVM session unreachable after repeated unknown tool outcomes"
+    assert len(outcome.unknown_calls) == 3
+    assert any(
+        m.get("role") == "tool" and str(m.get("content")).startswith("unknown:")
+        for m in outcome.messages
+    )
