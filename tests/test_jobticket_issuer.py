@@ -184,21 +184,29 @@ class IssuerTests(Ledger):
 
     def test_incomplete_v1_schema_rejected_on_open(self):
         self.ack = ManagedKey("new-ack", ed.public_key_from_seed(bytes(32)), Signer("ack"))
-        keys = "SELECT * FROM issuer_keys ORDER BY kid"
-        before = self.rows(keys)
+
+        def snapshot():
+            return (
+                self.rows("SELECT * FROM issuer_keys ORDER BY kid"),
+                self.rows("PRAGMA user_version"),
+                self.rows("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"),
+            )
+
         with closing(sqlite3.connect(self.path)) as db:
             db.execute("DROP TABLE conflict_acks")
+            before = snapshot()
             with self.assertRaisesRegex(
                 RuntimeError, "issuer schema v1: missing table conflict_acks"
             ):
                 self.restart()
-            self.assertEqual(self.rows(keys), before)
+            self.assertEqual(snapshot(), before)
             db.execute("CREATE TABLE conflict_acks(cid, payload, sign_state)")
+            before = snapshot()
             with self.assertRaisesRegex(RuntimeError, "conflict_acks missing columns .*'d'"):
                 self.restart()
-            self.assertEqual(self.rows(keys), before)
+            self.assertEqual(snapshot(), before)
 
-    def check_wal_transition(self, code: int, message: str):
+    def check_wal_transition(self, code: int, message: str, *, persistent: bool = False):
         self.path = self.path.with_name("fresh.db")
         error = sqlite3.OperationalError(message)
         error.sqlite_errorcode = code
@@ -209,12 +217,20 @@ class IssuerTests(Ledger):
                 nonlocal attempts
                 if sql == "PRAGMA journal_mode=WAL":
                     attempts += 1
-                    if attempts == 1:
+                    if persistent or attempts == 1:
                         raise error
                 return super().execute(sql, parameters)
 
         with patch("sqlite3.connect", partial(sqlite3.connect, factory=Connection)):
-            if code == sqlite3.SQLITE_BUSY:
+            if persistent:
+                with patch("swarmlab.cluster.ticket_issuer.time") as clock:
+                    clock.monotonic.side_effect = [100, 129.99, 130]
+                    with self.assertRaises(sqlite3.OperationalError) as caught:
+                        self.restart()
+                    self.assertIs(caught.exception, error)
+                    self.assertEqual(attempts, 2)
+                    clock.sleep.assert_called_once_with(0.01)
+            elif code == sqlite3.SQLITE_BUSY:
                 self.restart()
                 self.assertEqual(attempts, 2)
                 self.assertEqual(self.rows("PRAGMA journal_mode"), [("wal",)])
@@ -226,6 +242,9 @@ class IssuerTests(Ledger):
 
     def test_wal_transition_retries_busy(self):
         self.check_wal_transition(sqlite3.SQLITE_BUSY, "database is locked")
+
+    def test_wal_transition_stops_at_deadline(self):
+        self.check_wal_transition(sqlite3.SQLITE_BUSY, "database is locked", persistent=True)
 
     def test_wal_transition_propagates_io_error(self):
         self.check_wal_transition(sqlite3.SQLITE_IOERR, "disk I/O error")

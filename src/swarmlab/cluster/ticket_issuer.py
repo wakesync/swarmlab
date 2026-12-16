@@ -168,7 +168,8 @@ class TicketIssuer:
                     f"unsupported issuer user_version {version}; expected {SCHEMA_VERSION}"
                 )
             # Lightweight v1 guard: required tables and column names only. A hand-built
-            # DB stamped v1 is not checked for CHECK, UNIQUE or FOREIGN KEY constraints.
+            # DB stamped v1 is not checked for primary keys, defaults, column types,
+            # indexes, triggers, or CHECK, UNIQUE and FOREIGN KEY constraints.
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             for table, columns in _REQUIRED_COLUMNS.items():
                 if table not in tables:
