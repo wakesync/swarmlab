@@ -725,6 +725,8 @@ def _in_socket_wait(task: Path) -> bool:
         "x86_64": ("202",),
         "aarch64": ("98",),
         "riscv64": ("98",),
+        "i386": ("240", "422"),
+        "i586": ("240", "422"),
         "i686": ("240", "422"),
         "armv6l": ("240", "422"),
         "armv7l": ("240", "422"),
@@ -745,12 +747,17 @@ def _in_socket_wait(task: Path) -> bool:
         ("riscv64", None, "98", False),
         ("riscv64", None, "207", True),
         ("x86_64", "0", "422", True),
+        ("i386", "0", "202", True),
+        ("i686", "0", "202", True),
+        ("armv7l", "0", "98", True),
+        ("aarch64", "0", "422", True),
         ("x86_64", "0", "449", False),
         ("x86_64", "0", "running", False),
+        ("x86_64", "0", "", True),
         ("x86_64", "0", None, True),
         *(
             (arch, "0", nr, False)
-            for arch in ("i686", "armv6l", "armv7l", "armv8l")
+            for arch in ("i386", "i586", "i686", "armv6l", "armv7l", "armv8l")
             for nr in ("240", "422")
         ),
     ],
@@ -768,7 +775,7 @@ def test_in_socket_wait(
     if wchan is not None:
         (tmp_path / "wchan").write_text(wchan)
     if syscall is not None:
-        (tmp_path / "syscall").write_text(syscall if syscall == "running" else f"{syscall} 0x1 0x2")
+        (tmp_path / "syscall").write_text(f"{syscall} 0x1 0x2" if syscall.isdigit() else syscall)
     assert _in_socket_wait(tmp_path) is expected
 
 
