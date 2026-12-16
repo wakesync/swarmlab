@@ -235,15 +235,16 @@ def test_smithers_cold_warm_and_narrowed_docs_invalidation(tmp_path: Path) -> No
         assert len(gate["input_digest"]) == 64
 
     # 2. Warm unchanged run: only Quint runs again.
-    t0 = time.monotonic()
     proc2, receipt2 = _run_gate_cli(repo, ["all"], flows_dir=flows_dir)
-    warm_elapsed = time.monotonic() - t0
     assert proc2.returncode == 0, f"stdout:\n{proc2.stdout}\nstderr:\n{proc2.stderr}"
-    assert warm_elapsed < 5.0, f"Warm cached run took {warm_elapsed:.3f}s (expected < 5s)"
     assert receipt2["ok"] is True
     assert receipt2["orchestrator"] == "smithers"
 
     gates2 = _gates_by_name(receipt2)
+    assert gates2.keys() == gates1.keys()
+    # Budget cache lookups only, not the uncached Quint pytest subprocess.
+    cached_seconds = sum(g["duration_seconds"] for name, g in gates2.items() if name != "quint")
+    assert cached_seconds < 5.0
     for name, gate in gates2.items():
         assert gate["ok"] is True
         assert gate["orchestrator"] == "smithers"
