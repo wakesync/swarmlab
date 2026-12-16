@@ -1203,7 +1203,7 @@ def test_strict_lane_contention(
     assert not any(n.inflight for n in runner.pool.nodes)
 
 
-@pytest.mark.parametrize("mode", ["shared", "lane", "busy", "idle", "offline"])
+@pytest.mark.parametrize("mode", ["shared", "lane", "busy", "idle", "offline", "blip"])
 def test_witness_restart(
     tmp_path: Path, worker_token: None, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
@@ -1229,9 +1229,14 @@ def test_witness_restart(
     changed = False
     rejected: list[str] = []
 
+    probes = 0
+
     def health() -> WorkerHealth:
-        if changed and mode == "offline":
-            raise WorkerError("offline")
+        nonlocal probes
+        if changed:
+            probes += 1
+            if mode == "offline" or (mode == "blip" and probes == 1):
+                raise WorkerError("offline")
         return WorkerHealth(
             True,
             "witness",
@@ -1239,10 +1244,10 @@ def test_witness_restart(
             4,
             512,
             512,
-            int(mode == "busy" or (not changed and mode in {"idle", "offline"})),
+            int(mode == "busy" or (not changed and mode in {"idle", "offline", "blip"})),
             4,
             (),
-            jailed_verify=not changed,
+            jailed_verify=not changed or mode == "blip",
         )
 
     research = WorkerHealth(True, "research", "research", 4, 512, 512, 0, 4, ())
@@ -1256,9 +1261,13 @@ def test_witness_restart(
         def run(self, hint: object) -> LiveRunOutcome:
             nonlocal changed
             changed = True
-            if mode in {"busy", "idle", "offline"}:
+            if mode in {"busy", "idle", "offline", "blip"}:
                 assert runner.pool.lane_busy(require_jailed=True)
-                monkeypatch.setattr(runner.pool, "_ttl", 0.05)
+                # Expire once on entry to wait_for_lane, then retain the failed probe.
+                witness.last_checked = 0.0
+            if mode == "blip":
+                assert self.witness() is witness.client
+                return LiveRunOutcome("no_patch", 1, 0.0, 0, 0)
             with pytest.raises(WorkerError) as exc:
                 self.witness()
             rejected.append(str(exc.value))
@@ -1274,9 +1283,66 @@ def test_witness_restart(
 
     monkeypatch.setattr(fleet_runner, "FleetRunner", factory)
     monkeypatch.setattr(fleet_runner.signal, "signal", ignore_signal)
-    assert fleet_runner.main(args) == 2
-    assert rejected == [fleet_runner._JAIL_ERROR]
+    started = time.monotonic()
+    assert fleet_runner.main(args) == (0 if mode == "blip" else 2)
+    assert rejected == ([] if mode == "blip" else [fleet_runner._JAIL_ERROR])
+    if mode in {"offline", "blip"}:
+        assert probes >= 2
+        assert time.monotonic() - started < 2.0
     assert not any(n.inflight for n in runner.pool.nodes)
+
+
+def test_zero_budget_witness_probes_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    from threading import Event, Thread
+
+    from swarmlab.cluster.fleet_runner import NodePool
+    from swarmlab.harness.live_agent import WorkerError
+
+    pool = NodePool(["http://10.0.0.1:1", "http://10.0.0.2:1"], token="x" * 32, timeout_s=0.1)
+    gate = Event()
+    calls = [0, 0]
+    results: list[bool] = []
+
+    def probe(index: int) -> None:
+        calls[index] += 1
+        gate.wait()
+        raise WorkerError("offline")
+
+    for index, node in enumerate(pool.nodes):
+        monkeypatch.setattr(node.client, "health", lambda i=index: probe(i))
+    thread = Thread(target=lambda: results.append(pool.has_jailed_witness(0.0)))
+    thread.start()
+    try:
+        thread.join(1)
+        assert not thread.is_alive()
+        assert results == [False]
+        assert calls == [1, 1]
+    finally:
+        gate.set()
+        thread.join(1)
+        pool.refresh()
+
+
+def test_default_witness_probe_refreshes_warm_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from swarmlab.cluster.fleet_runner import NodePool
+    from swarmlab.harness.live_agent import WorkerHealth
+
+    pool = NodePool(["http://10.0.0.1:1", "http://10.0.0.2:1"], token="x" * 32)
+    work, witness = pool.nodes
+    jailed = False
+    monkeypatch.setattr(
+        work.client, "health", lambda: WorkerHealth(True, "work", "work", 4, 512, 512, 0, 4, ())
+    )
+    monkeypatch.setattr(
+        witness.client,
+        "health",
+        lambda: WorkerHealth(
+            True, "witness", "witness", 4, 512, 512, 0, 4, (), jailed_verify=jailed
+        ),
+    )
+    pool.refresh()
+    jailed = True
+    assert pool.has_jailed_witness()
 
 
 @pytest.mark.parametrize("offline", ["research", "witness", "persistent"])
