@@ -240,6 +240,8 @@ class RLVREnvServer:
             raise ValueError("at least one task is required")
         if max_envs < 1:
             raise ValueError("max_envs must be >= 1")
+        if pool.witness_host is not None and allow_same_node_witness:
+            raise ValueError("witness_host conflicts with allow_same_node_witness")
         self._tasks = dict(tasks)
         self._pool = pool
         self._ledger_root = Path(ledger_root)

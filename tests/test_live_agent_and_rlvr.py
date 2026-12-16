@@ -32,6 +32,7 @@ from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -3043,6 +3044,75 @@ def test_rlvr_stop_during_score_releases_session_when_score_returns(
     assert not server._envs and server.pending_envs == 0
     assert all(n.inflight == 0 for n in server._pool.nodes)
     assert all(not w.sessions for w in workers)
+
+
+def test_injected_witness_lane_rejects_same_node_override(
+    tmp_path: Path, problem: ProblemSpec
+) -> None:
+    pool = NodePool(["http://a", "http://b"], witness_host="a")
+    task = FleetTask(problem, Mock(spec=RepoSource))
+    config = FleetConfig(
+        (task,),
+        ("http://a", "http://b"),
+        Mock(),
+        tmp_path,
+        require_worker_token=False,
+        allow_same_node_witness=True,
+    )
+    conflict = "witness_host conflicts with allow_same_node_witness"
+    with pytest.raises(ValueError, match=conflict):
+        FleetRunner(config, pool=pool)
+    with pytest.raises(ValueError, match=conflict):
+        RLVREnvServer({"toy": task}, pool, tmp_path, port=0, allow_same_node_witness=True)
+
+
+def test_fleet_partial_probe_start_failure(tmp_path: Path, problem: ProblemSpec) -> None:
+    release = threading.Event()
+    probe = Mock(spec=RemoteWorkerClient)
+
+    def stall() -> None:
+        release.wait(5)
+        raise WorkerError("offline")
+
+    probe.health.side_effect = stall
+    pool = NodePool(["a", "b"], client_factory=lambda _: probe)
+    config = FleetConfig(
+        (FleetTask(problem, Mock(spec=RepoSource)),),
+        ("a", "b"),
+        Mock(),
+        tmp_path,
+        require_worker_token=False,
+        telemetry_db=tmp_path / "events.db",
+    )
+    runner = FleetRunner(config, pool=pool)
+    start = threading.Thread.start
+    started: list[threading.Thread] = []
+
+    def start_once(thread: threading.Thread) -> None:
+        if started:
+            raise RuntimeError("thread limit")
+        start(thread)
+        started.append(thread)
+
+    try:
+        with (
+            patch.object(runner, "_board_start") as board_start,
+            patch.object(runner, "_board_stop") as board_stop,
+            patch("swarmlab.cluster.fleet_runner._TelemetryWriter") as writer,
+            patch.object(threading.Thread, "start", start_once),
+            pytest.raises(RuntimeError, match="thread limit"),
+        ):
+            runner.run()
+        board_start.assert_called_once()
+        board_stop.assert_called_once()
+        writer.return_value.close.assert_called_once()
+        assert set(pool._checking) == {"a"}
+        done = pool._checking["a"]
+    finally:
+        release.set()
+        for thread in started:
+            thread.join(2)
+    assert done.is_set() and not pool._checking
 
 
 def test_rlvr_reaper_collects_env_left_closing_by_busy_delete(

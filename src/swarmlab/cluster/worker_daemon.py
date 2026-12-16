@@ -539,7 +539,7 @@ class ClusterWorkerDaemon:
         self.lock = threading.Lock()
         self.sessions: dict[str, _Slot] = {}
         self.exclusive_verify = exclusive_verify
-        self._creating_sessions = 0
+        self._admitted_sessions = 0  # Includes boot and teardown outside the session map.
         self.active_verifies = 0
         self._reserved_mem_mib = 0
         self._reserved_ramdisk_mib = 0
@@ -593,7 +593,7 @@ class ClusterWorkerDaemon:
         # Publish admission before dropping the lock, including the VM boot window.
         with self.lock:
             if self.exclusive_verify:
-                if verify and (self.active_verifies or self.sessions or self._creating_sessions):
+                if verify and (self.active_verifies or self.sessions or self._admitted_sessions):
                     raise _HTTPError(429, "exclusive verify busy")
                 if not verify and self.active_verifies:
                     raise _HTTPError(429, "exclusive verify active")
@@ -602,7 +602,12 @@ class ClusterWorkerDaemon:
             if verify:
                 self.active_verifies += 1
             else:
-                self._creating_sessions += 1
+                self._admitted_sessions += 1
+
+    def _release_session(self) -> None:
+        with self.lock:
+            self._admitted_sessions -= 1
+            self.capacity.release()
 
     def _needs_staging_tmpfs(self, *, has_repo: bool) -> bool:
         return has_repo and (
@@ -1088,11 +1093,8 @@ class ClusterWorkerDaemon:
             finally:
                 if req_mem or req_disk:
                     self._release_resources(req_mem, req_disk)
-                self.capacity.release()
+                self._release_session()
             raise
-        finally:
-            with self.lock:
-                self._creating_sessions -= 1
 
     def _verify(self, req: _Verify) -> dict[str, object]:
         """Run one-shot verification and return daemon-attested metadata plus raw runner receipt.
@@ -1368,7 +1370,7 @@ class ClusterWorkerDaemon:
             slot.vm.close()
         finally:
             slot.lock.release()
-            self.capacity.release()
+            self._release_session()
 
     def _reap(self) -> None:
         interval = min(5, self.idle_seconds / 2)
@@ -1458,7 +1460,7 @@ class ClusterWorkerDaemon:
                 slot.touched = time.monotonic()
                 slot.lock.release()
             if evicted_on_timeout:
-                self.capacity.release()
+                self._release_session()
 
     def _handler(self) -> type[BaseHTTPRequestHandler]:
         owner = self

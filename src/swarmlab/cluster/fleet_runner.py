@@ -817,6 +817,8 @@ class FleetRunner:
             timeout_s=config.worker_timeout_s,
             witness_host=config.witness_host,
         )
+        if self._pool.witness_host is not None and config.allow_same_node_witness:
+            raise ValueError("witness_host conflicts with allow_same_node_witness")
         if (
             config.witness_host is not None
             and self._pool.witness_host != config.witness_host.strip().lower()
@@ -1401,13 +1403,20 @@ class FleetRunner:
         config = self._config
         # Board first: a wrong key or foreign database fails closed before any thread starts.
         self._board_start()
-        if config.telemetry_db is not None:
-            try:
+        try:
+            if config.telemetry_db is not None:
                 self._seed_frontier_step(config.telemetry_db)
                 self._telemetry = _TelemetryWriter(config.telemetry_db, config.run_id)
-            except BaseException:
+            return self._run_fleet()
+        finally:
+            try:
+                if self._telemetry is not None:
+                    self._telemetry.close()
+            finally:
                 self._board_stop()
-                raise
+
+    def _run_fleet(self) -> FleetSummary:
+        config = self._config
         self._pool.refresh(force=True, timeout_s=min(2.0, max(0.05, config.acquire_timeout_s)))
         self._emit(
             "run.lifecycle",
@@ -1448,9 +1457,6 @@ class FleetRunner:
                 {"phase": "finished", "fleet_phase": "fleet_finished", "summary": final},
             )
             self.write_status()
-            if self._telemetry is not None:
-                self._telemetry.close()
-            self._board_stop()
         return self._summary
 
     # -- DVR projection + signed board (fleet_dvr / fleet_board) ------------
