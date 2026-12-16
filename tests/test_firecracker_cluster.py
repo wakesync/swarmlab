@@ -508,7 +508,7 @@ def test_jailer_fail_closed_and_argv_contract(root: Path, monkeypatch: pytest.Mo
     assert "--gid" in argv and str(other_uid) in argv
     assert "--cgroup-version" in argv and "2" in argv
     assert "--new-pid-ns" in argv
-    assert f"memory.max={(2 * 1024 + 512) * 1024 * 1024}" in argv
+    assert f"memory.max={(1024 + 512) * 1024 * 1024}" in argv
     assert "pids.max=64" in argv
     assert "cpu.max=200000 100000" in argv
     assert argv[-3:] == ["--", "--api-sock", "api.sock"]
@@ -516,6 +516,8 @@ def test_jailer_fail_closed_and_argv_contract(root: Path, monkeypatch: pytest.Mo
 
     # On memory-backed tmpfs/ramfs run dirs, memory.max includes work_mib for shmem writes.
     monkeypatch.setattr(firecracker, "is_memory_backed_fs", fake_tmpfs(True))
+    assert f"memory.max={(1024 + 512 + 512) * 1024 * 1024}" in session.jailer_argv()
+    session.snapshot_memory = True
     tmpfs_argv = session.jailer_argv()
     assert f"memory.max={(2 * 1024 + 512 + 512) * 1024 * 1024}" in tmpfs_argv
 
@@ -531,6 +533,7 @@ def test_snapshot_restore_manifest_reseed_eviction_and_isolation(
         assert '"is_read_only": true' in calls and '"state": "Paused"' in calls
         assert vm.exec("hello").stdout == "hello"
         assert vm.exec("again", "/work", 3).elapsed_ms == 1.5
+        assert vm.snapshot_memory
         assert not vm.restored_from_snapshot
         (vm.run_dir / "work.ext4").write_text("changed")
 
@@ -538,6 +541,7 @@ def test_snapshot_restore_manifest_reseed_eviction_and_isolation(
         r1 = p.create()
         r2 = p.create()
         try:
+            assert r1.snapshot_memory and r2.snapshot_memory
             assert r1.restored_from_snapshot and r2.restored_from_snapshot
             assert r1.jailer_uid != r2.jailer_uid and r1.jailer_uid != vm.jailer_uid
             assert "/snapshot/load" in (r1.run_dir / "calls").read_text()
@@ -569,6 +573,7 @@ def test_snapshot_restore_manifest_reseed_eviction_and_isolation(
         (entry / "vmstate").chmod(0o444)
         fallback = p.create()
         try:
+            assert not fallback.snapshot_memory
             assert not fallback.restored_from_snapshot
             assert "/snapshot/load" not in (fallback.run_dir / "calls").read_text()
         finally:
@@ -577,6 +582,7 @@ def test_snapshot_restore_manifest_reseed_eviction_and_isolation(
         # Cold boot without snapshot does not call /snapshot/.
         cold = p.create(use_snapshot=False)
         try:
+            assert not cold.snapshot_memory
             assert "/snapshot/" not in (cold.run_dir / "calls").read_text()
         finally:
             cold.close()
