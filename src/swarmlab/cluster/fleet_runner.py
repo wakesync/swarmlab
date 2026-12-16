@@ -1229,10 +1229,20 @@ class FleetRunner:
             if witness is not None:
                 self._pool.release(witness)
             self._pool.release(node, failed=failed)
-        if board_episode is not None:
-            self._board_after(board_episode, problem.problem_id, outcome, failed=failed)
-        self._account(problem, outcome)
-        self._budget_stop_check(outcome)
+        board_failed = False
+        try:
+            if board_episode is not None:
+                self._board_after(board_episode, problem.problem_id, outcome, failed=failed)
+        except Exception:
+            board_failed = True
+            raise
+        finally:
+            # Preserve the outcome and budget stop reason before the board
+            # exception reaches future.result(). Stop sibling workers too.
+            self._account(problem, outcome)
+            self._budget_stop_check(outcome)
+            if board_failed:
+                self.stop("board finalization failed")
         self.write_status()
         return outcome
 

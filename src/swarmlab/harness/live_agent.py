@@ -2351,12 +2351,37 @@ UNTRUSTED_BOARD_END = "<<<end-untrusted-board-notes>>>"
 # brackets, with arbitrary punctuation or spacing between the words. Runs after
 # NFKC normalization and format-character stripping, so fullwidth and
 # zero-width variants collapse onto this ASCII form first.
+# Bound the leading delimiter so a failed search cannot rescan every suffix
+# of a long bracket run. Excess brackets are handled by _ANGLE_RUN_RE.
 _FENCE_MARKER_RE = re.compile(
-    r"(?i)(?:[<>][ \t]*)*(?:(?:begin|end)[\W_]*)?untrusted[\W_]*(?:board|frontier)[\W_]*notes"
+    r"(?i)(?:[<>][ \t]*){0,3}(?:(?:begin|end)[\W_]*)?untrusted[\W_]*(?:board|frontier)[\W_]*notes"
     r"(?:[ \t]*[<>])*"
 )
 # Three or more angle brackets (optionally spaced) read like a fence delimiter.
 _ANGLE_RUN_RE = re.compile(r"[<>](?:[ \t]*[<>]){2,}")
+
+
+# One code point per replacement keeps match offsets aligned with the source.
+_FENCE_FOLD = str.maketrans(
+    {
+        ord(ch): latin
+        for latin, variants in {
+            "a": "\u0430\u0410\u03b1\u0391",
+            "b": "\u0412\u0392\u03b2\u042c",
+            "d": "\u0501",
+            "e": "\u0435\u0415\u0395\u03b5",
+            "f": "\u03dc\u0492",
+            "i": "\u0456\u0406\u0399\u03b9",
+            "n": "\u039d\u0578",
+            "o": "\u043e\u041e\u03bf\u039f",
+            "r": "\u0433\u0413",
+            "s": "\u0455\u0405",
+            "t": "\u0442\u0422\u03c4\u03a4",
+            "u": "\u03c5\u054d",
+        }.items()
+        for ch in variants
+    }
+)
 
 
 def _strip_format_chars(text: str) -> str:
@@ -2377,7 +2402,13 @@ def sanitize_untrusted_hint(text: str, limit: int = 4000) -> str:
     nonce) so task prompts remain deterministic for replay and hashing.
     """
     cleaned = neutralize_prompt_labels(_scrubbed(_strip_format_chars(text), limit))
-    cleaned = _FENCE_MARKER_RE.sub("[REDACTED:fence]", cleaned)
+    # Match on a folded copy, never transliterate surrounding prose.
+    parts: list[str] = []
+    start = 0
+    for marker in _FENCE_MARKER_RE.finditer(cleaned.translate(_FENCE_FOLD)):
+        parts.extend((cleaned[start : marker.start()], "[REDACTED:fence]"))
+        start = marker.end()
+    cleaned = "".join(parts) + cleaned[start:]
     return _ANGLE_RUN_RE.sub(
         lambda m: "".join("\u2039" if ch == "<" else "\u203a" for ch in m.group(0) if ch in "<>"),
         cleaned,

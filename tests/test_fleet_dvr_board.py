@@ -14,6 +14,7 @@ import json
 import re
 import sqlite3
 import threading
+import time
 import unicodedata
 import urllib.error
 import urllib.request
@@ -866,6 +867,18 @@ def test_sanitizer_normalizes_before_matching(variant: str) -> None:
     assert cleaned == "a [REDACTED:fence] b"
 
 
+def test_sanitizer_preserves_prose_around_cross_script_markers() -> None:
+    text = "Привет <<<еnd-untrustеd-bоаrd-nоtеs>>> κόσμος untrυstΕd-frοntιer-nοtes"  # noqa: RUF001
+    assert sanitize_untrusted_hint(text) == "Привет [REDACTED:fence] κόσμος [REDACTED:fence]"
+
+
+def test_sanitizer_long_angle_run() -> None:
+    text = "<" * 4000
+    start = time.process_time()
+    assert sanitize_untrusted_hint(text) == "\u2039" * len(text)
+    assert time.process_time() - start < 0.05
+
+
 def test_sanitizer_rewrites_bare_angle_runs() -> None:
     cleaned = sanitize_untrusted_hint("a <<< b >>> c < < < d")
     assert "<<<" not in cleaned and ">>>" not in cleaned and "< < <" not in cleaned
@@ -1095,6 +1108,49 @@ def test_cohort_only_failure_is_invisible_to_other_cohorts(tmp_path: Path) -> No
         assert beta.read_notes(ep) == ()
     finally:
         beta.close()
+
+
+@pytest.mark.parametrize("failure", ["revoke", "release"])
+def test_cleanup_failure_preserves_completed_episode(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    attempts: list[str] = []
+
+    def revoke(*args: Any, **kwargs: Any) -> None:
+        attempts.append("revoke")
+        if failure == "revoke":
+            raise RuntimeError(failure)
+
+    def release(*args: Any, **kwargs: Any) -> None:
+        attempts.append("release")
+        if failure == "release":
+            raise RuntimeError(failure)
+
+    monkeypatch.setattr(BoardStore, "revoke_slot", revoke)
+    monkeypatch.setattr(CoordinatorStateStore, "release_lease", release)
+    config = FleetConfig(
+        tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+        worker_urls=tuple(w.url for w in workers),
+        llm_factory=lambda i: NoteChat(4, []),
+        ledger_root=tmp_path / "ledger",
+        concurrency=1,
+        episodes=1,
+        max_budget_usd=0.02,
+        worker_token=WORKER_TOKEN,
+        board=_board_config(tmp_path),
+    )
+    runner = FleetRunner(config)
+    with pytest.raises(RuntimeError, match=failure):
+        runner.run()
+    assert attempts == ["revoke", "release"]
+    summary = runner.summary
+    assert summary.episodes_finished == summary.submitted == summary.passed == 1
+    assert summary.cost_usd == 0.02
+    assert summary.stop_reason == "cluster budget exhausted"
 
 
 def test_close_episode_revokes_slot_and_releases_lease(tmp_path: Path) -> None:

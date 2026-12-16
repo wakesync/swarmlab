@@ -978,7 +978,10 @@ def test_six_agents_two_episodes_each_through_real_gateway(tmp_path: Path) -> No
 
 
 @pytest.mark.slow
-def test_sequential_runners_reusing_run_id_never_replay_each_other(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fixed_generation", [False, True], ids=["fresh-generation", "nonce-only"])
+def test_sequential_runners_reusing_run_id_never_replay_each_other(
+    tmp_path: Path, fixed_generation: bool
+) -> None:
     """Two runners with the same run_id on one long-lived gateway each call upstream."""
     upstream = Upstream()
     with upstream.serve() as url, real_gateway(url, token_budget=100_000) as gateway:
@@ -992,6 +995,8 @@ def test_sequential_runners_reusing_run_id_never_replay_each_other(tmp_path: Pat
                 tmp_path / f"r{run}", GatewayRoute(gateway, factory), run_id="same-run"
             )
             runner = FleetRunner(config, pool=fake_pool())
+            if fixed_generation:
+                runner.generation = "1234abcd"
             summary = runner.run()
             assert summary.verdicts == {"no_patch": 1}, summary.to_dict()
             slots = runner.gateway_slots
@@ -999,10 +1004,9 @@ def test_sequential_runners_reusing_run_id_never_replay_each_other(tmp_path: Pat
             nonces.append(slots.nonce)
             generations.append(runner.generation)
         events = gateway.telemetry_events()
-    # Same slot, token and turn index: the nonce differs, and so does the episode
-    # id (each runner process embeds its own generation since PR #43).
+    # With identical episode IDs, only the nonce separates the turn keys.
     assert nonces[0] != nonces[1]
-    assert generations[0] != generations[1]
+    assert (generations[0] == generations[1]) is fixed_generation
     assert upstream.calls == 4
     assert len(events) == 4 and all(e.status_code == 200 for e in events)
     assert {e.attempt_id for e in events} == {f"same-run-{g}-000000" for g in generations}
