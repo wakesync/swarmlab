@@ -1,0 +1,98 @@
+// SwarmLab v2 sandbox policy schema (skeleton).
+// Spec: docs/specs/v2-sandbox-policy-architecture.md
+//
+// TRUST RULE: every principal/resource attribute and every context field below
+// is filled in by a trusted host-side component (worker_daemon, the node-local
+// swarmlab-authz shim, or the Steward push/invoke bridge). Nothing here comes
+// from a header, body field, or claim the guest supplied.
+namespace SwarmLab {
+  // One running microVM. swarmlab-authz builds it from the worker_daemon
+  // (tap, src IP, MAC) -> sandbox_id table plus the Steward-signed egress lease.
+  entity Sandbox = {
+    sandbox_id: String,
+    grant_id: String,
+    node_id: String,
+    // "rlvr-airgap" | "web-scrape-bulk" | "ci-code-agent" | "ops-autonomous-approved"
+    policy_profile: String,
+    // Domain groups granted by the signed egress lease.
+    egress_groups: Set<DomainGroup>,
+    // Steward capabilities granted by the sandbox grant.
+    capabilities: Set<Capability>,
+    // ci-code-agent only: "owner/repo" that the grant is scoped to.
+    scoped_repo?: String,
+  };
+
+  // Allowlist bucket from a lease, for example "pkg-registries" or "scrape-targets".
+  entity DomainGroup;
+
+  // A destination hostname (TLS SNI, HTTP Host, CONNECT authority, or DNS
+  // qname), lowercased, no trailing dot. Its parents are the DomainGroups whose
+  // lease patterns match it (the shim computes this from the signed lease).
+  entity Host in [DomainGroup];
+
+  entity GitHubRepo = { full_name: String };
+
+  // A Steward capability name, for example "github.pr.comment".
+  entity Capability;
+
+  // A TCP flow that the guest opened and Envoy sees (transparent or explicit proxy).
+  action "egress.connect" appliesTo {
+    principal: Sandbox,
+    resource: Host,
+    context: {
+      // The upstream address Envoy will actually dial. The shim resolves it,
+      // vets it, and pins it. IPv4-mapped IPv6 is unwrapped to IPv4 first,
+      // because Cedar's ip() rejects the dotted ::ffff:a.b.c.d form.
+      dst_ip: ipaddr,
+      dst_port: Long,
+      // "tls_sni" | "http_host" | "connect_authority"
+      name_source: String,
+      // "fast" (direct or via the upstream proxy pool) | "steward" (credentialed)
+      route: String,
+    },
+  };
+
+  // A query to the per-TAP synthetic stub resolver.
+  action "dns.resolve" appliesTo {
+    principal: Sandbox,
+    resource: Host,
+    context: { qtype: String },
+  };
+
+  // A git ref update done by the trusted push bridge (never by the guest).
+  // Both GitHub actions require a validated short branch name, never refs/heads/...
+  // The bridge computes branch, force, and touched paths from the actual
+  // pack/bundle. The agent's own claims are not used.
+  action "github.branch_push" appliesTo {
+    principal: Sandbox,
+    resource: GitHubRepo,
+    context: {
+      branch: String,
+      force: Bool,
+      deletes_ref: Bool,
+      touches_github_workflows: Bool,
+    },
+  };
+
+  action "github.pr_create_draft" appliesTo {
+    principal: Sandbox,
+    resource: GitHubRepo,
+    context: { branch: String },
+  };
+
+  // This action exists so forbids can be stated and analyzed. No permit exists for it.
+  action "github.repo_settings_update" appliesTo {
+    principal: Sandbox,
+    resource: GitHubRepo,
+    context: {},
+  };
+
+  // A credentialed call through Steward. Cedar decides static eligibility only.
+  // Steward's stateful evaluators (Redis windows, spend caps, manual approval,
+  // payload-hash binding) run AFTER a Cedar Allow and can still deny or hold.
+  action "steward.invoke" appliesTo {
+    principal: Sandbox,
+    resource: Capability,
+    context: { payload_sha256: String },
+  };
+}

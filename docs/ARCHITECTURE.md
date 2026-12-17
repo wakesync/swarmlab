@@ -72,6 +72,7 @@ Gateway-backed fleets: set `FleetConfig.gateway` to a `cluster.gateway_lease.Gat
 ## Playbooks
 
 - [JobTicket v7 replay and continuity](design/jobticket-v7-p2-resolutions.md)
+- [v2 sandbox and Cedar policy architecture (proposed)](specs/v2-sandbox-policy-architecture.md)
 
 Scoped operational playbooks routed from [AGENTS.md](../AGENTS.md):
 
