@@ -177,8 +177,8 @@ depends_on = ["hygiene", "vacuity", "drift"]
 allow_cache = false
 
 [gates.itf]
-commands = [["uv", "run", "--locked", "pytest", "tests/test_itf_replay.py"]]
-inputs = ["specs/quint/*.qnt", "src/swarmlab/core/*.py", "tests/test_itf_replay.py", "pyproject.toml", "uv.lock"]
+commands = [["uv", "run", "--locked", "pytest", "tests/test_itf_replay.py", "tests/test_itf_thin_storage.py"]]
+inputs = ["specs/quint/*.qnt", "src/swarmlab/core/*.py", "tests/test_itf_replay.py", "tests/test_itf_thin_storage.py", "pyproject.toml", "uv.lock"]
 depends_on = ["hygiene", "vacuity", "drift"]
 allow_cache = false
 

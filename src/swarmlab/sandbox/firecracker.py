@@ -36,6 +36,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from swarmlab.contracts.models import SandboxKind
 from swarmlab.sandbox.openswarm import scrub_credentials
 from swarmlab.sandbox.protocol import ExecutionOutput, ExecutionRequest
+from swarmlab.sandbox.thin_storage import DmThinPool
 
 # Fixed /work size in the legacy one-shot runner without --work-mib.
 LEGACY_RUNNER_WORK_MIB = 512
@@ -1238,6 +1239,7 @@ class FirecrackerInteractiveSession:
         if not _CGROUP_NAME_RE.fullmatch(parent_cgroup):
             raise ValueError("invalid parent cgroup name")
         self.vm_id = vm_id
+        self._thin_disk: tuple[DmThinPool, int] | None = None
         self.chroot_base = chroot_base.resolve()
         self.firecracker = firecracker.resolve(strict=True)
         self.kernel = kernel.resolve(strict=True)
@@ -1486,6 +1488,25 @@ class FirecrackerInteractiveSession:
             os.chown(disk, self.jailer_uid, self.jailer_gid)
             os.chmod(disk, 0o600)
         return disk
+
+    def stage_work_disk_thin(self, pool: DmThinPool, base: int) -> Path:
+        """Opt in after jail creation, instead of copy staging, before boot."""
+        if not self.jailed or self._closed or self._thin_disk is not None:
+            raise RuntimeError("thin disk requires a fresh jail")
+        target = self.run_dir / "work.ext4"
+        self._thin_disk = (
+            pool,
+            pool.snapshot(base, self.vm_id, target, self.jailer_uid, self.jailer_gid),
+        )
+        return target
+
+    def release_work_disk_thin(self) -> bool:
+        if self._thin_disk is None:
+            return True
+        pool, i = self._thin_disk
+        released = pool.release(i)
+        self._thin_disk = None
+        return released
 
     def prepare_work_disk(self, snapshot_disk: Path | None, workspace: Path | None) -> Path:
         if snapshot_disk is not None:
@@ -1782,6 +1803,11 @@ class FirecrackerInteractiveSession:
             finally:
                 if self.cgroup_dir is not None and not _remove_empty_cgroup(self.cgroup_dir):
                     clean = False
+                if clean and self._thin_disk is not None:
+                    try:
+                        clean = self.release_work_disk_thin()
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                        clean = False
                 self.teardown_clean = clean
                 if clean:
                     with contextlib.suppress(OSError):

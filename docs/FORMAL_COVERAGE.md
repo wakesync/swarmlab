@@ -1,10 +1,11 @@
 # Formal coverage
 
-These are sampled safety checks, not proofs of liveness or of the deployed Python services. `shadow-stack gate quint itf` runs both models and the replay suite. Both gate paths enforce covered-file SHA-256 digests. The model headers identify drift inputs, not verified implementations. CI runs `scripts/gate.py all`: the Quint gate checks invariants and deliberate faults, and the test gate includes ITF replay.
+These are sampled safety checks, not proofs of liveness or of the deployed Python services. `shadow-stack gate quint itf` runs all models and the replay suite. Both gate paths enforce covered-file SHA-256 digests. The model headers identify drift inputs, not verified implementations. CI runs `scripts/gate.py all`: the Quint gate checks invariants and deliberate faults, and the test gate includes ITF replay.
 
 | State machine | Status | Boundary |
 | --- | --- | --- |
 | `rlvr_session_lifecycle` / `core/rlvr_session` | Quint + Core + ITF | Two one-slot nodes, atomic work and witness reservation, handoff vs stop, score vs close, drain. The fixed relation has at most one work owner. The test exhausts reachable reducer states against an independent Python transcription of the fixed guards, updates and five invariants. It also checks all 41 states of 100 seeded traces, requires all four witnesses and rejects a corrupted slot count. It does not drive `rlvr/env_server`. |
+| `dm_thin_storage` / `core/thin_storage` | Quint + Core + ITF | One template generation, two child IDs and two guests. Exhaustive bidirectional comparison with an independent Python relation plus 100 seeded traces. Checks binding, refs, pressure, mapped teardown, quarantine and restart. Base mapping is abstracted; either watermark means high. Fake commands test the shell, not kernel behavior, crash durability or Firecracker boot. |
 | `jobticket_lifecycle` | Quint only | Two ticket keys, one writer and execution slot. Check commit before launch, capacity, restart fencing, receipt identity, settlement and deadlines. Durable storage and witness continuity are assumptions. No Python parity yet. |
 
 ## Next models in priority order
@@ -15,7 +16,7 @@ Every row below is **Imperative / Unmodeled**. These are obligations to test, no
 | --- | --- | --- |
 | 1 | `cluster/fleet_runner`, `live_gate` | Async witness completion cannot publish twice or outlive drain. First signal stops admission, second forces shutdown without re-entering a lock. Test jail policy precedence over conflicting launch options, failed spawn and late completion. |
 | 2 | `cluster/worker_daemon` | Admission must reserve capacity before launch. Model cpuset witness pool isolation, concurrent close, timeout, failed boot and exactly-once slot return. |
-| 3 | `sandbox/firecracker`, `openswarm`, proposed dm-thin storage | Bind each CoW snapshot to one guest. Never delete a mounted or referenced device. Reconcile partial creation, failed teardown and restart without recycling a live ID. |
+| 3 | `sandbox/firecracker`, `openswarm`, worker integration with dm-thin | Bind each CoW snapshot to one guest. Never delete a mounted or referenced device. Reconcile partial creation, failed teardown and restart without recycling a live ID. |
 | 4 | `cluster/coordinator`, `board`, `fleet_board`, `fleet_dvr`, `experiments` | Unique live lease per slot across reconnect and expiry. Stale signed writes cannot take ownership. Duplicate telemetry must not create duplicate findings. |
 | 4 | `cluster/evidence_outbox`, `resume`, `recovery_bundle`, `workspace_replay` | Retry after lost ACK must preserve the acknowledged prefix. Only sealed rounds advance replay; reject partial or mismatched restore. |
 | 4 | `cluster/gateway_lease`, `inference_gateway`, `turn_router`, `gateway_cli`, `service_guard` | Pin attempts until completion, fence old generations and avoid double charging replayed turns. Bound connections and drain on stop. |
@@ -37,3 +38,20 @@ Status for every row: **Imperative / Unmodeled**. The two abstractions above do 
 Schema and signature helpers (`cluster/config`, `ed25519`) are inputs to these protocols, not separate lifecycle models.
 
 The signal-handler lint inspects the registered body and direct local or module helper calls. It does not follow arbitrary call chains or dynamic dispatch. Pipe cleanup is a conservative syntactic check, including the adapter's descriptor transfer and the fleet dispatcher's single-claim reader pattern.
+
+## Thin storage operating boundary
+
+Use one `DmThinPool(ThinPoolConfig(pool, journal), initialize=True)` only for a freshly
+provisioned empty thin pool with a stable unique DM UUID. Keep one canonical journal
+in a private durable directory. Never reset or roll it back, replace the pool underneath
+it, create aliases or use another writer. Fence prior launchers before reopening with
+`initialize=False`: all previous snapshots are orphans. Unknown mappings stop attach.
+Ambiguous create acknowledgments and missing delete acknowledgments can pin IDs and
+references indefinitely; inspect offline against pool metadata before manual recovery.
+
+Import a trusted immutable sector-aligned ext4 file with `import_base`, then call
+`stage_work_disk_thin(pool, base)` on a fresh jailed interactive session instead of
+copy staging before boot. The operator must provide a private daemon-controlled jail
+path with block-device access, a unique unprivileged UID and an appropriate device
+policy. Session close releases after VMM shutdown; call `sweep()` for retryable failures.
+No automatic worker selection or snapshot manifest substitution. Default copy stays on.
