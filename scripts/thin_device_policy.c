@@ -1,6 +1,6 @@
+// Compile on the worker: cc -std=c11 -O2 -Wall -o /usr/local/libexec/swarmlab-thin-policy thin_device_policy.c
 #define _GNU_SOURCE
 #include <errno.h>
-// Compile on the worker: cc -O2 -Wall -o /usr/local/libexec/swarmlab-thin-policy thin_device_policy.c
 // Attach for the lifetime of this VM cgroup. Ancestor restrictions still apply.
 #include <fcntl.h>
 #include <linux/bpf.h>

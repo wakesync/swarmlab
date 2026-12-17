@@ -62,7 +62,7 @@ from swarmlab.sandbox.firecracker import (
 )
 from swarmlab.sandbox.patch_guard import inspect_unified_diff
 from swarmlab.sandbox.protocol import ExecutionRequest
-from swarmlab.sandbox.thin_storage import DmThinPool, ThinPoolConfig, pressure
+from swarmlab.sandbox.thin_storage import DmThinPool, ThinPoolConfig, maintenance_budget, pressure
 
 from .worker_ticket import TicketEnforcer
 
@@ -609,6 +609,8 @@ class ClusterWorkerDaemon:
             target=self.server.serve_forever, kwargs={"poll_interval": 0.1}
         )
         self.reaper = threading.Thread(target=self._reap)
+        self.thin_interval = 5.0
+        self.maintenance = threading.Thread(target=self._maintain_thin, name="thin-maintenance")
 
     @property
     def port(self) -> int:
@@ -635,7 +637,7 @@ class ClusterWorkerDaemon:
                     )
                 FirecrackerInteractiveSession.validate_thin_policy()
                 runs = self.pool.ramdisk / "run"
-                runs.mkdir(exist_ok=True)
+                runs.mkdir(mode=0o755, exist_ok=True)
                 if os.statvfs(runs).f_flag & os.ST_NODEV:
                     raise RuntimeError("thin jail mounted nodev")
                 pool = DmThinPool(config, initialize=False)
@@ -656,6 +658,8 @@ class ClusterWorkerDaemon:
                 os.sched_setaffinity(0, self.cores[0])
             self.thread.start()
             self.reaper.start()
+            if self.thin:
+                self.maintenance.start()
         except BaseException:
             if self.thin is not None:
                 self.thin[0].close()
@@ -673,6 +677,8 @@ class ClusterWorkerDaemon:
             self.server.shutdown()
             self.thread.join()
         self.server.server_close()
+        if self.maintenance.is_alive():
+            self.maintenance.join()
         if self.reaper.is_alive():
             self.reaper.join()
         with contextlib.ExitStack() as cleanup:
@@ -683,7 +689,7 @@ class ClusterWorkerDaemon:
                 pool, _ = self.thin
                 cleanup.callback(setattr, self, "thin", None)
                 cleanup.callback(pool.close)
-                cleanup.callback(pool.sweep)
+                cleanup.callback(self._final_sweep, pool)
             for sid in reversed(list(self.sessions)):
                 cleanup.callback(self._delete, sid)
 
@@ -1631,12 +1637,27 @@ class ClusterWorkerDaemon:
 
         if self.ticket_enforcer:
             enforcer = self.ticket_enforcer
-            enforcer.pool.submit(enforcer.poll).result()
-        if self.thin is not None:
             try:
-                self.thin[0].sweep()
-                self._refresh_thin_health()
+                enforcer.pool.submit(enforcer.poll).result()
             except Exception:
+                logging.getLogger(__name__).exception("ticket poll failed")
+
+    @staticmethod
+    def _final_sweep(pool: DmThinPool) -> None:
+        with maintenance_budget():
+            pool.sweep()
+
+    def _maintain_thin(self) -> None:
+        assert self.thin is not None
+        delay = self.thin_interval
+        while not self.stop_event.wait(delay):
+            try:
+                with maintenance_budget():
+                    self.thin[0].sweep()
+                    self._refresh_thin_health()
+                delay = self.thin_interval
+            except Exception:
+                delay = min(30, delay * 2)
                 logging.getLogger(__name__).exception("thin maintenance failed")
                 self._thin_status = {
                     **self._thin_status,

@@ -13,7 +13,10 @@ import os
 import re
 import stat
 import subprocess
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from threading import RLock
@@ -24,8 +27,32 @@ from swarmlab.core.thin_storage import RETIRING, Device, State, ThinUnavailable,
 type Runner = Callable[[list[str]], str]
 
 
+_deadline = ContextVar[float | None]("thin_deadline", default=None)
+
+
+@contextmanager
+def maintenance_budget(seconds: float = 10) -> Generator[None]:
+    token = _deadline.set(time.monotonic() + seconds)
+    try:
+        yield
+    finally:
+        _deadline.reset(token)
+
+
+def _remaining() -> float:
+    deadline = _deadline.get()
+    if deadline is None:
+        return 120
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("thin maintenance deadline")
+    return min(left, 120)
+
+
 def run(argv: list[str]) -> str:
-    return subprocess.run(argv, check=True, capture_output=True, text=True, timeout=120).stdout
+    return subprocess.run(
+        argv, check=True, capture_output=True, text=True, timeout=_remaining()
+    ).stdout
 
 
 @dataclass(frozen=True)
@@ -108,6 +135,8 @@ class DmThinPool:
         self.config = config
         self.run = runner
         self.lock = RLock()
+        self._pending_lock = RLock()
+        self._pending: set[int] = set()
         self.path = config.journal.absolute()
         self.pool = config.pool
         self.guard = self.path.with_suffix(self.path.suffix + ".lock").open("a")
@@ -398,6 +427,11 @@ class DmThinPool:
                     self._release(i)
                 raise
 
+    def enqueue_retirement(self, i: int) -> None:
+        # Durable active snapshots pin ID and parent even across a crash.
+        with self._pending_lock:
+            self._pending.add(i)
+
     def retire(self, i: int) -> None:
         with self.lock:
             if self.guard.closed or self.failed:
@@ -449,6 +483,17 @@ class DmThinPool:
 
     def sweep(self) -> tuple[int, ...]:
         with self.lock:
-            return tuple(
-                d.id for d in self.state.devices if d.phase in RETIRING and self._release(d.id)
-            )
+            with self._pending_lock:
+                pending = tuple(self._pending)
+            for i in pending:
+                _remaining()
+                self.retire(i)
+                with self._pending_lock:
+                    self._pending.discard(i)
+            released: list[int] = []
+            for device in self.state.devices:
+                if device.phase in RETIRING:
+                    _remaining()
+                    if self._release(device.id):
+                        released.append(device.id)
+            return tuple(released)

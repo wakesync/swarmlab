@@ -8,6 +8,8 @@ import shutil
 import stat
 import subprocess
 import tarfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock
@@ -139,7 +141,13 @@ def test_quarantine(env: Env) -> None:
     with pytest.raises(ValueError):
         p.release(b)
     k.busy = True
-    assert not p.release(i)
+    p.enqueue_retirement(i)
+    with pytest.raises(ValueError):
+        p.snapshot(b, "guest", image.parent / "other" / "work.ext4", 10, 11)
+    with thin.maintenance_budget(0), pytest.raises(TimeoutError):
+        p.sweep()
+    assert k.ids == {b, i}
+    assert not p.sweep()
     assert p.state.get(i).phase == "quarantined" and p.state.get(b).refs == 1
     assert p.sweep() == () and k.ids == {b, i}
     with pytest.raises(ValueError):
@@ -233,9 +241,11 @@ def test_session(env: Env, dirty: bool, monkeypatch: pytest.MonkeyPatch) -> None
         k.history.clear()
     vm.close()
     assert vm.teardown_clean != dirty
+    assert k.ids == {b, 2} and p.state.get(b).refs == 1
+    if not dirty:
+        assert p.sweep() == (2,)
     if dirty:
-        assert target.exists() and not k.history and p.state.get(2).phase == "tearing_down"
-        assert json.loads(p.path.read_text())["devices"][1]["phase"] == "tearing_down"
+        assert target.exists() and not k.history
         assert not p.sweep() and p.state.get(2).phase == "quarantined"
         k.busy = False
         assert (
@@ -431,6 +441,7 @@ def test_worker_thin_cli_requires_complete_flags(args: list[str]) -> None:
         "nodev",
         "unpack",
         "shutdown",
+        "blocked",
     ],
 )
 def test_worker_thin_lifecycle(env: Env, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
@@ -443,7 +454,7 @@ def test_worker_thin_lifecycle(env: Env, monkeypatch: pytest.MonkeyPatch, mode: 
         p.sizes[base] = 512 * 2048
         p.save(p.state)
     root = image.parent
-    if mode == "thin":
+    if mode in ("thin", "blocked"):
         p.snapshot(base, "old", root / "work.ext4", 123, 123)
     p.close()
     if mode == "identity":
@@ -478,6 +489,8 @@ def test_worker_thin_lifecycle(env: Env, monkeypatch: pytest.MonkeyPatch, mode: 
                 daemon.start()
             assert daemon.thin is None and not daemon.thread.is_alive()
             return
+        if mode == "blocked":
+            daemon.thin_interval = 0.025
         daemon.start()
         if mode == "copy":
             assert "thin_pool_enabled" not in daemon._health()
@@ -549,7 +562,7 @@ def test_worker_thin_lifecycle(env: Env, monkeypatch: pytest.MonkeyPatch, mode: 
                 daemon, "_workspace", Mock(return_value=nullcontext((workspace, None, "source")))
             )
 
-            def guest_exec(cmd: str) -> Mock:
+            def guest_exec(cmd: str, *, rpc_limit: float) -> Mock:
                 return Mock(exit_code=int(cmd.startswith("tar ")))
 
             monkeypatch.setattr(
@@ -559,11 +572,13 @@ def test_worker_thin_lifecycle(env: Env, monkeypatch: pytest.MonkeyPatch, mode: 
             )
             with pytest.raises(RuntimeError, match="unpack"):
                 daemon._create(worker._Create())
+            daemon.thin[0].sweep()
             assert not daemon.sessions and k.ids == {base} and not daemon._admitted_sessions
             return
         if mode == "policy":
             with pytest.raises(OSError, match="policy failed"):
                 daemon._create(worker._Create())
+            daemon.thin[0].sweep()
             boot.assert_not_called()
             assert k.ids == {base}
             return
@@ -577,36 +592,73 @@ def test_worker_thin_lifecycle(env: Env, monkeypatch: pytest.MonkeyPatch, mode: 
         assert policy.call_args.args[0][-2:] == ["253", "3"]
         daemon._refresh_thin_health()
         assert node.call_count == 2 and daemon._health()["thin_pool_active"] == 1
+        storage = daemon.thin[0]
+        if mode == "blocked":
+            entered, resume = threading.Event(), threading.Event()
+            sweep = storage.sweep
+
+            def blocked() -> tuple[int, ...]:
+                with storage.lock:
+                    entered.set()
+                    assert resume.wait(3)
+                    return sweep()
+
+            calls = Mock(side_effect=blocked)
+            monkeypatch.setattr(storage, "sweep", calls)
+            assert entered.wait(1)
+            daemon.sessions[sid].touched = -10000
+            reclaim = Mock(wraps=pool.reclaim_quarantined_uids)
+            monkeypatch.setattr(pool, "reclaim_quarantined_uids", reclaim)
+            daemon.pins = worker.Pool((1,), quarantine=frozenset({1}))
+            monkeypatch.setattr(pool, "take_swept_pins", Mock(return_value=[1]))
+            tickets = Mock()
+            tickets.pool.submit.return_value.result.side_effect = RuntimeError("poll")
+            monkeypatch.setattr(daemon, "ticket_enforcer", tickets)
+            with ThreadPoolExecutor(1) as executor:
+                try:
+                    executor.submit(daemon._reap_once).result(timeout=0.75)
+                    assert not daemon.sessions and not daemon._admitted_sessions
+                    assert not daemon.pins.quarantine and daemon._thin_health()
+                    tickets.pool.submit.assert_called_once_with(tickets.poll)
+                    reclaim.assert_called_once()
+                    assert not resume.wait(0.1) and calls.call_count == 1
+                    assert k.ids == {base, 3}
+                finally:
+                    resume.set()
+                executor.submit(daemon.close).result(timeout=2)
+            assert not daemon.maintenance.is_alive() and k.ids == {base}
+            return
         k.busy = True
         daemon._delete(sid)
+        storage.sweep()
         daemon._refresh_thin_health()
         assert daemon._health()["thin_pool_quarantined"] == 1
-        storage = daemon.thin[0]
-        storage.failed = True
-        guest = Mock()
-        daemon._acquire(verify=False)
-        daemon.sessions["expired"] = worker._Slot(guest, 1, 0, touched=-1000)
-        reclaim = Mock(wraps=pool.reclaim_quarantined_uids)
-        monkeypatch.setattr(pool, "reclaim_quarantined_uids", reclaim)
-        daemon._reap_once()
-        guest.close.assert_called_once()
-        reclaim.assert_called_once()
-        assert daemon._thin_health()["thin_pool_offline"]
-        daemon._refresh_thin_health()
         with monkeypatch.context() as patch:
+            patch.setattr(storage, "dm", Mock(side_effect=OSError))
+            daemon._refresh_thin_health()
             patch.setattr(storage, "lock", None)
-            patch.setattr(storage, "dm", Mock(side_effect=AssertionError))
             assert daemon._thin_health()["thin_pool_offline"]
-        storage.failed = False
+            assert daemon._thin_health()["thin_pool_high_watermark"]
         k.busy = False
-        daemon._reap_once()
+        storage.sweep()
+        daemon._refresh_thin_health()
+        assert not daemon._thin_health()["thin_pool_offline"]
+        assert not daemon._thin_health()["thin_pool_high_watermark"]
         assert k.ids == {base}
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", Mock(side_effect=OSError))
+            with pytest.raises(OSError):
+                storage.save(storage.state)
+        for _ in range(2):
+            daemon._refresh_thin_health()
+            assert storage.failed and daemon._thin_health()["thin_pool_offline"]
+            assert daemon._thin_health()["thin_pool_high_watermark"]
     finally:
         daemon.close()
     assert daemon.thin is None
 
 
-@pytest.mark.parametrize("fault", ["none", "chunk", "host"])
+@pytest.mark.parametrize("fault", ["none", "chunk", "host", "deadline"])
 def test_workspace_stream(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
     data = os.urandom(512 * 1024)
     (tmp_path / ".hidden").write_bytes(data)
@@ -623,7 +675,11 @@ def test_workspace_stream(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault
         return child
 
     monkeypatch.setattr(subprocess, "Popen", record)
-    if fault == "none":
+    if fault == "deadline":
+        with pytest.raises(TimeoutError, match="deadline"):
+            FirecrackerInteractiveSession.populate_thin_workspace(vm, tmp_path, timeout_s=0)
+        vm.exec.assert_not_called()
+    elif fault == "none":
         FirecrackerInteractiveSession.populate_thin_workspace(vm, tmp_path)
     else:
         with pytest.raises(RuntimeError, match="transfer" if fault == "chunk" else "unpack"):
@@ -684,3 +740,33 @@ def test_policy_cli(tmp_path: Path) -> None:
     ]:
         assert subprocess.run([binary, tmp_path / "missing", major, minor]).returncode == 2
     assert subprocess.run([binary, tmp_path / "missing", "253", "3"]).returncode == 1
+
+
+@pytest.mark.parametrize(
+    "fault", ["ok", "symlink", "owner", "dir-write", "file-write", "directory", "noexec"]
+)
+def test_validate_thin_policy(monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
+    from swarmlab.sandbox.firecracker import THIN_POLICY
+
+    def info(path: Path) -> Mock:
+        mode = stat.S_IFREG if path == THIN_POLICY else stat.S_IFDIR
+        if path == THIN_POLICY.parent:
+            if fault == "symlink":
+                mode = stat.S_IFLNK
+            if fault == "dir-write":
+                mode |= 0o020
+        if path == THIN_POLICY:
+            if fault == "directory":
+                mode = stat.S_IFDIR
+            if fault == "file-write":
+                mode |= 0o002
+        return Mock(st_mode=mode | 0o755, st_uid=int(fault == "owner"))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "lstat", info)
+        patch.setattr(os, "access", Mock(return_value=fault != "noexec"))
+        if fault == "ok":
+            FirecrackerInteractiveSession.validate_thin_policy()
+        else:
+            with pytest.raises(RuntimeError, match="untrusted"):
+                FirecrackerInteractiveSession.validate_thin_policy()

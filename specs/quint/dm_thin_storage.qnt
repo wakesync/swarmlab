@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/thin_storage.py, src/swarmlab/sandbox/thin_storage.py
-// last_checked_digest: 8d3f5a4054f6dfb95c2f9dcd3480620881c1cecfa1cec8da3eaf089b09114f7b
+// last_checked_digest: d3a73a0acbd7f1c9f0bc7aad3825a023e0778fb15046cd285aee25b5f31d17c6
 // One template generation, two monotonic child IDs. High abstracts either threshold.
 module dm_thin_storage {
   type Device = {phase:str, owner:str, mapped:bool, mounted:bool}

@@ -1543,37 +1543,50 @@ class FirecrackerInteractiveSession:
             timeout=10,
         )
 
-    def populate_thin_workspace(self, workspace: Path) -> None:
+    def populate_thin_workspace(self, workspace: Path, *, timeout_s: float = 300) -> None:
         # Never mount guest filesystems on the host. Stream a bounded chunk per
         # RPC and unpack as the guest user before publishing the session.
+        deadline = time.monotonic() + timeout_s
+
+        def remaining() -> float:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("thin workspace transfer deadline")
+            return left
+
         archive = f"/work/repo/.stage-{uuid.uuid4().hex}"
         with subprocess.Popen(
             ["tar", "-czf", "-", "-C", str(workspace), "."],
             stdout=subprocess.PIPE,
             env={"PATH": os.defpath},
+            start_new_session=True,
         ) as proc:
             assert proc.stdout is not None
-            with proc.stdout as stream:
-                while chunk := stream.read(32768):
+            try:
+                while True:
+                    if not select.select([proc.stdout], [], [], remaining())[0]:
+                        raise TimeoutError("thin workspace transfer deadline")
+                    chunk = os.read(proc.stdout.fileno(), 32768)
+                    if not chunk:
+                        break
                     data = base64.b64encode(chunk).decode("ascii")
-                    if self.exec(f"echo {data} | base64 -d >> {archive}").exit_code:
+                    if self.exec(
+                        f"echo {data} | base64 -d >> {archive}", rpc_limit=remaining()
+                    ).exit_code:
                         raise RuntimeError("thin workspace transfer failed")
-            if proc.wait() or self.exec(f"tar -xzf {archive} && rm {archive}").exit_code:
-                raise RuntimeError("thin workspace unpack failed")
-
-    def retire_work_disk_thin(self) -> None:
-        if self._thin_disk is not None:
-            pool, i = self._thin_disk
-            pool.retire(i)
-            self._thin_disk = None
-
-    def release_work_disk_thin(self) -> bool:
-        if self._thin_disk is None:
-            return True
-        pool, i = self._thin_disk
-        released = pool.release(i)
-        self._thin_disk = None
-        return released
+                if (
+                    proc.wait(timeout=remaining())
+                    or self.exec(
+                        f"tar -xzf {archive} && rm {archive}", rpc_limit=remaining()
+                    ).exit_code
+                ):
+                    raise RuntimeError("thin workspace unpack failed")
+                remaining()
+            except BaseException:
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                raise
 
     def prepare_work_disk(self, snapshot_disk: Path | None, workspace: Path | None) -> Path:
         if snapshot_disk is not None:
@@ -1664,11 +1677,21 @@ class FirecrackerInteractiveSession:
                 raise GuestTimeoutError("guest command timed out") from exc
             raise GuestTransportError("guest vsock transport error") from exc
 
-    def exec(self, cmd: str, cwd: str = "/work/repo", timeout_s: int = 120) -> CommandResult:
+    def exec(
+        self,
+        cmd: str,
+        cwd: str = "/work/repo",
+        timeout_s: int = 120,
+        *,
+        rpc_limit: float | None = None,
+    ) -> CommandResult:
         try:
             raw = self._rpc(
                 {"cmd": cmd, "cwd": cwd, "timeout": timeout_s},
-                timeout_s + self._exec_grace_seconds,
+                min(
+                    timeout_s + self._exec_grace_seconds,
+                    rpc_limit if rpc_limit is not None else float("inf"),
+                ),
             )
         except GuestTimeoutError:
             self.close()
@@ -1886,13 +1909,9 @@ class FirecrackerInteractiveSession:
                 except OSError:
                     clean = False
                 if self._thin_disk is not None:
-                    try:
-                        if clean:
-                            clean = self.release_work_disk_thin()
-                        else:
-                            self.retire_work_disk_thin()
-                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-                        clean = False
+                    pool, device = self._thin_disk
+                    pool.enqueue_retirement(device)
+                    self._thin_disk = None
                 self.teardown_clean = clean
                 if clean:
                     with contextlib.suppress(OSError):
