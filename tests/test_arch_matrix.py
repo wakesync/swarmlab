@@ -13,7 +13,7 @@ check_layer_imports = cast(Callable[[Path], list[str]], _LINT["check_layer_impor
 MATRIX = cast(dict[str, frozenset[str]], _LINT["ALLOWED_INTERNAL_IMPORTS"])
 internal_import_graph = cast(Callable[[Path], dict[str, set[str]]], _LINT["internal_import_graph"])
 
-LOWER_THAN_RLVR = ("contracts", "telemetry", "sandbox", "harness", "adapters", "cluster")
+LOWER_THAN_RLVR = ("core", "contracts", "telemetry", "sandbox", "harness", "adapters", "cluster")
 
 
 def _write(root: Path, name: str, body: str) -> None:
@@ -157,3 +157,59 @@ def test_bytecode_directories_are_ignored(tmp_path: Path) -> None:
     _write(tmp_path, "src/swarmlab/__pycache__/junk.py", "import swarmlab.cli\n")
     _write(tmp_path, "src/swarmlab/harness/__pycache__/junk.py", "import swarmlab.cli\n")
     assert check_layer_imports(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        "threading",
+        "multiprocessing",
+        "concurrent",
+        "asyncio",
+        "subprocess",
+        "os",
+        "signal",
+        "socket",
+        "http",
+        "urllib",
+        "httpx",
+        "requests",
+        "ssl",
+        "time",
+        "datetime",
+        "random",
+        "tempfile",
+        "shutil",
+        "pathlib",
+        "sqlite3",
+        "swarmlab.contracts",
+    ],
+)
+def test_core_purity(tmp_path: Path, module: str) -> None:
+    _write(tmp_path, "src/swarmlab/core/x.py", f"from {module} import x as y")
+    assert any("core cannot import" in error for error in check_layer_imports(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "def cb(*args):\n with self._lock: pass\nsignal.signal(1,self.cb)",
+        "from signal import signal as register\nregister(1,lambda *_: mutex.acquire())",
+        "a,b=os.pipe()",
+        "a,b=os.pipe()\nwork()\ntry: work()\nfinally: os.close(a);os.close(b)",
+        "from os import pipe\ntry: a,b=pipe()\nfinally: os.close(a)",
+    ],
+)
+def test_handler_and_pipe_violations(tmp_path: Path, body: str) -> None:
+    _write(tmp_path, "src/swarmlab/cluster/x.py", body)
+    assert check_layer_imports(tmp_path)
+
+
+@pytest.mark.parametrize("body", ["a,b=os.pipe()\ntry: work()", "try: a,b=os.pipe()"])
+def test_safe_cleanup(tmp_path: Path, body: str) -> None:
+    _write(
+        tmp_path,
+        "src/swarmlab/cluster/x.py",
+        body + "\nfinally: os.close(a);os.close(b)\nsignal.signal(1,lambda *_: notify())",
+    )
+    assert not check_layer_imports(tmp_path)

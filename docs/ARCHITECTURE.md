@@ -10,6 +10,10 @@ Independent researchers and small labs cannot match frontier labs by buying more
 
 ## Four-Layer Architecture
 
+### Layer 0: Deterministic Core (`swarmlab.core`)
+
+Pure reducers and in-memory trace replay have no dependency on contracts or runtime packages. See [formal coverage](FORMAL_COVERAGE.md) for model boundaries and replay obligations.
+
 ### Layer 0: Contracts, Content-Addressed Ledger, Invariants, and Frontier Math (`swarmlab.contracts`)
 - Frozen Pydantic v2 models with strict validation at construction time.
 - Domain-separated content-addressed SHA-256 identifiers for attempts, receipts, and trajectories.

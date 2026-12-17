@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from importlib.util import resolve_name
 from io import StringIO
 from pathlib import Path
+from typing import cast
 
 # Fail-closed allowed-dependency matrix over SwarmLab's own packages (audit E-03).
 # Every top-level module under src/swarmlab/ must be registered here: an unknown
@@ -22,6 +23,7 @@ from pathlib import Path
 # reviewed widening and a removed one must tighten the table.
 ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
     # Layer 0: models, hashing, ledger, frontier math. Depends on nothing internal.
+    "core": frozenset(),
     "contracts": frozenset(),
     # Telemetry is a domain-agnostic firehose over contracts only.
     "telemetry": frozenset({"swarmlab.contracts"}),
@@ -63,6 +65,45 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
 
 # Stdlib and third-party deny lists that apply on top of the internal matrix.
 FORBIDDEN_IMPORTS = {
+    "core": (
+        "threading",
+        "multiprocessing",
+        "concurrent",
+        "asyncio",
+        "subprocess",
+        "os",
+        "signal",
+        "socket",
+        "http",
+        "urllib",
+        "httpx",
+        "requests",
+        "ssl",
+        "time",
+        "datetime",
+        "random",
+        "tempfile",
+        "shutil",
+        "pathlib",
+        "sqlite3",
+        "io",
+        "sys",
+        "secrets",
+        "logging",
+        "importlib",
+        "ctypes",
+        "queue",
+        "sched",
+        "selectors",
+        "select",
+        "mmap",
+        "glob",
+        "pickle",
+        "uuid",
+        "_thread",
+        "posix",
+        *(f"swarmlab.{layer}" for layer in ALLOWED_INTERNAL_IMPORTS if layer != "core"),
+    ),
     "contracts": (
         "swarmlab.sandbox",
         "swarmlab.harness",
@@ -223,6 +264,93 @@ def internal_import_graph(root: Path) -> dict[str, set[str]]:
     return graph
 
 
+def _runtime_checks(tree: ast.Module, relative: Path) -> Iterator[str]:
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    aliases: dict[str, str] = {}
+    callbacks: dict[str, list[ast.FunctionDef]] = {}
+    for item in ast.walk(tree):
+        if isinstance(item, ast.FunctionDef):
+            callbacks.setdefault(item.name, []).append(item)
+        if isinstance(item, (ast.Import, ast.ImportFrom)):
+            prefix = f"{item.module}." if isinstance(item, ast.ImportFrom) else ""
+            for alias in item.names:
+                aliases[alias.asname or alias.name] = prefix + alias.name
+
+    def name(call: ast.Call) -> str:
+        root, sep, attr = _call_name(call.func).partition(".")
+        return aliases.get(root, root) + sep + attr
+
+    def guarded(call: ast.Call) -> bool:
+        statement = parents[call]
+        if not isinstance(statement, ast.Assign):
+            return False
+        targets = {
+            ast.unparse(t)
+            for t in ast.walk(statement.targets[0])
+            if isinstance(t, (ast.Name, ast.Attribute)) and isinstance(t.ctx, ast.Store)
+        }
+        if len(targets) != 2:
+            return False
+        guards: list[ast.Try] = []
+        child: ast.AST = statement
+        while child in parents:
+            parent = parents[child]
+            if isinstance(parent, ast.Try) and child in parent.body:
+                guards.append(parent)
+            if child is statement:
+                for _, body in ast.iter_fields(parent):
+                    if isinstance(body, list) and statement in body:
+                        siblings = cast(list[object], body)
+                        following = siblings[siblings.index(statement) + 1 :][:1]
+                        if following and isinstance(following[0], ast.Try):
+                            guards.append(following[0])
+            if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                break
+            child = parent
+        # The subreaper wraps the writer in an immediate inner try.
+        for guard in guards.copy():
+            if guard.body and isinstance(guard.body[0], ast.Try):
+                guards.append(guard.body[0])
+        closed = {
+            ast.unparse(node.args[0])
+            for guard in guards
+            for stmt in guard.finalbody
+            for node in ast.walk(stmt)
+            if isinstance(node, ast.Call) and name(node) == "os.close" and node.args
+        }
+        return targets <= closed
+
+    def locks(node: ast.AST) -> bool:
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "acquire"
+        ):
+            return True
+        if isinstance(node, ast.withitem) and _call_name(node.context_expr).lower().endswith(
+            "lock"
+        ):
+            return True
+        return any(
+            locks(child)
+            for child in ast.iter_child_nodes(node)
+            if not isinstance(
+                child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+            )
+        )
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if name(node) == "os.pipe" and not guarded(node):
+            yield f"{relative}:{node.lineno}: os.pipe requires immediate try/finally closing both descriptors"
+        if name(node) == "signal.signal" and len(node.args) >= 2:
+            handler = node.args[1]
+            key = handler.attr if isinstance(handler, ast.Attribute) else _call_name(handler)
+            if locks(handler) or any(locks(fn) for fn in callbacks.get(key, [])):
+                yield f"{relative}:{node.lineno}: signal handler must not acquire locks"
+
+
 def check_layer_imports(root: Path) -> list[str]:
     """Report imports from prohibited layers and restricted calls in contracts."""
     violations: list[str] = []
@@ -249,8 +377,17 @@ def check_layer_imports(root: Path) -> list[str]:
             continue
 
         package = ".".join(parts[:-1])
+        violations.extend(_runtime_checks(tree, relative))
         for node in ast.walk(tree):
-            if layer in {"contracts", "telemetry"} and isinstance(node, ast.Call):
+            if (
+                layer == "core"
+                and isinstance(node, ast.Call)
+                and _call_name(node.func) in {"open", "input", "print", "eval", "exec"}
+            ):
+                violations.append(
+                    f"{relative}:{node.lineno}: core cannot call {_call_name(node.func)}"
+                )
+            if layer in {"core", "contracts", "telemetry"} and isinstance(node, ast.Call):
                 call = _call_name(node.func)
                 if call in FORBIDDEN_CONTRACT_CALLS:
                     violations.append(f"{relative}:{node.lineno}: {layer} cannot call {call}")
@@ -268,6 +405,26 @@ def check_layer_imports(root: Path) -> list[str]:
                 for other in sorted(internal - allowed - {own}):
                     reported.add(other)
                     violations.append(f"{relative}:{node.lineno}: {layer} cannot import {other}")
+            if layer == "core":
+                # Review new dependencies explicitly, including third-party I/O wrappers.
+                pure = {
+                    "__future__",
+                    "collections",
+                    "dataclasses",
+                    "enum",
+                    "functools",
+                    "itertools",
+                    "json",
+                    "math",
+                    "operator",
+                    "re",
+                    "typing",
+                    "swarmlab",
+                }
+                for module in sorted(
+                    {target.partition(".")[0] for target in names} - pure - set(forbidden)
+                ):
+                    violations.append(f"{relative}:{node.lineno}: core cannot import {module}")
             for name in forbidden:
                 if name in reported:
                     continue
