@@ -1500,6 +1500,12 @@ class FirecrackerInteractiveSession:
         )
         return target
 
+    def retire_work_disk_thin(self) -> None:
+        if self._thin_disk is not None:
+            pool, i = self._thin_disk
+            pool.retire(i)
+            self._thin_disk = None
+
     def release_work_disk_thin(self) -> bool:
         if self._thin_disk is None:
             return True
@@ -1800,12 +1806,21 @@ class FirecrackerInteractiveSession:
                     elif self._proc is not None:
                         with contextlib.suppress(OSError, subprocess.SubprocessError):
                             self._proc.wait(timeout=0.2)
+            except BaseException:
+                clean = False
+                raise
             finally:
-                if self.cgroup_dir is not None and not _remove_empty_cgroup(self.cgroup_dir):
+                try:
+                    if self.cgroup_dir is not None and not _remove_empty_cgroup(self.cgroup_dir):
+                        clean = False
+                except OSError:
                     clean = False
-                if clean and self._thin_disk is not None:
+                if self._thin_disk is not None:
                     try:
-                        clean = self.release_work_disk_thin()
+                        if clean:
+                            clean = self.release_work_disk_thin()
+                        else:
+                            self.retire_work_disk_thin()
                     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                         clean = False
                 self.teardown_clean = clean

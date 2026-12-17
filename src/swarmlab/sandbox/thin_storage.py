@@ -31,6 +31,7 @@ class ThinPoolConfig:
     journal: Path
     data_watermark_pct: int = 85
     meta_watermark_pct: int = 75
+    import_timeout_s: int = 900
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", self.pool):
@@ -42,7 +43,9 @@ class ThinPoolConfig:
 def pressure(status: str, c: ThinPoolConfig) -> bool:
     fields = status.split()
     if (
-        len(status.strip().splitlines()) != 1
+        not status.isascii()
+        or not re.fullmatch("[0-9]+", fields[1] if len(fields) > 1 else "")
+        or len(status.strip().splitlines()) != 1
         or len(fields) < 10
         or fields[0] != "0"
         or int(fields[1]) <= 0
@@ -76,6 +79,25 @@ def expose(device: Path, target: Path, uid: int, gid: int) -> None:
     os.chown(target, uid, gid, follow_symlinks=False)
 
 
+def valid_node(value: str) -> bool:
+    path = Path(value)
+    return (
+        path.is_absolute()
+        and str(path) == value
+        and not value.startswith("//")
+        and ".." not in path.parts
+        and chr(0) not in value
+        and path.name == "work.ext4"
+    )
+
+
+def block_id(path: Path) -> int:
+    info = path.stat()
+    if not stat.S_ISBLK(info.st_mode):
+        raise ValueError("not a block device")
+    return info.st_rdev
+
+
 class DmThinPool:
     def __init__(
         self, config: ThinPoolConfig, runner: Runner = run, *, initialize: bool = False
@@ -93,28 +115,105 @@ class DmThinPool:
         self.state = State()
         try:
             fcntl.flock(self.guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.identity = self.dm("info", "-c", "--noheadings", "-o", "uuid", self.pool).strip()
-            if not re.fullmatch("[A-Za-z0-9_.-]{1,90}", self.identity):
+            if not initialize:
+                self.restore()
+            identity = self.dm("info", "-c", "--noheadings", "-o", "uuid", self.pool).strip()
+            if not re.fullmatch("[A-Za-z0-9_.-]{1,90}", identity):
                 raise ValueError("dedicated pool UUID required")
+            if not initialize and identity != self.identity:
+                raise ValueError("pool changed")
+            self.identity = identity
             self.high()
             if initialize:
                 if self.path.exists():
                     raise FileExistsError(self.path)
                 self.save(State())
-            else:
-                raw: dict[str, Any] = json.loads(self.path.read_text())
-                if raw["identity"] != self.identity or raw["pool"] != self.pool:
-                    raise ValueError("pool changed")
-                self.state = State(raw["next_id"], tuple(Device(**d) for d in raw["devices"]))
-                self.confirmed = set(raw["confirmed"])
-                self.sizes = {int(k): v for k, v in raw["sizes"].items()}
-                self.nodes = {int(k): v for k, v in raw["nodes"].items()}
             self.inventory()
             for i in self.state.recovery():
                 self._release(i)
         except BaseException:
             self.guard.close()
             raise
+
+    def restore(self) -> None:
+        def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            if len(dict(pairs)) != len(pairs):
+                raise ValueError("duplicate key")
+            return dict(pairs)
+
+        def is_record(value: Any) -> bool:
+            return type(value) is dict
+
+        raw: dict[str, Any] = json.loads(self.path.read_text(), object_pairs_hook=unique)
+        schema = dict(
+            identity=str,
+            pool=str,
+            next_id=int,
+            devices=list,
+            confirmed=list,
+            sizes=dict,
+            nodes=dict,
+        )
+        if (
+            not is_record(raw)
+            or {k: type(v) for k, v in raw.items()} != schema
+            or raw["pool"] != self.pool
+            or not re.fullmatch("[A-Za-z0-9_.-]{1,90}", raw["identity"])
+        ):
+            raise ValueError("invalid journal")
+        self.identity = raw["identity"]
+        shape = dict(id=int, parent=int, owner=str, phase=str, mapped=bool, mounted=bool, refs=int)
+        if any(
+            not is_record(row) or {k: type(v) for k, v in row.items()} != shape
+            for row in raw["devices"]
+        ):
+            raise ValueError("invalid device")
+        self.state = State(raw["next_id"], tuple(Device(**row) for row in raw["devices"]))
+        devices = self.state.devices
+        ids = {d.id for d in devices}
+        children = [d for d in devices if d.parent]
+        if (
+            len(ids) != len(devices)
+            or not 1 <= self.state.next_id <= 2**24
+            or any(not 0 < i < self.state.next_id for i in ids)
+            or any(type(i) is not int or i not in ids for i in raw["confirmed"])
+            or len(set(raw["confirmed"])) != len(raw["confirmed"])
+            or set(raw["sizes"]) != {str(i) for i in ids}
+            or any(type(n) is not int or n <= 0 for n in raw["sizes"].values())
+            or set(raw["nodes"]) != {str(d.id) for d in children}
+            or any(type(v) is not str or not valid_node(v) for v in raw["nodes"].values())
+            or len(set(raw["nodes"].values())) != len(children)
+            or len({d.owner for d in children}) != len(children)
+        ):
+            raise ValueError("invalid metadata")
+        self.confirmed = set(raw["confirmed"])
+        self.sizes = {int(k): v for k, v in raw["sizes"].items()}
+        self.nodes = {int(k): v for k, v in raw["nodes"].items()}
+        for d in devices:
+            confirmed = d.id in self.confirmed
+            if d.mounted or (d.mapped and not confirmed):
+                raise ValueError("invalid mapping")
+            if d.parent:
+                if (
+                    not d.owner.strip()
+                    or d.refs
+                    or d.parent not in ids
+                    or d.parent >= d.id
+                    or self.state.get(d.parent).phase != "ready"
+                    or self.sizes[d.parent] != self.sizes[d.id]
+                    or d.phase not in ("creating", "active", "tearing_down", "quarantined")
+                    or (d.phase == "creating" and confirmed != d.mapped)
+                    or (d.phase == "active" and not d.mapped)
+                    or (d.phase == "quarantined" and not confirmed)
+                ):
+                    raise ValueError("invalid child")
+            elif (
+                d.owner
+                or d.phase not in ("creating", "ready", "deleting")
+                or d.refs != sum(c.parent == d.id for c in children)
+                or (d.phase == "ready" and (d.mapped or not confirmed))
+            ):
+                raise ValueError("invalid base")
 
     def close(self) -> None:
         with self.lock:
@@ -135,7 +234,7 @@ class DmThinPool:
         names = {line.split()[0] for line in self.dm("ls").splitlines() if line.strip()}
         known = {self.name(d.id) for d in self.state.devices if d.phase != "ready"}
         if self.pool not in names or any(
-            n.startswith(f"swl-{self.pool}-") and n not in known for n in names
+            re.fullmatch(rf"swl-{re.escape(self.pool)}-[0-9]+", n) and n not in known for n in names
         ):
             raise RuntimeError("unaccounted mapper")
         return names
@@ -196,6 +295,15 @@ class DmThinPool:
         if self.state.get(i).mapped:
             self.save(advance(self.state, "unmap", i))
 
+    def verify_mapper(self, i: int, path: Path) -> int:
+        dev = block_id(path)
+        fields = self.dm(
+            "info", "-c", "--noheadings", "--separator", ":", "-o", "uuid,major,minor", self.name(i)
+        ).strip()
+        if fields != f"swl-{self.identity}-{i}:{os.major(dev)}:{os.minor(dev)}":
+            raise ValueError("mapper mismatch")
+        return dev
+
     def import_base(self, image: Path) -> int:
         """Import an operator-owned, immutable ext4 file."""
         with self.lock:
@@ -209,7 +317,24 @@ class DmThinPool:
             try:
                 self.message(f"create_thin {i}")
                 path = self.activate(i)
-                self.run(["dd", f"if={image}", f"of={path}", "bs=4M", "conv=fsync", "status=none"])
+                dev = self.verify_mapper(i, path)
+                args = ["dd", f"if={image}", f"of={path}", "bs=4M", "conv=nocreat,fsync"]
+                if self.run is run:
+                    report = subprocess.run(
+                        args,
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        env=dict(os.environ, LC_ALL="C"),
+                        timeout=self.config.import_timeout_s,
+                    ).stderr
+                else:
+                    report = self.run(args)
+                if (
+                    not re.search(rf"^{info.st_size} bytes ", report, re.MULTILINE)
+                    or self.verify_mapper(i, path) != dev
+                ):
+                    raise ValueError("incomplete import")
                 self.remove(i)
                 self.save(advance(self.state, "finish", i))
                 return i
@@ -223,7 +348,9 @@ class DmThinPool:
             if (
                 uid <= 0
                 or gid <= 0
-                or not target.is_absolute()
+                or not valid_node(str(target))
+                or type(owner) is not str
+                or not owner.strip()
                 or target.name != "work.ext4"
                 or os.path.lexists(target)
                 or str(target) in self.nodes.values()
@@ -245,6 +372,16 @@ class DmThinPool:
                     self._release(i)
                 raise
 
+    def retire(self, i: int) -> None:
+        with self.lock:
+            if self.guard.closed or self.failed:
+                raise RuntimeError("pool offline")
+            d = self.state.get(i)
+            if not d.parent:
+                raise ValueError("snapshot required")
+            if d.phase not in RETIRING:
+                self.save(advance(self.state, "teardown", i))
+
     def release(self, i: int) -> bool:
         with self.lock:
             return self._release(i)
@@ -262,13 +399,16 @@ class DmThinPool:
             if i in self.nodes:
                 node = Path(self.nodes[i])
                 if os.path.lexists(node):
-                    if not stat.S_ISBLK(node.lstat().st_mode):
-                        raise RuntimeError("unexpected jail entry")
+                    entry = node.lstat()
+                    if not stat.S_ISBLK(entry.st_mode) or entry.st_rdev != self.verify_mapper(
+                        i, Path("/dev/mapper") / self.name(i)
+                    ):
+                        raise OSError("unexpected jail entry")
                     node.unlink()
             self.remove(i)
             after = advance(self.state, "delete", i)
             self.message(f"delete {i}")
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, ValueError, subprocess.SubprocessError):
             d = self.state.get(i)
             if not self.failed and d.phase == "tearing_down" and d.mapped:
                 self.save(advance(self.state, "busy", i))

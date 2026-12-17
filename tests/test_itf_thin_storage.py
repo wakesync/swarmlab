@@ -76,7 +76,11 @@ def expected_steps(m: Model) -> Iterator[Model]:
                         s.next_id, (replace(b, refs=b.refs - 1), *(c for c in children if c != d))
                     ),
                     m.high,
-                    "cleared" if d.phase == "quarantined" else "",
+                    "reconciled"
+                    if m.event == "restart" and len(children) == 1
+                    else "cleared"
+                    if d.phase == "quarantined"
+                    else "",
                 )
 
 
@@ -110,14 +114,49 @@ def test_exhaustive() -> None:
                     assert not (d.mapped or d.mounted or d.refs)
         todo.extend(actual - seen)
     assert len(seen) > 500
-    q = next(m for m in seen if any(d.phase == "quarantined" for d in m.pool.devices))
-    for bad in (
-        Model(State(q.pool.next_id, q.pool.devices[1:])),
-        Model(replace(q.pool, next_id=2)),
-        Model(q.pool, True, "allocated"),
-    ):
-        with pytest.raises(AssertionError):
-            check(bad)
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "op", "i", "owner", "high"),
+    [
+        ("any(d.owner == owner for d in s.devices)", "False", "snap", 1, "a", False),
+        ("not d.refs and d.phase", "d.phase", "teardown", 1, "", False),
+        ("not (d.mapped or d.mounted or d.refs)", "not d.refs", "delete", 2, "", False),
+        ("if high or not", "if not", "snap", 1, "b", True),
+        (
+            'new = replace(d, phase="quarantined")',
+            's = replace(s,next_id=s.next_id-1); new = replace(d, phase="quarantined")',
+            "busy",
+            2,
+            "",
+            False,
+        ),
+        ("refs=base.refs + 1", "refs=base.refs", "snap", 1, "b", False),
+    ],
+)
+def test_transition_mutants(
+    before: str, after: str, op: str, i: int, owner: str, high: bool
+) -> None:
+    import inspect
+
+    from swarmlab.core import thin_storage as core
+
+    source = inspect.getsource(core.advance)
+    assert source.count(before) == 1
+    scope = vars(core).copy()
+    exec(source.replace(before, after), scope)
+    pool = State(
+        3, (Device(1, phase="ready", refs=1), Device(2, 1, "a", "tearing_down", True, True))
+    )
+    mutant = scope["advance"](pool, op, i, owner, high)
+    assert Model(mutant, high, "allocated" if op == "snap" else "") not in set(
+        expected_steps(Model(pool, high))
+    )
+    if op in ("snap", "delete", "teardown") and before != "refs=base.refs + 1":
+        with pytest.raises(ValueError):
+            core.advance(pool, op, i, owner, high)
+    else:
+        assert core.advance(pool, op, i, owner, high) != mutant
 
 
 def test_traces(tmp_path: Path) -> None:

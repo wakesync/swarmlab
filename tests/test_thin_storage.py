@@ -1,5 +1,8 @@
 """Exercise kernel effect ordering without host device privileges."""
 
+import json
+import os
+import stat
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -28,7 +31,7 @@ class Kernel:
         if op == "status":
             return self.status
         if op == "info":
-            return self.maps[args[-1]]
+            return self.maps[args[-1]] + (":253:1" if "--separator" in args else "")
         if op == "ls":
             return "\n".join(f"{name} (253:1)" for name in self.maps)
         if op == "message":
@@ -52,7 +55,8 @@ class Kernel:
                 raise OSError(16, "busy")
             del self.maps[args[2]]
         else:
-            assert op == "dd" and "conv=fsync" in args
+            assert op == "dd" and "conv=nocreat,fsync" in args
+            return "4096 bytes copied"
         return ""
 
 
@@ -62,6 +66,7 @@ def env(
 ) -> tuple[thin.DmThinPool, Kernel, Path, Mock]:
     k = Kernel()
     node = Mock()
+    monkeypatch.setattr(thin, "block_id", Mock(return_value=os.makedev(253, 1)))
     monkeypatch.setattr(thin, "expose", node)
     image = tmp_path / "disk"
     image.write_bytes(bytes(4096))
@@ -77,6 +82,8 @@ type Env = tuple[thin.DmThinPool, Kernel, Path, Mock]
     [
         "",
         "0 1 thin-pool Fail",
+        STATUS.replace("4096", "+4096"),
+        STATUS.replace("2/100", "٢/100"),
         STATUS.replace("rw", "ro"),
         STATUS.replace("1/100", "75/100"),
         STATUS.replace("2/100", "85/100"),
@@ -161,7 +168,8 @@ def test_ambiguous_create(env: Env) -> None:
     assert not any(a[-1] == "delete 1" for a in k.history)
 
 
-def test_session(env: Env) -> None:
+@pytest.mark.parametrize("dirty", [False, True])
+def test_session(env: Env, dirty: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     p, k, image, node = env
     b = p.import_base(image)
     vm = FirecrackerInteractiveSession(
@@ -181,5 +189,103 @@ def test_session(env: Env) -> None:
     vm.run_dir.mkdir(parents=True)
     assert vm.stage_work_disk_thin(p, b) == vm.run_dir / "work.ext4"
     node.assert_called_once()
+    target = vm.run_dir / "work.ext4"
+    if dirty:
+        monkeypatch.setattr(
+            "swarmlab.sandbox.firecracker._remove_empty_cgroup", Mock(return_value=False)
+        )
+        k.busy = True
+        target.touch()
+        real_lstat = Path.lstat
+
+        def fake_lstat(path: Path) -> os.stat_result:
+            if path == target:
+                return Mock(st_mode=stat.S_IFBLK, st_rdev=os.makedev(253, 1))
+            return real_lstat(path)
+
+        monkeypatch.setattr(Path, "lstat", fake_lstat)
+        k.history.clear()
     vm.close()
-    assert k.ids == {b} and vm.teardown_clean
+    assert vm.teardown_clean != dirty
+    if dirty:
+        assert target.exists() and not k.history and p.state.get(2).phase == "tearing_down"
+        assert json.loads(p.path.read_text())["devices"][1]["phase"] == "tearing_down"
+        assert not p.sweep() and p.state.get(2).phase == "quarantined"
+        k.busy = False
+        assert (
+            p.sweep() == (2,) and not target.exists() and not p.nodes and p.state.get(b).refs == 0
+        )
+        assert "swl-test-2" not in k.maps and not any(d.owner for d in p.state.devices)
+    assert k.ids == {b}
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["refs", "owner", "phase", "id", "next_id", "nodes", "confirmed", "sizes", "unknown", "parent"],
+)
+def test_invalid_journal(env: Env, field: str) -> None:
+    p, k, image, _ = env
+    b = p.import_base(image)
+    p.snapshot(b, "guest", image.parent / "work.ext4", 10, 11)
+    p.snapshot(b, "second", image.parent / "second" / "work.ext4", 10, 11)
+    p.close()
+    raw = json.loads(p.path.read_text())
+    base, child, other = raw["devices"]
+    match field:
+        case "refs":
+            base["refs"] = 0
+        case "owner":
+            other["owner"] = child["owner"]
+        case "phase":
+            child["phase"] = "unknown"
+        case "id":
+            base["id"] = True
+        case "next_id":
+            raw[field] = 3
+        case "nodes":
+            raw[field].pop("3")
+        case "confirmed":
+            raw[field].remove(2)
+        case "sizes":
+            raw[field]["1"] = 0
+        case "unknown":
+            raw[field] = 0
+        case "parent":
+            child[field] = 99
+        case _:
+            raise AssertionError(field)
+    p.path.write_text(json.dumps(raw))
+    k.busy = True
+    k.history.clear()
+    with pytest.raises(ValueError):
+        thin.DmThinPool(p.config, k)
+    assert not k.history
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_bad_mapper(env: Env, missing: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    p, k, image, _ = env
+    monkeypatch.undo()
+    original = thin.block_id
+
+    def probe(path: Path) -> int:
+        return original(image.with_name("missing") if missing else image)
+
+    monkeypatch.setattr(thin, "block_id", probe)
+    with pytest.raises((ValueError, FileNotFoundError)):
+        p.import_base(image)
+    assert not k.ids and not p.state.devices and not any(a[0] == "dd" for a in k.history)
+
+
+def test_stale_node(env: Env) -> None:
+    p, k, image, _ = env
+    k.maps["swl-test-1-2"] = "other"
+    b = p.import_base(image)
+    node = image.parent / "work.ext4"
+    i = p.snapshot(b, "guest", node, 10, 11)
+    node.write_text("foreign")
+    p.close()
+    q = thin.DmThinPool(p.config, k)
+    assert q.state.get(i).phase == "quarantined" and node.read_text() == "foreign"
+    node.unlink()
+    assert q.sweep() == (i,)

@@ -55,3 +55,13 @@ copy staging before boot. The operator must provide a private daemon-controlled 
 path with block-device access, a unique unprivileged UID and an appropriate device
 policy. Session close releases after VMM shutdown; call `sweep()` for retryable failures.
 No automatic worker selection or snapshot manifest substitution. Default copy stays on.
+
+### Thin storage host boundary
+
+`firecracker.py` owns the VMM-dead-before-unmap handoff outside the reducer:
+clean close releases synchronously; uncertain shutdown only journals retirement.
+A later sweep relies on non-forced mapper removal refusing open devices. Use a
+private jail tree on a chroot base mounted without `nodev`, and allowlist the
+work disk major/minor for read/write in the VMM cgroup device policy.
+`work_disk_allocated_mib()` returns `0` for block-device nodes, not physical
+pool usage, pending Phase 1 worker_daemon wiring.

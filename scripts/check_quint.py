@@ -72,6 +72,7 @@ FIXED = {
 # capacity; ticket controls check every fixed invariant. Require exactly one failure.
 CONTROLS = (
     (THIN, "buggyBindStep", 35, "inv_single_guest_binding"),
+    (THIN, "buggyChildDeleteStep", 35, "inv_never_delete_mounted_or_referenced"),
     (THIN, "buggyDeleteStep", 35, "inv_never_delete_mounted_or_referenced"),
     (THIN, "buggyWaterStep", 35, "inv_watermark_fail_closed"),
     (THIN, "buggyReuseStep", 35, "inv_no_live_id_recycle"),

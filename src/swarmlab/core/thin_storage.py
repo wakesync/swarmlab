@@ -128,6 +128,8 @@ class Lifecycle:
         event = "allocated" if op in ("base", "snap") else ""
         if op == "delete" and s.get(i).phase == "quarantined":
             event = "cleared"
+        if op == "delete" and state.event == "restart" and s.get(i).parent and s.get(1).refs == 1:
+            event = "reconciled"
         return Model(advance(s, op, i, g, state.high), state.high, event)
 
     def project(self, state: Model) -> dict[str, object]:
@@ -147,5 +149,6 @@ class Lifecycle:
                 cursor=state.pool.next_id,
                 high=state.high,
                 event=state.event,
+                deletedBusy=False,
             )
         }
