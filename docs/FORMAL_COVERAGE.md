@@ -1,10 +1,10 @@
 # Formal coverage
 
-These are sampled safety checks, not proofs of liveness or of the deployed Python services. `shadow-stack gate quint itf` runs both models and the replay suite. The model headers identify drift inputs, not verified implementations. CI runs `scripts/gate.py all`: the Quint gate checks invariants and deliberate faults, and the test gate includes ITF replay.
+These are sampled safety checks, not proofs of liveness or of the deployed Python services. `shadow-stack gate quint itf` runs both models and the replay suite. Both gate paths enforce covered-file SHA-256 digests. The model headers identify drift inputs, not verified implementations. CI runs `scripts/gate.py all`: the Quint gate checks invariants and deliberate faults, and the test gate includes ITF replay.
 
 | State machine | Status | Boundary |
 | --- | --- | --- |
-| `rlvr_session_lifecycle` / `core/rlvr_session` | Quint + Core + ITF | Two one-slot nodes, atomic work and witness reservation, handoff vs stop, score vs close, drain. The fixed relation has at most one work owner. The test checks all 41 states of 100 seeded traces, requires all four witnesses and rejects a corrupted slot count. It does not drive `rlvr/env_server`. |
+| `rlvr_session_lifecycle` / `core/rlvr_session` | Quint + Core + ITF | Two one-slot nodes, atomic work and witness reservation, handoff vs stop, score vs close, drain. The fixed relation has at most one work owner. The test exhausts reachable reducer states against an independent Python transcription of the fixed guards, updates and five invariants. It also checks all 41 states of 100 seeded traces, requires all four witnesses and rejects a corrupted slot count. It does not drive `rlvr/env_server`. |
 | `jobticket_lifecycle` | Quint only | Two ticket keys, one writer and execution slot. Check commit before launch, capacity, restart fencing, receipt identity, settlement and deadlines. Durable storage and witness continuity are assumptions. No Python parity yet. |
 
 ## Next models in priority order
@@ -35,3 +35,5 @@ Status for every row: **Imperative / Unmodeled**. The two abstractions above do 
 | `rlvr/env_server`, `spot_gpu_bridge` | Refine the two-node model to real locks, RPC errors and cancellation. Preserve token identity and sample/reward pairing on partial batch failure. |
 
 Schema and signature helpers (`cluster/config`, `ed25519`) are inputs to these protocols, not separate lifecycle models.
+
+The signal-handler lint inspects the registered body and direct local or module helper calls. It does not follow arbitrary call chains or dynamic dispatch. Pipe cleanup is a conservative syntactic check, including the adapter's descriptor transfer and the fleet dispatcher's single-claim reader pattern.

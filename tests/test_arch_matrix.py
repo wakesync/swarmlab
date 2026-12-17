@@ -213,3 +213,63 @@ def test_safe_cleanup(tmp_path: Path, body: str) -> None:
         body + "\nfinally: os.close(a);os.close(b)\nsignal.signal(1,lambda *_: notify())",
     )
     assert not check_layer_imports(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "if False: os.close(a); os.close(b)",
+        "os.close(b)\n if cond: os.close(a)",
+        "if cond: return\n os.close(a); os.close(b)",
+    ],
+)
+def test_conditional_cleanup(tmp_path: Path, body: str) -> None:
+    _write(tmp_path, "src/swarmlab/cluster/x.py", f"a,b=os.pipe()\ntry: work()\nfinally:\n {body}")
+    assert check_layer_imports(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "mutex=threading.Lock()\n with mutex: pass",
+        "mutex=asyncio.Lock()\n m=mutex\n with m: pass",
+        "helper()",
+    ],
+)
+def test_handler_mutex(tmp_path: Path, body: str) -> None:
+    _write(
+        tmp_path,
+        "src/swarmlab/cluster/x.py",
+        f"def helper(): mutex.acquire()\ndef cb():\n {body}\nsignal.signal(1,cb)",
+    )
+    assert check_layer_imports(tmp_path)
+
+
+def test_unrelated_method(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "src/swarmlab/cluster/x.py",
+        "class Other:\n def cb(self): self.lock.acquire()\ndef cb(): pass\nsignal.signal(1,cb)",
+    )
+    assert not check_layer_imports(tmp_path)
+
+
+def test_core_builtin_alias(tmp_path: Path) -> None:
+    _write(tmp_path, "src/swarmlab/core/x.py", "emit=print\nemit(1)\nf=open")
+    assert len(check_layer_imports(tmp_path)) == 2
+
+
+def test_cleanup_both_branches_and_nested_finally(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "src/swarmlab/cluster/x.py",
+        """a,b=os.pipe()
+try: work()
+finally:
+    if cond: os.close(a)
+    else: os.close(a)
+    try: notify()
+    finally: os.close(b)
+""",
+    )
+    assert not check_layer_imports(tmp_path)

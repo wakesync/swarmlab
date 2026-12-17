@@ -173,11 +173,16 @@ timeout_seconds = 120
 [gates.quint]
 commands = [["uv", "run", "--locked", "python3", "-B", "scripts/check_quint.py"]]
 inputs = ["specs/quint/*.qnt", "scripts/check_quint.py", "pyproject.toml", "uv.lock"]
-depends_on = ["hygiene", "vacuity"]
+depends_on = ["hygiene", "vacuity", "drift"]
 allow_cache = false
 
 [gates.itf]
 commands = [["uv", "run", "--locked", "pytest", "tests/test_itf_replay.py"]]
 inputs = ["specs/quint/*.qnt", "src/swarmlab/core/*.py", "tests/test_itf_replay.py", "pyproject.toml", "uv.lock"]
-depends_on = ["hygiene", "vacuity"]
+depends_on = ["hygiene", "vacuity", "drift"]
+allow_cache = false
+
+[gates.drift]
+commands = [["shadow-stack", "drift"]]
+inputs = ["specs/**/*", "src/**/*", "shadow-stack.toml"]
 allow_cache = false

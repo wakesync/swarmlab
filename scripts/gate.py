@@ -175,7 +175,10 @@ def _gate_commands() -> dict[str, list[list[str]]]:
         "types": [
             ["uv", "run", "--locked", "pyright"],
         ],
-        "quint": [["uv", "run", "--locked", "pytest", "-s", QUINT_TEST]],
+        "quint": [
+            ["python3", "-B", "scripts/check_spec_drift.py"],
+            ["uv", "run", "--locked", "pytest", "-s", QUINT_TEST],
+        ],
         "test": [
             ["uv", "run", "--locked", "pytest"],
         ],

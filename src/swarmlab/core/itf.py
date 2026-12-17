@@ -2,7 +2,7 @@
 
 import json
 import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Protocol, TypeGuard, cast
 
@@ -114,7 +114,9 @@ def _diff(expected: Snapshot, actual: Snapshot, prefix: str = "") -> Iterator[st
             yield f"{prefix}{key}: expected {left!r}, got {right!r}"
 
 
-def replay_itf_trace[S, A](machine: StateMachine[S, A], text: str) -> S:
+def replay_itf_trace[S, A](
+    machine: StateMachine[S, A], text: str, *, visit: Callable[[S], object] | None = None
+) -> S:
     """Quint emits states, not choices. Try enabled actions, never hydrate from the trace.
 
     Projection must expose the complete state (no hidden nondeterminism).
@@ -138,4 +140,6 @@ def replay_itf_trace[S, A](machine: StateMachine[S, A], text: str) -> S:
             (state,) if not i else (machine.step(state, a) for a in machine.actions(state))
         )
         state = match_step(i, expected, candidates)
+        if visit is not None:
+            visit(state)
     return state

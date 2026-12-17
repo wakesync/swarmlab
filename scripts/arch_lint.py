@@ -267,10 +267,19 @@ def internal_import_graph(root: Path) -> dict[str, set[str]]:
 def _runtime_checks(tree: ast.Module, relative: Path) -> Iterator[str]:
     parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
     aliases: dict[str, str] = {}
-    callbacks: dict[str, list[ast.FunctionDef]] = {}
+    scopes = (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+
+    def enclosing(node: ast.AST) -> ast.AST:
+        while node in parents:
+            node = parents[node]
+            if isinstance(node, scopes):
+                break
+        return node
+
+    callbacks: dict[tuple[ast.AST, str], ast.FunctionDef] = {}
     for item in ast.walk(tree):
         if isinstance(item, ast.FunctionDef):
-            callbacks.setdefault(item.name, []).append(item)
+            callbacks[enclosing(item), item.name] = item
         if isinstance(item, (ast.Import, ast.ImportFrom)):
             prefix = f"{item.module}." if isinstance(item, ast.ImportFrom) else ""
             for alias in item.names:
@@ -279,6 +288,53 @@ def _runtime_checks(tree: ast.Module, relative: Path) -> Iterator[str]:
     def name(call: ast.Call) -> str:
         root, sep, attr = _call_name(call.func).partition(".")
         return aliases.get(root, root) + sep + attr
+
+    def cleanup(body: list[ast.stmt], optional: set[str]) -> set[str]:
+        """Conservative must-close analysis. Never credit a conditional-only close."""
+        closed: set[str] = set()
+        for stmt in body:
+            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+                call = stmt.value
+                if name(call) == "os.close" and call.args:
+                    closed.add(ast.unparse(call.args[0]))
+            elif isinstance(stmt, ast.If):
+                yes = cleanup(stmt.body, optional)
+                no = cleanup(stmt.orelse, optional)
+                closed.update(yes & no)
+                for fd in yes & optional:
+                    if ast.unparse(stmt.test) == f"{fd} is not None":
+                        closed.add(fd)
+            elif isinstance(stmt, ast.Try):
+                closed.update(cleanup(stmt.finalbody, optional))
+            elif (
+                isinstance(stmt, ast.With)
+                and len(stmt.items) == 1
+                and ast.unparse(stmt.items[0].context_expr) == "contextlib.suppress(OSError)"
+            ):
+                closed.update(cleanup(stmt.body, optional))
+            if any(
+                isinstance(x, (ast.Return, ast.Raise, ast.Break, ast.Continue))
+                for x in ast.walk(stmt)
+            ):
+                break
+        return closed
+
+    def dispatched(fn: ast.FunctionDef) -> bool:
+        # Fleet's reader is claimed once under a lock. Validate both owners,
+        # not merely the presence of a close somewhere in the dispatcher.
+        claim = callbacks.get((fn, "claim_reader"))
+        worker = callbacks.get((fn, "dispatch"))
+        return bool(
+            claim
+            and worker
+            and ast.unparse(claim.body[0])
+            == "with reader_lock:\n    return reader_slot.pop() if reader_slot else None"
+            and len(worker.body) == 3
+            and ast.unparse(worker.body[0]) == "reader = claim_reader()"
+            and ast.unparse(worker.body[1]) == "if reader is None:\n    return"
+            and isinstance(worker.body[2], ast.Try)
+            and "reader" in cleanup(worker.body[2].finalbody, set())
+        )
 
     def guarded(call: ast.Call) -> bool:
         statement = parents[call]
@@ -301,7 +357,27 @@ def _runtime_checks(tree: ast.Module, relative: Path) -> Iterator[str]:
                 for _, body in ast.iter_fields(parent):
                     if isinstance(body, list) and statement in body:
                         siblings = cast(list[object], body)
-                        following = siblings[siblings.index(statement) + 1 :][:1]
+                        following = siblings[siblings.index(statement) + 1 :][:2]
+                        if (
+                            len(following) == 2
+                            and isinstance(parent, ast.FunctionDef)
+                            and isinstance(following[0], ast.Assign)
+                            and ast.unparse(following[0]) == "reader_slot = [reader]"
+                            and dispatched(parent)
+                            and isinstance(following[1], ast.Try)
+                        ):
+                            outer = following[1]
+                            if len(outer.finalbody) == 1 and isinstance(
+                                outer.finalbody[0], ast.Try
+                            ):
+                                tail = outer.finalbody[0].finalbody
+                                if (
+                                    len(tail) == 4
+                                    and ast.unparse(tail[2]) == "unclaimed = claim_reader()"
+                                    and "unclaimed" in cleanup(tail[3:], {"unclaimed"})
+                                    and "writer" in cleanup(tail[:2], set())
+                                ):
+                                    return targets == {"reader", "writer"}
                         if following and isinstance(following[0], ast.Try):
                             guards.append(following[0])
             if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -311,32 +387,73 @@ def _runtime_checks(tree: ast.Module, relative: Path) -> Iterator[str]:
         for guard in guards.copy():
             if guard.body and isinstance(guard.body[0], ast.Try):
                 guards.append(guard.body[0])
-        closed = {
-            ast.unparse(node.args[0])
-            for guard in guards
-            for stmt in guard.finalbody
-            for node in ast.walk(stmt)
-            if isinstance(node, ast.Call) and name(node) == "os.close" and node.args
-        }
+        closed: set[str] = set()
+        for guard in guards:
+            # A transferred descriptor may be None only after the handoff
+            # to the temporary that is immediately closed (model_adapter).
+            optional = {
+                fd
+                for fd in targets
+                if len(guard.body) >= 2
+                and ast.unparse(guard.body[-2]) == f"fd, {fd} = ({fd}, None)"
+                and ast.unparse(guard.body[-1]) == "os.close(fd)"
+            }
+            closed.update(cleanup(guard.finalbody, optional))
         return targets <= closed
 
-    def locks(node: ast.AST) -> bool:
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "acquire"
-        ):
+    def resolve(expr: ast.expr) -> ast.FunctionDef | None:
+        method = isinstance(expr, ast.Attribute) and _call_name(expr.value) in {"self", "cls"}
+        if not method and not isinstance(expr, ast.Name):
+            return None
+        key = expr.attr if isinstance(expr, ast.Attribute) else _call_name(expr)
+        scope = enclosing(expr)
+        while True:
+            if (method or not isinstance(scope, ast.ClassDef)) and (scope, key) in callbacks:
+                return callbacks[scope, key]
+            if scope is tree:
+                return None
+            scope = enclosing(scope)
+
+    constructors = {"threading.Lock", "threading.RLock", "multiprocessing.Lock", "asyncio.Lock"}
+    bindings: dict[tuple[ast.AST, str], list[ast.expr]] = {}
+    for item in ast.walk(tree):
+        if isinstance(item, (ast.Assign, ast.AnnAssign)) and item.value:
+            for target in item.targets if isinstance(item, ast.Assign) else [item.target]:
+                if isinstance(target, (ast.Name, ast.Attribute)):
+                    bindings.setdefault((enclosing(item), _call_name(target)), []).append(
+                        item.value
+                    )
+
+    def is_lock(expr: ast.expr, seen: set[ast.expr]) -> bool:
+        if expr in seen:
+            return False
+        seen.add(expr)
+        if isinstance(expr, ast.Call):
+            return name(expr) in constructors
+        key = _call_name(expr)
+        if "lock" in key.lower():
             return True
-        if isinstance(node, ast.withitem) and _call_name(node.context_expr).lower().endswith(
-            "lock"
-        ):
+        scope = enclosing(expr)
+        while True:
+            if (scope, key) in bindings:
+                return any(is_lock(value, seen) for value in bindings[scope, key])
+            if scope is tree:
+                return False
+            scope = enclosing(scope)
+
+    def locks(node: ast.AST, follow: bool = True) -> bool:
+        """Inspect handler body and direct local/module helpers, not transitive calls."""
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "acquire":
+                return True
+            if follow and (helper := resolve(node.func)) and locks(helper, False):
+                return True
+        if isinstance(node, ast.withitem) and is_lock(node.context_expr, set()):
             return True
         return any(
-            locks(child)
+            locks(child, follow)
             for child in ast.iter_child_nodes(node)
-            if not isinstance(
-                child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
-            )
+            if not isinstance(child, scopes)
         )
 
     for node in ast.walk(tree):
@@ -346,8 +463,7 @@ def _runtime_checks(tree: ast.Module, relative: Path) -> Iterator[str]:
             yield f"{relative}:{node.lineno}: os.pipe requires immediate try/finally closing both descriptors"
         if name(node) == "signal.signal" and len(node.args) >= 2:
             handler = node.args[1]
-            key = handler.attr if isinstance(handler, ast.Attribute) else _call_name(handler)
-            if locks(handler) or any(locks(fn) for fn in callbacks.get(key, [])):
+            if locks(resolve(handler) or handler):
                 yield f"{relative}:{node.lineno}: signal handler must not acquire locks"
 
 
@@ -381,12 +497,12 @@ def check_layer_imports(root: Path) -> list[str]:
         for node in ast.walk(tree):
             if (
                 layer == "core"
-                and isinstance(node, ast.Call)
-                and _call_name(node.func) in {"open", "input", "print", "eval", "exec"}
+                and isinstance(node, ast.Name)
+                and isinstance(node.ctx, ast.Load)
+                and node.id
+                in {"open", "input", "print", "eval", "exec", "__import__", "breakpoint"}
             ):
-                violations.append(
-                    f"{relative}:{node.lineno}: core cannot call {_call_name(node.func)}"
-                )
+                violations.append(f"{relative}:{node.lineno}: core cannot load {node.id}")
             if layer in {"core", "contracts", "telemetry"} and isinstance(node, ast.Call):
                 call = _call_name(node.func)
                 if call in FORBIDDEN_CONTRACT_CALLS:
