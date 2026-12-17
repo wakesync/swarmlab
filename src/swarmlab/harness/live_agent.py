@@ -2666,6 +2666,8 @@ class LiveMicroVMAgent:
         self._problem = problem
         self._llm = llm
         self._worker = worker
+        self.defer_submission = False
+        self.pending_submission: Callable[[], None] | None = None
         self._witness = witness
         self._gate = gate
         self._ledger_root = Path(ledger_root)
@@ -2811,7 +2813,14 @@ class LiveMicroVMAgent:
             return outcome
         if finished:
             outcome.status = "submitted"
-        self._submit(diff, session, prompt_text, messages, steps, outcome)
+
+        def submit() -> None:
+            self._submit(diff, session, prompt_text, messages, steps, outcome)
+
+        if self.defer_submission:
+            self.pending_submission = submit
+        else:
+            submit()
         return outcome
 
     def _handle_completion(

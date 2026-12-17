@@ -53,6 +53,7 @@ from swarmlab.sandbox.firecracker import (
     FirecrackerSnapshotPool,
     GuestTimeoutError,
     GuestTransportError,
+    RestoreMiss,
     RunReceipt,
     _UnixHTTP,  # pyright: ignore[reportPrivateUsage]  # same transport as VM boot
     is_memory_backed_fs,
@@ -330,14 +331,16 @@ def _copy_git_dir_from_fd(
     allowed_uids: set[int],
     max_bytes: int,
     max_files: int = 65536,
+    validate_only: bool = False,
 ) -> int:
-    """Copy a validated git directory strictly via dir_fd + O_NOFOLLOW without path reopens."""
+    """Validate via dir_fd + O_NOFOLLOW, optionally copying into a private staging tree."""
     total_bytes = 0
     total_files = 0
 
     def walk_copy(cur_fd: int, target_dir: Path, *, rel_parts: tuple[str, ...]) -> None:
         nonlocal total_bytes, total_files
-        target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not validate_only:
+            target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
             entries_ctx = os.scandir(cur_fd)
         except OSError as exc:
@@ -387,6 +390,9 @@ def _copy_git_dir_from_fd(
                     elif stat.S_ISREG(st.st_mode):
                         if total_bytes + st.st_size > max_bytes:
                             raise MirrorError("mirror exceeds staging disk budget")
+                        if validate_only:
+                            total_bytes += st.st_size
+                            continue
                         dst_file = target_dir / name
                         dst_fd = os.open(
                             dst_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
@@ -1045,31 +1051,110 @@ class ClusterWorkerDaemon:
                             check=False,
                         )
 
+    def _restore_source(self, req: _Create) -> tuple[str, str] | None:
+        if not req.use_snapshot or not req.repo_path or not self.pool.cached():
+            return None
+        fd, mirror, _ = self._open_verified_mirror_fd(req.repo_path)
+        try:
+            # Do not trust Git with a tree containing symlinks, writable
+            # descendants, alternates or gitfiles. Keep the root pinned throughout.
+            _copy_git_dir_from_fd(
+                fd,
+                mirror,
+                allowed_uids=_trusted_uids(),
+                max_bytes=self.max_staging_mib << 20,
+                max_files=self.max_staging_files,
+                validate_only=True,
+            )
+            root = Path(f"/proc/self/fd/{fd}")
+            git = root / ".git" if (root / ".git").is_dir() else root
+            result = subprocess.run(
+                [
+                    "git",
+                    "--no-replace-objects",
+                    f"--git-dir={git}",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "rev-parse",
+                    "--verify",
+                    (req.base_sha or "HEAD") + "^{commit}",
+                ],
+                env={
+                    "PATH": os.defpath,
+                    "HOME": "/nonexistent",
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_ALLOW_PROTOCOL": "",
+                    "GIT_NO_LAZY_FETCH": "1",
+                },
+                pass_fds=(fd,),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+            sha = result.stdout.strip().decode("ascii")
+            if (
+                result.returncode
+                or len(sha) not in (40, 64)
+                or (req.base_sha and req.base_sha != sha)
+            ):
+                return None
+            source = mirror.as_uri()
+            if self.pool.can_restore(source, sha, req.vcpus, req.mem_mib, req.work_mib):
+                return source, sha
+            return None
+        except subprocess.TimeoutExpired:
+            return None
+        finally:
+            os.close(fd)
+
     def _create(self, req: _Create) -> dict[str, object]:
         self._acquire(verify=False)
         req_mem = 0
         req_disk = 0
         vm: FirecrackerInteractiveSession | None = None
         try:
-            req_mem, req_disk = self._reserve_resources(
-                req.mem_mib,
-                req.work_mib,
-                include_snapshot_cache=req.use_snapshot,
-                has_repo=bool(req.repo_path or req.repo_url),
-                artifact_stage_mib=self.pool.pending_artifact_stage_mib(),
-            )
-            with self._workspace(req) as (dest, sha, source):
-                vm = self.pool.create(
-                    dest if source else None,
-                    base_sha=sha,
-                    checkout_identity=source,
-                    vcpus=req.vcpus,
-                    mem_mib=req.mem_mib,
-                    work_mib=req.work_mib,
-                    use_snapshot=req.use_snapshot,
-                    bridge_gateway=req.bridge_gateway,
-                    vsock_port=req.vsock_port,
+            hit = self._restore_source(req)
+            if hit is not None:
+                req_mem, req_disk = self._reserve_resources(
+                    req.mem_mib, req.work_mib, include_snapshot_cache=False, has_repo=False
                 )
+                try:
+                    vm = self.pool.create(
+                        checkout_identity=hit[0],
+                        base_sha=hit[1],
+                        vcpus=req.vcpus,
+                        mem_mib=req.mem_mib,
+                        work_mib=req.work_mib,
+                        bridge_gateway=req.bridge_gateway,
+                        vsock_port=req.vsock_port,
+                        restore_only=True,
+                    )
+                except RestoreMiss:
+                    self._release_resources(req_mem, req_disk)
+                    req_mem = req_disk = 0
+            if vm is None:
+                req_mem, req_disk = self._reserve_resources(
+                    req.mem_mib,
+                    req.work_mib,
+                    include_snapshot_cache=req.use_snapshot,
+                    has_repo=bool(req.repo_path or req.repo_url),
+                    artifact_stage_mib=self.pool.pending_artifact_stage_mib(),
+                )
+                with self._workspace(req) as (dest, sha, source):
+                    vm = self.pool.create(
+                        dest if source else None,
+                        base_sha=sha,
+                        checkout_identity=source,
+                        vcpus=req.vcpus,
+                        mem_mib=req.mem_mib,
+                        work_mib=req.work_mib,
+                        use_snapshot=req.use_snapshot,
+                        bridge_gateway=req.bridge_gateway,
+                        vsock_port=req.vsock_port,
+                    )
             sid = uuid.uuid4().hex
             response: dict[str, object] = {
                 "session_id": sid,
@@ -1573,6 +1658,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Exclude other verifies and sessions during replay on this daemon.",
     )
+    parser.add_argument("--mem-overhead-mib", type=int, default=256)
     parser.add_argument("--max-sessions", type=int, default=4)
     parser.add_argument("--idle-seconds", type=int, default=600)
     parser.add_argument("--ramdisk", type=Path, default=RAMDISK)
@@ -1663,6 +1749,7 @@ def main(argv: list[str] | None = None) -> int:
         repo_root=args.repo_root,
         allowed_repo_urls=tuple(args.allow_repo_url),
         max_sessions=args.max_sessions,
+        mem_overhead_mib=args.mem_overhead_mib,
         idle_seconds=args.idle_seconds,
         patch_paths=patch_paths,
         frozen_paths=frozen_paths,

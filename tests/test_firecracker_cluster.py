@@ -3490,3 +3490,97 @@ def test_exclusive_verify_during_teardown(
         assert api(daemon, "POST", "/v1/verify", verify)[0] == 200
     finally:
         daemon.close()
+
+
+@pytest.mark.parametrize("name", ["mem", "work.ext4"])
+def test_warm_restore_reuses_hashes_and_catches_tamper(
+    root: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    p = pool(root, monkeypatch)
+    try:
+        p.create().close()
+        p.create().close()
+        entry = p.current_snapshot_dir(p.cached()[0])
+        assert entry is not None
+        with monkeypatch.context() as m:
+
+            def unexpected(*args: object, **kwargs: object) -> str:
+                pytest.fail("unexpected repeated hash")
+
+            m.setattr(firecracker, "_hash_fd", unexpected)
+            m.setattr(firecracker, "_copy_fd_and_hash", unexpected)
+            p.create().close()
+        target = entry / name
+        before = target.stat()
+        target.chmod(0o644)
+        target.write_bytes(b"x" * before.st_size)
+        os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+        target.chmod(0o444)
+        vm = p.create()
+        try:
+            assert not vm.restored_from_snapshot
+        finally:
+            vm.close()
+    finally:
+        p.close()
+
+
+def test_cached_mirror_admission_and_restore_race(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    p = pool(root, monkeypatch)
+    bare, sha = init_mirror(root / "repos" / "sample")
+    daemon = ClusterWorkerDaemon(
+        port=0, token=TEST_TOKEN, pool=p, repo_root=bare.parent, max_sessions=1
+    )
+    daemon.start()
+    try:
+        req = worker_daemon._Create(repo_path=str(bare), base_sha=sha)
+        first = daemon._create(req)
+        daemon._delete(str(first["session_id"]))
+        with monkeypatch.context() as m:
+
+            def forbidden(*args: object, **kwargs: object) -> None:
+                pytest.fail("cached checkout staged a workspace")
+
+            m.setattr(daemon, "_workspace", forbidden)
+            for base in (sha, None):
+                result = daemon._create(req.model_copy(update={"base_sha": base}))
+                assert result["restored_from_snapshot"]
+                daemon._delete(str(result["session_id"]))
+        real_create = p.create
+        attempts: list[bool] = []
+
+        def race(*args: object, **kwargs: object) -> FirecrackerInteractiveSession:
+            attempts.append(bool(kwargs.get("restore_only")))
+            if kwargs.get("restore_only"):
+                raise firecracker.RestoreMiss("evicted")
+            return cast(Callable[..., FirecrackerInteractiveSession], real_create)(*args, **kwargs)
+
+        monkeypatch.setattr(p, "create", race)
+        fallback = daemon._create(req)
+        assert attempts == [True, False]
+        assert daemon._reserved_mem_mib == daemon._reserved_ramdisk_mib == 0
+        daemon._delete(str(fallback["session_id"]))
+    finally:
+        daemon.close()
+
+
+def test_pinned_target_write_invalidates_warm_proof(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    p = pool(root, monkeypatch)
+    p.rootfs.write_bytes(b"trusted-rootfs")
+    vm = p.create()
+    try:
+        target = next(p.artifacts_dir.glob("*/rootfs.ext4"))
+        original = target.stat()
+        target.chmod(0o600)
+        target.write_bytes(b"Z" * original.st_size)
+        os.utime(target, ns=(original.st_atime_ns, original.st_mtime_ns))
+        target.chmod(0o444)
+        with pytest.raises(RuntimeError, match="artifacts changed"):
+            p.create()
+    finally:
+        vm.close()
+        p.close()

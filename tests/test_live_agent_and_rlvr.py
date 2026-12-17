@@ -3191,3 +3191,38 @@ def test_repeated_unknown_probes_session(
         assert outcome.turns == 2 and outcome.status == "worker_error"
         assert outcome.error == "microVM session unreachable after repeated unknown tool outcomes"
         assert len(outcome.unknown_calls) == 2
+
+
+def test_async_witness_releases_slot_and_drains(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    second = threading.Event()
+    observed: list[bool] = []
+
+    def factory(index: int) -> ScriptedChat:
+        if index:
+            second.set()
+        return ScriptedChat(index + 3)
+
+    def replay(body: dict[str, Any], envelope: dict[str, Any]) -> None:
+        observed.append(second.wait(5))
+
+    workers[1].on_verify = replay
+    runner = FleetRunner(
+        FleetConfig(
+            tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+            worker_urls=tuple(w.url for w in workers),
+            llm_factory=factory,
+            ledger_root=tmp_path / "ledger",
+            concurrency=1,
+            episodes=2,
+            worker_token=WORKER_TOKEN,
+            witness_host=workers[1].node,
+            async_witness=True,
+            witness_queue_max=1,
+        )
+    )
+    summary = runner.run()
+    assert observed == [True, True]
+    assert summary.episodes_finished == summary.passed == summary.submitted == 2
+    assert runner.status()["pending_verifies"] == 0
