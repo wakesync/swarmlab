@@ -2255,7 +2255,15 @@ def _dispatch_signals(runner: FleetRunner) -> Generator[None]:
         except OSError:
             pass
 
+    # start() can raise after launching the thread. Only the claimant may close the reader.
+    def claim_reader() -> int | None:
+        with reader_lock:
+            return reader_slot.pop() if reader_slot else None
+
     def dispatch() -> None:
+        reader = claim_reader()
+        if reader is None:
+            return
         try:
             received_signal = False
             while data := os.read(reader, 256):
@@ -2267,14 +2275,15 @@ def _dispatch_signals(runner: FleetRunner) -> Generator[None]:
         finally:
             os.close(reader)
 
-    dispatcher: threading.Thread | None = None
+    candidate: threading.Thread | None = None
+    reader_lock = threading.Lock()
     previous: dict[signal.Signals, Any] = {}
     reader, writer = os.pipe()
+    reader_slot = [reader]
     try:
         os.set_blocking(writer, False)
         candidate = threading.Thread(target=dispatch, daemon=True, name="fleet-signals")
         candidate.start()
-        dispatcher = candidate
         for sig in (signal.SIGINT, signal.SIGTERM):
             previous[sig] = signal.getsignal(sig)
             signal.signal(sig, handle_signal)
@@ -2284,17 +2293,17 @@ def _dispatch_signals(runner: FleetRunner) -> Generator[None]:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
         finally:
-            if dispatcher is not None:
-                with contextlib.suppress(OSError):
-                    os.write(writer, b"\x00")
+            with contextlib.suppress(OSError):
+                os.write(writer, b"\x00")
             # Closing the writer also delivers EOF if the pipe was full.
             with contextlib.suppress(OSError):
                 os.close(writer)
-            if dispatcher is not None:
-                dispatcher.join(timeout=1)
-            else:
+            unclaimed = claim_reader()
+            if unclaimed is not None:
                 with contextlib.suppress(OSError):
-                    os.close(reader)
+                    os.close(unclaimed)
+            elif candidate is not None:
+                candidate.join(timeout=1)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

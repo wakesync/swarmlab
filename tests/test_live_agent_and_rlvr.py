@@ -3581,6 +3581,43 @@ def test_signal_startup_closes_pipe(target: str, error: type[Exception]) -> None
         assert exc.value.errno == errno.EBADF
 
 
+def test_signal_start_interrupted_after_launch() -> None:
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    pipe = os.pipe()
+    start, read = threading.Thread.start, os.read
+    reading = threading.Event()
+    threads: list[threading.Thread] = []
+
+    def observe_read(fd: int, size: int) -> bytes:
+        if fd == pipe[0]:
+            reading.set()
+        return read(fd, size)
+
+    def interrupted_start(thread: threading.Thread) -> None:
+        threads.append(thread)
+        start(thread)
+        assert reading.wait(5)
+        raise KeyboardInterrupt
+
+    with (
+        patch("os.pipe", return_value=pipe),
+        patch("os.read", side_effect=observe_read),
+        patch("os.close", wraps=os.close) as close,
+        patch("threading.excepthook") as errors,
+        patch.object(threading.Thread, "start", interrupted_start),
+    ):
+        with pytest.raises(KeyboardInterrupt), _dispatch_signals(Mock()):
+            pytest.fail("dispatcher startup should have been interrupted")
+        assert not threads[0].is_alive()
+        errors.assert_not_called()
+        for fd in pipe:
+            assert sum(call.args == (fd,) for call in close.call_args_list) == 1
+            with pytest.raises(OSError) as exc:
+                os.fstat(fd)
+            assert exc.value.errno == errno.EBADF
+    assert all(signal.getsignal(sig) == handler for sig, handler in previous.items())
+
+
 def test_main_dispatches_signals_off_thread() -> None:
     previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
     calls: list[tuple[str, bool, threading.Thread]] = []
