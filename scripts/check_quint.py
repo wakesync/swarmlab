@@ -16,7 +16,24 @@ RLVR = "rlvr_session_lifecycle"
 TICKET = "jobticket_lifecycle"
 SAMPLES = 2000
 STEPS = 40
+THIN = "dm_thin_storage"
 FIXED = {
+    THIN: (
+        (
+            "inv_single_guest_binding",
+            "inv_never_delete_mounted_or_referenced",
+            "inv_watermark_fail_closed",
+            "inv_no_live_id_recycle",
+            "inv_refcount_consistent",
+        ),
+        (
+            "snapshotActive",
+            "teardownQuarantined",
+            "quarantineCleared",
+            "watermarkRejected",
+            "restartReconciled",
+        ),
+    ),
     RLVR: (
         (
             "inv_no_slot_deadlock",
@@ -54,6 +71,12 @@ FIXED = {
 # Quint names violations only for multiple checks. Pair RLVR targets with
 # capacity; ticket controls check every fixed invariant. Require exactly one failure.
 CONTROLS = (
+    (THIN, "buggyBindStep", 35, "inv_single_guest_binding"),
+    (THIN, "buggyChildDeleteStep", 35, "inv_never_delete_mounted_or_referenced"),
+    (THIN, "buggyDeleteStep", 35, "inv_never_delete_mounted_or_referenced"),
+    (THIN, "buggyWaterStep", 35, "inv_watermark_fail_closed"),
+    (THIN, "buggyReuseStep", 35, "inv_no_live_id_recycle"),
+    (THIN, "buggyRefsStep", 35, "inv_refcount_consistent"),
     (RLVR, "buggyStep", 8, "inv_no_slot_deadlock"),
     (RLVR, "buggyStep", 1043, "inv_no_stranded_session_on_shutdown"),
     (RLVR, "buggyStep", 555, "inv_no_lock_order_inversion"),
@@ -130,7 +153,7 @@ def check(quint: str) -> int:
         print("  coverage", *(f"{name}={count}" for name, count in counts))
 
     for model, step, seed, target in CONTROLS:
-        checks = FIXED[model][0] if model == TICKET else (target, "inv_capacity_bounds")
+        checks = FIXED[model][0] if model != RLVR else (target, "inv_capacity_bounds")
         proc = invoke(quint, *simulation(model, seed), f"--step={step}", "--invariants", *checks)
         violations = re.findall(r"^\s*\N{CROSS MARK} (\w+)$", proc.stdout, re.MULTILINE)
         if (

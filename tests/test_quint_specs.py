@@ -56,6 +56,12 @@ def test_lifecycle_simulations() -> None:
         invariants = set(re.findall(r"\bval (inv_\w+)\s*=", source))
         assert invariants and set(receipt.removeprefix(prefix).split()) == invariants
     assert {line for line in lines if line.startswith("PASS counterexample")} == {
+        "PASS counterexample dm_thin_storage inv_single_guest_binding step=buggyBindStep seed=35 exit=1",
+        "PASS counterexample dm_thin_storage inv_never_delete_mounted_or_referenced step=buggyChildDeleteStep seed=35 exit=1",
+        "PASS counterexample dm_thin_storage inv_never_delete_mounted_or_referenced step=buggyDeleteStep seed=35 exit=1",
+        "PASS counterexample dm_thin_storage inv_watermark_fail_closed step=buggyWaterStep seed=35 exit=1",
+        "PASS counterexample dm_thin_storage inv_no_live_id_recycle step=buggyReuseStep seed=35 exit=1",
+        "PASS counterexample dm_thin_storage inv_refcount_consistent step=buggyRefsStep seed=35 exit=1",
         f"PASS counterexample {RLVR} inv_no_slot_deadlock step=buggyStep seed=8 exit=1",
         f"PASS counterexample {RLVR} inv_no_stranded_session_on_shutdown step=buggyStep seed=1043 exit=1",
         f"PASS counterexample {RLVR} inv_no_lock_order_inversion step=buggyStep seed=555 exit=1",

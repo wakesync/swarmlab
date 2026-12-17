@@ -36,6 +36,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from swarmlab.contracts.models import SandboxKind
 from swarmlab.sandbox.openswarm import scrub_credentials
 from swarmlab.sandbox.protocol import ExecutionOutput, ExecutionRequest
+from swarmlab.sandbox.thin_storage import DmThinPool
 
 # Fixed /work size in the legacy one-shot runner without --work-mib.
 LEGACY_RUNNER_WORK_MIB = 512
@@ -1238,6 +1239,7 @@ class FirecrackerInteractiveSession:
         if not _CGROUP_NAME_RE.fullmatch(parent_cgroup):
             raise ValueError("invalid parent cgroup name")
         self.vm_id = vm_id
+        self._thin_disk: tuple[DmThinPool, int] | None = None
         self.chroot_base = chroot_base.resolve()
         self.firecracker = firecracker.resolve(strict=True)
         self.kernel = kernel.resolve(strict=True)
@@ -1486,6 +1488,31 @@ class FirecrackerInteractiveSession:
             os.chown(disk, self.jailer_uid, self.jailer_gid)
             os.chmod(disk, 0o600)
         return disk
+
+    def stage_work_disk_thin(self, pool: DmThinPool, base: int) -> Path:
+        """Opt in after jail creation, instead of copy staging, before boot."""
+        if not self.jailed or self._closed or self._thin_disk is not None:
+            raise RuntimeError("thin disk requires a fresh jail")
+        target = self.run_dir / "work.ext4"
+        self._thin_disk = (
+            pool,
+            pool.snapshot(base, self.vm_id, target, self.jailer_uid, self.jailer_gid),
+        )
+        return target
+
+    def retire_work_disk_thin(self) -> None:
+        if self._thin_disk is not None:
+            pool, i = self._thin_disk
+            pool.retire(i)
+            self._thin_disk = None
+
+    def release_work_disk_thin(self) -> bool:
+        if self._thin_disk is None:
+            return True
+        pool, i = self._thin_disk
+        released = pool.release(i)
+        self._thin_disk = None
+        return released
 
     def prepare_work_disk(self, snapshot_disk: Path | None, workspace: Path | None) -> Path:
         if snapshot_disk is not None:
@@ -1779,9 +1806,23 @@ class FirecrackerInteractiveSession:
                     elif self._proc is not None:
                         with contextlib.suppress(OSError, subprocess.SubprocessError):
                             self._proc.wait(timeout=0.2)
+            except BaseException:
+                clean = False
+                raise
             finally:
-                if self.cgroup_dir is not None and not _remove_empty_cgroup(self.cgroup_dir):
+                try:
+                    if self.cgroup_dir is not None and not _remove_empty_cgroup(self.cgroup_dir):
+                        clean = False
+                except OSError:
                     clean = False
+                if self._thin_disk is not None:
+                    try:
+                        if clean:
+                            clean = self.release_work_disk_thin()
+                        else:
+                            self.retire_work_disk_thin()
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                        clean = False
                 self.teardown_clean = clean
                 if clean:
                     with contextlib.suppress(OSError):
@@ -2418,6 +2459,8 @@ class FirecrackerSnapshotPool:
 
     def _snapshot(self, vm: FirecrackerInteractiveSession, key: str, artifact_digest: str) -> str:
         """Stage snapshot bytes outside self.lock, acquiring self.lock only for atomic publish."""
+        if stat.S_ISBLK((vm.run_dir / "work.ext4").stat().st_mode):
+            raise ValueError("VM snapshot capture does not support thin block devices")
         gen_id = f"gen-{uuid.uuid4().hex[:16]}"
         key_dir = self.snapshots / key
         key_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
