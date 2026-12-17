@@ -63,12 +63,15 @@ pools or verify the contents of a previously imported template.
 Interactive sessions boot cold with `stage_work_disk_thin(pool, base)`; they bypass
 VM snapshot capture/restore even when requested. Repo checkouts stream as a gzip
 tar over guest RPC and unpack as the guest user (requires tar, gzip, base64 and
-room for both archive and checkout). Verification is unchanged. The operator must provide a private daemon-controlled jail
-path with block-device access, a unique unprivileged UID and an appropriate device
+room for both archive and checkout). Verification is unchanged. The operator must
+provide a private daemon-controlled jail path with block-device access,
+a unique unprivileged UID and an appropriate device
 policy. VM close queues retirement in memory without taking the pool lock.
 The dedicated `thin-maintenance` thread sweeps queued and retired devices.
-Shutdown tears down sessions independently before a bounded storage drain;
-the exclusive journal guard stays held while storage operations are active.
+Shutdown starts idle teardown before waiting for HTTP or reaper joins. Busy
+sessions close as handlers release them or during the final drain. One deadline
+bounds the caller's wait; the finisher continues afterward. In-flight work keeps
+its namespace, pins, ticket enforcer and journal guard until it returns.
 Default copy stays on.
 No automatic worker selection or snapshot manifest substitution.
 

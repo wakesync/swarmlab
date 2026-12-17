@@ -32,6 +32,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Generator
+from concurrent.futures import Future, wait
 from dataclasses import dataclass, field, replace
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -596,6 +597,7 @@ class ClusterWorkerDaemon:
         self._reserved_mem_mib = 0
         self._reserved_ramdisk_mib = 0
         self.stop_event = threading.Event()
+        self._close_started = threading.Lock()
         self.handshakes: set[ssl.SSLSocket] = set()
         self.ticket_enforcer = ticket_enforcer
         self.server = _Server(
@@ -608,6 +610,7 @@ class ClusterWorkerDaemon:
         self.thread = threading.Thread(
             target=self.server.serve_forever, kwargs={"poll_interval": 0.1}
         )
+        self._ticket_poll: Future[None] | None = None
         self.reaper = threading.Thread(target=self._reap)
         self.thin_interval = 5.0
         self.thin_shutdown_s = 2.0
@@ -671,47 +674,44 @@ class ClusterWorkerDaemon:
             raise
 
     def close(self) -> None:
-        self.stop_event.set()
-        with self.lock:
-            for sock in self.handshakes:
-                with contextlib.suppress(OSError):
-                    sock.shutdown(socket.SHUT_RDWR)
-        if self.thread.is_alive():
-            self.server.shutdown()
-            self.thread.join()
-        if self.reaper.is_alive():
-            self.reaper.join()
-        if self.thin is None:
-            self._finish_close()
-            return
-        # ThreadingHTTPServer.server_close joins handlers, including admissions
-        # waiting on storage. Close idle guests first, then leave busy guests
-        # and namespace ownership with the drain until handlers have exited.
-        with contextlib.ExitStack() as cleanup:
-            cleanup.callback(self._bounded_close)
-            with self.lock:
-                for sid in reversed(self.sessions):
-                    cleanup.callback(self._delete, sid, idle_only=True)
-
-    def _bounded_close(self) -> None:
         deadline = time.monotonic() + self.thin_shutdown_s
+        if not self._close_started.acquire(blocking=False):
+            return
+        self.stop_event.set()
+        # Even HTTP shutdown and VM close can block. Transfer ownership to one
+        # finisher and bound only the caller's wait, never the owners' lifetime.
         errors: list[Exception] = []
 
         def finish() -> None:
             try:
-                self._finish_close(deadline)
+                with contextlib.ExitStack() as cleanup:
+                    cleanup.callback(self._finish_close, deadline)
+                    with self.lock:
+                        for sock in self.handshakes:
+                            with contextlib.suppress(OSError):
+                                sock.shutdown(socket.SHUT_RDWR)
+                        for sid in reversed(self.sessions):
+                            cleanup.callback(self._delete, sid, idle_only=True)
             except Exception as exc:
-                logging.getLogger(__name__).exception("thin shutdown failed")
+                logging.getLogger(__name__).exception("worker shutdown failed")
                 errors.append(exc)
 
-        drain = threading.Thread(target=finish, name="thin-drain", daemon=True)
+        drain = threading.Thread(target=finish, name="worker-drain", daemon=True)
         drain.start()
         drain.join(timeout=max(0, deadline - time.monotonic()))
         if not drain.is_alive() and errors:
             raise errors[0]
 
-    def _finish_close(self, deadline: float = 0) -> None:
+    def _finish_close(self, deadline: float) -> None:
+        if self.thread.is_alive():
+            self.server.shutdown()
+            self.thread.join()
         self.server.server_close()
+        if self.reaper.is_alive():
+            self.reaper.join()
+        if self._ticket_poll is not None and not self._ticket_poll.done():
+            wait([self._ticket_poll])
+        # LIFO: close remaining sessions first, drain thin storage last.
         with contextlib.ExitStack() as cleanup:
             if self.thin is not None:
                 pool, _ = self.thin
@@ -1262,15 +1262,15 @@ class ClusterWorkerDaemon:
                 raise _HTTPError(503, "thin pool offline")
             if self.thin is not None:
                 pool, base = self.thin
-                with pool.lock:
-                    if pool.sizes[base] != req.work_mib * 2048:
-                        raise _HTTPError(400, "work_mib must match thin base")
-                    try:
+                try:
+                    with maintenance_budget(0.5), pool.maintenance_lock():
+                        if pool.sizes[base] != req.work_mib * 2048:
+                            raise _HTTPError(400, "work_mib must match thin base")
                         high = pool.high()
-                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-                        raise _HTTPError(503, "thin pool unavailable") from exc
-                    if high:
-                        raise _HTTPError(429, "thin pool high watermark")
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                    raise ThinUnavailable("thin pool unavailable") from exc
+                if high:
+                    raise _HTTPError(429, "thin pool high watermark")
             hit = self._restore_source(req) if self.thin is None else None
             if hit is not None:
                 req_mem, req_disk = self._reserve_resources(
@@ -1670,8 +1670,15 @@ class ClusterWorkerDaemon:
         if self.ticket_enforcer:
             enforcer = self.ticket_enforcer
             try:
-                enforcer.pool.submit(enforcer.poll).result()
+                poll = enforcer.pool.submit(enforcer.poll)
+                self._ticket_poll = poll
+                while not poll.done():
+                    if self.stop_event.wait(0.025):
+                        poll.cancel()
+                        return
+                poll.result()
             except Exception:
+                # Ticket failures must not back off unrelated VM reclamation.
                 logging.getLogger(__name__).exception("ticket poll failed")
 
     def _drain_thin(self, pool: DmThinPool, deadline: float) -> None:
@@ -1817,6 +1824,8 @@ class ClusterWorkerDaemon:
                 slot.lock.release()
             if evicted_on_timeout:
                 self._release_session()
+            elif self.stop_event.is_set():
+                self._delete(sid, idle_only=True)
 
     def _handler(self) -> type[BaseHTTPRequestHandler]:
         owner = self

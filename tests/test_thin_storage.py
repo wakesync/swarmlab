@@ -5,6 +5,7 @@ import io
 import json
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import tarfile
@@ -442,6 +443,8 @@ def test_worker_thin_cli_requires_complete_flags(args: list[str]) -> None:
         "nodev",
         "unpack",
         "shutdown",
+        "reaper_shutdown",
+        "http_shutdown",
         "final_error",
         "stall",
         "blocked",
@@ -494,7 +497,45 @@ def test_worker_thin_lifecycle(env: Env, monkeypatch: pytest.MonkeyPatch, mode: 
             return
         if mode in ("blocked", "stall"):
             daemon.thin_interval = 0.025
+        if mode == "reaper_shutdown":
+            daemon.idle_seconds = 0.2
         daemon.start()
+        if mode in ("reaper_shutdown", "http_shutdown"):
+            assert daemon.thin
+            guard = daemon.thin[0].guard
+            daemon.thin_shutdown_s = 0.2
+            entered, resume = threading.Event(), threading.Event()
+
+            def hold(*args: object) -> None:
+                entered.set()
+                assert resume.wait(4)
+
+            enforcer = Mock()
+            with ThreadPoolExecutor(1) as tickets, ThreadPoolExecutor(1) as closer:
+                enforcer.pool = tickets
+                enforcer.poll.side_effect = hold
+                monkeypatch.setattr(daemon, "ticket_enforcer", enforcer)
+                if mode == "http_shutdown":
+                    monkeypatch.setattr(daemon.server, "finish_request", hold)
+                    socket.create_connection(("127.0.0.1", daemon.port), timeout=1).close()
+                try:
+                    assert entered.wait(1)
+                    idle = Mock()
+                    daemon._acquire(verify=False)
+                    daemon.sessions["idle"] = worker._Slot(idle, 1, 0)
+                    closer.submit(daemon.close).result(timeout=1.5)
+                    idle.close.assert_called_once()
+                    assert not daemon.sessions and not daemon.reaper.is_alive()
+                    assert not guard.closed and pool._namespace_lock_fd is not None
+                    enforcer.close.assert_not_called()
+                finally:
+                    resume.set()
+                until = time.monotonic() + 1
+                while not guard.closed and time.monotonic() < until:
+                    time.sleep(0.01)
+                assert guard.closed and pool._namespace_lock_fd is None
+                enforcer.close.assert_called_once()
+            return
         if mode == "copy":
             assert "thin_pool_enabled" not in daemon._health()
             return
@@ -618,6 +659,12 @@ def test_worker_thin_lifecycle(env: Env, monkeypatch: pytest.MonkeyPatch, mode: 
             monkeypatch.setattr(storage, "sweep", calls)
             assert entered.wait(1)
             if mode == "stall":
+                with ThreadPoolExecutor(1) as admissions:
+                    with pytest.raises(worker._HTTPError) as unavailable:
+                        admissions.submit(daemon._create, worker._Create()).result(timeout=1)
+                    assert unavailable.value.code == 503
+                    assert isinstance(unavailable.value.__cause__, worker.ThinUnavailable)
+                    assert daemon._admitted_sessions == 1
                 daemon.thin_shutdown_s = 0.15
                 enforcer = Mock()
                 monkeypatch.setattr(daemon, "ticket_enforcer", enforcer)
