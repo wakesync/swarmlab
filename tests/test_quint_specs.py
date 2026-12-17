@@ -12,9 +12,10 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SPECS = ROOT / "specs/quint"
+FLEET = "fleet_runner_lifecycle"
 RLVR = "rlvr_session_lifecycle"
 TICKET = "jobticket_lifecycle"
-LIFECYCLES = (RLVR, TICKET, "dm_thin_storage", "v2_network_grants")
+LIFECYCLES = (RLVR, TICKET, "dm_thin_storage", "v2_network_grants", FLEET)
 
 
 def run_check(env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -68,6 +69,11 @@ def test_lifecycle_simulations() -> None:
         "PASS counterexample v2_network_grants inv_unique_grant_binding step=buggyBindStep seed=35 exit=1",
         "PASS counterexample v2_network_grants inv_no_egress_without_live_grant step=buggyAllowStep seed=35 exit=1",
         "PASS counterexample v2_network_grants inv_generation_monotonic step=buggyReuseStep seed=35 exit=1",
+        f"PASS counterexample {FLEET} inv_at_most_once_publish step=buggyPublishStep seed=35 exit=1",
+        f"PASS counterexample {FLEET} inv_no_publish_after_cancel step=buggyLateStep seed=35 exit=1",
+        f"PASS counterexample {FLEET} inv_strict_jail_precedence step=buggyMaskStep seed=35 exit=1",
+        f"PASS counterexample {FLEET} inv_no_double_reader_close step=buggyCloseStep seed=35 exit=1",
+        f"PASS counterexample {FLEET} inv_stopped_clean step=buggyLeakStep seed=35 exit=1",
         f"PASS counterexample {RLVR} inv_no_slot_deadlock step=buggyStep seed=8 exit=1",
         f"PASS counterexample {RLVR} inv_no_stranded_session_on_shutdown step=buggyStep seed=1043 exit=1",
         f"PASS counterexample {RLVR} inv_no_lock_order_inversion step=buggyStep seed=555 exit=1",

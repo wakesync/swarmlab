@@ -1,5 +1,6 @@
 """Fail-closed allowed-dependency matrix in scripts/arch_lint.py (audit E-03)."""
 
+import ast
 from collections.abc import Callable
 from pathlib import Path
 from runpy import run_path
@@ -353,3 +354,23 @@ class C:
 """,
     )
     assert not check_layer_imports(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "binding",
+    [
+        "reader = -1",
+        "del reader",
+        "reader += 1",
+        "(reader := -1)",
+        "for reader in []: pass",
+        "with lock as reader: pass",
+    ],
+)
+def test_dispatch_reader_rebinding(binding: str) -> None:
+    path = Path("src/swarmlab/cluster/fleet_runner.py")
+    source = (ROOT / path).read_text()
+    mutant = source.replace("os.close(reader)", f"{binding}\n            os.close(reader)")
+    checks = _LINT["_runtime_checks"]
+    assert not list(checks(ast.parse(source), path))
+    assert any("os.pipe requires" in error for error in checks(ast.parse(mutant), path))

@@ -20,6 +20,7 @@ import signal
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -48,6 +49,7 @@ from swarmlab.adapters.real_corpora import (
 )
 from swarmlab.cli import main as cli_main
 from swarmlab.cluster.fleet_runner import (
+    _JAIL_ERROR,
     FleetConfig,
     FleetRunner,
     FleetTask,
@@ -3529,12 +3531,15 @@ def test_sync_stop_during_verify(
         worker_token=WORKER_TOKEN,
         witness_host=workers[1].node,
         async_witness=False,
+        witness_drain_s=0.05,
     )
     runner = FleetRunner(config)
     release, timed_out = threading.Event(), threading.Event()
 
     def stop(body: dict[str, Any], envelope: dict[str, Any]) -> None:
-        runner.stop("signal 2")
+        runner.stop("cluster budget exhausted")
+        if not escalate:
+            time.sleep(0.35)
         if escalate:
             runner.stop("signal 2", cancel_replays=True)
             if not release.wait(5):
@@ -3551,7 +3556,7 @@ def test_sync_stop_during_verify(
         finally:
             release.set()
     assert not timed_out.is_set()
-    assert runner.summary.stop_reason == "signal 2"
+    assert runner.summary.stop_reason == "cluster budget exhausted"
     assert runner.summary.verdicts == {"worker_error" if escalate else "pass": 1}
     assert len(LedgerStore(config.ledger_root).list_receipts()) == (0 if escalate else 1)
     outcome = finish.call_args.args[2]
@@ -3654,3 +3659,248 @@ def test_main_dispatches_signals_off_thread() -> None:
         thread is not threading.main_thread() and not thread.is_alive() for _, _, thread in calls
     )
     assert all(signal.getsignal(sig) == handler for sig, handler in previous.items())
+
+
+def test_replay_barrier_failure(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    config = FleetConfig(
+        tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+        worker_urls=tuple(w.url for w in workers),
+        llm_factory=lambda i: ScriptedChat(i + 3),
+        ledger_root=tmp_path / "ledger",
+        concurrency=1,
+        episodes=1,
+        worker_token=WORKER_TOKEN,
+        witness_host=workers[1].node,
+        async_witness=True,
+    )
+    runner = FleetRunner(config)
+    event = threading.Event
+    failure = MemoryError("replay barrier")
+
+    def make_event() -> threading.Event:
+        if sys._getframe(1).f_code is FleetRunner.run_episode.__code__ and runner._pending:
+            raise failure
+        return event()
+
+    with patch.object(threading, "Event", make_event), pytest.raises(MemoryError) as caught:
+        runner.run()
+    assert caught.value is failure
+    assert runner._phase == "stopped"
+    assert runner._pending == 0
+    assert not runner._active_replays
+    assert runner._capacity._value == config.witness_queue_max
+    summary = runner._summary
+    assert summary.episodes_finished == summary.episodes_started == summary.errors == 1
+    assert summary.verdicts == {"worker_error": 1}
+    assert summary.submitted == 0
+    assert not LedgerStore(config.ledger_root).list_receipts()
+
+
+@pytest.mark.parametrize(
+    "race", ["callback_first", "inline_first", "cancel_at_ledger", "sync_cancel"]
+)
+def test_fleet_publication_races(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], race: str
+) -> None:
+    config = FleetConfig(
+        tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+        worker_urls=tuple(w.url for w in workers),
+        llm_factory=lambda i: ScriptedChat(i + 3),
+        ledger_root=tmp_path / "ledger",
+        concurrency=1,
+        episodes=1,
+        worker_token=WORKER_TOKEN,
+        witness_host=workers[1].node,
+        async_witness=race != "sync_cancel",
+    )
+    runner = FleetRunner(config)
+    if race.endswith("first"):
+        delayed: list[Callable[[], None]] = []
+        submit = ThreadPoolExecutor.submit
+
+        def fail_start(pool: ThreadPoolExecutor, job: Callable[..., Any], *args: Any) -> Any:
+            if race == "inline_first" and threading.current_thread().name.startswith("fleet-agent"):
+                delayed.append(lambda: job(*args))
+                raise MemoryError("thread start failed")
+            future = submit(pool, job, *args)
+            if threading.current_thread().name.startswith("fleet-agent"):
+                future.result(timeout=5)
+                raise OSError("worker start failed after enqueue")
+            return future
+
+        with patch.object(ThreadPoolExecutor, "submit", fail_start):
+            summary = runner.run()
+        if race == "inline_first":
+            assert len(delayed) == 1
+            delayed[0]()
+        assert summary.passed == 1
+        assert len(LedgerStore(config.ledger_root).list_receipts()) == 1
+    else:
+
+        class CancelOnEntry:
+            def __enter__(self) -> None:
+                if workers[1].verifies:
+                    runner.stop("signal 2", cancel_replays=True)
+
+            def __exit__(self, *args: object) -> None:
+                pass
+
+        with patch.object(runner, "_ledger_lock", CancelOnEntry()):
+            summary = runner.run()
+        assert summary.cost_usd > 0
+        assert summary.verdicts == {"worker_error": 1}
+        assert not LedgerStore(config.ledger_root).list_receipts()
+    assert summary.episodes_finished == 1
+    assert runner._pending == 0
+
+
+def test_fatal_then_signal(tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]) -> None:
+    config = FleetConfig(
+        tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+        worker_urls=tuple(w.url for w in workers),
+        llm_factory=lambda i: ScriptedChat(i + 3),
+        ledger_root=tmp_path / "ledger",
+        concurrency=1,
+        episodes=1,
+        worker_token=WORKER_TOKEN,
+    )
+    runner = FleetRunner(config)
+    runner.stop(_JAIL_ERROR)
+    runner.stop("signal 2", cancel_replays=True)
+    with (
+        patch("swarmlab.cluster.fleet_runner.config_from_args", return_value=config),
+        patch("swarmlab.cluster.fleet_runner.FleetRunner", return_value=runner),
+    ):
+        assert fleet_main(_signal_cli()) == 2
+    assert runner.summary.stop_reason == _JAIL_ERROR
+
+
+@pytest.mark.parametrize("interrupt", [True, False])
+def test_signal_context_projection(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], interrupt: bool
+) -> None:
+    from swarmlab.core import fleet_runner as model
+
+    config = FleetConfig(
+        tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+        worker_urls=tuple(w.url for w in workers),
+        llm_factory=lambda i: ScriptedChat(i + 3),
+        ledger_root=tmp_path / "ledger",
+        concurrency=1,
+        episodes=1,
+        worker_token=WORKER_TOKEN,
+    )
+    runner = FleetRunner(config)
+    machine = model.Lifecycle()
+    state = machine.initial()
+    pipe = os.pipe()
+    claimed = threading.Event()
+    claim = model.claim_reader
+    owners: list[str] = []
+
+    def observe(owner: str, claimant: str) -> str:
+        result = claim(owner, claimant)
+        owners.append(result)
+        claimed.set()
+        return result
+
+    with (
+        patch("os.pipe", return_value=pipe),
+        patch.object(model, "claim_reader", observe),
+        patch("os.close", wraps=os.close) as close,
+    ):
+        if interrupt:
+            with (
+                patch.object(threading.Thread, "start", side_effect=KeyboardInterrupt),
+                pytest.raises(KeyboardInterrupt),
+                _dispatch_signals(runner),
+            ):
+                pytest.fail("startup should abort")
+            state = machine.step(state, "cleanup")
+        else:
+            with _dispatch_signals(runner), patch.object(runner, "_worker_loop"):
+                assert claimed.wait(5)
+                state = machine.step(state, "dispatcher")
+                runner.run()
+                state = machine.step(machine.step(state, "normal"), "finish")
+                assert runner._phase == state.phase == "stopped"
+                assert not runner._pending and state.pipe_open
+                os.fstat(pipe[0])
+        state = machine.step(state, "close")
+        assert runner._phase == state.phase
+        assert set(owners) == {state.reader_owner}
+        assert sum(c.args == (pipe[0],) for c in close.call_args_list) == state.reader_closed == 1
+        with pytest.raises(OSError):
+            os.fstat(pipe[0])
+
+
+@pytest.mark.parametrize("pool_name", ["fleet-agent", "fleet-witness"])
+def test_fleet_unregistered_worker(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], pool_name: str
+) -> None:
+    config = FleetConfig(
+        tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+        worker_urls=tuple(w.url for w in workers),
+        llm_factory=lambda i: ScriptedChat(i + 3),
+        ledger_root=tmp_path / "ledger",
+        concurrency=1,
+        episodes=1,
+        worker_token=WORKER_TOKEN,
+        witness_host=workers[1].node,
+        async_witness=True,
+    )
+    runner = FleetRunner(config)
+    agent = pool_name == "fleet-agent"
+    entered, release, failed, shutdown = (threading.Event() for _ in range(4))
+    adjust = ThreadPoolExecutor._adjust_thread_count
+    close = ThreadPoolExecutor.shutdown
+    method = "_worker_loop" if agent else "_finish"
+    original = getattr(runner, method)
+
+    def blocked(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        assert release.wait(10)
+        return original(*args, **kwargs)
+
+    class RegistrationFailure(set[threading.Thread]):
+        def add(self, thread: threading.Thread) -> None:
+            assert entered.wait(5)
+            failed.set()
+            raise MemoryError("registration failed")
+
+    def inject(pool: Any) -> None:
+        if pool._thread_name_prefix == pool_name:
+            pool._threads = RegistrationFailure()
+        adjust(pool)
+
+    def observe(pool: Any, *args: Any, **kwargs: Any) -> None:
+        if pool._thread_name_prefix == "fleet-witness":
+            shutdown.set()
+        close(pool, *args, **kwargs)
+
+    with (
+        ThreadPoolExecutor(max_workers=1) as driver,
+        patch.object(runner, method, blocked),
+        patch.object(ThreadPoolExecutor, "_adjust_thread_count", inject),
+        patch.object(ThreadPoolExecutor, "shutdown", observe),
+    ):
+        future = driver.submit(runner.run)
+        try:
+            assert failed.wait(6)
+            if agent:
+                assert runner._stop.wait(2)
+            assert not shutdown.wait(0.2)
+            assert not future.done() and runner._phase != "stopped"
+        finally:
+            release.set()
+        if agent:
+            with pytest.raises(MemoryError, match="registration failed"):
+                future.result(timeout=5)
+        else:
+            assert future.result(timeout=5).passed == 1
+    assert shutdown.is_set() and runner._phase == "stopped"
+    assert runner._pending == 0
+    assert runner._summary.episodes_finished == (0 if agent else 1)
+    assert len(LedgerStore(config.ledger_root).list_receipts()) == (0 if agent else 1)
