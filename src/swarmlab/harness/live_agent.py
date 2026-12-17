@@ -2864,7 +2864,10 @@ class LiveMicroVMAgent:
         if self.defer_submission:
             self.pending_submission = submit
         else:
-            submit()
+            try:
+                submit()
+            except ReplayDeferred:
+                outcome.status, outcome.error = "worker_error", "witness replay cancelled"
         return outcome
 
     def _handle_completion(

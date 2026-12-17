@@ -16,6 +16,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -3431,3 +3432,121 @@ def test_jail_failure_overrides_earlier_stop(
         )
         lane.assert_called_once()
     assert not workers[1].verifies
+
+
+def _signal_cli() -> list[str]:
+    return [
+        "--worker",
+        "http://localhost",
+        "--problem",
+        "p",
+        "--ledger",
+        "ledger",
+        "--model",
+        "m",
+        "--episodes",
+        "1",
+        "--max-budget-usd",
+        "1",
+    ]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("phase", ["reserved", "retry", "rpc"])
+def test_strict_health_cancel(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    asynchronous: bool,
+    phase: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workers[1].jailed_verify = True
+    config = FleetConfig(
+        tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+        worker_urls=tuple(w.url for w in workers),
+        llm_factory=lambda i: ScriptedChat(i + 3),
+        ledger_root=tmp_path / "ledger",
+        concurrency=1,
+        episodes=1,
+        worker_token=WORKER_TOKEN,
+        witness_host=workers[1].node,
+        async_witness=asynchronous,
+        evidence_floor=EvidenceLevel.VERIFIED_ORACLE,
+    )
+    runner = FleetRunner(config)
+    acquire = runner.pool.wait_for_lane
+
+    def cancel(*args: Any) -> bool:
+        runner.stop("signal 15", cancel_replays=asynchronous)
+        return True
+
+    def reserve(*args: Any, **kwargs: Any) -> Any:
+        lane = acquire(*args, **kwargs)
+        if phase == "reserved":
+            cancel()
+        elif phase == "retry":
+            event = runner._cancel_replay if asynchronous else runner._stop
+            monkeypatch.setattr(event, "wait", cancel)
+            monkeypatch.setattr(lane.client, "health", Mock(side_effect=WorkerError("busy")))
+        else:
+            monkeypatch.setattr(lane.client, "health", cancel)
+        return lane
+
+    with (
+        patch.object(runner.pool, "wait_for_lane", side_effect=reserve),
+        patch.object(runner, "_finish", wraps=runner._finish) as finish,
+        patch("swarmlab.cluster.fleet_runner.config_from_args", return_value=config),
+        patch("swarmlab.cluster.fleet_runner.FleetRunner", return_value=runner),
+    ):
+        assert fleet_main(_signal_cli()) == 0
+    assert runner.summary.stop_reason == "signal 15"
+    assert not LedgerStore(config.ledger_root).list_receipts()
+    outcome = finish.call_args.args[2]
+    assert outcome.status == "worker_error"
+    assert (outcome.turns, outcome.prompt_tokens, outcome.completion_tokens, outcome.cost_usd) == (
+        2,
+        200,
+        20,
+        0.02,
+    )
+    if not asynchronous:
+        assert outcome.error == "witness replay cancelled"
+
+
+def test_main_dispatches_signals_off_thread() -> None:
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    calls: list[tuple[str, bool, threading.Thread]] = []
+    done = threading.Event()
+    runner = Mock()
+
+    def stop(reason: str, *, cancel_replays: bool) -> None:
+        calls.append((reason, cancel_replays, threading.current_thread()))
+        if cancel_replays:
+            done.set()
+
+    def run() -> Mock:
+        for sig in previous:
+            handler = signal.getsignal(sig)
+            assert callable(handler)
+            handler(sig, None)
+        assert done.wait(2)
+        summary = Mock(stop_reason="signal 2")
+        summary.to_dict.return_value = {}
+        return summary
+
+    runner.stop.side_effect = stop
+    runner.run.side_effect = run
+    with (
+        patch("swarmlab.cluster.fleet_runner.config_from_args"),
+        patch("swarmlab.cluster.fleet_runner.FleetRunner", return_value=runner),
+    ):
+        assert fleet_main(_signal_cli()) == 0
+    assert [(reason, cancel) for reason, cancel, _ in calls] == [
+        ("signal 2", False),
+        ("signal 15", True),
+    ]
+    assert all(
+        thread is not threading.main_thread() and not thread.is_alive() for _, _, thread in calls
+    )
+    assert all(signal.getsignal(sig) == handler for sig, handler in previous.items())

@@ -28,6 +28,7 @@ Run bounded with ``--episodes N`` or continuously with ``--daemon``.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import itertools
 import json
 import math
@@ -40,7 +41,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -1229,7 +1230,7 @@ class FleetRunner:
             # A stop prevents new episodes, not already accepted replays.
             replay_stop = self._cancel_replay if self._replays else self._stop
 
-            cancelled = replay_stop.is_set if self._replays else None
+            cancelled = replay_stop.is_set
 
             def witness_client() -> RemoteWorkerClient:
                 nonlocal witness
@@ -1243,11 +1244,11 @@ class FleetRunner:
                             require_jailed=strict,
                         )
                     except WorkerError as exc:
-                        if self._replays and (
-                            replay_stop.is_set() or isinstance(exc, _LaneDeadline)
+                        if cancelled() or (
+                            self._replays is not None and isinstance(exc, _LaneDeadline)
                         ):
                             raise ReplayDeferred from exc
-                        if not strict or replay_stop.is_set():
+                        if not strict:
                             raise
                         self.stop(_JAIL_ERROR)
                         raise WorkerError(_JAIL_ERROR) from exc
@@ -1265,6 +1266,8 @@ class FleetRunner:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0 or replay_stop.wait(min(0.5, remaining)):
                             break
+                    if cancelled():
+                        raise ReplayDeferred
                     if (
                         not health
                         or not health.ok
@@ -2239,6 +2242,51 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
     )
 
 
+@contextlib.contextmanager
+def _dispatch_signals(runner: FleetRunner) -> Generator[None]:
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    # A handler can interrupt stop() itself while it holds a non-reentrant lock.
+    reader, writer = os.pipe()
+    os.set_blocking(writer, False)
+
+    def handle_signal(signum: int, frame: Any) -> None:
+        try:  # noqa: SIM105 - keep the signal handler free of context managers
+            os.write(writer, bytes([signum & 0xFF]))
+        except OSError:
+            pass
+
+    def dispatch() -> None:
+        try:
+            received_signal = False
+            while data := os.read(reader, 256):
+                for signum in data:
+                    if not signum:
+                        return
+                    runner.stop(f"signal {signum}", cancel_replays=received_signal)
+                    received_signal = True
+        finally:
+            os.close(reader)
+
+    dispatcher = threading.Thread(target=dispatch, daemon=True, name="fleet-signals")
+    dispatcher.start()
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        for sig in previous:
+            signal.signal(sig, handle_signal)
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        # Closing the writer also delivers EOF if the pipe was full.
+        with contextlib.suppress(OSError):
+            os.write(writer, b"\x00")
+        os.close(writer)
+        dispatcher.join(timeout=1)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(list(argv) if argv is not None else None)
     try:
@@ -2251,17 +2299,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stderr.write(f"error: {exc}\n")
         return 2
 
-    received_signal = False
-
-    def handle_signal(signum: int, frame: Any) -> None:
-        nonlocal received_signal
-        cancel = received_signal
-        received_signal = True
-        runner.stop(f"signal {signum}", cancel_replays=cancel)
-
-    if threading.current_thread() is threading.main_thread():
-        signal.signal(signal.SIGINT, handle_signal)
-        signal.signal(signal.SIGTERM, handle_signal)
     server = None
     if args.status_port is not None:
         status_token = os.environ.get(str(args.status_token_env)) or None
@@ -2277,7 +2314,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         sys.stderr.write(f"fleet status on http://{args.status_host}:{server.port}/api/state\n")
     try:
-        summary = runner.run()
+        with _dispatch_signals(runner):
+            summary = runner.run()
     finally:
         if server is not None:
             server.stop()
