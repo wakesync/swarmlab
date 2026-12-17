@@ -10,6 +10,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from check_spec_drift import verify
+
 ROOT = Path(__file__).resolve().parents[1]
 SPECS = Path("specs/quint")
 RLVR = "rlvr_session_lifecycle"
@@ -191,6 +193,7 @@ def check(quint: str) -> int:
         print("Expected Quint 0.33.1", file=sys.stderr)
         return failure(version)
     for path in sorted((ROOT / SPECS).glob("*.qnt")):
+        verify(ROOT, path)
         declared = set(re.findall(r"\bval\s+(inv_\w+)", path.read_text()))
         if path.stem not in FIXED or declared != set(FIXED[path.stem][0]):
             print(f"Invariant inventory mismatch: {path}: {sorted(declared)}", file=sys.stderr)
@@ -239,7 +242,7 @@ def main() -> int:
         return 127
     try:
         return check(quint)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         print(f"FAIL running Quint: {exc}", file=sys.stderr)
         return 1
 

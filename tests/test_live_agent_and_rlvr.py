@@ -2682,6 +2682,8 @@ def test_rlvr_delete_during_score_does_not_block_server(
             deleter.start()
             # The DELETE is now waiting for the env lock that the replay holds.
             assert contended.wait(30)
+            assert env.closing and env.reservation.state.phase == "scoring"
+            assert env.reservation.state.slots == (1, 1)
             threading.Thread(target=probe, daemon=True).start()
             # Under the old lock order this blocks until the replay finishes.
             assert probed.wait(30)
@@ -3046,12 +3048,16 @@ def test_rlvr_stop_during_score_releases_session_when_score_returns(
     scorer.start()
     try:
         assert in_verify.wait(30)
+        slot = server._envs[eid].reservation
+        assert slot.state.phase == "scoring"
         # stop() cannot take the busy env: it gives up on it and returns.
         server.stop()
+        assert slot.state.status == "stopping" and slot.state.closing
         assert eid in server._envs and sum(len(w.sessions) for w in workers) == 1
     finally:
         finish_verify.set()
         scorer.join(timeout=30)
+    assert server._server.state.status == "stopped" and not server._reservations
     # The in-flight score finishes its own cleanup once the server is stopping.
     assert scores and scores[0]["verdict"] == "pass"
     assert not server._envs and server.pending_envs == 0
@@ -4040,3 +4046,27 @@ def test_alias_discovery_sums_both_owners(workers: list[FakeWorker]) -> None:
     assert a.has_capacity()
     pool.release(a)
     assert a.daemon_inflight == b.daemon_inflight == 0
+
+
+def test_rlvr_stop_fences_created_handoff(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = _rlvr_server(tmp_path, problem, workers, PatchGuardGate())
+    build = server._build_env
+
+    def stop_before_publish(*args: Any) -> Any:
+        result = build(*args)
+        (slot,) = server._reservations
+        assert slot.state.phase == "created" and slot.state.slots == (1, 1)
+        server.stop()
+        assert slot.state.status == "stopping"
+        return result
+
+    monkeypatch.setattr(server, "_build_env", stop_before_publish)
+    server.start()
+    with pytest.raises(RLVREnvError) as error:
+        server.reset("toy")
+    assert error.value.status == 503 and server._server.state.status == "stopped"
+    assert not server._reservations and not server._envs
+    assert all(not w.sessions for w in workers)
+    assert all(not n.inflight for n in server._pool.nodes)

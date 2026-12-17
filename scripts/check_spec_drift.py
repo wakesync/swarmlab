@@ -18,6 +18,16 @@ def verify(root: Path, spec: Path) -> None:
         if not matches:
             raise ValueError(f"{spec}: unmatched {pattern}")
         covered.update(matches)
+    required: dict[str, set[str]] = {
+        "jobticket_lifecycle": {"src/swarmlab/core/jobticket.py", "tests/test_itf_jobticket.py"},
+        "rlvr_session_lifecycle": {
+            "src/swarmlab/core/rlvr_session.py",
+            "src/swarmlab/rlvr/env_server.py",
+        },
+    }
+    missing = required.get(spec.stem, set()) - covered
+    if missing:
+        raise ValueError(f"{spec}: missing drift inputs {sorted(missing)}")
     h = hashlib.sha256()
     for path in sorted(covered):
         h.update(path.encode() + b"\0" + (root / path).read_bytes() + b"\0")
