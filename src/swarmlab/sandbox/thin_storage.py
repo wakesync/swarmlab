@@ -9,6 +9,7 @@ them offline. Never reuse stale nodes, even if a minor number matches.
 
 import fcntl
 import json
+import logging
 import os
 import re
 import stat
@@ -19,7 +20,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from threading import RLock
+from threading import RLock, Thread
 from typing import Any
 
 from swarmlab.core.thin_storage import RETIRING, Device, State, ThinUnavailable, advance
@@ -135,6 +136,7 @@ class DmThinPool:
         self.config = config
         self.run = runner
         self.lock = RLock()
+        self._last_attempt = 0
         self._pending_lock = RLock()
         self._pending: set[int] = set()
         self.path = config.journal.absolute()
@@ -258,7 +260,26 @@ class DmThinPool:
 
         return identity, state, confirmed, sizes, nodes
 
-    def close(self) -> None:
+    @contextmanager
+    def maintenance_lock(self) -> Generator[None]:
+        if not self.lock.acquire(timeout=_remaining()):
+            raise TimeoutError("thin maintenance lock deadline")
+        try:
+            yield
+        finally:
+            self.lock.release()
+
+    def close(self, timeout: float = 2) -> None:
+        if not self.lock.acquire(timeout=max(0, timeout)):
+            # Retain the flock until the current command and journal update finish.
+            Thread(target=self._deferred_close, name="thin-guard", daemon=True).start()
+            return
+        try:
+            self.guard.close()
+        finally:
+            self.lock.release()
+
+    def _deferred_close(self) -> None:
         with self.lock:
             self.guard.close()
 
@@ -482,18 +503,24 @@ class DmThinPool:
         return True
 
     def sweep(self) -> tuple[int, ...]:
-        with self.lock:
+        with self.maintenance_lock():
             with self._pending_lock:
                 pending = tuple(self._pending)
             for i in pending:
                 _remaining()
-                self.retire(i)
+                try:
+                    self.retire(i)
+                except (KeyError, ValueError):
+                    logging.getLogger(__name__).exception("invalid queued retirement %s", i)
                 with self._pending_lock:
                     self._pending.discard(i)
             released: list[int] = []
-            for device in self.state.devices:
-                if device.phase in RETIRING:
-                    _remaining()
-                    if self._release(device.id):
-                        released.append(device.id)
+            ids = [d.id for d in self.state.devices if d.phase in RETIRING]
+            # Resume after the last attempt, even when it consumed the entire tick.
+            ids.sort(key=lambda i: (i <= self._last_attempt, i))
+            for i in ids:
+                _remaining()
+                self._last_attempt = i
+                if self._release(i):
+                    released.append(i)
             return tuple(released)

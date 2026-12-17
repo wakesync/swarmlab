@@ -9,6 +9,7 @@ import stat
 import subprocess
 import tarfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
@@ -441,6 +442,8 @@ def test_worker_thin_cli_requires_complete_flags(args: list[str]) -> None:
         "nodev",
         "unpack",
         "shutdown",
+        "final_error",
+        "stall",
         "blocked",
     ],
 )
@@ -454,7 +457,7 @@ def test_worker_thin_lifecycle(env: Env, monkeypatch: pytest.MonkeyPatch, mode: 
         p.sizes[base] = 512 * 2048
         p.save(p.state)
     root = image.parent
-    if mode in ("thin", "blocked"):
+    if mode in ("thin", "blocked", "stall"):
         p.snapshot(base, "old", root / "work.ext4", 123, 123)
     p.close()
     if mode == "identity":
@@ -489,22 +492,30 @@ def test_worker_thin_lifecycle(env: Env, monkeypatch: pytest.MonkeyPatch, mode: 
                 daemon.start()
             assert daemon.thin is None and not daemon.thread.is_alive()
             return
-        if mode == "blocked":
+        if mode in ("blocked", "stall"):
             daemon.thin_interval = 0.025
         daemon.start()
         if mode == "copy":
             assert "thin_pool_enabled" not in daemon._health()
             return
-        if mode == "shutdown":
+        if mode in ("shutdown", "final_error"):
             first, second = Mock(), Mock()
-            first.close.side_effect = RuntimeError("first close")
+            if mode == "shutdown":
+                first.close.side_effect = RuntimeError("first close")
             for sid, guest in [("first", first), ("second", second)]:
                 daemon._acquire(verify=False)
                 daemon.sessions[sid] = worker._Slot(guest, 1, 0)
             assert daemon.thin
             guard = daemon.thin[0].guard
-            with pytest.raises(RuntimeError, match="first close"):
+            failure = mode == "final_error"
+            sweep_final = Mock(
+                side_effect=RuntimeError("final sweep") if failure else None,
+                wraps=daemon.thin[0].sweep,
+            )
+            monkeypatch.setattr(daemon.thin[0], "sweep", sweep_final)
+            with pytest.raises(RuntimeError, match="final sweep" if failure else "first close"):
                 daemon.close()
+            sweep_final.assert_called_once()
             second.close.assert_called_once()
             assert guard.closed and not daemon.sessions and daemon.thin is None
             return
@@ -593,7 +604,7 @@ def test_worker_thin_lifecycle(env: Env, monkeypatch: pytest.MonkeyPatch, mode: 
         daemon._refresh_thin_health()
         assert node.call_count == 2 and daemon._health()["thin_pool_active"] == 1
         storage = daemon.thin[0]
-        if mode == "blocked":
+        if mode in ("blocked", "stall"):
             entered, resume = threading.Event(), threading.Event()
             sweep = storage.sweep
 
@@ -606,6 +617,28 @@ def test_worker_thin_lifecycle(env: Env, monkeypatch: pytest.MonkeyPatch, mode: 
             calls = Mock(side_effect=blocked)
             monkeypatch.setattr(storage, "sweep", calls)
             assert entered.wait(1)
+            if mode == "stall":
+                daemon.thin_shutdown_s = 0.15
+                enforcer = Mock()
+                monkeypatch.setattr(daemon, "ticket_enforcer", enforcer)
+                with ThreadPoolExecutor(1) as executor:
+                    try:
+                        executor.submit(daemon.close).result(timeout=1.5)
+                        assert not daemon.sessions and not daemon._admitted_sessions
+                        assert 3 in storage._pending and daemon.maintenance.is_alive()
+                        enforcer.close.assert_called_once()
+                        with pytest.raises(BlockingIOError):
+                            thin.DmThinPool(p.config, k)
+                    finally:
+                        resume.set()
+                daemon.maintenance.join(timeout=1)
+                assert not daemon.maintenance.is_alive() and k.ids == {base}
+                until = time.monotonic() + 1
+                while not storage.guard.closed and time.monotonic() < until:
+                    time.sleep(0.01)
+                assert storage.guard.closed
+                thin.DmThinPool(p.config, k).close()
+                return
             daemon.sessions[sid].touched = -10000
             reclaim = Mock(wraps=pool.reclaim_quarantined_uids)
             monkeypatch.setattr(pool, "reclaim_quarantined_uids", reclaim)
@@ -658,7 +691,7 @@ def test_worker_thin_lifecycle(env: Env, monkeypatch: pytest.MonkeyPatch, mode: 
     assert daemon.thin is None
 
 
-@pytest.mark.parametrize("fault", ["none", "chunk", "host", "deadline"])
+@pytest.mark.parametrize("fault", ["none", "chunk", "host", "deadline", "slow"])
 def test_workspace_stream(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
     data = os.urandom(512 * 1024)
     (tmp_path / ".hidden").write_bytes(data)
@@ -675,7 +708,24 @@ def test_workspace_stream(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault
         return child
 
     monkeypatch.setattr(subprocess, "Popen", record)
-    if fault == "deadline":
+    if fault == "slow":
+        from swarmlab.sandbox import firecracker as fc
+
+        clock = Mock()
+        clock.monotonic.return_value = 0.0
+        monkeypatch.setattr(fc, "time", clock)
+
+        def slow(cmd: str, *, rpc_limit: float) -> Mock:
+            assert cmd.startswith("echo ")
+            clock.monotonic.return_value += 0.6
+            return Mock(exit_code=0)
+
+        vm.exec.side_effect = slow
+        with pytest.raises(TimeoutError, match="deadline"):
+            FirecrackerInteractiveSession.populate_thin_workspace(vm, tmp_path, timeout_s=1)
+        assert vm.exec.call_count == 2
+        assert vm.exec.call_args.kwargs["rpc_limit"] == 0.4
+    elif fault == "deadline":
         with pytest.raises(TimeoutError, match="deadline"):
             FirecrackerInteractiveSession.populate_thin_workspace(vm, tmp_path, timeout_s=0)
         vm.exec.assert_not_called()
@@ -770,3 +820,30 @@ def test_validate_thin_policy(monkeypatch: pytest.MonkeyPatch, fault: str) -> No
         else:
             with pytest.raises(RuntimeError, match="untrusted"):
                 FirecrackerInteractiveSession.validate_thin_policy()
+
+
+def test_maintenance_backoff() -> None:
+    from swarmlab.cluster import worker_daemon as worker
+
+    daemon = Mock(thin_interval=1, thin=(Mock(), 1))
+    daemon._thin_status = {}
+    daemon.stop_event.wait.side_effect = [False, False, True]
+    daemon.stop_event.is_set.return_value = False
+    daemon.thin[0].sweep.side_effect = [RuntimeError("fault"), TimeoutError()]
+    worker.ClusterWorkerDaemon._maintain_thin(daemon)
+    assert [c.args[0] for c in daemon.stop_event.wait.call_args_list] == [1, 2, 1]
+    daemon._refresh_thin_health.assert_called_once()
+
+
+def test_sweep_cursor(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    p, _, image, _ = env
+    b = p.import_base(image)
+    p.enqueue_retirement(999)
+    for owner in ("first", "second"):
+        p.enqueue_retirement(p.snapshot(b, owner, image.parent / owner / "work.ext4", 10, 11))
+    attempt = Mock(side_effect=TimeoutError)
+    monkeypatch.setattr(p, "_release", attempt)
+    for _ in range(2):
+        with pytest.raises(TimeoutError):
+            p.sweep()
+    assert not p._pending and [c.args[0] for c in attempt.call_args_list] == [2, 3]

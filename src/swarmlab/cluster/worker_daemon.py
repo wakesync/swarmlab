@@ -610,7 +610,10 @@ class ClusterWorkerDaemon:
         )
         self.reaper = threading.Thread(target=self._reap)
         self.thin_interval = 5.0
-        self.maintenance = threading.Thread(target=self._maintain_thin, name="thin-maintenance")
+        self.thin_shutdown_s = 2.0
+        self.maintenance = threading.Thread(
+            target=self._maintain_thin, name="thin-maintenance", daemon=True
+        )
 
     @property
     def port(self) -> int:
@@ -676,20 +679,47 @@ class ClusterWorkerDaemon:
         if self.thread.is_alive():
             self.server.shutdown()
             self.thread.join()
-        self.server.server_close()
-        if self.maintenance.is_alive():
-            self.maintenance.join()
         if self.reaper.is_alive():
             self.reaper.join()
+        if self.thin is None:
+            self._finish_close()
+            return
+        # ThreadingHTTPServer.server_close joins handlers, including admissions
+        # waiting on storage. Close idle guests first, then leave busy guests
+        # and namespace ownership with the drain until handlers have exited.
         with contextlib.ExitStack() as cleanup:
+            cleanup.callback(self._bounded_close)
+            with self.lock:
+                for sid in reversed(self.sessions):
+                    cleanup.callback(self._delete, sid, idle_only=True)
+
+    def _bounded_close(self) -> None:
+        deadline = time.monotonic() + self.thin_shutdown_s
+        errors: list[Exception] = []
+
+        def finish() -> None:
+            try:
+                self._finish_close(deadline)
+            except Exception as exc:
+                logging.getLogger(__name__).exception("thin shutdown failed")
+                errors.append(exc)
+
+        drain = threading.Thread(target=finish, name="thin-drain", daemon=True)
+        drain.start()
+        drain.join(timeout=max(0, deadline - time.monotonic()))
+        if not drain.is_alive() and errors:
+            raise errors[0]
+
+    def _finish_close(self, deadline: float = 0) -> None:
+        self.server.server_close()
+        with contextlib.ExitStack() as cleanup:
+            if self.thin is not None:
+                pool, _ = self.thin
+                cleanup.callback(self._drain_thin, pool, deadline)
+                cleanup.callback(setattr, self, "thin", None)
             if self.ticket_enforcer:
                 cleanup.callback(self.ticket_enforcer.close)
             cleanup.callback(self.pool.close)
-            if self.thin is not None:
-                pool, _ = self.thin
-                cleanup.callback(setattr, self, "thin", None)
-                cleanup.callback(pool.close)
-                cleanup.callback(self._final_sweep, pool)
             for sid in reversed(list(self.sessions)):
                 cleanup.callback(self._delete, sid)
 
@@ -1291,6 +1321,8 @@ class ClusterWorkerDaemon:
                 "restored_from_snapshot": vm.restored_from_snapshot,
             }
             with self.lock:
+                if self.stop_event.is_set():
+                    raise _HTTPError(503, "worker stopping")
                 self.sessions[sid] = _Slot(
                     vm, mem_mib=req.mem_mib, work_mib=req.work_mib if self.thin is None else 0
                 )
@@ -1590,15 +1622,15 @@ class ClusterWorkerDaemon:
             raise _HTTPError(504, "jailed verify setup exhausted the timeout budget")
         return remaining
 
-    def _delete(self, sid: str, *, expired: bool = False) -> None:
+    def _delete(self, sid: str, *, expired: bool = False, idle_only: bool = False) -> None:
         with self.lock:
             slot = self.sessions.get(sid)
             if not slot or (expired and time.monotonic() - slot.touched < self.idle_seconds):
-                if expired:
+                if expired or idle_only:
                     return
                 raise _HTTPError(404, "unknown session")
             if not slot.lock.acquire(False):
-                if expired:
+                if expired or idle_only:
                     return
                 raise _HTTPError(409, "session busy")
             del self.sessions[sid]
@@ -1642,19 +1674,35 @@ class ClusterWorkerDaemon:
             except Exception:
                 logging.getLogger(__name__).exception("ticket poll failed")
 
-    @staticmethod
-    def _final_sweep(pool: DmThinPool) -> None:
-        with maintenance_budget():
-            pool.sweep()
+    def _drain_thin(self, pool: DmThinPool, deadline: float) -> None:
+        def remaining() -> float:
+            return max(0.0, deadline - time.monotonic())
+
+        try:
+            if self.maintenance.is_alive():
+                self.maintenance.join(timeout=remaining())
+            if not self.maintenance.is_alive() and remaining():
+                with maintenance_budget(remaining()):
+                    pool.sweep()
+        except TimeoutError:
+            logging.getLogger(__name__).warning("final thin sweep deadline reached")
+        finally:
+            pool.close(timeout=remaining())
 
     def _maintain_thin(self) -> None:
         assert self.thin is not None
+        pool, _ = self.thin
         delay = self.thin_interval
         while not self.stop_event.wait(delay):
             try:
-                with maintenance_budget():
-                    self.thin[0].sweep()
-                    self._refresh_thin_health()
+                try:
+                    with maintenance_budget():
+                        pool.sweep()
+                except TimeoutError:
+                    logging.getLogger(__name__).warning("thin sweep deadline reached")
+                if self.stop_event.is_set():
+                    return
+                self._refresh_thin_health()
                 delay = self.thin_interval
             except Exception:
                 delay = min(30, delay * 2)
@@ -1670,10 +1718,11 @@ class ClusterWorkerDaemon:
         return self._thin_status.copy() if self.thin else {}
 
     def _refresh_thin_health(self) -> None:
-        if self.thin is None:
+        thin = self.thin
+        if thin is None:
             return
-        pool, base = self.thin
-        with pool.lock:
+        pool, base = thin
+        with maintenance_budget(2), pool.maintenance_lock():
             try:
                 status = pool.dm("status", pool.pool)
                 high = pressure(status, pool.config)
