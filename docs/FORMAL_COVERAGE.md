@@ -6,6 +6,7 @@ These are sampled safety checks, not proofs of liveness or of the deployed Pytho
 | --- | --- | --- |
 | `rlvr_session_lifecycle` / `core/rlvr_session` | Quint + Core + ITF | Two one-slot nodes, atomic work and witness reservation, handoff vs stop, score vs close, drain. The fixed relation has at most one work owner. The test exhausts reachable reducer states against an independent Python transcription of the fixed guards, updates and five invariants. It also checks all 41 states of 100 seeded traces, requires all four witnesses and rejects a corrupted slot count. It does not drive `rlvr/env_server`. |
 | `dm_thin_storage` / `core/thin_storage` | Quint + Core + ITF | One template generation, two child IDs and two guests. Exhaustive bidirectional comparison with an independent Python relation plus 100 seeded traces. Checks binding, refs, pressure, mapped teardown, quarantine and restart. Use tmpfs jails: host reboot loses mapper identity, so persistent orphan nodes pin snapshots until offline operator cleanup. Base mapping is abstracted; either watermark means high. Fake commands test the shell, not kernel behavior, crash durability or Firecracker boot. |
+| `v2_network_grants` / `core/network_grants` | Quint + Core + ITF | Two independent TAP slots, two shared single-use tokens, global 60-second ticks through 120 seconds. Exhaustive bidirectional successor comparison, five guarded regression controls and 100 seeded traces cover generation fencing, installation, duplicate rejection, consumption and restart quarantine. Netdev pins MAC and guest source, not IPv4 destination; inet redirects Steward before generic TLS and drops forwarding. Host tests use fake command execution, nft syntax checks and real Cedar. Journal durability, clock integrity, kernel packet paths and Cedar are not formal proofs. Requires one journal owner, trusted time and stopped guests before teardown. |
 | `jobticket_lifecycle` | Quint only | Two ticket keys, one writer and execution slot. Check commit before launch, capacity, restart fencing, receipt identity, settlement and deadlines. Durable storage and witness continuity are assumptions. No Python parity yet. |
 
 ## Next models in priority order
@@ -20,11 +21,10 @@ Every row below is **Imperative / Unmodeled**. These are obligations to test, no
 | 4 | `cluster/coordinator`, `board`, `fleet_board`, `fleet_dvr`, `experiments` | Unique live lease per slot across reconnect and expiry. Stale signed writes cannot take ownership. Duplicate telemetry must not create duplicate findings. |
 | 4 | `cluster/evidence_outbox`, `resume`, `recovery_bundle`, `workspace_replay` | Retry after lost ACK must preserve the acknowledged prefix. Only sealed rounds advance replay; reject partial or mismatched restore. |
 | 4 | `cluster/gateway_lease`, `inference_gateway`, `turn_router`, `gateway_cli`, `service_guard` | Pin attempts until completion, fence old generations and avoid double charging replayed turns. Bound connections and drain on stop. |
-| 5 | Proposed v2 nftables/TAP and Steward grant ledger | Quarantine released TAP identities for 60 seconds, including across restart. Fail closed on rule installation failure. Serialize grant consumption, expiry and revocation against duplicate requests. |
 
 ## Remaining runtime boundaries
 
-Status for every row: **Imperative / Unmodeled**. The two abstractions above do not exercise these implementations.
+Status for every row: **Imperative / Unmodeled**. The four abstractions above do not exercise these implementations.
 
 | Modules | Next check |
 | --- | --- |

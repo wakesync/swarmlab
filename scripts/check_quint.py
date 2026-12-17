@@ -17,6 +17,7 @@ TICKET = "jobticket_lifecycle"
 SAMPLES = 2000
 STEPS = 40
 THIN = "dm_thin_storage"
+NET = "v2_network_grants"
 FIXED = {
     THIN: (
         (
@@ -32,6 +33,24 @@ FIXED = {
             "quarantineCleared",
             "watermarkRejected",
             "restartReconciled",
+        ),
+    ),
+    NET: (
+        (
+            "inv_quarantine_enforced",
+            "inv_fail_closed_rule_install",
+            "inv_unique_grant_binding",
+            "inv_no_egress_without_live_grant",
+            "inv_generation_monotonic",
+        ),
+        (
+            "slotActive",
+            "installFailedClosed",
+            "quarantineHeldAcrossRestart",
+            "quarantineExpiredFreed",
+            "revokedDeniesEgress",
+            "crossSlotDuplicateRejected",
+            "reusedSlot",
         ),
     ),
     RLVR: (
@@ -77,6 +96,12 @@ CONTROLS = (
     (THIN, "buggyWaterStep", 35, "inv_watermark_fail_closed"),
     (THIN, "buggyReuseStep", 35, "inv_no_live_id_recycle"),
     (THIN, "buggyRefsStep", 35, "inv_refcount_consistent"),
+    *(
+        (NET, f"buggy{name}Step", 35, inv)
+        for name, inv in zip(
+            ("Restart", "Install", "Bind", "Allow", "Reuse"), FIXED[NET][0], strict=True
+        )
+    ),
     (RLVR, "buggyStep", 8, "inv_no_slot_deadlock"),
     (RLVR, "buggyStep", 1043, "inv_no_stranded_session_on_shutdown"),
     (RLVR, "buggyStep", 555, "inv_no_lock_order_inversion"),
@@ -170,7 +195,7 @@ def check(quint: str) -> int:
 def main() -> int:
     quint = shutil.which("quint") or shutil.which(str(Path.home() / ".npm-global/bin/quint"))
     if not quint:
-        print("Quint not found on PATH or in ~/.npm-global/bin", file=sys.stderr)
+        print("Quint not found on PATH or in the global npm bin directory", file=sys.stderr)
         return 127
     try:
         return check(quint)
