@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import ctypes
 import errno
@@ -49,6 +50,7 @@ JAILER = Path("/usr/local/bin/jailer")
 DEFAULT_JAILER_UID_BASE = 60000
 DEFAULT_JAILER_GID_BASE = 60000
 DEFAULT_PARENT_CGROUP = "swarmlab-fc"
+THIN_POLICY = Path("/usr/local/libexec/swarmlab-thin-policy")
 DEFAULT_CGROUP_ROOT = Path("/sys/fs/cgroup")
 MAX_REPLY = 8 << 20
 _SNAPSHOT_FILES = ("vmstate", "mem", "work.ext4")
@@ -1239,6 +1241,7 @@ class FirecrackerInteractiveSession:
         if not _CGROUP_NAME_RE.fullmatch(parent_cgroup):
             raise ValueError("invalid parent cgroup name")
         self.vm_id = vm_id
+        self.thin_work = False
         self._thin_disk: tuple[DmThinPool, int] | None = None
         self.chroot_base = chroot_base.resolve()
         self.firecracker = firecracker.resolve(strict=True)
@@ -1316,7 +1319,9 @@ class FirecrackerInteractiveSession:
     def jailer_argv(self) -> list[str]:
         if self.jailer is None:
             raise RuntimeError("jailer is not configured")
-        tmpfs_work_mib = self.work_mib if is_memory_backed_fs(self.chroot_base) else 0
+        tmpfs_work_mib = (
+            self.work_mib if not self.thin_work and is_memory_backed_fs(self.chroot_base) else 0
+        )
         # Admission reserves mem_mib + mem_overhead_mib and budgets tmpfs snapshot
         # disk separately. Cache/restore memcgs can charge snapshot file pages
         # alongside guest RAM or private COW pages; this ceiling is not a reservation.
@@ -1506,19 +1511,82 @@ class FirecrackerInteractiveSession:
         )
         return target
 
-    def retire_work_disk_thin(self) -> None:
-        if self._thin_disk is not None:
-            pool, i = self._thin_disk
-            pool.retire(i)
-            self._thin_disk = None
+    @staticmethod
+    def validate_thin_policy() -> None:
+        for path in (*reversed(THIN_POLICY.parents), THIN_POLICY):
+            info = path.lstat()
+            valid = (
+                stat.S_ISDIR(info.st_mode)
+                if path != THIN_POLICY
+                else (stat.S_ISREG(info.st_mode) and os.access(path, os.X_OK))
+            )
+            if not valid or info.st_uid != 0 or info.st_mode & 0o022:
+                raise RuntimeError("untrusted thin device policy path")
 
-    def release_work_disk_thin(self) -> bool:
-        if self._thin_disk is None:
-            return True
-        pool, i = self._thin_disk
-        released = pool.release(i)
-        self._thin_disk = None
-        return released
+    def allow_thin_disk(self, disk: Path) -> None:
+        cg = self.cgroup_dir
+        if (
+            cg is None
+            or not _validate_vm_cgroup_path(cg, self.cgroup_root, self.parent_cgroup, self.vm_id)
+            or self._vmm_pid is None
+            or self._vmm_pid not in (_read_cgroup_procs(cg) or [])
+        ):
+            raise RuntimeError("thin disk requires verified VMM cgroup")
+        entry = disk.lstat()
+        if not stat.S_ISBLK(entry.st_mode):
+            raise RuntimeError("thin device missing")
+        self.validate_thin_policy()
+        dev = entry.st_rdev
+        subprocess.run(
+            [str(THIN_POLICY), str(cg), str(os.major(dev)), str(os.minor(dev))],
+            check=True,
+            timeout=10,
+        )
+
+    def populate_thin_workspace(self, workspace: Path, *, timeout_s: float = 300) -> None:
+        # Never mount guest filesystems on the host. Stream a bounded chunk per
+        # RPC and unpack as the guest user before publishing the session.
+        deadline = time.monotonic() + timeout_s
+
+        def remaining() -> float:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("thin workspace transfer deadline")
+            return left
+
+        archive = f"/work/repo/.stage-{uuid.uuid4().hex}"
+        with subprocess.Popen(
+            ["tar", "-czf", "-", "-C", str(workspace), "."],
+            stdout=subprocess.PIPE,
+            env={"PATH": os.defpath},
+            start_new_session=True,
+        ) as proc:
+            assert proc.stdout is not None
+            try:
+                while True:
+                    if not select.select([proc.stdout], [], [], remaining())[0]:
+                        raise TimeoutError("thin workspace transfer deadline")
+                    chunk = os.read(proc.stdout.fileno(), 32768)
+                    if not chunk:
+                        break
+                    data = base64.b64encode(chunk).decode("ascii")
+                    if self.exec(
+                        f"echo {data} | base64 -d >> {archive}", rpc_limit=remaining()
+                    ).exit_code:
+                        raise RuntimeError("thin workspace transfer failed")
+                if (
+                    proc.wait(timeout=remaining())
+                    or self.exec(
+                        f"tar -xzf {archive} && rm {archive}", rpc_limit=remaining()
+                    ).exit_code
+                ):
+                    raise RuntimeError("thin workspace unpack failed")
+                remaining()
+            except BaseException:
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                raise
 
     def prepare_work_disk(self, snapshot_disk: Path | None, workspace: Path | None) -> Path:
         if snapshot_disk is not None:
@@ -1609,11 +1677,21 @@ class FirecrackerInteractiveSession:
                 raise GuestTimeoutError("guest command timed out") from exc
             raise GuestTransportError("guest vsock transport error") from exc
 
-    def exec(self, cmd: str, cwd: str = "/work/repo", timeout_s: int = 120) -> CommandResult:
+    def exec(
+        self,
+        cmd: str,
+        cwd: str = "/work/repo",
+        timeout_s: int = 120,
+        *,
+        rpc_limit: float | None = None,
+    ) -> CommandResult:
         try:
             raw = self._rpc(
                 {"cmd": cmd, "cwd": cwd, "timeout": timeout_s},
-                timeout_s + self._exec_grace_seconds,
+                min(
+                    timeout_s + self._exec_grace_seconds,
+                    rpc_limit if rpc_limit is not None else float("inf"),
+                ),
             )
         except GuestTimeoutError:
             self.close()
@@ -1831,13 +1909,9 @@ class FirecrackerInteractiveSession:
                 except OSError:
                     clean = False
                 if self._thin_disk is not None:
-                    try:
-                        if clean:
-                            clean = self.release_work_disk_thin()
-                        else:
-                            self.retire_work_disk_thin()
-                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-                        clean = False
+                    pool, device = self._thin_disk
+                    pool.enqueue_retirement(device)
+                    self._thin_disk = None
                 self.teardown_clean = clean
                 if clean:
                     with contextlib.suppress(OSError):
@@ -2269,6 +2343,10 @@ class FirecrackerSnapshotPool:
             ("vsockd-artifacts-v2",),
             executable_indices=exec_indices,
         )
+
+    @property
+    def has_custom_launcher(self) -> bool:
+        return self._launcher is not None
 
     def pending_artifact_stage_mib(self) -> int:
         return self.artifact_cache.pending_stage_mib(self._artifact_specs(), scope="vsockd")
@@ -2763,11 +2841,16 @@ class FirecrackerSnapshotPool:
         work_mib: int = 512,
         use_snapshot: bool = True,
         restore_only: bool = False,
+        thin: tuple[DmThinPool, int] | None = None,
         pinned_cpu: int | None = None,
         bridge_gateway: bool = False,
         vsock_port: int = 18900,
     ) -> FirecrackerInteractiveSession:
         """checkout_identity is supplied only for pristine, immutable checkouts."""
+        if thin is not None:
+            if self.jailer is None or self._launcher is not None or restore_only:
+                raise ValueError("thin disks require fresh jailed boot")
+            use_snapshot = False
         # The daemon owns this pin exclusively throughout create. Until launch
         # becomes possible, a failed reservation has no cgroup to reclaim.
         if pinned_cpu is not None:
@@ -2933,8 +3016,12 @@ class FirecrackerSnapshotPool:
                             raise
                         vm.restored_from_snapshot = True
                     else:
+                        vm.thin_work = thin is not None
                         vm.launch()
-                        vm.prepare_work_disk(None, workspace)
+                        if thin is None:
+                            vm.prepare_work_disk(None, workspace)
+                        else:
+                            vm.allow_thin_disk(vm.stage_work_disk_thin(*thin))
                         vm.boot()
                     try:
                         vm.ready(reseed=restore)
@@ -2944,6 +3031,8 @@ class FirecrackerSnapshotPool:
                                 snap_pin.key, snap_pin.generation_id
                             )
                         raise
+                    if thin is not None and workspace is not None:
+                        vm.populate_thin_workspace(workspace)
                     if (
                         workspace is None
                         and not restore

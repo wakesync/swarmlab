@@ -1,8 +1,19 @@
 """Exercise kernel effect ordering without host device privileges."""
 
+import base64
+import io
 import json
 import os
+import shutil
+import socket
 import stat
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -133,7 +144,13 @@ def test_quarantine(env: Env) -> None:
     with pytest.raises(ValueError):
         p.release(b)
     k.busy = True
-    assert not p.release(i)
+    p.enqueue_retirement(i)
+    with pytest.raises(ValueError):
+        p.snapshot(b, "guest", image.parent / "other" / "work.ext4", 10, 11)
+    with thin.maintenance_budget(0), pytest.raises(TimeoutError):
+        p.sweep()
+    assert k.ids == {b, i}
+    assert not p.sweep()
     assert p.state.get(i).phase == "quarantined" and p.state.get(b).refs == 1
     assert p.sweep() == () and k.ids == {b, i}
     with pytest.raises(ValueError):
@@ -227,9 +244,11 @@ def test_session(env: Env, dirty: bool, monkeypatch: pytest.MonkeyPatch) -> None
         k.history.clear()
     vm.close()
     assert vm.teardown_clean != dirty
+    assert k.ids == {b, 2} and p.state.get(b).refs == 1
+    if not dirty:
+        assert p.sweep() == (2,)
     if dirty:
-        assert target.exists() and not k.history and p.state.get(2).phase == "tearing_down"
-        assert json.loads(p.path.read_text())["devices"][1]["phase"] == "tearing_down"
+        assert target.exists() and not k.history
         assert not p.sweep() and p.state.get(2).phase == "quarantined"
         k.busy = False
         assert (
@@ -393,3 +412,612 @@ def test_capture_block_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     with pytest.raises(ValueError, match="block device"):
         FirecrackerSnapshotPool._snapshot(Mock(), vm, "key", "digest")
     vm.api.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--thin-pool", "bad/name", "--thin-journal", "/tmp/j", "--thin-base", "1"],
+        ["--thin-pool", "test"],
+        ["--thin-base", "1"],
+        ["--thin-pool", "test", "--thin-journal", "relative", "--thin-base", "1"],
+    ],
+)
+def test_worker_thin_cli_requires_complete_flags(args: list[str]) -> None:
+    from swarmlab.cluster import worker_daemon as worker
+
+    with pytest.raises(SystemExit) as exc:
+        worker.main(args)
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "copy",
+        "identity",
+        "size",
+        "thin",
+        "policy",
+        "pressure",
+        "offline",
+        "nodev",
+        "unpack",
+        "shutdown",
+        "reaper_shutdown",
+        "http_shutdown",
+        "busy_shutdown",
+        "final_error",
+        "stall",
+        "blocked",
+    ],
+)
+def test_worker_thin_lifecycle(env: Env, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    from swarmlab.cluster import worker_daemon as worker
+    from swarmlab.sandbox import firecracker as fc
+
+    p, k, image, node = env
+    base = p.import_base(image)
+    if mode != "size":
+        p.sizes[base] = 512 * 2048
+        p.save(p.state)
+    root = image.parent
+    if mode in ("thin", "blocked", "stall"):
+        p.snapshot(base, "old", root / "work.ext4", 123, 123)
+    p.close()
+    if mode == "identity":
+        k.maps["test"] = "changed"
+    monkeypatch.setattr(FirecrackerInteractiveSession, "validate_thin_policy", Mock())
+
+    def reopen(config: thin.ThinPoolConfig, *, initialize: bool) -> thin.DmThinPool:
+        assert not initialize
+        return thin.DmThinPool(config, k, initialize=initialize)
+
+    monkeypatch.setattr(worker, "DmThinPool", reopen)
+    pool = fc.FirecrackerSnapshotPool(
+        root, jailer_bin=Path("/bin/true"), lock_dir=root / "locks", cgroup_root=root / "cg"
+    )
+    daemon = worker.ClusterWorkerDaemon(
+        max_sessions=2,
+        port=0,
+        token="a" * 40,
+        pool=pool,
+        thin_config=None if mode == "copy" else (p.config, base),
+    )
+    try:
+        if mode == "nodev":
+            vfs = Mock(return_value=Mock(f_flag=os.ST_NODEV))
+            monkeypatch.setattr(os, "statvfs", vfs)
+            with pytest.raises(RuntimeError, match="nodev"):
+                daemon.start()
+            vfs.assert_called_with(root / "run")
+            return
+        if mode in ("identity", "size"):
+            with pytest.raises(ValueError, match=r"pool changed|invalid thin work base"):
+                daemon.start()
+            assert daemon.thin is None and not daemon.thread.is_alive()
+            return
+        if mode in ("blocked", "stall"):
+            daemon.thin_interval = 0.025
+        if mode == "reaper_shutdown":
+            daemon.idle_seconds = 0.2
+        daemon.start()
+        if mode in ("reaper_shutdown", "http_shutdown", "busy_shutdown"):
+            assert daemon.thin
+            guard = daemon.thin[0].guard
+            daemon.thin_shutdown_s = 0.2
+            http_entered, poll_entered, resume = (
+                threading.Event(),
+                threading.Event(),
+                threading.Event(),
+            )
+            uid, _ = pool._alloc_uid_gid()
+            daemon.pins = worker.Pool((1,)).reserve(1, 1).activate(1)
+
+            def hold(entered: threading.Event) -> dict[str, str]:
+                entered.set()
+                try:
+                    assert resume.wait(4)
+                    return {"diff": ""}
+                finally:
+                    pool._release_uid(uid)
+                    daemon.pins = daemon.pins.release(1, clean=True)
+
+            enforcer, busy = Mock(), Mock()
+            sid = "b" * 32
+            with ThreadPoolExecutor(1) as tickets, socket.socket() as client:
+                enforcer.pool = tickets
+                if mode == "reaper_shutdown":
+                    enforcer.poll.side_effect = lambda: hold(poll_entered)
+                    monkeypatch.setattr(daemon, "ticket_enforcer", enforcer)
+                elif mode == "http_shutdown":
+                    monkeypatch.setattr(daemon, "ticket_enforcer", enforcer)
+
+                    def finish_request(*args: object) -> None:
+                        hold(http_entered)
+
+                    monkeypatch.setattr(daemon.server, "finish_request", finish_request)
+                    client.connect(("127.0.0.1", daemon.port))
+                else:
+                    daemon._acquire(verify=False)
+                    busy.git_diff.side_effect = lambda: hold(http_entered)
+                    daemon.sessions[sid] = worker._Slot(busy, 1, 0)
+                    client.settimeout(2)
+                    client.connect(("127.0.0.1", daemon.port))
+                    client.sendall(
+                        (
+                            f"POST /v1/sessions/{sid}/diff HTTP/1.0\r\n"
+                            f"X-Swarmlab-Worker-Token: {'a' * 40}\r\n\r\n"
+                        ).encode()
+                    )
+                try:
+                    assert (poll_entered if mode == "reaper_shutdown" else http_entered).wait(1)
+                    idle = Mock()
+                    daemon._acquire(verify=False)
+                    daemon.sessions["idle"] = worker._Slot(idle, 1, 0)
+                    start = time.monotonic()
+                    daemon.close()
+                    assert time.monotonic() - start < 0.8
+                    assert not daemon.wait_closed(0)
+                    idle.close.assert_called_once()
+                    busy.close.assert_not_called()
+                    assert set(daemon.sessions) == ({sid} if mode == "busy_shutdown" else set())
+                    assert not daemon.reaper.is_alive()
+                    assert not guard.closed and pool._namespace_lock_fd is not None
+                    assert pool._uid_lease_fd is not None and uid in pool._used_uids
+                    assert daemon.pins.live == {1}
+                    enforcer.close.assert_not_called()
+                finally:
+                    resume.set()
+                assert daemon.wait_closed(2)
+                assert guard.closed and pool._namespace_lock_fd is None
+                assert pool._uid_lease_fd is None and uid not in pool._used_uids
+                assert daemon.pins.free == {1}
+                if mode == "busy_shutdown":
+                    assert b"200 OK" in client.recv(1024)
+                    busy.close.assert_called_once()
+                    assert not daemon.sessions and not daemon._admitted_sessions
+                else:
+                    enforcer.close.assert_called_once()
+            return
+        if mode == "copy":
+            assert "thin_pool_enabled" not in daemon._health()
+            return
+        if mode in ("shutdown", "final_error"):
+            first, second = Mock(), Mock()
+            if mode == "shutdown":
+                first.close.side_effect = RuntimeError("first close")
+            for sid, guest in [("first", first), ("second", second)]:
+                daemon._acquire(verify=False)
+                daemon.sessions[sid] = worker._Slot(guest, 1, 0)
+            assert daemon.thin
+            guard = daemon.thin[0].guard
+            failure = mode == "final_error"
+            sweep_final = Mock(
+                side_effect=RuntimeError("final sweep") if failure else None,
+                wraps=daemon.thin[0].sweep,
+            )
+            monkeypatch.setattr(daemon.thin[0], "sweep", sweep_final)
+            with pytest.raises(RuntimeError, match="final sweep" if failure else "first close"):
+                daemon.close()
+            sweep_final.assert_called_once()
+            second.close.assert_called_once()
+            assert guard.closed and not daemon.sessions and daemon.thin is None
+            return
+        assert daemon.thin and k.ids == {base}
+        with pytest.raises(BlockingIOError):
+            thin.DmThinPool(p.config, k)
+        assert daemon._health()["thin_pool_work_mib"] == 512
+        k.status = STATUS.replace("2/100", "85/100")
+        daemon._refresh_thin_health()
+        assert daemon._health()["thin_pool_high_watermark"] is True
+        with pytest.raises(worker._HTTPError, match="watermark") as exc:
+            daemon._create(worker._Create())
+        assert exc.value.code == 429
+        k.status = STATUS
+        with pytest.raises(worker._HTTPError, match="work_mib"):
+            daemon._create(worker._Create(work_mib=64))
+        files = dict.fromkeys(["firecracker", "jailer", "kernel", "rootfs"], Path("/bin/true"))
+        monkeypatch.setattr(
+            pool, "_pin_artifacts", Mock(return_value=Mock(files=files, digest="a" * 64))
+        )
+        monkeypatch.setattr(pool, "pending_artifact_stage_mib", Mock(return_value=0))
+        reserve = Mock(return_value=(0, 0))
+        monkeypatch.setattr(daemon, "_reserve_resources", reserve)
+
+        def launch(vm: FirecrackerInteractiveSession) -> None:
+            vm.run_dir.mkdir(parents=True)
+            vm._vmm_pid = 42
+
+        monkeypatch.setattr(FirecrackerInteractiveSession, "launch", launch)
+        monkeypatch.setattr(fc, "_read_cgroup_procs", Mock(return_value=[42]))
+        policy = Mock(side_effect=OSError("policy failed") if mode == "policy" else None)
+        monkeypatch.setattr(fc.subprocess, "run", policy)
+        boot = Mock()
+        monkeypatch.setattr(FirecrackerInteractiveSession, "boot", boot)
+        monkeypatch.setattr(FirecrackerInteractiveSession, "ready", Mock())
+        monkeypatch.setattr(
+            FirecrackerInteractiveSession, "exec", Mock(return_value=Mock(exit_code=0))
+        )
+        if mode in ("pressure", "offline"):
+            monkeypatch.setattr(
+                daemon.thin[0],
+                "high",
+                Mock(side_effect=[False, True if mode == "pressure" else RuntimeError("offline")]),
+            )
+            with pytest.raises(worker._HTTPError) as denied:
+                daemon._create(worker._Create())
+            assert denied.value.code == (429 if mode == "pressure" else 503)
+            assert k.ids == {base}
+            return
+        if mode == "unpack":
+            workspace = root / "repo"
+            workspace.mkdir()
+            (workspace / ".hidden").write_text("hello")
+            monkeypatch.setattr(
+                daemon, "_workspace", Mock(return_value=nullcontext((workspace, None, "source")))
+            )
+
+            def guest_exec(cmd: str, *, rpc_limit: float) -> Mock:
+                return Mock(exit_code=int(cmd.startswith("tar ")))
+
+            monkeypatch.setattr(
+                FirecrackerInteractiveSession,
+                "exec",
+                Mock(side_effect=guest_exec),
+            )
+            with pytest.raises(RuntimeError, match="unpack"):
+                daemon._create(worker._Create())
+            daemon.thin[0].sweep()
+            assert not daemon.sessions and k.ids == {base} and not daemon._admitted_sessions
+            return
+        if mode == "policy":
+            with pytest.raises(OSError, match="policy failed"):
+                daemon._create(worker._Create())
+            daemon.thin[0].sweep()
+            boot.assert_not_called()
+            assert k.ids == {base}
+            return
+        response = daemon._create(worker._Create())
+        sid = str(response["session_id"])
+        assert (
+            reserve.call_args.args[1] == 0
+            and not reserve.call_args.kwargs["include_snapshot_cache"]
+        )
+        assert daemon.sessions[sid].work_mib == 0
+        assert policy.call_args.args[0][-2:] == ["253", "3"]
+        daemon._refresh_thin_health()
+        assert node.call_count == 2 and daemon._health()["thin_pool_active"] == 1
+        storage = daemon.thin[0]
+        if mode in ("blocked", "stall"):
+            entered, resume = threading.Event(), threading.Event()
+            sweep = storage.sweep
+
+            def blocked() -> tuple[int, ...]:
+                with storage.lock:
+                    entered.set()
+                    assert resume.wait(3)
+                    return sweep()
+
+            calls = Mock(side_effect=blocked)
+            monkeypatch.setattr(storage, "sweep", calls)
+            assert entered.wait(1)
+            if mode == "stall":
+                with ThreadPoolExecutor(1) as admissions:
+                    with pytest.raises(worker._HTTPError) as unavailable:
+                        admissions.submit(daemon._create, worker._Create()).result(timeout=1)
+                    assert unavailable.value.code == 503
+                    assert isinstance(unavailable.value.__cause__, worker.ThinUnavailable)
+                    assert daemon._admitted_sessions == 1
+                daemon.thin_shutdown_s = 0.15
+                enforcer = Mock()
+                monkeypatch.setattr(daemon, "ticket_enforcer", enforcer)
+                with ThreadPoolExecutor(1) as executor:
+                    try:
+                        executor.submit(daemon.close).result(timeout=0.8)
+                        assert not daemon.sessions and not daemon._admitted_sessions
+                        assert 3 in storage._pending and daemon.maintenance.is_alive()
+                        enforcer.close.assert_not_called()
+                        assert (
+                            pool._namespace_lock_fd is not None and pool._uid_lease_fd is not None
+                        )
+                        rival = fc.FirecrackerSnapshotPool(
+                            root, lock_dir=root / "locks", cgroup_root=root / "cg"
+                        )
+                        with pytest.raises(RuntimeError, match="namespace is locked"):
+                            rival.acquire_namespace_lock()
+                        with pytest.raises(BlockingIOError):
+                            thin.DmThinPool(p.config, k)
+                    finally:
+                        resume.set()
+                assert daemon.wait_closed(2)
+                assert not daemon.maintenance.is_alive() and k.ids == {base}
+                assert storage.guard.closed and daemon.thin is None
+                assert pool._namespace_lock_fd is None and pool._uid_lease_fd is None
+                enforcer.close.assert_called_once()
+                thin.DmThinPool(p.config, k).close()
+                return
+            daemon.sessions[sid].touched = -10000
+            reclaim = Mock(wraps=pool.reclaim_quarantined_uids)
+            monkeypatch.setattr(pool, "reclaim_quarantined_uids", reclaim)
+            daemon.pins = worker.Pool((1,), quarantine=frozenset({1}))
+            monkeypatch.setattr(pool, "take_swept_pins", Mock(return_value=[1]))
+            tickets = Mock()
+            tickets.pool.submit.return_value.result.side_effect = RuntimeError("poll")
+            monkeypatch.setattr(daemon, "ticket_enforcer", tickets)
+            with ThreadPoolExecutor(1) as executor:
+                try:
+                    executor.submit(daemon._reap_once).result(timeout=0.75)
+                    assert not daemon.sessions and not daemon._admitted_sessions
+                    assert not daemon.pins.quarantine and daemon._thin_health()
+                    tickets.pool.submit.assert_called_once_with(tickets.poll)
+                    reclaim.assert_called_once()
+                    assert not resume.wait(0.1) and calls.call_count == 1
+                    assert k.ids == {base, 3}
+                finally:
+                    resume.set()
+                executor.submit(daemon.close).result(timeout=2)
+            assert not daemon.maintenance.is_alive() and k.ids == {base}
+            return
+        k.busy = True
+        daemon._delete(sid)
+        storage.sweep()
+        daemon._refresh_thin_health()
+        assert daemon._health()["thin_pool_quarantined"] == 1
+        with monkeypatch.context() as patch:
+            patch.setattr(storage, "dm", Mock(side_effect=OSError))
+            daemon._refresh_thin_health()
+            patch.setattr(storage, "lock", None)
+            assert daemon._thin_health()["thin_pool_offline"]
+            assert daemon._thin_health()["thin_pool_high_watermark"]
+        k.busy = False
+        storage.sweep()
+        daemon._refresh_thin_health()
+        assert not daemon._thin_health()["thin_pool_offline"]
+        assert not daemon._thin_health()["thin_pool_high_watermark"]
+        assert k.ids == {base}
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", Mock(side_effect=OSError))
+            with pytest.raises(OSError):
+                storage.save(storage.state)
+        for _ in range(2):
+            daemon._refresh_thin_health()
+            assert storage.failed and daemon._thin_health()["thin_pool_offline"]
+            assert daemon._thin_health()["thin_pool_high_watermark"]
+    finally:
+        daemon.close()
+    assert daemon.thin is None
+
+
+@pytest.mark.parametrize("fault", ["none", "chunk", "host", "deadline", "slow"])
+def test_workspace_stream(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
+    data = os.urandom(512 * 1024)
+    (tmp_path / ".hidden").write_bytes(data)
+    (tmp_path / "link").symlink_to(".hidden")
+    vm = Mock()
+    vm.exec.side_effect = [Mock(exit_code=0), Mock(exit_code=1)] if fault == "chunk" else None
+    vm.exec.return_value.exit_code = 0
+    children: list[subprocess.Popen[bytes] | subprocess.Popen[str]] = []
+    launch = subprocess.Popen
+
+    def record(*args: object, **kwargs: object) -> subprocess.Popen[bytes] | subprocess.Popen[str]:
+        child = launch(*args, **kwargs)  # type: ignore[call-overload]
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", record)
+    if fault == "slow":
+        from swarmlab.sandbox import firecracker as fc
+
+        clock = Mock()
+        clock.monotonic.return_value = 0.0
+        monkeypatch.setattr(fc, "time", clock)
+
+        def slow(cmd: str, *, rpc_limit: float) -> Mock:
+            assert cmd.startswith("echo ")
+            clock.monotonic.return_value += 0.6
+            return Mock(exit_code=0)
+
+        vm.exec.side_effect = slow
+        with pytest.raises(TimeoutError, match="deadline"):
+            FirecrackerInteractiveSession.populate_thin_workspace(vm, tmp_path, timeout_s=1)
+        assert vm.exec.call_count == 2
+        assert vm.exec.call_args.kwargs["rpc_limit"] == 0.4
+    elif fault == "deadline":
+        with pytest.raises(TimeoutError, match="deadline"):
+            FirecrackerInteractiveSession.populate_thin_workspace(vm, tmp_path, timeout_s=0)
+        vm.exec.assert_not_called()
+    elif fault == "none":
+        FirecrackerInteractiveSession.populate_thin_workspace(vm, tmp_path)
+    else:
+        with pytest.raises(RuntimeError, match="transfer" if fault == "chunk" else "unpack"):
+            FirecrackerInteractiveSession.populate_thin_workspace(
+                vm, tmp_path / "missing" if fault == "host" else tmp_path
+            )
+    assert len(children) == 1 and children[0].returncode is not None
+    archive = bytearray()
+    for call in vm.exec.call_args_list:
+        cmd = call.args[0]
+        assert (
+            len(json.dumps({"cmd": cmd, "cwd": "/work/repo", "timeout": 120}).encode() + b"\n")
+            <= 65536
+        )
+        if cmd.startswith("echo "):
+            archive.extend(base64.b64decode(cmd.split()[1]))
+    if fault == "none":
+        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+            assert tar.getmember("./link").issym()
+            hidden = tar.extractfile("./.hidden")
+            assert hidden and hidden.read() == data
+        assert vm.exec.call_args.args[0].startswith("tar -xzf ")
+    elif fault == "chunk":
+        assert vm.exec.call_count == 2
+    else:
+        assert all(call.args[0].startswith("echo ") for call in vm.exec.call_args_list)
+
+
+@pytest.mark.skipif(
+    not shutil.which("cc") or not Path("/usr/include/linux/bpf.h").exists(),
+    reason="Linux C toolchain required",
+)
+def test_policy_cli(tmp_path: Path) -> None:
+    binary = tmp_path / "policy"
+    subprocess.run(
+        [
+            "cc",
+            "-std=c11",
+            "-pedantic",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wconversion",
+            "scripts/thin_device_policy.c",
+            "-o",
+            binary,
+        ],
+        check=True,
+    )
+    for major, minor in [
+        ("", "1"),
+        ("-1", "1"),
+        ("1", "2x"),
+        ("4096", "0"),
+        ("1", "1048576"),
+        ("1", "9" * 40),
+        (" 1", "2"),
+    ]:
+        assert subprocess.run([binary, tmp_path / "missing", major, minor]).returncode == 2
+    assert subprocess.run([binary, tmp_path / "missing", "253", "3"]).returncode == 1
+
+
+@pytest.mark.parametrize(
+    "fault", ["ok", "symlink", "owner", "dir-write", "file-write", "directory", "noexec"]
+)
+def test_validate_thin_policy(monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
+    from swarmlab.sandbox.firecracker import THIN_POLICY
+
+    def info(path: Path) -> Mock:
+        mode = stat.S_IFREG if path == THIN_POLICY else stat.S_IFDIR
+        if path == THIN_POLICY.parent:
+            if fault == "symlink":
+                mode = stat.S_IFLNK
+            if fault == "dir-write":
+                mode |= 0o020
+        if path == THIN_POLICY:
+            if fault == "directory":
+                mode = stat.S_IFDIR
+            if fault == "file-write":
+                mode |= 0o002
+        return Mock(st_mode=mode | 0o755, st_uid=int(fault == "owner"))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "lstat", info)
+        patch.setattr(os, "access", Mock(return_value=fault != "noexec"))
+        if fault == "ok":
+            FirecrackerInteractiveSession.validate_thin_policy()
+        else:
+            with pytest.raises(RuntimeError, match="untrusted"):
+                FirecrackerInteractiveSession.validate_thin_policy()
+
+
+def test_maintenance_backoff() -> None:
+    from swarmlab.cluster import worker_daemon as worker
+
+    daemon = Mock(thin_interval=1, thin=(Mock(), 1))
+    daemon._thin_status = {}
+    daemon.stop_event.wait.side_effect = [False, False, True]
+    daemon.stop_event.is_set.return_value = False
+    daemon.thin[0].sweep.side_effect = [RuntimeError("fault"), TimeoutError()]
+    worker.ClusterWorkerDaemon._maintain_thin(daemon)
+    assert [c.args[0] for c in daemon.stop_event.wait.call_args_list] == [1, 2, 1]
+    daemon._refresh_thin_health.assert_called_once()
+
+
+def test_sweep_cursor(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    p, _, image, _ = env
+    b = p.import_base(image)
+    p.enqueue_retirement(999)
+    for owner in ("first", "second"):
+        p.enqueue_retirement(p.snapshot(b, owner, image.parent / owner / "work.ext4", 10, 11))
+    attempt = Mock(side_effect=TimeoutError)
+    monkeypatch.setattr(p, "_release", attempt)
+    for _ in range(2):
+        with pytest.raises(TimeoutError):
+            p.sweep()
+    assert not p._pending and [c.args[0] for c in attempt.call_args_list] == [2, 3]
+
+
+def test_subprocess_shutdown(tmp_path: Path) -> None:
+    from swarmlab.sandbox.firecracker import FirecrackerSnapshotPool
+
+    script = """
+import os, sqlite3, sys, time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+from swarmlab.cluster import worker_daemon as worker
+from swarmlab.cluster.worker_ticket import TicketEnforcer
+
+root = Path(sys.argv[1])
+os.environ['SWARMLAB_WORKER_TOKEN'] = 'a' * 40
+pool = worker.FirecrackerSnapshotPool(root, lock_dir=root/'locks', cgroup_root=root/'cg')
+class Tickets(TicketEnforcer):
+    def __init__(self):
+        self.pool = ThreadPoolExecutor(1)
+        self.s = SimpleNamespace(db=self.pool.submit(sqlite3.connect, root/'db').result())
+    def poll(self):
+        (root/'entered').touch()
+        while not (root/'resume').exists():
+            time.sleep(0.01)
+    def close(self):
+        super().close()
+        (root/'closed').touch()
+
+class Worker(worker.ClusterWorkerDaemon):
+    def start(self):
+        self.thin_shutdown_s = 0.15
+        self.idle_seconds = 0.2
+        self.ticket_enforcer = Tickets()
+        super().start()
+    def close(self):
+        super().close()
+        (root/'bounded').touch()
+
+with patch.object(worker, 'FirecrackerSnapshotPool', return_value=pool), patch.object(worker, 'ClusterWorkerDaemon', Worker):
+    raise SystemExit(worker.main(['--port', '0']))
+"""
+    rival = FirecrackerSnapshotPool(
+        tmp_path, lock_dir=tmp_path / "locks", cgroup_root=tmp_path / "cg"
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", script, str(tmp_path)], stderr=subprocess.PIPE
+    ) as child:
+
+        def marker(name: str) -> None:
+            deadline = time.monotonic() + 8
+            while not (tmp_path / name).exists():
+                assert child.poll() is None, child.communicate()[1]
+                assert time.monotonic() < deadline, name
+                time.sleep(0.01)
+
+        try:
+            marker("entered")
+            child.terminate()
+            marker("bounded")
+            with pytest.raises(subprocess.TimeoutExpired):
+                child.wait(0.3)
+            assert not (tmp_path / "closed").exists()
+            with pytest.raises(RuntimeError, match="namespace is locked"):
+                rival.acquire_namespace_lock()
+        finally:
+            (tmp_path / "resume").touch()
+            try:
+                _, stderr = child.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                raise
+        assert child.returncode == 0 and b"Traceback" not in stderr, stderr
+        assert (tmp_path / "closed").exists()
+    rival.acquire_namespace_lock()
+    rival.close()

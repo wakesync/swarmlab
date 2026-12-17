@@ -32,6 +32,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Generator
+from concurrent.futures import Future, wait
 from dataclasses import dataclass, field, replace
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -44,6 +45,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from swarmlab.adapters.flashprove import DEFAULT_ALLOWED_PATHS, DEFAULT_FROZEN_PATHS
 from swarmlab.contracts.hashing import canonical_sha256
+from swarmlab.core.thin_storage import RETIRING, ThinPressure, ThinUnavailable
 from swarmlab.core.witness_pool import Pool, accepts_shape
 from swarmlab.sandbox.firecracker import (
     LEGACY_RUNNER_WORK_MIB,
@@ -61,6 +63,7 @@ from swarmlab.sandbox.firecracker import (
 )
 from swarmlab.sandbox.patch_guard import inspect_unified_diff
 from swarmlab.sandbox.protocol import ExecutionRequest
+from swarmlab.sandbox.thin_storage import DmThinPool, ThinPoolConfig, maintenance_budget, pressure
 
 from .worker_ticket import TicketEnforcer
 
@@ -507,6 +510,7 @@ class ClusterWorkerDaemon:
         max_staging_files: int = 65536,
         enforce_staging_mount: bool | None = None,
         sweep_on_start: bool = True,
+        thin_config: tuple[ThinPoolConfig, int] | None = None,
         runner_supports_work_mib: bool = False,
         ticket_enforcer: TicketEnforcer | None = None,
         jailed_verify: bool = False,
@@ -578,6 +582,9 @@ class ClusterWorkerDaemon:
         self.max_staging_mib = max_staging_mib
         self.max_staging_files = max_staging_files
         self.enforce_staging_mount = enforce_staging_mount
+        self._thin_status: dict[str, object] = {}
+        self.thin_config = thin_config
+        self.thin: tuple[DmThinPool, int] | None = None
         self.sweep_on_start = sweep_on_start
         self.runner_supports_work_mib = runner_supports_work_mib
         self.jailed_verify = jailed_verify
@@ -590,6 +597,9 @@ class ClusterWorkerDaemon:
         self._reserved_mem_mib = 0
         self._reserved_ramdisk_mib = 0
         self.stop_event = threading.Event()
+        self._close_started = threading.Lock()
+        self._drain_thread: threading.Thread | None = None
+        self._drain_errors: list[Exception] = []
         self.handshakes: set[ssl.SSLSocket] = set()
         self.ticket_enforcer = ticket_enforcer
         self.server = _Server(
@@ -602,7 +612,13 @@ class ClusterWorkerDaemon:
         self.thread = threading.Thread(
             target=self.server.serve_forever, kwargs={"poll_interval": 0.1}
         )
+        self._ticket_poll: Future[None] | None = None
         self.reaper = threading.Thread(target=self._reap)
+        self.thin_interval = 5.0
+        self.thin_shutdown_s = 2.0
+        self.maintenance = threading.Thread(
+            target=self._maintain_thin, name="thin-maintenance", daemon=True
+        )
 
     @property
     def port(self) -> int:
@@ -617,32 +633,113 @@ class ClusterWorkerDaemon:
                     self.pins = Pool(
                         self.pins.pins, quarantine=self.pool.orphan_pins(self.pins.pins)
                     )
+            if self.thin_config is not None:
+                config, base = self.thin_config
+                if (
+                    not self.sweep_on_start
+                    or self.pool.jailer is None
+                    or self.pool.has_custom_launcher
+                ):
+                    raise RuntimeError(
+                        "thin mode requires orphan fencing, built-in jailer and thin device policy"
+                    )
+                FirecrackerInteractiveSession.validate_thin_policy()
+                runs = self.pool.ramdisk / "run"
+                runs.mkdir(mode=0o755, exist_ok=True)
+                if os.statvfs(runs).f_flag & os.ST_NODEV:
+                    raise RuntimeError("thin jail mounted nodev")
+                pool = DmThinPool(config, initialize=False)
+                self.thin = (pool, base)
+                device = pool.state.get(base)
+                sectors = pool.sizes[base]
+                if (
+                    device.parent
+                    or device.phase != "ready"
+                    or base not in pool.confirmed
+                    or sectors % 2048
+                    or not 32 <= sectors // 2048 <= 4096
+                ):
+                    raise ValueError("invalid thin work base")
+                self._refresh_thin_health()
             if self.cores:
                 # HTTP and reaper threads inherit the housekeeping core.
                 os.sched_setaffinity(0, self.cores[0])
             self.thread.start()
             self.reaper.start()
+            if self.thin:
+                self.maintenance.start()
         except BaseException:
+            if self.thin is not None:
+                self.thin[0].close()
+                self.thin = None
             self.pool.release_namespace_lock()
             raise
 
     def close(self) -> None:
+        """Start cleanup and wait at most thin_shutdown_s. Repeat calls return immediately.
+
+        Raise completed cleanup errors; process owners must also call wait_closed().
+        """
+        deadline = time.monotonic() + self.thin_shutdown_s
+        if not self._close_started.acquire(blocking=False):
+            return
         self.stop_event.set()
-        with self.lock:
-            for sock in self.handshakes:
-                with contextlib.suppress(OSError):
-                    sock.shutdown(socket.SHUT_RDWR)
+
+        # Even HTTP shutdown and VM close can block. Transfer ownership to one
+        # finisher and bound only the caller's wait, never the owners' lifetime.
+        def finish() -> None:
+            try:
+                with contextlib.ExitStack() as cleanup:
+                    cleanup.callback(self._finish_close, deadline)
+                    with self.lock:
+                        for sock in self.handshakes:
+                            with contextlib.suppress(OSError):
+                                sock.shutdown(socket.SHUT_RDWR)
+                        for sid in reversed(self.sessions):
+                            cleanup.callback(self._delete, sid, idle_only=True)
+            except Exception as exc:
+                logging.getLogger(__name__).exception("worker shutdown failed")
+                self._drain_errors.append(exc)
+
+        drain = threading.Thread(target=finish, name="worker-drain", daemon=True)
+        drain.start()
+        self._drain_thread = drain
+        self.wait_closed(max(0, deadline - time.monotonic()))
+
+    def wait_closed(self, timeout: float | None = None) -> bool:
+        """After close(), join cleanup. Return False on timeout, True if done or not started.
+
+        The first waiter observing completion (including close) raises any cleanup error.
+        """
+        drain = self._drain_thread
+        if drain is not None:
+            drain.join(timeout)
+            if drain.is_alive():
+                return False
+            with self.lock:
+                if self._drain_errors:
+                    raise self._drain_errors.pop()
+        return True
+
+    def _finish_close(self, deadline: float) -> None:
         if self.thread.is_alive():
             self.server.shutdown()
             self.thread.join()
         self.server.server_close()
         if self.reaper.is_alive():
             self.reaper.join()
-        for sid in list(self.sessions):
-            self._delete(sid)
-        self.pool.close()
-        if self.ticket_enforcer:
-            self.ticket_enforcer.close()
+        if self._ticket_poll is not None and not self._ticket_poll.done():
+            wait([self._ticket_poll])
+        # LIFO: remaining sessions, storage, tickets, namespace and UID lease.
+        with contextlib.ExitStack() as cleanup:
+            cleanup.callback(self.pool.close)
+            if self.ticket_enforcer:
+                cleanup.callback(self.ticket_enforcer.close)
+            if self.thin is not None:
+                cleanup.callback(setattr, self, "thin", None)
+                cleanup.callback(self._drain_thin, self.thin[0], deadline)
+            for sid in reversed(list(self.sessions)):
+                cleanup.callback(self._delete, sid)
 
     def _acquire(self, *, verify: bool, vcpus: int = 1) -> int | None:
         # Publish admission before dropping the lock, including the VM boot window.
@@ -1179,7 +1276,20 @@ class ClusterWorkerDaemon:
         req_disk = 0
         vm: FirecrackerInteractiveSession | None = None
         try:
-            hit = self._restore_source(req)
+            if self.thin_config and self.thin is None:
+                raise _HTTPError(503, "thin pool offline")
+            if self.thin is not None:
+                pool, base = self.thin
+                try:
+                    with maintenance_budget(0.5), pool.maintenance_lock():
+                        if pool.sizes[base] != req.work_mib * 2048:
+                            raise _HTTPError(400, "work_mib must match thin base")
+                        high = pool.high()
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                    raise ThinUnavailable("thin pool unavailable") from exc
+                if high:
+                    raise _HTTPError(429, "thin pool high watermark")
+            hit = self._restore_source(req) if self.thin is None else None
             if hit is not None:
                 req_mem, req_disk = self._reserve_resources(
                     req.mem_mib, req.work_mib, include_snapshot_cache=False, has_repo=False
@@ -1201,8 +1311,8 @@ class ClusterWorkerDaemon:
             if vm is None:
                 req_mem, req_disk = self._reserve_resources(
                     req.mem_mib,
-                    req.work_mib,
-                    include_snapshot_cache=req.use_snapshot,
+                    req.work_mib if self.thin is None else 0,
+                    include_snapshot_cache=req.use_snapshot and self.thin is None,
                     has_repo=bool(req.repo_path or req.repo_url),
                     artifact_stage_mib=self.pool.pending_artifact_stage_mib(),
                 )
@@ -1214,7 +1324,8 @@ class ClusterWorkerDaemon:
                         vcpus=req.vcpus,
                         mem_mib=req.mem_mib,
                         work_mib=req.work_mib,
-                        use_snapshot=req.use_snapshot,
+                        use_snapshot=req.use_snapshot and self.thin is None,
+                        thin=self.thin,
                         bridge_gateway=req.bridge_gateway,
                         vsock_port=req.vsock_port,
                     )
@@ -1228,7 +1339,11 @@ class ClusterWorkerDaemon:
                 "restored_from_snapshot": vm.restored_from_snapshot,
             }
             with self.lock:
-                self.sessions[sid] = _Slot(vm, mem_mib=req.mem_mib, work_mib=req.work_mib)
+                if self.stop_event.is_set():
+                    raise _HTTPError(503, "worker stopping")
+                self.sessions[sid] = _Slot(
+                    vm, mem_mib=req.mem_mib, work_mib=req.work_mib if self.thin is None else 0
+                )
                 assert self._reserved_mem_mib >= req_mem >= 0
                 self._reserved_mem_mib -= req_mem
                 assert self._reserved_ramdisk_mib >= req_disk >= 0
@@ -1236,7 +1351,7 @@ class ClusterWorkerDaemon:
                 req_mem = 0
                 req_disk = 0
             return response
-        except BaseException:
+        except BaseException as error:
             try:
                 if vm is not None:
                     vm.close()
@@ -1244,6 +1359,10 @@ class ClusterWorkerDaemon:
                 if req_mem or req_disk:
                     self._release_resources(req_mem, req_disk)
                 self._release_session()
+            if isinstance(error, ThinPressure):
+                raise _HTTPError(429, "thin pool high watermark") from error
+            if isinstance(error, ThinUnavailable):
+                raise _HTTPError(503, "thin pool unavailable") from error
             raise
 
     def _verify(self, req: _Verify) -> dict[str, object]:
@@ -1521,15 +1640,15 @@ class ClusterWorkerDaemon:
             raise _HTTPError(504, "jailed verify setup exhausted the timeout budget")
         return remaining
 
-    def _delete(self, sid: str, *, expired: bool = False) -> None:
+    def _delete(self, sid: str, *, expired: bool = False, idle_only: bool = False) -> None:
         with self.lock:
             slot = self.sessions.get(sid)
             if not slot or (expired and time.monotonic() - slot.touched < self.idle_seconds):
-                if expired:
+                if expired or idle_only:
                     return
                 raise _HTTPError(404, "unknown session")
             if not slot.lock.acquire(False):
-                if expired:
+                if expired or idle_only:
                     return
                 raise _HTTPError(409, "session busy")
             del self.sessions[sid]
@@ -1545,9 +1664,6 @@ class ClusterWorkerDaemon:
         while not self.stop_event.wait(delay):
             try:
                 self._reap_once()
-                if self.ticket_enforcer:
-                    enforcer = self.ticket_enforcer
-                    enforcer.pool.submit(enforcer.poll).result()
                 delay = interval
             except Exception as exc:
                 logging.getLogger(__name__).warning("worker poll failed: %s", type(exc).__name__)
@@ -1568,6 +1684,93 @@ class ClusterWorkerDaemon:
             if self.pins.quarantine:
                 for cpu in self.pool.take_swept_pins(self.pins.quarantine):
                     self.pins = self.pins.sweep(cpu, empty=True)
+
+        if self.ticket_enforcer:
+            enforcer = self.ticket_enforcer
+            try:
+                poll = enforcer.pool.submit(enforcer.poll)
+                self._ticket_poll = poll
+                while not poll.done():
+                    if self.stop_event.wait(0.025):
+                        poll.cancel()
+                        return
+                poll.result()
+            except Exception:
+                # Ticket failures must not back off unrelated VM reclamation.
+                logging.getLogger(__name__).exception("ticket poll failed")
+
+    def _drain_thin(self, pool: DmThinPool, deadline: float) -> None:
+        def remaining() -> float:
+            return max(0.0, deadline - time.monotonic())
+
+        try:
+            if self.maintenance.is_alive():
+                self.maintenance.join(timeout=remaining())
+            if not self.maintenance.is_alive() and remaining():
+                with maintenance_budget(remaining()):
+                    pool.sweep()
+        except TimeoutError:
+            logging.getLogger(__name__).warning("final thin sweep deadline reached")
+        finally:
+            # No daemon lock held here. The deadline limits caller wait, not ownership.
+            if self.maintenance.is_alive():
+                self.maintenance.join()
+            pool.close(timeout=None)
+
+    def _maintain_thin(self) -> None:
+        assert self.thin is not None
+        pool, _ = self.thin
+        delay = self.thin_interval
+        while not self.stop_event.wait(delay):
+            try:
+                try:
+                    with maintenance_budget():
+                        pool.sweep()
+                except TimeoutError:
+                    logging.getLogger(__name__).warning("thin sweep deadline reached")
+                if self.stop_event.is_set():
+                    return
+                self._refresh_thin_health()
+                delay = self.thin_interval
+            except Exception:
+                delay = min(30, delay * 2)
+                logging.getLogger(__name__).exception("thin maintenance failed")
+                self._thin_status = {
+                    **self._thin_status,
+                    "thin_pool_offline": True,
+                    "thin_pool_high_watermark": True,
+                }
+
+    def _thin_health(self) -> dict[str, object]:
+        # Never wait for dmsetup or its lock on the HTTP thread.
+        return self._thin_status.copy() if self.thin else {}
+
+    def _refresh_thin_health(self) -> None:
+        thin = self.thin
+        if thin is None:
+            return
+        pool, base = thin
+        with maintenance_budget(2), pool.maintenance_lock():
+            try:
+                status = pool.dm("status", pool.pool)
+                high = pressure(status, pool.config)
+                meta, data = status.split()[4:6]
+                offline = False
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                high = offline = True
+                meta = data = None
+            self._thin_status = {
+                "thin_pool_enabled": True,
+                "thin_pool_metadata_blocks": meta,
+                "thin_pool_data_blocks": data,
+                "thin_pool_offline": offline,
+                "thin_pool_high_watermark": high,
+                "thin_pool_work_mib": pool.sizes[base] // 2048,
+                "thin_pool_active": sum(
+                    bool(d.parent) and d.phase not in RETIRING for d in pool.state.devices
+                ),
+                "thin_pool_quarantined": sum(d.phase in RETIRING for d in pool.state.devices),
+            }
 
     def _health(self) -> dict[str, object]:
         _, ram_free_mib = _read_meminfo_mib()
@@ -1590,6 +1793,7 @@ class ClusterWorkerDaemon:
             "active_sessions": count,
             "active_verifies": verifies,
             **snapshot,
+            **self._thin_health(),
             "free_verify_slots": snapshot["available_verify_slots"],
             "host_cpus": self.cores[0] if self.cores else [],
             "exclusive_verify": self.exclusive_verify,
@@ -1641,6 +1845,8 @@ class ClusterWorkerDaemon:
                 slot.lock.release()
             if evicted_on_timeout:
                 self._release_session()
+            elif self.stop_event.is_set():
+                self._delete(sid, idle_only=True)
 
     def _handler(self) -> type[BaseHTTPRequestHandler]:
         owner = self
@@ -1804,7 +2010,24 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--require-ticket", action="store_true")
     parser.add_argument("--ticket-config", type=Path)
+    parser.add_argument("--thin-pool")
+    parser.add_argument("--thin-journal", type=Path)
+    parser.add_argument("--thin-base", type=int, help="pre-imported empty ext4 template ID")
     args = parser.parse_args(argv)
+    thin_config = None
+    if any(v is not None for v in (args.thin_pool, args.thin_journal, args.thin_base)):
+        if (
+            not args.thin_pool
+            or not args.thin_journal
+            or not args.thin_journal.is_absolute()
+            or not args.thin_base
+            or args.thin_base < 1
+        ):
+            parser.error("require --thin-pool, absolute --thin-journal and positive --thin-base")
+        try:
+            thin_config = (ThinPoolConfig(args.thin_pool, args.thin_journal), args.thin_base)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.mem_overhead_mib < 0:
         parser.error("--mem-overhead-mib must be nonnegative")
     enforcer = None
@@ -1845,6 +2068,7 @@ def main(argv: list[str] | None = None) -> int:
         args.host,
         args.port,
         token=token,
+        thin_config=thin_config,
         ticket_enforcer=enforcer,
         allow_insecure_wildcard=args.allow_insecure_wildcard,
         pool=pool,
@@ -1879,6 +2103,7 @@ def main(argv: list[str] | None = None) -> int:
         stopped.wait()
     finally:
         daemon.close()
+        daemon.wait_closed()  # Keep executors usable until all cleanup returns.
     return 0
 
 

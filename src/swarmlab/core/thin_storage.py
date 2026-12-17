@@ -38,6 +38,14 @@ class State:
 RETIRING = ("tearing_down", "quarantined", "deleting")
 
 
+class ThinPressure(ValueError):
+    """Watermark prevents allocation."""
+
+
+class ThinUnavailable(ValueError):
+    """Storage unavailable or IDs exhausted."""
+
+
 def advance(s: State, op: str, i: int = 0, owner: str = "", high: bool = False) -> State:
     if (
         type(i) is not int
@@ -46,8 +54,10 @@ def advance(s: State, op: str, i: int = 0, owner: str = "", high: bool = False) 
     ):
         raise ValueError("invalid integer metadata")
     if op in ("base", "snap"):
-        if high or not 1 <= s.next_id < 2**24 or any(d.id >= s.next_id for d in s.devices):
-            raise ValueError("allocation denied")
+        if high:
+            raise ThinPressure("allocation denied")
+        if not 1 <= s.next_id < 2**24 or any(d.id >= s.next_id for d in s.devices):
+            raise ThinUnavailable("allocation denied")
         if op == "snap":
             base = s.get(i)
             if base.phase != "ready" or not owner or any(d.owner == owner for d in s.devices):

@@ -5,7 +5,7 @@ These are sampled safety checks, not proofs of liveness or of the deployed Pytho
 | State machine | Status | Boundary |
 | --- | --- | --- |
 | `rlvr_session_lifecycle` / `core/rlvr_session` | Quint + Core + ITF | Two one-slot nodes, atomic work and witness reservation, handoff vs stop, score vs close, drain. The fixed relation has at most one work owner. The test exhausts reachable reducer states against an independent Python transcription of the fixed guards, updates and five invariants. It also checks all 41 states of 100 seeded traces, requires all four witnesses and rejects a corrupted slot count. `rlvr/env_server` runs one reducer per logical reservation under the registry lock, with a separate server stop barrier. Retries continue scoring until success or teardown. NodePool still owns physical capacity, same-node and deferred witness modes; RPCs and scheduling are not modeled. |
-| `dm_thin_storage` / `core/thin_storage` | Quint + Core + ITF | One template generation, two child IDs and two guests. Exhaustive bidirectional comparison with an independent Python relation plus 100 seeded traces. Checks binding, refs, pressure, mapped teardown, quarantine and restart. Use tmpfs jails: host reboot loses mapper identity, so persistent orphan nodes pin snapshots until offline operator cleanup. Base mapping is abstracted; either watermark means high. Fake commands test the shell, not kernel behavior, crash durability or Firecracker boot. |
+| `dm_thin_storage` / `core/thin_storage` | Quint + Core + ITF | One template generation, two child IDs and two guests. Exhaustive bidirectional comparison with an independent Python relation plus 100 seeded traces. Checks binding, refs, pressure, mapped teardown, quarantine and restart. Use tmpfs jails: host reboot loses mapper identity, so persistent orphan nodes pin snapshots until offline operator cleanup. Base mapping is abstracted; either watermark means high. VM close queues IDs without taking the pool lock. Until the single maintenance thread journals teardown, the active snapshot still pins its ID and parent; restart retires orphans. Queueing is a model stutter. Scheduling, command deadlines and cached health freshness are shell concerns, not proved. Shutdown tears down sessions first, then shares a bounded drain budget between joining maintenance and a final sweep. Active storage operations retain the journal guard. Fake commands test the shell, not kernel behavior, crash durability or Firecracker boot. |
 | `v2_network_grants` / `core/network_grants` | Quint + Core + ITF | Two independent TAP slots, two shared single-use tokens, global 60-second ticks through 120 seconds. Exhaustive bidirectional successor comparison, five guarded regression controls and 100 seeded traces cover generation fencing, installation, duplicate rejection, consumption and restart quarantine. Netdev pins MAC and guest source, not IPv4 destination; inet redirects Steward before generic TLS and drops forwarding. Host tests use fake command execution, nft syntax checks and real Cedar. Journal durability, clock integrity, kernel packet paths and Cedar are not formal proofs. Requires one journal owner, trusted time and stopped guests before teardown. |
 | `gateway_lease_lifecycle` / `core/gateway_lease` | Quint + Core + ITF | One exclusive slot, two generations, two pins and two keys per generation. Graceful fleet stop closes pool admission only; accepted episodes retain their turns. Escalation or final drain sends the modeled slot stop; final unpin drains. All five invariants checked over Python reachability; exact event, acceptance and post-state comparison with the evaluated Quint relation, 100 seeded traces and five dropped-guard faults. Host retains claims through reset and checks lease identity across pools. Charges count distinct successful client keys, not upstream billing, ambiguous reservations, or durable replay. Fleet shutdown wiring, cancellation cleanup, pool-wide limits, reset I/O and cross-pool exclusion tested, not modeled. |
 | `fleet_runner_lifecycle` / `core/fleet_runner` | Quint + Core + ITF | One episode, normal vs bounded stop drain, force cancellation with usage retained, strict jail override across repeated stops and independent signal reader ownership. Runner stop requires settled work; the surrounding signal context may close afterward or during interrupted startup. Exhaustive reducer comparison against independent guards plus 100 seeded Quint traces. Runtime delegates decisions; synchronous reservation can abort before verification. The ledger gate admits publication under lock, not rollback of an admitted write. No timing, thread scheduling, OS close success, RPC termination or storage durability proof. |
@@ -51,19 +51,51 @@ it, create aliases or use another writer. Fence prior launchers before reopening
 Ambiguous create acknowledgments and missing delete acknowledgments can pin IDs and
 references indefinitely; inspect offline against pool metadata before manual recovery.
 
-Import a trusted immutable sector-aligned ext4 file with `import_base`, then call
-`stage_work_disk_thin(pool, base)` on a fresh jailed interactive session instead of
-copy staging before boot. The operator must provide a private daemon-controlled jail
-path with block-device access, a unique unprivileged UID and an appropriate device
-policy. Session close releases after VMM shutdown; call `sweep()` for retryable failures.
-No automatic worker selection or snapshot manifest substitution. Default copy stays on.
+Import a trusted immutable empty ext4 template containing `/repo` with
+`import_base` and close the provisioning handle. Use a whole-MiB size (32..4096)
+matching the requested `work_mib`. The worker accepts only existing ready base IDs:
+`--thin-pool NAME --thin-journal /private/durable/journal --thin-base ID`.
+All three flags are required together. Startup takes the launcher namespace lock,
+sweeps VM orphans, then opens the journal with `initialize=False` for exclusive
+recovery. Never point two journals at one pool. The worker does not provision
+pools or verify the contents of a previously imported template.
+
+Interactive sessions boot cold with `stage_work_disk_thin(pool, base)`; they bypass
+VM snapshot capture/restore even when requested. Repo checkouts stream as a gzip
+tar over guest RPC and unpack as the guest user (requires tar, gzip, base64 and
+room for both archive and checkout). Verification is unchanged. The operator must
+provide a private daemon-controlled jail path with block-device access,
+a unique unprivileged UID and an appropriate device
+policy. VM close queues retirement in memory without taking the pool lock.
+The dedicated `thin-maintenance` thread sweeps queued and retired devices.
+Shutdown starts idle teardown before waiting for HTTP or reaper joins. Busy
+sessions close as handlers release them or during the final drain. One deadline
+bounds the `close()` caller's wait. `main()` waits for the finisher via `wait_closed()`
+so interpreter shutdown cannot interrupt cleanup. In-flight HTTP, ticket polls and
+storage commands retain their pins and ownership until they return. After sessions
+and maintenance drain, the journal guard closes synchronously, then the ticket
+enforcer, then namespace locks and the UID lease. An indefinitely wedged external
+poll or command retains ownership until cleared or the process receives `SIGKILL`.
+Default copy stays on.
+No automatic worker selection or snapshot manifest substitution.
 
 ### Thin storage host boundary
 
 `firecracker.py` owns the VMM-dead-before-unmap handoff outside the reducer:
-clean close releases synchronously; uncertain shutdown only journals retirement.
+both clean and uncertain shutdown enqueue retirement; the durable snapshot pins its ID until cleanup.
 A later sweep relies on non-forced mapper removal refusing open devices. Use a
 private jail tree on a chroot base mounted without `nodev`, and allowlist the
 work disk major/minor for read/write in the VMM cgroup device policy.
-`work_disk_allocated_mib()` returns `0` for block-device nodes, not physical
-pool usage, pending Phase 1 worker_daemon wiring.
+Build `scripts/thin_device_policy.c` as `/usr/local/libexec/swarmlab-thin-policy`
+(root-owned in a trusted directory, mode 0755). The worker checks VMM membership
+and requires cgroup-v2 device BPF attachment before boot. This restricts block
+access to the child major/minor, denies block mknod and preserves inherited
+restrictions. The host must support this attachment and permit access in ancestors.
+
+`work_disk_allocated_mib()` measures regular-file blocks only. Thin work disks
+consume zero ramdisk reservation; checkout staging, artifacts and VM memory remain
+budgeted. Health reports data and metadata blocks as `used/total`, pressure,
+active and retired counts. Pressure refuses new interactive admissions; this
+is not a reservation against future writes. Monitor both watermarks externally.
+Kernel behavior, helper installation, guest transport and node density are outside
+the reducer proof.
