@@ -1350,7 +1350,7 @@ class FleetRunner:
                 limits=self._config.limits,
                 shape=self._config.shape,
                 witness_shape=self._config.witness_shape,
-                replay_cancelled=cancelled,
+                replay_cancelled=self._cancel_replay.is_set,
                 source=task.source,
                 budget=self._budget,
                 tool_mode=self._config.tool_mode,
@@ -2249,9 +2249,6 @@ def _dispatch_signals(runner: FleetRunner) -> Generator[None]:
         return
 
     # A handler can interrupt stop() itself while it holds a non-reentrant lock.
-    reader, writer = os.pipe()
-    os.set_blocking(writer, False)
-
     def handle_signal(signum: int, frame: Any) -> None:
         try:  # noqa: SIM105 - keep the signal handler free of context managers
             os.write(writer, bytes([signum & 0xFF]))
@@ -2270,21 +2267,34 @@ def _dispatch_signals(runner: FleetRunner) -> Generator[None]:
         finally:
             os.close(reader)
 
-    dispatcher = threading.Thread(target=dispatch, daemon=True, name="fleet-signals")
-    dispatcher.start()
-    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    dispatcher: threading.Thread | None = None
+    previous: dict[signal.Signals, Any] = {}
+    reader, writer = os.pipe()
     try:
-        for sig in previous:
+        os.set_blocking(writer, False)
+        candidate = threading.Thread(target=dispatch, daemon=True, name="fleet-signals")
+        candidate.start()
+        dispatcher = candidate
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous[sig] = signal.getsignal(sig)
             signal.signal(sig, handle_signal)
         yield
     finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
-        # Closing the writer also delivers EOF if the pipe was full.
-        with contextlib.suppress(OSError):
-            os.write(writer, b"\x00")
-        os.close(writer)
-        dispatcher.join(timeout=1)
+        try:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+        finally:
+            if dispatcher is not None:
+                with contextlib.suppress(OSError):
+                    os.write(writer, b"\x00")
+            # Closing the writer also delivers EOF if the pipe was full.
+            with contextlib.suppress(OSError):
+                os.close(writer)
+            if dispatcher is not None:
+                dispatcher.join(timeout=1)
+            else:
+                with contextlib.suppress(OSError):
+                    os.close(reader)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

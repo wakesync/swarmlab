@@ -52,6 +52,7 @@ from swarmlab.cluster.fleet_runner import (
     FleetRunner,
     FleetTask,
     NodePool,
+    _dispatch_signals,
     build_parser,
     config_from_args,
     parse_price_table,
@@ -3512,6 +3513,72 @@ def test_strict_health_cancel(
     )
     if not asynchronous:
         assert outcome.error == "witness replay cancelled"
+
+
+@pytest.mark.parametrize("escalate", [False, True])
+def test_sync_stop_during_verify(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], escalate: bool
+) -> None:
+    config = FleetConfig(
+        tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+        worker_urls=tuple(w.url for w in workers),
+        llm_factory=lambda i: ScriptedChat(i + 3),
+        ledger_root=tmp_path / "ledger",
+        concurrency=1,
+        episodes=1,
+        worker_token=WORKER_TOKEN,
+        witness_host=workers[1].node,
+        async_witness=False,
+    )
+    runner = FleetRunner(config)
+    release, timed_out = threading.Event(), threading.Event()
+
+    def stop(body: dict[str, Any], envelope: dict[str, Any]) -> None:
+        runner.stop("signal 2")
+        if escalate:
+            runner.stop("signal 2", cancel_replays=True)
+            if not release.wait(5):
+                timed_out.set()
+
+    workers[1].on_verify = stop
+    with (
+        patch.object(runner, "_finish", wraps=runner._finish) as finish,
+        patch("swarmlab.cluster.fleet_runner.config_from_args", return_value=config),
+        patch("swarmlab.cluster.fleet_runner.FleetRunner", return_value=runner),
+    ):
+        try:
+            assert fleet_main(_signal_cli()) == 0
+        finally:
+            release.set()
+    assert not timed_out.is_set()
+    assert runner.summary.stop_reason == "signal 2"
+    assert runner.summary.verdicts == {"worker_error" if escalate else "pass": 1}
+    assert len(LedgerStore(config.ledger_root).list_receipts()) == (0 if escalate else 1)
+    outcome = finish.call_args.args[2]
+    assert (outcome.turns, outcome.prompt_tokens, outcome.completion_tokens, outcome.cost_usd) == (
+        2,
+        200,
+        20,
+        0.02,
+    )
+
+
+@pytest.mark.parametrize(
+    "target, error", [("os.set_blocking", OSError), ("threading.Thread.start", RuntimeError)]
+)
+def test_signal_startup_closes_pipe(target: str, error: type[Exception]) -> None:
+    pipe = os.pipe()
+    with (
+        patch("os.pipe", return_value=pipe),
+        patch(target, side_effect=error),
+        pytest.raises(error),
+        _dispatch_signals(Mock()),
+    ):
+        pytest.fail("dispatcher started")
+    for fd in pipe:
+        with pytest.raises(OSError) as exc:
+            os.fstat(fd)
+        assert exc.value.errno == errno.EBADF
 
 
 def test_main_dispatches_signals_off_thread() -> None:
