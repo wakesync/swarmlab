@@ -381,6 +381,9 @@ class WorkerHealth:
     active_verifies: int = 0
     jailed_verify: bool = False
     verify_slots: int = 1
+    available_verify_slots: int | None = None
+    verify_pins: bool = False
+    exclusive_verify: bool = False
 
     @property
     def free_slots(self) -> int:
@@ -692,6 +695,7 @@ class RemoteWorkerClient:
 
     def health(self) -> WorkerHealth:
         obj = self._request("GET", "/v1/health")
+        pins = obj.get("verify_pins")
         return self._parse(
             lambda: WorkerHealth(
                 ok=_get_bool(obj, "ok"),
@@ -704,6 +708,12 @@ class RemoteWorkerClient:
                 max_sessions=_get_int(obj, "max_sessions"),
                 snapshots_cached=_get_str_list(obj, "snapshots_cached"),
                 jailed_verify=_get_bool(obj, "jailed_verify") if "jailed_verify" in obj else False,
+                verify_pins=pins is True
+                or (isinstance(pins, list) and len(cast(list[object], pins)) > 0),
+                exclusive_verify=obj.get("exclusive_verify") is True,
+                available_verify_slots=_get_int(obj, "available_verify_slots")
+                if "available_verify_slots" in obj
+                else None,
                 verify_slots=_get_int(obj, "verify_slots") if "verify_slots" in obj else 1,
                 active_verifies=(
                     _get_int(obj, "active_verifies") if "active_verifies" in obj else 0
@@ -1989,6 +1999,8 @@ def verify_with_remote_witness(
             if callable(witness):
                 witness = witness()
             preflight = witness_rpc(cancelled, witness.health)
+            if preflight.verify_pins and shape.vcpus != 1:
+                raise _WitnessRejected("pinned witness requires vcpus=1")
             if forbidden is not None and preflight.daemon_id == forbidden:
                 raise _WitnessRejected("witness daemon is the work session daemon")
             primary = witness_rpc(

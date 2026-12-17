@@ -22,6 +22,7 @@ from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import cast
+from unittest.mock import Mock
 
 import pytest
 
@@ -501,6 +502,9 @@ def test_jailer_fail_closed_and_argv_contract(root: Path, monkeypatch: pytest.Mo
         return _check
 
     monkeypatch.setattr(firecracker, "is_memory_backed_fs", fake_tmpfs(False))
+    session.pinned_cpu = 7
+    assert "cpuset.cpus=7" in session.jailer_argv()
+    session.pinned_cpu = None
     argv = session.jailer_argv()
     assert argv[0] == str(fake_jailer.resolve())
     assert "--chroot-base-dir" in argv and str(root.resolve()) in argv
@@ -909,7 +913,15 @@ def test_worker_http_verify_framing_errors_and_symlink_safety(
         assert api(d, "GET", "/v1/health", token="no")[0] == 401
         health = api(d, "GET", "/v1/health")[1]
         assert health["jailed_verify"] is False
+        assert health["verify_slots"] == d.max_sessions
         assert set(health) == {
+            "available_verify_slots",
+            "active_verify_pins",
+            "quarantined_verify_pins",
+            "free_verify_slots",
+            "verify_pins",
+            "host_cpus",
+            "exclusive_verify",
             "jailed_verify",
             "ok",
             "node",
@@ -3626,3 +3638,205 @@ def test_unwatched_source_memo_cannot_be_reused(
             p._pin_artifacts(cached_only=True)
     finally:
         p.close()
+
+
+def test_witness_topology(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def affinity(pid: int) -> set[int]:
+        return set(range(6))
+
+    monkeypatch.setattr(os, "sched_getaffinity", affinity)
+    (root / "online").write_text("0-5")
+    for cpu in range(6):
+        topology = root / f"cpu{cpu}/topology"
+        topology.mkdir(parents=True)
+        (topology / "thread_siblings_list").write_text(f"{cpu % 3},{cpu % 3 + 3}")
+    assert worker_daemon._witness_cores(2, root) == [[0, 3], [1, 4], [2, 5]]
+    with pytest.raises(ValueError):
+        worker_daemon._witness_cores(3, root)
+    last = root / "cpu5/topology/thread_siblings_list"
+    last.write_text("5")
+    with pytest.raises(ValueError):
+        worker_daemon._witness_cores(1, root)
+    last.unlink()
+    with pytest.raises(OSError):
+        worker_daemon._witness_cores(1, root)
+
+
+def test_witness_pool_admission(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    p = pool(root, monkeypatch)
+    p.jailer = root / "jailer"
+
+    def cores(count: int) -> list[list[int]]:
+        assert count == 2
+        return [[0, 3], [1, 4], [2, 5]]
+
+    monkeypatch.setattr(worker_daemon, "_witness_cores", cores)
+    d = ClusterWorkerDaemon(
+        port=0,
+        token=TEST_TOKEN,
+        pool=p,
+        backend=backend(root),
+        max_sessions=1,
+        jailed_verify=True,
+        exclusive_verify=True,
+        verify_slots=2,
+    )
+
+    def fail(*args: object, **kwargs: object) -> None:
+        assert d._health()["free_verify_slots"] == 0
+        with pytest.raises(worker_daemon._HTTPError):
+            d._acquire(verify=True)
+        with pytest.raises(worker_daemon._HTTPError):
+            d._acquire(verify=False)
+        raise ValueError("reservation failed")
+
+    monkeypatch.setattr(d, "_reserve_resources", fail)
+    try:
+        assert d._health()["free_verify_slots"] == 2
+        assert d._acquire(verify=True) == 1
+        with pytest.raises(ValueError, match="reservation failed"):
+            d._verify(worker_daemon._Verify(verify_cmd="true", vcpus=1))
+        assert d._health()["free_verify_slots"] == 1
+        assert d._acquire(verify=True) == 2
+    finally:
+        d.close()
+
+
+@pytest.mark.parametrize("partial", [True, False])
+def test_dirty_pin_sweep(root: Path, monkeypatch: pytest.MonkeyPatch, partial: bool) -> None:
+    p = pool(root, monkeypatch)
+    p.jailer = root / "jailer"
+
+    def cores(count: int) -> list[list[int]]:
+        return [[0], [1]]
+
+    monkeypatch.setattr(worker_daemon, "_witness_cores", cores)
+    d = ClusterWorkerDaemon(
+        port=0,
+        token=TEST_TOKEN,
+        pool=p,
+        backend=backend(root),
+        max_sessions=1,
+        jailed_verify=True,
+        exclusive_verify=True,
+        verify_slots=1,
+    )
+    cg = root / "dirty"
+    cg.mkdir()
+    uid, _ = p._alloc_uid_gid()
+
+    class Dirty:
+        teardown_clean = False
+
+        def close(self) -> None:
+            p._release_uid(uid, clean=False, cgroup_dir=cg, pinned_cpu=1)
+
+    def create(*args: object, **kwargs: object) -> Dirty:
+        assert d._health()["active_verify_pins"] == [1]
+        if partial:
+            Dirty().close()
+            raise RuntimeError("partial")
+        return Dirty()
+
+    def fail(vm: object) -> None:
+        raise RuntimeError("dirty")
+
+    monkeypatch.setattr(p, "create", create)
+    monkeypatch.setattr(worker_daemon, "_vm_isolation", fail)
+
+    def resources(*args: object, **kwargs: object) -> tuple[int, int]:
+        return (0, 0)
+
+    monkeypatch.setattr(d, "_reserve_resources", resources)
+    try:
+        with pytest.raises(RuntimeError, match=r"partial|dirty"):
+            d._verify(worker_daemon._Verify(verify_cmd="true", vcpus=1))
+        d._reap_once()
+        assert d._health()["quarantined_verify_pins"] == [1]
+        assert d._health()["available_verify_slots"] == 0
+        assert uid in p.quarantined_uids
+        with pytest.raises(worker_daemon._HTTPError):
+            d._acquire(verify=True)
+        cg.rmdir()
+        d._reap_once()
+        assert d._health()["quarantined_verify_pins"] == []
+        assert d._health()["available_verify_slots"] == 1
+        assert uid not in p.quarantined_uids
+        assert d._acquire(verify=True) == 1
+    finally:
+        d.close()
+
+
+def _pin_daemon(root: Path, monkeypatch: pytest.MonkeyPatch) -> ClusterWorkerDaemon:
+    p = pool(root, monkeypatch)
+    p.jailer = root / "jailer"
+    monkeypatch.setattr(worker_daemon, "_witness_cores", Mock(return_value=[[0], [1], [2]]))
+    return ClusterWorkerDaemon(
+        port=0,
+        token=TEST_TOKEN,
+        pool=p,
+        backend=backend(root),
+        max_sessions=2,
+        jailed_verify=True,
+        exclusive_verify=True,
+        verify_slots=2,
+    )
+
+
+@pytest.mark.parametrize("stage", ["_pin_artifacts", "_alloc_uid_gid"])
+def test_pin_prelaunch_failure(root: Path, monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
+    d = _pin_daemon(root, monkeypatch)
+
+    def fail() -> None:
+        raise RuntimeError(stage)
+
+    monkeypatch.setattr(d.pool, stage, fail)
+    monkeypatch.setattr(d, "_reserve_resources", Mock(return_value=(0, 0)))
+    try:
+        with pytest.raises(RuntimeError, match=stage):
+            d._verify(worker_daemon._Verify(verify_cmd="true", vcpus=1))
+        assert d._health()["quarantined_verify_pins"] == []
+        assert d._health()["available_verify_slots"] == 2
+    finally:
+        d.close()
+
+
+@pytest.mark.parametrize(("cpus", "expected"), [("2", [2]), (None, [1, 2]), ("bad", [1, 2])])
+def test_restart_orphan_pins(
+    root: Path, monkeypatch: pytest.MonkeyPatch, cpus: str | None, expected: list[int]
+) -> None:
+    d = _pin_daemon(root, monkeypatch)
+    p = d.pool
+    vm = "vm-sweeppop1"
+    cg = p.cgroup_root / p.parent_cgroup / vm
+    cg.mkdir(parents=True)
+    if cpus is not None:
+        (cg / "cpuset.cpus").write_text(cpus)
+    p.records.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (p.records / f"{vm}.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "owner_id": "dead",
+                "owner_pid": 99999999,
+                "owner_starttime": 1,
+                "vm_id": vm,
+                "namespace_root": str(p.ramdisk),
+                "cgroup_path": str(cg),
+                "jailer_uid": 60050,
+            }
+        )
+    )
+    monkeypatch.setattr(firecracker, "_kill_cgroup", Mock(return_value=False))
+    monkeypatch.setattr(os, "sched_setaffinity", Mock())
+    try:
+        d.start()
+        assert d._health()["quarantined_verify_pins"] == expected
+        assert d._health()["available_verify_slots"] == 2 - len(expected)
+        (cg / "cpuset.cpus").unlink(missing_ok=True)
+        cg.rmdir()
+        d._reap_once()
+        assert d._health()["quarantined_verify_pins"] == []
+        assert d._health()["available_verify_slots"] == 2
+    finally:
+        d.close()

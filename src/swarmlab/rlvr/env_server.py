@@ -417,6 +417,25 @@ class RLVREnvServer:
             if pair is None:
                 raise RLVREnvError("no worker and witness capacity", 503)
             node, witness = pair
+            host = self._pool.witness_host
+            candidates = (
+                [witness or node]
+                if host is None
+                else [
+                    n
+                    for n in self._pool.healthy_nodes()
+                    if (n.node_name or "").strip().lower() == host
+                ]
+            )
+            if any(
+                n.health and n.health.verify_pins and self._shape.vcpus != 1 for n in candidates
+            ):
+                # Client shape error, not a failed allocation on the work node.
+                pair = None
+                self._pool.release(node)
+                if witness is not None:
+                    self._pool.release(witness, witness=True)
+                raise RLVREnvError("pinned witness requires vcpus=1", 422)
             try:
                 session = node.client.create_session(
                     task.source, task.problem.base_sha, self._shape
@@ -455,7 +474,7 @@ class RLVREnvServer:
         finally:
             self._pool.release(node, failed=not ok)
             if witness is not None:
-                self._pool.release(witness)
+                self._pool.release(witness, witness=True)
         return ok
 
     def _build_env(
@@ -595,13 +614,13 @@ class RLVREnvServer:
                     scored = self._score_diff(env, diff)
                 finally:
                     if self._pool.witness_host is not None and env.witness is not None:
-                        self._pool.release(env.witness)
+                        self._pool.release(env.witness, witness=True)
                         env.witness = None
             scored["learning_reward"] = scored["reward"]
             scored["trainable"] = scored["reward"] is not None
             env.scored = scored
             if env.witness is not None:
-                self._pool.release(env.witness)
+                self._pool.release(env.witness, witness=True)
                 env.witness = None
             return scored
         finally:

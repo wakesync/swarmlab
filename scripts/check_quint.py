@@ -16,6 +16,7 @@ RLVR = "rlvr_session_lifecycle"
 TICKET = "jobticket_lifecycle"
 SAMPLES = 2000
 STEPS = 40
+POOL = "worker_witness_pool"
 THIN = "dm_thin_storage"
 NET = "v2_network_grants"
 FLEET = "fleet_runner_lifecycle"
@@ -64,6 +65,22 @@ FIXED = {
             "inv_reader_accounted",
         ),
         ("normalDrain", "graceful", "forced", "overrideStop", "startupCleanup"),
+    ),
+    POOL: (
+        (
+            "inv_disjoint_pins",
+            "inv_quarantined_never_allocated",
+            "inv_pin_conservation",
+            "inv_no_double_release",
+            "inv_pinned_requires_single_vcpu",
+            "inv_capacity_bounds",
+        ),
+        (
+            "dirtyQuarantined",
+            "quarantinedCleared",
+            "partialCreateQuarantined",
+            "concurrentTwoSlots",
+        ),
     ),
     RLVR: (
         (
@@ -119,6 +136,12 @@ CONTROLS = (
     (FLEET, "buggyMaskStep", 35, "inv_strict_jail_precedence"),
     (FLEET, "buggyCloseStep", 35, "inv_no_double_reader_close"),
     (FLEET, "buggyLeakStep", 35, "inv_stopped_clean"),
+    (POOL, "buggyOverlapStep", 35, "inv_disjoint_pins"),
+    (POOL, "buggyDirtyStep", 35, "inv_quarantined_never_allocated"),
+    (POOL, "buggyLostStep", 35, "inv_pin_conservation"),
+    (POOL, "buggyReleaseStep", 35, "inv_no_double_release"),
+    (POOL, "buggyShapeStep", 35, "inv_pinned_requires_single_vcpu"),
+    (POOL, "buggyCapacityStep", 35, "inv_capacity_bounds"),
     (RLVR, "buggyStep", 8, "inv_no_slot_deadlock"),
     (RLVR, "buggyStep", 1043, "inv_no_stranded_session_on_shutdown"),
     (RLVR, "buggyStep", 555, "inv_no_lock_order_inversion"),
