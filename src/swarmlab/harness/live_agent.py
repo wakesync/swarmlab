@@ -55,6 +55,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future, wait
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http.client import HTTPMessage
@@ -1871,6 +1872,38 @@ def _parse_metrics(stdout: str) -> dict[str, float]:
 _UNATTESTED_DIGEST = sha256_text("swarmlab:remote-witness:unattested:v1")
 
 
+class ReplayDeferred(Exception):
+    """Replay cancelled without issuing a receipt."""
+
+
+def witness_rpc[**P, R](
+    cancelled: Callable[[], bool] | None,
+    rpc: Callable[P, R],
+    /,
+    *args: P.args,
+    **kwargs: P.kwargs,
+) -> R:
+    if cancelled is None:
+        return rpc(*args, **kwargs)
+    # A stop can arrive after urllib starts blocking. Isolate only the wire
+    # call, never receipt writes or lane ownership, so late replies are inert.
+    result: Future[R] = Future()
+
+    def invoke() -> None:
+        try:
+            if cancelled():
+                raise ReplayDeferred
+            result.set_result(rpc(*args, **kwargs))
+        except BaseException as exc:
+            result.set_exception(exc)
+
+    threading.Thread(target=invoke, daemon=True).start()
+    while not cancelled():
+        if wait([result], timeout=0.025).done and not cancelled():
+            return result.result()
+    raise ReplayDeferred
+
+
 def verify_with_remote_witness(
     problem: ProblemSpec,
     attempt: Attempt,
@@ -1882,6 +1915,7 @@ def verify_with_remote_witness(
     session_base_sha: str | None,
     shape: VMShape | None = None,
     allow_same_node_witness: bool = False,
+    cancelled: Callable[[], bool] | None = None,
 ) -> tuple[VerificationReceipt, WitnessTrace]:
     """Gate, then replay ``attempt`` on an independent worker daemon and emit a receipt.
 
@@ -1954,10 +1988,12 @@ def verify_with_remote_witness(
         try:
             if callable(witness):
                 witness = witness()
-            preflight = witness.health()
+            preflight = witness_rpc(cancelled, witness.health)
             if forbidden is not None and preflight.daemon_id == forbidden:
                 raise _WitnessRejected("witness daemon is the work session daemon")
-            primary = witness.verify(
+            primary = witness_rpc(
+                cancelled,
+                witness.verify,
                 source,
                 problem.base_sha,
                 attempt.patch_diff,
@@ -1986,7 +2022,9 @@ def verify_with_remote_witness(
                 vacuous = gate.check_verifier_output(primary.stdout)
                 for command in hostile if vacuous is None else ():
                     hostile_runs += 1
-                    mutant = witness.verify(
+                    mutant = witness_rpc(
+                        cancelled,
+                        witness.verify,
                         source,
                         problem.base_sha,
                         attempt.patch_diff,
@@ -2655,6 +2693,7 @@ class LiveMicroVMAgent:
         limits: AgentLimits | None = None,
         shape: VMShape | None = None,
         witness_shape: VMShape | None = None,
+        replay_cancelled: Callable[[], bool] | None = None,
         source: RepoSource | None = None,
         budget: BudgetMeter | None = None,
         tool_mode: Literal["native", "json"] = "native",
@@ -2679,6 +2718,7 @@ class LiveMicroVMAgent:
         self._contributor = _contributor_slug(contributor_id or f"live-{model_name}")
         self._limits = limits
         self._shape = shape or VMShape()
+        self._replay_cancelled = replay_cancelled
         self._witness_shape = witness_shape or self._shape
         self._source = source or RepoSource.from_problem(problem)
         self._budget = BudgetMeter(limits.per_run_budget_usd, parent=budget)
@@ -3015,6 +3055,7 @@ class LiveMicroVMAgent:
             session_daemon_id=session.daemon_id,
             session_base_sha=diff.base_sha,
             shape=self._witness_shape,
+            cancelled=self._replay_cancelled,
             allow_same_node_witness=self._allow_same_node_witness,
         )
         steps.append(

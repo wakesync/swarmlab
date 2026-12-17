@@ -1663,7 +1663,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Exclude other verifies and sessions during replay on this daemon.",
     )
-    parser.add_argument("--mem-overhead-mib", type=int, default=256)
+    parser.add_argument(
+        "--mem-overhead-mib",
+        type=int,
+        default=256,
+        help="Extra RAM reserved per VM in MiB (default: 256)",
+    )
     parser.add_argument("--max-sessions", type=int, default=4)
     parser.add_argument("--idle-seconds", type=int, default=600)
     parser.add_argument("--ramdisk", type=Path, default=RAMDISK)

@@ -139,7 +139,8 @@ class FakeWorker:
     node: str
     root: Path
     max_sessions: int = 4
-    verify_slots: int = 1
+    verify_slots: int | None = 1
+    jailed_verify: bool = False
     token: str | None = None
     daemon_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     sessions: dict[str, Path] = field(default_factory=dict[str, Path])
@@ -207,7 +208,8 @@ class FakeWorker:
                 "ramdisk_free_mib": 100_000,
                 "active_sessions": active,
                 "max_sessions": self.max_sessions,
-                "verify_slots": self.verify_slots,
+                **({"verify_slots": self.verify_slots} if self.verify_slots is not None else {}),
+                "jailed_verify": self.jailed_verify,
                 "snapshots_cached": ["base"],
             }
         if (method, path) == ("POST", "/v1/sessions"):
@@ -3005,6 +3007,8 @@ def test_fleet_cli_uses_repo_path_as_gate_mirror(
     assert FleetRunner(lane)._pool.witness_host == "replay"
     with pytest.raises(ValueError, match="configured witness host"):
         FleetRunner(lane, pool=NodePool(lane.worker_urls))
+    status = FleetRunner(config_from_args(build_parser().parse_args(base))).status()
+    assert not {"witness_shape", "witness_concurrency"}.intersection(status)
     plain = config_from_args(build_parser().parse_args(base)).tasks[0].gate
     assert isinstance(plain, PatchGuardGate)
     assert plain.anti_vacuity is None and plain.mirror is None
@@ -3323,3 +3327,107 @@ def test_async_submission_error_is_episode_local(
     assert summary.verdicts == {"worker_error": 2}
     assert summary.stop_reason == "episodes complete"
     assert runner.status()["pending_verifies"] == 0
+
+
+def test_legacy_verify_slots(workers: list[FakeWorker]) -> None:
+    workers[1].verify_slots = None
+    assert RemoteWorkerClient(workers[1].url).health().verify_slots == 1
+
+
+@pytest.mark.parametrize("mode", ["normal", "deadline", "escalate"])
+def test_replay_shutdown_during_primary(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], mode: str
+) -> None:
+    entered, release = threading.Event(), threading.Event()
+
+    def block(body: dict[str, Any], envelope: dict[str, Any]) -> None:
+        entered.set()
+        release.wait(5)
+
+    workers[1].on_verify = block
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",),)))
+    config = FleetConfig(
+        tasks=(FleetTask(problem, RepoSource.from_problem(problem), gate=gate),),
+        worker_urls=tuple(w.url for w in workers),
+        llm_factory=lambda i: ScriptedChat(i + 3),
+        ledger_root=tmp_path / "ledger",
+        concurrency=1,
+        episodes=2 if mode == "normal" else 1,
+        worker_token=WORKER_TOKEN,
+        witness_host=workers[1].node,
+        async_witness=True,
+        witness_drain_s=10 if mode == "escalate" else 0.15,
+    )
+    runner = FleetRunner(config)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(runner.run)
+        try:
+            assert entered.wait(5)
+            if mode == "normal":
+                time.sleep(0.4)
+                release.set()
+                assert future.result(timeout=5).passed == 2
+                assert len(workers[1].verifies) == 4
+            else:
+                runner.stop("signal 15")
+                if mode == "escalate":
+                    runner.stop("signal 15", cancel_replays=True)
+                assert future.result(timeout=2).verdicts == {"worker_error": 1}
+                assert len(workers[1].verifies) == 1
+                assert not LedgerStore(config.ledger_root).list_receipts()
+        finally:
+            release.set()
+
+
+def test_jail_failure_overrides_earlier_stop(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    workers[1].jailed_verify = True
+    config = FleetConfig(
+        tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+        worker_urls=tuple(w.url for w in workers),
+        llm_factory=lambda i: ScriptedChat(i + 3),
+        ledger_root=tmp_path / "ledger",
+        concurrency=1,
+        episodes=1,
+        worker_token=WORKER_TOKEN,
+        witness_host=workers[1].node,
+        async_witness=True,
+        evidence_floor=EvidenceLevel.VERIFIED_ORACLE,
+    )
+    runner = FleetRunner(config)
+    acquire = runner.pool.wait_for_lane
+
+    def lose_jail(*args: Any, **kwargs: Any) -> Any:
+        lane = acquire(*args, **kwargs)
+        runner.stop("budget exhausted")
+        workers[1].jailed_verify = False
+        return lane
+
+    with (
+        patch.object(runner.pool, "wait_for_lane", side_effect=lose_jail) as lane,
+        patch("swarmlab.cluster.fleet_runner.config_from_args", return_value=config),
+        patch("swarmlab.cluster.fleet_runner.FleetRunner", return_value=runner),
+        patch("signal.signal"),
+    ):
+        assert (
+            fleet_main(
+                [
+                    "--worker",
+                    workers[0].url,
+                    "--problem",
+                    "p",
+                    "--ledger",
+                    str(config.ledger_root),
+                    "--model",
+                    "m",
+                    "--episodes",
+                    "1",
+                    "--max-budget-usd",
+                    "1",
+                ]
+            )
+            == 2
+        )
+        lane.assert_called_once()
+    assert not workers[1].verifies

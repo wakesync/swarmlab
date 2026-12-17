@@ -98,6 +98,7 @@ from swarmlab.harness.live_agent import (
     ModelPricing,
     OpenAICompatibleLLMClient,
     RemoteWorkerClient,
+    ReplayDeferred,
     RepoSource,
     SubmissionGate,
     VMShape,
@@ -106,6 +107,7 @@ from swarmlab.harness.live_agent import (
     compute_trusted_frontier,
     sanitize_untrusted_hint,
     validate_worker_token,
+    witness_rpc,
 )
 from swarmlab.sandbox.anti_vacuity import AntiVacuityConfig
 from swarmlab.telemetry.schema import RUN_ID_PATTERN, EventKind
@@ -819,10 +821,6 @@ class _Frontier:
     updated_at: datetime
 
 
-class _ReplayDeferred(Exception):
-    """No replay started before the drain or lane deadline."""
-
-
 class FleetRunner:
     """Concurrent live-agent dispatcher with budget, frontier sharing, and telemetry."""
 
@@ -926,7 +924,7 @@ class FleetRunner:
         if cancel_replays:
             self._cancel_waiters()
         with self._lock:
-            if not self._summary.stop_reason:
+            if reason == _JAIL_ERROR or not self._summary.stop_reason:
                 self._summary.stop_reason = reason
         self._stop.set()
         self._pool.wake_waiters()
@@ -1085,11 +1083,7 @@ class FleetRunner:
             ],
             "cluster_state": self.cluster_state().model_dump(mode="json"),
         }
-        if (
-            self._config.async_witness
-            or self._config.witness_shape is not None
-            or self._config.witness_host
-        ):
+        if self._config.async_witness or self._config.witness_host:
             status["witness_shape"] = asdict(self._config.witness_shape or self._config.shape)
             status["witness_concurrency"] = self._config.witness_concurrency
         if self._config.async_witness:
@@ -1235,6 +1229,8 @@ class FleetRunner:
             # A stop prevents new episodes, not already accepted replays.
             replay_stop = self._cancel_replay if self._replays else self._stop
 
+            cancelled = replay_stop.is_set if self._replays else None
+
             def witness_client() -> RemoteWorkerClient:
                 nonlocal witness
                 if witness is None and self._pool.witness_host is not None:
@@ -1250,7 +1246,7 @@ class FleetRunner:
                         if self._replays and (
                             replay_stop.is_set() or isinstance(exc, _LaneDeadline)
                         ):
-                            raise _ReplayDeferred from exc
+                            raise ReplayDeferred from exc
                         if not strict or replay_stop.is_set():
                             raise
                         self.stop(_JAIL_ERROR)
@@ -1261,7 +1257,7 @@ class FleetRunner:
                     health = None
                     while witness is not None and not replay_stop.is_set():
                         try:
-                            health = witness.client.health()
+                            health = witness_rpc(cancelled, witness.client.health)
                         except WorkerError:
                             health = None
                         if health and health.ok:
@@ -1351,6 +1347,7 @@ class FleetRunner:
                 limits=self._config.limits,
                 shape=self._config.shape,
                 witness_shape=self._config.witness_shape,
+                replay_cancelled=cancelled,
                 source=task.source,
                 budget=self._budget,
                 tool_mode=self._config.tool_mode,
@@ -1421,9 +1418,9 @@ class FleetRunner:
                 try:
                     try:
                         if self._cancel_replay.is_set():
-                            raise _ReplayDeferred
+                            raise ReplayDeferred
                         job()
-                    except _ReplayDeferred:
+                    except ReplayDeferred:
                         outcome.status = "worker_error"
                         outcome.error = "witness replay deferred: deadline expired"
                     except Exception as exc:
@@ -1593,7 +1590,6 @@ class FleetRunner:
                     future.result()
         finally:
             if self._replays is not None:
-                self._begin_drain()
                 self._replays.shutdown(wait=True)
                 if self._drain_timer is not None:
                     self._drain_timer.cancel()
@@ -1916,10 +1912,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Release compute slots before replay on a dedicated witness host (no board)",
     )
-    parser.add_argument("--witness-vcpus", type=int)
-    parser.add_argument("--witness-mem-mib", type=int)
-    parser.add_argument("--witness-work-mib", type=int)
-    parser.add_argument("--witness-concurrency", type=int, default=1)
+    parser.add_argument("--witness-vcpus", type=int, help="vCPUs per witness VM")
+    parser.add_argument("--witness-mem-mib", type=int, help="RAM per witness VM in MiB")
+    parser.add_argument("--witness-work-mib", type=int, help="Workspace per witness VM in MiB")
+    parser.add_argument(
+        "--witness-concurrency",
+        type=int,
+        default=1,
+        help="Maximum simultaneous witness replays (default: 1)",
+    )
     parser.add_argument(
         "--witness-drain-s",
         type=float,
