@@ -74,12 +74,12 @@ forbid (
 )
 when { context.dst_port != 443 && context.dst_port != 80 };
 
-// G4. The air-gapped profile never egresses or resolves. It has no TAP at all,
+// G4. The air-gapped profile cannot perform any action. It has no TAP at all,
 // and this is the policy-level statement of the same invariant.
 @id("G4-airgap-no-egress")
 forbid (
   principal is SwarmLab::Sandbox,
-  action in [SwarmLab::Action::"egress.connect", SwarmLab::Action::"dns.resolve"],
+  action,
   resource
 )
 when { principal.policy_profile == "rlvr-airgap" };
@@ -98,7 +98,10 @@ when
   context.deletes_ref ||
   context.touches_github_workflows ||
   context.branch == "main" ||
-  context.branch == "master"
+  context.branch == "master" ||
+  context.branch like "refs/*" ||
+  context.branch like "*..*" ||
+  context.branch == "swarmlab/"
 };
 
 // G6. No sandbox ever changes repository settings.
@@ -124,6 +127,11 @@ when { context.route != "fast" && context.route != "steward" };
 forbid (
   principal is SwarmLab::Sandbox,
   action == SwarmLab::Action::"egress.connect",
-  resource == SwarmLab::Host::"steward.internal"
+  resource
 )
-when { context.route != "steward" };
+when { (context.route == "steward") != (resource == SwarmLab::Host::"steward.internal") };
+
+// G9. Require a known hostname attribution mechanism.
+@id("G9-name-source")
+forbid (principal is SwarmLab::Sandbox, action == SwarmLab::Action::"egress.connect", resource)
+unless { ["tls_sni", "connect_authority", "http_host"].contains(context.name_source) };

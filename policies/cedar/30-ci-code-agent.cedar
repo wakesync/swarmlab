@@ -11,7 +11,7 @@ when
   principal.policy_profile == "ci-code-agent" &&
   context.route == "fast" &&
   context.dst_port == 443 &&
-  context.name_source != "http_host" &&
+  (context.name_source == "tls_sni" || context.name_source == "connect_authority") &&
   resource in principal.egress_groups
 };
 
@@ -35,7 +35,7 @@ permit (
 )
 when
 {
-  principal.policy_profile == "ci-code-agent" &&
+  context.qtype == "A" && principal.policy_profile == "ci-code-agent" &&
   (resource in principal.egress_groups ||
    resource == SwarmLab::Host::"steward.internal")
 };
@@ -57,5 +57,6 @@ when
   principal.policy_profile == "ci-code-agent" &&
   principal has scoped_repo &&
   resource.full_name == principal.scoped_repo &&
+  context.branch != "swarmlab/" && !(context.branch like "*..*") &&
   context.branch like "swarmlab/*"
 };

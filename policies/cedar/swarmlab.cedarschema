@@ -60,6 +60,7 @@ namespace SwarmLab {
   };
 
   // A git ref update done by the trusted push bridge (never by the guest).
+  // Both GitHub actions require a validated short branch name, never refs/heads/...
   // The bridge computes branch, force, and touched paths from the actual
   // pack/bundle. The agent's own claims are not used.
   action "github.branch_push" appliesTo {

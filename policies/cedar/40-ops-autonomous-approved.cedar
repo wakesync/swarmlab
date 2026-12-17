@@ -20,7 +20,7 @@ permit (
   action == SwarmLab::Action::"dns.resolve",
   resource == SwarmLab::Host::"steward.internal"
 )
-when { principal.policy_profile == "ops-autonomous-approved" };
+when { context.qtype == "A" && principal.policy_profile == "ops-autonomous-approved" };
 
 @id("P40-ops-invoke")
 permit (

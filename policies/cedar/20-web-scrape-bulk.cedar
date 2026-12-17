@@ -20,6 +20,6 @@ permit (
 )
 when
 {
-  principal.policy_profile == "web-scrape-bulk" &&
+  context.qtype == "A" && principal.policy_profile == "web-scrape-bulk" &&
   resource in principal.egress_groups
 };
