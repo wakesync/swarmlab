@@ -70,8 +70,12 @@ policy. VM close queues retirement in memory without taking the pool lock.
 The dedicated `thin-maintenance` thread sweeps queued and retired devices.
 Shutdown starts idle teardown before waiting for HTTP or reaper joins. Busy
 sessions close as handlers release them or during the final drain. One deadline
-bounds the caller's wait; the finisher continues afterward. In-flight work keeps
-its namespace, pins, ticket enforcer and journal guard until it returns.
+bounds the `close()` caller's wait. `main()` waits for the finisher via `wait_closed()`
+so interpreter shutdown cannot interrupt cleanup. In-flight HTTP, ticket polls and
+storage commands retain their pins and ownership until they return. After sessions
+and maintenance drain, the journal guard closes synchronously, then the ticket
+enforcer, then namespace locks and the UID lease. An indefinitely wedged external
+poll or command retains ownership until cleared or the process receives `SIGKILL`.
 Default copy stays on.
 No automatic worker selection or snapshot manifest substitution.
 

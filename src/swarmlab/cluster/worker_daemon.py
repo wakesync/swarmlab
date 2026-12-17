@@ -598,6 +598,8 @@ class ClusterWorkerDaemon:
         self._reserved_ramdisk_mib = 0
         self.stop_event = threading.Event()
         self._close_started = threading.Lock()
+        self._drain_thread: threading.Thread | None = None
+        self._drain_errors: list[Exception] = []
         self.handshakes: set[ssl.SSLSocket] = set()
         self.ticket_enforcer = ticket_enforcer
         self.server = _Server(
@@ -674,14 +676,17 @@ class ClusterWorkerDaemon:
             raise
 
     def close(self) -> None:
+        """Start cleanup and wait at most thin_shutdown_s. Repeat calls return immediately.
+
+        Raise completed cleanup errors; process owners must also call wait_closed().
+        """
         deadline = time.monotonic() + self.thin_shutdown_s
         if not self._close_started.acquire(blocking=False):
             return
         self.stop_event.set()
+
         # Even HTTP shutdown and VM close can block. Transfer ownership to one
         # finisher and bound only the caller's wait, never the owners' lifetime.
-        errors: list[Exception] = []
-
         def finish() -> None:
             try:
                 with contextlib.ExitStack() as cleanup:
@@ -694,13 +699,27 @@ class ClusterWorkerDaemon:
                             cleanup.callback(self._delete, sid, idle_only=True)
             except Exception as exc:
                 logging.getLogger(__name__).exception("worker shutdown failed")
-                errors.append(exc)
+                self._drain_errors.append(exc)
 
         drain = threading.Thread(target=finish, name="worker-drain", daemon=True)
         drain.start()
-        drain.join(timeout=max(0, deadline - time.monotonic()))
-        if not drain.is_alive() and errors:
-            raise errors[0]
+        self._drain_thread = drain
+        self.wait_closed(max(0, deadline - time.monotonic()))
+
+    def wait_closed(self, timeout: float | None = None) -> bool:
+        """After close(), join cleanup. Return False on timeout, True if done or not started.
+
+        The first waiter observing completion (including close) raises any cleanup error.
+        """
+        drain = self._drain_thread
+        if drain is not None:
+            drain.join(timeout)
+            if drain.is_alive():
+                return False
+            with self.lock:
+                if self._drain_errors:
+                    raise self._drain_errors.pop()
+        return True
 
     def _finish_close(self, deadline: float) -> None:
         if self.thread.is_alive():
@@ -711,15 +730,14 @@ class ClusterWorkerDaemon:
             self.reaper.join()
         if self._ticket_poll is not None and not self._ticket_poll.done():
             wait([self._ticket_poll])
-        # LIFO: close remaining sessions first, drain thin storage last.
+        # LIFO: remaining sessions, storage, tickets, namespace and UID lease.
         with contextlib.ExitStack() as cleanup:
-            if self.thin is not None:
-                pool, _ = self.thin
-                cleanup.callback(self._drain_thin, pool, deadline)
-                cleanup.callback(setattr, self, "thin", None)
+            cleanup.callback(self.pool.close)
             if self.ticket_enforcer:
                 cleanup.callback(self.ticket_enforcer.close)
-            cleanup.callback(self.pool.close)
+            if self.thin is not None:
+                cleanup.callback(setattr, self, "thin", None)
+                cleanup.callback(self._drain_thin, self.thin[0], deadline)
             for sid in reversed(list(self.sessions)):
                 cleanup.callback(self._delete, sid)
 
@@ -1694,7 +1712,10 @@ class ClusterWorkerDaemon:
         except TimeoutError:
             logging.getLogger(__name__).warning("final thin sweep deadline reached")
         finally:
-            pool.close(timeout=remaining())
+            # No daemon lock held here. The deadline limits caller wait, not ownership.
+            if self.maintenance.is_alive():
+                self.maintenance.join()
+            pool.close(timeout=None)
 
     def _maintain_thin(self) -> None:
         assert self.thin is not None
@@ -2082,6 +2103,7 @@ def main(argv: list[str] | None = None) -> int:
         stopped.wait()
     finally:
         daemon.close()
+        daemon.wait_closed()  # Keep executors usable until all cleanup returns.
     return 0
 
 

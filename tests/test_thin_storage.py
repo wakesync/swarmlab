@@ -8,6 +8,7 @@ import shutil
 import socket
 import stat
 import subprocess
+import sys
 import tarfile
 import threading
 import time
@@ -445,6 +446,7 @@ def test_worker_thin_cli_requires_complete_flags(args: list[str]) -> None:
         "shutdown",
         "reaper_shutdown",
         "http_shutdown",
+        "busy_shutdown",
         "final_error",
         "stall",
         "blocked",
@@ -500,41 +502,83 @@ def test_worker_thin_lifecycle(env: Env, monkeypatch: pytest.MonkeyPatch, mode: 
         if mode == "reaper_shutdown":
             daemon.idle_seconds = 0.2
         daemon.start()
-        if mode in ("reaper_shutdown", "http_shutdown"):
+        if mode in ("reaper_shutdown", "http_shutdown", "busy_shutdown"):
             assert daemon.thin
             guard = daemon.thin[0].guard
             daemon.thin_shutdown_s = 0.2
-            entered, resume = threading.Event(), threading.Event()
+            http_entered, poll_entered, resume = (
+                threading.Event(),
+                threading.Event(),
+                threading.Event(),
+            )
+            uid, _ = pool._alloc_uid_gid()
+            daemon.pins = worker.Pool((1,)).reserve(1, 1).activate(1)
 
-            def hold(*args: object) -> None:
+            def hold(entered: threading.Event) -> dict[str, str]:
                 entered.set()
-                assert resume.wait(4)
-
-            enforcer = Mock()
-            with ThreadPoolExecutor(1) as tickets, ThreadPoolExecutor(1) as closer:
-                enforcer.pool = tickets
-                enforcer.poll.side_effect = hold
-                monkeypatch.setattr(daemon, "ticket_enforcer", enforcer)
-                if mode == "http_shutdown":
-                    monkeypatch.setattr(daemon.server, "finish_request", hold)
-                    socket.create_connection(("127.0.0.1", daemon.port), timeout=1).close()
                 try:
-                    assert entered.wait(1)
+                    assert resume.wait(4)
+                    return {"diff": ""}
+                finally:
+                    pool._release_uid(uid)
+                    daemon.pins = daemon.pins.release(1, clean=True)
+
+            enforcer, busy = Mock(), Mock()
+            sid = "b" * 32
+            with ThreadPoolExecutor(1) as tickets, socket.socket() as client:
+                enforcer.pool = tickets
+                if mode == "reaper_shutdown":
+                    enforcer.poll.side_effect = lambda: hold(poll_entered)
+                    monkeypatch.setattr(daemon, "ticket_enforcer", enforcer)
+                elif mode == "http_shutdown":
+                    monkeypatch.setattr(daemon, "ticket_enforcer", enforcer)
+
+                    def finish_request(*args: object) -> None:
+                        hold(http_entered)
+
+                    monkeypatch.setattr(daemon.server, "finish_request", finish_request)
+                    client.connect(("127.0.0.1", daemon.port))
+                else:
+                    daemon._acquire(verify=False)
+                    busy.git_diff.side_effect = lambda: hold(http_entered)
+                    daemon.sessions[sid] = worker._Slot(busy, 1, 0)
+                    client.settimeout(2)
+                    client.connect(("127.0.0.1", daemon.port))
+                    client.sendall(
+                        (
+                            f"POST /v1/sessions/{sid}/diff HTTP/1.0\r\n"
+                            f"X-Swarmlab-Worker-Token: {'a' * 40}\r\n\r\n"
+                        ).encode()
+                    )
+                try:
+                    assert (poll_entered if mode == "reaper_shutdown" else http_entered).wait(1)
                     idle = Mock()
                     daemon._acquire(verify=False)
                     daemon.sessions["idle"] = worker._Slot(idle, 1, 0)
-                    closer.submit(daemon.close).result(timeout=1.5)
+                    start = time.monotonic()
+                    daemon.close()
+                    assert time.monotonic() - start < 0.8
+                    assert not daemon.wait_closed(0)
                     idle.close.assert_called_once()
-                    assert not daemon.sessions and not daemon.reaper.is_alive()
+                    busy.close.assert_not_called()
+                    assert set(daemon.sessions) == ({sid} if mode == "busy_shutdown" else set())
+                    assert not daemon.reaper.is_alive()
                     assert not guard.closed and pool._namespace_lock_fd is not None
+                    assert pool._uid_lease_fd is not None and uid in pool._used_uids
+                    assert daemon.pins.live == {1}
                     enforcer.close.assert_not_called()
                 finally:
                     resume.set()
-                until = time.monotonic() + 1
-                while not guard.closed and time.monotonic() < until:
-                    time.sleep(0.01)
+                assert daemon.wait_closed(2)
                 assert guard.closed and pool._namespace_lock_fd is None
-                enforcer.close.assert_called_once()
+                assert pool._uid_lease_fd is None and uid not in pool._used_uids
+                assert daemon.pins.free == {1}
+                if mode == "busy_shutdown":
+                    assert b"200 OK" in client.recv(1024)
+                    busy.close.assert_called_once()
+                    assert not daemon.sessions and not daemon._admitted_sessions
+                else:
+                    enforcer.close.assert_called_once()
             return
         if mode == "copy":
             assert "thin_pool_enabled" not in daemon._health()
@@ -670,20 +714,27 @@ def test_worker_thin_lifecycle(env: Env, monkeypatch: pytest.MonkeyPatch, mode: 
                 monkeypatch.setattr(daemon, "ticket_enforcer", enforcer)
                 with ThreadPoolExecutor(1) as executor:
                     try:
-                        executor.submit(daemon.close).result(timeout=1.5)
+                        executor.submit(daemon.close).result(timeout=0.8)
                         assert not daemon.sessions and not daemon._admitted_sessions
                         assert 3 in storage._pending and daemon.maintenance.is_alive()
-                        enforcer.close.assert_called_once()
+                        enforcer.close.assert_not_called()
+                        assert (
+                            pool._namespace_lock_fd is not None and pool._uid_lease_fd is not None
+                        )
+                        rival = fc.FirecrackerSnapshotPool(
+                            root, lock_dir=root / "locks", cgroup_root=root / "cg"
+                        )
+                        with pytest.raises(RuntimeError, match="namespace is locked"):
+                            rival.acquire_namespace_lock()
                         with pytest.raises(BlockingIOError):
                             thin.DmThinPool(p.config, k)
                     finally:
                         resume.set()
-                daemon.maintenance.join(timeout=1)
+                assert daemon.wait_closed(2)
                 assert not daemon.maintenance.is_alive() and k.ids == {base}
-                until = time.monotonic() + 1
-                while not storage.guard.closed and time.monotonic() < until:
-                    time.sleep(0.01)
-                assert storage.guard.closed
+                assert storage.guard.closed and daemon.thin is None
+                assert pool._namespace_lock_fd is None and pool._uid_lease_fd is None
+                enforcer.close.assert_called_once()
                 thin.DmThinPool(p.config, k).close()
                 return
             daemon.sessions[sid].touched = -10000
@@ -894,3 +945,79 @@ def test_sweep_cursor(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
         with pytest.raises(TimeoutError):
             p.sweep()
     assert not p._pending and [c.args[0] for c in attempt.call_args_list] == [2, 3]
+
+
+def test_subprocess_shutdown(tmp_path: Path) -> None:
+    from swarmlab.sandbox.firecracker import FirecrackerSnapshotPool
+
+    script = """
+import os, sqlite3, sys, time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+from swarmlab.cluster import worker_daemon as worker
+from swarmlab.cluster.worker_ticket import TicketEnforcer
+
+root = Path(sys.argv[1])
+os.environ['SWARMLAB_WORKER_TOKEN'] = 'a' * 40
+pool = worker.FirecrackerSnapshotPool(root, lock_dir=root/'locks', cgroup_root=root/'cg')
+class Tickets(TicketEnforcer):
+    def __init__(self):
+        self.pool = ThreadPoolExecutor(1)
+        self.s = SimpleNamespace(db=self.pool.submit(sqlite3.connect, root/'db').result())
+    def poll(self):
+        (root/'entered').touch()
+        while not (root/'resume').exists():
+            time.sleep(0.01)
+    def close(self):
+        super().close()
+        (root/'closed').touch()
+
+class Worker(worker.ClusterWorkerDaemon):
+    def start(self):
+        self.thin_shutdown_s = 0.15
+        self.idle_seconds = 0.2
+        self.ticket_enforcer = Tickets()
+        super().start()
+    def close(self):
+        super().close()
+        (root/'bounded').touch()
+
+with patch.object(worker, 'FirecrackerSnapshotPool', return_value=pool), patch.object(worker, 'ClusterWorkerDaemon', Worker):
+    raise SystemExit(worker.main(['--port', '0']))
+"""
+    rival = FirecrackerSnapshotPool(
+        tmp_path, lock_dir=tmp_path / "locks", cgroup_root=tmp_path / "cg"
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", script, str(tmp_path)], stderr=subprocess.PIPE
+    ) as child:
+
+        def marker(name: str) -> None:
+            deadline = time.monotonic() + 8
+            while not (tmp_path / name).exists():
+                assert child.poll() is None, child.communicate()[1]
+                assert time.monotonic() < deadline, name
+                time.sleep(0.01)
+
+        try:
+            marker("entered")
+            child.terminate()
+            marker("bounded")
+            with pytest.raises(subprocess.TimeoutExpired):
+                child.wait(0.3)
+            assert not (tmp_path / "closed").exists()
+            with pytest.raises(RuntimeError, match="namespace is locked"):
+                rival.acquire_namespace_lock()
+        finally:
+            (tmp_path / "resume").touch()
+            try:
+                _, stderr = child.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                raise
+        assert child.returncode == 0 and b"Traceback" not in stderr, stderr
+        assert (tmp_path / "closed").exists()
+    rival.acquire_namespace_lock()
+    rival.close()

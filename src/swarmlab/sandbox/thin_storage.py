@@ -269,7 +269,10 @@ class DmThinPool:
         finally:
             self.lock.release()
 
-    def close(self, timeout: float = 2) -> None:
+    def close(self, timeout: float | None = 2) -> None:
+        if timeout is None:
+            self._deferred_close()
+            return
         if not self.lock.acquire(timeout=max(0, timeout)):
             # Retain the flock until the current command and journal update finish.
             Thread(target=self._deferred_close, name="thin-guard", daemon=True).start()
