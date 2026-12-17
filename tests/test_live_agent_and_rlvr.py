@@ -144,6 +144,7 @@ class FakeWorker:
     root: Path
     max_sessions: int = 4
     verify_slots: int | None = 1
+    pinned: bool = False
     jailed_verify: bool = False
     token: str | None = None
     daemon_id: str = field(default_factory=lambda: uuid.uuid4().hex)
@@ -212,6 +213,7 @@ class FakeWorker:
                 "ramdisk_free_mib": 100_000,
                 "active_sessions": active,
                 "max_sessions": self.max_sessions,
+                "verify_pins": [{"cpu": 1}] if self.pinned else [],
                 **({"verify_slots": self.verify_slots} if self.verify_slots is not None else {}),
                 "jailed_verify": self.jailed_verify,
                 "snapshots_cached": ["base"],
@@ -3285,8 +3287,9 @@ def test_stop_saturated_busy_witness(
 def test_parallel_witness_uses_advertised_slots(
     tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
 ) -> None:
-    workers[1].verify_slots = 2
-    barrier = threading.Barrier(2, timeout=5)
+    workers[1].max_sessions = 1
+    workers[1].verify_slots = 3
+    barrier = threading.Barrier(3, timeout=5)
 
     def overlap(body: dict[str, Any], envelope: dict[str, Any]) -> None:
         barrier.wait()
@@ -3299,14 +3302,14 @@ def test_parallel_witness_uses_advertised_slots(
             llm_factory=lambda i: ScriptedChat(i + 3),
             ledger_root=tmp_path / "ledger",
             concurrency=1,
-            episodes=2,
+            episodes=3,
             worker_token=WORKER_TOKEN,
             witness_host=workers[1].node,
             async_witness=True,
-            witness_concurrency=2,
+            witness_concurrency=3,
         )
     )
-    assert runner.run().passed == 2
+    assert runner.run().passed == 3
     assert not barrier.broken
 
 
@@ -3904,3 +3907,136 @@ def test_fleet_unregistered_worker(
     assert runner._pending == 0
     assert runner._summary.episodes_finished == (0 if agent else 1)
     assert len(LedgerStore(config.ledger_root).list_receipts()) == (0 if agent else 1)
+
+
+def test_pinned_preflight(tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]) -> None:
+    workers[1].pinned = True
+    runner = FleetRunner(
+        FleetConfig(
+            tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+            worker_urls=tuple(w.url for w in workers),
+            llm_factory=lambda i: ScriptedChat(i + 3),
+            ledger_root=tmp_path / "ledger",
+            worker_token=WORKER_TOKEN,
+            witness_host=workers[1].node,
+            episodes=1,
+        )
+    )
+    with pytest.raises(ValueError, match="witness-vcpus 1"):
+        runner.run()
+
+
+def test_alias_lane_capacity(workers: list[FakeWorker]) -> None:
+    work, lane = workers
+    pool = NodePool(
+        [work.url, lane.url, lane.url.replace("127.0.0.1", "localhost")], witness_host=lane.node
+    )
+    pool.refresh(force=True)
+    assert pool.nodes[2].alias_of == lane.url
+    assert not pool.lane_busy()
+    assert pool.acquire_witness(pool.nodes[0], timeout_s=1) is pool.nodes[1]
+    assert pool.lane_busy()
+
+
+def test_remote_verify_capacity(workers: list[FakeWorker]) -> None:
+    pool = NodePool([workers[0].url])
+    pool.refresh(force=True)
+    node = pool.nodes[0]
+    assert node.health
+    h = dataclasses.replace(node.health, max_sessions=2, active_verifies=1)
+    node.health = dataclasses.replace(h, exclusive_verify=True)
+    assert not node.has_capacity()
+    node.health = dataclasses.replace(h, verify_pins=True)
+    assert not node.has_capacity()
+    node.health = h
+    node.inflight = node.witness_inflight = 1
+    assert node.has_capacity()
+    node.health = dataclasses.replace(h, active_sessions=1)
+    assert not node.has_capacity()
+
+
+@pytest.mark.parametrize("raw", ["false", {}, {"cpu": 1}])
+def test_strict_pin_health(
+    workers: list[FakeWorker], monkeypatch: pytest.MonkeyPatch, raw: object
+) -> None:
+    client = RemoteWorkerClient(workers[0].url)
+    _, data = workers[0].route("GET", "/v1/health", {})
+    data["verify_pins"] = raw
+    monkeypatch.setattr(client, "_request", Mock(return_value=data))
+    assert not client.health().verify_pins
+
+
+def test_late_pinned_replay(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    live = _live(problem, tmp_path, workers[0], workers[1])
+    workers[1].pinned = True
+    receipt = live.run().receipt
+    assert receipt and "vcpus=1" in (receipt.failure_reason or "")
+    assert not workers[1].verifies
+
+
+def test_rlvr_pinned_preflight(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    for worker in workers:
+        worker.pinned = True
+    with _rlvr_server(tmp_path, problem, workers, PatchGuardGate()) as server:
+        client = RLVREnvClient(server.url, token=ENV_TOKEN)
+        for _ in range(3):
+            with pytest.raises(RLVREnvError, match="vcpus=1") as error:
+                client.reset("toy")
+            assert error.value.status == 422
+            assert all(n.healthy and not n.failures and not n.inflight for n in server._pool.nodes)
+        assert not any(w.created for w in workers)
+
+
+@pytest.mark.parametrize("mode", ["exclusive", "pinned", "shared"])
+def test_alias_flip_preserves_reservations(workers: list[FakeWorker], mode: str) -> None:
+    work, lane = workers
+    lane.verify_slots = 2
+    pool = NodePool(
+        [work.url, lane.url, lane.url.replace("127.0.0.1", "localhost")],
+        witness_host=lane.node,
+        health_ttl_s=600,
+    )
+    pool.refresh(force=True)
+    source, a, b = pool.nodes
+    assert a.health
+    a.healthy = False
+    pool._mark_aliases_locked()
+    assert pool.acquire_witness(source, timeout_s=0) is b
+    assert pool.lane_busy()
+    a.healthy = True
+    pool._mark_aliases_locked()
+    assert b.alias_of == a.url and a.daemon_witness_inflight == 1
+    assert pool.lane_busy()
+    assert pool.acquire_witness(source, timeout_s=0) is None
+    a.health = dataclasses.replace(
+        a.health, max_sessions=1, exclusive_verify=mode == "exclusive", verify_pins=mode == "pinned"
+    )
+    assert not a.has_capacity()
+    a.health = dataclasses.replace(a.health, max_sessions=2, active_verifies=1)
+    assert a.has_capacity() == (mode == "shared")
+    a.health = dataclasses.replace(a.health, active_verifies=0)
+    pool.release(b, witness=True)
+    assert not pool.lane_busy() and a.has_capacity()
+    assert pool.acquire_witness(source, timeout_s=0) is a
+    pool.release(a, witness=True)
+
+
+def test_alias_discovery_sums_both_owners(workers: list[FakeWorker]) -> None:
+    pool = NodePool([w.url for w in workers])
+    pool.refresh(force=True)
+    a, b = pool.nodes
+    assert a.health
+    a.inflight = b.inflight = b.witness_inflight = 1
+    a.health = b.health = dataclasses.replace(a.health, max_sessions=2, verify_slots=2)
+    pool._mark_aliases_locked()
+    assert (a.daemon_inflight, a.daemon_witness_inflight) == (2, 1)
+    assert not a.has_capacity() and not a.has_capacity(witness=True)
+    pool.release(b, witness=True)
+    assert (a.daemon_inflight, a.daemon_witness_inflight) == (1, 0)
+    assert a.has_capacity()
+    pool.release(a)
+    assert a.daemon_inflight == b.daemon_inflight == 0

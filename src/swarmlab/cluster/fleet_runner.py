@@ -89,6 +89,7 @@ from swarmlab.contracts import (
     Verdict,
 )
 from swarmlab.core import fleet_runner as lifecycle
+from swarmlab.core.witness_pool import accepts_shape, has_slot
 from swarmlab.harness.live_agent import (
     DEFAULT_EVIDENCE_FLOOR,
     AgentLimits,
@@ -158,6 +159,7 @@ class NodeState:
     health: WorkerHealth | None = None
     healthy: bool = False
     inflight: int = 0
+    witness_inflight: int = 0
     last_error: str | None = None
     last_checked: float = 0.0
     failures: int = 0
@@ -175,18 +177,40 @@ class NodeState:
     def node_name(self) -> str | None:
         return self.health.node if self.health else None
 
+    daemon_peers: tuple[NodeState, ...] = field(default=(), init=False, repr=False, compare=False)
+
+    @property
+    def daemon_inflight(self) -> int:
+        return self.inflight + sum(n.inflight for n in self.daemon_peers)
+
+    @property
+    def daemon_witness_inflight(self) -> int:
+        return self.witness_inflight + sum(n.witness_inflight for n in self.daemon_peers)
+
     def load(self) -> tuple[float, int]:
         health = self.health
         if health is None or health.max_sessions <= 0:
-            return (1.0, self.inflight)
-        used = max(health.active_sessions, self.inflight)
+            return (1.0, self.daemon_inflight)
+        used = max(health.active_sessions, self.daemon_inflight)
         return (used / health.max_sessions, -health.ram_free_mib)
 
-    def has_capacity(self) -> bool:
+    def has_capacity(self, *, witness: bool = False) -> bool:
         health = self.health
         if not self.healthy or health is None or self.alias_of is not None:
             return False
-        return max(health.active_sessions, self.inflight) < health.max_sessions
+        work = max(health.active_sessions, self.daemon_inflight - self.daemon_witness_inflight)
+        verifies = max(health.active_verifies, self.daemon_witness_inflight)
+        exclusive = health.exclusive_verify or health.verify_pins
+        if witness:
+            if work and (exclusive or work + verifies >= health.max_sessions):
+                return False
+            return has_slot(
+                health.verify_slots,
+                health.active_verifies,
+                self.daemon_witness_inflight,
+                health.available_verify_slots,
+            )
+        return not (exclusive and verifies) and work + verifies < health.max_sessions
 
 
 class _LaneDeadline(WorkerError):
@@ -296,16 +320,22 @@ class NodePool:
                 self._cond.notify_all()
 
     def _mark_aliases_locked(self) -> None:
-        owners: dict[str, str] = {}
+        # Keep reservations on the URL that must release them, including when
+        # that URL is unhealthy. Only the admission owner changes on recovery.
+        groups: dict[str, list[NodeState]] = {}
         for node in self._nodes:
             node.alias_of = None
-            daemon = node.daemon_id
-            if daemon is None or not node.healthy:
-                continue
-            owner = owners.setdefault(daemon, node.url)
-            if owner != node.url:
-                node.alias_of = owner
-                node.last_error = "alias of another worker URL (same daemon_id)"
+            node.daemon_peers = ()
+            if node.daemon_id is not None:
+                groups.setdefault(node.daemon_id, []).append(node)
+        for group in groups.values():
+            owner = next((n for n in group if n.healthy), None)
+            for node in group:
+                node.daemon_peers = tuple(n for n in group if n is not node)
+                if owner is not None and node is not owner:
+                    node.alias_of = owner.url
+                    if node.healthy:
+                        node.last_error = "alias of another worker URL (same daemon_id)"
 
     def healthy_nodes(self) -> list[NodeState]:
         with self._lock:
@@ -325,6 +355,8 @@ class NodePool:
         choose: Callable[[], tuple[NodeState, ...]],
         timeout_s: float,
         stopped: Callable[[], bool] = lambda: False,
+        *,
+        witness_only: bool = False,
     ) -> tuple[NodeState, ...]:
         """Choose and reserve the entire request under one lock, or hold nothing."""
         deadline = time.monotonic() + timeout_s
@@ -335,8 +367,10 @@ class NodePool:
                     return ()
                 best = choose()
                 if best:
-                    for node in best:
+                    for index, node in enumerate(best):
                         node.inflight += 1
+                        if witness_only or index == 1:
+                            node.witness_inflight += 1
                     return best
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -437,12 +471,15 @@ class NodePool:
             )
 
     def _lane_node_busy(self, n: NodeState) -> bool:
+        if n.alias_of is not None:
+            return False
         # In-process reservations, plus advisory sessions and one-shot verifies that
         # other schedulers started, as last seen by the health probe.
         h = n.health if n.healthy else None
-        slots = min(self.witness_concurrency, h.verify_slots, h.max_sessions) if h else 1
+        slots = min(self.witness_concurrency, h.verify_slots) if h else 1
         return bool(
-            (h and h.active_sessions) or max(n.inflight, h.active_verifies if h else 0) >= slots
+            (h and (h.active_sessions or not n.has_capacity(witness=True)))
+            or max(n.daemon_inflight, h.active_verifies if h else 0) >= slots
         )
 
     def wait_for_lane(
@@ -530,7 +567,7 @@ class NodePool:
             n
             for n in self._nodes
             if n.url not in self._checking
-            and n.has_capacity()
+            and n.has_capacity(witness=True)
             and n.daemon_id is not None
             and (not require_jailed or (n.health is not None and n.health.jailed_verify is True))
             and n.daemon_id != work_daemon
@@ -538,7 +575,9 @@ class NodePool:
         ]
         if self.witness_host is not None:
             lane = [
-                n for n in self._nodes if (n.node_name or "").strip().lower() == self.witness_host
+                n
+                for n in self._nodes
+                if n.alias_of is None and (n.node_name or "").strip().lower() == self.witness_host
             ]
             if not work.node_name or work.node_name.strip().lower() == self.witness_host:
                 return []
@@ -567,12 +606,14 @@ class NodePool:
             candidates = self._witness_candidates_locked(work, require_jailed)
             return (min(candidates, key=lambda n: (n.load(), n.url)),) if candidates else ()
 
-        nodes = self._wait(choose, timeout_s, stopped)
+        nodes = self._wait(choose, timeout_s, stopped, witness_only=True)
         return nodes[0] if nodes else None
 
-    def release(self, node: NodeState, *, failed: bool = False) -> None:
+    def release(self, node: NodeState, *, failed: bool = False, witness: bool = False) -> None:
         with self._lock:
             node.inflight = max(0, node.inflight - 1)
+            if witness or node.witness_inflight > node.inflight:
+                node.witness_inflight = max(0, node.witness_inflight - 1)
             if failed:
                 node.failures += 1
                 node.healthy = node.failures < 3 and node.healthy
@@ -1230,7 +1271,7 @@ class FleetRunner:
             # Fail closed: never run an agent on unverified or unauthorized board state.
             self._release_gateway_lease(lease)
             if witness is not None:
-                self._pool.release(witness)
+                self._pool.release(witness, witness=True)
             self._pool.release(node)
             with self._lock:
                 self._summary.episodes_started -= 1
@@ -1414,7 +1455,7 @@ class FleetRunner:
             with self._lock:
                 self._active.pop(rollout_id, None)
             if witness is not None:
-                self._pool.release(witness)
+                self._pool.release(witness, witness=True)
             self._pool.release(node, failed=failed)
         if submission is not None and self._replays is not None:
             self._budget_stop_check(outcome)
@@ -1442,7 +1483,7 @@ class FleetRunner:
                         outcome.error = f"submission failed: {type(exc).__name__}"
                     finally:
                         if witness is not None:
-                            self._pool.release(witness)
+                            self._pool.release(witness, witness=True)
                         self._finish(
                             problem,
                             board_episode,
@@ -1627,6 +1668,16 @@ class FleetRunner:
     def _run_fleet(self) -> FleetSummary:
         config = self._config
         self._pool.refresh(force=True, timeout_s=min(2.0, max(0.05, config.acquire_timeout_s)))
+        for node in self._pool.healthy_nodes():
+            if (
+                self._pool.witness_host
+                and (node.node_name or "").strip().lower() != self._pool.witness_host
+            ):
+                continue
+            if node.health and not accepts_shape(
+                node.health.verify_pins, (config.witness_shape or config.shape).vcpus
+            ):
+                raise ValueError("pinned witness requires --witness-vcpus 1")
         self._emit(
             "run.lifecycle",
             {

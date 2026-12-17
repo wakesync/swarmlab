@@ -1250,6 +1250,7 @@ class FirecrackerInteractiveSession:
         self.base_sha = base_sha
         self.jailer_uid = jailer_uid
         self.jailer_gid = jailer_gid
+        self.pinned_cpu: int | None = None
         self.parent_cgroup = parent_cgroup
         self.cgroup_root = cgroup_root
         self._launcher = launcher
@@ -1345,6 +1346,11 @@ class FirecrackerInteractiveSession:
             f"pids.max={pids_limit}",
             "--cgroup",
             f"cpu.max={cpu_quota} 100000",
+            *(
+                ["--cgroup", f"cpuset.cpus={self.pinned_cpu}"]
+                if self.pinned_cpu is not None
+                else []
+            ),
             "--new-pid-ns",
             "--",
             "--api-sock",
@@ -1688,7 +1694,16 @@ class FirecrackerInteractiveSession:
             if time.monotonic() >= end:
                 raise RuntimeError("Firecracker API unavailable")
             time.sleep(0.02)
-        self._read_vmm_pid()
+        pid = self._read_vmm_pid()
+        if self.pinned_cpu is not None and (
+            self.cgroup_dir is None
+            or pid is None
+            or pid not in (_read_cgroup_procs(self.cgroup_dir) or [])
+            or (self.cgroup_dir / "cpuset.cpus.effective").read_text().strip()
+            != str(self.pinned_cpu)
+            or os.sched_getaffinity(pid) != {self.pinned_cpu}
+        ):
+            raise RuntimeError("witness cpuset not enforced")
         self._persist_record()
 
     def boot(self) -> None:
@@ -1932,6 +1947,8 @@ class FirecrackerSnapshotPool:
         self.lock = threading.Lock()
         self._used_uids: set[int] = set()
         self._quarantined_uids: dict[int, Path | None] = {}
+        self._dirty_pins: dict[int, frozenset[int]] = {}
+        self._swept_pins: set[int] = set()
         self._pinned_snapshot_gens: dict[tuple[str, str], int] = {}
         self._deferred_delete_gens: set[tuple[str, str]] = set()
         self._inflight_snapshots: dict[str, threading.Event] = {}
@@ -2158,6 +2175,8 @@ class FirecrackerSnapshotPool:
             for uid, cg in list(self._quarantined_uids.items()):
                 if cg is not None and _remove_empty_cgroup(cg):
                     del self._quarantined_uids[uid]
+                    released = self._dirty_pins.pop(uid, frozenset())
+                    self._swept_pins.update(released.difference(*self._dirty_pins.values()))
                     reclaimed += 1
         return reclaimed
 
@@ -2184,13 +2203,51 @@ class FirecrackerSnapshotPool:
                     return uid, gid
         raise RuntimeError("no available jailer uid slots")
 
-    def _release_uid(self, uid: int, *, clean: bool = True, cgroup_dir: Path | None = None) -> None:
+    def orphan_pins(self, pins: tuple[int, ...]) -> frozenset[int]:
+        """Recover pin ownership after the startup sweep, before opening admission."""
+        with self.lock:
+            for uid, cg in self._quarantined_uids.items():
+                affected = set(pins)
+                if cg is not None:
+                    try:
+                        raw = (cg / "cpuset.cpus").read_text().strip()
+                        parsed: set[int] = set()
+                        for part in raw.split(","):
+                            if not re.fullmatch(r"[0-9]+(?:-[0-9]+)?", part):
+                                raise ValueError
+                            bounds = list(map(int, part.split("-")))
+                            if bounds[0] > bounds[-1]:
+                                raise ValueError
+                            parsed.update(cpu for cpu in pins if bounds[0] <= cpu <= bounds[-1])
+                        affected = parsed
+                    except (OSError, ValueError):
+                        pass  # Unknown or inherited cpuset: keep every pin quarantined.
+                self._dirty_pins[uid] = frozenset(affected)
+            return frozenset[int]().union(*self._dirty_pins.values())
+
+    def take_swept_pins(self, quarantined: frozenset[int]) -> set[int]:
+        # Retain evidence if the sweep races the daemon's release finally.
+        with self.lock:
+            ready = self._swept_pins.intersection(quarantined)
+            self._swept_pins.difference_update(ready)
+            return ready
+
+    def _release_uid(
+        self,
+        uid: int,
+        *,
+        clean: bool = True,
+        cgroup_dir: Path | None = None,
+        pinned_cpu: int | None = None,
+    ) -> None:
         with self.lock:
             self._used_uids.discard(uid)
             if clean:
                 self._quarantined_uids.pop(uid, None)
             else:
                 self._quarantined_uids[uid] = cgroup_dir
+                if pinned_cpu is not None:
+                    self._dirty_pins[uid] = frozenset({pinned_cpu})
 
     def _artifact_specs(self) -> tuple[tuple[str, Path, bool, str], ...]:
         specs: list[tuple[str, Path, bool, str]] = []
@@ -2706,10 +2763,20 @@ class FirecrackerSnapshotPool:
         work_mib: int = 512,
         use_snapshot: bool = True,
         restore_only: bool = False,
+        pinned_cpu: int | None = None,
         bridge_gateway: bool = False,
         vsock_port: int = 18900,
     ) -> FirecrackerInteractiveSession:
         """checkout_identity is supplied only for pristine, immutable checkouts."""
+        # The daemon owns this pin exclusively throughout create. Until launch
+        # becomes possible, a failed reservation has no cgroup to reclaim.
+        if pinned_cpu is not None:
+            with self.lock:
+                self._swept_pins.add(pinned_cpu)
+        if pinned_cpu is not None and (
+            self.jailer is None or vcpus != 1 or use_snapshot or restore_only or pinned_cpu < 0
+        ):
+            raise ValueError("pinning requires a fresh jailed single-vCPU VM")
         self.acquire_namespace_lock()
         start = time.monotonic()
         runs = self.ramdisk / "run"
@@ -2758,7 +2825,9 @@ class FirecrackerSnapshotPool:
                     if not released:
                         released = True
                         cg = holder[0].cgroup_dir if holder else None
-                        self._release_uid(allocated, clean=clean, cgroup_dir=cg)
+                        self._release_uid(
+                            allocated, clean=clean, cgroup_dir=cg, pinned_cpu=pinned_cpu
+                        )
 
                 vm: FirecrackerInteractiveSession | None = None
                 snap_pin: _SnapshotPin | None = None
@@ -2777,6 +2846,9 @@ class FirecrackerSnapshotPool:
                         uid_cb(clean)
                         self._unpin_artifacts(art_digest)
 
+                    if pinned_cpu is not None:
+                        with self.lock:
+                            self._swept_pins.discard(pinned_cpu)
                     vm = FirecrackerInteractiveSession(
                         vm_id,
                         runs,
@@ -2801,6 +2873,7 @@ class FirecrackerSnapshotPool:
                         artifact_digest=pinned_art.digest,
                         snapshot_memory=attempt in ("cache", "restore"),
                     )
+                    vm.pinned_cpu = pinned_cpu
                     vm.verified_files = self.artifact_cache.verified
                     vm_ref.append(vm)
                     art_transferred = True
@@ -2921,6 +2994,10 @@ class FirecrackerSnapshotPool:
                         release_uid(True)
                         if art_transferred:
                             self._unpin_artifacts(pinned_art.digest)
+                    if pinned_cpu is not None and (vm is None or vm.teardown_clean):
+                        # A failed boot with positively confirmed cleanup needs no UID sweep.
+                        with self.lock:
+                            self._swept_pins.add(pinned_cpu)
                     if isinstance(exc, RestoreMiss):
                         raise
                     if attempt == "boot" or not isinstance(

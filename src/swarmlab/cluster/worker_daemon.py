@@ -44,6 +44,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from swarmlab.adapters.flashprove import DEFAULT_ALLOWED_PATHS, DEFAULT_FROZEN_PATHS
 from swarmlab.contracts.hashing import canonical_sha256
+from swarmlab.core.witness_pool import Pool, accepts_shape
 from swarmlab.sandbox.firecracker import (
     LEGACY_RUNNER_WORK_MIB,
     RAMDISK,
@@ -450,6 +451,38 @@ def _copy_git_dir_from_fd(
     return total_bytes
 
 
+def _cpu_list(raw: str) -> set[int]:
+    result: set[int] = set()
+    for part in raw.strip().split(","):
+        if not re.fullmatch(r"[0-9]+(?:-[0-9]+)?", part):
+            raise ValueError("invalid CPU list")
+        lo, _, hi = part.partition("-")
+        if int(hi or lo) < int(lo):
+            raise ValueError("invalid CPU range")
+        result.update(range(int(lo), int(hi or lo) + 1))
+    return result
+
+
+def _witness_cores(count: int, root: Path = Path("/sys/devices/system/cpu")) -> list[list[int]]:
+    online = _cpu_list((root / "online").read_text())
+    groups = {
+        cpu: _cpu_list((root / f"cpu{cpu}/topology/thread_siblings_list").read_text())
+        for cpu in online
+    }
+    for cpu, group in groups.items():
+        if cpu not in group or any(groups.get(peer) != group for peer in group):
+            raise ValueError("inconsistent SMT topology")
+    allowed = os.sched_getaffinity(0)
+    cores = [
+        sorted(group)
+        for cpu, group in sorted(groups.items())
+        if cpu == min(group) and group <= allowed
+    ]
+    if count < 1 or len(cores) <= count:
+        raise ValueError("insufficient physical cores for verify slots plus host")
+    return cores[: count + 1]
+
+
 class ClusterWorkerDaemon:
     def __init__(
         self,
@@ -478,6 +511,7 @@ class ClusterWorkerDaemon:
         ticket_enforcer: TicketEnforcer | None = None,
         jailed_verify: bool = False,
         exclusive_verify: bool = False,
+        verify_slots: int | None = None,
     ) -> None:
         if jailed_verify and ticket_enforcer is not None:
             raise ValueError("--jailed-verify cannot be combined with --require-ticket")
@@ -529,6 +563,12 @@ class ClusterWorkerDaemon:
         self.node = socket.gethostname()
         # Per-process identity so clients can prove two URLs are distinct daemons.
         self.daemon_id = uuid.uuid4().hex
+        if verify_slots is not None and not (
+            jailed_verify and exclusive_verify and self.pool.jailer is not None
+        ):
+            raise ValueError("verify slots require exclusive jailed verify")
+        self.cores = _witness_cores(verify_slots) if verify_slots is not None else []
+        self.pins = Pool(tuple(core[0] for core in self.cores[1:]))
         self.max_sessions = max_sessions
         self.idle_seconds = idle_seconds
         self.min_host_free_mem_mib = min_host_free_mem_mib
@@ -552,7 +592,9 @@ class ClusterWorkerDaemon:
         self.stop_event = threading.Event()
         self.handshakes: set[ssl.SSLSocket] = set()
         self.ticket_enforcer = ticket_enforcer
-        self.server = _Server((host, port), self._handler(), 2 * max_sessions + 8)
+        self.server = _Server(
+            (host, port), self._handler(), 2 * max(max_sessions, verify_slots or 1) + 8
+        )
         if ticket_enforcer and ticket_enforcer.tls:
             self.server.socket = ticket_enforcer.tls.wrap_socket(
                 self.server.socket, server_side=True, do_handshake_on_connect=False
@@ -571,6 +613,13 @@ class ClusterWorkerDaemon:
         try:
             if self.sweep_on_start:
                 self.pool.sweep_orphans()
+                if self.pins.pins:
+                    self.pins = Pool(
+                        self.pins.pins, quarantine=self.pool.orphan_pins(self.pins.pins)
+                    )
+            if self.cores:
+                # HTTP and reaper threads inherit the housekeeping core.
+                os.sched_setaffinity(0, self.cores[0])
             self.thread.start()
             self.reaper.start()
         except BaseException:
@@ -595,20 +644,32 @@ class ClusterWorkerDaemon:
         if self.ticket_enforcer:
             self.ticket_enforcer.close()
 
-    def _acquire(self, *, verify: bool) -> None:
+    def _acquire(self, *, verify: bool, vcpus: int = 1) -> int | None:
         # Publish admission before dropping the lock, including the VM boot window.
         with self.lock:
             if self.exclusive_verify:
-                if verify and (self.active_verifies or self.sessions or self._admitted_sessions):
+                if verify and (
+                    self.active_verifies >= max(1, len(self.cores) - 1)
+                    or self.sessions
+                    or self._admitted_sessions
+                ):
                     raise _HTTPError(429, "exclusive verify busy")
                 if not verify and self.active_verifies:
                     raise _HTTPError(429, "exclusive verify active")
+            if verify and self.cores:
+                if not self.pins.free:
+                    raise _HTTPError(429, "no available verify pins")
+                cpu = min(self.pins.free)
+                self.pins = self.pins.reserve(cpu, vcpus)
+                self.active_verifies += 1
+                return cpu
             if not self.capacity.acquire(blocking=False):
                 raise _HTTPError(429, "worker at capacity")
             if verify:
                 self.active_verifies += 1
             else:
                 self._admitted_sessions += 1
+            return None
 
     def _release_session(self) -> None:
         with self.lock:
@@ -1288,7 +1349,11 @@ class ClusterWorkerDaemon:
             or not inspect_unified_diff(req.patch, self.patch_paths, self.frozen_paths).ok
         ):
             raise ValueError("patch rejected")
-        self._acquire(verify=True)
+        if not accepts_shape(bool(self.cores), req.vcpus):
+            raise _HTTPError(400, "pinned verify requires one vCPU")
+        cpu = self._acquire(verify=True, vcpus=req.vcpus)
+        attempted = False
+        timed_out = False
         req_mem = 0
         req_disk = 0
         vm: FirecrackerInteractiveSession | None = None
@@ -1302,7 +1367,6 @@ class ClusterWorkerDaemon:
             )
             start = time.monotonic()
             result = None
-            timed_out = False
             vm_wall_ms = 0.0
             base_sha: str | None = None
             setup: str | None = None
@@ -1333,6 +1397,7 @@ class ClusterWorkerDaemon:
                             f"git apply --index -- {name}; rm -f -- {name}; "
                             f"test ! -e {name}"
                         )
+                    attempted = True
                     vm = self.pool.create(
                         dest if source else None,
                         base_sha=sha,
@@ -1341,8 +1406,12 @@ class ClusterWorkerDaemon:
                         mem_mib=req.mem_mib,
                         work_mib=req.work_mib,
                         use_snapshot=False,
+                        pinned_cpu=cpu,
                         bridge_gateway=False,
                     )
+                    if cpu is not None:
+                        with self.lock:
+                            self.pins = self.pins.activate(cpu)
                 root_read_only, nic_count = _vm_isolation(vm)
                 verify_timeout_s = req.timeout_s
                 if setup is not None:
@@ -1412,11 +1481,20 @@ class ClusterWorkerDaemon:
                 "security_acceptance": bool(vm.jailed and vm.teardown_clean),
             }
         finally:
-            with self.lock:
-                self.active_verifies -= 1
             if req_mem or req_disk:
                 self._release_resources(req_mem, req_disk)
-            self.capacity.release()
+            with self.lock:
+                self.active_verifies -= 1
+                if cpu is None:
+                    self.capacity.release()
+                else:
+                    self.pins = self.pins.release(
+                        cpu,
+                        clean=not attempted
+                        or (vm is not None and vm.teardown_clean)
+                        or (vm is None and cpu in self.pool.take_swept_pins(frozenset({cpu}))),
+                        timeout=attempted and timed_out,
+                    )
 
     @staticmethod
     def _jailed_setup(vm: FirecrackerInteractiveSession, setup: str, timeout_s: int) -> int:
@@ -1486,6 +1564,10 @@ class ClusterWorkerDaemon:
                     "expired VM cleanup failed: %s", type(exc).__name__
                 )
         self.pool.reclaim_quarantined_uids()
+        with self.lock:
+            if self.pins.quarantine:
+                for cpu in self.pool.take_swept_pins(self.pins.quarantine):
+                    self.pins = self.pins.sweep(cpu, empty=True)
 
     def _health(self) -> dict[str, object]:
         _, ram_free_mib = _read_meminfo_mib()
@@ -1493,6 +1575,11 @@ class ClusterWorkerDaemon:
         with self.lock:
             count = len(self.sessions)
             verifies = self.active_verifies
+            slots = len(self.pins.pins) or (1 if self.exclusive_verify else self.max_sessions)
+            free = max(0, slots - verifies - self._admitted_sessions)
+            if self.exclusive_verify and self._admitted_sessions:
+                free = 0
+            snapshot = self.pins.health(self.cores[1:], slots, free)
         return {
             "ok": True,
             "node": self.node,
@@ -1502,7 +1589,10 @@ class ClusterWorkerDaemon:
             "ramdisk_free_mib": ramdisk_free_mib,
             "active_sessions": count,
             "active_verifies": verifies,
-            "verify_slots": 1 if self.exclusive_verify else self.max_sessions,
+            **snapshot,
+            "free_verify_slots": snapshot["available_verify_slots"],
+            "host_cpus": self.cores[0] if self.cores else [],
+            "exclusive_verify": self.exclusive_verify,
             "jailed_verify": bool(self.jailed_verify),
             "max_sessions": self.max_sessions,
             "snapshots_cached": self.pool.cached(),
@@ -1669,6 +1759,11 @@ def main(argv: list[str] | None = None) -> int:
         default=256,
         help="Extra RAM reserved per VM in MiB (default: 256)",
     )
+    parser.add_argument(
+        "--verify-slots",
+        type=int,
+        help="Pinned one-vCPU exclusive jailed replays, independent of max-sessions",
+    )
     parser.add_argument("--max-sessions", type=int, default=4)
     parser.add_argument("--idle-seconds", type=int, default=600)
     parser.add_argument("--ramdisk", type=Path, default=RAMDISK)
@@ -1770,6 +1865,7 @@ def main(argv: list[str] | None = None) -> int:
         runner_supports_work_mib=bool(args.runner_work_mib),
         jailed_verify=bool(args.jailed_verify),
         exclusive_verify=args.exclusive_verify,
+        verify_slots=args.verify_slots,
     )
     stopped = threading.Event()
 
