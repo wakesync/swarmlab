@@ -88,6 +88,7 @@ from swarmlab.contracts import (
     RecordNotFoundError,
     Verdict,
 )
+from swarmlab.core import fleet_runner as lifecycle
 from swarmlab.harness.live_agent import (
     DEFAULT_EVIDENCE_FLOOR,
     AgentLimits,
@@ -860,6 +861,7 @@ class FleetRunner:
         # Per-process generation: episode identity (rollout, agent, vm, lease) is
         # unique across restarts of the same run_id, with or without a board.
         self.generation = secrets.token_hex(4)
+        self._phase = "running"
         self._summary = FleetSummary()
         self._replays: ThreadPoolExecutor | None = None
         self._pool.witness_concurrency = config.witness_concurrency
@@ -868,6 +870,7 @@ class FleetRunner:
         self._cancel_replay = threading.Event()
         self._drain_timer: threading.Timer | None = None
         self._replay_error: BaseException | None = None
+        self._active_replays: set[threading.Event] = set()
         self._capacity = threading.BoundedSemaphore(
             config.witness_queue_max if config.async_witness else 1
         )
@@ -909,12 +912,20 @@ class FleetRunner:
         return self._gateway_slots
 
     def _cancel_waiters(self) -> None:
-        self._cancel_replay.set()
+        with self._lock:
+            if self._phase == "stopped":
+                return
+            self._phase = lifecycle.drain(self._phase, stop=True, force=True)
+            self._cancel_replay.set()
         self._pool.wake_waiters()
 
     def _begin_drain(self) -> None:
         with self._lock:
-            if self._replays is not None and self._drain_timer is None:
+            if (
+                self._replays is not None
+                and self._phase == "draining_stop"
+                and self._drain_timer is None
+            ):
                 self._drain_timer = threading.Timer(
                     self._config.witness_drain_s, self._cancel_waiters
                 )
@@ -922,12 +933,16 @@ class FleetRunner:
                 self._drain_timer.start()
 
     def stop(self, reason: str = "stopped", *, cancel_replays: bool = False) -> None:
-        if cancel_replays:
-            self._cancel_waiters()
         with self._lock:
-            if reason == _JAIL_ERROR or not self._summary.stop_reason:
-                self._summary.stop_reason = reason
-        self._stop.set()
+            if self._phase == "stopped":
+                return
+            self._summary.stop_reason = lifecycle.reason_after(
+                self._summary.stop_reason, reason, _JAIL_ERROR
+            )
+            self._phase = lifecycle.drain(self._phase, stop=True, force=cancel_replays)
+            self._stop.set()
+            if self._phase == "escalated":
+                self._cancel_replay.set()
         self._pool.wake_waiters()
         self._launch_done.set()
         self._begin_drain()
@@ -1350,7 +1365,9 @@ class FleetRunner:
                 limits=self._config.limits,
                 shape=self._config.shape,
                 witness_shape=self._config.witness_shape,
-                replay_cancelled=self._cancel_replay.is_set,
+                replay_cancelled=lambda: (
+                    not lifecycle.may_publish(cancelled=self._cancel_replay.is_set())
+                ),
                 source=task.source,
                 budget=self._budget,
                 tool_mode=self._config.tool_mode,
@@ -1401,23 +1418,17 @@ class FleetRunner:
             self._pool.release(node, failed=failed)
         if submission is not None and self._replays is not None:
             self._budget_stop_check(outcome)
-            with self._lock:
-                self._waiting += 1
-            acquired = False
-            while not self._cancel_replay.is_set():
-                if self._capacity.acquire(timeout=0.05):
-                    acquired = True
-                    break
-            with self._lock:
-                self._waiting -= 1
-                if acquired:
-                    self._pending += 1
-            if not acquired:
-                outcome.status = "worker_error"
-                outcome.error = "witness replay deferred: drain expired"
-                return self._finish(problem, board_episode, outcome, True)
+            # submit may enqueue before a worker start fails. The inline fallback
+            # and the queued callback must not both finalize or release capacity.
+            claimed = False
 
             def replay(job: Callable[[], None]) -> None:
+                nonlocal claimed
+                assert done is not None
+                with self._lock:
+                    if claimed:
+                        return
+                    claimed = True
                 try:
                     try:
                         if self._cancel_replay.is_set():
@@ -1444,12 +1455,66 @@ class FleetRunner:
                         self._replay_error = self._replay_error or exc
                     self.stop("witness finalization failed")
                 finally:
-                    self._capacity.release()
+                    try:
+                        self._capacity.release()
+                    finally:
+                        with self._lock:
+                            done.set()
+                            self._active_replays.remove(done)
+
+            acquired = queued = False
+            done: threading.Event | None = None
+            try:
+                with self._lock:
+                    self._waiting += 1
+                try:
+                    while not self._cancel_replay.is_set():
+                        if self._capacity.acquire(timeout=0.05):
+                            acquired = True
+                            break
+                finally:
+                    with self._lock:
+                        self._waiting -= 1
+                        if acquired:
+                            self._pending += 1
+                            queued = True
+                if acquired:
+                    done = threading.Event()
+                    with self._lock:
+                        self._active_replays.add(done)
+            except BaseException as exc:
+                # No callback owns the episode until barrier setup succeeds.
+                try:
+                    if done is not None:
+                        with self._lock:
+                            self._active_replays.discard(done)
+                    outcome.status = "worker_error"
+                    outcome.error = f"replay setup failed: {type(exc).__name__}"
+                    self._finish(problem, board_episode, outcome, True, queued=queued)
+                except BaseException as cleanup:
+                    raise exc from cleanup
+                finally:
+                    if acquired:
+                        self._capacity.release()
+                raise
+            if done is None:
+                outcome.status = "worker_error"
+                outcome.error = "witness replay deferred: drain expired"
+                return self._finish(problem, board_episode, outcome, True)
 
             try:
                 self._replays.submit(replay, submission)
-            except RuntimeError:
-                replay(submission)
+            except BaseException as exc:
+                # Thread.start can succeed before executor registration fails.
+                try:
+                    replay(submission)
+                    done.wait()
+                except BaseException as cleanup:
+                    if not isinstance(exc, Exception):
+                        raise exc from cleanup
+                    raise
+                if not isinstance(exc, Exception):
+                    raise
             return None
         return self._finish(problem, board_episode, outcome, failed)
 
@@ -1588,18 +1653,54 @@ class FleetRunner:
             with ThreadPoolExecutor(
                 max_workers=config.concurrency, thread_name_prefix="fleet-agent"
             ) as executor:
-                futures = [executor.submit(self._worker_loop, i) for i in range(config.concurrency)]
+                # A failed submit may leave a running thread invisible to shutdown.
+                # Close unclaimed slots under the same lock used by worker entry.
+                claimed = [False] * config.concurrency
+                done = [threading.Event() for _ in range(config.concurrency)]
+
+                def agent(index: int) -> None:
+                    with self._lock:
+                        if claimed[index]:
+                            return
+                        claimed[index] = True
+                    try:
+                        self._worker_loop(index)
+                    finally:
+                        done[index].set()
+
+                try:
+                    futures = [executor.submit(agent, i) for i in range(config.concurrency)]
+                except BaseException:
+                    with self._lock:
+                        for index, event in enumerate(done):
+                            if not claimed[index]:
+                                claimed[index] = True
+                                event.set()
+                    try:
+                        self.stop("agent submission failed")
+                    finally:
+                        for event in done:
+                            event.wait()
+                    raise
                 for future in futures:
                     future.result()
         finally:
+            with self._lock:
+                self._phase = lifecycle.drain(self._phase, stop=False)
             if self._replays is not None:
                 self._replays.shutdown(wait=True)
-                if self._drain_timer is not None:
-                    self._drain_timer.cancel()
+                # An unregistered thread can also pick up later queue entries.
+                with self._lock:
+                    outstanding = tuple(self._active_replays)
+                for event in outstanding:
+                    event.wait()
                 self._replays = None
             status_stop.set()
             ticker.join(timeout=5)
             with self._lock:
+                self._phase = "stopped"
+                if self._drain_timer is not None:
+                    self._drain_timer.cancel()
                 if not self._summary.stop_reason:
                     self._summary.stop_reason = (
                         "episodes complete" if not config.daemon else "stopped"
@@ -2256,12 +2357,15 @@ def _dispatch_signals(runner: FleetRunner) -> Generator[None]:
             pass
 
     # start() can raise after launching the thread. Only the claimant may close the reader.
-    def claim_reader() -> int | None:
+    def claim_reader(claimant: str) -> int | None:
+        nonlocal owner
         with reader_lock:
-            return reader_slot.pop() if reader_slot else None
+            previous_owner = owner
+            owner = lifecycle.claim_reader(owner, claimant)
+            return reader if previous_owner != owner else None
 
     def dispatch() -> None:
-        reader = claim_reader()
+        reader = claim_reader("dispatcher")
         if reader is None:
             return
         try:
@@ -2279,7 +2383,7 @@ def _dispatch_signals(runner: FleetRunner) -> Generator[None]:
     reader_lock = threading.Lock()
     previous: dict[signal.Signals, Any] = {}
     reader, writer = os.pipe()
-    reader_slot = [reader]
+    owner = "none"
     try:
         os.set_blocking(writer, False)
         candidate = threading.Thread(target=dispatch, daemon=True, name="fleet-signals")
@@ -2298,7 +2402,7 @@ def _dispatch_signals(runner: FleetRunner) -> Generator[None]:
             # Closing the writer also delivers EOF if the pipe was full.
             with contextlib.suppress(OSError):
                 os.close(writer)
-            unclaimed = claim_reader()
+            unclaimed = claim_reader("cleanup")
             if unclaimed is not None:
                 with contextlib.suppress(OSError):
                     os.close(unclaimed)
@@ -2338,9 +2442,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     finally:
         if server is not None:
             server.stop()
-    if summary.stop_reason == _JAIL_ERROR:
+    code = lifecycle.exit_code(summary.stop_reason, _JAIL_ERROR)
+    if code:
         sys.stderr.write(f"error: {_JAIL_ERROR}\n")
-        return 2
+        return code
     sys.stdout.write(json.dumps(summary.to_dict(), sort_keys=True) + "\n")
     return 0
 

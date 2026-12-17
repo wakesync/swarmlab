@@ -37,6 +37,7 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
     "adapters": frozenset({"swarmlab.contracts", "swarmlab.sandbox"}),
     "cluster": frozenset(
         {
+            "swarmlab.core",
             "swarmlab.contracts",
             "swarmlab.telemetry",
             "swarmlab.sandbox",
@@ -319,6 +320,21 @@ def _runtime_checks(tree: ast.Module, relative: Path) -> Iterator[str]:
                 break
         return closed
 
+    def stable(tree: ast.AST, fd: str) -> bool:
+        # Conservatively reject even conditional bindings anywhere in the protected scope.
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Name)
+                and isinstance(node.ctx, (ast.Store, ast.Del))
+                and node.id == fd
+            ):
+                return False
+            if isinstance(node, ast.alias) and (node.asname or node.name.split(".")[0]) == fd:
+                return False
+            if getattr(node, "name", None) == fd or getattr(node, "rest", None) == fd:
+                return False
+        return True
+
     def dispatched(fn: ast.FunctionDef) -> bool:
         # Fleet's reader is claimed once under a lock. Validate both owners,
         # not merely the presence of a close somewhere in the dispatcher.
@@ -327,12 +343,19 @@ def _runtime_checks(tree: ast.Module, relative: Path) -> Iterator[str]:
         return bool(
             claim
             and worker
-            and ast.unparse(claim.body[0])
-            == "with reader_lock:\n    return reader_slot.pop() if reader_slot else None"
+            and [ast.unparse(stmt) for stmt in claim.body]
+            == [
+                "nonlocal owner",
+                "with reader_lock:\n"
+                "    previous_owner = owner\n"
+                "    owner = lifecycle.claim_reader(owner, claimant)\n"
+                "    return reader if previous_owner != owner else None",
+            ]
             and len(worker.body) == 3
-            and ast.unparse(worker.body[0]) == "reader = claim_reader()"
+            and ast.unparse(worker.body[0]) == "reader = claim_reader('dispatcher')"
             and ast.unparse(worker.body[1]) == "if reader is None:\n    return"
             and isinstance(worker.body[2], ast.Try)
+            and stable(worker.body[2], "reader")
             and "reader" in cleanup(worker.body[2].finalbody, set())
         )
 
@@ -362,7 +385,7 @@ def _runtime_checks(tree: ast.Module, relative: Path) -> Iterator[str]:
                             len(following) == 2
                             and isinstance(parent, ast.FunctionDef)
                             and isinstance(following[0], ast.Assign)
-                            and ast.unparse(following[0]) == "reader_slot = [reader]"
+                            and ast.unparse(following[0]) == "owner = 'none'"
                             and dispatched(parent)
                             and isinstance(following[1], ast.Try)
                         ):
@@ -373,7 +396,10 @@ def _runtime_checks(tree: ast.Module, relative: Path) -> Iterator[str]:
                                 tail = outer.finalbody[0].finalbody
                                 if (
                                     len(tail) == 4
-                                    and ast.unparse(tail[2]) == "unclaimed = claim_reader()"
+                                    and ast.unparse(tail[2])
+                                    == "unclaimed = claim_reader('cleanup')"
+                                    and stable(tail[3], "unclaimed")
+                                    and stable(outer, "reader")
                                     and "unclaimed" in cleanup(tail[3:], {"unclaimed"})
                                     and "writer" in cleanup(tail[:2], set())
                                 ):

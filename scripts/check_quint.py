@@ -18,6 +18,7 @@ SAMPLES = 2000
 STEPS = 40
 THIN = "dm_thin_storage"
 NET = "v2_network_grants"
+FLEET = "fleet_runner_lifecycle"
 FIXED = {
     THIN: (
         (
@@ -52,6 +53,17 @@ FIXED = {
             "crossSlotDuplicateRejected",
             "reusedSlot",
         ),
+    ),
+    FLEET: (
+        (
+            "inv_at_most_once_publish",
+            "inv_no_publish_after_cancel",
+            "inv_strict_jail_precedence",
+            "inv_no_double_reader_close",
+            "inv_stopped_clean",
+            "inv_reader_accounted",
+        ),
+        ("normalDrain", "graceful", "forced", "overrideStop", "startupCleanup"),
     ),
     RLVR: (
         (
@@ -102,6 +114,11 @@ CONTROLS = (
             ("Restart", "Install", "Bind", "Allow", "Reuse"), FIXED[NET][0], strict=True
         )
     ),
+    (FLEET, "buggyPublishStep", 35, "inv_at_most_once_publish"),
+    (FLEET, "buggyLateStep", 35, "inv_no_publish_after_cancel"),
+    (FLEET, "buggyMaskStep", 35, "inv_strict_jail_precedence"),
+    (FLEET, "buggyCloseStep", 35, "inv_no_double_reader_close"),
+    (FLEET, "buggyLeakStep", 35, "inv_stopped_clean"),
     (RLVR, "buggyStep", 8, "inv_no_slot_deadlock"),
     (RLVR, "buggyStep", 1043, "inv_no_stranded_session_on_shutdown"),
     (RLVR, "buggyStep", 555, "inv_no_lock_order_inversion"),

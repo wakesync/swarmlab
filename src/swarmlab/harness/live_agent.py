@@ -3097,6 +3097,10 @@ class LiveMicroVMAgent:
             },
         }
         with self._ledger_lock:
+            # Publication linearizes here, not at RPC completion. Cancellation
+            # may have won while we were waiting behind another ledger writer.
+            if self._replay_cancelled is not None and self._replay_cancelled():
+                raise ReplayDeferred
             recorded = record_live_attempt(
                 self._ledger_root,
                 problem,
