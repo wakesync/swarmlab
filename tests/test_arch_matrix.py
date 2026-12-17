@@ -273,3 +273,83 @@ finally:
 """,
     )
     assert not check_layer_imports(tmp_path)
+
+
+def test_close_before_pipe_does_not_guard_writer(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "src/swarmlab/cluster/x.py",
+        """import os
+def f():
+    w = os.dup(1)
+    try:
+        try:
+            pass
+        finally:
+            os.close(w)
+        r, w = os.pipe()
+    finally:
+        os.close(r)
+""",
+    )
+    assert any("os.pipe requires" in error for error in check_layer_imports(tmp_path))
+
+
+@pytest.mark.parametrize("registration", ["self.cb", "h", "self.handler"])
+def test_instance_handler(tmp_path: Path, registration: str) -> None:
+    mutex = "self.mu" if registration == "self.cb" else "m"
+    _write(
+        tmp_path,
+        "src/swarmlab/cluster/x.py",
+        f"""class C:
+    def __init__(self):
+        self.mu = threading.Lock()
+        self.handler = self.cb
+    def cb(self, *args):
+        m = self.mu
+        with {mutex}: pass
+    def install(self):
+        h = self.cb
+        signal.signal(signal.SIGTERM, {registration})
+""",
+    )
+    assert any("signal handler" in error for error in check_layer_imports(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "ctor",
+    [
+        "threading.Lock",
+        "threading.Condition",
+        "asyncio.Semaphore",
+        "multiprocessing.BoundedSemaphore",
+    ],
+)
+def test_module_handler_alias(tmp_path: Path, ctor: str) -> None:
+    _write(
+        tmp_path,
+        "src/swarmlab/cluster/x.py",
+        f"""mu = {ctor}()
+def cb(*args):
+    with mu: pass
+handler = cb
+signal.signal(signal.SIGTERM, handler)
+""",
+    )
+    assert any("signal handler" in error for error in check_layer_imports(tmp_path))
+
+
+def test_unrelated_instance_handler(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "src/swarmlab/cluster/x.py",
+        """class Other:
+    def __init__(self): self.mu = threading.Lock()
+    def cb(self, *args):
+        with self.mu: pass
+class C:
+    def cb(self, *args): pass
+    def install(self): signal.signal(signal.SIGTERM, self.cb)
+""",
+    )
+    assert not check_layer_imports(tmp_path)

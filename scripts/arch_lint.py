@@ -351,7 +351,7 @@ def _runtime_checks(tree: ast.Module, relative: Path) -> Iterator[str]:
         child: ast.AST = statement
         while child in parents:
             parent = parents[child]
-            if isinstance(parent, ast.Try) and child in parent.body:
+            if isinstance(parent, ast.Try) and (child in parent.body or child in parent.orelse):
                 guards.append(parent)
             if child is statement:
                 for _, body in ast.iter_fields(parent):
@@ -379,14 +379,14 @@ def _runtime_checks(tree: ast.Module, relative: Path) -> Iterator[str]:
                                 ):
                                     return targets == {"reader", "writer"}
                         if following and isinstance(following[0], ast.Try):
-                            guards.append(following[0])
+                            # Only descend into a guard entered after allocation.
+                            outer = following[0]
+                            guards.append(outer)
+                            if outer.body and isinstance(outer.body[0], ast.Try):
+                                guards.append(outer.body[0])
             if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 break
             child = parent
-        # The subreaper wraps the writer in an immediate inner try.
-        for guard in guards.copy():
-            if guard.body and isinstance(guard.body[0], ast.Try):
-                guards.append(guard.body[0])
         closed: set[str] = set()
         for guard in guards:
             # A transferred descriptor may be None only after the handoff
@@ -401,28 +401,33 @@ def _runtime_checks(tree: ast.Module, relative: Path) -> Iterator[str]:
             closed.update(cleanup(guard.finalbody, optional))
         return targets <= closed
 
-    def resolve(expr: ast.expr) -> ast.FunctionDef | None:
-        method = isinstance(expr, ast.Attribute) and _call_name(expr.value) in {"self", "cls"}
-        if not method and not isinstance(expr, ast.Name):
-            return None
-        key = expr.attr if isinstance(expr, ast.Attribute) else _call_name(expr)
-        scope = enclosing(expr)
+    def lookup_keys(expr: ast.expr) -> Iterator[tuple[ast.AST, str]]:
+        key = _call_name(expr)
+        scope = local = enclosing(expr)
+        if key.startswith(("self.", "cls.")):
+            # Share attributes across methods only within the nearest class.
+            while scope is not tree and not isinstance(scope, ast.ClassDef):
+                scope = enclosing(scope)
+            yield scope, key.split(".", 1)[1]
+            return
         while True:
-            if (method or not isinstance(scope, ast.ClassDef)) and (scope, key) in callbacks:
-                return callbacks[scope, key]
+            if not isinstance(scope, ast.ClassDef) or scope is local:
+                yield scope, key
             if scope is tree:
-                return None
+                return
             scope = enclosing(scope)
 
-    constructors = {"threading.Lock", "threading.RLock", "multiprocessing.Lock", "asyncio.Lock"}
+    constructors = {
+        f"{module}.{kind}"
+        for module in ("threading", "multiprocessing", "asyncio")
+        for kind in ("Lock", "RLock", "Condition", "Semaphore", "BoundedSemaphore")
+    }
     bindings: dict[tuple[ast.AST, str], list[ast.expr]] = {}
     for item in ast.walk(tree):
         if isinstance(item, (ast.Assign, ast.AnnAssign)) and item.value:
             for target in item.targets if isinstance(item, ast.Assign) else [item.target]:
                 if isinstance(target, (ast.Name, ast.Attribute)):
-                    bindings.setdefault((enclosing(item), _call_name(target)), []).append(
-                        item.value
-                    )
+                    bindings.setdefault(next(lookup_keys(target)), []).append(item.value)
 
     def is_lock(expr: ast.expr, seen: set[ast.expr]) -> bool:
         if expr in seen:
@@ -433,20 +438,29 @@ def _runtime_checks(tree: ast.Module, relative: Path) -> Iterator[str]:
         key = _call_name(expr)
         if "lock" in key.lower():
             return True
-        scope = enclosing(expr)
-        while True:
-            if (scope, key) in bindings:
-                return any(is_lock(value, seen) for value in bindings[scope, key])
-            if scope is tree:
-                return False
-            scope = enclosing(scope)
+        for binding in lookup_keys(expr):
+            if binding in bindings:
+                return any(is_lock(value, seen) for value in bindings[binding])
+        return False
+
+    def resolve(expr: ast.expr, seen: set[ast.expr]) -> Iterator[ast.FunctionDef]:
+        if expr in seen or not _call_name(expr):
+            return
+        seen.add(expr)
+        for binding in lookup_keys(expr):
+            if binding in callbacks:
+                yield callbacks[binding]
+            for value in bindings.get(binding, []):
+                yield from resolve(value, seen)
+            if binding in callbacks or binding in bindings:
+                return
 
     def locks(node: ast.AST, follow: bool = True) -> bool:
         """Inspect handler body and direct local/module helpers, not transitive calls."""
         if isinstance(node, ast.Call):
             if isinstance(node.func, ast.Attribute) and node.func.attr == "acquire":
                 return True
-            if follow and (helper := resolve(node.func)) and locks(helper, False):
+            if follow and any(locks(helper, False) for helper in resolve(node.func, set())):
                 return True
         if isinstance(node, ast.withitem) and is_lock(node.context_expr, set()):
             return True
@@ -463,7 +477,7 @@ def _runtime_checks(tree: ast.Module, relative: Path) -> Iterator[str]:
             yield f"{relative}:{node.lineno}: os.pipe requires immediate try/finally closing both descriptors"
         if name(node) == "signal.signal" and len(node.args) >= 2:
             handler = node.args[1]
-            if locks(resolve(handler) or handler):
+            if locks(handler) or any(locks(cb) for cb in resolve(handler, set())):
                 yield f"{relative}:{node.lineno}: signal handler must not acquire locks"
 
 
