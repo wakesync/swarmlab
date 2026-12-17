@@ -165,7 +165,7 @@ def control(s: Journal) -> tuple[object, ...]:
             (
                 t.phase,
                 t.launches if t.phase == "committed" else 0,
-                t.deadline if t.phase in ("committed", "running") or k in s.vms else 0,
+                t.deadline if t.phase in ("held", "committed", "running") or k in s.vms else 0,
                 k in s.pending and t.execId // 10 < s.epoch,
                 t.phase == "settled" and t.paidEpoch < s.epoch,
                 (k, t.execId + 1) in s.receipts,
@@ -175,18 +175,40 @@ def control(s: Journal) -> tuple[object, ...]:
     )
 
 
+def test_held_deadline_survives_commit() -> None:
+    step = Lifecycle().step
+    tick = ("tick", 0)
+    hold = ("hold", 1)
+    start = step(Journal(), tick)
+    early = step(step(start, hold), tick)
+    late = step(step(start, tick), hold)
+    assert control(early) != control(late)
+    assert [step(s, ("commit", 1)).get(1).deadline for s in (early, late)] == [8, 9]
+
+
 def test_exhaustive_control_graph() -> None:
-    seen = {control(Journal())}
+    seen = {control(Journal()): Journal()}
+    witnesses = {"killed", "duplicate", "rejectedLaunch", "rejectedReceipt"}
+    checked = 0
     todo = [Journal()]
     phases: set[str] = set()
     while todo:
         state = todo.pop()
         phases.update(t.phase for t in state.tickets)
         for successor in parity(state):
+            witnesses = {name for name in witnesses if not getattr(successor, name)}
             key = control(successor)
             if key not in seen:
-                seen.add(key)
+                seen[key] = successor
                 todo.append(successor)
+            elif checked < 512 and successor != seen[key]:
+                # Bound extra parity calls on distinct concrete histories that collide.
+                assert {control(n) for n in parity(successor)} == {
+                    control(n) for n in parity(seen[key])
+                }
+                checked += 1
+    assert checked and not witnesses
+    print(f"{len(seen)} control states")
     assert phases == {
         "issued",
         "held",

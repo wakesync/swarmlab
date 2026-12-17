@@ -1,4 +1,9 @@
-"""JobTicket v2 bounded journal model. Nonces index a single fixed issuer."""
+"""JobTicket v2 bounded journal model. Nonces index a single fixed issuer.
+
+Standalone spec-parity model with no runtime importer. Wrong receipts are
+rejected messages here; production cluster/ticket_issuer.py also quarantines
+conflicting pins and can transition to conflict_held.
+"""
 
 from __future__ import annotations
 

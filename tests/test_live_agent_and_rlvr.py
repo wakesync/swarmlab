@@ -4048,8 +4048,13 @@ def test_alias_discovery_sums_both_owners(workers: list[FakeWorker]) -> None:
     assert a.daemon_inflight == b.daemon_inflight == 0
 
 
+@pytest.mark.parametrize("delete_fails", [False, True])
 def test_rlvr_stop_fences_created_handoff(
-    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+    delete_fails: bool,
 ) -> None:
     server = _rlvr_server(tmp_path, problem, workers, PatchGuardGate())
     build = server._build_env
@@ -4063,10 +4068,85 @@ def test_rlvr_stop_fences_created_handoff(
         return result
 
     monkeypatch.setattr(server, "_build_env", stop_before_publish)
+    if delete_fails:
+
+        def fail_delete(*args: Any) -> None:
+            raise WorkerError("unreachable")
+
+        monkeypatch.setattr(RemoteWorkerClient, "delete_session", fail_delete)
     server.start()
     with pytest.raises(RLVREnvError) as error:
         server.reset("toy")
     assert error.value.status == 503 and server._server.state.status == "stopped"
     assert not server._reservations and not server._envs
-    assert all(not w.sessions for w in workers)
+    assert any(w.sessions for w in workers) == delete_fails
     assert all(not n.inflight for n in server._pool.nodes)
+
+
+def test_rlvr_stop_cancels_allocation(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waiting = threading.Event()
+    server = _rlvr_server(tmp_path, problem, workers, PatchGuardGate())
+    server._witness_timeout_s = 10
+
+    def unavailable(*args: Any) -> bool:
+        waiting.set()
+        return False
+
+    monkeypatch.setattr(server._pool, "_work_ready", unavailable)
+    server.start()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        reset = executor.submit(server.reset, "toy")
+        try:
+            assert waiting.wait(3)
+        finally:
+            server.stop()
+        with pytest.raises(RLVREnvError) as error:
+            reset.result(timeout=1)
+    assert error.value.status == 503 and not server._reservations
+    assert server._server.state.status == "stopped"
+    assert all(not w.sessions for w in workers)
+
+
+@pytest.mark.parametrize("status", [502, 503])
+def test_rlvr_failed_allocation_drains(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+) -> None:
+    def no_capacity(**kwargs: Any) -> None:
+        return None
+
+    def fail_create(*args: Any) -> None:
+        raise WorkerError("allocation failed")
+
+    with _rlvr_server(tmp_path, problem, workers, PatchGuardGate()) as server:
+        if status == 503:
+            monkeypatch.setattr(server._pool, "acquire_research", no_capacity)
+        else:
+            monkeypatch.setattr(RemoteWorkerClient, "create_session", fail_create)
+        with pytest.raises(RLVREnvError) as error:
+            server.reset("toy")
+        assert error.value.status == status and not server._reservations
+        assert all(not n.inflight for n in server._pool.nodes)
+
+
+def test_rlvr_retryable_score_then_close(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unavailable(*args: Any) -> None:
+        raise WorkerError("gateway", status=502)
+
+    with _rlvr_server(tmp_path, problem, workers, PatchGuardGate()) as server:
+        eid = cast(str, server.reset("toy")["env_id"])
+        monkeypatch.setattr(RemoteWorkerClient, "diff", unavailable)
+        with pytest.raises(RLVREnvError) as error:
+            server.score(eid)
+        (slot,) = server._reservations
+        assert error.value.status == 502 and slot.state.slots == (1, 1)
+        server.close(eid)
+        assert not server._reservations and not server._envs
+        assert all(not n.inflight for n in server._pool.nodes)

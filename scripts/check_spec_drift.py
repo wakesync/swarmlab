@@ -19,7 +19,13 @@ def verify(root: Path, spec: Path) -> None:
             raise ValueError(f"{spec}: unmatched {pattern}")
         covered.update(matches)
     required: dict[str, set[str]] = {
-        "jobticket_lifecycle": {"src/swarmlab/core/jobticket.py", "tests/test_itf_jobticket.py"},
+        "jobticket_lifecycle": {
+            "src/swarmlab/cluster/redemption.py",
+            "src/swarmlab/cluster/worker_ticket.py",
+            "src/swarmlab/cluster/ticket_issuer.py",
+            "src/swarmlab/core/jobticket.py",
+            "tests/test_itf_jobticket.py",
+        },
         "rlvr_session_lifecycle": {
             "src/swarmlab/core/rlvr_session.py",
             "src/swarmlab/rlvr/env_server.py",

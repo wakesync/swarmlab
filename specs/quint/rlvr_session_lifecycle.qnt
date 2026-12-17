@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/rlvr/env_server.py, src/swarmlab/core/rlvr_session.py
-// last_checked_digest: 9b5c7adea5184559a45a671ceb4daff604f93dc557a0802d0bdfe8eaf56e2884
+// last_checked_digest: d5aa36b39d5c4298efd70674bd7af238ff0fe14cce62d5dc270a7e66895b1a02
 // PR #35 R1: independent grading on two one-slot daemons. An environment
 // is keyed by its work daemon_id; 0 denotes no witness or no lock owner.
 module rlvr_session_lifecycle {

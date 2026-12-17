@@ -397,15 +397,17 @@ class RLVREnvServer:
 
     def _release_slot(self, slot: _Reservation) -> None:
         with self._lock:
-            if slot.state.phase in ("creating", "created"):
-                slot.advance("fail")
-            elif slot.state.owner:
-                # A retryable score keeps its logical witness until retry or teardown.
-                if slot.state.phase == "scoring":
-                    slot.advance("finish")
-                slot.advance("drain")
-            self._reservations.remove(slot)
-            self._check_drained()
+            try:
+                if slot.state.phase in ("creating", "created"):
+                    slot.advance("fail")
+                elif slot.state.owner:
+                    # A retryable score keeps its logical witness until retry or teardown.
+                    if slot.state.phase == "scoring":
+                        slot.advance("finish")
+                    slot.advance("drain")
+            finally:
+                self._reservations.remove(slot)
+                self._check_drained()
 
     def _preflight(self, task: FleetTask) -> None:
         gate, problem = task.gate, task.problem
@@ -454,6 +456,7 @@ class RLVREnvServer:
         session: SessionInfo | None = None
         try:
             pair = self._pool.acquire_research(
+                stopped=lambda: self._stopping,
                 timeout_s=self._witness_timeout_s,
                 allow_same_node_witness=self._allow_same_node_witness,
             )
@@ -470,14 +473,16 @@ class RLVREnvServer:
                     if (n.node_name or "").strip().lower() == host
                 ]
             )
-            if any(
+            if self._stopping or any(
                 n.health and n.health.verify_pins and self._shape.vcpus != 1 for n in candidates
             ):
-                # Client shape error, not a failed allocation on the work node.
+                # Shutdown and shape rejection are not worker failures.
                 pair = None
                 self._pool.release(node)
                 if witness is not None:
                     self._pool.release(witness, witness=True)
+                if self._stopping:
+                    raise RLVREnvError("server stopping", 503)
                 raise RLVREnvError("pinned witness requires vcpus=1", 422)
             try:
                 session = node.client.create_session(
@@ -511,6 +516,7 @@ class RLVREnvServer:
     def _release_session(
         self, node: NodeState, session_id: str | None, witness: NodeState | None
     ) -> bool:
+        # Logical drain after a failed DELETE does not prove physical remote teardown.
         ok = False
         try:
             if session_id is not None:
@@ -660,6 +666,7 @@ class RLVREnvServer:
             else:
                 env.session_base_sha = diff.base_sha
                 try:
+                    # On retryable failure logical slots stay (1, 1); NodePool owns physical lane release.
                     scored = self._score_diff(env, diff)
                 finally:
                     if self._pool.witness_host is not None and env.witness is not None:
@@ -830,8 +837,8 @@ class RLVREnvServer:
     def _close(self, env_id: str, *, only_if_stale: bool) -> bool:
         """Delete the remote session while the capacity slot stays reserved.
 
-        The env leaves ``_envs`` only after it is marked closing; its slot is
-        moved to ``_pending`` and released after the remote delete returns, so
+        The env leaves ``_envs`` only after it is marked closing; its reservation
+        stays in ``_reservations`` until the remote delete attempt finishes, so
         a concurrent reset can never overshoot ``max_envs`` during cleanup.
         """
         with self._lock:
