@@ -15,7 +15,15 @@ SPECS = ROOT / "specs/quint"
 FLEET = "fleet_runner_lifecycle"
 RLVR = "rlvr_session_lifecycle"
 TICKET = "jobticket_lifecycle"
-LIFECYCLES = (RLVR, TICKET, "dm_thin_storage", "v2_network_grants", FLEET, "worker_witness_pool")
+LIFECYCLES = (
+    "gateway_lease_lifecycle",
+    RLVR,
+    TICKET,
+    "dm_thin_storage",
+    "v2_network_grants",
+    FLEET,
+    "worker_witness_pool",
+)
 
 
 def run_check(env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -58,6 +66,11 @@ def test_lifecycle_simulations() -> None:
         invariants = set(re.findall(r"\bval (inv_\w+)\s*=", source))
         assert invariants and set(receipt.removeprefix(prefix).split()) == invariants
     assert {line for line in lines if line.startswith("PASS counterexample")} == {
+        "PASS counterexample gateway_lease_lifecycle inv_pin step=steal seed=35 exit=1",
+        "PASS counterexample gateway_lease_lifecycle inv_fence step=stale seed=35 exit=1",
+        "PASS counterexample gateway_lease_lifecycle inv_once step=duplicate seed=35 exit=1",
+        "PASS counterexample gateway_lease_lifecycle inv_bound step=overflow seed=35 exit=1",
+        "PASS counterexample gateway_lease_lifecycle inv_stop step=leak seed=35 exit=1",
         "PASS counterexample dm_thin_storage inv_single_guest_binding step=buggyBindStep seed=35 exit=1",
         "PASS counterexample dm_thin_storage inv_never_delete_mounted_or_referenced step=buggyChildDeleteStep seed=35 exit=1",
         "PASS counterexample dm_thin_storage inv_never_delete_mounted_or_referenced step=buggyDeleteStep seed=35 exit=1",

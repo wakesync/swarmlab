@@ -34,6 +34,15 @@ def verify(root: Path, spec: Path) -> None:
     missing = required.get(spec.stem, set()) - covered
     if missing:
         raise ValueError(f"{spec}: missing drift inputs {sorted(missing)}")
+    if (
+        spec.name == "gateway_lease_lifecycle.qnt"
+        and not {
+            "src/swarmlab/core/gateway_lease.py",
+            "src/swarmlab/cluster/gateway_lease.py",
+        }
+        <= covered
+    ):
+        raise ValueError(f"{spec}: missing gateway lease drift inputs")
     h = hashlib.sha256()
     for path in sorted(covered):
         h.update(path.encode() + b"\0" + (root / path).read_bytes() + b"\0")

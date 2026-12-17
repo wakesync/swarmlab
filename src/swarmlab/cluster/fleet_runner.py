@@ -972,6 +972,8 @@ class FleetRunner:
             self._phase = lifecycle.drain(self._phase, stop=True, force=True)
             self._cancel_replay.set()
         self._pool.wake_waiters()
+        if self._gateway_slots is not None:
+            self._gateway_slots.stop()
 
     def _begin_drain(self) -> None:
         with self._lock:
@@ -995,11 +997,18 @@ class FleetRunner:
             )
             self._phase = lifecycle.drain(self._phase, stop=True, force=cancel_replays)
             self._stop.set()
-            if self._phase == "escalated":
+            escalated = self._phase == "escalated"
+            if escalated:
                 self._cancel_replay.set()
         self._pool.wake_waiters()
         self._launch_done.set()
         self._begin_drain()
+        # Signal dispatch runs on a worker, outside the runner lock.
+        if self._gateway_slots is not None:
+            if escalated:
+                self._gateway_slots.stop()
+            else:
+                self._gateway_slots.close_admission()
 
     # -- frontier ---------------------------------------------------------
 
@@ -1759,22 +1768,35 @@ class FleetRunner:
                 for event in outstanding:
                     event.wait()
                 self._replays = None
-            status_stop.set()
-            ticker.join(timeout=5)
-            with self._lock:
-                self._phase = "stopped"
-                if self._drain_timer is not None:
-                    self._drain_timer.cancel()
-                if not self._summary.stop_reason:
-                    self._summary.stop_reason = (
-                        "episodes complete" if not config.daemon else "stopped"
+            interrupted: BaseException | None = None
+            try:
+                if self._gateway_slots is not None:
+                    self._gateway_slots.stop()
+            except BaseException as exc:
+                interrupted = exc
+                raise
+            finally:
+                try:
+                    status_stop.set()
+                    ticker.join(timeout=5)
+                    with self._lock:
+                        self._phase = "stopped"
+                        if self._drain_timer is not None:
+                            self._drain_timer.cancel()
+                        if not self._summary.stop_reason:
+                            self._summary.stop_reason = (
+                                "episodes complete" if not config.daemon else "stopped"
+                            )
+                        final = self._summary.to_dict()
+                    self._emit(
+                        "run.lifecycle",
+                        {"phase": "finished", "fleet_phase": "fleet_finished", "summary": final},
                     )
-                final = self._summary.to_dict()
-            self._emit(
-                "run.lifecycle",
-                {"phase": "finished", "fleet_phase": "fleet_finished", "summary": final},
-            )
-            self.write_status()
+                    self.write_status()
+                except BaseException as cleanup_error:
+                    if interrupted is None:
+                        raise
+                    interrupted.add_note(f"Runner cleanup also failed: {cleanup_error!r}")
         if self._replay_error is not None:
             raise self._replay_error
         return self._summary
