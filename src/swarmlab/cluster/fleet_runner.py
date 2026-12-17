@@ -384,14 +384,20 @@ class NodePool:
     def _work_ready(self, node: NodeState) -> bool:
         return node.url not in self._checking and node.has_capacity() and self._work_host(node)
 
-    def acquire(self, *, exclude: str | None = None, timeout_s: float = 30.0) -> NodeState | None:
+    def acquire(
+        self,
+        *,
+        exclude: str | None = None,
+        timeout_s: float = 30.0,
+        stopped: Callable[[], bool] = lambda: False,
+    ) -> NodeState | None:
         """Reserve one in-flight slot on the least-loaded healthy node with capacity."""
 
         def choose() -> tuple[NodeState, ...]:
             candidates = [n for n in self._nodes if self._work_ready(n) and n.url != exclude]
             return (min(candidates, key=lambda n: (n.load(), n.url)),) if candidates else ()
 
-        nodes = self._wait(choose, timeout_s)
+        nodes = self._wait(choose, timeout_s, stopped)
         return nodes[0] if nodes else None
 
     def has_jailed_witness(
@@ -446,7 +452,12 @@ class NodePool:
         )
 
     def acquire_research(
-        self, *, timeout_s: float, allow_same_node_witness: bool, require_jailed: bool = False
+        self,
+        *,
+        timeout_s: float,
+        allow_same_node_witness: bool,
+        require_jailed: bool = False,
+        stopped: Callable[[], bool] = lambda: False,
     ) -> tuple[NodeState, NodeState | None] | None:
         # Only a disjoint lane can safely wait for replay while holding work.
         if self.witness_host is None:
@@ -454,8 +465,9 @@ class NodePool:
                 timeout_s=timeout_s,
                 allow_same_node_witness=allow_same_node_witness,
                 require_jailed=require_jailed,
+                stopped=stopped,
             )
-        work = self.acquire(timeout_s=timeout_s)
+        work = self.acquire(timeout_s=timeout_s, stopped=stopped)
         return (work, None) if work is not None else None
 
     def lane_busy(self, *, require_jailed: bool = False) -> bool:
@@ -532,6 +544,7 @@ class NodePool:
         timeout_s: float,
         allow_same_node_witness: bool = False,
         require_jailed: bool = False,
+        stopped: Callable[[], bool] = lambda: False,
     ) -> tuple[NodeState, NodeState | None] | None:
         """Reserve a work slot and an independent replay slot without partial holds."""
 
@@ -552,7 +565,7 @@ class NodePool:
                 return (available[0],)
             return ()
 
-        nodes = self._wait(choose, timeout_s)
+        nodes = self._wait(choose, timeout_s, stopped)
         if not nodes:
             return None
         return nodes[0], nodes[1] if len(nodes) == 2 else None

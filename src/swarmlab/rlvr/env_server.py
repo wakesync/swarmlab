@@ -73,6 +73,7 @@ from swarmlab.cluster.service_guard import (
     require_safe_bind,
 )
 from swarmlab.contracts import EvidenceLevel, ModelInfo, ToolStep, Verdict
+from swarmlab.core.rlvr_session import Lifecycle, Session
 from swarmlab.harness.live_agent import (
     DEFAULT_EVIDENCE_FLOOR,
     TOOL_NAMES,
@@ -185,6 +186,17 @@ class _PreflightEntry:
     generation: tuple[tuple[int, int, int] | None, ...] | None = None
 
 
+@dataclass(eq=False)
+class _Reservation:
+    """One logical work/witness pair. All transitions hold the registry lock."""
+
+    state: Session = field(default_factory=Session)
+
+    def advance(self, op: str) -> None:
+        node = 0 if op in ("stop", "stopped") else 1
+        self.state = Lifecycle().step(self.state, (op, node))
+
+
 @dataclass
 class EnvSession:
     env_id: str
@@ -205,11 +217,15 @@ class EnvSession:
     transcript: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
     scored: dict[str, object] | None = None
     witness: NodeState | None = None
-    closing: bool = False
+    reservation: _Reservation = field(default_factory=_Reservation)
     closed: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
     daemon_id: str = ""
     session_base_sha: str | None = None
+
+    @property
+    def closing(self) -> bool:
+        return self.reservation.state.closing
 
 
 class RLVREnvServer:
@@ -249,7 +265,7 @@ class RLVREnvServer:
         self._shape = shape or VMShape()
         self._token = require_safe_bind(host, auth_token, service="RLVR env server")
         self._max_envs = max_envs
-        self._pending = 0
+        self._reservations: set[_Reservation] = set()
         self._allow_same_node_witness = allow_same_node_witness
         self._witness_timeout_s = witness_timeout_s
         # Overall bound on waiting for a busy dedicated lane at score time. On
@@ -265,7 +281,7 @@ class RLVREnvServer:
         self._lock = threading.Lock()
         self._preflights: dict[tuple[object, ...], _PreflightEntry] = {}
         self._ledger_lock = threading.Lock()
-        self._stopping = False
+        self._server = _Reservation()
         self._stop = threading.Event()
         self._httpd = BoundedThreadingHTTPServer(
             (host, port), self._handler(), max_connections=max_connections
@@ -291,7 +307,11 @@ class RLVREnvServer:
 
     def stop(self) -> None:
         with self._lock:
-            self._stopping = True
+            if not self._stopping:
+                self._server.advance("stop")
+                for slot in self._reservations:
+                    slot.advance("stop")
+                self._check_drained()
         self._pool.wake_waiters()
         self._stop.set()
         self._httpd.shutdown()
@@ -352,17 +372,42 @@ class RLVREnvServer:
         with self._lock:
             return self._pending
 
-    def _reserve_slot(self) -> None:
+    @property
+    def _pending(self) -> int:
+        return len(self._reservations) - len(self._envs)
+
+    @property
+    def _stopping(self) -> bool:
+        return self._server.state.status != "serving"
+
+    def _check_drained(self) -> None:
+        if not self._reservations and self._server.state.status == "stopping":
+            self._server.advance("stopped")
+
+    def _reserve_slot(self) -> _Reservation:
         with self._lock:
             if self._stopping:
                 raise RLVREnvError("server stopping", 503)
             if len(self._envs) + self._pending >= self._max_envs:
                 raise RLVREnvError("environment capacity exhausted", 429)
-            self._pending += 1
+            slot = _Reservation()
+            slot.advance("reset")
+            self._reservations.add(slot)
+            return slot
 
-    def _release_slot(self) -> None:
+    def _release_slot(self, slot: _Reservation) -> None:
         with self._lock:
-            self._pending = max(0, self._pending - 1)
+            try:
+                if slot.state.phase in ("creating", "created"):
+                    slot.advance("fail")
+                elif slot.state.owner:
+                    # A retryable score keeps its logical witness until retry or teardown.
+                    if slot.state.phase == "scoring":
+                        slot.advance("finish")
+                    slot.advance("drain")
+            finally:
+                self._reservations.remove(slot)
+                self._check_drained()
 
     def _preflight(self, task: FleetTask) -> None:
         gate, problem = task.gate, task.problem
@@ -405,12 +450,13 @@ class RLVREnvServer:
             raise RLVREnvError(str(exc), 503) from None
         except ValueError as exc:
             raise RLVREnvError(str(exc), 422) from None
-        self._reserve_slot()
+        slot = self._reserve_slot()
         registered = False
         pair: tuple[NodeState, NodeState | None] | None = None
         session: SessionInfo | None = None
         try:
             pair = self._pool.acquire_research(
+                stopped=lambda: self._stopping,
                 timeout_s=self._witness_timeout_s,
                 allow_same_node_witness=self._allow_same_node_witness,
             )
@@ -427,14 +473,16 @@ class RLVREnvServer:
                     if (n.node_name or "").strip().lower() == host
                 ]
             )
-            if any(
+            if self._stopping or any(
                 n.health and n.health.verify_pins and self._shape.vcpus != 1 for n in candidates
             ):
-                # Client shape error, not a failed allocation on the work node.
+                # Shutdown and shape rejection are not worker failures.
                 pair = None
                 self._pool.release(node)
                 if witness is not None:
                     self._pool.release(witness, witness=True)
+                if self._stopping:
+                    raise RLVREnvError("server stopping", 503)
                 raise RLVREnvError("pinned witness requires vcpus=1", 422)
             try:
                 session = node.client.create_session(
@@ -442,14 +490,17 @@ class RLVREnvServer:
                 )
             except WorkerError as exc:
                 raise RLVREnvError(f"session allocation failed: {exc}", 502) from None
+            with self._lock:
+                slot.advance("create")
             env, payload = self._build_env(task_id, task, node, session)
             env.witness = witness
             with self._lock:
                 # Daemonic HTTP handlers can outlive server_close().
-                if self._stopping:
+                slot.advance("handoff")
+                if not slot.state.owner:
                     raise RLVREnvError("server stopping", 503)
+                env.reservation = slot
                 self._envs[env.env_id] = env
-                self._pending -= 1
                 registered = True
             return payload
         finally:
@@ -460,11 +511,12 @@ class RLVREnvServer:
                             pair[0], session.session_id if session else None, pair[1]
                         )
                 finally:
-                    self._release_slot()
+                    self._release_slot(slot)
 
     def _release_session(
         self, node: NodeState, session_id: str | None, witness: NodeState | None
     ) -> bool:
+        # Logical drain after a failed DELETE does not prove physical remote teardown.
         ok = False
         try:
             if session_id is not None:
@@ -592,10 +644,13 @@ class RLVREnvServer:
         if not env.lock.acquire(timeout=5.0):
             raise RLVREnvError("environment busy", 409)
         try:
-            if env.closed or env.closing:
-                raise RLVREnvError("environment closed", 410)
-            if env.scored is not None:
-                return env.scored
+            with self._lock:
+                if env.closed or env.closing:
+                    raise RLVREnvError("environment closed", 410)
+                if env.scored is not None:
+                    return env.scored
+                if env.reservation.state.phase != "scoring":
+                    env.reservation.advance("score")
             env.touched = time.monotonic()
             env.done = True  # Freeze steps even if the diff needs a retry.
             try:
@@ -611,6 +666,7 @@ class RLVREnvServer:
             else:
                 env.session_base_sha = diff.base_sha
                 try:
+                    # On retryable failure logical slots stay (1, 1); NodePool owns physical lane release.
                     scored = self._score_diff(env, diff)
                 finally:
                     if self._pool.witness_host is not None and env.witness is not None:
@@ -618,10 +674,12 @@ class RLVREnvServer:
                         env.witness = None
             scored["learning_reward"] = scored["reward"]
             scored["trainable"] = scored["reward"] is not None
-            env.scored = scored
             if env.witness is not None:
                 self._pool.release(env.witness, witness=True)
                 env.witness = None
+            with self._lock:
+                env.reservation.advance("finish")
+                env.scored = scored
             return scored
         finally:
             self._finish_operation(env)
@@ -779,8 +837,8 @@ class RLVREnvServer:
     def _close(self, env_id: str, *, only_if_stale: bool) -> bool:
         """Delete the remote session while the capacity slot stays reserved.
 
-        The env leaves ``_envs`` only after it is marked closing; its slot is
-        moved to ``_pending`` and released after the remote delete returns, so
+        The env leaves ``_envs`` only after it is marked closing; its reservation
+        stays in ``_reservations`` until the remote delete attempt finishes, so
         a concurrent reset can never overshoot ``max_envs`` during cleanup.
         """
         with self._lock:
@@ -789,8 +847,8 @@ class RLVREnvServer:
                 if only_if_stale:
                     return False
                 raise RLVREnvError("unknown env_id", 404)
-            if not only_if_stale:
-                env.closing = True
+            if not only_if_stale and not env.closing:
+                env.reservation.advance("close")
         if not only_if_stale:
             # A scorer may hold env.lock while waiting for the witness lane.
             self._pool.wake_waiters()
@@ -808,13 +866,14 @@ class RLVREnvServer:
                     and time.monotonic() - env.touched <= self._ttl
                 ):
                     return False
+                if not env.closing:
+                    env.reservation.advance("close")
                 env.closed = True
                 del self._envs[env_id]
-                self._pending += 1
             try:
                 return self._release_session(env.node, env.session_id, env.witness)
             finally:
-                self._release_slot()
+                self._release_slot(env.reservation)
         finally:
             env.lock.release()
 

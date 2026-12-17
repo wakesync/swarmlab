@@ -48,7 +48,9 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
     "dashboard": frozenset({"swarmlab.contracts"}),
     # The RLVR bridge composes cluster + harness for external trainers. Nothing
     # below Layer 3 may import it.
-    "rlvr": frozenset({"swarmlab.contracts", "swarmlab.harness", "swarmlab.cluster"}),
+    "rlvr": frozenset(
+        {"swarmlab.core", "swarmlab.contracts", "swarmlab.harness", "swarmlab.cluster"}
+    ),
     # Layer 3: thin CLI and the package root.
     "cli": frozenset(
         {

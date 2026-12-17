@@ -172,17 +172,17 @@ timeout_seconds = 120
 
 [gates.quint]
 commands = [["uv", "run", "--locked", "python3", "-B", "scripts/check_quint.py"]]
-inputs = ["specs/quint/*.qnt", "scripts/check_quint.py", "pyproject.toml", "uv.lock"]
+inputs = ["specs/quint/*.qnt", "scripts/check_quint.py", "scripts/check_spec_drift.py", "pyproject.toml", "uv.lock"]
 depends_on = ["hygiene", "vacuity", "drift"]
 allow_cache = false
 
 [gates.itf]
-commands = [["uv", "run", "--locked", "pytest", "tests/test_itf_replay.py", "tests/test_itf_thin_storage.py", "tests/test_itf_network_grants.py", "tests/test_itf_fleet_runner.py", "tests/test_itf_witness_pool.py"]]
-inputs = ["specs/quint/*.qnt", "src/swarmlab/core/*.py", "tests/test_itf_replay.py", "tests/test_itf_thin_storage.py", "tests/test_itf_network_grants.py", "tests/test_itf_fleet_runner.py", "tests/test_itf_witness_pool.py", "pyproject.toml", "uv.lock"]
+commands = [["uv", "run", "--locked", "pytest", "tests/test_itf_jobticket.py", "tests/test_itf_replay.py", "tests/test_itf_thin_storage.py", "tests/test_itf_network_grants.py", "tests/test_itf_fleet_runner.py", "tests/test_itf_witness_pool.py"]]
+inputs = ["specs/quint/*.qnt", "src/swarmlab/core/*.py", "tests/test_itf_jobticket.py", "tests/test_itf_replay.py", "tests/test_itf_thin_storage.py", "tests/test_itf_network_grants.py", "tests/test_itf_fleet_runner.py", "tests/test_itf_witness_pool.py", "pyproject.toml", "uv.lock"]
 depends_on = ["hygiene", "vacuity", "drift"]
 allow_cache = false
 
 [gates.drift]
 commands = [["shadow-stack", "drift"]]
-inputs = ["specs/**/*", "src/**/*", "shadow-stack.toml"]
+inputs = ["specs/**/*", "src/**/*", "tests/test_itf_jobticket.py", "shadow-stack.toml"]
 allow_cache = false
