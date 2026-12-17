@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SPECS = ROOT / "specs/quint"
 RLVR = "rlvr_session_lifecycle"
 TICKET = "jobticket_lifecycle"
+LIFECYCLES = (RLVR, TICKET, "dm_thin_storage", "v2_network_grants")
 
 
 def run_check(env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -27,7 +28,7 @@ def run_check(env: dict[str, str] | None = None) -> subprocess.CompletedProcess[
     )
 
 
-@pytest.mark.parametrize("model", [RLVR, TICKET])
+@pytest.mark.parametrize("model", LIFECYCLES)
 def test_lifecycle_spec_exists(model: str) -> None:
     path = SPECS / f"{model}.qnt"
     assert path.is_file()
@@ -49,7 +50,7 @@ def test_lifecycle_simulations() -> None:
     lines = result.stdout.splitlines()
     for path in SPECS.glob("*.qnt"):
         assert f"PASS typecheck {path.name}" in lines
-    for model in (RLVR, TICKET):
+    for model in LIFECYCLES:
         prefix = f"PASS fixed {model} seed=35 samples=2000 steps=40 "
         receipt = next(line for line in lines if line.startswith(prefix))
         source = (SPECS / f"{model}.qnt").read_text(encoding="utf-8")
@@ -62,6 +63,11 @@ def test_lifecycle_simulations() -> None:
         "PASS counterexample dm_thin_storage inv_watermark_fail_closed step=buggyWaterStep seed=35 exit=1",
         "PASS counterexample dm_thin_storage inv_no_live_id_recycle step=buggyReuseStep seed=35 exit=1",
         "PASS counterexample dm_thin_storage inv_refcount_consistent step=buggyRefsStep seed=35 exit=1",
+        "PASS counterexample v2_network_grants inv_quarantine_enforced step=buggyRestartStep seed=35 exit=1",
+        "PASS counterexample v2_network_grants inv_fail_closed_rule_install step=buggyInstallStep seed=35 exit=1",
+        "PASS counterexample v2_network_grants inv_unique_grant_binding step=buggyBindStep seed=35 exit=1",
+        "PASS counterexample v2_network_grants inv_no_egress_without_live_grant step=buggyAllowStep seed=35 exit=1",
+        "PASS counterexample v2_network_grants inv_generation_monotonic step=buggyReuseStep seed=35 exit=1",
         f"PASS counterexample {RLVR} inv_no_slot_deadlock step=buggyStep seed=8 exit=1",
         f"PASS counterexample {RLVR} inv_no_stranded_session_on_shutdown step=buggyStep seed=1043 exit=1",
         f"PASS counterexample {RLVR} inv_no_lock_order_inversion step=buggyStep seed=555 exit=1",
