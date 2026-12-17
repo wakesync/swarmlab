@@ -44,10 +44,12 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from swarmlab.adapters.flashprove import DEFAULT_ALLOWED_PATHS, DEFAULT_FROZEN_PATHS
 from swarmlab.contracts.hashing import canonical_sha256
+from swarmlab.core.thin_storage import RETIRING
 from swarmlab.core.witness_pool import Pool, accepts_shape
 from swarmlab.sandbox.firecracker import (
     LEGACY_RUNNER_WORK_MIB,
     RAMDISK,
+    THIN_POLICY,
     CommandResult,
     FirecrackerBackend,
     FirecrackerInteractiveSession,
@@ -61,6 +63,7 @@ from swarmlab.sandbox.firecracker import (
 )
 from swarmlab.sandbox.patch_guard import inspect_unified_diff
 from swarmlab.sandbox.protocol import ExecutionRequest
+from swarmlab.sandbox.thin_storage import DmThinPool, ThinPoolConfig, pressure
 
 from .worker_ticket import TicketEnforcer
 
@@ -507,6 +510,7 @@ class ClusterWorkerDaemon:
         max_staging_files: int = 65536,
         enforce_staging_mount: bool | None = None,
         sweep_on_start: bool = True,
+        thin_config: tuple[ThinPoolConfig, int] | None = None,
         runner_supports_work_mib: bool = False,
         ticket_enforcer: TicketEnforcer | None = None,
         jailed_verify: bool = False,
@@ -578,6 +582,8 @@ class ClusterWorkerDaemon:
         self.max_staging_mib = max_staging_mib
         self.max_staging_files = max_staging_files
         self.enforce_staging_mount = enforce_staging_mount
+        self.thin_config = thin_config
+        self.thin: tuple[DmThinPool, int] | None = None
         self.sweep_on_start = sweep_on_start
         self.runner_supports_work_mib = runner_supports_work_mib
         self.jailed_verify = jailed_verify
@@ -617,12 +623,40 @@ class ClusterWorkerDaemon:
                     self.pins = Pool(
                         self.pins.pins, quarantine=self.pool.orphan_pins(self.pins.pins)
                     )
+            if self.thin_config is not None:
+                config, base = self.thin_config
+                if (
+                    not self.sweep_on_start
+                    or self.pool.jailer is None
+                    or not THIN_POLICY.is_file()
+                    or not os.access(THIN_POLICY, os.X_OK)
+                ):
+                    raise RuntimeError(
+                        "thin mode requires orphan fencing, jailer and thin device policy"
+                    )
+                if os.statvfs(self.pool.ramdisk).f_flag & os.ST_NODEV:
+                    raise RuntimeError("thin jail mounted nodev")
+                pool = DmThinPool(config, initialize=False)
+                self.thin = (pool, base)
+                device = pool.state.get(base)
+                sectors = pool.sizes[base]
+                if (
+                    device.parent
+                    or device.phase != "ready"
+                    or base not in pool.confirmed
+                    or sectors % 2048
+                    or not 32 <= sectors // 2048 <= 4096
+                ):
+                    raise ValueError("invalid thin work base")
             if self.cores:
                 # HTTP and reaper threads inherit the housekeeping core.
                 os.sched_setaffinity(0, self.cores[0])
             self.thread.start()
             self.reaper.start()
         except BaseException:
+            if self.thin is not None:
+                self.thin[0].close()
+                self.thin = None
             self.pool.release_namespace_lock()
             raise
 
@@ -638,11 +672,17 @@ class ClusterWorkerDaemon:
         self.server.server_close()
         if self.reaper.is_alive():
             self.reaper.join()
-        for sid in list(self.sessions):
-            self._delete(sid)
-        self.pool.close()
-        if self.ticket_enforcer:
-            self.ticket_enforcer.close()
+        with contextlib.ExitStack() as cleanup:
+            if self.ticket_enforcer:
+                cleanup.callback(self.ticket_enforcer.close)
+            cleanup.callback(self.pool.close)
+            if self.thin is not None:
+                pool, _ = self.thin
+                cleanup.callback(setattr, self, "thin", None)
+                cleanup.callback(pool.close)
+                cleanup.callback(pool.sweep)
+            for sid in list(self.sessions):
+                self._delete(sid)
 
     def _acquire(self, *, verify: bool, vcpus: int = 1) -> int | None:
         # Publish admission before dropping the lock, including the VM boot window.
@@ -1179,7 +1219,20 @@ class ClusterWorkerDaemon:
         req_disk = 0
         vm: FirecrackerInteractiveSession | None = None
         try:
-            hit = self._restore_source(req)
+            if self.thin_config and self.thin is None:
+                raise _HTTPError(503, "thin pool offline")
+            if self.thin is not None:
+                pool, base = self.thin
+                with pool.lock:
+                    if pool.sizes[base] != req.work_mib * 2048:
+                        raise _HTTPError(400, "work_mib must match thin base")
+                    try:
+                        high = pool.high()
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                        raise _HTTPError(503, "thin pool unavailable") from exc
+                    if high:
+                        raise _HTTPError(429, "thin pool high watermark")
+            hit = self._restore_source(req) if self.thin is None else None
             if hit is not None:
                 req_mem, req_disk = self._reserve_resources(
                     req.mem_mib, req.work_mib, include_snapshot_cache=False, has_repo=False
@@ -1201,8 +1254,8 @@ class ClusterWorkerDaemon:
             if vm is None:
                 req_mem, req_disk = self._reserve_resources(
                     req.mem_mib,
-                    req.work_mib,
-                    include_snapshot_cache=req.use_snapshot,
+                    req.work_mib if self.thin is None else 0,
+                    include_snapshot_cache=req.use_snapshot and self.thin is None,
                     has_repo=bool(req.repo_path or req.repo_url),
                     artifact_stage_mib=self.pool.pending_artifact_stage_mib(),
                 )
@@ -1214,7 +1267,8 @@ class ClusterWorkerDaemon:
                         vcpus=req.vcpus,
                         mem_mib=req.mem_mib,
                         work_mib=req.work_mib,
-                        use_snapshot=req.use_snapshot,
+                        use_snapshot=req.use_snapshot and self.thin is None,
+                        thin=self.thin,
                         bridge_gateway=req.bridge_gateway,
                         vsock_port=req.vsock_port,
                     )
@@ -1228,7 +1282,9 @@ class ClusterWorkerDaemon:
                 "restored_from_snapshot": vm.restored_from_snapshot,
             }
             with self.lock:
-                self.sessions[sid] = _Slot(vm, mem_mib=req.mem_mib, work_mib=req.work_mib)
+                self.sessions[sid] = _Slot(
+                    vm, mem_mib=req.mem_mib, work_mib=req.work_mib if self.thin is None else 0
+                )
                 assert self._reserved_mem_mib >= req_mem >= 0
                 self._reserved_mem_mib -= req_mem
                 assert self._reserved_ramdisk_mib >= req_disk >= 0
@@ -1554,6 +1610,8 @@ class ClusterWorkerDaemon:
                 delay = min(30, delay * 2)
 
     def _reap_once(self) -> None:
+        if self.thin is not None:
+            self.thin[0].sweep()
         with self.lock:
             ids = list(self.sessions)
         for sid in ids:
@@ -1568,6 +1626,32 @@ class ClusterWorkerDaemon:
             if self.pins.quarantine:
                 for cpu in self.pool.take_swept_pins(self.pins.quarantine):
                     self.pins = self.pins.sweep(cpu, empty=True)
+
+    def _thin_health(self) -> dict[str, object]:
+        if self.thin is None:
+            return {}
+        pool, base = self.thin
+        with pool.lock:
+            try:
+                status = pool.dm("status", pool.pool)
+                high = pressure(status, pool.config)
+                meta, data = status.split()[4:6]
+                offline = False
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                high = offline = True
+                meta = data = None
+            return {
+                "thin_pool_enabled": True,
+                "thin_pool_metadata_blocks": meta,
+                "thin_pool_data_blocks": data,
+                "thin_pool_offline": offline,
+                "thin_pool_high_watermark": high,
+                "thin_pool_work_mib": pool.sizes[base] // 2048,
+                "thin_pool_active": sum(
+                    bool(d.parent) and d.phase not in RETIRING for d in pool.state.devices
+                ),
+                "thin_pool_quarantined": sum(d.phase in RETIRING for d in pool.state.devices),
+            }
 
     def _health(self) -> dict[str, object]:
         _, ram_free_mib = _read_meminfo_mib()
@@ -1590,6 +1674,7 @@ class ClusterWorkerDaemon:
             "active_sessions": count,
             "active_verifies": verifies,
             **snapshot,
+            **self._thin_health(),
             "free_verify_slots": snapshot["available_verify_slots"],
             "host_cpus": self.cores[0] if self.cores else [],
             "exclusive_verify": self.exclusive_verify,
@@ -1804,7 +1889,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--require-ticket", action="store_true")
     parser.add_argument("--ticket-config", type=Path)
+    parser.add_argument("--thin-pool")
+    parser.add_argument("--thin-journal", type=Path)
+    parser.add_argument("--thin-base", type=int, help="pre-imported empty ext4 template ID")
     args = parser.parse_args(argv)
+    thin_config = None
+    if any(v is not None for v in (args.thin_pool, args.thin_journal, args.thin_base)):
+        if (
+            not args.thin_pool
+            or not args.thin_journal
+            or not args.thin_journal.is_absolute()
+            or not args.thin_base
+            or args.thin_base < 1
+        ):
+            parser.error("require --thin-pool, absolute --thin-journal and positive --thin-base")
+        thin_config = (ThinPoolConfig(args.thin_pool, args.thin_journal), args.thin_base)
     if args.mem_overhead_mib < 0:
         parser.error("--mem-overhead-mib must be nonnegative")
     enforcer = None
@@ -1845,6 +1944,7 @@ def main(argv: list[str] | None = None) -> int:
         args.host,
         args.port,
         token=token,
+        thin_config=thin_config,
         ticket_enforcer=enforcer,
         allow_insecure_wildcard=args.allow_insecure_wildcard,
         pool=pool,

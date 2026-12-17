@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import ctypes
 import errno
@@ -49,6 +50,7 @@ JAILER = Path("/usr/local/bin/jailer")
 DEFAULT_JAILER_UID_BASE = 60000
 DEFAULT_JAILER_GID_BASE = 60000
 DEFAULT_PARENT_CGROUP = "swarmlab-fc"
+THIN_POLICY = Path("/usr/local/libexec/swarmlab-thin-policy")
 DEFAULT_CGROUP_ROOT = Path("/sys/fs/cgroup")
 MAX_REPLY = 8 << 20
 _SNAPSHOT_FILES = ("vmstate", "mem", "work.ext4")
@@ -1506,6 +1508,43 @@ class FirecrackerInteractiveSession:
         )
         return target
 
+    def allow_thin_disk(self, disk: Path) -> None:
+        cg = self.cgroup_dir
+        if (
+            cg is None
+            or not _validate_vm_cgroup_path(cg, self.cgroup_root, self.parent_cgroup, self.vm_id)
+            or self._vmm_pid is None
+            or self._vmm_pid not in (_read_cgroup_procs(cg) or [])
+        ):
+            raise RuntimeError("thin disk requires verified VMM cgroup")
+        entry = disk.lstat()
+        if not stat.S_ISBLK(entry.st_mode):
+            raise RuntimeError("thin device missing")
+        dev = entry.st_rdev
+        subprocess.run(
+            [str(THIN_POLICY), str(cg), str(os.major(dev)), str(os.minor(dev))],
+            check=True,
+            timeout=10,
+        )
+
+    def populate_thin_workspace(self, workspace: Path) -> None:
+        # Never mount guest filesystems on the host. Stream a bounded chunk per
+        # RPC and unpack as the guest user before publishing the session.
+        archive = f"/work/repo/.stage-{uuid.uuid4().hex}"
+        with subprocess.Popen(
+            ["tar", "-czf", "-", "-C", str(workspace), "."],
+            stdout=subprocess.PIPE,
+            env={"PATH": os.defpath},
+        ) as proc:
+            assert proc.stdout is not None
+            with proc.stdout as stream:
+                while chunk := stream.read(32768):
+                    data = base64.b64encode(chunk).decode("ascii")
+                    if self.exec(f"echo {data} | base64 -d >> {archive}").exit_code:
+                        raise RuntimeError("thin workspace transfer failed")
+            if proc.wait() or self.exec(f"tar -xzf {archive} && rm {archive}").exit_code:
+                raise RuntimeError("thin workspace unpack failed")
+
     def retire_work_disk_thin(self) -> None:
         if self._thin_disk is not None:
             pool, i = self._thin_disk
@@ -2763,11 +2802,16 @@ class FirecrackerSnapshotPool:
         work_mib: int = 512,
         use_snapshot: bool = True,
         restore_only: bool = False,
+        thin: tuple[DmThinPool, int] | None = None,
         pinned_cpu: int | None = None,
         bridge_gateway: bool = False,
         vsock_port: int = 18900,
     ) -> FirecrackerInteractiveSession:
         """checkout_identity is supplied only for pristine, immutable checkouts."""
+        if thin is not None:
+            if self.jailer is None or self._launcher is not None or restore_only:
+                raise ValueError("thin disks require fresh jailed boot")
+            use_snapshot = False
         # The daemon owns this pin exclusively throughout create. Until launch
         # becomes possible, a failed reservation has no cgroup to reclaim.
         if pinned_cpu is not None:
@@ -2934,7 +2978,10 @@ class FirecrackerSnapshotPool:
                         vm.restored_from_snapshot = True
                     else:
                         vm.launch()
-                        vm.prepare_work_disk(None, workspace)
+                        if thin is None:
+                            vm.prepare_work_disk(None, workspace)
+                        else:
+                            vm.allow_thin_disk(vm.stage_work_disk_thin(*thin))
                         vm.boot()
                     try:
                         vm.ready(reseed=restore)
@@ -2944,6 +2991,8 @@ class FirecrackerSnapshotPool:
                                 snap_pin.key, snap_pin.generation_id
                             )
                         raise
+                    if thin is not None and workspace is not None:
+                        vm.populate_thin_workspace(workspace)
                     if (
                         workspace is None
                         and not restore

@@ -51,12 +51,23 @@ it, create aliases or use another writer. Fence prior launchers before reopening
 Ambiguous create acknowledgments and missing delete acknowledgments can pin IDs and
 references indefinitely; inspect offline against pool metadata before manual recovery.
 
-Import a trusted immutable sector-aligned ext4 file with `import_base`, then call
-`stage_work_disk_thin(pool, base)` on a fresh jailed interactive session instead of
-copy staging before boot. The operator must provide a private daemon-controlled jail
+Import a trusted immutable empty ext4 template containing `/repo` with
+`import_base` and close the provisioning handle. Use a whole-MiB size (32..4096)
+matching the requested `work_mib`. The worker accepts only existing ready base IDs:
+`--thin-pool NAME --thin-journal /private/durable/journal --thin-base ID`.
+All three flags are required together. Startup takes the launcher namespace lock,
+sweeps VM orphans, then opens the journal with `initialize=False` for exclusive
+recovery. Never point two journals at one pool. The worker does not provision
+pools or verify the contents of a previously imported template.
+
+Interactive sessions boot cold with `stage_work_disk_thin(pool, base)`; they bypass
+VM snapshot capture/restore even when requested. Repo checkouts stream as a gzip
+tar over guest RPC and unpack as the guest user (requires tar, gzip, base64 and
+room for both archive and checkout). Verification is unchanged. The operator must provide a private daemon-controlled jail
 path with block-device access, a unique unprivileged UID and an appropriate device
 policy. Session close releases after VMM shutdown; call `sweep()` for retryable failures.
-No automatic worker selection or snapshot manifest substitution. Default copy stays on.
+The reaper and shutdown path sweep retired devices. Default copy stays on.
+No automatic worker selection or snapshot manifest substitution.
 
 ### Thin storage host boundary
 
@@ -65,5 +76,16 @@ clean close releases synchronously; uncertain shutdown only journals retirement.
 A later sweep relies on non-forced mapper removal refusing open devices. Use a
 private jail tree on a chroot base mounted without `nodev`, and allowlist the
 work disk major/minor for read/write in the VMM cgroup device policy.
-`work_disk_allocated_mib()` returns `0` for block-device nodes, not physical
-pool usage, pending Phase 1 worker_daemon wiring.
+Build `scripts/thin_device_policy.c` as `/usr/local/libexec/swarmlab-thin-policy`
+(root-owned in a trusted directory, mode 0755). The worker checks VMM membership
+and requires cgroup-v2 device BPF attachment before boot. This restricts block
+access to the child major/minor, denies block mknod and preserves inherited
+restrictions. The host must support this attachment and permit access in ancestors.
+
+`work_disk_allocated_mib()` measures regular-file blocks only. Thin work disks
+consume zero ramdisk reservation; checkout staging, artifacts and VM memory remain
+budgeted. Health reports data and metadata blocks as `used/total`, pressure,
+active and retired counts. Pressure refuses new interactive admissions; this
+is not a reservation against future writes. Monitor both watermarks externally.
+Kernel behavior, helper installation, guest transport and node density are outside
+the reducer proof.

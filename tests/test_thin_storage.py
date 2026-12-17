@@ -393,3 +393,118 @@ def test_capture_block_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     with pytest.raises(ValueError, match="block device"):
         FirecrackerSnapshotPool._snapshot(Mock(), vm, "key", "digest")
     vm.api.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--thin-pool", "test"],
+        ["--thin-base", "1"],
+        ["--thin-pool", "test", "--thin-journal", "relative", "--thin-base", "1"],
+    ],
+)
+def test_worker_thin_cli_requires_complete_flags(args: list[str]) -> None:
+    from swarmlab.cluster import worker_daemon as worker
+
+    with pytest.raises(SystemExit) as exc:
+        worker.main(args)
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("mode", ["copy", "identity", "size", "thin", "policy"])
+def test_worker_thin_lifecycle(env: Env, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    from swarmlab.cluster import worker_daemon as worker
+    from swarmlab.sandbox import firecracker as fc
+
+    p, k, image, node = env
+    base = p.import_base(image)
+    if mode != "size":
+        p.sizes[base] = 512 * 2048
+        p.save(p.state)
+    root = image.parent
+    if mode == "thin":
+        p.snapshot(base, "old", root / "work.ext4", 123, 123)
+    p.close()
+    if mode == "identity":
+        k.maps["test"] = "changed"
+    monkeypatch.setattr(worker, "THIN_POLICY", Path("/bin/true"))
+
+    def reopen(config: thin.ThinPoolConfig, *, initialize: bool) -> thin.DmThinPool:
+        assert not initialize
+        return thin.DmThinPool(config, k, initialize=initialize)
+
+    monkeypatch.setattr(worker, "DmThinPool", reopen)
+    pool = fc.FirecrackerSnapshotPool(
+        root, jailer_bin=Path("/bin/true"), lock_dir=root / "locks", cgroup_root=root / "cg"
+    )
+    daemon = worker.ClusterWorkerDaemon(
+        port=0, token="a" * 40, pool=pool, thin_config=None if mode == "copy" else (p.config, base)
+    )
+    try:
+        if mode in ("identity", "size"):
+            with pytest.raises(ValueError, match=r"pool changed|invalid thin work base"):
+                daemon.start()
+            assert daemon.thin is None and not daemon.thread.is_alive()
+            return
+        daemon.start()
+        if mode == "copy":
+            assert "thin_pool_enabled" not in daemon._health()
+            return
+        assert daemon.thin and k.ids == {base}
+        with pytest.raises(BlockingIOError):
+            thin.DmThinPool(p.config, k)
+        assert daemon._health()["thin_pool_work_mib"] == 512
+        k.status = STATUS.replace("2/100", "85/100")
+        assert daemon._health()["thin_pool_high_watermark"] is True
+        with pytest.raises(worker._HTTPError, match="watermark") as exc:
+            daemon._create(worker._Create())
+        assert exc.value.code == 429
+        k.status = STATUS
+        with pytest.raises(worker._HTTPError, match="work_mib"):
+            daemon._create(worker._Create(work_mib=64))
+        files = dict.fromkeys(["firecracker", "jailer", "kernel", "rootfs"], Path("/bin/true"))
+        monkeypatch.setattr(
+            pool, "_pin_artifacts", Mock(return_value=Mock(files=files, digest="a" * 64))
+        )
+        monkeypatch.setattr(pool, "pending_artifact_stage_mib", Mock(return_value=0))
+        reserve = Mock(return_value=(0, 0))
+        monkeypatch.setattr(daemon, "_reserve_resources", reserve)
+
+        def launch(vm: FirecrackerInteractiveSession) -> None:
+            vm.run_dir.mkdir(parents=True)
+            vm._vmm_pid = 42
+
+        monkeypatch.setattr(FirecrackerInteractiveSession, "launch", launch)
+        monkeypatch.setattr(fc, "_read_cgroup_procs", Mock(return_value=[42]))
+        policy = Mock(side_effect=OSError("policy failed") if mode == "policy" else None)
+        monkeypatch.setattr(fc.subprocess, "run", policy)
+        boot = Mock()
+        monkeypatch.setattr(FirecrackerInteractiveSession, "boot", boot)
+        monkeypatch.setattr(FirecrackerInteractiveSession, "ready", Mock())
+        monkeypatch.setattr(
+            FirecrackerInteractiveSession, "exec", Mock(return_value=Mock(exit_code=0))
+        )
+        if mode == "policy":
+            with pytest.raises(OSError, match="policy failed"):
+                daemon._create(worker._Create())
+            boot.assert_not_called()
+            assert k.ids == {base}
+            return
+        response = daemon._create(worker._Create())
+        sid = str(response["session_id"])
+        assert (
+            reserve.call_args.args[1] == 0
+            and not reserve.call_args.kwargs["include_snapshot_cache"]
+        )
+        assert daemon.sessions[sid].work_mib == 0
+        assert policy.call_args.args[0][-2:] == ["253", "3"]
+        assert node.call_count == 2 and daemon._health()["thin_pool_active"] == 1
+        k.busy = True
+        daemon._delete(sid)
+        assert daemon._health()["thin_pool_quarantined"] == 1
+        k.busy = False
+        daemon._reap_once()
+        assert k.ids == {base}
+    finally:
+        daemon.close()
+    assert daemon.thin is None
