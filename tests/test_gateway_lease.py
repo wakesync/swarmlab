@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 import time
 from collections.abc import Generator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
@@ -1095,3 +1097,193 @@ def test_retried_turn_replays_without_second_upstream_call() -> None:
             conflicting.complete([*messages, {"role": "user", "content": "x"}])
         assert info.value.billing == "not_billed" and conflicting.turn == 0
         assert upstream.calls == 1
+
+
+def test_cancelled_reset_releases_every_claim(monkeypatch: pytest.MonkeyPatch) -> None:
+    authority = FakeAuthority()
+    pool = GatewaySlotPool(authority, run_id="r")
+    other = GatewaySlotPool(authority, run_id="other")
+    first = pool.acquire("x", "one")
+    second = pool.acquire("y", "two")
+
+    def reset(slot_id: str) -> None:
+        if slot_id == first.slot_id:
+            raise asyncio.CancelledError
+        authority.resets.append(slot_id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(authority, "reset_slot_budget", reset)
+        with pytest.raises(asyncio.CancelledError):
+            pool.stop()
+        pool.stop()
+        assert authority.resets.count(second.slot_id) == 2
+        assert other.release(other.acquire("y", "three"))
+        with pytest.raises(asyncio.CancelledError):
+            other.acquire("x", "four")
+    fresh = GatewaySlotPool(authority, run_id="fresh")
+    assert fresh.release(fresh.acquire("x", "five"))
+
+
+def test_fleet_stop_and_route_limits(tmp_path: Path) -> None:
+    route = stub_route(FakeAuthority(), [], max_slots=1, max_attempts_per_slot=1)
+    runner = FleetRunner(fleet_config(tmp_path, route), pool=fake_pool())
+    slots = runner.gateway_slots
+    assert slots is not None
+    lease = slots.acquire("x", "one")
+    with pytest.raises(GatewaySlotBusyError, match="capacity"):
+        slots.acquire("y", "two")
+    client = slots.chat_client(lease, lambda token, headers: StubChat(headers, token))
+    with slots.attempt(lease), pytest.raises(LLMClientError, match="attempt capacity") as error:
+        client.complete([])
+    assert error.value.billing == "not_billed"
+    runner.stop("graceful")
+    assert slots.is_active(lease)
+    runner.stop("forced", cancel_replays=True)
+    assert not slots.active_leases()
+    with pytest.raises(GatewayLeaseError, match="stopped"):
+        slots.acquire("x", "three")
+
+
+@pytest.mark.parametrize("field_name", ["max_slots", "max_attempts_per_slot"])
+@pytest.mark.parametrize("value", [0, -1, True, 1.5])
+def test_invalid_route_limits(field_name: str, value: Any) -> None:
+    with pytest.raises(ValueError, match="positive"):
+        stub_route(FakeAuthority(), [], **{field_name: value})
+    with pytest.raises(ValueError, match="positive"):
+        GatewaySlotPool(FakeAuthority(), run_id="r", **{field_name: value})
+
+
+def test_acquire_races_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    authority = FakeAuthority()
+    pool = GatewaySlotPool(authority, run_id="r")
+    barrier = threading.Barrier(2, timeout=5)
+
+    def reset(slot_id: str) -> None:
+        if not authority.resets:
+            barrier.wait()
+            barrier.wait()
+        authority.resets.append(slot_id)
+
+    monkeypatch.setattr(authority, "reset_slot_budget", reset)
+    with ThreadPoolExecutor(2) as executor:
+        acquired = executor.submit(pool.acquire, "x", "one")
+        barrier.wait()
+        stopped = executor.submit(pool.stop)
+        barrier.wait()
+        lease = acquired.result(timeout=5)
+        stopped.result(timeout=5)
+    assert authority.resets == [lease.slot_id] * 2
+    with pytest.raises(GatewayLeaseError, match="stopped"):
+        pool.acquire("x", "two")
+
+
+def test_stop_during_last_unpin_reset(monkeypatch: pytest.MonkeyPatch) -> None:
+    authority = FakeAuthority()
+    pool = GatewaySlotPool(authority, run_id="r")
+    other = GatewaySlotPool(authority, run_id="other")
+    lease = pool.acquire("x", "one")
+    barrier = threading.Barrier(2, timeout=5)
+
+    def reset(slot_id: str) -> None:
+        authority.resets.append(slot_id)
+        barrier.wait()
+        barrier.wait()
+
+    def send() -> None:
+        with pool.attempt(lease):
+            barrier.wait()
+            barrier.wait()
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(1) as executor:
+        patch.setattr(authority, "reset_slot_budget", reset)
+        future = executor.submit(send)
+        barrier.wait()
+        pool.stop()
+        barrier.wait()
+        barrier.wait()
+        pool.stop()
+        with pytest.raises(GatewaySlotBusyError):
+            other.acquire("x", "two")
+        barrier.wait()
+        future.result(timeout=5)
+    assert authority.resets == [lease.slot_id] * 2
+    assert other.release(other.acquire("x", "two"))
+
+
+def test_concurrent_same_key_failure_then_retry() -> None:
+    pool = GatewaySlotPool(FakeAuthority(), run_id="r", retry_backoff_s=0)
+    lease = pool.acquire("x", "one")
+    barrier = threading.Barrier(2, timeout=5)
+
+    def send() -> list[str]:
+        keys: list[str] = []
+
+        def make(token: str, headers: Mapping[str, str]) -> StubChat:
+            keys.append(headers[TURN_KEY_HEADER])
+            # The first construction only reads model_info. Synchronize both actual sends.
+            if len(keys) == 2:
+                barrier.wait()
+                return StubChat(headers, token, LLMClientError("retry", billing="ambiguous"))
+            return StubChat(headers, token)
+
+        pool.chat_client(lease, make).complete([])
+        return keys[1:]
+
+    with ThreadPoolExecutor(2) as executor:
+        futures = [executor.submit(send) for _ in range(2)]
+        assert [f.result(timeout=5) for f in futures] == [
+            [lease.headers(0)[TURN_KEY_HEADER]] * 2
+        ] * 2
+    assert pool.completed_turns(lease) == 1
+
+
+def test_graceful_stop_between_gateway_turns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    built: list[tuple[int, str, dict[str, str]]] = []
+    runner = FleetRunner(
+        fleet_config(tmp_path, stub_route(FakeAuthority(), built)), pool=fake_pool()
+    )
+    slots = runner.gateway_slots
+    assert slots is not None
+    complete = GatewayChatClient.complete
+    turns = 0
+
+    def turn(self: GatewayChatClient, *args: Any, **kwargs: Any) -> ChatCompletion:
+        nonlocal turns
+        result = complete(self, *args, **kwargs)
+        turns += 1
+        if turns == 1:
+            runner.stop("graceful")
+            assert slots is not None
+            with pytest.raises(GatewayLeaseError, match="pool stopped"):
+                slots.acquire("other", "new")
+            return replace(result, tool_calls=(ChatToolCall("bash1", "bash", {"cmd": "true"}, ""),))
+        return result
+
+    monkeypatch.setattr(GatewayChatClient, "complete", turn)
+    summary = runner.run()
+    assert turns == 2
+    assert summary.verdicts == {"no_patch": 1}
+    assert not slots.active_leases()
+
+
+def test_cancelled_final_gateway_reset_stops_ticker(tmp_path: Path) -> None:
+    tickers: list[threading.Thread] = []
+
+    class Authority(FakeAuthority):
+        def reset_slot_budget(self, slot_id: str) -> None:
+            if slot_id == "fleet-held" and slot_id in self.resets:
+                tickers.extend(t for t in threading.enumerate() if t.name == "fleet-status")
+                raise asyncio.CancelledError("final reset")
+            super().reset_slot_budget(slot_id)
+
+    runner = FleetRunner(fleet_config(tmp_path, stub_route(Authority(), [])), pool=fake_pool())
+    slots = runner.gateway_slots
+    assert slots is not None
+    slots.acquire("held", "extra")
+    with pytest.raises(asyncio.CancelledError, match="final reset"):
+        runner.run()
+    assert runner._phase == "stopped"
+    assert tickers and not any(t.is_alive() for t in tickers)
+    assert not slots.active_leases()

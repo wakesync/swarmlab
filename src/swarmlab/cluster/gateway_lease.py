@@ -42,9 +42,10 @@ import time
 import weakref
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Protocol, cast
 
+from swarmlab.core.gateway_lease import Slot, transition
 from swarmlab.harness.live_agent import (
     BudgetMeter,
     ChatClient,
@@ -175,6 +176,11 @@ class GatewaySlotLease:
 type MakeClient = Callable[[str, Mapping[str, str]], ChatClient]
 
 
+def _validate_limits(slots: object, attempts: object) -> None:
+    if any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in (slots, attempts)):
+        raise ValueError("slot and attempt limits must be positive integers")
+
+
 @dataclass(frozen=True)
 class GatewayRoute:
     """Fleet configuration for gateway-backed inference.
@@ -192,7 +198,11 @@ class GatewayRoute:
     turn_retries: int = 1
     retry_backoff_s: float = 1.0
 
+    max_slots: int = 65536
+    max_attempts_per_slot: int = 1024
+
     def __post_init__(self) -> None:
+        _validate_limits(self.max_slots, self.max_attempts_per_slot)
         if not 0 <= self.turn_retries <= 5:
             raise ValueError("turn_retries must be between 0 and 5")
         if not math.isfinite(self.retry_backoff_s) or not 0 <= self.retry_backoff_s <= 60:
@@ -302,8 +312,7 @@ class _SlotState:
     """One reserved slot: its lease, in-flight attempt pins and closing flag."""
 
     lease: GatewaySlotLease
-    pins: int = 0
-    closing: bool = False
+    slot: Slot
 
 
 class GatewaySlotPool:
@@ -335,12 +344,17 @@ class GatewaySlotPool:
         turn_retries: int = 1,
         retry_backoff_s: float = 1.0,
         nonce: str | None = None,
+        max_slots: int = 65536,
+        max_attempts_per_slot: int = 1024,
     ) -> None:
         _check_identifier("run_id", cast(object, run_id))
         if nonce is not None and not _NONCE_RE.fullmatch(nonce):
             raise ValueError("nonce must be 32 lowercase hex characters")
         self._nonce = nonce if nonce is not None else secrets.token_hex(16)
-        # Claim identity, never shared with another pool even if the nonce is.
+        _validate_limits(max_slots, max_attempts_per_slot)
+        self._capacity = max_slots
+        self._limit = max_attempts_per_slot
+        self._stopped = False
         self._owner = object()
         self._turn_retries = turn_retries
         self._retry_backoff_s = retry_backoff_s
@@ -353,7 +367,7 @@ class GatewaySlotPool:
         self._lock = threading.Lock()
         self._active: dict[str, _SlotState] = {}
         self._tokens: dict[str, str] = {}
-        self._generations: dict[str, int] = {}
+        self._idle: dict[str, Slot] = {}
         # A pool dropped with leases still active frees its claims when collected.
         weakref.finalize(self, _enqueue_unclaim, id(authority), self._owner)
 
@@ -363,6 +377,8 @@ class GatewaySlotPool:
             route.authority,
             run_id=run_id,
             slot_prefix=route.slot_prefix,
+            max_slots=route.max_slots,
+            max_attempts_per_slot=route.max_attempts_per_slot,
             deadline_s=route.deadline_s,
             token_budget=route.token_budget,
             turn_retries=route.turn_retries,
@@ -401,6 +417,17 @@ class GatewaySlotPool:
             raise GatewayLeaseError(str(exc)) from None
         slot_id = self.slot_id_for(worker_slot)
         with self._lock:
+            current = self._active.get(slot_id)
+            prior = current.slot if current else self._idle.get(slot_id, Slot())
+            if self._stopped and prior.phase == "free":
+                prior = replace(prior, stopped=True)
+            slot = transition(prior, "acquire", prior.generation, limit=self._limit)
+            if slot is prior:
+                if self._stopped:
+                    raise GatewayLeaseError("gateway pool stopped")
+                raise GatewaySlotBusyError("gateway slot is already leased")
+            if len(self._active) >= self._capacity:
+                raise GatewaySlotBusyError("gateway slot capacity exhausted")
             # A closing slot still draining a pinned attempt is busy too.
             if slot_id in self._active or not _claim(self._authority, slot_id, self._owner):
                 raise GatewaySlotBusyError("gateway slot is already leased")
@@ -409,16 +436,14 @@ class GatewaySlotPool:
                 # Fresh wall clock, token counters and accounting epoch for this
                 # episode. Late settlements from a previous epoch are dropped.
                 self._authority.reset_slot_budget(slot_id)
-            except GatewayLeaseError:
+            except BaseException as exc:
                 _unclaim(id(self._authority), self._owner, slot_id)
-                raise
-            except Exception as exc:
-                _unclaim(id(self._authority), self._owner, slot_id)
+                if not isinstance(exc, Exception) or isinstance(exc, GatewayLeaseError):
+                    raise
                 raise GatewayLeaseError(
                     f"gateway slot setup failed: {type(exc).__name__}"
                 ) from None
-            generation = self._generations.get(slot_id, 0) + 1
-            self._generations[slot_id] = generation
+            generation = slot.generation
             lease = GatewaySlotLease(
                 slot_id=slot_id,
                 run_id=self._run_id,
@@ -429,7 +454,7 @@ class GatewaySlotPool:
                 token_budget=self._token_budget,
                 nonce=self._nonce,
             )
-            self._active[slot_id] = _SlotState(lease)
+            self._active[slot_id] = _SlotState(lease, slot)
             return lease
 
     def _state_locked(self, lease: GatewaySlotLease) -> _SlotState | None:
@@ -440,7 +465,7 @@ class GatewaySlotPool:
         """True while ``lease`` holds its slot and has not been released."""
         with self._lock:
             state = self._state_locked(lease)
-            return state is not None and not state.closing
+            return state is not None and state.slot.phase == "open"
 
     @contextlib.contextmanager
     def attempt(self, lease: GatewaySlotLease) -> Generator[None]:
@@ -453,15 +478,18 @@ class GatewaySlotPool:
         """
         with self._lock:
             state = self._state_locked(lease)
-            if state is None or state.closing:
+            if state is None or state.slot.phase != "open":
                 raise GatewayLeaseError("gateway slot lease is no longer active")
-            state.pins += 1
+            pinned = transition(state.slot, "pin", lease.generation, limit=self._limit)
+            if pinned is state.slot:
+                raise GatewaySlotBusyError("gateway attempt capacity exhausted")
+            state.slot = pinned
         try:
             yield
         finally:
             with self._lock:
-                state.pins -= 1
-                drained = state.closing and state.pins == 0
+                state.slot = transition(state.slot, "finish", lease.generation, limit=self._limit)
+                drained = state.slot.phase == "free"
             if drained:
                 self._finish(state)
 
@@ -479,6 +507,7 @@ class GatewaySlotPool:
         finally:
             with self._lock:
                 if self._active.get(slot_id) is state:
+                    self._idle[slot_id] = Slot(generation=state.slot.generation)
                     del self._active[slot_id]
                 _unclaim(id(self._authority), self._owner, slot_id)
 
@@ -494,18 +523,60 @@ class GatewaySlotPool:
             return False
         with self._lock:
             state = self._state_locked(lease)
-            if state is None or state.closing:
+            if state is None or state.slot.phase != "open":
                 return False
-            state.closing = True
-            drained = state.pins == 0
+            state.slot = transition(state.slot, "release", lease.generation, limit=self._limit)
+            drained = state.slot.phase == "free"
         if drained:
             self._finish(state)
         return True
 
+    def close_admission(self) -> None:
+        """Reject new episodes without sending a stop event to accepted slots."""
+        with self._lock:
+            self._stopped = True
+
+    def stop(self) -> None:
+        """Close admission atomically. Existing attempts retain claims through reset."""
+        ready: list[_SlotState] = []
+        with self._lock:
+            self._stopped = True
+            for state in self._active.values():
+                if state.slot.phase == "free":
+                    continue  # another thread owns reset
+                state.slot = transition(
+                    state.slot, "stop", state.lease.generation, limit=self._limit
+                )
+                if state.slot.phase == "free":
+                    ready.append(state)
+        interrupted: BaseException | None = None
+        for state in ready:
+            try:
+                self._finish(state)
+            except BaseException as exc:
+                if interrupted is None:
+                    interrupted = exc
+        if interrupted is not None:
+            raise interrupted
+
+    def _record_turn(self, lease: GatewaySlotLease, key: str) -> None:
+        with self._lock:
+            state = self._state_locked(lease)
+            if state is not None:
+                state.slot = transition(
+                    state.slot, "charge", lease.generation, limit=self._limit, key=key
+                )
+
+    def completed_turns(self, lease: GatewaySlotLease) -> int:
+        """Distinct successful keys still reserved, not upstream billing or retry spend."""
+        with self._lock:
+            state = self._state_locked(lease)
+            return state.slot.charges if state else 0
+
     def active_leases(self) -> tuple[GatewaySlotLease, ...]:
         """Leases not yet released (a closed slot that is still draining is excluded)."""
         with self._lock:
-            leases = [s.lease for s in self._active.values() if not s.closing]
+            leases = [s.lease for s in self._active.values() if s.slot.phase == "open"]
         return tuple(sorted(leases, key=lambda lease: lease.slot_id))
 
     def chat_client(self, lease: GatewaySlotLease, make_client: MakeClient) -> GatewayChatClient:
@@ -513,6 +584,7 @@ class GatewaySlotPool:
             lease,
             make_client,
             pin=lambda: self.attempt(lease),
+            record=lambda key: self._record_turn(lease, key),
             retries=self._turn_retries,
             retry_backoff_s=self._retry_backoff_s,
         )
@@ -552,6 +624,7 @@ class GatewayChatClient:
         retries: int = 1,
         retry_backoff_s: float = 1.0,
         sleep: Callable[[float], None] = time.sleep,
+        record: Callable[[str], None] | None = None,
     ) -> None:
         if not 0 <= retries <= 5:
             raise ValueError("retries must be between 0 and 5")
@@ -561,6 +634,7 @@ class GatewayChatClient:
         self._sleep = sleep
         self._lease = lease
         self._make = make_client
+        self._record = record
         self._pin = pin
         self._retries = retries
         self._turn = 0
@@ -600,6 +674,8 @@ class GatewayChatClient:
                         self._pin_attempt(stack)
                         client = self._make(self._lease.token, headers)
                         completion = client.complete(messages, tools=tools, budget=budget)
+                        if self._record is not None:
+                            self._record(headers[TURN_KEY_HEADER])
                 except LLMClientError as exc:
                     if (
                         exc.billing != "ambiguous"
@@ -620,6 +696,8 @@ class GatewayChatClient:
             return
         try:
             stack.enter_context(self._pin())
+        except GatewaySlotBusyError as exc:
+            raise LLMClientError(str(exc), billing="not_billed") from None
         except GatewayLeaseError:
             raise LLMClientError(
                 "gateway slot lease is no longer active", billing="not_billed"

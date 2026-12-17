@@ -22,7 +22,12 @@ POOL = "worker_witness_pool"
 THIN = "dm_thin_storage"
 NET = "v2_network_grants"
 FLEET = "fleet_runner_lifecycle"
+GW = "gateway_lease_lifecycle"
 FIXED = {
+    GW: (
+        ("inv_pin", "inv_fence", "inv_once", "inv_bound", "inv_stop"),
+        ("reassigned", "draining", "drained", "both"),
+    ),
     THIN: (
         (
             "inv_single_guest_binding",
@@ -121,6 +126,12 @@ FIXED = {
 # Quint names violations only for multiple checks. Pair RLVR targets with
 # capacity; ticket controls check every fixed invariant. Require exactly one failure.
 CONTROLS = (
+    *(
+        (GW, op, 35, inv)
+        for op, inv in zip(
+            ("steal", "stale", "duplicate", "overflow", "leak"), FIXED[GW][0], strict=True
+        )
+    ),
     (THIN, "buggyBindStep", 35, "inv_single_guest_binding"),
     (THIN, "buggyChildDeleteStep", 35, "inv_never_delete_mounted_or_referenced"),
     (THIN, "buggyDeleteStep", 35, "inv_never_delete_mounted_or_referenced"),
@@ -222,6 +233,10 @@ def check(quint: str) -> int:
 
     for model, step, seed, target in CONTROLS:
         checks = FIXED[model][0] if model != RLVR else (target, "inv_capacity_bounds")
+        if model == GW and step == "leak":
+            # Freeing a pinned slot also violates inv_pin, even before stop.
+            # Keep that earlier release witness from masking the shutdown fault.
+            checks = tuple(name for name in checks if name != "inv_pin")
         proc = invoke(quint, *simulation(model, seed), f"--step={step}", "--invariants", *checks)
         violations = re.findall(r"^\s*\N{CROSS MARK} (\w+)$", proc.stdout, re.MULTILINE)
         if (
