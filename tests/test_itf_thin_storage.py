@@ -14,9 +14,9 @@ from swarmlab.core.thin_storage import Device, Lifecycle, Model, State
 
 def expected_steps(m: Model) -> Iterator[Model]:
     s = m.pool
-    yield Model(s, not m.high)
+    yield Model(s, not m.high, recovering=m.recovering)
     if m.high:
-        yield Model(s, True, "rejected")
+        yield Model(s, True, "rejected", m.recovering)
     if not m.high and s.next_id == 1:
         yield Model(State(2, (Device(1),)), False, "allocated")
     if not s.devices:
@@ -36,6 +36,7 @@ def expected_steps(m: Model) -> Iterator[Model]:
             ),
             m.high,
             "restart",
+            True,
         )
     if b.phase == "ready" and not m.high and s.next_id <= 3:
         for g in {"a", "b"} - {c.owner for c in children}:
@@ -45,6 +46,7 @@ def expected_steps(m: Model) -> Iterator[Model]:
                 ),
                 False,
                 "allocated",
+                m.recovering,
             )
     if b.phase == "creating":
         yield Model(s.update(replace(b, phase="ready")), m.high)
@@ -55,7 +57,7 @@ def expected_steps(m: Model) -> Iterator[Model]:
     for d in children:
 
         def changed(new: Device) -> Model:
-            return Model(s.update(new), m.high)
+            return Model(s.update(new), m.high, recovering=m.recovering)
 
         if d.phase == "creating":
             yield changed(replace(d, phase="active") if d.mapped else replace(d, mapped=True))
@@ -77,10 +79,11 @@ def expected_steps(m: Model) -> Iterator[Model]:
                     ),
                     m.high,
                     "reconciled"
-                    if m.event == "restart" and len(children) == 1
+                    if m.recovering and len(children) == 1
                     else "cleared"
                     if d.phase == "quarantined"
                     else "",
+                    m.recovering and len(children) > 1,
                 )
 
 
@@ -168,7 +171,7 @@ def test_traces(tmp_path: Path) -> None:
             "specs/quint/dm_thin_storage.qnt",
             "--backend=rust",
             "--n-threads=1",
-            "--seed=35",
+            "--seed=36",
             "--max-samples=100",
             "--max-steps=40",
             "--n-traces=100",
@@ -189,4 +192,28 @@ def test_traces(tmp_path: Path) -> None:
     assert len(paths) == 100
     for path in paths:
         replay_itf_trace(Lifecycle(), path.read_text(), visit=visit)
-    assert {"active", "quarantined", "cleared", "rejected", "restart"} <= seen
+    assert {"active", "quarantined", "cleared", "rejected", "restart", "reconciled"} <= seen
+
+
+def test_two_mapped_restart() -> None:
+    machine = Lifecycle()
+    m = machine.initial()
+    for action in [
+        ("base", 0, ""),
+        ("finish", 1, ""),
+        ("snap", 1, "a"),
+        ("map", 2, ""),
+        ("finish", 2, ""),
+        ("snap", 1, "b"),
+        ("map", 3, ""),
+        ("finish", 3, ""),
+        ("restart", 0, ""),
+        ("unmap", 2, ""),
+        ("delete", 2, ""),
+        ("unmap", 3, ""),
+    ]:
+        assert action in machine.actions(m)
+        m = machine.step(m, action)
+    assert m.recovering
+    m = machine.step(m, ("delete", 3, ""))
+    assert not m.recovering and m.event == "reconciled"

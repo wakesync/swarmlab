@@ -31,9 +31,13 @@ class Kernel:
         if op == "status":
             return self.status
         if op == "info":
-            return self.maps[args[-1]] + (":253:1" if "--separator" in args else "")
+            return self.maps[args[-1]] + (
+                f":253:{args[-1].split('-')[-1]}" if "--separator" in args else ""
+            )
         if op == "ls":
-            return "\n".join(f"{name} (253:1)" for name in self.maps)
+            return "\n".join(
+                f"{name} (253:{name.split('-')[-1] if name != 'test' else 0})" for name in self.maps
+            )
         if op == "message":
             cmd, key, *rest = args[-1].split()
             i = int(key)
@@ -65,8 +69,24 @@ def env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[thin.DmThinPool, Kernel, Path, Mock]:
     k = Kernel()
-    node = Mock()
-    monkeypatch.setattr(thin, "block_id", Mock(return_value=os.makedev(253, 1)))
+
+    def dev(path: Path) -> int:
+        return os.makedev(253, int(path.name.split("-")[-1]))
+
+    entries: dict[Path, int] = {}
+    original = Path.lstat
+
+    def jail_stat(path: Path) -> os.stat_result:
+        if path in entries and not path.exists():
+            return Mock(st_mode=stat.S_IFBLK, st_rdev=entries[path])
+        return original(path)
+
+    def stage(src: Path, dst: Path, uid: int, gid: int) -> None:
+        entries[dst] = dev(src)
+
+    node = Mock(side_effect=stage)
+    monkeypatch.setattr(Path, "lstat", jail_stat)
+    monkeypatch.setattr(thin, "block_id", dev)
     monkeypatch.setattr(thin, "expose", node)
     image = tmp_path / "disk"
     image.write_bytes(bytes(4096))
@@ -200,7 +220,7 @@ def test_session(env: Env, dirty: bool, monkeypatch: pytest.MonkeyPatch) -> None
 
         def fake_lstat(path: Path) -> os.stat_result:
             if path == target:
-                return Mock(st_mode=stat.S_IFBLK, st_rdev=os.makedev(253, 1))
+                return Mock(st_mode=stat.S_IFBLK, st_rdev=os.makedev(253, 2))
             return real_lstat(path)
 
         monkeypatch.setattr(Path, "lstat", fake_lstat)
@@ -289,3 +309,87 @@ def test_stale_node(env: Env) -> None:
     assert q.state.get(i).phase == "quarantined" and node.read_text() == "foreign"
     node.unlink()
     assert q.sweep() == (i,)
+
+
+def test_integer_boundary(env: Env) -> None:
+    p, k, image, _ = env
+    p.import_base(image)
+    before = p.path.read_bytes()
+    with pytest.raises(ValueError):
+        p.snapshot(True, "a", image.with_name("work.ext4"), 10, 11)
+    with pytest.raises(ValueError):
+        thin.advance(p.state, "snap", True, "a")
+    with pytest.raises(ValueError):
+        thin.advance(p.state, "teardown", True)
+    with pytest.raises(ValueError):
+        thin.advance(thin.State(True), "base")
+    p.sizes[1] = True
+    with pytest.raises(ValueError):
+        p.save(p.state)
+    assert p.path.read_bytes() == before and k.ids == {1}
+
+
+def test_roundtrip(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    p, _, image, _ = env
+    save = p.save
+
+    def checked(state: thin.State) -> None:
+        save(state)
+        assert p.decode(p.path.read_bytes()) == (p.identity, state, p.confirmed, p.sizes, p.nodes)
+
+    monkeypatch.setattr(p, "save", checked)
+    b = p.import_base(image)
+    i = p.snapshot(b, "a", image.with_name("work.ext4"), 10, 11)
+    assert p.release(i) and p.release(b)
+
+
+@pytest.mark.parametrize("fifo", [True, False])
+def test_regular_journal(env: Env, fifo: bool) -> None:
+    p, k, image, _ = env
+    p.close()
+    saved = p.path.rename(image.with_name("saved"))
+    if fifo:
+        os.mkfifo(p.path)
+    else:
+        p.path.symlink_to(saved)
+    with pytest.raises((OSError, ValueError)):
+        thin.DmThinPool(p.config, k)
+
+
+@pytest.mark.parametrize("mapper", [True, False])
+def test_verify_before_active(env: Env, mapper: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    p, k, image, node = env
+    b = p.import_base(image)
+    save = Mock(wraps=p.save)
+    monkeypatch.setattr(p, "save", save)
+    if mapper:
+        monkeypatch.setattr(thin, "block_id", Mock(return_value=os.makedev(253, 1)))
+    else:
+        monkeypatch.setattr(
+            Path, "lstat", Mock(return_value=Mock(st_mode=stat.S_IFBLK, st_rdev=os.makedev(253, 1)))
+        )
+    with pytest.raises(ValueError, match="mismatch"):
+        p.snapshot(b, "a", image.with_name("work.ext4"), 10, 11)
+    assert node.call_count == int(not mapper)
+    assert all(d.phase != "active" for call in save.call_args_list for d in call.args[0].devices)
+    assert k.ids == {b} and not p.state.get(b).refs
+
+
+def test_foreign_sibling(env: Env) -> None:
+    p, k, image, _ = env
+    b = p.import_base(image)
+    for owner in ("a", "b"):
+        p.retire(p.snapshot(b, owner, image.parent / owner / "work.ext4", 10, 11))
+    k.maps[p.name(2)] = "foreign"
+    assert p.sweep() == (3,)
+    assert p.state.get(2).phase == "quarantined" and k.ids == {1, 2}
+
+
+def test_capture_block_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from swarmlab.sandbox.firecracker import FirecrackerSnapshotPool
+
+    vm = Mock(run_dir=tmp_path)
+    monkeypatch.setattr(Path, "stat", Mock(return_value=Mock(st_mode=stat.S_IFBLK)))
+    with pytest.raises(ValueError, match="block device"):
+        FirecrackerSnapshotPool._snapshot(Mock(), vm, "key", "digest")
+    vm.api.assert_not_called()

@@ -2,6 +2,9 @@
 
 Initialize once against an empty pool. Keep the journal on durable private storage.
 Startup is a fencing boundary: the previous launcher must no longer start guests.
+Keep jails on tmpfs: host reboot drops mapper identities. Persistent orphan nodes
+cannot be verified after reboot and pin their snapshots until an operator removes
+them offline. Never reuse stale nodes, even if a minor number matches.
 """
 
 import fcntl
@@ -136,6 +139,15 @@ class DmThinPool:
             raise
 
     def restore(self) -> None:
+        fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("regular journal required")
+            self.identity, self.state, self.confirmed, self.sizes, self.nodes = self.decode(
+                f.read()
+            )
+
+    def decode(self, payload: bytes) -> tuple[str, State, set[int], dict[int, int], dict[int, str]]:
         def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             if len(dict(pairs)) != len(pairs):
                 raise ValueError("duplicate key")
@@ -144,7 +156,7 @@ class DmThinPool:
         def is_record(value: Any) -> bool:
             return type(value) is dict
 
-        raw: dict[str, Any] = json.loads(self.path.read_text(), object_pairs_hook=unique)
+        raw: dict[str, Any] = json.loads(payload, object_pairs_hook=unique)
         schema = dict(
             identity=str,
             pool=str,
@@ -161,21 +173,21 @@ class DmThinPool:
             or not re.fullmatch("[A-Za-z0-9_.-]{1,90}", raw["identity"])
         ):
             raise ValueError("invalid journal")
-        self.identity = raw["identity"]
+        identity = raw["identity"]
         shape = dict(id=int, parent=int, owner=str, phase=str, mapped=bool, mounted=bool, refs=int)
         if any(
             not is_record(row) or {k: type(v) for k, v in row.items()} != shape
             for row in raw["devices"]
         ):
             raise ValueError("invalid device")
-        self.state = State(raw["next_id"], tuple(Device(**row) for row in raw["devices"]))
-        devices = self.state.devices
+        state = State(raw["next_id"], tuple(Device(**row) for row in raw["devices"]))
+        devices = state.devices
         ids = {d.id for d in devices}
         children = [d for d in devices if d.parent]
         if (
             len(ids) != len(devices)
-            or not 1 <= self.state.next_id <= 2**24
-            or any(not 0 < i < self.state.next_id for i in ids)
+            or not 1 <= state.next_id <= 2**24
+            or any(not 0 < i < state.next_id for i in ids)
             or any(type(i) is not int or i not in ids for i in raw["confirmed"])
             or len(set(raw["confirmed"])) != len(raw["confirmed"])
             or set(raw["sizes"]) != {str(i) for i in ids}
@@ -186,12 +198,12 @@ class DmThinPool:
             or len({d.owner for d in children}) != len(children)
         ):
             raise ValueError("invalid metadata")
-        self.confirmed = set(raw["confirmed"])
-        self.sizes = {int(k): v for k, v in raw["sizes"].items()}
-        self.nodes = {int(k): v for k, v in raw["nodes"].items()}
+        confirmed = set(raw["confirmed"])
+        sizes = {int(k): v for k, v in raw["sizes"].items()}
+        nodes = {int(k): v for k, v in raw["nodes"].items()}
         for d in devices:
-            confirmed = d.id in self.confirmed
-            if d.mounted or (d.mapped and not confirmed):
+            known = d.id in confirmed
+            if d.mounted or (d.mapped and not known):
                 raise ValueError("invalid mapping")
             if d.parent:
                 if (
@@ -199,21 +211,23 @@ class DmThinPool:
                     or d.refs
                     or d.parent not in ids
                     or d.parent >= d.id
-                    or self.state.get(d.parent).phase != "ready"
-                    or self.sizes[d.parent] != self.sizes[d.id]
+                    or state.get(d.parent).phase != "ready"
+                    or sizes[d.parent] != sizes[d.id]
                     or d.phase not in ("creating", "active", "tearing_down", "quarantined")
-                    or (d.phase == "creating" and confirmed != d.mapped)
+                    or (d.phase == "creating" and known != d.mapped)
                     or (d.phase == "active" and not d.mapped)
-                    or (d.phase == "quarantined" and not confirmed)
+                    or (d.phase == "quarantined" and not known)
                 ):
                     raise ValueError("invalid child")
             elif (
                 d.owner
                 or d.phase not in ("creating", "ready", "deleting")
                 or d.refs != sum(c.parent == d.id for c in children)
-                or (d.phase == "ready" and (d.mapped or not confirmed))
+                or (d.phase == "ready" and (d.mapped or not known))
             ):
                 raise ValueError("invalid base")
+
+        return identity, state, confirmed, sizes, nodes
 
     def close(self) -> None:
         with self.lock:
@@ -242,18 +256,19 @@ class DmThinPool:
     def save(self, s: State) -> None:
         tmp = self.path.with_suffix(self.path.suffix + ".new")
         try:
-            with tmp.open("w") as f:
-                json.dump(
-                    dict(
-                        **asdict(s),
-                        identity=self.identity,
-                        confirmed=sorted(self.confirmed),
-                        pool=self.pool,
-                        sizes=self.sizes,
-                        nodes=self.nodes,
-                    ),
-                    f,
-                )
+            payload = json.dumps(
+                dict(
+                    **asdict(s),
+                    identity=self.identity,
+                    confirmed=sorted(self.confirmed),
+                    pool=self.pool,
+                    sizes=self.sizes,
+                    nodes=self.nodes,
+                ),
+            ).encode()
+            self.decode(payload)
+            with tmp.open("wb") as f:
+                f.write(payload)
                 f.flush()
                 os.fsync(f.fileno())
             tmp.replace(self.path)
@@ -346,7 +361,10 @@ class DmThinPool:
     def snapshot(self, base: int, owner: str, target: Path, uid: int, gid: int) -> int:
         with self.lock:
             if (
-                uid <= 0
+                type(base) is not int
+                or type(uid) is not int
+                or type(gid) is not int
+                or uid <= 0
                 or gid <= 0
                 or not valid_node(str(target))
                 or type(owner) is not str
@@ -364,7 +382,11 @@ class DmThinPool:
             try:
                 self.message(f"create_snap {i} {base}")
                 device = self.activate(i)
+                dev = self.verify_mapper(i, device)
                 expose(device, target, uid, gid)
+                entry = target.lstat()
+                if not stat.S_ISBLK(entry.st_mode) or entry.st_rdev != dev:
+                    raise ValueError("jail device mismatch")
                 self.save(advance(self.state, "finish", i))
                 return i
             except Exception:
@@ -408,7 +430,9 @@ class DmThinPool:
             self.remove(i)
             after = advance(self.state, "delete", i)
             self.message(f"delete {i}")
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            if self.failed:
+                raise
             d = self.state.get(i)
             if not self.failed and d.phase == "tearing_down" and d.mapped:
                 self.save(advance(self.state, "busy", i))

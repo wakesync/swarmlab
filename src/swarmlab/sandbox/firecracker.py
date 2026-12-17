@@ -2459,6 +2459,8 @@ class FirecrackerSnapshotPool:
 
     def _snapshot(self, vm: FirecrackerInteractiveSession, key: str, artifact_digest: str) -> str:
         """Stage snapshot bytes outside self.lock, acquiring self.lock only for atomic publish."""
+        if stat.S_ISBLK((vm.run_dir / "work.ext4").stat().st_mode):
+            raise ValueError("VM snapshot capture does not support thin block devices")
         gen_id = f"gen-{uuid.uuid4().hex[:16]}"
         key_dir = self.snapshots / key
         key_dir.mkdir(mode=0o700, parents=True, exist_ok=True)

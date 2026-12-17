@@ -21,6 +21,8 @@ class State:
     devices: tuple[Device, ...] = ()
 
     def get(self, i: int) -> Device:
+        if type(i) is not int:
+            raise ValueError("invalid device ID")
         for d in self.devices:
             if d.id == i:
                 return d
@@ -37,6 +39,12 @@ RETIRING = ("tearing_down", "quarantined", "deleting")
 
 
 def advance(s: State, op: str, i: int = 0, owner: str = "", high: bool = False) -> State:
+    if (
+        type(i) is not int
+        or type(s.next_id) is not int
+        or any(type(v) is not int for d in s.devices for v in (d.id, d.parent, d.refs))
+    ):
+        raise ValueError("invalid integer metadata")
     if op in ("base", "snap"):
         if high or not 1 <= s.next_id < 2**24 or any(d.id >= s.next_id for d in s.devices):
             raise ValueError("allocation denied")
@@ -79,6 +87,7 @@ class Model:
     pool: State = State()
     high: bool = False
     event: str = ""
+    recovering: bool = False
 
 
 type Action = tuple[str, int, str]
@@ -117,20 +126,25 @@ class Lifecycle:
         op, i, g = action
         s = state.pool
         if op == "pressure":
-            return Model(s, not state.high)
+            return Model(s, not state.high, recovering=state.recovering)
         if op == "reject":
-            return Model(s, True, "rejected")
+            return Model(s, True, "rejected", state.recovering)
         if op == "restart":
             for d in s.devices:
                 if d.parent and d.phase not in RETIRING:
                     s = advance(s, "teardown", d.id)
-            return Model(s, state.high, "restart")
+            return Model(s, state.high, "restart", True)
         event = "allocated" if op in ("base", "snap") else ""
         if op == "delete" and s.get(i).phase == "quarantined":
             event = "cleared"
-        if op == "delete" and state.event == "restart" and s.get(i).parent and s.get(1).refs == 1:
+        if op == "delete" and state.recovering and s.get(i).parent and s.get(1).refs == 1:
             event = "reconciled"
-        return Model(advance(s, op, i, g, state.high), state.high, event)
+        return Model(
+            advance(s, op, i, g, state.high),
+            state.high,
+            event,
+            state.recovering and event != "reconciled",
+        )
 
     def project(self, state: Model) -> dict[str, object]:
         by_id = {d.id: d for d in state.pool.devices}
@@ -149,6 +163,7 @@ class Lifecycle:
                 cursor=state.pool.next_id,
                 high=state.high,
                 event=state.event,
+                recovering=state.recovering,
                 deletedBusy=False,
             )
         }
