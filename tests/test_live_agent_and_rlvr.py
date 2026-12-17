@@ -86,6 +86,7 @@ from swarmlab.harness.live_agent import (
     OpenAICompatibleLLMClient,
     RemoteWorkerClient,
     RepoSource,
+    VMShape,
     WorkerError,
     build_live_attempt,
     build_live_task_prompt,
@@ -138,6 +139,7 @@ class FakeWorker:
     node: str
     root: Path
     max_sessions: int = 4
+    verify_slots: int = 1
     token: str | None = None
     daemon_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     sessions: dict[str, Path] = field(default_factory=dict[str, Path])
@@ -205,6 +207,7 @@ class FakeWorker:
                 "ramdisk_free_mib": 100_000,
                 "active_sessions": active,
                 "max_sessions": self.max_sessions,
+                "verify_slots": self.verify_slots,
                 "snapshots_cached": ["base"],
             }
         if (method, path) == ("POST", "/v1/sessions"):
@@ -3206,11 +3209,18 @@ def test_async_witness_releases_slot_and_drains(
 
     def replay(body: dict[str, Any], envelope: dict[str, Any]) -> None:
         observed.append(second.wait(5))
+        assert (body["vcpus"], body["mem_mib"], body["work_mib"]) == (4, 6144, 1024)
 
     workers[1].on_verify = replay
     runner = FleetRunner(
         FleetConfig(
-            tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+            tasks=(
+                FleetTask(
+                    problem,
+                    RepoSource.from_problem(problem),
+                    gate=PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",),))),
+                ),
+            ),
             worker_urls=tuple(w.url for w in workers),
             llm_factory=factory,
             ledger_root=tmp_path / "ledger",
@@ -3220,9 +3230,96 @@ def test_async_witness_releases_slot_and_drains(
             witness_host=workers[1].node,
             async_witness=True,
             witness_queue_max=1,
+            witness_shape=VMShape(4, 6144, 1024),
         )
     )
     summary = runner.run()
-    assert observed == [True, True]
+    assert observed == [True] * 4
     assert summary.episodes_finished == summary.passed == summary.submitted == 2
+    assert runner.status()["pending_verifies"] == 0
+    assert runner.status()["witness_shape"] == dataclasses.asdict(VMShape(4, 6144, 1024))
+
+
+def test_stop_saturated_busy_witness(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    workers[1].sessions["busy"] = workers[1].root
+    runner = FleetRunner(
+        FleetConfig(
+            tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+            worker_urls=tuple(w.url for w in workers),
+            llm_factory=lambda i: ScriptedChat(i + 3),
+            ledger_root=tmp_path / "ledger",
+            concurrency=1,
+            episodes=5,
+            worker_token=WORKER_TOKEN,
+            witness_host=workers[1].node,
+            async_witness=True,
+            witness_queue_max=1,
+            witness_drain_s=1.5,
+        )
+    )
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(runner.run)
+        try:
+            end = time.monotonic() + 5
+            while not runner.status()["waiting_producers"] and time.monotonic() < end:
+                time.sleep(0.01)
+            assert runner.status()["waiting_producers"] == runner.status()["pending_verifies"] == 1
+        finally:
+            runner.stop()
+        summary = future.result(timeout=2.5)
+    assert summary.episodes_started == summary.episodes_finished == 2
+    assert summary.verdicts == {"worker_error": 2}
+    assert runner.status()["waiting_producers"] == runner.status()["pending_verifies"] == 0
+
+
+def test_parallel_witness_uses_advertised_slots(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    workers[1].verify_slots = 2
+    barrier = threading.Barrier(2, timeout=5)
+
+    def overlap(body: dict[str, Any], envelope: dict[str, Any]) -> None:
+        barrier.wait()
+
+    workers[1].on_verify = overlap
+    runner = FleetRunner(
+        FleetConfig(
+            tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+            worker_urls=tuple(w.url for w in workers),
+            llm_factory=lambda i: ScriptedChat(i + 3),
+            ledger_root=tmp_path / "ledger",
+            concurrency=1,
+            episodes=2,
+            worker_token=WORKER_TOKEN,
+            witness_host=workers[1].node,
+            async_witness=True,
+            witness_concurrency=2,
+        )
+    )
+    assert runner.run().passed == 2
+    assert not barrier.broken
+
+
+def test_async_submission_error_is_episode_local(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    runner = FleetRunner(
+        FleetConfig(
+            tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+            worker_urls=tuple(w.url for w in workers),
+            llm_factory=lambda i: ScriptedChat(i + 3),
+            ledger_root=tmp_path / "ledger",
+            concurrency=1,
+            episodes=2,
+            worker_token=WORKER_TOKEN,
+            witness_host=workers[1].node,
+            async_witness=True,
+        )
+    )
+    with patch.object(LiveMicroVMAgent, "_submit", side_effect=RuntimeError("test")):
+        summary = runner.run()
+    assert summary.verdicts == {"worker_error": 2}
+    assert summary.stop_reason == "episodes complete"
     assert runner.status()["pending_verifies"] == 0

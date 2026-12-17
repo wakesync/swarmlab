@@ -379,6 +379,7 @@ class WorkerHealth:
     # Advisory: one-shot /v1/verify runs in flight. Older daemons omit it (0).
     active_verifies: int = 0
     jailed_verify: bool = False
+    verify_slots: int = 1
 
     @property
     def free_slots(self) -> int:
@@ -702,6 +703,7 @@ class RemoteWorkerClient:
                 max_sessions=_get_int(obj, "max_sessions"),
                 snapshots_cached=_get_str_list(obj, "snapshots_cached"),
                 jailed_verify=_get_bool(obj, "jailed_verify") if "jailed_verify" in obj else False,
+                verify_slots=_get_int(obj, "verify_slots") if "verify_slots" in obj else 1,
                 active_verifies=(
                     _get_int(obj, "active_verifies") if "active_verifies" in obj else 0
                 ),
@@ -2652,6 +2654,7 @@ class LiveMicroVMAgent:
         contributor_id: str | None = None,
         limits: AgentLimits | None = None,
         shape: VMShape | None = None,
+        witness_shape: VMShape | None = None,
         source: RepoSource | None = None,
         budget: BudgetMeter | None = None,
         tool_mode: Literal["native", "json"] = "native",
@@ -2676,6 +2679,7 @@ class LiveMicroVMAgent:
         self._contributor = _contributor_slug(contributor_id or f"live-{model_name}")
         self._limits = limits
         self._shape = shape or VMShape()
+        self._witness_shape = witness_shape or self._shape
         self._source = source or RepoSource.from_problem(problem)
         self._budget = BudgetMeter(limits.per_run_budget_usd, parent=budget)
         self._tool_mode = tool_mode
@@ -3010,7 +3014,7 @@ class LiveMicroVMAgent:
             source=self._source,
             session_daemon_id=session.daemon_id,
             session_base_sha=diff.base_sha,
-            shape=self._shape,
+            shape=self._witness_shape,
             allow_same_node_witness=self._allow_same_node_witness,
         )
         steps.append(

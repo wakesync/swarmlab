@@ -719,8 +719,10 @@ class ClusterWorkerDaemon:
 
     def _release_resources(self, req_mem: int, req_disk: int) -> None:
         with self.lock:
-            self._reserved_mem_mib = max(0, self._reserved_mem_mib - req_mem)
-            self._reserved_ramdisk_mib = max(0, self._reserved_ramdisk_mib - req_disk)
+            assert self._reserved_mem_mib >= req_mem >= 0
+            self._reserved_mem_mib -= req_mem
+            assert self._reserved_ramdisk_mib >= req_disk >= 0
+            self._reserved_ramdisk_mib -= req_disk
 
     def _open_verified_mirror_fd(self, raw_path: str) -> tuple[int, Path, tuple[int, int]]:
         """Validate repo_root ancestors, repo_root, and descendants; return pinned open dir_fd."""
@@ -1166,8 +1168,10 @@ class ClusterWorkerDaemon:
             }
             with self.lock:
                 self.sessions[sid] = _Slot(vm, mem_mib=req.mem_mib, work_mib=req.work_mib)
-                self._reserved_mem_mib = max(0, self._reserved_mem_mib - req_mem)
-                self._reserved_ramdisk_mib = max(0, self._reserved_ramdisk_mib - req_disk)
+                assert self._reserved_mem_mib >= req_mem >= 0
+                self._reserved_mem_mib -= req_mem
+                assert self._reserved_ramdisk_mib >= req_disk >= 0
+                self._reserved_ramdisk_mib -= req_disk
                 req_mem = 0
                 req_disk = 0
             return response
@@ -1498,6 +1502,7 @@ class ClusterWorkerDaemon:
             "ramdisk_free_mib": ramdisk_free_mib,
             "active_sessions": count,
             "active_verifies": verifies,
+            "verify_slots": 1 if self.exclusive_verify else self.max_sessions,
             "jailed_verify": bool(self.jailed_verify),
             "max_sessions": self.max_sessions,
             "snapshots_cached": self.pool.cached(),
@@ -1700,6 +1705,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--require-ticket", action="store_true")
     parser.add_argument("--ticket-config", type=Path)
     args = parser.parse_args(argv)
+    if args.mem_overhead_mib < 0:
+        parser.error("--mem-overhead-mib must be nonnegative")
     enforcer = None
     if args.require_ticket and args.jailed_verify:
         parser.error("--jailed-verify cannot be combined with --require-ticket")

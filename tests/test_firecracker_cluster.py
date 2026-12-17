@@ -919,6 +919,7 @@ def test_worker_http_verify_framing_errors_and_symlink_safety(
             "ramdisk_free_mib",
             "active_sessions",
             "active_verifies",
+            "verify_slots",
             "max_sessions",
             "snapshots_cached",
         }
@@ -3583,4 +3584,45 @@ def test_pinned_target_write_invalidates_warm_proof(
             p.create()
     finally:
         vm.close()
+        p.close()
+
+
+@pytest.mark.parametrize("code", [errno.EXDEV, errno.EPERM, errno.EACCES])
+def test_restore_only_never_copies_readonly(
+    root: Path, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    p = pool(root, monkeypatch)
+    try:
+        p.create().close()
+        p.create().close()
+
+        def fail_link(*args: object, **kwargs: object) -> None:
+            raise OSError(code, "forced link failure")
+
+        monkeypatch.setattr(os, "link", fail_link)
+        with pytest.raises(firecracker.RestoreMiss, match="full admission"):
+            p.create(restore_only=True)
+    finally:
+        p.close()
+    assert p.artifact_cache.verified._watch is None
+
+
+def test_unwatched_source_memo_cannot_be_reused(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    p = pool(root, monkeypatch)
+    try:
+        verified = p.artifact_cache.verified
+        watch = verified.watch
+
+        def unavailable(path: Path) -> bool:
+            return False if str(path).startswith("/proc/self/fd/") else watch(path)
+
+        with monkeypatch.context() as m:
+            m.setattr(verified, "watch", unavailable)
+            gen = p._pin_artifacts()
+            p._unpin_artifacts(gen.digest)
+        with pytest.raises(firecracker.RestoreMiss):
+            p._pin_artifacts(cached_only=True)
+    finally:
         p.close()

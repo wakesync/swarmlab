@@ -1304,3 +1304,22 @@ def test_gateway_board_read_returns_500_on_integrity_failure(tmp_path: Path) -> 
     finally:
         gw.stop()
         board.close()
+
+
+def test_async_board_slot_reuse_rejected(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    workers[0].max_sessions = 1
+    with pytest.raises(ValueError, match="board slot"):
+        FleetConfig(
+            tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+            worker_urls=tuple(w.url for w in workers),
+            llm_factory=lambda i: NoteChat(i, [], "value.txt"),
+            ledger_root=tmp_path / "ledger",
+            concurrency=1,
+            episodes=2,
+            board=_board_config(tmp_path),
+            async_witness=True,
+            witness_host=workers[1].node,
+        )
+    assert not workers[0].created

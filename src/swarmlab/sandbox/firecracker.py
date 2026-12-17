@@ -534,6 +534,13 @@ class _VerifiedFiles:
         self._watch: io.FileIO | None = None
         self._libc = ctypes.CDLL(None)
 
+    def close(self) -> None:
+        with self.lock:
+            self.entries.clear()
+            if self._watch is not None:
+                self._watch.close()
+                self._watch = None
+
     def watch(self, path: Path) -> bool:
         # ctime can collide within one filesystem clock tick, especially just
         # after unlink. Also watch writes (not link-count changes) on the inode.
@@ -611,8 +618,11 @@ class ArtifactCache:
         self._inflight: dict[str, threading.Event] = {}
         self._cached_identities: dict[str, tuple[tuple[int, ...], ...]] = {}
         self.verified = _VerifiedFiles()
-        self._memo: dict[str, tuple[object, PinnedArtifactGeneration, tuple[str, ...]]] = {}
+        self._memo: dict[str, tuple[object, PinnedArtifactGeneration, tuple[str, ...], bool]] = {}
         self._active_trash: set[Path] = set()
+
+    def close(self) -> None:
+        self.verified.close()
 
     def _retire_locked(self, digest: str) -> Path | None:
         """Atomically move a retired canonical digest dir to a unique trash path under self._lock."""
@@ -702,8 +712,8 @@ class ArtifactCache:
             key = (specs, config_tag, tuple(identities))
             with self._lock:
                 memo = self._memo.get(scope)
-                if watched and memo and memo[0] == key:
-                    _, previous, hashes = memo
+                if watched and memo and memo[3] and memo[0] == key:
+                    _, previous, hashes, _ = memo
                     if (
                         self._current_by_scope.get(scope) == previous.digest
                         and previous.digest not in self._inflight
@@ -802,7 +812,7 @@ class ArtifactCache:
                     if self.verified.watch(path):
                         self.verified.remember(info, file_digests[r])
                 with self._lock:
-                    self._memo[scope] = (key, gen, tuple(ordered_hashes))
+                    self._memo[scope] = (key, gen, tuple(ordered_hashes), watched)
                     self._pins[art_digest] = self._pins.get(art_digest, 0) + 1
                     self._cached_identities[art_digest] = tuple(identities)
                     prev = self._current_by_scope.get(scope)
@@ -1243,7 +1253,7 @@ class FirecrackerInteractiveSession:
         self._launcher = launcher
         self._exec_grace_seconds = exec_grace_seconds
         self.verified_files = _VerifiedFiles()
-        self._links: list[Path] = []
+        self._links: dict[str, tuple[int, int]] = {}
         self._on_close = on_close
         self._record_path = record_path
         self._owner_id = owner_id
@@ -1409,7 +1419,7 @@ class FirecrackerInteractiveSession:
                 return (st.st_blocks * 512) >> 20
         return 0
 
-    def stage_readonly(self, src: Path, name: str) -> Path:
+    def stage_readonly(self, src: Path, name: str, *, restore_only: bool = False) -> Path:
         jail_uid = self.jailer_uid if self.jailed else None
         fd, before = _open_trusted_artifact(src, jailer_uid=jail_uid)
         dst = self.run_dir / name
@@ -1419,7 +1429,7 @@ class FirecrackerInteractiveSession:
             resolved_src = src.resolve(strict=True)
             try:
                 self.verified_files.change_link(fd, lambda: os.link(resolved_src, dst), 1)
-                self._links.append(dst)
+                self._links[name] = (before.st_dev, before.st_ino)
                 dst_st = os.lstat(dst)
                 if (dst_st.st_dev, dst_st.st_ino) != (before.st_dev, before.st_ino):
                     dst.unlink()
@@ -1427,6 +1437,8 @@ class FirecrackerInteractiveSession:
             except OSError as exc:
                 if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EACCES):
                     raise
+                if restore_only:
+                    raise RestoreMiss("readonly copy requires full admission") from exc
                 tmp = self.run_dir / f".{name}.{uuid.uuid4().hex[:8]}.tmp"
                 _copy_fd_and_hash(fd, tmp, mode=0o444)
                 os.replace(tmp, dst)
@@ -1772,19 +1784,33 @@ class FirecrackerInteractiveSession:
                     clean = False
                 self.teardown_clean = clean
                 if clean:
-                    for link in self._links:
-                        with contextlib.suppress(OSError):
-                            fd = os.open(link, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                            try:
-                                self.verified_files.change_link(fd, link.unlink, -1)
-                            finally:
-                                os.close(fd)
+                    with contextlib.suppress(OSError):
+                        self._unlink_staged()
                     shutil.rmtree(self.jail_dir, ignore_errors=True)
                     if self._record_path is not None:
                         with contextlib.suppress(OSError):
                             self._record_path.unlink()
                 if self._on_close is not None:
                     self._on_close(clean)
+
+    def _unlink_staged(self) -> None:
+        directory = os.open(self.run_dir, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+        try:
+            for name, expected in self._links.items():
+                with contextlib.suppress(OSError):
+                    fd = os.open(
+                        name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+                    )
+                    try:
+                        st = os.fstat(fd)
+                        if (st.st_dev, st.st_ino) == expected:
+                            self.verified_files.change_link(
+                                fd, lambda name=name: os.unlink(name, dir_fd=directory), -1
+                            )
+                    finally:
+                        os.close(fd)
+        finally:
+            os.close(directory)
 
     def _kill_vmm(self) -> bool:
         if self.jailed or self.cgroup_dir is not None:
@@ -2081,6 +2107,7 @@ class FirecrackerSnapshotPool:
                     os.close(fd)
 
     def close(self) -> None:
+        self.artifact_cache.close()
         self.release_namespace_lock()
 
     def reclaim_quarantined_uids(self) -> int:
@@ -2739,10 +2766,16 @@ class FirecrackerSnapshotPool:
 
                     if restore and snap_pin is not None:
                         vm.launch()
-                        vm.stage_readonly(pinned_art.files["kernel"], "vmlinux")
-                        vm.stage_readonly(pinned_art.files["rootfs"], "rootfs.ext4")
-                        vm.stage_readonly(snap_pin.path / "vmstate", "vmstate")
-                        vm.stage_readonly(snap_pin.path / "mem", "mem")
+                        vm.stage_readonly(
+                            pinned_art.files["kernel"], "vmlinux", restore_only=restore_only
+                        )
+                        vm.stage_readonly(
+                            pinned_art.files["rootfs"], "rootfs.ext4", restore_only=restore_only
+                        )
+                        vm.stage_readonly(
+                            snap_pin.path / "vmstate", "vmstate", restore_only=restore_only
+                        )
+                        vm.stage_readonly(snap_pin.path / "mem", "mem", restore_only=restore_only)
                         staging_disk, work_sha = vm.stage_work_disk_private(
                             snap_pin.path / "work.ext4"
                         )
@@ -2845,6 +2878,8 @@ class FirecrackerSnapshotPool:
                         release_uid(True)
                         if art_transferred:
                             self._unpin_artifacts(pinned_art.digest)
+                    if isinstance(exc, RestoreMiss):
+                        raise
                     if attempt == "boot" or not isinstance(
                         exc, (OSError, ValueError, RuntimeError, http.client.HTTPException)
                     ):
