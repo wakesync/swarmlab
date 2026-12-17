@@ -103,6 +103,10 @@ def check(quint: str) -> int:
         print("Expected Quint 0.33.1", file=sys.stderr)
         return failure(version)
     for path in sorted((ROOT / SPECS).glob("*.qnt")):
+        declared = set(re.findall(r"\bval\s+(inv_\w+)", path.read_text()))
+        if path.stem not in FIXED or declared != set(FIXED[path.stem][0]):
+            print(f"Invariant inventory mismatch: {path}: {sorted(declared)}", file=sys.stderr)
+            return 1
         proc = invoke(quint, "typecheck", str(path.relative_to(ROOT)))
         if proc.returncode != 0:
             return failure(proc)

@@ -64,3 +64,24 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {TICKET} inv_commit_before_launch step=buggyStep seed=35 exit=1",
         f"PASS counterexample {TICKET} inv_single_settlement step=doubleSettleStep seed=35 exit=1",
     }
+
+
+def test_drift_rejects_changed_source(tmp_path: Path) -> None:
+    import runpy
+    import shutil
+    from collections.abc import Callable
+    from typing import cast
+
+    verify = cast(
+        Callable[[Path, Path], None],
+        runpy.run_path(str(ROOT / "scripts/check_spec_drift.py"))["verify"],
+    )
+    spec = SPECS / f"{RLVR}.qnt"
+    for name in spec.read_text().splitlines()[0].split(": ")[1].split(", "):
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / name, target)
+    verify(tmp_path, spec)
+    (tmp_path / "src/swarmlab/core/rlvr_session.py").write_text("# changed")
+    with pytest.raises(ValueError, match="covered files changed"):
+        verify(tmp_path, spec)

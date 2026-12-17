@@ -70,6 +70,7 @@ def _create_temp_repo(tmp_path: Path, *, with_smithers: bool = True) -> Path:
         "uv.lock",
         ".gitignore",
         "scripts/gate.py",
+        "scripts/check_spec_drift.py",
         "scripts/arch_lint.py",
         "scripts/docs_check.py",
     ):
@@ -102,6 +103,11 @@ def _create_temp_repo(tmp_path: Path, *, with_smithers: bool = True) -> Path:
         encoding="utf-8",
     )
 
+    (repo / "specs/quint").mkdir(parents=True)
+    digest = hashlib.sha256(b"uv.lock\0" + (repo / "uv.lock").read_bytes() + b"\0").hexdigest()
+    (repo / "specs/quint/minimal.qnt").write_text(
+        f"// covered_files: uv.lock\n// last_checked_digest: {digest}\nmodule minimal {{}}\n"
+    )
     (repo / "tests" / "test_quint_specs.py").write_text(
         "def test_lifecycle_simulations() -> None:\n    assert True\n", encoding="utf-8"
     )
@@ -228,7 +234,8 @@ def test_smithers_cold_warm_and_narrowed_docs_invalidation(tmp_path: Path) -> No
     gates1 = _gates_by_name(receipt1)
     assert set(gates1.keys()) == {"lint", "types", "test", "quint", "arch", "docs"}
     node = "tests/test_quint_specs.py::test_lifecycle_simulations"
-    assert gates1["quint"]["commands"][0]["cmd"].count(node) == 1
+    assert "scripts/check_spec_drift.py" in gates1["quint"]["commands"][0]["cmd"]
+    assert gates1["quint"]["commands"][1]["cmd"].count(node) == 1
     assert f"--deselect={node}" in gates1["test"]["commands"][0]["cmd"]
     for gate in gates1.values():
         assert gate["ok"] is True

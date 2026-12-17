@@ -13,7 +13,7 @@ check_layer_imports = cast(Callable[[Path], list[str]], _LINT["check_layer_impor
 MATRIX = cast(dict[str, frozenset[str]], _LINT["ALLOWED_INTERNAL_IMPORTS"])
 internal_import_graph = cast(Callable[[Path], dict[str, set[str]]], _LINT["internal_import_graph"])
 
-LOWER_THAN_RLVR = ("contracts", "telemetry", "sandbox", "harness", "adapters", "cluster")
+LOWER_THAN_RLVR = ("core", "contracts", "telemetry", "sandbox", "harness", "adapters", "cluster")
 
 
 def _write(root: Path, name: str, body: str) -> None:
@@ -157,3 +157,199 @@ def test_bytecode_directories_are_ignored(tmp_path: Path) -> None:
     _write(tmp_path, "src/swarmlab/__pycache__/junk.py", "import swarmlab.cli\n")
     _write(tmp_path, "src/swarmlab/harness/__pycache__/junk.py", "import swarmlab.cli\n")
     assert check_layer_imports(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        "threading",
+        "multiprocessing",
+        "concurrent",
+        "asyncio",
+        "subprocess",
+        "os",
+        "signal",
+        "socket",
+        "http",
+        "urllib",
+        "httpx",
+        "requests",
+        "ssl",
+        "time",
+        "datetime",
+        "random",
+        "tempfile",
+        "shutil",
+        "pathlib",
+        "sqlite3",
+        "swarmlab.contracts",
+    ],
+)
+def test_core_purity(tmp_path: Path, module: str) -> None:
+    _write(tmp_path, "src/swarmlab/core/x.py", f"from {module} import x as y")
+    assert any("core cannot import" in error for error in check_layer_imports(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "def cb(*args):\n with self._lock: pass\nsignal.signal(1,self.cb)",
+        "from signal import signal as register\nregister(1,lambda *_: mutex.acquire())",
+        "a,b=os.pipe()",
+        "a,b=os.pipe()\nwork()\ntry: work()\nfinally: os.close(a);os.close(b)",
+        "from os import pipe\ntry: a,b=pipe()\nfinally: os.close(a)",
+    ],
+)
+def test_handler_and_pipe_violations(tmp_path: Path, body: str) -> None:
+    _write(tmp_path, "src/swarmlab/cluster/x.py", body)
+    assert check_layer_imports(tmp_path)
+
+
+@pytest.mark.parametrize("body", ["a,b=os.pipe()\ntry: work()", "try: a,b=os.pipe()"])
+def test_safe_cleanup(tmp_path: Path, body: str) -> None:
+    _write(
+        tmp_path,
+        "src/swarmlab/cluster/x.py",
+        body + "\nfinally: os.close(a);os.close(b)\nsignal.signal(1,lambda *_: notify())",
+    )
+    assert not check_layer_imports(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "if False: os.close(a); os.close(b)",
+        "os.close(b)\n if cond: os.close(a)",
+        "if cond: return\n os.close(a); os.close(b)",
+    ],
+)
+def test_conditional_cleanup(tmp_path: Path, body: str) -> None:
+    _write(tmp_path, "src/swarmlab/cluster/x.py", f"a,b=os.pipe()\ntry: work()\nfinally:\n {body}")
+    assert check_layer_imports(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "mutex=threading.Lock()\n with mutex: pass",
+        "mutex=asyncio.Lock()\n m=mutex\n with m: pass",
+        "helper()",
+    ],
+)
+def test_handler_mutex(tmp_path: Path, body: str) -> None:
+    _write(
+        tmp_path,
+        "src/swarmlab/cluster/x.py",
+        f"def helper(): mutex.acquire()\ndef cb():\n {body}\nsignal.signal(1,cb)",
+    )
+    assert check_layer_imports(tmp_path)
+
+
+def test_unrelated_method(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "src/swarmlab/cluster/x.py",
+        "class Other:\n def cb(self): self.lock.acquire()\ndef cb(): pass\nsignal.signal(1,cb)",
+    )
+    assert not check_layer_imports(tmp_path)
+
+
+def test_core_builtin_alias(tmp_path: Path) -> None:
+    _write(tmp_path, "src/swarmlab/core/x.py", "emit=print\nemit(1)\nf=open")
+    assert len(check_layer_imports(tmp_path)) == 2
+
+
+def test_cleanup_both_branches_and_nested_finally(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "src/swarmlab/cluster/x.py",
+        """a,b=os.pipe()
+try: work()
+finally:
+    if cond: os.close(a)
+    else: os.close(a)
+    try: notify()
+    finally: os.close(b)
+""",
+    )
+    assert not check_layer_imports(tmp_path)
+
+
+def test_close_before_pipe_does_not_guard_writer(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "src/swarmlab/cluster/x.py",
+        """import os
+def f():
+    w = os.dup(1)
+    try:
+        try:
+            pass
+        finally:
+            os.close(w)
+        r, w = os.pipe()
+    finally:
+        os.close(r)
+""",
+    )
+    assert any("os.pipe requires" in error for error in check_layer_imports(tmp_path))
+
+
+@pytest.mark.parametrize("registration", ["self.cb", "h", "self.handler"])
+def test_instance_handler(tmp_path: Path, registration: str) -> None:
+    mutex = "self.mu" if registration == "self.cb" else "m"
+    _write(
+        tmp_path,
+        "src/swarmlab/cluster/x.py",
+        f"""class C:
+    def __init__(self):
+        self.mu = threading.Lock()
+        self.handler = self.cb
+    def cb(self, *args):
+        m = self.mu
+        with {mutex}: pass
+    def install(self):
+        h = self.cb
+        signal.signal(signal.SIGTERM, {registration})
+""",
+    )
+    assert any("signal handler" in error for error in check_layer_imports(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "ctor",
+    [
+        "threading.Lock",
+        "threading.Condition",
+        "asyncio.Semaphore",
+        "multiprocessing.BoundedSemaphore",
+    ],
+)
+def test_module_handler_alias(tmp_path: Path, ctor: str) -> None:
+    _write(
+        tmp_path,
+        "src/swarmlab/cluster/x.py",
+        f"""mu = {ctor}()
+def cb(*args):
+    with mu: pass
+handler = cb
+signal.signal(signal.SIGTERM, handler)
+""",
+    )
+    assert any("signal handler" in error for error in check_layer_imports(tmp_path))
+
+
+def test_unrelated_instance_handler(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "src/swarmlab/cluster/x.py",
+        """class Other:
+    def __init__(self): self.mu = threading.Lock()
+    def cb(self, *args):
+        with self.mu: pass
+class C:
+    def cb(self, *args): pass
+    def install(self): signal.signal(signal.SIGTERM, self.cb)
+""",
+    )
+    assert not check_layer_imports(tmp_path)
