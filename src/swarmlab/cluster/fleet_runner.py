@@ -28,6 +28,7 @@ Run bounded with ``--episodes N`` or continuously with ``--daemon``.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import itertools
 import json
 import math
@@ -40,9 +41,9 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -98,6 +99,7 @@ from swarmlab.harness.live_agent import (
     ModelPricing,
     OpenAICompatibleLLMClient,
     RemoteWorkerClient,
+    ReplayDeferred,
     RepoSource,
     SubmissionGate,
     VMShape,
@@ -106,6 +108,7 @@ from swarmlab.harness.live_agent import (
     compute_trusted_frontier,
     sanitize_untrusted_hint,
     validate_worker_token,
+    witness_rpc,
 )
 from swarmlab.sandbox.anti_vacuity import AntiVacuityConfig
 from swarmlab.telemetry.schema import RUN_ID_PATTERN, EventKind
@@ -185,6 +188,10 @@ class NodeState:
         return max(health.active_sessions, self.inflight) < health.max_sessions
 
 
+class _LaneDeadline(WorkerError):
+    pass
+
+
 class NodePool:
     """Health-checked worker pool with least-loaded routing and local in-flight accounting.
 
@@ -219,6 +226,7 @@ class NodePool:
         self._ttl = max(0.05, health_ttl_s)
         self._probe_timeout_s = timeout_s
         self._checking: dict[str, threading.Event] = {}
+        self.witness_concurrency = 1
         self.witness_host = witness_host.strip().lower() if witness_host is not None else None
         if self.witness_host == "":
             raise ValueError("empty witness host")
@@ -427,12 +435,14 @@ class NodePool:
                 for n in self._nodes
             )
 
-    @staticmethod
-    def _lane_node_busy(n: NodeState) -> bool:
+    def _lane_node_busy(self, n: NodeState) -> bool:
         # In-process reservations, plus advisory sessions and one-shot verifies that
         # other schedulers started, as last seen by the health probe.
         h = n.health if n.healthy else None
-        return bool(n.inflight or (h and (h.active_sessions or h.active_verifies)))
+        slots = min(self.witness_concurrency, h.verify_slots, h.max_sessions) if h else 1
+        return bool(
+            (h and h.active_sessions) or max(n.inflight, h.active_verifies if h else 0) >= slots
+        )
 
     def wait_for_lane(
         self,
@@ -449,7 +459,7 @@ class NodePool:
             step = max(0.05, timeout_s)
             if end is not None:
                 if (left := end - time.monotonic()) <= 0:
-                    raise WorkerError("independent witness lane wait deadline exceeded")
+                    raise _LaneDeadline("independent witness lane wait deadline exceeded")
                 step = min(step, left)
             witness = self.acquire_witness(
                 work, timeout_s=step, require_jailed=require_jailed, stopped=stopped
@@ -634,8 +644,21 @@ class FleetConfig:
     # plus deterministic per-turn keys. None keeps direct-endpoint behaviour.
     gateway: GatewayRoute | None = None
     launch_stagger_s: float = 0.0
+    async_witness: bool = False
+    witness_queue_max: int = 64
+    witness_shape: VMShape | None = None
+    witness_concurrency: int = 1
+    witness_drain_s: float = 300.0
 
     def __post_init__(self) -> None:
+        if self.async_witness and self.board is not None:
+            raise ValueError("async witness cannot retain a board slot across episodes")
+        if self.witness_concurrency < 1 or not 0 < self.witness_drain_s <= 86400:
+            raise ValueError("invalid witness concurrency or drain timeout")
+        if self.async_witness and (self.witness_queue_max < 1 or not self.witness_host):
+            raise ValueError(
+                "async witness requires a dedicated witness_host and positive queue size"
+            )
         if self.witness_host is not None and self.allow_same_node_witness:
             raise ValueError("witness_host conflicts with allow_same_node_witness")
         if not self.tasks:
@@ -827,7 +850,7 @@ class FleetRunner:
         self._budget = BudgetMeter(config.max_budget_usd)
         self._stop = threading.Event()
         self._launch_done = threading.Event()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._ledger_lock = threading.Lock()
         # Serializes ledger read, frontier snapshot, in-memory write, change check,
         # step allocation and emission so a stale snapshot can never be published
@@ -838,6 +861,16 @@ class FleetRunner:
         # unique across restarts of the same run_id, with or without a board.
         self.generation = secrets.token_hex(4)
         self._summary = FleetSummary()
+        self._replays: ThreadPoolExecutor | None = None
+        self._pool.witness_concurrency = config.witness_concurrency
+        self._pending = 0
+        self._waiting = 0
+        self._cancel_replay = threading.Event()
+        self._drain_timer: threading.Timer | None = None
+        self._replay_error: BaseException | None = None
+        self._capacity = threading.BoundedSemaphore(
+            config.witness_queue_max if config.async_witness else 1
+        )
         self._active: dict[str, _ActiveRollout] = {}
         self._frontiers: dict[str, _Frontier] = {}
         self._task_cycle = itertools.cycle(
@@ -875,13 +908,29 @@ class FleetRunner:
     def gateway_slots(self) -> GatewaySlotPool | None:
         return self._gateway_slots
 
-    def stop(self, reason: str = "stopped") -> None:
+    def _cancel_waiters(self) -> None:
+        self._cancel_replay.set()
+        self._pool.wake_waiters()
+
+    def _begin_drain(self) -> None:
         with self._lock:
-            if not self._summary.stop_reason:
+            if self._replays is not None and self._drain_timer is None:
+                self._drain_timer = threading.Timer(
+                    self._config.witness_drain_s, self._cancel_waiters
+                )
+                self._drain_timer.daemon = True
+                self._drain_timer.start()
+
+    def stop(self, reason: str = "stopped", *, cancel_replays: bool = False) -> None:
+        if cancel_replays:
+            self._cancel_waiters()
+        with self._lock:
+            if reason == _JAIL_ERROR or not self._summary.stop_reason:
                 self._summary.stop_reason = reason
         self._stop.set()
         self._pool.wake_waiters()
         self._launch_done.set()
+        self._begin_drain()
 
     # -- frontier ---------------------------------------------------------
 
@@ -1005,6 +1054,8 @@ class FleetRunner:
     def status(self) -> dict[str, object]:
         with self._lock:
             summary = self._summary.to_dict()
+            pending = self._pending
+            waiting = self._waiting
         status: dict[str, object] = {
             "schema": "swarmlab.fleet-status.v1",
             "run_id": self._config.run_id,
@@ -1033,6 +1084,13 @@ class FleetRunner:
             ],
             "cluster_state": self.cluster_state().model_dump(mode="json"),
         }
+        if self._config.async_witness or self._config.witness_host:
+            status["witness_shape"] = asdict(self._config.witness_shape or self._config.shape)
+            status["witness_concurrency"] = self._config.witness_concurrency
+        if self._config.async_witness:
+            status["waiting_producers"] = waiting
+            status["pending_verifies"] = pending
+            status["episodes_completed"] = summary["episodes_finished"]
         # Gateway runs only, so direct-mode v1 status keys stay unchanged.
         if self._gateway_slots is not None:
             status["gateway_nonce"] = self._gateway_slots.nonce
@@ -1146,6 +1204,7 @@ class FleetRunner:
             return None
         node, witness = pair
         failed = False
+        submission: Callable[[], None] | None = None
         board_episode: BoardEpisode | None = None
         board_notes = ""
         try:
@@ -1168,6 +1227,10 @@ class FleetRunner:
             self.stop(reason)
             return None
         try:
+            # A stop prevents new episodes, not already accepted replays.
+            replay_stop = self._cancel_replay if self._replays else self._stop
+
+            cancelled = replay_stop.is_set
 
             def witness_client() -> RemoteWorkerClient:
                 nonlocal witness
@@ -1176,11 +1239,16 @@ class FleetRunner:
                         witness = self._pool.wait_for_lane(
                             node,
                             self._config.acquire_timeout_s,
-                            self._stop.is_set,
+                            replay_stop.is_set,
+                            deadline_s=self._config.witness_drain_s if self._replays else None,
                             require_jailed=strict,
                         )
                     except WorkerError as exc:
-                        if not strict or self._stop.is_set():
+                        if cancelled() or (
+                            self._replays is not None and isinstance(exc, _LaneDeadline)
+                        ):
+                            raise ReplayDeferred from exc
+                        if not strict:
                             raise
                         self.stop(_JAIL_ERROR)
                         raise WorkerError(_JAIL_ERROR) from exc
@@ -1188,16 +1256,18 @@ class FleetRunner:
                     # A daemon may have restarted since the research reservation.
                     deadline = time.monotonic() + self._config.acquire_timeout_s
                     health = None
-                    while witness is not None and not self._stop.is_set():
+                    while witness is not None and not replay_stop.is_set():
                         try:
-                            health = witness.client.health()
+                            health = witness_rpc(cancelled, witness.client.health)
                         except WorkerError:
                             health = None
                         if health and health.ok:
                             break
                         remaining = deadline - time.monotonic()
-                        if remaining <= 0 or self._stop.wait(min(0.5, remaining)):
+                        if remaining <= 0 or replay_stop.wait(min(0.5, remaining)):
                             break
+                    if cancelled():
+                        raise ReplayDeferred
                     if (
                         not health
                         or not health.ok
@@ -1279,6 +1349,8 @@ class FleetRunner:
                 contributor_id=f"fleet-{_node_slug(model_name)}",
                 limits=self._config.limits,
                 shape=self._config.shape,
+                witness_shape=self._config.witness_shape,
+                replay_cancelled=self._cancel_replay.is_set,
                 source=task.source,
                 budget=self._budget,
                 tool_mode=self._config.tool_mode,
@@ -1293,7 +1365,12 @@ class FleetRunner:
                 sensitive_values=tuple(v for v in (self._config.worker_token,) if v),
             )
             try:
+                if self._replays is not None:
+                    agent.defer_submission = True
                 outcome = agent.run(hint)
+                if self._replays is not None:
+                    submission = agent.pending_submission
+                    agent.pending_submission = None
                 failed = outcome.status == "worker_error"
             except Exception as exc:
                 failed = True
@@ -1322,6 +1399,69 @@ class FleetRunner:
             if witness is not None:
                 self._pool.release(witness)
             self._pool.release(node, failed=failed)
+        if submission is not None and self._replays is not None:
+            self._budget_stop_check(outcome)
+            with self._lock:
+                self._waiting += 1
+            acquired = False
+            while not self._cancel_replay.is_set():
+                if self._capacity.acquire(timeout=0.05):
+                    acquired = True
+                    break
+            with self._lock:
+                self._waiting -= 1
+                if acquired:
+                    self._pending += 1
+            if not acquired:
+                outcome.status = "worker_error"
+                outcome.error = "witness replay deferred: drain expired"
+                return self._finish(problem, board_episode, outcome, True)
+
+            def replay(job: Callable[[], None]) -> None:
+                try:
+                    try:
+                        if self._cancel_replay.is_set():
+                            raise ReplayDeferred
+                        job()
+                    except ReplayDeferred:
+                        outcome.status = "worker_error"
+                        outcome.error = "witness replay deferred: deadline expired"
+                    except Exception as exc:
+                        outcome.status = "worker_error"
+                        outcome.error = f"submission failed: {type(exc).__name__}"
+                    finally:
+                        if witness is not None:
+                            self._pool.release(witness)
+                        self._finish(
+                            problem,
+                            board_episode,
+                            outcome,
+                            outcome.status == "worker_error",
+                            queued=True,
+                        )
+                except BaseException as exc:
+                    with self._lock:
+                        self._replay_error = self._replay_error or exc
+                    self.stop("witness finalization failed")
+                finally:
+                    self._capacity.release()
+
+            try:
+                self._replays.submit(replay, submission)
+            except RuntimeError:
+                replay(submission)
+            return None
+        return self._finish(problem, board_episode, outcome, failed)
+
+    def _finish(
+        self,
+        problem: ProblemSpec,
+        board_episode: BoardEpisode | None,
+        outcome: LiveRunOutcome,
+        failed: bool,
+        *,
+        queued: bool = False,
+    ) -> LiveRunOutcome:
         board_failed = False
         try:
             if board_episode is not None:
@@ -1332,7 +1472,7 @@ class FleetRunner:
         finally:
             # Preserve the outcome and budget stop reason before the board
             # exception reaches future.result(). Stop sibling workers too.
-            self._account(problem, outcome)
+            self._account(problem, outcome, queued=queued)
             self._budget_stop_check(outcome)
             if board_failed:
                 self.stop("board finalization failed")
@@ -1352,10 +1492,14 @@ class FleetRunner:
         if lease is not None and self._gateway_slots is not None:
             self._gateway_slots.release(lease)
 
-    def _account(self, problem: ProblemSpec, outcome: LiveRunOutcome) -> None:
+    def _account(
+        self, problem: ProblemSpec, outcome: LiveRunOutcome, *, queued: bool = False
+    ) -> None:
         verdict = outcome.verdict
         with self._lock:
             summary = self._summary
+            if queued:
+                self._pending -= 1
             summary.episodes_finished += 1
             summary.cost_usd += outcome.cost_usd
             key = verdict.value if verdict is not None else outcome.status
@@ -1436,6 +1580,10 @@ class FleetRunner:
             target=self._status_ticker, args=(status_stop,), name="fleet-status", daemon=True
         )
         ticker.start()
+        if config.async_witness:
+            self._replays = ThreadPoolExecutor(
+                max_workers=config.witness_concurrency, thread_name_prefix="fleet-witness"
+            )
         try:
             with ThreadPoolExecutor(
                 max_workers=config.concurrency, thread_name_prefix="fleet-agent"
@@ -1444,6 +1592,11 @@ class FleetRunner:
                 for future in futures:
                     future.result()
         finally:
+            if self._replays is not None:
+                self._replays.shutdown(wait=True)
+                if self._drain_timer is not None:
+                    self._drain_timer.cancel()
+                self._replays = None
             status_stop.set()
             ticker.join(timeout=5)
             with self._lock:
@@ -1457,6 +1610,8 @@ class FleetRunner:
                 {"phase": "finished", "fleet_phase": "fleet_finished", "summary": final},
             )
             self.write_status()
+        if self._replay_error is not None:
+            raise self._replay_error
         return self._summary
 
     # -- DVR projection + signed board (fleet_dvr / fleet_board) ------------
@@ -1755,6 +1910,32 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Worker-side mirror path override (must live under the worker repo root).",
     )
+    parser.add_argument(
+        "--async-witness",
+        action="store_true",
+        help="Release compute slots before replay on a dedicated witness host (no board)",
+    )
+    parser.add_argument("--witness-vcpus", type=int, help="vCPUs per witness VM")
+    parser.add_argument("--witness-mem-mib", type=int, help="RAM per witness VM in MiB")
+    parser.add_argument("--witness-work-mib", type=int, help="Workspace per witness VM in MiB")
+    parser.add_argument(
+        "--witness-concurrency",
+        type=int,
+        default=1,
+        help="Maximum simultaneous witness replays (default: 1)",
+    )
+    parser.add_argument(
+        "--witness-drain-s",
+        type=float,
+        default=300.0,
+        help="Async lane wait and shutdown drain timeout in seconds",
+    )
+    parser.add_argument(
+        "--witness-queue-max",
+        type=int,
+        default=64,
+        help="Maximum running plus queued async replays before producers wait",
+    )
     parser.add_argument("--repo-url", default=None, help="Allowlisted remote URL override.")
     parser.add_argument("--ledger", required=True, type=Path, help="Ledger root directory.")
     parser.add_argument("--llm-url", default="https://openrouter.ai/api/v1/chat/completions")
@@ -2043,6 +2224,15 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
         worker_token=os.environ.get(token_env) or None,
         allow_same_node_witness=bool(args.allow_same_node_witness),
         witness_host=args.witness_host,
+        async_witness=args.async_witness,
+        witness_queue_max=args.witness_queue_max,
+        witness_concurrency=args.witness_concurrency,
+        witness_drain_s=args.witness_drain_s,
+        witness_shape=VMShape(
+            vcpus=args.vcpus if args.witness_vcpus is None else args.witness_vcpus,
+            mem_mib=args.mem_mib if args.witness_mem_mib is None else args.witness_mem_mib,
+            work_mib=args.work_mib if args.witness_work_mib is None else args.witness_work_mib,
+        ),
         journal_dir=args.journal_dir,
         status_path=args.status_path,
         telemetry_db=args.telemetry_db,
@@ -2050,6 +2240,70 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
         tool_mode=cast(Literal["native", "json"], args.tool_mode),
         **extra,
     )
+
+
+@contextlib.contextmanager
+def _dispatch_signals(runner: FleetRunner) -> Generator[None]:
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    # A handler can interrupt stop() itself while it holds a non-reentrant lock.
+    def handle_signal(signum: int, frame: Any) -> None:
+        try:  # noqa: SIM105 - keep the signal handler free of context managers
+            os.write(writer, bytes([signum & 0xFF]))
+        except OSError:
+            pass
+
+    # start() can raise after launching the thread. Only the claimant may close the reader.
+    def claim_reader() -> int | None:
+        with reader_lock:
+            return reader_slot.pop() if reader_slot else None
+
+    def dispatch() -> None:
+        reader = claim_reader()
+        if reader is None:
+            return
+        try:
+            received_signal = False
+            while data := os.read(reader, 256):
+                for signum in data:
+                    if not signum:
+                        return
+                    runner.stop(f"signal {signum}", cancel_replays=received_signal)
+                    received_signal = True
+        finally:
+            os.close(reader)
+
+    candidate: threading.Thread | None = None
+    reader_lock = threading.Lock()
+    previous: dict[signal.Signals, Any] = {}
+    reader, writer = os.pipe()
+    reader_slot = [reader]
+    try:
+        os.set_blocking(writer, False)
+        candidate = threading.Thread(target=dispatch, daemon=True, name="fleet-signals")
+        candidate.start()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous[sig] = signal.getsignal(sig)
+            signal.signal(sig, handle_signal)
+        yield
+    finally:
+        try:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+        finally:
+            with contextlib.suppress(OSError):
+                os.write(writer, b"\x00")
+            # Closing the writer also delivers EOF if the pipe was full.
+            with contextlib.suppress(OSError):
+                os.close(writer)
+            unclaimed = claim_reader()
+            if unclaimed is not None:
+                with contextlib.suppress(OSError):
+                    os.close(unclaimed)
+            elif candidate is not None:
+                candidate.join(timeout=1)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -2064,12 +2318,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stderr.write(f"error: {exc}\n")
         return 2
 
-    def handle_signal(signum: int, frame: Any) -> None:
-        runner.stop(f"signal {signum}")
-
-    if threading.current_thread() is threading.main_thread():
-        signal.signal(signal.SIGINT, handle_signal)
-        signal.signal(signal.SIGTERM, handle_signal)
     server = None
     if args.status_port is not None:
         status_token = os.environ.get(str(args.status_token_env)) or None
@@ -2085,7 +2333,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         sys.stderr.write(f"fleet status on http://{args.status_host}:{server.port}/api/state\n")
     try:
-        summary = runner.run()
+        with _dispatch_signals(runner):
+            summary = runner.run()
     finally:
         if server is not None:
             server.stop()

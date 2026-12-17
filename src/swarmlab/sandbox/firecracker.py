@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import errno
 import fcntl
 import hashlib
 import hmac
 import http.client
+import io
 import json
 import os
 import re
@@ -66,8 +68,17 @@ class GuestTransportError(RuntimeError):
     """Raised when the guest vsock transport returns malformed or truncated data."""
 
 
-def _stat_identity(st: os.stat_result) -> tuple[int, int, int, int, int]:
-    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+def _stat_identity(st: os.stat_result) -> tuple[int, ...]:
+    return (
+        st.st_dev,
+        st.st_ino,
+        st.st_size,
+        st.st_mtime_ns,
+        st.st_ctime_ns,
+        st.st_mode,
+        st.st_uid,
+        st.st_gid,
+    )
 
 
 def _trusted_uids() -> set[int]:
@@ -510,6 +521,92 @@ class PinnedArtifactGeneration:
                 raise RuntimeError("execution artifacts changed during run")
 
 
+class RestoreMiss(RuntimeError):
+    """A lightweight reservation cannot service this request."""
+
+
+class _VerifiedFiles:
+    """Daemon-local digest memo for private read-only inodes, never path names."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.entries: dict[tuple[int, ...], str] = {}
+        self._watch: io.FileIO | None = None
+        self._libc = ctypes.CDLL(None)
+
+    def close(self) -> None:
+        with self.lock:
+            self.entries.clear()
+            if self._watch is not None:
+                self._watch.close()
+                self._watch = None
+
+    def watch(self, path: Path) -> bool:
+        # ctime can collide within one filesystem clock tick, especially just
+        # after unlink. Also watch writes (not link-count changes) on the inode.
+        with self.lock:
+            if not hasattr(self._libc, "inotify_init1"):
+                return False
+            if self._watch is None:
+                fd = self._libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+                if fd < 0:
+                    return False
+                self._watch = io.FileIO(fd, "rb")
+            return (
+                self._libc.inotify_add_watch(self._watch.fileno(), os.fsencode(path), 0x2 | 0x8)
+                >= 0
+            )
+
+    def _invalidate_writes(self) -> None:
+        # Any event, including watch loss or overflow, invalidates every proof.
+        if self._watch is not None and self._watch.read(65536):
+            self.entries.clear()
+
+    def remember(self, st: os.stat_result, digest: str) -> None:
+        if (
+            stat.S_ISREG(st.st_mode)
+            and stat.S_IMODE(st.st_mode) in (0o444, 0o500)
+            and st.st_uid in _trusted_uids()
+        ):
+            with self.lock:
+                if len(self.entries) >= 512:
+                    self.entries.clear()
+                self.entries[_stat_identity(st)] = digest
+
+    def lookup(self, st: os.stat_result) -> str | None:
+        with self.lock:
+            self._invalidate_writes()
+            return self.entries.get(_stat_identity(st))
+
+    def change_link(self, fd: int, operation: Callable[[], None], delta: int) -> None:
+        # link/unlink bump ctime. Carry a proof across our own namespace
+        # operation only on an already verified, daemon-owned readonly inode.
+        with self.lock:
+            before = os.fstat(fd)
+            operation()
+            after = os.fstat(fd)
+            old, new = _stat_identity(before), _stat_identity(after)
+            digest = self.entries.pop(old, None)
+            if (
+                digest is not None
+                and before.st_nlink + delta == after.st_nlink
+                and old[:4] == new[:4]
+                and old[5:] == new[5:]
+            ):
+                self.entries[new] = digest
+
+    def digest(self, path: Path) -> str:
+        before = path.lstat()
+        cached = self.lookup(before)
+        if cached is not None:
+            return cached
+        watched = self.watch(path)
+        actual = _sha256_file(path)
+        if watched and _stat_identity(before) == _stat_identity(path.lstat()):
+            self.remember(before, actual)
+        return actual
+
+
 class ArtifactCache:
     """Shared, refcounted, digest-keyed immutable artifact cache with non-blocking I/O."""
 
@@ -519,8 +616,13 @@ class ArtifactCache:
         self._pins: dict[str, int] = {}
         self._current_by_scope: dict[str, str] = {}
         self._inflight: dict[str, threading.Event] = {}
-        self._cached_identities: dict[str, tuple[tuple[int, int, int, int, int], ...]] = {}
+        self._cached_identities: dict[str, tuple[tuple[int, ...], ...]] = {}
+        self.verified = _VerifiedFiles()
+        self._memo: dict[str, tuple[object, PinnedArtifactGeneration, tuple[str, ...], bool]] = {}
         self._active_trash: set[Path] = set()
+
+    def close(self) -> None:
+        self.verified.close()
 
     def _retire_locked(self, digest: str) -> Path | None:
         """Atomically move a retired canonical digest dir to a unique trash path under self._lock."""
@@ -564,7 +666,7 @@ class ArtifactCache:
         self, specs: tuple[tuple[str, Path, bool, str], ...], *, scope: str
     ) -> int:
         """Return MiB that pinning specs would need to stage, or 0 if already cached."""
-        identities: list[tuple[int, int, int, int, int]] = []
+        identities: list[tuple[int, ...]] = []
         total_bytes = 0
         for _, src, _, _ in specs:
             try:
@@ -592,23 +694,54 @@ class ArtifactCache:
         config_tag: tuple[object, ...],
         *,
         scope: str,
+        cached_only: bool = False,
     ) -> tuple[PinnedArtifactGeneration, list[str]]:
         """Pin immutable copies outside self._lock; returns (generation, ordered_file_hashes)."""
         opened: list[tuple[str, int, os.stat_result, bool, str]] = []
         try:
             file_digests: dict[str, str] = {}
             ordered_hashes: list[str] = []
-            identities: list[tuple[int, int, int, int, int]] = []
+            identities: list[tuple[int, ...]] = []
             for role, src, is_exec, dst_name in specs:
                 fd, st = _open_trusted_artifact(src, executable=is_exec)
                 opened.append((role, fd, st, is_exec, dst_name))
+                identities.append(_stat_identity(st))
+            watched = all(
+                self.verified.watch(Path(f"/proc/self/fd/{fd}")) for _, fd, _, _, _ in opened
+            )
+            key = (specs, config_tag, tuple(identities))
+            with self._lock:
+                memo = self._memo.get(scope)
+                if watched and memo and memo[3] and memo[0] == key:
+                    _, previous, hashes, _ = memo
+                    if (
+                        self._current_by_scope.get(scope) == previous.digest
+                        and previous.digest not in self._inflight
+                        and not previous.root.is_symlink()
+                    ):
+                        try:
+                            intact = all(
+                                self.verified.lookup(path.lstat()) == previous.file_digests[role]
+                                for role, path in previous.files.items()
+                            )
+                            intact = intact and all(
+                                _stat_identity(os.fstat(fd)) == _stat_identity(st)
+                                for _, fd, st, _, _ in opened
+                            )
+                        except OSError:
+                            intact = False
+                        if intact:
+                            self._pins[previous.digest] = self._pins.get(previous.digest, 0) + 1
+                            return previous, list(hashes)
+            if cached_only:
+                raise RestoreMiss("artifact generation changed")
+            for role, fd, st, _, _ in opened:
                 h = _hash_fd(fd)
                 after = os.fstat(fd)
                 if _stat_identity(st) != _stat_identity(after):
                     raise RuntimeError("artifact changed during hashing")
                 file_digests[role] = h
                 ordered_hashes.append(h)
-                identities.append(_stat_identity(st))
             art_digest = hashlib.sha256(
                 json.dumps([ordered_hashes, config_tag], separators=(",", ":")).encode()
             ).hexdigest()
@@ -668,7 +801,18 @@ class ArtifactCache:
                     except BaseException:
                         shutil.rmtree(stage, ignore_errors=True)
                         raise
+                for r, path in files.items():
+                    info = path.lstat()
+                    if (
+                        not stat.S_ISREG(info.st_mode)
+                        or info.st_uid not in _trusted_uids()
+                        or stat.S_IMODE(info.st_mode) != (0o500 if r in exec_roles else 0o444)
+                    ):
+                        raise RuntimeError("untrusted pinned artifact")
+                    if self.verified.watch(path):
+                        self.verified.remember(info, file_digests[r])
                 with self._lock:
+                    self._memo[scope] = (key, gen, tuple(ordered_hashes), watched)
                     self._pins[art_digest] = self._pins.get(art_digest, 0) + 1
                     self._cached_identities[art_digest] = tuple(identities)
                     prev = self._current_by_scope.get(scope)
@@ -1108,6 +1252,8 @@ class FirecrackerInteractiveSession:
         self.cgroup_root = cgroup_root
         self._launcher = launcher
         self._exec_grace_seconds = exec_grace_seconds
+        self.verified_files = _VerifiedFiles()
+        self._links: dict[str, tuple[int, int]] = {}
         self._on_close = on_close
         self._record_path = record_path
         self._owner_id = owner_id
@@ -1273,7 +1419,7 @@ class FirecrackerInteractiveSession:
                 return (st.st_blocks * 512) >> 20
         return 0
 
-    def stage_readonly(self, src: Path, name: str) -> Path:
+    def stage_readonly(self, src: Path, name: str, *, restore_only: bool = False) -> Path:
         jail_uid = self.jailer_uid if self.jailed else None
         fd, before = _open_trusted_artifact(src, jailer_uid=jail_uid)
         dst = self.run_dir / name
@@ -1282,7 +1428,8 @@ class FirecrackerInteractiveSession:
                 dst.unlink()
             resolved_src = src.resolve(strict=True)
             try:
-                os.link(resolved_src, dst)
+                self.verified_files.change_link(fd, lambda: os.link(resolved_src, dst), 1)
+                self._links[name] = (before.st_dev, before.st_ino)
                 dst_st = os.lstat(dst)
                 if (dst_st.st_dev, dst_st.st_ino) != (before.st_dev, before.st_ino):
                     dst.unlink()
@@ -1290,6 +1437,8 @@ class FirecrackerInteractiveSession:
             except OSError as exc:
                 if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EACCES):
                     raise
+                if restore_only:
+                    raise RestoreMiss("readonly copy requires full admission") from exc
                 tmp = self.run_dir / f".{name}.{uuid.uuid4().hex[:8]}.tmp"
                 _copy_fd_and_hash(fd, tmp, mode=0o444)
                 os.replace(tmp, dst)
@@ -1303,10 +1452,24 @@ class FirecrackerInteractiveSession:
         fd, before = _open_trusted_artifact(snapshot_disk, jailer_uid=jail_uid)
         staging = self.run_dir / f".work.ext4.{uuid.uuid4().hex[:8]}.staging"
         try:
-            digest = _copy_fd_and_hash(fd, staging, mode=0o600)
+            watched = self.verified_files.watch(Path(f"/proc/self/fd/{fd}"))
+            cached = self.verified_files.lookup(before) if watched else None
+            if cached is None:
+                digest = _copy_fd_and_hash(fd, staging, mode=0o600)
+            else:
+                digest = cached
+                dst = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(dst, "wb") as out, os.fdopen(fd, "rb", closefd=False) as source:
+                    shutil.copyfileobj(source, out, length=_COPY_CHUNK_BYTES)
+                    if out.tell() != before.st_size:
+                        raise OSError("short snapshot copy")
+                if self.verified_files.lookup(before) != cached:
+                    raise RuntimeError("snapshot work disk invalidated during staging")
             after = os.fstat(fd)
             if _stat_identity(before) != _stat_identity(after):
                 raise RuntimeError("snapshot work disk changed during staging")
+            if watched:
+                self.verified_files.remember(after, digest)
             return staging, digest
         except BaseException:
             with contextlib.suppress(OSError):
@@ -1621,12 +1784,33 @@ class FirecrackerInteractiveSession:
                     clean = False
                 self.teardown_clean = clean
                 if clean:
+                    with contextlib.suppress(OSError):
+                        self._unlink_staged()
                     shutil.rmtree(self.jail_dir, ignore_errors=True)
                     if self._record_path is not None:
                         with contextlib.suppress(OSError):
                             self._record_path.unlink()
                 if self._on_close is not None:
                     self._on_close(clean)
+
+    def _unlink_staged(self) -> None:
+        directory = os.open(self.run_dir, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+        try:
+            for name, expected in self._links.items():
+                with contextlib.suppress(OSError):
+                    fd = os.open(
+                        name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+                    )
+                    try:
+                        st = os.fstat(fd)
+                        if (st.st_dev, st.st_ino) == expected:
+                            self.verified_files.change_link(
+                                fd, lambda name=name: os.unlink(name, dir_fd=directory), -1
+                            )
+                    finally:
+                        os.close(fd)
+        finally:
+            os.close(directory)
 
     def _kill_vmm(self) -> bool:
         if self.jailed or self.cgroup_dir is not None:
@@ -1923,6 +2107,7 @@ class FirecrackerSnapshotPool:
                     os.close(fd)
 
     def close(self) -> None:
+        self.artifact_cache.close()
         self.release_namespace_lock()
 
     def reclaim_quarantined_uids(self) -> int:
@@ -1993,11 +2178,12 @@ class FirecrackerSnapshotPool:
     def artifact_disk_usage_mib(self) -> int:
         return self.artifact_cache.disk_usage_mib()
 
-    def _pin_artifacts(self) -> PinnedArtifactGeneration:
+    def _pin_artifacts(self, *, cached_only: bool = False) -> PinnedArtifactGeneration:
         gen, _ = self.artifact_cache.pin(
             self._artifact_specs(),
             ("vsockd-artifacts-v2",),
             scope="vsockd",
+            cached_only=cached_only,
         )
         return gen
 
@@ -2221,7 +2407,7 @@ class FirecrackerSnapshotPool:
                 if not target.is_file() or target.is_symlink():
                     return False
                 try:
-                    actual = _sha256_file(target)
+                    actual = self.artifact_cache.verified.digest(target)
                 except (OSError, ValueError):
                     return False
             if not hmac.compare_digest(actual, expected):
@@ -2262,7 +2448,7 @@ class FirecrackerSnapshotPool:
                         if vm.jailed and os.geteuid() == 0:
                             os.chown(target, 0, 0)
                         os.chmod(target, 0o444)
-                        digests[name] = _sha256_file(target)
+                        digests[name] = self.artifact_cache.verified.digest(target)
                     manifest: dict[str, object] = {
                         "version": 2,
                         "generation_id": gen_id,
@@ -2439,6 +2625,33 @@ class FirecrackerSnapshotPool:
         self.reclaim_quarantined_uids()
         return cleaned
 
+    def _restore_key(
+        self,
+        digest: str,
+        source: str | None,
+        sha: str | None,
+        vcpus: int,
+        mem_mib: int,
+        work_mib: int,
+    ) -> str:
+        tag = ("vsockd-v2", str(self.rootfs.resolve()), source, sha, vcpus, mem_mib, work_mib)
+        return hashlib.sha256(
+            json.dumps([[digest], tag], separators=(",", ":")).encode()
+        ).hexdigest()
+
+    def can_restore(self, source: str, sha: str, vcpus: int, mem_mib: int, work_mib: int) -> bool:
+        # Never publish/repair artifacts before admission. A cold daemon must
+        # first authenticate the on-disk generation under full admission.
+        try:
+            art = self._pin_artifacts(cached_only=True)
+        except RestoreMiss:
+            return False
+        try:
+            key = self._restore_key(art.digest, source, sha, vcpus, mem_mib, work_mib)
+            return self.current_snapshot_dir(key) is not None
+        finally:
+            self._unpin_artifacts(art.digest)
+
     def create(
         self,
         workspace: Path | None = None,
@@ -2449,6 +2662,7 @@ class FirecrackerSnapshotPool:
         mem_mib: int = 2048,
         work_mib: int = 512,
         use_snapshot: bool = True,
+        restore_only: bool = False,
         bridge_gateway: bool = False,
         vsock_port: int = 18900,
     ) -> FirecrackerInteractiveSession:
@@ -2459,7 +2673,9 @@ class FirecrackerSnapshotPool:
         runs.mkdir(mode=0o755, parents=True, exist_ok=True)
         _ensure_private_dir(self.records, label="records directory")
 
-        pinned_art = self._pin_artifacts()
+        pinned_art = (
+            self._pin_artifacts(cached_only=True) if restore_only else self._pin_artifacts()
+        )
         art_released = False
 
         def release_art() -> None:
@@ -2471,23 +2687,9 @@ class FirecrackerSnapshotPool:
         try:
             snap_key: str | None = None
             if use_snapshot and (workspace is None or (checkout_identity and base_sha)):
-                snap_key = hashlib.sha256(
-                    json.dumps(
-                        [
-                            [pinned_art.digest],
-                            (
-                                "vsockd-v2",
-                                str(self.rootfs.resolve()),
-                                checkout_identity,
-                                base_sha,
-                                vcpus,
-                                mem_mib,
-                                work_mib,
-                            ),
-                        ],
-                        separators=(",", ":"),
-                    ).encode()
-                ).hexdigest()
+                snap_key = self._restore_key(
+                    pinned_art.digest, checkout_identity, base_sha, vcpus, mem_mib, work_mib
+                )
 
             has_snap = snap_key is not None and self.current_snapshot_dir(snap_key) is not None
             attempts = (
@@ -2497,6 +2699,8 @@ class FirecrackerSnapshotPool:
             )
             for attempt in attempts:
                 restore = attempt == "restore"
+                if restore_only and not restore:
+                    raise RestoreMiss("snapshot absent or restore failed")
                 vm_id = f"vm-{uuid.uuid4().hex[:16]}"
                 uid, gid = self._alloc_uid_gid()
                 released = False
@@ -2554,6 +2758,7 @@ class FirecrackerSnapshotPool:
                         artifact_digest=pinned_art.digest,
                         snapshot_memory=attempt in ("cache", "restore"),
                     )
+                    vm.verified_files = self.artifact_cache.verified
                     vm_ref.append(vm)
                     art_transferred = True
                     # Hold an extra pin for the VM itself; outer release_art drops creation pin.
@@ -2561,10 +2766,16 @@ class FirecrackerSnapshotPool:
 
                     if restore and snap_pin is not None:
                         vm.launch()
-                        vm.stage_readonly(pinned_art.files["kernel"], "vmlinux")
-                        vm.stage_readonly(pinned_art.files["rootfs"], "rootfs.ext4")
-                        vm.stage_readonly(snap_pin.path / "vmstate", "vmstate")
-                        vm.stage_readonly(snap_pin.path / "mem", "mem")
+                        vm.stage_readonly(
+                            pinned_art.files["kernel"], "vmlinux", restore_only=restore_only
+                        )
+                        vm.stage_readonly(
+                            pinned_art.files["rootfs"], "rootfs.ext4", restore_only=restore_only
+                        )
+                        vm.stage_readonly(
+                            snap_pin.path / "vmstate", "vmstate", restore_only=restore_only
+                        )
+                        vm.stage_readonly(snap_pin.path / "mem", "mem", restore_only=restore_only)
                         staging_disk, work_sha = vm.stage_work_disk_private(
                             snap_pin.path / "work.ext4"
                         )
@@ -2667,6 +2878,8 @@ class FirecrackerSnapshotPool:
                         release_uid(True)
                         if art_transferred:
                             self._unpin_artifacts(pinned_art.digest)
+                    if isinstance(exc, RestoreMiss):
+                        raise
                     if attempt == "boot" or not isinstance(
                         exc, (OSError, ValueError, RuntimeError, http.client.HTTPException)
                     ):

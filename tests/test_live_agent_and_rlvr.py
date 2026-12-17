@@ -16,6 +16,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -51,6 +52,7 @@ from swarmlab.cluster.fleet_runner import (
     FleetRunner,
     FleetTask,
     NodePool,
+    _dispatch_signals,
     build_parser,
     config_from_args,
     parse_price_table,
@@ -86,6 +88,7 @@ from swarmlab.harness.live_agent import (
     OpenAICompatibleLLMClient,
     RemoteWorkerClient,
     RepoSource,
+    VMShape,
     WorkerError,
     build_live_attempt,
     build_live_task_prompt,
@@ -138,6 +141,8 @@ class FakeWorker:
     node: str
     root: Path
     max_sessions: int = 4
+    verify_slots: int | None = 1
+    jailed_verify: bool = False
     token: str | None = None
     daemon_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     sessions: dict[str, Path] = field(default_factory=dict[str, Path])
@@ -205,6 +210,8 @@ class FakeWorker:
                 "ramdisk_free_mib": 100_000,
                 "active_sessions": active,
                 "max_sessions": self.max_sessions,
+                **({"verify_slots": self.verify_slots} if self.verify_slots is not None else {}),
+                "jailed_verify": self.jailed_verify,
                 "snapshots_cached": ["base"],
             }
         if (method, path) == ("POST", "/v1/sessions"):
@@ -3002,6 +3009,8 @@ def test_fleet_cli_uses_repo_path_as_gate_mirror(
     assert FleetRunner(lane)._pool.witness_host == "replay"
     with pytest.raises(ValueError, match="configured witness host"):
         FleetRunner(lane, pool=NodePool(lane.worker_urls))
+    status = FleetRunner(config_from_args(build_parser().parse_args(base))).status()
+    assert not {"witness_shape", "witness_concurrency"}.intersection(status)
     plain = config_from_args(build_parser().parse_args(base)).tasks[0].gate
     assert isinstance(plain, PatchGuardGate)
     assert plain.anti_vacuity is None and plain.mirror is None
@@ -3191,3 +3200,457 @@ def test_repeated_unknown_probes_session(
         assert outcome.turns == 2 and outcome.status == "worker_error"
         assert outcome.error == "microVM session unreachable after repeated unknown tool outcomes"
         assert len(outcome.unknown_calls) == 2
+
+
+def test_async_witness_releases_slot_and_drains(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    second = threading.Event()
+    observed: list[bool] = []
+
+    def factory(index: int) -> ScriptedChat:
+        if index:
+            second.set()
+        return ScriptedChat(index + 3)
+
+    def replay(body: dict[str, Any], envelope: dict[str, Any]) -> None:
+        observed.append(second.wait(5))
+        assert (body["vcpus"], body["mem_mib"], body["work_mib"]) == (4, 6144, 1024)
+
+    workers[1].on_verify = replay
+    runner = FleetRunner(
+        FleetConfig(
+            tasks=(
+                FleetTask(
+                    problem,
+                    RepoSource.from_problem(problem),
+                    gate=PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",),))),
+                ),
+            ),
+            worker_urls=tuple(w.url for w in workers),
+            llm_factory=factory,
+            ledger_root=tmp_path / "ledger",
+            concurrency=1,
+            episodes=2,
+            worker_token=WORKER_TOKEN,
+            witness_host=workers[1].node,
+            async_witness=True,
+            witness_queue_max=1,
+            witness_shape=VMShape(4, 6144, 1024),
+        )
+    )
+    summary = runner.run()
+    assert observed == [True] * 4
+    assert summary.episodes_finished == summary.passed == summary.submitted == 2
+    assert runner.status()["pending_verifies"] == 0
+    assert runner.status()["witness_shape"] == dataclasses.asdict(VMShape(4, 6144, 1024))
+
+
+def test_stop_saturated_busy_witness(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    workers[1].sessions["busy"] = workers[1].root
+    runner = FleetRunner(
+        FleetConfig(
+            tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+            worker_urls=tuple(w.url for w in workers),
+            llm_factory=lambda i: ScriptedChat(i + 3),
+            ledger_root=tmp_path / "ledger",
+            concurrency=1,
+            episodes=5,
+            worker_token=WORKER_TOKEN,
+            witness_host=workers[1].node,
+            async_witness=True,
+            witness_queue_max=1,
+            witness_drain_s=1.5,
+        )
+    )
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(runner.run)
+        try:
+            end = time.monotonic() + 5
+            while not runner.status()["waiting_producers"] and time.monotonic() < end:
+                time.sleep(0.01)
+            assert runner.status()["waiting_producers"] == runner.status()["pending_verifies"] == 1
+        finally:
+            runner.stop()
+        summary = future.result(timeout=2.5)
+    assert summary.episodes_started == summary.episodes_finished == 2
+    assert summary.verdicts == {"worker_error": 2}
+    assert runner.status()["waiting_producers"] == runner.status()["pending_verifies"] == 0
+
+
+def test_parallel_witness_uses_advertised_slots(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    workers[1].verify_slots = 2
+    barrier = threading.Barrier(2, timeout=5)
+
+    def overlap(body: dict[str, Any], envelope: dict[str, Any]) -> None:
+        barrier.wait()
+
+    workers[1].on_verify = overlap
+    runner = FleetRunner(
+        FleetConfig(
+            tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+            worker_urls=tuple(w.url for w in workers),
+            llm_factory=lambda i: ScriptedChat(i + 3),
+            ledger_root=tmp_path / "ledger",
+            concurrency=1,
+            episodes=2,
+            worker_token=WORKER_TOKEN,
+            witness_host=workers[1].node,
+            async_witness=True,
+            witness_concurrency=2,
+        )
+    )
+    assert runner.run().passed == 2
+    assert not barrier.broken
+
+
+def test_async_submission_error_is_episode_local(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    runner = FleetRunner(
+        FleetConfig(
+            tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+            worker_urls=tuple(w.url for w in workers),
+            llm_factory=lambda i: ScriptedChat(i + 3),
+            ledger_root=tmp_path / "ledger",
+            concurrency=1,
+            episodes=2,
+            worker_token=WORKER_TOKEN,
+            witness_host=workers[1].node,
+            async_witness=True,
+        )
+    )
+    with patch.object(LiveMicroVMAgent, "_submit", side_effect=RuntimeError("test")):
+        summary = runner.run()
+    assert summary.verdicts == {"worker_error": 2}
+    assert summary.stop_reason == "episodes complete"
+    assert runner.status()["pending_verifies"] == 0
+
+
+def test_legacy_verify_slots(workers: list[FakeWorker]) -> None:
+    workers[1].verify_slots = None
+    assert RemoteWorkerClient(workers[1].url).health().verify_slots == 1
+
+
+@pytest.mark.parametrize("mode", ["normal", "deadline", "escalate"])
+def test_replay_shutdown_during_primary(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], mode: str
+) -> None:
+    entered, release = threading.Event(), threading.Event()
+
+    def block(body: dict[str, Any], envelope: dict[str, Any]) -> None:
+        entered.set()
+        release.wait(5)
+
+    workers[1].on_verify = block
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",),)))
+    config = FleetConfig(
+        tasks=(FleetTask(problem, RepoSource.from_problem(problem), gate=gate),),
+        worker_urls=tuple(w.url for w in workers),
+        llm_factory=lambda i: ScriptedChat(i + 3),
+        ledger_root=tmp_path / "ledger",
+        concurrency=1,
+        episodes=2 if mode == "normal" else 1,
+        worker_token=WORKER_TOKEN,
+        witness_host=workers[1].node,
+        async_witness=True,
+        witness_drain_s=10 if mode == "escalate" else 0.15,
+    )
+    runner = FleetRunner(config)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(runner.run)
+        try:
+            assert entered.wait(5)
+            if mode == "normal":
+                time.sleep(0.4)
+                release.set()
+                assert future.result(timeout=5).passed == 2
+                assert len(workers[1].verifies) == 4
+            else:
+                runner.stop("signal 15")
+                if mode == "escalate":
+                    runner.stop("signal 15", cancel_replays=True)
+                assert future.result(timeout=2).verdicts == {"worker_error": 1}
+                assert len(workers[1].verifies) == 1
+                assert not LedgerStore(config.ledger_root).list_receipts()
+        finally:
+            release.set()
+
+
+def test_jail_failure_overrides_earlier_stop(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    workers[1].jailed_verify = True
+    config = FleetConfig(
+        tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+        worker_urls=tuple(w.url for w in workers),
+        llm_factory=lambda i: ScriptedChat(i + 3),
+        ledger_root=tmp_path / "ledger",
+        concurrency=1,
+        episodes=1,
+        worker_token=WORKER_TOKEN,
+        witness_host=workers[1].node,
+        async_witness=True,
+        evidence_floor=EvidenceLevel.VERIFIED_ORACLE,
+    )
+    runner = FleetRunner(config)
+    acquire = runner.pool.wait_for_lane
+
+    def lose_jail(*args: Any, **kwargs: Any) -> Any:
+        lane = acquire(*args, **kwargs)
+        runner.stop("budget exhausted")
+        workers[1].jailed_verify = False
+        return lane
+
+    with (
+        patch.object(runner.pool, "wait_for_lane", side_effect=lose_jail) as lane,
+        patch("swarmlab.cluster.fleet_runner.config_from_args", return_value=config),
+        patch("swarmlab.cluster.fleet_runner.FleetRunner", return_value=runner),
+        patch("signal.signal"),
+    ):
+        assert (
+            fleet_main(
+                [
+                    "--worker",
+                    workers[0].url,
+                    "--problem",
+                    "p",
+                    "--ledger",
+                    str(config.ledger_root),
+                    "--model",
+                    "m",
+                    "--episodes",
+                    "1",
+                    "--max-budget-usd",
+                    "1",
+                ]
+            )
+            == 2
+        )
+        lane.assert_called_once()
+    assert not workers[1].verifies
+
+
+def _signal_cli() -> list[str]:
+    return [
+        "--worker",
+        "http://localhost",
+        "--problem",
+        "p",
+        "--ledger",
+        "ledger",
+        "--model",
+        "m",
+        "--episodes",
+        "1",
+        "--max-budget-usd",
+        "1",
+    ]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("phase", ["reserved", "retry", "rpc"])
+def test_strict_health_cancel(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    asynchronous: bool,
+    phase: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workers[1].jailed_verify = True
+    config = FleetConfig(
+        tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+        worker_urls=tuple(w.url for w in workers),
+        llm_factory=lambda i: ScriptedChat(i + 3),
+        ledger_root=tmp_path / "ledger",
+        concurrency=1,
+        episodes=1,
+        worker_token=WORKER_TOKEN,
+        witness_host=workers[1].node,
+        async_witness=asynchronous,
+        evidence_floor=EvidenceLevel.VERIFIED_ORACLE,
+    )
+    runner = FleetRunner(config)
+    acquire = runner.pool.wait_for_lane
+
+    def cancel(*args: Any) -> bool:
+        runner.stop("signal 15", cancel_replays=asynchronous)
+        return True
+
+    def reserve(*args: Any, **kwargs: Any) -> Any:
+        lane = acquire(*args, **kwargs)
+        if phase == "reserved":
+            cancel()
+        elif phase == "retry":
+            event = runner._cancel_replay if asynchronous else runner._stop
+            monkeypatch.setattr(event, "wait", cancel)
+            monkeypatch.setattr(lane.client, "health", Mock(side_effect=WorkerError("busy")))
+        else:
+            monkeypatch.setattr(lane.client, "health", cancel)
+        return lane
+
+    with (
+        patch.object(runner.pool, "wait_for_lane", side_effect=reserve),
+        patch.object(runner, "_finish", wraps=runner._finish) as finish,
+        patch("swarmlab.cluster.fleet_runner.config_from_args", return_value=config),
+        patch("swarmlab.cluster.fleet_runner.FleetRunner", return_value=runner),
+    ):
+        assert fleet_main(_signal_cli()) == 0
+    assert runner.summary.stop_reason == "signal 15"
+    assert not LedgerStore(config.ledger_root).list_receipts()
+    outcome = finish.call_args.args[2]
+    assert outcome.status == "worker_error"
+    assert (outcome.turns, outcome.prompt_tokens, outcome.completion_tokens, outcome.cost_usd) == (
+        2,
+        200,
+        20,
+        0.02,
+    )
+    if not asynchronous:
+        assert outcome.error == "witness replay cancelled"
+
+
+@pytest.mark.parametrize("escalate", [False, True])
+def test_sync_stop_during_verify(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], escalate: bool
+) -> None:
+    config = FleetConfig(
+        tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+        worker_urls=tuple(w.url for w in workers),
+        llm_factory=lambda i: ScriptedChat(i + 3),
+        ledger_root=tmp_path / "ledger",
+        concurrency=1,
+        episodes=1,
+        worker_token=WORKER_TOKEN,
+        witness_host=workers[1].node,
+        async_witness=False,
+    )
+    runner = FleetRunner(config)
+    release, timed_out = threading.Event(), threading.Event()
+
+    def stop(body: dict[str, Any], envelope: dict[str, Any]) -> None:
+        runner.stop("signal 2")
+        if escalate:
+            runner.stop("signal 2", cancel_replays=True)
+            if not release.wait(5):
+                timed_out.set()
+
+    workers[1].on_verify = stop
+    with (
+        patch.object(runner, "_finish", wraps=runner._finish) as finish,
+        patch("swarmlab.cluster.fleet_runner.config_from_args", return_value=config),
+        patch("swarmlab.cluster.fleet_runner.FleetRunner", return_value=runner),
+    ):
+        try:
+            assert fleet_main(_signal_cli()) == 0
+        finally:
+            release.set()
+    assert not timed_out.is_set()
+    assert runner.summary.stop_reason == "signal 2"
+    assert runner.summary.verdicts == {"worker_error" if escalate else "pass": 1}
+    assert len(LedgerStore(config.ledger_root).list_receipts()) == (0 if escalate else 1)
+    outcome = finish.call_args.args[2]
+    assert (outcome.turns, outcome.prompt_tokens, outcome.completion_tokens, outcome.cost_usd) == (
+        2,
+        200,
+        20,
+        0.02,
+    )
+
+
+@pytest.mark.parametrize(
+    "target, error", [("os.set_blocking", OSError), ("threading.Thread.start", RuntimeError)]
+)
+def test_signal_startup_closes_pipe(target: str, error: type[Exception]) -> None:
+    pipe = os.pipe()
+    with (
+        patch("os.pipe", return_value=pipe),
+        patch(target, side_effect=error),
+        pytest.raises(error),
+        _dispatch_signals(Mock()),
+    ):
+        pytest.fail("dispatcher started")
+    for fd in pipe:
+        with pytest.raises(OSError) as exc:
+            os.fstat(fd)
+        assert exc.value.errno == errno.EBADF
+
+
+def test_signal_start_interrupted_after_launch() -> None:
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    pipe = os.pipe()
+    start, read = threading.Thread.start, os.read
+    reading = threading.Event()
+    threads: list[threading.Thread] = []
+
+    def observe_read(fd: int, size: int) -> bytes:
+        if fd == pipe[0]:
+            reading.set()
+        return read(fd, size)
+
+    def interrupted_start(thread: threading.Thread) -> None:
+        threads.append(thread)
+        start(thread)
+        assert reading.wait(5)
+        raise KeyboardInterrupt
+
+    with (
+        patch("os.pipe", return_value=pipe),
+        patch("os.read", side_effect=observe_read),
+        patch("os.close", wraps=os.close) as close,
+        patch("threading.excepthook") as errors,
+        patch.object(threading.Thread, "start", interrupted_start),
+    ):
+        with pytest.raises(KeyboardInterrupt), _dispatch_signals(Mock()):
+            pytest.fail("dispatcher startup should have been interrupted")
+        assert not threads[0].is_alive()
+        errors.assert_not_called()
+        for fd in pipe:
+            assert sum(call.args == (fd,) for call in close.call_args_list) == 1
+            with pytest.raises(OSError) as exc:
+                os.fstat(fd)
+            assert exc.value.errno == errno.EBADF
+    assert all(signal.getsignal(sig) == handler for sig, handler in previous.items())
+
+
+def test_main_dispatches_signals_off_thread() -> None:
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    calls: list[tuple[str, bool, threading.Thread]] = []
+    done = threading.Event()
+    runner = Mock()
+
+    def stop(reason: str, *, cancel_replays: bool) -> None:
+        calls.append((reason, cancel_replays, threading.current_thread()))
+        if cancel_replays:
+            done.set()
+
+    def run() -> Mock:
+        for sig in previous:
+            handler = signal.getsignal(sig)
+            assert callable(handler)
+            handler(sig, None)
+        assert done.wait(2)
+        summary = Mock(stop_reason="signal 2")
+        summary.to_dict.return_value = {}
+        return summary
+
+    runner.stop.side_effect = stop
+    runner.run.side_effect = run
+    with (
+        patch("swarmlab.cluster.fleet_runner.config_from_args"),
+        patch("swarmlab.cluster.fleet_runner.FleetRunner", return_value=runner),
+    ):
+        assert fleet_main(_signal_cli()) == 0
+    assert [(reason, cancel) for reason, cancel, _ in calls] == [
+        ("signal 2", False),
+        ("signal 15", True),
+    ]
+    assert all(
+        thread is not threading.main_thread() and not thread.is_alive() for _, _, thread in calls
+    )
+    assert all(signal.getsignal(sig) == handler for sig, handler in previous.items())
