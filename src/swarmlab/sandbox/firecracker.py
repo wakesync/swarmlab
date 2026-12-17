@@ -1241,6 +1241,7 @@ class FirecrackerInteractiveSession:
         if not _CGROUP_NAME_RE.fullmatch(parent_cgroup):
             raise ValueError("invalid parent cgroup name")
         self.vm_id = vm_id
+        self.thin_work = False
         self._thin_disk: tuple[DmThinPool, int] | None = None
         self.chroot_base = chroot_base.resolve()
         self.firecracker = firecracker.resolve(strict=True)
@@ -1318,7 +1319,9 @@ class FirecrackerInteractiveSession:
     def jailer_argv(self) -> list[str]:
         if self.jailer is None:
             raise RuntimeError("jailer is not configured")
-        tmpfs_work_mib = self.work_mib if is_memory_backed_fs(self.chroot_base) else 0
+        tmpfs_work_mib = (
+            self.work_mib if not self.thin_work and is_memory_backed_fs(self.chroot_base) else 0
+        )
         # Admission reserves mem_mib + mem_overhead_mib and budgets tmpfs snapshot
         # disk separately. Cache/restore memcgs can charge snapshot file pages
         # alongside guest RAM or private COW pages; this ceiling is not a reservation.
@@ -1508,6 +1511,18 @@ class FirecrackerInteractiveSession:
         )
         return target
 
+    @staticmethod
+    def validate_thin_policy() -> None:
+        for path in (*reversed(THIN_POLICY.parents), THIN_POLICY):
+            info = path.lstat()
+            valid = (
+                stat.S_ISDIR(info.st_mode)
+                if path != THIN_POLICY
+                else (stat.S_ISREG(info.st_mode) and os.access(path, os.X_OK))
+            )
+            if not valid or info.st_uid != 0 or info.st_mode & 0o022:
+                raise RuntimeError("untrusted thin device policy path")
+
     def allow_thin_disk(self, disk: Path) -> None:
         cg = self.cgroup_dir
         if (
@@ -1520,6 +1535,7 @@ class FirecrackerInteractiveSession:
         entry = disk.lstat()
         if not stat.S_ISBLK(entry.st_mode):
             raise RuntimeError("thin device missing")
+        self.validate_thin_policy()
         dev = entry.st_rdev
         subprocess.run(
             [str(THIN_POLICY), str(cg), str(os.major(dev)), str(os.minor(dev))],
@@ -2309,6 +2325,10 @@ class FirecrackerSnapshotPool:
             executable_indices=exec_indices,
         )
 
+    @property
+    def has_custom_launcher(self) -> bool:
+        return self._launcher is not None
+
     def pending_artifact_stage_mib(self) -> int:
         return self.artifact_cache.pending_stage_mib(self._artifact_specs(), scope="vsockd")
 
@@ -2977,6 +2997,7 @@ class FirecrackerSnapshotPool:
                             raise
                         vm.restored_from_snapshot = True
                     else:
+                        vm.thin_work = thin is not None
                         vm.launch()
                         if thin is None:
                             vm.prepare_work_disk(None, workspace)

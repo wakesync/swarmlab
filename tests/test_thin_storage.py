@@ -1,8 +1,14 @@
 """Exercise kernel effect ordering without host device privileges."""
 
+import base64
+import io
 import json
 import os
+import shutil
 import stat
+import subprocess
+import tarfile
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -398,6 +404,7 @@ def test_capture_block_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
 @pytest.mark.parametrize(
     "args",
     [
+        ["--thin-pool", "bad/name", "--thin-journal", "/tmp/j", "--thin-base", "1"],
         ["--thin-pool", "test"],
         ["--thin-base", "1"],
         ["--thin-pool", "test", "--thin-journal", "relative", "--thin-base", "1"],
@@ -411,7 +418,21 @@ def test_worker_thin_cli_requires_complete_flags(args: list[str]) -> None:
     assert exc.value.code == 2
 
 
-@pytest.mark.parametrize("mode", ["copy", "identity", "size", "thin", "policy"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "copy",
+        "identity",
+        "size",
+        "thin",
+        "policy",
+        "pressure",
+        "offline",
+        "nodev",
+        "unpack",
+        "shutdown",
+    ],
+)
 def test_worker_thin_lifecycle(env: Env, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
     from swarmlab.cluster import worker_daemon as worker
     from swarmlab.sandbox import firecracker as fc
@@ -427,7 +448,7 @@ def test_worker_thin_lifecycle(env: Env, monkeypatch: pytest.MonkeyPatch, mode: 
     p.close()
     if mode == "identity":
         k.maps["test"] = "changed"
-    monkeypatch.setattr(worker, "THIN_POLICY", Path("/bin/true"))
+    monkeypatch.setattr(FirecrackerInteractiveSession, "validate_thin_policy", Mock())
 
     def reopen(config: thin.ThinPoolConfig, *, initialize: bool) -> thin.DmThinPool:
         assert not initialize
@@ -438,9 +459,20 @@ def test_worker_thin_lifecycle(env: Env, monkeypatch: pytest.MonkeyPatch, mode: 
         root, jailer_bin=Path("/bin/true"), lock_dir=root / "locks", cgroup_root=root / "cg"
     )
     daemon = worker.ClusterWorkerDaemon(
-        port=0, token="a" * 40, pool=pool, thin_config=None if mode == "copy" else (p.config, base)
+        max_sessions=2,
+        port=0,
+        token="a" * 40,
+        pool=pool,
+        thin_config=None if mode == "copy" else (p.config, base),
     )
     try:
+        if mode == "nodev":
+            vfs = Mock(return_value=Mock(f_flag=os.ST_NODEV))
+            monkeypatch.setattr(os, "statvfs", vfs)
+            with pytest.raises(RuntimeError, match="nodev"):
+                daemon.start()
+            vfs.assert_called_with(root / "run")
+            return
         if mode in ("identity", "size"):
             with pytest.raises(ValueError, match=r"pool changed|invalid thin work base"):
                 daemon.start()
@@ -450,11 +482,25 @@ def test_worker_thin_lifecycle(env: Env, monkeypatch: pytest.MonkeyPatch, mode: 
         if mode == "copy":
             assert "thin_pool_enabled" not in daemon._health()
             return
+        if mode == "shutdown":
+            first, second = Mock(), Mock()
+            first.close.side_effect = RuntimeError("first close")
+            for sid, guest in [("first", first), ("second", second)]:
+                daemon._acquire(verify=False)
+                daemon.sessions[sid] = worker._Slot(guest, 1, 0)
+            assert daemon.thin
+            guard = daemon.thin[0].guard
+            with pytest.raises(RuntimeError, match="first close"):
+                daemon.close()
+            second.close.assert_called_once()
+            assert guard.closed and not daemon.sessions and daemon.thin is None
+            return
         assert daemon.thin and k.ids == {base}
         with pytest.raises(BlockingIOError):
             thin.DmThinPool(p.config, k)
         assert daemon._health()["thin_pool_work_mib"] == 512
         k.status = STATUS.replace("2/100", "85/100")
+        daemon._refresh_thin_health()
         assert daemon._health()["thin_pool_high_watermark"] is True
         with pytest.raises(worker._HTTPError, match="watermark") as exc:
             daemon._create(worker._Create())
@@ -484,6 +530,37 @@ def test_worker_thin_lifecycle(env: Env, monkeypatch: pytest.MonkeyPatch, mode: 
         monkeypatch.setattr(
             FirecrackerInteractiveSession, "exec", Mock(return_value=Mock(exit_code=0))
         )
+        if mode in ("pressure", "offline"):
+            monkeypatch.setattr(
+                daemon.thin[0],
+                "high",
+                Mock(side_effect=[False, True if mode == "pressure" else RuntimeError("offline")]),
+            )
+            with pytest.raises(worker._HTTPError) as denied:
+                daemon._create(worker._Create())
+            assert denied.value.code == (429 if mode == "pressure" else 503)
+            assert k.ids == {base}
+            return
+        if mode == "unpack":
+            workspace = root / "repo"
+            workspace.mkdir()
+            (workspace / ".hidden").write_text("hello")
+            monkeypatch.setattr(
+                daemon, "_workspace", Mock(return_value=nullcontext((workspace, None, "source")))
+            )
+
+            def guest_exec(cmd: str) -> Mock:
+                return Mock(exit_code=int(cmd.startswith("tar ")))
+
+            monkeypatch.setattr(
+                FirecrackerInteractiveSession,
+                "exec",
+                Mock(side_effect=guest_exec),
+            )
+            with pytest.raises(RuntimeError, match="unpack"):
+                daemon._create(worker._Create())
+            assert not daemon.sessions and k.ids == {base} and not daemon._admitted_sessions
+            return
         if mode == "policy":
             with pytest.raises(OSError, match="policy failed"):
                 daemon._create(worker._Create())
@@ -498,13 +575,112 @@ def test_worker_thin_lifecycle(env: Env, monkeypatch: pytest.MonkeyPatch, mode: 
         )
         assert daemon.sessions[sid].work_mib == 0
         assert policy.call_args.args[0][-2:] == ["253", "3"]
+        daemon._refresh_thin_health()
         assert node.call_count == 2 and daemon._health()["thin_pool_active"] == 1
         k.busy = True
         daemon._delete(sid)
+        daemon._refresh_thin_health()
         assert daemon._health()["thin_pool_quarantined"] == 1
+        storage = daemon.thin[0]
+        storage.failed = True
+        guest = Mock()
+        daemon._acquire(verify=False)
+        daemon.sessions["expired"] = worker._Slot(guest, 1, 0, touched=-1000)
+        reclaim = Mock(wraps=pool.reclaim_quarantined_uids)
+        monkeypatch.setattr(pool, "reclaim_quarantined_uids", reclaim)
+        daemon._reap_once()
+        guest.close.assert_called_once()
+        reclaim.assert_called_once()
+        assert daemon._thin_health()["thin_pool_offline"]
+        daemon._refresh_thin_health()
+        with monkeypatch.context() as patch:
+            patch.setattr(storage, "lock", None)
+            patch.setattr(storage, "dm", Mock(side_effect=AssertionError))
+            assert daemon._thin_health()["thin_pool_offline"]
+        storage.failed = False
         k.busy = False
         daemon._reap_once()
         assert k.ids == {base}
     finally:
         daemon.close()
     assert daemon.thin is None
+
+
+@pytest.mark.parametrize("fault", ["none", "chunk", "host"])
+def test_workspace_stream(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
+    data = os.urandom(512 * 1024)
+    (tmp_path / ".hidden").write_bytes(data)
+    (tmp_path / "link").symlink_to(".hidden")
+    vm = Mock()
+    vm.exec.side_effect = [Mock(exit_code=0), Mock(exit_code=1)] if fault == "chunk" else None
+    vm.exec.return_value.exit_code = 0
+    children: list[subprocess.Popen[bytes] | subprocess.Popen[str]] = []
+    launch = subprocess.Popen
+
+    def record(*args: object, **kwargs: object) -> subprocess.Popen[bytes] | subprocess.Popen[str]:
+        child = launch(*args, **kwargs)  # type: ignore[call-overload]
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", record)
+    if fault == "none":
+        FirecrackerInteractiveSession.populate_thin_workspace(vm, tmp_path)
+    else:
+        with pytest.raises(RuntimeError, match="transfer" if fault == "chunk" else "unpack"):
+            FirecrackerInteractiveSession.populate_thin_workspace(
+                vm, tmp_path / "missing" if fault == "host" else tmp_path
+            )
+    assert len(children) == 1 and children[0].returncode is not None
+    archive = bytearray()
+    for call in vm.exec.call_args_list:
+        cmd = call.args[0]
+        assert (
+            len(json.dumps({"cmd": cmd, "cwd": "/work/repo", "timeout": 120}).encode() + b"\n")
+            <= 65536
+        )
+        if cmd.startswith("echo "):
+            archive.extend(base64.b64decode(cmd.split()[1]))
+    if fault == "none":
+        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+            assert tar.getmember("./link").issym()
+            hidden = tar.extractfile("./.hidden")
+            assert hidden and hidden.read() == data
+        assert vm.exec.call_args.args[0].startswith("tar -xzf ")
+    elif fault == "chunk":
+        assert vm.exec.call_count == 2
+    else:
+        assert all(call.args[0].startswith("echo ") for call in vm.exec.call_args_list)
+
+
+@pytest.mark.skipif(
+    not shutil.which("cc") or not Path("/usr/include/linux/bpf.h").exists(),
+    reason="Linux C toolchain required",
+)
+def test_policy_cli(tmp_path: Path) -> None:
+    binary = tmp_path / "policy"
+    subprocess.run(
+        [
+            "cc",
+            "-std=c11",
+            "-pedantic",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wconversion",
+            "scripts/thin_device_policy.c",
+            "-o",
+            binary,
+        ],
+        check=True,
+    )
+    for major, minor in [
+        ("", "1"),
+        ("-1", "1"),
+        ("1", "2x"),
+        ("4096", "0"),
+        ("1", "1048576"),
+        ("1", "9" * 40),
+        (" 1", "2"),
+    ]:
+        assert subprocess.run([binary, tmp_path / "missing", major, minor]).returncode == 2
+    assert subprocess.run([binary, tmp_path / "missing", "253", "3"]).returncode == 1

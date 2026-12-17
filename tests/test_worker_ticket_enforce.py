@@ -675,6 +675,7 @@ def test_sigchld_must_be_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 def test_reaper(caplog: pytest.LogCaptureFixture):
     daemon = MagicMock()
     daemon.idle_seconds = 1
+    daemon._reap_once.side_effect = lambda: ClusterWorkerDaemon._reap_once(daemon)
     daemon.stop_event.wait.side_effect = [False, False, False, True]
     submit = daemon.ticket_enforcer.pool.submit
     submit.return_value.result.side_effect = [sqlite3.Error(), TypeError(), None]

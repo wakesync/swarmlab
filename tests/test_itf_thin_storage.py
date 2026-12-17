@@ -125,7 +125,7 @@ def test_exhaustive() -> None:
         ("any(d.owner == owner for d in s.devices)", "False", "snap", 1, "a", False),
         ("not d.refs and d.phase", "d.phase", "teardown", 1, "", False),
         ("not (d.mapped or d.mounted or d.refs)", "not d.refs", "delete", 2, "", False),
-        ("if high or not", "if not", "snap", 1, "b", True),
+        ("if high:", "if False:", "snap", 1, "b", True),
         (
             'new = replace(d, phase="quarantined")',
             's = replace(s,next_id=s.next_id-1); new = replace(d, phase="quarantined")',

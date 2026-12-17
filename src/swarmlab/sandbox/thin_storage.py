@@ -19,7 +19,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
-from swarmlab.core.thin_storage import RETIRING, Device, State, advance
+from swarmlab.core.thin_storage import RETIRING, Device, State, ThinUnavailable, advance
 
 type Runner = Callable[[list[str]], str]
 
@@ -375,7 +375,11 @@ class DmThinPool:
             ):
                 raise ValueError("unsafe jail target")
             i = self.state.next_id
-            intent = advance(self.state, "snap", base, owner, self.high())
+            try:
+                high = self.high()
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                raise ThinUnavailable("thin pool unavailable") from exc
+            intent = advance(self.state, "snap", base, owner, high)
             self.sizes[i] = self.sizes[base]
             self.nodes[i] = str(target)
             self.save(intent)
