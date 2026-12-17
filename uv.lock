@@ -450,7 +450,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "cedarpy" },
+    { name = "cedarpy", specifier = "==4.12.2" },
     { name = "hypothesis", specifier = ">=6.122.0,<7.0.0" },
     { name = "pyright", specifier = ">=1.1.390,<2.0.0" },
     { name = "pytest", specifier = ">=8.3.0,<9.0.0" },
