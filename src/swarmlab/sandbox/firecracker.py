@@ -39,6 +39,29 @@ from swarmlab.sandbox.openswarm import scrub_credentials
 from swarmlab.sandbox.protocol import ExecutionOutput, ExecutionRequest
 from swarmlab.sandbox.thin_storage import DmThinPool
 
+
+def _detach_staging(stale: Path) -> bool:
+    # Only detach our tmpfs, never traverse foreign or stacked mounts.
+    target = stale if stale.name.startswith("checkout-") else stale / "tree"
+    if target.is_symlink():
+        return False
+    root = stale.resolve()
+    mounts: list[tuple[Path, list[str]]] = []
+    for line in Path("/proc/self/mountinfo").read_text(errors="surrogateescape").splitlines():
+        fields, _, fs = line.partition(" - ")
+        point = Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields.split()[4]))
+        if point.is_relative_to(root):
+            mounts.append((point, fs.split()[:2]))
+    if not mounts:
+        return True
+    if mounts != [(target.resolve(), ["tmpfs", "tmpfs"])]:
+        return False
+    subprocess.run(
+        [shutil.which("umount") or "/usr/bin/umount", "-l", str(target)], check=True, timeout=10
+    )
+    return not target.is_mount()
+
+
 # Fixed /work size in the legacy one-shot runner without --work-mib.
 LEGACY_RUNNER_WORK_MIB = 512
 RAMDISK = Path("/mnt/ramdisk/openswarm")
@@ -1554,7 +1577,8 @@ class FirecrackerInteractiveSession:
                 raise TimeoutError("thin workspace transfer deadline")
             return left
 
-        archive = f"/work/repo/.stage-{uuid.uuid4().hex}"
+        transferred = 0
+        archive = f"/tmp/.stage-{uuid.uuid4().hex}"
         with subprocess.Popen(
             ["tar", "-czf", "-", "-C", str(workspace), "."],
             stdout=subprocess.PIPE,
@@ -1569,6 +1593,9 @@ class FirecrackerInteractiveSession:
                     chunk = os.read(proc.stdout.fileno(), 32768)
                     if not chunk:
                         break
+                    transferred += len(chunk)
+                    if transferred > 8 << 20:
+                        raise RuntimeError("thin workspace transfer exceeds overlay limit")
                     data = base64.b64encode(chunk).decode("ascii")
                     if self.exec(
                         f"echo {data} | base64 -d >> {archive}", rpc_limit=remaining()
@@ -1586,6 +1613,9 @@ class FirecrackerInteractiveSession:
                 if proc.returncode is None:
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(proc.pid, signal.SIGKILL)
+                if transferred:
+                    with contextlib.suppress(Exception):
+                        self.exec(f"rm -f {archive}", rpc_limit=2)
                 raise
 
     def prepare_work_disk(self, snapshot_disk: Path | None, workspace: Path | None) -> Path:
@@ -2791,9 +2821,16 @@ class FirecrackerSnapshotPool:
 
         if self.ramdisk.is_dir() and not self.ramdisk.is_symlink():
             for stale in list(self.ramdisk.iterdir()):
-                if not stale.is_symlink() and stale.is_dir() and stale.name.startswith("checkout-"):
-                    shutil.rmtree(stale, ignore_errors=True)
-                    cleaned += 1
+                if (
+                    not stale.is_symlink()
+                    and stale.is_dir()
+                    and stale.name.startswith(("checkout-", "thin-pack-"))
+                    and stale not in live_jail_dirs
+                ):
+                    with contextlib.suppress(OSError, subprocess.SubprocessError):
+                        if _detach_staging(stale):
+                            shutil.rmtree(stale)
+                            cleaned += 1
 
         keep_artifacts: set[str] = set()
         with contextlib.suppress(OSError, ValueError, RuntimeError):
@@ -3035,6 +3072,7 @@ class FirecrackerSnapshotPool:
                         vm.populate_thin_workspace(workspace)
                     if (
                         workspace is None
+                        and not (thin is not None and checkout_identity and base_sha)
                         and not restore
                         and vm.exec("git init -q --template= && sync").exit_code
                     ):
