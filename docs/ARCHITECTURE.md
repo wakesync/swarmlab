@@ -88,6 +88,14 @@ Scoped operational playbooks routed from [AGENTS.md](../AGENTS.md):
 
 ### Offline trace releases and R2
 
+Building requires exclusive atomic placement (Linux `renameat2` or macOS `renamex_np`).
+Empty selections require `--allow-empty` separately on bundle, verify and publish.
+Full releases record ledger metric directions in the manifest for deterministic DPO
+reconstruction. DVR events do not supply problem definitions. Offline verification
+cannot independently verify `parent_attempt_id` edges without the attempt ledger.
+Summary lineage IDs and `ledger_scope.problem_id` are unsalted SHA-256 pseudonyms;
+short public slugs can be guessed and hashed, so these values are not secrets.
+
 The CLI injects the harness scrubber and dataset exporters into `telemetry.trace_bundle`.
 The ledger must contain the problem specs (for DPO direction), attempts and referenced
 receipts. Use a ledger scoped to the intended release: `--run-id` selects the DVR stream,

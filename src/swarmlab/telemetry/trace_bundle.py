@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import ctypes
+import errno
 import gzip
 import hashlib
 import json
@@ -18,12 +18,15 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from swarmlab.contracts import (
     LedgerStore,
+    MetricDirection,
     TrajectoryRecord,
     Verdict,
     VerificationReceipt,
     canonical_json_bytes,
     canonical_sha256,
 )
+from swarmlab.contracts.atomic import atomic_place_new
+from swarmlab.contracts.preferences import preference_lines
 from swarmlab.telemetry.flusher import (
     MAX_BUNDLE_BYTES,
     bundle_run_dir,
@@ -52,6 +55,7 @@ class TraceManifest(BaseModel):
     detail_level: DetailLevel
     dvr_detail_level: DetailLevel | None
     dataset_detail_level: Literal["full", "omitted"]
+    directions: dict[str, MetricDirection]
     ledger_scope: dict[str, str]
     counts: dict[str, int]
     files: dict[str, FileInfo]
@@ -84,7 +88,8 @@ def _snapshot(root: Path) -> dict[str, bytes]:
                 size = entry.stat().st_size
                 if size > remaining or len(result) >= 100000:
                     raise ValueError("bundle too large")
-                with entry.open("rb") as stream:
+                fd = os.open(entry, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                with os.fdopen(fd, "rb") as stream:
                     body = stream.read(size + 1)
                 if len(body) != size:
                     raise ValueError("file changed")
@@ -112,6 +117,10 @@ def _clean(value: Any, scrub: Scrub, secrets: Sequence[str]) -> Any:
         return x
 
     return visit(scrub_value(value, secrets))
+
+
+class UnsupportedRename(ValueError):
+    """Exclusive atomic placement is unavailable."""
 
 
 class EmptySelection(ValueError):
@@ -146,7 +155,11 @@ def _node(row: TrajectoryRecord, parent: str | None, summary: bool) -> dict[str,
 
 
 def _check_release(
-    m: TraceManifest, data: dict[str, bytes], refs: list[dict[str, Any]]
+    m: TraceManifest,
+    data: dict[str, bytes],
+    refs: list[dict[str, Any]],
+    *,
+    allow_empty: bool = False,
 ) -> set[str]:
     summary = m.detail_level == DetailLevel.SUMMARY_ONLY
     if m.dataset_detail_level != ("omitted" if summary else "full"):
@@ -163,6 +176,8 @@ def _check_release(
     nodes: list[dict[str, Any]] = lineage["trajectories"]
     if type(nodes) is not list or lineage != {"trajectories": nodes, "events": refs}:
         raise ValueError("invalid lineage")
+    if not nodes and not allow_empty:
+        raise EmptySelection
     if problem and any(n["problem_id"] != problem for n in nodes):
         raise ValueError("scope mismatch")
     if len({n["trajectory_id"] for n in nodes}) != len(nodes):
@@ -172,6 +187,8 @@ def _check_release(
         rlvr_rows=0, sft_rows=0, dpo_pairs=0, receipts=0, patches=0, lineage_nodes=len(nodes)
     )
     if summary:
+        if m.directions:
+            raise ValueError("unexpected summary directions")
         for node in nodes:
             SummaryNode.model_validate_json(canonical_json_bytes(node))
         summary_id("run_id", m.run_id, verify=True)
@@ -217,20 +234,27 @@ def _check_release(
                 expected.add(path)
                 if not row.receipt_id or data[path] != row.patch_diff.encode():
                     raise ValueError("patch mismatch")
+        if m.directions.keys() != {r.problem_id for r in rows}:
+            raise ValueError("direction scope mismatch")
+        pairs = preference_lines(rows, m.directions)
+        if data["datasets/dpo.jsonl"] != b"".join(line.encode() + b"\n" for line in pairs):
+            raise ValueError("DPO mismatch")
         counts.update(
             rlvr_rows=len(rows),
             sft_rows=len(improving),
-            dpo_pairs=len(data["datasets/dpo.jsonl"].splitlines()),
+            dpo_pairs=len(pairs),
             receipts=sum(k.startswith("receipts/") for k in expected),
             patches=sum(k.startswith("patches/") for k in expected),
         )
+        if data["README.md"] != _card(m.run_id, rows, counts).encode():
+            raise ValueError("invalid dataset card")
     if counts != m.counts:
         raise ValueError("counts mismatch")
     return expected
 
 
 def verify_trace(
-    root: Path, scrub: Scrub, secrets: Sequence[str] = ()
+    root: Path, scrub: Scrub, secrets: Sequence[str] = (), *, allow_empty: bool = False
 ) -> tuple[TraceManifest, dict[str, bytes]]:
     """Return only the bytes actually checked, never reopen files for upload."""
     data = _snapshot(root)
@@ -258,7 +282,7 @@ def verify_trace(
             if data[name] != body:
                 raise ValueError("DVR mismatch")
             expected.add(name)
-    expected.update(_check_release(m, data, refs))
+    expected.update(_check_release(m, data, refs, allow_empty=allow_empty))
     if expected != data.keys():
         raise ValueError("unexpected artifacts")
     for name, body in data.items():
@@ -311,6 +335,7 @@ responses to the same prompt by the problem's metric direction.
 `patches/` holds PASS diffs. `receipts/` holds scrubbed Witness records. IDs identify
 original ledger content, not redacted bytes. Check bundle_manifest.json for release hashes.
 Only original Witness evidence can attest replay. This dataset and DVR are not attestations.
+Offline verification cannot confirm `parent_attempt_id` edges without the attempt ledger.
 The ledger selection is independent of the DVR run.
 """
 
@@ -438,6 +463,11 @@ def build_trace(
             detail_level=level,
             dvr_detail_level=projection if db else None,
             dataset_detail_level="omitted" if summary else "full",
+            directions={}
+            if summary
+            else {
+                p: store.load_problem(p).verifier.direction for p in {r.problem_id for r in rows}
+            },
             ledger_scope={"mode": "problem", "problem_id": _anon(problem) if summary else problem}
             if problem
             else {"mode": "all_problems"},
@@ -446,10 +476,13 @@ def build_trace(
         )
         m.manifest_sha256 = m.digest()
         (root / INDEX).write_bytes(canonical_json_bytes(m))
-        verify_trace(root, scrub, secrets)
-        # Linux renameat2(AT_FDCWD, ..., RENAME_NOREPLACE); fail closed if unavailable.
-        rename = ctypes.CDLL(None, use_errno=True).renameat2
-        if rename(-100, os.fsencode(root), -100, os.fsencode(out), 1):
-            err = ctypes.get_errno()
-            raise OSError(err, os.strerror(err))
+        verify_trace(root, scrub, secrets, allow_empty=allow_empty)
+        try:
+            atomic_place_new(root, out)
+        except OSError as exc:
+            if exc.errno in (errno.ENOTSUP, errno.ENOSYS):
+                raise UnsupportedRename(
+                    "unsupported platform for atomic non-clobbering rename"
+                ) from exc
+            raise
         return m

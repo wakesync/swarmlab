@@ -58,6 +58,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
+from swarmlab.contracts.atomic import atomic_place_new as _atomic_place_new
 from swarmlab.contracts.frontier import (
     FrontierDeterminismError,
     receipt_replay_key,
@@ -110,10 +111,8 @@ EXPECTED_FILES = frozenset({*BUNDLE_FILES, MANIFEST_FILE})
 EXPECTED_FILE_ORDER = (MANIFEST_FILE, *BUNDLE_FILES)
 MANIFEST_KEYS = frozenset({"bundle_kind", "files", "schema_version"})
 _AT_FDCWD = -100
-_LINUX_RENAME_NOREPLACE = 1
 _LINUX_RENAME_EXCHANGE = 2
 _DARWIN_RENAME_SWAP = 0x00000002
-_DARWIN_RENAME_EXCL = 0x00000004
 _OPEN_NOFOLLOW_FLAGS = (
     os.O_RDONLY
     | (os.O_NOFOLLOW if sys.platform != "win32" else 0)
@@ -944,37 +943,6 @@ def _atomic_exchange(first: Path, second: Path) -> None:
     if rc != 0:
         err = ctypes.get_errno()
         raise OSError(err, os.strerror(err), str(first), None, str(second))
-
-
-def _atomic_place_new(staging: Path, output_dir: Path) -> None:
-    """Atomically move ``staging`` to ``output_dir`` only if ``output_dir`` does not exist."""
-    src = os.fsencode(staging)
-    dst = os.fsencode(output_dir)
-    if sys.platform.startswith("linux"):
-        libc = ctypes.CDLL(None, use_errno=True)
-        try:
-            fn = libc.renameat2
-        except AttributeError as exc:
-            raise OSError(errno.ENOTSUP, "renameat2 unavailable in libc") from exc
-        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-        fn.restype = ctypes.c_int
-        ctypes.set_errno(0)
-        rc = int(fn(_AT_FDCWD, src, _AT_FDCWD, dst, _LINUX_RENAME_NOREPLACE))
-    elif sys.platform == "darwin":
-        libc = ctypes.CDLL(None, use_errno=True)
-        try:
-            fn = libc.renamex_np
-        except AttributeError as exc:
-            raise OSError(errno.ENOTSUP, "renamex_np unavailable in libc") from exc
-        fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
-        fn.restype = ctypes.c_int
-        ctypes.set_errno(0)
-        rc = int(fn(src, dst, _DARWIN_RENAME_EXCL))
-    else:
-        raise OSError(errno.ENOTSUP, "exclusive atomic rename is unsupported on this platform")
-    if rc != 0:
-        err = ctypes.get_errno()
-        raise OSError(err, os.strerror(err), str(staging), None, str(output_dir))
 
 
 def _publish(staging: Path, output_dir: Path, *, replace_existing: bool) -> None:

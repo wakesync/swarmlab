@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,6 +22,7 @@ from swarmlab.contracts import (
     sha256_text,
 )
 from swarmlab.contracts.ledger import TRAJECTORIES_DIR
+from swarmlab.contracts.preferences import preference_lines
 from swarmlab.harness.scrub import scrub_text, scrub_trajectory
 
 REWARD_HOSTILE = -1.0
@@ -315,91 +315,8 @@ class TrajectoryExporter:
         problem_id to MetricDirection. A problem missing from the mapping raises ValueError.
         """
         prepared = _prepare_scrubbed_records(records, scrub_on_fly=scrub_on_fly)
-        grouped: dict[tuple[str, str, str], list[TrajectoryRecord]] = defaultdict(list)
-        for rec in prepared:
-            grouped[(rec.problem_id, rec.base_sha, rec.prompt_sha256)].append(rec)
-
-        pairs: list[tuple[tuple[str, str, str, int, float, str, str], dict[str, object]]] = []
-        for (problem_id, base_sha, group_prompt_sha256), group in sorted(grouped.items()):
-            problem_direction = _resolve_direction(direction, problem_id)
-            ordered = sorted(group, key=lambda rec: rec.trajectory_id)
-            passes: list[tuple[TrajectoryRecord, float]] = []
-            for rec in ordered:
-                metric = _finite_pass_metric(rec)
-                if metric is not None:
-                    passes.append((rec, metric))
-            non_passes = [rec for rec in ordered if rec.verdict is not Verdict.PASS]
-
-            candidates: list[tuple[TrajectoryRecord, TrajectoryRecord, str, float | None]] = []
-            for winner, w_metric in passes:
-                for loser in non_passes:
-                    candidates.append((winner, loser, "pass_over_non_pass", None))
-                for other, o_metric in passes:
-                    if _metric_beats(w_metric, o_metric, problem_direction):
-                        margin = round(abs(w_metric - o_metric), 12)
-                        candidates.append((winner, other, "metric", margin))
-
-            for winner, loser, kind, margin in candidates:
-                if winner.patch_diff == loser.patch_diff:
-                    continue
-                pair_payload: dict[str, object] = {
-                    "prompt_sha256": group_prompt_sha256,
-                    "chosen_patch": winner.patch_diff,
-                    "rejected_patch": loser.patch_diff,
-                    "preference_kind": kind,
-                    "direction": problem_direction.value,
-                    "metric_margin": margin,
-                    "chosen_verdict": winner.verdict.value,
-                    "rejected_verdict": loser.verdict.value,
-                    "chosen_metric": winner.metric_value,
-                    "rejected_metric": loser.metric_value,
-                    "problem_id": problem_id,
-                    "base_sha": base_sha,
-                    "chosen_trajectory_id": winner.trajectory_id,
-                    "rejected_trajectory_id": loser.trajectory_id,
-                }
-                sort_key = (
-                    problem_id,
-                    base_sha,
-                    group_prompt_sha256,
-                    0 if kind == "pass_over_non_pass" else 1,
-                    -(margin if margin is not None else 0.0),
-                    winner.trajectory_id,
-                    loser.trajectory_id,
-                )
-                pairs.append((sort_key, pair_payload))
-
-        pairs.sort(key=lambda item: item[0])
+        lines = preference_lines(prepared, direction)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        lines = [json.dumps(item[1], sort_keys=True) for item in pairs]
         content = ("\n".join(lines) + "\n") if lines else ""
         out_path.write_text(content, encoding="utf-8")
-        return len(pairs)
-
-
-def _resolve_direction(
-    direction: MetricDirection | Mapping[str, MetricDirection],
-    problem_id: str,
-) -> MetricDirection:
-    if isinstance(direction, MetricDirection):
-        return direction
-    resolved = direction.get(problem_id)
-    if resolved is None:
-        raise ValueError(f"No metric direction supplied for problem {problem_id!r}")
-    return resolved
-
-
-def _finite_pass_metric(record: TrajectoryRecord) -> float | None:
-    """Return the metric of a PASS with a finite metric, else None."""
-    if record.verdict is not Verdict.PASS:
-        return None
-    value = record.metric_value
-    if value is None or not math.isfinite(value):
-        return None
-    return value
-
-
-def _metric_beats(candidate: float, other: float, direction: MetricDirection) -> bool:
-    if direction is MetricDirection.MAXIMIZE:
-        return candidate > other
-    return candidate < other
+        return len(lines)

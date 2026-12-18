@@ -350,9 +350,10 @@ class R2Publisher:
         scrub: Scrub,
         *,
         dry_run: bool = False,
+        allow_empty: bool = False,
         secrets: tuple[str, ...] = (),
     ) -> PublishResult:
-        manifest, data = verify_trace(bundle_dir, scrub, secrets)
+        manifest, data = verify_trace(bundle_dir, scrub, secrets, allow_empty=allow_empty)
         return self._publish(
             f"traces/{manifest.manifest_sha256}",
             manifest.run_id,
@@ -378,7 +379,7 @@ class R2Publisher:
                 return 3
             if name == "README.md":
                 return 1
-            return 2 * int(name.endswith("/manifest.json"))
+            return 2 * int(name == f"dvr/runs/{run_id}/{MANIFEST_NAME}")
 
         for name in sorted(data, key=priority):
             relative = f"{prefix}/{name}"

@@ -85,7 +85,12 @@ from swarmlab.telemetry import (
 from swarmlab.telemetry.limits import validation_message
 from swarmlab.telemetry.r2_publisher import PublishError, R2Publisher, S3Config
 from swarmlab.telemetry.schema import RUN_ID_PATTERN
-from swarmlab.telemetry.trace_bundle import EmptySelection, build_trace, verify_trace
+from swarmlab.telemetry.trace_bundle import (
+    EmptySelection,
+    UnsupportedRename,
+    build_trace,
+    verify_trace,
+)
 
 _EMPTY_SHA256 = sha256_text("")
 _GUARD_ENV_DIGEST = sha256_text("swarmlab:cli-step-guard:v1")
@@ -1068,7 +1073,7 @@ def _release(args: argparse.Namespace) -> int:
             )
         elif args.action == "verify":
             category = "integrity"
-            m, _ = verify_trace(args.bundle, scrub_text, secrets)
+            m, _ = verify_trace(args.bundle, scrub_text, secrets, allow_empty=args.allow_empty)
         else:
             config = S3Config(
                 endpoint=args.endpoint,
@@ -1086,7 +1091,11 @@ def _release(args: argparse.Namespace) -> int:
                 result = publisher.publish_bundle(args.bundle, args.run_id, dry_run=args.dry_run)
             else:
                 result = publisher.publish_trace(
-                    args.bundle, scrub_text, dry_run=args.dry_run, secrets=secrets
+                    args.bundle,
+                    scrub_text,
+                    dry_run=args.dry_run,
+                    secrets=secrets,
+                    allow_empty=args.allow_empty,
                 )
             _print_json(
                 {
@@ -1103,6 +1112,8 @@ def _release(args: argparse.Namespace) -> int:
         return 0
     except _CliError:
         raise
+    except UnsupportedRename as exc:
+        raise _CliError(f"config: {exc}") from None
     except EmptySelection:
         raise _CliError("config: empty ledger selection; use --allow-empty to permit") from None
     except TelemetryScrubError:
@@ -1359,6 +1370,7 @@ def build_parser() -> argparse.ArgumentParser:
     bundle.set_defaults(handler=_release, action="bundle")
     check = traces.add_parser("verify")
     check.add_argument("--bundle", type=Path, required=True)
+    check.add_argument("--allow-empty", action="store_true")
     check.set_defaults(handler=_release, action="verify")
     for cmd in (bundle, check):
         cmd.add_argument(
@@ -1376,6 +1388,7 @@ def build_parser() -> argparse.ArgumentParser:
         if group is tel_sub:
             pub.add_argument("--run-id", required=True)
         else:
+            pub.add_argument("--allow-empty", action="store_true")
             pub.add_argument(
                 "--extra-secret-env",
                 action="append",

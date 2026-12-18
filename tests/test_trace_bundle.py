@@ -160,7 +160,7 @@ def test_bad_receipt_is_atomic(tmp_path: Path) -> None:
     assert set(tmp_path.iterdir()) == before
 
 
-def test_ledger_only_filter(tmp_path: Path) -> None:
+def test_ledger_only_filter(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     seed(tmp_path)
     out = tmp_path / "out"
     assert (
@@ -183,7 +183,31 @@ def test_ledger_only_filter(tmp_path: Path) -> None:
     )
     assert not (out / "dvr").exists()
     assert not (out / "datasets/rlvr.jsonl").read_bytes()
-    assert main(["traces", "verify", "--bundle", str(out)]) == 0
+    for args in (["traces", "verify", "--bundle", str(out)], publish_args(out)):
+        assert main(args) != 0
+        assert "--allow-empty" in capsys.readouterr().err
+        assert main([*args, "--allow-empty"]) == 0
+
+
+def publish_args(root: Path) -> list[str]:
+    return [
+        "traces",
+        "publish",
+        "--bundle",
+        str(root),
+        "--dry-run",
+        "--bucket",
+        "example",
+        "--endpoint",
+        "https://" + "a" * 32 + ".r2.cloudflarestorage.com",
+    ]
+
+
+def test_publish_secret(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    args = publish_args(release(tmp_path))
+    assert main(args) == 0
+    monkeypatch.setenv("CUSTOM", "toy-problem")
+    assert main([*args, "--extra-secret-env", "CUSTOM"]) != 0
 
 
 def resign(root: Path) -> None:
@@ -201,7 +225,23 @@ def resign(root: Path) -> None:
     index.write_bytes(canonical_json_bytes(manifest))
 
 
-@pytest.mark.parametrize("kind", ["count", "orphan", "receipt", "secret", "sft", "lineage"])
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "count",
+        "orphan",
+        "receipt",
+        "secret",
+        "sft",
+        "lineage",
+        "card",
+        "patch",
+        "swap",
+        "fabricated",
+        "drop",
+        "extra",
+    ],
+)
 def test_resigned(tmp_path: Path, kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
     root = release(tmp_path)
     monkeypatch.setenv("CUSTOM", TOKENS[-1])
@@ -209,6 +249,22 @@ def test_resigned(tmp_path: Path, kind: str, monkeypatch: pytest.MonkeyPatch) ->
         m = json.loads((root / INDEX).read_bytes())
         m["counts"]["rlvr_rows"] += 1
         (root / INDEX).write_bytes(canonical_json_bytes(m))
+    elif kind == "card":
+        (root / "README.md").write_text("unrelated text")
+    elif kind in {"patch", "swap", "fabricated", "drop", "extra"}:
+        path = root / "datasets/dpo.jsonl"
+        pair = json.loads(path.read_bytes())
+        if kind == "fabricated":
+            pair["chosen_trajectory_id"] = "f" * 64
+        elif kind in {"patch", "swap"}:
+            for field in (
+                ["patch"] if kind == "patch" else ["patch", "trajectory_id", "metric", "verdict"]
+            ):
+                a, b = "chosen_" + field, "rejected_" + field
+                pair[a], pair[b] = pair[b], pair[a]
+        path.write_text(
+            (json.dumps(pair, sort_keys=True) + "\n") * {"drop": 0, "extra": 2}.get(kind, 1)
+        )
     elif kind == "orphan":
         (root / "patches" / ("a" * 64 + ".diff")).touch()
     elif kind == "receipt":
@@ -296,6 +352,10 @@ def test_summary(tmp_path: Path, path: str) -> None:
         == 0
     )
     assert {p.name for p in root.iterdir()} == {INDEX, "README.md", "lineage.json"}
+    assert (
+        json.loads((root / INDEX).read_bytes())["ledger_scope"]["problem_id"]
+        == hashlib.sha256(b"toy-problem").hexdigest()
+    )
     nodes = json.loads((root / "lineage.json").read_bytes())["trajectories"]
     for row, node in zip(LedgerStore(tmp_path / "ledger").list_trajectories(), nodes, strict=True):
         for key in ("attempt_id", "receipt_id", "trajectory_id", "problem_id"):
