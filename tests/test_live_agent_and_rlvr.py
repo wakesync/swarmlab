@@ -4001,7 +4001,8 @@ def test_remote_verify_capacity(workers: list[FakeWorker]) -> None:
     node.health = dataclasses.replace(h, verify_pins=True)
     assert not node.has_capacity()
     node.health = h
-    node.inflight = node.witness_inflight = 1
+    node.inflight = 1
+    node.bookings.append(node.identity)
     assert node.has_capacity()
     node.health = dataclasses.replace(h, active_sessions=1)
     assert not node.has_capacity()
@@ -4082,7 +4083,8 @@ def test_alias_discovery_sums_both_owners(workers: list[FakeWorker]) -> None:
     pool.refresh(force=True)
     a, b = pool.nodes
     assert a.health
-    a.inflight = b.inflight = b.witness_inflight = 1
+    a.inflight = b.inflight = 1
+    b.bookings.append(b.identity)
     a.health = b.health = dataclasses.replace(a.health, max_sessions=2, verify_slots=2)
     pool._mark_aliases_locked()
     assert (a.daemon_inflight, a.daemon_witness_inflight) == (2, 1)
@@ -4198,7 +4200,9 @@ def test_rlvr_retryable_score_then_close(
         assert all(not n.inflight for n in server._pool.nodes)
 
 
-@pytest.mark.parametrize("failure", ["renamed", "unjailed", "all", "429", "503"])
+@pytest.mark.parametrize(
+    "failure", ["renamed", "unjailed", "all", "429", "503", "offline", "health", "busy"]
+)
 def test_reserved_witness_failover(
     tmp_path: Path,
     problem: ProblemSpec,
@@ -4211,7 +4215,7 @@ def test_reserved_witness_failover(
     workers.append(FakeWorker(node="third", root=root).start())
     bad, peer = sorted(workers[1:], key=lambda w: w.url)
     bad.jailed_verify = peer.jailed_verify = True
-    transport = failure.isnumeric()
+    transport = failure.isnumeric() or failure == "offline"
     runner = FleetRunner(
         FleetConfig(
             tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
@@ -4219,7 +4223,7 @@ def test_reserved_witness_failover(
             llm_factory=lambda i: ScriptedChat(i + 3),
             ledger_root=tmp_path / "ledger",
             concurrency=1,
-            episodes=2 if transport else 1,
+            episodes=1,
             worker_token=WORKER_TOKEN,
             witness_hosts=(bad.node, peer.node, " TYPO "),
             evidence_floor=EvidenceLevel.VERIFIED_ORACLE,
@@ -4234,7 +4238,16 @@ def test_reserved_witness_failover(
             if failure == "renamed":
                 bad.node = peer.node
             elif transport:
-                lane.client.verify = Mock(side_effect=WorkerError("busy", status=int(failure)))
+                status = int(failure) if failure.isnumeric() else None
+                lane.client.verify = Mock(side_effect=WorkerError("busy", status=status))
+            elif failure == "health":
+                lane.client.health = Mock(side_effect=[lane.client.health(), WorkerError("down")])
+            elif failure == "busy":
+                # A fails preflight, then immediately refreshes healthy and idle.
+                lane.client.health = Mock(side_effect=[WorkerError("down"), lane.client.health()])
+                other = next(n for n in runner.pool.nodes if n.url == peer.url)
+                assert other.health
+                other.health = dataclasses.replace(other.health, active_verifies=1)
             else:
                 bad.jailed_verify = False
                 if failure == "all":
@@ -4247,7 +4260,10 @@ def test_reserved_witness_failover(
     assert runner.status()["witness_hosts"] == list(runner.pool.witness_hosts)
     assert all(not n.inflight for n in runner.pool.nodes)
     assert not bad.verifies
-    if failure == "all":
+    if failure == "busy":
+        assert next(n for n in runner.pool.nodes if n.url == bad.url).healthy
+        assert result.stop_reason != _JAIL_ERROR and not peer.verifies
+    elif failure == "all":
         assert result.stop_reason == _JAIL_ERROR and not peer.verifies
     else:
         assert result.stop_reason != _JAIL_ERROR and peer.verifies

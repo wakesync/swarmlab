@@ -733,8 +733,31 @@ class RLVREnvServer:
             },
         )
 
+        rejected: set[str] = set()
+        deadline = time.monotonic() + self._witness_wait_deadline_s
+
+        def retry_witness(end: float) -> RemoteWorkerClient:
+            assert env.witness is not None
+            rejected.add(env.witness.url)
+            self._pool.release(env.witness, witness=True, failed=True)
+            env.witness = None
+            remaining = min(deadline, end) - time.monotonic()
+            if remaining > 0:
+                env.witness = self._pool.acquire_witness(
+                    env.node,
+                    timeout_s=min(remaining, self._witness_timeout_s),
+                    stopped=lambda: self._stopping or env.closing,
+                    excluded=frozenset(rejected),
+                )
+            if env.witness is None:
+                raise WorkerError("no alternate witness available")
+            return witness_client()
+
+        if len(self._pool.witness_hosts) > 1:
+            env.witness_binding.retry = retry_witness
+
         def witness_client() -> RemoteWorkerClient:
-            if self._pool.witness_hosts:
+            if self._pool.witness_hosts and env.witness is None:
                 env.witness = self._pool.wait_for_lane(
                     env.node,
                     self._witness_timeout_s,

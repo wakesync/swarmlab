@@ -1,5 +1,7 @@
 # Formal coverage
 
+Multi-host witness admission, booking identity drift and same-replay retry are covered by Python regressions, not Quint.
+
 These are sampled safety checks, not proofs of liveness or of the deployed Python services. `shadow-stack gate quint itf` runs all models and the replay suite. Both gate paths enforce covered-file SHA-256 digests. The model headers identify drift inputs, not verified implementations. CI runs `scripts/gate.py all`: the Quint gate checks invariants and deliberate faults, and the test gate includes ITF replay.
 
 | State machine | Status | Boundary |

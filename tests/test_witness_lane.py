@@ -1,5 +1,6 @@
 import threading
 import time
+from dataclasses import replace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -46,6 +47,37 @@ def test_dedicated_lane_is_host_wide_and_atomic() -> None:
     assert sum(n.inflight for n in pool.nodes) == 2
     pool.release(witness)
     assert pool.pick_witness(work) is witness
+
+
+@pytest.mark.parametrize("drift", ["restart", "hostname"])
+def test_booking_identity_drain(drift: str) -> None:
+    probes = {name: Mock(spec=RemoteWorkerClient) for name in ("a:1", "a:2", "work")}
+    for name, probe in probes.items():
+        probe.health.return_value = replace(client(name).health(), verify_slots=2)
+    pool = NodePool(
+        list(probes), witness_hosts=("a", "b"), client_factory=lambda name: probes[name]
+    )
+    pool.witness_concurrency = 2
+    pool.refresh()
+    work = pool.acquire(timeout_s=0)
+    assert work
+    first = pool.acquire_witness(work, timeout_s=0)
+    assert first and first.url == "a:1" and first.health
+    host = "a" if drift == "restart" else "b"
+    probes[first.url].health.return_value = replace(first.health, node=host, daemon_id="new")
+    pool.refresh(force=True)
+    assert first.reserved_host == "a" and first.reserved_daemon == "a:1"
+    second = pool.acquire_witness(work, timeout_s=0)
+    assert second and second.url == "a:2"
+    assert pool.witness_status()["a"]["inflight"] == 2
+    assert pool.acquire_witness(work, timeout_s=0) is None
+    pool.release(first, witness=True)
+    assert pool.acquire_witness(work, timeout_s=0) is first
+    assert first.reserved_host == host and first.reserved_daemon == "new"
+    assert first.witness_retry_at == 0 and first.failures == 0
+    pool.release(first, witness=True)
+    pool.release(second, witness=True)
+    pool.release(work)
 
 
 def test_missing_lane_never_falls_back() -> None:

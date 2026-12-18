@@ -1925,6 +1925,7 @@ class WitnessReservation:
     daemon_id: str | None = None
     require_jailed: bool = False
     failed: bool = False
+    retry: Callable[[float], RemoteWorkerClient] | None = None
 
 
 def verify_with_remote_witness(
@@ -1971,6 +1972,7 @@ def verify_with_remote_witness(
     forbidden = None if allow_same_node_witness else session_daemon_id
 
     backend_accepted = True
+    setup_rejected = False
 
     def attest(result: RemoteVerifyResult, command: str, expected: str | None) -> str | None:
         nonlocal backend_accepted
@@ -2013,32 +2015,65 @@ def verify_with_remote_witness(
         try:
             if callable(witness):
                 witness = witness()
-            preflight = witness_rpc(cancelled, witness.health)
-            if not preflight.ok:
-                raise _WitnessRejected("witness unhealthy")
-            if reservation is not None:
-                if reservation.host and preflight.node.strip().lower() != reservation.host:
-                    raise _WitnessRejected("reserved witness hostname changed")
-                if reservation.daemon_id and preflight.daemon_id != reservation.daemon_id:
-                    raise _WitnessRejected("reserved witness daemon changed")
-                if reservation.require_jailed and preflight.jailed_verify is not True:
-                    raise _WitnessRejected("reserved witness lost jailed verification")
-            if preflight.verify_pins and shape.vcpus != 1:
-                raise _WitnessRejected("pinned witness requires vcpus=1")
-            if forbidden is not None and preflight.daemon_id == forbidden:
-                raise _WitnessRejected("witness daemon is the work session daemon")
-            primary = witness_rpc(
-                cancelled,
-                witness.verify,
-                source,
-                problem.base_sha,
-                attempt.patch_diff,
-                verify_cmd,
-                timeout_s=timeout_s,
-                vcpus=shape.vcpus,
-                mem_mib=shape.mem_mib,
-                work_mib=shape.work_mib,
-            )
+            deadline = time.monotonic() + timeout_s
+            retrying = False
+
+            def retry_cancelled() -> bool:
+                if cancelled and cancelled():
+                    return True
+                if time.monotonic() >= deadline:
+                    raise _SetupRejected("replay deadline exceeded")
+                return False
+
+            # Never shop for a different verdict once a verifier has replied.
+            # Mutants and attestation failures stay bound to that primary.
+            while True:
+                try:
+                    stop = retry_cancelled if retrying else cancelled
+                    preflight = witness_rpc(stop, witness.health)
+                    if not preflight.ok:
+                        raise WorkerError("witness unhealthy")
+                    if reservation is not None:
+                        if reservation.host and preflight.node.strip().lower() != reservation.host:
+                            raise _WitnessRejected("reserved witness hostname changed")
+                        if reservation.daemon_id and preflight.daemon_id != reservation.daemon_id:
+                            raise _WitnessRejected("reserved witness daemon changed")
+                        if reservation.require_jailed and preflight.jailed_verify is not True:
+                            raise _WitnessRejected("reserved witness lost jailed verification")
+                    if preflight.verify_pins and shape.vcpus != 1:
+                        raise _SetupRejected("pinned witness requires vcpus=1")
+                    if forbidden is not None and preflight.daemon_id == forbidden:
+                        raise _SetupRejected("witness daemon is the work session daemon")
+                    if retrying:
+                        timeout_s = max(1, math.ceil(deadline - time.monotonic()))
+                    primary = witness_rpc(
+                        stop,
+                        witness.verify,
+                        source,
+                        problem.base_sha,
+                        attempt.patch_diff,
+                        verify_cmd,
+                        timeout_s=timeout_s,
+                        vcpus=shape.vcpus,
+                        mem_mib=shape.mem_mib,
+                        work_mib=shape.work_mib,
+                    )
+                    break
+                except WorkerError as exc:
+                    if (
+                        isinstance(exc, WorkerProtocolError)
+                        or exc.status not in (None, 429, 503)
+                        or not reservation
+                        or not reservation.retry
+                        or time.monotonic() >= deadline
+                    ):
+                        raise
+                    if cancelled and cancelled():
+                        raise ReplayDeferred from exc
+                    reservation.host = reservation.daemon_id = None
+                    reservation.failed = False
+                    witness = reservation.retry(deadline)
+                    retrying = True
             attestation_error = attest(primary, verify_cmd, preflight.daemon_id)
             if attestation_error is not None:
                 raise _WitnessRejected(attestation_error)
@@ -2087,6 +2122,7 @@ def verify_with_remote_witness(
                 else:
                     verdict = Verdict.PASS
         except _WitnessRejected as exc:
+            setup_rejected = isinstance(exc, _SetupRejected)
             verdict, failure = Verdict.ERROR, "witness attestation rejected: " + str(exc)
             attestation_error = attestation_error or str(exc)
             metric, metrics = None, {}
@@ -2099,7 +2135,9 @@ def verify_with_remote_witness(
             metric, metrics = None, {}
 
     if reservation is not None:
-        reservation.failed = transport_error is not None or attestation_error is not None
+        reservation.failed = not setup_rejected and (
+            transport_error is not None or attestation_error is not None
+        )
     attested = primary is not None and attestation_error is None and transport_error is None
     same_daemon = (
         primary is not None
@@ -2161,6 +2199,10 @@ def verify_with_remote_witness(
 
 class _WitnessRejected(Exception):
     """Internal: the daemon envelope failed attestation for this replay."""
+
+
+class _SetupRejected(_WitnessRejected):
+    """Local replay configuration is incompatible, not a witness fault."""
 
 
 # ---------------------------------------------------------------------------

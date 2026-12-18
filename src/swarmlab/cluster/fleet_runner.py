@@ -161,14 +161,30 @@ class NodeState:
     health: WorkerHealth | None = None
     healthy: bool = False
     inflight: int = 0
-    witness_inflight: int = 0
+    bookings: list[tuple[str, str | None]] = field(default_factory=list[tuple[str, str | None]])
     last_error: str | None = None
     last_checked: float = 0.0
     failures: int = 0
     witness_retry_at: float = 0.0
-    reserved_host: str = ""
-    reserved_daemon: str | None = None
     alias_of: str | None = None
+
+    @property
+    def witness_inflight(self) -> int:
+        return len(self.bookings)
+
+    @property
+    def identity(self) -> tuple[str, str | None]:
+        return (self.node_name or "").strip().lower(), self.daemon_id
+
+    # Concurrent bookings are interchangeable: admission blocks identity drift
+    # until the last outstanding booking has drained, including across refresh.
+    @property
+    def reserved_host(self) -> str:
+        return self.bookings[-1][0]
+
+    @property
+    def reserved_daemon(self) -> str | None:
+        return self.bookings[-1][1]
 
     @property
     def node_id(self) -> str:
@@ -383,10 +399,7 @@ class NodePool:
                     for index, node in enumerate(best):
                         node.inflight += 1
                         if witness_only or index == 1:
-                            if not node.witness_inflight:
-                                node.reserved_host = (node.node_name or "").strip().lower()
-                                node.reserved_daemon = node.daemon_id
-                            node.witness_inflight += 1
+                            node.bookings.append(node.identity)
                     return best
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -486,29 +499,52 @@ class NodePool:
         work = self.acquire(timeout_s=timeout_s, stopped=stopped)
         return (work, None) if work is not None else None
 
-    def lane_busy(self, *, require_jailed: bool = False) -> bool:
+    def lane_busy(
+        self,
+        *,
+        require_jailed: bool = False,
+        excluded: frozenset[str] = frozenset(),
+        work: NodeState | None = None,
+    ) -> bool:
         with self._lock:
             busy = self._busy_hosts_locked()
-            eligible = {
-                (n.node_name or "").strip().lower()
+            eligible = [
+                n
                 for n in self._nodes
                 if n.alias_of is None
+                and n.identity[0] in self.witness_hosts
+                and n.url not in excluded
+                and (work is None or (n.url != work.url and n.daemon_id != work.daemon_id))
                 and (n.healthy or n.daemon_inflight)
-                and (not require_jailed or (n.healthy and n.health and n.health.jailed_verify))
-            }.intersection(self.witness_hosts)
-            return bool(eligible) and eligible <= busy
+                and (
+                    not require_jailed
+                    or (n.healthy and n.health and n.health.jailed_verify is True)
+                )
+            ]
+            return bool(eligible) and all(
+                n.identity[0] in busy or any(b != n.identity for b in n.bookings) for n in eligible
+            )
 
     def _busy_hosts_locked(self) -> set[str]:
         # Daemons on the same physical host share a cap; URL aliases are
         # already folded into daemon_inflight. Keep other hosts independent.
         used: dict[str, int] = {}
-        busy: set[str] = set()
+        for node in self._nodes:
+            for booked_host, _ in node.bookings:
+                used[booked_host] = used.get(booked_host, 0) + 1
+        busy = {host for host, count in used.items() if count >= self.witness_concurrency}
         for node in self._nodes:
             host = (node.node_name or "").strip().lower()
             if node.alias_of is not None or host not in self.witness_hosts:
                 continue
             remote = node.health.active_verifies if node.healthy and node.health else 0
-            used[host] = used.get(host, 0) + max(node.daemon_inflight, remote)
+            local = sum(
+                booking == node.identity
+                for peer in (node, *node.daemon_peers)
+                for booking in peer.bookings
+            )
+            work = node.daemon_inflight - node.daemon_witness_inflight
+            used[host] = used.get(host, 0) + max(work, remote - local)
             if used[host] >= self.witness_concurrency or self._lane_node_busy(node):
                 busy.add(host)
         return busy
@@ -612,6 +648,7 @@ class NodePool:
             for n in self._nodes
             if n.url not in self._checking
             and n.has_capacity(witness=True)
+            and all(booking == n.identity for booking in n.bookings)
             and n.daemon_id is not None
             and (not require_jailed or (n.health is not None and n.health.jailed_verify is True))
             and n.daemon_id != work_daemon
@@ -659,8 +696,8 @@ class NodePool:
     def release(self, node: NodeState, *, failed: bool = False, witness: bool = False) -> None:
         with self._lock:
             node.inflight = max(0, node.inflight - 1)
-            if witness or node.witness_inflight > node.inflight:
-                node.witness_inflight = max(0, node.witness_inflight - 1)
+            if (witness or node.witness_inflight > node.inflight) and node.bookings:
+                node.bookings.pop()
             if failed:
                 if witness:
                     node.witness_retry_at = time.monotonic() + 30.0
@@ -681,7 +718,7 @@ class NodePool:
                 host: {
                     "capacity": self.witness_concurrency,
                     "inflight": sum(
-                        n.witness_inflight for n in self._nodes if n.reserved_host == host
+                        booked == host for n in self._nodes for booked, _ in n.bookings
                     ),
                 }
                 for host in self.witness_hosts
@@ -714,6 +751,7 @@ type LLMFactory = Callable[[int], ChatClient]
 class _DerivedHosts(tuple[str, ...]):
     """Keep explicit tuple input separate when dataclasses.replace copies both fields."""
 
+    # dataclasses.asdict(FleetConfig) loses this provenance; do not round-trip it.
     explicit: tuple[str, ...] = ()
 
 
@@ -1373,7 +1411,33 @@ class FleetRunner:
 
             cancelled = replay_stop.is_set
 
-            def witness_client() -> RemoteWorkerClient:
+            rejected: set[str] = set()
+
+            def retry_witness(end: float) -> RemoteWorkerClient:
+                nonlocal witness
+                assert witness is not None
+                rejected.add(witness.url)
+                self._pool.release(witness, failed=True, witness=True)
+                witness = None
+                remaining = min(self._config.acquire_timeout_s, end - time.monotonic())
+                if remaining > 0:
+                    witness = self._pool.acquire_witness(
+                        node,
+                        timeout_s=remaining,
+                        require_jailed=strict,
+                        stopped=cancelled,
+                        excluded=frozenset(rejected),
+                    )
+                if cancelled():
+                    raise ReplayDeferred
+                if witness is None:
+                    raise WorkerError("no alternate witness available")
+                return witness_client(end)
+
+            if len(self._pool.witness_hosts) > 1:
+                reservation.retry = retry_witness
+
+            def witness_client(end: float = float("inf")) -> RemoteWorkerClient:
                 nonlocal witness
                 if witness is None and self._pool.witness_host is not None:
                     try:
@@ -1395,8 +1459,7 @@ class FleetRunner:
                         raise WorkerError(_JAIL_ERROR) from exc
                 if strict:
                     # A daemon may have restarted since the research reservation.
-                    deadline = time.monotonic() + self._config.acquire_timeout_s
-                    rejected: set[str] = set()
+                    deadline = min(end, time.monotonic() + self._config.acquire_timeout_s)
                     while witness is not None and not cancelled():
                         try:
                             health = witness_rpc(cancelled, witness.client.health)
@@ -1442,8 +1505,11 @@ class FleetRunner:
                     if cancelled():
                         raise ReplayDeferred
                     if witness is None:
-                        if not self._pool.lane_busy(require_jailed=True):
-                            self.stop(_JAIL_ERROR)
+                        if time.monotonic() >= end or self._pool.lane_busy(
+                            require_jailed=True, excluded=frozenset(rejected), work=node
+                        ):
+                            raise WorkerError("independent jailed witness busy")
+                        self.stop(_JAIL_ERROR)
                         raise WorkerError(_JAIL_ERROR)
                 if witness is not None:
                     reservation.host = witness.reserved_host
@@ -1814,6 +1880,7 @@ class FleetRunner:
         ticker.start()
         if config.async_witness:
             self._replays = ThreadPoolExecutor(
+                # Size for configured hosts: temporarily offline lanes may recover mid-run.
                 max_workers=config.witness_concurrency * len(config.witness_hosts),
                 thread_name_prefix="fleet-witness",
             )
