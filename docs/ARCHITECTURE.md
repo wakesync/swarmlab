@@ -85,3 +85,27 @@ Scoped operational playbooks routed from [AGENTS.md](../AGENTS.md):
 - [docs/playbooks/adversarial-review.md](playbooks/adversarial-review.md)
 - [docs/playbooks/gate-triage.md](playbooks/gate-triage.md)
 - [docs/playbooks/swarm_experiments.md](playbooks/swarm_experiments.md)
+
+### Offline trace releases and R2
+
+The CLI injects the harness scrubber and dataset exporters into `telemetry.trace_bundle`.
+The ledger must contain the problem specs (for DPO direction), attempts and referenced
+receipts. Use a ledger scoped to the intended release: `--run-id` selects the DVR stream,
+not ledger records. `--problem-id` filters the ledger only. `--detail-level summary_only`
+projects the DVR only; the datasets still contain scrubbed patches and tool summaries.
+
+```sh
+swarmlab traces bundle --ledger ledger --run-id example --telemetry-db events.sqlite --out release
+swarmlab traces verify --bundle release
+swarmlab traces publish --bundle release --endpoint "$R2_ENDPOINT" --bucket runs --dry-run
+swarmlab telemetry publish --bundle release/dvr --run-id example --endpoint "$R2_ENDPOINT" --bucket runs --dry-run
+```
+
+Omit `--telemetry-db` for a ledger-only release. The output directory must not exist.
+Repeat `--extra-secret-env NAME` on trace commands for additional literal secret checks.
+Verification checks local integrity, not authorship: pin `manifest_sha256` out of band.
+Source IDs are preserved for lineage, even when scrubbing changes the exported bytes.
+Trace objects live under `[prefix/]traces/<manifest_sha256>/`, with `README.md` and
+`bundle_manifest.json` last. DVR-only publishing uses `[prefix/]runs/<public_run_id>/`.
+Dry runs require no credentials. Only remove `--dry-run` after reviewing the ordered keys
+and setting `SWARMLAB_R2_ACCESS_KEY_ID` and `SWARMLAB_R2_SECRET_ACCESS_KEY` in the environment.

@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Protocol
 
 from swarmlab.telemetry.flusher import MANIFEST_NAME, load_and_verify_bundle
+from swarmlab.telemetry.trace_bundle import INDEX, Scrub, verify_trace
 
 __all__ = [
     "IMMUTABLE_CACHE_CONTROL",
@@ -273,6 +274,12 @@ def _content_type(relative: str) -> str:
     # manifest SHA-256 over the exact stored bytes before decompressing.
     if relative.endswith(".gz"):
         return "application/gzip"
+    if relative.endswith(".jsonl"):
+        return "application/x-ndjson"
+    if relative.endswith(".md"):
+        return "text/markdown; charset=utf-8"
+    if relative.endswith(".diff"):
+        return "text/plain; charset=utf-8"
     return "application/json"
 
 
@@ -322,35 +329,49 @@ class R2Publisher:
             raise PublishError("upload failed") from None
         return key
 
-    def publish_bundle(self, bundle_dir: Path | str, run_id: str) -> PublishResult:
+    def publish_bundle(
+        self, bundle_dir: Path | str, run_id: str, *, dry_run: bool = False
+    ) -> PublishResult:
         """Verify then upload ``run_id``'s bundle: immutable objects first, manifest last."""
         verified = load_and_verify_bundle(bundle_dir, run_id)
-        uploaded: list[str] = []
-        immutable = [ref.path for ref in verified.manifest.chunks] + [
-            ref.path for ref in verified.manifest.keyframes
-        ]
-        for relative in immutable:
-            body = verified.artifacts[relative]
-            uploaded.append(
+        return self._publish(f"runs/{run_id}", run_id, verified.artifacts, MANIFEST_NAME, dry_run)
+
+    def publish_trace(
+        self,
+        bundle_dir: Path,
+        scrub: Scrub,
+        *,
+        dry_run: bool = False,
+        secrets: tuple[str, ...] = (),
+    ) -> PublishResult:
+        manifest, data = verify_trace(bundle_dir, scrub, secrets)
+        return self._publish(
+            f"traces/{manifest.manifest_sha256}", manifest.run_id, data, INDEX, dry_run
+        )
+
+    def _publish(
+        self, prefix: str, run_id: str, data: Mapping[str, bytes], index: str, dry_run: bool
+    ) -> PublishResult:
+        keys: list[str] = []
+
+        def priority(name: str) -> int:
+            if name == index:
+                return 3
+            if name == "README.md":
+                return 2
+            return int(name.endswith("/manifest.json"))
+
+        for name in sorted(data, key=priority):
+            relative = f"{prefix}/{name}"
+            if dry_run:
+                keys.append(self._config.object_key(relative))
+                continue
+            cache = MANIFEST_CACHE_CONTROL if priority(name) else IMMUTABLE_CACHE_CONTROL
+            keys.append(
                 self._put(
-                    f"runs/{run_id}/{relative}",
-                    body,
-                    {
-                        "cache-control": IMMUTABLE_CACHE_CONTROL,
-                        "content-type": _content_type(relative),
-                    },
+                    relative,
+                    data[name],
+                    {"cache-control": cache, "content-type": _content_type(name)},
                 )
             )
-        manifest_body = verified.artifacts[MANIFEST_NAME]
-        uploaded.append(
-            self._put(
-                f"runs/{run_id}/{MANIFEST_NAME}",
-                manifest_body,
-                {"cache-control": MANIFEST_CACHE_CONTROL, "content-type": "application/json"},
-            )
-        )
-        return PublishResult(
-            run_id=run_id,
-            uploaded_keys=tuple(uploaded),
-            manifest_sha256=hashlib.sha256(manifest_body).hexdigest(),
-        )
+        return PublishResult(run_id, tuple(keys), hashlib.sha256(data[index]).hexdigest())
