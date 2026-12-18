@@ -83,9 +83,9 @@ from swarmlab.telemetry import (
     load_and_verify_bundle,
 )
 from swarmlab.telemetry.limits import validation_message
-from swarmlab.telemetry.r2_publisher import R2Publisher, S3Config
+from swarmlab.telemetry.r2_publisher import PublishError, R2Publisher, S3Config
 from swarmlab.telemetry.schema import RUN_ID_PATTERN
-from swarmlab.telemetry.trace_bundle import build_trace, verify_trace
+from swarmlab.telemetry.trace_bundle import EmptySelection, build_trace, verify_trace
 
 _EMPTY_SHA256 = sha256_text("")
 _GUARD_ENV_DIGEST = sha256_text("swarmlab:cli-step-guard:v1")
@@ -1041,11 +1041,17 @@ def _datasets(store: LedgerStore, rows: list[TrajectoryRecord], dest: Path) -> d
 
 def _release(args: argparse.Namespace) -> int:
     # Do not surface validation input, credential values or transport exceptions.
+    category = "config"
     try:
         secrets = tuple(os.environ[name] for name in args.extra_secret_env)
         if any(not secret for secret in secrets):
             raise ValueError("empty secret")
         if args.action == "bundle":
+            if not args.problem_id and not args.all_problems:
+                raise _CliError("config: supply --problem-id or --all-problems")
+            if args.detail_level == "summary_only" and args.dvr_detail_level == "full":
+                raise _CliError("config: summary releases cannot include full DVR")
+            category = "integrity"
             m = build_trace(
                 args.ledger,
                 args.out,
@@ -1056,8 +1062,12 @@ def _release(args: argparse.Namespace) -> int:
                 secrets,
                 scrub_text,
                 _datasets,
+                all_problems=args.all_problems,
+                allow_empty=args.allow_empty,
+                dvr_level=DetailLevel(args.dvr_detail_level) if args.dvr_detail_level else None,
             )
         elif args.action == "verify":
+            category = "integrity"
             m, _ = verify_trace(args.bundle, scrub_text, secrets)
         else:
             config = S3Config(
@@ -1071,6 +1081,7 @@ def _release(args: argparse.Namespace) -> int:
                 else os.environ["SWARMLAB_R2_SECRET_ACCESS_KEY"],
             )
             publisher = R2Publisher(config)
+            category = "integrity"
             if args.command == "telemetry":
                 result = publisher.publish_bundle(args.bundle, args.run_id, dry_run=args.dry_run)
             else:
@@ -1082,16 +1093,25 @@ def _release(args: argparse.Namespace) -> int:
                     "dry_run": args.dry_run,
                     "run_id": result.run_id,
                     "keys": result.uploaded_keys,
+                    "manifest_sha256": result.manifest_sha256,
+                    "index_bytes_sha256": result.index_bytes_sha256,
                     "bucket": args.bucket,
                 }
             )
             return 0
         _print_json(m.model_dump(mode="json", exclude={"files"}))
         return 0
+    except _CliError:
+        raise
+    except EmptySelection:
+        raise _CliError("config: empty ledger selection; use --allow-empty to permit") from None
+    except TelemetryScrubError:
+        category = "scrub"
+    except PublishError:
+        category = "transport"
     except Exception:
-        raise _CliError(
-            "release failed: check inputs, integrity, scrub policy and publisher configuration"
-        ) from None
+        pass
+    raise _CliError(f"release failed: {category}") from None
 
 
 def _cmd_telemetry_flush(args: argparse.Namespace) -> int:
@@ -1324,20 +1344,29 @@ def build_parser() -> argparse.ArgumentParser:
     bundle.add_argument("--ledger", type=Path, required=True)
     bundle.add_argument("--out", type=Path, required=True)
     bundle.add_argument("--run-id", required=True)
-    bundle.add_argument("--problem-id")
+    scope = bundle.add_mutually_exclusive_group()
+    scope.add_argument("--problem-id")
+    scope.add_argument("--all-problems", action="store_true")
+    bundle.add_argument("--allow-empty", action="store_true")
+    bundle.add_argument("--dvr-detail-level", choices=["full", "summary_only"])
     bundle.add_argument("--telemetry-db", type=Path)
     bundle.add_argument(
         "--detail-level",
         choices=["full", "summary_only"],
         default="full",
-        help="DVR projection only",
+        help="Whole release projection",
     )
     bundle.set_defaults(handler=_release, action="bundle")
     check = traces.add_parser("verify")
     check.add_argument("--bundle", type=Path, required=True)
     check.set_defaults(handler=_release, action="verify")
     for cmd in (bundle, check):
-        cmd.add_argument("--extra-secret-env", action="append", default=[])
+        cmd.add_argument(
+            "--extra-secret-env",
+            action="append",
+            default=[],
+            help="Repeat the same names on bundle, verify and publish",
+        )
     for group in (tel_sub, traces):
         pub = group.add_parser(
             "publish",
@@ -1347,7 +1376,12 @@ def build_parser() -> argparse.ArgumentParser:
         if group is tel_sub:
             pub.add_argument("--run-id", required=True)
         else:
-            pub.add_argument("--extra-secret-env", action="append", default=[])
+            pub.add_argument(
+                "--extra-secret-env",
+                action="append",
+                default=[],
+                help="Repeat the same names on bundle, verify and publish",
+            )
         pub.add_argument("--endpoint", required=True)
         pub.add_argument("--bucket", required=True)
         pub.add_argument("--prefix", default="")

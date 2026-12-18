@@ -262,11 +262,12 @@ def sign_v4(
 
 @dataclass(frozen=True)
 class PublishResult:
-    """Ordered object keys uploaded for one bundle (manifest is always last)."""
+    """Canonical manifest digest, raw index byte digest and ordered keys (index last)."""
 
     run_id: str
     uploaded_keys: tuple[str, ...]
     manifest_sha256: str
+    index_bytes_sha256: str
 
 
 def _content_type(relative: str) -> str:
@@ -334,7 +335,14 @@ class R2Publisher:
     ) -> PublishResult:
         """Verify then upload ``run_id``'s bundle: immutable objects first, manifest last."""
         verified = load_and_verify_bundle(bundle_dir, run_id)
-        return self._publish(f"runs/{run_id}", run_id, verified.artifacts, MANIFEST_NAME, dry_run)
+        return self._publish(
+            f"runs/{run_id}",
+            run_id,
+            verified.artifacts,
+            MANIFEST_NAME,
+            dry_run,
+            verified.manifest.manifest_sha256,
+        )
 
     def publish_trace(
         self,
@@ -346,11 +354,22 @@ class R2Publisher:
     ) -> PublishResult:
         manifest, data = verify_trace(bundle_dir, scrub, secrets)
         return self._publish(
-            f"traces/{manifest.manifest_sha256}", manifest.run_id, data, INDEX, dry_run
+            f"traces/{manifest.manifest_sha256}",
+            manifest.run_id,
+            data,
+            INDEX,
+            dry_run,
+            manifest.manifest_sha256,
         )
 
     def _publish(
-        self, prefix: str, run_id: str, data: Mapping[str, bytes], index: str, dry_run: bool
+        self,
+        prefix: str,
+        run_id: str,
+        data: Mapping[str, bytes],
+        index: str,
+        dry_run: bool,
+        digest: str,
     ) -> PublishResult:
         keys: list[str] = []
 
@@ -358,8 +377,8 @@ class R2Publisher:
             if name == index:
                 return 3
             if name == "README.md":
-                return 2
-            return int(name.endswith("/manifest.json"))
+                return 1
+            return 2 * int(name.endswith("/manifest.json"))
 
         for name in sorted(data, key=priority):
             relative = f"{prefix}/{name}"
@@ -374,4 +393,4 @@ class R2Publisher:
                     {"cache-control": cache, "content-type": _content_type(name)},
                 )
             )
-        return PublishResult(run_id, tuple(keys), hashlib.sha256(data[index]).hexdigest())
+        return PublishResult(run_id, tuple(keys), digest, hashlib.sha256(data[index]).hexdigest())

@@ -51,10 +51,21 @@ def test_publish(
     ]
     assert plan["keys"][-1].endswith("/" + last)
     if command == "traces":
-        assert plan["keys"][-2].endswith("/README.md")
+        assert plan["keys"][-3].endswith("/README.md")
+        assert plan["keys"][-2].endswith("/manifest.json")
     assert transport.calls[-1][2]["cache-control"] == MANIFEST_CACHE_CONTROL
     assert transport.calls[0][2]["cache-control"] == IMMUTABLE_CACHE_CONTROL
     transport.calls.clear()
+    if command == "traces":
+        assert plan["manifest_sha256"] in plan["keys"][0]
+        transport.fail_on = "/README.md"
+        assert main(args) != 0
+        err = capsys.readouterr().err
+        assert "transport" in err and config.secret_access_key not in err
+        assert len(transport.calls) > 1 and not any(
+            url.endswith(last) for _, url, _, _ in transport.calls
+        )
+        transport.calls.clear()
     next(root.rglob(last)).write_bytes(b"{}")
     assert main(args) != 0
     assert not transport.calls

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 
 from swarmlab.cli import _datasets, main
 from swarmlab.contracts import (
@@ -60,6 +61,7 @@ def release(root: Path) -> Path:
         TOKENS[-1:],
         scrub_text,
         _datasets,
+        all_problems=True,
     )
     return out
 
@@ -72,6 +74,7 @@ def test_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, level: str) ->
     args = [
         "traces",
         "bundle",
+        "--all-problems",
         "--run-id",
         "run-1",
         "--ledger",
@@ -87,9 +90,11 @@ def test_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, level: str) ->
     ]
     assert main(args) == 0
     assert main(["traces", "verify", "--bundle", str(out)]) == 0
-    assert json.loads((out / INDEX).read_bytes())["counts"] == dict(
-        rlvr=2, sft=1, dpo=1, patches=1, receipts=2
-    )
+    assert yaml.safe_load((out / "README.md").read_text().split("---")[1])["license"] == "mit"
+    if level == "full":
+        assert json.loads((out / INDEX).read_bytes())["counts"] == dict(
+            rlvr_rows=2, sft_rows=1, dpo_pairs=1, patches=1, receipts=2, lineage_nodes=2
+        )
     assert len(json.loads((out / "lineage.json").read_bytes())["events"]) == 2
     for f in out.rglob("*"):
         if f.is_file():
@@ -98,7 +103,9 @@ def test_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, level: str) ->
     assert main(args) != 0
 
 
-@pytest.mark.parametrize("kind", ["extra", "tamper", "digest", "traversal", "leak", "link"])
+@pytest.mark.parametrize(
+    "kind", ["extra", "tamper", "digest", "traversal", "absolute", "leak", "link"]
+)
 def test_reject(tmp_path: Path, kind: str) -> None:
     root = release(tmp_path)
     index = root / INDEX
@@ -117,6 +124,8 @@ def test_reject(tmp_path: Path, kind: str) -> None:
                 "bytes": len(body),
                 "sha256": hashlib.sha256(body).hexdigest(),
             }
+        elif kind == "absolute":
+            m["files"]["/outside"] = m["files"]["README.md"]
         elif kind == "traversal":
             m["files"]["../outside"] = m["files"]["README.md"]
         m.pop("manifest_sha256")
@@ -137,6 +146,7 @@ def test_bad_receipt_is_atomic(tmp_path: Path) -> None:
             [
                 "traces",
                 "bundle",
+                "--all-problems",
                 "--ledger",
                 str(tmp_path / "ledger"),
                 "--out",
@@ -158,6 +168,7 @@ def test_ledger_only_filter(tmp_path: Path) -> None:
             [
                 "traces",
                 "bundle",
+                "--allow-empty",
                 "--ledger",
                 str(tmp_path / "ledger"),
                 "--out",
@@ -172,4 +183,145 @@ def test_ledger_only_filter(tmp_path: Path) -> None:
     )
     assert not (out / "dvr").exists()
     assert not (out / "datasets/rlvr.jsonl").read_bytes()
+    assert main(["traces", "verify", "--bundle", str(out)]) == 0
+
+
+def resign(root: Path) -> None:
+    index = root / INDEX
+    manifest = json.loads(index.read_bytes())
+    manifest.pop("manifest_sha256")
+    manifest["files"] = {
+        p.relative_to(root).as_posix(): dict(
+            bytes=p.stat().st_size, sha256=hashlib.sha256(p.read_bytes()).hexdigest()
+        )
+        for p in root.rglob("*")
+        if p.is_file() and p != index
+    }
+    manifest["manifest_sha256"] = canonical_sha256(manifest)
+    index.write_bytes(canonical_json_bytes(manifest))
+
+
+@pytest.mark.parametrize("kind", ["count", "orphan", "receipt", "secret", "sft", "lineage"])
+def test_resigned(tmp_path: Path, kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = release(tmp_path)
+    monkeypatch.setenv("CUSTOM", TOKENS[-1])
+    if kind == "count":
+        m = json.loads((root / INDEX).read_bytes())
+        m["counts"]["rlvr_rows"] += 1
+        (root / INDEX).write_bytes(canonical_json_bytes(m))
+    elif kind == "orphan":
+        (root / "patches" / ("a" * 64 + ".diff")).touch()
+    elif kind == "receipt":
+        next((root / "receipts").iterdir()).unlink()
+    elif kind == "secret":
+        (root / "README.md").write_text(TOKENS[-1])
+    elif kind == "sft":
+        (root / "datasets/sft.jsonl").write_bytes((root / "datasets/rlvr.jsonl").read_bytes())
+    else:
+        lineage = json.loads((root / "lineage.json").read_bytes())
+        lineage["trajectories"][0]["attempt_id"] = "a" * 64
+        (root / "lineage.json").write_bytes(canonical_json_bytes(lineage))
+    resign(root)
+    assert main(["traces", "verify", "--bundle", str(root), "--extra-secret-env", "CUSTOM"]) != 0
+
+
+def test_scope(tmp_path: Path) -> None:
+    seed(tmp_path)
+    ledger = LedgerStore(tmp_path / "ledger")
+    ledger.save_problem(_problem(problem_id="second"))
+    a = _attempt("bob", "example", problem_id="second")
+    ledger.save_attempt(a)
+    ledger.save_trajectory(_trajectory(a, Verdict.FAIL))
+    out = tmp_path / "out"
+    args = [
+        "traces",
+        "bundle",
+        "--ledger",
+        str(tmp_path / "ledger"),
+        "--run-id",
+        "run-1",
+        "--out",
+        str(out),
+    ]
+    assert main(args) != 0
+    assert main([*args, "--problem-id", "absent"]) != 0
+    assert (
+        main(
+            [
+                *args,
+                "--all-problems",
+                "--detail-level",
+                "summary_only",
+                "--dvr-detail-level",
+                "full",
+            ]
+        )
+        != 0
+    )
+    out.mkdir()
+    assert main([*args, "--all-problems"]) != 0
+    out.rmdir()
+    assert main([*args, "--all-problems"]) == 0
+    assert json.loads((out / INDEX).read_bytes())["counts"]["lineage_nodes"] == 3
+    other = tmp_path / "other"
+    assert main([*args[:-1], str(other), "--all-problems"]) == 0
+    assert (out / INDEX).read_bytes() == (other / INDEX).read_bytes()
+    (out / "README.md").unlink()
+    assert main(["traces", "verify", "--bundle", str(out)]) != 0
+
+
+@pytest.mark.parametrize(
+    "path", ["datasets/rlvr.jsonl", "patches/example.diff", "receipts/example.json"]
+)
+def test_summary(tmp_path: Path, path: str) -> None:
+    seed(tmp_path)
+    root = tmp_path / "summary"
+    assert (
+        main(
+            [
+                "traces",
+                "bundle",
+                "--ledger",
+                str(tmp_path / "ledger"),
+                "--run-id",
+                "run-1",
+                "--out",
+                str(root),
+                "--problem-id",
+                "toy-problem",
+                "--detail-level",
+                "summary_only",
+            ]
+        )
+        == 0
+    )
+    assert {p.name for p in root.iterdir()} == {INDEX, "README.md", "lineage.json"}
+    nodes = json.loads((root / "lineage.json").read_bytes())["trajectories"]
+    for row, node in zip(LedgerStore(tmp_path / "ledger").list_trajectories(), nodes, strict=True):
+        for key in ("attempt_id", "receipt_id", "trajectory_id", "problem_id"):
+            assert node[key] == hashlib.sha256(getattr(row, key).encode()).hexdigest()
+        assert not {"steps", "patch_diff"} & node.keys()
+    (root / path).parent.mkdir()
+    (root / path).touch()
+    resign(root)
+    assert main(["traces", "verify", "--bundle", str(root)]) != 0
+
+
+def test_mixed_detail(tmp_path: Path) -> None:
+    seed(tmp_path)
+    out = tmp_path / "mixed"
+    m = build_trace(
+        tmp_path / "ledger",
+        out,
+        "run-1",
+        DetailLevel.FULL,
+        tmp_path / "db",
+        "toy-problem",
+        TOKENS[-1:],
+        scrub_text,
+        _datasets,
+        dvr_level=DetailLevel.SUMMARY_ONLY,
+    )
+    assert m.dvr_detail_level == DetailLevel.SUMMARY_ONLY and m.dataset_detail_level == "full"
+    assert (out / "datasets/rlvr.jsonl").stat().st_size > 0
     assert main(["traces", "verify", "--bundle", str(out)]) == 0
