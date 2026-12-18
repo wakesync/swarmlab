@@ -67,8 +67,101 @@ def engine() -> SwarmlabAuthzEngine:
 
 
 @pytest.mark.parametrize("case", SPEC["cases"], ids=[c["name"] for c in SPEC["cases"]])
-def test_policy(engine: SwarmlabAuthzEngine, case: dict[str, Any]) -> None:
+def test_policy_unit(engine: SwarmlabAuthzEngine, case: dict[str, Any]) -> None:
+    # Keep exact Cedar inputs even where the PEP rejects before evaluation.
     assert engine.evaluate(case, SPEC["entities"]) == case["expect"]
+
+
+def http_case(case: dict[str, Any]) -> bool:
+    # GitHub and Steward capability actions have no network PEP endpoint.
+    # DNS uses the wire stub below, not an HTTP action. The listener fixes
+    # route and name_source, so direct and empty/literal/unknown sources are unit-only.
+    ctx = case["context"]
+    return (
+        case["action"] == "egress.connect"
+        and ctx["route"] != "direct"
+        and ctx["name_source"] not in ("", "ip_literal", "unknown")
+    )
+
+
+def corpus_engine(case: dict[str, Any]) -> SwarmlabAuthzEngine:
+    principal = case["principal"]
+    entities = SPEC["entities"]
+    r = registry()
+    if principal != "unknown":  # An unknown principal has no live binding.
+        attrs = next(e["attrs"] for e in entities if e["uid"]["id"] == principal)
+        groups = [g["__entity"] for g in attrs["egress_groups"]]
+        domains = [e["uid"]["id"] for e in entities if any(g in e["parents"] for g in groups)]
+        lease = token(
+            sub=principal,
+            grant_id=attrs["grant_id"],
+            profile=attrs["policy_profile"],
+            scoped_repo=attrs.get("scoped_repo"),
+            allowed_domains=domains,
+        )
+        r.bind(IP, principal, 1, lease)
+    # Missing dst_ip is represented by an empty resolution, never a real lookup.
+    dst = case["context"].get("dst_ip")
+    return SwarmlabAuthzEngine(r, lambda name: [dst] if dst else [])
+
+
+@pytest.mark.parametrize(
+    "case", [c for c in SPEC["cases"] if http_case(c)], ids=lambda c: c["name"]
+)
+def test_policy_uds(case: dict[str, Any], tmp_path: Path) -> None:
+    engine = corpus_engine(case)
+    ctx = case["context"]
+    listener = {"tls_sni": 19100, "http_host": 19101, "connect_authority": 19102}[
+        ctx["name_source"]
+    ]
+    if ctx["route"] == "steward":
+        listener = 19103  # UDS bridge uses its own policy-only destination sentinel.
+    method = "CONNECT" if listener == 19102 else "GET"
+    authority = case["resource"][1]
+    if listener in (19101, 19102):
+        authority += f":{ctx['dst_port']}"
+    path = str(tmp_path / "authz")
+    with engine.server(path) as server, socket.socket(socket.AF_UNIX) as s:
+        worker = threading.Thread(target=server.handle_request, daemon=True)
+        worker.start()
+        s.settimeout(3)
+        s.connect(path)
+        s.sendall(
+            f"GET / HTTP/1.1\r\nHost: authz\r\nx-pep-ip: {IP}\r\nx-pep-listener: {listener}\r\n"
+            f"x-pep-method: {method}\r\nx-pep-name: {authority}\r\nConnection: close\r\n\r\n".encode()
+        )
+        with HTTPResponse(s) as response:
+            response.begin()
+            worker.join()
+            allowed = case["expect"] == "Allow"
+            assert response.status == (200 if allowed else 403)
+            expected = {}
+            if allowed:
+                binding = engine.registry.lookup(IP)
+                assert binding is not None
+                expected = {
+                    "x-swarmlab-sandbox-id": case["principal"],
+                    "x-swarmlab-grant-id": binding.grant_id,
+                    "x-swarmlab-generation": "1",
+                }
+                if listener != 19103:
+                    dst = ctx["dst_ip"]
+                    host = f"[{dst}]" if ":" in dst else dst
+                    expected["x-swarmlab-pinned-dst"] = f"{host}:{ctx['dst_port']}"
+            assert {
+                k.lower(): v
+                for k, v in response.getheaders()
+                if k.lower().startswith("x-swarmlab-")
+            } == expected
+
+
+@pytest.mark.parametrize(
+    "case", [c for c in SPEC["cases"] if c["action"] == "dns.resolve"], ids=lambda c: c["name"]
+)
+def test_policy_dns(case: dict[str, Any]) -> None:
+    kind = {"A": 1, "AAAA": 28, "TXT": 16}[case["context"]["qtype"]]
+    reply = SyntheticDnsStub(corpus_engine(case)).reply(query(case["resource"][1], kind), IP)
+    assert reply[3] & 15 in ((0,) if case["expect"] == "Allow" else (3, 5))
 
 
 @pytest.mark.parametrize(
@@ -244,7 +337,20 @@ def test_lifecycle(tmp_path: Path) -> None:
 
 
 @pytest.fixture
-def live(engine: SwarmlabAuthzEngine, monkeypatch: pytest.MonkeyPatch) -> Iterator[ssl.SSLContext]:
+def ports() -> dict[int, int]:
+    with ExitStack() as stack:
+        reserved = {p: stack.enter_context(socket.socket()) for p in range(19100, 19104)}
+        for sock in reserved.values():
+            sock.bind((IP, 0))
+        return {p: sock.getsockname()[1] for p, sock in reserved.items()}
+
+
+@pytest.fixture
+def live(
+    engine: SwarmlabAuthzEngine, monkeypatch: pytest.MonkeyPatch, ports: dict[int, int]
+) -> Iterator[ssl.SSLContext]:
+    if not shutil.which("openssl"):
+        pytest.skip("Live Envoy TLS fixtures require openssl on PATH")
     image = "envoyproxy/envoy:v1.36-latest"
     docker = (
         shutil.which("docker")
@@ -301,7 +407,7 @@ def live(engine: SwarmlabAuthzEngine, monkeypatch: pytest.MonkeyPatch) -> Iterat
             capture_output=True,
         )
         config = Path(root) / "envoy.json"
-        config.write_text(generate(True, runtime_dir=root, bind_address=IP))
+        config.write_text(generate(True, runtime_dir=root, bind_address=IP, ports=ports))
         cmd += ["-c", str(config), "--disable-hot-restart", "--concurrency", "1", "-l", "warning"]
         subprocess.run([*cmd, "--mode", "validate"], check=True, timeout=20)
 
@@ -345,7 +451,7 @@ def live(engine: SwarmlabAuthzEngine, monkeypatch: pytest.MonkeyPatch) -> Iterat
             for _ in range(200):
                 assert proc.poll() is None
                 try:
-                    with socket.create_connection((IP, 19101), timeout=1):
+                    with socket.create_connection((IP, ports[19101]), timeout=1):
                         break
                 except OSError:
                     time.sleep(0.05)
@@ -364,7 +470,7 @@ def live(engine: SwarmlabAuthzEngine, monkeypatch: pytest.MonkeyPatch) -> Iterat
 def request(s: socket.socket, host: str = HOST, method: str = "GET") -> bytes:
     path = host if method == "CONNECT" else "/"
     s.sendall(
-        f"{method} {path} HTTP/1.1\r\nHost: {host}\r\nx-swarmlab-fake: fake\r\nx-pep-ip: fake\r\nx-tunnel-source: fake\r\nx-tunnel-sni: example.org\r\nx-swarmlab-pinned-dst: fake\r\nx-envoy-original-dst-host: fake\r\nConnection: close\r\n\r\n".encode()
+        f"{method} {path} HTTP/1.1\r\nHost: {host}\r\nx-swarmlab-fake: fake\r\nx-pep-ip: fake\r\nx-tunnel-source: fake\r\nx-tunnel-sni: example.org\r\nx-swarmlab-pinned-dst: fake\r\nx-envoy-original-dst-host: fake\r\nx-envoy-test: fake\r\nx-forwarded-for: 192.0.2.1\r\nx-request-id: fake\r\nConnection: close\r\n\r\n".encode()
     )
     data = b""
     while block := s.recv(4096):
@@ -375,9 +481,11 @@ def request(s: socket.socket, host: str = HOST, method: str = "GET") -> bytes:
 
 
 @pytest.mark.slow
-def test_live_19101(live: ssl.SSLContext, engine: SwarmlabAuthzEngine) -> None:
+def test_live_19101(
+    live: ssl.SSLContext, engine: SwarmlabAuthzEngine, ports: dict[int, int]
+) -> None:
     engine.registry.bind(IP, "sb", 2, token(profile="web-scrape-bulk"))
-    with socket.create_connection((IP, 19101), 3) as s:
+    with socket.create_connection((IP, ports[19101]), 3) as s:
         data = request(s)
         assert data.startswith(b"HTTP/1.1 200"), data
         assert (
@@ -386,15 +494,21 @@ def test_live_19101(live: ssl.SSLContext, engine: SwarmlabAuthzEngine) -> None:
             and b"x-tunnel-" not in data
             and b"x-envoy-original-dst-host" not in data
         )
-    with socket.create_connection((IP, 19101), 3) as s:
+        _, _, echo = data.partition(b"\r\n\r\n")
+        assert b"host: example.org" in echo
+        for prefix in (b"x-forwarded-", b"x-request-id", b"x-envoy-"):
+            assert prefix not in echo, echo
+    with socket.create_connection((IP, ports[19101]), 3) as s:
         assert b"403" in request(s, "other.org")[:15]
 
 
 @pytest.mark.slow
-def test_live_19103(live: ssl.SSLContext, engine: SwarmlabAuthzEngine) -> None:
+def test_live_19103(
+    live: ssl.SSLContext, engine: SwarmlabAuthzEngine, ports: dict[int, int]
+) -> None:
     def call(host: str) -> bytes:
         with live.wrap_socket(
-            socket.create_connection((IP, 19103), 3), server_hostname=STEWARD
+            socket.create_connection((IP, ports[19103]), 3), server_hostname=STEWARD
         ) as s:
             return request(s, host)
 
@@ -408,33 +522,37 @@ def test_live_19103(live: ssl.SSLContext, engine: SwarmlabAuthzEngine) -> None:
 
 
 @pytest.mark.slow
-def test_live_19102(live: ssl.SSLContext) -> None:
-    with socket.create_connection((IP, 19102), 3) as s:
+def test_live_19102(live: ssl.SSLContext, ports: dict[int, int]) -> None:
+    with socket.create_connection((IP, ports[19102]), 3) as s:
         data = request(s, HOST + ":443", "CONNECT")
         assert data.startswith(b"HTTP/1.1 200"), data
         with live.wrap_socket(s, server_hostname=HOST) as client:
             assert b"200" in request(client)[:15]
     for host, method in [("other.org:443", "CONNECT"), (HOST, "GET")]:
-        with socket.create_connection((IP, 19102), 3) as s:
+        with socket.create_connection((IP, ports[19102]), 3) as s:
             assert b"403" in request(s, host, method)[:15]
 
 
 @pytest.mark.slow
-def test_live_19100(live: ssl.SSLContext, engine: SwarmlabAuthzEngine) -> None:
-    with live.wrap_socket(socket.create_connection((IP, 19100), 3), server_hostname=HOST) as s:
+def test_live_19100(
+    live: ssl.SSLContext, engine: SwarmlabAuthzEngine, ports: dict[int, int]
+) -> None:
+    with live.wrap_socket(
+        socket.create_connection((IP, ports[19100]), 3), server_hostname=HOST
+    ) as s:
         assert b"200" in request(s)[:15]
     live.check_hostname = False
 
     def deny(host: str | None) -> None:
         with (
-            socket.create_connection((IP, 19100), 3) as s,
+            socket.create_connection((IP, ports[19100]), 3) as s,
             pytest.raises((ssl.SSLEOFError, ConnectionResetError)),
         ):
             live.wrap_socket(s, server_hostname=host)
 
     deny(None)
     deny("other.org")
-    with socket.create_connection((IP, 19100), 3) as s:
+    with socket.create_connection((IP, ports[19100]), 3) as s:
         s.sendall(b"GET / HTTP/1.1\r\nHost: example.org\r\n\r\n")
         with suppress(ConnectionResetError):
             assert not s.recv(10)
@@ -449,6 +567,31 @@ def test_live_19100(live: ssl.SSLContext, engine: SwarmlabAuthzEngine) -> None:
     deny(HOST)
 
 
+def test_dns_tcp_limit(engine: SwarmlabAuthzEngine) -> None:
+    udp, tcp = SyntheticDnsStub(engine).servers(IP, 0, tcp_limit=1)
+    with udp, tcp:
+        threading.Thread(target=tcp.serve_forever, args=(0.01,), daemon=True).start()
+        try:
+            address = (IP, tcp.server_address[1])
+            with socket.create_connection(address, 2) as first:
+                with socket.create_connection(address, 2) as excess:
+                    assert excess.recv(1) == b""
+                frame = len(query()).to_bytes(2, "big") + query()
+                first.sendall(frame)
+                size = int.from_bytes(first.recv(2, socket.MSG_WAITALL), "big")
+                assert first.recv(size, socket.MSG_WAITALL).endswith(synthetic("sb", HOST).packed)
+            # The worker releases its slot asynchronously after EOF.
+            for _ in range(50):
+                with socket.create_connection(address, 2) as fresh, suppress(ConnectionResetError):
+                    fresh.sendall(frame)
+                    if fresh.recv(2):
+                        return
+                time.sleep(0.01)
+            pytest.fail("TCP worker slot not released")
+        finally:
+            tcp.shutdown()
+
+
 def test_dns_wire(engine: SwarmlabAuthzEngine) -> None:
     stub = SyntheticDnsStub(engine)
     mixed = query("EXAMPLE.org")
@@ -456,8 +599,11 @@ def test_dns_wire(engine: SwarmlabAuthzEngine) -> None:
     opt = struct.pack("!BHHIH", 0, 41, 1232, 0x8000, 4) + b"\0\x0c\0\0"
     assert question(q + opt) == (HOST, 1, len(q))
     reply = stub.reply(q + opt, IP)
-    assert reply[:12] == struct.pack("!6H", 7, 0x8180, 1, 1, 0, 0)
-    assert reply[12:] == mixed[12:] + stub.reply(query(), IP)[len(mixed) :]
+    plain = stub.reply(query(), IP)
+    assert plain[10:12] == b"\0\0" and len(plain) == len(mixed) + 16
+    assert reply[:12] == struct.pack("!6H", 7, 0x8180, 1, 1, 0, 1)
+    assert reply[12:-11] == mixed[12:] + plain[len(mixed) :]
+    assert reply[-11:] == struct.pack("!BHHIH", 0, 41, 1232, 0, 0)
     assert stub.reply(mixed[:2] + b"\0\x20" + mixed[4:], IP)[2] == 0x80
     boundary = ".".join(["a" * 63] * 3 + ["b" * 61])
     assert question(query(boundary))[0] == boundary

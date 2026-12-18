@@ -7,6 +7,7 @@ import threading
 import time
 from collections import deque
 from ipaddress import IPv4Address
+from typing import Any
 
 from .authz_pep import STEWARD, SandboxBinding, SwarmlabAuthzEngine, hostname
 
@@ -114,10 +115,14 @@ class SyntheticDnsStub:
             answer = struct.pack(
                 "!HHHIH4s", 0xC00C, 1, 1, 30, 4, synthetic(b.sandbox_id, hostname(name)).packed
             )
-        return HEADER.pack(ident, flags, 1, int(bool(answer)), 0, 0) + data[12:end] + answer
+        opt = b""
+        if end < len(data):  # question() validated the sole additional RR as EDNS0.
+            opt = struct.pack("!BHHIH", 0, 41, 1232, 0, 0)
+        header = HEADER.pack(ident, flags, 1, int(bool(answer)), 0, int(bool(opt)))
+        return header + data[12:end] + answer + opt
 
     def servers(
-        self, host: str, port: int = 19104
+        self, host: str, port: int = 19104, *, tcp_limit: int = 64
     ) -> tuple[socketserver.UDPServer, socketserver.TCPServer]:
         stub = self
 
@@ -141,8 +146,26 @@ class SyntheticDnsStub:
             allow_reuse_address = True
             max_packet_size = 65535
 
+        slots = threading.BoundedSemaphore(tcp_limit)
+
         class StreamServer(socketserver.ThreadingTCPServer):
             allow_reuse_address = True
+
+            def process_request(self, request: Any, client_address: tuple[str, int]) -> None:
+                if not slots.acquire(blocking=False):
+                    self.shutdown_request(request)
+                    return
+                try:
+                    super().process_request(request, client_address)
+                except Exception:
+                    slots.release()
+                    raise
+
+            def process_request_thread(self, request: Any, client_address: tuple[str, int]) -> None:
+                try:
+                    super().process_request_thread(request, client_address)
+                finally:
+                    slots.release()
 
         tcp = StreamServer((host, port), TCP)
         try:

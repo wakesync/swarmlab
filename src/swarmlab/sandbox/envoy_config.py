@@ -66,6 +66,8 @@ r:remove('x-tunnel-sni')
 
 
 def hcm(port: int) -> dict[str, Any]:
+    # v2's no-MITM design accepts post-tunnel domain fronting to the same
+    # vetted IP: neither TLS passthrough nor CONNECT inspects the inner request.
     tunnel = port in (19100, 19102)
     route: dict[str, Any] = {"cluster": "steward-bridge" if port == 19103 else "pinned"}
     cfg: dict[str, Any] = {}
@@ -130,6 +132,7 @@ h:headers():replace('{PIN}',a['{PIN}'])
         ]
     # The router reads the pin from stream metadata, not a forwarded header.
     if port != 19103:
+        cfg.update(skip_xff_append=True, generate_request_id=False)
         filters.append(
             lua("""
 local r=h:headers()
@@ -137,21 +140,37 @@ local dst=r:get('x-swarmlab-pinned-dst')
 if not dst then h:respond({[':status']='403'},'');return end
 h:streamInfo():dynamicMetadata():set('swarmlab','dst',dst)
 r:remove('x-swarmlab-pinned-dst')
+local remove={}
+for k,v in pairs(r) do
+ if k:match('^x%-envoy%-') then table.insert(remove,k) end
+end
+for _,k in ipairs(remove) do r:remove(k) end
 """)
         )
     filters.append(
         {
             "name": "envoy.filters.http.router",
-            "typed_config": typed("filters.http.router.v3.Router"),
+            "typed_config": typed(
+                "filters.http.router.v3.Router", suppress_envoy_headers=port != 19103
+            ),
         }
     )
     match: dict[str, Any] = {"connect_matcher": {}} if tunnel else {"prefix": "/"}
-    routes = {
+    routes: dict[str, Any] = {
         "name": "egress",
         "virtual_hosts": [
             {"name": "egress", "domains": ["*"], "routes": [{"match": match, "route": route}]}
         ],
     }
+    if port != 19103:
+        # Envoy needs forwarded-proto for route selection; strip it at dispatch.
+        routes["request_headers_to_remove"] = [
+            "x-forwarded-proto",
+            "x-forwarded-for",
+            "x-forwarded-port",
+            "x-forwarded-host",
+            "x-request-id",
+        ]
     return {
         "name": "envoy.filters.network.http_connection_manager",
         "typed_config": typed(
