@@ -629,6 +629,7 @@ class ClusterWorkerDaemon:
         self._ticket_poll: Future[None] | None = None
         self.reaper = threading.Thread(target=self._reap)
         self.thin_interval = 5.0
+        self._thin_base_sectors: int | None = None
         self.thin_shutdown_s = 2.0
         self.maintenance = threading.Thread(
             target=self._maintain_thin, name="thin-maintenance", daemon=True
@@ -674,6 +675,7 @@ class ClusterWorkerDaemon:
                     or not 32 <= sectors // 2048 <= 4096
                 ):
                     raise ValueError("invalid thin work base")
+                self._thin_base_sectors = sectors
                 # Dedicated journal: only the configured template survives restart.
                 self._orphans = {
                     d.id
@@ -688,6 +690,7 @@ class ClusterWorkerDaemon:
             self.reaper.start()
             if self.thin:
                 self.maintenance.start()
+                self.thin[0].set_maintenance_thread(self.maintenance.ident)
         except BaseException:
             if self.thin is not None:
                 self.thin[0].close()
@@ -1388,9 +1391,15 @@ class ClusterWorkerDaemon:
 
     def _check_pressure(self, pool: DmThinPool) -> None:
         while True:
-            with maintenance_budget(0.5), pool.maintenance_lock():
-                if not pool.high():
-                    return
+            pool.check_maintenance_progress(0.5)
+            # Read-only status probe. Import and snapshot recheck under the pool lock.
+            try:
+                with maintenance_budget(5):
+                    high = pool.high()
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                raise ThinUnavailable("thin pool unavailable") from exc
+            if not high:
+                return
             if not self._evict_base(pool):
                 raise ThinPressure("allocation denied")
 
@@ -1497,9 +1506,11 @@ class ClusterWorkerDaemon:
             if self.thin is not None and not (req.repo_path or req.repo_url):
                 pool, base = self.thin
                 try:
-                    with maintenance_budget(0.5), pool.maintenance_lock():
-                        if pool.sizes[base] != req.work_mib * 2048:
-                            raise _HTTPError(400, "work_mib must match thin base")
+                    sectors = getattr(self, "_thin_base_sectors", None)
+                    if sectors is None:
+                        sectors = pool.sizes.get(base)
+                    if sectors != req.work_mib * 2048:
+                        raise _HTTPError(400, "work_mib must match thin base")
                     self._check_pressure(pool)
                 except ThinPressure as exc:
                     raise _HTTPError(429, "thin pool high watermark") from exc
@@ -1936,6 +1947,7 @@ class ClusterWorkerDaemon:
     def _maintain_thin(self) -> None:
         assert self.thin is not None
         pool, _ = self.thin
+        pool.set_maintenance_thread(threading.get_ident())
         delay = self.thin_interval
         while not self.stop_event.wait(delay):
             try:

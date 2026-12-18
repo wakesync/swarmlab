@@ -12,8 +12,9 @@ import sys
 import tarfile
 import threading
 import time
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -450,6 +451,9 @@ def test_worker_thin_cli_requires_complete_flags(args: list[str]) -> None:
         "busy_shutdown",
         "final_error",
         "stall",
+        "early_stall",
+        "late_stall",
+        "waiting_sweep",
         "blocked",
     ],
 )
@@ -652,6 +656,78 @@ def test_worker_thin_lifecycle(env: Env, monkeypatch: pytest.MonkeyPatch, mode: 
                 daemon._create(worker._Create())
             assert denied.value.code == (429 if mode == "pressure" else 503)
             assert k.ids == {base}
+            return
+        if mode in ("early_stall", "late_stall", "waiting_sweep"):
+            storage = daemon.thin[0]
+            daemon.urls = frozenset(["https://example.org/repo"])
+            warm, cold = [
+                worker._Create(repo_url="https://example.org/repo", base_sha=x * 40) for x in "ab"
+            ]
+
+            def build_image(*args: object) -> int:
+                return storage.import_base(image)
+
+            build = Mock(side_effect=build_image)
+            monkeypatch.setattr(daemon, "_build_base", build)
+            with daemon._session_workspace(warm):
+                pass
+            requests = [worker._Create(), warm, cold]
+            entered, resume = threading.Event(), threading.Event()
+
+            def wedge() -> None:
+                storage.set_maintenance_thread(threading.get_ident())
+                with storage.lock:
+                    entered.set()
+                    assert resume.wait(5)
+
+            def slow(args: list[str]) -> str:
+                if args[-1].startswith("create_snap ") and not entered.is_set():
+                    entered.set()
+                    assert resume.wait(5)
+                return k(args)
+
+            waiting = threading.Event()
+
+            def sweep_waiter() -> None:
+                storage.set_maintenance_thread(threading.get_ident())
+                waiting.set()
+                storage.sweep()
+
+            with ThreadPoolExecutor(5) as workers:
+                if mode == "waiting_sweep":
+                    monkeypatch.setattr(storage, "run", slow)
+                    first = workers.submit(storage.snapshot, base, "old", root / "work.ext4", 2, 2)
+                    try:
+                        assert entered.wait(2)
+                        sweep_job = workers.submit(sweep_waiter)
+                        assert waiting.wait(2)
+                        jobs = [workers.submit(daemon._create, req) for req in requests[:2]]
+                        time.sleep(0.8)
+                        assert not any(job.done() for job in jobs)
+                    finally:
+                        resume.set()
+                    sweep_job.result()
+                    assert all(job.result()["session_id"] for job in jobs)
+                    assert storage.release(first.result())
+                    return
+                if mode == "late_stall":
+                    # Model a lease acquired immediately after the advisory check.
+                    monkeypatch.setattr(storage, "check_maintenance_progress", Mock())
+                stalled = workers.submit(wedge)
+                try:
+                    assert entered.wait(2)
+                    for req in requests:
+                        with pytest.raises(worker._HTTPError) as denied:
+                            workers.submit(daemon._create, req).result(timeout=1.5)
+                        assert denied.value.code == 503
+                        assert isinstance(denied.value.__cause__, worker.ThinUnavailable)
+                        assert not daemon._admitted_sessions and not daemon._reserved_mem_mib
+                        assert len(daemon._bases) == 1
+                        assert not next(iter(daemon._bases.values())).pins
+                    assert build.call_count == (2 if mode == "late_stall" else 1)
+                finally:
+                    resume.set()
+                    stalled.result()
             return
         if mode == "repo":
             assert k.ids == {base}
@@ -1304,6 +1380,144 @@ def test_pack_staging_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
             daemon._build_base(pool, req, (source, sha, 32))
         assert calls == ["mount", "umount"]
     pool.import_base.assert_not_called()
+
+
+def test_warm_snapshot_burst(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    from swarmlab.cluster import worker_daemon as w
+
+    pool, kernel, image, _ = env
+    daemon = object.__new__(w.ClusterWorkerDaemon)
+    daemon.thin = pool, pool.import_base(image)
+    daemon._bases = {}
+    daemon._base_lock = threading.Lock()
+    url = "https://example.org/repo"
+    daemon.urls = frozenset([url])
+    req = w._Create(repo_url=url, base_sha="a" * 40)
+
+    def build(*args: object) -> int:
+        return pool.import_base(image)
+
+    monkeypatch.setattr(daemon, "_build_base", build)
+    with daemon._session_workspace(req):
+        pass
+    admitted = threading.Barrier(10, timeout=5)
+    executing = threading.Event()
+
+    def slow(args: list[str]) -> str:
+        if args[-1].startswith("create_snap "):
+            if not executing.is_set():
+                executing.set()
+                admitted.wait()
+            time.sleep(0.18)
+        return kernel(args)
+
+    def create(n: int) -> int:
+        with daemon._session_workspace(req) as (_, _, _, disk):
+            assert disk
+            if n:
+                admitted.wait()
+            return pool.snapshot(disk[1], str(n), image.parent / str(n) / "work.ext4", 10, 11)
+
+    monkeypatch.setattr(pool, "run", slow)
+    with ThreadPoolExecutor(10) as executor:
+        jobs = [executor.submit(create, 0)]
+        assert executing.wait(2)
+        jobs.extend(executor.submit(create, n) for n in range(1, 10))
+        assert len({job.result() for job in jobs}) == 10
+    pool.close()
+
+
+def test_lock_lease_and_budget() -> None:
+    lock = thin._TrackedRLock()
+    with ThreadPoolExecutor(1) as worker, lock:
+        lease = lock.lease
+        with lock, pytest.raises(RuntimeError):
+            worker.submit(lock.release).result()
+        assert lock.lease == lease == (threading.get_ident(), 1)
+    assert lock.lease == (None, 2)
+    with thin.maintenance_budget(1):
+        outer = thin._deadline.get()
+        with thin.maintenance_budget(10):
+            assert thin._deadline.get() == outer
+
+
+def test_progressing_sweep(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    pool, _, image, _ = env
+    base = pool.import_base(image)
+    for owner in ("one", "two"):
+        pool.retire(pool.snapshot(base, owner, image.parent / owner / "work.ext4", 10, 11))
+    first, advance, second, finish = (threading.Event() for _ in range(4))
+    release = pool._release
+    acquire = pool.lock.acquire
+
+    def step(i: int) -> bool:
+        pool.set_maintenance_thread(threading.get_ident())
+        (first if i == 2 else second).set()
+        assert (advance if i == 2 else finish).wait(3)
+        return release(i)
+
+    def contend(blocking: bool = True, timeout: float = -1) -> bool:
+        if threading.current_thread() is threading.main_thread():
+            advance.set()
+            assert second.wait(2)
+        return acquire(blocking, timeout)
+
+    monkeypatch.setattr(pool, "_release", step)
+    monkeypatch.setattr(pool.lock, "acquire", contend)
+    with ThreadPoolExecutor(1) as executor:
+        job = executor.submit(pool.sweep)
+        try:
+            assert first.wait(2)
+            pool.check_maintenance_progress(0.05)
+        finally:
+            finish.set()
+        assert job.result() == (2, 3)
+    pool.close()
+
+
+def test_pressure_probe_errors(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    from swarmlab.cluster import worker_daemon as w
+
+    pool, _, _, _ = env
+    daemon = object.__new__(w.ClusterWorkerDaemon)
+    for error in (TimeoutError(), subprocess.TimeoutExpired("dmsetup", 5), OSError()):
+        monkeypatch.setattr(pool, "run", Mock(side_effect=error))
+        with pytest.raises(w.ThinUnavailable, match="thin pool unavailable") as caught:
+            daemon._check_pressure(pool)
+        assert caught.value.__cause__ is error
+    pool.close()
+
+
+def test_sweep_yields_between_devices(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    pool, _, image, _ = env
+    base = pool.import_base(image)
+    for owner in ("one", "two"):
+        pool.enqueue_retirement(
+            pool.snapshot(base, owner, image.parent / owner / "work.ext4", 10, 11)
+        )
+    lock = pool.maintenance_lock
+    mid = threading.Event()
+    resume = threading.Event()
+
+    @contextmanager
+    def step() -> Generator[None]:
+        with lock():
+            yield
+        if pool._last_attempt == 2:
+            mid.set()
+            assert resume.wait(5)
+
+    monkeypatch.setattr(pool, "maintenance_lock", step)
+    with ThreadPoolExecutor(1) as executor:
+        job = executor.submit(pool.sweep)
+        try:
+            assert mid.wait(2)
+            with thin.maintenance_budget(1), lock():
+                assert pool.release(3)
+        finally:
+            resume.set()
+        assert job.result() == (2,)
+    pool.close()
 
 
 def test_repo_pressure(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -20,7 +20,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from threading import RLock, Thread
+from threading import RLock, Thread, get_ident
 from typing import Any
 
 from swarmlab.core.thin_storage import RETIRING, Device, State, ThinUnavailable, advance
@@ -33,7 +33,9 @@ _deadline = ContextVar[float | None]("thin_deadline", default=None)
 
 @contextmanager
 def maintenance_budget(seconds: float = 10) -> Generator[None]:
-    token = _deadline.set(time.monotonic() + seconds)
+    prev = _deadline.get()
+    end = time.monotonic() + seconds
+    token = _deadline.set(end if prev is None else min(prev, end))
     try:
         yield
     finally:
@@ -129,13 +131,56 @@ def block_id(path: Path) -> int:
     return info.st_rdev
 
 
+class _TrackedRLock:
+    """Publish one immutable lease per outer acquisition, including recursive users."""
+
+    def __init__(self) -> None:
+        self._lock = RLock()
+        self._owner: int | None = None
+        self._depth = 0
+        self._epoch = 0
+        self._lease: tuple[int | None, int] = (None, 0)
+
+    @property
+    def lease(self) -> tuple[int | None, int]:
+        return self._lease
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if not self._lock.acquire(blocking, timeout):
+            return False
+        if not self._depth:
+            self._epoch += 1
+            self._owner = get_ident()
+            self._lease = (self._owner, self._epoch)
+        self._depth += 1
+        return True
+
+    def release(self) -> None:
+        if self._owner != get_ident():
+            self._lock.release()  # Raise without changing the actual owner's lease.
+            return
+        if self._depth == 1:
+            self._epoch += 1
+            self._lease = (None, self._epoch)
+            self._owner = None
+        self._depth -= 1
+        self._lock.release()
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, *args: object) -> None:
+        self.release()
+
+
 class DmThinPool:
     def __init__(
         self, config: ThinPoolConfig, runner: Runner = run, *, initialize: bool = False
     ) -> None:
         self.config = config
         self.run = runner
-        self.lock = RLock()
+        self.lock = _TrackedRLock()
+        self._maintenance_ident: int | None = None
         self._last_attempt = 0
         self._pending_lock = RLock()
         self._pending: set[int] = set()
@@ -260,6 +305,36 @@ class DmThinPool:
 
         return identity, state, confirmed, sizes, nodes
 
+    def set_maintenance_thread(self, ident: int | None) -> None:
+        self._maintenance_ident = ident
+
+    def check_maintenance_progress(self, timeout: float = 0.5) -> None:
+        maint = self._maintenance_ident
+        before = self.lock.lease
+        if maint is None or before[0] != maint:
+            return
+        if self.lock.acquire(timeout=timeout):
+            self.lock.release()
+        elif self.lock.lease == before:
+            raise ThinUnavailable("thin pool maintenance stalled")
+
+    @contextmanager
+    def _work_lock(self, stall_timeout: float = 0.5) -> Generator[None]:
+        # Maintenance can take the lock after admission. Only time out a single
+        # uninterrupted maintenance lease, never an import or a progressing queue.
+        while True:
+            before = self.lock.lease
+            if self.lock.acquire(timeout=stall_timeout):
+                break
+            after = self.lock.lease
+            maint = self._maintenance_ident
+            if maint is not None and after[0] == maint and after == before:
+                raise ThinUnavailable("thin pool maintenance stalled")
+        try:
+            yield
+        finally:
+            self.lock.release()
+
     @contextmanager
     def maintenance_lock(self) -> Generator[None]:
         if not self.lock.acquire(timeout=_remaining()):
@@ -374,7 +449,7 @@ class DmThinPool:
 
     def import_base(self, image: Path) -> int:
         """Import an operator-owned, immutable ext4 file."""
-        with self.lock:
+        with self._work_lock():
             info = image.stat()
             if not stat.S_ISREG(info.st_mode) or not info.st_size or info.st_size % 512:
                 raise ValueError("invalid image")
@@ -412,7 +487,7 @@ class DmThinPool:
                 raise
 
     def snapshot(self, base: int, owner: str, target: Path, uid: int, gid: int) -> int:
-        with self.lock:
+        with self._work_lock():
             if (
                 type(base) is not int
                 or type(uid) is not int
@@ -506,10 +581,10 @@ class DmThinPool:
         return True
 
     def sweep(self) -> tuple[int, ...]:
-        with self.maintenance_lock():
-            with self._pending_lock:
-                pending = tuple(self._pending)
-            for i in pending:
+        with self._pending_lock:
+            pending = tuple(self._pending)
+        for i in pending:
+            with self.maintenance_lock():
                 _remaining()
                 try:
                     self.retire(i)
@@ -517,13 +592,23 @@ class DmThinPool:
                     logging.getLogger(__name__).exception("invalid queued retirement %s", i)
                 with self._pending_lock:
                     self._pending.discard(i)
-            released: list[int] = []
+            time.sleep(0)
+        released: list[int] = []
+        with self.maintenance_lock():
             ids = [d.id for d in self.state.devices if d.phase in RETIRING]
             # Resume after the last attempt, even when it consumed the entire tick.
             ids.sort(key=lambda i: (i <= self._last_attempt, i))
-            for i in ids:
-                _remaining()
+        for i in ids:
+            _remaining()
+            with self.maintenance_lock():
+                try:
+                    device = self.state.get(i)
+                except KeyError:
+                    continue
+                if device.phase not in RETIRING:
+                    continue
                 self._last_attempt = i
                 if self._release(i):
                     released.append(i)
-            return tuple(released)
+            time.sleep(0)
+        return tuple(released)
