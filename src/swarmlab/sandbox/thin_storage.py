@@ -506,10 +506,10 @@ class DmThinPool:
         return True
 
     def sweep(self) -> tuple[int, ...]:
-        with self.maintenance_lock():
-            with self._pending_lock:
-                pending = tuple(self._pending)
-            for i in pending:
+        with self._pending_lock:
+            pending = tuple(self._pending)
+        for i in pending:
+            with self.maintenance_lock():
                 _remaining()
                 try:
                     self.retire(i)
@@ -517,13 +517,21 @@ class DmThinPool:
                     logging.getLogger(__name__).exception("invalid queued retirement %s", i)
                 with self._pending_lock:
                     self._pending.discard(i)
-            released: list[int] = []
+        released: list[int] = []
+        with self.maintenance_lock():
             ids = [d.id for d in self.state.devices if d.phase in RETIRING]
             # Resume after the last attempt, even when it consumed the entire tick.
             ids.sort(key=lambda i: (i <= self._last_attempt, i))
-            for i in ids:
-                _remaining()
+        for i in ids:
+            _remaining()
+            with self.maintenance_lock():
+                try:
+                    device = self.state.get(i)
+                except KeyError:
+                    continue
+                if device.phase not in RETIRING:
+                    continue
                 self._last_attempt = i
                 if self._release(i):
                     released.append(i)
-            return tuple(released)
+        return tuple(released)

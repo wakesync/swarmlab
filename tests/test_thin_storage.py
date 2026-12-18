@@ -12,8 +12,9 @@ import sys
 import tarfile
 import threading
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -1304,6 +1305,88 @@ def test_pack_staging_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
             daemon._build_base(pool, req, (source, sha, 32))
         assert calls == ["mount", "umount"]
     pool.import_base.assert_not_called()
+
+
+def test_warm_snapshot_burst(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    from swarmlab.cluster import worker_daemon as w
+
+    pool, kernel, image, _ = env
+    daemon = object.__new__(w.ClusterWorkerDaemon)
+    daemon.thin = pool, pool.import_base(image)
+    daemon._bases = {}
+    daemon._base_lock = threading.Lock()
+    url = "https://example.org/repo"
+    daemon.urls = frozenset([url])
+    req = w._Create(repo_url=url, base_sha="a" * 40)
+    monkeypatch.setattr(daemon, "_build_base", lambda *args: pool.import_base(image))
+    with daemon._session_workspace(req):
+        pass
+    admitted = threading.Barrier(11, timeout=5)
+
+    def slow(args: list[str]) -> str:
+        if args[-1].startswith("create_snap "):
+            time.sleep(0.18)
+        return kernel(args)
+
+    def create(n: int) -> int:
+        with daemon._session_workspace(req) as (_, _, _, disk):
+            assert disk
+            admitted.wait()
+            return pool.snapshot(disk[1], str(n), image.parent / str(n) / "work.ext4", 10, 11)
+
+    monkeypatch.setattr(pool, "run", slow)
+    with ThreadPoolExecutor(10) as executor:
+        # All advisory probes must complete even while the journal lock is busy.
+        with pool.lock:
+            jobs = [executor.submit(create, n) for n in range(10)]
+            admitted.wait()
+        assert len({job.result() for job in jobs}) == 10
+    pool.close()
+
+
+def test_pressure_probe_errors(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    from swarmlab.cluster import worker_daemon as w
+
+    pool, _, _, _ = env
+    daemon = object.__new__(w.ClusterWorkerDaemon)
+    for error in (TimeoutError(), subprocess.TimeoutExpired("dmsetup", 5), OSError()):
+        monkeypatch.setattr(pool, "run", Mock(side_effect=error))
+        with pytest.raises(w.ThinUnavailable, match="thin pool unavailable") as caught:
+            daemon._check_pressure(pool)
+        assert caught.value.__cause__ is error
+    pool.close()
+
+
+def test_sweep_yields_between_devices(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    pool, _, image, _ = env
+    base = pool.import_base(image)
+    for owner in ("one", "two"):
+        pool.enqueue_retirement(
+            pool.snapshot(base, owner, image.parent / owner / "work.ext4", 10, 11)
+        )
+    lock = pool.maintenance_lock
+    mid = threading.Event()
+    resume = threading.Event()
+
+    @contextmanager
+    def step() -> Iterator[None]:
+        with lock():
+            yield
+        if pool._last_attempt == 2:
+            mid.set()
+            assert resume.wait(5)
+
+    monkeypatch.setattr(pool, "maintenance_lock", step)
+    with ThreadPoolExecutor(1) as executor:
+        job = executor.submit(pool.sweep)
+        try:
+            assert mid.wait(2)
+            with thin.maintenance_budget(1), lock():
+                assert pool.release(3)
+        finally:
+            resume.set()
+        assert job.result() == (2,)
+    pool.close()
 
 
 def test_repo_pressure(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
