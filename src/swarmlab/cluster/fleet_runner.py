@@ -31,6 +31,7 @@ import argparse
 import contextlib
 import itertools
 import json
+import logging
 import math
 import os
 import queue
@@ -105,6 +106,7 @@ from swarmlab.harness.live_agent import (
     RepoSource,
     SubmissionGate,
     VMShape,
+    WitnessReservation,
     WorkerError,
     WorkerHealth,
     compute_trusted_frontier,
@@ -163,6 +165,9 @@ class NodeState:
     last_error: str | None = None
     last_checked: float = 0.0
     failures: int = 0
+    witness_retry_at: float = 0.0
+    reserved_host: str = ""
+    reserved_daemon: str | None = None
     alias_of: str | None = None
 
     @property
@@ -378,6 +383,9 @@ class NodePool:
                     for index, node in enumerate(best):
                         node.inflight += 1
                         if witness_only or index == 1:
+                            if not node.witness_inflight:
+                                node.reserved_host = (node.node_name or "").strip().lower()
+                                node.reserved_daemon = node.daemon_id
                             node.witness_inflight += 1
                     return best
                 remaining = deadline - time.monotonic()
@@ -578,7 +586,7 @@ class NodePool:
             for work in available:
                 witnesses = self._witness_candidates_locked(work, require_jailed)
                 if witnesses:
-                    return work, min(witnesses, key=lambda n: (n.load(), n.url))
+                    return work, min(witnesses, key=self._witness_rank)
             if (
                 available
                 and not require_jailed
@@ -617,6 +625,10 @@ class NodePool:
         distinct_hosts = [n for n in candidates if n.node_name != work.node_name]
         return distinct_hosts or candidates
 
+    @staticmethod
+    def _witness_rank(node: NodeState) -> tuple[float, tuple[float, int], str]:
+        return max(0.0, node.witness_retry_at - time.monotonic()), node.load(), node.url
+
     def acquire_witness(
         self,
         work: NodeState,
@@ -624,6 +636,7 @@ class NodePool:
         timeout_s: float = 30.0,
         require_jailed: bool = False,
         stopped: Callable[[], bool] = lambda: False,
+        excluded: frozenset[str] = frozenset(),
     ) -> NodeState | None:
         """Reserve capacity on a healthy daemon independent of ``work``.
 
@@ -633,8 +646,12 @@ class NodePool:
         """
 
         def choose() -> tuple[NodeState, ...]:
-            candidates = self._witness_candidates_locked(work, require_jailed)
-            return (min(candidates, key=lambda n: (n.load(), n.url)),) if candidates else ()
+            candidates = [
+                n
+                for n in self._witness_candidates_locked(work, require_jailed)
+                if n.url not in excluded
+            ]
+            return (min(candidates, key=self._witness_rank),) if candidates else ()
 
         nodes = self._wait(choose, timeout_s, stopped, witness_only=True)
         return nodes[0] if nodes else None
@@ -645,6 +662,8 @@ class NodePool:
             if witness or node.witness_inflight > node.inflight:
                 node.witness_inflight = max(0, node.witness_inflight - 1)
             if failed:
+                if witness:
+                    node.witness_retry_at = time.monotonic() + 30.0
                 node.failures += 1
                 node.healthy = node.failures < 3 and node.healthy
                 node.last_checked = 0.0
@@ -654,7 +673,19 @@ class NodePool:
         """Least-loaded independent daemon for ``work`` without reserving capacity."""
         with self._lock:
             candidates = self._witness_candidates_locked(work)
-            return min(candidates, key=lambda n: (n.load(), n.url)) if candidates else None
+            return min(candidates, key=self._witness_rank) if candidates else None
+
+    def witness_status(self) -> dict[str, dict[str, int]]:
+        with self._lock:
+            return {
+                host: {
+                    "capacity": self.witness_concurrency,
+                    "inflight": sum(
+                        n.witness_inflight for n in self._nodes if n.reserved_host == host
+                    ),
+                }
+                for host in self.witness_hosts
+            }
 
 
 # ---------------------------------------------------------------------------
@@ -678,6 +709,12 @@ class FleetTask:
 
 
 type LLMFactory = Callable[[int], ChatClient]
+
+
+class _DerivedHosts(tuple[str, ...]):
+    """Keep explicit tuple input separate when dataclasses.replace copies both fields."""
+
+    explicit: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -724,9 +761,14 @@ class FleetConfig:
     witness_hosts: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self, "witness_hosts", _normalize_hosts(self.witness_host, self.witness_hosts)
-        )
+        explicit = self.witness_hosts
+        if isinstance(explicit, _DerivedHosts):
+            explicit = explicit.explicit
+        hosts = _normalize_hosts(self.witness_host, explicit)
+        if self.witness_host:
+            hosts = _DerivedHosts(hosts)
+            hosts.explicit = explicit
+        object.__setattr__(self, "witness_hosts", hosts)
         if self.async_witness and self.board is not None:
             raise ValueError("async witness cannot retain a board slot across episodes")
         if self.witness_concurrency < 1 or not 0 < self.witness_drain_s <= 86400:
@@ -1183,6 +1225,8 @@ class FleetRunner:
         if self._config.async_witness or self._config.witness_hosts:
             status["witness_shape"] = asdict(self._config.witness_shape or self._config.shape)
             status["witness_concurrency"] = self._config.witness_concurrency
+            status["witness_hosts"] = list(self._config.witness_hosts)
+            status["witness_by_host"] = self._pool.witness_status()
         if self._config.async_witness:
             status["waiting_producers"] = waiting
             status["pending_verifies"] = pending
@@ -1299,6 +1343,7 @@ class FleetRunner:
             )
             return None
         node, witness = pair
+        reservation = WitnessReservation(require_jailed=strict)
         failed = False
         submission: Callable[[], None] | None = None
         board_episode: BoardEpisode | None = None
@@ -1351,33 +1396,58 @@ class FleetRunner:
                 if strict:
                     # A daemon may have restarted since the research reservation.
                     deadline = time.monotonic() + self._config.acquire_timeout_s
-                    health = None
-                    while witness is not None and not replay_stop.is_set():
+                    rejected: set[str] = set()
+                    while witness is not None and not cancelled():
                         try:
                             health = witness_rpc(cancelled, witness.client.health)
                         except WorkerError:
                             health = None
-                        if health and health.ok:
+                        hosts = self._pool.witness_hosts
+                        if (
+                            health
+                            and health.ok
+                            and health.jailed_verify is True
+                            and health.daemon_id == witness.reserved_daemon
+                            and health.daemon_id != node.daemon_id
+                            and health.node.strip().lower() == witness.reserved_host
+                            and (not hosts or witness.reserved_host in hosts)
+                        ):
                             break
                         remaining = deadline - time.monotonic()
-                        if remaining <= 0 or replay_stop.wait(min(0.5, remaining)):
+                        if len(hosts) < 2 and (not health or not health.ok) and remaining > 0:
+                            if replay_stop.wait(min(0.5, remaining)):
+                                raise ReplayDeferred
+                            continue
+                        rejected.add(witness.url)
+                        self._pool.release(witness, failed=True, witness=True)
+                        witness = None
+                        remaining = deadline - time.monotonic()
+                        if (
+                            len(hosts) < 2
+                            or remaining <= 0
+                            or not any(
+                                n.url not in rejected
+                                and (n.node_name or "").strip().lower() in hosts
+                                for n in self._pool.nodes
+                            )
+                        ):
                             break
+                        witness = self._pool.acquire_witness(
+                            node,
+                            timeout_s=remaining,
+                            require_jailed=True,
+                            stopped=cancelled,
+                            excluded=frozenset(rejected),
+                        )
                     if cancelled():
                         raise ReplayDeferred
-                    if (
-                        not health
-                        or not health.ok
-                        or health.jailed_verify is not True
-                        or witness is None
-                        or health.daemon_id != witness.daemon_id
-                        or health.daemon_id == node.daemon_id
-                        or (
-                            self._pool.witness_hosts
-                            and health.node.strip().lower() not in self._pool.witness_hosts
-                        )
-                    ):
-                        self.stop(_JAIL_ERROR)
+                    if witness is None:
+                        if not self._pool.lane_busy(require_jailed=True):
+                            self.stop(_JAIL_ERROR)
                         raise WorkerError(_JAIL_ERROR)
+                if witness is not None:
+                    reservation.host = witness.reserved_host
+                    reservation.daemon_id = witness.reserved_daemon
                 return witness.client if witness is not None else node.client
 
             llm = self._episode_llm(index, lease)
@@ -1463,6 +1533,7 @@ class FleetRunner:
                 sensitive_values=tuple(v for v in (self._config.worker_token,) if v),
             )
             try:
+                agent.witness_reservation = reservation
                 if self._replays is not None:
                     agent.defer_submission = True
                 outcome = agent.run(hint)
@@ -1495,7 +1566,7 @@ class FleetRunner:
             with self._lock:
                 self._active.pop(rollout_id, None)
             if witness is not None:
-                self._pool.release(witness, witness=True)
+                self._pool.release(witness, failed=reservation.failed, witness=True)
             self._pool.release(node, failed=failed)
         if submission is not None and self._replays is not None:
             self._budget_stop_check(outcome)
@@ -1523,7 +1594,7 @@ class FleetRunner:
                         outcome.error = f"submission failed: {type(exc).__name__}"
                     finally:
                         if witness is not None:
-                            self._pool.release(witness, witness=True)
+                            self._pool.release(witness, failed=reservation.failed, witness=True)
                         self._finish(
                             problem,
                             board_episode,
@@ -1708,6 +1779,11 @@ class FleetRunner:
     def _run_fleet(self) -> FleetSummary:
         config = self._config
         self._pool.refresh(force=True, timeout_s=min(2.0, max(0.05, config.acquire_timeout_s)))
+        discovered = {(n.node_name or "").strip().lower() for n in self._pool.nodes}
+        missing = sorted(set(config.witness_hosts) - discovered)
+        if missing:
+            logging.getLogger(__name__).warning("Missing configured witness hosts: %s", missing)
+            self._emit("run.lifecycle", {"phase": "warning", "missing_witness_hosts": missing})
         for node in self._pool.healthy_nodes():
             if (
                 self._pool.witness_host

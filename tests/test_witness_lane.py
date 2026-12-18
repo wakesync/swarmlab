@@ -203,3 +203,18 @@ def test_multi_host_no_jailed_lane() -> None:
     work = pool.acquire(timeout_s=0)
     assert work and not pool.has_jailed_witness(1)
     assert pool.acquire_witness(work, timeout_s=0, require_jailed=True) is None
+
+
+def test_failed_witness_penalty_survives_successful_health_refresh() -> None:
+    pool = NodePool(["a", "b", "work"], witness_host="a,b", client_factory=client)
+    pool.refresh()
+    work = pool.acquire(timeout_s=0)
+    assert work is not None
+    first = pool.acquire_witness(work, timeout_s=0)
+    assert first and first.node_name == "a"
+    pool.release(first, failed=True, witness=True)
+    pool.refresh(force=True)
+    for _ in range(3):
+        peer = pool.acquire_witness(work, timeout_s=0)
+        assert peer and peer.node_name == "b"
+        pool.release(peer, witness=True)

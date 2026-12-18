@@ -505,6 +505,7 @@ def check_verify_envelope(
     verify_cmd: str,
     forbidden_daemon_id: str | None,
     expected_daemon_id: str | None = None,
+    expected_witness_host: str | None = None,
 ) -> str | None:
     """Return a failure reason when the daemon envelope is not bound to this replay."""
     if not _HEX64_RE.fullmatch(result.environment_digest):
@@ -521,6 +522,10 @@ def check_verify_envelope(
         return "witness daemon is the work session daemon"
     if expected_daemon_id is not None and result.daemon_id != expected_daemon_id:
         return "witness daemon identity changed between replays"
+    if expected_witness_host is not None and (
+        result.node.strip().lower() != expected_witness_host.strip().lower()
+    ):
+        return "witness hostname changed between replays"
     if not result.isolation_attested:
         return "witness isolation attestation mismatch"
     return None
@@ -1914,6 +1919,14 @@ def witness_rpc[**P, R](
     raise ReplayDeferred
 
 
+@dataclass
+class WitnessReservation:
+    host: str | None = None
+    daemon_id: str | None = None
+    require_jailed: bool = False
+    failed: bool = False
+
+
 def verify_with_remote_witness(
     problem: ProblemSpec,
     attempt: Attempt,
@@ -1926,6 +1939,7 @@ def verify_with_remote_witness(
     shape: VMShape | None = None,
     allow_same_node_witness: bool = False,
     cancelled: Callable[[], bool] | None = None,
+    reservation: WitnessReservation | None = None,
 ) -> tuple[VerificationReceipt, WitnessTrace]:
     """Gate, then replay ``attempt`` on an independent worker daemon and emit a receipt.
 
@@ -1968,6 +1982,7 @@ def verify_with_remote_witness(
             verify_cmd=command,
             forbidden_daemon_id=forbidden,
             expected_daemon_id=expected,
+            expected_witness_host=preflight.node,
         )
         if (
             reason is None
@@ -1999,6 +2014,15 @@ def verify_with_remote_witness(
             if callable(witness):
                 witness = witness()
             preflight = witness_rpc(cancelled, witness.health)
+            if not preflight.ok:
+                raise _WitnessRejected("witness unhealthy")
+            if reservation is not None:
+                if reservation.host and preflight.node.strip().lower() != reservation.host:
+                    raise _WitnessRejected("reserved witness hostname changed")
+                if reservation.daemon_id and preflight.daemon_id != reservation.daemon_id:
+                    raise _WitnessRejected("reserved witness daemon changed")
+                if reservation.require_jailed and preflight.jailed_verify is not True:
+                    raise _WitnessRejected("reserved witness lost jailed verification")
             if preflight.verify_pins and shape.vcpus != 1:
                 raise _WitnessRejected("pinned witness requires vcpus=1")
             if forbidden is not None and preflight.daemon_id == forbidden:
@@ -2074,6 +2098,8 @@ def verify_with_remote_witness(
             verdict, failure = Verdict.ERROR, "replay error: " + type(exc).__name__
             metric, metrics = None, {}
 
+    if reservation is not None:
+        reservation.failed = transport_error is not None or attestation_error is not None
     attested = primary is not None and attestation_error is None and transport_error is None
     same_daemon = (
         primary is not None
@@ -2723,6 +2749,7 @@ class LiveMicroVMAgent:
         self.defer_submission = False
         self.pending_submission: Callable[[], None] | None = None
         self._witness = witness
+        self.witness_reservation = WitnessReservation()
         self._gate = gate
         self._ledger_root = Path(ledger_root)
         limits = limits or AgentLimits()
@@ -3066,6 +3093,7 @@ class LiveMicroVMAgent:
             attempt,
             gate=self._gate,
             witness=self._witness,
+            reservation=self.witness_reservation,
             source=self._source,
             session_daemon_id=session.daemon_id,
             session_base_sha=diff.base_sha,

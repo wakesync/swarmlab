@@ -83,6 +83,7 @@ from swarmlab.harness.live_agent import (
     RemoteWorkerClient,
     SessionInfo,
     VMShape,
+    WitnessReservation,
     WorkerError,
     WorkerProtocolError,
     build_live_attempt,
@@ -217,6 +218,7 @@ class EnvSession:
     transcript: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
     scored: dict[str, object] | None = None
     witness: NodeState | None = None
+    witness_binding: WitnessReservation = field(default_factory=WitnessReservation)
     reservation: _Reservation = field(default_factory=_Reservation)
     closed: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -670,12 +672,14 @@ class RLVREnvServer:
                     scored = self._score_diff(env, diff)
                 finally:
                     if self._pool.witness_hosts and env.witness is not None:
-                        self._pool.release(env.witness, witness=True)
+                        self._pool.release(
+                            env.witness, failed=env.witness_binding.failed, witness=True
+                        )
                         env.witness = None
             scored["learning_reward"] = scored["reward"]
             scored["trainable"] = scored["reward"] is not None
             if env.witness is not None:
-                self._pool.release(env.witness, witness=True)
+                self._pool.release(env.witness, failed=env.witness_binding.failed, witness=True)
                 env.witness = None
             with self._lock:
                 env.reservation.advance("finish")
@@ -737,6 +741,9 @@ class RLVREnvServer:
                     lambda: self._stopping or env.closing,
                     deadline_s=self._witness_wait_deadline_s,
                 )
+            if env.witness is not None:
+                env.witness_binding.host = env.witness.reserved_host
+                env.witness_binding.daemon_id = env.witness.reserved_daemon
             return (env.witness or env.node).client
 
         receipt, trace = verify_with_remote_witness(
@@ -744,6 +751,7 @@ class RLVREnvServer:
             attempt,
             gate=env.task.gate,
             witness=witness_client,
+            reservation=env.witness_binding,
             source=env.task.source,
             session_daemon_id=env.daemon_id,
             session_base_sha=diff.base_sha,

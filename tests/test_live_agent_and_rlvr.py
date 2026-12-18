@@ -1513,6 +1513,7 @@ class ScriptedSteps:
         ({"verify_cmd_sha256": "0" * 64}, "verify command digest"),
         ({"base_sha": "f" * 40}, "base_sha"),
         ({"environment_digest": ""}, "environment digest"),
+        ({"node": "other-configured-host"}, "hostname"),
     ],
 )
 def test_witness_rejects_mismatched_daemon_envelope(
@@ -3023,6 +3024,8 @@ def test_fleet_cli_uses_repo_path_as_gate_mirror(
             lane, witness_host=None, witness_hosts=("a", "b"), allow_same_node_witness=True
         )
     assert lane.witness_host == "Replay"
+    assert dataclasses.replace(lane, witness_host="b").witness_hosts == ("b",)
+    assert dataclasses.replace(lane, witness_host=None).witness_hosts == ()
     assert FleetRunner(lane)._pool.witness_host == "replay"
     with pytest.raises(ValueError, match="configured witness host"):
         FleetRunner(lane, pool=NodePool(lane.worker_urls))
@@ -4193,3 +4196,58 @@ def test_rlvr_retryable_score_then_close(
         server.close(eid)
         assert not server._reservations and not server._envs
         assert all(not n.inflight for n in server._pool.nodes)
+
+
+@pytest.mark.parametrize("failure", ["renamed", "unjailed", "all", "429", "503"])
+def test_reserved_witness_failover(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    failure: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    root = tmp_path / "third"
+    root.mkdir()
+    workers.append(FakeWorker(node="third", root=root).start())
+    bad, peer = sorted(workers[1:], key=lambda w: w.url)
+    bad.jailed_verify = peer.jailed_verify = True
+    transport = failure.isnumeric()
+    runner = FleetRunner(
+        FleetConfig(
+            tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+            worker_urls=tuple(w.url for w in workers),
+            llm_factory=lambda i: ScriptedChat(i + 3),
+            ledger_root=tmp_path / "ledger",
+            concurrency=1,
+            episodes=2 if transport else 1,
+            worker_token=WORKER_TOKEN,
+            witness_hosts=(bad.node, peer.node, " TYPO "),
+            evidence_floor=EvidenceLevel.VERIFIED_ORACLE,
+            acquire_timeout_s=1,
+        )
+    )
+    acquire = runner.pool.wait_for_lane
+
+    def change_after_reservation(*args: Any, **kwargs: Any) -> Any:
+        lane = acquire(*args, **kwargs)
+        if lane.url == bad.url:
+            if failure == "renamed":
+                bad.node = peer.node
+            elif transport:
+                lane.client.verify = Mock(side_effect=WorkerError("busy", status=int(failure)))
+            else:
+                bad.jailed_verify = False
+                if failure == "all":
+                    peer.jailed_verify = False
+        return lane
+
+    with patch.object(runner.pool, "wait_for_lane", side_effect=change_after_reservation):
+        result = runner.run()
+    assert "typo" in caplog.text
+    assert runner.status()["witness_hosts"] == list(runner.pool.witness_hosts)
+    assert all(not n.inflight for n in runner.pool.nodes)
+    assert not bad.verifies
+    if failure == "all":
+        assert result.stop_reason == _JAIL_ERROR and not peer.verifies
+    else:
+        assert result.stop_reason != _JAIL_ERROR and peer.verifies
