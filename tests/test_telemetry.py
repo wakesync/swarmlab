@@ -696,7 +696,7 @@ def test_publisher_uploads_immutable_first_manifest_last(tmp_path: Path) -> None
         _config(), transport=transport, clock=lambda: datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
     )
     result = publisher.publish_bundle(tmp_path, "run-1")
-    assert result.manifest_sha256 == hashlib.sha256(transport.calls[-1][3]).hexdigest()
+    assert result.index_bytes_sha256 == hashlib.sha256(transport.calls[-1][3]).hexdigest()
     assert RunManifest.model_validate_json(transport.calls[-1][3]) == manifest
     assert result.uploaded_keys[-1] == "dvr/runs/run-1/manifest.json"
     assert len(result.uploaded_keys) == 3 + 3 + 1
@@ -1146,7 +1146,7 @@ def test_publish_uses_only_verified_snapshot(tmp_path: Path) -> None:
 
     receipt = R2Publisher(_config(), transport).publish_bundle(tmp_path, "run-1")
     assert uploaded == snapshot
-    assert receipt.manifest_sha256 == hashlib.sha256(uploaded["manifest.json"]).hexdigest()
+    assert receipt.index_bytes_sha256 == hashlib.sha256(uploaded["manifest.json"]).hexdigest()
 
 
 def test_import_parses_sealed_bytes_and_counts_unknown_fields(
