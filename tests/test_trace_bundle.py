@@ -9,15 +9,18 @@ import yaml
 from swarmlab.cli import _datasets, main
 from swarmlab.contracts import (
     LedgerStore,
+    MetricDirection,
+    TrajectoryRecord,
     Verdict,
     canonical_json_bytes,
     canonical_sha256,
     compute_receipt_id,
     compute_trajectory_id,
 )
+from swarmlab.contracts.preferences import preference_lines
 from swarmlab.harness.scrub import scrub_text
 from swarmlab.telemetry import DetailLevel, EventKind, TelemetryStore
-from swarmlab.telemetry.trace_bundle import INDEX, build_trace
+from swarmlab.telemetry.trace_bundle import INDEX, EmptySelection, build_trace, verify_trace
 from test_contracts_ledger import _attempt, _problem, _receipt, _trajectory
 
 TOKENS = (
@@ -183,6 +186,8 @@ def test_ledger_only_filter(tmp_path: Path, capsys: pytest.CaptureFixture[str]) 
     )
     assert not (out / "dvr").exists()
     assert not (out / "datasets/rlvr.jsonl").read_bytes()
+    with pytest.raises(EmptySelection, match="allow_empty=True"):
+        verify_trace(out, scrub_text)
     for args in (["traces", "verify", "--bundle", str(out)], publish_args(out)):
         assert main(args) != 0
         assert "--allow-empty" in capsys.readouterr().err
@@ -385,3 +390,48 @@ def test_mixed_detail(tmp_path: Path) -> None:
     assert m.dvr_detail_level == DetailLevel.SUMMARY_ONLY and m.dataset_detail_level == "full"
     assert (out / "datasets/rlvr.jsonl").stat().st_size > 0
     assert main(["traces", "verify", "--bundle", str(out)]) == 0
+
+
+def test_offline_direction_trust_boundary(tmp_path: Path) -> None:
+    seed(tmp_path)
+    ledger = LedgerStore(tmp_path / "ledger")
+    attempt = _attempt("alice", "second-pass", patch="+second")
+    ledger.save_attempt(attempt)
+    receipt = _receipt(attempt, Verdict.PASS, 2.0, 2)
+    ledger.save_receipt(receipt)
+    row = _trajectory(attempt).model_copy(
+        update={"receipt_id": receipt.receipt_id, "metric_value": 2.0}
+    )
+    ledger.save_trajectory(row.model_copy(update={"trajectory_id": compute_trajectory_id(row)}))
+    root = tmp_path / "release"
+    build_trace(
+        tmp_path / "ledger",
+        root,
+        "run-1",
+        DetailLevel.FULL,
+        None,
+        None,
+        TOKENS[-1:],
+        scrub_text,
+        _datasets,
+        all_problems=True,
+    )
+    trusted = {"toy-problem": MetricDirection.MINIMIZE}
+    verify_trace(root, scrub_text, expected_directions=trusted)
+    index = root / INDEX
+    manifest = json.loads(index.read_bytes())
+    flipped = {"toy-problem": MetricDirection.MAXIMIZE}
+    manifest["directions"] = flipped
+    index.write_bytes(canonical_json_bytes(manifest))
+    rows = [
+        TrajectoryRecord.model_validate_json(line)
+        for line in (root / "datasets/rlvr.jsonl").read_bytes().splitlines()
+    ]
+    dpo = root / "datasets/dpo.jsonl"
+    rebuilt = b"".join(line.encode() + b"\n" for line in preference_lines(rows, flipped))
+    assert rebuilt != dpo.read_bytes()
+    dpo.write_bytes(rebuilt)
+    resign(root)
+    verify_trace(root, scrub_text)
+    with pytest.raises(ValueError, match="direction mismatch"):
+        verify_trace(root, scrub_text, expected_directions=trusted)

@@ -90,9 +90,10 @@ Scoped operational playbooks routed from [AGENTS.md](../AGENTS.md):
 
 Building requires exclusive atomic placement (Linux `renameat2` or macOS `renamex_np`).
 Empty selections require `--allow-empty` separately on bundle, verify and publish.
-Full releases record ledger metric directions in the manifest for deterministic DPO
-reconstruction. DVR events do not supply problem definitions. Offline verification
-cannot independently verify `parent_attempt_id` edges without the attempt ledger.
+DVR events lack problem definitions. Offline verification checks DPO consistency with
+manifest-declared directions, not the original ledger specs. To authenticate directions,
+pass trusted `expected_directions` to `verify_trace` or pin a trusted `manifest_sha256`.
+Verifying `parent_attempt_id` edges requires the attempt ledger.
 Summary lineage IDs and `ledger_scope.problem_id` are unsalted SHA-256 pseudonyms;
 short public slugs can be guessed and hashed, so these values are not secrets.
 

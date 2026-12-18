@@ -10,7 +10,7 @@ import os
 import re
 import tempfile
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -125,6 +125,11 @@ class UnsupportedRename(ValueError):
 
 class EmptySelection(ValueError):
     """No trajectories selected without explicit opt-in."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "empty trace selection; pass allow_empty=True (--allow-empty) to permit an empty release"
+        )
 
 
 class SummaryNode(BaseModel):
@@ -254,13 +259,25 @@ def _check_release(
 
 
 def verify_trace(
-    root: Path, scrub: Scrub, secrets: Sequence[str] = (), *, allow_empty: bool = False
+    root: Path,
+    scrub: Scrub,
+    secrets: Sequence[str] = (),
+    *,
+    allow_empty: bool = False,
+    expected_directions: Mapping[str, MetricDirection] | None = None,
 ) -> tuple[TraceManifest, dict[str, bytes]]:
-    """Return only the bytes actually checked, never reopen files for upload."""
+    """Return only the bytes actually checked, never reopen files for upload.
+
+    Offline DPO checks use manifest directions, not original ledger specs. Supply
+    the complete trusted expected_directions map or pin a trusted manifest_sha256
+    to authenticate directions. Summary releases declare an empty map.
+    """
     data = _snapshot(root)
     m = TraceManifest.model_validate_json(data[INDEX])
     if m.digest() != m.manifest_sha256 or canonical_json_bytes(m) != data[INDEX]:
         raise ValueError("invalid manifest")
+    if expected_directions is not None and m.directions != dict(expected_directions):
+        raise ValueError("direction mismatch")
     bundle_run_dir(root, m.run_id)
     if m.files != {k: _info(v) for k, v in data.items() if k != INDEX}:
         raise ValueError("file inventory mismatch")
@@ -304,6 +321,9 @@ pretty_name: SwarmLab summary
 ---
 # SwarmLab summary
 
+Lineage IDs and `ledger_scope.problem_id` are unsalted SHA-256 pseudonyms, not secrets.
+Short public slugs can be guessed and hashed.
+
 Counts: {json.dumps(counts, sort_keys=True)}
 """
 
@@ -336,6 +356,9 @@ responses to the same prompt by the problem's metric direction.
 original ledger content, not redacted bytes. Check bundle_manifest.json for release hashes.
 Only original Witness evidence can attest replay. This dataset and DVR are not attestations.
 Offline verification cannot confirm `parent_attempt_id` edges without the attempt ledger.
+Offline verification checks `datasets/dpo.jsonl` against manifest-declared metric directions,
+not the original ledger specs. To authenticate directions, pin a trusted `manifest_sha256`
+or supply trusted problem directions to `verify_trace` via `expected_directions`.
 The ledger selection is independent of the DVR run.
 """
 
