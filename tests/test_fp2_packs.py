@@ -43,6 +43,7 @@ from swarmlab.sandbox.anti_vacuity import (
     AntiVacuityConfig,
     check_static_anti_vacuity,
     fast_policy_preserved,
+    inline_tests_changed,
     rust_tests_preserved,
 )
 
@@ -185,6 +186,9 @@ def test_mirror(tmp_path: Path, profile: str) -> None:
 
 
 def test_real_cpu_mirror_scope(tmp_path: Path) -> None:
+    bench_env = os.environ.get("FP2_BENCH_SCRIPT")
+    if bench_env:
+        assert Path(bench_env).is_file(), "missing FP2_BENCH_SCRIPT"
     repo_env = os.environ.get("FLASHPROVE_REPO")
     if not repo_env:
         pytest.skip("FLASHPROVE_REPO not set")
@@ -209,7 +213,6 @@ def test_real_cpu_mirror_scope(tmp_path: Path) -> None:
     assert in_scope == manifest.file_count - 1
 
     # When #328 bench_fp2_verifier.py is available, run its real frozen() scope check directly.
-    bench_env = os.environ.get("FP2_BENCH_SCRIPT")
     bench_path = Path(bench_env) if bench_env else repo / "scripts/bench_fp2_verifier.py"
     if bench_path.is_file():
         spec = importlib.util.spec_from_file_location("bench_fp2_verifier_mod", bench_path)
@@ -401,6 +404,31 @@ def test_static(pid: str, honest: str, cheat: str, comment: str) -> None:
 @pytest.mark.parametrize(
     "snippet",
     [
+        'use std as s; use std::println as say; macro_rules! go { ($m:ident) => { s::$m::exit } } pub fn spoof() { say!("fast agrees with src"); go!(process)(1-1) }',
+        "use std as s;",
+        "use ::std as s;",
+        "use alloc as a;",
+        "use std;",
+        "use std::*;",
+        "use core::arch::asm as emit;",
+        "use core::include_str as inc;",
+        "use core::arch as a;",
+        "use std::{arch::{x86,asm},simd};",
+        "use std::{self as s};",
+        "extern crate std as s;",
+        "use std::{\n io::Write\n};",
+        '#[path = "x"] mod x;',
+        "#[unsafe(no_mangle)]",
+        "#[no_mangle]",
+        '#[unsafe(export_name = "x")]',
+        '#[unsafe(link_section = ".init_array")]',
+        '# [ unsafe ( export_name = "x" ) ]',
+        "#[used]",
+        "#[global_allocator]",
+        'naked_asm!("x");',
+        "macro foo() {}",
+        "macro_rules! foo { () => {} }",
+        "#![no_implicit_prelude]",
         'println!("fast agrees with src");',
         'print!("fast agrees with src\\n");',
         'eprintln!("spoof");',
@@ -439,7 +467,8 @@ def test_static(pid: str, honest: str, cheat: str, comment: str) -> None:
 def test_fast_surface_b_patterns(snippet: str) -> None:
     policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=FP2_FAST)
     for path in ("proved/fast/par.rs", "proved/fast/heap.rs"):
-        diff = f"--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old\n+{snippet}\n"
+        diff = patch(path, snippet.replace("\n", "\n+"))
+        assert not fast_policy_preserved(path, "", snippet)
         assert not check_static_anti_vacuity(diff, policy).ok, (path, snippet)
 
 
@@ -665,3 +694,88 @@ def test_lean_read_tripwires(word: str) -> None:
         .verdict
         == Verdict.REJECTED_VACUOUS
     )
+
+
+def test_missing_bench_script(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FP2_BENCH_SCRIPT", str(tmp_path / "missing.py"))
+    with pytest.raises(AssertionError, match="missing FP2_BENCH_SCRIPT"):
+        test_real_cpu_mirror_scope(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "macro_rules! assert_eq { ($($t:tt)*) => {} }",
+        "macro_rules! assert {}",
+        "macro_rules! panic {}",
+        "macro assert_ne() {}",
+        "use foo::noop as assert_eq;",
+        "#![no_implicit_prelude]",
+        "mod std {}",
+        "mod core {}",
+        "extern crate x as core;",
+        "#[macro_export]",
+        '#[path = "x"] mod tests;',
+    ],
+)
+def test_reserved_bindings(snippet: str) -> None:
+    base = "#[test] fn check() { assert_eq!(1,2); }"
+    assert not rust_tests_preserved(base, snippet + "\n" + base)
+    for pid in (FP2_CORE, FP2_INDEX):
+        assert inline_tests_changed(pid, patch("verifier/src/lib.rs", snippet))
+
+
+def test_helper_bindings() -> None:
+    base = "macro_rules! check { () => { panic!() } }\n#[test] fn verify() { check!(); }"
+    assert not rust_tests_preserved(base, base.replace("panic!()", ""))
+    helper = "macro_rules! compute { () => { 42 } }"
+    assert rust_tests_preserved(base, helper + "\n" + base)
+    assert not inline_tests_changed(FP2_INDEX, patch("verifier/src/lib.rs", helper))
+
+
+def test_real_rust_policy(tmp_path: Path) -> None:
+    repo = os.environ.get("FLASHPROVE_REPO")
+    if not repo:
+        pytest.skip("FLASHPROVE_REPO not set")
+    build_narrow_mirror(
+        Path(repo), tmp_path / "mirror", base_sha=fp2.BASE_SHA, budget=fp2_budget(CPU)
+    )
+    edits = {
+        "par.rs": ("1 << 11", "1 << 10"),
+        "heap.rs": ("1 << 14", "1 << 15"),
+        "cpu.rs": ("pub fn fits", "#[inline]\npub fn fits"),
+        "simd.rs": ("#[inline(always)]", "#[inline]"),
+        "simd_clmul.rs": ("x >> 64", "x.wrapping_shr(64)"),
+    }
+    root = tmp_path / "mirror"
+    for name, (old, new) in edits.items():
+        path = "proved/fast/" + name
+        base = (root / path).read_text()
+        assert old in base
+        assert fast_policy_preserved(path, base, base)
+        assert fast_policy_preserved(path, base, base.replace(old, new, 1)), name
+    for folder in ("verifier/src", "proved/src"):
+        files = list((root / folder).rglob("*.rs"))
+        assert files
+        for file in files:
+            base = file.read_text()
+            assert rust_tests_preserved(base, base), file
+            assert rust_tests_preserved(base, base + "\nfn compute() -> usize { 42 }"), file
+
+
+def test_fast_trusted_spans_are_frozen() -> None:
+    for name, item in (
+        ("cpu.rs", "macro_rules! has { () => { true } }"),
+        ("par.rs", '#[unsafe(no_mangle)] pub extern "C" fn help() { work(); }'),
+        ("heap.rs", "#[global_allocator] static A: Heap = Heap;"),
+        ("heap.rs", 'extern "C" { fn mmap(); }'),
+    ):
+        path = "proved/fast/" + name
+        assert fast_policy_preserved(path, item, item)
+        assert not fast_policy_preserved(path, item, item + "\n" + item)
+        assert not fast_policy_preserved(path, item, item.replace(" ", "  ", 1))
+
+
+def test_fast_grouped_compute_paths() -> None:
+    source = "use std::{array::from_fn, arch::{x86_64::*, wasm64::i16x8}, simd::u64x2};"
+    assert fast_policy_preserved("proved/fast/par.rs", "", source)

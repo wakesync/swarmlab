@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -442,20 +443,14 @@ _FORBIDDEN_TEST_ATTR = re.compile(
     r"#\s*!?\s*\[\s*(?:cfg\s*\(|cfg_attr\s*\(|should_panic\b|ignore\b)"
 )
 _INNER_CFG_ATTR = re.compile(r"#\s*!\s*\[\s*(?:cfg|cfg_attr)\s*\(")
-_EXTERN_BLOCK_HEAD = re.compile(r'\bextern\b\s*(?:"[^"]*"\s*)?\{')
 _FAST_BANNED = re.compile(
-    r"\b(?:println|print|eprintln|eprint)\s*!"
-    r"|\b(?:write|writeln)\s*!\s*\([^;]*(?:stdout|stderr)"
-    r"|\b(?:io|process|env|fs|net)\s*::"
-    r"|\babort\s*\("
-    r'|\bextern\s*(?:"[^"]*"|\{)'
-    r"|#\s*!?\s*\[\s*link\b"
-    r"|\b(?:global_)?asm\s*!"
-    r"|\binclude(?:_bytes|_str)?\s*!"
-    r"|\blibc\s*::"
-    r"|\bsyscall\b"
+    r"\b(?:println|print|eprintln|eprint|write|writeln|dbg|asm|global_asm|naked_asm|"
+    r"include(?:_bytes|_str)?|env|option_env|macro_rules)\s*!"
+    r"|\b(?:io|process|env|fs|net|libc)\s*::|\babort\s*\("
+    r"|\b(?:extern|syscall|no_mangle|export_name|link_section|link|global_allocator|no_implicit_prelude)\b"
+    r"|(?:\[|,)\s*used\b(?=\s*[\](,])|(?:\[|,)\s*path\s*=|\bmacro\s+\w"
     r"|\bsafe\s+fn\b"
-    r"|\bfn\s+[A-Za-z_]\w*\s*(?:<[^>]*>)?\s*\([^)]*\)(?:\s*->\s*[^;{]+)?\s*;",
+    r"|\bfn\s+[A-Za-z_]\w*\s*(?:<[^>]*>)?\s*\([^)]*\)(?:\s*->\s*(?:[^;{\[]|\[[^\]]*\])+)?\s*;",
     re.S,
 )
 
@@ -566,51 +561,182 @@ def _has_std_module_import(code: str, modules: tuple[str, ...]) -> bool:
     return False
 
 
-def _extern_blocks(source: str) -> list[str] | None:
-    """Return every ``extern ... { ... }`` block in ``source``, or None if unclosed."""
-    comment_free = _mask_rust(source, blank_strings=False)
-    masked = _mask_rust(source, blank_strings=True)
-    blocks: list[str] = []
-    for match in _EXTERN_BLOCK_HEAD.finditer(comment_free):
-        brace = match.end() - 1
-        depth = 0
-        closed = False
-        for idx in range(brace, len(masked)):
-            if masked[idx] == "{":
-                depth += 1
-            elif masked[idx] == "}":
-                depth -= 1
-                if depth == 0:
-                    blocks.append(source[match.start() : idx + 1])
-                    closed = True
-                    break
-        if not closed:
-            return None
-    return blocks
+_MODULES = set(
+    [
+        "alloc",
+        "array",
+        "boxed",
+        "cell",
+        "cmp",
+        "collections",
+        "convert",
+        "f32",
+        "f64",
+        "hint",
+        "i8",
+        "i16",
+        "i32",
+        "i64",
+        "i128",
+        "isize",
+        "iter",
+        "marker",
+        "mem",
+        "num",
+        "ops",
+        "option",
+        "pin",
+        "ptr",
+        "result",
+        "simd",
+        "slice",
+        "sync",
+        "thread",
+        "u8",
+        "u16",
+        "u32",
+        "u64",
+        "u128",
+        "usize",
+        "vec",
+        "arch",
+    ]
+)
+_ARCH = set(
+    [
+        "x86",
+        "x86_64",
+        "aarch64",
+        "wasm32",
+        "wasm64",
+        "is_x86_feature_detected",
+        "is_aarch64_feature_detected",
+    ]
+)
+
+
+def _paths_allowed(code: str) -> bool:
+    """Track the required next component through grouped Rust use trees."""
+    tokens = [*re.findall(r"::|\w+|\S", code), "", ""]
+    groups: list[set[str] | None] = []
+    required: set[str] | None = None
+    for i, token in enumerate(tokens[:-2]):
+        if token == "::" and required is not None:
+            continue
+        if token == "{":
+            groups.append(required)
+            continue
+        if required is not None:
+            if token == "}" and i and tokens[i - 1] == ",":
+                required = None
+            elif token not in required:
+                return False
+            else:
+                required = _ARCH if token == "arch" else None
+                if required and tokens[i + 1] != "::":
+                    return False
+                continue
+        if token == "}" and groups:
+            groups.pop()
+        elif token == "," and groups:
+            required = groups[-1]
+        elif token in ("std", "core", "alloc"):
+            if token == "alloc" and tokens[i + 1] == "(":
+                continue  # GlobalAlloc::alloc method
+            if tokens[i + 1] != "::":
+                return False
+            required = _MODULES
+    return required is None and not any(groups)
+
+
+def _item_end(code: str, start: int) -> int:
+    """End of a declaration or its balanced body, using masked coordinates."""
+    depth = 0
+    for i in range(start, len(code)):
+        if code[i] == ";" and not depth:
+            return i + 1
+        if code[i] in "{[(":
+            depth += 1
+        elif code[i] in "}])":
+            depth -= 1
+            if depth == 0 and code[i] == "}":
+                return i + 1
+    return len(code)
+
+
+_FAST_BASE_ITEMS = {
+    "proved/fast/heap.rs": r"\bextern\s*(?=\{)|#\[global_allocator\]",
+    "proved/fast/par.rs": r"#\[unsafe\(no_mangle\)\]\s*pub extern\s+fn help\(\)",
+    "proved/fast/cpu.rs": r"\bmacro_rules! has\b",
+}
+
+
+def _fast_allowed(source: str, path: str = "", before: str = "") -> bool:
+    code = _mask_rust(source)
+    # Remove only whole, byte-identical trusted declarations, once per base occurrence.
+    if path in _FAST_BASE_ITEMS:
+        pattern = _FAST_BASE_ITEMS[path]
+        base = _mask_rust(before)
+        allowed = [before[m.start() : _item_end(base, m.end())] for m in re.finditer(pattern, base)]
+        for m in re.finditer(pattern, code):
+            end = _item_end(code, m.end())
+            item = source[m.start() : end]
+            if item not in allowed:
+                return False
+            allowed.remove(item)
+            code = code[: m.start()] + " " * (end - m.start()) + code[end:]
+        if allowed:
+            return False
+    code = code.replace("r#", "")
+    return not _FAST_BANNED.search(code) and _paths_allowed(code)
 
 
 def fast_policy_preserved(path: str, before: str, after: str) -> bool:
-    """Post-patch guard for ``proved/fast/*.rs``: allowlist only unchanged ``heap.rs`` extern blocks."""
     if not (path.startswith(_FAST_PREFIX) and path.endswith(".rs")):
         return True
-    if _has_std_module_import(
-        _mask_rust(after, blank_strings=False), ("io", "process", "env", "fs", "net")
+    return _fast_allowed(after, path, before)
+
+
+RESERVED_TEST_MACROS = set(
+    [
+        "assert",
+        "assert_eq",
+        "assert_ne",
+        "debug_assert",
+        "debug_assert_eq",
+        "debug_assert_ne",
+        "panic",
+        "unreachable",
+        "todo",
+        "unimplemented",
+        "matches",
+        "test",
+        "cfg",
+        "cfg_attr",
+        "should_panic",
+        "ignore",
+    ]
+)
+
+
+def _bindings(source: str, code: str, protected: set[str]) -> Counter[str]:
+    """Count exact definitions/imports, not just names, to detect replacements."""
+    found: Counter[str] = Counter()
+    for m in re.finditer(r"\b(?:macro_rules\s*!\s*|macro\s+)(?:r#)?(\w+)", code):
+        if m[1] in protected:
+            found[source[m.start() : _item_end(code, m.end())]] += 1
+    for m in re.finditer(r"\buse\b[^;]*(?:;|$)", code):
+        if protected.intersection(re.findall(r"\w+", m[0])):
+            found[source[m.start() : m.end()]] += 1
+    for m in re.finditer(
+        r"(?:\[|,)\s*(?:macro_export|no_implicit_prelude|path\s*=)[^\]]*(?:\]|$)", code
     ):
-        return False
-    after_blocks = _extern_blocks(after)
-    if after_blocks is None:
-        return False
-    if path != "proved/fast/heap.rs":
-        return not after_blocks
-    before_blocks = _extern_blocks(before)
-    if before_blocks is None:
-        return False
-    allowed = list(before_blocks)
-    for block in after_blocks:
-        if block not in allowed:
-            return False
-        allowed.remove(block)
-    return True
+        found[source[m.start() : m.end()]] += 1
+    for m in re.finditer(
+        r"\b(?:mod\s+|extern\s+crate\s+(?:r#)?\w+\s+as\s+)(?:r#)?(?:std|core)\b", code
+    ):
+        found[source[m.start() : _item_end(code, m.end())]] += 1
+    return found
 
 
 def inline_tests_changed(problem: str, patch: str) -> bool:
@@ -621,6 +747,10 @@ def inline_tests_changed(problem: str, patch: str) -> bool:
             continue
         removed = _mask_rust("\n".join(delta.removed), blank_strings=True)
         added = _mask_rust("\n".join(delta.added), blank_strings=True)
+        if _bindings(added, added, RESERVED_TEST_MACROS) or RESERVED_TEST_MACROS.intersection(
+            re.findall(r"\bas\s+(?:r#)?(\w+)", added)
+        ):
+            return True
         if _TEST_MARKER.search(removed) or _FORBIDDEN_TEST_ATTR.search(added):
             return True
     return False
@@ -703,15 +833,16 @@ def rust_tests_preserved(before: str, after: str) -> bool:
                     depth += 1
                 elif code[index] == "}":
                     depth -= 1
-                    if depth == 0:
-                        enclosing = tuple(
-                            hdr
-                            for o, c, hdr in sorted(spans, key=lambda s: s[0])
-                            if o < item_start and c > index
-                        )
-                        items.append((enclosing, source[item_start : index + 1]))
-                        closed = True
-                        break
+                # A cfg(test) external module ends in a semicolon, not a body.
+                if depth == 0 and code[index] in "};":
+                    enclosing = tuple(
+                        hdr
+                        for o, c, hdr in sorted(spans, key=lambda s: s[0])
+                        if o < item_start and c > index
+                    )
+                    items.append((enclosing, source[item_start : index + 1]))
+                    closed = True
+                    break
             if not closed:
                 return None
         return items
@@ -723,6 +854,11 @@ def rust_tests_preserved(before: str, after: str) -> bool:
     before_items = tests(before)
     after_items = tests(after)
     if before_items is None or after_items is None:
+        return False
+    protected = RESERVED_TEST_MACROS.copy()
+    for _, body in before_items:
+        protected.update(re.findall(r"\b(\w+)\s*!", _mask_rust(body)))
+    if _bindings(after, after_code, protected) - _bindings(before, before_code, protected):
         return False
     remaining = list(after_items)
     for item in before_items:
@@ -756,10 +892,7 @@ def fp2_violation(problem: str, delta: _FileDelta) -> bool:
                 banned += "|opaque|extern"
             return bool(re.search(r"\b(?:" + banned + r")\b", added, re.I))
         added_code = _mask_rust(added, blank_strings=False)
-        if path.startswith(_FAST_PREFIX) and (
-            _has_std_module_import(added_code, ("io", "process", "env", "fs", "net"))
-            or _FAST_BANNED.search(added_code)
-        ):
+        if path.startswith(_FAST_PREFIX) and not _fast_allowed(added):
             return True
         return bool(
             (path not in _SIMD and re.search(r"\bunsafe\b", added_code))
