@@ -6,9 +6,10 @@ CONNECT has no :path, so use Lua httpCall with the same HTTP check contract.
 """
 
 import json
+from collections.abc import Mapping
 from typing import Any
 
-ROOT = "/run/swarmlab/"
+ROOT = "/run/swarmlab"
 PIN = "x-swarmlab-pinned-dst"
 HEADERS = [PIN, "x-swarmlab-sandbox-id", "x-swarmlab-grant-id", "x-swarmlab-generation"]
 
@@ -17,18 +18,18 @@ def typed(kind: str, **fields: Any) -> dict[str, Any]:
     return {"@type": "type.googleapis.com/envoy.extensions." + kind, **fields}
 
 
-def pipe(name: str) -> dict[str, Any]:
-    return {"pipe": {"path": ROOT + name + ".sock"}}
+def pipe(name: str, root: str) -> dict[str, Any]:
+    return {"pipe": {"path": root + name + ".sock"}}
 
 
-def cluster(name: str) -> dict[str, Any]:
+def cluster(name: str, root: str) -> dict[str, Any]:
     return {
         "name": name,
         "type": "STATIC",
         "connect_timeout": "1s",
         "load_assignment": {
             "cluster_name": name,
-            "endpoints": [{"lb_endpoints": [{"endpoint": {"address": pipe(name)}}]}],
+            "endpoints": [{"lb_endpoints": [{"endpoint": {"address": pipe(name, root)}}]}],
         },
     }
 
@@ -55,6 +56,15 @@ for _,k in ipairs(remove) do r:remove(k) end
 """
 
 
+CLEAN_EXTERNAL = (
+    CLEAN
+    + """
+r:remove('x-tunnel-source')
+r:remove('x-tunnel-sni')
+"""
+)
+
+
 def hcm(port: int) -> dict[str, Any]:
     tunnel = port in (19100, 19102)
     route: dict[str, Any] = {"cluster": "steward-bridge" if port == 19103 else "pinned"}
@@ -69,19 +79,19 @@ def hcm(port: int) -> dict[str, Any]:
         source = (
             'r:get("x-tunnel-source")'
             if port == 19100
-            else 'h:streamInfo():downstreamDirectRemoteAddress():match("^([^:]+)")'
+            else 'h:streamInfo():downstreamDirectRemoteAddress():match("^%[?([^%]]-)%]?:%d+$")'
         )
         name = 'r:get("x-tunnel-sni")' if port == 19100 else 'r:get(":authority")'
         filters = [
             lua(
-                CLEAN
+                (CLEAN if port == 19100 else CLEAN_EXTERNAL)
                 + f"""
 if r:get(':method')~='CONNECT' then h:respond({{[':status']='403'}},'');return end
 local a=h:httpCall('swarmlab-authz',{{[':method']='GET',[':path']='/',[':authority']='authz',
  ['x-pep-method']='{"GET" if port == 19100 else "CONNECT"}',['x-pep-listener']='{port}',
  ['x-pep-ip']={source},['x-pep-name']={name}}},'',2000)
 if a[':status']~='200' or not a['{PIN}'] then h:respond({{[':status']='403'}},'');return end
-r:replace('{PIN}',a['{PIN}'])
+h:headers():replace('{PIN}',a['{PIN}'])
 """
             )
         ]
@@ -98,12 +108,14 @@ r:replace('{PIN}',a['{PIN}'])
                 "headers_to_add": [{"key": k, "value": v} for k, v in params.items()]
             },
             "authorization_response": {
-                "allowed_upstream_headers": {"patterns": [{"exact": k} for k in HEADERS]}
+                "allowed_upstream_headers": {
+                    "patterns": [{"exact": k} for k in (HEADERS[1:] if port == 19103 else [PIN])]
+                }
             },
         }
         filters = [
             lua(
-                CLEAN
+                CLEAN_EXTERNAL
                 + "if r:get(':method')=='CONNECT' then h:respond({[':status']='403'},'');return end"
             ),
             {
@@ -112,9 +124,21 @@ r:replace('{PIN}',a['{PIN}'])
                     "filters.http.ext_authz.v3.ExtAuthz",
                     http_service=auth,
                     failure_mode_allow=False,
+                    status_on_error={"code": "ServiceUnavailable"},
                 ),
             },
         ]
+    # The router reads the pin from stream metadata, not a forwarded header.
+    if port != 19103:
+        filters.append(
+            lua("""
+local r=h:headers()
+local dst=r:get('x-swarmlab-pinned-dst')
+if not dst then h:respond({[':status']='403'},'');return end
+h:streamInfo():dynamicMetadata():set('swarmlab','dst',dst)
+r:remove('x-swarmlab-pinned-dst')
+""")
+        )
     filters.append(
         {
             "name": "envoy.filters.http.router",
@@ -141,23 +165,41 @@ r:replace('{PIN}',a['{PIN}'])
     }
 
 
-def bootstrap(explicit: bool = False) -> dict[str, Any]:
+def bootstrap(
+    explicit: bool = False,
+    *,
+    runtime_dir: str = ROOT,
+    bind_address: str = "0.0.0.0",
+    ports: Mapping[int, int] | None = None,
+) -> dict[str, Any]:
+    root = runtime_dir.rstrip("/") + "/"
+    proto = "envoy.extensions.upstreams.http.v3.HttpProtocolOptions"
     clusters = [
-        cluster("swarmlab-authz"),
-        cluster("steward-bridge"),
-        dict(cluster("tls-tunnel"), http2_protocol_options={}),
+        cluster("swarmlab-authz", root),
+        cluster("steward-bridge", root),
+        dict(
+            cluster("tls-tunnel", root),
+            typed_extension_protocol_options={
+                proto: typed(
+                    "upstreams.http.v3.HttpProtocolOptions",
+                    explicit_http_config={"http2_protocol_options": {}},
+                )
+            },
+        ),
         {
             "name": "pinned",
             "type": "ORIGINAL_DST",
             "lb_policy": "CLUSTER_PROVIDED",
             "connect_timeout": "5s",
-            "original_dst_lb_config": {"use_http_header": True, "http_header_name": PIN},
+            "original_dst_lb_config": {
+                "metadata_key": {"key": "swarmlab", "path": [{"key": "dst"}]}
+            },
         },
     ]
     listeners: list[dict[str, Any]] = [
         {
             "name": "tls-tunnel",
-            "address": pipe("tls-tunnel"),
+            "address": {"pipe": {"path": root + "tls-tunnel.sock", "mode": 0o600}},
             "filter_chains": [{"filters": [hcm(19100)]}],
         }
     ]
@@ -167,7 +209,12 @@ def bootstrap(explicit: bool = False) -> dict[str, Any]:
         chain: dict[str, Any] = {"filters": [hcm(port)]}
         entry: dict[str, Any] = {
             "name": f"egress{port}",
-            "address": {"socket_address": {"address": "0.0.0.0", "port_value": port}},
+            "address": {
+                "socket_address": {
+                    "address": bind_address,
+                    "port_value": (ports or {}).get(port, port),
+                }
+            },
             "filter_chains": [chain],
         }
         if port in (19100, 19103):
@@ -208,8 +255,8 @@ def bootstrap(explicit: bool = False) -> dict[str, Any]:
                 "server_names": ["steward.internal"],
             }
             cert = {
-                "certificate_chain": {"filename": ROOT + "internal-ca-chain.pem"},
-                "private_key": {"filename": ROOT + "steward.key"},
+                "certificate_chain": {"filename": root + "internal-ca-chain.pem"},
+                "private_key": {"filename": root + "steward.key"},
             }
             chain["transport_socket"] = {
                 "name": "envoy.transport_sockets.tls",
@@ -219,8 +266,35 @@ def bootstrap(explicit: bool = False) -> dict[str, Any]:
                 ),
             }
         listeners.append(entry)
-    return {"static_resources": {"clusters": clusters, "listeners": listeners}}
+    monitor = "envoy.resource_monitors.global_downstream_max_connections"
+    return {
+        "overload_manager": {
+            "resource_monitors": [
+                {
+                    "name": monitor,
+                    "typed_config": typed(
+                        "resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig",
+                        max_active_downstream_connections=4096,
+                    ),
+                }
+            ]
+        },
+        "static_resources": {"clusters": clusters, "listeners": listeners},
+    }
 
 
-def generate(explicit: bool = False) -> str:
-    return json.dumps(bootstrap(explicit), sort_keys=True, indent=2) + "\n"
+def generate(
+    explicit: bool = False,
+    *,
+    runtime_dir: str = ROOT,
+    bind_address: str = "0.0.0.0",
+    ports: Mapping[int, int] | None = None,
+) -> str:
+    return (
+        json.dumps(
+            bootstrap(explicit, runtime_dir=runtime_dir, bind_address=bind_address, ports=ports),
+            sort_keys=True,
+            indent=2,
+        )
+        + "\n"
+    )

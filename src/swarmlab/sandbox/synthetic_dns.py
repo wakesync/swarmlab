@@ -13,27 +13,53 @@ from .authz_pep import STEWARD, SandboxBinding, SwarmlabAuthzEngine, hostname
 HEADER = struct.Struct("!6H")
 
 
-def question(data: bytes) -> tuple[str, int]:
+def question(data: bytes) -> tuple[str, int, int]:
+    if len(data) < 12:
+        raise ValueError
     _, flags, count, an, ns, ar = HEADER.unpack_from(data)
-    if flags & ~0x110 or (count, an, ns, ar) != (1, 0, 0, 0):
+    if flags & ~0x130 or (count, an, ns) != (1, 0, 0) or ar > 1:
         raise ValueError
     labels: list[str] = []
     pos = 12
+    if len(data) == 12:
+        raise ValueError
     while size := data[pos]:
         label = data[pos + 1 : pos + 1 + size]
-        if size > 63 or b"." in label:
+        if size > 63 or pos + 1 + size >= len(data) or b"." in label:
             raise ValueError
         labels.append(label.decode("ascii"))
         pos += 1 + size
-    kind, klass = struct.unpack("!HH", data[pos + 1 :])
+    end = pos + 5
+    if end > len(data):
+        raise ValueError
+    kind, klass = struct.unpack_from("!HH", data, pos + 1)
+    if ar:
+        opt = data[end:]
+        if (
+            len(opt) < 11
+            or opt[:3] != b"\x00\x00)"
+            or opt[5:7] != b"\0\0"
+            or len(opt) != 11 + int.from_bytes(opt[9:11], "big")
+        ):
+            raise ValueError
+        offset = 11
+        while offset < len(opt):
+            if offset + 4 > len(opt):
+                raise ValueError
+            offset += 4 + int.from_bytes(opt[offset + 2 : offset + 4], "big")
+        if offset != len(opt):
+            raise ValueError
+    elif end != len(data):
+        raise ValueError
     if klass != 1:
         raise ValueError
     if pos - 12 >= 255:
         raise ValueError
-    return ".".join(labels), kind
+    return ".".join(labels).lower(), kind, end
 
 
 def synthetic(sandbox: str, name: str) -> IPv4Address:
+    name = name.lower()
     if name == STEWARD:
         return IPv4Address("198.18.0.1")
     digest = hashlib.sha256(f"{sandbox}\0{name}".encode()).digest()
@@ -70,9 +96,9 @@ class SyntheticDnsStub:
 
     def reply(self, data: bytes, ip: str) -> bytes:
         ident = int.from_bytes(data[:2], "big")
-        flags = 0x8080 | (0x100 if data[2:3] == b"\x01" else 0)
+        flags = 0x8080 | (int.from_bytes(data[2:4], "big") & 0x100)
         try:
-            name, kind = question(data)
+            name, kind, end = question(data)
         except (ValueError, IndexError, struct.error):
             return HEADER.pack(ident, flags | 1, 0, 0, 0, 0)
         answer = b""
@@ -88,7 +114,7 @@ class SyntheticDnsStub:
             answer = struct.pack(
                 "!HHHIH4s", 0xC00C, 1, 1, 30, 4, synthetic(b.sandbox_id, hostname(name)).packed
             )
-        return HEADER.pack(ident, flags, 1, int(bool(answer)), 0, 0) + data[12:] + answer
+        return HEADER.pack(ident, flags, 1, int(bool(answer)), 0, 0) + data[12:end] + answer
 
     def servers(
         self, host: str, port: int = 19104
@@ -111,9 +137,16 @@ class SyntheticDnsStub:
                     reply = stub.reply(data, self.client_address[0])
                     self.wfile.write(len(reply).to_bytes(2, "big") + reply)
 
-        tcp = socketserver.ThreadingTCPServer((host, port), TCP)
+        class DatagramServer(socketserver.ThreadingUDPServer):
+            allow_reuse_address = True
+            max_packet_size = 65535
+
+        class StreamServer(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+
+        tcp = StreamServer((host, port), TCP)
         try:
-            return socketserver.UDPServer((host, tcp.server_address[1]), UDP), tcp
+            return DatagramServer((host, tcp.server_address[1]), UDP), tcp
         except OSError:
             tcp.server_close()
             raise

@@ -6,14 +6,16 @@ import base64
 import json
 import re
 import socket
+import stat
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler
 from ipaddress import IPv6Address, ip_address
+from pathlib import Path
 from socketserver import ThreadingUnixStreamServer
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import cedarpy  # type: ignore[import-not-found]
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
@@ -76,9 +78,13 @@ class EgressLease(BaseModel):
     ) -> EgressLease:
         try:
             h, p, s = token.split(".")
-            header = json.loads(decode(h))
+            decoded = json.loads(decode(h))
+            if not isinstance(decoded, dict):
+                raise ValueError("header")
+            header = cast(dict[str, Any], decoded)
             if (
-                header["alg"] != "EdDSA"
+                header.get("typ", "JWT") not in ("JWT", "swarmlab-egress+jwt")
+                or header["alg"] != "EdDSA"
                 or set(header) - {"alg", "kid", "typ"}
                 or not verify(keys[header["kid"]], f"{h}.{p}".encode(), decode(s))
             ):
@@ -327,9 +333,28 @@ class SwarmlabAuthzEngine:
             return deny
 
     def server(self, path: str) -> ThreadingUnixStreamServer:
+        """Serve same-uid Envoy inside a host-only runtime directory."""
+        endpoint = Path(path)
+        try:
+            mode = endpoint.lstat().st_mode
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISSOCK(mode):
+                raise FileExistsError(path)
+            with socket.socket(socket.AF_UNIX) as probe:
+                probe.settimeout(1)
+                try:
+                    probe.connect(path)
+                except ConnectionRefusedError:
+                    endpoint.unlink()
+                else:
+                    raise FileExistsError(path)
         engine = self
 
         class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def address_string(self) -> str:
                 return "envoy"
 
@@ -338,9 +363,14 @@ class SwarmlabAuthzEngine:
 
             def check(self) -> None:
                 h = self.headers
-                if h.get("x-pep-listener") not in ("19100", "19101", "19102", "19103") or any(
-                    len(h.get_all(k, [])) > 1
-                    for k in ("x-pep-ip", "x-pep-listener", "x-pep-name", "x-pep-method")
+                if (
+                    h.get("Transfer-Encoding")
+                    or h.get("Content-Length", "0") != "0"
+                    or h.get("x-pep-listener") not in ("19100", "19101", "19102", "19103")
+                    or any(
+                        len(h.get_all(k, [])) > 1
+                        for k in ("x-pep-ip", "x-pep-listener", "x-pep-name", "x-pep-method")
+                    )
                 ):
                     self.send_error(403)
                     return
@@ -360,4 +390,13 @@ class SwarmlabAuthzEngine:
                 check
             )
 
-        return ThreadingUnixStreamServer(path, Handler)
+        server = ThreadingUnixStreamServer(path, Handler, bind_and_activate=False)
+        server.daemon_threads = True
+        try:
+            server.server_bind()
+            endpoint.chmod(0o600)
+            server.server_activate()
+        except OSError:
+            server.server_close()
+            raise
+        return server
