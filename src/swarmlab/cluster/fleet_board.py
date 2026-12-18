@@ -43,47 +43,91 @@ Rendered notes escape square brackets in bodies, so note text cannot forge the
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Literal
 
 from swarmlab.contracts import Attempt, Verdict, VerificationReceipt
 from swarmlab.contracts.cohort import BoardScope, CohortRole
 
 from .board import (
+    DEFAULT_MAX_BODY_CHARS,
     BoardError,
     BoardIntegrityError,
     BoardPost,
     BoardStore,
+    BoardValidationError,
     verify_page,
 )
 from .coordinator import CoordinatorStateStore, ShardPlacement
 from .ed25519 import Ed25519KeyPair
 
 __all__ = [
+    "BOARD_KIND_FILTERS",
     "FAILURE_VERDICTS",
+    "MILESTONES_CHANNEL",
     "BoardEpisode",
+    "BoardKindFilter",
     "FleetBoard",
     "FleetBoardConfig",
     "board_node_id",
     "board_slug",
+    "build_failure_signature",
+    "extract_diff_paths",
     "format_board_notes",
+    "format_board_notes_with_posts",
+    "summarize_diff_hunks",
 ]
 
 FAILURE_VERDICTS = frozenset({Verdict.FAIL, Verdict.REJECTED_HOSTILE, Verdict.REJECTED_VACUOUS})
 FINDINGS_CHANNEL = "findings"
 FAILURES_CHANNEL = "dead-ends"
+MILESTONES_CHANNEL = "milestones"
+type BoardKindFilter = Literal["all", "finding", "failure", "frontier"]
+BOARD_KIND_FILTERS: tuple[BoardKindFilter, ...] = ("all", "finding", "failure", "frontier")
+_KIND_TO_TAG: dict[BoardKindFilter, str | None] = {
+    "all": None,
+    "finding": "finding",
+    "failure": "failure",
+    "frontier": "frontier",
+}
+_MAX_SQLITE_INT = (1 << 63) - 1
 _SLUG_RE = re.compile(r"[^a-z0-9_-]+")
 _HYPOTHESIS_CHARS = 400
+_MILESTONE_HYPOTHESIS_CHARS = 200
 _REASON_CHARS = 200
 _NOTE_CHARS = 280
+_MILESTONE_NOTE_CHARS = 560
+_DIFF_SUMMARY_CHARS = 320
+_FAILURE_SIG_CHARS = 96
 # Whole-note budget for the rendered list. Stays below the 4000-char bound the
 # prompt sanitizer applies, so that bound never cuts a note in the middle.
 _NOTES_BUDGET = 3500
+_NOTES_BYTE_BUDGET = 4096
 _COORDINATOR = "coordinator"
+_DIFF_GIT_RE = re.compile(r"^diff --git a/(.+?) b/(.+)$")
+_DIFF_SUMMARY_RE = re.compile(r'\s*diff_summary="[^"]*"')
+_SAFE_DIFF_PATH_RE = re.compile(r"^[A-Za-z0-9._/@+-]+$")
+_FAILURE_CATEGORIES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("frozen",), "frozen_path"),
+    (("outside allowed", "allowed_paths", "disallowed path"), "outside_allowed_paths"),
+    (("vacuous", "anti-vacuity", "anti_vacuity", "mutant"), "vacuous_proof"),
+    (("hostile", "cheat", "tamper"), "hostile_submission"),
+    (("patch", "apply"), "patch_apply"),
+    (("syntaxerror", "syntax error"), "syntax_error"),
+    (("typeerror", "type error"), "type_error"),
+    (("assertionerror", "assertion"), "assertion_error"),
+    (("importerror", "modulenotfounderror"), "import_error"),
+    (("compile", "build failed"), "compile_error"),
+    (("metric", "json"), "metric_parse"),
+    (("timeout", "timed out"), "timeout"),
+    (("nonzero", "exit code", "exited"), "verifier_nonzero"),
+)
 
 type Sanitizer = Callable[[str, int], str]
 
@@ -160,31 +204,204 @@ def _escape_structure(text: str) -> str:
     return text.replace("[", "(").replace("]", ")")
 
 
-def format_board_notes(posts: tuple[BoardPost, ...], sanitize: Sanitizer) -> str:
-    """Compact, length-bounded note list; bodies are re-sanitized as untrusted text.
+def _clean_rel_diff_path(raw: str) -> str | None:
+    path = raw.strip().strip('"').split("\t", 1)[0].strip()
+    if path in ("", "/dev/null"):
+        return None
+    if path.startswith(("a/", "b/")):
+        path = path[2:]
+    if path.startswith("./"):
+        path = path[2:]
+    if (
+        not path
+        or len(path) > 80
+        or path.startswith("/")
+        or not _SAFE_DIFF_PATH_RE.fullmatch(path)
+        or any(part in ("", ".", "..", ".git") for part in path.split("/"))
+    ):
+        return None
+    return path
 
-    Each body is sanitized, bounded to ``_NOTE_CHARS`` and stripped of square
-    brackets. Whole notes are kept newest first until ``_NOTES_BUDGET`` is
-    reached, then rendered in ascending seq order; no note is ever cut.
+
+def extract_diff_paths(
+    patch_diff: str, changed_paths: Sequence[str] = (), *, max_paths: int = 8
+) -> tuple[str, ...]:
+    """Deterministically extract sorted safe relative paths from a unified diff."""
+    found: set[str] = set()
+    for line in patch_diff.splitlines():
+        match = _DIFF_GIT_RE.match(line)
+        if match:
+            for candidate in (match.group(2), match.group(1)):
+                cleaned = _clean_rel_diff_path(candidate)
+                if cleaned is not None:
+                    found.add(cleaned)
+                    break
+            continue
+        if line.startswith("+++ ") or line.startswith("--- "):
+            cleaned = _clean_rel_diff_path(line[4:])
+            if cleaned is not None:
+                found.add(cleaned)
+    for raw in changed_paths:
+        cleaned = _clean_rel_diff_path(raw)
+        if cleaned is not None:
+            found.add(cleaned)
+    return tuple(sorted(found)[: max(0, max_paths)])
+
+
+@dataclass
+class _DiffFileStats:
+    added: int = 0
+    removed: int = 0
+    hunks: list[str] = field(default_factory=list[str])
+
+
+def summarize_diff_hunks(
+    patch_diff: str, sanitize: Sanitizer, *, max_chars: int = _DIFF_SUMMARY_CHARS
+) -> str:
+    """Build a tightly length-bounded, sanitized per-file hunk overview from a diff."""
+    if not patch_diff.strip() or max_chars <= 0:
+        return ""
+    file_stats: dict[str, _DiffFileStats] = {}
+    current: str | None = None
+    for line in patch_diff.splitlines():
+        match = _DIFF_GIT_RE.match(line)
+        if match:
+            current = _clean_rel_diff_path(match.group(2)) or _clean_rel_diff_path(match.group(1))
+            if current is not None and current not in file_stats:
+                file_stats[current] = _DiffFileStats()
+            continue
+        if line.startswith("+++ "):
+            candidate = _clean_rel_diff_path(line[4:])
+            if candidate is not None:
+                current = candidate
+                file_stats.setdefault(current, _DiffFileStats())
+            continue
+        if line.startswith("--- "):
+            if current is None:
+                candidate = _clean_rel_diff_path(line[4:])
+                if candidate is not None:
+                    current = candidate
+                    file_stats.setdefault(current, _DiffFileStats())
+            continue
+        if current is None or current not in file_stats:
+            continue
+        stats = file_stats[current]
+        if line.startswith("@@"):
+            if len(stats.hunks) < 3:
+                stats.hunks.append(" ".join(line.split())[:48])
+        elif line.startswith("+"):
+            stats.added += 1
+        elif line.startswith("-"):
+            stats.removed += 1
+    if not file_stats:
+        return ""
+    segments: list[str] = []
+    for path in sorted(file_stats)[:6]:
+        stats = file_stats[path]
+        hunk_str = " ".join(stats.hunks)
+        if hunk_str:
+            segments.append(f"{path} (+{stats.added}/-{stats.removed} {hunk_str})")
+        else:
+            segments.append(f"{path} (+{stats.added}/-{stats.removed})")
+    if len(file_stats) > 6:
+        segments.append(f"(+{len(file_stats) - 6} files)")
+    raw = "; ".join(segments)
+    cleaned = sanitize(" ".join(raw.split()), max_chars)
+    cleaned = _escape_structure(" ".join(cleaned.split())).replace('"', "'")
+    return cleaned[:max_chars]
+
+
+def build_failure_signature(
+    attempt: Attempt, receipt: VerificationReceipt, sanitize: Sanitizer
+) -> str:
+    """Build a normalized, sanitized dead-end signature (verdict:category:files).
+
+    Never includes raw agent hypotheses, host paths, or secrets.
     """
-    kept: list[str] = []
-    used = 0
+    verdict = receipt.verdict.value
+    reason_clean = sanitize(" ".join((receipt.failure_reason or "").split()), _REASON_CHARS)
+    reason_lower = reason_clean.lower()
+    category = ""
+    for keywords, label in _FAILURE_CATEGORIES:
+        if any(kw in reason_lower for kw in keywords):
+            # "patch" + "apply" requires patch context so normal words do not collide.
+            if label == "patch_apply" and not (
+                "patch" in reason_lower
+                and any(w in reason_lower for w in ("apply", "fail", "reject"))
+            ):
+                continue
+            category = label
+            break
+    if not category:
+        tokens = [
+            tok
+            for tok in re.findall(r"[a-z][a-z0-9_-]{1,20}", reason_lower)
+            if tok not in ("redacted", "home_path", "private_ip", "api_key", "error", "the", "and")
+        ]
+        category = "_".join(tokens[:4]) if tokens else "unknown"
+    paths = extract_diff_paths(attempt.patch_diff, attempt.changed_paths, max_paths=4)
+    files_part = ",".join(paths) if paths else "none"
+    sig = f"{verdict}:{category}:{files_part}"
+    sig = sanitize(" ".join(sig.split()), _FAILURE_SIG_CHARS)
+    sig = _escape_structure(sig).replace('"', "").replace(" ", "_")
+    return sig[:_FAILURE_SIG_CHARS]
+
+
+def _clamp_board_body(body: str) -> str:
+    if len(body) <= DEFAULT_MAX_BODY_CHARS:
+        return body
+    return body[: DEFAULT_MAX_BODY_CHARS - 3].rstrip() + "..."
+
+
+def format_board_notes_with_posts(
+    posts: tuple[BoardPost, ...],
+    sanitize: Sanitizer,
+    *,
+    strip_diff_summary: bool = False,
+    max_chars: int = _NOTES_BUDGET,
+    max_bytes: int = _NOTES_BYTE_BUDGET,
+) -> tuple[str, tuple[BoardPost, ...]]:
+    """Render whole notes newest-first within char/byte caps, returning rendered text + kept posts."""
+    kept_lines: list[str] = []
+    kept_posts: list[BoardPost] = []
+    used_chars = 0
+    used_bytes = 0
     for post in sorted(posts, key=lambda p: p.seq, reverse=True):
         kind = "FAILURE" if "failure" in post.tags else "FINDING"
         if "milestone" in post.tags:
             kind = "MILESTONE"
         origin = _COORDINATOR if post.agent_id == _COORDINATOR else "agent"
-        # Collapse again after sanitizing: the truncation marker adds newlines.
-        body = sanitize(" ".join(post.body.split()), _NOTE_CHARS)
-        body = _escape_structure(" ".join(body.split()))
+        raw_body = _DIFF_SUMMARY_RE.sub("", post.body) if strip_diff_summary else post.body
+        note_limit = _MILESTONE_NOTE_CHARS if "milestone" in post.tags else _NOTE_CHARS
+        # Sanitize before collapsing whitespace so line-start prompt labels
+        # (\nSYSTEM:, \nASSISTANT:) are neutralized first, then collapse again
+        # because the truncation marker adds newlines.
+        body = " ".join(sanitize(raw_body, note_limit).split())
+        body = _escape_structure(body)
         line = f"- [{kind} #{post.seq} {origin}] {body}"
-        cost = len(line) + (1 if kept else 0)
-        if used + cost > _NOTES_BUDGET:
+        sep = 1 if kept_lines else 0
+        char_cost = len(line) + sep
+        byte_cost = len(line.encode("utf-8")) + sep
+        if used_chars + char_cost > max_chars or used_bytes + byte_cost > max_bytes:
             break
-        kept.append(line)
-        used += cost
-    kept.reverse()
-    return "\n".join(kept)
+        kept_lines.append(line)
+        kept_posts.append(post)
+        used_chars += char_cost
+        used_bytes += byte_cost
+    kept_lines.reverse()
+    kept_posts.reverse()
+    return "\n".join(kept_lines), tuple(kept_posts)
+
+
+def format_board_notes(posts: tuple[BoardPost, ...], sanitize: Sanitizer) -> str:
+    """Compact, length-bounded note list; bodies are re-sanitized as untrusted text.
+
+    Each body is sanitized, bounded to ``_NOTE_CHARS`` (or ``_MILESTONE_NOTE_CHARS``
+    for milestones) and stripped of square brackets. Whole notes are kept newest
+    first until ``_NOTES_BUDGET`` is reached, then rendered in ascending seq order;
+    no note is ever cut.
+    """
+    return format_board_notes_with_posts(posts, sanitize)[0]
 
 
 class FleetBoard:
@@ -325,6 +542,53 @@ class FleetBoard:
             raise BoardIntegrityError("board page failed verification against trusted key")
         return posts
 
+    def read_notes_since(
+        self,
+        episode: BoardEpisode,
+        after_seq: int = 0,
+        kind: BoardKindFilter = "all",
+        *,
+        limit: int | None = None,
+    ) -> tuple[BoardPost, ...]:
+        """Scope-filtered posts with ``seq > after_seq``, verified against the trusted key.
+
+        Preserves strict fail-closed verification against ``self.pubkey_hex`` and
+        ``self.run_id``. For ``isolated`` scope, returns ``()`` (zero peer posts).
+        """
+        if type(after_seq) is not int or not 0 <= after_seq <= _MAX_SQLITE_INT:
+            raise BoardValidationError(f"after_seq must be an int in [0, {_MAX_SQLITE_INT}]")
+        if kind not in _KIND_TO_TAG:
+            raise BoardValidationError(
+                f"invalid kind filter: {kind!r}; expected one of {', '.join(_KIND_TO_TAG)}"
+            )
+        if self._config.board_scope == "isolated":
+            return ()
+        effective_limit = self._config.read_limit if limit is None else limit
+        tag = _KIND_TO_TAG[kind]
+        posts = self._board.read_posts(
+            episode.token,
+            tag=tag,
+            since_seq=after_seq,
+            limit=effective_limit,
+        )
+        if any(post.run_id != self.run_id for post in posts) or not verify_page(
+            posts, self.pubkey_hex
+        ):
+            raise BoardIntegrityError("board page failed verification against trusted key")
+        if any(post.seq <= after_seq for post in posts):
+            raise BoardIntegrityError("board store returned post at or before cursor")
+        if tag is not None and any(tag not in post.tags for post in posts):
+            raise BoardIntegrityError("board store returned post outside requested kind filter")
+        return posts
+
+    def render_notes(
+        self, posts: tuple[BoardPost, ...], *, strip_diff_summary: bool = False
+    ) -> tuple[str, tuple[BoardPost, ...]]:
+        """Render verified posts within the char/byte cap and return the kept posts."""
+        return format_board_notes_with_posts(
+            posts, self._sanitize, strip_diff_summary=strip_diff_summary
+        )
+
     def notes_text(self, posts: tuple[BoardPost, ...]) -> str:
         return format_board_notes(posts, self._sanitize)
 
@@ -332,10 +596,12 @@ class FleetBoard:
 
     def post_finding(self, episode: BoardEpisode, attempt: Attempt) -> BoardPost | None:
         """Agent-attributed, unverified hypothesis note for a submitted attempt."""
-        hypothesis = self._sanitize(" ".join(attempt.hypothesis.split()), _HYPOTHESIS_CHARS)
+        hypothesis = " ".join(self._sanitize(attempt.hypothesis, _HYPOTHESIS_CHARS).split())
         if not hypothesis.strip():
             return None
-        body = f"finding (unverified) attempt {attempt.attempt_id[:16]}: {hypothesis}"
+        body = _clamp_board_body(
+            f"finding (unverified) attempt {attempt.attempt_id[:16]}: {hypothesis}"
+        )
         try:
             post = self._board.post_message(
                 episode.token, body, channel=FINDINGS_CHANNEL, tags=("finding",)
@@ -351,10 +617,12 @@ class FleetBoard:
         """Coordinator-signed, receipt-backed dead end; ``None`` for non-terminal verdicts."""
         if receipt.verdict not in FAILURE_VERDICTS:
             return None
+        signature = build_failure_signature(attempt, receipt, self._sanitize)
         reason = self._sanitize(" ".join((receipt.failure_reason or "").split()), _REASON_CHARS)
         parts = [
             f"dead end: attempt {attempt.attempt_id[:16]}",
             f"verdict={receipt.verdict.value}",
+            f"failure_signature={signature}",
             f"receipt {receipt.receipt_id[:16]}",
         ]
         if receipt.metric_value is not None:
@@ -364,14 +632,78 @@ class FleetBoard:
         body = " ".join(parts)
         if receipt.verdict is not Verdict.REJECTED_HOSTILE:
             # The coordinator signs the receipt fields, not the agent's prose: quote it.
-            hypothesis = self._sanitize(" ".join(attempt.hypothesis.split()), _HYPOTHESIS_CHARS)
+            hypothesis = " ".join(self._sanitize(attempt.hypothesis, _HYPOTHESIS_CHARS).split())
             if hypothesis.strip():
                 quoted = hypothesis.replace('"', "'")
                 body += f' untrusted_agent_hypothesis="{quoted}"'
+        body = _clamp_board_body(body)
         post = self._board.post_coordinator_note(
             body,
             channel=FAILURES_CHANNEL,
             tags=("failure", receipt.verdict.value.replace("_", "-")),
+            cohort_id=self._config.cohort_id,
+            board_scope=self._config.board_scope,
+            node_id=episode.board_node_id or board_node_id(episode.node_id),
+        )
+        episode.posts.append(post)
+        return post
+
+    def post_frontier_improvement(
+        self,
+        episode: BoardEpisode,
+        attempt: Attempt,
+        receipt: VerificationReceipt,
+        *,
+        prev_best_metric: float | None = None,
+        include_diff_summary: bool = False,
+    ) -> BoardPost | None:
+        """Coordinator-signed frontier milestone digest for a verified improvement.
+
+        Records verified ``attempt_id``, ``receipt_id``, ``metric_value``, delta vs
+        ``prev_best_metric``, and deterministic touched file paths. Includes a tightly
+        bounded sanitized diff summary and quoted untrusted hypothesis ONLY when
+        ``include_diff_summary=True`` and the board scope is not ``isolated``.
+        """
+        if (
+            receipt.verdict is not Verdict.PASS
+            or receipt.metric_value is None
+            or not math.isfinite(receipt.metric_value)
+        ):
+            return None
+        metric = receipt.metric_value
+        parts = [
+            f"frontier milestone: attempt {attempt.attempt_id[:16]}",
+            f"receipt {receipt.receipt_id[:16]}",
+            f"metric={metric:g}",
+        ]
+        if prev_best_metric is not None and math.isfinite(prev_best_metric):
+            delta = metric - prev_best_metric
+            parts.append(f"delta={delta:+g}")
+            parts.append(f"prev_best={prev_best_metric:g}")
+        else:
+            parts.append("prev_best=none")
+        paths = extract_diff_paths(attempt.patch_diff, attempt.changed_paths, max_paths=8)
+        if paths:
+            parts.append(f"files={','.join(paths)}")
+        body = " ".join(parts)
+        allow_diff = include_diff_summary and self._config.board_scope != "isolated"
+        if allow_diff:
+            diff_summary = summarize_diff_hunks(
+                attempt.patch_diff, self._sanitize, max_chars=_DIFF_SUMMARY_CHARS
+            )
+            if diff_summary:
+                body += f' diff_summary="{diff_summary}"'
+            hypothesis = " ".join(
+                self._sanitize(attempt.hypothesis, _MILESTONE_HYPOTHESIS_CHARS).split()
+            )
+            if hypothesis.strip():
+                quoted = _escape_structure(hypothesis).replace('"', "'")
+                body += f' untrusted_agent_hypothesis="{quoted}"'
+        body = _clamp_board_body(body)
+        post = self._board.post_coordinator_note(
+            body,
+            channel=MILESTONES_CHANNEL,
+            tags=("milestone", "frontier"),
             cohort_id=self._config.cohort_id,
             board_scope=self._config.board_scope,
             node_id=episode.board_node_id or board_node_id(episode.node_id),

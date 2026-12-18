@@ -202,9 +202,13 @@ class BoardCheckpoint(BaseModel):
     head_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
-def _post_digest(post: BoardPost) -> str:
+def post_digest(post: BoardPost) -> str:
+    """Canonical SHA-256 hex digest of a signed BoardPost envelope (content + signature)."""
     envelope = json.dumps(post.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(envelope.encode("ascii")).hexdigest()
+
+
+_post_digest = post_digest
 
 
 def verify_chain(posts: Sequence[BoardPost], pubkey_hex: str, checkpoint: BoardCheckpoint) -> bool:
@@ -926,6 +930,7 @@ __all__ = [
     "BoardStore",
     "BoardValidationError",
     "SlotIdentity",
+    "post_digest",
     "verify_chain",
     "verify_page",
     "verify_post",
