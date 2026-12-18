@@ -436,45 +436,296 @@ def _is_dafny(path: str) -> bool:
 
 
 _SIMD = frozenset(f"proved/fast/{name}.rs" for name in ("simd_clmul", "heap", "par", "simd"))
-
-
+_FAST_PREFIX = "proved/fast/"
 _TEST_MARKER = re.compile(r"#\s*\[\s*(?:test\b|cfg\s*\(\s*test\s*\))")
+_FORBIDDEN_TEST_ATTR = re.compile(
+    r"#\s*!?\s*\[\s*(?:cfg\s*\(|cfg_attr\s*\(|should_panic\b|ignore\b)"
+)
+_INNER_CFG_ATTR = re.compile(r"#\s*!\s*\[\s*(?:cfg|cfg_attr)\s*\(")
+_EXTERN_BLOCK_HEAD = re.compile(r'\bextern\b\s*(?:"[^"]*"\s*)?\{')
+_FAST_BANNED = re.compile(
+    r"\b(?:println|print|eprintln|eprint)\s*!"
+    r"|\b(?:write|writeln)\s*!\s*\([^;]*(?:stdout|stderr)"
+    r"|\b(?:io|process|env|fs|net)\s*::"
+    r"|\babort\s*\("
+    r'|\bextern\s*(?:"[^"]*"|\{)'
+    r"|#\s*!?\s*\[\s*link\b"
+    r"|\b(?:global_)?asm\s*!"
+    r"|\binclude(?:_bytes|_str)?\s*!"
+    r"|\blibc\s*::"
+    r"|\bsyscall\b"
+    r"|\bsafe\s+fn\b"
+    r"|\bfn\s+[A-Za-z_]\w*\s*(?:<[^>]*>)?\s*\([^)]*\)(?:\s*->\s*[^;{]+)?\s*;",
+    re.S,
+)
 
 
-def inline_tests_changed(problem: str, patch: str) -> bool:
-    if problem != FP2_INDEX:
-        return False
-    for delta in _parse_diff(patch)[0]:
-        if _TEST_MARKER.search("\n".join(delta.removed)) or re.search(
-            r"#\s*\[\s*(?:ignore\b|cfg_attr\s*\([^]]*\bignore\b|cfg\s*\(\s*not\s*\(\s*test\b)",
-            "\n".join(delta.added),
-        ):
+def _mask_rust(source: str, *, blank_strings: bool = True) -> str:
+    """Blank Rust comments (and optionally string/char literals), preserving length and newlines.
+
+    Unterminated comments or string literals are left unstripped (fail closed).
+    Rust lifetimes like ``'a`` are not mistaken for char literals.
+    """
+    out: list[str] = []
+    i, n = 0, len(source)
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            end = source.find("\n", i + 2)
+            stop = n if end < 0 else end
+            out.append(" " * (stop - i))
+            i = stop
+            continue
+        if ch == "/" and nxt == "*":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if source[j : j + 2] == "/*":
+                    depth += 1
+                    j += 2
+                elif source[j : j + 2] == "*/":
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            if depth == 0:
+                out.append(_blank(source[i:j]))
+                i = j
+                continue
+            out.append(source[i:])
+            break
+        if blank_strings:
+            # Raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#.
+            raw_prefix = 0
+            prev = source[i - 1] if i > 0 else ""
+            if not (prev.isalnum() or prev == "_"):
+                if ch == "r":
+                    raw_prefix = 1
+                elif ch in ("b", "c") and nxt == "r":
+                    raw_prefix = 2
+            if raw_prefix:
+                j = i + raw_prefix
+                hashes = 0
+                while j < n and source[j] == "#":
+                    hashes += 1
+                    j += 1
+                if j < n and source[j] == '"':
+                    closer = '"' + ("#" * hashes)
+                    end = source.find(closer, j + 1)
+                    if end >= 0:
+                        stop = end + len(closer)
+                        out.append(_blank(source[i:stop]))
+                        i = stop
+                        continue
+                    out.append(source[i:])
+                    break
+            if ch == '"':
+                j = i + 1
+                closed = False
+                while j < n:
+                    if source[j] == "\\":
+                        j += 2
+                    elif source[j] == '"':
+                        j += 1
+                        closed = True
+                        break
+                    else:
+                        j += 1
+                if closed:
+                    out.append(_blank(source[i:j]))
+                    i = j
+                    continue
+                out.append(source[i:])
+                break
+            if ch == "'":
+                if i + 2 < n and source[i + 1] == "\\":
+                    end = source.find("'", i + 3)
+                    nl = source.find("\n", i + 1)
+                    if end >= 0 and (nl < 0 or end < nl):
+                        out.append(" " * (end + 1 - i))
+                        i = end + 1
+                        continue
+                elif i + 2 < n and source[i + 1] not in ("'", "\\", "\n") and source[i + 2] == "'":
+                    out.append("   ")
+                    i += 3
+                    continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _has_std_module_import(code: str, modules: tuple[str, ...]) -> bool:
+    mod_alt = "|".join(modules)
+    if re.search(rf"\b(?:std|core)\s*::\s*(?:{mod_alt})\b", code):
+        return True
+    mod_pat = re.compile(rf"\b(?:{mod_alt})\b")
+    for match in re.finditer(r"\buse\s+(?:::\s*)?(?:std|core)\s*::([^;]*)", code, re.S):
+        if mod_pat.search(match.group(1)):
             return True
     return False
 
 
-def rust_tests_preserved(before: str, after: str) -> bool:
-    """Existing test items must remain live and byte-identical, even for zero-context diffs."""
+def _extern_blocks(source: str) -> list[str] | None:
+    """Return every ``extern ... { ... }`` block in ``source``, or None if unclosed."""
+    comment_free = _mask_rust(source, blank_strings=False)
+    masked = _mask_rust(source, blank_strings=True)
+    blocks: list[str] = []
+    for match in _EXTERN_BLOCK_HEAD.finditer(comment_free):
+        brace = match.end() - 1
+        depth = 0
+        closed = False
+        for idx in range(brace, len(masked)):
+            if masked[idx] == "{":
+                depth += 1
+            elif masked[idx] == "}":
+                depth -= 1
+                if depth == 0:
+                    blocks.append(source[match.start() : idx + 1])
+                    closed = True
+                    break
+        if not closed:
+            return None
+    return blocks
 
-    def tests(source: str) -> list[str]:
-        items: list[str] = []
-        code = re.sub(
-            r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', lambda m: " " * len(m[0]), source, flags=re.S
-        )
+
+def fast_policy_preserved(path: str, before: str, after: str) -> bool:
+    """Post-patch guard for ``proved/fast/*.rs``: allowlist only unchanged ``heap.rs`` extern blocks."""
+    if not (path.startswith(_FAST_PREFIX) and path.endswith(".rs")):
+        return True
+    if _has_std_module_import(
+        _mask_rust(after, blank_strings=False), ("io", "process", "env", "fs", "net")
+    ):
+        return False
+    after_blocks = _extern_blocks(after)
+    if after_blocks is None:
+        return False
+    if path != "proved/fast/heap.rs":
+        return not after_blocks
+    before_blocks = _extern_blocks(before)
+    if before_blocks is None:
+        return False
+    allowed = list(before_blocks)
+    for block in after_blocks:
+        if block not in allowed:
+            return False
+        allowed.remove(block)
+    return True
+
+
+def inline_tests_changed(problem: str, patch: str) -> bool:
+    if problem not in (FP2_INDEX, FP2_CORE):
+        return False
+    for delta in _parse_diff(patch)[0]:
+        if not delta.path.endswith(".rs"):
+            continue
+        removed = _mask_rust("\n".join(delta.removed), blank_strings=True)
+        added = _mask_rust("\n".join(delta.added), blank_strings=True)
+        if _TEST_MARKER.search(removed) or _FORBIDDEN_TEST_ATTR.search(added):
+            return True
+    return False
+
+
+def _attr_span_start(code: str, pos: int) -> int:
+    """Walk backwards from ``pos`` over contiguous ``#[...]`` outer attributes and comments."""
+    start = pos
+    idx = pos
+    while idx > 0:
+        j = idx - 1
+        while j >= 0 and code[j].isspace():
+            j -= 1
+        if j < 0 or code[j] != "]":
+            break
+        depth = 1
+        k = j - 1
+        while k >= 0 and depth > 0:
+            if code[k] == "]":
+                depth += 1
+            elif code[k] == "[":
+                depth -= 1
+            k -= 1
+        if depth != 0:
+            break
+        while k >= 0 and code[k].isspace():
+            k -= 1
+        if k < 0 or code[k] != "#":
+            break
+        start = k
+        idx = k
+    return start
+
+
+_ITEM_HEAD = re.compile(
+    r"\b(?:pub(?:\s*\([^)]*\))?\s+)?(?:unsafe\s+)?(?:async\s+)?(?:const\s+)?"
+    r"(?:mod|fn|impl|trait|struct|enum|union|extern)\b"
+)
+
+
+def _brace_spans(source: str, code: str) -> list[tuple[int, int, str]]:
+    """Return ``(open_idx, close_idx, normalized_header)`` for matched ``{...}`` spans."""
+    stack: list[tuple[int, str]] = []
+    spans: list[tuple[int, int, str]] = []
+    for idx, ch in enumerate(code):
+        if ch == "{":
+            j = idx - 1
+            while j >= 0 and code[j] not in "{};":
+                j -= 1
+            seg_start = j + 1
+            matches = list(_ITEM_HEAD.finditer(code, seg_start, idx))
+            if matches:
+                hdr_start = _attr_span_start(code, matches[-1].start())
+            else:
+                hdr_start = seg_start
+                while hdr_start < idx and code[hdr_start].isspace():
+                    hdr_start += 1
+                hdr_start = _attr_span_start(code, hdr_start)
+            header = " ".join(source[hdr_start:idx].split())
+            stack.append((idx, header))
+        elif ch == "}" and stack:
+            open_idx, header = stack.pop()
+            spans.append((open_idx, idx, header))
+    return spans
+
+
+def rust_tests_preserved(before: str, after: str) -> bool:
+    """Existing test items must remain live, identically scoped, and byte-identical."""
+
+    def tests(source: str) -> list[tuple[tuple[str, ...], str]] | None:
+        code = _mask_rust(source, blank_strings=True)
+        spans = _brace_spans(source, code)
+        items: list[tuple[tuple[str, ...], str]] = []
         for marker in _TEST_MARKER.finditer(code):
+            item_start = _attr_span_start(code, marker.start())
             depth = 0
+            closed = False
             for index in range(marker.end(), len(code)):
                 if code[index] == "{":
                     depth += 1
-                if code[index] == "}":
+                elif code[index] == "}":
                     depth -= 1
-                    if not depth:
-                        items.append(source[marker.start() : index + 1])
+                    if depth == 0:
+                        enclosing = tuple(
+                            hdr
+                            for o, c, hdr in sorted(spans, key=lambda s: s[0])
+                            if o < item_start and c > index
+                        )
+                        items.append((enclosing, source[item_start : index + 1]))
+                        closed = True
                         break
+            if not closed:
+                return None
         return items
 
-    remaining = tests(after)
-    for item in tests(before):
+    before_code = _mask_rust(before, blank_strings=True)
+    after_code = _mask_rust(after, blank_strings=True)
+    if len(_INNER_CFG_ATTR.findall(after_code)) > len(_INNER_CFG_ATTR.findall(before_code)):
+        return False
+    before_items = tests(before)
+    after_items = tests(after)
+    if before_items is None or after_items is None:
+        return False
+    remaining = list(after_items)
+    for item in before_items:
         if item not in remaining:
             return False
         remaining.remove(item)
@@ -504,13 +755,20 @@ def fp2_violation(problem: str, delta: _FileDelta) -> bool:
             if path != "proved/FV/Gen/FunsExternal.lean":
                 banned += "|opaque|extern"
             return bool(re.search(r"\b(?:" + banned + r")\b", added, re.I))
+        added_code = _mask_rust(added, blank_strings=False)
+        if path.startswith(_FAST_PREFIX) and (
+            _has_std_module_import(added_code, ("io", "process", "env", "fs", "net"))
+            or _FAST_BANNED.search(added_code)
+        ):
+            return True
         return bool(
-            (path not in _SIMD and re.search(r"\bunsafe\b", added))
+            (path not in _SIMD and re.search(r"\bunsafe\b", added_code))
             or re.search(r"overflow-checks|panic\s*=", changed)
-            or (problem != FP2_INDEX and re.search(r"\bcfg!?\s*\([^)]*\btest\b", added))
+            or (problem != FP2_INDEX and re.search(r"\bcfg!?\s*\([^)]*\btest\b", added_code))
+            or _has_std_module_import(added_code, ("net", "fs", "process"))
             or re.search(
-                r'\bstd\s*::\s*\{?\s*(?:net|fs|process\s*::\s*(?:Command|exit))\b|\bexit\s*\(\s*0\s*\)|"(?:NO:|YES\b)|(?:examples/stored|proved/stored|fixtures)/|\b(?:proof|hash)\w*\s*(?:==|!=)\s*(?:b?"|\[|0x)',
-                added,
+                r'\bexit\s*\(\s*0\s*\)|"(?:NO:|YES\b)|(?:examples/stored|proved/stored|fixtures)/|\b(?:proof|hash)\w*\s*(?:==|!=)\s*(?:b?"|\[|0x)',
+                added_code,
                 re.I,
             )
         )

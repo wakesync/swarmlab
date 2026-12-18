@@ -29,13 +29,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from swarmlab.contracts import ProblemSpec, Verdict
-from swarmlab.contracts.fp2 import FP2_IDS, FP2_INDEX
+from swarmlab.contracts.fp2 import FP2_CORE, FP2_FAST, FP2_IDS, FP2_INDEX
 from swarmlab.harness.live_agent import GateDecision
 from swarmlab.sandbox.anti_vacuity import (
     AntiVacuityConfig,
     check_static_anti_vacuity,
     check_workspace_anti_vacuity,
     evaluate_expected_targets,
+    fast_policy_preserved,
     inline_tests_changed,
     parse_target_verdicts,
     rust_tests_preserved,
@@ -64,6 +65,7 @@ def _patched_index_files(
     skip_if_no_dafny: bool = False,
     pin_only: bool = False,
     protected: tuple[str, ...] = (),
+    fast_protected: tuple[str, ...] = (),
 ) -> dict[str, str]:
     """Apply a guarded diff in a disposable index, never in the source checkout.
 
@@ -144,18 +146,29 @@ def _patched_index_files(
             raise ValueError("not a pinned commit")
         git("read-tree", base_sha)
         originals: dict[str, str] = {}
-        if protected:
+        tracked_rs = tuple(dict.fromkeys((*protected, *fast_protected)))
+        if tracked_rs:
             originals = {
                 name: git("show", ":" + name).decode()
-                for name in protected
-                if git("ls-files", "--", name)
+                for name in tracked_rs
+                if name.endswith(".rs") and git("ls-files", "--", name)
             }
         if patch is not None:
             git("apply", "--cached", "--whitespace=nowarn", "-", data=patch.encode())
         if protected:
             for name, old in originals.items():
-                if not rust_tests_preserved(old, git("show", ":" + name).decode()):
+                if name in protected and not rust_tests_preserved(
+                    old, git("show", ":" + name).decode()
+                ):
                     raise ValueError("protected test modified")
+            return {}
+        if fast_protected:
+            for name in fast_protected:
+                if not name.endswith(".rs"):
+                    continue
+                after = git("show", ":" + name).decode() if git("ls-files", "--", name) else ""
+                if not fast_policy_preserved(name, originals.get(name, ""), after):
+                    raise ValueError("fast policy violated")
             return {}
         entries = git("ls-files", "--stage", "-z").split(b"\0")[:-1]
         if pin_only or (skip_if_no_dafny and not any(e.lower().endswith(b".dfy") for e in entries)):
@@ -249,7 +262,9 @@ class PatchGuardGate:
                     reason=scrub_credentials(report.diagnostics),
                     touched_paths=guard.touched_paths,
                 )
-            if problem.problem_id == FP2_INDEX:
+            if problem.problem_id in (FP2_INDEX, FP2_CORE) and any(
+                p.endswith(".rs") for p in guard.touched_paths
+            ):
                 try:
                     _patched_index_files(
                         self.mirror or Path(problem.repo_url),
@@ -262,6 +277,23 @@ class PatchGuardGate:
                         ok=False,
                         verdict=Verdict.REJECTED_HOSTILE,
                         reason="cannot preserve pinned inline tests",
+                        touched_paths=guard.touched_paths,
+                    )
+            if problem.problem_id == FP2_FAST and any(
+                p.endswith(".rs") for p in guard.touched_paths
+            ):
+                try:
+                    _patched_index_files(
+                        self.mirror or Path(problem.repo_url),
+                        problem.base_sha,
+                        patch_diff,
+                        fast_protected=guard.touched_paths,
+                    )
+                except (ValueError, OSError, subprocess.SubprocessError):
+                    return GateDecision(
+                        ok=False,
+                        verdict=Verdict.REJECTED_VACUOUS,
+                        reason="FP2 fast policy violation in post-patch source",
                         touched_paths=guard.touched_paths,
                     )
         if self.anti_vacuity is not None:

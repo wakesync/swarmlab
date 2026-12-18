@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import cast
 
 from swarmlab.contracts.fp2 import (
+    FP2_CORE,
+    FP2_FAST,
     FP2_IDS,
     FP2_INDEX,
     fp2_bound,
@@ -33,6 +35,7 @@ from .anti_vacuity import (
     check_static_anti_vacuity,
     check_workspace_anti_vacuity,
     evaluate_expected_targets,
+    fast_policy_preserved,
     inline_tests_changed,
     parse_target_verdicts,
     rust_tests_preserved,
@@ -259,18 +262,32 @@ def verify_attempt(
                         dest.write_bytes(_git(repo_path, "cat-file", "blob", oid.decode("ascii")))
                         dest.chmod(int(mode, 8) & 0o777)
                 originals = {
-                    root / name: (root / name).read_text()
+                    name: (root / name).read_text()
                     for name in guard.touched_paths
-                    if problem.problem_id == FP2_INDEX and (root / name).is_file()
+                    if problem.problem_id in (FP2_INDEX, FP2_CORE, FP2_FAST)
+                    and name.endswith(".rs")
+                    and (root / name).is_file()
                 }
                 patch = attempt.patch_diff.encode()
                 _git(root, "apply", "--check", "-", data=patch)
                 _git(root, "apply", "--whitespace=nowarn", "-", data=patch)
-                if any(
-                    not rust_tests_preserved(old, path.read_text() if path.exists() else "")
-                    for path, old in originals.items()
+                if problem.problem_id in (FP2_INDEX, FP2_CORE) and any(
+                    not rust_tests_preserved(
+                        old, (root / name).read_text() if (root / name).exists() else ""
+                    )
+                    for name, old in originals.items()
                 ):
                     raise _Hostile
+                if problem.problem_id == FP2_FAST and any(
+                    not fast_policy_preserved(
+                        name,
+                        originals.get(name, ""),
+                        (root / name).read_text() if (root / name).exists() else "",
+                    )
+                    for name in guard.touched_paths
+                    if name.endswith(".rs")
+                ):
+                    raise _Vacuous("FP2 fast policy violation in post-patch source")
                 spec = problem.verifier
                 if anti_vacuity is not None:
                     workspace = check_workspace_anti_vacuity(_read_dafny_files(root), anti_vacuity)

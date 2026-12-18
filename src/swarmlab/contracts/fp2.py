@@ -22,6 +22,46 @@ FP2_PLAN = "fp2-planner-protocol-opt"
 FP2_GPU = "fp2-gpu-prover-h100"
 FP2_IDS = frozenset((FP2_FAST, FP2_INDEX, FP2_CORE, FP2_PLAN, FP2_GPU))
 
+FP2_SCHEMA_VERSION = 1
+FP2_COMMON_INT_KEYS: frozenset[str] = frozenset(
+    (
+        "fp2_schema",
+        "bench_reps",
+        "pinned",
+        "j1_cpus",
+        "j8_cpus",
+        "alike_ok",
+        "corpus_cases",
+        "honest_verified",
+        "differential_identical",
+        "altered_rejected",
+        "peak_rss_kib",
+    )
+)
+FP2_COMMON_FLOAT_KEYS: frozenset[str] = frozenset(
+    (
+        "build_wall_s",
+        "verify_wall_s",
+        "verify_wall_min_s",
+        "verify_wall_max_s",
+    )
+)
+FP2_FAST_INT_KEYS: frozenset[str] = frozenset(("same_simd_ok",))
+FP2_FAST_FLOAT_KEYS: frozenset[str] = frozenset(
+    (
+        "verify_j1_wall_s",
+        "verify_j8_wall_s",
+        "fv_verify_j1_wall_s",
+        "fv_verify_j8_wall_s",
+    )
+)
+FP2_INDEX_FLOAT_KEYS: frozenset[str] = frozenset(
+    (
+        "verifier_batch_wall_s",
+        "compile_circuit_wall_s",
+    )
+)
+
 
 BASE_SHA = "57fd869ca0baf25d27178803d92d42e98c15c803"
 CPU = "fp2-cpu-mirror"
@@ -60,6 +100,9 @@ def fp2_bound(problem: ProblemSpec) -> bool:
 
 
 def fp2_rejection_reason(problem: str) -> str:
+    # Verdict is a frozen Layer-0 enum shared across RLVR/arena/dashboard metrics,
+    # so harness-uncertified packs stay on Verdict.REJECTED_VACUOUS with this
+    # dedicated rejection reason until a dedicated verdict is introduced.
     if problem in (FP2_CORE, FP2_PLAN, FP2_GPU):
         return "fp2_pack_harness_uncertified"
     return "invalid FP2 result or adversarial false accept"
@@ -75,26 +118,53 @@ def fp2_invalid_output(problem: str, stdout: str) -> bool:
         if not isinstance(raw, dict):
             return True
         obj = cast(dict[str, object], raw)
-        minima = dict(
-            honest_verified=1, differential_identical=1, altered_rejected=9, bench_reps=1, pinned=0
+        empty_keys: frozenset[str] = frozenset()
+        int_keys = FP2_COMMON_INT_KEYS | (FP2_FAST_INT_KEYS if problem == FP2_FAST else empty_keys)
+        float_keys = FP2_COMMON_FLOAT_KEYS | (
+            FP2_FAST_FLOAT_KEYS if problem == FP2_FAST else FP2_INDEX_FLOAT_KEYS
         )
-        timings = {"verify_wall_s", "build_wall_s"} | (
-            {"verify_j1_wall_s", "verify_j8_wall_s", "verify_wall_min_s", "verify_wall_max_s"}
-            if problem == FP2_FAST
-            else {"verifier_batch_wall_s", "compile_circuit_wall_s"}
-        )
-        if obj.keys() != timings | minima.keys():
+        if obj.keys() != int_keys | float_keys:
             return True
-        for key, minimum in minima.items():
-            count = obj[key]
-            if type(count) is not int or count < minimum or not math.isfinite(count):
+        ints: dict[str, int] = {}
+        for key in int_keys:
+            val = obj[key]
+            if type(val) is not int:
                 return True
-        if obj["pinned"] not in (0, 1):
+            ints[key] = val
+        floats: dict[str, float] = {}
+        for key in float_keys:
+            fval = obj[key]
+            if type(fval) is not float or not math.isfinite(fval) or fval <= 0.0:
+                return True
+            floats[key] = fval
+        if (
+            ints["fp2_schema"] != FP2_SCHEMA_VERSION
+            or ints["pinned"] != 1
+            or ints["j1_cpus"] != 1
+            or ints["j8_cpus"] < 1
+            or ints["alike_ok"] not in (0, 1)
+            or ints["bench_reps"] < 1
+            or ints["corpus_cases"] < 1
+            or ints["honest_verified"] < 1
+            or ints["differential_identical"] < 1
+            or ints["altered_rejected"] < 9
+            or ints["peak_rss_kib"] < 1
+        ):
             return True
-        for key in timings:
-            value = obj[key]
-            if type(value) is not float or not math.isfinite(value) or value <= 0:
+        if not (
+            floats["verify_wall_min_s"] <= floats["verify_wall_s"] <= floats["verify_wall_max_s"]
+        ):
+            return True
+        if problem == FP2_FAST:
+            if (
+                ints["same_simd_ok"] != 1
+                or floats["verify_wall_s"] != floats["verify_j1_wall_s"]
+                or floats["fv_verify_j1_wall_s"] != floats["verify_j1_wall_s"]
+                or floats["fv_verify_j8_wall_s"] != floats["verify_j8_wall_s"]
+            ):
                 return True
+        elif floats["verify_wall_s"] != floats["verifier_batch_wall_s"]:
+            return True
     except (ValueError, RecursionError, OverflowError):
         return True
     return False
