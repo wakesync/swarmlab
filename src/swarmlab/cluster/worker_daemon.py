@@ -629,7 +629,7 @@ class ClusterWorkerDaemon:
         self._ticket_poll: Future[None] | None = None
         self.reaper = threading.Thread(target=self._reap)
         self.thin_interval = 5.0
-        self._sweeping = False
+        self._thin_base_sectors: int | None = None
         self.thin_shutdown_s = 2.0
         self.maintenance = threading.Thread(
             target=self._maintain_thin, name="thin-maintenance", daemon=True
@@ -690,6 +690,7 @@ class ClusterWorkerDaemon:
             self.reaper.start()
             if self.thin:
                 self.maintenance.start()
+                self.thin[0].set_maintenance_thread(self.maintenance.ident)
         except BaseException:
             if self.thin is not None:
                 self.thin[0].close()
@@ -1390,6 +1391,7 @@ class ClusterWorkerDaemon:
 
     def _check_pressure(self, pool: DmThinPool) -> None:
         while True:
+            pool.check_maintenance_progress(0.5)
             # Read-only status probe. Import and snapshot recheck under the pool lock.
             try:
                 with maintenance_budget(5):
@@ -1510,15 +1512,6 @@ class ClusterWorkerDaemon:
                     if sectors != req.work_mib * 2048:
                         raise _HTTPError(400, "work_mib must match thin base")
                     self._check_pressure(pool)
-                    # Preserve fast failure on a wedged reaper, not a progressing queue.
-                    if getattr(self, "_sweeping", False):
-                        before = pool.state
-                        try:
-                            with maintenance_budget(0.5), pool.maintenance_lock():
-                                pass
-                        except TimeoutError:
-                            if self._sweeping and pool.state is before:
-                                raise
                 except ThinPressure as exc:
                     raise _HTTPError(429, "thin pool high watermark") from exc
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
@@ -1954,17 +1947,15 @@ class ClusterWorkerDaemon:
     def _maintain_thin(self) -> None:
         assert self.thin is not None
         pool, _ = self.thin
+        pool.set_maintenance_thread(threading.get_ident())
         delay = self.thin_interval
         while not self.stop_event.wait(delay):
             try:
                 try:
-                    self._sweeping = True
                     with maintenance_budget():
                         pool.sweep()
                 except TimeoutError:
                     logging.getLogger(__name__).warning("thin sweep deadline reached")
-                finally:
-                    self._sweeping = False
                 if self.stop_event.is_set():
                     return
                 self._refresh_thin_health()
