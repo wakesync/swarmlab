@@ -1329,46 +1329,59 @@ class ClusterWorkerDaemon:
 
     def _build_base(self, pool: DmThinPool, req: _Create, key: _BaseKey) -> int:
         source, sha, size = key
+        tmp: Path | None = None
         reservation = self._reserve_resources(0, size, include_snapshot_cache=False, has_repo=True)
         try:
-            with tempfile.TemporaryDirectory(dir=self.pool.ramdisk, prefix="thin-pack-") as tmp:
-                tree = Path(tmp) / "tree"
-                tree.mkdir()
-                repo = tree / "repo"
-                if self._checkout(req.model_copy(update={"base_sha": sha}), repo) != (sha, source):
+            tmp = Path(tempfile.mkdtemp(dir=self.pool.ramdisk, prefix="thin-pack-"))
+            image = tmp / "work.ext4"
+            pinned = req.model_copy(update={"base_sha": sha})
+            with self._workspace(pinned) as (repo, actual_sha, identity):
+                if (actual_sha, identity) != (sha, source):
                     raise MirrorError("checkout identity changed")
                 if os.geteuid() == 0:
                     for root, dirs, files in os.walk(repo, followlinks=False):
                         for name in dirs + files:
                             os.chown(Path(root) / name, 1000, 1000, follow_symlinks=False)
                     os.chown(repo, 1000, 1000, follow_symlinks=False)
-                image = Path(tmp) / "work.ext4"
-                try:
-                    subprocess.run(
-                        [
-                            shutil.which("mke2fs") or "/usr/sbin/mke2fs",
-                            "-q",
-                            "-t",
-                            "ext4",
-                            "-b",
-                            "4096",
-                            "-O",
-                            "^has_journal",
-                            "-d",
-                            str(tree),
-                            str(image),
-                            f"{size}M",
-                        ],
-                        check=True,
-                        timeout=300,
-                    )
-                    return pool.import_base(image)
-                finally:
-                    image.unlink(missing_ok=True)
+                subprocess.run(
+                    [
+                        shutil.which("mke2fs") or "/usr/sbin/mke2fs",
+                        "-q",
+                        "-t",
+                        "ext4",
+                        "-b",
+                        "4096",
+                        "-O",
+                        "^has_journal",
+                        "-d",
+                        str(repo.parent),
+                        str(image),
+                        f"{size}M",
+                    ],
+                    check=True,
+                    timeout=300,
+                )
+            self._check_pressure(pool)
+            return pool.import_base(image)
         finally:
-            self._release_resources(*reservation)
+            try:
+                if tmp is not None:
+                    shutil.rmtree(tmp)
+            except OSError:
+                logging.exception("thin pack cleanup deferred to startup")
+            finally:
+                self._release_resources(*reservation)
 
-    def _evict_base(self, pool: DmThinPool) -> None:
+    def _check_pressure(self, pool: DmThinPool) -> None:
+        with self._base_lock:
+            while True:
+                with maintenance_budget(0.5), pool.maintenance_lock():
+                    if not pool.high():
+                        return
+                if not self._evict_base(pool):
+                    raise ThinPressure("allocation denied")
+
+    def _evict_base(self, pool: DmThinPool) -> bool:
         # Cache then pool. Pins cover lookup through snapshot acquisition.
         with pool.lock:
             for key, flight in self._bases.items():
@@ -1379,8 +1392,8 @@ class ClusterWorkerDaemon:
                     del self._bases[key]
                     if not pool.release(device):
                         raise ThinUnavailable("base retirement pending")
-                    return
-        raise _HTTPError(429, "all thin repo bases busy")
+                    return True
+        return False
 
     @contextlib.contextmanager
     def _session_workspace(
@@ -1397,27 +1410,40 @@ class ClusterWorkerDaemon:
             flight = self._bases.pop(key, None)
             leader = flight is None
             if flight is None:
-                if len(self._bases) >= _MAX_REPO_BASES:
-                    self._evict_base(pool)
+                if len(self._bases) >= _MAX_REPO_BASES and not self._evict_base(pool):
+                    raise _HTTPError(429, "all thin repo bases busy")
                 flight = _Flight()
             self._bases[key] = flight
             flight.pins += 1
+        pressured = False
         try:
             if leader:
                 try:
-                    with maintenance_budget(0.5), pool.maintenance_lock():
-                        if pool.high():
-                            raise ThinPressure("allocation denied")
+                    self._check_pressure(pool)
                     flight.result.set_result(self._build_base(pool, req, key))
                 except BaseException as exc:
                     with self._base_lock:
                         del self._bases[key]
                     flight.result.set_exception(exc)
                     raise
-            yield None, sha, source, (pool, flight.result.result())
+            device = flight.result.result()
+            self._check_pressure(pool)
+            yield None, sha, source, (pool, device)
+        except ThinPressure:
+            pressured = True
+            raise
         finally:
             with self._base_lock:
                 flight.pins -= 1
+            if pressured:
+                # The last waiter can now retire even the just-imported base.
+                try:
+                    self._check_pressure(pool)
+                except ThinPressure:
+                    pass
+                except Exception:
+                    # Never mask the admission error; startup sweep remains the backstop.
+                    logging.exception("thin base reclamation failed")
 
     def _create(self, req: _Create) -> dict[str, object]:
         self._acquire(verify=False)
@@ -1434,11 +1460,11 @@ class ClusterWorkerDaemon:
                     with maintenance_budget(0.5), pool.maintenance_lock():
                         if pool.sizes[base] != req.work_mib * 2048:
                             raise _HTTPError(400, "work_mib must match thin base")
-                        high = pool.high()
+                    self._check_pressure(pool)
+                except ThinPressure as exc:
+                    raise _HTTPError(429, "thin pool high watermark") from exc
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                     raise ThinUnavailable("thin pool unavailable") from exc
-                if high:
-                    raise _HTTPError(429, "thin pool high watermark")
             hit = self._restore_source(req) if self.thin is None else None
             if hit is not None:
                 req_mem, req_disk = self._reserve_resources(

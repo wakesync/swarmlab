@@ -39,6 +39,29 @@ from swarmlab.sandbox.openswarm import scrub_credentials
 from swarmlab.sandbox.protocol import ExecutionOutput, ExecutionRequest
 from swarmlab.sandbox.thin_storage import DmThinPool
 
+
+def _detach_staging(stale: Path) -> bool:
+    # Only detach our tmpfs, never traverse foreign or stacked mounts.
+    target = stale if stale.name.startswith("checkout-") else stale / "tree"
+    if target.is_symlink():
+        return False
+    root = stale.resolve()
+    mounts: list[tuple[Path, list[str]]] = []
+    for line in Path("/proc/self/mountinfo").read_text(errors="surrogateescape").splitlines():
+        fields, _, fs = line.partition(" - ")
+        point = Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields.split()[4]))
+        if point.is_relative_to(root):
+            mounts.append((point, fs.split()[:2]))
+    if not mounts:
+        return True
+    if mounts != [(target.resolve(), ["tmpfs", "tmpfs"])]:
+        return False
+    subprocess.run(
+        [shutil.which("umount") or "/usr/bin/umount", "-l", str(target)], check=True, timeout=10
+    )
+    return not target.is_mount()
+
+
 # Fixed /work size in the legacy one-shot runner without --work-mib.
 LEGACY_RUNNER_WORK_MIB = 512
 RAMDISK = Path("/mnt/ramdisk/openswarm")
@@ -2798,9 +2821,16 @@ class FirecrackerSnapshotPool:
 
         if self.ramdisk.is_dir() and not self.ramdisk.is_symlink():
             for stale in list(self.ramdisk.iterdir()):
-                if not stale.is_symlink() and stale.is_dir() and stale.name.startswith("checkout-"):
-                    shutil.rmtree(stale, ignore_errors=True)
-                    cleaned += 1
+                if (
+                    not stale.is_symlink()
+                    and stale.is_dir()
+                    and stale.name.startswith(("checkout-", "thin-pack-"))
+                    and stale not in live_jail_dirs
+                ):
+                    with contextlib.suppress(OSError, subprocess.SubprocessError):
+                        if _detach_staging(stale):
+                            shutil.rmtree(stale)
+                            cleaned += 1
 
         keep_artifacts: set[str] = set()
         with contextlib.suppress(OSError, ValueError, RuntimeError):
