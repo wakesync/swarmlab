@@ -2397,10 +2397,11 @@ def test_dafnybench_materializes_only_hints_removed(tmp_path: Path) -> None:
     assert (tmp_path / "ok-materialized" / pinned.file_path).read_text() == hints
 
 
+@pytest.mark.parametrize("prefix", ["", "offline,"])
 def test_rlvr_lane_reserved_only_at_score(
-    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], prefix: str
 ) -> None:
-    pool = NodePool([w.url for w in workers], witness_host=workers[1].node)
+    pool = NodePool([w.url for w in workers], witness_host=prefix + workers[1].node)
     task = FleetTask(problem, RepoSource.from_problem(problem))
     with RLVREnvServer({"toy": task}, pool, tmp_path / "l", port=0) as server:
         client = RLVREnvClient(server.url)
@@ -3011,6 +3012,16 @@ def test_fleet_cli_uses_repo_path_as_gate_mirror(
                 [*base, "--witness-host", "Replay", "--allow-same-node-witness"]
             )
         )
+    for flags in (["--witness-host", " A,b,a "], ["--witness-host", "a", "--witness-host", "B"]):
+        multi = config_from_args(build_parser().parse_args([*base, *flags]))
+        assert multi.witness_hosts == ("a", "b")
+        assert FleetRunner(multi)._pool.witness_hosts == ("a", "b")
+    with pytest.raises(ValueError, match="empty witness host"):
+        config_from_args(build_parser().parse_args([*base, "--witness-host", "a, ,b"]))
+    with pytest.raises(ValueError, match="witness_host conflicts"):
+        dataclasses.replace(
+            lane, witness_host=None, witness_hosts=("a", "b"), allow_same_node_witness=True
+        )
     assert lane.witness_host == "Replay"
     assert FleetRunner(lane)._pool.witness_host == "replay"
     with pytest.raises(ValueError, match="configured witness host"):
@@ -3317,6 +3328,38 @@ def test_parallel_witness_uses_advertised_slots(
     )
     assert runner.run().passed == 3
     assert not barrier.broken
+
+
+def test_parallel_witness_spans_hosts(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    root = tmp_path / "third"
+    root.mkdir()
+    workers.append(FakeWorker(node="third", root=root).start())
+    workers[1].verify_slots = 2
+    barrier = threading.Barrier(3, timeout=5)
+
+    def overlap(body: dict[str, Any], envelope: dict[str, Any]) -> None:
+        barrier.wait()
+
+    workers[1].on_verify = workers[2].on_verify = overlap
+    runner = FleetRunner(
+        FleetConfig(
+            tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+            worker_urls=tuple(w.url for w in workers),
+            llm_factory=lambda i: ScriptedChat(i + 3),
+            ledger_root=tmp_path / "ledger",
+            concurrency=1,
+            episodes=3,
+            worker_token=WORKER_TOKEN,
+            witness_hosts=(workers[1].node, " THIRD "),
+            async_witness=True,
+            witness_concurrency=2,
+        )
+    )
+    assert runner.run().passed == 3
+    assert not barrier.broken
+    assert not workers[0].verifies and all(w.verifies for w in workers[1:])
 
 
 def test_async_submission_error_is_episode_local(

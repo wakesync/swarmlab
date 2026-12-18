@@ -256,7 +256,7 @@ class RLVREnvServer:
             raise ValueError("at least one task is required")
         if max_envs < 1:
             raise ValueError("max_envs must be >= 1")
-        if pool.witness_host is not None and allow_same_node_witness:
+        if pool.witness_hosts and allow_same_node_witness:
             raise ValueError("witness_host conflicts with allow_same_node_witness")
         self._tasks = dict(tasks)
         self._pool = pool
@@ -463,14 +463,14 @@ class RLVREnvServer:
             if pair is None:
                 raise RLVREnvError("no worker and witness capacity", 503)
             node, witness = pair
-            host = self._pool.witness_host
+            hosts = self._pool.witness_hosts
             candidates = (
                 [witness or node]
-                if host is None
+                if not hosts
                 else [
                     n
                     for n in self._pool.healthy_nodes()
-                    if (n.node_name or "").strip().lower() == host
+                    if (n.node_name or "").strip().lower() in hosts
                 ]
             )
             if self._stopping or any(
@@ -669,7 +669,7 @@ class RLVREnvServer:
                     # On retryable failure logical slots stay (1, 1); NodePool owns physical lane release.
                     scored = self._score_diff(env, diff)
                 finally:
-                    if self._pool.witness_host is not None and env.witness is not None:
+                    if self._pool.witness_hosts and env.witness is not None:
                         self._pool.release(env.witness, witness=True)
                         env.witness = None
             scored["learning_reward"] = scored["reward"]
@@ -730,7 +730,7 @@ class RLVREnvServer:
         )
 
         def witness_client() -> RemoteWorkerClient:
-            if self._pool.witness_host is not None:
+            if self._pool.witness_hosts:
                 env.witness = self._pool.wait_for_lane(
                     env.node,
                     self._witness_timeout_s,

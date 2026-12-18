@@ -159,3 +159,47 @@ def test_probe_start_failure_allows_retry() -> None:
     assert not pool._checking
     pool.refresh()
     assert pool.has_healthy_work()
+
+
+@pytest.mark.parametrize("state", ["offline", "quarantined", "busy", "unjailed"])
+def test_multi_host_strict_failover(state: str) -> None:
+    def factory(name: str) -> RemoteWorkerClient:
+        mock = Mock(spec=RemoteWorkerClient)
+        mock.health.return_value = WorkerHealth(
+            True,
+            name,
+            name,
+            4,
+            512,
+            512,
+            0,
+            4,
+            (),
+            jailed_verify=name == "b" or (name == "a" and state != "unjailed"),
+            active_verifies=int(name == "a" and state == "busy"),
+            available_verify_slots=0 if name == "a" and state == "quarantined" else 1,
+        )
+        if name == "a" and state == "offline":
+            mock.health.side_effect = WorkerError("offline")
+        return mock
+
+    pool = NodePool(["a", "b", "work"], witness_hosts=(" A", "B", "a"), client_factory=factory)
+    pool.refresh()
+    work = pool.acquire(timeout_s=0)
+    assert work and work.node_name == "work"
+    assert pool.has_jailed_witness(1)
+    assert not pool.lane_busy(require_jailed=True)
+    witness = pool.wait_for_lane(work, 1, lambda: False, deadline_s=2, require_jailed=True)
+    assert witness.node_name == "b"
+    assert pool.lane_busy(require_jailed=True)
+    assert pool.acquire_witness(work, timeout_s=0, require_jailed=True) is None
+    pool.release(witness, witness=True)
+    assert pool.acquire_witness(work, timeout_s=1, require_jailed=True) is witness
+
+
+def test_multi_host_no_jailed_lane() -> None:
+    pool = NodePool(["a", "b", "work"], witness_host="a,b", client_factory=client)
+    pool.refresh()
+    work = pool.acquire(timeout_s=0)
+    assert work and not pool.has_jailed_witness(1)
+    assert pool.acquire_witness(work, timeout_s=0, require_jailed=True) is None

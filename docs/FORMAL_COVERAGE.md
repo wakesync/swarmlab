@@ -99,3 +99,16 @@ active and retired counts. Pressure refuses new interactive admissions; this
 is not a reservation against future writes. Monitor both watermarks externally.
 Kernel behavior, helper installation, guest transport and node density are outside
 the reducer proof.
+
+### Dedicated witness routing boundary
+
+`--witness-host a,b` and `--witness-host a --witness-host b` reserve both
+self-reported hostnames, never builders. `--witness-concurrency` is a per-host
+ceiling (default one); each daemon's advertised slots, quarantine and active
+reservations still constrain admission. Async dispatch provisions the ceiling
+times the number of unique hosts. The queue bound includes running replays.
+Use one pinned daemon per physical host. Selection and failover before reservation
+are runtime scheduling, not new lifecycle or pin transitions. The three affected
+drift headers track runtime changes; the existing Core and ITF relations remain
+unchanged. `test_witness_lane.py` and `test_live_agent_and_rlvr.py` exercise
+routing, including concurrent HTTP replay and lazy RLVR allocation.

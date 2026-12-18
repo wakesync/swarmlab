@@ -217,6 +217,14 @@ class _LaneDeadline(WorkerError):
     pass
 
 
+def _normalize_hosts(single: str | None, hosts: tuple[str, ...]) -> tuple[str, ...]:
+    values = hosts if single is None else (single, *hosts)
+    names = dict.fromkeys(part.strip().lower() for value in values for part in value.split(","))
+    if "" in names:
+        raise ValueError("empty witness host")
+    return tuple(names)
+
+
 class NodePool:
     """Health-checked worker pool with least-loaded routing and local in-flight accounting.
 
@@ -235,6 +243,7 @@ class NodePool:
         health_ttl_s: float = 5.0,
         client_factory: Callable[[str], RemoteWorkerClient] | None = None,
         witness_host: str | None = None,
+        witness_hosts: tuple[str, ...] = (),
     ) -> None:
         if not urls:
             raise ValueError("at least one worker URL is required")
@@ -252,9 +261,8 @@ class NodePool:
         self._probe_timeout_s = timeout_s
         self._checking: dict[str, threading.Event] = {}
         self.witness_concurrency = 1
-        self.witness_host = witness_host.strip().lower() if witness_host is not None else None
-        if self.witness_host == "":
-            raise ValueError("empty witness host")
+        self.witness_hosts = _normalize_hosts(witness_host, witness_hosts)
+        self.witness_host = ",".join(self.witness_hosts) or None
         self._cond = threading.Condition(self._lock)
 
     @property
@@ -379,7 +387,7 @@ class NodePool:
 
     def _work_host(self, node: NodeState) -> bool:
         name = (node.node_name or "").strip().lower()
-        return self.witness_host is None or bool(name and name != self.witness_host)
+        return self.witness_host is None or bool(name and name not in self.witness_hosts)
 
     def _work_ready(self, node: NodeState) -> bool:
         return node.url not in self._checking and node.has_capacity() and self._work_host(node)
@@ -445,7 +453,7 @@ class NodePool:
             and w.health.jailed_verify is True
             and (
                 self.witness_host is None
-                or (w.node_name or "").strip().lower() == self.witness_host
+                or (w.node_name or "").strip().lower() in self.witness_hosts
             )
             and any(n.daemon_id != w.daemon_id and self._work_host(n) for n in nodes)
             for w in nodes
@@ -472,15 +480,30 @@ class NodePool:
 
     def lane_busy(self, *, require_jailed: bool = False) -> bool:
         with self._lock:
-            return self.witness_host is not None and any(
-                (n.node_name or "").strip().lower() == self.witness_host
-                and (
-                    not require_jailed
-                    or (n.healthy and n.health and n.health.jailed_verify is True)
-                )
-                and self._lane_node_busy(n)
+            busy = self._busy_hosts_locked()
+            eligible = {
+                (n.node_name or "").strip().lower()
                 for n in self._nodes
-            )
+                if n.alias_of is None
+                and (n.healthy or n.daemon_inflight)
+                and (not require_jailed or (n.healthy and n.health and n.health.jailed_verify))
+            }.intersection(self.witness_hosts)
+            return bool(eligible) and eligible <= busy
+
+    def _busy_hosts_locked(self) -> set[str]:
+        # Daemons on the same physical host share a cap; URL aliases are
+        # already folded into daemon_inflight. Keep other hosts independent.
+        used: dict[str, int] = {}
+        busy: set[str] = set()
+        for node in self._nodes:
+            host = (node.node_name or "").strip().lower()
+            if node.alias_of is not None or host not in self.witness_hosts:
+                continue
+            remote = node.health.active_verifies if node.healthy and node.health else 0
+            used[host] = used.get(host, 0) + max(node.daemon_inflight, remote)
+            if used[host] >= self.witness_concurrency or self._lane_node_busy(node):
+                busy.add(host)
+        return busy
 
     def _lane_node_busy(self, n: NodeState) -> bool:
         if n.alias_of is not None:
@@ -587,16 +610,10 @@ class NodePool:
             and n.url != work.url
         ]
         if self.witness_host is not None:
-            lane = [
-                n
-                for n in self._nodes
-                if n.alias_of is None and (n.node_name or "").strip().lower() == self.witness_host
-            ]
-            if not work.node_name or work.node_name.strip().lower() == self.witness_host:
+            if not self._work_host(work):
                 return []
-            if any(self._lane_node_busy(n) for n in lane):
-                return []
-            return [n for n in candidates if n in lane]
+            ready = set(self.witness_hosts) - self._busy_hosts_locked()
+            return [n for n in candidates if (n.node_name or "").strip().lower() in ready]
         distinct_hosts = [n for n in candidates if n.node_name != work.node_name]
         return distinct_hosts or candidates
 
@@ -704,17 +721,21 @@ class FleetConfig:
     witness_shape: VMShape | None = None
     witness_concurrency: int = 1
     witness_drain_s: float = 300.0
+    witness_hosts: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "witness_hosts", _normalize_hosts(self.witness_host, self.witness_hosts)
+        )
         if self.async_witness and self.board is not None:
             raise ValueError("async witness cannot retain a board slot across episodes")
         if self.witness_concurrency < 1 or not 0 < self.witness_drain_s <= 86400:
             raise ValueError("invalid witness concurrency or drain timeout")
-        if self.async_witness and (self.witness_queue_max < 1 or not self.witness_host):
+        if self.async_witness and (self.witness_queue_max < 1 or not self.witness_hosts):
             raise ValueError(
                 "async witness requires a dedicated witness_host and positive queue size"
             )
-        if self.witness_host is not None and self.allow_same_node_witness:
+        if self.witness_hosts and self.allow_same_node_witness:
             raise ValueError("witness_host conflicts with allow_same_node_witness")
         if not self.tasks:
             raise ValueError("at least one task is required")
@@ -893,14 +914,11 @@ class FleetRunner:
             config.worker_urls,
             token=config.worker_token,
             timeout_s=config.worker_timeout_s,
-            witness_host=config.witness_host,
+            witness_hosts=config.witness_hosts,
         )
         if self._pool.witness_host is not None and config.allow_same_node_witness:
             raise ValueError("witness_host conflicts with allow_same_node_witness")
-        if (
-            config.witness_host is not None
-            and self._pool.witness_host != config.witness_host.strip().lower()
-        ):
+        if config.witness_hosts and set(self._pool.witness_hosts) != set(config.witness_hosts):
             raise ValueError("pool does not enforce configured witness host")
         self._budget = BudgetMeter(config.max_budget_usd)
         self._stop = threading.Event()
@@ -1162,7 +1180,7 @@ class FleetRunner:
             ],
             "cluster_state": self.cluster_state().model_dump(mode="json"),
         }
-        if self._config.async_witness or self._config.witness_host:
+        if self._config.async_witness or self._config.witness_hosts:
             status["witness_shape"] = asdict(self._config.witness_shape or self._config.shape)
             status["witness_concurrency"] = self._config.witness_concurrency
         if self._config.async_witness:
@@ -1354,8 +1372,8 @@ class FleetRunner:
                         or health.daemon_id != witness.daemon_id
                         or health.daemon_id == node.daemon_id
                         or (
-                            self._pool.witness_host is not None
-                            and health.node.strip().lower() != self._pool.witness_host
+                            self._pool.witness_hosts
+                            and health.node.strip().lower() not in self._pool.witness_hosts
                         )
                     ):
                         self.stop(_JAIL_ERROR)
@@ -1693,7 +1711,7 @@ class FleetRunner:
         for node in self._pool.healthy_nodes():
             if (
                 self._pool.witness_host
-                and (node.node_name or "").strip().lower() != self._pool.witness_host
+                and (node.node_name or "").strip().lower() not in self._pool.witness_hosts
             ):
                 continue
             if node.health and not accepts_shape(
@@ -1720,7 +1738,8 @@ class FleetRunner:
         ticker.start()
         if config.async_witness:
             self._replays = ThreadPoolExecutor(
-                max_workers=config.witness_concurrency, thread_name_prefix="fleet-witness"
+                max_workers=config.witness_concurrency * len(config.witness_hosts),
+                thread_name_prefix="fleet-witness",
             )
         try:
             with ThreadPoolExecutor(
@@ -2109,7 +2128,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--witness-concurrency",
         type=int,
         default=1,
-        help="Maximum simultaneous witness replays (default: 1)",
+        help="Maximum replays per dedicated host, capped by advertised slots (default: 1)",
     )
     parser.add_argument(
         "--witness-drain-s",
@@ -2180,7 +2199,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--witness-host",
-        help="Reserve this worker's self-reported hostname exclusively for one replay at a time per pool.",
+        action="append",
+        help="Reserve self-reported hostnames for replay (repeatable or comma-separated).",
     )
     parser.add_argument("--journal-dir", type=Path, default=None)
     parser.add_argument("--status-token-env", default="SWARMLAB_STATUS_TOKEN")
@@ -2410,7 +2430,7 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
         ),
         worker_token=os.environ.get(token_env) or None,
         allow_same_node_witness=bool(args.allow_same_node_witness),
-        witness_host=args.witness_host,
+        witness_host=",".join(args.witness_host) if args.witness_host else None,
         async_witness=args.async_witness,
         witness_queue_max=args.witness_queue_max,
         witness_concurrency=args.witness_concurrency,
