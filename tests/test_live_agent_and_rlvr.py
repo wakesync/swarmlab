@@ -4269,7 +4269,9 @@ def test_reserved_witness_failover(
         assert result.stop_reason != _JAIL_ERROR and peer.verifies
 
 
-@pytest.mark.parametrize("case", ["ready", "busy", "unjailed", "slow", "cancel"])
+@pytest.mark.parametrize(
+    "case", ["ready", "busy", "refreshing", "released", "expired", "unjailed", "slow", "cancel"]
+)
 def test_transport_retry_budget(
     tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], case: str
 ) -> None:
@@ -4316,8 +4318,22 @@ def test_transport_retry_budget(
         nonlocal offset
         if not kwargs.get("excluded"):
             return acquire(*args, **kwargs)
-        if case == "busy":
+        assert kwargs["excluded"] == {bad.url}
+        if case == "expired":
             offset += budget + 1
+            return None
+        if case in ("busy", "refreshing", "released"):
+            assert 0 < kwargs["timeout_s"] < budget
+            if case == "refreshing":
+                runner.pool._checking[peer.url] = threading.Event()
+            else:
+                other.bookings.append(other.identity)
+                other.inflight += 1
+            # Exercise real selection without sleeping, then simulate the timeout.
+            assert acquire(*args, **{**kwargs, "timeout_s": 0}) is None
+            offset += kwargs["timeout_s"]
+            if case == "released":
+                runner.pool.release(other, witness=True)
             return None
         if case == "unjailed":
             peer.jailed_verify = False
@@ -4344,6 +4360,10 @@ def test_transport_retry_budget(
             result = runner.run()
     finally:
         unblock.set()
+        if case == "refreshing":
+            runner.pool._checking.pop(peer.url).set()
+        elif case == "busy":
+            runner.pool.release(other, witness=True)
     fail.assert_called_once()
     assert not late.is_set() and not other.bookings and not other.inflight
     outcome = finish.call_args.args[2]

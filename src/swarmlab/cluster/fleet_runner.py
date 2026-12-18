@@ -500,13 +500,28 @@ class NodePool:
         work = self.acquire(timeout_s=timeout_s, stopped=stopped)
         return (work, None) if work is not None else None
 
-    def lane_busy(
-        self,
-        *,
-        require_jailed: bool = False,
-        excluded: frozenset[str] = frozenset(),
-        work: NodeState | None = None,
+    def has_eligible_jailed_witness(
+        self, work: NodeState, excluded: frozenset[str] = frozenset()
     ) -> bool:
+        # A reservation timeout says nothing about capability: a peer may be
+        # refreshing, booked, or already free again by the time we take the lock.
+        with self._lock:
+            if work.daemon_id is None or not self._work_host(work):
+                return False
+            return any(
+                n.alias_of is None
+                and n.identity[0] in self.witness_hosts
+                and n.url not in excluded
+                and n.url != work.url
+                and n.daemon_id is not None
+                and n.daemon_id != work.daemon_id
+                and n.healthy
+                and n.health is not None
+                and n.health.jailed_verify is True
+                for n in self._nodes
+            )
+
+    def lane_busy(self, *, require_jailed: bool = False) -> bool:
         with self._lock:
             busy = self._busy_hosts_locked()
             eligible = [
@@ -514,8 +529,6 @@ class NodePool:
                 for n in self._nodes
                 if n.alias_of is None
                 and n.identity[0] in self.witness_hosts
-                and n.url not in excluded
-                and (work is None or (n.url != work.url and n.daemon_id != work.daemon_id))
                 and (n.healthy or n.daemon_inflight)
                 and (
                     not require_jailed
@@ -1419,10 +1432,8 @@ class FleetRunner:
                     raise ReplayDeferred
                 if not strict or time.monotonic() >= end:
                     raise WorkerError("no alternate witness available")
-                if self._pool.lane_busy(
-                    require_jailed=True, excluded=frozenset(rejected), work=node
-                ):
-                    raise WorkerError("independent jailed witness busy")
+                if self._pool.has_eligible_jailed_witness(node, frozenset(rejected)):
+                    raise WorkerError("independent jailed witness acquisition timed out")
                 self.stop(_JAIL_ERROR)
                 raise WorkerError(_JAIL_ERROR)
 
@@ -1466,7 +1477,7 @@ class FleetRunner:
                             self._replays is not None and isinstance(exc, _LaneDeadline)
                         ):
                             raise ReplayDeferred from exc
-                        if not strict:
+                        if not strict or self._pool.has_eligible_jailed_witness(node):
                             raise
                         self.stop(_JAIL_ERROR)
                         raise WorkerError(_JAIL_ERROR) from exc
