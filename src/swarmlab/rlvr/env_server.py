@@ -83,6 +83,7 @@ from swarmlab.harness.live_agent import (
     RemoteWorkerClient,
     SessionInfo,
     VMShape,
+    WitnessReservation,
     WorkerError,
     WorkerProtocolError,
     build_live_attempt,
@@ -217,6 +218,7 @@ class EnvSession:
     transcript: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
     scored: dict[str, object] | None = None
     witness: NodeState | None = None
+    witness_binding: WitnessReservation = field(default_factory=WitnessReservation)
     reservation: _Reservation = field(default_factory=_Reservation)
     closed: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -256,7 +258,7 @@ class RLVREnvServer:
             raise ValueError("at least one task is required")
         if max_envs < 1:
             raise ValueError("max_envs must be >= 1")
-        if pool.witness_host is not None and allow_same_node_witness:
+        if pool.witness_hosts and allow_same_node_witness:
             raise ValueError("witness_host conflicts with allow_same_node_witness")
         self._tasks = dict(tasks)
         self._pool = pool
@@ -463,14 +465,14 @@ class RLVREnvServer:
             if pair is None:
                 raise RLVREnvError("no worker and witness capacity", 503)
             node, witness = pair
-            host = self._pool.witness_host
+            hosts = self._pool.witness_hosts
             candidates = (
                 [witness or node]
-                if host is None
+                if not hosts
                 else [
                     n
                     for n in self._pool.healthy_nodes()
-                    if (n.node_name or "").strip().lower() == host
+                    if (n.node_name or "").strip().lower() in hosts
                 ]
             )
             if self._stopping or any(
@@ -669,13 +671,15 @@ class RLVREnvServer:
                     # On retryable failure logical slots stay (1, 1); NodePool owns physical lane release.
                     scored = self._score_diff(env, diff)
                 finally:
-                    if self._pool.witness_host is not None and env.witness is not None:
-                        self._pool.release(env.witness, witness=True)
+                    if self._pool.witness_hosts and env.witness is not None:
+                        self._pool.release(
+                            env.witness, failed=env.witness_binding.failed, witness=True
+                        )
                         env.witness = None
             scored["learning_reward"] = scored["reward"]
             scored["trainable"] = scored["reward"] is not None
             if env.witness is not None:
-                self._pool.release(env.witness, witness=True)
+                self._pool.release(env.witness, failed=env.witness_binding.failed, witness=True)
                 env.witness = None
             with self._lock:
                 env.reservation.advance("finish")
@@ -729,14 +733,42 @@ class RLVREnvServer:
             },
         )
 
+        rejected: set[str] = set()
+        deadline = time.monotonic() + self._witness_wait_deadline_s
+
+        # Match wait_for_lane: stop/close yields ERROR, and acquisition stays
+        # non-strict under RLVR's existing witness policy.
+        def retry_witness(end: float) -> RemoteWorkerClient:
+            assert env.witness is not None
+            rejected.add(env.witness.url)
+            self._pool.release(env.witness, witness=True, failed=True)
+            env.witness = None
+            remaining = min(deadline, end) - time.monotonic()
+            if remaining > 0:
+                env.witness = self._pool.acquire_witness(
+                    env.node,
+                    timeout_s=min(remaining, self._witness_timeout_s),
+                    stopped=lambda: self._stopping or env.closing,
+                    excluded=frozenset(rejected),
+                )
+            if env.witness is None:
+                raise WorkerError("no alternate witness available")
+            return witness_client()
+
+        if len(self._pool.witness_hosts) > 1:
+            env.witness_binding.retry = retry_witness
+
         def witness_client() -> RemoteWorkerClient:
-            if self._pool.witness_host is not None:
+            if self._pool.witness_hosts and env.witness is None:
                 env.witness = self._pool.wait_for_lane(
                     env.node,
                     self._witness_timeout_s,
                     lambda: self._stopping or env.closing,
                     deadline_s=self._witness_wait_deadline_s,
                 )
+            if env.witness is not None:
+                env.witness_binding.host = env.witness.reserved_host
+                env.witness_binding.daemon_id = env.witness.reserved_daemon
             return (env.witness or env.node).client
 
         receipt, trace = verify_with_remote_witness(
@@ -744,6 +776,7 @@ class RLVREnvServer:
             attempt,
             gate=env.task.gate,
             witness=witness_client,
+            reservation=env.witness_binding,
             source=env.task.source,
             session_daemon_id=env.daemon_id,
             session_base_sha=diff.base_sha,

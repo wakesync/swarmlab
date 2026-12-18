@@ -1,5 +1,6 @@
 import threading
 import time
+from dataclasses import replace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -46,6 +47,37 @@ def test_dedicated_lane_is_host_wide_and_atomic() -> None:
     assert sum(n.inflight for n in pool.nodes) == 2
     pool.release(witness)
     assert pool.pick_witness(work) is witness
+
+
+@pytest.mark.parametrize("drift", ["restart", "hostname"])
+def test_booking_identity_drain(drift: str) -> None:
+    probes = {name: Mock(spec=RemoteWorkerClient) for name in ("a:1", "a:2", "work")}
+    for name, probe in probes.items():
+        probe.health.return_value = replace(client(name).health(), verify_slots=2)
+    pool = NodePool(
+        list(probes), witness_hosts=("a", "b"), client_factory=lambda name: probes[name]
+    )
+    pool.witness_concurrency = 2
+    pool.refresh()
+    work = pool.acquire(timeout_s=0)
+    assert work
+    first = pool.acquire_witness(work, timeout_s=0)
+    assert first and first.url == "a:1" and first.health
+    host = "a" if drift == "restart" else "b"
+    probes[first.url].health.return_value = replace(first.health, node=host, daemon_id="new")
+    pool.refresh(force=True)
+    assert first.reserved_host == "a" and first.reserved_daemon == "a:1"
+    second = pool.acquire_witness(work, timeout_s=0)
+    assert second and second.url == "a:2"
+    assert pool.witness_status()["a"]["inflight"] == 2
+    assert pool.acquire_witness(work, timeout_s=0) is None
+    pool.release(first, witness=True)
+    assert pool.acquire_witness(work, timeout_s=0) is first
+    assert first.reserved_host == host and first.reserved_daemon == "new"
+    assert first.witness_retry_at == 0 and first.failures == 0
+    pool.release(first, witness=True)
+    pool.release(second, witness=True)
+    pool.release(work)
 
 
 def test_missing_lane_never_falls_back() -> None:
@@ -159,3 +191,62 @@ def test_probe_start_failure_allows_retry() -> None:
     assert not pool._checking
     pool.refresh()
     assert pool.has_healthy_work()
+
+
+@pytest.mark.parametrize("state", ["offline", "quarantined", "busy", "unjailed"])
+def test_multi_host_strict_failover(state: str) -> None:
+    def factory(name: str) -> RemoteWorkerClient:
+        mock = Mock(spec=RemoteWorkerClient)
+        mock.health.return_value = WorkerHealth(
+            True,
+            name,
+            name,
+            4,
+            512,
+            512,
+            0,
+            4,
+            (),
+            jailed_verify=name == "b" or (name == "a" and state != "unjailed"),
+            active_verifies=int(name == "a" and state == "busy"),
+            available_verify_slots=0 if name == "a" and state == "quarantined" else 1,
+        )
+        if name == "a" and state == "offline":
+            mock.health.side_effect = WorkerError("offline")
+        return mock
+
+    pool = NodePool(["a", "b", "work"], witness_hosts=(" A", "B", "a"), client_factory=factory)
+    pool.refresh()
+    work = pool.acquire(timeout_s=0)
+    assert work and work.node_name == "work"
+    assert pool.has_jailed_witness(1)
+    assert not pool.lane_busy(require_jailed=True)
+    witness = pool.wait_for_lane(work, 1, lambda: False, deadline_s=2, require_jailed=True)
+    assert witness.node_name == "b"
+    assert pool.lane_busy(require_jailed=True)
+    assert pool.acquire_witness(work, timeout_s=0, require_jailed=True) is None
+    pool.release(witness, witness=True)
+    assert pool.acquire_witness(work, timeout_s=1, require_jailed=True) is witness
+
+
+def test_multi_host_no_jailed_lane() -> None:
+    pool = NodePool(["a", "b", "work"], witness_host="a,b", client_factory=client)
+    pool.refresh()
+    work = pool.acquire(timeout_s=0)
+    assert work and not pool.has_jailed_witness(1)
+    assert pool.acquire_witness(work, timeout_s=0, require_jailed=True) is None
+
+
+def test_failed_witness_penalty_survives_successful_health_refresh() -> None:
+    pool = NodePool(["a", "b", "work"], witness_host="a,b", client_factory=client)
+    pool.refresh()
+    work = pool.acquire(timeout_s=0)
+    assert work is not None
+    first = pool.acquire_witness(work, timeout_s=0)
+    assert first and first.node_name == "a"
+    pool.release(first, failed=True, witness=True)
+    pool.refresh(force=True)
+    for _ in range(3):
+        peer = pool.acquire_witness(work, timeout_s=0)
+        assert peer and peer.node_name == "b"
+        pool.release(peer, witness=True)
