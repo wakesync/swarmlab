@@ -235,6 +235,7 @@ def _attempt(problem: ProblemSpec, hypothesis: str) -> Any:
 
 
 def _board_config(tmp_path: Path, **kwargs: Any) -> FleetBoardConfig:
+    kwargs.setdefault("board_scope", "shared")
     return FleetBoardConfig(db_path=tmp_path / "board.sqlite3", keypair=RUN_KEY, **kwargs)
 
 

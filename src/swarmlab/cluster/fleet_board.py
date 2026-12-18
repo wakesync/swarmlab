@@ -163,7 +163,7 @@ class FleetBoardConfig:
     db_path: Path
     keypair: Ed25519KeyPair = field(repr=False)
     cohort_id: str = "fleet"
-    board_scope: BoardScope = "shared"
+    board_scope: BoardScope = "isolated"
     role: CohortRole = "researcher"
     read_limit: int = 12
     lease_ttl_s: float = 4 * 3600.0
@@ -226,23 +226,10 @@ def _clean_rel_diff_path(raw: str) -> str | None:
 def extract_diff_paths(
     patch_diff: str, changed_paths: Sequence[str] = (), *, max_paths: int = 8
 ) -> tuple[str, ...]:
-    """Deterministically extract sorted safe relative paths from a unified diff."""
+    """Use only worker-reported paths, never agent-controlled patch content."""
     found: set[str] = set()
-    for line in patch_diff.splitlines():
-        match = _DIFF_GIT_RE.match(line)
-        if match:
-            for candidate in (match.group(2), match.group(1)):
-                cleaned = _clean_rel_diff_path(candidate)
-                if cleaned is not None:
-                    found.add(cleaned)
-                    break
-            continue
-        if line.startswith("+++ ") or line.startswith("--- "):
-            cleaned = _clean_rel_diff_path(line[4:])
-            if cleaned is not None:
-                found.add(cleaned)
     for raw in changed_paths:
-        cleaned = _clean_rel_diff_path(raw)
+        cleaned = _clean_rel_diff_path("a/" + raw)
         if cleaned is not None:
             found.add(cleaned)
     return tuple(sorted(found)[: max(0, max_paths)])
@@ -263,25 +250,19 @@ def summarize_diff_hunks(
         return ""
     file_stats: dict[str, _DiffFileStats] = {}
     current: str | None = None
-    for line in patch_diff.splitlines():
+    in_hunk = False
+    for line in patch_diff.split("\n"):
         match = _DIFF_GIT_RE.match(line)
         if match:
+            in_hunk = False
             current = _clean_rel_diff_path(match.group(2)) or _clean_rel_diff_path(match.group(1))
             if current is not None and current not in file_stats:
                 file_stats[current] = _DiffFileStats()
             continue
-        if line.startswith("+++ "):
-            candidate = _clean_rel_diff_path(line[4:])
-            if candidate is not None:
-                current = candidate
-                file_stats.setdefault(current, _DiffFileStats())
-            continue
-        if line.startswith("--- "):
-            if current is None:
-                candidate = _clean_rel_diff_path(line[4:])
-                if candidate is not None:
-                    current = candidate
-                    file_stats.setdefault(current, _DiffFileStats())
+        # Only diff --git establishes a file. Header-like hunk lines are edits.
+        if line.startswith("@@"):
+            in_hunk = True
+        if not in_hunk:
             continue
         if current is None or current not in file_stats:
             continue
@@ -358,15 +339,16 @@ def format_board_notes_with_posts(
     sanitize: Sanitizer,
     *,
     strip_diff_summary: bool = False,
+    oldest_first: bool = False,
     max_chars: int = _NOTES_BUDGET,
     max_bytes: int = _NOTES_BYTE_BUDGET,
 ) -> tuple[str, tuple[BoardPost, ...]]:
-    """Render whole notes newest-first within char/byte caps, returning rendered text + kept posts."""
+    """Render whole notes newest-first by default or as a cursor prefix within char/byte caps, returning rendered text + kept posts."""
     kept_lines: list[str] = []
     kept_posts: list[BoardPost] = []
     used_chars = 0
     used_bytes = 0
-    for post in sorted(posts, key=lambda p: p.seq, reverse=True):
+    for post in sorted(posts, key=lambda p: p.seq, reverse=not oldest_first):
         kind = "FAILURE" if "failure" in post.tags else "FINDING"
         if "milestone" in post.tags:
             kind = "MILESTONE"
@@ -388,8 +370,9 @@ def format_board_notes_with_posts(
         kept_posts.append(post)
         used_chars += char_cost
         used_bytes += byte_cost
-    kept_lines.reverse()
-    kept_posts.reverse()
+    if not oldest_first:
+        kept_lines.reverse()
+        kept_posts.reverse()
     return "\n".join(kept_lines), tuple(kept_posts)
 
 
@@ -582,11 +565,15 @@ class FleetBoard:
         return posts
 
     def render_notes(
-        self, posts: tuple[BoardPost, ...], *, strip_diff_summary: bool = False
+        self,
+        posts: tuple[BoardPost, ...],
+        *,
+        strip_diff_summary: bool = False,
+        oldest_first: bool = False,
     ) -> tuple[str, tuple[BoardPost, ...]]:
         """Render verified posts within the char/byte cap and return the kept posts."""
         return format_board_notes_with_posts(
-            posts, self._sanitize, strip_diff_summary=strip_diff_summary
+            posts, self._sanitize, strip_diff_summary=strip_diff_summary, oldest_first=oldest_first
         )
 
     def notes_text(self, posts: tuple[BoardPost, ...]) -> str:
@@ -678,28 +665,37 @@ class FleetBoard:
         ]
         if prev_best_metric is not None and math.isfinite(prev_best_metric):
             delta = metric - prev_best_metric
-            parts.append(f"delta={delta:+g}")
+            parts.append(f"raw_delta={delta:+g}")
             parts.append(f"prev_best={prev_best_metric:g}")
         else:
             parts.append("prev_best=none")
         paths = extract_diff_paths(attempt.patch_diff, attempt.changed_paths, max_paths=8)
-        if paths:
-            parts.append(f"files={','.join(paths)}")
         body = " ".join(parts)
-        allow_diff = include_diff_summary and self._config.board_scope != "isolated"
-        if allow_diff:
-            diff_summary = summarize_diff_hunks(
-                attempt.patch_diff, self._sanitize, max_chars=_DIFF_SUMMARY_CHARS
-            )
-            if diff_summary:
-                body += f' diff_summary="{diff_summary}"'
-            hypothesis = " ".join(
-                self._sanitize(attempt.hypothesis, _MILESTONE_HYPOTHESIS_CHARS).split()
-            )
-            if hypothesis.strip():
-                quoted = _escape_structure(hypothesis).replace('"', "'")
-                body += f' untrusted_agent_hypothesis="{quoted}"'
-        body = _clamp_board_body(body)
+        truncated = False
+        files = ""
+        for path in paths:
+            candidate = f"{files},{path}" if files else path
+            if len(candidate) > 120:
+                truncated = True
+                break
+            files = candidate
+        if files:
+            body += f" files={files}"
+        if include_diff_summary and self._config.board_scope != "isolated":
+            summary = summarize_diff_hunks(attempt.patch_diff, self._sanitize, max_chars=4096)
+            hypothesis = " ".join(self._sanitize(attempt.hypothesis, 4096).split())
+            quoted = _escape_structure(hypothesis).replace('"', "'")
+            for label, value, cap in (
+                ("diff_summary", summary, 125),
+                ("untrusted_agent_hypothesis", quoted, _MILESTONE_HYPOTHESIS_CHARS),
+            ):
+                if value:
+                    available = min(cap, _MILESTONE_NOTE_CHARS - len(body) - len(label) - 8)
+                    truncated |= len(value) > available
+                    if available > 0:
+                        body += f' {label}="{value[:available]}"'
+        if truncated:
+            body += " ..."
         post = self._board.post_coordinator_note(
             body,
             channel=MILESTONES_CHANNEL,

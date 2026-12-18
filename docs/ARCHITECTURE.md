@@ -56,6 +56,8 @@ Pure reducers and in-memory trace replay have no dependency on contracts or runt
 
 ## Private round recovery (offline Slice 7A)
 
+The fleet board defaults to `isolated` (best artifact only). `shared_notes` and `shared_artifacts` are opt-in, single-problem experimental ablation arms to measure herding. Board authorization or validation failures return a failed tool result so the episode can continue; integrity failures abort the episode and stop the fleet.
+
 `cluster.resume.RoundJournal` is a host-side SQLite WAL journal for one run. Use one connection per coordinator thread. Reserve a cost ceiling before dispatch; `stage` checks the turn identity, response hash, guarded text delta, resulting workspace hash and pinned file-digest verdict. Alternatively, record a terminal refusal, budget exhaustion or failure without fabricating a completion. Only `seal` publishes board posts, verdicts and frontier changes, in agent-ID order in one transaction. A staged turn survives a crash without becoming visible in the next round's inputs until the barrier seals. Reserved but unfinished slots stay pending. Accounting covers the host's declared micro-unit ceilings and settled costs, not independently verified provider invoices.
 
 `cluster.recovery_bundle.export_checkpoint(journal, directory)` writes **private** compressed patches, event chunks, a barrier snapshot and an immutable digest-named manifest. `manifest.json` is the atomic latest pointer. Keep the entire directory in access-controlled storage, separate from public DVR data: responses, board drafts and workspace bytes are not redacted. The public flusher and publisher do not accept journal events or a private manifest. Transfer the directory privately before running:

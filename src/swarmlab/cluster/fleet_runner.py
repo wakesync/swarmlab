@@ -816,6 +816,11 @@ class FleetConfig:
     witness_hosts: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        if self.board is not None:
+            if self.board.board_scope == "isolated":
+                object.__setattr__(self, "share_frontier_summary", False)
+            elif len({task.problem.problem_id for task in self.tasks}) > 1:
+                raise ValueError("shared board requires a single problem")
         explicit = self.witness_hosts
         if isinstance(explicit, _DerivedHosts):
             explicit = explicit.explicit
@@ -1657,27 +1662,21 @@ class FleetRunner:
                     submission = agent.pending_submission
                     agent.pending_submission = None
                 failed = outcome.status == "worker_error"
-            except BoardIntegrityError:
-                failed = True
-                outcome = LiveRunOutcome(
-                    status="worker_error",
-                    turns=0,
-                    cost_usd=0.0,
-                    prompt_tokens=0,
-                    completion_tokens=0,
-                    error="board integrity failure",
-                )
-                self.stop("board integrity failure")
             except Exception as exc:
                 failed = True
-                outcome = LiveRunOutcome(
+                outcome = agent.partial_outcome or LiveRunOutcome(
                     status="worker_error",
                     turns=0,
                     cost_usd=0.0,
                     prompt_tokens=0,
                     completion_tokens=0,
-                    error=f"agent crashed: {type(exc).__name__}",
                 )
+                outcome.status = "worker_error"
+                if isinstance(exc, BoardIntegrityError):
+                    outcome.error = "board integrity failure"
+                    self.stop("board integrity failure")
+                else:
+                    outcome.error = f"agent crashed: {type(exc).__name__}"
         except Exception as exc:
             failed = True
             outcome = LiveRunOutcome(
@@ -2113,12 +2112,14 @@ class FleetRunner:
 
         def read_board(after_seq: int, kind: BoardKindFilter) -> BoardReadResult:
             posts = board.read_notes_since(episode, after_seq=after_seq, kind=kind)
-            notes, kept = board.render_notes(posts, strip_diff_summary=strip_diff)
+            notes, kept = board.render_notes(
+                posts, strip_diff_summary=strip_diff, oldest_first=True
+            )
             with self._lock:
                 self._board_stats["reads"] += 1
             seqs = tuple(post.seq for post in kept)
             hashes = tuple(post_digest(post) for post in kept)
-            next_cursor = max(seqs, default=max((post.seq for post in posts), default=after_seq))
+            next_cursor = max(seqs, default=after_seq)
             return BoardReadResult(
                 notes_text=notes,
                 post_seqs=seqs,
@@ -2509,7 +2510,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--board-scope",
         choices=BOARD_SCOPE_CHOICES,
         default=None,
-        help="Board arm (requires --board-db, default shared_notes): isolated sees no other "
+        help="Board arm (requires --board-db, default isolated): isolated sees no other "
         "agent's notes or frontier text, shared_notes shares signed board notes only, "
         "shared_artifacts also shares the verified frontier diff summary. Trusted best_metric and "
         "parent lineage flow across all arms.",
@@ -2574,7 +2575,7 @@ def _board_from_args(args: argparse.Namespace) -> tuple[FleetBoardConfig | None,
     concurrency = int(args.concurrency)
     if concurrency > 512:
         raise ValueError("--concurrency must be <= 512 in board mode")
-    arm = scope or "shared_notes"
+    arm = scope or "isolated"
     if arm not in _BOARD_ARMS:
         raise ValueError(f"invalid --board-scope {arm!r}")
     board_scope, share_summary = _BOARD_ARMS[arm]

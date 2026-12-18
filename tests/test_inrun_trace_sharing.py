@@ -9,7 +9,7 @@ import re
 import sqlite3
 import threading
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -17,6 +17,7 @@ from typing import Any, cast
 import pytest
 
 from swarmlab.cluster import (
+    BoardAuthError,
     BoardIntegrityError,
     BoardStore,
     BoardValidationError,
@@ -345,6 +346,22 @@ def test_frontier_improvement_digest_and_diff_summary_boundary(tmp_path: Path) -
         assert "diff_summary=" not in stripped
         assert "[MILESTONE #" in stripped
 
+        long_attempt = _attempt(
+            problem, "z" * 300, changed_paths=tuple(f"src/{i}" + "x" * 70 for i in range(8))
+        )
+        long_post = board.post_frontier_improvement(
+            ep,
+            long_attempt,
+            _receipt(problem, long_attempt.attempt_id, Verdict.PASS, metric_value=9),
+            prev_best_metric=4,
+            include_diff_summary=True,
+        )
+        assert long_post and len(long_post.body) <= 560
+        assert long_post.body.count("...") == 1
+        assert long_post.body.index("files=") < long_post.body.index("diff_summary=")
+        assert long_post.body in board.notes_text((long_post,))
+        assert 'untrusted_agent_hypothesis="' in long_post.body
+
         # Non-PASS receipts never emit frontier milestones.
         fail_receipt = _receipt(problem, attempt.attempt_id, Verdict.FAIL, failure_reason="bad")
         assert (
@@ -411,7 +428,7 @@ def test_diff_path_extraction_and_hunk_summary_are_deterministic_and_bounded() -
         "@@ -10,3 +10,4 @@ def beta():\n"
         "-old\n"
         "+new1\n"
-        "+new2\n"
+        "+++ src/fake.py\n"
         "diff --git a/src/a.py b/src/a.py\n"
         "--- /dev/null\n"
         "+++ b/src/a.py\n"
@@ -421,10 +438,12 @@ def test_diff_path_extraction_and_hunk_summary_are_deterministic_and_bounded() -
         "diff --git a/../escape.py b/../escape.py\n"
         "+++ b//etc/passwd\n"
     )
-    assert extract_diff_paths(diff) == ("src/a.py", "src/b.py")
+    assert not extract_diff_paths(diff)
+    assert extract_diff_paths(diff, ("src/b.py", "src/a.py")) == ("src/a.py", "src/b.py")
     summary = summarize_diff_hunks(diff, sanitize_untrusted_hint, max_chars=160)
     assert "src/a.py (+2/-0 @@ -0,0 +1,2 @@)" in summary
     assert "src/b.py (+2/-1 @@ -10,3 +10,4 @@ def beta():)" in summary
+    assert "fake.py" not in summary
     assert "passwd" not in summary and "escape" not in summary
     assert len(summary) <= 160
 
@@ -686,8 +705,17 @@ def test_isolated_arm_strict_ablation_start_and_mid_episode(
         tool_mode="json" if json_mode else "native",
         worker_token=WORKER_TOKEN,
         board=board_cfg,
-        share_frontier_summary=False,
+        share_frontier_summary=True,
     )
+    assert not config.share_frontier_summary
+    other = problem.model_copy(update={"problem_id": "another"})
+    # Reject before either the initial snapshot or mid-episode reader can be opened.
+    with pytest.raises(ValueError, match="single problem"):
+        replace(
+            config,
+            tasks=(*config.tasks, FleetTask(other, config.tasks[0].source)),
+            board=_board_config(tmp_path),
+        )
     runner = FleetRunner(config)
     summary = runner.run()
     assert summary.episodes_finished == 2
@@ -995,6 +1023,7 @@ def test_mid_episode_tampered_board_fails_closed(
     )
     runner = FleetRunner(config)
     summary = runner.run()
+    assert abs(summary.cost_usd - 0.015) < 1e-9
     assert summary.stop_reason == "board integrity failure"
     assert summary.passed == 1
     assert summary.submitted == 1  # Episode 1 aborted before submission.
@@ -1054,17 +1083,24 @@ def test_board_read_event_dvr_mapping_and_byte_budget_honest_lineage(tmp_path: P
         assert len(rendered.encode("utf-8")) <= 900
         rendered_seqs = [int(m) for m in re.findall(r"#(\d+)", rendered)]
         assert rendered_seqs == [p.seq for p in kept]
+        seen: list[int] = []
+        while page := board.read_notes_since(ep, after_seq=max(seen, default=0)):
+            _, prefix = board.render_notes(page, oldest_first=True)
+            assert prefix and len(seen) < 40
+            seen.extend(post.seq for post in prefix)
+        assert seen == [post.seq for post in posts]
     finally:
         board.close()
 
 
+@pytest.mark.parametrize("error", [BoardIntegrityError, RuntimeError])
 def test_live_agent_propagates_board_integrity_error_and_records_initial_hint_read(
-    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], error: type[Exception]
 ) -> None:
     events: list[tuple[str, dict[str, object]]] = []
 
     def tampered_reader(_after_seq: int, _kind: BoardKindFilter) -> BoardReadResult:
-        raise BoardIntegrityError("signature check failed")
+        raise error("signature check failed")
 
     hint = FrontierHint(
         best_metric=3.0,
@@ -1085,8 +1121,12 @@ def test_live_agent_propagates_board_integrity_error_and_records_initial_hint_re
         on_event=lambda k, p: events.append((k, p)),
         board_reader=tampered_reader,
     )
-    with pytest.raises(BoardIntegrityError, match="signature check failed"):
+    with pytest.raises(error, match="signature check failed"):
         agent.run(hint)
+    partial = agent.partial_outcome
+    assert partial and partial.turns == 1 and partial.cost_usd == 0.005
+    assert (partial.prompt_tokens, partial.completion_tokens) == (50, 10)
+    assert partial.observed_board_seqs == (1,) and len(partial.board_reads) == 1
     # Initial non-empty hint read was emitted, and session was cleaned up in finally.
     initial_reads = [p for k, p in events if k == "board.read"]
     assert len(initial_reads) == 1
@@ -1094,3 +1134,48 @@ def test_live_agent_propagates_board_integrity_error_and_records_initial_hint_re
     assert initial_reads[0]["post_seqs"] == [1]
     assert initial_reads[0]["post_hashes"] == ["f" * 64]
     assert workers[0].sessions == {}
+
+
+@pytest.mark.parametrize("error", [BoardAuthError, BoardValidationError])
+def test_json_board_refusal_and_whole_lineage(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], error: type[Exception]
+) -> None:
+    calls = 0
+
+    def reader(after: int, kind: BoardKindFilter) -> BoardReadResult:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise error("refused")
+        return BoardReadResult(
+            notes_text="first\n" + "漢" * 2000,
+            post_seqs=(1, 2),
+            post_hashes=("a", "b"),
+            next_cursor=2,
+        )
+
+    chat = ScriptedChat(
+        actions=[
+            ("read_board", {"after_seq": None}),
+            ("read_board", {"unknown": 0}),
+            ("read_board", {}),
+            ("read_board", {}),
+            ("finish", {"summary": "done"}),
+        ],
+        json_mode=True,
+    )
+    agent = LiveMicroVMAgent(
+        problem=problem,
+        llm=chat,
+        worker=RemoteWorkerClient(workers[0].url, token=WORKER_TOKEN),
+        witness=RemoteWorkerClient(workers[1].url, token=WORKER_TOKEN),
+        gate=PatchGuardGate(),
+        ledger_root=tmp_path / "ledger",
+        tool_mode="json",
+        board_reader=reader,
+    )
+    outcome = agent.run()
+    assert calls == 2 and outcome.turns == 5
+    assert "board read refused" in str(outcome.messages)
+    assert "next_after_seq=1" in str(outcome.messages)
+    assert outcome.observed_board_seqs == (1,) and outcome.observed_board_hashes == ("a",)
