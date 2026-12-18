@@ -1142,7 +1142,8 @@ def test_pack_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cleanup_erro
             assert mounted.pop() == Path(args[-1])
             return Mock(returncode=0)
         if Path(args[0]).name == "mke2fs":
-            assert mounted == [Path(args[-3])]
+            assert Path(args[-3]) == mounted[0] / "root"
+            assert list(Path(args[-3]).iterdir()) == [mounted[0] / "root/repo"]
             assert not Path(args[-2]).is_relative_to(mounted[0])
         return run(args, **kwargs)  # type: ignore[call-overload]
 
@@ -1177,6 +1178,132 @@ def test_pack_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cleanup_erro
     )
     release.assert_called_once_with(0, 96)
     assert not mounted and bool(list(tmp_path.iterdir())) == cleanup_error
+
+
+def test_import_does_not_block_cache(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    from swarmlab.cluster import worker_daemon as w
+
+    pool, kernel, image, _ = env
+    daemon = object.__new__(w.ClusterWorkerDaemon)
+    daemon.thin = pool, pool.import_base(image)
+    daemon._bases = {}
+    daemon._base_lock = threading.Lock()
+    url = "https://example.org/repo"
+    daemon.urls = frozenset([url])
+    a, b, c = [w._Create(repo_url=url, base_sha=x * 40) for x in "abc"]
+    monkeypatch.setattr(w, "_MAX_REPO_BASES", 3)
+    assert a.base_sha and b.base_sha and c.base_sha
+
+    def build(*args: object) -> int:
+        return pool.import_base(image)
+
+    monkeypatch.setattr(daemon, "_build_base", build)
+    with daemon._session_workspace(a):
+        pass
+    pinned = daemon._session_workspace(b)
+    pinned.__enter__()
+    entered, resume = threading.Event(), threading.Event()
+    inspecting, joined = threading.Event(), threading.Event()
+
+    def slow(args: list[str]) -> str:
+        if args[0] == "dd":
+            entered.set()
+            assert resume.wait(5)
+        return kernel(args)
+
+    def use(req: w._Create = c) -> None:
+        with daemon._session_workspace(req):
+            pass
+
+    monkeypatch.setattr(pool, "run", slow)
+    with ThreadPoolExecutor(4) as executor:
+        leader = executor.submit(use)
+        try:
+            assert entered.wait(2)
+            flight = daemon._bases[url, c.base_sha, c.work_mib]
+            result = flight.result.result
+            lock = pool.maintenance_lock
+            monkeypatch.setattr(flight.result, "result", lambda: joined.set() or result())
+            monkeypatch.setattr(pool, "maintenance_lock", lambda: inspecting.set() or lock())
+            eviction = executor.submit(use, w._Create(repo_url=url, base_sha="d" * 40))
+            assert inspecting.wait(1)
+            waiter = executor.submit(use)
+            assert joined.wait(1)
+            executor.submit(pinned.__exit__, None, None, None).result(timeout=1)
+            assert daemon._bases[url, b.base_sha, b.work_mib].pins == 0
+            with pytest.raises(w.ThinUnavailable, match="deadline"):
+                eviction.result(timeout=2)
+            assert daemon._bases[url, a.base_sha, a.work_mib].retiring is None
+        finally:
+            resume.set()
+        leader.result()
+        waiter.result()
+    pool.close()
+
+
+@pytest.mark.parametrize("fault", ["umount", "mirror"])
+def test_pack_staging_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
+    from swarmlab.cluster import worker_daemon as w
+
+    daemon = object.__new__(w.ClusterWorkerDaemon)
+    daemon.pool = Mock(ramdisk=tmp_path)
+    daemon.enforce_staging_mount = True
+    daemon.max_staging_mib = 32
+    daemon.max_staging_files = 2048
+    monkeypatch.setattr(daemon, "_reserve_resources", Mock(return_value=(0, 96)))
+    monkeypatch.setattr(daemon, "_release_resources", Mock())
+    mounted: set[Path] = set()
+    calls: list[str] = []
+    remove = shutil.rmtree
+    sha, source = "a" * 40, "file:///mirror"
+
+    def cleanup(path: Path) -> None:
+        assert path not in mounted
+        remove(path)
+
+    def checkout(req: w._Create, dest: Path) -> tuple[str, str]:
+        assert dest.parent in mounted
+        dest.mkdir()
+        if fault == "mirror":
+            mirror = dest.parent / ".mirror-leftover"
+            mirror.mkdir()
+            (mirror / "config").write_text("private")
+        return sha, source
+
+    def command(args: list[str], **kwargs: object) -> object:
+        op = Path(args[0]).name
+        calls.append(op)
+        if op == "mount":
+            mounted.add(Path(args[-1]))
+        elif op == "mke2fs":
+            raise subprocess.CalledProcessError(7, args)
+        elif fault == "umount":
+            assert ("-l" in args) == (calls.count("umount") == 2)
+            raise subprocess.TimeoutExpired(args, 10)
+        else:
+            mounted.remove(Path(args[-1]))
+        return Mock(returncode=0)
+
+    def is_mount(path: Path) -> bool:
+        return path in mounted
+
+    monkeypatch.setattr(Path, "is_mount", is_mount)
+    monkeypatch.setattr(shutil, "rmtree", cleanup)
+    monkeypatch.setattr(daemon, "_checkout", checkout)
+    monkeypatch.setattr(subprocess, "run", command)
+    pool = Mock()
+    req = w._Create(repo_path="mirror", work_mib=32)
+    if fault == "umount":
+        with pytest.raises(subprocess.CalledProcessError) as error:
+            daemon._build_base(pool, req, (source, sha, 32))
+        assert error.value.returncode == 7
+        assert calls == ["mount", "mke2fs", "umount", "umount"]
+        assert next(iter(mounted)).exists()
+    else:
+        with pytest.raises(w.MirrorError, match="unexpected files"):
+            daemon._build_base(pool, req, (source, sha, 32))
+        assert calls == ["mount", "umount"]
+    pool.import_base.assert_not_called()
 
 
 def test_repo_pressure(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:

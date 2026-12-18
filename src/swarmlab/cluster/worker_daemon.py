@@ -494,6 +494,7 @@ _MAX_REPO_BASES = 8
 class _Flight:
     result: Future[int] = field(default_factory=Future[int])
     pins: int = 0
+    retiring: threading.Event | None = None
 
 
 class ClusterWorkerDaemon:
@@ -1168,13 +1169,15 @@ class ClusterWorkerDaemon:
             return sha, checkout_identity
         finally:
             if staged_mirror is not None:
+                # Preserve checkout failures. On success _workspace also verifies
+                # the staging tree before moving the repo into the pack root.
                 shutil.rmtree(staged_mirror, ignore_errors=True)
 
     @contextlib.contextmanager
     def _workspace(self, req: _Repo) -> Generator[tuple[Path, str | None, str | None]]:
-        with tempfile.TemporaryDirectory(dir=self.pool.ramdisk, prefix="checkout-") as tmp:
-            tmp_path = Path(tmp)
-            mounted = False
+        tmp_path = Path(tempfile.mkdtemp(dir=self.pool.ramdisk, prefix="checkout-"))
+        mounted = False
+        try:
             want_mount = self._needs_staging_tmpfs(has_repo=bool(req.repo_path or req.repo_url))
             if want_mount:
                 budget_mib = (
@@ -1205,30 +1208,41 @@ class ClusterWorkerDaemon:
                 if res.returncode != 0:
                     raise MirrorError("failed to mount bounded staging filesystem")
                 mounted = True
-            try:
-                dest = tmp_path / "repo"
-                sha, source = self._checkout(req, dest)
-                yield dest, sha, source
-            finally:
-                if mounted:
-                    umount_bin = shutil.which("umount") or "/usr/bin/umount"
-                    um = subprocess.run(
-                        [umount_bin, str(tmp_path)],
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=10,
-                        check=False,
-                    )
-                    if um.returncode != 0:
-                        subprocess.run(
-                            [umount_bin, "-l", str(tmp_path)],
+            dest = tmp_path / "repo"
+            sha, source = self._checkout(req, dest)
+            if list(tmp_path.iterdir()) != [dest]:
+                raise MirrorError("unexpected files after staging cleanup")
+            root = tmp_path / "root"
+            root.mkdir()
+            yield dest.rename(root / "repo"), sha, source
+        finally:
+            self._cleanup_staging(tmp_path, mounted)
+
+    @staticmethod
+    def _cleanup_staging(path: Path, mounted: bool) -> None:
+        try:
+            if mounted or path.is_mount():
+                umount = shutil.which("umount") or "/usr/bin/umount"
+                for flags in ([], ["-l"]):
+                    try:
+                        result = subprocess.run(
+                            [umount, *flags, str(path)],
                             stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
                             timeout=10,
                             check=False,
                         )
+                    except (OSError, subprocess.SubprocessError):
+                        continue
+                    if not result.returncode and not path.is_mount():
+                        break
+            if path.is_mount():
+                logging.warning("staging cleanup deferred to startup: %s", path)
+            else:
+                shutil.rmtree(path)
+        except OSError:
+            logging.exception("staging cleanup deferred to startup: %s", path)
 
     def _restore_source(self, req: _Create) -> tuple[str, str] | None:
         if not req.use_snapshot or not req.repo_path or not self.pool.cached():
@@ -1373,27 +1387,44 @@ class ClusterWorkerDaemon:
                 self._release_resources(*reservation)
 
     def _check_pressure(self, pool: DmThinPool) -> None:
-        with self._base_lock:
-            while True:
-                with maintenance_budget(0.5), pool.maintenance_lock():
-                    if not pool.high():
-                        return
-                if not self._evict_base(pool):
-                    raise ThinPressure("allocation denied")
+        while True:
+            with maintenance_budget(0.5), pool.maintenance_lock():
+                if not pool.high():
+                    return
+            if not self._evict_base(pool):
+                raise ThinPressure("allocation denied")
 
     def _evict_base(self, pool: DmThinPool) -> bool:
-        # Cache then pool. Pins cover lookup through snapshot acquisition.
-        with pool.lock:
-            for key, flight in self._bases.items():
-                if flight.pins:
-                    continue
-                device = flight.result.result()
-                if not pool.state.get(device).refs:
-                    del self._bases[key]
+        tried: set[_BaseKey] = set()
+        while True:
+            with self._base_lock:
+                for key, flight in self._bases.items():
+                    if key in tried or flight.pins or flight.retiring or not flight.result.done():
+                        continue
+                    device = flight.result.result()
+                    done = flight.retiring = threading.Event()
+                    break
+                else:
+                    return False
+            retiring = False
+            try:
+                with maintenance_budget(0.5), pool.maintenance_lock():
+                    if pool.state.get(device).refs:
+                        tried.add(key)
+                        continue
+                    # Once release starts even an uncertain outcome precludes reuse.
+                    retiring = True
                     if not pool.release(device):
                         raise ThinUnavailable("base retirement pending")
                     return True
-        return False
+            except TimeoutError as exc:
+                raise ThinUnavailable("base retirement deadline") from exc
+            finally:
+                with self._base_lock:
+                    if retiring:
+                        del self._bases[key]
+                    flight.retiring = None
+                    done.set()
 
     @contextlib.contextmanager
     def _session_workspace(
@@ -1406,15 +1437,24 @@ class ClusterWorkerDaemon:
         pool, _ = self.thin
         source, sha = self._thin_source(req)
         key = (source, sha, req.work_mib)
-        with self._base_lock:
-            flight = self._bases.pop(key, None)
-            leader = flight is None
-            if flight is None:
-                if len(self._bases) >= _MAX_REPO_BASES and not self._evict_base(pool):
+        full = False
+        while True:
+            with self._base_lock:
+                cached = self._bases.get(key)
+                pending = cached.retiring if cached else None
+                if not pending and (cached or len(self._bases) < _MAX_REPO_BASES):
+                    leader = cached is None
+                    flight = self._bases.pop(key) if cached else _Flight()
+                    self._bases[key] = flight
+                    flight.pins += 1
+                    break
+                if not pending and full:
                     raise _HTTPError(429, "all thin repo bases busy")
-                flight = _Flight()
-            self._bases[key] = flight
-            flight.pins += 1
+            if pending:
+                if not pending.wait(1):
+                    raise ThinUnavailable("base retirement pending")
+            else:
+                full = not self._evict_base(pool)
         pressured = False
         try:
             if leader:

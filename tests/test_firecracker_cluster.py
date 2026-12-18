@@ -3094,6 +3094,7 @@ def test_root_staging_mount_fails_closed_and_charges_nested_tmpfs_memory(
             def spy_checkout(req: worker_daemon._Repo, dest: Path) -> tuple[str | None, str | None]:
                 nonlocal checkout_called
                 checkout_called = True
+                dest.mkdir()
                 return None, None
 
             with monkeypatch.context() as mp_mount:
