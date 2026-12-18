@@ -1,0 +1,119 @@
+"""Single-question synthetic DNS, no recursion or upstream forwarding."""
+
+import hashlib
+import socketserver
+import struct
+import threading
+import time
+from collections import deque
+from ipaddress import IPv4Address
+
+from .authz_pep import STEWARD, SandboxBinding, SwarmlabAuthzEngine, hostname
+
+HEADER = struct.Struct("!6H")
+
+
+def question(data: bytes) -> tuple[str, int]:
+    _, flags, count, an, ns, ar = HEADER.unpack_from(data)
+    if flags & ~0x110 or (count, an, ns, ar) != (1, 0, 0, 0):
+        raise ValueError
+    labels: list[str] = []
+    pos = 12
+    while size := data[pos]:
+        label = data[pos + 1 : pos + 1 + size]
+        if size > 63 or b"." in label:
+            raise ValueError
+        labels.append(label.decode("ascii"))
+        pos += 1 + size
+    kind, klass = struct.unpack("!HH", data[pos + 1 :])
+    if klass != 1:
+        raise ValueError
+    if pos - 12 >= 255:
+        raise ValueError
+    return ".".join(labels), kind
+
+
+def synthetic(sandbox: str, name: str) -> IPv4Address:
+    if name == STEWARD:
+        return IPv4Address("198.18.0.1")
+    digest = hashlib.sha256(f"{sandbox}\0{name}".encode()).digest()
+    return IPv4Address("198.18.0.2") + int.from_bytes(digest, "big") % 131069
+
+
+class SyntheticDnsStub:
+    def __init__(self, engine: SwarmlabAuthzEngine, limit: int = 100, window: float = 1):
+        if limit < 1 or window <= 0:
+            raise ValueError("invalid rate")
+        self.engine, self.limit, self.window = engine, limit, window
+        self.windows: dict[str, deque[float]] = {}
+        self.lock = threading.Lock()
+
+    def admit(self, sandbox: str) -> bool:
+        with self.lock:
+            now = time.monotonic()
+            for key in list(self.windows):
+                if self.windows[key][-1] <= now - self.window:
+                    del self.windows[key]
+            times = self.windows.setdefault(sandbox, deque())
+            while times and times[0] <= now - self.window:
+                times.popleft()
+            if len(times) >= self.limit:
+                return False
+            times.append(now)
+            return True
+
+    def allowed(self, b: SandboxBinding, name: str) -> bool:
+        try:
+            return self.engine.permits(b, hostname(name))
+        except ValueError:
+            return False
+
+    def reply(self, data: bytes, ip: str) -> bytes:
+        ident = int.from_bytes(data[:2], "big")
+        flags = 0x8080 | (0x100 if data[2:3] == b"\x01" else 0)
+        try:
+            name, kind = question(data)
+        except (ValueError, IndexError, struct.error):
+            return HEADER.pack(ident, flags | 1, 0, 0, 0, 0)
+        answer = b""
+        reg = self.engine.registry
+        b = reg.lookup(ip)
+        if not b or not self.admit(b.sandbox_id) or kind not in (1, 28):
+            flags |= 5
+        elif not self.allowed(b, name):
+            flags |= 3
+        elif reg.lookup(ip, b.generation) is not b:
+            flags |= 5
+        elif kind == 1:
+            answer = struct.pack(
+                "!HHHIH4s", 0xC00C, 1, 1, 30, 4, synthetic(b.sandbox_id, hostname(name)).packed
+            )
+        return HEADER.pack(ident, flags, 1, int(bool(answer)), 0, 0) + data[12:] + answer
+
+    def servers(
+        self, host: str, port: int = 19104
+    ) -> tuple[socketserver.UDPServer, socketserver.TCPServer]:
+        stub = self
+
+        class UDP(socketserver.DatagramRequestHandler):
+            def handle(self) -> None:
+                self.wfile.write(stub.reply(self.rfile.read(), self.client_address[0]))
+
+        class TCP(socketserver.StreamRequestHandler):
+            timeout = 3
+
+            def handle(self) -> None:
+                while len(prefix := self.rfile.read(2)) == 2:
+                    n = int.from_bytes(prefix, "big")
+                    data = self.rfile.read(n)
+                    if len(data) != n:
+                        return
+                    reply = stub.reply(data, self.client_address[0])
+                    self.wfile.write(len(reply).to_bytes(2, "big") + reply)
+
+        tcp = socketserver.ThreadingTCPServer((host, port), TCP)
+        try:
+            return socketserver.UDPServer((host, tcp.server_address[1]), UDP), tcp
+        except OSError:
+            tcp.server_close()
+            raise
