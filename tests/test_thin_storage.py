@@ -12,7 +12,7 @@ import sys
 import tarfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -1318,7 +1318,11 @@ def test_warm_snapshot_burst(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
     url = "https://example.org/repo"
     daemon.urls = frozenset([url])
     req = w._Create(repo_url=url, base_sha="a" * 40)
-    monkeypatch.setattr(daemon, "_build_base", lambda *args: pool.import_base(image))
+
+    def build(*args: object) -> int:
+        return pool.import_base(image)
+
+    monkeypatch.setattr(daemon, "_build_base", build)
     with daemon._session_workspace(req):
         pass
     admitted = threading.Barrier(11, timeout=5)
@@ -1369,7 +1373,7 @@ def test_sweep_yields_between_devices(env: Env, monkeypatch: pytest.MonkeyPatch)
     resume = threading.Event()
 
     @contextmanager
-    def step() -> Iterator[None]:
+    def step() -> Generator[None]:
         with lock():
             yield
         if pool._last_attempt == 2:
