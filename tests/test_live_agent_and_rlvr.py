@@ -1513,6 +1513,7 @@ class ScriptedSteps:
         ({"verify_cmd_sha256": "0" * 64}, "verify command digest"),
         ({"base_sha": "f" * 40}, "base_sha"),
         ({"environment_digest": ""}, "environment digest"),
+        ({"node": "other-configured-host"}, "hostname"),
     ],
 )
 def test_witness_rejects_mismatched_daemon_envelope(
@@ -2397,10 +2398,11 @@ def test_dafnybench_materializes_only_hints_removed(tmp_path: Path) -> None:
     assert (tmp_path / "ok-materialized" / pinned.file_path).read_text() == hints
 
 
+@pytest.mark.parametrize("prefix", ["", "offline,"])
 def test_rlvr_lane_reserved_only_at_score(
-    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], prefix: str
 ) -> None:
-    pool = NodePool([w.url for w in workers], witness_host=workers[1].node)
+    pool = NodePool([w.url for w in workers], witness_host=prefix + workers[1].node)
     task = FleetTask(problem, RepoSource.from_problem(problem))
     with RLVREnvServer({"toy": task}, pool, tmp_path / "l", port=0) as server:
         client = RLVREnvClient(server.url)
@@ -3011,7 +3013,19 @@ def test_fleet_cli_uses_repo_path_as_gate_mirror(
                 [*base, "--witness-host", "Replay", "--allow-same-node-witness"]
             )
         )
+    for flags in (["--witness-host", " A,b,a "], ["--witness-host", "a", "--witness-host", "B"]):
+        multi = config_from_args(build_parser().parse_args([*base, *flags]))
+        assert multi.witness_hosts == ("a", "b")
+        assert FleetRunner(multi)._pool.witness_hosts == ("a", "b")
+    with pytest.raises(ValueError, match="empty witness host"):
+        config_from_args(build_parser().parse_args([*base, "--witness-host", "a, ,b"]))
+    with pytest.raises(ValueError, match="witness_host conflicts"):
+        dataclasses.replace(
+            lane, witness_host=None, witness_hosts=("a", "b"), allow_same_node_witness=True
+        )
     assert lane.witness_host == "Replay"
+    assert dataclasses.replace(lane, witness_host="b").witness_hosts == ("b",)
+    assert dataclasses.replace(lane, witness_host=None).witness_hosts == ()
     assert FleetRunner(lane)._pool.witness_host == "replay"
     with pytest.raises(ValueError, match="configured witness host"):
         FleetRunner(lane, pool=NodePool(lane.worker_urls))
@@ -3317,6 +3331,38 @@ def test_parallel_witness_uses_advertised_slots(
     )
     assert runner.run().passed == 3
     assert not barrier.broken
+
+
+def test_parallel_witness_spans_hosts(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    root = tmp_path / "third"
+    root.mkdir()
+    workers.append(FakeWorker(node="third", root=root).start())
+    workers[1].verify_slots = 2
+    barrier = threading.Barrier(3, timeout=5)
+
+    def overlap(body: dict[str, Any], envelope: dict[str, Any]) -> None:
+        barrier.wait()
+
+    workers[1].on_verify = workers[2].on_verify = overlap
+    runner = FleetRunner(
+        FleetConfig(
+            tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+            worker_urls=tuple(w.url for w in workers),
+            llm_factory=lambda i: ScriptedChat(i + 3),
+            ledger_root=tmp_path / "ledger",
+            concurrency=1,
+            episodes=3,
+            worker_token=WORKER_TOKEN,
+            witness_hosts=(workers[1].node, " THIRD "),
+            async_witness=True,
+            witness_concurrency=2,
+        )
+    )
+    assert runner.run().passed == 3
+    assert not barrier.broken
+    assert not workers[0].verifies and all(w.verifies for w in workers[1:])
 
 
 def test_async_submission_error_is_episode_local(
@@ -3955,7 +4001,8 @@ def test_remote_verify_capacity(workers: list[FakeWorker]) -> None:
     node.health = dataclasses.replace(h, verify_pins=True)
     assert not node.has_capacity()
     node.health = h
-    node.inflight = node.witness_inflight = 1
+    node.inflight = 1
+    node.bookings.append(node.identity)
     assert node.has_capacity()
     node.health = dataclasses.replace(h, active_sessions=1)
     assert not node.has_capacity()
@@ -4036,7 +4083,8 @@ def test_alias_discovery_sums_both_owners(workers: list[FakeWorker]) -> None:
     pool.refresh(force=True)
     a, b = pool.nodes
     assert a.health
-    a.inflight = b.inflight = b.witness_inflight = 1
+    a.inflight = b.inflight = 1
+    b.bookings.append(b.identity)
     a.health = b.health = dataclasses.replace(a.health, max_sessions=2, verify_slots=2)
     pool._mark_aliases_locked()
     assert (a.daemon_inflight, a.daemon_witness_inflight) == (2, 1)
@@ -4150,3 +4198,184 @@ def test_rlvr_retryable_score_then_close(
         server.close(eid)
         assert not server._reservations and not server._envs
         assert all(not n.inflight for n in server._pool.nodes)
+
+
+@pytest.mark.parametrize(
+    "failure", ["renamed", "unjailed", "all", "429", "503", "offline", "health", "busy"]
+)
+def test_reserved_witness_failover(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    failure: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    root = tmp_path / "third"
+    root.mkdir()
+    workers.append(FakeWorker(node="third", root=root).start())
+    bad, peer = sorted(workers[1:], key=lambda w: w.url)
+    bad.jailed_verify = peer.jailed_verify = True
+    transport = failure.isnumeric() or failure == "offline"
+    runner = FleetRunner(
+        FleetConfig(
+            tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+            worker_urls=tuple(w.url for w in workers),
+            llm_factory=lambda i: ScriptedChat(i + 3),
+            ledger_root=tmp_path / "ledger",
+            concurrency=1,
+            episodes=1,
+            worker_token=WORKER_TOKEN,
+            witness_hosts=(bad.node, peer.node, " TYPO "),
+            evidence_floor=EvidenceLevel.VERIFIED_ORACLE,
+            acquire_timeout_s=1,
+        )
+    )
+    acquire = runner.pool.wait_for_lane
+
+    def change_after_reservation(*args: Any, **kwargs: Any) -> Any:
+        lane = acquire(*args, **kwargs)
+        if lane.url == bad.url:
+            if failure == "renamed":
+                bad.node = peer.node
+            elif transport:
+                status = int(failure) if failure.isnumeric() else None
+                lane.client.verify = Mock(side_effect=WorkerError("busy", status=status))
+            elif failure == "health":
+                lane.client.health = Mock(side_effect=[lane.client.health(), WorkerError("down")])
+            elif failure == "busy":
+                # A fails preflight, then immediately refreshes healthy and idle.
+                lane.client.health = Mock(side_effect=[WorkerError("down"), lane.client.health()])
+                other = next(n for n in runner.pool.nodes if n.url == peer.url)
+                assert other.health
+                other.health = dataclasses.replace(other.health, active_verifies=1)
+            else:
+                bad.jailed_verify = False
+                if failure == "all":
+                    peer.jailed_verify = False
+        return lane
+
+    with patch.object(runner.pool, "wait_for_lane", side_effect=change_after_reservation):
+        result = runner.run()
+    assert "typo" in caplog.text
+    assert runner.status()["witness_hosts"] == list(runner.pool.witness_hosts)
+    assert all(not n.inflight for n in runner.pool.nodes)
+    assert not bad.verifies
+    if failure == "busy":
+        assert next(n for n in runner.pool.nodes if n.url == bad.url).healthy
+        assert result.stop_reason != _JAIL_ERROR and not peer.verifies
+    elif failure == "all":
+        assert result.stop_reason == _JAIL_ERROR and not peer.verifies
+    else:
+        assert result.stop_reason != _JAIL_ERROR and peer.verifies
+
+
+@pytest.mark.parametrize(
+    "case", ["ready", "busy", "refreshing", "released", "expired", "unjailed", "slow", "cancel"]
+)
+def test_transport_retry_budget(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], case: str
+) -> None:
+    root = tmp_path / "third"
+    root.mkdir()
+    workers.append(FakeWorker(node="third", root=root).start())
+    bad, peer = sorted(workers[1:], key=lambda w: w.url)
+    bad.jailed_verify = peer.jailed_verify = True
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",),)))
+    runner = FleetRunner(
+        FleetConfig(
+            tasks=(FleetTask(problem, RepoSource.from_problem(problem), gate),),
+            worker_urls=tuple(w.url for w in workers),
+            llm_factory=lambda i: ScriptedChat(i + 3),
+            ledger_root=tmp_path / "ledger",
+            concurrency=1,
+            episodes=1,
+            worker_token=WORKER_TOKEN,
+            witness_hosts=(bad.node, peer.node),
+            evidence_floor=EvidenceLevel.VERIFIED_ORACLE,
+            acquire_timeout_s=1,
+        )
+    )
+    first = next(n for n in runner.pool.nodes if n.url == bad.url)
+    other = next(n for n in runner.pool.nodes if n.url == peer.url)
+    budget = problem.verifier.timeout_seconds
+    clock = Mock(wraps=time)
+    offset = 0
+    clock.monotonic.side_effect = lambda: time.monotonic() + offset
+    unblock = threading.Event()
+    late = threading.Event()
+    acquire = runner.pool.acquire_witness
+
+    def stalled_health() -> None:
+        nonlocal offset
+        if case == "cancel":
+            runner._cancel_replay.set()
+        else:
+            offset += budget
+        if not unblock.wait(3):
+            late.set()
+
+    def alternate(*args: Any, **kwargs: Any) -> Any:
+        nonlocal offset
+        if not kwargs.get("excluded"):
+            return acquire(*args, **kwargs)
+        assert kwargs["excluded"] == {bad.url}
+        if case == "expired":
+            offset += budget + 1
+            return None
+        if case in ("busy", "refreshing", "released"):
+            assert 0 < kwargs["timeout_s"] < budget
+            if case == "refreshing":
+                runner.pool._checking[peer.url] = threading.Event()
+            else:
+                other.bookings.append(other.identity)
+                other.inflight += 1
+            # Exercise real selection without sleeping, then simulate the timeout.
+            assert acquire(*args, **{**kwargs, "timeout_s": 0}) is None
+            offset += kwargs["timeout_s"]
+            if case == "released":
+                runner.pool.release(other, witness=True)
+            return None
+        if case == "unjailed":
+            peer.jailed_verify = False
+            assert other.health
+            other.health = dataclasses.replace(other.health, jailed_verify=False)
+        lane = acquire(*args, **kwargs)
+        if case == "ready":
+            offset += budget - 3
+        elif case in ("slow", "cancel"):
+            other.client.health = Mock(side_effect=stalled_health)
+        return lane
+
+    try:
+        with (
+            patch("swarmlab.harness.live_agent.time", clock),
+            patch("swarmlab.cluster.fleet_runner.time", clock),
+            patch.object(runner.pool, "acquire_witness", side_effect=alternate),
+            patch.object(
+                first.client, "verify", side_effect=WorkerError("busy", status=503)
+            ) as fail,
+            patch.object(other.client, "verify", wraps=other.client.verify) as verify,
+            patch.object(runner, "_finish", wraps=runner._finish) as finish,
+        ):
+            result = runner.run()
+    finally:
+        unblock.set()
+        if case == "refreshing":
+            runner.pool._checking.pop(peer.url).set()
+        elif case == "busy":
+            runner.pool.release(other, witness=True)
+    fail.assert_called_once()
+    assert not late.is_set() and not other.bookings and not other.inflight
+    outcome = finish.call_args.args[2]
+    assert (result.stop_reason == _JAIL_ERROR) == (case == "unjailed")
+    if case == "ready":
+        assert [call.kwargs["timeout_s"] for call in verify.call_args_list] == [budget, budget]
+        assert outcome.receipt.verdict is Verdict.PASS
+    else:
+        verify.assert_not_called()
+        if case == "cancel":
+            assert outcome.receipt is None and outcome.error == "witness replay cancelled"
+        else:
+            assert outcome.receipt.verdict is Verdict.ERROR
+            assert learning_reward(problem, outcome.receipt) is None
+        assert other.failures == 0
