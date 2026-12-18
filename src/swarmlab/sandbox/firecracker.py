@@ -1554,7 +1554,8 @@ class FirecrackerInteractiveSession:
                 raise TimeoutError("thin workspace transfer deadline")
             return left
 
-        archive = f"/work/repo/.stage-{uuid.uuid4().hex}"
+        transferred = 0
+        archive = f"/tmp/.stage-{uuid.uuid4().hex}"
         with subprocess.Popen(
             ["tar", "-czf", "-", "-C", str(workspace), "."],
             stdout=subprocess.PIPE,
@@ -1569,6 +1570,9 @@ class FirecrackerInteractiveSession:
                     chunk = os.read(proc.stdout.fileno(), 32768)
                     if not chunk:
                         break
+                    transferred += len(chunk)
+                    if transferred > 8 << 20:
+                        raise RuntimeError("thin workspace transfer exceeds overlay limit")
                     data = base64.b64encode(chunk).decode("ascii")
                     if self.exec(
                         f"echo {data} | base64 -d >> {archive}", rpc_limit=remaining()
@@ -1586,6 +1590,9 @@ class FirecrackerInteractiveSession:
                 if proc.returncode is None:
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(proc.pid, signal.SIGKILL)
+                if transferred:
+                    with contextlib.suppress(Exception):
+                        self.exec(f"rm -f {archive}", rpc_limit=2)
                 raise
 
     def prepare_work_disk(self, snapshot_disk: Path | None, workspace: Path | None) -> Path:
@@ -3035,6 +3042,7 @@ class FirecrackerSnapshotPool:
                         vm.populate_thin_workspace(workspace)
                     if (
                         workspace is None
+                        and not (thin is not None and checkout_identity and base_sha)
                         and not restore
                         and vm.exec("git init -q --template= && sync").exit_code
                     ):

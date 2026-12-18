@@ -53,7 +53,7 @@ references indefinitely; inspect offline against pool metadata before manual rec
 
 Import a trusted immutable empty ext4 template containing `/repo` with
 `import_base` and close the provisioning handle. Use a whole-MiB size (32..4096)
-matching the requested `work_mib`. The worker accepts only existing ready base IDs:
+matching `work_mib` for empty sessions only. The worker accepts only existing ready base IDs:
 `--thin-pool NAME --thin-journal /private/durable/journal --thin-base ID`.
 All three flags are required together. Startup takes the launcher namespace lock,
 sweeps VM orphans, then opens the journal with `initialize=False` for exclusive
@@ -61,9 +61,16 @@ recovery. Never point two journals at one pool. The worker does not provision
 pools or verify the contents of a previously imported template.
 
 Interactive sessions boot cold with `stage_work_disk_thin(pool, base)`; they bypass
-VM snapshot capture/restore even when requested. Repo checkouts stream as a gzip
-tar over guest RPC and unpack as the guest user (requires tar, gzip, base64 and
-room for both archive and checkout). Verification is unchanged. The operator must
+VM snapshot capture/restore even when requested. **Use a dedicated pool:** every
+ready base except the configured empty ID is disposable on restart, once recovered
+children unpin it. The worker caches eight repo bases keyed by validated source,
+resolved commit and `work_mib` (32..4096 MiB). A cold miss reserves staging and
+image space, checks out once and packs `/repo` with `mke2fs -d` without mounting.
+Concurrent requests share the import. Hits need neither checkout nor guest transfer.
+Idle bases are evicted least recently used; all busy returns 429. Health reports
+`thin_pool_bases` including the empty template. Budget pool space for full images
+plus child writes. Optional overlays use guest `/tmp` (8 MiB compressed limit).
+Verification is unchanged. The operator must
 provide a private daemon-controlled jail path with block-device access,
 a unique unprivileged UID and an appropriate device
 policy. VM close queues retirement in memory without taking the pool lock.

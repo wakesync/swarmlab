@@ -486,6 +486,16 @@ def _witness_cores(count: int, root: Path = Path("/sys/devices/system/cpu")) -> 
     return cores[: count + 1]
 
 
+_BaseKey = tuple[str, str, int]
+_MAX_REPO_BASES = 8
+
+
+@dataclass
+class _Flight:
+    result: Future[int] = field(default_factory=Future[int])
+    pins: int = 0
+
+
 class ClusterWorkerDaemon:
     def __init__(
         self,
@@ -582,6 +592,9 @@ class ClusterWorkerDaemon:
         self.max_staging_mib = max_staging_mib
         self.max_staging_files = max_staging_files
         self.enforce_staging_mount = enforce_staging_mount
+        self._base_lock = threading.Lock()
+        self._bases: dict[_BaseKey, _Flight] = {}
+        self._orphans: set[int] = set()
         self._thin_status: dict[str, object] = {}
         self.thin_config = thin_config
         self.thin: tuple[DmThinPool, int] | None = None
@@ -660,6 +673,12 @@ class ClusterWorkerDaemon:
                     or not 32 <= sectors // 2048 <= 4096
                 ):
                     raise ValueError("invalid thin work base")
+                # Dedicated journal: only the configured template survives restart.
+                self._orphans = {
+                    d.id
+                    for d in pool.state.devices
+                    if not d.parent and d.phase == "ready" and d.id != base
+                }
                 self._refresh_thin_health()
             if self.cores:
                 # HTTP and reaper threads inherit the housekeeping core.
@@ -1214,6 +1233,13 @@ class ClusterWorkerDaemon:
     def _restore_source(self, req: _Create) -> tuple[str, str] | None:
         if not req.use_snapshot or not req.repo_path or not self.pool.cached():
             return None
+        resolved = self._mirror_source(req)
+        if resolved and self.pool.can_restore(*resolved, req.vcpus, req.mem_mib, req.work_mib):
+            return resolved
+        return None
+
+    def _mirror_source(self, req: _Create) -> tuple[str, str] | None:
+        assert req.repo_path
         fd, mirror, _ = self._open_verified_mirror_fd(req.repo_path)
         try:
             # Do not trust Git with a tree containing symlinks, writable
@@ -1261,14 +1287,137 @@ class ClusterWorkerDaemon:
                 or (req.base_sha and req.base_sha != sha)
             ):
                 return None
-            source = mirror.as_uri()
-            if self.pool.can_restore(source, sha, req.vcpus, req.mem_mib, req.work_mib):
-                return source, sha
-            return None
+            return mirror.as_uri(), sha
         except subprocess.TimeoutExpired:
             return None
         finally:
             os.close(fd)
+
+    def _thin_source(self, req: _Create) -> tuple[str, str]:
+        if req.repo_path:
+            resolved = self._mirror_source(req)
+            if not resolved:
+                raise MirrorError("cannot resolve mirror commit")
+            return resolved
+        url = req.repo_url
+        if not url or url not in self.urls:
+            raise ValueError("remote not permitted")
+        if req.base_sha:
+            return url, req.base_sha
+        try:
+            result = subprocess.run(
+                ["git", "ls-remote", "--exit-code", "--", url, "HEAD"],
+                env={
+                    "PATH": os.defpath,
+                    "HOME": "/nonexistent",
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_ALLOW_PROTOCOL": "https",
+                    "GIT_TERMINAL_PROMPT": "0",
+                },
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise MirrorError("cannot resolve remote commit") from exc
+        match = re.fullmatch(rb"([0-9a-f]{40}|[0-9a-f]{64})\tHEAD\n?", result.stdout)
+        if not match:
+            raise MirrorError("invalid remote HEAD")
+        return url, match[1].decode("ascii")
+
+    def _build_base(self, pool: DmThinPool, req: _Create, key: _BaseKey) -> int:
+        source, sha, size = key
+        reservation = self._reserve_resources(0, size, include_snapshot_cache=False, has_repo=True)
+        try:
+            with tempfile.TemporaryDirectory(dir=self.pool.ramdisk, prefix="thin-pack-") as tmp:
+                tree = Path(tmp) / "tree"
+                tree.mkdir()
+                repo = tree / "repo"
+                if self._checkout(req.model_copy(update={"base_sha": sha}), repo) != (sha, source):
+                    raise MirrorError("checkout identity changed")
+                if os.geteuid() == 0:
+                    for root, dirs, files in os.walk(repo, followlinks=False):
+                        for name in dirs + files:
+                            os.chown(Path(root) / name, 1000, 1000, follow_symlinks=False)
+                    os.chown(repo, 1000, 1000, follow_symlinks=False)
+                image = Path(tmp) / "work.ext4"
+                try:
+                    subprocess.run(
+                        [
+                            shutil.which("mke2fs") or "/usr/sbin/mke2fs",
+                            "-q",
+                            "-t",
+                            "ext4",
+                            "-b",
+                            "4096",
+                            "-O",
+                            "^has_journal",
+                            "-d",
+                            str(tree),
+                            str(image),
+                            f"{size}M",
+                        ],
+                        check=True,
+                        timeout=300,
+                    )
+                    return pool.import_base(image)
+                finally:
+                    image.unlink(missing_ok=True)
+        finally:
+            self._release_resources(*reservation)
+
+    def _evict_base(self, pool: DmThinPool) -> None:
+        # Cache then pool. Pins cover lookup through snapshot acquisition.
+        with pool.lock:
+            for key, flight in self._bases.items():
+                if flight.pins:
+                    continue
+                device = flight.result.result()
+                if not pool.state.get(device).refs:
+                    del self._bases[key]
+                    if not pool.release(device):
+                        raise ThinUnavailable("base retirement pending")
+                    return
+        raise _HTTPError(429, "all thin repo bases busy")
+
+    @contextlib.contextmanager
+    def _session_workspace(
+        self, req: _Create
+    ) -> Generator[tuple[Path | None, str | None, str | None, tuple[DmThinPool, int] | None]]:
+        if not self.thin or not (req.repo_path or req.repo_url):
+            with self._workspace(req) as (dest, sha, source):
+                yield dest, sha, source, self.thin
+            return
+        pool, _ = self.thin
+        source, sha = self._thin_source(req)
+        key = (source, sha, req.work_mib)
+        with self._base_lock:
+            flight = self._bases.pop(key, None)
+            leader = flight is None
+            if flight is None:
+                if len(self._bases) >= _MAX_REPO_BASES:
+                    self._evict_base(pool)
+                flight = _Flight()
+            self._bases[key] = flight
+            flight.pins += 1
+        try:
+            if leader:
+                try:
+                    with maintenance_budget(0.5), pool.maintenance_lock():
+                        if pool.high():
+                            raise ThinPressure("allocation denied")
+                    flight.result.set_result(self._build_base(pool, req, key))
+                except BaseException as exc:
+                    with self._base_lock:
+                        del self._bases[key]
+                    flight.result.set_exception(exc)
+                    raise
+            yield None, sha, source, (pool, flight.result.result())
+        finally:
+            with self._base_lock:
+                flight.pins -= 1
 
     def _create(self, req: _Create) -> dict[str, object]:
         self._acquire(verify=False)
@@ -1278,7 +1427,8 @@ class ClusterWorkerDaemon:
         try:
             if self.thin_config and self.thin is None:
                 raise _HTTPError(503, "thin pool offline")
-            if self.thin is not None:
+            # Join repo flights before contending with dd; import and snapshot check pressure.
+            if self.thin is not None and not (req.repo_path or req.repo_url):
                 pool, base = self.thin
                 try:
                     with maintenance_budget(0.5), pool.maintenance_lock():
@@ -1313,10 +1463,10 @@ class ClusterWorkerDaemon:
                     req.mem_mib,
                     req.work_mib if self.thin is None else 0,
                     include_snapshot_cache=req.use_snapshot and self.thin is None,
-                    has_repo=bool(req.repo_path or req.repo_url),
+                    has_repo=self.thin is None and bool(req.repo_path or req.repo_url),
                     artifact_stage_mib=self.pool.pending_artifact_stage_mib(),
                 )
-                with self._workspace(req) as (dest, sha, source):
+                with self._session_workspace(req) as (dest, sha, source, thin):
                     vm = self.pool.create(
                         dest if source else None,
                         base_sha=sha,
@@ -1325,7 +1475,7 @@ class ClusterWorkerDaemon:
                         mem_mib=req.mem_mib,
                         work_mib=req.work_mib,
                         use_snapshot=req.use_snapshot and self.thin is None,
-                        thin=self.thin,
+                        thin=thin,
                         bridge_gateway=req.bridge_gateway,
                         vsock_port=req.vsock_port,
                     )
@@ -1759,8 +1909,16 @@ class ClusterWorkerDaemon:
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                 high = offline = True
                 meta = data = None
+            # Quarantined children may keep old bases pinned until a later sweep.
+            for device in tuple(self._orphans):
+                if not pool.state.get(device).refs:
+                    pool.release(device)
+                    self._orphans.remove(device)
             self._thin_status = {
                 "thin_pool_enabled": True,
+                "thin_pool_bases": sum(
+                    not d.parent and d.phase == "ready" for d in pool.state.devices
+                ),
                 "thin_pool_metadata_blocks": meta,
                 "thin_pool_data_blocks": data,
                 "thin_pool_offline": offline,
@@ -1922,12 +2080,21 @@ class ClusterWorkerDaemon:
                 except _HTTPError as exc:
                     code, payload = exc.code, {"error": str(exc)}
                 except GuestTimeoutError:
+                    logging.getLogger(__name__).exception(
+                        "worker 504 %s %s", self.command, self.path.partition("?")[0]
+                    )
                     code, payload = 504, {"error": "guest execution timed out"}
                 except (GuestTransportError, MirrorError):
+                    logging.getLogger(__name__).exception(
+                        "worker 502 %s %s", self.command, self.path.partition("?")[0]
+                    )
                     code, payload = 502, {"error": "upstream guest or mirror failure"}
                 except (ValidationError, ValueError):
                     code, payload = 400, {"error": "invalid request"}
                 except Exception:
+                    logging.getLogger(__name__).exception(
+                        "worker 503 %s %s", self.command, self.path.partition("?")[0]
+                    )
                     code, payload = 503, {"error": "worker operation failed"}
                 data = json.dumps(payload, allow_nan=False).encode()
                 self.send_response(code)
@@ -1942,6 +2109,7 @@ class ClusterWorkerDaemon:
 
 
 def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18910)
@@ -2012,7 +2180,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ticket-config", type=Path)
     parser.add_argument("--thin-pool")
     parser.add_argument("--thin-journal", type=Path)
-    parser.add_argument("--thin-base", type=int, help="pre-imported empty ext4 template ID")
+    parser.add_argument(
+        "--thin-base",
+        type=int,
+        help="empty ext4 ID (exact size for empty sessions); dedicated pool, all other bases disposable; repo work_mib 32..4096",
+    )
     args = parser.parse_args(argv)
     thin_config = None
     if any(v is not None for v in (args.thin_pool, args.thin_journal, args.thin_base)):
