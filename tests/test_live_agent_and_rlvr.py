@@ -4267,3 +4267,95 @@ def test_reserved_witness_failover(
         assert result.stop_reason == _JAIL_ERROR and not peer.verifies
     else:
         assert result.stop_reason != _JAIL_ERROR and peer.verifies
+
+
+@pytest.mark.parametrize("case", ["ready", "busy", "unjailed", "slow", "cancel"])
+def test_transport_retry_budget(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], case: str
+) -> None:
+    root = tmp_path / "third"
+    root.mkdir()
+    workers.append(FakeWorker(node="third", root=root).start())
+    bad, peer = sorted(workers[1:], key=lambda w: w.url)
+    bad.jailed_verify = peer.jailed_verify = True
+    gate = PatchGuardGate(AntiVacuityConfig(hostile_commands=(("false",),)))
+    runner = FleetRunner(
+        FleetConfig(
+            tasks=(FleetTask(problem, RepoSource.from_problem(problem), gate),),
+            worker_urls=tuple(w.url for w in workers),
+            llm_factory=lambda i: ScriptedChat(i + 3),
+            ledger_root=tmp_path / "ledger",
+            concurrency=1,
+            episodes=1,
+            worker_token=WORKER_TOKEN,
+            witness_hosts=(bad.node, peer.node),
+            evidence_floor=EvidenceLevel.VERIFIED_ORACLE,
+            acquire_timeout_s=1,
+        )
+    )
+    first = next(n for n in runner.pool.nodes if n.url == bad.url)
+    other = next(n for n in runner.pool.nodes if n.url == peer.url)
+    budget = problem.verifier.timeout_seconds
+    clock = Mock(wraps=time)
+    offset = 0
+    clock.monotonic.side_effect = lambda: time.monotonic() + offset
+    unblock = threading.Event()
+    late = threading.Event()
+    acquire = runner.pool.acquire_witness
+
+    def stalled_health() -> None:
+        nonlocal offset
+        if case == "cancel":
+            runner._cancel_replay.set()
+        else:
+            offset += budget
+        if not unblock.wait(3):
+            late.set()
+
+    def alternate(*args: Any, **kwargs: Any) -> Any:
+        nonlocal offset
+        if not kwargs.get("excluded"):
+            return acquire(*args, **kwargs)
+        if case == "busy":
+            offset += budget + 1
+            return None
+        if case == "unjailed":
+            peer.jailed_verify = False
+            assert other.health
+            other.health = dataclasses.replace(other.health, jailed_verify=False)
+        lane = acquire(*args, **kwargs)
+        if case == "ready":
+            offset += budget - 3
+        elif case in ("slow", "cancel"):
+            other.client.health = Mock(side_effect=stalled_health)
+        return lane
+
+    try:
+        with (
+            patch("swarmlab.harness.live_agent.time", clock),
+            patch("swarmlab.cluster.fleet_runner.time", clock),
+            patch.object(runner.pool, "acquire_witness", side_effect=alternate),
+            patch.object(
+                first.client, "verify", side_effect=WorkerError("busy", status=503)
+            ) as fail,
+            patch.object(other.client, "verify", wraps=other.client.verify) as verify,
+            patch.object(runner, "_finish", wraps=runner._finish) as finish,
+        ):
+            result = runner.run()
+    finally:
+        unblock.set()
+    fail.assert_called_once()
+    assert not late.is_set() and not other.bookings and not other.inflight
+    outcome = finish.call_args.args[2]
+    assert (result.stop_reason == _JAIL_ERROR) == (case == "unjailed")
+    if case == "ready":
+        assert [call.kwargs["timeout_s"] for call in verify.call_args_list] == [budget, budget]
+        assert outcome.receipt.verdict is Verdict.PASS
+    else:
+        verify.assert_not_called()
+        if case == "cancel":
+            assert outcome.receipt is None and outcome.error == "witness replay cancelled"
+        else:
+            assert outcome.receipt.verdict is Verdict.ERROR
+            assert learning_reward(problem, outcome.receipt) is None
+        assert other.failures == 0

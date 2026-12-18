@@ -48,7 +48,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, Never, cast
 
 import yaml
 
@@ -109,6 +109,7 @@ from swarmlab.harness.live_agent import (
     WitnessReservation,
     WorkerError,
     WorkerHealth,
+    WorkerProtocolError,
     compute_trusted_frontier,
     sanitize_untrusted_hint,
     validate_worker_token,
@@ -180,11 +181,11 @@ class NodeState:
     # until the last outstanding booking has drained, including across refresh.
     @property
     def reserved_host(self) -> str:
-        return self.bookings[-1][0]
+        return self.bookings[-1][0] if self.bookings else ""
 
     @property
     def reserved_daemon(self) -> str | None:
-        return self.bookings[-1][1]
+        return self.bookings[-1][1] if self.bookings else None
 
     @property
     def node_id(self) -> str:
@@ -1413,6 +1414,18 @@ class FleetRunner:
 
             rejected: set[str] = set()
 
+            def exhausted(end: float) -> Never:
+                if cancelled():
+                    raise ReplayDeferred
+                if not strict or time.monotonic() >= end:
+                    raise WorkerError("no alternate witness available")
+                if self._pool.lane_busy(
+                    require_jailed=True, excluded=frozenset(rejected), work=node
+                ):
+                    raise WorkerError("independent jailed witness busy")
+                self.stop(_JAIL_ERROR)
+                raise WorkerError(_JAIL_ERROR)
+
             def retry_witness(end: float) -> RemoteWorkerClient:
                 nonlocal witness
                 assert witness is not None
@@ -1431,7 +1444,7 @@ class FleetRunner:
                 if cancelled():
                     raise ReplayDeferred
                 if witness is None:
-                    raise WorkerError("no alternate witness available")
+                    exhausted(end)
                 return witness_client(end)
 
             if len(self._pool.witness_hosts) > 1:
@@ -1460,11 +1473,23 @@ class FleetRunner:
                 if strict:
                     # A daemon may have restarted since the research reservation.
                     deadline = min(end, time.monotonic() + self._config.acquire_timeout_s)
+
+                    def interrupted() -> bool:
+                        return cancelled() or (bool(rejected) and time.monotonic() >= deadline)
+
                     while witness is not None and not cancelled():
                         try:
-                            health = witness_rpc(cancelled, witness.client.health)
-                        except WorkerError:
+                            health = witness_rpc(interrupted, witness.client.health)
+                        except WorkerProtocolError:
+                            raise
+                        except (ReplayDeferred, WorkerError):
                             health = None
+                        if interrupted():
+                            self._pool.release(witness, witness=True)
+                            witness = None
+                            if cancelled():
+                                raise ReplayDeferred
+                            raise WorkerError("alternate witness health deadline exceeded")
                         hosts = self._pool.witness_hosts
                         if (
                             health
@@ -1505,12 +1530,7 @@ class FleetRunner:
                     if cancelled():
                         raise ReplayDeferred
                     if witness is None:
-                        if time.monotonic() >= end or self._pool.lane_busy(
-                            require_jailed=True, excluded=frozenset(rejected), work=node
-                        ):
-                            raise WorkerError("independent jailed witness busy")
-                        self.stop(_JAIL_ERROR)
-                        raise WorkerError(_JAIL_ERROR)
+                        exhausted(end)
                 if witness is not None:
                     reservation.host = witness.reserved_host
                     reservation.daemon_id = witness.reserved_daemon

@@ -2044,10 +2044,11 @@ def verify_with_remote_witness(
                         raise _SetupRejected("pinned witness requires vcpus=1")
                     if forbidden is not None and preflight.daemon_id == forbidden:
                         raise _SetupRejected("witness daemon is the work session daemon")
-                    if retrying:
-                        timeout_s = max(1, math.ceil(deadline - time.monotonic()))
+                    # Failover bounds acquisition and preflight, never verifier execution.
+                    if retrying and retry_cancelled():
+                        raise ReplayDeferred
                     primary = witness_rpc(
-                        stop,
+                        cancelled,
                         witness.verify,
                         source,
                         problem.base_sha,

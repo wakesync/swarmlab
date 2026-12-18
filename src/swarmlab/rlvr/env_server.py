@@ -736,6 +736,8 @@ class RLVREnvServer:
         rejected: set[str] = set()
         deadline = time.monotonic() + self._witness_wait_deadline_s
 
+        # Match wait_for_lane: stop/close yields ERROR, and acquisition stays
+        # non-strict under RLVR's existing witness policy.
         def retry_witness(end: float) -> RemoteWorkerClient:
             assert env.witness is not None
             rejected.add(env.witness.url)
