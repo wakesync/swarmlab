@@ -1,0 +1,14 @@
+{
+  "kind": "swarmlab.problem_lock.v1",
+  "pinned_fields": [
+    "problem_id",
+    "repo_url",
+    "direction",
+    "allowed_paths",
+    "frozen_paths",
+    "baseline_metric",
+    "verifier"
+  ],
+  "problem_id": "fp2-proved-core-verified",
+  "spec_sha256": "b2b4dfcf93422cccabc843d15bb831e1acb36a6e28d9759099c2639ccca46578"
+}

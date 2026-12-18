@@ -80,6 +80,7 @@ from swarmlab.contracts import (
     compute_receipt_id,
     sha256_text,
 )
+from swarmlab.contracts.fp2 import FP2_IDS, fp2_invalid_output
 from swarmlab.contracts.frontier import FrontierSnapshot
 from swarmlab.contracts.invariants import max_evidence_level
 from swarmlab.harness.freehand import neutralize_prompt_labels
@@ -2080,6 +2081,16 @@ def verify_with_remote_witness(
                 raise _WitnessRejected(attestation_error)
             if primary.timed_out:
                 verdict, failure = Verdict.TIMEOUT, "verifier timed out"
+            elif problem.problem_id in FP2_IDS and (
+                primary.exit_code == 4
+                or (
+                    not primary.exit_code and fp2_invalid_output(problem.problem_id, primary.stdout)
+                )
+            ):
+                verdict, failure = (
+                    Verdict.REJECTED_VACUOUS,
+                    "invalid FP2 result or adversarial false accept",
+                )
             elif primary.exit_code:
                 verdict, failure = Verdict.FAIL, "verifier exited nonzero"
                 metric = 0.0 if problem.verifier.parse_mode == "exit_code" else None

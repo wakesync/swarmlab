@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
+from swarmlab.contracts.fp2 import FP2_IDS, fp2_invalid_output
 from swarmlab.contracts.hashing import compute_receipt_id
 from swarmlab.contracts.invariants import max_evidence_level
 from swarmlab.contracts.models import (
@@ -167,6 +168,13 @@ def verify_attempt(
     ``VERIFIED_ORACLE`` is only stamped when ``anti_vacuity`` ran at least one
     hostile command.
     """
+    if problem.problem_id in FP2_IDS:
+        from dataclasses import replace
+
+        anti_vacuity = replace(
+            anti_vacuity or AntiVacuityConfig(forbid_dafny_cheats=False),
+            fp2_problem=problem.problem_id,
+        )
     command_paths = tuple(
         os.path.normpath(arg.split("=", 1)[-1]) for arg in problem.verifier.command
     )
@@ -244,11 +252,15 @@ def verify_attempt(
             if output.timed_out:
                 verdict = Verdict.TIMEOUT
                 failure = "verifier timed out"
+            elif problem.problem_id in FP2_IDS and output.returncode == 4:
+                raise _Vacuous("FP2 adversarial false accept")
             elif output.returncode:
                 verdict = Verdict.FAIL
                 failure = "verifier exited nonzero"
                 metric = 0.0 if spec.parse_mode == "exit_code" else None
             else:
+                if fp2_invalid_output(problem.problem_id, output.stdout):
+                    raise _Vacuous("invalid FP2 result")
                 metrics = (
                     {spec.metric_key: 1.0}
                     if spec.parse_mode == "exit_code"

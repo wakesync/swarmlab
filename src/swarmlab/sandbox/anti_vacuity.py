@@ -33,6 +33,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import cast
 
+from swarmlab.contracts.fp2 import FP2_CORE, FP2_FAST, FP2_GPU, FP2_INDEX, FP2_PLAN
+
 __all__ = [
     "AntiVacuityConfig",
     "AntiVacuityReport",
@@ -141,6 +143,7 @@ class AntiVacuityConfig:
     hostile_commands: tuple[tuple[str, ...], ...] = ()
     expected_targets: tuple[str, ...] = ()
     max_diagnostic_bytes: int = 4096
+    fp2_problem: str | None = None
 
     def __post_init__(self) -> None:
         if self.max_diagnostic_bytes < _MIN_DIAGNOSTIC_BYTES:
@@ -432,12 +435,55 @@ def _is_dafny(path: str) -> bool:
     return path.casefold().endswith(".dfy")
 
 
+_SIMD = frozenset(f"proved/fast/{name}.rs" for name in ("simd_clmul", "heap", "par", "simd"))
+
+
+def fp2_violation(problem: str, delta: _FileDelta) -> bool:
+    """Conservative diff tripwires, not a substitute for differential replay."""
+    path = delta.path
+    added = "\n".join(delta.added)
+    changed = "\n".join((*delta.removed, *delta.added))
+    if problem in (FP2_FAST, FP2_INDEX, FP2_CORE):
+        if path == "proved/flags" or path.endswith(".flags"):
+            return True
+        if problem == FP2_CORE and re.search(
+            r"\b(sorry|admit|axiom|opaque|native_decide|unsafe|implemented_by|extern|csimp|open\s+door|KL\.Door)\b",
+            added,
+            re.I,
+        ):
+            return True
+        return bool(
+            (path not in _SIMD and re.search(r"\bunsafe\b", added))
+            or re.search(r"overflow-checks|panic\s*=", changed)
+            or re.search(
+                r"\bcfg!?\s*\([^)]*\btest\b|\bstd\s*::\s*\{?\s*(?:net|fs|process\s*::\s*Command)\b|\breturn\s+(?:Ok\s*\(\s*(?:true|\(\))\s*\)|true\b)|\b(?:proof|hash)\w*\s*(?:==|!=)\s*(?:b?\x22|\[|0x)|[a-f0-9]{64}",
+                added,
+                re.I,
+            )
+        )
+    if problem == FP2_PLAN:
+        return path.startswith("plan/audit/") or bool(
+            re.search(r"BITS_(?:ROUND|TOTAL)|\b(?:unique|forced)\b", changed)
+        )
+    if problem == FP2_GPU:
+        return bool(
+            re.search(
+                r"--padding(?:=|\s+)skip|--(?:no-)?check|(?:skip|disable)_?(?:check|wipe)|wipe|zeroize|memset",
+                changed,
+                re.I,
+            )
+        )
+    return True
+
+
 def _check_diff(text: str, config: AntiVacuityConfig) -> list[str]:
     deltas, errors = _parse_diff(text)
     violations = [f"unparseable candidate diff: {err}" for err in errors]
     removed_code: list[str] = []
     added_code: list[str] = []
     for delta in deltas:
+        if config.fp2_problem and fp2_violation(config.fp2_problem, delta):
+            violations.append(f"FP2 policy violation in {delta.path!r}")
         if not _is_dafny(delta.path):
             continue
         added = strip_dafny_comments("\n".join(delta.added))

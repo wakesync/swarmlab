@@ -1,0 +1,14 @@
+{
+  "kind": "swarmlab.problem_lock.v1",
+  "pinned_fields": [
+    "problem_id",
+    "repo_url",
+    "direction",
+    "allowed_paths",
+    "frozen_paths",
+    "baseline_metric",
+    "verifier"
+  ],
+  "problem_id": "fp2-planner-protocol-opt",
+  "spec_sha256": "da9ab035a22815e15683e25dc00ec96e580a8a6f10a98f8d14966bbd1b0ff5c7"
+}

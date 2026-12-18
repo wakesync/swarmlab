@@ -62,12 +62,14 @@ from swarmlab.adapters.flashprove import (
     parse_flashprove_results_yaml,
     verify_problem_lock,
 )
+from swarmlab.adapters.flashprove2 import FP2_PACKS, build_fp2_problem
 
 __all__ = [
     "DAFNY_LOCK_KIND",
     "DAFNY_METRIC_KEY",
     "DAFNY_PACK_ID",
     "DAFNY_PROJECT_FILE",
+    "FP2_PACKS",
     "CategoryMetrics",
     "CohortEvalResult",
     "CohortScorecard",
@@ -100,6 +102,7 @@ __all__ = [
     "build_dafny_problem_spec",
     "build_eval_scorecard",
     "build_flashprove_cpu_verifier_problem",
+    "build_fp2_problem",
     "call_chat_completion",
     "compute_dafny_task_digest",
     "compute_problem_lock_digest",

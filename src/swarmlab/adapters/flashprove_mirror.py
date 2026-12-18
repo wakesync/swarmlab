@@ -86,6 +86,62 @@ REQUIRED = (
 )
 
 
+CPU = "fp2-cpu-mirror"
+FORMAL = "fp2-formal-mirror"
+CPU_FILES = tuple(
+    [
+        "VERSION",
+        "SUMS",
+        "build.sh",
+        "check.py",
+        "batches.py",
+        "kit.py",
+        "own.py",
+        "pack.py",
+        "start.py",
+        "fp",
+        "rust-toolchain.toml",
+    ]
+) + tuple(
+    "proved/" + f
+    for f in [
+        "build.sh",
+        "flags",
+        "pins",
+        "alike.sh",
+        "alike.awk",
+        "names.txt",
+        "names.awk",
+        "unpack.sh",
+        "programs.sums",
+    ]
+)
+CPU_TREES = tuple(
+    [
+        "verifier",
+        "client",
+        "cpu",
+        "plan",
+        "statement",
+        "functions",
+        "reference",
+        "examples",
+        "tests",
+        "third_party",
+        "scripts",
+        "prover",
+        "proved/src",
+        "proved/fast",
+        "proved/bin",
+        "proved/tests",
+        "proved/web",
+        "proved/stored",
+    ]
+)
+CPU_INCLUDE = (*CPU_FILES, *(tree + "/**" for tree in CPU_TREES))
+CPU_EXCLUDE = (*EXCLUDE, "lean-spec/", "readable/", "proved/FV/", "out/", "target/")
+
+
 class FlashProveMirrorError(ValueError):
     """The requested CPU pack could not be staged or verified."""
 
@@ -97,7 +153,11 @@ class MirrorBudget:
     max_stage_seconds: float = 10.0
     forbidden_prefixes: tuple[str, ...] = ("lean/",)
 
+    profile: str = "legacy"
+
     def __post_init__(self) -> None:
+        if self.profile not in ("legacy", CPU, FORMAL):
+            raise FlashProveMirrorError("unknown mirror profile")
         for limit in (self.max_file_count, self.max_total_bytes):
             if type(limit) is not int or limit <= 0:
                 raise FlashProveMirrorError("expected positive integer budget")
@@ -139,15 +199,40 @@ class MirrorManifest:
         return json.dumps(asdict(self), sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+def fp2_budget(profile: str) -> MirrorBudget:
+    if profile == FORMAL:
+        return MirrorBudget(256 << 20, 15000, 60, (), profile)
+    if profile == CPU:
+        return MirrorBudget(max_stage_seconds=5, profile=profile)
+    raise FlashProveMirrorError("expected FP2 profile")
+
+
 def _allowed(name: str, directory: bool, budget: MirrorBudget) -> bool:
     parts = name.split("/")
     if "\\" in name or any(p in ("", ".", "..", ".git") for p in parts):
         raise FlashProveMirrorError(f"unsafe path {name!r}")
+    if budget.profile == CPU and parts[0] in ("lean", "lean-spec", "readable"):
+        return False
     if any(
         name == p.rstrip("/") or name.startswith(p.rstrip("/") + "/")
         for p in budget.forbidden_prefixes
     ):
         raise FlashProveMirrorError(f"forbidden path {name}")
+    if budget.profile == FORMAL:
+        return not (name == "readable/Sets" or name.startswith("readable/Sets/"))
+    if budget.profile == CPU:
+        if any(
+            part in ("build", "out", "target", "__pycache__")
+            or (part == "bin" and parts[: i + 1] != ["proved", "bin"])
+            or part.endswith((".o", ".a", ".so", ".pyc"))
+            for i, part in enumerate(parts)
+        ):
+            return False
+        return (
+            (directory and name == "proved")
+            or name in CPU_FILES
+            or any(name == tree or name.startswith(tree + "/") for tree in CPU_TREES)
+        )
     if any(
         p + "/" in EXCLUDE
         or p in EXCLUDE
@@ -217,7 +302,17 @@ def _audit(root: Path, sha: str, budget: MirrorBudget, start: float) -> MirrorMa
             budget.check(len(records) + 1, total, time.monotonic() - start)
             records[name] = (mode, _file_digest(path, info))
     missing = set(REQUIRED) - records.keys()
-    if (
+    include, exclude = INCLUDE, EXCLUDE
+    if budget.profile != "legacy":
+        include, exclude = (
+            (CPU_INCLUDE, CPU_EXCLUDE)
+            if budget.profile == CPU
+            else (("**",), (".git/", "readable/Sets/"))
+        )
+        missing = {"VERSION", "build.sh", "proved/flags", "proved/build.sh"} - records.keys()
+        if missing:
+            raise FlashProveMirrorError(f"missing FP2 inputs: {sorted(missing)}")
+    elif (
         missing
         or not any(re.fullmatch("prover/[^/]+/plan_rounds[.]h", p) for p in records)
         or not any(
@@ -236,8 +331,8 @@ def _audit(root: Path, sha: str, budget: MirrorBudget, start: float) -> MirrorMa
         total,
         digest,
         elapsed,
-        INCLUDE,
-        tuple(sorted(set(EXCLUDE + budget.forbidden_prefixes))),
+        include,
+        tuple(sorted(set(exclude + budget.forbidden_prefixes))),
     )
 
 
@@ -294,10 +389,11 @@ def build_narrow_mirror(
             "--full-tree",
             base_sha,
             "--",
-            *TREES,
-            "scripts",
-            "research/results.yaml",
-            REF,
+            *(
+                (*TREES, "scripts", "research/results.yaml", REF)
+                if budget.profile == "legacy"
+                else ()
+            ),
         )
         entries: list[tuple[str, bytes, int, int]] = []
         total = 0

@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from swarmlab.contracts import ProblemSpec, Verdict
+from swarmlab.contracts.fp2 import FP2_IDS
 from swarmlab.harness.live_agent import GateDecision
 from swarmlab.sandbox.anti_vacuity import (
     AntiVacuityConfig,
@@ -216,6 +217,16 @@ class PatchGuardGate:
                 reason="patch guard: " + (guard.reason or "rejected"),
                 touched_paths=guard.touched_paths,
             )
+        if problem.problem_id in FP2_IDS:
+            policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=problem.problem_id)
+            report = check_static_anti_vacuity(patch_diff, policy)
+            if not report.ok:
+                return GateDecision(
+                    ok=False,
+                    verdict=Verdict.REJECTED_VACUOUS,
+                    reason=scrub_credentials(report.diagnostics),
+                    touched_paths=guard.touched_paths,
+                )
         if self.anti_vacuity is not None:
             report = check_static_anti_vacuity(patch_diff, self.anti_vacuity)
             if report.ok and (

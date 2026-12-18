@@ -1,0 +1,14 @@
+{
+  "kind": "swarmlab.problem_lock.v1",
+  "pinned_fields": [
+    "problem_id",
+    "repo_url",
+    "direction",
+    "allowed_paths",
+    "frozen_paths",
+    "baseline_metric",
+    "verifier"
+  ],
+  "problem_id": "fp2-gpu-prover-h100",
+  "spec_sha256": "569644c69da77497197ee38dc04abec1c5bb1a675ef6d743ed3befd66d0d8aa3"
+}
