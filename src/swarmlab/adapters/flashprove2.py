@@ -2,11 +2,11 @@
 
 from dataclasses import dataclass
 
+from swarmlab.contracts.fp2 import BASE_SHA as BASE_SHA
+from swarmlab.contracts.fp2 import TREES, fp2_bound, fp2_digest
 from swarmlab.contracts.models import MetricDirection, ProblemSpec, VerifierSpec
 
 from .flashprove import DEFAULT_REPO_URL, ImportedEvidence
-
-BASE_SHA = "57fd869ca0baf25d27178803d92d42e98c15c803"
 
 
 @dataclass(frozen=True)
@@ -150,6 +150,55 @@ FP2_PACKS = {
             "plan/unique.py",
             "plan/forced.py",
             "plan/bounds.py",
+            "plan/__init__.py",
+            "plan/binary.py",
+            "plan/check.py",
+            "plan/clear.py",
+            "plan/codes.py",
+            "plan/commitments.py",
+            "plan/cuts.py",
+            "plan/draws.py",
+            "plan/early_rows.py",
+            "plan/engine.py",
+            "plan/equation.py",
+            "plan/extra.py",
+            "plan/filed.py",
+            "plan/folds.py",
+            "plan/indexed.py",
+            "plan/indexer.py",
+            "plan/limbs.py",
+            "plan/matrices.py",
+            "plan/memory.py",
+            "plan/moves/__init__.py",
+            "plan/moves/algebra.py",
+            "plan/moves/extension.py",
+            "plan/moves/folding.py",
+            "plan/moves/laps.py",
+            "plan/moves/later.py",
+            "plan/moves/roots.py",
+            "plan/moves/rules.py",
+            "plan/moves/schedule.py",
+            "plan/moves/syntax.py",
+            "plan/named.py",
+            "plan/onefold.py",
+            "plan/places.py",
+            "plan/program.py",
+            "plan/progress.py",
+            "plan/rationals.py",
+            "plan/remake.py",
+            "plan/rooms.py",
+            "plan/running.py",
+            "plan/short.py",
+            "plan/size.py",
+            "plan/slopes.py",
+            "plan/tape.py",
+            "plan/tensors.py",
+            "plan/tie.py",
+            "plan/tiles.py",
+            "plan/unwritten.py",
+            "plan/wholes.py",
+            "plan/words.py",
+            "plan/zeros.py",
             "lean/**",
             "proved/**",
             "statement/**",
@@ -203,5 +252,18 @@ def build_fp2_problem(problem_id: str, *, base_sha: str = BASE_SHA) -> ProblemSp
         allowed_paths=pack.allowed,
         frozen_paths=pack.frozen,
         verifier=pack.verifier,
-        tags=("flashprove2", pack.hardware, pack.mirror_profile),
+        tags=("flashprove2", pack.hardware, pack.mirror_profile, TREES[pack.mirror_profile]),
+    )
+
+
+def fp2_lock(problem: ProblemSpec) -> dict[str, str]:
+    if not fp2_bound(problem) or problem != build_fp2_problem(problem.problem_id):
+        raise ValueError("unreviewed FP2 spec or mirror")
+    return dict(
+        kind="swarmlab.fp2_lock.v2",
+        problem_id=problem.problem_id,
+        base_sha=problem.base_sha,
+        mirror_profile=problem.tags[-2],
+        mirror_tree_sha256=problem.tags[-1],
+        spec_sha256=fp2_digest(problem),
     )

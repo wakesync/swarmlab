@@ -27,7 +27,7 @@ from swarmlab.adapters.flashprove import (
     build_flashprove_cpu_verifier_problem,
     verify_problem_lock,
 )
-from swarmlab.adapters.flashprove2 import FP2_PACKS, build_fp2_problem
+from swarmlab.adapters.flashprove2 import FP2_PACKS, build_fp2_problem, fp2_lock
 from swarmlab.contracts import ProblemSpec
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -77,11 +77,13 @@ def _verify_flashprove_pack(pack_dir: Path, lock_path: Path, *, problems_root: P
         raise ValueError(
             "pinned pack 'flashprove' must not include a self-attesting sibling problem.json"
         )
-    problem = (
-        build_fp2_problem(pack_dir.name)
-        if pack_dir.name in FP2_PACKS
-        else build_flashprove_cpu_verifier_problem(base_sha=_SYNTHETIC_SHA)
-    )
+    if pack_dir.name in FP2_PACKS:
+        if _load_json_dict(lock_path, "FP2 lock", root_bound=problems_root) != fp2_lock(
+            build_fp2_problem(pack_dir.name)
+        ):
+            raise ValueError("FP2 lock mismatch")
+        return
+    problem = build_flashprove_cpu_verifier_problem(base_sha=_SYNTHETIC_SHA)
     verify_problem_lock(problem, lock_path)
 
 

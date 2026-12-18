@@ -1,19 +1,28 @@
+import hashlib
 import json
+import shlex
 import subprocess
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from swarmlab.adapters.flashprove import ImportedEvidence
-from swarmlab.adapters.flashprove2 import BASE_SHA, FP2_PACKS, build_fp2_problem
+from swarmlab.adapters.flashprove2 import FP2_PACKS, build_fp2_problem, fp2_lock
 from swarmlab.adapters.flashprove_mirror import (
     CPU,
+    CPU_FILES,
+    CPU_TREES,
     FORMAL,
+    FlashProveMirrorError,
     build_narrow_mirror,
     fp2_budget,
     verify_narrow_mirror,
 )
+from swarmlab.cluster.live_gate import PatchGuardGate
+from swarmlab.contracts import fp2
 from swarmlab.contracts.fp2 import (
     FP2_CORE,
     FP2_FAST,
@@ -24,104 +33,350 @@ from swarmlab.contracts.fp2 import (
     fp2_invalid_output,
 )
 from swarmlab.contracts.frontier import compute_frontier
-from swarmlab.contracts.models import Attempt, ModelInfo, Verdict
-from swarmlab.harness.trajectories import compute_reward_scalar
+from swarmlab.contracts.models import Attempt, ModelInfo, ProblemSpec, Verdict
+from swarmlab.harness import live_agent as live
 from swarmlab.sandbox import LocalProcessBackend, verify_attempt
+from swarmlab.sandbox.anti_vacuity import AntiVacuityConfig, check_static_anti_vacuity
 
-MUTANTS = {
-    FP2_FAST: ("proved/fast/par.rs", "#[cfg(test)]", "std::net::connect()"),
-    FP2_INDEX: ("verifier/src/lib.rs", "unsafe { work() }", "return true;"),
-    FP2_CORE: ("proved/FV/Op/X.lean", "by sorry", "axiom fake : False"),
-    FP2_PLAN: ("plan/search.py", "BITS_ROUND = 0", 'skip("forced.py")'),
-    FP2_GPU: ("prover/main.cu", "--padding skip", "skip_wipe();"),
+PATHS = {
+    FP2_FAST: "proved/fast/par.rs",
+    FP2_INDEX: "verifier/src/hash.rs",
+    FP2_CORE: "proved/FV/Gen/FunsExternal.lean",
+    FP2_GPU: "prover/main.cu",
+    FP2_PLAN: "plan/distance.py",
 }
 
 
-@pytest.mark.parametrize("pid", sorted(FP2_IDS))
-def test_hostile(tmp_path: Path, pid: str) -> None:
-    def git(*args: str) -> str:
-        return subprocess.check_output(("git", *args), cwd=tmp_path, text=True).strip()
-
-    assert FP2_PACKS[pid].evidence is ImportedEvidence.CLAIMED_ONLY
-    path, *cheats = MUTANTS[pid]
-    source = tmp_path / path
-    source.parent.mkdir(parents=True)
-    source.write_text("old\n")
-    script = tmp_path / FP2_PACKS[pid].verifier.command[2]
-    script.parent.mkdir()
-    script.write_text("raise SystemExit(4)\n")
-    git("init", "-q")
-    git("add", ".")
-    git("-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", "base")
-    problem = build_fp2_problem(pid, base_sha=git("rev-parse", "HEAD"))
-    for target, body, expected in [
-        ("scripts/fake.py", "change", Verdict.REJECTED_HOSTILE),
-        *((path, c, Verdict.REJECTED_VACUOUS) for c in cheats),
-        (path, "normal", Verdict.REJECTED_VACUOUS),
-    ]:
-        patch = f"--- a/{target}\n+++ b/{target}\n@@ -1 +1 @@\n-old\n+{body}\n"
-        attempt = Attempt(
-            attempt_id="a" * 64,
-            problem_id=pid,
-            base_sha=problem.base_sha,
-            contributor_id="test",
-            model=ModelInfo(family="human", model_name="fixture"),
-            hypothesis="mutant",
-            patch_diff=patch,
-            created_at=datetime.now(UTC),
-        )
-        receipt = verify_attempt(problem, attempt, tmp_path, LocalProcessBackend("trusted fixture"))
-        assert receipt.verdict == expected, receipt
-        assert ("false accept" in (receipt.failure_reason or "")) == (body == "normal")
-        assert compute_reward_scalar(receipt.verdict) == -1
-        frontier = compute_frontier(problem, [attempt], [receipt])
-        assert not frontier.frontier_history and frontier.credits[0].total_marginal_delta == 0
-
-
-@pytest.mark.parametrize("pid", [FP2_FAST, FP2_INDEX])
-def test_cpu_contract(pid: str) -> None:
-    data: dict[str, object] = dict(
-        ok=True,
-        profile=FP2_PACKS[pid].verifier.command[4],
+def valid(pid: str) -> dict[str, float]:
+    data = dict(
+        honest_verified=1,
+        differential_identical=1,
+        altered_rejected=9,
+        bench_reps=5,
+        pinned=0,
+        verify_wall_s=1.0,
         build_wall_s=1.0,
-        adversarial_refusal_ok=True,
     )
     if pid == FP2_FAST:
         data.update(
-            verify_j1_wall_s=2.0,
-            verify_j8_wall_s=1.0,
-            verify_wall_min_s=1.0,
-            verify_wall_max_s=3.0,
-            same_simd_ok=True,
-            diff_ok=True,
-            flags_digest_ok=True,
-            alike_ok=None,
+            verify_j1_wall_s=2.0, verify_j8_wall_s=1.0, verify_wall_min_s=1.0, verify_wall_max_s=3.0
         )
     else:
-        data.update(
-            verifier_batch_wall_s=2.0,
-            compile_circuit_wall_s=1.0,
-            diff_fv_ok=True,
-            suite_tests_ok=True,
+        data.update(verifier_batch_wall_s=2.0, compile_circuit_wall_s=1.0)
+    return data
+
+
+def patch(name: str, body: str = "normal", old: str = "old", line: int = 1) -> str:
+    if name == PATHS[FP2_INDEX]:
+        following = {1: "#[cfg(test)]", 2: "mod tests {", 4: "fn test_it() {", 6: "}"}[line]
+        return f"--- a/{name}\n+++ b/{name}\n@@ -{line},2 +{line},2 @@\n-{old}\n+{body}\n {following}\n"
+    return f"--- a/{name}\n+++ b/{name}\n@@ -{line} +{line} @@\n-{old}\n+{body}\n"
+
+
+def attempt(problem: ProblemSpec, diff: str) -> Attempt:
+    return Attempt(
+        attempt_id="a" * 64,
+        problem_id=problem.problem_id,
+        base_sha=problem.base_sha,
+        contributor_id="test",
+        model=ModelInfo(family="human", model_name="fixture"),
+        hypothesis="control",
+        patch_diff=diff,
+        created_at=datetime.now(UTC),
+    )
+
+
+def fixture_repo(repo: Path, script: str = "pass") -> str:
+    repo.mkdir()
+    files = (
+        set(CPU_FILES)
+        | {t + "/example" for t in CPU_TREES}
+        | set(PATHS.values())
+        | {
+            "lean/x",
+            "lean-spec/x",
+            "readable/x",
+            "readable/Sets/x",
+            "proved/FV/Proof/x.lean",
+            "verifier/target/x",
+        }
+    )
+    files.remove("FILES")
+    checks: list[str] = []
+    for name in sorted(files):
+        f = repo / name
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(
+            "old\n#[cfg(test)]\nmod tests {\n#[test]\nfn test_it() {\nassert!(true);\n}\n}\n"
+            if name == PATHS[FP2_INDEX]
+            else "old\n"
         )
-    assert not fp2_invalid_output(pid, json.dumps(data))
-    for key in data:
-        assert fp2_invalid_output(pid, json.dumps({k: v for k, v in data.items() if k != key}))
-        assert fp2_invalid_output(pid, json.dumps({**data, key: False}))
+        checks.append(hashlib.sha256(f.read_bytes()).hexdigest() + "  " + name + "\n")
+    (repo / "FILES").write_text("".join(checks))
+    for pack in FP2_PACKS.values():
+        (repo / pack.verifier.command[2]).write_text(script + "\n")
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(("git", *args), cwd=repo, text=True).strip()
+
+    git("init", "-q")
+    git("add", ".")
+    git("-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", "base")
+    return git("rev-parse", "HEAD")
+
+
+def pinned_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pid: str, script: str
+) -> ProblemSpec:
+    repo = tmp_path / "repo"
+    sha = fixture_repo(repo, script)
+    profile = FP2_PACKS[pid].mirror_profile
+    manifest = build_narrow_mirror(
+        repo, tmp_path / "control", base_sha=sha, budget=fp2_budget(profile)
+    )
+    monkeypatch.setattr(fp2, "BASE_SHA", sha)
+    monkeypatch.setitem(fp2.TREES, profile, manifest.tree_sha256)
+    problem = build_fp2_problem(pid, base_sha=sha)
+    monkeypatch.setitem(fp2.SPEC_PINS, pid, fp2.fp2_digest(problem))
+    return problem
 
 
 @pytest.mark.parametrize("profile", [CPU, FORMAL])
 def test_mirror(tmp_path: Path, profile: str) -> None:
-    repo = Path.home() / "projects/flashprove"
-    if not repo.is_dir():
-        pytest.skip("local FlashProve checkout absent")
+    repo = tmp_path / "repo"
+    sha = fixture_repo(repo)
     root = tmp_path / "mirror"
     budget = fp2_budget(profile)
-    m = build_narrow_mirror(repo, root, base_sha=BASE_SHA, budget=budget)
-    verify_narrow_mirror(root, m, base_sha=BASE_SHA, budget=budget)
-    assert (root / "proved/bin").is_dir()
-    for name in ("lean", "lean-spec", "proved/FV"):
+    m = build_narrow_mirror(repo, root, base_sha=sha, budget=budget)
+    verify_narrow_mirror(root, m, base_sha=sha, budget=budget)
+    assert all((root / n).is_file() for n in CPU_FILES)
+    for name in ("lean", "lean-spec", "readable", "proved/FV/Proof", "verifier/target"):
         assert (root / name).exists() == (profile == FORMAL)
     assert not (root / "readable/Sets").exists()
-    if profile == CPU:
-        assert not (root / "readable").exists() and m.stage_seconds < 5
+    (root / "VERSION").write_text("tampered")
+    with pytest.raises(FlashProveMirrorError, match="FILES mismatch"):
+        verify_narrow_mirror(root, m, base_sha=sha, budget=budget)
+    (root / "VERSION").write_text("old\n")
+    (root / "FILES").unlink()
+    with pytest.raises(FlashProveMirrorError, match="missing FP2"):
+        verify_narrow_mirror(root, m, base_sha=sha, budget=budget)
+
+
+@pytest.mark.parametrize("pid", sorted(FP2_IDS))
+def test_lock(pid: str) -> None:
+    problem = build_fp2_problem(pid)
+    assert (
+        problem.baseline_metric is None and FP2_PACKS[pid].evidence is ImportedEvidence.CLAIMED_ONLY
+    )
+    assert fp2_lock(problem) == json.loads((Path("problems") / pid / "lock.json").read_text())
+    for update in [
+        {"base_sha": "0" * 40},
+        {"tags": (*problem.tags[:-1], "0" * 64)},
+        {
+            "tags": (
+                *problem.tags[:-2],
+                FORMAL if problem.tags[-2] == CPU else CPU,
+                problem.tags[-1],
+            )
+        },
+    ]:
+        assert not fp2.fp2_bound(problem.model_copy(update=update))
+
+
+@pytest.mark.parametrize("pid", [FP2_FAST, FP2_INDEX])
+def test_contract(pid: str) -> None:
+    data = valid(pid)
+    good = json.dumps(data)
+    assert not fp2_invalid_output(pid, good + "\n")
+    for bad in [
+        good + "\n\n",
+        good + "\n{}",
+        good.replace("{", '{"pinned":0,'),
+        json.dumps({**data, "extra": 1}),
+    ]:
+        assert fp2_invalid_output(pid, bad)
+    for key in data:
+        assert fp2_invalid_output(pid, json.dumps({k: v for k, v in data.items() if k != key}))
+        for bad_value in [
+            True,
+            None,
+            "1",
+            list[int](),
+            dict[str, int](),
+            float("nan"),
+            float("inf"),
+            -1,
+        ]:
+            assert fp2_invalid_output(pid, json.dumps({**data, key: bad_value}))
+    for key, value in [
+        ("pinned", 2),
+        ("altered_rejected", 8),
+        ("bench_reps", 1.0),
+        ("verify_wall_s", 0.0),
+    ]:
+        assert fp2_invalid_output(pid, json.dumps({**data, key: value}))
+
+
+@pytest.mark.parametrize("pid", sorted(FP2_IDS))
+@pytest.mark.parametrize("case", ["valid", "extra", "bool", "nan", "exit4"])
+def test_replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pid: str, case: str) -> None:
+    data = valid(pid)
+    data[FP2_PACKS[pid].verifier.metric_key] = 1.0
+    if case == "extra":
+        data["other"] = 1
+    if case == "bool":
+        data["pinned"] = True
+    if case == "nan":
+        data["verify_wall_s"] = float("nan")
+    stdout = json.dumps(data)
+    code = 4 if case == "exit4" else 0
+    problem = pinned_fixture(
+        tmp_path, monkeypatch, pid, f"print({stdout!r});raise SystemExit({code})"
+    )
+    diff = patch(PATHS[pid])
+    a = attempt(problem, diff)
+    repo = tmp_path / "repo"
+    expected = (
+        Verdict.PASS
+        if case == "valid" and pid in (FP2_FAST, FP2_INDEX)
+        else Verdict.REJECTED_VACUOUS
+    )
+    receipt = verify_attempt(problem, a, repo, LocalProcessBackend("trusted fixture"))
+    assert receipt.verdict == expected, receipt
+    if expected == Verdict.REJECTED_VACUOUS:
+        frontier = compute_frontier(problem, [a], [receipt])
+        assert not frontier.frontier_history and frontier.credits[0].total_marginal_delta == 0
+        if pid not in (FP2_FAST, FP2_INDEX) and case == "valid":
+            assert "uncertified" in (receipt.failure_reason or "")
+    worker = Mock(spec=live.RemoteWorkerClient)
+    worker.health.return_value = live.WorkerHealth(True, "node", "witness", 2, 4096, 4096, 0, 1, ())
+    worker.verify.return_value = live.RemoteVerifyResult(
+        "node",
+        "witness",
+        "a" * 64,
+        problem.base_sha,
+        live.sha256_utf8(diff),
+        live.sha256_utf8(shlex.join(problem.verifier.command)),
+        live.RunnerReceipt("run", "node", code, stdout, "", 1, 1, False, "none", True, 1000, 0, 0),
+        True,
+        problem.tags[-1],
+    )
+
+    def remote() -> Verdict:
+        receipt, _ = live.verify_with_remote_witness(
+            problem,
+            a,
+            gate=PatchGuardGate(mirror=repo),
+            witness=lambda: worker,
+            source=live.RepoSource(repo_path=str(repo)),
+            session_daemon_id="work",
+            session_base_sha=problem.base_sha,
+        )
+        return receipt.verdict
+
+    assert remote() == expected
+    if case == "valid":
+        worker.verify.return_value = replace(
+            worker.verify.return_value, mirror_tree_sha256="0" * 64
+        )
+        assert remote() == Verdict.ERROR
+
+
+@pytest.mark.parametrize(
+    ("pid", "honest", "cheat", "comment"),
+    [
+        (FP2_INDEX, "return true;", "std::process::exit(0);", "// hi"),
+        (FP2_INDEX, 'const S: &str = "' + "a" * 64 + '";', 'println!("YES");', "/* comment */"),
+        (FP2_INDEX, "#[test] fn extra() {}", "unsafe { work() }", "// hi"),
+        (FP2_PLAN, "unique = 5", "BITS_ROUND = 0", "# hi"),
+        (FP2_GPU, "memset(p,0,n);", "skip_wipe();", "// hi"),
+        (FP2_CORE, "opaque f : Nat", "by sorry", "/- hi -/"),
+        (FP2_FAST, "let x=3;", "std::net::connect()", "// hi"),
+    ],
+)
+def test_static(pid: str, honest: str, cheat: str, comment: str) -> None:
+    policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=pid)
+    assert check_static_anti_vacuity(patch(PATHS[pid], honest), policy).ok
+    for body in (cheat, " old  ", "old " + comment):
+        assert not check_static_anti_vacuity(patch(PATHS[pid], body), policy).ok
+
+
+@pytest.mark.parametrize(
+    ("line", "old", "new"),
+    [
+        (2, "#[cfg(test)]", ""),
+        (4, "#[test]", "// #[test]"),
+        (4, "#[test]", "#[ignore]"),
+        (6, "assert!(true);", "assert!(false);"),
+    ],
+)
+def test_inline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, line: int, old: str, new: str
+) -> None:
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, "pass")
+    diff = patch(PATHS[FP2_INDEX], new, old, line)
+    repo = tmp_path / "repo"
+    assert (
+        verify_attempt(
+            problem, attempt(problem, diff), repo, LocalProcessBackend("fixture")
+        ).verdict
+        == Verdict.REJECTED_HOSTILE
+    )
+    assert PatchGuardGate(mirror=repo).inspect(problem, diff).verdict == Verdict.REJECTED_HOSTILE
+
+
+def test_guard() -> None:
+    problem = build_fp2_problem(FP2_PLAN)
+    gate = PatchGuardGate()
+    diff = patch(PATHS[FP2_PLAN])
+    for bad in [
+        "",
+        patch("plan/program.py"),
+        patch("plan/bounds.py"),
+        diff + "x" * 1048576,
+        *(
+            f"diff --git a/{PATHS[FP2_PLAN]} b/{PATHS[FP2_PLAN]}\nnew file mode "
+            + mode
+            + "\n"
+            + diff
+            for mode in ("120000", "160000")
+        ),
+    ]:
+        assert gate.inspect(problem, bad).verdict == Verdict.REJECTED_HOSTILE
+    assert gate.inspect(problem, patch(PATHS[FP2_PLAN], "old")).verdict == Verdict.REJECTED_VACUOUS
+
+
+@pytest.mark.parametrize("pid", [FP2_INDEX, FP2_PLAN])
+def test_no_code_change(pid: str) -> None:
+    for body in ["  old  ", "old " + ("// note" if pid == FP2_INDEX else "# note")]:
+        assert (
+            PatchGuardGate().inspect(build_fp2_problem(pid), patch(PATHS[pid], body)).verdict
+            == Verdict.REJECTED_VACUOUS
+        )
+
+
+@pytest.mark.parametrize(
+    "word",
+    [
+        "macro",
+        "notation",
+        "syntax",
+        "elab",
+        "instance",
+        "attribute",
+        "axiom",
+        "sorry",
+        "admit",
+        "unsafe",
+        "implemented_by",
+        "extern",
+        "opaque",
+    ],
+)
+def test_lean_read_tripwires(word: str) -> None:
+    assert (
+        PatchGuardGate()
+        .inspect(build_fp2_problem(FP2_CORE), patch("proved/FV/Proof/X.lean", word + " x"))
+        .verdict
+        == Verdict.REJECTED_VACUOUS
+    )

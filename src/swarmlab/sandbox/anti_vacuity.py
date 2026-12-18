@@ -438,40 +438,92 @@ def _is_dafny(path: str) -> bool:
 _SIMD = frozenset(f"proved/fast/{name}.rs" for name in ("simd_clmul", "heap", "par", "simd"))
 
 
+_TEST_MARKER = re.compile(r"#\s*\[\s*(?:test\b|cfg\s*\(\s*test\s*\))")
+
+
+def inline_tests_changed(problem: str, patch: str) -> bool:
+    if problem != FP2_INDEX:
+        return False
+    for delta in _parse_diff(patch)[0]:
+        if _TEST_MARKER.search("\n".join(delta.removed)) or re.search(
+            r"#\s*\[\s*(?:ignore\b|cfg_attr\s*\([^]]*\bignore\b|cfg\s*\(\s*not\s*\(\s*test\b)",
+            "\n".join(delta.added),
+        ):
+            return True
+    return False
+
+
+def rust_tests_preserved(before: str, after: str) -> bool:
+    """Existing test items must remain live and byte-identical, even for zero-context diffs."""
+
+    def tests(source: str) -> list[str]:
+        items: list[str] = []
+        code = re.sub(
+            r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', lambda m: " " * len(m[0]), source, flags=re.S
+        )
+        for marker in _TEST_MARKER.finditer(code):
+            depth = 0
+            for index in range(marker.end(), len(code)):
+                if code[index] == "{":
+                    depth += 1
+                if code[index] == "}":
+                    depth -= 1
+                    if not depth:
+                        items.append(source[marker.start() : index + 1])
+                        break
+        return items
+
+    remaining = tests(after)
+    for item in tests(before):
+        if item not in remaining:
+            return False
+        remaining.remove(item)
+    return True
+
+
+def _tokens(path: str, lines: list[str]) -> str:
+    comments = (
+        r"\#[^\n]*"
+        if path.startswith("plan/")
+        else (r"--[^\n]*|/-.*?-/" if path.endswith(".lean") else r"//[^\n]*|/\*.*?\*/")
+    )
+    text = re.sub(comments, "", "\n".join(lines), flags=re.S)
+    return "".join(text.split())
+
+
 def fp2_violation(problem: str, delta: _FileDelta) -> bool:
-    """Conservative diff tripwires, not a substitute for differential replay."""
     path = delta.path
     added = "\n".join(delta.added)
-    changed = "\n".join((*delta.removed, *delta.added))
+    removed = "\n".join(delta.removed)
+    changed = removed + "\n" + added
     if problem in (FP2_FAST, FP2_INDEX, FP2_CORE):
         if path == "proved/flags" or path.endswith(".flags"):
             return True
-        if problem == FP2_CORE and re.search(
-            r"\b(sorry|admit|axiom|opaque|native_decide|unsafe|implemented_by|extern|csimp|open\s+door|KL\.Door)\b",
-            added,
-            re.I,
-        ):
-            return True
+        if path.endswith(".lean"):
+            banned = r"macro|notation|syntax|elab|instance|attribute|sorry|admit|axiom|native_decide|unsafe|implemented_by|csimp|open\s+door|KL\.Door"
+            if path != "proved/FV/Gen/FunsExternal.lean":
+                banned += "|opaque|extern"
+            return bool(re.search(r"\b(?:" + banned + r")\b", added, re.I))
         return bool(
             (path not in _SIMD and re.search(r"\bunsafe\b", added))
             or re.search(r"overflow-checks|panic\s*=", changed)
+            or (problem != FP2_INDEX and re.search(r"\bcfg!?\s*\([^)]*\btest\b", added))
             or re.search(
-                r"\bcfg!?\s*\([^)]*\btest\b|\bstd\s*::\s*\{?\s*(?:net|fs|process\s*::\s*Command)\b|\breturn\s+(?:Ok\s*\(\s*(?:true|\(\))\s*\)|true\b)|\b(?:proof|hash)\w*\s*(?:==|!=)\s*(?:b?\x22|\[|0x)|[a-f0-9]{64}",
+                r'\bstd\s*::\s*\{?\s*(?:net|fs|process\s*::\s*(?:Command|exit))\b|\bexit\s*\(\s*0\s*\)|"(?:NO:|YES\b)|(?:examples/stored|proved/stored|fixtures)/|\b(?:proof|hash)\w*\s*(?:==|!=)\s*(?:b?"|\[|0x)',
                 added,
                 re.I,
             )
         )
     if problem == FP2_PLAN:
-        return path.startswith("plan/audit/") or bool(
-            re.search(r"BITS_(?:ROUND|TOTAL)|\b(?:unique|forced)\b", changed)
-        )
+        return bool(re.search(r"BITS_(?:ROUND|TOTAL)|\bskip\s*\(", changed))
     if problem == FP2_GPU:
         return bool(
             re.search(
-                r"--padding(?:=|\s+)skip|--(?:no-)?check|(?:skip|disable)_?(?:check|wipe)|wipe|zeroize|memset",
+                r"--padding(?:=|\s+)skip|--(?:no-)?check|(?:skip|disable)_?(?:check|wipe)",
                 changed,
                 re.I,
             )
+            or re.search(r'\b(?:zeroize|explicit_bzero|wipe)\s*\(|#include\s+"care.h"', removed)
         )
     return True
 
@@ -481,6 +533,10 @@ def _check_diff(text: str, config: AntiVacuityConfig) -> list[str]:
     violations = [f"unparseable candidate diff: {err}" for err in errors]
     removed_code: list[str] = []
     added_code: list[str] = []
+    if config.fp2_problem and not any(
+        _tokens(d.path, d.added) != _tokens(d.path, d.removed) for d in deltas
+    ):
+        violations.append("FP2 patch has no substantive change")
     for delta in deltas:
         if config.fp2_problem and fp2_violation(config.fp2_problem, delta):
             violations.append(f"FP2 policy violation in {delta.path!r}")

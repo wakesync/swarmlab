@@ -1,14 +1,8 @@
 {
-  "kind": "swarmlab.problem_lock.v1",
-  "pinned_fields": [
-    "problem_id",
-    "repo_url",
-    "direction",
-    "allowed_paths",
-    "frozen_paths",
-    "baseline_metric",
-    "verifier"
-  ],
+  "base_sha": "57fd869ca0baf25d27178803d92d42e98c15c803",
+  "kind": "swarmlab.fp2_lock.v2",
+  "mirror_profile": "fp2-cpu-mirror",
+  "mirror_tree_sha256": "e44762055b9c9700ff1968bc5c5fc475b80f8b02b4313b766ce69283a42601c2",
   "problem_id": "fp2-proved-fast-cpu",
-  "spec_sha256": "cf7c2f0c27fd8cb7d2858d69892f0e4fc857ff5c6696beede491272e7d46b4b7"
+  "spec_sha256": "ec4364c9d45db9b92f13d870e26636c2322799ef27b90036670a226d17c67d9b"
 }

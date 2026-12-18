@@ -11,7 +11,6 @@ from typing import Any, cast
 
 import pytest
 
-from swarmlab.adapters import flashprove_mirror
 from swarmlab.adapters.flashprove import DEFAULT_VERIFIER_COMMAND
 from swarmlab.adapters.flashprove_mirror import (
     REQUIRED,
@@ -22,6 +21,7 @@ from swarmlab.adapters.flashprove_mirror import (
     normalize_metrics,
     verify_narrow_mirror,
 )
+from swarmlab.sandbox import flashprove_mirror
 
 METRICS = dict(
     verify_wall_s=2.1,
