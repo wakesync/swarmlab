@@ -1,5 +1,8 @@
 import json
+import subprocess
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -8,14 +11,16 @@ from swarmlab.rsi.bakeoff import (
     Job,
     Pack,
     Spec,
+    _problem,
+    execute,
     ingest,
     main,
-    paired_ci,
+    paired_test,
     plan,
     report,
-    thompson_sample,
     write_report,
 )
+from swarmlab.telemetry import TelemetryStore
 
 
 def spec() -> Spec:
@@ -54,7 +59,9 @@ def test_plan(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         "budget_equiv_usd: 8\narms: [{name: a, model: m}, {name: b, model: n}]\npacks: [{name: x, problem: x.json, baseline: 1}]"
     )
     assert main([str(config), "--dry-run", "--root", str(tmp_path)]) == 0
-    assert len(json.loads(capsys.readouterr().out)) == 16
+    preview = json.loads(capsys.readouterr().out)
+    assert len(preview) == 16 and "argv" not in preview[0]
+    assert jobs[0].argv[jobs[0].argv.index("--problem") + 1] == "one.json"
     assert list(tmp_path.iterdir()) == [config]
     for change in [
         dict(holdout_packs=["two"]),
@@ -65,45 +72,65 @@ def test_plan(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
             Spec.model_validate({**s.model_dump(by_alias=True), **change})
 
 
-def artifact(j: Job, metric: float, direction: str = "minimize") -> None:
+def problem(p: Pack) -> dict[str, Any]:
+    return dict(
+        problem_id=p.name,
+        title="p",
+        description="d",
+        repo_url="test",
+        base_sha="a" * 40,
+        baseline_metric=p.baseline,
+        verifier=dict(direction=p.direction, command=["check"], metric_key="x"),
+    )
+
+
+def artifact(
+    j: Job,
+    p: Pack,
+    metric: float,
+    *,
+    identity: str | None = None,
+    replay: str | None = None,
+    quorum: int = 3,
+    omit: str = "",
+) -> bool:
     d = j.directory
-    (d / "ledger/attempts").mkdir(parents=True)
-    (d / "ledger/receipts").mkdir()
-    (d / "router").mkdir()
-    (d / "ledger/problems").mkdir()
-    (d / "ledger/problems" / f"{j.pack}.json").write_text(
-        json.dumps(dict(problem_id=j.pack, base_sha="a" * 40, verifier=dict(direction=direction)))
-    )
-    ts = "2026-01-01T00:00:00Z"
-    blank = "0" * 64
-    a = Attempt.model_validate(
-        dict(
-            attempt_id=blank,
-            problem_id=j.pack,
-            base_sha="a" * 40,
-            contributor_id="test",
-            model=dict(family="test", model_name="test"),
-            hypothesis="test",
-            patch_diff="change",
-            created_at=ts,
+
+    def fleet(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        for directory in ("attempts", "receipts", "problems", "transcripts", "relay"):
+            (d / "ledger" / directory).mkdir(parents=True)
+        (d / "router").mkdir()
+        (d / "ledger/problems" / f"{j.pack}.json").write_text(json.dumps(problem(p)))
+        ts = "2026-01-01T00:00:00Z"
+        blank = "0" * 64
+        model = j.models[0]
+        a = Attempt.model_validate(
+            dict(
+                attempt_id=blank,
+                problem_id=j.pack,
+                base_sha="a" * 40,
+                contributor_id="test",
+                model=dict(family="test", model_name=model),
+                hypothesis=identity or j.run_id,
+                patch_diff="change",
+                created_at=ts,
+            )
         )
-    )
-    aid = compute_attempt_id(a)
-    (d / f"ledger/attempts/{aid}.json").write_text(
-        a.model_copy(update={"attempt_id": aid}).model_dump_json()
-    )
-    for i in range(3):
+        aid = compute_attempt_id(a)
+        (d / f"ledger/attempts/{aid}.json").write_text(
+            a.model_copy(update={"attempt_id": aid}).model_dump_json()
+        )
         r = VerificationReceipt.model_validate(
             dict(
                 receipt_id=blank,
                 attempt_id=aid,
                 problem_id=j.pack,
                 verdict="pass",
-                metric_value=metric if i else 1.0,
+                metric_value=metric,
                 evidence_level=2,
                 sandbox_kind="openswarm_firecracker",
                 security_acceptance=True,
-                stdout_sha256=str(i) * 64,
+                stdout_sha256=blank,
                 stderr_sha256=blank,
                 duration_seconds=1,
                 environment_digest=blank,
@@ -115,99 +142,231 @@ def artifact(j: Job, metric: float, direction: str = "minimize") -> None:
         (d / f"ledger/receipts/{key}.json").write_text(
             r.model_copy(update={"receipt_id": key}).model_dump_json()
         )
-    (d / "status.json").write_text(
-        json.dumps(
-            dict(run_id=j.run_id, episodes_target=1, summary=dict(episodes_finished=1, submitted=1))
-        )
-    )
-    events = [
-        dict(kind="vm.lifecycle", vm_id="v", ts_ms=i * 3000, payload=dict(phase=phase))
-        for i, phase in enumerate(("started", "deleted"))
-    ]
-    events.insert(1, dict(kind="llm.turn"))
-    (d / "events.jsonl").write_text(
-        "\n".join(json.dumps(dict(run_id=j.run_id, **e)) for e in events)
-    )
-    (d / "router/events.jsonl").write_text(
-        json.dumps(
-            dict(
-                http=200,
-                paid_nusd=500000000,
-                equiv_cost_usd=2,
-                prompt_tokens=12,
-                completion_tokens=1,
+        runs = [
+            dict(run_id=f"{replay or j.run_id}-{i}", receipt_id=key, metric=metric)
+            for i in range(quorum)
+        ]
+        (d / f"ledger/relay/{j.pack}.json").write_text(json.dumps([[key] * quorum]))
+        (d / f"ledger/transcripts/{aid}.json").write_text(
+            json.dumps(
+                dict(
+                    schema="swarmlab.live-transcript.v2",
+                    trajectory_id=aid,
+                    attempt_id=aid,
+                    receipt_id=key,
+                    problem_id=j.pack,
+                    replicates=quorum,
+                    transcript=dict(witness_runs=runs),
+                )
             )
         )
-    )
+        (d / "status.json").write_text(
+            json.dumps(
+                dict(
+                    run_id=j.run_id,
+                    episodes_target=1,
+                    started_at=ts,
+                    updated_at=ts,
+                    summary=dict(episodes_finished=1, submitted=1),
+                )
+            )
+        )
+        rollout = j.run_id + "-abcde012-000000"
+        events: list[tuple[str, dict[str, Any]]] = [
+            ("vm.lifecycle", dict(phase="started")),
+            ("llm.turn", {}),
+            (
+                "oracle.verdict",
+                dict(
+                    attempt_id=aid,
+                    receipt_id=key,
+                    verdict="pass",
+                    metric_value=metric,
+                    security_acceptance=True,
+                    evidence_level=2,
+                    replicates=quorum,
+                ),
+            ),
+            ("vm.lifecycle", dict(phase="deleted")),
+        ]
+        with TelemetryStore(d / "telemetry.sqlite") as db:
+            for i, (kind, data) in enumerate(events):
+                if kind != omit:
+                    db.append(
+                        j.run_id,
+                        kind=kind,
+                        tick=i,
+                        ts_ms=i * 1000,
+                        model_id=model,
+                        vm_id=rollout + "-vm",
+                        payload=dict(rollout_id=rollout, problem_id=j.pack, **data),
+                    )
+        (d / "router/events.jsonl").write_text(
+            json.dumps(
+                dict(
+                    http=200,
+                    paid_nusd=500000000,
+                    equiv_cost_usd=2,
+                    prompt_tokens=12,
+                    completion_tokens=1,
+                )
+            )
+        )
+        return subprocess.CompletedProcess(j.argv, 0)
+
+    with patch("swarmlab.rsi.bakeoff.subprocess.run", side_effect=fleet):
+        return execute(j, p, _problem(problem(p), p))
 
 
 @pytest.mark.parametrize("transfer", [False, True])
 def test_report(tmp_path: Path, transfer: bool) -> None:
     s = spec()
+    packs = {p.name: p for p in s.packs}
     for j in plan(s, tmp_path):
-        artifact(j, 90 if j.arm == "new" and (transfer or j.pack == "one") else 99)
+        assert artifact(
+            j, packs[j.pack], 90 if j.arm == "new" and (transfer or j.pack == "one") else 99
+        )
     result = report(s, tmp_path)
     comparison = result["comparisons"]["new"]
-    assert comparison["ci95"][0] > 0 and comparison["promote"] is transfer
+    assert comparison["significant"] and comparison["sampling"] == "unseeded"
+    assert not comparison["promote"]
+    assert comparison["transfer"] == (["one", "two"] if transfer else ["one"])
     assert result["arms"]["base"]["verified_gains"] == 0
     assert not result["arms"]["base"]["pareto"]
     row = result["arms"]["new"]
     assert row["verified_gains"] == (16 if transfer else 8)
     assert row["solve_rate"] == row["submit_rate"] == 1
     assert (row["tokens"], row["turns"], row["cash_usd"], row["vm_seconds"]) == (208, 16, 8, 48)
-    assert len(result["pools"][1]["improvements"][0]["receipt_ids"]) == 3
+    pool = result["pools"][1]
+    assert (pool["best_metric"], pool["relative_improvement"], pool["improvement_per_100"]) == (
+        90,
+        0.1,
+        5,
+    )
+    assert len(pool["improvements"][0]["receipt_ids"]) == 3
     write_report(result, tmp_path)
     assert "hidden" not in (tmp_path / "report.json").read_text()
     assert "new\t32" in (tmp_path / "pareto.tsv").read_text()
 
 
-def test_evidence(tmp_path: Path) -> None:
-    j = plan(spec(), tmp_path)[0]
-    artifact(j, 105, "maximize")
-    p = Pack(name=j.pack, problem="p", baseline=100, direction="maximize")
-    assert ingest(j.directory, p)["verified_gains"] == 0
-    assert (
-        ingest(j.directory, p.model_copy(update={"evidence_floor": "limited"}))["verified_gains"]
-        == 1
+def test_sign_test() -> None:
+    ties = paired_test([0] * 5 + [50] * 3)
+    assert ties["p_value"] == 0.125 and not ties["significant"]
+    assert not paired_test([1] * 7)["significant"]
+    assert paired_test([0] * 8)["p_value"] == 1
+    assert paired_test([1] * 8)["significant"]
+    assert not paired_test([-1] * 8)["significant"]
+
+
+@pytest.mark.parametrize(
+    ("quorum", "floor", "wins"), [(3, "limited", 1), (2, "limited", 0), (3, "verified_oracle", 0)]
+)
+def test_quorum_uses_observations_not_files(
+    tmp_path: Path, quorum: int, floor: str, wins: int
+) -> None:
+    s = spec()
+    p = s.packs[0].model_copy(
+        update=dict(direction="maximize", min_witness_replicates=3, evidence_floor=floor)
     )
+    j = plan(s.model_copy(update=dict(packs=(p,))), tmp_path)[0]
+    assert artifact(j, p, 105, quorum=quorum)
+    assert len(list((j.directory / "ledger/receipts").glob("*.json"))) == 1
+    assert ingest(j, p)["verified_gains"] == wins
     next((j.directory / "ledger/receipts").glob("*.json")).rename(
         j.directory / "ledger/receipts/wrong.json"
     )
     with pytest.raises(ValueError, match="binding"):
-        ingest(j.directory, p)
+        ingest(j, p)
 
 
-def test_sampling() -> None:
-    lo, hi = paired_ci([-1, 1] * 4)
-    assert lo < 0 < hi
-    counts = {"b": (0, 50), "a": (50, 0)}
-    assert (
-        thompson_sample(counts, 5)
-        == thompson_sample(dict(reversed(list(counts.items()))), 5)
-        == "a"
-    )
-    assert {thompson_sample({"a": (0, 0), "b": (0, 0)}, i) for i in range(20)} == {"a", "b"}
-    with pytest.raises(ValueError):
-        thompson_sample({"a": (-1, 0)}, 1)
-
-
-def test_cost_normalization_and_incomplete_pairs(tmp_path: Path) -> None:
+@pytest.mark.parametrize("change", ["duplicate", "metric", "replace"])
+def test_replay_binding(tmp_path: Path, change: str) -> None:
     s = spec()
+    j = plan(s, tmp_path)[0]
+    p = s.packs[0]
+    assert artifact(j, p, 90)
+    path = next((j.directory / "ledger/transcripts").glob("*.json"))
+    t = json.loads(path.read_text())
+    runs = t["transcript"]["witness_runs"]
+    if change == "duplicate":
+        runs[1] = runs[0]
+    elif change == "metric":
+        runs[1]["metric"] = 1
+    else:
+        runs[1]["run_id"] = "another-run"
+    path.write_text(json.dumps(t))
+    with pytest.raises(ValueError, match=r"duplicate|outcome|changed"):
+        ingest(j, p)
+
+
+@pytest.mark.parametrize("reuse", ["identity", "replay"])
+def test_no_evidence_reuse(tmp_path: Path, reuse: str) -> None:
+    s = spec()
+    for j in plan(s, tmp_path):
+        if j.arm == "base" and j.pack == "one" and j.seed in (0, 1):
+            assert artifact(
+                j,
+                s.packs[0],
+                90,
+                identity="shared" if reuse == "identity" else None,
+                replay="shared" if reuse == "replay" else None,
+            )
+    result = report(s, tmp_path)
+    assert len([r for r in result["pools"] if "reused" in r["failure"]]) == 2
+    assert result["arms"]["base"]["verified_gains"] == 0
+
+
+def test_router_and_invalid_pairs(tmp_path: Path) -> None:
+    s = spec()
+    p = s.packs[0]
     jobs = plan(s, tmp_path)
-    for j in jobs:
-        artifact(j, 90)
-    assert not report(s, tmp_path)["comparisons"]["new"]["promote"]
-    for j in jobs:
-        if j.arm == "new":
-            path = j.directory / "router/events.jsonl"
-            event = json.loads(path.read_text())
-            event["equiv_cost_usd"] = 1
-            path.write_text(json.dumps(event))
-    assert report(s, tmp_path)["comparisons"]["new"]["ci95"] == (50, 50)
-    first = jobs[0].directory / "router/events.jsonl"
-    first.write_text(json.dumps({**json.loads(first.read_text()), "equiv_cost_usd": 3}))
-    with pytest.raises(ValueError, match="over budget"):
-        report(s, tmp_path)
+    a, b = jobs[:2]
+    assert artifact(a, p, 50) and artifact(b, p, 97)
+    first = a.directory / "router/events.jsonl"
+    success = json.loads(first.read_text())
+    first.write_text(
+        json.dumps(success)
+        + "\n"
+        + json.dumps(dict(http=503, paid_nusd=None, reservation_nusd=250000000))
+    )
+    row = ingest(a, p)
+    assert row["cash_usd"] == 0.75 and row["estimated_charges"] == 1
+    assert row["improvement_per_100"] > ingest(b, p)["improvement_per_100"]
+    first.write_text(json.dumps(dict(success, equiv_cost_usd=3)))
+    assert report(s, tmp_path)["pools"][0]["failure"] == "over budget"
     first.write_text("")
-    with pytest.raises(ValueError, match="unpriced"):
-        report(s, tmp_path)
+    result = report(s, tmp_path)
+    assert "unpriced" in result["pools"][0]["failure"]
+    comparison = result["comparisons"]["new"]
+    assert len(comparison["failed_pairs"]) == 16 and not comparison["promote"]
+    assert "p_value" not in comparison
+    write_report(result, tmp_path)
+
+
+@pytest.mark.parametrize("omit", ["oracle.verdict", "vm.lifecycle", "llm.turn"])
+def test_interrupted_or_incomplete_pool_cannot_be_replaced(tmp_path: Path, omit: str) -> None:
+    s = spec()
+    j = plan(s, tmp_path)[0]
+    p = s.packs[0]
+    artifact(j, p, 90, omit=omit)
+    assert not report(s, tmp_path)["pools"][0]["valid"]
+    j.directory.rename(tmp_path / "discarded")
+    with pytest.raises(FileExistsError):
+        artifact(j, p, 90)
+
+
+def test_manifest_and_symlinks(tmp_path: Path) -> None:
+    s = spec()
+    j = plan(s, tmp_path)[0]
+    p = s.packs[0]
+    assert artifact(j, p, 90)
+    with pytest.raises(ValueError, match="wrong planned"):
+        ingest(j.model_copy(update=dict(seed=88)), p)
+    status = j.directory / "status.json"
+    status.rename(tmp_path / "outside")
+    status.symlink_to(tmp_path / "outside")
+    with pytest.raises(ValueError, match="symlink"):
+        ingest(j, p)
+    (tmp_path / "report.json").symlink_to(tmp_path / "outside")
+    with pytest.raises(ValueError, match="symlink"):
+        write_report(report(s, tmp_path), tmp_path)

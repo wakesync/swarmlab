@@ -5,31 +5,39 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 import random
+import re
 import sqlite3
 import subprocess
 import sys
 from collections import defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import closing
 from datetime import datetime
 from hashlib import sha256
 from importlib import import_module
 from pathlib import Path
-from statistics import fmean, median
+from statistics import fmean, median_high, median_low
 from typing import Annotated, Any, Literal, Self
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
 
-from swarmlab.contracts import Attempt, VerificationReceipt, compute_attempt_id, compute_receipt_id
+from swarmlab.contracts import (
+    Attempt,
+    ProblemSpec,
+    VerificationReceipt,
+    canonical_sha256,
+    compute_attempt_id,
+    compute_receipt_id,
+)
 
 type Row = dict[str, Any]
 type Name = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,127}$")]
 FLOORS = {"limited": 2, "replicated": 3, "verified_oracle": 4}
 RESERVED = [
     "--problem",
+    "--baseline-metric",
     "--ledger",
     "--journal-dir",
     "--status-path",
@@ -63,6 +71,7 @@ class Pack(Config):
     baseline: float
     direction: Literal["minimize", "maximize"] = "minimize"
     noise_floor_ratio: float = Field(default=0.01, ge=0, lt=1)
+    min_delta: float = Field(default=0, ge=0)
     min_witness_replicates: PositiveInt = 1
     evidence_floor: Literal["limited", "replicated", "verified_oracle"] = "verified_oracle"
 
@@ -121,13 +130,15 @@ class Spec(Config):
         names = {p.name for p in self.packs}
         if len(names) != len(self.packs) or names.intersection(self.holdout_packs):
             raise ValueError("duplicate or held-out pack")
+        if any(p.baseline == 0 for p in self.packs):
+            raise ValueError("relative improvement requires a nonzero baseline")
         for arm in self.arms:
             arm.rotation(0)
             for arg in self.extra_args + arm.extra_args:
                 if arg.startswith("--") and any(
                     flag.startswith(arg.partition("=")[0]) for flag in RESERVED
                 ):
-                    raise ValueError(f"planner owns option: {arg}")
+                    raise ValueError("planner owns option")
         return self
 
 
@@ -138,7 +149,16 @@ class Job(Config):
     seed: int
     budget: float
     directory: Path
-    argv: tuple[str, ...]
+    models: tuple[str, ...]
+    argv: tuple[str, ...] = Field(repr=False, exclude=True)
+
+    @property
+    def identity(self) -> Row:
+        return self.model_dump(mode="json", exclude={"directory", "models"})
+
+    @property
+    def manifest(self) -> Path:
+        return self.directory.parent / "attempts" / f"{self.run_id}.jsonl"
 
 
 def plan(spec: Spec, root: Path) -> list[Job]:
@@ -184,12 +204,15 @@ def plan(spec: Spec, root: Path) -> list[Job]:
                     str(cap),
                     "--noise-floor-ratio",
                     str(p.noise_floor_ratio),
+                    "--min-delta",
+                    str(p.min_delta),
                     "--min-witness-replicates",
                     str(p.min_witness_replicates),
                     "--evidence-floor",
                     p.evidence_floor,
                 ]
-                for m in a.rotation(seed):
+                models = a.rotation(seed)
+                for m in models:
                     args.extend(["--model", m])
                 if a.board:
                     args.extend(
@@ -205,184 +228,391 @@ def plan(spec: Spec, root: Path) -> list[Job]:
                         seed=seed,
                         budget=cap,
                         directory=d,
+                        models=tuple(models),
                         argv=tuple(args),
                     )
                 )
     return jobs
 
 
-def thompson_sample(counts: Mapping[str, tuple[int, int]], seed: int) -> str:
-    """One draw with uniform priors and (wins, misses) per model."""
-    if not counts or any(min(pair) < 0 for pair in counts.values()):
-        raise ValueError("expected nonnegative counts")
-    rng = random.Random(seed)
-    return max(sorted(counts), key=lambda k: rng.betavariate(counts[k][0] + 1, counts[k][1] + 1))
+class InvalidPool(ValueError):
+    """Safe, operator-facing reason for excluding a planned observation."""
 
 
-def paired_ci(deltas: Sequence[float], seed: int = 0) -> tuple[float, float]:
-    """Percentile 95% interval; each draw resamples whole matched pools."""
-    if not deltas or not all(map(math.isfinite, deltas)):
-        raise ValueError("missing or invalid pairs")
-    rng = random.Random(seed)
-    means = sorted(fmean(rng.choices(deltas, k=len(deltas))) for _ in range(5000))
-    return means[125], means[-126]
+ARTIFACT_ERRORS = (
+    OSError,
+    ValueError,
+    TypeError,
+    KeyError,
+    IndexError,
+    AttributeError,
+    OverflowError,
+    sqlite3.Error,
+)
 
 
-def _check_problem(problem: Row, p: Pack) -> None:
-    if problem["problem_id"] != p.name or problem["verifier"]["direction"] != p.direction:
-        raise ValueError("pack id or direction mismatch")
-    if problem.get("baseline_metric") not in (None, p.baseline):
-        raise ValueError("pack baseline mismatch")
+def _safe(path: Path) -> Path:
+    # Operator-owned, quiescent tree. Reject even dangling links before opening.
+    if any(part.is_symlink() for part in (*reversed(path.parents), path)):
+        raise InvalidPool("symlink in artifact path")
+    return path
 
 
-def _frontier(root: Path, p: Pack) -> Row:
-    problem = json.loads((root / "problems" / f"{p.name}.json").read_text())
-    _check_problem(problem, p)
-    digest = sha256(json.dumps(problem, sort_keys=True).encode()).hexdigest()
-    attempts: dict[str, Attempt] = {}
-    for path in (root / "attempts").glob("*.json"):
-        a = Attempt.model_validate_json(path.read_bytes())
+def _json(path: Path) -> Row:
+    return json.loads(_safe(path).read_bytes())
+
+
+def _lines(path: Path) -> Iterator[Row]:
+    with _safe(path).open() as stream:
+        for line in stream:
+            if line.strip():
+                yield json.loads(line)
+
+
+def _events(job: Job) -> Iterator[Row]:
+    d = job.directory
+    exported = _safe(d / "events.jsonl")
+    if exported.exists():
+        yield from _lines(exported)
+        return
+    # Only read closed coordinator databases, never follow journal sidecars.
+    db_path = _safe(d / "telemetry.sqlite")
+    if any(_safe(d / f"telemetry.sqlite-{suffix}").exists() for suffix in ("wal", "journal")):
+        raise InvalidPool("uncheckpointed telemetry")
+    uri = db_path.absolute().as_uri() + "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        for line, digest in db.execute("SELECT event_json, event_sha256 FROM events ORDER BY seq"):
+            event = json.loads(line)
+            if event["event_sha256"] != digest:
+                raise InvalidPool("telemetry digest mismatch")
+            yield event
+
+
+def _telemetry(job: Job, n: int) -> tuple[Row, dict[str, Row]]:
+    starts: dict[str, int] = {}
+    rollouts: dict[str, str] = {}
+    verdicts: dict[str, Row] = {}
+    submitted: set[str] = set()
+    turns = seconds = 0
+    for event in _events(job):
+        if event.pop("event_sha256") != canonical_sha256(event) or event["run_id"] != job.run_id:
+            raise InvalidPool("mixed or corrupt telemetry")
+        kind = event["kind"]
+        if kind not in ("vm.lifecycle", "llm.turn", "oracle.verdict"):
+            continue
+        data = event["payload"]
+        rollout = data["rollout_id"]
+        match = re.fullmatch(rf"{job.run_id}-[0-9a-f]{{8}}-([0-9]{{6,}})", rollout)
+        model = event["model_id"]
         if (
-            a.problem_id != p.name
+            not match
+            or model != job.models[int(match[1]) % len(job.models)]
+            or event["vm_id"] != rollout + "-vm"
+            or data["problem_id"] != job.pack
+        ):
+            raise InvalidPool("rollout binding mismatch")
+        if kind == "vm.lifecycle" and data["phase"] == "started":
+            if rollout in rollouts:
+                raise InvalidPool("duplicate rollout")
+            rollouts[rollout] = model
+            starts[rollout] = event["ts_ms"]
+        elif rollout not in rollouts:
+            raise InvalidPool("missing VM start")
+        elif kind == "vm.lifecycle" and data["phase"] == "deleted":
+            duration = event["ts_ms"] - starts.pop(rollout)
+            if duration < 0:
+                raise InvalidPool("negative VM duration")
+            seconds += duration
+        elif kind == "llm.turn":
+            turns += 1
+        elif kind == "oracle.verdict":
+            aid = data["attempt_id"]
+            if aid in verdicts or rollout in submitted:
+                raise InvalidPool("duplicate submission")
+            submitted.add(rollout)
+            verdicts[aid] = dict(data, model=model)
+    if starts or len(rollouts) != n:
+        raise InvalidPool("incomplete VM lifecycle")
+    return dict(rollouts=rollouts, turns=turns, vm_seconds=seconds / 1000), verdicts
+
+
+def _problem(raw: Row, p: Pack) -> str:
+    problem = ProblemSpec.model_validate(raw)
+    if (
+        problem.problem_id != p.name
+        or problem.verifier.direction != p.direction
+        or problem.baseline_metric != p.baseline
+    ):
+        raise InvalidPool("pack id, direction or baseline mismatch")
+    return canonical_sha256(problem.model_dump(mode="json"))
+
+
+def _frontier(root: Path, p: Pack, digest: str, verdicts: dict[str, Row]) -> Row:
+    # No submission means fleet may not have created a ledger at all.
+    pack_path = _safe(root / "problems" / f"{p.name}.json")
+    problem = _json(pack_path) if verdicts or pack_path.exists() else None
+    if problem is not None and _problem(problem, p) != digest:
+        raise InvalidPool("ledger problem mismatch")
+    attempts: dict[str, Attempt] = {}
+    for path in _safe(root / "attempts").glob("*.json"):
+        a = Attempt.model_validate_json(_safe(path).read_bytes())
+        if (
+            not problem
+            or a.problem_id != p.name
             or a.base_sha != problem["base_sha"]
             or a.attempt_id != path.stem
             or compute_attempt_id(a) != a.attempt_id
+            or a.attempt_id not in verdicts
+            or a.model.model_name != verdicts[a.attempt_id]["model"]
         ):
-            raise ValueError("attempt binding mismatch")
+            raise InvalidPool("attempt binding mismatch")
         attempts[a.attempt_id] = a
-    groups: dict[str, list[VerificationReceipt]] = defaultdict(list)
-    for path in sorted((root / "receipts").glob("*.json")):
-        r = VerificationReceipt.model_validate_json(path.read_bytes())
+    receipts: dict[str, VerificationReceipt] = {}
+    for path in _safe(root / "receipts").glob("*.json"):
+        r = VerificationReceipt.model_validate_json(_safe(path).read_bytes())
         if (
             r.problem_id != p.name
             or r.attempt_id not in attempts
             or r.receipt_id != path.stem
             or compute_receipt_id(r) != r.receipt_id
         ):
-            raise ValueError("receipt binding mismatch")
-        groups[r.attempt_id].append(r)
-    if groups.keys() != attempts.keys():
-        raise ValueError("missing receipts")
-    candidates: list[tuple[datetime, str, float]] = []
-    for aid, rs in groups.items():
-        if len(rs) < p.min_witness_replicates or not all(
-            r.verdict == "pass"
-            and r.security_acceptance
-            and r.evidence_level >= FLOORS[p.evidence_floor]
-            and r.replayed_from_base_sha == attempts[aid].base_sha
-            and r.metric_value is not None
-            and math.isfinite(r.metric_value)
-            for r in rs
+            raise InvalidPool("receipt binding mismatch")
+        receipts[r.receipt_id] = r
+    transcripts: dict[str, Row] = {}
+    for path in _safe(root / "transcripts").glob("*.json"):
+        t = _json(path)
+        aid = t["attempt_id"]
+        if (
+            aid in transcripts
+            or t["problem_id"] != p.name
+            or t["trajectory_id"] != path.stem
+            or t["schema"] != "swarmlab.live-transcript.v2"
         ):
-            continue
-        candidates.append(
-            (
-                max(r.verified_at for r in rs),
-                aid,
-                median(r.metric_value for r in rs if r.metric_value is not None),
-            )
-        )
+            raise InvalidPool("transcript binding mismatch")
+        transcripts[aid] = t
+    if attempts.keys() != verdicts.keys() or transcripts.keys() != verdicts.keys():
+        raise InvalidPool("missing coordinator evidence")
+    relay = _safe(root / "relay" / f"{p.name}.json")
+    batches: list[list[str]] = json.loads(relay.read_bytes()) if verdicts or relay.exists() else []
     best = p.baseline
+    minimize = p.direction == "minimize"
+    solves = 0
     gains: list[Row] = []
     seen: set[str] = set()
-    for _, aid, value in sorted(candidates):
-        diff = attempts[aid].patch_diff
-        if not diff or diff in seen:
+    observed: dict[str, Row] = {}
+    replay_ids: set[str] = set()
+    for batch in batches:
+        samples = [receipts[key] for key in batch]
+        aid = samples[0].attempt_id
+        v = verdicts[aid]
+        t = transcripts[aid]
+        selected = receipts[v["receipt_id"]]
+        runs: list[Row] = t["transcript"]["witness_runs"]
+        if (
+            aid in observed
+            or selected.receipt_id != t["receipt_id"]
+            or selected not in samples
+            or selected.verdict != v["verdict"]
+            or selected.metric_value != v["metric_value"]
+            or selected.security_acceptance != v["security_acceptance"]
+            or selected.evidence_level != v["evidence_level"]
+            or not (len(runs) == v["replicates"] == t["replicates"] == len(samples))
+        ):
+            raise InvalidPool("coordinator verdict mismatch")
+        # Batch positions are observations, not distinct content hashes. The
+        # live transcript records the actual Witness run for every position.
+        for run, r in zip(runs, samples, strict=True):
+            if (
+                r.attempt_id != aid
+                or run["receipt_id"] != r.receipt_id
+                or run["metric"] != r.metric_value
+            ):
+                raise InvalidPool("replay outcome mismatch")
+            wid = run["run_id"]
+            if wid is None and r.verdict != "pass":
+                continue  # static rejection before a Witness RPC
+            if not isinstance(wid, str) or not wid.strip() or wid in replay_ids:
+                raise InvalidPool("missing or duplicate Witness run")
+            replay_ids.add(wid)
+        observed[aid] = dict(
+            rollout_id=v["rollout_id"],
+            receipt_ids=batch,
+            witness_runs=[run["run_id"] for run in runs],
+        )
+        a = attempts[aid]
+        if len(samples) < p.min_witness_replicates or not all(
+            r.verdict == "pass"
+            and r.security_acceptance
+            and r.sandbox_kind == "openswarm_firecracker"
+            and r.evidence_level >= FLOORS[p.evidence_floor]
+            and r.environment_digest == selected.environment_digest
+            and r.replayed_from_base_sha == a.base_sha
+            and r.metric_value is not None
+            and math.isfinite(r.metric_value)
+            for r in samples
+        ):
             continue
-        seen.add(diff)
-        delta = best - value if p.direction == "minimize" else value - best
-        if delta > abs(best) * p.noise_floor_ratio:
-            gains.append(
-                dict(attempt_id=aid, metric=value, receipt_ids=[r.receipt_id for r in groups[aid]])
-            )
+        solves += 1
+        if not a.patch_diff or a.patch_diff in seen:
+            continue
+        seen.add(a.patch_diff)
+        # Match fleet's worse middle sample and publication order.
+        values = [r.metric_value for r in samples if r.metric_value is not None]
+        value = median_high(values) if minimize else median_low(values)
+        threshold = max(p.min_delta, abs(best) * p.noise_floor_ratio)
+        if value < best - threshold if minimize else value > best + threshold:
+            gains.append(dict(attempt_id=aid, metric=value, receipt_ids=batch))
             best = value
+    if observed.keys() != attempts.keys() or set(receipts) != {k for b in batches for k in b}:
+        raise InvalidPool("unaccounted ledger evidence")
+    improvement = abs(best - p.baseline) / abs(p.baseline)
+    if not math.isfinite(improvement):
+        raise InvalidPool("nonfinite improvement")
     return dict(
-        problem_digest=digest,
         submits=len(attempts),
-        solves=len(candidates),
+        solves=solves,
         verified_gains=len(gains),
         improvements=gains,
+        best_metric=best,
+        relative_improvement=improvement,
+        observations=observed,
     )
 
 
-def _lines(path: Path) -> Iterator[Row]:
-    with path.open() as stream:
-        for line in stream:
-            if line.strip():
-                yield json.loads(line)
-
-
-def _events(d: Path, rid: str) -> Iterator[Row]:
-    if (d / "events.jsonl").exists():
-        yield from _lines(d / "events.jsonl")
-    else:
-        uri = (d / "telemetry.sqlite").resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True)) as db:
-            for (line,) in db.execute(
-                "SELECT event_json FROM events WHERE run_id=? ORDER BY seq", (rid,)
-            ):
-                yield json.loads(line)
-
-
-def ingest(d: Path, p: Pack, *, router: Path | None = None, run_id: str | None = None) -> Row:
-    status = json.loads((d / "status.json").read_text())
-    rid = status["run_id"]
-    if run_id is not None and rid != run_id:
-        raise ValueError("wrong run")
+def _observe(job: Job, p: Pack, digest: str) -> Row:
+    status = _json(job.directory / "status.json")
     summary = status["summary"]
     n = summary["episodes_finished"]
-    score = _frontier(d / "ledger", p)
-    if not n or n != status["episodes_target"] or summary["submitted"] != score["submits"]:
-        raise ValueError("incomplete pool")
-    starts: dict[str, int] = {}
-    turns = seconds = deleted = 0
-    for e in _events(d, rid):
-        if e["run_id"] != rid:
-            raise ValueError("mixed telemetry")
-        if e["kind"] == "llm.turn":
-            turns += 1
-        if e["kind"] == "vm.lifecycle":
-            vm = e["vm_id"]
-            phase = e["payload"]["phase"]
-            if phase == "started":
-                starts[vm] = e["ts_ms"]
-            if phase == "deleted":
-                seconds += e["ts_ms"] - starts.pop(vm)
-                deleted += 1
-    if starts or deleted != n:
-        raise ValueError("incomplete VM lifecycle")
+    if status["run_id"] != job.run_id or not n or n != status["episodes_target"]:
+        raise InvalidPool("wrong run or incomplete pool")
+    telemetry, verdicts = _telemetry(job, n)
+    if summary["submitted"] != len(verdicts):
+        raise InvalidPool("missing oracle verdicts")
+    score = _frontier(job.directory / "ledger", p, digest, verdicts)
+    return dict(
+        **score,
+        **telemetry,
+        episodes=n,
+        problem_digest=digest,
+        started_at=status["started_at"],
+        updated_at=status["updated_at"],
+    )
+
+
+def execute(job: Job, p: Pack, digest: str) -> bool:
+    """Claim outside the disposable pool directory, then seal observed evidence."""
+    path = _safe(job.manifest)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x") as stream:
+        stream.write(json.dumps(dict(**job.identity, problem_digest=digest)) + "\n")
+        stream.flush()
+        try:
+            _safe(job.directory).mkdir()
+            code = subprocess.run(job.argv, check=False).returncode
+            if code:
+                raise InvalidPool(f"fleet exited {code}")
+            observed = _observe(job, p, digest)
+            result = dict(observation_digest=canonical_sha256(observed))
+        except ARTIFACT_ERRORS as exc:
+            result = dict(
+                failure=str(exc) if isinstance(exc, InvalidPool) else "fleet or evidence error"
+            )
+        stream.write(json.dumps(result) + "\n")
+    return "failure" not in result
+
+
+def ingest(job: Job, p: Pack, *, router: Path | None = None) -> Row:
+    records = list(_lines(job.manifest))
+    if len(records) != 2:
+        raise InvalidPool("interrupted or repeated execution")
+    start, end = records
+    digest = start["problem_digest"]
+    if start != dict(**job.identity, problem_digest=digest):
+        raise InvalidPool("wrong planned pool")
+    if "failure" in end:
+        raise InvalidPool(f"execution failed: {end['failure']}")
+    score = _observe(job, p, digest)
+    if canonical_sha256(score) != end["observation_digest"]:
+        raise InvalidPool("coordinator observations changed")
     equiv = cash = 0.0
-    tokens = calls = 0
-    for e in _lines(router or d / "router/events.jsonl"):
+    tokens = calls = unknown = 0
+    for e in _lines(router or job.directory / "router/events.jsonl"):
         if "run_id" in e:
-            if e["run_id"] != rid:
+            if e["run_id"] != job.run_id:
                 continue
         elif router is not None and not (
-            datetime.fromisoformat(status["started_at"]).timestamp()
+            datetime.fromisoformat(score["started_at"]).timestamp()
             <= e["ts"]
-            <= datetime.fromisoformat(status["updated_at"]).timestamp()
+            <= datetime.fromisoformat(score["updated_at"]).timestamp()
         ):
             continue
-        if e["paid_nusd"] < 0 or not math.isfinite(e["paid_nusd"]):
-            raise ValueError("invalid cash charge")
-        cash += e["paid_nusd"] / 1e9
+        charge = e["paid_nusd"]
+        if charge is None:
+            unknown += 1
+            charge = e["reservation_nusd"]
+        if charge < 0 or not math.isfinite(charge):
+            raise InvalidPool("invalid cash charge")
+        cash += charge / 1e9
         if e["http"] == 200:
             if min(e["equiv_cost_usd"], e["prompt_tokens"], e["completion_tokens"]) < 0:
-                raise ValueError("invalid usage")
+                raise InvalidPool("invalid usage")
             calls += 1
             tokens += e["prompt_tokens"] + e["completion_tokens"]
             equiv += e["equiv_cost_usd"]
-    if calls != turns or not math.isfinite(equiv) or equiv <= 0:
-        raise ValueError("unmatched or unpriced turns")
+    if calls != score["turns"] or not math.isfinite(equiv) or equiv <= 0:
+        raise InvalidPool("unmatched or unpriced turns")
+    if equiv > job.budget + 1e-9:
+        raise InvalidPool("over budget")
+    rate = 100 * score["relative_improvement"] / equiv
+    if not all(map(math.isfinite, (rate, cash, tokens))):
+        raise InvalidPool("nonfinite cost or score")
     return dict(
         **score,
-        episodes=n,
-        turns=turns,
-        vm_seconds=seconds / 1000,
         tokens=tokens,
         cash_usd=cash,
+        estimated_charges=unknown,
         equiv_usd=equiv,
-        gains_per_100=100 * score["verified_gains"] / equiv,
+        improvement_per_100=rate,
+    )
+
+
+def paired_test(deltas: Sequence[float]) -> Row:
+    """Exact one-sided sign test conditional on non-ties, no normal approximation."""
+    if not deltas or not all(map(math.isfinite, deltas)):
+        raise ValueError("missing or invalid pairs")
+    wins = sum(d > 0 for d in deltas)
+    n = sum(d != 0 for d in deltas)
+    probability = sum(math.comb(n, k) for k in range(wins, n + 1)) / (1 << n)
+    mean = fmean(deltas)
+    return dict(
+        mean_delta=mean,
+        nonzero=n,
+        p_value=probability,
+        significant=len(deltas) >= 8 and mean > 0 and probability <= 0.05,
+    )
+
+
+def _comparison(spec: Spec, arm: str, control: str, pools: list[Row]) -> Row:
+    index = {(r["arm"], r["pack"], r["seed"]): r for r in pools}
+    failed: list[Row] = []
+    by_pack: dict[str, list[float]] = defaultdict(list)
+    for p in spec.packs:
+        for seed in spec.paired_seeds:
+            a, b = index[arm, p.name, seed], index[control, p.name, seed]
+            if not a["valid"] or not b["valid"]:
+                failed.append(dict(pack=p.name, seed=seed, runs=[a["run_id"], b["run_id"]]))
+            else:
+                by_pack[p.name].append(a["improvement_per_100"] - b["improvement_per_100"])
+    # Rotation blocks are NOT paired provider sampling. No stock fleet result
+    # qualifies for promotion, not even a strong exploratory signal.
+    result: Row = dict(sampling="unseeded", promote=False, failed_pairs=failed)
+    if failed:
+        return result
+    tests = {p: paired_test(ds) for p, ds in by_pack.items()}
+    blocks = [fmean(group) for group in zip(*by_pack.values(), strict=True)]
+    transfer = [p for p, test in tests.items() if test["significant"]]
+    return dict(
+        **result, **paired_test(blocks), pack_deltas=by_pack, pack_tests=tests, transfer=transfer
     )
 
 
@@ -390,50 +620,57 @@ def report(spec: Spec, root: Path, router: Path | None = None) -> Row:
     packs = {p.name: p for p in spec.packs}
     arms = {a.name: a for a in spec.arms}
     pools: list[Row] = []
-    scores: dict[tuple[str, str, int], float] = {}
-    digests: dict[str, str] = {}
+    evidence: dict[str, list[Row]] = defaultdict(list)
+    digests: dict[str, set[str]] = defaultdict(set)
     for job in plan(spec, root):
-        row = ingest(job.directory, packs[job.pack], router=router, run_id=job.run_id)
-        if digests.setdefault(job.pack, row["problem_digest"]) != row["problem_digest"]:
-            raise ValueError("problem changed between pools")
-        if row["episodes"] != arms[job.arm].k or row["equiv_usd"] > job.budget + 1e-9:
-            raise ValueError(f"{job.run_id}: unmatched K or over budget")
-        pools.append(dict(run_id=job.run_id, arm=job.arm, pack=job.pack, seed=job.seed, **row))
-        scores[job.arm, job.pack, job.seed] = row["gains_per_100"]
+        try:
+            score = ingest(job, packs[job.pack], router=router)
+            if score["episodes"] != arms[job.arm].k:
+                raise InvalidPool("unmatched K")
+            row = dict(**job.identity, valid=True, **score)
+            digests[job.pack].add(row["problem_digest"])
+            for aid, observation in row["observations"].items():
+                evidence["attempt:" + aid].append(row)
+                for wid in observation["witness_runs"]:
+                    if wid is not None:
+                        evidence["witness:" + wid].append(row)
+        except ARTIFACT_ERRORS as exc:
+            reason = str(exc) if isinstance(exc, InvalidPool) else "missing or invalid artifacts"
+            row = dict(**job.identity, valid=False, failure=reason)
+        pools.append(row)
+    # No first-writer advantage: invalidate both sides of a collision.
+    for owners in evidence.values():
+        if len(owners) > 1:
+            for row in owners:
+                row.update(valid=False, failure="evidence reused across pools")
+    for row in pools:
+        if len(digests[row["pack"]]) > 1:
+            row.update(valid=False, failure="problem changed between pools")
     control = spec.arms[0].name
     totals: dict[str, Row] = {}
     comparisons: dict[str, Row] = {}
     for arm in arms:
-        rows = [r for r in pools if r["arm"] == arm]
-        keys = "episodes submits solves verified_gains turns tokens vm_seconds equiv_usd cash_usd"
+        rows = [r for r in pools if r["arm"] == arm and r["valid"]]
+        keys = "episodes submits solves verified_gains turns tokens vm_seconds equiv_usd cash_usd estimated_charges relative_improvement"
         t: Row = {k: sum(r[k] for r in rows) for k in keys.split()}
         t.update(
-            solve_rate=t["solves"] / t["episodes"],
-            submit_rate=t["submits"] / t["episodes"],
-            gains_per_100=100 * t["verified_gains"] / t["equiv_usd"],
+            failed_pools=len(packs) * spec.pools_per_arm - len(rows),
+            solve_rate=t["solves"] / t["episodes"] if rows else None,
+            submit_rate=t["submits"] / t["episodes"] if rows else None,
+            improvement_per_100=100 * t["relative_improvement"] / t["equiv_usd"] if rows else None,
         )
         totals[arm] = t
-        if arm == control:
-            continue
-        # Keep correlated packs together when resampling a paired seed.
-        by_pack = {
-            p: [scores[arm, p, s] - scores[control, p, s] for s in spec.paired_seeds] for p in packs
-        }
-        deltas = [fmean(group) for group in zip(*by_pack.values(), strict=True)]
-        ci = paired_ci(deltas)
-        transfer = [p for p, x in by_pack.items() if paired_ci(x)[0] > 0]
-        comparisons[arm] = dict(
-            mean_delta=fmean(deltas),
-            ci95=ci,
-            pack_deltas=by_pack,
-            transfer=transfer,
-            promote=len(deltas) >= 8 and ci[0] > 0 and len(transfer) >= min(2, len(packs)),
-        )
+        if arm != control:
+            comparisons[arm] = _comparison(spec, arm, control, pools)
     for t in totals.values():
-        t["pareto"] = not any(
-            o["equiv_usd"] <= t["equiv_usd"]
-            and o["verified_gains"] >= t["verified_gains"]
-            and (o["equiv_usd"] < t["equiv_usd"] or o["verified_gains"] > t["verified_gains"])
+        t["pareto"] = not t["failed_pools"] and not any(
+            not o["failed_pools"]
+            and o["equiv_usd"] <= t["equiv_usd"]
+            and o["relative_improvement"] >= t["relative_improvement"]
+            and (
+                o["equiv_usd"] < t["equiv_usd"]
+                or o["relative_improvement"] > t["relative_improvement"]
+            )
             for o in totals.values()
         )
     return dict(
@@ -446,13 +683,15 @@ def report(spec: Spec, root: Path, router: Path | None = None) -> Row:
 
 
 def write_report(result: Row, root: Path, plot: bool = False) -> None:
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "report.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
-    lines = ["arm\tequiv_usd\tverified_gains\tpareto"]
+    _safe(root).mkdir(parents=True, exist_ok=True)
+    _safe(root / "report.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+    lines = ["arm\tequiv_usd\trelative_improvement\tpareto\tfailed_pools"]
     arms: dict[str, Row] = result["arms"]
     for name, t in sorted(arms.items(), key=lambda pair: pair[1]["equiv_usd"]):
-        lines.append(f"{name}\t{t['equiv_usd']}\t{t['verified_gains']}\t{t['pareto']}")
-    (root / "pareto.tsv").write_text("\n".join(lines) + "\n")
+        lines.append(
+            f"{name}\t{t['equiv_usd']}\t{t['relative_improvement']}\t{t['pareto']}\t{t['failed_pools']}"
+        )
+    _safe(root / "pareto.tsv").write_text("\n".join(lines) + "\n")
     if plot:
         try:
             fig = import_module("matplotlib.figure").Figure()
@@ -460,11 +699,13 @@ def write_report(result: Row, root: Path, plot: bool = False) -> None:
             return
         ax = fig.subplots()
         for name, t in arms.items():
-            xy = t["equiv_usd"], t["verified_gains"]
+            if t["failed_pools"]:
+                continue
+            xy = t["equiv_usd"], t["relative_improvement"]
             ax.scatter(*xy, marker="*" if t["pareto"] else "o")
             ax.annotate(name, xy)
-        ax.set(xlabel="Equivalent USD", ylabel="Verified gains")
-        fig.savefig(root / "pareto.png", bbox_inches="tight")
+        ax.set(xlabel="Equivalent USD", ylabel="Sum of relative improvements")
+        fig.savefig(_safe(root / "pareto.png"), bbox_inches="tight")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -479,34 +720,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--plot", action="store_true")
     args = parser.parse_args(argv)
     try:
-        spec = Spec.model_validate(yaml.safe_load(args.spec.read_text()))
+        spec = Spec.model_validate(yaml.safe_load(_safe(args.spec).read_text()))
         if args.report:
-            write_report(report(spec, args.root, args.router_events), args.root, args.plot)
-        else:
-            jobs = plan(spec, args.root)
-            if not args.execute:
-                sys.stdout.write(
-                    json.dumps([j.model_dump(mode="json") for j in jobs], indent=2) + "\n"
-                )
-                return 0
-            for p in spec.packs:
-                _check_problem(yaml.safe_load(Path(p.problem).read_text()), p)
-            for job in jobs:
-                job.directory.mkdir(parents=True, exist_ok=False)
-                subprocess.run(
-                    job.argv, check=True, env={**os.environ, "SWARMLAB_POOL_SEED": str(job.seed)}
-                )
-    except (
-        KeyError,
-        ValueError,
-        TypeError,
-        OSError,
-        sqlite3.Error,
-        yaml.YAMLError,
-        subprocess.CalledProcessError,
-    ) as exc:
-        parser.error(str(exc))
-    return 0
+            result = report(spec, args.root, args.router_events)
+            write_report(result, args.root, args.plot)
+            return int(any(not r["valid"] for r in result["pools"]))
+        jobs = plan(spec, args.root)
+        if not args.execute:
+            sys.stdout.write(json.dumps([j.identity for j in jobs], indent=2) + "\n")
+            return 0
+        packs = {p.name: p for p in spec.packs}
+        digests = {
+            p.name: _problem(yaml.safe_load(_safe(Path(p.problem)).read_text()), p)
+            for p in spec.packs
+        }
+        if any(_safe(j.manifest).exists() or _safe(j.directory).exists() for j in jobs):
+            parser.error("pool already attempted; use a fresh study root")
+        failed = False
+        for job in jobs:
+            if not execute(job, packs[job.pack], digests[job.pack]):
+                failed = True
+        return int(failed)
+    except (*ARTIFACT_ERRORS, yaml.YAMLError) as exc:
+        parser.error(
+            str(exc)
+            if isinstance(exc, InvalidPool)
+            else f"invalid spec or artifacts ({type(exc).__name__})"
+        )
 
 
 if __name__ == "__main__":
