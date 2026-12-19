@@ -41,6 +41,7 @@ def test_regression() -> None:
     assert result.failure_kind == "exit_code" and not result.passed
     assert result.repro_command[-1] == "1"
     assert len(result.minimal_trace) == 15 and "ERROR signature" in result.minimal_trace
+    assert result.minimal_trace == ("ERROR signature", *map(str, range(86, 100)))
     assert result.trace_sha256 == sweep.run().trace_sha256
 
 
@@ -61,3 +62,30 @@ def test_timeout_and_invariant() -> None:
     )
     result = DstSeedSweep(cmd("pass"), (1,), invariant=lambda seed, out: "broken").run()
     assert result.failure_kind == "invariant" and result.minimal_trace == ("broken",)
+
+
+def test_flaky() -> None:
+    result = DstSeedSweep(
+        cmd("print('error'); raise SystemExit(1)"), (1,), replay=lambda seed, events: False
+    ).run()
+    assert (
+        not result.passed
+        and result.failure_kind == "exit_code"
+        and result.minimal_trace == ("error",)
+    )
+    assert result.minimal_events is None and result.shrink_reproduced is False
+
+
+def test_seed_collisions() -> None:
+    a, b, c = fuzz_seeds(0, 0, 3)
+    result = DstSeedSweep(cmd("pass"), (a, a, 2**64 - 1, a), count=2).run()
+    assert result.regression_seeds == (a, 2**64 - 1)
+    assert result.seeds_run == (*result.regression_seeds, b, c)
+
+
+@pytest.mark.parametrize("seed", [-1, 2**64, True, 1.5, "1"])
+def test_seed_domain(seed: int) -> None:
+    with pytest.raises(ValueError):
+        DstSeedSweep(cmd("pass"), (seed,))
+    with pytest.raises(ValueError):
+        DstSeedSweep(cmd("pass"), (1,), base_seed=seed)

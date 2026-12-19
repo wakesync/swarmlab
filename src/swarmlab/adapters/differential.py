@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from statistics import median
 from typing import Literal
 
-from swarmlab.sandbox._oracle import Output, ddmin, execute
+from swarmlab.sandbox._oracle import NonReproduction, Output, ddmin, execute, validate_budget
 
 
 @dataclass(frozen=True)
@@ -28,6 +28,7 @@ class DifferentialResult:
     speedup: float | None = None
     peak_delta_kib: int | None = None
     noisy: bool = False
+    shrink_reproduced: bool | None = None
 
 
 def _preview(a: bytes, b: bytes) -> str:
@@ -48,16 +49,27 @@ class DifferentialOracle:
     invariant: Callable[[DifferentialCase, Output, Output], str | None] | None = None
     spread_limit: float = 0.2
 
-    def _pair(self, case: DifferentialCase) -> tuple[Output, Output]:
+    max_shrink_evals: int = 64
+    max_shrink_wall_s: float | None = None
+
+    def __post_init__(self) -> None:
+        validate_budget(self.max_shrink_evals, self.max_shrink_wall_s)
+
+    def _pair(self, case: DifferentialCase, reverse: bool = False) -> tuple[Output, Output]:
         def run(cmd: tuple[str, ...]) -> Output:
             return execute(cmd + case.args, case.stdin_bytes, self.timeout, self.output_limit)
 
+        if reverse:
+            b = run(self.candidate)
+            return run(self.reference), b
         return run(self.reference), run(self.candidate)
 
     def _check(self, case: DifferentialCase, a: Output, b: Output) -> tuple[str, str] | None:
         if a.failure or b.failure:
             return (
-                a.failure or b.failure or "timeout",
+                ("reference_timeout" if a.failure == "timeout" else "reference_error")
+                if a.failure
+                else b.failure or "timeout",
                 f"reference={a.failure}, candidate={b.failure}",
             )
         if a.returncode != b.returncode or case.expected_exit_code not in (None, a.returncode):
@@ -75,33 +87,44 @@ class DifferentialOracle:
                 return "invariant", reason[:512]
         return None
 
-    def shrink_case(self, case: DifferentialCase) -> DifferentialCase:
-        """Replay both commands; retain failure kind, exit codes and invariant signature."""
+    @staticmethod
+    def _signature(a: Output, b: Output, diff: tuple[str, str]) -> tuple[object, ...]:
+        return (
+            diff[0],
+            a.returncode,
+            b.returncode,
+            a.failure,
+            b.failure,
+            diff[1] if diff[0] == "invariant" else None,
+        )
 
-        def signature(data: bytes) -> tuple[object, ...] | None:
-            trial = replace(case, stdin_bytes=data)
+    def shrink_case(
+        self, case: DifferentialCase, *, target: tuple[object, ...] | None = None
+    ) -> DifferentialCase:
+        """Count the full-input replay against the same budget as reductions."""
+        lines = case.stdin_bytes.splitlines(keepends=True)
+        if len(lines) <= 1:
+            width = max(1, (len(case.stdin_bytes) + 4095) // 4096)
+            lines = [
+                case.stdin_bytes[i : i + width] for i in range(0, len(case.stdin_bytes), width)
+            ]
+
+        def fails(parts: tuple[bytes, ...]) -> bool:
+            nonlocal target
+            trial = replace(case, stdin_bytes=b"".join(parts))
             a, b = self._pair(trial)
             diff = self._check(trial, a, b)
             if not diff:
-                return None
-            return (
-                diff[0],
-                a.returncode,
-                b.returncode,
-                a.failure,
-                b.failure,
-                diff[1] if diff[0] == "invariant" else None,
-            )
+                return False
+            signature = self._signature(a, b, diff)
+            if target is None:
+                target = signature
+            return signature == target
 
-        target = signature(case.stdin_bytes)
-        if not target:
-            raise ValueError("case does not diverge")
-        lines = case.stdin_bytes.splitlines(keepends=True)
-        if len(lines) > 1:
-            data = b"".join(ddmin(lines, lambda parts: signature(b"".join(parts)) == target))
-        else:
-            data = bytes(ddmin(case.stdin_bytes, lambda parts: signature(bytes(parts)) == target))
-        return replace(case, stdin_bytes=data)
+        parts = ddmin(
+            lines, fails, max_evals=self.max_shrink_evals, max_wall_s=self.max_shrink_wall_s
+        )
+        return replace(case, stdin_bytes=b"".join(parts))
 
     def run(self, cases: Sequence[DifferentialCase], *, shrink: bool = False) -> DifferentialResult:
         """Report median whole-corpus latency and peak RSS across paired runs."""
@@ -110,16 +133,23 @@ class DifferentialOracle:
         refs: list[int] = []
         cands: list[int] = []
         ref_peak = cand_peak = 0
-        for _ in range(self.replicates):
+        for index in range(self.replicates):
             ref_total = cand_total = 0
             for case in cases:
-                a, b = self._pair(case)
+                a, b = self._pair(case, bool(index % 2))
                 diff = self._check(case, a, b)
                 if diff:
-                    minimal = (
-                        self.shrink_case(case) if shrink and not (a.failure or b.failure) else None
+                    minimal = None
+                    reproduced = None
+                    if shrink and not (a.failure or b.failure):
+                        try:
+                            minimal = self.shrink_case(case, target=self._signature(a, b, diff))
+                            reproduced = True
+                        except NonReproduction:
+                            reproduced = False
+                    return DifferentialResult(
+                        False, case.case_id, *diff, minimal, shrink_reproduced=reproduced
                     )
-                    return DifferentialResult(False, case.case_id, *diff, minimal)
                 ref_total += a.wall_ns
                 cand_total += b.wall_ns
                 ref_peak = max(ref_peak, a.peak_kib)
@@ -127,12 +157,12 @@ class DifferentialOracle:
             refs.append(ref_total)
             cands.append(cand_total)
         ref, cand = median(refs), median(cands)
-        noisy = any((max(xs) - min(xs)) / median(xs) > self.spread_limit for xs in (refs, cands))
+        noisy = any((max(xs) - min(xs)) > self.spread_limit * median(xs) for xs in (refs, cands))
         return DifferentialResult(
             True,
             reference_ms=ref / 1e6,
             candidate_ms=cand / 1e6,
-            speedup=ref / cand,
+            speedup=ref / cand if cand else None,
             peak_delta_kib=cand_peak - ref_peak,
             noisy=noisy,
         )

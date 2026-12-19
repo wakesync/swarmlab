@@ -8,16 +8,32 @@ from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from functools import partial
 
-from ._oracle import Output, ddmin, execute
+from ._oracle import NonReproduction, Output, ddmin, execute, validate_budget
 
 
-def fuzz_seeds(base_seed: int, epoch: int, count: int) -> tuple[int, ...]:
-    if count < 0:
-        raise ValueError("negative seed count")
-    return tuple(
-        int.from_bytes(hashlib.sha256(f"{base_seed}:{epoch}:{i}".encode()).digest()[:8], "big")
-        for i in range(count)
-    )
+def _validate_seed(seed: int) -> None:
+    if type(seed) is not int or not 0 <= seed < 2**64:
+        raise ValueError("seed must be an unsigned 64-bit integer")
+
+
+def fuzz_seeds(
+    base_seed: int, epoch: int, count: int, *, exclude: tuple[int, ...] = ()
+) -> tuple[int, ...]:
+    _validate_seed(base_seed)
+    seen = set(exclude)
+    if type(count) is not int or not 0 <= count <= 2**64 - len(seen):
+        raise ValueError("invalid seed count")
+    result: list[int] = []
+    i = 0
+    while len(result) < count:
+        seed = int.from_bytes(
+            hashlib.sha256(f"{base_seed}:{epoch}:{i}".encode()).digest()[:8], "big"
+        )
+        i += 1
+        if seed not in seen:
+            seen.add(seed)
+            result.append(seed)
+    return tuple(result)
 
 
 def delta_debug_events[T](
@@ -33,9 +49,10 @@ def shrink_trace(trace: str, limit: int = 15) -> tuple[str, ...]:
         raise ValueError("positive trace limit required")
     lines = [line.rstrip() for line in trace.splitlines() if line.strip()]
     tail = lines[-limit:]
-    for line in reversed(lines):
+    for index in reversed(range(len(lines))):
+        line = lines[index]
         if re.search(r"error|fail|panic|assert|invariant|fatal|exception", line, re.I):
-            if line not in tail:
+            if index < len(lines) - limit:
                 tail[0] = line
             break
     return tuple(line[:512] for line in tail)
@@ -43,6 +60,8 @@ def shrink_trace(trace: str, limit: int = 15) -> tuple[str, ...]:
 
 @dataclass(frozen=True)
 class DstReceipt:
+    """trace_sha256 hashes the bounded excerpt joined with LF, encoded as UTF-8."""
+
     passed: bool
     regression_seeds: tuple[int, ...]
     fuzz_seeds: tuple[int, ...]
@@ -54,6 +73,7 @@ class DstReceipt:
     trace_sha256: str
     repro_command: tuple[str, ...]
     wall_ms: float
+    shrink_reproduced: bool | None = None
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))
@@ -77,15 +97,26 @@ class DstSeedSweep:
     invariant: Callable[[int, Output], str | None] | None = None
     replay: Callable[[int, tuple[str, ...]], bool] | None = None
 
+    max_shrink_evals: int = 64
+    max_shrink_wall_s: float | None = None
+
+    def __post_init__(self) -> None:
+        validate_budget(self.max_shrink_evals, self.max_shrink_wall_s)
+        _validate_seed(self.base_seed)
+        for seed in self.regression_seeds:
+            _validate_seed(seed)
+        object.__setattr__(self, "regression_seeds", tuple(dict.fromkeys(self.regression_seeds)))
+
     def run(self) -> DstReceipt:
         start = time.perf_counter_ns()
-        fuzz = fuzz_seeds(self.base_seed, self.epoch, self.count)
+        fuzz = fuzz_seeds(self.base_seed, self.epoch, self.count, exclude=self.regression_seeds)
         seeds = self.regression_seeds + fuzz
         if not seeds:
             raise ValueError("empty seed sweep")
         ran: list[int] = []
         trace: tuple[str, ...] = ()
         events = None
+        reproduced = None
         repro: tuple[str, ...] = ()
         kind = None
         for seed in seeds:
@@ -106,7 +137,16 @@ class DstSeedSweep:
                 stderr = out.stderr.decode(errors="replace")
                 trace = shrink_trace(f"{stdout}\n{stderr}\n{reason or ''}") or (kind,)
                 if self.replay and not out.failure:
-                    events = delta_debug_events(stdout.splitlines(), partial(self.replay, seed))
+                    try:
+                        events = ddmin(
+                            stdout.splitlines(),
+                            partial(self.replay, seed),
+                            max_evals=self.max_shrink_evals,
+                            max_wall_s=self.max_shrink_wall_s,
+                        )
+                        reproduced = True
+                    except NonReproduction:
+                        reproduced = False
                 break
         digest = hashlib.sha256("\n".join(trace).encode()).hexdigest()
         return DstReceipt(
@@ -121,4 +161,5 @@ class DstSeedSweep:
             digest,
             repro,
             (time.perf_counter_ns() - start) / 1e6,
+            reproduced,
         )
