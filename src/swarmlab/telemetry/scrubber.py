@@ -232,7 +232,7 @@ _PUBLIC: dict[EventKind, dict[str, Any]] = {
         "after_seq": int,
         "kind_filter": ("all", "finding", "failure", "frontier"),
         "count": int,
-        "source": ("initial", "tool"),
+        "source": ("initial", "digest", "tool"),
     },
     EventKind.FRONTIER_UPDATE: {"problem_id": str, "value": float, "step": int},
     EventKind.LEG_COMPLETED: {
