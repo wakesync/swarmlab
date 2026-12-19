@@ -535,6 +535,69 @@ def _good_script(value: int = 7) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
+def test_reference_v2_cap_prefix_and_digest(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    from swarmlab.harness.live_agent import BoardReadResult
+
+    original = problem.baseline_metric
+    server = FakeLLM(_good_script()[:4]).start()
+    try:
+        agent = LiveMicroVMAgent(
+            problem=problem,
+            llm=OpenAICompatibleLLMClient(
+                server.url,
+                "test/model",
+                api_key=server.secret,
+                max_tokens=256,
+                pricing=ModelPricing(3.0, 15.0),
+            ),
+            worker=RemoteWorkerClient(workers[0].url),
+            witness=RemoteWorkerClient(workers[1].url),
+            gate=PatchGuardGate(),
+            ledger_root=tmp_path / "ledger",
+            board_reader=lambda *_: BoardReadResult("avoid duplicate work", (1,), ("a" * 64,)),
+            limits=AgentLimits(
+                harness_profile="v2",
+                baseline_metric=12.5,
+                max_turns=4,
+                profile_summary="hot path",
+                tool_output_bytes=10,
+            ),
+        )
+        outcome = agent.run()
+    finally:
+        server.stop()
+    assert outcome.status == "submitted" and outcome.receipt is not None
+    assert problem.baseline_metric == original
+    assert outcome.observed_board_seqs == (1,)
+    history = [req["messages"] for req in server.requests]
+    first = history[0][1]["content"]
+    assert "Baseline metric: 12.5" in first and "minimal" not in first
+    assert "hot path" in first and "avoid duplicate work" in first
+    for i, messages in enumerate(history):
+        assert f"Turn {i + 1}/4" in messages[-1]["content"]
+        if i:
+            previous = history[i - 1]
+            assert json.dumps(messages[: len(previous)]) == json.dumps(previous)
+            assert "cap per call: 10 bytes" in messages[-1]["content"]
+    assert "75% warning" in history[2][-1]["content"]
+    assert "90% warning" in history[3][-1]["content"]
+
+
+def test_reference_bench_arguments() -> None:
+    import shlex
+
+    from swarmlab.harness.reference_bench import bench_command
+
+    args = shlex.split(bench_command("a" * 40, 7))
+    assert args[-2:] == ["a" * 40, "7"]
+    compile(args[-3], "guest", "exec")
+    for invalid in (True, 0, -1, 32, "2; exit"):
+        with pytest.raises(ValueError):
+            bench_command("a" * 40, invalid)
+
+
 def test_multi_turn_agent_pass_records_valid_ledger(
     tmp_path: Path,
     problem: ProblemSpec,

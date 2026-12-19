@@ -56,7 +56,7 @@ import urllib.request
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, wait
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from http.client import HTTPMessage
 from pathlib import Path
@@ -87,7 +87,8 @@ from swarmlab.contracts.fp2 import FP2_IDS, fp2_bound, fp2_invalid_output, fp2_r
 from swarmlab.contracts.frontier import FrontierSnapshot, receipt_replay_key
 from swarmlab.contracts.invariants import max_evidence_level
 from swarmlab.core import relay
-from swarmlab.harness.freehand import neutralize_prompt_labels
+from swarmlab.harness.freehand import ResourceMeter, neutralize_prompt_labels, truncate_tool_output
+from swarmlab.harness.reference_bench import bench_command
 from swarmlab.harness.scrub import scrub_text
 from swarmlab.harness.trajectories import build_trajectory, compute_reward_scalar
 
@@ -1457,7 +1458,9 @@ class OpenAICompatibleLLMClient:
 # ---------------------------------------------------------------------------
 
 
-def openai_tool_schemas(*, include_board_read: bool = False) -> list[dict[str, object]]:
+def openai_tool_schemas(
+    *, include_board_read: bool = False, bench: bool = False
+) -> list[dict[str, object]]:
     """OpenAI ``tools`` definitions for microVM tools (and optional ``read_board``)."""
 
     def tool(
@@ -1526,6 +1529,15 @@ def openai_tool_schemas(*, include_board_read: bool = False) -> list[dict[str, o
                     "after_seq": {"type": "integer", "minimum": 0},
                     "kind": {"type": "string", "enum": list(VALID_BOARD_KINDS)},
                 },
+                [],
+            )
+        )
+    if bench:
+        schemas.append(
+            tool(
+                "bench",
+                "Advisory pinned baseline/current median and spread in seconds.",
+                {"reps": {"type": "integer", "minimum": 1, "maximum": 31}},
                 [],
             )
         )
@@ -2903,8 +2915,23 @@ class AgentLimits:
     max_write_bytes: int = 40_000
     per_run_budget_usd: float = 1.0
     submit_on_exhaustion: bool = True
+    harness_profile: str = "v1"
+    baseline_metric: float | None = None
+    noise_floor_pct: float = 0.5
+    profile_summary: str = ""
+    tool_output_bytes: int = 8000
+
+    @property
+    def v2(self) -> bool:
+        return self.harness_profile == "v2"
 
     def __post_init__(self) -> None:
+        if self.harness_profile not in ("v1", "v2") or self.tool_output_bytes < 1:
+            raise ValueError("invalid profile or tool output budget")
+        if not math.isfinite(self.noise_floor_pct) or self.noise_floor_pct < 0:
+            raise ValueError("invalid noise floor")
+        if self.baseline_metric is not None and not math.isfinite(self.baseline_metric):
+            raise ValueError("invalid measured baseline")
         if self.max_turns < 1 or self.max_step_chars < 256:
             raise ValueError("max_turns must be >= 1 and max_step_chars >= 256")
         if not math.isfinite(self.per_run_budget_usd) or self.per_run_budget_usd < 0:
@@ -3111,6 +3138,28 @@ class LiveMicroVMAgent:
             self._problem, tool_mode=self._tool_mode, allow_board_read=allow_board_read
         )
         task_prompt = build_live_task_prompt(self._problem, hint)
+        board_state = _EpisodeBoardState()
+        self._bench = limits.v2 and self._problem.problem_id == "fp2-proved-fast-cpu"
+        self._remaining = limits.tool_output_bytes
+        if limits.v2:
+            baseline = limits.baseline_metric
+            if baseline is None:
+                baseline = self._problem.baseline_metric
+            task_prompt = task_prompt.replace(
+                f"Baseline metric: {self._problem.baseline_metric}",
+                f"Baseline metric: {baseline if baseline is not None else 'unmeasured'}",
+            ).rsplit("Beat the frontier", 1)[0]
+            task_prompt += (
+                f"Noise floor: {limits.noise_floor_pct:g}%. Turn budget: {limits.max_turns}. "
+                "Beat the frontier beyond noise, then call finish. At cap the diff is submitted."
+            )
+            if self._bench:
+                system_prompt += "\nAdditional tool: bench(reps=3), advisory paired timings."
+            if limits.profile_summary:
+                task_prompt += "\nProfile: " + sanitize_untrusted_hint(limits.profile_summary)
+            if allow_board_read:
+                digest = self._execute_board_read({}, turn=0, board_state=board_state)
+                task_prompt += "\n" + digest.observation
         prompt_text = system_prompt + "\n\n" + task_prompt
         messages: list[dict[str, object]] = [
             {"role": "system", "content": system_prompt},
@@ -3128,7 +3177,6 @@ class LiveMicroVMAgent:
             status="max_turns", turns=0, cost_usd=0.0, prompt_tokens=0, completion_tokens=0
         )
         self.partial_outcome = outcome
-        board_state = _EpisodeBoardState()
         interrupted = self._journal.recover()
         if interrupted:
             ids = ", ".join(str(e.get("call_id")) for e in interrupted)
@@ -3136,7 +3184,7 @@ class LiveMicroVMAgent:
             messages.append({"role": "user", "content": note})
             outcome.unknown_calls = [str(e.get("call_id")) for e in interrupted]
         tools = (
-            openai_tool_schemas(include_board_read=allow_board_read)
+            openai_tool_schemas(include_board_read=allow_board_read, bench=self._bench)
             if self._tool_mode == "native"
             else None
         )
@@ -3233,8 +3281,25 @@ class LiveMicroVMAgent:
         diff: DiffResult | None = None
         finished = False
         try:
+            meter = (
+                ResourceMeter(10**9, int(self._budget.cap_usd * 1e6), 86400) if limits.v2 else None
+            )
             for turn in range(limits.max_turns):
                 outcome.turns = turn + 1
+                if meter:
+                    fraction = outcome.turns / limits.max_turns
+                    warning = ""
+                    if fraction >= 0.9:
+                        warning = "90% warning: finish now."
+                    elif fraction >= 0.75:
+                        warning = "75% warning: prepare to finish."
+                    usage = meter.snapshot()
+                    tail = (
+                        f"\nTurn {turn + 1}/{limits.max_turns}. {warning} "
+                        f"Tokens used: {usage.tokens_used}; spent: {usage.spent_micro} microdollars; "
+                        f"tool output cap per call: {limits.tool_output_bytes} bytes."
+                    )
+                    messages[-1]["content"] = str(messages[-1]["content"]) + tail
                 try:
                     completion = self._llm.complete(messages, tools=tools, budget=self._budget)
                 except BudgetExceededError as exc:
@@ -3244,6 +3309,11 @@ class LiveMicroVMAgent:
                 except LLMClientError as exc:
                     outcome.status, outcome.error = "llm_error", str(exc)
                     break
+                if meter:
+                    meter.charge(
+                        completion.usage.prompt_tokens + completion.usage.completion_tokens,
+                        round(completion.usage.cost_usd * 1e6),
+                    )
                 outcome.cost_usd += completion.usage.cost_usd
                 outcome.prompt_tokens += completion.usage.prompt_tokens
                 outcome.completion_tokens += completion.usage.completion_tokens
@@ -3264,6 +3334,8 @@ class LiveMicroVMAgent:
                 )
                 if finished:
                     break
+            else:
+                finished = limits.v2
             try:
                 diff = self._worker.diff(session.session_id)
             except WorkerError as exc:
@@ -3419,6 +3491,8 @@ class LiveMicroVMAgent:
         allowed_tools = (
             (*TOOL_NAMES, BOARD_TOOL_NAME) if self._board_reader is not None else TOOL_NAMES
         )
+        if self._bench:
+            allowed_tools = (*allowed_tools, "bench")
         calls = list(completion.tool_calls)
         native = bool(calls)
         if not calls:
@@ -3474,8 +3548,20 @@ class LiveMicroVMAgent:
                 result = self._execute_board_read(
                     call.arguments, turn=turn, board_state=board_state
                 )
+            elif self._bench and call.name == "bench":
+                try:
+                    cmd = bench_command(self._problem.base_sha, call.arguments.get("reps", 3))
+                    result = toolbox.execute("bash", {"cmd": cmd}, call_id=call_id, turn=turn)
+                except ValueError as exc:
+                    result = ToolResult("bench", False, str(exc), None, 0)
             else:
                 result = toolbox.execute(call.name, call.arguments, call_id=call_id, turn=turn)
+            if limits.v2:
+                # Per-call cap (never zero): a depleting global budget would blind the
+                # agent to compiler errors late in the episode.
+                visible, _ = truncate_tool_output(result.observation, limits.tool_output_bytes)
+                self._remaining = max(0, self._remaining - len(visible.encode()))
+                result = replace(result, observation=visible)
             outcome.tool_calls += 1
             if result.unknown:
                 outcome.unknown_calls.append(call_id)
