@@ -384,3 +384,43 @@ def test_manifest_and_symlinks(tmp_path: Path) -> None:
     (tmp_path / "report.json").symlink_to(tmp_path / "outside")
     with pytest.raises(ValueError, match="symlink"):
         write_report(report(s, tmp_path), tmp_path)
+
+
+@pytest.mark.parametrize("failure", ["budget", "K"])
+def test_reuse_before_late_failure(tmp_path: Path, failure: str) -> None:
+    s = spec()
+    if failure == "K":
+        s = s.model_copy(update=dict(arms=(s.arms[0], s.arms[1].model_copy(update=dict(k=2)))))
+    a, b = plan(s, tmp_path)[:2]
+    assert a.arm == "base" and b.arm == "new"
+    for job in (a, b):
+        assert artifact(job, s.packs[0], 90, replay="shared")
+    if failure == "budget":
+        path = b.directory / "router/events.jsonl"
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), equiv_cost_usd=3)))
+    assert all(
+        not r["valid"] and "reused" in r["failure"] for r in report(s, tmp_path)["pools"][:2]
+    )
+
+
+def test_failed_pairs_block_significant_maximize_win(tmp_path: Path) -> None:
+    s = spec()
+    p = s.packs[0].model_copy(update=dict(direction="maximize"))
+    s = s.model_copy(update=dict(packs=(p,)))
+    for j in plan(s, tmp_path):
+        if j.arm == "base" or j.seed < 5:
+            assert artifact(j, p, 100 if j.arm == "base" else 500)
+    comparison = report(s, tmp_path)["comparisons"]["new"]
+    assert comparison["significant"] and len(comparison["failed_pairs"]) == 3
+    assert not comparison["exploratory_win"]
+
+
+def test_failed_variant_no_better_than_zero_gain(tmp_path: Path) -> None:
+    s = spec()
+    p = s.packs[0].model_copy(update=dict(direction="maximize"))
+    s = s.model_copy(update=dict(packs=(p,)))
+    for j in plan(s, tmp_path):
+        if j.seed < 2 and (j.arm == "base" or j.seed == 0):
+            assert artifact(j, p, 400 if j.arm == "base" else 100)
+    comparison = report(s, tmp_path)["comparisons"]["new"]
+    assert comparison["pack_deltas"][p.name][:2] == [-3, -3]

@@ -11,7 +11,7 @@ import sqlite3
 import subprocess
 import sys
 from collections import defaultdict
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing
 from datetime import datetime
 from hashlib import sha256
@@ -551,7 +551,9 @@ def execute(job: Job, p: Pack, digest: str) -> bool:
     return "failure" not in result
 
 
-def ingest(job: Job, p: Pack, *, router: Path | None = None) -> Row:
+def ingest(
+    job: Job, p: Pack, *, router: Path | None = None, register: Callable[[Row], None] | None = None
+) -> Row:
     records = list(_lines(job.manifest))
     if len(records) != 2:
         raise InvalidPool("interrupted or repeated execution")
@@ -562,6 +564,8 @@ def ingest(job: Job, p: Pack, *, router: Path | None = None) -> Row:
     if "failure" in end:
         raise InvalidPool(f"execution failed: {end['failure']}")
     score = _observe(job, p, digest)
+    if register is not None:
+        register(score["observations"])
     if canonical_sha256(score) != end["observation_digest"]:
         raise InvalidPool("coordinator observations changed")
     equiv = cash = 0.0
@@ -652,7 +656,11 @@ def _comparison(spec: Spec, arm: str, control: str, pools: list[Row]) -> Row:
         for seed in spec.paired_seeds:
             a, b = index[arm, p.name, seed], index[control, p.name, seed]
             invalid = not (a["valid"] and b["valid"])
-            delta = -1.0 if invalid else a["relative_improvement"] - b["relative_improvement"]
+            delta = (
+                min(-1.0, -abs(b.get("relative_improvement", 0.0)))
+                if invalid
+                else a["relative_improvement"] - b["relative_improvement"]
+            )
             # Steps decide tied outcomes but cannot manufacture statistical evidence.
             decision = delta or (a["verified_gains"] - b["verified_gains"])
             pair = dict(
@@ -682,7 +690,9 @@ def _comparison(spec: Spec, arm: str, control: str, pools: list[Row]) -> Row:
         pack_deltas=by_pack,
         pack_tests=tests,
         transfer=transfer,
-        exploratory_win=overall["significant"] and len(transfer) >= min(2, len(spec.packs)),
+        exploratory_win=not failed
+        and overall["significant"]
+        and len(transfer) >= min(2, len(spec.packs)),
         # A rotation block is not evidence that provider sampling used the seed.
         promote=False,
     )
@@ -700,22 +710,26 @@ def report(spec: Spec, root: Path, router: Path | None = None) -> Row:
     evidence: dict[str, list[Row]] = defaultdict(list)
     digests: dict[str, set[str]] = defaultdict(set)
     for job in plan(spec, root):
-        try:
-            score = ingest(job, packs[job.pack], router=router)
-            if score["episodes"] != arms[job.arm].k:
-                raise InvalidPool("unmatched K")
-            row = dict(**job.identity, valid=True, **score)
-            digests[job.pack].add(row["problem_digest"])
-            for aid, observation in row["observations"].items():
+        row: Row = dict(**job.identity, valid=False)
+
+        def register(observations: Row, row: Row = row) -> None:
+            for aid, observation in observations.items():
                 evidence["attempt:" + aid].append(row)
                 for key in set(observation["receipt_ids"]):
                     evidence["receipt:" + key].append(row)
                 for wid in observation["witness_runs"]:
                     if wid is not None:
                         evidence["witness:" + wid].append(row)
+
+        try:
+            score = ingest(job, packs[job.pack], router=router, register=register)
+            if score["episodes"] != arms[job.arm].k:
+                raise InvalidPool("unmatched K")
+            row.update(valid=True, **score)
+            digests[job.pack].add(row["problem_digest"])
         except ARTIFACT_ERRORS as exc:
             reason = str(exc) if isinstance(exc, InvalidPool) else "missing or invalid artifacts"
-            row = dict(**job.identity, valid=False, failure=reason)
+            row["failure"] = reason
         pools.append(row)
     # No first-writer advantage: invalidate both sides of a collision.
     for owners in evidence.values():
