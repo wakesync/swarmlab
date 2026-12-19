@@ -682,8 +682,15 @@ def _comparison(spec: Spec, arm: str, control: str, pools: list[Row]) -> Row:
         pack_deltas=by_pack,
         pack_tests=tests,
         transfer=transfer,
-        promote=overall["significant"] and len(transfer) >= min(2, len(spec.packs)),
+        exploratory_win=overall["significant"] and len(transfer) >= min(2, len(spec.packs)),
+        # A rotation block is not evidence that provider sampling used the seed.
+        promote=False,
     )
+
+
+def _option_names(arm: Arm) -> list[str]:
+    """Flag differences are useful; values can contain private router configuration."""
+    return [arg.partition("=")[0] for arg in arm.extra_args if arg.startswith("--")]
 
 
 def report(spec: Spec, root: Path, router: Path | None = None) -> Row:
@@ -750,7 +757,7 @@ def report(spec: Spec, root: Path, router: Path | None = None) -> Row:
         alpha=spec.alpha,
         min_nonzero_pairs=spec.min_nonzero_pairs,
         argv_differences={
-            a.name: dict(control=spec.arms[0].extra_args, variant=a.extra_args)
+            a.name: dict(control=_option_names(spec.arms[0]), variant=_option_names(a))
             for a in spec.arms[1:]
             if a.extra_args != spec.arms[0].extra_args
         },

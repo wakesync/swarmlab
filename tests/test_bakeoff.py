@@ -63,6 +63,10 @@ def test_plan(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert len(preview) == 16 and "argv" not in preview[0]
     assert jobs[0].argv[jobs[0].argv.index("--problem") + 1] == "one.json"
     assert list(tmp_path.iterdir()) == [config]
+    private = s.arms[1].model_copy(update=dict(extra_args=("--llm-url=private-value",)))
+    result = report(s.model_copy(update=dict(arms=(s.arms[0], private))), tmp_path)
+    assert result["argv_differences"]["new"]["variant"] == ["--llm-url"]
+    assert "private-value" not in json.dumps(result)
     for change in [
         dict(holdout_packs=["two"]),
         dict(extra_args=["--max-budget=5"]),
@@ -229,7 +233,8 @@ def test_report(tmp_path: Path, transfer: bool) -> None:
     result = report(s, tmp_path)
     comparison = result["comparisons"]["new"]
     assert comparison["significant"] and comparison["sampling"] == "unseeded"
-    assert comparison["promote"] is transfer
+    assert comparison["exploratory_win"] is transfer
+    assert comparison["promote"] is False
     assert comparison["transfer"] == (["one", "two"] if transfer else ["one"])
     assert result["arms"]["base"]["verified_gains"] == 0
     assert not result["arms"]["base"]["pareto"]
