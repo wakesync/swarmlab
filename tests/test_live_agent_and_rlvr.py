@@ -622,7 +622,7 @@ def test_reference_bench_arguments() -> None:
 
     args = shlex.split(bench_command("a" * 40, 7, 900))
     assert args[-2:] == ["a" * 40, "7"]
-    assert args[-3] == args[3] == "870"
+    assert args[3] == "870" and args[-3] == "868"
     compile(args[-4], "guest", "exec")
     for invalid in (True, 0, -1, 32, "2; exit"):
         with pytest.raises(ValueError):
@@ -4719,7 +4719,7 @@ def test_reference_guest_rebuilds_stale_cache_and_pairs_samples(
     (repo / "scripts").mkdir(parents=True)
     verifier = Path("scripts/bench_fp2_verifier.py")
     (repo / verifier).write_text("""
-import os, time
+import os, signal, subprocess, sys, time
 from pathlib import Path
 original = os.sched_getaffinity(0)
 FV_BATCH = 1
@@ -4728,13 +4728,22 @@ commands = lambda *a: ([], [])
 
 class Runner:
     def __init__(self, timeout, scratch, root):
-        assert 0 < timeout <= 870
+        assert 0 < timeout <= 868
         self.label = scratch.name
     def run(self, cmd, budget):
         assert os.sched_getaffinity(0) == original
         if Path('slow').exists():
-            time.sleep(20)
-        assert budget == 348
+            child = subprocess.Popen(['sleep', '20'], start_new_session=True,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                Path('child.pid').write_text(str(child.pid))
+                print('building', flush=True)
+                print('waiting', file=sys.stderr, flush=True)
+                time.sleep(20)
+            finally:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+        assert budget == 347
         print('build', self.label)
 
 def honest(run, cmd, cores):
@@ -4754,10 +4763,12 @@ def honest(run, cmd, cores):
         args[-4] = args[-4].replace("/tmp/reference-", f"{tmp_path}/reference-")
         return args
 
-    for dirty in (None, verifier, Path("untracked"), None):
+    for attempt, dirty in enumerate((None, verifier, Path("untracked"), None)):
+        before = base.stat().st_ino
         if dirty:
             (base / dirty).write_text("raise AssertionError")
         output = subprocess.check_output(command(900), cwd=repo, text=True, timeout=5).splitlines()
+        assert (base.stat().st_ino == before) == (attempt > 0 and dirty is None)
         assert not _git(base, "status", "--porcelain")
         assert [line for line in output if line.startswith("build")] == [
             "build baseline",
@@ -4776,6 +4787,10 @@ def honest(run, cmd, cores):
     sid = "a" * 32
     workers[0].sessions[sid] = repo
     toolbox = MicroVMToolbox(RemoteWorkerClient(workers[0].url), sid)
-    result = toolbox.run_bench(shlex.join(command(5)), call_id="slow", turn=1, timeout_s=5)
+    result = toolbox.run_bench(shlex.join(command(7)), call_id="slow", turn=1, timeout_s=7)
     assert not result.ok and not result.unknown and result.exit_code == 124
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((repo / "child.pid").read_text()), 0)
+    assert "bench deadline exceeded or killed (124/137, possibly OOM)" in result.observation
+    assert "building" in result.observation and "waiting" in result.observation
     assert toolbox.execute("bash", {"cmd": "test -f slow"}).exit_code == 0

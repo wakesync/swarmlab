@@ -1809,7 +1809,12 @@ class MicroVMToolbox:
         self._call_id, self._turn = call_id, turn
         result = self._run("bench", cmd, timeout_s)
         if result.exit_code in (124, 137):
-            return replace(result, ok=False, observation="bench deadline exceeded")
+            label = "bench deadline exceeded or killed (124/137, possibly OOM)"
+            return replace(
+                result,
+                ok=False,
+                observation=_bounded(f"{label}\n{result.observation}", self._max_obs),
+            )
         if result.exit_code:
             return replace(result, ok=False)
         return result

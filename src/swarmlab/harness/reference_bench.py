@@ -4,7 +4,12 @@ import re
 import shlex
 
 _GUEST = """
-import os, pathlib, runpy, statistics, subprocess, sys, tempfile, time
+import os, pathlib, runpy, signal, statistics, subprocess, sys, tempfile, time
+
+def terminate(signum, frame):
+    raise SystemExit(124)
+
+signal.signal(signal.SIGTERM, terminate)
 seconds, sha, count = sys.argv[1:]
 deadline = time.monotonic() + int(seconds)
 base = pathlib.Path('/tmp/reference-' + sha)
@@ -68,11 +73,23 @@ for label, values in samples.items():
 def bench_command(sha: str, reps: object, timeout_s: int) -> str:
     if not re.fullmatch("[0-9a-f]{40}", sha) or type(reps) is not int or not 1 <= reps <= 31:
         raise ValueError("bench requires a pinned SHA and integer reps in 1..31")
-    # Bound the whole process group, including checkout, staging and sampling.
+    # Runner owns separate sessions. Let its budgets expire first; TERM also
+    # unwinds Runner cleanup during the one-second kill grace.
     # Reserve time for kill escalation and returning the receipt before worker expiry.
     seconds = timeout_s - min(30, max(3, timeout_s // 10))
-    if seconds < 1:
+    if seconds <= 2:
         raise ValueError("bench timeout too short for safe teardown")
     return shlex.join(
-        ["timeout", "-k", "1", str(seconds), "python3", "-c", _GUEST, str(seconds), sha, str(reps)]
+        [
+            "timeout",
+            "-k",
+            "1",
+            str(seconds),
+            "python3",
+            "-c",
+            _GUEST,
+            str(seconds - 2),
+            sha,
+            str(reps),
+        ]
     )
