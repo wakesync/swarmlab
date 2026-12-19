@@ -724,8 +724,9 @@ def test_worker_main_rootfs_selection_and_validation(
     for bad_arg, expected in (
         ("relative.ext4", "--rootfs must be an absolute path"),
         (f"{ramdisk}/../flashprove2-rootfs.ext4", "--rootfs must be an absolute path"),
-        (str(link), "--rootfs must not be a symlink or directory"),
-        (str(subdir), "--rootfs must not be a symlink or directory"),
+        (str(link), "--rootfs must be an existing regular file"),
+        (str(subdir), "--rootfs must be an existing regular file"),
+        (str(ramdisk / "missing.ext4"), "--rootfs must be an existing regular file"),
     ):
         with pytest.raises(SystemExit) as exc:
             wd.main(["--ramdisk", str(ramdisk), "--rootfs", bad_arg])

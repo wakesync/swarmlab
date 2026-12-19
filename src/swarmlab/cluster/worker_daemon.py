@@ -2402,8 +2402,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.rootfs is not None:
         if not args.rootfs.is_absolute() or ".." in args.rootfs.parts:
             parser.error("--rootfs must be an absolute path without '..'")
-        if args.rootfs.is_symlink() or args.rootfs.is_dir():
-            parser.error("--rootfs must not be a symlink or directory")
+        if args.rootfs.is_symlink() or not args.rootfs.is_file():
+            parser.error("--rootfs must be an existing regular file, not a symlink")
         rootfs_path = args.rootfs
     else:
         rootfs_path = args.ramdisk / "flashprove-rootfs.ext4"
