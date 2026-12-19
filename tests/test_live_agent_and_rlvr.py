@@ -620,12 +620,13 @@ def test_reference_bench_arguments() -> None:
 
     from swarmlab.harness.reference_bench import bench_command
 
-    args = shlex.split(bench_command("a" * 40, 7))
+    args = shlex.split(bench_command("a" * 40, 7, 900))
     assert args[-2:] == ["a" * 40, "7"]
-    compile(args[-3], "guest", "exec")
+    assert args[-3] == args[3] == "870"
+    compile(args[-4], "guest", "exec")
     for invalid in (True, 0, -1, 32, "2; exit"):
         with pytest.raises(ValueError):
-            bench_command("a" * 40, invalid)
+            bench_command("a" * 40, invalid, 900)
 
 
 def test_multi_turn_agent_pass_records_valid_ledger(
@@ -4707,45 +4708,57 @@ def test_invalid_relay_batch(tmp_path: Path, problem: ProblemSpec, data: str) ->
 
 
 @pytest.mark.skipif(not hasattr(os, "sched_getaffinity"), reason="Linux guest")
-def test_reference_guest_rebuilds_stale_cache_and_pairs_samples(tmp_path: Path) -> None:
+def test_reference_guest_rebuilds_stale_cache_and_pairs_samples(
+    tmp_path: Path, workers: list[FakeWorker]
+) -> None:
     import shlex
 
     from swarmlab.harness.reference_bench import bench_command
 
-    sha = "a" * 40
-    base = tmp_path / f"reference-{sha}"
-    (base / ".git").mkdir(parents=True)
-    args = shlex.split(bench_command(sha, 3))
-    # Exercise the guest program in a separate interpreter, with no Git or Rust processes.
-    stub = """
-import subprocess, runpy, pathlib, types
-
-def git(cmd, **kwargs):
-    if cmd[1] == 'clone':
-        print('clone')
-        (cmd[-1] / '.git').mkdir(parents=True)
-    elif cmd[3] == 'checkout':
-        (cmd[2] / '.git/HEAD').write_text(cmd[-1])
-    else:
-        assert cmd[3] == 'rev-parse'
-        head = cmd[2] / '.git/HEAD'
-        return types.SimpleNamespace(returncode=0, stdout=head.read_text() if head.exists() else 'bad')
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    verifier = Path("scripts/bench_fp2_verifier.py")
+    (repo / verifier).write_text("""
+import os, time
+from pathlib import Path
+original = os.sched_getaffinity(0)
+FV_BATCH = 1
+frozen = prepare = lambda *a: None
+commands = lambda *a: ([], [])
 
 class Runner:
     def __init__(self, timeout, scratch, root):
+        assert 0 < timeout <= 870
         self.label = scratch.name
     def run(self, cmd, budget):
+        assert os.sched_getaffinity(0) == original
+        if Path('slow').exists():
+            time.sleep(20)
+        assert budget == 348
         print('build', self.label)
 
-subprocess.run = git
-runpy.run_path = lambda path: dict(Runner=Runner, frozen=lambda *a: None, prepare=lambda *a: None,
-    commands=lambda *a: ([], []), FV_BATCH=1,
-    honest=lambda run, *a: (print('verify', run.__self__.label), 1.0))
-"""
-    args[2] = stub + args[2].replace("/tmp/reference-", f"{tmp_path}/reference-")
-    for attempt in range(2):
-        output = subprocess.check_output(args, cwd=tmp_path, text=True, timeout=5).splitlines()
-        assert output.count("clone") == 1 - attempt
+def honest(run, cmd, cores):
+    assert os.sched_getaffinity(0) == set(cores)
+    print('verify', run.__self__.label)
+    return None, 1.0
+""")
+    _git(repo, "init")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "fixture")
+    sha = _git(repo, "rev-parse", "HEAD").strip()
+    base = tmp_path / f"reference-{sha}"
+    (base / ".git").mkdir(parents=True)
+
+    def command(timeout: int) -> list[str]:
+        args = shlex.split(bench_command(sha, 3, timeout))
+        args[-4] = args[-4].replace("/tmp/reference-", f"{tmp_path}/reference-")
+        return args
+
+    for dirty in (None, verifier, Path("untracked"), None):
+        if dirty:
+            (base / dirty).write_text("raise AssertionError")
+        output = subprocess.check_output(command(900), cwd=repo, text=True, timeout=5).splitlines()
+        assert not _git(base, "status", "--porcelain")
         assert [line for line in output if line.startswith("build")] == [
             "build baseline",
             "build current",
@@ -4758,3 +4771,11 @@ runpy.run_path = lambda path: dict(Runner=Runner, frozen=lambda *a: None, prepar
             "baseline",
             "current",
         ]
+
+    (repo / "slow").touch()
+    sid = "a" * 32
+    workers[0].sessions[sid] = repo
+    toolbox = MicroVMToolbox(RemoteWorkerClient(workers[0].url), sid)
+    result = toolbox.run_bench(shlex.join(command(5)), call_id="slow", turn=1, timeout_s=5)
+    assert not result.ok and not result.unknown and result.exit_code == 124
+    assert toolbox.execute("bash", {"cmd": "test -f slow"}).exit_code == 0

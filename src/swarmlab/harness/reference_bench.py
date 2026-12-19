@@ -4,15 +4,20 @@ import re
 import shlex
 
 _GUEST = """
-import os, pathlib, runpy, statistics, subprocess, sys, tempfile
-sha, count = sys.argv[1:]
+import os, pathlib, runpy, statistics, subprocess, sys, tempfile, time
+seconds, sha, count = sys.argv[1:]
+deadline = time.monotonic() + int(seconds)
 base = pathlib.Path('/tmp/reference-' + sha)
 
 def pinned(path):
     if path.is_symlink() or not (path / '.git').is_dir():
         return False
     head = subprocess.run(['git', '-C', path, 'rev-parse', 'HEAD'], capture_output=True, text=True)
-    return head.returncode == 0 and head.stdout.strip() == sha
+    if head.returncode or head.stdout.strip() != sha:
+        return False
+    status = subprocess.run(['git', '-C', path, 'status', '--porcelain', '--untracked-files=all'],
+                            capture_output=True)
+    return status.returncode == 0 and not status.stdout
 
 if not pinned(base):
     with tempfile.TemporaryDirectory(dir=base.parent) as staging:
@@ -29,14 +34,16 @@ if not pinned(base):
 # This advisory sample is not a replacement for the independent Witness.
 fp = runpy.run_path(str(base / 'scripts/bench_fp2_verifier.py'))
 core = min(os.sched_getaffinity(0))
-os.sched_setaffinity(0, {core})
 
 def build(tree, scratch):
     scratch.mkdir()
     root = scratch / 'source'
     fp['frozen'](tree, False, root)
-    runner = fp['Runner'](1800, scratch, root)
-    runner.run(['sh', 'proved/build.sh', 'native'], budget=600)
+    remaining = int(deadline - time.monotonic())
+    if remaining < 1:
+        sys.exit('bench deadline exceeded')
+    runner = fp['Runner'](remaining, scratch, root)
+    runner.run(['sh', 'proved/build.sh', 'native'], budget=min(600, remaining, max(1, int(seconds) * 2 // 5)))
     fixture = fp['prepare'](scratch, root)
     cmd, _ = fp['commands'](fixture, root)
     return runner.run, cmd
@@ -48,6 +55,7 @@ samples = {'baseline': [], 'current': []}
 with tempfile.TemporaryDirectory() as tmp:
     pair = [('baseline', base), ('current', pathlib.Path.cwd())]
     builds = {label: build(tree, pathlib.Path(tmp) / label) for label, tree in pair}
+    os.sched_setaffinity(0, {core})
     for i in range(int(count)):
         for label, _ in (pair[::-1] if i % 2 else pair):
             samples[label].append(sample(*builds[label]))
@@ -57,7 +65,14 @@ for label, values in samples.items():
 """
 
 
-def bench_command(sha: str, reps: object) -> str:
+def bench_command(sha: str, reps: object, timeout_s: int) -> str:
     if not re.fullmatch("[0-9a-f]{40}", sha) or type(reps) is not int or not 1 <= reps <= 31:
         raise ValueError("bench requires a pinned SHA and integer reps in 1..31")
-    return shlex.join(["python3", "-c", _GUEST, sha, str(reps)])
+    # Bound the whole process group, including checkout, staging and sampling.
+    # Reserve time for kill escalation and returning the receipt before worker expiry.
+    seconds = timeout_s - min(30, max(3, timeout_s // 10))
+    if seconds < 1:
+        raise ValueError("bench timeout too short for safe teardown")
+    return shlex.join(
+        ["timeout", "-k", "1", str(seconds), "python3", "-c", _GUEST, str(seconds), sha, str(reps)]
+    )

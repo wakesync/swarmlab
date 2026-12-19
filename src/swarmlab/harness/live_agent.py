@@ -1807,7 +1807,12 @@ class MicroVMToolbox:
 
     def run_bench(self, cmd: str, *, call_id: str, turn: int, timeout_s: int) -> ToolResult:
         self._call_id, self._turn = call_id, turn
-        return self._run("bench", cmd, timeout_s)
+        result = self._run("bench", cmd, timeout_s)
+        if result.exit_code in (124, 137):
+            return replace(result, ok=False, observation="bench deadline exceeded")
+        if result.exit_code:
+            return replace(result, ok=False)
+        return result
 
     def execute(
         self,
@@ -3577,7 +3582,11 @@ class LiveMicroVMAgent:
                 )
             elif self._bench and call.name == "bench":
                 try:
-                    cmd = bench_command(self._problem.base_sha, call.arguments.get("reps", 3))
+                    cmd = bench_command(
+                        self._problem.base_sha,
+                        call.arguments.get("reps", 3),
+                        limits.bench_timeout_s,
+                    )
                     result = toolbox.run_bench(
                         cmd, call_id=call_id, turn=turn, timeout_s=limits.bench_timeout_s
                     )
