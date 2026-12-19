@@ -765,7 +765,10 @@ class FleetTask:
     def preflight(self) -> None:
         """SubmissionGate has no preflight hook; non-PatchGuardGate gates skip this check."""
         if isinstance(self.gate, PatchGuardGate):
-            self.gate.preflight(self.problem, require_pin=self.problem.problem_id in FP2_IDS)
+            if self.problem.problem_id in FP2_IDS:
+                self.gate.preflight(self.problem, require_pin=True)
+            else:
+                self.gate.preflight(self.problem)
 
 
 type LLMFactory = Callable[[int], ChatClient]
