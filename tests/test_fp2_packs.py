@@ -222,17 +222,24 @@ def test_real_cpu_mirror_scope(tmp_path: Path) -> None:
             path = mirror / name
             assert path.is_file() and not path.is_symlink()
             assert hashlib.sha256(path.read_bytes()).hexdigest() == expected
-    assert in_scope == manifest.file_count - 1
+    # The upstream FILES manifest omits itself and the scripts and tests from #328.
+    extras = (
+        "FILES",
+        "scripts/audit_fp2_models.py",
+        "scripts/bench_fp2_verifier.py",
+        "tests/test_audit_fp2_models.py",
+        "tests/test_bench_fp2_verifier.py",
+    )
+    assert all((mirror / name).is_file() for name in extras)
+    assert in_scope + len(extras) == manifest.file_count
 
-    # When #328 bench_fp2_verifier.py is available, run its real frozen() scope check directly.
-    bench_path = Path(bench_env) if bench_env else repo / "scripts/bench_fp2_verifier.py"
-    if bench_path.is_file():
-        spec = importlib.util.spec_from_file_location("bench_fp2_verifier_mod", bench_path)
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        mod.frozen(mirror, False)
-        mod.frozen(mirror, True)
+    bench_path = Path(bench_env) if bench_env else mirror / "scripts/bench_fp2_verifier.py"
+    spec = importlib.util.spec_from_file_location("bench_fp2_verifier_mod", bench_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.frozen(mirror, False)
+    mod.frozen(mirror, True)
 
 
 @pytest.mark.parametrize("pid", sorted(FP2_IDS))
