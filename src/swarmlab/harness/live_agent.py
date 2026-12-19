@@ -87,7 +87,7 @@ from swarmlab.contracts.fp2 import FP2_IDS, fp2_bound, fp2_invalid_output, fp2_r
 from swarmlab.contracts.frontier import FrontierSnapshot, receipt_replay_key
 from swarmlab.contracts.invariants import max_evidence_level
 from swarmlab.core import relay
-from swarmlab.harness.freehand import ResourceMeter, neutralize_prompt_labels, truncate_tool_output
+from swarmlab.harness.freehand import ResourceMeter, neutralize_prompt_labels
 from swarmlab.harness.reference_bench import bench_command
 from swarmlab.harness.scrub import scrub_text
 from swarmlab.harness.trajectories import build_trajectory, compute_reward_scalar
@@ -170,6 +170,24 @@ VALID_BOARD_KINDS: tuple[BoardKindFilter, ...] = ("all", "finding", "failure", "
 MAX_BOARD_READS_PER_EPISODE = 8
 MAX_BOARD_READ_CHARS = 3500
 MAX_BOARD_READ_BYTES = 4096
+MIN_TOOL_OUTPUT_BYTES = 256
+MAX_TOOL_OUTPUT_BYTES = 64_000
+
+
+def truncate_head_tail(text: str, limit: int) -> str:
+    """Keep head and tail of ``text`` within ``limit`` UTF-8 bytes (marker included)."""
+    if not MIN_TOOL_OUTPUT_BYTES <= limit <= MAX_TOOL_OUTPUT_BYTES:
+        raise ValueError("tool output limit out of range")
+    data = text.encode()
+    if len(data) <= limit:
+        return text
+    marker = f"\n[truncated: {len(data)} bytes total]\n"
+    room = limit - len(marker.encode())
+    head = data[: (room + 1) // 2].decode(errors="ignore")
+    tail = data[len(data) - room // 2 :].decode(errors="ignore")
+    return head + marker + tail
+
+
 _MAX_BOARD_SEQ = (1 << 63) - 1
 
 _MAX_WORKER_RESPONSE_BYTES = 16 * 1024 * 1024
@@ -2926,7 +2944,9 @@ class AgentLimits:
         return self.harness_profile == "v2"
 
     def __post_init__(self) -> None:
-        if self.harness_profile not in ("v1", "v2") or self.tool_output_bytes < 1:
+        if self.harness_profile not in ("v1", "v2") or not (
+            MIN_TOOL_OUTPUT_BYTES <= self.tool_output_bytes <= MAX_TOOL_OUTPUT_BYTES
+        ):
             raise ValueError("invalid profile or tool output budget")
         if not math.isfinite(self.noise_floor_pct) or self.noise_floor_pct < 0:
             raise ValueError("invalid noise floor")
@@ -3556,10 +3576,13 @@ class LiveMicroVMAgent:
                     result = ToolResult("bench", False, str(exc), None, 0)
             else:
                 result = toolbox.execute(call.name, call.arguments, call_id=call_id, turn=turn)
-            if limits.v2:
+            if limits.v2 and call.name != BOARD_TOOL_NAME:
                 # Per-call cap (never zero): a depleting global budget would blind the
-                # agent to compiler errors late in the episode.
-                visible, _ = truncate_tool_output(result.observation, limits.tool_output_bytes)
+                # agent to compiler errors late in the episode. Board reads are exempt:
+                # they are already bounded (MAX_BOARD_READ_BYTES) and their receipts
+                # record exactly the posts rendered, so head/tail cutting would make
+                # observed_board_seqs overstate what the agent saw.
+                visible = truncate_head_tail(result.observation, limits.tool_output_bytes)
                 self._remaining = max(0, self._remaining - len(visible.encode()))
                 result = replace(result, observation=visible)
             outcome.tool_calls += 1

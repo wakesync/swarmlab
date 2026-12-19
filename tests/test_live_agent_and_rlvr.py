@@ -556,13 +556,15 @@ def test_reference_v2_cap_prefix_and_digest(
             witness=RemoteWorkerClient(workers[1].url),
             gate=PatchGuardGate(),
             ledger_root=tmp_path / "ledger",
-            board_reader=lambda *_: BoardReadResult("avoid duplicate work", (1,), ("a" * 64,)),
+            board_reader=lambda _after, _kind: BoardReadResult(
+                "avoid duplicate work", (1,), ("a" * 64,)
+            ),
             limits=AgentLimits(
                 harness_profile="v2",
                 baseline_metric=12.5,
                 max_turns=4,
                 profile_summary="hot path",
-                tool_output_bytes=10,
+                tool_output_bytes=300,
             ),
         )
         outcome = agent.run()
@@ -580,9 +582,31 @@ def test_reference_v2_cap_prefix_and_digest(
         if i:
             previous = history[i - 1]
             assert json.dumps(messages[: len(previous)]) == json.dumps(previous)
-            assert "cap per call: 10 bytes" in messages[-1]["content"]
+            assert "cap per call: 300 bytes" in messages[-1]["content"]
     assert "75% warning" in history[2][-1]["content"]
     assert "90% warning" in history[3][-1]["content"]
+
+
+def test_reference_v2_default_output_cap_and_validation() -> None:
+    from swarmlab.harness.live_agent import (
+        MAX_TOOL_OUTPUT_BYTES,
+        MIN_TOOL_OUTPUT_BYTES,
+        truncate_head_tail,
+    )
+
+    default = AgentLimits(harness_profile="v2")
+    assert MIN_TOOL_OUTPUT_BYTES <= default.tool_output_bytes <= MAX_TOOL_OUTPUT_BYTES
+    short = "error[E0308]: mismatched types"
+    assert truncate_head_tail(short, default.tool_output_bytes) == short
+    long = "HEAD" + "x" * 50_000 + "TAIL"
+    cut = truncate_head_tail(long, default.tool_output_bytes)
+    assert len(cut.encode()) <= default.tool_output_bytes
+    assert cut.startswith("HEAD") and cut.endswith("TAIL") and "[truncated" in cut
+    multibyte = "\u00e9" * 10_000
+    assert len(truncate_head_tail(multibyte, 301).encode()) <= 301
+    for bad in (0, 10, MIN_TOOL_OUTPUT_BYTES - 1, MAX_TOOL_OUTPUT_BYTES + 1):
+        with pytest.raises(ValueError):
+            AgentLimits(harness_profile="v2", tool_output_bytes=bad)
 
 
 def test_reference_bench_arguments() -> None:
