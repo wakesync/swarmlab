@@ -902,13 +902,17 @@ def _inner_cfg_attrs(source: str, code: str) -> Counter[str]:
 
 
 def _has_cfg_test(code: str) -> bool:
-    for match in re.finditer(r"\bcfg!?\s*\(", code):
+    if re.search(r"\bcfg(?:_attr)?\s+as\b", code):
+        return True
+    for match in re.finditer(r"\bcfg(?:_attr)?(?:\s*!\s*([(\[{])|\s*(\())", code):
+        open_d = code[match.end() - 1]
+        close_d = _MATCH_CLOSE[open_d]
         depth = 1
         i = match.end()
         while i < len(code) and depth > 0:
-            if code[i] == "(":
+            if code[i] == open_d:
                 depth += 1
-            elif code[i] == ")":
+            elif code[i] == close_d:
                 depth -= 1
             i += 1
         if depth != 0 or re.search(r"\btest\b", code[match.end() : i]):

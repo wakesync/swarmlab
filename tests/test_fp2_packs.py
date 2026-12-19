@@ -974,12 +974,37 @@ def test_rust_inline_test_paren_wrapper_end_to_end(
         "if cfg!(not(test)) { return false; }",
         "if cfg!(any(all(unix), test)) { return true; }",
         "if r#cfg!(test) { return true; }",
+        "#[cfg_attr(test, cfg(any()))]",
+        "#[cfg_attr(not(test), cfg(any()))]",
+        "if cfg ! (test) { return true; }",
+        "if cfg![test] { return true; }",
+        "if cfg!{test} { return true; }",
+        "if cfg ! [test] { return true; }",
+        "if cfg ! {test} { return true; }",
+        "use core::cfg as c;",
+        "use core::cfg_attr as ca;",
+        "if cfg![test",
     ],
 )
 def test_fp2_cfg_test_rejected_all_rust_packs(pid: str, snippet: str) -> None:
     target = "proved/src/hash.rs" if pid == FP2_CORE else PATHS[pid]
     policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=pid)
     assert not check_static_anti_vacuity(patch(target, snippet), policy).ok
+
+
+@pytest.mark.parametrize("pid", [FP2_INDEX, FP2_CORE, FP2_FAST])
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        '#[cfg_attr(target_arch = "x86_64", inline(always))]',
+        "if cfg![unix] { return true; }",
+        "if cfg!{unix} { return true; }",
+    ],
+)
+def test_fp2_benign_cfg_allowed_all_rust_packs(pid: str, snippet: str) -> None:
+    target = "proved/src/hash.rs" if pid == FP2_CORE else PATHS[pid]
+    policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=pid)
+    assert check_static_anti_vacuity(patch(target, snippet), policy).ok
 
 
 def test_new_rs_file_checked_by_witness_and_live_gate(
