@@ -704,6 +704,71 @@ def test_worker_main_exposes_jailed_verify_flag() -> None:
     )
     assert res.returncode == 0
     assert "--jailed-verify" in res.stdout and "--require-ticket" in res.stdout
+    assert "--rootfs" in res.stdout
+
+
+def test_worker_main_rootfs_selection_and_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import swarmlab.cluster.worker_daemon as wd
+
+    ramdisk = tmp_path / "ramdisk"
+    ramdisk.mkdir()
+    custom = ramdisk / "flashprove2-rootfs.ext4"
+    custom.write_bytes(b"img")
+    link = ramdisk / "link.ext4"
+    link.symlink_to(custom)
+    subdir = ramdisk / "dir.ext4"
+    subdir.mkdir()
+
+    for bad_arg, expected in (
+        ("relative.ext4", "--rootfs must be an absolute path"),
+        (f"{ramdisk}/../flashprove2-rootfs.ext4", "--rootfs must be an absolute path"),
+        (str(link), "--rootfs must be an existing regular file"),
+        (str(subdir), "--rootfs must be an existing regular file"),
+        (str(ramdisk / "missing.ext4"), "--rootfs must be an existing regular file"),
+    ):
+        with pytest.raises(SystemExit) as exc:
+            wd.main(["--ramdisk", str(ramdisk), "--rootfs", bad_arg])
+        assert exc.value.code == 2
+        assert expected in capsys.readouterr().err
+
+    seen: list[tuple[Path, Path]] = []
+
+    class _FakeDaemon:
+        def __init__(self, *_a: Any, pool: Any, backend: Any, **_kw: Any) -> None:
+            seen.append((pool.rootfs, backend.rootfs_path))
+
+        def start(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def wait_closed(self) -> None:
+            pass
+
+    class _StoppedEvent:
+        def set(self) -> None:
+            pass
+
+        def wait(self) -> None:
+            pass
+
+    def _noop(*_a: object) -> None:
+        pass
+
+    monkeypatch.setenv("SWARMLAB_WORKER_TOKEN", TEST_TOKEN)
+    monkeypatch.setattr(wd, "ClusterWorkerDaemon", _FakeDaemon)
+    monkeypatch.setattr(wd.threading, "Event", _StoppedEvent)
+    monkeypatch.setattr(wd.signal, "signal", _noop)
+
+    assert wd.main(["--ramdisk", str(ramdisk)]) == 0
+    assert wd.main(["--ramdisk", str(ramdisk), "--rootfs", str(custom)]) == 0
+    assert seen == [
+        (ramdisk / "flashprove-rootfs.ext4", ramdisk / "flashprove-rootfs.ext4"),
+        (custom, custom),
+    ]
 
 
 # ---------------------------------------------------------------------------

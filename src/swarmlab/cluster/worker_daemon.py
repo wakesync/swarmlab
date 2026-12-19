@@ -2315,6 +2315,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--idle-seconds", type=int, default=600)
     parser.add_argument("--ramdisk", type=Path, default=RAMDISK)
     parser.add_argument(
+        "--rootfs",
+        type=Path,
+        default=None,
+        help="Read-only guest rootfs ext4 image path (default: <ramdisk>/flashprove-rootfs.ext4).",
+    )
+    parser.add_argument(
         "--patch-path",
         action="append",
         default=None,
@@ -2393,6 +2399,14 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"--max-staging-mib must be within 1..{MAX_STAGING_MIB}")
     if not 1 <= args.max_staging_files <= MAX_STAGING_FILES:
         parser.error(f"--max-staging-files must be within 1..{MAX_STAGING_FILES}")
+    if args.rootfs is not None:
+        if not args.rootfs.is_absolute() or ".." in args.rootfs.parts:
+            parser.error("--rootfs must be an absolute path without '..'")
+        if args.rootfs.is_symlink() or not args.rootfs.is_file():
+            parser.error("--rootfs must be an existing regular file, not a symlink")
+        rootfs_path = args.rootfs
+    else:
+        rootfs_path = args.ramdisk / "flashprove-rootfs.ext4"
     patch_paths = tuple(cast(list[str], args.patch_path or [])) or DEFAULT_ALLOWED_PATHS
     frozen_paths = tuple(cast(list[str], args.frozen_path or [])) or DEFAULT_FROZEN_PATHS
     token = os.environ.get("SWARMLAB_WORKER_TOKEN", "")
@@ -2406,7 +2420,7 @@ def main(argv: list[str] | None = None) -> int:
     pool = FirecrackerSnapshotPool(
         ramdisk=args.ramdisk,
         gateway_port=args.gateway_port,
-        rootfs_path=args.ramdisk / "flashprove-rootfs.ext4",
+        rootfs_path=rootfs_path,
         kernel_path=args.ramdisk / "vmlinux-6.1.102",
     )
     daemon = ClusterWorkerDaemon(
