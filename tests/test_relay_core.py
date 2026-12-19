@@ -102,6 +102,8 @@ def test_leg_export() -> None:
         kind=EventKind.LEG_COMPLETED,
         payload={
             "leg_id": "a",
+            "problem_id": "private-problem",
+            "attempt_id": "private-parent",
             "handoff": "code",
             "stretch_tier": "bold",
             "promoted": True,
@@ -116,4 +118,23 @@ def test_leg_export() -> None:
         payload = project_event_for_export(event, level).payload
         assert payload["metric"] == 2 and payload["promoted"] and payload["replicates"] == 3
         assert payload["handoff"] == "code" and payload["stretch_tier"] == "bold"
+        child = event.model_copy(
+            update={
+                "payload": {
+                    **event.payload,
+                    "attempt_id": "private-child",
+                    "parent_attempt_id": "private-parent",
+                    "seed_attempt_id": "private-parent",
+                }
+            }
+        )
+        exported = project_event_for_export(child, level).payload
+        assert exported["parent_attempt_id"] == payload["attempt_id"] == exported["seed_attempt_id"]
+        assert exported["problem_id"] == payload["problem_id"]
+        assert "private" not in str(exported)
         assert "private" not in str(payload)
+
+
+def test_conservative_witnessed_median() -> None:
+    assert relay.witnessed_median([9, 1, 3, 6], minimize=True) == 6
+    assert relay.witnessed_median([9, 1, 3, 6], minimize=False) == 3

@@ -236,6 +236,7 @@ _PUBLIC: dict[EventKind, dict[str, Any]] = {
     },
     EventKind.FRONTIER_UPDATE: {"problem_id": str, "value": float, "step": int},
     EventKind.LEG_COMPLETED: {
+        "problem_id": str,
         "leg_id": str,
         "attempt_id": str,
         "parent_attempt_id": str,
@@ -394,7 +395,8 @@ def _public_fields(
                 cast("Mapping[str, Any]", rule), cast("Mapping[str, Any]", value), verify
             )
         elif rule is str and isinstance(value, str):
-            out[key] = summary_id(key, value, verify=verify)
+            domain = "attempt_id" if key in ("parent_attempt_id", "seed_attempt_id") else key
+            out[key] = summary_id(domain, value, verify=verify)
         elif (
             (rule is bool and type(value) is bool)
             or (rule is int and type(value) is int)

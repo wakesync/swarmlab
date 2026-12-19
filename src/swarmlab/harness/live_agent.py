@@ -60,8 +60,9 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http.client import HTTPMessage
 from pathlib import Path
-from statistics import median
 from typing import IO, Any, Literal, Protocol, cast
+
+from pydantic import TypeAdapter
 
 from swarmlab.contracts import (
     Attempt,
@@ -2412,7 +2413,7 @@ def measured_candidate(
             attempt.problem_id,
             attempt.base_sha,
             attempt.patch_diff,
-            median(values),
+            relay.witnessed_median(values, minimize=problem.verifier.direction.value == "minimize"),
             True,
             True,
             min(int(r.evidence_level) for r in samples),
@@ -2428,6 +2429,9 @@ def publish_batch(root: Path, problem: ProblemSpec, batches: list[list[str]]) ->
     _atomic_write(root / "relay" / f"{problem.problem_id}.json", json.dumps(batches).encode())
 
 
+_RELAY_BATCHES = TypeAdapter(list[list[str]])
+
+
 def guarded_frontier(
     root: Path, problem: ProblemSpec, floor: EvidenceLevel, policy: relay.Policy
 ) -> tuple[relay.SeedCandidate | None, float, list[list[str]], set[str]]:
@@ -2436,9 +2440,16 @@ def guarded_frontier(
     # denotes a separate RPC, even when deterministic receipts hash identically.
     store = LedgerStore(root)
     path = root / "relay" / f"{problem.problem_id}.json"
-    batches: list[list[str]] = json.loads(path.read_text()) if path.exists() else []
-    known = {rid for batch in batches for rid in batch}
     receipts = {r.receipt_id: r for r in store.list_receipts(problem.problem_id)}
+    try:
+        batches = (
+            _RELAY_BATCHES.validate_json(path.read_bytes(), strict=True) if path.exists() else []
+        )
+    except ValueError as exc:
+        raise ValueError(f"Invalid relay batches: {path.name}") from exc
+    if any(not batch or any(rid not in receipts for rid in batch) for batch in batches):
+        raise ValueError(f"Invalid relay batches: {path.name}")
+    known = {rid for batch in batches for rid in batch}
     attempts = {a.attempt_id: a for a in store.list_attempts(problem.problem_id)}
     imports = [
         [r.receipt_id]
@@ -2506,7 +2517,7 @@ def record_live_attempt(
     samples = [receipt, *additional]
     candidate = measured_candidate(problem, attempt, samples, evidence_floor)
     trusted = all(is_eligible_receipt(r, evidence_floor) for r in samples)
-    duplicate = attempt.patch_diff in seen
+    duplicate = receipt.verdict is Verdict.PASS and attempt.patch_diff in seen
     promoted = (
         candidate is not None
         and not duplicate
@@ -2904,6 +2915,8 @@ class LiveRunOutcome:
     cost_usd: float
     prompt_tokens: int
     completion_tokens: int
+    seed_rejected: bool = False
+    seed_stale: bool = False
     session_node: str | None = None
     session_daemon_id: str | None = None
     witness_node: str | None = None
@@ -3112,13 +3125,15 @@ class LiveMicroVMAgent:
             else None
         )
 
+        seed = hint.seed_patch if hint and hint.handoff != "none" else None
         try:
-            seed = hint.seed_patch if hint and hint.handoff != "none" else None
             self._seed_patch = seed
-            if hint:
-                if seed and self._parent_attempt_id not in (None, hint.seed_attempt_id):
-                    raise WorkerError("mismatched seed parent")
-                self._parent_attempt_id = hint.seed_attempt_id
+            if (
+                hint
+                and seed
+                and not relay.parent_matches_seed(self._parent_attempt_id, hint.seed_attempt_id)
+            ):
+                raise WorkerError("mismatched seed parent")
             if seed or (hint and hint.seed_attempt_id):
                 if (
                     not seed
@@ -3136,6 +3151,7 @@ class LiveMicroVMAgent:
                     or winner.attempt_id != hint.seed_attempt_id
                     or winner.patch_diff != seed
                 ):
+                    outcome.seed_stale = True
                     raise WorkerError("stale or mismatched relay seed")
                 session = self._worker.create_session(
                     self._source,
@@ -3152,7 +3168,17 @@ class LiveMicroVMAgent:
                 )
         except WorkerError as exc:
             outcome.status, outcome.error = "worker_error", str(exc)
+            outcome.seed_rejected = (
+                bool(seed)
+                and exc.status in (None, 400)
+                and any(
+                    marker in str(exc).lower()
+                    for marker in ("seed patch", "seed digest", "seed apply failed")
+                )
+            )
             return outcome
+        if hint:
+            self._parent_attempt_id = hint.seed_attempt_id
         outcome.session_node = session.node
         outcome.session_daemon_id = session.daemon_id
         self._emit(
@@ -3166,7 +3192,11 @@ class LiveMicroVMAgent:
                 "restored_from_snapshot": session.restored_from_snapshot,
             },
         )
-        if hint is not None and hint.board_post_seqs:
+        if (
+            hint is not None
+            and hint.handoff in ("code+notes", "code+summary")
+            and hint.board_post_seqs
+        ):
             initial_entry = board_state.record(
                 source="initial",
                 turn=None,
@@ -3603,15 +3633,26 @@ class LiveMicroVMAgent:
                         problem, attempt, [receipt, sample], self._evidence_floor
                     ):
                         break
+        samples = [receipt, *additional]
+        measured = measured_candidate(problem, attempt, samples, self._evidence_floor)
+        selected = next(
+            (
+                i
+                for i, r in enumerate(samples)
+                if r.verdict is not Verdict.PASS or (measured and r.metric_value == measured.metric)
+            ),
+            0,
+        )
+        selected_receipt, trace = samples[selected], traces[selected]
         steps.append(
             ToolStep(
                 step_index=len(steps),
                 tool_name="witness.verify",
                 input_summary=f"verify_cmd={shlex.join(problem.verifier.command)}",
                 output_summary=_scrubbed(
-                    f"verdict={receipt.verdict.value} metric={receipt.metric_value} "
-                    f"evidence={int(receipt.evidence_level)} node={trace.node} "
-                    f"hostile_runs={trace.hostile_runs} reason={receipt.failure_reason}",
+                    f"verdict={selected_receipt.verdict.value} metric={selected_receipt.metric_value} "
+                    f"evidence={int(selected_receipt.evidence_level)} node={trace.node} "
+                    f"hostile_runs={trace.hostile_runs} reason={selected_receipt.failure_reason}",
                     self._limits.max_step_chars,
                 ),
                 exit_code=None,

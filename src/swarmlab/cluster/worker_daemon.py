@@ -135,6 +135,10 @@ class _Repo(BaseModel):
         return self
 
 
+class _SeedRejected(ValueError):
+    """Seed-specific validation failure, safe to classify without exporting input."""
+
+
 class _Create(_Repo):
     allowed_paths: tuple[str, ...] = ()
     frozen_paths: tuple[str, ...] = ()
@@ -148,17 +152,17 @@ class _Create(_Repo):
             or "\x00" in self.seed_patch
             or not self.seed_patch.startswith(("diff --git ", "--- "))
         ):
-            raise ValueError("expected pinned git diff")
+            raise _SeedRejected("expected pinned git diff")
         digest = hashlib.sha256((self.seed_patch or "").encode()).hexdigest()
         if bool(self.seed_patch) != bool(self.seed_patch_sha256) or (
             self.seed_patch and digest != self.seed_patch_sha256
         ):
-            raise ValueError("seed digest mismatch")
+            raise _SeedRejected("seed digest mismatch")
         if (
             self.seed_patch
             and not inspect_unified_diff(self.seed_patch, self.allowed_paths, self.frozen_paths).ok
         ):
-            raise ValueError("invalid seed patch policy")
+            raise _SeedRejected("invalid seed patch policy")
         return self
 
     work_mib: int = Field(default=512, ge=32, le=4096)
@@ -1536,7 +1540,12 @@ class ClusterWorkerDaemon:
             f"| sha256sum -c - && git update-index --refresh && "
             f"git apply --index --whitespace=nowarn -- {path}.diff && rm -- {path} {path}.diff"
         )
-        ClusterWorkerDaemon._jailed_setup(vm, setup, 60)
+        try:
+            ClusterWorkerDaemon._jailed_setup(vm, setup, 60)
+        except _HTTPError as exc:
+            if exc.code == 500:
+                raise _HTTPError(400, "seed apply failed") from exc
+            raise
 
     def _create(self, req: _Create) -> dict[str, object]:
         self._acquire(verify=False)
@@ -1602,7 +1611,7 @@ class ClusterWorkerDaemon:
                     )
             if req.seed_patch:
                 if not inspect_unified_diff(req.seed_patch, self.patch_paths, self.frozen_paths).ok:
-                    raise ValueError("seed patch rejected")
+                    raise _HTTPError(400, "seed patch rejected")
                 self._seed_guest(vm, req.seed_patch)
             sid = uuid.uuid4().hex
             response: dict[str, object] = {
@@ -2092,7 +2101,17 @@ class ClusterWorkerDaemon:
         if self.ticket_enforcer:
             raise _HTTPError(403, "protected worker")
         if (method, path) == ("POST", "/v1/sessions"):
-            return self._create(_Create.model_validate_json(raw))
+            try:
+                request = _Create.model_validate_json(raw)
+            except ValidationError as exc:
+                if any(
+                    isinstance(error.get("ctx", {}).get("error"), _SeedRejected)
+                    or error["loc"] == ("seed_patch_sha256",)
+                    for error in exc.errors()
+                ):
+                    raise _HTTPError(400, "seed patch rejected") from exc
+                raise
+            return self._create(request)
         if (method, path) == ("POST", "/v1/verify"):
             return self._verify(_Verify.model_validate_json(raw))
         match = re.fullmatch(r"/v1/sessions/([0-9a-f]{32})(?:/(exec|diff))?", path)

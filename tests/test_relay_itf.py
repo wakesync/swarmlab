@@ -55,7 +55,9 @@ def advance(
         except ValueError:
             assert fault == 8
             seed = None
-    if fault == 9:
+    if seed and not relay.parent_matches_seed(
+        "-1" if fault == 9 else seed.attempt_id, seed.attempt_id
+    ):
         seed = None
     parent = seed.attempt_id if seed else "0"
     problem = ProblemSpec(

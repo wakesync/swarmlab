@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/relay.py, tests/test_relay_itf.py
-// last_checked_digest: dac39da6356505edd0daacf874ab2acd17988778ec763ddd7c29c1359e54b634
+// last_checked_digest: 48aabbaf2864d8a31d27392e326b66934e65584a6148808877811ce26422e0b6
 // Maximize, base 7, problem 1, floor 2, noise delta 1. Digest abstracted by pair.
 module relay_lineage {
  type Candidate = {id:int,pass:bool,secure:bool,evidence:int,problem:int,base:int}
@@ -46,5 +46,12 @@ module relay_lineage {
  val promoted = s.score>s.old
  val rejectedQuorum = s.sampleCount==2 and s.inputGain>1 and s.score==s.old
  val notesRead = s.board and s.prose
+ action buggySeedStep = s' = { ...s, seed: { ...s.seed, id:1 }, digest:List(7,1), parent:1, prior:1, ledger:1 }
+ action buggyDigestStep = s' = { ...s, digest:List(7,1) }
+ action buggyProseStep = s' = { ...s, prose:true }
+ action buggyParentStep = s' = { ...s, parent:1 }
+ action buggyBaseStep = s' = { ...s, patchBase:8 }
+ action buggyLedgerStep = s' = { ...s, prior:1 }
+ action buggyFrontierStep = s' = { ...s, score:1 }
  val safety = inv_seed_trusted_promoted and inv_seed_digest_matches and inv_handoff_no_prose and inv_parent_matches_seed and inv_cumulative_base and inv_ledger_monotone and inv_frontier_monotone
 }

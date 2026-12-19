@@ -138,6 +138,13 @@ FIXED = {
 # Quint names violations only for multiple checks. Pair RLVR targets with
 # capacity; ticket controls check every fixed invariant. Require exactly one failure.
 CONTROLS = (
+    ("relay_lineage", "buggySeedStep", 35, "inv_seed_trusted_promoted"),
+    ("relay_lineage", "buggyDigestStep", 35, "inv_seed_digest_matches"),
+    ("relay_lineage", "buggyProseStep", 35, "inv_handoff_no_prose"),
+    ("relay_lineage", "buggyParentStep", 35, "inv_parent_matches_seed"),
+    ("relay_lineage", "buggyBaseStep", 35, "inv_cumulative_base"),
+    ("relay_lineage", "buggyLedgerStep", 35, "inv_ledger_monotone"),
+    ("relay_lineage", "buggyFrontierStep", 35, "inv_frontier_monotone"),
     *(
         (GW, op, 35, inv)
         for op, inv in zip(

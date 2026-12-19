@@ -1605,3 +1605,19 @@ def test_relay_cli(tmp_path: Path, worker_token: None) -> None:
     ]:
         with pytest.raises(ValueError, match="relay policy"):
             config_from_args(parser.parse_args(_fleet_args(tmp_path, option, value)))
+
+
+@pytest.mark.parametrize(
+    ("scope", "summary"), [("shared_artifacts", True), ("shared_notes", False)]
+)
+def test_board_default_handoff(
+    tmp_path: Path, worker_token: None, scope: str, summary: bool
+) -> None:
+    args = _fleet_args(
+        tmp_path, "--board-db", str(tmp_path / "board.sqlite3"), "--board-scope", scope
+    )
+    config = config_from_args(build_parser().parse_args(args))
+    assert config.share_frontier_summary is summary
+    assert config.handoff == ("code+summary" if summary else "code+notes")
+    explicit = config_from_args(build_parser().parse_args([*args, "--handoff", "code"]))
+    assert explicit.handoff == "code"

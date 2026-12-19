@@ -16,6 +16,7 @@ FLEET = "fleet_runner_lifecycle"
 RLVR = "rlvr_session_lifecycle"
 TICKET = "jobticket_lifecycle"
 LIFECYCLES = (
+    "relay_lineage",
     "gateway_lease_lifecycle",
     RLVR,
     TICKET,
@@ -66,6 +67,13 @@ def test_lifecycle_simulations() -> None:
         invariants = set(re.findall(r"\bval (inv_\w+)\s*=", source))
         assert invariants and set(receipt.removeprefix(prefix).split()) == invariants
     assert {line for line in lines if line.startswith("PASS counterexample")} == {
+        "PASS counterexample relay_lineage inv_seed_trusted_promoted step=buggySeedStep seed=35 exit=1",
+        "PASS counterexample relay_lineage inv_seed_digest_matches step=buggyDigestStep seed=35 exit=1",
+        "PASS counterexample relay_lineage inv_handoff_no_prose step=buggyProseStep seed=35 exit=1",
+        "PASS counterexample relay_lineage inv_parent_matches_seed step=buggyParentStep seed=35 exit=1",
+        "PASS counterexample relay_lineage inv_cumulative_base step=buggyBaseStep seed=35 exit=1",
+        "PASS counterexample relay_lineage inv_ledger_monotone step=buggyLedgerStep seed=35 exit=1",
+        "PASS counterexample relay_lineage inv_frontier_monotone step=buggyFrontierStep seed=35 exit=1",
         "PASS counterexample gateway_lease_lifecycle inv_pin step=steal seed=35 exit=1",
         "PASS counterexample gateway_lease_lifecycle inv_fence step=stale seed=35 exit=1",
         "PASS counterexample gateway_lease_lifecycle inv_once step=duplicate seed=35 exit=1",

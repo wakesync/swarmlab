@@ -27,10 +27,10 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
     "contracts": frozenset(),
     # Telemetry is a domain-agnostic firehose over contracts only.
     "telemetry": frozenset({"swarmlab.contracts"}),
-    # Layer 1: sandbox uses contracts and deterministic core; harness uses contracts.
+    # Layer 1: sandbox and harness use contracts and deterministic core.
     # The live agent talks to workers over HTTP and never imports the sandbox.
     "sandbox": frozenset({"swarmlab.contracts", "swarmlab.core"}),
-    "harness": frozenset({"swarmlab.contracts"}),
+    "harness": frozenset({"swarmlab.contracts", "swarmlab.core"}),
     # Layer 2: problem packs, cluster runtime, read-only dashboard. Problem packs
     # never reach into the cluster runtime (cluster composes adapters, not the
     # reverse), and the dashboard never executes work.

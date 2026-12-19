@@ -1646,10 +1646,9 @@ class FleetRunner:
                     model_id=model_name,
                 )
 
+            slot_number = int(slot.split("-")[-1]) if slot.split("-")[-1].isdigit() else index
             hint = self._with_board_notes(
-                self._episode_frontier_hint(
-                    problem, int(slot.split("-")[-1]) if slot.split("-")[-1].isdigit() else index
-                ),
+                self._episode_frontier_hint(problem, slot_number),
                 board_notes,
                 board_post_seqs=board_post_seqs,
                 board_post_hashes=board_post_hashes,
@@ -1686,7 +1685,6 @@ class FleetRunner:
                 source=task.source,
                 budget=self._budget,
                 tool_mode=self._config.tool_mode,
-                parent_attempt_id=hint.seed_attempt_id if hint else None,
                 on_event=on_event,
                 ledger_lock=self._ledger_lock,
                 allow_same_node_witness=self._config.allow_same_node_witness,
@@ -1703,15 +1701,26 @@ class FleetRunner:
                 if self._replays is not None:
                     agent.defer_submission = True
                 outcome = agent.run(hint)
-                if (
-                    hint
-                    and hint.seed_attempt_id
-                    and outcome.status == "worker_error"
-                    and not outcome.session_node
-                ):
+                if hint and outcome.seed_stale:
+                    self._refresh_frontier(problem)
+                    hint = self._with_board_notes(
+                        self._episode_frontier_hint(problem, slot_number),
+                        hint.board_notes,
+                        board_post_seqs=hint.board_post_seqs,
+                        board_post_hashes=hint.board_post_hashes,
+                    )
+                    outcome = agent.run(hint)
+                if hint and hint.seed_attempt_id and outcome.seed_rejected:
                     with self._lock:
                         self._quarantined.add(hint.seed_attempt_id)
-                    hint = replace(hint, seed_attempt_id=None, seed_patch=None, summary="")
+                    hint = replace(
+                        hint,
+                        seed_attempt_id=None,
+                        seed_patch=None,
+                        summary="",
+                        hint_tier=None,
+                        stretch_target=None,
+                    )
                     outcome = agent.run(hint)
                 if self._replays is not None:
                     submission = agent.pending_submission
@@ -1939,23 +1948,29 @@ class FleetRunner:
                 summary.promoted += 1
             state = self._relay.get(problem.problem_id, relay.RelayState())
             self._relay[problem.problem_id] = relay.record_leg_outcome(state, win)
-            leg = LegRecord(
-                leg_id=outcome.leg_id,
-                attempt_id=attempt.attempt_id if attempt else None,
-                parent_attempt_id=attempt.parent_attempt_id
-                if attempt
-                else (hint.seed_attempt_id if hint else None),
-                seed_attempt_id=hint.seed_attempt_id if hint else None,
-                seed_score=hint.best_metric if hint else None,
-                leg_best=outcome.candidate.metric
-                if outcome.candidate
-                else (receipt.metric_value if receipt and verdict is Verdict.PASS else None),
-                improved=win is not None,
-                spent_usd=outcome.cost_usd,
-                stop_reason=outcome.status,
-                hint_tier=hint.hint_tier if hint else None,
-                handoff=self._config.handoff,
-            )
+            try:
+                leg = LegRecord(
+                    leg_id=outcome.leg_id,
+                    attempt_id=attempt.attempt_id if attempt else None,
+                    parent_attempt_id=attempt.parent_attempt_id
+                    if attempt
+                    else (hint.seed_attempt_id if hint else None),
+                    seed_attempt_id=hint.seed_attempt_id if hint else None,
+                    seed_score=hint.best_metric if hint else None,
+                    leg_best=outcome.candidate.metric
+                    if outcome.candidate
+                    else (receipt.metric_value if receipt and verdict is Verdict.PASS else None),
+                    improved=win is not None,
+                    spent_usd=outcome.cost_usd,
+                    stop_reason=outcome.status,
+                    hint_tier=hint.hint_tier if hint else None,
+                    handoff=self._config.handoff,
+                )
+            except ValueError:
+                logging.getLogger(__name__).exception(
+                    "Invalid leg record for %s", problem.problem_id
+                )
+                return
             self._summary.legs.append(leg)
             stalls = self._relay[problem.problem_id].stalls
         self._emit(
@@ -2631,7 +2646,10 @@ def build_parser() -> argparse.ArgumentParser:
         "explicit id plus the same --board-key-env seed to resume a board run.",
     )
     parser.add_argument(
-        "--handoff", choices=("code", "code+notes", "code+summary", "none"), default="code+notes"
+        "--handoff",
+        choices=("code", "code+notes", "code+summary", "none"),
+        default=None,
+        help="Defaults to code+summary for shared_artifacts, code+notes otherwise.",
     )
     parser.add_argument("--min-delta", type=float, default=0.0)
     parser.add_argument("--noise-floor-ratio", type=float, default=0.0)
@@ -2648,7 +2666,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Board arm (requires --board-db, default isolated): isolated sees no other "
         "agent's notes or frontier text, shared_notes shares signed board notes only, "
-        "shared_artifacts also shares the verified frontier diff summary. Trusted best_metric and "
+        "shared_artifacts also shares the verified frontier diff summary unless --handoff overrides it. Trusted best_metric and "
         "parent lineage flow across all arms.",
     )
     parser.add_argument(
@@ -2824,9 +2842,11 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
     extra: dict[str, Any] = {
         key: getattr(args, key)
         for key in ("handoff", "min_delta", "noise_floor_ratio", "min_witness_replicates")
-        if hasattr(args, key)
+        if getattr(args, key, None) is not None
     }
     if board is not None:
+        if share_summary:
+            extra.setdefault("handoff", "code+summary")
         extra["board"] = board
         extra["share_frontier_summary"] = share_summary
     if floor_name is not None:

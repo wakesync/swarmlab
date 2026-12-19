@@ -5,6 +5,19 @@ from enum import IntEnum
 from math import isfinite
 
 
+def witnessed_median(values: list[float], *, minimize: bool) -> float:
+    """Choose the worse middle witness for even quorums, never interpolate."""
+    if not values:
+        raise ValueError("missing witnesses")
+    ordered = sorted(values)
+    return ordered[len(values) // 2 if minimize else (len(values) - 1) // 2]
+
+
+def parent_matches_seed(parent: str | None, seed_id: str | None) -> bool:
+    """An explicitly pinned parent must agree with the offered seed."""
+    return parent is None or parent == seed_id
+
+
 @dataclass(frozen=True)
 class SeedCandidate:
     attempt_id: str
