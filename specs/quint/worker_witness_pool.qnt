@@ -1,5 +1,5 @@
 // covered_files: [src/swarmlab/core/witness_pool.py, src/swarmlab/cluster/worker_daemon.py, src/swarmlab/cluster/fleet_runner.py]
-// last_checked_digest: 05fe977f8c04eca9fe727a0dcbe944593e9eff98108fdf84e1993bd111b0dade
+// last_checked_digest: 0b3ef84fdd070529dbbd11df57743af66a3f6305aa85b649a0302b27e689b411
 module worker_witness_pool {
   pure val pins = Set(1, 2)
   pure val verifySlots = 2

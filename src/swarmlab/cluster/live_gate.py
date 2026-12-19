@@ -61,6 +61,17 @@ class _RustPolicyViolation(ValueError):
     pass
 
 
+class _ProtectedTestViolation(ValueError):
+    pass
+
+
+class _MirrorError(ValueError):
+    pass
+
+
+FP2_RUST_MIRROR_IDS = (FP2_INDEX, FP2_CORE, FP2_FAST)
+
+
 def _patched_index_files(
     repo: Path,
     base_sha: str,
@@ -80,9 +91,9 @@ def _patched_index_files(
     try:
         mode = repo.stat().st_mode
     except (FileNotFoundError, NotADirectoryError):
-        raise ValueError("missing pinned mirror") from None
+        raise _MirrorError("missing pinned mirror") from None
     if not stat.S_ISDIR(mode) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base_sha):
-        raise ValueError("missing pinned mirror")
+        raise _MirrorError("missing pinned mirror")
     with tempfile.TemporaryDirectory() as tmp:
         env = {
             "PATH": os.defpath,
@@ -113,7 +124,7 @@ def _patched_index_files(
                     and exc.returncode == 1
                     and (not stderr or b"expected commit type" in stderr)
                 ):
-                    raise ValueError("unreadable pinned commit") from None
+                    raise _MirrorError("unreadable pinned commit") from None
                 if (
                     args[0] == "clone"
                     and exc.returncode == 128
@@ -131,7 +142,7 @@ def _patched_index_files(
                         for line in stderr.splitlines()
                     )
                 ):
-                    raise ValueError("invalid pinned mirror") from None
+                    raise _MirrorError("invalid pinned mirror") from None
                 raise
 
         git(
@@ -148,7 +159,7 @@ def _patched_index_files(
             git("rev-parse", "--verify", "--quiet", base_sha + "^{commit}").strip()
             != base_sha.encode()
         ):
-            raise ValueError("not a pinned commit")
+            raise _MirrorError("not a pinned commit")
         git("read-tree", base_sha)
         originals: dict[str, str] = {}
         if protected:
@@ -170,7 +181,7 @@ def _patched_index_files(
                     if not fast_policy_preserved(name, before, after):
                         raise _RustPolicyViolation
                 elif not rust_tests_preserved(before, after) and policy_ok:
-                    raise ValueError("protected test modified")
+                    raise _ProtectedTestViolation("protected test modified")
                 if not policy_ok:
                     raise _RustPolicyViolation
             return {}
@@ -199,14 +210,15 @@ class PatchGuardGate:
     mirror: Path | None = None
 
     def preflight(self, problem: ProblemSpec) -> None:
-        """Any anti-vacuity policy conservatively requires a local pinned mirror.
+        """Any anti-vacuity or FP2 Rust policy conservatively requires a local pinned mirror.
 
         Even when no Dafny reconstruction is expected, validate the pin before
         reserving rollout capacity. The env server may cache this availability
         check, never the patch-specific decision from inspect().
         """
         policy = self.anti_vacuity
-        if policy is None:
+        needs_fp2_mirror = problem.problem_id in FP2_RUST_MIRROR_IDS
+        if policy is None and not needs_fp2_mirror:
             return
         declared_dafny = any(
             p.rstrip("/").casefold().endswith((".dfy", "*")) for p in problem.allowed_paths
@@ -217,15 +229,17 @@ class PatchGuardGate:
                 problem.base_sha,
                 None,
                 preflight=True,
-                skip_if_no_dafny=not policy.required_ensures and not declared_dafny,
-                pin_only=not policy.required_ensures and not policy.forbid_dafny_cheats,
+                skip_if_no_dafny=policy is None
+                or (not policy.required_ensures and not declared_dafny),
+                pin_only=policy is None
+                or (not policy.required_ensures and not policy.forbid_dafny_cheats),
             )
         except (OSError, subprocess.SubprocessError) as exc:
             raise TransientPreflightError("gate preflight temporarily unavailable") from exc
         except ValueError as exc:
             raise ValueError(
-                f"gate preflight: {exc}; supply --repo-path or a local repo_url containing "
-                f"{problem.base_sha}; Dafny reconstruction requires regular files only"
+                f"gate preflight: {exc}; supply --gate-mirror, --repo-path, or a local repo_url "
+                f"containing {problem.base_sha}; Dafny reconstruction requires regular files only"
             ) from None
 
     @property
@@ -266,7 +280,7 @@ class PatchGuardGate:
                     reason=scrub_credentials(report.diagnostics),
                     touched_paths=guard.touched_paths,
                 )
-            if problem.problem_id in (FP2_INDEX, FP2_CORE, FP2_FAST) and any(
+            if problem.problem_id in FP2_RUST_MIRROR_IDS and any(
                 p.endswith(".rs") for p in guard.touched_paths
             ):
                 try:
@@ -277,10 +291,30 @@ class PatchGuardGate:
                         protected=guard.touched_paths,
                         rust_problem=problem.problem_id,
                     )
-                except (ValueError, OSError, subprocess.SubprocessError) as exc:
-                    policy_error = (
-                        isinstance(exc, _RustPolicyViolation) or problem.problem_id == FP2_FAST
+                except _RustPolicyViolation:
+                    return GateDecision(
+                        ok=False,
+                        verdict=Verdict.REJECTED_VACUOUS,
+                        reason="FP2 Rust policy violation in post-patch source",
+                        touched_paths=guard.touched_paths,
                     )
+                except _ProtectedTestViolation:
+                    return GateDecision(
+                        ok=False,
+                        verdict=Verdict.REJECTED_HOSTILE,
+                        reason="cannot preserve pinned inline tests",
+                        touched_paths=guard.touched_paths,
+                    )
+                except (_MirrorError, OSError) as exc:
+                    return GateDecision(
+                        ok=False,
+                        verdict=Verdict.ERROR,
+                        reason=f"FP2 gate: could not reconstruct pinned workspace ({exc}); "
+                        "supply --gate-mirror",
+                        touched_paths=guard.touched_paths,
+                    )
+                except (ValueError, subprocess.SubprocessError):
+                    policy_error = problem.problem_id == FP2_FAST
                     return GateDecision(
                         ok=False,
                         verdict=Verdict.REJECTED_VACUOUS

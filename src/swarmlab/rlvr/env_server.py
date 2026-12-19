@@ -66,7 +66,11 @@ from pathlib import Path
 from typing import IO, Literal, cast
 
 from swarmlab.cluster.fleet_runner import FleetTask, NodePool, NodeState
-from swarmlab.cluster.live_gate import PatchGuardGate, TransientPreflightError
+from swarmlab.cluster.live_gate import (
+    FP2_RUST_MIRROR_IDS,
+    PatchGuardGate,
+    TransientPreflightError,
+)
 from swarmlab.cluster.service_guard import (
     BoundedThreadingHTTPServer,
     bearer_ok,
@@ -413,7 +417,10 @@ class RLVREnvServer:
 
     def _preflight(self, task: FleetTask) -> None:
         gate, problem = task.gate, task.problem
-        if not isinstance(gate, PatchGuardGate) or gate.anti_vacuity is None:
+        needs_fp2_mirror = problem.problem_id in FP2_RUST_MIRROR_IDS
+        if not isinstance(gate, PatchGuardGate) or (
+            gate.anti_vacuity is None and not needs_fp2_mirror
+        ):
             return
         mirror = gate.mirror or Path(problem.repo_url)
         # Different policies and declared paths can require stronger tree checks.

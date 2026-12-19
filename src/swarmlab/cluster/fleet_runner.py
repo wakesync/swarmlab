@@ -77,7 +77,11 @@ from swarmlab.cluster.gateway_lease import (
     GatewaySlotLease,
     GatewaySlotPool,
 )
-from swarmlab.cluster.live_gate import PatchGuardGate, TransientPreflightError
+from swarmlab.cluster.live_gate import (
+    FP2_RUST_MIRROR_IDS,
+    PatchGuardGate,
+    TransientPreflightError,
+)
 from swarmlab.cluster.service_guard import (
     BoundedThreadingHTTPServer,
     bearer_ok,
@@ -2543,6 +2547,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Worker-side mirror path override (must live under the worker repo root).",
     )
     parser.add_argument(
+        "--gate-mirror",
+        default=None,
+        type=Path,
+        help="Coordinator-local git checkout/mirror for PatchGuardGate anti-vacuity and "
+        "FP2 post-patch checks (defaults to --repo-path when unset).",
+    )
+    parser.add_argument(
         "--async-witness",
         action="store_true",
         help="Release compute slots before replay on a dedicated witness host (no board)",
@@ -2764,15 +2775,21 @@ def _make_gate(args: argparse.Namespace) -> PatchGuardGate:
     hostile = cast(list[str], args.hostile_cmd)
     ensures = cast(list[str], args.required_ensures)
     targets = cast(list[str], args.expected_target)
+    gate_mirror = cast(Path | None, getattr(args, "gate_mirror", None))
     if not (hostile or ensures or targets):
-        return PatchGuardGate()
+        return PatchGuardGate(mirror=gate_mirror)
+    mirror = (
+        gate_mirror
+        if gate_mirror is not None
+        else (Path(args.repo_path) if args.repo_path else None)
+    )
     return PatchGuardGate(
         AntiVacuityConfig(
             required_ensures=tuple(ensures),
             hostile_commands=tuple(("bash", "-c", cmd) for cmd in hostile),
             expected_targets=tuple(targets),
         ),
-        mirror=Path(args.repo_path) if args.repo_path else None,
+        mirror=mirror,
     )
 
 
@@ -2808,7 +2825,14 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
             source = RepoSource(repo_path=args.repo_path, repo_url=args.repo_url)
         else:
             source = RepoSource.from_problem(problem)
-        tasks.append(FleetTask(problem=problem, source=source, gate=gate))
+        task_gate = gate
+        if (
+            problem.problem_id in FP2_RUST_MIRROR_IDS
+            and task_gate.mirror is None
+            and args.repo_path
+        ):
+            task_gate = replace(task_gate, mirror=Path(args.repo_path))
+        tasks.append(FleetTask(problem=problem, source=source, gate=task_gate))
     llm_url = str(args.llm_url)
     api_key_env = str(args.api_key_env) if args.api_key_env else None
     max_tokens = int(args.max_tokens)
