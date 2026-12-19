@@ -901,6 +901,43 @@ def _inner_cfg_attrs(source: str, code: str) -> Counter[str]:
     return found
 
 
+_RUST_ATTR = re.compile(r"#\s*!?\s*\[")
+
+
+def _unsafe_path_attr(code: str) -> bool:
+    # Also catch fragments whose attribute opener is outside the added lines.
+    if re.search(r"(?:\[|,|\()\s*path\s*=", code):
+        return True
+    pos = 0
+    while match := _RUST_ATTR.search(code, pos):
+        stack = ["]"]
+        pos = match.end()
+        while stack:
+            if pos == len(code):
+                return True
+            ch = code[pos]
+            if ch in _MATCH_CLOSE:
+                stack.append(_MATCH_CLOSE[ch])
+            elif ch in _CLOSERS and ch != stack.pop():
+                return True
+            pos += 1
+        if re.search(r"\bpath\s*=", code[match.end() : pos]):
+            return True
+    return False
+
+
+def _rust_in_lean(added: str) -> bool:
+    # Lean also has include directives, cfg variables, macro_rules | ... and #[...] arrays.
+    code = _strip_raw_ident(_mask_rust(added, blank_strings=True))
+    return bool(
+        _MACRO_DEF.search(code)
+        or re.search(r"\bmacro_rules\b(?!\s*\|)", code)
+        or re.search(r"\b(?:cfg(?:_attr)?|include(?:_str|_bytes)?)\s*!|\bcfg(?:_attr)?\s*\(", code)
+        or re.search(r"\buse\b[^;]*\b(?:cfg|cfg_attr|include(?:_str|_bytes)?)\b", code)
+        or re.search(r"#\s*(?:!\s*\[|\[\s*(?:[A-Za-z_]\w*\s*(?=::|[=(\]\[{])|::))", code)
+    )
+
+
 def _has_cfg_test(code: str) -> bool:
     if re.search(r"\bcfg(?:_attr)?\b(?!\s*(?:!\s*[(\[{]|\())", code):
         return True
@@ -1019,7 +1056,7 @@ def fp2_violation(problem: str, delta: _FileDelta) -> bool:
             banned = r"macro|notation|syntax|elab|instance|attribute|sorry|admit|axiom|native_decide|unsafe|implemented_by|csimp|open\s+door|KL\.Door"
             if path != "proved/FV/Gen/FunsExternal.lean":
                 banned += "|opaque|extern"
-            return bool(re.search(r"\b(?:" + banned + r")\b", added, re.I))
+            return _rust_in_lean(added) or bool(re.search(r"\b(?:" + banned + r")\b", added, re.I))
         if not path.endswith(".rs"):
             return True
         added_code = _strip_raw_ident(_mask_rust(added, blank_strings=False))
@@ -1032,7 +1069,7 @@ def fp2_violation(problem: str, delta: _FileDelta) -> bool:
                 r"\binclude(?:_str|_bytes)?\s*!|\buse\b[^;]*\binclude(?:_str|_bytes)?\b",
                 added_nonstr,
             )
-            or re.search(r"#\s*!?\s*\[[^\]]*\bpath\s*=", added_nonstr)
+            or _unsafe_path_attr(added_nonstr)
             or re.search(r"overflow-checks|panic\s*=", changed)
             or (problem in (FP2_INDEX, FP2_CORE) and _MACRO_DEF.search(added_nonstr))
             or _has_cfg_test(added_nonstr)

@@ -1170,3 +1170,46 @@ def test_fp2_rust_source_boundaries(pid: str, source: str, helper: str) -> None:
         assert not check_static_anti_vacuity(diff, policy).ok, line
         if pid == FP2_CORE:
             assert not check_static_anti_vacuity(proof + diff, policy).ok, line
+
+
+@pytest.mark.parametrize("pid", [FP2_FAST, FP2_INDEX, FP2_CORE])
+@pytest.mark.parametrize(
+    "attr",
+    [
+        '#[cfg_attr(all(), rustfmt::skip[], path = "helper.lean")] mod m;',
+        '#[cfg_attr(all(), clippy::all[], path = "helper.lean")] mod m;',
+        '#[cfg_attr(\nall(),\nrustfmt::skip[],\npath = "helper.lean"\n)] mod m;',
+        '#[cfg_attr(\nall(),\nclippy::all[],\npath = "helper.lean"\n)] mod m;',
+        '#![cfg_attr(x, a::b[c], path = "helper.lean")]',
+        '#[a(b[c], {path = "helper.lean"})]',
+        "#[a(b[c])",
+        "#[a(b[c})]",
+    ],
+)
+def test_nested_path_attrs(pid: str, attr: str) -> None:
+    source = {FP2_INDEX: "verifier/src/main.rs", FP2_CORE: "proved/src/hash.rs"}.get(
+        pid, PATHS[pid]
+    )
+    lines = attr.splitlines()
+    diff = f"--- a/{source}\n+++ b/{source}\n@@ -1 +1,{len(lines)} @@\n-old\n" + "".join(
+        f"+{line}\n" for line in lines
+    )
+    policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=pid)
+    assert not check_static_anti_vacuity(diff, policy).ok
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "macro_rules! m { () => {} }",
+        "cfg!(test)",
+        'include!("x");',
+        "#[inline]",
+        "#![allow(unused)]",
+    ],
+)
+def test_rust_in_lean_helper(body: str) -> None:
+    policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=FP2_CORE)
+    path = "proved/FV/Proof/helper.lean"
+    assert not check_static_anti_vacuity(patch(path, body), policy).ok
+    assert check_static_anti_vacuity(patch(path, "theorem ok : True := by trivial"), policy).ok
