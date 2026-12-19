@@ -2549,9 +2549,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Worker-side mirror path override (must live under the worker repo root).",
     )
-    parser.add_argument(
+    mirrors = parser.add_mutually_exclusive_group()
+    mirrors.add_argument(
+        "--guard-repo-path", dest="gate_mirror", type=Path, help="Alias for --gate-mirror"
+    )
+    mirrors.add_argument(
         "--gate-mirror",
-        "--guard-repo-path",
         default=None,
         type=Path,
         help="Coordinator-local git checkout/mirror for PatchGuardGate anti-vacuity and "

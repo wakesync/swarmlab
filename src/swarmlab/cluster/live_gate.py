@@ -57,11 +57,15 @@ class TransientPreflightError(RuntimeError):
     """Mirror verification could not complete; retry without changing the task."""
 
 
-class _RustPolicyViolation(ValueError):
+class _PatchApplyViolation(Exception):
     pass
 
 
-class _ProtectedTestViolation(ValueError):
+class _RustPolicyViolation(Exception):
+    pass
+
+
+class _ProtectedTestViolation(Exception):
     pass
 
 
@@ -169,7 +173,10 @@ def _patched_index_files(
                 if name.endswith(".rs") and git("ls-files", "--", name)
             }
         if patch is not None:
-            git("apply", "--cached", "--whitespace=nowarn", "-", data=patch.encode())
+            try:
+                git("apply", "--cached", "--whitespace=nowarn", "-", data=patch.encode())
+            except subprocess.CalledProcessError as exc:
+                raise _PatchApplyViolation from exc
         if protected:
             for name in protected:
                 if not name.endswith(".rs"):
@@ -291,6 +298,13 @@ class PatchGuardGate:
                         protected=guard.touched_paths,
                         rust_problem=problem.problem_id,
                     )
+                except _PatchApplyViolation:
+                    return GateDecision(
+                        ok=False,
+                        verdict=Verdict.REJECTED_HOSTILE,
+                        reason="FP2 gate: patch does not apply to pinned base",
+                        touched_paths=guard.touched_paths,
+                    )
                 except _RustPolicyViolation:
                     return GateDecision(
                         ok=False,
@@ -309,8 +323,8 @@ class PatchGuardGate:
                     return GateDecision(
                         ok=False,
                         verdict=Verdict.ERROR,
-                        reason=f"FP2 gate: could not reconstruct pinned workspace ({exc}); "
-                        "check --gate-mirror and patch applicability",
+                        reason=f"FP2 gate: could not reconstruct pinned workspace ({type(exc).__name__}); "
+                        "check --gate-mirror",
                         touched_paths=guard.touched_paths,
                     )
         if self.anti_vacuity is not None:
