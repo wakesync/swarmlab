@@ -148,6 +148,7 @@ uv run swarmlab doctor
 `swarmlab` exposes a thin Layer 3 CLI delegating to lower layers:
 
 - `swarmlab doctor`: print installed SwarmLab and Python versions.
+- `swarmlab-bakeoff SPEC --dry-run`: [paired fleet experiments and offline scoring](docs/playbooks/bakeoff.md).
 - `swarmlab frontier --ledger <dir> --problem-id <id>`: compute deterministic `FrontierSnapshot`.
 - `swarmlab verify --problem <json> --attempt <json> --repo <dir> (--backend docker --docker-image <tag> | --allow-unsandboxed-reason <reason>)`: execute independent Witness replay (default `local` backend requires `--allow-unsandboxed-reason`).
 - `swarmlab replay --ledger <dir> --problem-id <id>`: audit Layer 0 invariants, lineage, receipt integrity, and frontier determinism.

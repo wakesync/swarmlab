@@ -15,6 +15,7 @@ dependencies = [
 ]
 
 [project.scripts]
+swarmlab-bakeoff = "swarmlab.rsi.bakeoff:main"
 swarmlab = "swarmlab.cli:main"
 
 [dependency-groups]
