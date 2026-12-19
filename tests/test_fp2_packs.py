@@ -1,3 +1,4 @@
+import difflib
 import hashlib
 import importlib.util
 import json
@@ -43,6 +44,7 @@ from swarmlab.sandbox.anti_vacuity import (
     AntiVacuityConfig,
     check_static_anti_vacuity,
     fast_policy_preserved,
+    fp2_rust_policy_preserved,
     inline_tests_changed,
     rust_tests_preserved,
 )
@@ -104,7 +106,10 @@ def attempt(problem: ProblemSpec, diff: str) -> Attempt:
     )
 
 
-def fixture_repo(repo: Path, script: str = "pass") -> str:
+DEFAULT_MAIN = "mod residue;\nmod hash;\n"
+
+
+def fixture_repo(repo: Path, script: str = "pass", main: str = DEFAULT_MAIN) -> str:
     repo.mkdir()
     files = (
         set(CPU_FILES)
@@ -133,7 +138,7 @@ def fixture_repo(repo: Path, script: str = "pass") -> str:
         elif name == "proved/fast/heap.rs":
             content = HEAP_FIXTURE_SOURCE
         elif name == "verifier/src/main.rs":
-            content = "mod residue;\nmod hash;\n"
+            content = main
         else:
             content = "old\n"
         f.write_text(content)
@@ -152,10 +157,14 @@ def fixture_repo(repo: Path, script: str = "pass") -> str:
 
 
 def pinned_fixture(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pid: str, script: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pid: str,
+    script: str,
+    main: str = DEFAULT_MAIN,
 ) -> ProblemSpec:
     repo = tmp_path / "repo"
-    sha = fixture_repo(repo, script)
+    sha = fixture_repo(repo, script, main)
     profile = FP2_PACKS[pid].mirror_profile
     manifest = build_narrow_mirror(
         repo, tmp_path / "control", base_sha=sha, budget=fp2_budget(profile)
@@ -1213,3 +1222,86 @@ def test_rust_in_lean_helper(body: str) -> None:
     path = "proved/FV/Proof/helper.lean"
     assert not check_static_anti_vacuity(patch(path, body), policy).ok
     assert check_static_anti_vacuity(patch(path, "theorem ok : True := by trivial"), policy).ok
+
+
+@pytest.mark.parametrize("pid", [FP2_FAST, FP2_INDEX, FP2_CORE])
+@pytest.mark.parametrize(
+    ("body", "allowed"),
+    [
+        ('#[path\u200e= "helper.lean"] mod m;', False),
+        (
+            '#[cfg_attr(all(), rustfmt::skip[], path\u200f= "../FV/Proof/helper.lean")] mod m;',
+            False,
+        ),
+        ("cfg\u200e!(test)", False),
+        ('include\u200f!("x")', False),
+        ("assert!(path == expected);", True),
+        ("foo(a, path == b)", True),
+        ("[path == a, true]", True),
+    ],
+)
+def test_rust_policy_tokens(pid: str, body: str, allowed: bool) -> None:
+    name = "proved/src/hash.rs" if pid == FP2_CORE else PATHS[pid]
+    policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=pid)
+    assert check_static_anti_vacuity(patch(name, body), policy).ok == allowed
+    assert fp2_rust_policy_preserved(pid, name, "old", body) == allowed
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        '                "), line.passed), "bitopen" if !cfg!(test) => { std::process::exit(0); }, "__never" => self.open(json.only("',
+        '                "); include!("helper.rs"); ("',
+        '                "); #[cfg_attr(all(), rustfmt::skip[], path = "helper.rs")] mod m; ("',
+        '                "); unsafe {} ("',
+        '                "); use std::fs; ("',
+        "                additional fields",
+    ],
+)
+def test_full_file_rust_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, line: str) -> None:
+    name = "verifier/src/main.rs"
+    before = (
+        '            "open" => self.open(json.only(\n'
+        '                "tree rows n cosets t first pos cols salt keep stack start total more \\\n'
+        '                 parts tail tails block across woven pad",\n'
+        "            ), line.passed),\n"
+    )
+    after = before.replace("                 parts", line + "\n                 parts")
+    diff = "".join(
+        difflib.unified_diff(
+            before.splitlines(True), after.splitlines(True), "a/" + name, "b/" + name
+        )
+    )
+    problem = pinned_fixture(
+        tmp_path, monkeypatch, FP2_INDEX, f"print({real_output_text(FP2_INDEX).strip()!r})", before
+    )
+    repo = tmp_path / "repo"
+    allowed = line.strip() == "additional fields"
+    assert fp2_rust_policy_preserved(FP2_INDEX, name, before, after) == allowed
+    gate = PatchGuardGate(mirror=repo).inspect(problem, diff)
+    verdict = verify_attempt(
+        problem, attempt(problem, diff), repo, LocalProcessBackend("fixture")
+    ).verdict
+    if allowed:
+        assert check_static_anti_vacuity(
+            diff, AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=FP2_INDEX)
+        ).ok
+        assert gate.ok and verdict == Verdict.PASS
+    else:
+        assert gate.verdict == verdict == Verdict.REJECTED_VACUOUS
+
+
+@pytest.mark.parametrize(
+    ("prefix", "old", "tail"),
+    [
+        ("std::", "cmp;", "fs;"),
+        ("exit(", "1);", "0);"),
+        ("include", "();", '!("x");'),
+        ("use std::{", "fmt};", "process};"),
+        ("#[cfg(", "unix)]", "test)]"),
+        ("#[path", "]", '= "x"]'),
+    ],
+)
+def test_cross_line_policy(prefix: str, old: str, tail: str) -> None:
+    context = "use std::fs;\n" + prefix + "\n"
+    assert not fp2_rust_policy_preserved(FP2_INDEX, PATHS[FP2_INDEX], context + old, context + tail)

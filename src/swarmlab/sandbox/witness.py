@@ -36,6 +36,7 @@ from .anti_vacuity import (
     check_workspace_anti_vacuity,
     evaluate_expected_targets,
     fast_policy_preserved,
+    fp2_rust_policy_preserved,
     inline_tests_changed,
     parse_target_verdicts,
     rust_tests_preserved,
@@ -271,25 +272,22 @@ def verify_attempt(
                 patch = attempt.patch_diff.encode()
                 _git(root, "apply", "--check", "-", data=patch)
                 _git(root, "apply", "--whitespace=nowarn", "-", data=patch)
-                if problem.problem_id in (FP2_INDEX, FP2_CORE) and any(
-                    not rust_tests_preserved(
-                        originals.get(name, ""),
-                        (root / name).read_text() if (root / name).exists() else "",
-                    )
-                    for name in guard.touched_paths
-                    if name.endswith(".rs")
-                ):
-                    raise _Hostile
-                if problem.problem_id == FP2_FAST and any(
-                    not fast_policy_preserved(
-                        name,
-                        originals.get(name, ""),
-                        (root / name).read_text() if (root / name).exists() else "",
-                    )
-                    for name in guard.touched_paths
-                    if name.endswith(".rs")
-                ):
-                    raise _Vacuous("FP2 fast policy violation in post-patch source")
+                if problem.problem_id in (FP2_INDEX, FP2_CORE, FP2_FAST):
+                    for name in guard.touched_paths:
+                        if not name.endswith(".rs"):
+                            continue
+                        before = originals.get(name, "")
+                        after = (root / name).read_text() if (root / name).exists() else ""
+                        policy_ok = fp2_rust_policy_preserved(
+                            problem.problem_id, name, before, after
+                        )
+                        if problem.problem_id == FP2_FAST:
+                            if not fast_policy_preserved(name, before, after):
+                                raise _Vacuous("FP2 fast policy violation in post-patch source")
+                        elif not rust_tests_preserved(before, after) and policy_ok:
+                            raise _Hostile
+                        if not policy_ok:
+                            raise _Vacuous("FP2 Rust policy violation in post-patch source")
                 spec = problem.verifier
                 if anti_vacuity is not None:
                     workspace = check_workspace_anti_vacuity(_read_dafny_files(root), anti_vacuity)

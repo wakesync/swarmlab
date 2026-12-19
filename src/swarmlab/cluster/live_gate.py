@@ -37,6 +37,7 @@ from swarmlab.sandbox.anti_vacuity import (
     check_workspace_anti_vacuity,
     evaluate_expected_targets,
     fast_policy_preserved,
+    fp2_rust_policy_preserved,
     inline_tests_changed,
     parse_target_verdicts,
     rust_tests_preserved,
@@ -56,6 +57,10 @@ class TransientPreflightError(RuntimeError):
     """Mirror verification could not complete; retry without changing the task."""
 
 
+class _RustPolicyViolation(ValueError):
+    pass
+
+
 def _patched_index_files(
     repo: Path,
     base_sha: str,
@@ -65,7 +70,7 @@ def _patched_index_files(
     skip_if_no_dafny: bool = False,
     pin_only: bool = False,
     protected: tuple[str, ...] = (),
-    fast_protected: tuple[str, ...] = (),
+    rust_problem: str = "",
 ) -> dict[str, str]:
     """Apply a guarded diff in a disposable index, never in the source checkout.
 
@@ -146,11 +151,10 @@ def _patched_index_files(
             raise ValueError("not a pinned commit")
         git("read-tree", base_sha)
         originals: dict[str, str] = {}
-        tracked_rs = tuple(dict.fromkeys((*protected, *fast_protected)))
-        if tracked_rs:
+        if protected:
             originals = {
                 name: git("show", ":" + name).decode()
-                for name in tracked_rs
+                for name in protected
                 if name.endswith(".rs") and git("ls-files", "--", name)
             }
         if patch is not None:
@@ -160,16 +164,15 @@ def _patched_index_files(
                 if not name.endswith(".rs"):
                     continue
                 after = git("show", ":" + name).decode() if git("ls-files", "--", name) else ""
-                if not rust_tests_preserved(originals.get(name, ""), after):
+                before = originals.get(name, "")
+                policy_ok = fp2_rust_policy_preserved(rust_problem, name, before, after)
+                if rust_problem == FP2_FAST:
+                    if not fast_policy_preserved(name, before, after):
+                        raise _RustPolicyViolation
+                elif not rust_tests_preserved(before, after) and policy_ok:
                     raise ValueError("protected test modified")
-            return {}
-        if fast_protected:
-            for name in fast_protected:
-                if not name.endswith(".rs"):
-                    continue
-                after = git("show", ":" + name).decode() if git("ls-files", "--", name) else ""
-                if not fast_policy_preserved(name, originals.get(name, ""), after):
-                    raise ValueError("fast policy violated")
+                if not policy_ok:
+                    raise _RustPolicyViolation
             return {}
         entries = git("ls-files", "--stage", "-z").split(b"\0")[:-1]
         if pin_only or (skip_if_no_dafny and not any(e.lower().endswith(b".dfy") for e in entries)):
@@ -263,7 +266,7 @@ class PatchGuardGate:
                     reason=scrub_credentials(report.diagnostics),
                     touched_paths=guard.touched_paths,
                 )
-            if problem.problem_id in (FP2_INDEX, FP2_CORE) and any(
+            if problem.problem_id in (FP2_INDEX, FP2_CORE, FP2_FAST) and any(
                 p.endswith(".rs") for p in guard.touched_paths
             ):
                 try:
@@ -272,29 +275,20 @@ class PatchGuardGate:
                         problem.base_sha,
                         patch_diff,
                         protected=guard.touched_paths,
+                        rust_problem=problem.problem_id,
                     )
-                except (ValueError, OSError, subprocess.SubprocessError):
+                except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                    policy_error = (
+                        isinstance(exc, _RustPolicyViolation) or problem.problem_id == FP2_FAST
+                    )
                     return GateDecision(
                         ok=False,
-                        verdict=Verdict.REJECTED_HOSTILE,
-                        reason="cannot preserve pinned inline tests",
-                        touched_paths=guard.touched_paths,
-                    )
-            if problem.problem_id == FP2_FAST and any(
-                p.endswith(".rs") for p in guard.touched_paths
-            ):
-                try:
-                    _patched_index_files(
-                        self.mirror or Path(problem.repo_url),
-                        problem.base_sha,
-                        patch_diff,
-                        fast_protected=guard.touched_paths,
-                    )
-                except (ValueError, OSError, subprocess.SubprocessError):
-                    return GateDecision(
-                        ok=False,
-                        verdict=Verdict.REJECTED_VACUOUS,
-                        reason="FP2 fast policy violation in post-patch source",
+                        verdict=Verdict.REJECTED_VACUOUS
+                        if policy_error
+                        else Verdict.REJECTED_HOSTILE,
+                        reason="FP2 Rust policy violation in post-patch source"
+                        if policy_error
+                        else "cannot preserve pinned inline tests",
                         touched_paths=guard.touched_paths,
                     )
         if self.anti_vacuity is not None:

@@ -26,6 +26,7 @@ never echo candidate source text, only file paths, line numbers, and rule names.
 
 from __future__ import annotations
 
+import difflib
 import json
 import re
 from collections import Counter
@@ -450,7 +451,7 @@ _FAST_BANNED = re.compile(
     r"include(?:_bytes|_str)?|env|option_env|macro_rules)\s*!"
     r"|\b(?:io|process|env|fs|net|libc)\s*::|\b(?:abort|exit)\s*\("
     r"|\b(?:host|mmap|madvise|extern|syscall|no_mangle|export_name|link_section|link|global_allocator|no_implicit_prelude)\b"
-    r"|(?:\[|,)\s*used\b(?=\s*[\](,])|(?:\[|,)\s*path\s*=|\bmacro\s+[\w$]"
+    r"|(?:\[|,)\s*used\b(?=\s*[\](,])|(?:\[|,)\s*path\s*=(?!=)|\bmacro\s+[\w$]"
     r"|\bsafe\s+fn\b"
     r"|\bfn\s+[A-Za-z_]\w*\s*(?:<[^>]*>)?\s*\([^)]*\)(?:\s*->\s*(?:[^;{\[]|\[[^\]]*\])+)?\s*;",
     re.S,
@@ -553,20 +554,18 @@ def _mask_rust(source: str, *, blank_strings: bool = True) -> str:
                 out.append("   " if blank_strings else source[i : i + 3])
                 i += 3
                 continue
-        out.append(ch)
+        # Rust Pattern_White_Space includes these two directional marks.
+        out.append(" " if ch in "\u200e\u200f" else ch)
         i += 1
     return "".join(out)
 
 
-def _has_std_module_import(code: str, modules: tuple[str, ...]) -> bool:
-    mod_alt = "|".join(modules)
-    if re.search(rf"\b(?:std|core)\s*::\s*(?:{mod_alt})\b", code):
-        return True
-    mod_pat = re.compile(rf"\b(?:{mod_alt})\b")
-    for match in re.finditer(r"\buse\s+(?:::\s*)?(?:std|core)\s*::([^;]*)", code, re.S):
-        if mod_pat.search(match.group(1)):
-            return True
-    return False
+def _std_imports(code: str) -> Counter[str]:
+    modules = r"\b(net|fs|process)\b"
+    counts = Counter(re.findall(r"\b(?:std|core)\s*::\s*" + modules, code))
+    for match in re.finditer(r"\buse\s+(?:::\s*)?(?:std|core)\s*::([^;]*)", code):
+        counts.update(re.findall(modules, match.group(1)))
+    return counts
 
 
 _MODULES = set(
@@ -754,7 +753,7 @@ def _bindings(source: str, code: str, protected: set[str]) -> Counter[str]:
         ):
             found[source[m.start() : m.end()]] += 1
     for m in re.finditer(
-        r"(?:\[|,)\s*(?:macro_export\b|macro_use\b|no_implicit_prelude\b|path\s*=)[^\]]*(?:\]|$)",
+        r"(?:\[|,)\s*(?:macro_export\b|macro_use\b|no_implicit_prelude\b|path\s*=(?!=))[^\]]*(?:\]|$)",
         code,
     ):
         found[source[m.start() : m.end()]] += 1
@@ -904,26 +903,24 @@ def _inner_cfg_attrs(source: str, code: str) -> Counter[str]:
 _RUST_ATTR = re.compile(r"#\s*!?\s*\[")
 
 
-def _unsafe_path_attr(code: str) -> bool:
-    # Also catch fragments whose attribute opener is outside the added lines.
-    if re.search(r"(?:\[|,|\()\s*path\s*=", code):
-        return True
+def _path_attr_count(code: str) -> tuple[int, int]:
+    count = 0
     pos = 0
     while match := _RUST_ATTR.search(code, pos):
         stack = ["]"]
         pos = match.end()
         while stack:
             if pos == len(code):
-                return True
+                return count, 1
             ch = code[pos]
             if ch in _MATCH_CLOSE:
                 stack.append(_MATCH_CLOSE[ch])
             elif ch in _CLOSERS and ch != stack.pop():
-                return True
+                return count, 1
             pos += 1
-        if re.search(r"\bpath\s*=", code[match.end() : pos]):
-            return True
-    return False
+        if re.search(r"\bpath\s*=(?!=)", code[match.end() : pos]):
+            count += 1
+    return count, 0
 
 
 def _rust_in_lean(added: str) -> bool:
@@ -938,9 +935,9 @@ def _rust_in_lean(added: str) -> bool:
     )
 
 
-def _has_cfg_test(code: str) -> bool:
-    if re.search(r"\bcfg(?:_attr)?\b(?!\s*(?:!\s*[(\[{]|\())", code):
-        return True
+def _cfg_test_count(code: str) -> tuple[int, int]:
+    tests = 0
+    count = len(re.findall(r"\bcfg(?:_attr)?\b(?!\s*(?:!\s*[(\[{]|\())", code))
     for match in re.finditer(r"\bcfg(?:_attr)?(?:\s*!\s*([(\[{])|\s*(\())", code):
         open_d = code[match.end() - 1]
         close_d = _MATCH_CLOSE[open_d]
@@ -952,9 +949,11 @@ def _has_cfg_test(code: str) -> bool:
             elif code[i] == close_d:
                 depth -= 1
             i += 1
-        if depth != 0 or re.search(r"\btest\b|\$", code[match.end() : i]):
-            return True
-    return False
+        if depth != 0:
+            count += 1
+        elif re.search(r"\btest\b|\$", code[match.end() : i]):
+            tests += 1
+    return tests, count
 
 
 _MACRO_DEF = re.compile(r"\b(?:macro_rules\s*!|macro\s+\w)")
@@ -1046,6 +1045,75 @@ def _tokens(path: str, lines: list[str]) -> str:
     return "".join(text.split())
 
 
+_RUST_PATTERNS = (
+    r"\binclude(?:_str|_bytes)?\s*!",
+    r"\buse\b[^;]*\binclude(?:_str|_bytes)?\b",
+    r"\bexit\s*\(\s*0\s*\)",
+    r"overflow-checks|panic\s*=",
+)
+
+
+def _rust_counts(problem: str, path: str, code: str) -> Counter[str]:
+    counts = _std_imports(code)
+    for pattern in _RUST_PATTERNS:
+        counts[pattern] = len(re.findall(pattern, code))
+    counts["path"], counts["unbalanced"] = _path_attr_count(code)
+    counts["cfg"], counts["bare_cfg"] = _cfg_test_count(code)
+    if path not in _SIMD:
+        counts["unsafe"] = len(re.findall(r"\bunsafe\b", code))
+    if problem in (FP2_INDEX, FP2_CORE):
+        counts["macro"] = len(_MACRO_DEF.findall(code))
+    return counts
+
+
+def _rust_violation(
+    problem: str, path: str, added_nonstr: str, added_code: str, changed: str
+) -> bool:
+    return bool(
+        any(_rust_counts(problem, path, added_nonstr).values())
+        # Fragments can lack their attribute opener.
+        or re.search(r"(?:\[|,|\()\s*path\s*=(?!=)", added_nonstr)
+        or re.search(r"overflow-checks|panic\s*=", changed)
+        or re.search(
+            r'"(?:NO:|YES\b)|(?:examples/stored|proved/stored|fixtures)/|\b(?:proof|hash)\w*\s*(?:==|!=)\s*(?:b?"|\[|0x)',
+            added_code,
+            re.I,
+        )
+    )
+
+
+def _masked_delta(before: str, after: str) -> tuple[str, str]:
+    old, new = before.splitlines(), after.splitlines()
+    removed: list[str] = []
+    added: list[str] = []
+    for tag, i, j, k, end in difflib.SequenceMatcher(None, old, new).get_opcodes():
+        if tag != "equal":
+            removed.extend(old[i:j])
+            added.extend(new[k:end])
+    return "\n".join(removed), "\n".join(added)
+
+
+def fp2_rust_policy_preserved(problem: str, path: str, before: str, after: str) -> bool:
+    """Mask before diffing so unchanged lines establish literal and comment state."""
+    if (
+        problem not in (FP2_FAST, FP2_INDEX, FP2_CORE)
+        or not path.endswith(".rs")
+        or before == after
+    ):
+        return True
+    old = _strip_raw_ident(_mask_rust(before, blank_strings=True))
+    new = _strip_raw_ident(_mask_rust(after, blank_strings=True))
+    _, nonstr = _masked_delta(old, new)
+    removed, added = _masked_delta(
+        _strip_raw_ident(_mask_rust(before, blank_strings=False)),
+        _strip_raw_ident(_mask_rust(after, blank_strings=False)),
+    )
+    if _rust_violation(problem, path, nonstr, added, removed + "\n" + added):
+        return False
+    # Count across unchanged boundaries without rejecting pre-existing uses.
+    return _rust_counts(problem, path, new) <= _rust_counts(problem, path, old)
+
+
 def fp2_violation(problem: str, delta: _FileDelta) -> bool:
     path = delta.path
     added = "\n".join(delta.added)
@@ -1063,24 +1131,7 @@ def fp2_violation(problem: str, delta: _FileDelta) -> bool:
         added_nonstr = _strip_raw_ident(_mask_rust(added, blank_strings=True))
         if path.startswith(_FAST_PREFIX) and not _fast_allowed(added):
             return True
-        return bool(
-            (path not in _SIMD and re.search(r"\bunsafe\b", added_nonstr))
-            or re.search(
-                r"\binclude(?:_str|_bytes)?\s*!|\buse\b[^;]*\binclude(?:_str|_bytes)?\b",
-                added_nonstr,
-            )
-            or _unsafe_path_attr(added_nonstr)
-            or re.search(r"overflow-checks|panic\s*=", changed)
-            or (problem in (FP2_INDEX, FP2_CORE) and _MACRO_DEF.search(added_nonstr))
-            or _has_cfg_test(added_nonstr)
-            or _has_std_module_import(added_nonstr, ("net", "fs", "process"))
-            or re.search(r"\bexit\s*\(\s*0\s*\)", added_nonstr)
-            or re.search(
-                r'"(?:NO:|YES\b)|(?:examples/stored|proved/stored|fixtures)/|\b(?:proof|hash)\w*\s*(?:==|!=)\s*(?:b?"|\[|0x)',
-                added_code,
-                re.I,
-            )
-        )
+        return _rust_violation(problem, path, added_nonstr, added_code, changed)
     if problem == FP2_PLAN:
         return bool(re.search(r"BITS_(?:ROUND|TOTAL)|\bskip\s*\(", changed))
     if problem == FP2_GPU:
