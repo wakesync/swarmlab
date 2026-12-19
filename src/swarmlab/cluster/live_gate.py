@@ -29,13 +29,18 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from swarmlab.contracts import ProblemSpec, Verdict
+from swarmlab.contracts.fp2 import FP2_CORE, FP2_FAST, FP2_IDS, FP2_INDEX
 from swarmlab.harness.live_agent import GateDecision
 from swarmlab.sandbox.anti_vacuity import (
     AntiVacuityConfig,
     check_static_anti_vacuity,
     check_workspace_anti_vacuity,
     evaluate_expected_targets,
+    fast_policy_preserved,
+    fp2_rust_policy_preserved,
+    inline_tests_changed,
     parse_target_verdicts,
+    rust_tests_preserved,
 )
 from swarmlab.sandbox.openswarm import scrub_credentials
 from swarmlab.sandbox.patch_guard import inspect_unified_diff
@@ -52,7 +57,11 @@ class TransientPreflightError(RuntimeError):
     """Mirror verification could not complete; retry without changing the task."""
 
 
-def _patched_dafny_files(
+class _RustPolicyViolation(ValueError):
+    pass
+
+
+def _patched_index_files(
     repo: Path,
     base_sha: str,
     patch: str | None,
@@ -60,6 +69,8 @@ def _patched_dafny_files(
     preflight: bool = False,
     skip_if_no_dafny: bool = False,
     pin_only: bool = False,
+    protected: tuple[str, ...] = (),
+    rust_problem: str = "",
 ) -> dict[str, str]:
     """Apply a guarded diff in a disposable index, never in the source checkout.
 
@@ -139,8 +150,30 @@ def _patched_dafny_files(
         ):
             raise ValueError("not a pinned commit")
         git("read-tree", base_sha)
+        originals: dict[str, str] = {}
+        if protected:
+            originals = {
+                name: git("show", ":" + name).decode()
+                for name in protected
+                if name.endswith(".rs") and git("ls-files", "--", name)
+            }
         if patch is not None:
             git("apply", "--cached", "--whitespace=nowarn", "-", data=patch.encode())
+        if protected:
+            for name in protected:
+                if not name.endswith(".rs"):
+                    continue
+                after = git("show", ":" + name).decode() if git("ls-files", "--", name) else ""
+                before = originals.get(name, "")
+                policy_ok = fp2_rust_policy_preserved(rust_problem, name, before, after)
+                if rust_problem == FP2_FAST:
+                    if not fast_policy_preserved(name, before, after):
+                        raise _RustPolicyViolation
+                elif not rust_tests_preserved(before, after) and policy_ok:
+                    raise ValueError("protected test modified")
+                if not policy_ok:
+                    raise _RustPolicyViolation
+            return {}
         entries = git("ls-files", "--stage", "-z").split(b"\0")[:-1]
         if pin_only or (skip_if_no_dafny and not any(e.lower().endswith(b".dfy") for e in entries)):
             return {}
@@ -179,7 +212,7 @@ class PatchGuardGate:
             p.rstrip("/").casefold().endswith((".dfy", "*")) for p in problem.allowed_paths
         )
         try:
-            _patched_dafny_files(
+            _patched_index_files(
                 self.mirror or Path(problem.repo_url),
                 problem.base_sha,
                 None,
@@ -216,6 +249,48 @@ class PatchGuardGate:
                 reason="patch guard: " + (guard.reason or "rejected"),
                 touched_paths=guard.touched_paths,
             )
+        if problem.problem_id in FP2_IDS:
+            if inline_tests_changed(problem.problem_id, patch_diff):
+                return GateDecision(
+                    ok=False,
+                    verdict=Verdict.REJECTED_HOSTILE,
+                    reason="protected inline tests",
+                    touched_paths=guard.touched_paths,
+                )
+            policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=problem.problem_id)
+            report = check_static_anti_vacuity(patch_diff, policy)
+            if not report.ok:
+                return GateDecision(
+                    ok=False,
+                    verdict=Verdict.REJECTED_VACUOUS,
+                    reason=scrub_credentials(report.diagnostics),
+                    touched_paths=guard.touched_paths,
+                )
+            if problem.problem_id in (FP2_INDEX, FP2_CORE, FP2_FAST) and any(
+                p.endswith(".rs") for p in guard.touched_paths
+            ):
+                try:
+                    _patched_index_files(
+                        self.mirror or Path(problem.repo_url),
+                        problem.base_sha,
+                        patch_diff,
+                        protected=guard.touched_paths,
+                        rust_problem=problem.problem_id,
+                    )
+                except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                    policy_error = (
+                        isinstance(exc, _RustPolicyViolation) or problem.problem_id == FP2_FAST
+                    )
+                    return GateDecision(
+                        ok=False,
+                        verdict=Verdict.REJECTED_VACUOUS
+                        if policy_error
+                        else Verdict.REJECTED_HOSTILE,
+                        reason="FP2 Rust policy violation in post-patch source"
+                        if policy_error
+                        else "cannot preserve pinned inline tests",
+                        touched_paths=guard.touched_paths,
+                    )
         if self.anti_vacuity is not None:
             report = check_static_anti_vacuity(patch_diff, self.anti_vacuity)
             if report.ok and (
@@ -225,7 +300,7 @@ class PatchGuardGate:
                 touches_dafny = any(path.lower().endswith(".dfy") for path in guard.touched_paths)
                 try:
                     # Frozen sources can also invalidate the pinned workspace.
-                    base = _patched_dafny_files(
+                    base = _patched_index_files(
                         repo,
                         problem.base_sha,
                         None,
@@ -240,7 +315,7 @@ class PatchGuardGate:
                             touched_paths=guard.touched_paths,
                         )
                     if touches_dafny or self.anti_vacuity.required_ensures:
-                        files = _patched_dafny_files(repo, problem.base_sha, patch_diff)
+                        files = _patched_index_files(repo, problem.base_sha, patch_diff)
                         report = check_workspace_anti_vacuity(files, self.anti_vacuity)
                 except (OSError, ValueError, subprocess.SubprocessError):
                     return GateDecision(

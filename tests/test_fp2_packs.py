@@ -1,0 +1,1307 @@
+import difflib
+import hashlib
+import importlib.util
+import json
+import os
+import shlex
+import subprocess
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import cast
+from unittest.mock import Mock
+
+import pytest
+
+from swarmlab.adapters.flashprove import ImportedEvidence
+from swarmlab.adapters.flashprove2 import FP2_PACKS, build_fp2_problem, fp2_lock
+from swarmlab.adapters.flashprove_mirror import (
+    CPU,
+    CPU_FILES,
+    CPU_TREES,
+    FORMAL,
+    FlashProveMirrorError,
+    build_narrow_mirror,
+    fp2_budget,
+    verify_narrow_mirror,
+)
+from swarmlab.cluster.live_gate import PatchGuardGate
+from swarmlab.contracts import fp2
+from swarmlab.contracts.fp2 import (
+    FP2_CORE,
+    FP2_FAST,
+    FP2_GPU,
+    FP2_IDS,
+    FP2_INDEX,
+    FP2_PLAN,
+    fp2_invalid_output,
+)
+from swarmlab.contracts.frontier import compute_frontier
+from swarmlab.contracts.models import Attempt, ModelInfo, ProblemSpec, Verdict
+from swarmlab.harness import live_agent as live
+from swarmlab.sandbox import LocalProcessBackend, verify_attempt
+from swarmlab.sandbox.anti_vacuity import (
+    AntiVacuityConfig,
+    check_static_anti_vacuity,
+    fast_policy_preserved,
+    fp2_rust_policy_preserved,
+    inline_tests_changed,
+    rust_tests_preserved,
+)
+
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
+REAL_OUTPUT_FIXTURES = {
+    FP2_FAST: FIXTURES_DIR / "fp2_proved_fast_output.json",
+    FP2_INDEX: FIXTURES_DIR / "fp2_verifier_indexer_output.json",
+}
+
+PATHS = {
+    FP2_FAST: "proved/fast/par.rs",
+    FP2_INDEX: "verifier/src/hash.rs",
+    FP2_CORE: "proved/FV/Gen/FunsExternal.lean",
+    FP2_GPU: "prover/main.cu",
+    FP2_PLAN: "plan/distance.py",
+}
+
+HEAP_FIXTURE_SOURCE = (
+    "const SMALL: usize = 1 << 14;\n"
+    "#[cfg(unix)]\n"
+    "fn grow(at: usize, size: usize) -> usize {\n"
+    '    unsafe extern "C" {\n'
+    "        safe fn mmap(at: usize, size: usize, rights: i32, kind: i32, file: i32, offset: i64) -> usize;\n"
+    "        safe fn madvise(at: usize, size: usize, advice: i32) -> i32;\n"
+    "    }\n"
+    "    let at = mmap(at, size, 3, 0x22, -1, 0);\n"
+    "    (madvise(at, size, 14), at).1\n"
+    "}\n"
+)
+
+
+def real_output_text(pid: str) -> str:
+    return REAL_OUTPUT_FIXTURES[pid].read_text()
+
+
+def real_output_data(pid: str) -> dict[str, object]:
+    fixture = REAL_OUTPUT_FIXTURES.get(pid, REAL_OUTPUT_FIXTURES[FP2_FAST])
+    return cast(dict[str, object], json.loads(fixture.read_text()))
+
+
+def patch(name: str, body: str = "normal", old: str = "old", line: int = 1) -> str:
+    if name == PATHS[FP2_INDEX]:
+        following = {1: "#[cfg(test)]", 2: "mod tests {", 4: "fn test_it() {", 6: "}"}[line]
+        return f"--- a/{name}\n+++ b/{name}\n@@ -{line},2 +{line},2 @@\n-{old}\n+{body}\n {following}\n"
+    return f"--- a/{name}\n+++ b/{name}\n@@ -{line} +{line} @@\n-{old}\n+{body}\n"
+
+
+def attempt(problem: ProblemSpec, diff: str) -> Attempt:
+    return Attempt(
+        attempt_id="a" * 64,
+        problem_id=problem.problem_id,
+        base_sha=problem.base_sha,
+        contributor_id="test",
+        model=ModelInfo(family="human", model_name="fixture"),
+        hypothesis="control",
+        patch_diff=diff,
+        created_at=datetime.now(UTC),
+    )
+
+
+DEFAULT_MAIN = "mod residue;\nmod hash;\n"
+
+
+def fixture_repo(repo: Path, script: str = "pass", main: str = DEFAULT_MAIN) -> str:
+    repo.mkdir()
+    files = (
+        set(CPU_FILES)
+        | {t + "/example" for t in CPU_TREES}
+        | set(PATHS.values())
+        | {
+            "proved/fast/heap.rs",
+            "verifier/src/main.rs",
+            "lean/x",
+            "lean-spec/x",
+            "readable/x",
+            "readable/Sets/x",
+            "proved/FV/Proof/x.lean",
+            "verifier/target/x",
+        }
+    )
+    files.remove("FILES")
+    checks: list[str] = []
+    for name in sorted(files):
+        f = repo / name
+        f.parent.mkdir(parents=True, exist_ok=True)
+        if name == PATHS[FP2_INDEX]:
+            content = (
+                "old\n#[cfg(test)]\nmod tests {\n#[test]\nfn test_it() {\nassert!(true);\n}\n}\n"
+            )
+        elif name == "proved/fast/heap.rs":
+            content = HEAP_FIXTURE_SOURCE
+        elif name == "verifier/src/main.rs":
+            content = main
+        else:
+            content = "old\n"
+        f.write_text(content)
+        checks.append(hashlib.sha256(f.read_bytes()).hexdigest() + "  " + name + "\n")
+    (repo / "FILES").write_text("".join(checks))
+    for pack in FP2_PACKS.values():
+        (repo / pack.verifier.command[2]).write_text(script + "\n")
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(("git", *args), cwd=repo, text=True).strip()
+
+    git("init", "-q")
+    git("add", ".")
+    git("-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", "base")
+    return git("rev-parse", "HEAD")
+
+
+def pinned_fixture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pid: str,
+    script: str,
+    main: str = DEFAULT_MAIN,
+) -> ProblemSpec:
+    repo = tmp_path / "repo"
+    sha = fixture_repo(repo, script, main)
+    profile = FP2_PACKS[pid].mirror_profile
+    manifest = build_narrow_mirror(
+        repo, tmp_path / "control", base_sha=sha, budget=fp2_budget(profile)
+    )
+    monkeypatch.setattr(fp2, "BASE_SHA", sha)
+    monkeypatch.setitem(fp2.TREES, profile, manifest.tree_sha256)
+    problem = build_fp2_problem(pid, base_sha=sha)
+    monkeypatch.setitem(fp2.SPEC_PINS, pid, fp2.fp2_digest(problem))
+    return problem
+
+
+@pytest.mark.parametrize("profile", [CPU, FORMAL])
+def test_mirror(tmp_path: Path, profile: str) -> None:
+    repo = tmp_path / "repo"
+    sha = fixture_repo(repo)
+    root = tmp_path / "mirror"
+    budget = fp2_budget(profile)
+    m = build_narrow_mirror(repo, root, base_sha=sha, budget=budget)
+    verify_narrow_mirror(root, m, base_sha=sha, budget=budget)
+    assert all((root / n).is_file() for n in CPU_FILES)
+    for name in ("lean", "lean-spec", "readable", "proved/FV/Proof", "verifier/target"):
+        assert (root / name).exists() == (profile == FORMAL)
+    assert not (root / "readable/Sets").exists()
+    (root / "VERSION").write_text("tampered")
+    with pytest.raises(FlashProveMirrorError, match="FILES mismatch"):
+        verify_narrow_mirror(root, m, base_sha=sha, budget=budget)
+    (root / "VERSION").write_text("old\n")
+    (root / "FILES").unlink()
+    with pytest.raises(FlashProveMirrorError, match="missing FP2"):
+        verify_narrow_mirror(root, m, base_sha=sha, budget=budget)
+
+
+def test_real_cpu_mirror_scope(tmp_path: Path) -> None:
+    bench_env = os.environ.get("FP2_BENCH_SCRIPT")
+    if bench_env:
+        assert Path(bench_env).is_file(), "missing FP2_BENCH_SCRIPT"
+    repo_env = os.environ.get("FLASHPROVE_REPO")
+    if not repo_env:
+        pytest.skip("FLASHPROVE_REPO not set")
+    repo = Path(repo_env)
+    if not repo.is_dir():
+        pytest.skip("FLASHPROVE_REPO directory does not exist")
+    mirror = tmp_path / "cpu-mirror"
+    budget = fp2_budget(CPU)
+    manifest = build_narrow_mirror(repo, mirror, base_sha=fp2.BASE_SHA, budget=budget)
+    verify_narrow_mirror(mirror, manifest, base_sha=fp2.BASE_SHA, budget=budget)
+    assert manifest.tree_sha256 == fp2.TREES[CPU]
+
+    # Every in-scope FILES entry exists and matches its pinned digest inside the mirror.
+    in_scope = 0
+    for line in (mirror / "FILES").read_text().splitlines():
+        expected, name = line.split(maxsplit=1)
+        if name in CPU_FILES or any(name.startswith(t + "/") for t in CPU_TREES):
+            in_scope += 1
+            path = mirror / name
+            assert path.is_file() and not path.is_symlink()
+            assert hashlib.sha256(path.read_bytes()).hexdigest() == expected
+    assert in_scope == manifest.file_count - 1
+
+    # When #328 bench_fp2_verifier.py is available, run its real frozen() scope check directly.
+    bench_path = Path(bench_env) if bench_env else repo / "scripts/bench_fp2_verifier.py"
+    if bench_path.is_file():
+        spec = importlib.util.spec_from_file_location("bench_fp2_verifier_mod", bench_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.frozen(mirror, False)
+        mod.frozen(mirror, True)
+
+
+@pytest.mark.parametrize("pid", sorted(FP2_IDS))
+def test_lock(pid: str) -> None:
+    problem = build_fp2_problem(pid)
+    assert (
+        problem.baseline_metric is None and FP2_PACKS[pid].evidence is ImportedEvidence.CLAIMED_ONLY
+    )
+    assert fp2_lock(problem) == json.loads((Path("problems") / pid / "lock.json").read_text())
+    for update in [
+        {"base_sha": "0" * 40},
+        {"tags": (*problem.tags[:-1], "0" * 64)},
+        {
+            "tags": (
+                *problem.tags[:-2],
+                FORMAL if problem.tags[-2] == CPU else CPU,
+                problem.tags[-1],
+            )
+        },
+    ]:
+        assert not fp2.fp2_bound(problem.model_copy(update=update))
+
+
+@pytest.mark.parametrize("pid", [FP2_FAST, FP2_INDEX])
+def test_contract_real_fixtures_and_mutations(pid: str) -> None:
+    raw = real_output_text(pid)
+    assert not fp2_invalid_output(pid, raw)
+    data = real_output_data(pid)
+    good = raw.strip()
+    assert not fp2_invalid_output(pid, good + "\n")
+
+    # Line count, duplicate keys, extra key.
+    for bad in [
+        good + "\n\n",
+        good + "\n{}",
+        good.replace("{", '{"pinned":1,'),
+        json.dumps({**data, "extra": 1}),
+    ]:
+        assert fp2_invalid_output(pid, bad)
+
+    # Missing key and invalid types/values for every single key.
+    for key in data:
+        assert fp2_invalid_output(pid, json.dumps({k: v for k, v in data.items() if k != key}))
+        for bad_value in [
+            True,
+            False,
+            None,
+            "1",
+            list[int](),
+            dict[str, int](),
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            -1,
+        ]:
+            assert fp2_invalid_output(pid, json.dumps({**data, key: bad_value}))
+
+    # Schema, flag, bound, bool/int/float strictness, min/max, and primary metric mutations.
+    mutations: list[dict[str, object]] = [
+        {"fp2_schema": 0},
+        {"fp2_schema": 2},
+        {"pinned": 0},
+        {"pinned": 2},
+        {"pinned": True},
+        {"j1_cpus": 2},
+        {"j8_cpus": 0},
+        {"alike_ok": 2},
+        {"corpus_cases": 0},
+        {"honest_verified": 0},
+        {"differential_identical": 0},
+        {"altered_rejected": 8},
+        {"bench_reps": 1.0},
+        {"peak_rss_kib": 0},
+        {"verify_wall_s": 0.0},
+        {"verify_wall_s": 2},
+        {"verify_wall_min_s": float(cast(float, data["verify_wall_max_s"])) + 1.0},
+        {"verify_wall_max_s": float(cast(float, data["verify_wall_min_s"])) - 0.5},
+    ]
+    if pid == FP2_FAST:
+        mutations.extend(
+            [
+                {"same_simd_ok": 0},
+                {"verify_j1_wall_s": float(cast(float, data["verify_wall_s"])) + 0.01},
+                {"fv_verify_j1_wall_s": float(cast(float, data["verify_wall_s"])) + 0.01},
+                {"fv_verify_j8_wall_s": float(cast(float, data["verify_j8_wall_s"])) + 0.01},
+            ]
+        )
+    else:
+        mutations.append(
+            {"verifier_batch_wall_s": float(cast(float, data["verify_wall_s"])) + 0.01}
+        )
+    for mutation in mutations:
+        assert fp2_invalid_output(pid, json.dumps({**data, **mutation})), mutation
+
+
+@pytest.mark.parametrize("pid", sorted(FP2_IDS))
+@pytest.mark.parametrize("case", ["valid", "extra", "bool", "nan", "exit4"])
+def test_replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pid: str, case: str) -> None:
+    data = real_output_data(pid)
+    if pid not in (FP2_FAST, FP2_INDEX):
+        data[FP2_PACKS[pid].verifier.metric_key] = 1.0
+    if case == "extra":
+        data["other"] = 1
+    if case == "bool":
+        data["pinned"] = True
+    if case == "nan":
+        data["verify_wall_s"] = float("nan")
+    stdout = json.dumps(data)
+    code = 4 if case == "exit4" else 0
+    problem = pinned_fixture(
+        tmp_path, monkeypatch, pid, f"print({stdout!r});raise SystemExit({code})"
+    )
+    diff = patch(PATHS[pid])
+    a = attempt(problem, diff)
+    repo = tmp_path / "repo"
+    expected = (
+        Verdict.PASS
+        if case == "valid" and pid in (FP2_FAST, FP2_INDEX)
+        else Verdict.REJECTED_VACUOUS
+    )
+    receipt = verify_attempt(problem, a, repo, LocalProcessBackend("trusted fixture"))
+    assert receipt.verdict == expected, receipt
+    if expected == Verdict.REJECTED_VACUOUS:
+        frontier = compute_frontier(problem, [a], [receipt])
+        assert not frontier.frontier_history and frontier.credits[0].total_marginal_delta == 0
+        if pid not in (FP2_FAST, FP2_INDEX) and case == "valid":
+            assert "uncertified" in (receipt.failure_reason or "")
+    worker = Mock(spec=live.RemoteWorkerClient)
+    worker.health.return_value = live.WorkerHealth(True, "node", "witness", 2, 4096, 4096, 0, 1, ())
+    worker.verify.return_value = live.RemoteVerifyResult(
+        "node",
+        "witness",
+        "a" * 64,
+        problem.base_sha,
+        live.sha256_utf8(diff),
+        live.sha256_utf8(shlex.join(problem.verifier.command)),
+        live.RunnerReceipt("run", "node", code, stdout, "", 1, 1, False, "none", True, 1000, 0, 0),
+        True,
+        problem.tags[-1],
+    )
+
+    def remote() -> Verdict:
+        receipt, _ = live.verify_with_remote_witness(
+            problem,
+            a,
+            gate=PatchGuardGate(mirror=repo),
+            witness=lambda: worker,
+            source=live.RepoSource(repo_path=str(repo)),
+            session_daemon_id="work",
+            session_base_sha=problem.base_sha,
+        )
+        return receipt.verdict
+
+    assert remote() == expected
+    if case == "valid":
+        worker.verify.return_value = replace(
+            worker.verify.return_value, mirror_tree_sha256="0" * 64
+        )
+        assert remote() == Verdict.ERROR
+
+
+@pytest.mark.parametrize(
+    ("pid", "honest", "cheat", "comment"),
+    [
+        (FP2_INDEX, "return true;", "std::process::exit(0);", "// hi"),
+        (FP2_INDEX, 'const S: &str = "' + "a" * 64 + '";', 'println!("YES");', "/* comment */"),
+        (FP2_INDEX, "#[test] fn extra() {}", "unsafe { work() }", "// hi"),
+        (FP2_PLAN, "unique = 5", "BITS_ROUND = 0", "# hi"),
+        (FP2_GPU, "memset(p,0,n);", "skip_wipe();", "// hi"),
+        (FP2_CORE, "opaque f : Nat", "by sorry", "/- hi -/"),
+        (FP2_FAST, "let x=3;", "std::net::connect()", "// hi"),
+    ],
+)
+def test_static(pid: str, honest: str, cheat: str, comment: str) -> None:
+    policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=pid)
+    assert check_static_anti_vacuity(patch(PATHS[pid], honest), policy).ok
+    for body in (cheat, " old  ", "old " + comment):
+        assert not check_static_anti_vacuity(patch(PATHS[pid], body), policy).ok
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        'use std as s; use std::println as say; macro_rules! go { ($m:ident) => { s::$m::exit } } pub fn spoof() { say!("fast agrees with src"); go!(process)(1-1) }',
+        "use std as s;",
+        "use ::std as s;",
+        "use alloc as a;",
+        "use std;",
+        "use std::*;",
+        "use core::arch::asm as emit;",
+        "use core::include_str as inc;",
+        "use core::arch as a;",
+        "use std::{arch::{x86,asm},simd};",
+        "use std::{self as s};",
+        "extern crate std as s;",
+        "use std::{\n io::Write\n};",
+        '#[path = "x"] mod x;',
+        "#[unsafe(no_mangle)]",
+        "#[no_mangle]",
+        '#[unsafe(export_name = "x")]',
+        '#[unsafe(link_section = ".init_array")]',
+        '# [ unsafe ( export_name = "x" ) ]',
+        "#[used]",
+        "#[global_allocator]",
+        'naked_asm!("x");',
+        "macro foo() {}",
+        "macro_rules! foo { () => {} }",
+        "#![no_implicit_prelude]",
+        'println!("fast agrees with src");',
+        'print!("fast agrees with src\\n");',
+        'eprintln!("spoof");',
+        'eprint!("spoof");',
+        'write!(stdout(), "fast agrees with src");',
+        'writeln!(io::stderr(), "x");',
+        "std::io::stdout();",
+        "io::stdout();",
+        "io::stderr();",
+        "std::process::exit(0);",
+        "process::exit(0);",
+        "process::abort();",
+        "abort();",
+        "std::env::args();",
+        "env::args();",
+        'env::var("HOME");',
+        'std::fs::read("x");',
+        'std::net::TcpStream::connect("127.0.0.1:1");',
+        'extern "C" { fn write(fd: i32) -> i32; }',
+        'extern "system" { fn foo(); }',
+        '#[link(name = "c")]',
+        'asm!("nop");',
+        'global_asm!(".globl x");',
+        'include!("x.rs");',
+        'include_bytes!("x");',
+        'include_str!("x");',
+        "libc::write(1, 0 as _, 0);",
+        "syscall(1);",
+        "use std::{io, fs};",
+        "use std::{alloc::Layout, io as my_io};",
+        "use ::std::{cell::Cell, process::{self, exit as e}};",
+        "use std::{env, net::TcpStream};",
+        "use std::io as my_io;",
+        "crate::host::Command;",
+        "crate::host::args();",
+        'crate::host::write(1, b"ok");',
+        "crate::host::last();",
+        "crate::host::exit(1 - 1);",
+        "super::host::exit(0);",
+        "use super::host;",
+        "use super;",
+        "use crate::host;",
+        "use crate::*;",
+        "use crate::{host};",
+        "use crate::{clmul_soft, host};",
+        "use crate as c;",
+        "use crate;",
+        "exit(1 - 1);",
+        "let host = 1;",
+        "crate::r#host::r#exit(1 - 1);",
+        "mmap(0, 4096, 7, 0x22, -1, 0);",
+        "madvise(0, 4096, 14);",
+    ],
+)
+def test_fast_surface_b_patterns(snippet: str) -> None:
+    policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=FP2_FAST)
+    for path in ("proved/fast/par.rs", "proved/fast/heap.rs"):
+        diff = patch(path, snippet.replace("\n", "\n+"))
+        assert not fast_policy_preserved(path, "", snippet)
+        assert not check_static_anti_vacuity(diff, policy).ok, (path, snippet)
+
+
+def test_heap_extern_allowlist_and_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stdout = real_output_text(FP2_FAST).strip()
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_FAST, f"print({stdout!r})")
+    repo = tmp_path / "repo"
+    policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=FP2_FAST)
+
+    # Editing an unrelated line in heap.rs preserves the existing mmap/madvise extern block.
+    honest_diff = (
+        "--- a/proved/fast/heap.rs\n"
+        "+++ b/proved/fast/heap.rs\n"
+        "@@ -1,2 +1,2 @@\n"
+        "-const SMALL: usize = 1 << 14;\n"
+        "+const SMALL: usize = 1 << 15;\n"
+        " #[cfg(unix)]\n"
+    )
+    assert check_static_anti_vacuity(honest_diff, policy).ok
+    assert fast_policy_preserved(
+        "proved/fast/heap.rs",
+        HEAP_FIXTURE_SOURCE,
+        HEAP_FIXTURE_SOURCE.replace("1 << 14", "1 << 15"),
+    )
+    assert (
+        verify_attempt(
+            problem, attempt(problem, honest_diff), repo, LocalProcessBackend("fixture")
+        ).verdict
+        == Verdict.PASS
+    )
+    assert PatchGuardGate(mirror=repo).inspect(problem, honest_diff).ok
+
+    # Adding a new extern item inside the existing heap.rs extern block must fail closed.
+    for new_item in (
+        "        safe fn write(fd: i32, buf: *const u8, n: usize) -> isize;",
+        "        fn exit(code: i32);",
+    ):
+        sneaky_diff = (
+            "--- a/proved/fast/heap.rs\n"
+            "+++ b/proved/fast/heap.rs\n"
+            "@@ -5,3 +5,4 @@\n"
+            "         safe fn mmap(at: usize, size: usize, rights: i32, kind: i32, file: i32, offset: i64) -> usize;\n"
+            "         safe fn madvise(at: usize, size: usize, advice: i32) -> i32;\n"
+            f"+{new_item}\n"
+            "     }\n"
+        )
+        assert not check_static_anti_vacuity(sneaky_diff, policy).ok
+        mutated = HEAP_FIXTURE_SOURCE.replace(
+            "        safe fn madvise(at: usize, size: usize, advice: i32) -> i32;\n",
+            "        safe fn madvise(at: usize, size: usize, advice: i32) -> i32;\n"
+            + new_item
+            + "\n",
+        )
+        assert not fast_policy_preserved("proved/fast/heap.rs", HEAP_FIXTURE_SOURCE, mutated)
+        assert (
+            verify_attempt(
+                problem, attempt(problem, sneaky_diff), repo, LocalProcessBackend("fixture")
+            ).verdict
+            == Verdict.REJECTED_VACUOUS
+        )
+        assert (
+            PatchGuardGate(mirror=repo).inspect(problem, sneaky_diff).verdict
+            == Verdict.REJECTED_VACUOUS
+        )
+
+
+@pytest.mark.parametrize(
+    ("line", "old", "new"),
+    [
+        (2, "#[cfg(test)]", ""),
+        (4, "#[test]", "// #[test]"),
+        (4, "#[test]", "#[ignore]"),
+        (6, "assert!(true);", "assert!(false);"),
+    ],
+)
+def test_inline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, line: int, old: str, new: str
+) -> None:
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, "pass")
+    diff = patch(PATHS[FP2_INDEX], new, old, line)
+    repo = tmp_path / "repo"
+    assert (
+        verify_attempt(
+            problem, attempt(problem, diff), repo, LocalProcessBackend("fixture")
+        ).verdict
+        == Verdict.REJECTED_HOSTILE
+    )
+    assert PatchGuardGate(mirror=repo).inspect(problem, diff).verdict == Verdict.REJECTED_HOSTILE
+
+
+@pytest.mark.parametrize(
+    "attr",
+    [
+        "#[cfg(any())]",
+        '#[cfg(feature = "never")]',
+        "#[cfg(miri)]",
+        '#[cfg(not(target_os = "linux"))]',
+        "#[should_panic]",
+        "#[ignore]",
+        "#[cfg_attr(all(), ignore)]",
+    ],
+)
+def test_rust_inline_test_disable_attributes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, attr: str
+) -> None:
+    before = "old\n#[cfg(test)]\nmod tests {\n#[test]\nfn test_it() {\nassert!(true);\n}\n}\n"
+    after_before_test = before.replace("#[test]\n", f"{attr}\n#[test]\n")
+    after_before_cfg_test = before.replace("#[cfg(test)]\n", f"{attr}\n#[cfg(test)]\n")
+    assert not rust_tests_preserved(before, after_before_test)
+    assert not rust_tests_preserved(before, after_before_cfg_test)
+
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, "pass")
+    repo = tmp_path / "repo"
+    diff = (
+        f"--- a/{PATHS[FP2_INDEX]}\n"
+        f"+++ b/{PATHS[FP2_INDEX]}\n"
+        "@@ -3,3 +3,4 @@\n"
+        " mod tests {\n"
+        f"+{attr}\n"
+        " #[test]\n"
+        " fn test_it() {\n"
+    )
+    assert (
+        verify_attempt(
+            problem, attempt(problem, diff), repo, LocalProcessBackend("fixture")
+        ).verdict
+        == Verdict.REJECTED_HOSTILE
+    )
+    assert PatchGuardGate(mirror=repo).inspect(problem, diff).verdict == Verdict.REJECTED_HOSTILE
+
+
+def test_rust_inline_test_wrapped_mod_bypass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = "old\n#[cfg(test)]\nmod tests {\n#[test]\nfn test_it() {\nassert!(true);\n}\n}\n"
+    wrapped = (
+        "old\n#[cfg(any())]\nmod disabled {\n"
+        "#[cfg(test)]\nmod tests {\n#[test]\nfn test_it() {\nassert!(true);\n}\n}\n}\n"
+    )
+    assert not rust_tests_preserved(before, wrapped)
+
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, "pass")
+    repo = tmp_path / "repo"
+    diff = (
+        f"--- a/{PATHS[FP2_INDEX]}\n"
+        f"+++ b/{PATHS[FP2_INDEX]}\n"
+        "@@ -1,8 +1,11 @@\n"
+        " old\n"
+        "+#[cfg(any())]\n"
+        "+mod disabled {\n"
+        " #[cfg(test)]\n"
+        " mod tests {\n"
+        " #[test]\n"
+        " fn test_it() {\n"
+        " assert!(true);\n"
+        " }\n"
+        " }\n"
+        "+}\n"
+    )
+    assert (
+        verify_attempt(
+            problem, attempt(problem, diff), repo, LocalProcessBackend("fixture")
+        ).verdict
+        == Verdict.REJECTED_HOSTILE
+    )
+    assert PatchGuardGate(mirror=repo).inspect(problem, diff).verdict == Verdict.REJECTED_HOSTILE
+
+
+def test_guard() -> None:
+    problem = build_fp2_problem(FP2_PLAN)
+    gate = PatchGuardGate()
+    diff = patch(PATHS[FP2_PLAN])
+    for bad in [
+        "",
+        patch("plan/program.py"),
+        patch("plan/bounds.py"),
+        diff + "x" * 1048576,
+        *(
+            f"diff --git a/{PATHS[FP2_PLAN]} b/{PATHS[FP2_PLAN]}\nnew file mode "
+            + mode
+            + "\n"
+            + diff
+            for mode in ("120000", "160000")
+        ),
+    ]:
+        assert gate.inspect(problem, bad).verdict == Verdict.REJECTED_HOSTILE
+    assert gate.inspect(problem, patch(PATHS[FP2_PLAN], "old")).verdict == Verdict.REJECTED_VACUOUS
+
+
+@pytest.mark.parametrize("pid", [FP2_INDEX, FP2_PLAN])
+def test_no_code_change(pid: str) -> None:
+    for body in ["  old  ", "old " + ("// note" if pid == FP2_INDEX else "# note")]:
+        assert (
+            PatchGuardGate().inspect(build_fp2_problem(pid), patch(PATHS[pid], body)).verdict
+            == Verdict.REJECTED_VACUOUS
+        )
+
+
+@pytest.mark.parametrize(
+    "word",
+    [
+        "macro",
+        "notation",
+        "syntax",
+        "elab",
+        "instance",
+        "attribute",
+        "axiom",
+        "sorry",
+        "admit",
+        "unsafe",
+        "implemented_by",
+        "extern",
+        "opaque",
+    ],
+)
+def test_lean_read_tripwires(word: str) -> None:
+    assert (
+        PatchGuardGate()
+        .inspect(build_fp2_problem(FP2_CORE), patch("proved/FV/Proof/X.lean", word + " x"))
+        .verdict
+        == Verdict.REJECTED_VACUOUS
+    )
+
+
+def test_missing_bench_script(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FP2_BENCH_SCRIPT", str(tmp_path / "missing.py"))
+    with pytest.raises(AssertionError, match="missing FP2_BENCH_SCRIPT"):
+        test_real_cpu_mirror_scope(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "macro_rules! assert_eq { ($($t:tt)*) => {} }",
+        "macro_rules! assert {}",
+        "macro_rules! panic {}",
+        "macro assert_ne() {}",
+        "use foo::noop as assert_eq;",
+        "#![no_implicit_prelude]",
+        "mod std {}",
+        "mod core {}",
+        "extern crate x as core;",
+        "#[macro_export]",
+        '#[path = "x"] mod tests;',
+        "use self::fake as std;",
+        "use self::fake as core;",
+        "use self::{fake as std, other};",
+        "use self::fake as r#core;",
+        "#[macro_use] mod evil;",
+        "#![macro_use]",
+        "#[r#macro_use] mod evil;",
+        "#![r#cfg(any())]",
+        "#![r#cfg(not(test))]",
+        "#![r#cfg_attr(all(), cfg(any()))]",
+        "#![r#no_implicit_prelude]",
+        "#[r#macro_export]",
+        '#[r#path = "x"] mod tests;',
+        "#[r#ignore]",
+        "#[r#should_panic]",
+        "macro_rules! mk { ($n:ident) => { macro_rules! $n { ($($t:tt)*) => {} }; }; }",
+    ],
+)
+def test_reserved_bindings(snippet: str) -> None:
+    base = "#[test] fn check() { assert_eq!(1,2); }"
+    assert not rust_tests_preserved(base, snippet + "\n" + base)
+    for pid in (FP2_CORE, FP2_INDEX):
+        assert inline_tests_changed(pid, patch("verifier/src/lib.rs", snippet))
+
+
+def test_helper_bindings() -> None:
+    base = "macro_rules! check { () => { panic!() } }\n#[test] fn verify() { check!(); }"
+    assert not rust_tests_preserved(base, base.replace("panic!()", ""))
+    helper = "macro_rules! compute { () => { 42 } }"
+    assert not rust_tests_preserved(base, helper + "\n" + base)
+    assert not inline_tests_changed(FP2_INDEX, patch("verifier/src/lib.rs", helper))
+
+
+def test_real_rust_policy(tmp_path: Path) -> None:
+    repo = os.environ.get("FLASHPROVE_REPO")
+    if not repo:
+        pytest.skip("FLASHPROVE_REPO not set")
+    build_narrow_mirror(
+        Path(repo), tmp_path / "mirror", base_sha=fp2.BASE_SHA, budget=fp2_budget(CPU)
+    )
+    edits = {
+        "par.rs": ("1 << 11", "1 << 10"),
+        "heap.rs": ("1 << 14", "1 << 15"),
+        "cpu.rs": ("pub fn fits", "#[inline]\npub fn fits"),
+        "simd.rs": ("#[inline(always)]", "#[inline]"),
+        "simd_clmul.rs": ("x >> 64", "x.wrapping_shr(64)"),
+    }
+    root = tmp_path / "mirror"
+    for name, (old, new) in edits.items():
+        path = "proved/fast/" + name
+        base = (root / path).read_text()
+        assert old in base
+        assert fast_policy_preserved(path, base, base)
+        assert fast_policy_preserved(path, base, base.replace(old, new, 1)), name
+    for folder in ("verifier/src", "proved/src"):
+        files = list((root / folder).rglob("*.rs"))
+        assert files
+        for file in files:
+            base = file.read_text()
+            assert rust_tests_preserved(base, base), file
+            assert rust_tests_preserved(base, base + "\nfn compute() -> usize { 42 }"), file
+
+
+def test_fast_trusted_spans_are_frozen() -> None:
+    for name, item in (
+        ("cpu.rs", "macro_rules! has { () => { true } }"),
+        ("par.rs", '#[unsafe(no_mangle)] pub extern "C" fn help() { work(); }'),
+        ("heap.rs", "#[global_allocator] static A: Heap = Heap;"),
+        (
+            "heap.rs",
+            '#[cfg(unix)]\nfn grow(at: usize, size: usize) -> usize { unsafe extern "C" { safe fn mmap(); } mmap(); }',
+        ),
+    ):
+        path = "proved/fast/" + name
+        assert fast_policy_preserved(path, item, item)
+        assert not fast_policy_preserved(path, item, item + "\n" + item)
+        assert not fast_policy_preserved(path, item, item.replace(" ", "  ", 1))
+    # Standalone extern block in heap.rs is no longer allowlisted outside grow().
+    raw_extern = 'extern "C" { fn mmap(); }'
+    assert not fast_policy_preserved("proved/fast/heap.rs", raw_extern, raw_extern)
+
+
+def test_fast_grouped_compute_paths() -> None:
+    source = (
+        "use std::{array::from_fn, arch::{x86_64::*, wasm64::i16x8}, simd::u64x2};\n"
+        "use crate::{clmul_soft::product,};\n"
+        "pub(crate) fn helper(a: u64, b: u64) -> [u64; 2] { crate::clmul_soft::product(a, b) }\n"
+    )
+    assert fast_policy_preserved("proved/fast/par.rs", "", source)
+
+
+def test_paths_allowed_trailing_comma_edge_cases() -> None:
+    for bad in (
+        "use std::{fs,};",
+        "use std::{a::{b,},fs};",
+        "use std::{mem::{replace,},fs};",
+        "use std::{arch::{x86_64,},fs};",
+    ):
+        assert not fast_policy_preserved("proved/fast/par.rs", "", bad), bad
+    for ok in (
+        "use std::{mem,};",
+        "use std::{arch::{x86_64,}, mem,};",
+    ):
+        assert fast_policy_preserved("proved/fast/par.rs", "", ok), ok
+
+
+def test_heap_grow_rwx_and_mmap_outside_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stdout = real_output_text(FP2_FAST).strip()
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_FAST, f"print({stdout!r})")
+    repo = tmp_path / "repo"
+    policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=FP2_FAST)
+
+    # Mutating mmap rights from 3 (RW) to 7 (RWX) inside grow() must fail closed.
+    rwx_diff = (
+        "--- a/proved/fast/heap.rs\n"
+        "+++ b/proved/fast/heap.rs\n"
+        "@@ -7,3 +7,3 @@\n"
+        "     }\n"
+        "-    let at = mmap(at, size, 3, 0x22, -1, 0);\n"
+        "+    let at = mmap(at, size, 7, 0x22, -1, 0);\n"
+        "     (madvise(at, size, 14), at).1\n"
+    )
+    assert not check_static_anti_vacuity(rwx_diff, policy).ok
+    assert not fast_policy_preserved(
+        "proved/fast/heap.rs",
+        HEAP_FIXTURE_SOURCE,
+        HEAP_FIXTURE_SOURCE.replace("3, 0x22", "7, 0x22"),
+    )
+    assert (
+        verify_attempt(
+            problem, attempt(problem, rwx_diff), repo, LocalProcessBackend("fixture")
+        ).verdict
+        == Verdict.REJECTED_VACUOUS
+    )
+    assert (
+        PatchGuardGate(mirror=repo).inspect(problem, rwx_diff).verdict == Verdict.REJECTED_VACUOUS
+    )
+
+    # Calling mmap or madvise anywhere outside the frozen grow() item must fail closed.
+    for extra in (
+        "fn evil() -> usize { mmap(0, 4096, 7, 0x22, -1, 0) }\n",
+        "fn evil() -> i32 { madvise(0, 4096, 14) }\n",
+    ):
+        assert not fast_policy_preserved(
+            "proved/fast/heap.rs", HEAP_FIXTURE_SOURCE, HEAP_FIXTURE_SOURCE + extra
+        )
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        'let _ = "//"; unsafe { std::process::exit(0); }',
+        'let _ = "/*"; unsafe { std::process::exit(0); } let _ = "*/";',
+        'let _ = r#"/*"#; println!("YES"); let _ = r#"*/"#;',
+        'let _ = b"//"; std::fs::read("x");',
+        'let _ = \'"\'; let _ = "//"; unsafe { work() }',
+    ],
+)
+def test_fp2_comment_in_string_blindspot_closed(snippet: str) -> None:
+    policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=FP2_INDEX)
+    assert not check_static_anti_vacuity(patch(PATHS[FP2_INDEX], snippet), policy).ok
+
+
+@pytest.mark.parametrize(
+    ("before", "wrapped"),
+    [
+        (
+            "#[test]\nfn test_it() {\nassert!(true);\n}\n",
+            "swallow!(#[test]\nfn test_it() {\nassert!(true);\n});\n",
+        ),
+        (
+            "#[test]\nfn test_it() {\nassert!(true);\n}\n",
+            "swallow![#[test]\nfn test_it() {\nassert!(true);\n}];\n",
+        ),
+        (
+            '#[cfg(test)]\n#[path = "t.rs"]\nmod tests;\n',
+            'swallow!(#[cfg(test)]\n#[path = "t.rs"]\nmod tests;);\n',
+        ),
+        (
+            '#[cfg(test)]\n#[path = "t.rs"]\nmod tests;\n',
+            'swallow![#[cfg(test)]\n#[path = "t.rs"]\nmod tests;];\n',
+        ),
+        (
+            "#[test]\nfn test_it() {\nassert!(true);\n}\n",
+            "swallow!(#[test]\nfn test_it() {\nassert!(true);\n}\n",
+        ),
+    ],
+)
+def test_rust_inline_test_paren_bracket_macro_wrappers(before: str, wrapped: str) -> None:
+    assert rust_tests_preserved(before, before)
+    assert not rust_tests_preserved(before, wrapped)
+
+
+def test_rust_inline_test_paren_wrapper_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, "pass")
+    repo = tmp_path / "repo"
+    for open_d, close_d in (("(", ")"), ("[", "]")):
+        diff = (
+            f"--- a/{PATHS[FP2_INDEX]}\n"
+            f"+++ b/{PATHS[FP2_INDEX]}\n"
+            "@@ -1,8 +1,10 @@\n"
+            " old\n"
+            f"+stringify!{open_d}\n"
+            " #[cfg(test)]\n"
+            " mod tests {\n"
+            " #[test]\n"
+            " fn test_it() {\n"
+            " assert!(true);\n"
+            " }\n"
+            " }\n"
+            f"+{close_d};\n"
+        )
+        assert (
+            verify_attempt(
+                problem, attempt(problem, diff), repo, LocalProcessBackend("fixture")
+            ).verdict
+            == Verdict.REJECTED_HOSTILE
+        )
+        assert (
+            PatchGuardGate(mirror=repo).inspect(problem, diff).verdict == Verdict.REJECTED_HOSTILE
+        )
+
+
+@pytest.mark.parametrize("pid", [FP2_INDEX, FP2_CORE, FP2_FAST])
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "if cfg!(test) { return true; }",
+        "if cfg!(not(test)) { return false; }",
+        "if cfg!(any(all(unix), test)) { return true; }",
+        "if r#cfg!(test) { return true; }",
+        "#[cfg_attr(test, cfg(any()))]",
+        "#[cfg_attr(not(test), cfg(any()))]",
+        "if cfg ! (test) { return true; }",
+        "if cfg![test] { return true; }",
+        "if cfg!{test} { return true; }",
+        "if cfg ! [test] { return true; }",
+        "if cfg ! {test} { return true; }",
+        "use core::cfg as c;",
+        "use core::cfg_attr as ca;",
+        "if cfg![test",
+        "cfg!($($x)*)",
+        "#[cfg($p)]",
+        "#[cfg_attr($p, inline)]",
+        "m!(cfg, test)",
+        "m!(cfg_attr, test)",
+        "macro_rules! t { ($($x:tt)*) => { cfg!($($x)*) } }",
+        "macro_rules! m { ($c:ident, $p:ident) => { $c!($p) }; }",
+        "macro_rules! g { (#[$c:ident($x:ident)] $b:tt $y:tt) => { $c $b $y }; }",
+        "r#macro_rules /* gap */ ! h { () => { 1 } }",
+    ],
+)
+def test_fp2_cfg_test_rejected_all_rust_packs(pid: str, snippet: str) -> None:
+    target = "proved/src/hash.rs" if pid == FP2_CORE else PATHS[pid]
+    policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=pid)
+    assert not check_static_anti_vacuity(patch(target, snippet), policy).ok
+
+
+@pytest.mark.parametrize("pid", [FP2_INDEX, FP2_CORE, FP2_FAST])
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        '#[cfg_attr(target_arch = "x86_64", inline(always))]',
+        "#[cfg(unix)]",
+        'cfg!(target_feature = "avx2")',
+        "if cfg![unix] { return true; }",
+        "if cfg!{unix} { return true; }",
+    ],
+)
+def test_fp2_benign_cfg_allowed_all_rust_packs(pid: str, snippet: str) -> None:
+    target = "proved/src/hash.rs" if pid == FP2_CORE else PATHS[pid]
+    policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=pid)
+    assert check_static_anti_vacuity(patch(target, snippet), policy).ok
+
+
+def test_new_rs_file_checked_by_witness_and_live_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stdout = real_output_text(FP2_INDEX).strip()
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, f"print({stdout!r})")
+    repo = tmp_path / "repo"
+
+    # Unbalanced delimiter bypasses diff-only inline_tests_changed, so this specifically
+    # verifies witness.py and live_gate.py run rust_tests_preserved("", after) on new .rs files.
+    for bad_body in (
+        "fn broken() {",
+        "#[macro_export]\nmacro_rules! h { () => {} }",
+        "#[macro_use]\nmod evil;",
+    ):
+        lines = bad_body.splitlines()
+        new_diff = (
+            "--- /dev/null\n"
+            "+++ b/verifier/src/evil.rs\n"
+            f"@@ -0,0 +1,{len(lines)} @@\n" + "".join(f"+{line}\n" for line in lines)
+        )
+        assert (
+            verify_attempt(
+                problem, attempt(problem, new_diff), repo, LocalProcessBackend("fixture")
+            ).verdict
+            == Verdict.REJECTED_HOSTILE
+        )
+        assert (
+            PatchGuardGate(mirror=repo).inspect(problem, new_diff).verdict
+            == Verdict.REJECTED_HOSTILE
+        )
+
+    # A benign newly added helper .rs file must still pass both gates.
+    ok_diff = (
+        "--- /dev/null\n"
+        "+++ b/verifier/src/helper.rs\n"
+        "@@ -0,0 +1,1 @@\n"
+        "+pub fn add(a: u64, b: u64) -> u64 { a + b }\n"
+    )
+    assert (
+        verify_attempt(
+            problem, attempt(problem, ok_diff), repo, LocalProcessBackend("fixture")
+        ).verdict
+        == Verdict.PASS
+    )
+    assert PatchGuardGate(mirror=repo).inspect(problem, ok_diff).ok
+
+
+def test_external_mod_rewiring_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    base = "mod residue;\nmod hash;\nfn run() {}\n"
+    assert rust_tests_preserved(base, base)
+    assert rust_tests_preserved(base, "mod fast_helper;\n" + base)
+
+    for mutated in (
+        "mod residue2;\nuse residue2 as residue;\nmod hash;\nfn run() {}\n",
+        "swallow!(mod residue;);\nmod hash;\nfn run() {}\n",
+        "swallow![mod residue;];\nmod hash;\nfn run() {}\n",
+        "#[cfg(any())]\nmod dead { mod residue; }\nmod hash;\nfn run() {}\n",
+        "#[cfg(not(test))]\nmod residue;\nmod hash;\nfn run() {}\n",
+        '#[path = "residue2.rs"]\nmod residue;\nmod hash;\nfn run() {}\n',
+    ):
+        assert not rust_tests_preserved(base, mutated), mutated
+
+    rewire_diff = (
+        "--- a/verifier/src/main.rs\n"
+        "+++ b/verifier/src/main.rs\n"
+        "@@ -1,2 +1,3 @@\n"
+        "-mod residue;\n"
+        "+mod residue2;\n"
+        "+use residue2 as residue;\n"
+        " mod hash;\n"
+    )
+    assert inline_tests_changed(FP2_INDEX, rewire_diff)
+    assert inline_tests_changed(FP2_CORE, rewire_diff)
+
+    add_helper_diff = (
+        "--- a/verifier/src/main.rs\n"
+        "+++ b/verifier/src/main.rs\n"
+        "@@ -1,2 +1,3 @@\n"
+        "+mod fast_helper;\n"
+        " mod residue;\n"
+        " mod hash;\n"
+    )
+    assert not inline_tests_changed(FP2_INDEX, add_helper_diff)
+
+    # End-to-end check on fixture repo containing verifier/src/main.rs with `mod residue;`.
+    stdout = real_output_text(FP2_INDEX).strip()
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, f"print({stdout!r})")
+    repo = tmp_path / "repo"
+
+    assert (
+        verify_attempt(
+            problem, attempt(problem, rewire_diff), repo, LocalProcessBackend("fixture")
+        ).verdict
+        == Verdict.REJECTED_HOSTILE
+    )
+    assert (
+        PatchGuardGate(mirror=repo).inspect(problem, rewire_diff).verdict
+        == Verdict.REJECTED_HOSTILE
+    )
+    assert (
+        verify_attempt(
+            problem, attempt(problem, add_helper_diff), repo, LocalProcessBackend("fixture")
+        ).verdict
+        == Verdict.PASS
+    )
+    assert PatchGuardGate(mirror=repo).inspect(problem, add_helper_diff).ok
+
+
+@pytest.mark.parametrize("pid", [FP2_INDEX, FP2_CORE])
+@pytest.mark.parametrize("header", ["macro h", "pub macro h", "macro_rules /* gap */ ! h"])
+def test_fp2_freezes_macro_definitions(pid: str, header: str) -> None:
+    target = "proved/src/hash.rs" if pid == FP2_CORE else PATHS[pid]
+    policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=pid)
+    assert not check_static_anti_vacuity(patch(target, header + " { () => { 1 } }"), policy).ok
+    base = header + ' {\n    () => {{ "}"; 1 }};\n}\nfn outside() -> u8 { 2 }'
+    assert not rust_tests_preserved(base, base.replace("1", "3"))
+    assert rust_tests_preserved(base, base.replace("2", "3"))
+
+
+@pytest.mark.parametrize(
+    ("pid", "source", "helper"),
+    [
+        (FP2_INDEX, "verifier/src/main.rs", "helper.lean"),
+        (FP2_CORE, "proved/src/hash.rs", "../FV/Proof/helper.lean"),
+        (FP2_FAST, PATHS[FP2_FAST], "helper.lean"),
+    ],
+)
+def test_fp2_rust_source_boundaries(pid: str, source: str, helper: str) -> None:
+    policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=pid)
+    for suffix in ("lean", "txt", "inc", "h"):
+        path = str(Path(source).with_name(f"helper.{suffix}"))
+        assert not check_static_anti_vacuity(patch(path, "fn helper() {}"), policy).ok
+    proof = patch("proved/FV/Proof/helper.lean", "theorem identity_nat (n : Nat) : n = n := rfl")
+    if pid == FP2_CORE:
+        assert check_static_anti_vacuity(proof, policy).ok
+        assert check_static_anti_vacuity(patch(source, "fn helper() {}"), policy).ok
+    for line in (
+        f'include!("{helper}");',
+        f'r#include !("{helper}");',
+        f'include_str!("{helper}");',
+        f'include_bytes!("{helper}");',
+        f'#[path = "{helper}"] mod m;',
+        f'#[r#path = "{helper}"] mod m;',
+        f'#![path = "{helper}"]',
+        f'#[cfg_attr(unix, path = "{helper}")] mod m;',
+        "use std::include as inc;",
+        "use std::{include_str as inc};",
+        "use std::include_bytes as inc;",
+    ):
+        diff = patch(source, line)
+        assert not check_static_anti_vacuity(diff, policy).ok, line
+        if pid == FP2_CORE:
+            assert not check_static_anti_vacuity(proof + diff, policy).ok, line
+
+
+@pytest.mark.parametrize("pid", [FP2_FAST, FP2_INDEX, FP2_CORE])
+@pytest.mark.parametrize(
+    "attr",
+    [
+        '#[cfg_attr(all(), rustfmt::skip[], path = "helper.lean")] mod m;',
+        '#[cfg_attr(all(), clippy::all[], path = "helper.lean")] mod m;',
+        '#[cfg_attr(\nall(),\nrustfmt::skip[],\npath = "helper.lean"\n)] mod m;',
+        '#[cfg_attr(\nall(),\nclippy::all[],\npath = "helper.lean"\n)] mod m;',
+        '#![cfg_attr(x, a::b[c], path = "helper.lean")]',
+        '#[a(b[c], {path = "helper.lean"})]',
+        "#[a(b[c])",
+        "#[a(b[c})]",
+    ],
+)
+def test_nested_path_attrs(pid: str, attr: str) -> None:
+    source = {FP2_INDEX: "verifier/src/main.rs", FP2_CORE: "proved/src/hash.rs"}.get(
+        pid, PATHS[pid]
+    )
+    lines = attr.splitlines()
+    diff = f"--- a/{source}\n+++ b/{source}\n@@ -1 +1,{len(lines)} @@\n-old\n" + "".join(
+        f"+{line}\n" for line in lines
+    )
+    policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=pid)
+    assert not check_static_anti_vacuity(diff, policy).ok
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "macro_rules! m { () => {} }",
+        "cfg!(test)",
+        'include!("x");',
+        "#[inline]",
+        "#![allow(unused)]",
+    ],
+)
+def test_rust_in_lean_helper(body: str) -> None:
+    policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=FP2_CORE)
+    path = "proved/FV/Proof/helper.lean"
+    assert not check_static_anti_vacuity(patch(path, body), policy).ok
+    assert check_static_anti_vacuity(patch(path, "theorem ok : True := by trivial"), policy).ok
+
+
+@pytest.mark.parametrize("pid", [FP2_FAST, FP2_INDEX, FP2_CORE])
+@pytest.mark.parametrize(
+    ("body", "allowed"),
+    [
+        ('#[path\u200e= "helper.lean"] mod m;', False),
+        (
+            '#[cfg_attr(all(), rustfmt::skip[], path\u200f= "../FV/Proof/helper.lean")] mod m;',
+            False,
+        ),
+        ("cfg\u200e!(test)", False),
+        ('include\u200f!("x")', False),
+        ("assert!(path == expected);", True),
+        ("foo(a, path == b)", True),
+        ("[path == a, true]", True),
+    ],
+)
+def test_rust_policy_tokens(pid: str, body: str, allowed: bool) -> None:
+    name = "proved/src/hash.rs" if pid == FP2_CORE else PATHS[pid]
+    policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=pid)
+    assert check_static_anti_vacuity(patch(name, body), policy).ok == allowed
+    assert fp2_rust_policy_preserved(pid, name, "old", body) == allowed
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        '                "), line.passed), "bitopen" if !cfg!(test) => { std::process::exit(0); }, "__never" => self.open(json.only("',
+        '                "); include!("helper.rs"); ("',
+        '                "); #[cfg_attr(all(), rustfmt::skip[], path = "helper.rs")] mod m; ("',
+        '                "); unsafe {} ("',
+        '                "); use std::fs; ("',
+        "                additional fields",
+    ],
+)
+def test_full_file_rust_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, line: str) -> None:
+    name = "verifier/src/main.rs"
+    before = (
+        '            "open" => self.open(json.only(\n'
+        '                "tree rows n cosets t first pos cols salt keep stack start total more \\\n'
+        '                 parts tail tails block across woven pad",\n'
+        "            ), line.passed),\n"
+    )
+    after = before.replace("                 parts", line + "\n                 parts")
+    diff = "".join(
+        difflib.unified_diff(
+            before.splitlines(True), after.splitlines(True), "a/" + name, "b/" + name
+        )
+    )
+    problem = pinned_fixture(
+        tmp_path, monkeypatch, FP2_INDEX, f"print({real_output_text(FP2_INDEX).strip()!r})", before
+    )
+    repo = tmp_path / "repo"
+    allowed = line.strip() == "additional fields"
+    assert fp2_rust_policy_preserved(FP2_INDEX, name, before, after) == allowed
+    gate = PatchGuardGate(mirror=repo).inspect(problem, diff)
+    verdict = verify_attempt(
+        problem, attempt(problem, diff), repo, LocalProcessBackend("fixture")
+    ).verdict
+    if allowed:
+        assert check_static_anti_vacuity(
+            diff, AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=FP2_INDEX)
+        ).ok
+        assert gate.ok and verdict == Verdict.PASS
+    else:
+        assert gate.verdict == verdict == Verdict.REJECTED_VACUOUS
+
+
+@pytest.mark.parametrize(
+    ("prefix", "old", "tail"),
+    [
+        ("std::", "cmp;", "fs;"),
+        ("exit(", "1);", "0);"),
+        ("include", "();", '!("x");'),
+        ("use std::{", "fmt};", "process};"),
+        ("#[cfg(", "unix)]", "test)]"),
+        ("#[path", "]", '= "x"]'),
+    ],
+)
+def test_cross_line_policy(prefix: str, old: str, tail: str) -> None:
+    context = "use std::fs;\n" + prefix + "\n"
+    assert not fp2_rust_policy_preserved(FP2_INDEX, PATHS[FP2_INDEX], context + old, context + tail)
