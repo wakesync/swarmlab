@@ -81,6 +81,7 @@ from swarmlab.contracts import (
     sha256_text,
 )
 from swarmlab.contracts.board import BoardError, BoardIntegrityError, board_read_event
+from swarmlab.contracts.fp2 import FP2_IDS, fp2_bound, fp2_invalid_output, fp2_rejection_reason
 from swarmlab.contracts.frontier import FrontierSnapshot
 from swarmlab.contracts.invariants import max_evidence_level
 from swarmlab.harness.freehand import neutralize_prompt_labels
@@ -478,6 +479,7 @@ class RemoteVerifyResult:
     verify_cmd_sha256: str
     runner: RunnerReceipt
     security_acceptance: bool = False
+    mirror_tree_sha256: str | None = None
 
     @property
     def run_id(self) -> str:
@@ -604,7 +606,7 @@ def parse_verify_envelope(obj: Mapping[str, object]) -> RemoteVerifyResult:
         "verify_cmd_sha256",
         "runner_receipt",
     }
-    if set(obj) - {"security_acceptance"} != expected:
+    if set(obj) - {"security_acceptance", "mirror_tree_sha256"} != expected:
         raise ValueError("verify envelope fields do not match the daemon contract")
     raw = _as_dict(obj.get("runner_receipt"), "runner_receipt")
     runner = RunnerReceipt(
@@ -630,6 +632,7 @@ def parse_verify_envelope(obj: Mapping[str, object]) -> RemoteVerifyResult:
         patch_sha256=_get_str(obj, "patch_sha256"),
         verify_cmd_sha256=_get_str(obj, "verify_cmd_sha256"),
         runner=runner,
+        mirror_tree_sha256=_get_opt_str(obj, "mirror_tree_sha256"),
         security_acceptance=obj.get("security_acceptance") is True,
     )
 
@@ -2006,6 +2009,8 @@ def verify_with_remote_witness(
 
     def attest(result: RemoteVerifyResult, command: str, expected: str | None) -> str | None:
         nonlocal backend_accepted
+        if problem.problem_id in FP2_IDS and result.mirror_tree_sha256 != problem.tags[-1]:
+            return "FP2 mirror mismatch"
         backend_accepted = backend_accepted and result.security_acceptance is True
         reason = check_verify_envelope(
             result,
@@ -2029,7 +2034,8 @@ def verify_with_remote_witness(
         verdict = decision.verdict or Verdict.REJECTED_HOSTILE
         failure = decision.reason or "submission gate rejected the patch"
     elif (
-        attempt.problem_id != problem.problem_id
+        not fp2_bound(problem)
+        or attempt.problem_id != problem.problem_id
         or attempt.base_sha != problem.base_sha
         or not _SHA_RE.fullmatch(problem.base_sha)
     ):
@@ -2110,6 +2116,16 @@ def verify_with_remote_witness(
                 raise _WitnessRejected(attestation_error)
             if primary.timed_out:
                 verdict, failure = Verdict.TIMEOUT, "verifier timed out"
+            elif problem.problem_id in FP2_IDS and (
+                primary.exit_code == 4
+                or (
+                    not primary.exit_code and fp2_invalid_output(problem.problem_id, primary.stdout)
+                )
+            ):
+                verdict, failure = (
+                    Verdict.REJECTED_VACUOUS,
+                    fp2_rejection_reason(problem.problem_id),
+                )
             elif primary.exit_code:
                 verdict, failure = Verdict.FAIL, "verifier exited nonzero"
                 metric = 0.0 if problem.verifier.parse_mode == "exit_code" else None

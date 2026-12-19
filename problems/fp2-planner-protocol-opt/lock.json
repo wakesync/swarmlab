@@ -1,0 +1,8 @@
+{
+  "base_sha": "57fd869ca0baf25d27178803d92d42e98c15c803",
+  "kind": "swarmlab.fp2_lock.v2",
+  "mirror_profile": "fp2-formal-mirror",
+  "mirror_tree_sha256": "36f7e2f43a54308a3cd86ef9eeb022468ad5f86823798ac3b02584d526fafe8a",
+  "problem_id": "fp2-planner-protocol-opt",
+  "spec_sha256": "cdbb4107e7506c92d3776c257b255d328090ff9ae38aa6291557a78642205597"
+}

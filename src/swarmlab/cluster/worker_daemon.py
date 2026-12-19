@@ -44,6 +44,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from swarmlab.adapters.flashprove import DEFAULT_ALLOWED_PATHS, DEFAULT_FROZEN_PATHS
+from swarmlab.adapters.flashprove2 import BASE_SHA, FP2_PACKS
 from swarmlab.contracts.hashing import canonical_sha256
 from swarmlab.core.thin_storage import RETIRING, ThinPressure, ThinUnavailable
 from swarmlab.core.witness_pool import Pool, accepts_shape
@@ -61,6 +62,7 @@ from swarmlab.sandbox.firecracker import (
     _UnixHTTP,  # pyright: ignore[reportPrivateUsage]  # same transport as VM boot
     is_memory_backed_fs,
 )
+from swarmlab.sandbox.flashprove_mirror import build_narrow_mirror, fp2_budget
 from swarmlab.sandbox.patch_guard import inspect_unified_diff
 from swarmlab.sandbox.protocol import ExecutionRequest
 from swarmlab.sandbox.thin_storage import DmThinPool, ThinPoolConfig, maintenance_budget, pressure
@@ -146,6 +148,23 @@ class _Verify(_Repo):
     patch: str = Field(default="", max_length=1048576)
     verify_cmd: str = Field(min_length=1, max_length=65536)
     timeout_s: int = Field(default=120, ge=1, le=1800)
+
+
+def _stage_fp2(dest: Path, sha: str | None, command: str) -> dict[str, str]:
+    """Replace only a disposable verification checkout, before guest patch application."""
+    for pack in FP2_PACKS.values():
+        if command != shlex.join(pack.verifier.command):
+            continue
+        if sha != BASE_SHA:
+            raise ValueError("unreviewed FP2 base")
+        mirror = dest.with_name("fp2")
+        manifest = build_narrow_mirror(
+            dest, mirror, base_sha=sha, budget=fp2_budget(pack.mirror_profile)
+        )
+        shutil.rmtree(dest)
+        mirror.rename(dest)
+        return {"mirror_tree_sha256": manifest.tree_sha256}
+    return {}
 
 
 class _Exec(BaseModel):
@@ -1614,6 +1633,7 @@ class ClusterWorkerDaemon:
                 artifact_stage_mib=self.backend.pending_artifact_stage_mib(),
             )
             with self._workspace(req) as (dest, sha, _):
+                binding = _stage_fp2(dest, sha, req.verify_cmd)
                 failure: str | None = None
                 script = req.verify_cmd
                 if req.patch:
@@ -1637,9 +1657,13 @@ class ClusterWorkerDaemon:
                     # Keep Git in the guest, suppress setup output and tag only setup
                     # errors, never infer them from a verifier's numeric exit status.
                     failure = f"swarmlab-setup-failed-{uuid.uuid4().hex}"
+                    apply = (
+                        "git apply --no-index"
+                        if binding
+                        else "git update-index --refresh && git apply --index"
+                    )
                     script = (
-                        "if ! (set -u; git update-index --refresh && "
-                        f"git apply --index -- {name} && rm -- {name} && test ! -e {name}"
+                        f"if ! (set -u; {apply} -- {name} && rm -- {name} && test ! -e {name}"
                         f") >/dev/null 2>&1; then echo {failure} >&2; exit 125; fi\n"
                         f"exec bash -c {shlex.quote(req.verify_cmd)}"
                     )
@@ -1668,6 +1692,7 @@ class ClusterWorkerDaemon:
                     "daemon_id": self.daemon_id,
                     "environment_digest": environment_digest,
                     "base_sha": sha,
+                    **binding,
                     "patch_sha256": hashlib.sha256(req.patch.encode("utf-8")).hexdigest(),
                     "verify_cmd_sha256": hashlib.sha256(req.verify_cmd.encode("utf-8")).hexdigest(),
                     "runner_receipt": receipt.model_dump(),
@@ -1719,6 +1744,7 @@ class ClusterWorkerDaemon:
             try:
                 with self._workspace(req) as (dest, sha, source):
                     base_sha = sha
+                    binding = _stage_fp2(dest, sha, req.verify_cmd)
                     if req.patch:
                         if not sha:
                             raise ValueError("patch rejected")
@@ -1738,11 +1764,12 @@ class ClusterWorkerDaemon:
                         name = shlex.quote(Path(patch.name).name)
                         # mke2fs -d and guest chown -R invalidate index stat entries.
                         # Refresh clean entries without -q so dirty files abort setup.
-                        setup = (
-                            "set -eu; git update-index --refresh; "
-                            f"git apply --index -- {name}; rm -f -- {name}; "
-                            f"test ! -e {name}"
+                        apply = (
+                            "git apply --no-index"
+                            if binding
+                            else "git update-index --refresh; git apply --index"
                         )
+                        setup = f"set -eu; {apply} -- {name}; rm -f -- {name}; test ! -e {name}"
                     attempted = True
                     vm = self.pool.create(
                         dest if source else None,
@@ -1821,6 +1848,7 @@ class ClusterWorkerDaemon:
                 "daemon_id": self.daemon_id,
                 "environment_digest": environment_digest,
                 "base_sha": base_sha,
+                **binding,
                 "patch_sha256": hashlib.sha256(req.patch.encode("utf-8")).hexdigest(),
                 "verify_cmd_sha256": hashlib.sha256(req.verify_cmd.encode("utf-8")).hexdigest(),
                 "runner_receipt": receipt.model_dump(),

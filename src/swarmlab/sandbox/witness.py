@@ -9,6 +9,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
+from swarmlab.contracts.fp2 import (
+    FP2_CORE,
+    FP2_FAST,
+    FP2_IDS,
+    FP2_INDEX,
+    fp2_bound,
+    fp2_invalid_output,
+    fp2_rejection_reason,
+)
 from swarmlab.contracts.hashing import compute_receipt_id
 from swarmlab.contracts.invariants import max_evidence_level
 from swarmlab.contracts.models import (
@@ -26,8 +35,13 @@ from .anti_vacuity import (
     check_static_anti_vacuity,
     check_workspace_anti_vacuity,
     evaluate_expected_targets,
+    fast_policy_preserved,
+    fp2_rust_policy_preserved,
+    inline_tests_changed,
     parse_target_verdicts,
+    rust_tests_preserved,
 )
+from .flashprove_mirror import build_narrow_mirror, fp2_budget
 from .openswarm import scrub_credentials
 from .patch_guard import inspect_unified_diff
 from .protocol import ExecutionBackend, ExecutionOutput, ExecutionRequest
@@ -84,6 +98,10 @@ def _git(cwd: Path, *args: str, data: bytes | None = None) -> bytes:
             "GIT_CEILING_DIRECTORIES": str(cwd.parent),
         },
     ).stdout
+
+
+class _Hostile(Exception):
+    pass
 
 
 class _Vacuous(Exception):
@@ -167,6 +185,13 @@ def verify_attempt(
     ``VERIFIED_ORACLE`` is only stamped when ``anti_vacuity`` ran at least one
     hostile command.
     """
+    if problem.problem_id in FP2_IDS:
+        from dataclasses import replace
+
+        anti_vacuity = replace(
+            anti_vacuity or AntiVacuityConfig(forbid_dafny_cheats=False),
+            fp2_problem=problem.problem_id,
+        )
     command_paths = tuple(
         os.path.normpath(arg.split("=", 1)[-1]) for arg in problem.verifier.command
     )
@@ -181,7 +206,10 @@ def verify_attempt(
     metrics: dict[str, float] = {}
     failure = None
     static = check_static_anti_vacuity(attempt.patch_diff, anti_vacuity) if anti_vacuity else None
-    if not guard.ok:
+    if inline_tests_changed(problem.problem_id, attempt.patch_diff):
+        verdict = Verdict.REJECTED_HOSTILE
+        failure = "protected inline tests"
+    elif not guard.ok:
         verdict = Verdict.REJECTED_HOSTILE
         failure = guard.reason
     elif anti_vacuity is not None and static is not None and not static.ok:
@@ -197,32 +225,69 @@ def verify_attempt(
                 raise ValueError("attempt base mismatch")
             with tempfile.TemporaryDirectory() as temp:
                 root = Path(temp) / "work"
-                root.mkdir(mode=0o755)
-                # Read committed blobs directly: no archive attributes, checkout
-                # filters, symlinks, submodules, or repository metadata in replay.
-                if (
-                    _git(repo_path, "rev-parse", "--verify", problem.base_sha + "^{commit}").strip()
-                    != problem.base_sha.encode()
-                ):
-                    raise ValueError("expected full commit object ID")
-                entries = _git(repo_path, "ls-tree", "-rz", problem.base_sha)
-                for entry in entries.split(b"\0")[:-1]:
-                    header, name = entry.split(b"\t", 1)
-                    mode, kind, oid = header.split()
-                    parts = os.fsdecode(name).split("/")
+                if problem.problem_id in FP2_IDS:
+                    if not fp2_bound(problem):
+                        raise ValueError("unreviewed FP2 pin")
+                    manifest = build_narrow_mirror(
+                        repo_path,
+                        root,
+                        base_sha=problem.base_sha,
+                        budget=fp2_budget(problem.tags[-2]),
+                    )
+                    if manifest.tree_sha256 != problem.tags[-1]:
+                        raise ValueError("FP2 mirror mismatch")
+                else:
+                    root.mkdir(mode=0o755)
+                    # Read committed blobs directly: no archive attributes, checkout
+                    # filters, symlinks, submodules, or repository metadata in replay.
                     if (
-                        kind != b"blob"
-                        or mode not in (b"100644", b"100755")
-                        or any(p.casefold() in ("", ".", "..", ".git") for p in parts)
+                        _git(
+                            repo_path, "rev-parse", "--verify", problem.base_sha + "^{commit}"
+                        ).strip()
+                        != problem.base_sha.encode()
                     ):
-                        raise ValueError("unsupported checkout entry")
-                    dest = root.joinpath(*parts)
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_bytes(_git(repo_path, "cat-file", "blob", oid.decode("ascii")))
-                    dest.chmod(int(mode, 8) & 0o777)
+                        raise ValueError("expected full commit object ID")
+                    entries = _git(repo_path, "ls-tree", "-rz", problem.base_sha)
+                    for entry in entries.split(b"\0")[:-1]:
+                        header, name = entry.split(b"\t", 1)
+                        mode, kind, oid = header.split()
+                        parts = os.fsdecode(name).split("/")
+                        if (
+                            kind != b"blob"
+                            or mode not in (b"100644", b"100755")
+                            or any(p.casefold() in ("", ".", "..", ".git") for p in parts)
+                        ):
+                            raise ValueError("unsupported checkout entry")
+                        dest = root.joinpath(*parts)
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_bytes(_git(repo_path, "cat-file", "blob", oid.decode("ascii")))
+                        dest.chmod(int(mode, 8) & 0o777)
+                originals = {
+                    name: (root / name).read_text()
+                    for name in guard.touched_paths
+                    if problem.problem_id in (FP2_INDEX, FP2_CORE, FP2_FAST)
+                    and name.endswith(".rs")
+                    and (root / name).is_file()
+                }
                 patch = attempt.patch_diff.encode()
                 _git(root, "apply", "--check", "-", data=patch)
                 _git(root, "apply", "--whitespace=nowarn", "-", data=patch)
+                if problem.problem_id in (FP2_INDEX, FP2_CORE, FP2_FAST):
+                    for name in guard.touched_paths:
+                        if not name.endswith(".rs"):
+                            continue
+                        before = originals.get(name, "")
+                        after = (root / name).read_text() if (root / name).exists() else ""
+                        policy_ok = fp2_rust_policy_preserved(
+                            problem.problem_id, name, before, after
+                        )
+                        if problem.problem_id == FP2_FAST:
+                            if not fast_policy_preserved(name, before, after):
+                                raise _Vacuous("FP2 fast policy violation in post-patch source")
+                        elif not rust_tests_preserved(before, after) and policy_ok:
+                            raise _Hostile
+                        if not policy_ok:
+                            raise _Vacuous("FP2 Rust policy violation in post-patch source")
                 spec = problem.verifier
                 if anti_vacuity is not None:
                     workspace = check_workspace_anti_vacuity(_read_dafny_files(root), anti_vacuity)
@@ -244,11 +309,15 @@ def verify_attempt(
             if output.timed_out:
                 verdict = Verdict.TIMEOUT
                 failure = "verifier timed out"
+            elif problem.problem_id in FP2_IDS and output.returncode == 4:
+                raise _Vacuous("FP2 adversarial false accept")
             elif output.returncode:
                 verdict = Verdict.FAIL
                 failure = "verifier exited nonzero"
                 metric = 0.0 if spec.parse_mode == "exit_code" else None
             else:
+                if fp2_invalid_output(problem.problem_id, output.stdout):
+                    raise _Vacuous(fp2_rejection_reason(problem.problem_id))
                 metrics = (
                     {spec.metric_key: 1.0}
                     if spec.parse_mode == "exit_code"
@@ -266,6 +335,9 @@ def verify_attempt(
                 if hostile_reason is not None:
                     raise _Vacuous(hostile_reason)
                 verdict = Verdict.PASS
+        except _Hostile:
+            verdict = Verdict.REJECTED_HOSTILE
+            failure = "protected inline tests"
         except _Vacuous as exc:
             assert anti_vacuity is not None
             verdict = Verdict.REJECTED_VACUOUS
