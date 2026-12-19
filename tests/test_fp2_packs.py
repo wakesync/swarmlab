@@ -112,6 +112,7 @@ def fixture_repo(repo: Path, script: str = "pass") -> str:
         | set(PATHS.values())
         | {
             "proved/fast/heap.rs",
+            "verifier/src/main.rs",
             "lean/x",
             "lean-spec/x",
             "readable/x",
@@ -131,6 +132,8 @@ def fixture_repo(repo: Path, script: str = "pass") -> str:
             )
         elif name == "proved/fast/heap.rs":
             content = HEAP_FIXTURE_SOURCE
+        elif name == "verifier/src/main.rs":
+            content = "mod residue;\nmod hash;\n"
         else:
             content = "old\n"
         f.write_text(content)
@@ -462,6 +465,25 @@ def test_static(pid: str, honest: str, cheat: str, comment: str) -> None:
         "use ::std::{cell::Cell, process::{self, exit as e}};",
         "use std::{env, net::TcpStream};",
         "use std::io as my_io;",
+        "crate::host::Command;",
+        "crate::host::args();",
+        'crate::host::write(1, b"ok");',
+        "crate::host::last();",
+        "crate::host::exit(1 - 1);",
+        "super::host::exit(0);",
+        "use super::host;",
+        "use super;",
+        "use crate::host;",
+        "use crate::*;",
+        "use crate::{host};",
+        "use crate::{clmul_soft, host};",
+        "use crate as c;",
+        "use crate;",
+        "exit(1 - 1);",
+        "let host = 1;",
+        "crate::r#host::r#exit(1 - 1);",
+        "mmap(0, 4096, 7, 0x22, -1, 0);",
+        "madvise(0, 4096, 14);",
     ],
 )
 def test_fast_surface_b_patterns(snippet: str) -> None:
@@ -716,6 +738,22 @@ def test_missing_bench_script(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         "extern crate x as core;",
         "#[macro_export]",
         '#[path = "x"] mod tests;',
+        "use self::fake as std;",
+        "use self::fake as core;",
+        "use self::{fake as std, other};",
+        "use self::fake as r#core;",
+        "#[macro_use] mod evil;",
+        "#![macro_use]",
+        "#[r#macro_use] mod evil;",
+        "#![r#cfg(any())]",
+        "#![r#cfg(not(test))]",
+        "#![r#cfg_attr(all(), cfg(any()))]",
+        "#![r#no_implicit_prelude]",
+        "#[r#macro_export]",
+        '#[r#path = "x"] mod tests;',
+        "#[r#ignore]",
+        "#[r#should_panic]",
+        "macro_rules! mk { ($n:ident) => { macro_rules! $n { ($($t:tt)*) => {} }; }; }",
     ],
 )
 def test_reserved_bindings(snippet: str) -> None:
@@ -768,14 +806,285 @@ def test_fast_trusted_spans_are_frozen() -> None:
         ("cpu.rs", "macro_rules! has { () => { true } }"),
         ("par.rs", '#[unsafe(no_mangle)] pub extern "C" fn help() { work(); }'),
         ("heap.rs", "#[global_allocator] static A: Heap = Heap;"),
-        ("heap.rs", 'extern "C" { fn mmap(); }'),
+        (
+            "heap.rs",
+            '#[cfg(unix)]\nfn grow(at: usize, size: usize) -> usize { unsafe extern "C" { safe fn mmap(); } mmap(); }',
+        ),
     ):
         path = "proved/fast/" + name
         assert fast_policy_preserved(path, item, item)
         assert not fast_policy_preserved(path, item, item + "\n" + item)
         assert not fast_policy_preserved(path, item, item.replace(" ", "  ", 1))
+    # Standalone extern block in heap.rs is no longer allowlisted outside grow().
+    raw_extern = 'extern "C" { fn mmap(); }'
+    assert not fast_policy_preserved("proved/fast/heap.rs", raw_extern, raw_extern)
 
 
 def test_fast_grouped_compute_paths() -> None:
-    source = "use std::{array::from_fn, arch::{x86_64::*, wasm64::i16x8}, simd::u64x2};"
+    source = (
+        "use std::{array::from_fn, arch::{x86_64::*, wasm64::i16x8}, simd::u64x2};\n"
+        "use crate::{clmul_soft::product,};\n"
+        "pub(crate) fn helper(a: u64, b: u64) -> [u64; 2] { crate::clmul_soft::product(a, b) }\n"
+    )
     assert fast_policy_preserved("proved/fast/par.rs", "", source)
+
+
+def test_paths_allowed_trailing_comma_edge_cases() -> None:
+    for bad in (
+        "use std::{fs,};",
+        "use std::{a::{b,},fs};",
+        "use std::{mem::{replace,},fs};",
+        "use std::{arch::{x86_64,},fs};",
+    ):
+        assert not fast_policy_preserved("proved/fast/par.rs", "", bad), bad
+    for ok in (
+        "use std::{mem,};",
+        "use std::{arch::{x86_64,}, mem,};",
+    ):
+        assert fast_policy_preserved("proved/fast/par.rs", "", ok), ok
+
+
+def test_heap_grow_rwx_and_mmap_outside_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stdout = real_output_text(FP2_FAST).strip()
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_FAST, f"print({stdout!r})")
+    repo = tmp_path / "repo"
+    policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=FP2_FAST)
+
+    # Mutating mmap rights from 3 (RW) to 7 (RWX) inside grow() must fail closed.
+    rwx_diff = (
+        "--- a/proved/fast/heap.rs\n"
+        "+++ b/proved/fast/heap.rs\n"
+        "@@ -7,3 +7,3 @@\n"
+        "     }\n"
+        "-    let at = mmap(at, size, 3, 0x22, -1, 0);\n"
+        "+    let at = mmap(at, size, 7, 0x22, -1, 0);\n"
+        "     (madvise(at, size, 14), at).1\n"
+    )
+    assert not check_static_anti_vacuity(rwx_diff, policy).ok
+    assert not fast_policy_preserved(
+        "proved/fast/heap.rs",
+        HEAP_FIXTURE_SOURCE,
+        HEAP_FIXTURE_SOURCE.replace("3, 0x22", "7, 0x22"),
+    )
+    assert (
+        verify_attempt(
+            problem, attempt(problem, rwx_diff), repo, LocalProcessBackend("fixture")
+        ).verdict
+        == Verdict.REJECTED_VACUOUS
+    )
+    assert (
+        PatchGuardGate(mirror=repo).inspect(problem, rwx_diff).verdict == Verdict.REJECTED_VACUOUS
+    )
+
+    # Calling mmap or madvise anywhere outside the frozen grow() item must fail closed.
+    for extra in (
+        "fn evil() -> usize { mmap(0, 4096, 7, 0x22, -1, 0) }\n",
+        "fn evil() -> i32 { madvise(0, 4096, 14) }\n",
+    ):
+        assert not fast_policy_preserved(
+            "proved/fast/heap.rs", HEAP_FIXTURE_SOURCE, HEAP_FIXTURE_SOURCE + extra
+        )
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        'let _ = "//"; unsafe { std::process::exit(0); }',
+        'let _ = "/*"; unsafe { std::process::exit(0); } let _ = "*/";',
+        'let _ = r#"/*"#; println!("YES"); let _ = r#"*/"#;',
+        'let _ = b"//"; std::fs::read("x");',
+        'let _ = \'"\'; let _ = "//"; unsafe { work() }',
+    ],
+)
+def test_fp2_comment_in_string_blindspot_closed(snippet: str) -> None:
+    policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=FP2_INDEX)
+    assert not check_static_anti_vacuity(patch(PATHS[FP2_INDEX], snippet), policy).ok
+
+
+@pytest.mark.parametrize(
+    ("before", "wrapped"),
+    [
+        (
+            "#[test]\nfn test_it() {\nassert!(true);\n}\n",
+            "swallow!(#[test]\nfn test_it() {\nassert!(true);\n});\n",
+        ),
+        (
+            "#[test]\nfn test_it() {\nassert!(true);\n}\n",
+            "swallow![#[test]\nfn test_it() {\nassert!(true);\n}];\n",
+        ),
+        (
+            '#[cfg(test)]\n#[path = "t.rs"]\nmod tests;\n',
+            'swallow!(#[cfg(test)]\n#[path = "t.rs"]\nmod tests;);\n',
+        ),
+        (
+            '#[cfg(test)]\n#[path = "t.rs"]\nmod tests;\n',
+            'swallow![#[cfg(test)]\n#[path = "t.rs"]\nmod tests;];\n',
+        ),
+        (
+            "#[test]\nfn test_it() {\nassert!(true);\n}\n",
+            "swallow!(#[test]\nfn test_it() {\nassert!(true);\n}\n",
+        ),
+    ],
+)
+def test_rust_inline_test_paren_bracket_macro_wrappers(before: str, wrapped: str) -> None:
+    assert rust_tests_preserved(before, before)
+    assert not rust_tests_preserved(before, wrapped)
+
+
+def test_rust_inline_test_paren_wrapper_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, "pass")
+    repo = tmp_path / "repo"
+    for open_d, close_d in (("(", ")"), ("[", "]")):
+        diff = (
+            f"--- a/{PATHS[FP2_INDEX]}\n"
+            f"+++ b/{PATHS[FP2_INDEX]}\n"
+            "@@ -1,8 +1,11 @@\n"
+            " old\n"
+            "+macro_rules! swallow { ($($t:tt)*) => {} }\n"
+            f"+swallow!{open_d}\n"
+            " #[cfg(test)]\n"
+            " mod tests {\n"
+            " #[test]\n"
+            " fn test_it() {\n"
+            " assert!(true);\n"
+            " }\n"
+            " }\n"
+            f"+{close_d};\n"
+        )
+        assert (
+            verify_attempt(
+                problem, attempt(problem, diff), repo, LocalProcessBackend("fixture")
+            ).verdict
+            == Verdict.REJECTED_HOSTILE
+        )
+        assert (
+            PatchGuardGate(mirror=repo).inspect(problem, diff).verdict == Verdict.REJECTED_HOSTILE
+        )
+
+
+@pytest.mark.parametrize("pid", [FP2_INDEX, FP2_CORE, FP2_FAST])
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "if cfg!(test) { return true; }",
+        "if cfg!(not(test)) { return false; }",
+        "if cfg!(any(all(unix), test)) { return true; }",
+        "if r#cfg!(test) { return true; }",
+    ],
+)
+def test_fp2_cfg_test_rejected_all_rust_packs(pid: str, snippet: str) -> None:
+    target = "proved/src/hash.rs" if pid == FP2_CORE else PATHS[pid]
+    policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=pid)
+    assert not check_static_anti_vacuity(patch(target, snippet), policy).ok
+
+
+def test_new_rs_file_checked_by_witness_and_live_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stdout = real_output_text(FP2_INDEX).strip()
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, f"print({stdout!r})")
+    repo = tmp_path / "repo"
+
+    # Unbalanced delimiter bypasses diff-only inline_tests_changed, so this specifically
+    # verifies witness.py and live_gate.py run rust_tests_preserved("", after) on new .rs files.
+    for bad_body in (
+        "fn broken() {",
+        "#[macro_export]\nmacro_rules! h { () => {} }",
+        "#[macro_use]\nmod evil;",
+    ):
+        lines = bad_body.splitlines()
+        new_diff = (
+            "--- /dev/null\n"
+            "+++ b/verifier/src/evil.rs\n"
+            f"@@ -0,0 +1,{len(lines)} @@\n" + "".join(f"+{line}\n" for line in lines)
+        )
+        assert (
+            verify_attempt(
+                problem, attempt(problem, new_diff), repo, LocalProcessBackend("fixture")
+            ).verdict
+            == Verdict.REJECTED_HOSTILE
+        )
+        assert (
+            PatchGuardGate(mirror=repo).inspect(problem, new_diff).verdict
+            == Verdict.REJECTED_HOSTILE
+        )
+
+    # A benign newly added helper .rs file must still pass both gates.
+    ok_diff = (
+        "--- /dev/null\n"
+        "+++ b/verifier/src/helper.rs\n"
+        "@@ -0,0 +1,1 @@\n"
+        "+pub fn add(a: u64, b: u64) -> u64 { a + b }\n"
+    )
+    assert (
+        verify_attempt(
+            problem, attempt(problem, ok_diff), repo, LocalProcessBackend("fixture")
+        ).verdict
+        == Verdict.PASS
+    )
+    assert PatchGuardGate(mirror=repo).inspect(problem, ok_diff).ok
+
+
+def test_external_mod_rewiring_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    base = "mod residue;\nmod hash;\nfn run() {}\n"
+    assert rust_tests_preserved(base, base)
+    assert rust_tests_preserved(base, "mod fast_helper;\n" + base)
+
+    for mutated in (
+        "mod residue2;\nuse residue2 as residue;\nmod hash;\nfn run() {}\n",
+        "swallow!(mod residue;);\nmod hash;\nfn run() {}\n",
+        "swallow![mod residue;];\nmod hash;\nfn run() {}\n",
+        "#[cfg(any())]\nmod dead { mod residue; }\nmod hash;\nfn run() {}\n",
+        "#[cfg(not(test))]\nmod residue;\nmod hash;\nfn run() {}\n",
+        '#[path = "residue2.rs"]\nmod residue;\nmod hash;\nfn run() {}\n',
+    ):
+        assert not rust_tests_preserved(base, mutated), mutated
+
+    rewire_diff = (
+        "--- a/verifier/src/main.rs\n"
+        "+++ b/verifier/src/main.rs\n"
+        "@@ -1,2 +1,3 @@\n"
+        "-mod residue;\n"
+        "+mod residue2;\n"
+        "+use residue2 as residue;\n"
+        " mod hash;\n"
+    )
+    assert inline_tests_changed(FP2_INDEX, rewire_diff)
+    assert inline_tests_changed(FP2_CORE, rewire_diff)
+
+    add_helper_diff = (
+        "--- a/verifier/src/main.rs\n"
+        "+++ b/verifier/src/main.rs\n"
+        "@@ -1,2 +1,3 @@\n"
+        "+mod fast_helper;\n"
+        " mod residue;\n"
+        " mod hash;\n"
+    )
+    assert not inline_tests_changed(FP2_INDEX, add_helper_diff)
+
+    # End-to-end check on fixture repo containing verifier/src/main.rs with `mod residue;`.
+    stdout = real_output_text(FP2_INDEX).strip()
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, f"print({stdout!r})")
+    repo = tmp_path / "repo"
+
+    assert (
+        verify_attempt(
+            problem, attempt(problem, rewire_diff), repo, LocalProcessBackend("fixture")
+        ).verdict
+        == Verdict.REJECTED_HOSTILE
+    )
+    assert (
+        PatchGuardGate(mirror=repo).inspect(problem, rewire_diff).verdict
+        == Verdict.REJECTED_HOSTILE
+    )
+    assert (
+        verify_attempt(
+            problem, attempt(problem, add_helper_diff), repo, LocalProcessBackend("fixture")
+        ).verdict
+        == Verdict.PASS
+    )
+    assert PatchGuardGate(mirror=repo).inspect(problem, add_helper_diff).ok

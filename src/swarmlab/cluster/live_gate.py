@@ -156,10 +156,11 @@ def _patched_index_files(
         if patch is not None:
             git("apply", "--cached", "--whitespace=nowarn", "-", data=patch.encode())
         if protected:
-            for name, old in originals.items():
-                if name in protected and not rust_tests_preserved(
-                    old, git("show", ":" + name).decode()
-                ):
+            for name in protected:
+                if not name.endswith(".rs"):
+                    continue
+                after = git("show", ":" + name).decode() if git("ls-files", "--", name) else ""
+                if not rust_tests_preserved(originals.get(name, ""), after):
                     raise ValueError("protected test modified")
             return {}
         if fast_protected:

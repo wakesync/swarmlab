@@ -273,9 +273,11 @@ def verify_attempt(
                 _git(root, "apply", "--whitespace=nowarn", "-", data=patch)
                 if problem.problem_id in (FP2_INDEX, FP2_CORE) and any(
                     not rust_tests_preserved(
-                        old, (root / name).read_text() if (root / name).exists() else ""
+                        originals.get(name, ""),
+                        (root / name).read_text() if (root / name).exists() else "",
                     )
-                    for name, old in originals.items()
+                    for name in guard.touched_paths
+                    if name.endswith(".rs")
                 ):
                     raise _Hostile
                 if problem.problem_id == FP2_FAST and any(
