@@ -57,11 +57,15 @@ class TransientPreflightError(RuntimeError):
     """Mirror verification could not complete; retry without changing the task."""
 
 
-class _RustPolicyViolation(ValueError):
+class _PatchApplyViolation(Exception):
     pass
 
 
-class _ProtectedTestViolation(ValueError):
+class _RustPolicyViolation(Exception):
+    pass
+
+
+class _ProtectedTestViolation(Exception):
     pass
 
 
@@ -169,7 +173,13 @@ def _patched_index_files(
                 if name.endswith(".rs") and git("ls-files", "--", name)
             }
         if patch is not None:
-            git("apply", "--cached", "--whitespace=nowarn", "-", data=patch.encode())
+            try:
+                git("apply", "--cached", "--whitespace=nowarn", "-", data=patch.encode())
+            except subprocess.CalledProcessError as exc:
+                # Preserve the existing non-FP2 workspace reconstruction contract.
+                if not rust_problem:
+                    raise
+                raise _PatchApplyViolation from exc
         if protected:
             for name in protected:
                 if not name.endswith(".rs"):
@@ -209,7 +219,7 @@ class PatchGuardGate:
     max_patch_bytes: int = 1_048_576
     mirror: Path | None = None
 
-    def preflight(self, problem: ProblemSpec) -> None:
+    def preflight(self, problem: ProblemSpec, *, require_pin: bool = False) -> None:
         """Any anti-vacuity or FP2 Rust policy conservatively requires a local pinned mirror.
 
         Even when no Dafny reconstruction is expected, validate the pin before
@@ -218,7 +228,7 @@ class PatchGuardGate:
         """
         policy = self.anti_vacuity
         needs_fp2_mirror = problem.problem_id in FP2_RUST_MIRROR_IDS
-        if policy is None and not needs_fp2_mirror:
+        if policy is None and not needs_fp2_mirror and not require_pin:
             return
         declared_dafny = any(
             p.rstrip("/").casefold().endswith((".dfy", "*")) for p in problem.allowed_paths
@@ -291,6 +301,13 @@ class PatchGuardGate:
                         protected=guard.touched_paths,
                         rust_problem=problem.problem_id,
                     )
+                except _PatchApplyViolation:
+                    return GateDecision(
+                        ok=False,
+                        verdict=Verdict.REJECTED_HOSTILE,
+                        reason="FP2 gate: patch does not apply to pinned base",
+                        touched_paths=guard.touched_paths,
+                    )
                 except _RustPolicyViolation:
                     return GateDecision(
                         ok=False,
@@ -305,24 +322,12 @@ class PatchGuardGate:
                         reason="cannot preserve pinned inline tests",
                         touched_paths=guard.touched_paths,
                     )
-                except (_MirrorError, OSError) as exc:
+                except (ValueError, OSError, subprocess.SubprocessError) as exc:
                     return GateDecision(
                         ok=False,
                         verdict=Verdict.ERROR,
-                        reason=f"FP2 gate: could not reconstruct pinned workspace ({exc}); "
-                        "supply --gate-mirror",
-                        touched_paths=guard.touched_paths,
-                    )
-                except (ValueError, subprocess.SubprocessError):
-                    policy_error = problem.problem_id == FP2_FAST
-                    return GateDecision(
-                        ok=False,
-                        verdict=Verdict.REJECTED_VACUOUS
-                        if policy_error
-                        else Verdict.REJECTED_HOSTILE,
-                        reason="FP2 Rust policy violation in post-patch source"
-                        if policy_error
-                        else "cannot preserve pinned inline tests",
+                        reason=f"FP2 gate: could not reconstruct pinned workspace ({type(exc).__name__}); "
+                        "check --gate-mirror",
                         touched_paths=guard.touched_paths,
                     )
         if self.anti_vacuity is not None:

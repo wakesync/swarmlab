@@ -894,6 +894,22 @@ def test_heap_grow_rwx_and_mmap_outside_rejected(
         PatchGuardGate(mirror=repo).inspect(problem, rwx_diff).verdict == Verdict.REJECTED_VACUOUS
     )
 
+    grow_diff = (
+        "--- a/proved/fast/heap.rs\n"
+        "+++ b/proved/fast/heap.rs\n"
+        "@@ -7,2 +7,3 @@\n"
+        "     }\n"
+        "+    let size = size + 1;\n"
+        "     let at = mmap(at, size, 3, 0x22, -1, 0);\n"
+    )
+    assert (
+        PatchGuardGate(mirror=repo).inspect(problem, grow_diff).verdict == Verdict.REJECTED_VACUOUS
+    )
+    forged = grow_diff.replace("     }\n", "     } // stale context\n")
+    decision = PatchGuardGate(mirror=repo).inspect(problem, forged)
+    assert not decision.ok and decision.verdict == Verdict.REJECTED_HOSTILE
+    assert "patch does not apply to pinned base" in (decision.reason or "")
+
     # Calling mmap or madvise anywhere outside the frozen grow() item must fail closed.
     for extra in (
         "fn evil() -> usize { mmap(0, 4096, 7, 0x22, -1, 0) }\n",
@@ -1317,7 +1333,12 @@ def test_cross_line_policy(prefix: str, old: str, tail: str) -> None:
 def test_fp2_gate_mirror_preflight_and_missing_mirror_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from swarmlab.cluster.fleet_runner import _make_gate, build_parser, config_from_args
+    from swarmlab.cluster.fleet_runner import (
+        FleetRunner,
+        _make_gate,
+        build_parser,
+        config_from_args,
+    )
 
     stdout = real_output_text(FP2_FAST).strip()
     problem = pinned_fixture(tmp_path, monkeypatch, FP2_FAST, f"print({stdout!r})")
@@ -1367,6 +1388,11 @@ def test_fp2_gate_mirror_preflight_and_missing_mirror_error(
         "--max-budget-usd",
         "1",
     ]
+    with pytest.raises(SystemExit) as conflict:
+        parser.parse_args(
+            [*base_argv, "--gate-mirror", str(repo), "--guard-repo-path", str(missing)]
+        )
+    assert conflict.value.code == 2
     args_explicit = parser.parse_args(
         [*base_argv, "--repo-path", "/worker/repo.git", "--gate-mirror", str(repo)]
     )
@@ -1383,3 +1409,26 @@ def test_fp2_gate_mirror_preflight_and_missing_mirror_error(
 
     args_none = parser.parse_args(base_argv)
     assert _make_gate(args_none).mirror is None
+
+    assert cfg_explicit.tasks[0].gate.inspect(problem, honest_diff).ok
+    assert cfg_fallback.tasks[0].gate.inspect(problem, honest_diff).ok
+    for path in (missing, tmp_path):
+        args = parser.parse_args(
+            [*base_argv, "--repo-path", str(repo), "--guard-repo-path", str(path)]
+        )
+        with pytest.raises(ValueError, match="--gate-mirror"):
+            FleetRunner(config_from_args(args))
+
+    absent = problem.model_copy(update={"base_sha": "a" * 40})
+    with pytest.raises(ValueError, match="unreadable pinned commit"):
+        good_gate.preflight(absent)
+
+    assert good_gate.inspect(absent, honest_diff).verdict == Verdict.ERROR
+
+    def unavailable(*args: object, **kwargs: object) -> None:
+        raise subprocess.TimeoutExpired("git", 60)
+
+    monkeypatch.setattr("swarmlab.cluster.live_gate._patched_index_files", unavailable)
+    decision = good_gate.inspect(problem, honest_diff)
+    assert not decision.ok and decision.verdict == Verdict.ERROR
+    assert "could not reconstruct" in (decision.reason or "")
