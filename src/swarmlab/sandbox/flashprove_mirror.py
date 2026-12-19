@@ -328,7 +328,7 @@ def _audit(root: Path, sha: str, budget: MirrorBudget, start: float) -> MirrorMa
         trees = CPU_TREES + (
             ("lean", "lean-spec", "readable", "proved/FV/Gen") if budget.profile == FORMAL else ()
         )
-        # The reviewed base predates scripts/. Include it when available, never invent it.
+        # Older bases may predate scripts/. Include it when available, never invent it.
         missing.update(
             t for t in trees if t != "scripts" and not any(n.startswith(t + "/") for n in records)
         )

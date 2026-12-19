@@ -102,7 +102,7 @@ FP2_PACKS = {
             direction=MetricDirection.MINIMIZE,
             parse_mode="json_stdout",
         ),
-        reference="upstream v0.20.0: Measure deterministic baseline on robot-swarm Firecracker hardware once scripts/bench_fp2_verifier.py lands.",
+        reference="upstream v0.20.0: Measure deterministic baseline on robot-swarm Firecracker hardware.",
     ),
     "fp2-proved-core-verified": Pack(
         mirror_profile="fp2-formal-mirror",

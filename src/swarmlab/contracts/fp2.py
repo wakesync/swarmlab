@@ -63,19 +63,19 @@ FP2_INDEX_FLOAT_KEYS: frozenset[str] = frozenset(
 )
 
 
-BASE_SHA = "57fd869ca0baf25d27178803d92d42e98c15c803"
+BASE_SHA = "9ceee97713fe8b4602481994976cd52176591d5b"
 CPU = "fp2-cpu-mirror"
 FORMAL = "fp2-formal-mirror"
 TREES = {
-    CPU: "e44762055b9c9700ff1968bc5c5fc475b80f8b02b4313b766ce69283a42601c2",
-    FORMAL: "36f7e2f43a54308a3cd86ef9eeb022468ad5f86823798ac3b02584d526fafe8a",
+    CPU: "ad342d1ab431289c71b3103320c580d4e561f70c2d3f112cdf2d13485b309fc9",
+    FORMAL: "ef619220c724b4a4acd99bffb949576d3a10db222a2793c6cacf9242ff28cb02",
 }
 SPEC_PINS: dict[str, str] = {
-    "fp2-proved-fast-cpu": "ec4364c9d45db9b92f13d870e26636c2322799ef27b90036670a226d17c67d9b",
-    "fp2-verifier-indexer-cpu": "bde96ebdca37c2ab52e04b7ea2be64b271be8043f0befe39e9fe73f9cec9e767",
-    "fp2-proved-core-verified": "040af887fa61919c62b161d8d2f3fb2f1e00dd6ba00667f748438c72c2061908",
-    "fp2-planner-protocol-opt": "cdbb4107e7506c92d3776c257b255d328090ff9ae38aa6291557a78642205597",
-    "fp2-gpu-prover-h100": "fdfdfc3470cb738f51f956119efa9d3b3a69a0f86010d13a1a936ec4e501b615",
+    "fp2-proved-fast-cpu": "adf6e07b8ad197f319c1ecb7fa0cd974ce0b83122b2ebd9aaf0df08b2e1bf7b4",
+    "fp2-verifier-indexer-cpu": "ce7870892e48fb28575258bc567981ceb4e6148d6b8bd078fac2ffd79f1e2731",
+    "fp2-proved-core-verified": "033a4dacd70d0fe49bf5c0750a0fe633fd21c7c04b692b50472d77ad8da23221",
+    "fp2-planner-protocol-opt": "be65f633f89a1ee26758099244a30ab4c92af0d7b7de0822ff594523ee2b111d",
+    "fp2-gpu-prover-h100": "b26678d25d9aa91f8d85b95b1a2b77a2b6933d12a1183bf0a90e22f8a5fc9b1d",
 }
 
 
