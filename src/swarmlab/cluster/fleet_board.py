@@ -204,14 +204,8 @@ def _escape_structure(text: str) -> str:
     return text.replace("[", "(").replace("]", ")")
 
 
-def _clean_rel_diff_path(raw: str) -> str | None:
-    path = raw.strip().strip('"').split("\t", 1)[0].strip()
-    if path in ("", "/dev/null"):
-        return None
-    if path.startswith(("a/", "b/")):
-        path = path[2:]
-    if path.startswith("./"):
-        path = path[2:]
+def _validate_worker_path(path: str) -> str | None:
+    """Reject unsupported names without changing repo-relative path identity."""
     if (
         not path
         or len(path) > 80
@@ -229,7 +223,7 @@ def extract_diff_paths(
     """Use only worker-reported paths, never agent-controlled patch content."""
     found: set[str] = set()
     for raw in changed_paths:
-        cleaned = _clean_rel_diff_path("a/" + raw)
+        cleaned = _validate_worker_path(raw)
         if cleaned is not None:
             found.add(cleaned)
     return tuple(sorted(found)[: max(0, max_paths)])
@@ -243,19 +237,29 @@ class _DiffFileStats:
 
 
 def summarize_diff_hunks(
-    patch_diff: str, sanitize: Sanitizer, *, max_chars: int = _DIFF_SUMMARY_CHARS
+    patch_diff: str,
+    sanitize: Sanitizer,
+    *,
+    allowed_paths: Sequence[str] | None = None,
+    max_chars: int = _DIFF_SUMMARY_CHARS,
 ) -> str:
     """Build a tightly length-bounded, sanitized per-file hunk overview from a diff."""
     if not patch_diff.strip() or max_chars <= 0:
+        return ""
+    if allowed_paths is not None and not allowed_paths:
         return ""
     file_stats: dict[str, _DiffFileStats] = {}
     current: str | None = None
     in_hunk = False
     for line in patch_diff.split("\n"):
-        match = _DIFF_GIT_RE.match(line)
-        if match:
+        if line.startswith("diff --git"):
             in_hunk = False
-            current = _clean_rel_diff_path(match.group(2)) or _clean_rel_diff_path(match.group(1))
+            current = None
+            match = _DIFF_GIT_RE.fullmatch(line)
+            if match and _validate_worker_path(match.group(1)) is not None:
+                target = _validate_worker_path(match.group(2))
+                if target is not None and (allowed_paths is None or target in allowed_paths):
+                    current = target
             if current is not None and current not in file_stats:
                 file_stats[current] = _DiffFileStats()
             continue
@@ -682,7 +686,9 @@ class FleetBoard:
         if files:
             body += f" files={files}"
         if include_diff_summary and self._config.board_scope != "isolated":
-            summary = summarize_diff_hunks(attempt.patch_diff, self._sanitize, max_chars=4096)
+            summary = summarize_diff_hunks(
+                attempt.patch_diff, self._sanitize, allowed_paths=paths, max_chars=4096
+            )
             hypothesis = " ".join(self._sanitize(attempt.hypothesis, 4096).split())
             quoted = _escape_structure(hypothesis).replace('"', "'")
             for label, value, cap in (

@@ -326,7 +326,7 @@ def test_frontier_improvement_digest_and_diff_summary_boundary(tmp_path: Path) -
         assert attempt.attempt_id[:16] in notes_post.body
         assert receipt.receipt_id[:16] in notes_post.body
         assert "metric=9" in notes_post.body
-        assert "delta=+5" in notes_post.body
+        assert "raw_delta=+5" in notes_post.body
         assert "files=value.txt" in notes_post.body
         assert "diff_summary=" not in notes_post.body
         assert "untrusted_agent_hypothesis=" not in notes_post.body
@@ -347,7 +347,13 @@ def test_frontier_improvement_digest_and_diff_summary_boundary(tmp_path: Path) -
         assert "[MILESTONE #" in stripped
 
         long_attempt = _attempt(
-            problem, "z" * 300, changed_paths=tuple(f"src/{i}" + "x" * 70 for i in range(8))
+            problem,
+            "z" * 300,
+            patch_diff=(
+                "diff --git a/absent.py b/absent.py\n@@ absent @@\n+no\n"
+                "diff --git a/value.txt b/value.txt\n@@ -1 +1 @@\n+yes\n"
+            ),
+            changed_paths=("value.txt", *(f"src/{i}" + "x" * 70 for i in range(7))),
         )
         long_post = board.post_frontier_improvement(
             ep,
@@ -357,6 +363,8 @@ def test_frontier_improvement_digest_and_diff_summary_boundary(tmp_path: Path) -
             include_diff_summary=True,
         )
         assert long_post and len(long_post.body) <= 560
+        assert "absent" not in long_post.body
+        assert "value.txt (+1/-0" in long_post.body
         assert long_post.body.count("...") == 1
         assert long_post.body.index("files=") < long_post.body.index("diff_summary=")
         assert long_post.body in board.notes_text((long_post,))
@@ -418,6 +426,44 @@ def test_failure_signature_normalizes_and_scrubs_secrets_and_host_paths(tmp_path
         assert "HOSTILE_SECRET_HYPOTHESIS" not in post.body
     finally:
         board.close()
+
+
+def test_board_read_limit_requires_bounded_integer(tmp_path: Path) -> None:
+    def build(limit: int) -> LiveMicroVMAgent:
+        return LiveMicroVMAgent(
+            problem=_problem_stub(),
+            llm=ScriptedChat(actions=[]),
+            worker=RemoteWorkerClient("http://localhost:8001", token=WORKER_TOKEN),
+            witness=RemoteWorkerClient("http://localhost:8002", token=WORKER_TOKEN),
+            gate=PatchGuardGate(),
+            ledger_root=tmp_path,
+            max_board_reads=limit,
+        )
+
+    for invalid in (9, 1.5, True, -1):
+        with pytest.raises(ValueError, match="max_board_reads"):
+            build(cast(int, invalid))
+    build(0)
+    build(8)
+
+
+def test_diff_summary_requires_exact_worker_paths() -> None:
+    invalid = ("real.py\textra", "trailing ", 'quoted"')
+    assert extract_diff_paths("", invalid) == ()
+    for path in (*invalid, "x b/y"):
+        assert not summarize_diff_hunks(
+            f"diff --git a/{path} b/{path}\n@@ bad @@", sanitize_untrusted_hint
+        )
+    diff = (
+        "diff --git a/ok.py b/ok.py\n@@ good @@\n+yes\n"
+        "diff --git a/x b/y b/x b/y\n@@ ambiguous @@\n+no\n"
+        "diff --git a/absent.py b/absent.py\n@@ absent @@\n+no\n"
+    )
+    assert summarize_diff_hunks(diff, sanitize_untrusted_hint, allowed_paths=()) == ""
+    assert (
+        summarize_diff_hunks(diff, sanitize_untrusted_hint, allowed_paths=("ok.py", "x"))
+        == "ok.py (+1/-0 @@ good @@)"
+    )
 
 
 def test_diff_path_extraction_and_hunk_summary_are_deterministic_and_bounded() -> None:

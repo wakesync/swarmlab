@@ -2885,8 +2885,13 @@ class LiveMicroVMAgent:
         board_reader: BoardReader | None = None,
         max_board_reads: int = MAX_BOARD_READS_PER_EPISODE,
     ) -> None:
-        if isinstance(max_board_reads, bool) or max_board_reads < 0:
-            raise ValueError("max_board_reads must be a non-negative integer")
+        if (
+            type(max_board_reads) is not int
+            or not 0 <= max_board_reads <= MAX_BOARD_READS_PER_EPISODE
+        ):
+            raise ValueError(
+                f"max_board_reads must be an integer in [0, {MAX_BOARD_READS_PER_EPISODE}]"
+            )
         self._problem = problem
         self._llm = llm
         self._worker = worker
