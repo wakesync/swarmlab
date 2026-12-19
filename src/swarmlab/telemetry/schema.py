@@ -95,6 +95,7 @@ class EventKind(StrEnum):
     LLM_TURN = "llm.turn"
     TOOL_EXEC = "tool.exec"
     BOARD_POST = "board.post"
+    BOARD_READ = "board.read"
     ORACLE_VERDICT = "oracle.verdict"
     FRONTIER_UPDATE = "frontier.update"
     METRIC_SAMPLE = "metric.sample"

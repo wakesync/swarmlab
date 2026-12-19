@@ -19,6 +19,13 @@ from typing import cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from swarmlab.contracts.board import (
+    BoardAuthError,
+    BoardError,
+    BoardIntegrityError,
+    BoardRateLimitError,
+    BoardValidationError,
+)
 from swarmlab.contracts.cohort import BoardScope, CohortRole
 
 from .ed25519 import Ed25519KeyPair, generate_keypair, verify
@@ -33,26 +40,6 @@ DEFAULT_MIN_POST_INTERVAL_SECONDS = 15.0
 DEFAULT_DUPLICATE_WINDOW_SECONDS = 300.0
 _MAX_TAGS_PER_POST = 16
 _MAX_SQLITE_INT = (1 << 63) - 1
-
-
-class BoardError(ValueError):
-    """Base error for signed message board operations."""
-
-
-class BoardAuthError(BoardError):
-    """Raised when a board slot token or spectator token is missing or invalid."""
-
-
-class BoardRateLimitError(BoardError):
-    """Raised when an agent posts faster than the configured rate limit."""
-
-
-class BoardValidationError(BoardError):
-    """Raised when a post body, channel, tag, or read bound is invalid."""
-
-
-class BoardIntegrityError(BoardError):
-    """Raised when a stored post fails Ed25519 verification against the run pubkey."""
 
 
 class SlotIdentity(BaseModel):
@@ -202,9 +189,13 @@ class BoardCheckpoint(BaseModel):
     head_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
-def _post_digest(post: BoardPost) -> str:
+def post_digest(post: BoardPost) -> str:
+    """Canonical SHA-256 hex digest of a signed BoardPost envelope (content + signature)."""
     envelope = json.dumps(post.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(envelope.encode("ascii")).hexdigest()
+
+
+_post_digest = post_digest
 
 
 def verify_chain(posts: Sequence[BoardPost], pubkey_hex: str, checkpoint: BoardCheckpoint) -> bool:
@@ -926,6 +917,7 @@ __all__ = [
     "BoardStore",
     "BoardValidationError",
     "SlotIdentity",
+    "post_digest",
     "verify_chain",
     "verify_page",
     "verify_post",

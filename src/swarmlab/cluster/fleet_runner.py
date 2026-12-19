@@ -52,7 +52,7 @@ from typing import Any, Literal, Never, cast
 
 import yaml
 
-from swarmlab.cluster.board import BoardError, BoardIntegrityError, BoardPost
+from swarmlab.cluster.board import BoardError, BoardIntegrityError, BoardPost, post_digest
 from swarmlab.cluster.config import (
     ClusterStateSnapshot,
     FrontierUpdate,
@@ -94,6 +94,9 @@ from swarmlab.core.witness_pool import accepts_shape, has_slot
 from swarmlab.harness.live_agent import (
     DEFAULT_EVIDENCE_FLOOR,
     AgentLimits,
+    BoardKindFilter,
+    BoardReader,
+    BoardReadResult,
     BudgetMeter,
     ChatClient,
     FrontierHint,
@@ -813,6 +816,11 @@ class FleetConfig:
     witness_hosts: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        if self.board is not None:
+            if self.board.board_scope == "isolated":
+                object.__setattr__(self, "share_frontier_summary", False)
+            elif len({task.problem.problem_id for task in self.tasks}) > 1:
+                raise ValueError("shared board requires a single problem")
         explicit = self.witness_hosts
         if isinstance(explicit, _DerivedHosts):
             explicit = explicit.explicit
@@ -1052,7 +1060,12 @@ class FleetRunner:
         self._status_server: _StatusServer | None = None
         self._frontier_step = 0
         self._board: FleetBoard | None = None
-        self._board_stats: dict[str, int] = {"findings": 0, "failures": 0, "reads": 0}
+        self._board_stats: dict[str, int] = {
+            "findings": 0,
+            "failures": 0,
+            "milestones": 0,
+            "reads": 0,
+        }
         self._gateway_slots: GatewaySlotPool | None = (
             GatewaySlotPool.for_route(config.gateway, run_id=config.run_id)
             if config.gateway is not None
@@ -1400,8 +1413,10 @@ class FleetRunner:
         submission: Callable[[], None] | None = None
         board_episode: BoardEpisode | None = None
         board_notes = ""
+        board_post_seqs: tuple[int, ...] = ()
+        board_post_hashes: tuple[str, ...] = ()
         try:
-            board_episode, board_notes = self._board_open(
+            board_episode, board_notes, board_post_seqs, board_post_hashes = self._board_open(
                 rollout_id, agent_id, vm_id, node.node_id, slot
             )
         except Exception as exc:
@@ -1600,7 +1615,15 @@ class FleetRunner:
                     model_id=model_name,
                 )
 
-            hint = self._with_board_notes(self._episode_frontier_hint(problem), board_notes)
+            hint = self._with_board_notes(
+                self._episode_frontier_hint(problem),
+                board_notes,
+                board_post_seqs=board_post_seqs,
+                board_post_hashes=board_post_hashes,
+            )
+            board_reader = (
+                self._make_board_reader(board_episode) if board_episode is not None else None
+            )
             journal_dir = self._config.journal_dir
             agent = LiveMicroVMAgent(
                 problem=problem,
@@ -1628,6 +1651,7 @@ class FleetRunner:
                 ),
                 evidence_floor=self._config.evidence_floor,
                 sensitive_values=tuple(v for v in (self._config.worker_token,) if v),
+                board_reader=board_reader,
             )
             try:
                 agent.witness_reservation = reservation
@@ -1640,14 +1664,19 @@ class FleetRunner:
                 failed = outcome.status == "worker_error"
             except Exception as exc:
                 failed = True
-                outcome = LiveRunOutcome(
+                outcome = agent.partial_outcome or LiveRunOutcome(
                     status="worker_error",
                     turns=0,
                     cost_usd=0.0,
                     prompt_tokens=0,
                     completion_tokens=0,
-                    error=f"agent crashed: {type(exc).__name__}",
                 )
+                outcome.status = "worker_error"
+                if isinstance(exc, BoardIntegrityError):
+                    outcome.error = "board integrity failure"
+                    self.stop("board integrity failure")
+                else:
+                    outcome.error = f"agent crashed: {type(exc).__name__}"
         except Exception as exc:
             failed = True
             outcome = LiveRunOutcome(
@@ -2046,11 +2075,11 @@ class FleetRunner:
 
     def _board_open(
         self, rollout_id: str, agent_id: str, vm_id: str, node_id: str, slot: str
-    ) -> tuple[BoardEpisode | None, str]:
+    ) -> tuple[BoardEpisode | None, str, tuple[int, ...], tuple[str, ...]]:
         """Lease + slot + verified scope-filtered read; raises BoardError to fail closed."""
         board = self._board
         if board is None:
-            return None, ""
+            return None, "", (), ()
         slot_index = int(slot.rsplit("-", 1)[-1])
         episode = board.open_episode(
             lease_id=rollout_id,
@@ -2066,7 +2095,41 @@ class FleetRunner:
             raise
         with self._lock:
             self._board_stats["reads"] += 1
-        return episode, board.notes_text(posts)
+        notes, kept = board.render_notes(
+            posts, strip_diff_summary=not self._config.share_frontier_summary
+        )
+        post_seqs = tuple(post.seq for post in kept)
+        post_hashes = tuple(post_digest(post) for post in kept)
+        return episode, notes, post_seqs, post_hashes
+
+    def _make_board_reader(self, episode: BoardEpisode) -> BoardReader | None:
+        """Build a mid-episode verified board reader; returns None for isolated arms."""
+        board = self._board
+        board_cfg = self._config.board
+        if board is None or board_cfg is None or board_cfg.board_scope == "isolated":
+            return None
+        strip_diff = not self._config.share_frontier_summary
+
+        def read_board(after_seq: int, kind: BoardKindFilter) -> BoardReadResult:
+            posts = board.read_notes_since(episode, after_seq=after_seq, kind=kind)
+            notes, kept = board.render_notes(
+                posts, strip_diff_summary=strip_diff, oldest_first=True
+            )
+            with self._lock:
+                self._board_stats["reads"] += 1
+            seqs = tuple(post.seq for post in kept)
+            hashes = tuple(post_digest(post) for post in kept)
+            next_cursor = max(seqs, default=after_seq)
+            return BoardReadResult(
+                notes_text=notes,
+                post_seqs=seqs,
+                post_hashes=hashes,
+                after_seq=after_seq,
+                kind_filter=kind,
+                next_cursor=next_cursor,
+            )
+
+        return read_board
 
     def _episode_frontier_hint(self, problem: ProblemSpec) -> FrontierHint | None:
         hint = self.frontier_hint(problem.problem_id)
@@ -2075,17 +2138,37 @@ class FleetRunner:
         return FrontierHint(hint.best_metric, hint.best_attempt_id, "", hint.board_notes)
 
     @staticmethod
-    def _with_board_notes(hint: FrontierHint | None, notes: str) -> FrontierHint | None:
-        if not notes:
+    def _with_board_notes(
+        hint: FrontierHint | None,
+        notes: str,
+        *,
+        board_post_seqs: tuple[int, ...] = (),
+        board_post_hashes: tuple[str, ...] = (),
+    ) -> FrontierHint | None:
+        if not notes and not board_post_seqs:
             return hint
         if hint is None:
-            return FrontierHint(None, None, "", board_notes=notes)
-        return FrontierHint(hint.best_metric, hint.best_attempt_id, hint.summary, notes)
+            return FrontierHint(
+                None,
+                None,
+                "",
+                board_notes=notes,
+                board_post_seqs=board_post_seqs,
+                board_post_hashes=board_post_hashes,
+            )
+        return FrontierHint(
+            hint.best_metric,
+            hint.best_attempt_id,
+            hint.summary,
+            notes,
+            board_post_seqs=board_post_seqs,
+            board_post_hashes=board_post_hashes,
+        )
 
     def _board_after(
         self, episode: BoardEpisode, problem_id: str, outcome: LiveRunOutcome, *, failed: bool
     ) -> None:
-        """Post the agent FINDING and any receipt-backed FAILURE, then release the slot."""
+        """Post FINDING, receipt-backed FAILURE, and frontier MILESTONE, then release the slot."""
         board = self._board
         if board is None:
             return
@@ -2104,10 +2187,34 @@ class FleetRunner:
                     failure = None
                 if failure is not None:
                     posted.append(failure)
+                if outcome.promoted:
+                    board_cfg = self._config.board
+                    include_diff = (
+                        self._config.share_frontier_summary
+                        and board_cfg is not None
+                        and board_cfg.board_scope != "isolated"
+                    )
+                    try:
+                        milestone = board.post_frontier_improvement(
+                            episode,
+                            attempt,
+                            receipt,
+                            prev_best_metric=outcome.reference_best,
+                            include_diff_summary=include_diff,
+                        )
+                    except BoardError:
+                        milestone = None
+                    if milestone is not None:
+                        posted.append(milestone)
         finally:
             board.close_episode(episode, failed=failed)
         for post in posted:
-            kind = "failures" if "failure" in post.tags else "findings"
+            if "milestone" in post.tags:
+                kind = "milestones"
+            elif "failure" in post.tags:
+                kind = "failures"
+            else:
+                kind = "findings"
             with self._lock:
                 self._board_stats[kind] += 1
             # Envelope node_id is the DVR node id, matching VM_LIFECYCLE for this VM.
@@ -2403,7 +2510,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--board-scope",
         choices=BOARD_SCOPE_CHOICES,
         default=None,
-        help="Board arm (requires --board-db, default shared_notes): isolated sees no other "
+        help="Board arm (requires --board-db, default isolated): isolated sees no other "
         "agent's notes or frontier text, shared_notes shares signed board notes only, "
         "shared_artifacts also shares the verified frontier diff summary. Trusted best_metric and "
         "parent lineage flow across all arms.",
@@ -2468,7 +2575,7 @@ def _board_from_args(args: argparse.Namespace) -> tuple[FleetBoardConfig | None,
     concurrency = int(args.concurrency)
     if concurrency > 512:
         raise ValueError("--concurrency must be <= 512 in board mode")
-    arm = scope or "shared_notes"
+    arm = scope or "isolated"
     if arm not in _BOARD_ARMS:
         raise ValueError(f"invalid --board-scope {arm!r}")
     board_scope, share_summary = _BOARD_ARMS[arm]

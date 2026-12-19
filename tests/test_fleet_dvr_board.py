@@ -235,6 +235,7 @@ def _attempt(problem: ProblemSpec, hypothesis: str) -> Any:
 
 
 def _board_config(tmp_path: Path, **kwargs: Any) -> FleetBoardConfig:
+    kwargs.setdefault("board_scope", "shared")
     return FleetBoardConfig(db_path=tmp_path / "board.sqlite3", keypair=RUN_KEY, **kwargs)
 
 
@@ -522,7 +523,7 @@ def test_fleet_posts_signed_findings_and_failure_dead_ends_to_board(
     summary = runner.summary
     assert summary.episodes_finished == 2
     assert summary.verdicts.get("fail") == 1 and summary.passed == 1
-    assert runner.board_stats() == {"findings": 2, "failures": 1, "reads": 2}
+    assert runner.board_stats() == {"findings": 2, "failures": 1, "milestones": 1, "reads": 2}
 
     assert len(prompts) == 2
     assert "untrusted-board-notes" not in prompts[0]
@@ -561,6 +562,7 @@ def test_fleet_posts_signed_findings_and_failure_dead_ends_to_board(
         "FAILURE",
         "FINDING",
         "FINDING",
+        "MILESTONE",
     ]
     assert all(e.vm_id is not None and e.cohort == "fleet" for e in board_events)
     status = runner.status()
@@ -1055,7 +1057,7 @@ def test_hostile_episode_posts_no_finding_and_no_hypothesis(
         path="check.py",
     )
     assert runner.summary.verdicts == {"rejected_hostile": 1}
-    assert runner.board_stats() == {"findings": 0, "failures": 1, "reads": 1}
+    assert runner.board_stats() == {"findings": 0, "failures": 1, "milestones": 0, "reads": 1}
     with BoardStore(
         config.db_path, run_id="fleet-dvr", keypair=RUN_KEY, spectator_token="spectator-t"
     ) as store:
