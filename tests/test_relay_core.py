@@ -70,3 +70,50 @@ def test_seed_guest_cumulative(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert git("diff", "--cached") == patch
     path.write_text("seed\nchild\n")
     assert "+seed\n+child" in git("diff", "HEAD")
+
+
+def test_seed_pair_and_paths() -> None:
+    patch = "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n"
+    digest = hashlib.sha256(patch.encode()).hexdigest()
+    for text, sha, paths in [
+        (patch, None, ("file",)),
+        ("", digest, ("file",)),
+        (patch, digest, ("other",)),
+    ]:
+        with pytest.raises(ValueError):
+            _Create(
+                repo_path="repo",
+                base_sha="7" * 40,
+                seed_patch=text,
+                seed_patch_sha256=sha,
+                allowed_paths=paths,
+            )
+
+
+def test_leg_export() -> None:
+    from swarmlab.telemetry.schema import DetailLevel, EventKind, build_event
+    from swarmlab.telemetry.scrubber import project_event_for_export
+
+    event = build_event(
+        run_id="run-1",
+        seq=1,
+        tick=1,
+        ts_ms=1,
+        kind=EventKind.LEG_COMPLETED,
+        payload={
+            "leg_id": "a",
+            "handoff": "code",
+            "stretch_tier": "bold",
+            "promoted": True,
+            "metric": 2,
+            "replicates": 3,
+            "seed_patch": "private",
+            "summary": "private",
+            "notes": "private",
+        },
+    )
+    for level in DetailLevel:
+        payload = project_event_for_export(event, level).payload
+        assert payload["metric"] == 2 and payload["promoted"] and payload["replicates"] == 3
+        assert payload["handoff"] == "code" and payload["stretch_tier"] == "bold"
+        assert "private" not in str(payload)

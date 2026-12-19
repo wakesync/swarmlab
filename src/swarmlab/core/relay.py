@@ -85,3 +85,20 @@ def can_promote_frontier(
 
 def record_leg_outcome(state: RelayState, promotion: SeedCandidate | None) -> RelayState:
     return RelayState(promotion) if promotion else RelayState(state.incumbent, state.stalls + 1)
+
+
+@dataclass(frozen=True)
+class Policy:
+    min_delta: float = 0
+    noise_floor_ratio: float = 0
+    quorum: int = 1
+
+    def accepts(self, candidate: SeedCandidate, current: float | None, minimize: bool) -> bool:
+        return can_promote_frontier(
+            candidate,
+            current,
+            minimize=minimize,
+            min_delta=self.min_delta,
+            noise_floor_ratio=self.noise_floor_ratio,
+            min_witness_replicates=self.quorum,
+        )

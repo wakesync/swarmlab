@@ -1,14 +1,16 @@
 // covered_files: src/swarmlab/core/relay.py, tests/test_relay_itf.py
-// last_checked_digest: a917fcb25288e400a22c9b2d2bc61ad59cc231942c5f6ff20f6543fcf7594776
+// last_checked_digest: dac39da6356505edd0daacf874ab2acd17988778ec763ddd7c29c1359e54b634
 // Maximize, base 7, problem 1, floor 2, noise delta 1. Digest abstracted by pair.
 module relay_lineage {
  type Candidate = {id:int,pass:bool,secure:bool,evidence:int,problem:int,base:int}
  pure val empty = {id:0,pass:false,secure:false,evidence:0,problem:0,base:0}
  pure def trusted(c:Candidate):bool = c.pass and c.secure and c.evidence >= 2 and c.problem == 1 and c.base == 7
- var s: {inputFault:int,inputGain:int,inputMode:int,
+ pure val min_delta = 1
+ pure val quorum = 3
+ var s: {previous:int,sampleCount:int,board:bool,inputFault:int,inputGain:int,inputMode:int,
    best:Candidate,seed:Candidate,score:int,old:int,ledger:int,prior:int,reset:bool,
    parent:int,digest:List[int],patchBase:int,code:bool,prose:bool,stalls:int,tier:int}
- action init = s' = {inputFault:0,inputGain:0,inputMode:0,
+ action init = s' = {previous:0,sampleCount:0,board:false,inputFault:0,inputGain:0,inputMode:0,
    best:empty,seed:empty,score:0,old:0,ledger:0,prior:0,reset:false,
    parent:0,digest:List(7,0),patchBase:7,code:true,prose:false,stalls:0,tier:9}
  action step = {
@@ -19,21 +21,30 @@ module relay_lineage {
  }
  // Modes: code, code+summary, none. Faults 1..5 deny trust; 6 is a referee reset.
  action advance(fault:int,gain:int,mode:int):bool = {
-  val seed = if (mode == 2) empty else s.best
+  val offered = if (mode == 2) empty else s.best
+  val digest = List(7,if(fault==8) -1 else offered.id)
+  val parent = if(fault==9) -1 else offered.id
+  val valid = digest==List(7,offered.id) and parent==offered.id
+  val seed = if(valid) offered else empty
+  val sampleCount = if(fault==7) 2 else 3
   val c = {id:s.ledger+1,pass:fault!=1,secure:fault!=2,evidence:if(fault==3) 1 else 2,
    problem:if(fault==4) 2 else 1,base:if(fault==5) 8 else 7}
-  val win = fault != 6 and trusted(c) and gain > 1
-  s' = {inputFault:fault,inputGain:gain,inputMode:mode,
+  val win = fault != 6 and trusted(c) and gain > min_delta and sampleCount >= quorum
+  s' = {previous:s.best.id,sampleCount:sampleCount,board:mode==1,inputFault:fault,inputGain:gain,inputMode:mode,
    best:if(win) c else s.best,seed:seed,score:if(win) s.score+gain else s.score,old:s.score,
-   ledger:if(fault==6) s.ledger else c.id,prior:s.ledger,reset:fault==6,parent:seed.id,
-   digest:List(7,seed.id),patchBase:7,code:mode==0,prose:mode==1 and seed.id>0,
+   ledger:if(fault==6) s.ledger else c.id,prior:s.ledger,reset:fault==6,parent:if(valid) parent else 0,
+   digest:if(valid) digest else List(7,0),patchBase:if(seed.id==0) 7 else seed.base,code:mode==0,prose:mode==1 and seed.id>0,
    stalls:if(win) 0 else s.stalls+1,tier:if(s.stalls==0) 9 else if(s.stalls==1) 5 else 2}
  }
- val R1 = s.seed.id == 0 or trusted(s.seed)
- val R2 = s.digest == List(7,s.seed.id)
- val R3 = not(s.code and s.prose)
- val R4 = s.score == s.old or s.score > s.old+1
- val R5 = s.reset or (s.patchBase == 7 and s.parent == s.seed.id and (s.parent==0 or s.parent<s.ledger))
- val R6 = not(s.reset) or s.ledger == s.prior
- val safety = R1 and R2 and R3 and R4 and R5 and R6
+ val inv_seed_trusted_promoted = s.seed.id == 0 or (trusted(s.seed) and s.seed.id==s.previous)
+ val inv_seed_digest_matches = s.digest == List(7,s.seed.id)
+ val inv_handoff_no_prose = s.inputMode==1 or not(s.prose or s.board)
+ val inv_parent_matches_seed = s.parent == s.seed.id and (s.parent==0 or s.parent<=s.prior)
+ val inv_cumulative_base = s.patchBase == 7
+ val inv_ledger_monotone = s.ledger>=s.prior and (not(s.reset) or s.ledger==s.prior)
+ val inv_frontier_monotone = if(s.best.id==s.previous) s.score==s.old else (s.score>s.old+min_delta and s.sampleCount>=quorum and trusted(s.best))
+ val promoted = s.score>s.old
+ val rejectedQuorum = s.sampleCount==2 and s.inputGain>1 and s.score==s.old
+ val notesRead = s.board and s.prose
+ val safety = inv_seed_trusted_promoted and inv_seed_digest_matches and inv_handoff_no_prose and inv_parent_matches_seed and inv_cumulative_base and inv_ledger_monotone and inv_frontier_monotone
 }

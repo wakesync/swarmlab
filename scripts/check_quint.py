@@ -24,6 +24,18 @@ NET = "v2_network_grants"
 FLEET = "fleet_runner_lifecycle"
 GW = "gateway_lease_lifecycle"
 FIXED = {
+    "relay_lineage": (
+        (
+            "inv_seed_trusted_promoted",
+            "inv_seed_digest_matches",
+            "inv_handoff_no_prose",
+            "inv_parent_matches_seed",
+            "inv_cumulative_base",
+            "inv_ledger_monotone",
+            "inv_frontier_monotone",
+        ),
+        ("promoted", "rejectedQuorum", "notesRead"),
+    ),
     GW: (
         ("inv_pin", "inv_fence", "inv_once", "inv_bound", "inv_stop"),
         ("reassigned", "draining", "drained", "both"),

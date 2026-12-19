@@ -646,6 +646,7 @@ class FleetBoard:
         receipt: VerificationReceipt,
         *,
         prev_best_metric: float | None = None,
+        replicate_median: float | None = None,
         include_diff_summary: bool = False,
     ) -> BoardPost | None:
         """Coordinator-signed frontier milestone digest for a verified improvement.
@@ -661,7 +662,9 @@ class FleetBoard:
             or not math.isfinite(receipt.metric_value)
         ):
             return None
-        metric = receipt.metric_value
+        metric = receipt.metric_value if replicate_median is None else replicate_median
+        if not math.isfinite(metric):
+            return None
         parts = [
             f"frontier milestone: attempt {attempt.attempt_id[:16]}",
             f"receipt {receipt.receipt_id[:16]}",

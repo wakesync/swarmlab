@@ -98,6 +98,7 @@ class EventKind(StrEnum):
     BOARD_READ = "board.read"
     ORACLE_VERDICT = "oracle.verdict"
     FRONTIER_UPDATE = "frontier.update"
+    LEG_COMPLETED = "leg.completed"
     METRIC_SAMPLE = "metric.sample"
     ARENA_SIGNAL = "arena.signal"
 
@@ -396,5 +397,13 @@ class LegRecord(BaseModel):
     improved: bool
     spent_usd: float
     stop_reason: str
-    hint_tier: str | None
-    handoff: str
+    hint_tier: Literal["tight", "medium", "bold"] | None
+    handoff: Literal["code", "code+summary", "code+notes", "none"]
+
+    @model_validator(mode="after")
+    def lineage(self) -> Self:
+        if self.parent_attempt_id != self.seed_attempt_id or (
+            self.handoff == "none" and self.seed_attempt_id
+        ):
+            raise ValueError("invalid relay lineage")
+        return self

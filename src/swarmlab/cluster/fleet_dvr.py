@@ -30,7 +30,7 @@ __all__ = [
 ]
 
 FLEET_EVENT_KINDS: dict[str, EventKind] = {
-    "leg.completed": EventKind.METRIC_SAMPLE,
+    "leg.completed": EventKind.LEG_COMPLETED,
     "vm.session": EventKind.VM_LIFECYCLE,
     "vm.lifecycle": EventKind.VM_LIFECYCLE,
     "llm.turn": EventKind.LLM_TURN,

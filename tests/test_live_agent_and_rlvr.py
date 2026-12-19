@@ -901,7 +901,7 @@ def test_fleet_runner_fans_out_and_updates_frontier(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    values = [3, 9, 5, 9]
+    values = [3, 9, 5, 8]
     ledger = tmp_path / "ledger"
     status = tmp_path / "status.json"
     telemetry = tmp_path / "telemetry.db"
@@ -4408,3 +4408,112 @@ def test_transport_retry_budget(
             assert outcome.receipt.verdict is Verdict.ERROR
             assert learning_reward(problem, outcome.receipt) is None
         assert other.failures == 0
+
+
+@pytest.mark.parametrize(
+    ("scores", "expected"), [((7, 5, 9), 7), ((7, 2, 2), 2), ((7, 5, None), None)]
+)
+def test_relay_quorum(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+    scores: tuple[int | None, ...],
+    expected: int | None,
+) -> None:
+    from swarmlab.core.relay import Policy
+    from swarmlab.harness.live_agent import guarded_frontier
+
+    values = iter(scores)
+
+    def evaluate(cwd: Path, cmd: str, timeout: int) -> tuple[int, str, str, bool]:
+        score = next(values)
+        return int(score is None), json.dumps({"score": score}), "", False
+
+    monkeypatch.setattr(workers[1], "_bash", evaluate)
+    policy = Policy(min_delta=1, quorum=3)
+    outcome = _live(problem, tmp_path, *workers[:2], policy=policy).run()
+    assert len(workers[1].verifies) == outcome.replicates == 3
+    assert (outcome.candidate.metric if outcome.candidate else None) == expected
+    assert outcome.promoted == (expected == 7)
+    assert outcome.marginal_delta == (6 if expected == 7 else 0)
+    seed, _, _, _ = guarded_frontier(tmp_path / "ledger", problem, EvidenceLevel.LIMITED, policy)
+    assert (seed is not None) == outcome.promoted
+
+
+def test_code_handoff_blocks_board(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    from swarmlab.harness.live_agent import FrontierHint
+
+    def reject(_cursor: int, _kind: object) -> None:
+        pytest.fail("read_board called")
+
+    agent = _live(
+        problem,
+        tmp_path,
+        *workers[:2],
+        board_reader=reject,
+    )
+    outcome = agent.run(
+        FrontierHint(
+            1, None, board_notes="PRIVATE_BOARD", handoff="code", stretch_target=12.300000000000001
+        )
+    )
+    prompt = json.dumps(outcome.messages[:2])
+    assert "PRIVATE_BOARD" not in prompt and "read_board" not in prompt
+    assert "12.3" in prompt and "12.30000" not in prompt
+
+
+def test_relay_noop_and_quarantine(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = tmp_path / "ledger"
+    first = _live(problem, tmp_path, *workers[:2]).run()
+    assert first.promoted
+    config = FleetConfig(
+        tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+        worker_urls=tuple(w.url for w in workers),
+        llm_factory=lambda i: ScriptedChat(5),
+        ledger_root=ledger,
+        worker_token=WORKER_TOKEN,
+        episodes=2,
+        concurrency=1,
+        run_id="relay-test",
+    )
+    runner = FleetRunner(config)
+    hint = runner.frontier_hint(problem.problem_id)
+    assert hint and hint.seed_attempt_id
+    unchanged = _live(problem, tmp_path, *workers[:2]).run(hint)
+    assert unchanged.status == "no_patch" and len(workers[1].verifies) == 1
+    original = RemoteWorkerClient.create_session
+    rejected: list[bool] = []
+
+    def create(client: RemoteWorkerClient, *args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("seed_patch"):
+            rejected.append(True)
+            raise WorkerError("seed apply failed")
+        return original(client, *args, **kwargs)
+
+    monkeypatch.setattr(RemoteWorkerClient, "create_session", create)
+    summary = runner.run()
+    assert rejected == [True] and summary.passed == 2
+    assert all(leg.seed_attempt_id is None for leg in summary.legs)
+
+
+def test_late_receipt_cannot_lower_incumbent(tmp_path: Path, problem: ProblemSpec) -> None:
+    from swarmlab.core.relay import Policy
+    from swarmlab.harness.live_agent import guarded_frontier
+
+    early = tmp_path / "early"
+    root = tmp_path / "ledger"
+    _seed_receipt(early, problem, 9, trusted=True, contributor="slow")
+    incumbent = _seed_receipt(root, problem, 10, trusted=True, contributor="fast")
+    policy = Policy(min_delta=2)
+    for late in (False, True):
+        if late:
+            store = LedgerStore(early)
+            LedgerStore(root).save_attempt(store.list_attempts()[0])
+            LedgerStore(root).save_receipt(store.list_receipts()[0])
+        seed, _, _, _ = guarded_frontier(root, problem, EvidenceLevel.LIMITED, policy)
+        assert seed and seed.attempt_id == incumbent and seed.metric == 10

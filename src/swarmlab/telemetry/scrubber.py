@@ -235,6 +235,19 @@ _PUBLIC: dict[EventKind, dict[str, Any]] = {
         "source": ("initial", "tool"),
     },
     EventKind.FRONTIER_UPDATE: {"problem_id": str, "value": float, "step": int},
+    EventKind.LEG_COMPLETED: {
+        "leg_id": str,
+        "attempt_id": str,
+        "parent_attempt_id": str,
+        "seed_attempt_id": str,
+        "handoff": ("code", "code+notes", "code+summary", "none"),
+        "stretch_tier": ("tight", "medium", "bold"),
+        "stretch_target": float,
+        "metric": float,
+        "promoted": bool,
+        "stalls": int,
+        "replicates": int,
+    },
     EventKind.METRIC_SAMPLE: {"name": str, "value": float, "step": int},
     EventKind.ARENA_SIGNAL: {
         "source": _SOURCE,
@@ -429,7 +442,7 @@ def project_event_for_export(
         return summary_id(field, value, verify=verify)
 
     payload: Mapping[str, Any] = event.payload
-    if level is DetailLevel.SUMMARY_ONLY:
+    if level is DetailLevel.SUMMARY_ONLY or event.kind is EventKind.LEG_COMPLETED:
         payload = _public_fields(_PUBLIC[event.kind], payload, verify)
     scrubbed = cast("dict[str, Any]", scrub_value(payload, secrets))
     return build_event(

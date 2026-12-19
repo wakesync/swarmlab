@@ -755,7 +755,7 @@ def test_frontier_publish_is_serialized_against_stale_snapshots(
     ledger = LedgerStore(ledger_root)
     mid_id = _seed_receipt(ledger_root, problem, 5, trusted=True, contributor="a")
 
-    real = fleet_runner_module.compute_trusted_frontier
+    real = fleet_runner_module.guarded_frontier
     barrier = threading.Barrier(2, timeout=1.5)
     snapshotted = threading.Event()
 
@@ -769,7 +769,7 @@ def test_frontier_publish_is_serialized_against_stale_snapshots(
                 barrier.wait()
         return snapshot
 
-    monkeypatch.setattr(fleet_runner_module, "compute_trusted_frontier", patched)
+    monkeypatch.setattr(fleet_runner_module, "guarded_frontier", patched)
 
     def outcome_for(attempt_id: str) -> LiveRunOutcome:
         receipts = ledger.list_receipts(problem.problem_id)

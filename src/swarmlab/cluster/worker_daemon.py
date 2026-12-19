@@ -136,6 +136,8 @@ class _Repo(BaseModel):
 
 
 class _Create(_Repo):
+    allowed_paths: tuple[str, ...] = ()
+    frozen_paths: tuple[str, ...] = ()
     seed_patch: str | None = None
     seed_patch_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
@@ -148,8 +150,15 @@ class _Create(_Repo):
         ):
             raise ValueError("expected pinned git diff")
         digest = hashlib.sha256((self.seed_patch or "").encode()).hexdigest()
-        if self.seed_patch_sha256 and digest != self.seed_patch_sha256:
+        if bool(self.seed_patch) != bool(self.seed_patch_sha256) or (
+            self.seed_patch and digest != self.seed_patch_sha256
+        ):
             raise ValueError("seed digest mismatch")
+        if (
+            self.seed_patch
+            and not inspect_unified_diff(self.seed_patch, self.allowed_paths, self.frozen_paths).ok
+        ):
+            raise ValueError("invalid seed patch policy")
         return self
 
     work_mib: int = Field(default=512, ge=32, le=4096)
@@ -1513,6 +1522,8 @@ class ClusterWorkerDaemon:
 
     @staticmethod
     def _seed_guest(vm: FirecrackerInteractiveSession, patch: str) -> None:
+        if not inspect_unified_diff(patch, ("*",), ()).ok:
+            raise ValueError("invalid seed patch")
         # Keep untrusted Git inputs inside the disposable guest, never in the snapshot.
         path = f"/tmp/relay-{uuid.uuid4().hex}"
         data = base64.b64encode(patch.encode()).decode("ascii")
@@ -1590,6 +1601,8 @@ class ClusterWorkerDaemon:
                         vsock_port=req.vsock_port,
                     )
             if req.seed_patch:
+                if not inspect_unified_diff(req.seed_patch, self.patch_paths, self.frozen_paths).ok:
+                    raise ValueError("seed patch rejected")
                 self._seed_guest(vm, req.seed_patch)
             sid = uuid.uuid4().hex
             response: dict[str, object] = {
