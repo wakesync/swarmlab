@@ -28,6 +28,7 @@ class Output:
     wall_ns: int
     peak_kib: int
     failure: str | None
+    combined: bytes = b""
 
 
 def _group() -> Path | None:
@@ -47,7 +48,27 @@ def _group() -> Path | None:
     return None
 
 
-def _sample(root: int, stopping: bool) -> int:
+def _kill_adopted() -> None:
+    # The supervisor is single-threaded and does not reap during this scan.
+    root = os.getpid()
+    try:
+        children: list[str] = Path(f"/proc/{root}/task/{root}/children").read_text().split()
+    except OSError:
+        children = []
+        for entry in Path("/proc").iterdir():
+            if entry.name.isdecimal():
+                with suppress(OSError):
+                    if (
+                        f"PPid:\t{root}"
+                        in (entry / "status").read_text(errors="replace").splitlines()
+                    ):
+                        children.append(entry.name)
+    for token in children:
+        with suppress(ProcessLookupError):
+            os.kill(int(token), signal.SIGKILL)
+
+
+def _sample(root: int) -> int:
     """Sum live descendant RSS (shared pages can be counted more than once)."""
     pending = [root]
     seen = {root}
@@ -61,11 +82,6 @@ def _sample(root: int, stopping: bool) -> int:
                     if pid in seen:
                         continue
                     seen.add(pid)
-                    if stopping:
-                        # Only signal direct, unreaped children. Orphans move here next pass.
-                        if parent == root:
-                            os.kill(pid, signal.SIGKILL)
-                        continue
                     pending.append(pid)
                     for line in Path(f"/proc/{pid}/status").read_bytes().splitlines():
                         if line.startswith(b"VmRSS:"):
@@ -88,6 +104,7 @@ def _supervise(fd: int, argv: list[str]) -> None:
         stopping = True
 
     signal.signal(signal.SIGTERM, stop)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
     if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0):  # PR_SET_CHILD_SUBREAPER
         raise RuntimeError("cannot supervise descendants")
     os.set_inheritable(fd, False)
@@ -96,6 +113,7 @@ def _supervise(fd: int, argv: list[str]) -> None:
     child = os.fork()
     if not child:
         try:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
             os.setsid()
             if group:
                 (group / "cgroup.procs").write_text("0")
@@ -119,16 +137,28 @@ def _supervise(fd: int, argv: list[str]) -> None:
                 if pid == child:
                     code = os.waitstatus_to_exitcode(status)
                 continue
-            if stopping and group:
-                (group / "cgroup.kill").write_text("1")
-            if not group or stopping:
-                peak = max(peak, _sample(os.getpid(), stopping))
+            if stopping:
+                if group:
+                    with suppress(OSError):
+                        (group / "cgroup.kill").write_text("1")
+                if code is None:  # The leader PID cannot have been reused yet.
+                    with suppress(ProcessLookupError):
+                        os.killpg(child, signal.SIGKILL)
+                    with suppress(ProcessLookupError):
+                        os.kill(child, signal.SIGKILL)
+                _kill_adopted()
+            elif not group:
+                peak = max(peak, _sample(os.getpid()))
             signal.sigtimedwait({signal.SIGCHLD}, 0.002)
     finally:
         if group:
-            (group / "cgroup.kill").write_text("1")
-            peak = int((group / "memory.peak").read_text()) // 1024
-            group.rmdir()
+            with suppress(OSError):
+                (group / "cgroup.kill").write_text("1")
+            try:
+                peak = int((group / "memory.peak").read_text()) // 1024
+            finally:
+                with suppress(OSError):
+                    group.rmdir()
     os.write(fd, f"{code} {peak} {elapsed}".encode())
 
 
@@ -138,7 +168,15 @@ if __name__ == "__main__":
 
 
 def execute(argv: tuple[str, ...], data: bytes, timeout: float, limit: int) -> Output:
-    """Drain both streams concurrently, failing closed on either overflow."""
+    """Drain both streams concurrently, failing closed on either overflow.
+
+    Linux wall time and timeout cover the full process tree. Fallback peak_kib
+    includes the forked helper baseline, common to both sides of peak_delta_kib.
+    Combined bytes follow selector read order, not a timestamp for simultaneous writes.
+    """
+    if not argv:
+        raise ValueError("empty argv")
+    combined = bytearray()
     if not math.isfinite(timeout) or timeout <= 0 or limit < 1:
         raise ValueError("invalid execution bounds")
     out, err = bytearray(), bytearray()
@@ -166,7 +204,7 @@ def execute(argv: tuple[str, ...], data: bytes, timeout: float, limit: int) -> O
             else argv
         )
         start = time.perf_counter_ns()
-        with subprocess.Popen(
+        proc = subprocess.Popen(
             command,
             pass_fds=(report.fileno(),) if linux else (),
             stdin=source,
@@ -175,8 +213,9 @@ def execute(argv: tuple[str, ...], data: bytes, timeout: float, limit: int) -> O
             cwd=cwd,
             env=env,
             start_new_session=True,
-        ) as proc:
-            assert proc.stdout and proc.stderr
+        )
+        assert proc.stdout and proc.stderr
+        with proc.stdout, proc.stderr:
             try:
                 sel.register(proc.stdout, selectors.EVENT_READ)
                 sel.register(proc.stderr, selectors.EVENT_READ)
@@ -198,6 +237,7 @@ def execute(argv: tuple[str, ...], data: bytes, timeout: float, limit: int) -> O
                         buf = out if key.fileobj is proc.stdout else err
                         room = limit - len(buf)
                         buf.extend(chunk[:room])
+                        combined.extend(chunk[:room])
                         if len(chunk) > room:
                             failure = "output_limit"
                             break
@@ -209,8 +249,23 @@ def execute(argv: tuple[str, ...], data: bytes, timeout: float, limit: int) -> O
                         os.kill(proc.pid, signal.SIGTERM)
                     else:
                         os.killpg(proc.pid, signal.SIGKILL)
-                _, status, usage = os.wait4(proc.pid, 0)
+                # Popen.__exit__ would wait indefinitely, even on an error.
+                deadline = time.monotonic() + 1
+                forced = False
+                while True:
+                    pid, status, usage = os.wait4(proc.pid, os.WNOHANG)
+                    if pid:
+                        break
+                    if time.monotonic() >= deadline:
+                        if forced:
+                            raise RuntimeError("oracle supervisor could not be reaped")
+                        os.kill(proc.pid, signal.SIGKILL)
+                        forced = True
+                        deadline = time.monotonic() + 1
+                    time.sleep(0.002)
                 proc.returncode = os.waitstatus_to_exitcode(status)
+                if forced:
+                    raise RuntimeError("oracle supervisor teardown timed out")
             elapsed = time.perf_counter_ns() - start
             rss = usage.ru_maxrss // (1024 if sys.platform == "darwin" else 1)
             code = proc.returncode
@@ -226,7 +281,7 @@ def execute(argv: tuple[str, ...], data: bytes, timeout: float, limit: int) -> O
                     raise RuntimeError("oracle supervisor failed")
                 else:
                     rss = 0
-            return Output(code, bytes(out), bytes(err), elapsed, int(rss), failure)
+            return Output(code, bytes(out), bytes(err), elapsed, int(rss), failure, bytes(combined))
 
 
 class NonReproduction(ValueError):

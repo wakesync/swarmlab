@@ -19,12 +19,12 @@ def test_sweep(monkeypatch: pytest.MonkeyPatch) -> None:
         command,
         (9, 8),
         1,
-        2,
+        "2",
         3,
         invariant=lambda seed, out: None if int(out.stdout) == seed else "wrong seed",
     ).run()
-    assert result.passed and result.seeds_run == (9, 8, *fuzz_seeds(1, 2, 3))
-    assert result.fuzz_seeds != fuzz_seeds(1, 3, 3)
+    assert result.passed and result.seeds_run == (9, 8, *fuzz_seeds(1, "2", 3))
+    assert result.fuzz_seeds != fuzz_seeds(1, "3", 3)
     assert json.loads(result.to_json())["passed"]
 
 
@@ -77,7 +77,7 @@ def test_flaky() -> None:
 
 
 def test_seed_collisions() -> None:
-    a, b, c = fuzz_seeds(0, 0, 3)
+    a, b, c = fuzz_seeds(0, "0", 3)
     result = DstSeedSweep(cmd("pass"), (a, a, 2**64 - 1, a), count=2).run()
     assert result.regression_seeds == (a, 2**64 - 1)
     assert result.seeds_run == (*result.regression_seeds, b, c)
@@ -89,3 +89,23 @@ def test_seed_domain(seed: int) -> None:
         DstSeedSweep(cmd("pass"), (seed,))
     with pytest.raises(ValueError):
         DstSeedSweep(cmd("pass"), (1,), base_seed=seed)
+
+
+def test_ordered_trace_and_exhausted_replay() -> None:
+    command = cmd(
+        "import sys,time; print('early',file=sys.stderr,flush=True); time.sleep(.1); print('late',flush=True); sys.exit(1)"
+    )
+    result = DstSeedSweep(
+        command, (1,), replay=lambda _, xs: xs == ("late",), max_shrink_evals=1
+    ).run()
+    assert result.minimal_trace == ("early", "late")
+    assert result.shrink_reproduced and result.minimal_events == ("late",)
+
+
+def test_iterator_and_invalid_exclusions() -> None:
+    sweep = DstSeedSweep(cmd("pass"), (i for i in (2, 1, 2)))  # type: ignore[arg-type]
+    assert sweep.run().seeds_run == (2, 1)
+    with pytest.raises(ValueError):
+        fuzz_seeds(1, "epoch", 0, exclude=(1, True))
+    with pytest.raises(ValueError):
+        fuzz_seeds(1, 2, 0)  # type: ignore[arg-type]

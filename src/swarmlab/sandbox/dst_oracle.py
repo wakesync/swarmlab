@@ -17,10 +17,15 @@ def _validate_seed(seed: int) -> None:
 
 
 def fuzz_seeds(
-    base_seed: int, epoch: int, count: int, *, exclude: tuple[int, ...] = ()
+    base_seed: int, epoch: str, count: int, *, exclude: tuple[int, ...] = ()
 ) -> tuple[int, ...]:
     _validate_seed(base_seed)
-    seen = set(exclude)
+    if type(epoch) is not str:
+        raise ValueError("epoch must be a string")
+    seen: set[int] = set()
+    for seed in exclude:
+        _validate_seed(seed)
+        seen.add(seed)
     if type(count) is not int or not 0 <= count <= 2**64 - len(seen):
         raise ValueError("invalid seed count")
     result: list[int] = []
@@ -90,7 +95,7 @@ class DstSeedSweep:
     command: tuple[str, ...]
     regression_seeds: tuple[int, ...]
     base_seed: int = 0
-    epoch: int = 0
+    epoch: str = "0"
     count: int = 0
     timeout: float = 5
     output_limit: int = 1 << 20
@@ -103,9 +108,12 @@ class DstSeedSweep:
     def __post_init__(self) -> None:
         validate_budget(self.max_shrink_evals, self.max_shrink_wall_s)
         _validate_seed(self.base_seed)
-        for seed in self.regression_seeds:
+        if type(self.epoch) is not str:
+            raise ValueError("epoch must be a string")
+        regression_seeds = tuple(self.regression_seeds)
+        for seed in regression_seeds:
             _validate_seed(seed)
-        object.__setattr__(self, "regression_seeds", tuple(dict.fromkeys(self.regression_seeds)))
+        object.__setattr__(self, "regression_seeds", tuple(dict.fromkeys(regression_seeds)))
 
     def run(self) -> DstReceipt:
         start = time.perf_counter_ns()
@@ -134,8 +142,8 @@ class DstSeedSweep:
             if kind:
                 repro = argv
                 stdout = out.stdout.decode(errors="replace")
-                stderr = out.stderr.decode(errors="replace")
-                trace = shrink_trace(f"{stdout}\n{stderr}\n{reason or ''}") or (kind,)
+                combined = out.combined.decode(errors="replace")
+                trace = shrink_trace(f"{combined}\n{reason or ''}") or (kind,)
                 if self.replay and not out.failure:
                     try:
                         events = ddmin(

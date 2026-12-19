@@ -1,5 +1,8 @@
 import math
+import signal
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -156,3 +159,66 @@ def test_order_and_zero(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("swarmlab.adapters.differential.execute", run)
     result = DifferentialOracle(("a",), ("b",), replicates=2).run([CASE])
     assert result.passed and result.speedup is None and order == list("abba")
+
+
+def test_invalid_execution_parameters() -> None:
+    with pytest.raises(ValueError):
+        execute((), b"", 1, 10)
+    for limit in (math.nan, math.inf, -1):
+        with pytest.raises(ValueError):
+            DifferentialOracle(EMPTY, EMPTY, spread_limit=limit)
+    with pytest.raises(ValueError):
+        DifferentialOracle(EMPTY, EMPTY, replicates=True)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux supervisor")
+def test_blocked_term() -> None:
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    try:
+        start = time.monotonic()
+        result = execute(cmd("import time; time.sleep(10)"), b"", 0.3, 1024)
+        assert result.failure == "timeout" and time.monotonic() - start < 3
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux supervisor")
+def test_delegated_cleanup(tmp_path: Path) -> None:
+
+    # Simulate an unwritable kill file and a nonempty group at removal.
+    (tmp_path / "cgroup.kill").mkdir()
+    (tmp_path / "memory.peak").write_text("32768")
+    # Keep subreaper state and signal changes out of the test runner.
+    script = """
+import sys, tempfile
+from pathlib import Path
+from unittest.mock import patch
+from swarmlab.sandbox import _oracle
+with patch.object(_oracle, '_group', return_value=Path(sys.argv[1])), tempfile.TemporaryFile() as report:
+    _oracle._supervise(report.fileno(), [sys.executable, '-c', 'pass'])
+    report.seek(0)
+    print(report.read().decode())
+"""
+    metrics = subprocess.check_output((*cmd(script), str(tmp_path)), timeout=5)
+    assert metrics.split()[:2] == [b"0", b"32"]
+    assert (tmp_path / "cgroup.procs").read_text() == "0"
+
+
+@pytest.mark.parametrize("budget", [1, 2])
+def test_small_budget(budget: int) -> None:
+    calls: list[tuple[int, ...]] = []
+
+    def fails(xs: tuple[int, ...]) -> bool:
+        calls.append(xs)
+        return bool(xs)
+
+    assert ddmin((1, 2), fails, max_evals=budget) == (1, 2)
+    assert calls == [(1, 2), ()][:budget]
+
+
+def test_large_single_line() -> None:
+    oracle = DifferentialOracle(
+        EMPTY, cmd("import sys; print('bad') if sys.stdin.read() else None"), max_shrink_evals=3
+    )
+    case = DifferentialCase("large", b"x" * 65536)
+    assert oracle.shrink_case(case).stdin_bytes == b"x" * 32768

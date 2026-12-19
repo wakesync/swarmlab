@@ -2,10 +2,16 @@
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from math import isfinite
 from statistics import median
 from typing import Literal
 
 from swarmlab.sandbox._oracle import NonReproduction, Output, ddmin, execute, validate_budget
+
+
+def _validate_replicates(value: object) -> None:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise ValueError("invalid replicates")
 
 
 @dataclass(frozen=True)
@@ -53,6 +59,9 @@ class DifferentialOracle:
     max_shrink_wall_s: float | None = None
 
     def __post_init__(self) -> None:
+        if not isfinite(self.spread_limit) or self.spread_limit < 0:
+            raise ValueError("invalid spread limit")
+        _validate_replicates(self.replicates)
         validate_budget(self.max_shrink_evals, self.max_shrink_wall_s)
 
     def _pair(self, case: DifferentialCase, reverse: bool = False) -> tuple[Output, Output]:
@@ -66,12 +75,11 @@ class DifferentialOracle:
 
     def _check(self, case: DifferentialCase, a: Output, b: Output) -> tuple[str, str] | None:
         if a.failure or b.failure:
-            return (
-                ("reference_timeout" if a.failure == "timeout" else "reference_error")
-                if a.failure
-                else b.failure or "timeout",
-                f"reference={a.failure}, candidate={b.failure}",
-            )
+            kind = b.failure
+            if a.failure:
+                kind = "reference_timeout" if a.failure == "timeout" else "reference_error"
+            assert kind is not None
+            return kind, f"reference={a.failure}, candidate={b.failure}"
         if a.returncode != b.returncode or case.expected_exit_code not in (None, a.returncode):
             return (
                 "exit_code",
@@ -128,8 +136,8 @@ class DifferentialOracle:
 
     def run(self, cases: Sequence[DifferentialCase], *, shrink: bool = False) -> DifferentialResult:
         """Report median whole-corpus latency and peak RSS across paired runs."""
-        if not cases or self.replicates < 1 or self.stderr_policy not in ("exact", "ignore"):
-            raise ValueError("invalid corpus, replicates or stderr policy")
+        if not cases or self.stderr_policy not in ("exact", "ignore"):
+            raise ValueError("invalid corpus or stderr policy")
         refs: list[int] = []
         cands: list[int] = []
         ref_peak = cand_peak = 0
