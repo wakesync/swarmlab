@@ -624,6 +624,8 @@ def test_reference_bench_arguments() -> None:
     assert args[-2:] == ["a" * 40, "7"]
     assert args[3] == "870" and args[-3] == "868"
     compile(args[-4], "guest", "exec")
+    with pytest.raises(ValueError, match="too short"):
+        bench_command("a" * 40, 1, 5)
     for invalid in (True, 0, -1, 32, "2; exit"):
         with pytest.raises(ValueError):
             bench_command("a" * 40, invalid, 900)
@@ -4757,6 +4759,8 @@ def honest(run, cmd, cores):
     sha = _git(repo, "rev-parse", "HEAD").strip()
     base = tmp_path / f"reference-{sha}"
     (base / ".git").mkdir(parents=True)
+
+    (repo / "statistics.py").write_text("raise AssertionError('cwd import')")
 
     def command(timeout: int) -> list[str]:
         args = shlex.split(bench_command(sha, 3, timeout))

@@ -86,6 +86,7 @@ def bench_command(sha: str, reps: object, timeout_s: int) -> str:
             "1",
             str(seconds),
             "python3",
+            "-I",
             "-c",
             _GUEST,
             str(seconds - 2),
