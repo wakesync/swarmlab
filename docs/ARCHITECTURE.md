@@ -56,6 +56,8 @@ Pure reducers and in-memory trace replay have no dependency on contracts or runt
 
 ## Private round recovery (offline Slice 7A)
 
+The fleet board defaults to `isolated` (best artifact only). `shared_notes` and `shared_artifacts` are opt-in, single-problem experimental ablation arms to measure herding. Each episode allows at most 9 board reads: 1 initial snapshot plus up to 8 `read_board` tool calls. Board authorization or validation failures return a failed tool result so the episode can continue; integrity failures abort the episode and stop the fleet.
+
 `cluster.resume.RoundJournal` is a host-side SQLite WAL journal for one run. Use one connection per coordinator thread. Reserve a cost ceiling before dispatch; `stage` checks the turn identity, response hash, guarded text delta, resulting workspace hash and pinned file-digest verdict. Alternatively, record a terminal refusal, budget exhaustion or failure without fabricating a completion. Only `seal` publishes board posts, verdicts and frontier changes, in agent-ID order in one transaction. A staged turn survives a crash without becoming visible in the next round's inputs until the barrier seals. Reserved but unfinished slots stay pending. Accounting covers the host's declared micro-unit ceilings and settled costs, not independently verified provider invoices.
 
 `cluster.recovery_bundle.export_checkpoint(journal, directory)` writes **private** compressed patches, event chunks, a barrier snapshot and an immutable digest-named manifest. `manifest.json` is the atomic latest pointer. Keep the entire directory in access-controlled storage, separate from public DVR data: responses, board drafts and workspace bytes are not redacted. The public flusher and publisher do not accept journal events or a private manifest. Transfer the directory privately before running:
@@ -85,3 +87,40 @@ Scoped operational playbooks routed from [AGENTS.md](../AGENTS.md):
 - [docs/playbooks/adversarial-review.md](playbooks/adversarial-review.md)
 - [docs/playbooks/gate-triage.md](playbooks/gate-triage.md)
 - [docs/playbooks/swarm_experiments.md](playbooks/swarm_experiments.md)
+
+### Offline trace releases and R2
+
+Building requires exclusive atomic placement (Linux `renameat2` or macOS `renamex_np`).
+Empty selections require `--allow-empty` separately on bundle, verify and publish.
+DVR events lack problem definitions. Offline verification checks DPO consistency with
+manifest-declared directions, not the original ledger specs. To authenticate directions,
+pass trusted `expected_directions` to `verify_trace` or pin a trusted `manifest_sha256`.
+Verifying `parent_attempt_id` edges requires the attempt ledger.
+Summary lineage IDs and `ledger_scope.problem_id` are unsalted SHA-256 pseudonyms;
+short public slugs can be guessed and hashed, so these values are not secrets.
+
+The CLI injects the harness scrubber and dataset exporters into `telemetry.trace_bundle`.
+The ledger must contain the problem specs (for DPO direction), attempts and referenced
+receipts. Use a ledger scoped to the intended release: `--run-id` selects the DVR stream,
+not ledger records. Choose `--problem-id ID` or explicitly opt into `--all-problems`.
+Empty selections require `--allow-empty`. The default `full` release includes datasets,
+receipts and PASS patches. `--detail-level summary_only` omits all three, hashes lineage
+and scope identifiers with SHA-256 and restricts any DVR to summary detail. Use
+`--dvr-detail-level summary_only` with full datasets for a reduced DVR only.
+Verification limits snapshots to 64 MiB and eight directory levels.
+
+```sh
+swarmlab traces bundle --all-problems --ledger ledger --run-id example --telemetry-db events.sqlite --out release
+swarmlab traces verify --bundle release
+swarmlab traces publish --bundle release --endpoint "$R2_ENDPOINT" --bucket runs --dry-run
+swarmlab telemetry publish --bundle release/dvr --run-id example --endpoint "$R2_ENDPOINT" --bucket runs --dry-run
+```
+
+Omit `--telemetry-db` for a ledger-only release. The output directory must not exist.
+Repeat the same `--extra-secret-env NAME` options on `verify` and `publish` as on `bundle` for custom literal checks.
+Verification checks local integrity, not authorship: pin `manifest_sha256` out of band.
+In full releases source IDs are preserved for lineage, even when scrubbing changes the exported bytes.
+Trace objects live under `[prefix/]traces/<manifest_sha256>/`, with `README.md`, the optional
+nested DVR manifest and `bundle_manifest.json` uploaded last in that order. DVR-only publishing uses `[prefix/]runs/<public_run_id>/`.
+Dry runs require no credentials. Only remove `--dry-run` after reviewing the ordered keys
+and setting `SWARMLAB_R2_ACCESS_KEY_ID` and `SWARMLAB_R2_SECRET_ACCESS_KEY` in the environment.

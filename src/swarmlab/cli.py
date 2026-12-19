@@ -6,6 +6,7 @@ import argparse
 import fcntl
 import json
 import math
+import os
 import re
 import sqlite3
 import sys
@@ -58,6 +59,7 @@ from swarmlab.harness import (
     build_research_prompt,
     build_trajectory,
 )
+from swarmlab.harness.scrub import scrub_text
 from swarmlab.sandbox import (
     AntiVacuityConfig,
     DockerBackend,
@@ -81,7 +83,14 @@ from swarmlab.telemetry import (
     load_and_verify_bundle,
 )
 from swarmlab.telemetry.limits import validation_message
+from swarmlab.telemetry.r2_publisher import PublishError, R2Publisher, S3Config
 from swarmlab.telemetry.schema import RUN_ID_PATTERN
+from swarmlab.telemetry.trace_bundle import (
+    EmptySelection,
+    UnsupportedRename,
+    build_trace,
+    verify_trace,
+)
 
 _EMPTY_SHA256 = sha256_text("")
 _GUARD_ENV_DIGEST = sha256_text("swarmlab:cli-step-guard:v1")
@@ -1021,6 +1030,101 @@ def _record_step(
     return 0
 
 
+def _datasets(store: LedgerStore, rows: list[TrajectoryRecord], dest: Path) -> dict[str, int]:
+    directions = {p: store.load_problem(p).verifier.direction for p in {r.problem_id for r in rows}}
+    improving = [r for r in rows if r.verdict is Verdict.PASS and r.reward_scalar > 1]
+    return {
+        "rlvr": TrajectoryExporter.export_rlvr_jsonl(rows, dest / "rlvr.jsonl", scrub_on_fly=True),
+        "sft": TrajectoryExporter.export_rlvr_jsonl(
+            improving, dest / "sft.jsonl", scrub_on_fly=True
+        ),
+        "dpo": TrajectoryExporter.export_preference_pairs_jsonl(
+            rows, dest / "dpo.jsonl", direction=directions, scrub_on_fly=True
+        ),
+    }
+
+
+def _release(args: argparse.Namespace) -> int:
+    # Do not surface validation input, credential values or transport exceptions.
+    category = "config"
+    try:
+        secrets = tuple(os.environ[name] for name in args.extra_secret_env)
+        if any(not secret for secret in secrets):
+            raise ValueError("empty secret")
+        if args.action == "bundle":
+            if not args.problem_id and not args.all_problems:
+                raise _CliError("config: supply --problem-id or --all-problems")
+            if args.detail_level == "summary_only" and args.dvr_detail_level == "full":
+                raise _CliError("config: summary releases cannot include full DVR")
+            category = "integrity"
+            m = build_trace(
+                args.ledger,
+                args.out,
+                args.run_id,
+                DetailLevel(args.detail_level),
+                args.telemetry_db,
+                args.problem_id,
+                secrets,
+                scrub_text,
+                _datasets,
+                all_problems=args.all_problems,
+                allow_empty=args.allow_empty,
+                dvr_level=DetailLevel(args.dvr_detail_level) if args.dvr_detail_level else None,
+            )
+        elif args.action == "verify":
+            category = "integrity"
+            m, _ = verify_trace(args.bundle, scrub_text, secrets, allow_empty=args.allow_empty)
+        else:
+            config = S3Config(
+                endpoint=args.endpoint,
+                bucket=args.bucket,
+                prefix=args.prefix,
+                region=args.region,
+                access_key_id="dryrun" if args.dry_run else os.environ["SWARMLAB_R2_ACCESS_KEY_ID"],
+                secret_access_key="dryrun"
+                if args.dry_run
+                else os.environ["SWARMLAB_R2_SECRET_ACCESS_KEY"],
+            )
+            publisher = R2Publisher(config)
+            category = "integrity"
+            if args.command == "telemetry":
+                result = publisher.publish_bundle(args.bundle, args.run_id, dry_run=args.dry_run)
+            else:
+                result = publisher.publish_trace(
+                    args.bundle,
+                    scrub_text,
+                    dry_run=args.dry_run,
+                    secrets=secrets,
+                    allow_empty=args.allow_empty,
+                )
+            _print_json(
+                {
+                    "dry_run": args.dry_run,
+                    "run_id": result.run_id,
+                    "keys": result.uploaded_keys,
+                    "manifest_sha256": result.manifest_sha256,
+                    "index_bytes_sha256": result.index_bytes_sha256,
+                    "bucket": args.bucket,
+                }
+            )
+            return 0
+        _print_json(m.model_dump(mode="json", exclude={"files"}))
+        return 0
+    except _CliError:
+        raise
+    except UnsupportedRename as exc:
+        raise _CliError(f"config: {exc}") from None
+    except EmptySelection:
+        raise _CliError("config: empty ledger selection; use --allow-empty to permit") from None
+    except TelemetryScrubError:
+        category = "scrub"
+    except PublishError:
+        category = "transport"
+    except Exception:
+        pass
+    raise _CliError(f"release failed: {category}") from None
+
+
 def _cmd_telemetry_flush(args: argparse.Namespace) -> int:
     db = Path(args.db)
     if not db.is_file():
@@ -1244,6 +1348,59 @@ def build_parser() -> argparse.ArgumentParser:
     tel_sub = p_tel.add_subparsers(dest="telemetry_command", required=True)
     detail_choices = [level.value for level in DetailLevel]
 
+    traces = sub.add_parser(
+        "traces", help="Build, verify or publish a trace release."
+    ).add_subparsers(required=True)
+    bundle = traces.add_parser("bundle")
+    bundle.add_argument("--ledger", type=Path, required=True)
+    bundle.add_argument("--out", type=Path, required=True)
+    bundle.add_argument("--run-id", required=True)
+    scope = bundle.add_mutually_exclusive_group()
+    scope.add_argument("--problem-id")
+    scope.add_argument("--all-problems", action="store_true")
+    bundle.add_argument("--allow-empty", action="store_true")
+    bundle.add_argument("--dvr-detail-level", choices=["full", "summary_only"])
+    bundle.add_argument("--telemetry-db", type=Path)
+    bundle.add_argument(
+        "--detail-level",
+        choices=["full", "summary_only"],
+        default="full",
+        help="Whole release projection",
+    )
+    bundle.set_defaults(handler=_release, action="bundle")
+    check = traces.add_parser("verify")
+    check.add_argument("--bundle", type=Path, required=True)
+    check.add_argument("--allow-empty", action="store_true")
+    check.set_defaults(handler=_release, action="verify")
+    for cmd in (bundle, check):
+        cmd.add_argument(
+            "--extra-secret-env",
+            action="append",
+            default=[],
+            help="Repeat the same names on bundle, verify and publish",
+        )
+    for group in (tel_sub, traces):
+        pub = group.add_parser(
+            "publish",
+            help="Upload to R2 using SWARMLAB_R2_ACCESS_KEY_ID and SWARMLAB_R2_SECRET_ACCESS_KEY",
+        )
+        pub.add_argument("--bundle", type=Path, required=True)
+        if group is tel_sub:
+            pub.add_argument("--run-id", required=True)
+        else:
+            pub.add_argument("--allow-empty", action="store_true")
+            pub.add_argument(
+                "--extra-secret-env",
+                action="append",
+                default=[],
+                help="Repeat the same names on bundle, verify and publish",
+            )
+        pub.add_argument("--endpoint", required=True)
+        pub.add_argument("--bucket", required=True)
+        pub.add_argument("--prefix", default="")
+        pub.add_argument("--region", default="auto")
+        pub.add_argument("--dry-run", action="store_true")
+        pub.set_defaults(handler=_release, action="publish", extra_secret_env=[])
     p_tf = tel_sub.add_parser("flush", help="Scrub and flush a run to a gzip chunk bundle.")
     p_tf.add_argument("--db", required=True, help="TelemetryStore SQLite database path.")
     p_tf.add_argument("--run-id", required=True, help="Run identifier.")

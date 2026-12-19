@@ -876,7 +876,7 @@ def test_fleet_cli_board_defaults_and_scopes(tmp_path: Path, worker_token: None)
     assert config.board is not None
     assert config.board.db_path == db
     assert config.board.cohort_id == "default"
-    assert config.board.board_scope == "shared"
+    assert config.board.board_scope == "isolated"
     assert config.share_frontier_summary is False
     # Default run id is board-slug safe so FleetConfig accepts it.
     assert config.run_id == config.run_id.lower()

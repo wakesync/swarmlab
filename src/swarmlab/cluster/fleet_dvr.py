@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from swarmlab.contracts.board import board_read_event
 from swarmlab.telemetry.schema import EventKind
 
 from .board import BoardPost
@@ -21,6 +22,7 @@ from .board import BoardPost
 __all__ = [
     "FLEET_EVENT_KINDS",
     "board_post_event",
+    "board_read_event",
     "episode_vm_id",
     "frontier_event",
     "project_fleet_payload",
@@ -39,6 +41,7 @@ FLEET_EVENT_KINDS: dict[str, EventKind] = {
     "run.lifecycle": EventKind.RUN_LIFECYCLE,
     "metric.sample": EventKind.METRIC_SAMPLE,
     "board.post": EventKind.BOARD_POST,
+    "board.read": EventKind.BOARD_READ,
 }
 
 # Agent session phases -> schema VM states (scrubber VM_LIFECYCLE enum).
@@ -53,7 +56,12 @@ _TOOL_CATEGORY = {
 # live_agent CostSource -> scrubber SPEND_PROVENANCE. "free"/"held" have no
 # honest public provenance, so they stay private.
 _SPEND_PROVENANCE = {"provider": "provider", "pricing": "estimated"}
-_BOARD_TAGS = {"finding": "FINDING", "failure": "FAILURE", "hypothesis": "HYPOTHESIS"}
+_BOARD_TAGS = {
+    "finding": "FINDING",
+    "failure": "FAILURE",
+    "hypothesis": "HYPOTHESIS",
+    "milestone": "MILESTONE",
+}
 
 
 def episode_vm_id(rollout_id: str) -> str:
