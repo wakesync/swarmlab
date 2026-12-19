@@ -19,6 +19,7 @@ def verify(root: Path, spec: Path) -> None:
             raise ValueError(f"{spec}: unmatched {pattern}")
         covered.update(matches)
     required: dict[str, set[str]] = {
+        "relay_lineage": {"src/swarmlab/core/relay.py", "tests/test_relay_itf.py"},
         "jobticket_lifecycle": {
             "src/swarmlab/cluster/redemption.py",
             "src/swarmlab/cluster/worker_ticket.py",

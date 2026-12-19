@@ -235,6 +235,20 @@ _PUBLIC: dict[EventKind, dict[str, Any]] = {
         "source": ("initial", "tool"),
     },
     EventKind.FRONTIER_UPDATE: {"problem_id": str, "value": float, "step": int},
+    EventKind.LEG_COMPLETED: {
+        "problem_id": str,
+        "leg_id": str,
+        "attempt_id": str,
+        "parent_attempt_id": str,
+        "seed_attempt_id": str,
+        "handoff": ("code", "code+notes", "code+summary", "none"),
+        "stretch_tier": ("tight", "medium", "bold"),
+        "stretch_target": float,
+        "metric": float,
+        "promoted": bool,
+        "stalls": int,
+        "replicates": int,
+    },
     EventKind.METRIC_SAMPLE: {"name": str, "value": float, "step": int},
     EventKind.ARENA_SIGNAL: {
         "source": _SOURCE,
@@ -381,7 +395,8 @@ def _public_fields(
                 cast("Mapping[str, Any]", rule), cast("Mapping[str, Any]", value), verify
             )
         elif rule is str and isinstance(value, str):
-            out[key] = summary_id(key, value, verify=verify)
+            domain = "attempt_id" if key in ("parent_attempt_id", "seed_attempt_id") else key
+            out[key] = summary_id(domain, value, verify=verify)
         elif (
             (rule is bool and type(value) is bool)
             or (rule is int and type(value) is int)
@@ -429,7 +444,7 @@ def project_event_for_export(
         return summary_id(field, value, verify=verify)
 
     payload: Mapping[str, Any] = event.payload
-    if level is DetailLevel.SUMMARY_ONLY:
+    if level is DetailLevel.SUMMARY_ONLY or event.kind is EventKind.LEG_COMPLETED:
         payload = _public_fields(_PUBLIC[event.kind], payload, verify)
     scrubbed = cast("dict[str, Any]", scrub_value(payload, secrets))
     return build_event(

@@ -1573,3 +1573,51 @@ def test_finite_stagger_wakes_on_last_claim(
     start = time.monotonic()
     assert runner.run().episodes_started == 2
     assert time.monotonic() - start < 0.8
+
+
+def test_relay_cli(tmp_path: Path, worker_token: None) -> None:
+    parser = build_parser()
+    cfg = config_from_args(
+        parser.parse_args(
+            _fleet_args(
+                tmp_path,
+                "--handoff",
+                "code",
+                "--min-witness-replicates",
+                "3",
+                "--min-delta",
+                "1",
+                "--noise-floor-ratio",
+                "0.01",
+            )
+        )
+    )
+    assert (cfg.handoff, cfg.min_witness_replicates, cfg.min_delta, cfg.noise_floor_ratio) == (
+        "code",
+        3,
+        1,
+        0.01,
+    )
+    for option, value in [
+        ("--min-delta", "nan"),
+        ("--noise-floor-ratio", "-1"),
+        ("--min-witness-replicates", "0"),
+    ]:
+        with pytest.raises(ValueError, match="relay policy"):
+            config_from_args(parser.parse_args(_fleet_args(tmp_path, option, value)))
+
+
+@pytest.mark.parametrize(
+    ("scope", "summary"), [("shared_artifacts", True), ("shared_notes", False)]
+)
+def test_board_default_handoff(
+    tmp_path: Path, worker_token: None, scope: str, summary: bool
+) -> None:
+    args = _fleet_args(
+        tmp_path, "--board-db", str(tmp_path / "board.sqlite3"), "--board-scope", scope
+    )
+    config = config_from_args(build_parser().parse_args(args))
+    assert config.share_frontier_summary is summary
+    assert config.handoff == ("code+summary" if summary else "code+notes")
+    explicit = config_from_args(build_parser().parse_args([*args, "--handoff", "code"]))
+    assert explicit.handoff == "code"

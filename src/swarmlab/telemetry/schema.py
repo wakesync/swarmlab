@@ -98,6 +98,7 @@ class EventKind(StrEnum):
     BOARD_READ = "board.read"
     ORACLE_VERDICT = "oracle.verdict"
     FRONTIER_UPDATE = "frontier.update"
+    LEG_COMPLETED = "leg.completed"
     METRIC_SAMPLE = "metric.sample"
     ARENA_SIGNAL = "arena.signal"
 
@@ -383,3 +384,26 @@ class RunManifest(BaseModel):
         }
         fields["manifest_sha256"] = compute_manifest_sha256(fields)
         return cls.model_validate(fields)
+
+
+class LegRecord(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    leg_id: str
+    attempt_id: str | None
+    parent_attempt_id: str | None
+    seed_attempt_id: str | None
+    seed_score: float | None
+    leg_best: float | None
+    improved: bool
+    spent_usd: float
+    stop_reason: str
+    hint_tier: Literal["tight", "medium", "bold"] | None
+    handoff: Literal["code", "code+summary", "code+notes", "none"]
+
+    @model_validator(mode="after")
+    def lineage(self) -> Self:
+        if self.parent_attempt_id != self.seed_attempt_id or (
+            self.handoff == "none" and self.seed_attempt_id
+        ):
+            raise ValueError("invalid relay lineage")
+        return self

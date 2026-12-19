@@ -9,6 +9,7 @@ Systemd deployment notes:
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import hashlib
 import hmac
@@ -136,7 +137,36 @@ class _Repo(BaseModel):
         return self
 
 
+class _SeedRejected(ValueError):
+    """Seed-specific validation failure, safe to classify without exporting input."""
+
+
 class _Create(_Repo):
+    allowed_paths: tuple[str, ...] = ()
+    frozen_paths: tuple[str, ...] = ()
+    seed_patch: str | None = None
+    seed_patch_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def validate_seed(self) -> _Create:
+        if self.seed_patch and (
+            not self.base_sha
+            or "\x00" in self.seed_patch
+            or not self.seed_patch.startswith(("diff --git ", "--- "))
+        ):
+            raise _SeedRejected("expected pinned git diff")
+        digest = hashlib.sha256((self.seed_patch or "").encode()).hexdigest()
+        if bool(self.seed_patch) != bool(self.seed_patch_sha256) or (
+            self.seed_patch and digest != self.seed_patch_sha256
+        ):
+            raise _SeedRejected("seed digest mismatch")
+        if (
+            self.seed_patch
+            and not inspect_unified_diff(self.seed_patch, self.allowed_paths, self.frozen_paths).ok
+        ):
+            raise _SeedRejected("invalid seed patch policy")
+        return self
+
     work_mib: int = Field(default=512, ge=32, le=4096)
     use_snapshot: bool = True
     bridge_gateway: bool = False
@@ -1513,6 +1543,29 @@ class ClusterWorkerDaemon:
                     # Never mask the admission error; startup sweep remains the backstop.
                     logging.exception("thin base reclamation failed")
 
+    @staticmethod
+    def _seed_guest(vm: FirecrackerInteractiveSession, patch: str) -> None:
+        if not inspect_unified_diff(patch, ("*",), ()).ok:
+            raise ValueError("invalid seed patch")
+        # Keep untrusted Git inputs inside the disposable guest, never in the snapshot.
+        path = f"/tmp/relay-{uuid.uuid4().hex}"
+        data = base64.b64encode(patch.encode()).decode("ascii")
+        for offset in range(0, len(data), 32768):
+            chunk = data[offset : offset + 32768]
+            ClusterWorkerDaemon._jailed_setup(vm, f"printf %s {chunk} >> {path}", 30)
+        digest = hashlib.sha256(patch.encode()).hexdigest()
+        setup = (
+            f'base64 -d {path} > {path}.diff && echo "{digest}  {path}.diff" '
+            f"| sha256sum -c - && git update-index --refresh && "
+            f"git apply --index --whitespace=nowarn -- {path}.diff && rm -- {path} {path}.diff"
+        )
+        try:
+            ClusterWorkerDaemon._jailed_setup(vm, setup, 60)
+        except _HTTPError as exc:
+            if exc.code == 500:
+                raise _HTTPError(400, "seed apply failed") from exc
+            raise
+
     def _create(self, req: _Create) -> dict[str, object]:
         self._acquire(verify=False)
         req_mem = 0
@@ -1575,6 +1628,10 @@ class ClusterWorkerDaemon:
                         bridge_gateway=req.bridge_gateway,
                         vsock_port=req.vsock_port,
                     )
+            if req.seed_patch:
+                if not inspect_unified_diff(req.seed_patch, self.patch_paths, self.frozen_paths).ok:
+                    raise _HTTPError(400, "seed patch rejected")
+                self._seed_guest(vm, req.seed_patch)
             sid = uuid.uuid4().hex
             response: dict[str, object] = {
                 "session_id": sid,
@@ -2072,7 +2129,17 @@ class ClusterWorkerDaemon:
         if self.ticket_enforcer:
             raise _HTTPError(403, "protected worker")
         if (method, path) == ("POST", "/v1/sessions"):
-            return self._create(_Create.model_validate_json(raw))
+            try:
+                request = _Create.model_validate_json(raw)
+            except ValidationError as exc:
+                if any(
+                    isinstance(error.get("ctx", {}).get("error"), _SeedRejected)
+                    or error["loc"] == ("seed_patch_sha256",)
+                    for error in exc.errors()
+                ):
+                    raise _HTTPError(400, "seed patch rejected") from exc
+                raise
+            return self._create(request)
         if (method, path) == ("POST", "/v1/verify"):
             return self._verify(_Verify.model_validate_json(raw))
         match = re.fullmatch(r"/v1/sessions/([0-9a-f]{32})(?:/(exec|diff))?", path)

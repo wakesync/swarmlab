@@ -86,7 +86,15 @@ class FakeWorkerClient(RemoteWorkerClient):
         )
 
     def create_session(
-        self, source: RepoSource | None, base_sha: str | None, shape: VMShape | None = None
+        self,
+        source: RepoSource | None,
+        base_sha: str | None,
+        shape: VMShape | None = None,
+        *,
+        seed_patch: str | None = None,
+        seed_patch_sha256: str | None = None,
+        allowed_paths: tuple[str, ...] = (),
+        frozen_paths: tuple[str, ...] = (),
     ) -> SessionInfo:
         with self.lock:
             self.active += 1
