@@ -51,7 +51,7 @@ ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
     "rlvr": frozenset(
         {"swarmlab.core", "swarmlab.contracts", "swarmlab.harness", "swarmlab.cluster"}
     ),
-    "rsi": frozenset({"swarmlab.contracts"}),
+    "rsi": frozenset({"swarmlab.contracts", "swarmlab.core"}),
     # Layer 3: thin CLI and the package root.
     "cli": frozenset(
         {

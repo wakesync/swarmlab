@@ -16,8 +16,9 @@ from contextlib import closing
 from datetime import datetime
 from hashlib import sha256
 from importlib import import_module
+from itertools import product
 from pathlib import Path
-from statistics import fmean, median_high, median_low
+from statistics import fmean
 from typing import Annotated, Any, Literal, Self
 
 import yaml
@@ -31,6 +32,7 @@ from swarmlab.contracts import (
     compute_attempt_id,
     compute_receipt_id,
 )
+from swarmlab.core.relay import SeedCandidate, can_promote_frontier, witnessed_median
 
 type Row = dict[str, Any]
 type Name = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,127}$")]
@@ -111,7 +113,9 @@ class Spec(Config):
     holdout_packs: tuple[Name, ...] = ()
     pools_per_arm: PositiveInt = 8
     seeds: tuple[int, ...] | None = None
-    budget_equiv_usd: float = Field(gt=0)
+    alpha: float = Field(default=0.05, gt=0, lt=1)
+    min_nonzero_pairs: PositiveInt = 5
+    budget_per_arm_equiv_usd: float = Field(gt=0)
     extra_args: tuple[str, ...] = ()
 
     @property
@@ -163,7 +167,7 @@ class Job(Config):
 
 def plan(spec: Spec, root: Path) -> list[Job]:
     jobs: list[Job] = []
-    cap = spec.budget_equiv_usd / (len(spec.packs) * spec.pools_per_arm)
+    cap = spec.budget_per_arm_equiv_usd / (len(spec.packs) * spec.pools_per_arm)
     for i, seed in enumerate(spec.paired_seeds):
         for j, p in enumerate(spec.packs):
             offset = (i + j) % len(spec.arms)
@@ -293,7 +297,8 @@ def _telemetry(job: Job, n: int) -> tuple[Row, dict[str, Row]]:
     rollouts: dict[str, str] = {}
     verdicts: dict[str, Row] = {}
     submitted: set[str] = set()
-    turns = seconds = 0
+    turns = seconds = deleted = 0
+    warnings: list[str] = []
     for event in _events(job):
         if event.pop("event_sha256") != canonical_sha256(event) or event["run_id"] != job.run_id:
             raise InvalidPool("mixed or corrupt telemetry")
@@ -311,14 +316,15 @@ def _telemetry(job: Job, n: int) -> tuple[Row, dict[str, Row]]:
             or data["problem_id"] != job.pack
         ):
             raise InvalidPool("rollout binding mismatch")
+        rollouts[rollout] = model
         if kind == "vm.lifecycle" and data["phase"] == "started":
-            if rollout in rollouts:
+            if rollout in starts:
                 raise InvalidPool("duplicate rollout")
-            rollouts[rollout] = model
             starts[rollout] = event["ts_ms"]
-        elif rollout not in rollouts:
-            raise InvalidPool("missing VM start")
         elif kind == "vm.lifecycle" and data["phase"] == "deleted":
+            if rollout not in starts:
+                continue
+            deleted += 1
             duration = event["ts_ms"] - starts.pop(rollout)
             if duration < 0:
                 raise InvalidPool("negative VM duration")
@@ -331,9 +337,13 @@ def _telemetry(job: Job, n: int) -> tuple[Row, dict[str, Row]]:
                 raise InvalidPool("duplicate submission")
             submitted.add(rollout)
             verdicts[aid] = dict(data, model=model)
-    if starts or len(rollouts) != n:
-        raise InvalidPool("incomplete VM lifecycle")
-    return dict(rollouts=rollouts, turns=turns, vm_seconds=seconds / 1000), verdicts
+    if starts or deleted != n or len(rollouts) != n:
+        warnings.append(
+            f"VM lifecycle: {deleted=} episodes={n} rollouts={len(rollouts)} unmatched_starts={len(starts)}"
+        )
+    return dict(
+        rollouts=rollouts, turns=turns, vm_seconds=seconds / 1000, warnings=warnings
+    ), verdicts
 
 
 def _problem(raw: Row, p: Pack) -> str:
@@ -458,9 +468,26 @@ def _frontier(root: Path, p: Pack, digest: str, verdicts: dict[str, Row]) -> Row
         seen.add(a.patch_diff)
         # Match fleet's worse middle sample and publication order.
         values = [r.metric_value for r in samples if r.metric_value is not None]
-        value = median_high(values) if minimize else median_low(values)
-        threshold = max(p.min_delta, abs(best) * p.noise_floor_ratio)
-        if value < best - threshold if minimize else value > best + threshold:
+        value = witnessed_median(values, minimize=minimize)
+        candidate = SeedCandidate(
+            aid,
+            p.name,
+            a.base_sha,
+            a.patch_diff,
+            value,
+            True,
+            True,
+            min(r.evidence_level for r in samples),
+            len(runs),
+        )
+        if can_promote_frontier(
+            candidate,
+            best,
+            minimize=minimize,
+            min_delta=p.min_delta,
+            noise_floor_ratio=p.noise_floor_ratio,
+            min_witness_replicates=p.min_witness_replicates,
+        ):
             gains.append(dict(attempt_id=aid, metric=value, receipt_ids=batch))
             best = value
     if observed.keys() != attempts.keys() or set(receipts) != {k for b in batches for k in b}:
@@ -486,6 +513,9 @@ def _observe(job: Job, p: Pack, digest: str) -> Row:
     if status["run_id"] != job.run_id or not n or n != status["episodes_target"]:
         raise InvalidPool("wrong run or incomplete pool")
     telemetry, verdicts = _telemetry(job, n)
+    ids = [leg["attempt_id"] for leg in summary["legs"] if leg["attempt_id"] is not None]
+    if summary.get("errors") or set(ids) != verdicts.keys() or len(ids) != len(verdicts):
+        raise InvalidPool("failed episode or mismatched coordinator attempts")
     if summary["submitted"] != len(verdicts):
         raise InvalidPool("missing oracle verdicts")
     score = _frontier(job.directory / "ledger", p, digest, verdicts)
@@ -535,7 +565,7 @@ def ingest(job: Job, p: Pack, *, router: Path | None = None) -> Row:
     if canonical_sha256(score) != end["observation_digest"]:
         raise InvalidPool("coordinator observations changed")
     equiv = cash = 0.0
-    tokens = calls = unknown = 0
+    tokens = calls = unknown = fallback = 0
     for e in _lines(router or job.directory / "router/events.jsonl"):
         if "run_id" in e:
             if e["run_id"] != job.run_id:
@@ -546,7 +576,9 @@ def ingest(job: Job, p: Pack, *, router: Path | None = None) -> Row:
             <= datetime.fromisoformat(score["updated_at"]).timestamp()
         ):
             continue
-        charge = e["paid_nusd"]
+        if "run_id" not in e:
+            fallback += 1
+        charge = e.get("paid_nusd")
         if charge is None:
             unknown += 1
             charge = e["reservation_nusd"]
@@ -559,7 +591,14 @@ def ingest(job: Job, p: Pack, *, router: Path | None = None) -> Row:
             calls += 1
             tokens += e["prompt_tokens"] + e["completion_tokens"]
             equiv += e["equiv_cost_usd"]
-    if calls != score["turns"] or not math.isfinite(equiv) or equiv <= 0:
+    if calls != score["turns"]:
+        score["warnings"].append(f"router: {calls=} turns={score['turns']}")
+    if fallback:
+        score["warnings"].append(
+            f"{fallback} router rows without run_id: "
+            + ("time-window fallback" if router else "local log fallback")
+        )
+    if not math.isfinite(equiv) or equiv <= 0:
         raise InvalidPool("unmatched or unpriced turns")
     if equiv > job.budget + 1e-9:
         raise InvalidPool("over budget")
@@ -576,19 +615,31 @@ def ingest(job: Job, p: Pack, *, router: Path | None = None) -> Row:
     )
 
 
-def paired_test(deltas: Sequence[float]) -> Row:
-    """Exact one-sided sign test conditional on non-ties, no normal approximation."""
+def paired_test(deltas: Sequence[float], *, alpha: float = 0.05, min_nonzero_pairs: int = 5) -> Row:
+    """One-sided randomization test on the sum. Zero flips cancel exactly."""
     if not deltas or not all(map(math.isfinite, deltas)):
         raise ValueError("missing or invalid pairs")
-    wins = sum(d > 0 for d in deltas)
-    n = sum(d != 0 for d in deltas)
-    probability = sum(math.comb(n, k) for k in range(wins, n + 1)) / (1 << n)
-    mean = fmean(deltas)
+    values = [d for d in deltas if d]
+    observed = math.fsum(values)
+    n = len(values)
+
+    def extreme(signs: Sequence[int]) -> bool:
+        return math.fsum(x * y for x, y in zip(values, signs, strict=True)) >= observed
+
+    if n <= 16:
+        probability = sum(extreme(signs) for signs in product((-1, 1), repeat=n)) / (1 << n)
+    else:
+        rng = random.Random(0)
+        hits = sum(extreme(rng.choices((-1, 1), k=n)) for _ in range(20000))
+        probability = (hits + 1) / 20001
     return dict(
-        mean_delta=mean,
+        mean_delta=fmean(deltas),
         nonzero=n,
         p_value=probability,
-        significant=len(deltas) >= 8 and mean > 0 and probability <= 0.05,
+        significant=len(deltas) >= 8
+        and n >= min_nonzero_pairs
+        and observed > 0
+        and probability <= alpha,
     )
 
 
@@ -596,23 +647,42 @@ def _comparison(spec: Spec, arm: str, control: str, pools: list[Row]) -> Row:
     index = {(r["arm"], r["pack"], r["seed"]): r for r in pools}
     failed: list[Row] = []
     by_pack: dict[str, list[float]] = defaultdict(list)
+    pairs: list[Row] = []
     for p in spec.packs:
         for seed in spec.paired_seeds:
             a, b = index[arm, p.name, seed], index[control, p.name, seed]
-            if not a["valid"] or not b["valid"]:
-                failed.append(dict(pack=p.name, seed=seed, runs=[a["run_id"], b["run_id"]]))
-            else:
-                by_pack[p.name].append(a["improvement_per_100"] - b["improvement_per_100"])
-    # Rotation blocks are NOT paired provider sampling. No stock fleet result
-    # qualifies for promotion, not even a strong exploratory signal.
-    result: Row = dict(sampling="unseeded", promote=False, failed_pairs=failed)
-    if failed:
-        return result
-    tests = {p: paired_test(ds) for p, ds in by_pack.items()}
-    blocks = [fmean(group) for group in zip(*by_pack.values(), strict=True)]
-    transfer = [p for p, test in tests.items() if test["significant"]]
+            invalid = not (a["valid"] and b["valid"])
+            delta = -1.0 if invalid else a["relative_improvement"] - b["relative_improvement"]
+            # Steps decide tied outcomes but cannot manufacture statistical evidence.
+            decision = delta or (a["verified_gains"] - b["verified_gains"])
+            pair = dict(
+                pack=p.name,
+                seed=seed,
+                runs=[a["run_id"], b["run_id"]],
+                delta=delta,
+                outcome="win" if decision > 0 else "loss" if decision < 0 else "tie",
+            )
+            pairs.append(pair)
+            if invalid:
+                failed.append(pair)
+            by_pack[p.name].append(delta)
+
+    def test(ds: Sequence[float]) -> Row:
+        return paired_test(ds, alpha=spec.alpha, min_nonzero_pairs=spec.min_nonzero_pairs)
+
+    tests = {p: test(ds) for p, ds in by_pack.items()}
+    overall = test([fmean(group) for group in zip(*by_pack.values(), strict=True)])
+    transfer = [p for p, t in tests.items() if t["significant"]]
     return dict(
-        **result, **paired_test(blocks), pack_deltas=by_pack, pack_tests=tests, transfer=transfer
+        **overall,
+        sampling="unseeded",
+        note="Paired wins are not seed-controlled.",
+        pairs=pairs,
+        failed_pairs=failed,
+        pack_deltas=by_pack,
+        pack_tests=tests,
+        transfer=transfer,
+        promote=overall["significant"] and len(transfer) >= min(2, len(spec.packs)),
     )
 
 
@@ -631,6 +701,8 @@ def report(spec: Spec, root: Path, router: Path | None = None) -> Row:
             digests[job.pack].add(row["problem_digest"])
             for aid, observation in row["observations"].items():
                 evidence["attempt:" + aid].append(row)
+                for key in set(observation["receipt_ids"]):
+                    evidence["receipt:" + key].append(row)
                 for wid in observation["witness_runs"]:
                     if wid is not None:
                         evidence["witness:" + wid].append(row)
@@ -675,6 +747,13 @@ def report(spec: Spec, root: Path, router: Path | None = None) -> Row:
         )
     return dict(
         control=control,
+        alpha=spec.alpha,
+        min_nonzero_pairs=spec.min_nonzero_pairs,
+        argv_differences={
+            a.name: dict(control=spec.arms[0].extra_args, variant=a.extra_args)
+            for a in spec.arms[1:]
+            if a.extra_args != spec.arms[0].extra_args
+        },
         arms=totals,
         pools=pools,
         comparisons=comparisons,

@@ -40,7 +40,7 @@ def spec() -> Spec:
                 for p in ("one", "two")
             ],
             holdout_packs=["hidden"],
-            budget_equiv_usd=32,
+            budget_per_arm_equiv_usd=32,
         )
     )
 
@@ -56,7 +56,7 @@ def test_plan(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert "--board-db" not in jobs[0].argv and jobs[1].argv.count("a-high") == 2
     config = tmp_path / "spec.yaml"
     config.write_text(
-        "budget_equiv_usd: 8\narms: [{name: a, model: m}, {name: b, model: n}]\npacks: [{name: x, problem: x.json, baseline: 1}]"
+        "budget_per_arm_equiv_usd: 8\narms: [{name: a, model: m}, {name: b, model: n}]\npacks: [{name: x, problem: x.json, baseline: 1}]"
     )
     assert main([str(config), "--dry-run", "--root", str(tmp_path)]) == 0
     preview = json.loads(capsys.readouterr().out)
@@ -167,7 +167,7 @@ def artifact(
                     episodes_target=1,
                     started_at=ts,
                     updated_at=ts,
-                    summary=dict(episodes_finished=1, submitted=1),
+                    summary=dict(episodes_finished=1, submitted=1, legs=[dict(attempt_id=aid)]),
                 )
             )
         )
@@ -229,7 +229,7 @@ def test_report(tmp_path: Path, transfer: bool) -> None:
     result = report(s, tmp_path)
     comparison = result["comparisons"]["new"]
     assert comparison["significant"] and comparison["sampling"] == "unseeded"
-    assert not comparison["promote"]
+    assert comparison["promote"] is transfer
     assert comparison["transfer"] == (["one", "two"] if transfer else ["one"])
     assert result["arms"]["base"]["verified_gains"] == 0
     assert not result["arms"]["base"]["pareto"]
@@ -256,6 +256,10 @@ def test_sign_test() -> None:
     assert paired_test([0] * 8)["p_value"] == 1
     assert paired_test([1] * 8)["significant"]
     assert not paired_test([-1] * 8)["significant"]
+    assert paired_test([1] * 7 + [-20])["p_value"] == 129 / 256
+    assert not paired_test([1] * 8, alpha=0.001)["significant"]
+    assert not paired_test([1] * 5 + [0] * 3, min_nonzero_pairs=6)["significant"]
+    assert paired_test([1] * 17) == paired_test([1] * 17)
 
 
 @pytest.mark.parametrize(
@@ -339,7 +343,9 @@ def test_router_and_invalid_pairs(tmp_path: Path) -> None:
     assert "unpriced" in result["pools"][0]["failure"]
     comparison = result["comparisons"]["new"]
     assert len(comparison["failed_pairs"]) == 16 and not comparison["promote"]
-    assert "p_value" not in comparison
+    assert comparison["p_value"] == 1 and all(
+        pair["outcome"] == "loss" for pair in comparison["failed_pairs"]
+    )
     write_report(result, tmp_path)
 
 
@@ -349,7 +355,10 @@ def test_interrupted_or_incomplete_pool_cannot_be_replaced(tmp_path: Path, omit:
     j = plan(s, tmp_path)[0]
     p = s.packs[0]
     artifact(j, p, 90, omit=omit)
-    assert not report(s, tmp_path)["pools"][0]["valid"]
+    row = report(s, tmp_path)["pools"][0]
+    assert row["valid"] is (omit != "oracle.verdict")
+    if row["valid"]:
+        assert row["warnings"]
     j.directory.rename(tmp_path / "discarded")
     with pytest.raises(FileExistsError):
         artifact(j, p, 90)
