@@ -9,6 +9,7 @@ Systemd deployment notes:
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import hashlib
 import hmac
@@ -135,6 +136,22 @@ class _Repo(BaseModel):
 
 
 class _Create(_Repo):
+    seed_patch: str | None = None
+    seed_patch_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def validate_seed(self) -> _Create:
+        if self.seed_patch and (
+            not self.base_sha
+            or "\x00" in self.seed_patch
+            or not self.seed_patch.startswith(("diff --git ", "--- "))
+        ):
+            raise ValueError("expected pinned git diff")
+        digest = hashlib.sha256((self.seed_patch or "").encode()).hexdigest()
+        if self.seed_patch_sha256 and digest != self.seed_patch_sha256:
+            raise ValueError("seed digest mismatch")
+        return self
+
     work_mib: int = Field(default=512, ge=32, le=4096)
     use_snapshot: bool = True
     bridge_gateway: bool = False
@@ -1494,6 +1511,22 @@ class ClusterWorkerDaemon:
                     # Never mask the admission error; startup sweep remains the backstop.
                     logging.exception("thin base reclamation failed")
 
+    @staticmethod
+    def _seed_guest(vm: FirecrackerInteractiveSession, patch: str) -> None:
+        # Keep untrusted Git inputs inside the disposable guest, never in the snapshot.
+        path = f"/tmp/relay-{uuid.uuid4().hex}"
+        data = base64.b64encode(patch.encode()).decode("ascii")
+        for offset in range(0, len(data), 32768):
+            chunk = data[offset : offset + 32768]
+            ClusterWorkerDaemon._jailed_setup(vm, f"printf %s {chunk} >> {path}", 30)
+        digest = hashlib.sha256(patch.encode()).hexdigest()
+        setup = (
+            f'base64 -d {path} > {path}.diff && echo "{digest}  {path}.diff" '
+            f"| sha256sum -c - && git update-index --refresh && "
+            f"git apply --index --whitespace=nowarn -- {path}.diff && rm -- {path} {path}.diff"
+        )
+        ClusterWorkerDaemon._jailed_setup(vm, setup, 60)
+
     def _create(self, req: _Create) -> dict[str, object]:
         self._acquire(verify=False)
         req_mem = 0
@@ -1556,6 +1589,8 @@ class ClusterWorkerDaemon:
                         bridge_gateway=req.bridge_gateway,
                         vsock_port=req.vsock_port,
                     )
+            if req.seed_patch:
+                self._seed_guest(vm, req.seed_patch)
             sid = uuid.uuid4().hex
             response: dict[str, object] = {
                 "session_id": sid,

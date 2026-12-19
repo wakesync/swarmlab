@@ -44,10 +44,11 @@ import threading
 import time
 from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from statistics import median
 from typing import Any, Literal, Never, cast
 
 import yaml
@@ -67,6 +68,7 @@ from swarmlab.cluster.fleet_dvr import (
     board_post_event,
     episode_vm_id,
     frontier_event,
+    leg_table,
     project_fleet_payload,
 )
 from swarmlab.cluster.gateway_lease import (
@@ -89,7 +91,10 @@ from swarmlab.contracts import (
     RecordNotFoundError,
     Verdict,
 )
+from swarmlab.contracts.frontier import receipt_replay_key
+from swarmlab.contracts.models import VerificationReceipt
 from swarmlab.core import fleet_runner as lifecycle
+from swarmlab.core import relay
 from swarmlab.core.witness_pool import accepts_shape, has_slot
 from swarmlab.harness.live_agent import (
     DEFAULT_EVIDENCE_FLOOR,
@@ -114,12 +119,13 @@ from swarmlab.harness.live_agent import (
     WorkerHealth,
     WorkerProtocolError,
     compute_trusted_frontier,
+    eligible_receipts,
     sanitize_untrusted_hint,
     validate_worker_token,
     witness_rpc,
 )
 from swarmlab.sandbox.anti_vacuity import AntiVacuityConfig
-from swarmlab.telemetry.schema import RUN_ID_PATTERN, EventKind
+from swarmlab.telemetry.schema import RUN_ID_PATTERN, EventKind, LegRecord
 from swarmlab.telemetry.store import TelemetryStore
 
 __all__ = [
@@ -800,10 +806,14 @@ class FleetConfig:
     max_consecutive_errors: int = 20
     # Signed board wiring (findings + coordinator FAILURE dead ends). None = no board.
     board: FleetBoardConfig | None = None
-    # False withholds the verified frontier diff summary (earlier agents' text) from
-    # prompts, so an isolated or notes-only board arm cannot read other agents' work
-    # through the frontier hint. Trusted best_metric and parent lineage still flow.
-    share_frontier_summary: bool = True
+    # Signed-board sharing is independent of the relay prompt. Only the
+    # code+summary arm includes the previous hypothesis and diff directly.
+    share_frontier_summary: bool = False
+    handoff: Literal["code", "code+summary", "none"] = "code"
+    noise_floor_ratio: float = 0.0
+    min_delta: float = 0.0
+    min_witness_replicates: int = 1
+    enable_stretch_tiers: bool = True
     # Gateway-backed inference (audit C-04): one leased gateway slot per episode
     # plus deterministic per-turn keys. None keeps direct-endpoint behaviour.
     gateway: GatewayRoute | None = None
@@ -816,6 +826,14 @@ class FleetConfig:
     witness_hosts: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        if (
+            self.handoff not in ("code", "code+summary", "none")
+            or self.min_witness_replicates < 1
+            or not all(
+                math.isfinite(x) and x >= 0 for x in (self.noise_floor_ratio, self.min_delta)
+            )
+        ):
+            raise ValueError("invalid relay policy")
         if self.board is not None:
             if self.board.board_scope == "isolated":
                 object.__setattr__(self, "share_frontier_summary", False)
@@ -880,6 +898,7 @@ class FleetSummary:
     cost_usd: float = 0.0
     stop_reason: str = ""
     verdicts: dict[str, int] = field(default_factory=dict[str, int])
+    legs: list[LegRecord] = field(default_factory=list[LegRecord])
     best: dict[str, float | None] = field(default_factory=dict[str, float | None])
 
     def to_dict(self) -> dict[str, object]:
@@ -896,6 +915,7 @@ class FleetSummary:
             "stop_reason": self.stop_reason,
             "verdicts": dict(sorted(self.verdicts.items())),
             "best": dict(sorted(self.best.items())),
+            **leg_table(self.legs),
         }
 
 
@@ -998,6 +1018,7 @@ class _Frontier:
     marginal_delta: float
     summary: str
     updated_at: datetime
+    seed: relay.SeedCandidate | None = None
 
 
 class FleetRunner:
@@ -1049,6 +1070,7 @@ class FleetRunner:
             config.witness_queue_max if config.async_witness else 1
         )
         self._active: dict[str, _ActiveRollout] = {}
+        self._relay: dict[str, relay.RelayState] = {}
         self._frontiers: dict[str, _Frontier] = {}
         self._task_cycle = itertools.cycle(
             [t for t in config.tasks for _ in range(max(1, t.weight))]
@@ -1146,9 +1168,60 @@ class FleetRunner:
         with self._ledger_lock:
             attempts = store.list_attempts(problem.problem_id)
             receipts = store.list_receipts(problem.problem_id)
-        snapshot = compute_trusted_frontier(
-            problem, attempts, receipts, self._config.evidence_floor
-        )
+        cfg = self._config
+        by_id = {a.attempt_id: a for a in attempts}
+        samples: dict[tuple[str, str], dict[str, float]] = {}
+        accepted: list[VerificationReceipt] = []
+        seen: set[str] = set()
+        score = problem.baseline_metric
+        seed = None
+        # Freeze the first complete same-environment quorum. Later replays cannot
+        # cherry-pick a faster sample or retroactively move the incumbent.
+        for r in sorted(eligible_receipts(receipts, cfg.evidence_floor), key=receipt_replay_key):
+            a = by_id.get(r.attempt_id)
+            if (
+                a is None
+                or a.attempt_id in seen
+                or r.problem_id != problem.problem_id
+                or r.replayed_from_base_sha != problem.base_sha
+                or r.verdict is not Verdict.PASS
+                or r.metric_value is None
+                or not math.isfinite(r.metric_value)
+            ):
+                continue
+            values = samples.setdefault((a.attempt_id, r.environment_digest), {})
+            values[r.receipt_id] = r.metric_value
+            if len(values) < cfg.min_witness_replicates:
+                continue
+            seen.add(a.attempt_id)
+            candidate = relay.select_seed(
+                relay.SeedCandidate(
+                    a.attempt_id,
+                    a.problem_id,
+                    a.base_sha,
+                    a.patch_diff,
+                    median(values.values()),
+                    True,
+                    r.security_acceptance,
+                    r.evidence_level,
+                    len(values),
+                ),
+                problem.problem_id,
+                problem.base_sha,
+                cfg.evidence_floor,
+            )
+            if candidate and relay.can_promote_frontier(
+                candidate,
+                score,
+                minimize=problem.verifier.direction.value == "minimize",
+                min_delta=cfg.min_delta,
+                noise_floor_ratio=cfg.noise_floor_ratio,
+                min_witness_replicates=cfg.min_witness_replicates,
+            ):
+                seed = candidate
+                score = candidate.metric
+                accepted.append(r.model_copy(update={"metric_value": score}))
+        snapshot = compute_trusted_frontier(problem, attempts, accepted, cfg.evidence_floor)
         summary = ""
         contributor = None
         delta = 0.0
@@ -1170,6 +1243,7 @@ class FleetRunner:
             if snapshot.frontier_history:
                 delta = snapshot.frontier_history[-1].marginal_delta
         frontier = _Frontier(
+            seed=seed,
             best_metric=snapshot.best_metric,
             best_attempt_id=snapshot.best_attempt_id,
             contributor_id=contributor,
@@ -1187,7 +1261,16 @@ class FleetRunner:
             frontier = self._frontiers.get(problem_id)
         if frontier is None:
             return None
-        return FrontierHint(frontier.best_metric, frontier.best_attempt_id, frontier.summary)
+        return FrontierHint(
+            frontier.best_metric,
+            frontier.best_attempt_id,
+            frontier.summary if self._config.handoff == "code+summary" else "",
+            handoff=self._config.handoff,
+            seed_patch=frontier.seed.patch_diff
+            if frontier.seed and self._config.handoff != "none"
+            else None,
+            seed_attempt_id=frontier.best_attempt_id if self._config.handoff != "none" else None,
+        )
 
     # -- status -----------------------------------------------------------
 
@@ -1370,6 +1453,7 @@ class FleetRunner:
             task = next(self._task_cycle)
         problem = task.problem
         rollout_id = f"{self._config.run_id}-{self.generation}-{index:06d}"
+        hint: FrontierHint | None = None
         agent_id = f"{slot}-{self.generation}-{index:06d}"
         vm_id = episode_vm_id(rollout_id)
         cohort = self._cohort_id()
@@ -1616,13 +1700,17 @@ class FleetRunner:
                 )
 
             hint = self._with_board_notes(
-                self._episode_frontier_hint(problem),
+                self._episode_frontier_hint(
+                    problem, int(slot.split("-")[-1]) if slot.split("-")[-1].isdigit() else index
+                ),
                 board_notes,
                 board_post_seqs=board_post_seqs,
                 board_post_hashes=board_post_hashes,
             )
             board_reader = (
-                self._make_board_reader(board_episode) if board_episode is not None else None
+                self._make_board_reader(board_episode)
+                if board_episode is not None and self._config.handoff != "none"
+                else None
             )
             journal_dir = self._config.journal_dir
             agent = LiveMicroVMAgent(
@@ -1642,7 +1730,7 @@ class FleetRunner:
                 source=task.source,
                 budget=self._budget,
                 tool_mode=self._config.tool_mode,
-                parent_attempt_id=hint.best_attempt_id if hint else None,
+                parent_attempt_id=hint.seed_attempt_id if hint else None,
                 on_event=on_event,
                 ledger_lock=self._ledger_lock,
                 allow_same_node_witness=self._config.allow_same_node_witness,
@@ -1694,6 +1782,10 @@ class FleetRunner:
             if witness is not None:
                 self._pool.release(witness, failed=reservation.failed, witness=True)
             self._pool.release(node, failed=failed)
+        outcome.leg_id = rollout_id
+        outcome.leg_hint = (
+            replace(hint, seed_patch=None, summary="", board_notes="") if hint else None
+        )
         if submission is not None and self._replays is not None:
             self._budget_stop_check(outcome)
             # submit may enqueue before a worker start fails. The inline fallback
@@ -1861,17 +1953,52 @@ class FleetRunner:
                 self._consecutive_errors += 1
             else:
                 self._consecutive_errors = 0
-            if outcome.promoted:
-                summary.promoted += 1
             too_many = self._consecutive_errors >= self._config.max_consecutive_errors
         if too_many:
             self.stop("too many consecutive errors")
+        current = None
         if outcome.receipt is not None:
             with self._frontier_lock:
                 before = self.frontier_hint(problem.problem_id)
                 frontier = self._refresh_frontier(problem)
                 if before is None or frontier.best_attempt_id != before.best_attempt_id:
+                    current = frontier.seed
                     self._emit_frontier(problem.problem_id, frontier)
+
+        hint = outcome.leg_hint
+        attempt = outcome.attempt
+        receipt = outcome.receipt
+        with self._lock:
+            win = (
+                current
+                if current and attempt and current.attempt_id == attempt.attempt_id
+                else None
+            )
+            if win:
+                summary.promoted += 1
+            state = self._relay.get(problem.problem_id, relay.RelayState())
+            self._relay[problem.problem_id] = relay.record_leg_outcome(state, win)
+            leg = LegRecord(
+                leg_id=outcome.leg_id,
+                attempt_id=attempt.attempt_id if attempt else None,
+                parent_attempt_id=attempt.parent_attempt_id if attempt else None,
+                seed_attempt_id=hint.seed_attempt_id if hint else None,
+                seed_score=hint.best_metric if hint else None,
+                leg_best=win.metric
+                if win
+                else (receipt.metric_value if receipt and verdict is Verdict.PASS else None),
+                improved=win is not None,
+                spent_usd=outcome.cost_usd,
+                stop_reason=outcome.status,
+                hint_tier=hint.hint_tier if hint else None,
+                handoff=self._config.handoff,
+            )
+            self._summary.legs.append(leg)
+        self._emit("leg.completed", {"problem_id": problem.problem_id, **leg.model_dump()})
+
+    def leg_table(self) -> dict[str, list[dict[str, object]]]:
+        with self._lock:
+            return leg_table(self._summary.legs)
 
     def _worker_loop(self, slot_index: int) -> None:
         if not self._config.daemon and slot_index >= (self._config.episodes or 0):
@@ -2131,11 +2258,30 @@ class FleetRunner:
 
         return read_board
 
-    def _episode_frontier_hint(self, problem: ProblemSpec) -> FrontierHint | None:
-        hint = self.frontier_hint(problem.problem_id)
-        if hint is None or self._config.share_frontier_summary:
-            return hint
-        return FrontierHint(hint.best_metric, hint.best_attempt_id, "", hint.board_notes)
+    def _episode_frontier_hint(self, problem: ProblemSpec, slot: int = 0) -> FrontierHint | None:
+        with self._lock:
+            hint = self.frontier_hint(problem.problem_id)
+            stalls = self._relay.get(problem.problem_id, relay.RelayState()).stalls
+        if not hint:
+            return None
+        cfg = self._config
+        tier = (
+            relay.select_stretch_tier(slot, stalls)
+            if cfg.enable_stretch_tiers and hint.best_metric is not None
+            else None
+        )
+        target = (
+            relay.compute_stretch_target(
+                hint.best_metric, tier, minimize=problem.verifier.direction.value == "minimize"
+            )
+            if tier and hint.best_metric is not None
+            else None
+        )
+        return replace(
+            hint,
+            hint_tier=tier.name.lower() if tier else None,
+            stretch_target=target,
+        )
 
     @staticmethod
     def _with_board_notes(
@@ -2156,11 +2302,9 @@ class FleetRunner:
                 board_post_seqs=board_post_seqs,
                 board_post_hashes=board_post_hashes,
             )
-        return FrontierHint(
-            hint.best_metric,
-            hint.best_attempt_id,
-            hint.summary,
-            notes,
+        return replace(
+            hint,
+            board_notes=notes,
             board_post_seqs=board_post_seqs,
             board_post_hashes=board_post_hashes,
         )
@@ -2187,7 +2331,18 @@ class FleetRunner:
                     failure = None
                 if failure is not None:
                     posted.append(failure)
-                if outcome.promoted:
+                if (
+                    outcome.promoted
+                    and self._config.min_witness_replicates == 1
+                    and (
+                        outcome.reference_best is None
+                        or outcome.marginal_delta
+                        > max(
+                            self._config.min_delta,
+                            abs(outcome.reference_best) * self._config.noise_floor_ratio,
+                        )
+                    )
+                ):
                     board_cfg = self._config.board
                     include_diff = (
                         self._config.share_frontier_summary

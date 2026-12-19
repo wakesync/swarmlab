@@ -15,7 +15,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from swarmlab.contracts.board import board_read_event
-from swarmlab.telemetry.schema import EventKind
+from swarmlab.telemetry.schema import EventKind, LegRecord
 
 from .board import BoardPost
 
@@ -25,10 +25,12 @@ __all__ = [
     "board_read_event",
     "episode_vm_id",
     "frontier_event",
+    "leg_table",
     "project_fleet_payload",
 ]
 
 FLEET_EVENT_KINDS: dict[str, EventKind] = {
+    "leg.completed": EventKind.METRIC_SAMPLE,
     "vm.session": EventKind.VM_LIFECYCLE,
     "vm.lifecycle": EventKind.VM_LIFECYCLE,
     "llm.turn": EventKind.LLM_TURN,
@@ -148,3 +150,7 @@ def board_post_event(
         "cohort": post.cohort_id,
     }
     return payload, identity
+
+
+def leg_table(records: list[LegRecord]) -> dict[str, list[dict[str, object]]]:
+    return {"legs": [leg.model_dump() for leg in records]}

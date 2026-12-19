@@ -1,0 +1,87 @@
+"""Pure relay policy. The caller supplies independently witnessed measurements."""
+
+from dataclasses import dataclass
+from enum import IntEnum
+from math import isfinite
+
+
+@dataclass(frozen=True)
+class SeedCandidate:
+    attempt_id: str
+    problem_id: str
+    base_sha: str
+    patch_diff: str
+    metric: float
+    passed: bool
+    security_accepted: bool
+    evidence: int
+    witness_replicates: int = 1
+
+
+@dataclass(frozen=True)
+class RelayState:
+    incumbent: SeedCandidate | None = None
+    stalls: int = 0
+
+
+class StretchTier(IntEnum):
+    TIGHT = 2
+    MEDIUM = 5
+    BOLD = 9
+
+
+def select_stretch_tier(slot: int, stalls: int) -> StretchTier:
+    return tuple(StretchTier)[max(0, slot % 3 - max(stalls, 0))]
+
+
+def compute_stretch_target(metric: float, tier: StretchTier, *, minimize: bool) -> float:
+    return metric + (-1 if minimize else 1) * abs(metric) * tier / 100
+
+
+def select_seed(
+    candidate: SeedCandidate | None, problem_id: str, base_sha: str, evidence_floor: int
+) -> SeedCandidate | None:
+    if (
+        candidate
+        and candidate.passed
+        and candidate.security_accepted
+        and candidate.evidence >= evidence_floor
+        and candidate.problem_id == problem_id
+        and candidate.base_sha == base_sha
+        and candidate.patch_diff
+        and isfinite(candidate.metric)
+    ):
+        return candidate
+    return None
+
+
+def can_promote_frontier(
+    candidate: SeedCandidate,
+    current: float | None,
+    *,
+    minimize: bool,
+    min_delta: float = 0,
+    noise_floor_ratio: float = 0,
+    min_witness_replicates: int = 1,
+) -> bool:
+    if (
+        not candidate.passed
+        or not candidate.security_accepted
+        or not isfinite(candidate.metric)
+        or candidate.witness_replicates < min_witness_replicates
+        or min_witness_replicates < 1
+        or not all(isfinite(v) and v >= 0 for v in (min_delta, noise_floor_ratio))
+    ):
+        return False
+    if current is None:
+        return True
+    threshold = max(min_delta, abs(current) * noise_floor_ratio)
+    return isfinite(current) and (
+        candidate.metric < current - threshold
+        if minimize
+        else candidate.metric > current + threshold
+    )
+
+
+def record_leg_outcome(state: RelayState, promotion: SeedCandidate | None) -> RelayState:
+    return RelayState(promotion) if promotion else RelayState(state.incumbent, state.stalls + 1)

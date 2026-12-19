@@ -223,6 +223,15 @@ class FakeWorker:
                 if len(self.sessions) >= self.max_sessions:
                     return 429, {"error": "worker at capacity"}
             repo = self._checkout(body)
+            if seed := body.get("seed_patch"):
+                assert hashlib.sha256(seed.encode()).hexdigest() == body["seed_patch_sha256"]
+                subprocess.run(
+                    ["git", "apply", "--index", "-"],
+                    cwd=repo,
+                    input=seed.encode(),
+                    check=True,
+                    env=GIT_ENV,
+                )
             sid = uuid.uuid4().hex
             with self.lock:
                 self.sessions[sid] = repo
@@ -940,6 +949,10 @@ def test_fleet_runner_fans_out_and_updates_frontier(
     finally:
         server.stop()
 
+    assert len(summary.legs) == 4
+    seeded = [leg for leg in summary.legs if leg.seed_attempt_id]
+    assert seeded and all(leg.parent_attempt_id == leg.seed_attempt_id for leg in seeded)
+    assert runner.leg_table()["legs"] == summary.to_dict()["legs"]
     assert started == [2]
     assert summary.episodes_finished == 4
     assert summary.passed == 4
@@ -1998,6 +2011,22 @@ def test_lower_trust_receipts_never_set_hints_or_reward(
     hint = FleetRunner(config).frontier_hint(problem.problem_id)
     assert hint is not None and hint.best_metric == 4.0 and hint.best_attempt_id == trusted_id
     prompt = build_live_task_prompt(problem, hint)
+    assert "untrusted-frontier-notes" not in prompt and "seeded" in prompt
+    clean = FleetRunner(dataclasses.replace(config, handoff="none")).frontier_hint(
+        problem.problem_id
+    )
+    assert clean and clean.best_metric == 4 and not clean.seed_patch and not clean.seed_attempt_id
+    assert "seeded" not in build_live_task_prompt(problem, clean)
+    for guarded in (
+        dataclasses.replace(config, min_witness_replicates=3),
+        dataclasses.replace(config, min_delta=3),
+    ):
+        blocked = FleetRunner(guarded).frontier_hint(problem.problem_id)
+        assert blocked and blocked.best_attempt_id is None and not blocked.seed_patch
+    legacy = FleetRunner(dataclasses.replace(config, handoff="code+summary")).frontier_hint(
+        problem.problem_id
+    )
+    prompt = build_live_task_prompt(problem, legacy)
     assert "UNTRUSTED" in prompt and "untrusted-frontier-notes" in prompt
     assert "SYSTEM:" not in prompt and "[REDACTED:prompt_label]" in prompt
 
