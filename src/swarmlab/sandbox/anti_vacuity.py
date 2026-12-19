@@ -902,7 +902,7 @@ def _inner_cfg_attrs(source: str, code: str) -> Counter[str]:
 
 
 def _has_cfg_test(code: str) -> bool:
-    if re.search(r"\bcfg(?:_attr)?\s+as\b", code):
+    if re.search(r"\bcfg(?:_attr)?\b(?!\s*(?:!\s*[(\[{]|\())", code):
         return True
     for match in re.finditer(r"\bcfg(?:_attr)?(?:\s*!\s*([(\[{])|\s*(\())", code):
         open_d = code[match.end() - 1]
@@ -915,9 +915,18 @@ def _has_cfg_test(code: str) -> bool:
             elif code[i] == close_d:
                 depth -= 1
             i += 1
-        if depth != 0 or re.search(r"\btest\b", code[match.end() : i]):
+        if depth != 0 or re.search(r"\btest\b|\$", code[match.end() : i]):
             return True
     return False
+
+
+_MACRO_DEF = re.compile(r"\b(?:macro_rules\s*!|macro\s+\w)")
+
+
+def _macro_definitions(source: str, code: str) -> list[str]:
+    # Diff hunks can omit the header entirely. Compare complete declarations
+    # using masked offsets but retain literal and comment bytes in the body.
+    return [source[m.start() : _item_end(code, m.end())] for m in _MACRO_DEF.finditer(code)]
 
 
 def rust_tests_preserved(before: str, after: str) -> bool:
@@ -966,6 +975,8 @@ def rust_tests_preserved(before: str, after: str) -> bool:
 
     before_code = _strip_raw_ident(_mask_rust(before, blank_strings=True))
     after_code = _strip_raw_ident(_mask_rust(after, blank_strings=True))
+    if _macro_definitions(before, before_code) != _macro_definitions(after, after_code):
+        return False
     if _inner_cfg_attrs(after, after_code) - _inner_cfg_attrs(before, before_code):
         return False
     before_extracted = extract(before, before_code)
@@ -1018,6 +1029,7 @@ def fp2_violation(problem: str, delta: _FileDelta) -> bool:
         return bool(
             (path not in _SIMD and re.search(r"\bunsafe\b", added_nonstr))
             or re.search(r"overflow-checks|panic\s*=", changed)
+            or (problem in (FP2_INDEX, FP2_CORE) and _MACRO_DEF.search(added_nonstr))
             or _has_cfg_test(added_nonstr)
             or _has_std_module_import(added_nonstr, ("net", "fs", "process"))
             or re.search(r"\bexit\s*\(\s*0\s*\)", added_nonstr)

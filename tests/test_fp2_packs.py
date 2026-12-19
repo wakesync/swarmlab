@@ -767,7 +767,7 @@ def test_helper_bindings() -> None:
     base = "macro_rules! check { () => { panic!() } }\n#[test] fn verify() { check!(); }"
     assert not rust_tests_preserved(base, base.replace("panic!()", ""))
     helper = "macro_rules! compute { () => { 42 } }"
-    assert rust_tests_preserved(base, helper + "\n" + base)
+    assert not rust_tests_preserved(base, helper + "\n" + base)
     assert not inline_tests_changed(FP2_INDEX, patch("verifier/src/lib.rs", helper))
 
 
@@ -942,10 +942,9 @@ def test_rust_inline_test_paren_wrapper_end_to_end(
         diff = (
             f"--- a/{PATHS[FP2_INDEX]}\n"
             f"+++ b/{PATHS[FP2_INDEX]}\n"
-            "@@ -1,8 +1,11 @@\n"
+            "@@ -1,8 +1,10 @@\n"
             " old\n"
-            "+macro_rules! swallow { ($($t:tt)*) => {} }\n"
-            f"+swallow!{open_d}\n"
+            f"+stringify!{open_d}\n"
             " #[cfg(test)]\n"
             " mod tests {\n"
             " #[test]\n"
@@ -984,6 +983,15 @@ def test_rust_inline_test_paren_wrapper_end_to_end(
         "use core::cfg as c;",
         "use core::cfg_attr as ca;",
         "if cfg![test",
+        "cfg!($($x)*)",
+        "#[cfg($p)]",
+        "#[cfg_attr($p, inline)]",
+        "m!(cfg, test)",
+        "m!(cfg_attr, test)",
+        "macro_rules! t { ($($x:tt)*) => { cfg!($($x)*) } }",
+        "macro_rules! m { ($c:ident, $p:ident) => { $c!($p) }; }",
+        "macro_rules! g { (#[$c:ident($x:ident)] $b:tt $y:tt) => { $c $b $y }; }",
+        "r#macro_rules /* gap */ ! h { () => { 1 } }",
     ],
 )
 def test_fp2_cfg_test_rejected_all_rust_packs(pid: str, snippet: str) -> None:
@@ -997,6 +1005,8 @@ def test_fp2_cfg_test_rejected_all_rust_packs(pid: str, snippet: str) -> None:
     "snippet",
     [
         '#[cfg_attr(target_arch = "x86_64", inline(always))]',
+        "#[cfg(unix)]",
+        'cfg!(target_feature = "avx2")',
         "if cfg![unix] { return true; }",
         "if cfg!{unix} { return true; }",
     ],
@@ -1113,3 +1123,14 @@ def test_external_mod_rewiring_rejected(tmp_path: Path, monkeypatch: pytest.Monk
         == Verdict.PASS
     )
     assert PatchGuardGate(mirror=repo).inspect(problem, add_helper_diff).ok
+
+
+@pytest.mark.parametrize("pid", [FP2_INDEX, FP2_CORE])
+@pytest.mark.parametrize("header", ["macro h", "pub macro h", "macro_rules /* gap */ ! h"])
+def test_fp2_freezes_macro_definitions(pid: str, header: str) -> None:
+    target = "proved/src/hash.rs" if pid == FP2_CORE else PATHS[pid]
+    policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=pid)
+    assert not check_static_anti_vacuity(patch(target, header + " { () => { 1 } }"), policy).ok
+    base = header + ' {\n    () => {{ "}"; 1 }};\n}\nfn outside() -> u8 { 2 }'
+    assert not rust_tests_preserved(base, base.replace("1", "3"))
+    assert rust_tests_preserved(base, base.replace("2", "3"))
