@@ -1317,7 +1317,12 @@ def test_cross_line_policy(prefix: str, old: str, tail: str) -> None:
 def test_fp2_gate_mirror_preflight_and_missing_mirror_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from swarmlab.cluster.fleet_runner import _make_gate, build_parser, config_from_args
+    from swarmlab.cluster.fleet_runner import (
+        FleetRunner,
+        _make_gate,
+        build_parser,
+        config_from_args,
+    )
 
     stdout = real_output_text(FP2_FAST).strip()
     problem = pinned_fixture(tmp_path, monkeypatch, FP2_FAST, f"print({stdout!r})")
@@ -1383,3 +1388,24 @@ def test_fp2_gate_mirror_preflight_and_missing_mirror_error(
 
     args_none = parser.parse_args(base_argv)
     assert _make_gate(args_none).mirror is None
+
+    assert cfg_explicit.tasks[0].gate.inspect(problem, honest_diff).ok
+    assert cfg_fallback.tasks[0].gate.inspect(problem, honest_diff).ok
+    for path in (missing, tmp_path):
+        args = parser.parse_args(
+            [*base_argv, "--repo-path", str(repo), "--guard-repo-path", str(path)]
+        )
+        with pytest.raises(ValueError, match="--gate-mirror"):
+            FleetRunner(config_from_args(args))
+
+    absent = problem.model_copy(update={"base_sha": "a" * 40})
+    with pytest.raises(ValueError, match="unreadable pinned commit"):
+        good_gate.preflight(absent)
+
+    def unavailable(*args: object, **kwargs: object) -> None:
+        raise subprocess.TimeoutExpired("git", 60)
+
+    monkeypatch.setattr("swarmlab.cluster.live_gate._patched_index_files", unavailable)
+    decision = good_gate.inspect(problem, honest_diff)
+    assert not decision.ok and decision.verdict == Verdict.ERROR
+    assert "could not reconstruct" in (decision.reason or "")

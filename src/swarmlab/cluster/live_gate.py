@@ -209,7 +209,7 @@ class PatchGuardGate:
     max_patch_bytes: int = 1_048_576
     mirror: Path | None = None
 
-    def preflight(self, problem: ProblemSpec) -> None:
+    def preflight(self, problem: ProblemSpec, *, require_pin: bool = False) -> None:
         """Any anti-vacuity or FP2 Rust policy conservatively requires a local pinned mirror.
 
         Even when no Dafny reconstruction is expected, validate the pin before
@@ -218,7 +218,7 @@ class PatchGuardGate:
         """
         policy = self.anti_vacuity
         needs_fp2_mirror = problem.problem_id in FP2_RUST_MIRROR_IDS
-        if policy is None and not needs_fp2_mirror:
+        if policy is None and not needs_fp2_mirror and not require_pin:
             return
         declared_dafny = any(
             p.rstrip("/").casefold().endswith((".dfy", "*")) for p in problem.allowed_paths
@@ -305,24 +305,12 @@ class PatchGuardGate:
                         reason="cannot preserve pinned inline tests",
                         touched_paths=guard.touched_paths,
                     )
-                except (_MirrorError, OSError) as exc:
+                except (ValueError, OSError, subprocess.SubprocessError) as exc:
                     return GateDecision(
                         ok=False,
                         verdict=Verdict.ERROR,
                         reason=f"FP2 gate: could not reconstruct pinned workspace ({exc}); "
-                        "supply --gate-mirror",
-                        touched_paths=guard.touched_paths,
-                    )
-                except (ValueError, subprocess.SubprocessError):
-                    policy_error = problem.problem_id == FP2_FAST
-                    return GateDecision(
-                        ok=False,
-                        verdict=Verdict.REJECTED_VACUOUS
-                        if policy_error
-                        else Verdict.REJECTED_HOSTILE,
-                        reason="FP2 Rust policy violation in post-patch source"
-                        if policy_error
-                        else "cannot preserve pinned inline tests",
+                        "check --gate-mirror and patch applicability",
                         touched_paths=guard.touched_paths,
                     )
         if self.anti_vacuity is not None:

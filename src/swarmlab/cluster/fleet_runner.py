@@ -78,7 +78,6 @@ from swarmlab.cluster.gateway_lease import (
     GatewaySlotPool,
 )
 from swarmlab.cluster.live_gate import (
-    FP2_RUST_MIRROR_IDS,
     PatchGuardGate,
     TransientPreflightError,
 )
@@ -94,6 +93,7 @@ from swarmlab.contracts import (
     RecordNotFoundError,
     Verdict,
 )
+from swarmlab.contracts.fp2 import FP2_IDS
 from swarmlab.core import fleet_runner as lifecycle
 from swarmlab.core import relay
 from swarmlab.core.witness_pool import accepts_shape, has_slot
@@ -765,7 +765,7 @@ class FleetTask:
     def preflight(self) -> None:
         """SubmissionGate has no preflight hook; non-PatchGuardGate gates skip this check."""
         if isinstance(self.gate, PatchGuardGate):
-            self.gate.preflight(self.problem)
+            self.gate.preflight(self.problem, require_pin=self.problem.problem_id in FP2_IDS)
 
 
 type LLMFactory = Callable[[int], ChatClient]
@@ -2548,6 +2548,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--gate-mirror",
+        "--guard-repo-path",
         default=None,
         type=Path,
         help="Coordinator-local git checkout/mirror for PatchGuardGate anti-vacuity and "
@@ -2832,11 +2833,7 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
         else:
             source = RepoSource.from_problem(problem)
         task_gate = gate
-        if (
-            problem.problem_id in FP2_RUST_MIRROR_IDS
-            and task_gate.mirror is None
-            and args.repo_path
-        ):
+        if problem.problem_id in FP2_IDS and task_gate.mirror is None and args.repo_path:
             task_gate = replace(task_gate, mirror=Path(args.repo_path))
         tasks.append(FleetTask(problem=problem, source=source, gate=task_gate))
     llm_url = str(args.llm_url)
