@@ -102,6 +102,17 @@ def test_ordered_trace_and_exhausted_replay() -> None:
     assert result.shrink_reproduced and result.minimal_events == ("late",)
 
 
+@pytest.mark.parametrize("stream", ["stderr", "stdout"])
+def test_partial_trace_line_at_read_boundary(stream: str) -> None:
+    command = cmd(
+        f"import sys,time; print('early',end='',file=sys.{stream},flush=True); "
+        "time.sleep(.1); print('late',flush=True); sys.exit(1)"
+    )
+    result = DstSeedSweep(command, (1,)).run()
+    expected = ("early", "late") if stream == "stderr" else ("earlylate",)
+    assert result.minimal_trace == expected
+
+
 def test_iterator_and_invalid_exclusions() -> None:
     sweep = DstSeedSweep(cmd("pass"), (i for i in (2, 1, 2)))  # type: ignore[arg-type]
     assert sweep.run().seeds_run == (2, 1)

@@ -177,6 +177,7 @@ def execute(argv: tuple[str, ...], data: bytes, timeout: float, limit: int) -> O
     if not argv:
         raise ValueError("empty argv")
     combined = bytearray()
+    last_fd: int | None = None
     if not math.isfinite(timeout) or timeout <= 0 or limit < 1:
         raise ValueError("invalid execution bounds")
     out, err = bytearray(), bytearray()
@@ -237,7 +238,11 @@ def execute(argv: tuple[str, ...], data: bytes, timeout: float, limit: int) -> O
                         buf = out if key.fileobj is proc.stdout else err
                         room = limit - len(buf)
                         buf.extend(chunk[:room])
+                        # End partial lines on stream switches, not on read boundaries.
+                        if room and last_fd != key.fd and combined and not combined.endswith(b"\n"):
+                            combined.extend(b"\n")
                         combined.extend(chunk[:room])
+                        last_fd = key.fd
                         if len(chunk) > room:
                             failure = "output_limit"
                             break
