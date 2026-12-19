@@ -176,6 +176,9 @@ def _patched_index_files(
             try:
                 git("apply", "--cached", "--whitespace=nowarn", "-", data=patch.encode())
             except subprocess.CalledProcessError as exc:
+                # Preserve the existing non-FP2 workspace reconstruction contract.
+                if not rust_problem:
+                    raise
                 raise _PatchApplyViolation from exc
         if protected:
             for name in protected:
