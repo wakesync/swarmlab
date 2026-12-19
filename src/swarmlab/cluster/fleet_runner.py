@@ -2625,6 +2625,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--noise-floor-pct", type=float, default=0.5)
     parser.add_argument("--profile-summary", default="")
     parser.add_argument("--tool-output-bytes", type=int, default=8000, help="v2 per-call cap")
+    parser.add_argument("--bench-timeout-s", type=int, default=900)
     parser.add_argument("--exec-timeout-s", type=int, default=120)
     parser.add_argument("--vcpus", type=int, default=2)
     parser.add_argument("--mem-mib", type=int, default=2048)
@@ -2898,6 +2899,7 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
             profile_summary=args.profile_summary,
             tool_output_bytes=args.tool_output_bytes,
             exec_timeout_s=int(args.exec_timeout_s),
+            bench_timeout_s=args.bench_timeout_s,
             per_run_budget_usd=float(args.per_run_budget_usd),
         ),
         shape=VMShape(

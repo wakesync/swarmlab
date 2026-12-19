@@ -351,7 +351,7 @@ class FakeWorker:
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.httpd.daemon_threads = True
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=self.httpd.serve_forever, args=(0.01,), daemon=True).start()
         return self
 
     def stop(self) -> None:
@@ -429,7 +429,7 @@ class FakeLLM:
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.httpd.daemon_threads = True
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=self.httpd.serve_forever, args=(0.01,), daemon=True).start()
         return self
 
     def stop(self) -> None:
@@ -556,6 +556,7 @@ def test_reference_v2_cap_prefix_and_digest(
             witness=RemoteWorkerClient(workers[1].url),
             gate=PatchGuardGate(),
             ledger_root=tmp_path / "ledger",
+            max_board_reads=0,
             board_reader=lambda _after, _kind: BoardReadResult(
                 "avoid duplicate work", (1,), ("a" * 64,)
             ),
@@ -570,7 +571,8 @@ def test_reference_v2_cap_prefix_and_digest(
         outcome = agent.run()
     finally:
         server.stop()
-    assert outcome.status == "submitted" and outcome.receipt is not None
+    assert outcome.status == "max_turns" and outcome.receipt is not None
+    assert outcome.board_reads[0]["source"] == "digest"
     assert problem.baseline_metric == original
     assert outcome.observed_board_seqs == (1,)
     history = [req["messages"] for req in server.requests]
@@ -595,6 +597,10 @@ def test_reference_v2_default_output_cap_and_validation() -> None:
     )
 
     default = AgentLimits(harness_profile="v2")
+    assert default.bench_timeout_s > default.exec_timeout_s
+    for value in (True, 0, 1801):
+        with pytest.raises(ValueError):
+            AgentLimits(bench_timeout_s=value)
     assert MIN_TOOL_OUTPUT_BYTES <= default.tool_output_bytes <= MAX_TOOL_OUTPUT_BYTES
     short = "error[E0308]: mismatched types"
     assert truncate_head_tail(short, default.tool_output_bytes) == short
@@ -1871,7 +1877,7 @@ class BillingLLM:
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.httpd.daemon_threads = True
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=self.httpd.serve_forever, args=(0.01,), daemon=True).start()
         return self
 
     def stop(self) -> None:
@@ -4698,3 +4704,57 @@ def test_invalid_relay_batch(tmp_path: Path, problem: ProblemSpec, data: str) ->
     path.write_text(data)
     with pytest.raises(ValueError, match="Invalid relay batches"):
         guarded_frontier(tmp_path, problem, EvidenceLevel.LIMITED, Policy())
+
+
+@pytest.mark.skipif(not hasattr(os, "sched_getaffinity"), reason="Linux guest")
+def test_reference_guest_rebuilds_stale_cache_and_pairs_samples(tmp_path: Path) -> None:
+    import shlex
+
+    from swarmlab.harness.reference_bench import bench_command
+
+    sha = "a" * 40
+    base = tmp_path / f"reference-{sha}"
+    (base / ".git").mkdir(parents=True)
+    args = shlex.split(bench_command(sha, 3))
+    # Exercise the guest program in a separate interpreter, with no Git or Rust processes.
+    stub = """
+import subprocess, runpy, pathlib, types
+
+def git(cmd, **kwargs):
+    if cmd[1] == 'clone':
+        print('clone')
+        (cmd[-1] / '.git').mkdir(parents=True)
+    elif cmd[3] == 'checkout':
+        (cmd[2] / '.git/HEAD').write_text(cmd[-1])
+    else:
+        assert cmd[3] == 'rev-parse'
+        head = cmd[2] / '.git/HEAD'
+        return types.SimpleNamespace(returncode=0, stdout=head.read_text() if head.exists() else 'bad')
+
+class Runner:
+    def __init__(self, timeout, scratch, root):
+        self.label = scratch.name
+    def run(self, cmd, budget):
+        print('build', self.label)
+
+subprocess.run = git
+runpy.run_path = lambda path: dict(Runner=Runner, frozen=lambda *a: None, prepare=lambda *a: None,
+    commands=lambda *a: ([], []), FV_BATCH=1,
+    honest=lambda run, *a: (print('verify', run.__self__.label), 1.0))
+"""
+    args[2] = stub + args[2].replace("/tmp/reference-", f"{tmp_path}/reference-")
+    for attempt in range(2):
+        output = subprocess.check_output(args, cwd=tmp_path, text=True, timeout=5).splitlines()
+        assert output.count("clone") == 1 - attempt
+        assert [line for line in output if line.startswith("build")] == [
+            "build baseline",
+            "build current",
+        ]
+        assert [line.split()[1] for line in output if line.startswith("verify")] == [
+            "baseline",
+            "current",
+            "current",
+            "baseline",
+            "baseline",
+            "current",
+        ]

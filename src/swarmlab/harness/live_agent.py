@@ -1805,6 +1805,10 @@ class MicroVMToolbox:
         duration = max(0, int((time.monotonic() - started) * 1000))
         return ToolResult(name, True, self._format(result), result.exit_code, duration)
 
+    def run_bench(self, cmd: str, *, call_id: str, turn: int, timeout_s: int) -> ToolResult:
+        self._call_id, self._turn = call_id, turn
+        return self._run("bench", cmd, timeout_s)
+
     def execute(
         self,
         name: str,
@@ -2938,12 +2942,15 @@ class AgentLimits:
     noise_floor_pct: float = 0.5
     profile_summary: str = ""
     tool_output_bytes: int = 8000
+    bench_timeout_s: int = 900
 
     @property
     def v2(self) -> bool:
         return self.harness_profile == "v2"
 
     def __post_init__(self) -> None:
+        if type(self.bench_timeout_s) is not int or not 1 <= self.bench_timeout_s <= 1800:
+            raise ValueError("bench_timeout_s must be an integer in 1..1800")
         if self.harness_profile not in ("v1", "v2") or not (
             MIN_TOOL_OUTPUT_BYTES <= self.tool_output_bytes <= MAX_TOOL_OUTPUT_BYTES
         ):
@@ -3013,7 +3020,7 @@ class LiveRunOutcome:
 
 @dataclass
 class _EpisodeBoardState:
-    """board_read_count includes a nonempty initial snapshot plus up to eight tools (max 9)."""
+    """board_read_count includes initial snapshot, v2 digest and up to eight tools."""
 
     observed_posts: dict[int, str] = field(default_factory=dict[int, str])
     reads: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
@@ -3178,7 +3185,7 @@ class LiveMicroVMAgent:
             if limits.profile_summary:
                 task_prompt += "\nProfile: " + sanitize_untrusted_hint(limits.profile_summary)
             if allow_board_read:
-                digest = self._execute_board_read({}, turn=0, board_state=board_state)
+                digest = self._execute_board_read({}, turn=0, board_state=board_state, digest=True)
                 task_prompt += "\n" + digest.observation
         prompt_text = system_prompt + "\n\n" + task_prompt
         messages: list[dict[str, object]] = [
@@ -3354,8 +3361,6 @@ class LiveMicroVMAgent:
                 )
                 if finished:
                     break
-            else:
-                finished = limits.v2
             try:
                 diff = self._worker.diff(session.session_id)
             except WorkerError as exc:
@@ -3403,6 +3408,7 @@ class LiveMicroVMAgent:
         *,
         turn: int,
         board_state: _EpisodeBoardState,
+        digest: bool = False,
     ) -> ToolResult:
         if self._board_reader is None:
             return ToolResult(
@@ -3437,7 +3443,7 @@ class LiveMicroVMAgent:
                 0,
             )
         kind_filter: BoardKindFilter = raw_kind
-        if board_state.tool_read_calls >= self._max_board_reads:
+        if not digest and board_state.tool_read_calls >= self._max_board_reads:
             return ToolResult(
                 BOARD_TOOL_NAME,
                 False,
@@ -3445,7 +3451,8 @@ class LiveMicroVMAgent:
                 None,
                 0,
             )
-        board_state.tool_read_calls += 1
+        if not digest:
+            board_state.tool_read_calls += 1
         started = time.monotonic()
         try:
             read_result = self._board_reader(raw_after, kind_filter)
@@ -3471,7 +3478,7 @@ class LiveMicroVMAgent:
         count = len(lines) if sanitized.strip() else 0
         seqs = read_result.post_seqs[:count]
         entry = board_state.record(
-            source="tool",
+            source="digest" if digest else "tool",
             turn=turn,
             after_seq=raw_after,
             kind_filter=kind_filter,
@@ -3571,7 +3578,9 @@ class LiveMicroVMAgent:
             elif self._bench and call.name == "bench":
                 try:
                     cmd = bench_command(self._problem.base_sha, call.arguments.get("reps", 3))
-                    result = toolbox.execute("bash", {"cmd": cmd}, call_id=call_id, turn=turn)
+                    result = toolbox.run_bench(
+                        cmd, call_id=call_id, turn=turn, timeout_s=limits.bench_timeout_s
+                    )
                 except ValueError as exc:
                     result = ToolResult("bench", False, str(exc), None, 0)
             else:
