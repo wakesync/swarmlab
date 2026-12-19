@@ -1312,3 +1312,74 @@ def test_full_file_rust_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
 def test_cross_line_policy(prefix: str, old: str, tail: str) -> None:
     context = "use std::fs;\n" + prefix + "\n"
     assert not fp2_rust_policy_preserved(FP2_INDEX, PATHS[FP2_INDEX], context + old, context + tail)
+
+
+def test_fp2_gate_mirror_preflight_and_missing_mirror_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from swarmlab.cluster.fleet_runner import _make_gate, build_parser, config_from_args
+
+    stdout = real_output_text(FP2_FAST).strip()
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_FAST, f"print({stdout!r})")
+    repo = tmp_path / "repo"
+    missing = tmp_path / "does-not-exist"
+    spec = tmp_path / "fp2.json"
+    spec.write_text(problem.model_dump_json())
+    honest_diff = (
+        "--- a/proved/fast/heap.rs\n"
+        "+++ b/proved/fast/heap.rs\n"
+        "@@ -1,2 +1,2 @@\n"
+        "-const SMALL: usize = 1 << 14;\n"
+        "+const SMALL: usize = 1 << 15;\n"
+        " #[cfg(unix)]\n"
+    )
+
+    # Missing coordinator mirror fails preflight fast and classifies inspect() as ERROR, not vacuous.
+    bad_gate = PatchGuardGate(mirror=missing)
+    with pytest.raises(ValueError, match="--gate-mirror"):
+        bad_gate.preflight(problem)
+    bad_decision = bad_gate.inspect(problem, honest_diff)
+    assert not bad_decision.ok
+    assert bad_decision.verdict == Verdict.ERROR
+    assert "--gate-mirror" in (bad_decision.reason or "")
+
+    # Valid pinned mirror passes preflight and allows honest FP2_FAST diffs.
+    good_gate = PatchGuardGate(mirror=repo)
+    good_gate.preflight(problem)
+    assert good_gate.inspect(problem, honest_diff).ok
+
+    # fleet_runner forwards --gate-mirror (and --repo-path fallback for FP2 tasks) without extra flags.
+    monkeypatch.setenv("SWARMLAB_WORKER_TOKEN", "x" * 32)
+    parser = build_parser()
+    base_argv = [
+        "--worker",
+        "http://127.0.0.1:18910",
+        "--problem",
+        str(spec),
+        "--ledger",
+        str(tmp_path / "ledger"),
+        "--model",
+        "m",
+        "--free-model",
+        "m",
+        "--episodes",
+        "1",
+        "--max-budget-usd",
+        "1",
+    ]
+    args_explicit = parser.parse_args(
+        [*base_argv, "--repo-path", "/worker/repo.git", "--gate-mirror", str(repo)]
+    )
+    assert _make_gate(args_explicit).mirror == repo
+    cfg_explicit = config_from_args(args_explicit)
+    assert isinstance(cfg_explicit.tasks[0].gate, PatchGuardGate)
+    assert cfg_explicit.tasks[0].gate.mirror == repo
+    assert cfg_explicit.tasks[0].source.repo_path == "/worker/repo.git"
+
+    args_fallback = parser.parse_args([*base_argv, "--repo-path", str(repo)])
+    cfg_fallback = config_from_args(args_fallback)
+    assert isinstance(cfg_fallback.tasks[0].gate, PatchGuardGate)
+    assert cfg_fallback.tasks[0].gate.mirror == repo
+
+    args_none = parser.parse_args(base_argv)
+    assert _make_gate(args_none).mirror is None
