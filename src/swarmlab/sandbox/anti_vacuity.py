@@ -1015,19 +1015,24 @@ def fp2_violation(problem: str, delta: _FileDelta) -> bool:
     removed = "\n".join(delta.removed)
     changed = removed + "\n" + added
     if problem in (FP2_FAST, FP2_INDEX, FP2_CORE):
-        if path == "proved/flags" or path.endswith(".flags"):
-            return True
-        if path.endswith(".lean"):
+        if problem == FP2_CORE and path.startswith("proved/FV/") and path.endswith(".lean"):
             banned = r"macro|notation|syntax|elab|instance|attribute|sorry|admit|axiom|native_decide|unsafe|implemented_by|csimp|open\s+door|KL\.Door"
             if path != "proved/FV/Gen/FunsExternal.lean":
                 banned += "|opaque|extern"
             return bool(re.search(r"\b(?:" + banned + r")\b", added, re.I))
+        if not path.endswith(".rs"):
+            return True
         added_code = _strip_raw_ident(_mask_rust(added, blank_strings=False))
         added_nonstr = _strip_raw_ident(_mask_rust(added, blank_strings=True))
         if path.startswith(_FAST_PREFIX) and not _fast_allowed(added):
             return True
         return bool(
             (path not in _SIMD and re.search(r"\bunsafe\b", added_nonstr))
+            or re.search(
+                r"\binclude(?:_str|_bytes)?\s*!|\buse\b[^;]*\binclude(?:_str|_bytes)?\b",
+                added_nonstr,
+            )
+            or re.search(r"#\s*!?\s*\[[^\]]*\bpath\s*=", added_nonstr)
             or re.search(r"overflow-checks|panic\s*=", changed)
             or (problem in (FP2_INDEX, FP2_CORE) and _MACRO_DEF.search(added_nonstr))
             or _has_cfg_test(added_nonstr)

@@ -1134,3 +1134,39 @@ def test_fp2_freezes_macro_definitions(pid: str, header: str) -> None:
     base = header + ' {\n    () => {{ "}"; 1 }};\n}\nfn outside() -> u8 { 2 }'
     assert not rust_tests_preserved(base, base.replace("1", "3"))
     assert rust_tests_preserved(base, base.replace("2", "3"))
+
+
+@pytest.mark.parametrize(
+    ("pid", "source", "helper"),
+    [
+        (FP2_INDEX, "verifier/src/main.rs", "helper.lean"),
+        (FP2_CORE, "proved/src/hash.rs", "../FV/Proof/helper.lean"),
+        (FP2_FAST, PATHS[FP2_FAST], "helper.lean"),
+    ],
+)
+def test_fp2_rust_source_boundaries(pid: str, source: str, helper: str) -> None:
+    policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=pid)
+    for suffix in ("lean", "txt", "inc", "h"):
+        path = str(Path(source).with_name(f"helper.{suffix}"))
+        assert not check_static_anti_vacuity(patch(path, "fn helper() {}"), policy).ok
+    proof = patch("proved/FV/Proof/helper.lean", "theorem identity_nat (n : Nat) : n = n := rfl")
+    if pid == FP2_CORE:
+        assert check_static_anti_vacuity(proof, policy).ok
+        assert check_static_anti_vacuity(patch(source, "fn helper() {}"), policy).ok
+    for line in (
+        f'include!("{helper}");',
+        f'r#include !("{helper}");',
+        f'include_str!("{helper}");',
+        f'include_bytes!("{helper}");',
+        f'#[path = "{helper}"] mod m;',
+        f'#[r#path = "{helper}"] mod m;',
+        f'#![path = "{helper}"]',
+        f'#[cfg_attr(unix, path = "{helper}")] mod m;',
+        "use std::include as inc;",
+        "use std::{include_str as inc};",
+        "use std::include_bytes as inc;",
+    ):
+        diff = patch(source, line)
+        assert not check_static_anti_vacuity(diff, policy).ok, line
+        if pid == FP2_CORE:
+            assert not check_static_anti_vacuity(proof + diff, policy).ok, line
