@@ -1634,6 +1634,7 @@ class PortfolioDaemonApp:
         self._last_tick_error: str | None = None
         self._last_tick: SupervisorTickResult | None = None
         self._last_poll_mono: float | None = None
+        self._poll_requested = False
         self._state_version = 0
         self._saved_version = 0
         self._closed = False
@@ -1835,8 +1836,13 @@ class PortfolioDaemonApp:
         with self._tick_lock:
             ts = self._clock() if now is None else now
             mono = self._monotonic()
-            should_poll = force_poll or (
-                self._last_poll_mono is None
+            with self._meta_lock:
+                poll_requested = self._poll_requested
+                self._poll_requested = False
+            should_poll = (
+                force_poll
+                or poll_requested
+                or self._last_poll_mono is None
                 or (mono - self._last_poll_mono) >= self.poll_interval_s
             )
             if should_poll:
@@ -2021,6 +2027,15 @@ class PortfolioDaemonApp:
                 }
                 for s in snaps
             ],
+            "reservations": [
+                {
+                    "dispatch_id": r.dispatch_id,
+                    "hill_id": r.hill_id,
+                    "worker_id": r.worker_id,
+                    "worker_epoch": r.worker_epoch,
+                }
+                for r in self.supervisor.list_reservations()
+            ],
             "last_tick": last_tick_obj,
         }
 
@@ -2039,13 +2054,19 @@ class PortfolioDaemonApp:
             witness_only=_require_bool(body.get("witness_only", False), "witness_only"),
             metadata=_require_metadata(body.get("metadata", {}), "metadata"),
         )
-        stored = self.registry.register(record, now=self._clock())
+        prev_epoch = self.registry.epoch(record.worker_id)
+        # Register with now=0.0 so HTTP-registered workers must pass a health probe
+        # before becoming eligible for dispatch, matching manifest and restored workers.
+        stored = self.registry.register(record, now=0.0)
+        epoch = self.registry.epoch(stored.worker_id)
+        if prev_epoch is not None and epoch != prev_epoch:
+            self.supervisor.release_worker(stored.worker_id)
         with self._meta_lock:
             self._deregistered_workers.discard(stored.worker_id)
             self._drained_workers.pop(stored.worker_id, None)
             self._registered_workers[stored.worker_id] = stored
+            self._poll_requested = True
         self._mark_dirty()
-        epoch = self.registry.epoch(stored.worker_id)
         return {"ok": True, "worker_id": stored.worker_id, "epoch": epoch}
 
     def control_drain_worker(self, body: Mapping[str, object]) -> dict[str, object]:
@@ -2136,12 +2157,13 @@ class PortfolioDaemonApp:
             raise ValueError("worker_id is required")
         if "worker_epoch" not in body:
             raise ValueError("worker_epoch is required")
+        if "dispatch_id" not in body:
+            raise ValueError("dispatch_id is required")
         hill_id = _require_nonempty_str(body["hill_id"], "hill_id")
         improved = _require_bool(body["improved"], "improved")
         worker_id = _require_nonempty_str(body["worker_id"], "worker_id")
         worker_epoch = _require_int(body["worker_epoch"], "worker_epoch", minimum=1)
-        raw_did = body.get("dispatch_id")
-        dispatch_id = None if raw_did is None else _require_nonempty_str(raw_did, "dispatch_id")
+        dispatch_id = _require_nonempty_str(body["dispatch_id"], "dispatch_id")
         try:
             applied = self.supervisor.record_episode_outcome(
                 hill_id,
@@ -2156,8 +2178,8 @@ class PortfolioDaemonApp:
         if not applied:
             raise ControlConflictError(
                 "stale, duplicate, or unmatched episode reservation for "
-                f"hill={hill_id!r} worker={worker_id!r} epoch={worker_epoch}"
-                + ("" if dispatch_id is None else f" dispatch_id={dispatch_id!r}")
+                f"hill={hill_id!r} worker={worker_id!r} epoch={worker_epoch} "
+                f"dispatch_id={dispatch_id!r}"
             )
         self._mark_dirty()
         hill = self.supervisor.get_hill(hill_id)

@@ -468,6 +468,16 @@ def test_control_api_full_lifecycle_and_auth() -> None:
         assert code == 200 and resume_resp["paused"] is False
         assert app.supervisor.get_hill("h2").paused is False
 
+        # Matching dispatch_id + epoch completes once, then duplicate dispatch_id -> 409.
+        h1_slots = [s for s in tick_res.dispatched_slots if s.hill_id == "h1"]
+        assert len(h1_slots) == 2 and h1_slots[0].dispatch_id is not None
+        first_did = h1_slots[0].dispatch_id
+
+        # /v1/status exposes active reservation dispatch_ids for callers.
+        status_dids = {r["dispatch_id"] for r in status1["reservations"]}
+        assert first_did in status_dids
+        assert len(status1["reservations"]) == 3
+
         # /v1/episodes/complete with wrong worker_epoch returns 409 Conflict and
         # does NOT release active slot or mutate hill stats.
         code, stale_ep = _http_request(
@@ -481,6 +491,7 @@ def test_control_api_full_lifecycle_and_auth() -> None:
                     "improved": False,
                     "worker_id": "w1",
                     "worker_epoch": epoch1 + 99,
+                    "dispatch_id": first_did,
                 }
             ).encode(),
             headers=hdr_x,
@@ -490,7 +501,7 @@ def test_control_api_full_lifecycle_and_auth() -> None:
         assert app.supervisor.get_hill("h1").active_slots == 2
         assert app.supervisor.get_hill("h1").consecutive_stalls == 0
 
-        # Missing required worker_id or worker_epoch returns 400.
+        # Missing required worker_id, worker_epoch, or dispatch_id returns 400.
         code, _ = _http_request(
             host,
             port,
@@ -500,11 +511,24 @@ def test_control_api_full_lifecycle_and_auth() -> None:
             headers=hdr_x,
         )
         assert code == 400
-
-        # Matching dispatch_id + epoch completes once, then duplicate dispatch_id -> 409.
-        h1_slots = [s for s in tick_res.dispatched_slots if s.hill_id == "h1"]
-        assert len(h1_slots) == 2 and h1_slots[0].dispatch_id is not None
-        first_did = h1_slots[0].dispatch_id
+        code, _ = _http_request(
+            host,
+            port,
+            "POST",
+            "/v1/episodes/complete",
+            body=json.dumps(
+                {
+                    "hill_id": "h1",
+                    "improved": True,
+                    "worker_id": "w1",
+                    "worker_epoch": epoch1,
+                }
+            ).encode(),
+            headers=hdr_x,
+        )
+        assert code == 400
+        assert app.supervisor.get_hill("h1").active_slots == 2
+        assert app.supervisor.get_hill("h1").recent_improvements == 0
 
         code, good_ep = _http_request(
             host,
@@ -1618,3 +1642,198 @@ def test_http_framing_duplicate_keys_safe_bind_and_loop_resilience(tmp_path: Pat
     assert save_attempts >= 2
     assert state_path.exists()
     assert not app2.is_state_dirty
+
+
+def test_http_r3_replay_idempotency_immediate_epoch_invalidation_and_first_probe_gate() -> None:
+    token = "r3-control-secret-token-1234"
+    registry = WorkerRegistry()
+    reachable: dict[str, bool] = {"w1": True, "w-dead": False}
+
+    def selective_probe(worker: WorkerRecord) -> dict[str, object]:
+        if not reachable.get(worker.worker_id, False):
+            raise OSError("worker unreachable")
+        return {"ok": True}
+
+    manifest = PortfolioManifest(
+        hills=(HillConfig("h1", "p1", max_slots=2, priority=5, inference_tier="frontier"),),
+        workers=(),
+    )
+    app = PortfolioDaemonApp(
+        manifest,
+        dry_run=False,
+        registry=registry,
+        health_poller=WorkerHealthPoller(registry, probe=selective_probe),
+        headroom_probe=lambda: PoolHeadroom(4, 4),
+        dispatcher=DryRunDispatchRunner(epoch_resolver=registry.epoch),
+        bind_host="127.0.0.1",
+        control_port=0,
+        control_token=token,
+    )
+    with app:
+        assert app.control_server is not None
+        host = app.control_server.host
+        port = app.control_server.port
+        hdr = {"X-Swarmlab-Control-Token": token}
+
+        # 1) Register unreachable worker via HTTP -> must stay unhealthy and receive 0 dispatches.
+        code, dead_reg = _http_request(
+            host,
+            port,
+            "POST",
+            "/v1/workers/register",
+            body=json.dumps(
+                {
+                    "worker_id": "w-dead",
+                    "url": "http://127.0.0.1:18990",
+                    "max_slots": 2,
+                }
+            ).encode(),
+            headers=hdr,
+        )
+        assert code == 200 and dead_reg["ok"] is True
+        code, st_dead = _http_request(host, port, "GET", "/v1/status", headers=hdr)
+        assert code == 200
+        dead_entry = next(w for w in st_dead["workers"] if w["worker_id"] == "w-dead")
+        assert dead_entry["healthy"] is False
+        tick0 = app.run_tick()
+        assert tick0.dispatched == ()
+        assert app.supervisor.get_hill("h1").active_slots == 0
+
+        # 2) Register reachable w1 -> tick allocates 2 slots on same (h1, w1, epoch1).
+        code, reg1 = _http_request(
+            host,
+            port,
+            "POST",
+            "/v1/workers/register",
+            body=json.dumps(
+                {
+                    "worker_id": "w1",
+                    "url": "http://127.0.0.1:18991",
+                    "max_slots": 2,
+                    "metadata": {"daemon_id": "d-1"},
+                }
+            ).encode(),
+            headers=hdr,
+        )
+        assert code == 200
+        epoch1 = int(reg1["epoch"])
+        tick1 = app.run_tick()
+        assert len(tick1.dispatched_slots) == 2
+
+        code, st1 = _http_request(host, port, "GET", "/v1/status", headers=hdr)
+        assert code == 200
+        res_list = st1["reservations"]
+        assert len(res_list) == 2
+        did0 = str(res_list[0]["dispatch_id"])
+        did1 = str(res_list[1]["dispatch_id"])
+        assert did0 != did1
+
+        # Omitting dispatch_id returns 400 and touches neither slot.
+        code, _ = _http_request(
+            host,
+            port,
+            "POST",
+            "/v1/episodes/complete",
+            body=json.dumps(
+                {"hill_id": "h1", "improved": True, "worker_id": "w1", "worker_epoch": epoch1}
+            ).encode(),
+            headers=hdr,
+        )
+        assert code == 400
+        assert app.supervisor.get_hill("h1").active_slots == 2
+
+        # Completing did0 once succeeds; replaying did0 returns 409 without consuming did1 or
+        # double-updating stats!
+        payload_did0 = json.dumps(
+            {
+                "hill_id": "h1",
+                "improved": True,
+                "worker_id": "w1",
+                "worker_epoch": epoch1,
+                "dispatch_id": did0,
+            }
+        ).encode()
+        code, ok_resp = _http_request(
+            host, port, "POST", "/v1/episodes/complete", body=payload_did0, headers=hdr
+        )
+        assert code == 200 and ok_resp["active_slots"] == 1
+        assert app.supervisor.get_hill("h1").recent_improvements == 1
+
+        code, replay_resp = _http_request(
+            host, port, "POST", "/v1/episodes/complete", body=payload_did0, headers=hdr
+        )
+        assert code == 409 and replay_resp["ok"] is False
+        assert app.supervisor.get_hill("h1").active_slots == 1
+        assert app.supervisor.get_hill("h1").recent_improvements == 1
+
+        # 3) Replace w1 with a new URL (bumping epoch to epoch2) -> IMMEDIATELY before another
+        # tick runs, stale epoch1 completion for did1 MUST return 409 and leave stats intact.
+        code, reg2 = _http_request(
+            host,
+            port,
+            "POST",
+            "/v1/workers/register",
+            body=json.dumps(
+                {
+                    "worker_id": "w1",
+                    "url": "http://127.0.0.1:18992",
+                    "max_slots": 2,
+                    "metadata": {"daemon_id": "d-2"},
+                }
+            ).encode(),
+            headers=hdr,
+        )
+        assert code == 200
+        epoch2 = int(reg2["epoch"])
+        assert epoch2 > epoch1
+        assert app.supervisor.get_hill("h1").active_slots == 0
+
+        code, stale_resp = _http_request(
+            host,
+            port,
+            "POST",
+            "/v1/episodes/complete",
+            body=json.dumps(
+                {
+                    "hill_id": "h1",
+                    "improved": False,
+                    "worker_id": "w1",
+                    "worker_epoch": epoch1,
+                    "dispatch_id": did1,
+                }
+            ).encode(),
+            headers=hdr,
+        )
+        assert code == 409 and stale_resp["ok"] is False
+        assert app.supervisor.get_hill("h1").consecutive_stalls == 0
+        assert app.supervisor.get_hill("h1").recent_improvements == 1
+
+        # 4) Even if registry.register() replaces a worker directly (bypassing HTTP) before the
+        # next tick, record_episode_outcome checks the live registry epoch and rejects stale epoch2.
+        tick2 = app.run_tick()
+        assert len(tick2.dispatched_slots) == 2
+        epoch2_did = tick2.dispatched_slots[0].dispatch_id
+        assert epoch2_did is not None
+        registry.register(
+            WorkerRecord(
+                worker_id="w1",
+                url="http://127.0.0.1:18993",
+                hardware="cpu",
+                max_slots=2,
+                metadata={"daemon_id": "d-3"},
+            ),
+            now=0.0,
+        )
+        assert (
+            app.supervisor.record_episode_outcome(
+                "h1",
+                improved=False,
+                worker_id="w1",
+                worker_epoch=epoch2,
+                dispatch_id=epoch2_did,
+            )
+            is False
+        )
+        assert app.supervisor.get_hill("h1").active_slots == 0
+        assert app.supervisor.get_hill("h1").consecutive_stalls == 0
+        assert app.supervisor.get_hill("h1").recent_improvements == 1

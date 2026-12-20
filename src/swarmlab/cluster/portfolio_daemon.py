@@ -642,43 +642,52 @@ class PortfolioSupervisor:
                     reconciled[desired.hill_id] = desired
             self._hills = reconciled
 
-    def _release(
+    def list_reservations(self) -> tuple[DispatchedSlot, ...]:
+        """Return a snapshot of all currently active slot reservations."""
+        with self._lock:
+            items = sorted(self._reservations.items(), key=lambda kv: kv[0])
+            result: list[DispatchedSlot] = []
+            for did, (rh, rw, rep) in items:
+                rec = self.registry.get(rw)
+                url = rec.url if rec is not None else ""
+                result.append(
+                    DispatchedSlot(
+                        hill_id=rh,
+                        worker_id=rw,
+                        url=url,
+                        worker_epoch=rep,
+                        dispatch_id=did,
+                    )
+                )
+            return tuple(result)
+
+    def _find_reservation_locked(
         self,
         h: str,
         w: str | None,
         *,
         worker_epoch: int | None = None,
         dispatch_id: str | None = None,
-    ) -> bool:
+    ) -> tuple[str, tuple[str, str, int | None]] | None:
         if dispatch_id is not None:
             rec = self._reservations.get(dispatch_id)
             if rec is None:
-                return False
+                return None
             rh, rw, rep = rec
             if rh != h:
-                return False
+                return None
             if w is not None and rw != w:
-                return False
+                return None
             if worker_epoch is not None and rep != worker_epoch:
-                return False
-            matched_id = dispatch_id
-            key = (rh, rw, rep)
-        else:
-            matched_id = None
-            key = None
-            for did, (rh, rw, rep) in self._reservations.items():
-                if (
-                    rh == h
-                    and (w is None or rw == w)
-                    and (worker_epoch is None or rep == worker_epoch)
-                ):
-                    matched_id = did
-                    key = (rh, rw, rep)
-                    break
-            if matched_id is None or key is None:
-                return False
+                return None
+            return dispatch_id, (rh, rw, rep)
+        for did, (rh, rw, rep) in self._reservations.items():
+            if rh == h and (w is None or rw == w) and (worker_epoch is None or rep == worker_epoch):
+                return did, (rh, rw, rep)
+        return None
 
-        del self._reservations[matched_id]
+    def _consume_reservation_locked(self, matched_id: str) -> None:
+        key = self._reservations.pop(matched_id)
         self._slots[key] -= 1
         if self._slots[key] <= 0:
             del self._slots[key]
@@ -687,6 +696,47 @@ class PortfolioSupervisor:
         worker_name = key[1]
         if not any(worker == worker_name for (_, worker, _) in self._slots):
             self._worker_identities.pop(worker_name, None)
+
+    def _release_stale_worker_epochs_locked(self, worker_id: str, current_epoch: int | None) -> int:
+        keys = [
+            (h, w, e)
+            for (h, w, e) in self._slots
+            if w == worker_id and (current_epoch is None or e != current_epoch)
+        ]
+        released = 0
+        for h, w, e in keys:
+            count = self._slots.pop((h, w, e))
+            released += count
+            hill = self._hills[h]
+            self._hills[h] = _replace(hill, active_slots=max(0, hill.active_slots - count))
+        stale_ids = [
+            did
+            for did, (_, rw, rep) in self._reservations.items()
+            if rw == worker_id and (current_epoch is None or rep != current_epoch)
+        ]
+        for did in stale_ids:
+            del self._reservations[did]
+        if not any(worker == worker_id for (_, worker, _) in self._slots):
+            self._worker_identities.pop(worker_id, None)
+        return released
+
+    def _release(
+        self,
+        h: str,
+        w: str | None,
+        *,
+        worker_epoch: int | None = None,
+        dispatch_id: str | None = None,
+    ) -> bool:
+        found = self._find_reservation_locked(
+            h,
+            w,
+            worker_epoch=worker_epoch,
+            dispatch_id=dispatch_id,
+        )
+        if found is None:
+            return False
+        self._consume_reservation_locked(found[0])
         return True
 
     def _release_worker_locked(self, worker_id: str) -> int:
@@ -768,13 +818,21 @@ class PortfolioSupervisor:
             if hill_id not in self._hills:
                 raise KeyError(hill_id)
             if has_identity:
-                if not self._release(
+                found = self._find_reservation_locked(
                     hill_id,
                     worker_id,
                     worker_epoch=worker_epoch,
                     dispatch_id=dispatch_id,
-                ):
+                )
+                if found is None:
                     return False
+                matched_id, (_, rw, rep) = found
+                if rep is not None:
+                    current_epoch = self.registry.epoch(rw)
+                    if current_epoch is None or current_epoch != rep:
+                        self._release_stale_worker_epochs_locked(rw, current_epoch)
+                        return False
+                self._consume_reservation_locked(matched_id)
                 hill = self._hills[hill_id]
                 self._hills[hill_id] = _replace(
                     hill,
