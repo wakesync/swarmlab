@@ -453,6 +453,130 @@ def test_prompt_scrubs_secrets_from_tool_output() -> None:
     assert secret not in str(judge.last[1]["content"])
 
 
+def test_gate1_ignores_future_dated_samples() -> None:
+    cfg = RefereeConfig(min_turns=10, min_tool_calls=8, max_consecutive_regressions=2)
+    samples = [
+        BenchSample(turn=2, current_metric=0.90),
+        BenchSample(turn=15, current_metric=1.50),
+        BenchSample(turn=16, current_metric=1.60),
+    ]
+    sig = evaluate_gate1(cfg, turn=10, tool_calls=10, bench_samples=samples, turns_without_edit=0)
+    assert sig.consecutive_regressions == 0
+    assert sig.best_metric == 0.90
+    assert sig.turns_since_improvement == 8
+
+
+def test_gate1_detects_plateau_when_known_baseline_never_beaten() -> None:
+    cfg = RefereeConfig(min_turns=10, min_tool_calls=8, stall_window=6)
+    samples = [
+        BenchSample(turn=3, current_metric=0.94, baseline_metric=0.935),
+        BenchSample(turn=6, current_metric=0.936, baseline_metric=0.935),
+        BenchSample(turn=9, current_metric=0.935, baseline_metric=0.935),
+    ]
+    sig = evaluate_gate1(
+        cfg,
+        turn=10,
+        tool_calls=12,
+        bench_samples=samples,
+        turns_without_edit=0,
+        baseline_metric=0.935,
+    )
+    assert sig.should_escalate is True
+    assert sig.turns_since_improvement == 7
+    assert "without bench improvement" in sig.reason
+
+
+def test_gate1_symmetric_regression_margin_negative_zero_and_interleaved_invalid() -> None:
+    cfg = RefereeConfig(
+        min_turns=10,
+        min_tool_calls=8,
+        max_consecutive_regressions=2,
+        noise_floor_ratio=0.10,
+        minimize=True,
+    )
+    # Incumbent 10.0 -> regression margin is 10.0 * 0.10 = 1.0 (threshold > 11.0).
+    # 11.05 > 11.0 counts as regression under incumbent-based margin, and interleaved
+    # invalid sample preserves the streak.
+    samples = [
+        BenchSample(turn=2, current_metric=10.0),
+        BenchSample(turn=3, current_metric=11.05),
+        BenchSample(turn=4, current_metric=float("nan")),
+        BenchSample(turn=5, current_metric=11.20),
+    ]
+    sig = evaluate_gate1(cfg, turn=10, tool_calls=10, bench_samples=samples, turns_without_edit=0)
+    assert sig.consecutive_regressions == 2
+    assert sig.should_escalate is True
+
+    # Negative & zero metrics boundary check
+    zero_samples = [
+        BenchSample(turn=1, current_metric=0.0),
+        BenchSample(turn=2, current_metric=0.001),
+        BenchSample(turn=3, current_metric=0.002),
+    ]
+    sig_zero = evaluate_gate1(
+        cfg, turn=10, tool_calls=10, bench_samples=zero_samples, turns_without_edit=0
+    )
+    assert sig_zero.consecutive_regressions == 2
+
+    neg_samples = [
+        BenchSample(turn=1, current_metric=-10.0),
+        BenchSample(turn=2, current_metric=-8.5),
+        BenchSample(turn=3, current_metric=-8.0),
+    ]
+    sig_neg = evaluate_gate1(
+        cfg, turn=10, tool_calls=10, bench_samples=neg_samples, turns_without_edit=0
+    )
+    assert sig_neg.consecutive_regressions == 2
+
+
+def test_throttle_allows_backward_turn_retry_and_no_judge_never_throttles() -> None:
+    judge = _Judge(_verdict("continue", 40))
+    ref = TwoGateReferee(RefereeConfig(check_interval_turns=5), judge=judge)
+    ref.decide(_snap(turn=18))
+    assert judge.calls == 1
+    # Backward turn (e.g. seed_stale retry without reset) must not stay throttled
+    ref.decide(_snap(turn=12))
+    assert judge.calls == 2
+
+    # Without a judge, repeated turns report gate2_fallback rather than gate2_throttled
+    no_judge = TwoGateReferee(RefereeConfig(check_interval_turns=5), judge=None)
+    d1 = no_judge.decide(_snap(turn=12))
+    d2 = no_judge.decide(_snap(turn=13))
+    assert d1.gate == "gate2_fallback" and d2.gate == "gate2_fallback"
+
+
+def test_parse_reference_bench_pr158_three_line_wrapped_output() -> None:
+    wrapped = (
+        "exit_code=0\n[stdout]\n"
+        "baseline core 0 n 3 median_s 0.935 spread_s 0.004\n"
+        "current core 0 n 3 median_s 0.912 spread_s 0.003\n"
+        "summary delta_pct -2.459893 baseline_cached 1 fixture_cached 1\n"
+    )
+    assert parse_reference_bench_output(wrapped) == (0.912, 0.935)
+
+
+def test_parse_gate2_scrubs_secret_crossing_truncation_boundary() -> None:
+    secret = "sk" + "-ant-" + "z" * 40
+    reason = "x" * 490 + secret + " trailing"
+    verdict = parse_gate2_response(
+        json.dumps({"action": "continue", "confidence": 50, "reason": reason})
+    )
+    assert verdict.raw_valid is True
+    assert secret[:12] not in verdict.reason
+    assert len(verdict.reason) <= 500
+
+
+def test_build_messages_preserves_summary_under_heavy_steps() -> None:
+    judge = _Judge(_verdict("continue", 50))
+    heavy_steps = tuple({"tool": "bash", "output": "A" * 1000} for _ in range(12))
+    TwoGateReferee(RefereeConfig(), judge=judge, max_excerpt_chars=1200).decide(
+        _snap(recent_steps=heavy_steps, problem_id="fp2-proved-fast-cpu")
+    )
+    user_content = str(judge.last[1]["content"])
+    assert "fp2-proved-fast-cpu" in user_content
+    assert '"gate1_reason"' in user_content
+
+
 def test_snapshot_bounds_recent_steps() -> None:
     steps = tuple({"i": i} for i in range(40))
     snap = _snap(recent_steps=steps)

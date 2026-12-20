@@ -152,6 +152,14 @@ def _beats(candidate: float, reference: float, config: RefereeConfig) -> bool:
     return candidate > reference + margin
 
 
+def _worsens(candidate: float, reference: float, config: RefereeConfig) -> bool:
+    """True when candidate is worse than reference by more than reference's noise floor."""
+    margin = abs(reference) * config.noise_floor_ratio
+    if config.minimize:
+        return candidate > reference + margin
+    return candidate < reference - margin
+
+
 def evaluate_gate1(
     config: RefereeConfig,
     *,
@@ -161,7 +169,11 @@ def evaluate_gate1(
     turns_without_edit: int,
     baseline_metric: float | None = None,
 ) -> Gate1Signal:
-    """Deterministic plateau/regression detector. Never stops anything by itself."""
+    """Deterministic plateau/regression detector. Never stops anything by itself.
+
+    Invalid or future-dated samples (``sample.turn > turn``) are ignored without
+    resetting the consecutive-regression streak.
+    """
     _count("turn", turn)
     _count("tool_calls", tool_calls)
     _count("turns_without_edit", turns_without_edit)
@@ -172,11 +184,14 @@ def evaluate_gate1(
             raise ValueError("bench_samples must contain BenchSample values")
 
     best = _finite(baseline_metric)
+    first_usable_turn: int | None = None
     last_improvement: int | None = None
     regressions = 0
     for sample in sorted(bench_samples, key=lambda s: s.turn):
-        if not sample.usable:
+        if not sample.usable or sample.turn > turn:
             continue
+        if first_usable_turn is None:
+            first_usable_turn = sample.turn
         metric = sample.current_metric
         paired = _finite(sample.baseline_metric)
         if best is None:
@@ -186,9 +201,22 @@ def evaluate_gate1(
             last_improvement = sample.turn
             regressions = 0
             continue
-        regressions = regressions + 1 if _beats(best, metric, config) else 0
+        regressions = regressions + 1 if _worsens(metric, best, config) else 0
 
-    since = max(0, turn - last_improvement) if last_improvement is not None else turns_without_edit
+    if last_improvement is not None:
+        since = max(0, turn - last_improvement)
+        stall_source = "since last bench improvement"
+    elif first_usable_turn is not None:
+        bench_since = max(0, turn - first_usable_turn)
+        if bench_since >= turns_without_edit:
+            since = bench_since
+            stall_source = "without bench improvement"
+        else:
+            since = turns_without_edit
+            stall_source = "without edit"
+    else:
+        since = turns_without_edit
+        stall_source = "without edit"
 
     def signal(escalate: bool, reason: str) -> Gate1Signal:
         return Gate1Signal(escalate, reason, since, regressions, best)
@@ -202,8 +230,7 @@ def evaluate_gate1(
     if regressions >= config.max_consecutive_regressions:
         return signal(True, f"{regressions} consecutive bench regressions")
     if since >= config.stall_window:
-        source = "since last bench improvement" if last_improvement is not None else "without edit"
-        return signal(True, f"{since} turns {source}")
+        return signal(True, f"{since} turns {stall_source}")
     return signal(False, "progressing")
 
 
