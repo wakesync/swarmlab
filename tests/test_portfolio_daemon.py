@@ -1,14 +1,26 @@
+import http.server
+import json
+import os
+import socket
+import threading
+import time
 from pathlib import Path
 from threading import Event
+from typing import Any
 
 import pytest
 
+from swarmlab.cluster import portfolio_daemon as daemon_mod
 from swarmlab.cluster.portfolio_daemon import (
     MAX_STATE_BYTES,
     PortfolioSupervisor,
     RouterHeadroomProbe,
+    RouterHeadroomSnapshot,
     WorkerHealthPoller,
+    _fetch,
+    adjust_headroom_for_active_rollouts,
     parse_router_headroom,
+    parse_router_snapshot,
 )
 from swarmlab.cluster.registry import WorkerRecord, WorkerRegistry
 from swarmlab.core.portfolio import HillSpec, PoolHeadroom
@@ -16,10 +28,106 @@ from swarmlab.core.portfolio import HillSpec, PoolHeadroom
 ROOM = PoolHeadroom(10, 10)
 
 
-def registry(size: int = 1) -> WorkerRegistry:
+def registry(
+    size: int = 1, *, worker_id: str = "w", daemon_id: str | None = None
+) -> WorkerRegistry:
     workers = WorkerRegistry()
-    workers.register(WorkerRecord("w", "http://worker", "cpu", max_slots=size), now=1)
+    meta = {"daemon_id": daemon_id} if daemon_id else {}
+    workers.register(
+        WorkerRecord(worker_id, f"http://{worker_id}", "cpu", max_slots=size, metadata=meta),
+        now=1,
+    )
     return workers
+
+
+def noop(hill: str, worker: str, url: str) -> None:
+    pass
+
+
+def _real_router_status_payload(
+    *,
+    anthropic_inflight: int = 2,
+    openai_inflight: int = 0,
+    qwen_inflight: int = 3,
+    glm_cooldown_s: float = 14.25,
+) -> dict[str, object]:
+    """Verbatim shape emitted by swarm_router_v2.py Ledger.status()."""
+    return {
+        "requests": 142,
+        "reserved_usd": 0.42,
+        "settled_usd": 12.85,
+        "equiv_cost_usd": 18.4,
+        "pool_savings_usd": 5.55,
+        "remaining_usd": 86.73,
+        "prompt_tokens": 1200000,
+        "completion_tokens": 180000,
+        "cache_read_tokens": 900000,
+        "cache_write_tokens": 50000,
+        "cache_hit_ratio": 0.75,
+        "cooldowns_s": [0, 0],
+        "pool_url": "https://pool.shad0w.xyz",
+        "pool_limits": {
+            "anthropic": 6,
+            "openai": 4,
+            "oss-qwen3": 12,
+            "oss-glm": 8,
+        },
+        "pool_inflight": {
+            "anthropic": anthropic_inflight,
+            "openai": openai_inflight,
+            "oss-qwen3": qwen_inflight,
+            "oss-glm": 0,
+        },
+        "cap_usd": 100.0,
+        "direct_enabled": False,
+        "backends": {
+            "anthropic": {"requests": 50, "remaining_usd": 94.8, "cooldowns_s": [0]},
+            "pool-anthropic": {"requests": 40, "remaining_usd": 95.9, "cooldowns_s": []},
+            "oss-qwen3": {"requests": 52, "remaining_usd": 96.03, "cooldowns_s": []},
+        },
+        "oss_backends": {
+            "qwen3": {
+                "requests": 52,
+                "reserved_usd": 0.12,
+                "settled_usd": 3.85,
+                "equiv_cost_usd": 4.4,
+                "pool_savings_usd": 0.55,
+                "remaining_usd": 96.03,
+                "prompt_tokens": 300000,
+                "completion_tokens": 40000,
+                "cache_read_tokens": 200000,
+                "cache_write_tokens": 20000,
+                "cache_hit_ratio": 0.6667,
+                "cooldowns_s": [],
+                "upstream_model": "Qwen/Qwen3-Coder-480B",
+                "inflight": qwen_inflight,
+                "limit": 12,
+                "cooldown_s": 0.0,
+            },
+            "glm": {
+                "requests": 0,
+                "reserved_usd": 0.0,
+                "settled_usd": 0.0,
+                "equiv_cost_usd": 0.0,
+                "pool_savings_usd": 0.0,
+                "remaining_usd": 100.0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "cache_hit_ratio": None,
+                "cooldowns_s": [],
+                "upstream_model": "zai-org/GLM-4.5",
+                "inflight": 0,
+                "limit": 8,
+                "cooldown_s": glm_cooldown_s,
+            },
+        },
+        "tiers": {
+            "frontier": ["anthropic", "openai"],
+            "oss": ["oss-qwen3", "oss-glm"],
+        },
+    }
 
 
 def test_router() -> None:
@@ -38,6 +146,75 @@ def test_router() -> None:
     ) == PoolHeadroom(0, 1)
 
 
+def test_real_router_status_fixture_and_tracked_rollout_headroom() -> None:
+    """Opus B2: real swarm_router_v2 /status fixture + supervisor-tracked rollout subtraction."""
+    payload = _real_router_status_payload(
+        anthropic_inflight=2, openai_inflight=0, qwen_inflight=3, glm_cooldown_s=14.25
+    )
+    snap = parse_router_snapshot(payload, safety_margin=1)
+    # Frontier: (6 + 4) - margin(1) = 9 limit; inflight = 2 -> raw free = 7.
+    # OSS: qwen3 limit=12, inflight=3 -> free=9; glm in cooldown -> excluded.
+    assert snap == RouterHeadroomSnapshot(
+        frontier_limit=9, frontier_inflight=2, oss_limit=12, oss_inflight=3
+    )
+    assert parse_router_headroom(payload, safety_margin=1) == PoolHeadroom(7, 9)
+
+    # Tracked rollouts exceed instantaneous router inflight (e.g. tool exec / witness verify).
+    assert adjust_headroom_for_active_rollouts(
+        snap, frontier_active=6, oss_active=8
+    ) == PoolHeadroom(3, 4)
+    # No double-counting when tracked rollout is itself the active router HTTP call.
+    assert adjust_headroom_for_active_rollouts(
+        snap, frontier_active=2, oss_active=3
+    ) == PoolHeadroom(7, 9)
+    # "any" tracked rollouts consume OSS first, then spill to frontier.
+    idle_snap = RouterHeadroomSnapshot(
+        frontier_limit=4, frontier_inflight=0, oss_limit=4, oss_inflight=0
+    )
+    assert adjust_headroom_for_active_rollouts(idle_snap, any_active=3) == PoolHeadroom(4, 1)
+    assert adjust_headroom_for_active_rollouts(idle_snap, any_active=6) == PoolHeadroom(2, 0)
+    # OSS cooldown (oss_limit=0) with in-flight OSS rollouts must NOT eat frontier headroom.
+    oss_down = RouterHeadroomSnapshot(
+        frontier_limit=4, frontier_inflight=0, oss_limit=0, oss_inflight=0
+    )
+    assert adjust_headroom_for_active_rollouts(oss_down, oss_active=4) == PoolHeadroom(4, 0)
+
+    # End-to-end PortfolioSupervisor.tick() never over-admits when router inflight drops to 0.
+    state: dict[str, int] = {"anthropic": 0, "openai": 0, "qwen": 0}
+    probe = RouterHeadroomProbe(
+        "http://127.0.0.1:18999/status",
+        safety_margin=7,  # Effective frontier limit = (6 + 4) - 7 = 3
+        fetcher=lambda _u, _t: _real_router_status_payload(
+            anthropic_inflight=state["anthropic"],
+            openai_inflight=state["openai"],
+            qwen_inflight=state["qwen"],
+            glm_cooldown_s=10.0,
+        ),
+    )
+    supervisor = PortfolioSupervisor(registry(size=20), noop, headroom_probe=probe)
+    supervisor.register_hill(HillSpec("f", "p1", "cpu", max_slots=8, inference_tier="frontier"))
+
+    first = supervisor.tick(2)
+    assert len(first.dispatched) == 3
+    assert supervisor.get_hill("f").active_slots == 3
+
+    # Router still reports 0 inflight (all 3 rollouts are executing tools/witnesses):
+    # supervisor must compute 0 remaining frontier headroom and dispatch 0!
+    second = supervisor.tick(3)
+    assert second.headroom.frontier_slots == 0
+    assert second.dispatched == ()
+    assert supervisor.get_hill("f").active_slots == 3
+
+    # One rollout completes while 1 of the remaining 2 is mid-LLM-call (inflight=1):
+    # limit(3) - max(inflight=1, tracked=2) == 1 slot available (no double counting).
+    supervisor.record_episode_outcome("f", improved=True, worker_id="w")
+    state["anthropic"] = 1
+    third = supervisor.tick(4)
+    assert third.headroom.frontier_slots == 1
+    assert len(third.dispatched) == 1
+    assert supervisor.get_hill("f").active_slots == 3
+
+
 @pytest.mark.parametrize("bad", [True, -1, float("nan"), "1", None])
 def test_malformed(bad: object) -> None:
     payload = {"pool_limits": {"a": bad}}
@@ -49,7 +226,7 @@ def test_malformed(bad: object) -> None:
     assert probe() == ROOM and probe.last_error
 
 
-def test_network_failure() -> None:
+def test_network_failure_and_timeout_validation() -> None:
     def fail(url: str, timeout: float) -> dict[str, object]:
         raise TimeoutError(url)
 
@@ -57,6 +234,13 @@ def test_network_failure() -> None:
     assert probe() == PoolHeadroom(0, 0) and probe.last_error
     with pytest.raises(ValueError):
         RouterHeadroomProbe("file:///status")
+    for bad_timeout in (0, 0.0, -1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            RouterHeadroomProbe("http://router/status", timeout_s=bad_timeout)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            WorkerHealthPoller(registry(), timeout_s=bad_timeout)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            _fetch("http://127.0.0.1:1/status", timeout=bad_timeout)  # type: ignore[arg-type]
 
 
 def test_health() -> None:
@@ -83,6 +267,270 @@ def test_health() -> None:
     assert w and w.active_slots == w.max_slots == 3 and w.draining and w.witness_only
 
 
+def test_live_worker_daemon_health_headers_keys_and_proxy_immunity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Neon B1 + B2 + Opus NB #2: live worker_daemon /v1/health keys, token header, no env proxy."""
+    seen_headers: list[dict[str, str]] = []
+    live_health_payload = {
+        "ok": True,
+        "node": "worker-node-1",
+        "daemon_id": "deadbeef0123456789abcdef01234567",
+        "vcpus": 16,
+        "ram_free_mib": 24000,
+        "ramdisk_free_mib": 8000,
+        "active_sessions": 2,
+        "active_verifies": 1,
+        "available_verify_slots": 0,
+        "free_verify_slots": 0,
+        "host_cpus": [0, 1],
+        "exclusive_verify": True,
+        "jailed_verify": True,
+        "max_sessions": 6,
+        "snapshots_cached": 3,
+    }
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path != "/v1/health":
+                self.send_response(404)
+                self.end_headers()
+                return
+            seen_headers.append({k.lower(): v for k, v in self.headers.items()})
+            body = json.dumps(live_health_payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    # Hostile ambient proxy env vars must NEVER intercept loopback/mesh probes.
+    for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.setenv(var, "http://127.0.0.1:1")
+
+    workers = WorkerRegistry()
+    workers.register(
+        WorkerRecord("live-w", f"http://127.0.0.1:{port}", "cpu", max_slots=1),
+        now=10.0,
+    )
+    # Mark draining beforehand; live /v1/health omits "draining" and must preserve it.
+    assert workers.mark_draining("live-w", reason="rolling-upgrade")
+
+    poller = WorkerHealthPoller(workers, worker_token="tok-worker-xyz", timeout_s=2.0)
+    try:
+        assert poller.poll(now=20.0) == 1
+    finally:
+        poller.close()
+        server.shutdown()
+        server.server_close()
+
+    assert len(seen_headers) == 1
+    assert seen_headers[0].get("x-swarmlab-worker-token") == "tok-worker-xyz"
+    assert "authorization" not in seen_headers[0]
+
+    rec = workers.get("live-w")
+    assert rec is not None
+    assert rec.active_slots == 2
+    assert rec.max_slots == 6
+    assert rec.witness_only is True
+    assert rec.draining is True
+    assert rec.metadata["drain_reason"] == "rolling-upgrade"
+    assert rec.metadata["daemon_id"] == "deadbeef0123456789abcdef01234567"
+    assert rec.last_heartbeat_s == 20.0
+
+
+def test_poller_concurrent_deregister_and_drain_race() -> None:
+    """Neon B4 + Opus NB #3: concurrent deregister never resurrects; heartbeat/drain not clobbered."""
+    workers = WorkerRegistry()
+    workers.register(WorkerRecord("w-gone", "http://w-gone", "cpu", max_slots=4), now=10.0)
+    workers.register(WorkerRecord("w-live", "http://w-live", "cpu", max_slots=4), now=10.0)
+    entered = Event()
+    release = Event()
+    entered_count = 0
+    count_lock = threading.Lock()
+
+    def probe(w: WorkerRecord) -> dict[str, object]:
+        nonlocal entered_count
+        with count_lock:
+            entered_count += 1
+            if entered_count == 2:
+                entered.set()
+        release.wait(2.0)
+        return {
+            "ok": True,
+            "active_sessions": 3,
+            "max_sessions": 4,
+            "exclusive_verify": True,
+            "daemon_id": f"daemon-{w.worker_id}",
+        }
+
+    poller = WorkerHealthPoller(workers, probe, timeout_s=2.0, max_workers=4)
+    result_holder: list[int] = []
+    poll_thread = threading.Thread(target=lambda: result_holder.append(poller.poll(now=25.0)))
+    try:
+        poll_thread.start()
+        assert entered.wait(2.0)
+        # While probes are in flight:
+        # 1) w-gone is deregistered -> must NEVER be resurrected!
+        assert workers.deregister("w-gone") is True
+        # 2) w-live gets concurrently marked draining AND heartbeated (last_heartbeat_s changes):
+        #    poll must STILL apply its update without clobbering draining!
+        assert workers.mark_draining("w-live", reason="operator-drain") is True
+        assert workers.heartbeat("w-live", active_slots=1, now=20.0) is True
+        release.set()
+        poll_thread.join(timeout=3.0)
+    finally:
+        release.set()
+        poller.close()
+
+    assert result_holder == [1]
+    assert workers.get("w-gone") is None
+    live = workers.get("w-live")
+    assert live is not None
+    assert live.draining is True
+    assert live.metadata["drain_reason"] == "operator-drain"
+    assert live.active_slots == 3
+    assert live.witness_only is True
+    assert live.metadata["daemon_id"] == "daemon-w-live"
+    assert live.last_heartbeat_s == 25.0
+
+
+def test_poller_hung_worker_does_not_starve_healthy_workers() -> None:
+    """Neon B5: hung worker occupies at most 1 thread and is skipped across repeated poll() calls."""
+    workers = WorkerRegistry()
+    workers.register(WorkerRecord("a-hung", "http://a-hung", "cpu"), now=1.0)
+    workers.register(WorkerRecord("b-ok", "http://b-ok", "cpu"), now=1.0)
+    workers.register(WorkerRecord("c-ok", "http://c-ok", "cpu"), now=1.0)
+
+    release_hung = Event()
+    call_counts: dict[str, int] = {"a-hung": 0, "b-ok": 0, "c-ok": 0}
+    lock = threading.Lock()
+
+    def probe(w: WorkerRecord) -> dict[str, object]:
+        with lock:
+            call_counts[w.worker_id] += 1
+        if w.worker_id == "a-hung":
+            release_hung.wait(5.0)
+        return {"ok": True, "active_sessions": 0, "max_sessions": 2}
+
+    poller = WorkerHealthPoller(workers, probe, timeout_s=0.1, max_workers=2)
+    try:
+        for step in range(1, 5):
+            updated = poller.poll(now=10.0 + step)
+            assert updated == 2
+    finally:
+        release_hung.set()
+        poller.close()
+
+    # Hung worker was submitted ONCE and skipped while in-flight; healthy workers updated every tick.
+    assert call_counts["a-hung"] == 1
+    assert call_counts["b-ok"] == 4
+    assert call_counts["c-ok"] == 4
+
+
+def test_fetch_enforces_wall_clock_read_deadline() -> None:
+    """Neon B5: slow-trickle server cannot defeat _fetch wall-clock deadline."""
+    stop = Event()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(2)
+    port = srv.getsockname()[1]
+
+    def trickle_server() -> None:
+        try:
+            conn, _ = srv.accept()
+            with conn:
+                conn.recv(4096)
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    b"Content-Length: 500\r\n\r\n"
+                )
+                for _ in range(100):
+                    if stop.is_set():
+                        break
+                    try:
+                        conn.sendall(b" ")
+                    except OSError:
+                        break
+                    time.sleep(0.03)
+        except OSError:
+            pass
+
+    t = threading.Thread(target=trickle_server, daemon=True)
+    t.start()
+    start = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError):
+            _fetch(f"http://127.0.0.1:{port}/status", timeout=0.15)
+    finally:
+        stop.set()
+        srv.close()
+        t.join(timeout=1.0)
+    elapsed = time.monotonic() - start
+    assert elapsed < 0.8
+
+
+def test_reclaim_slots_on_deregister_ttl_restart_and_release_worker() -> None:
+    """Opus B1: dead, deregistered, TTL-expired, or restarted workers never permanently starve hills."""
+    # 1) Deregistration reclaims stuck slots and schedules on replacement worker.
+    workers = WorkerRegistry()
+    workers.register(
+        WorkerRecord("w1", "http://w1", "cpu", max_slots=2, metadata={"daemon_id": "d1"}),
+        now=10.0,
+    )
+    dispatched: list[tuple[str, str, str]] = []
+    supervisor = PortfolioSupervisor(workers, lambda h, w, u: dispatched.append((h, w, u)))
+    supervisor.register_hill(HillSpec("a", "p", "cpu", max_slots=2))
+
+    first = supervisor.tick(11.0, headroom=ROOM)
+    assert len(first.dispatched) == 2
+    assert supervisor.get_hill("a").active_slots == 2
+
+    assert workers.deregister("w1") is True
+    workers.register(WorkerRecord("w2", "http://w2", "cpu", max_slots=2), now=12.0)
+    second = supervisor.tick(13.0, headroom=ROOM)
+    assert second.dispatched == (("a", "w2", "http://w2"), ("a", "w2", "http://w2"))
+    assert supervisor.get_hill("a").active_slots == 2
+
+    # 2) TTL expiry reclaims slots on w2 when w2 goes stale and w3 is healthy.
+    workers.register(WorkerRecord("w3", "http://w3", "cpu", max_slots=2), now=200.0)
+    third = supervisor.tick(200.0, headroom=ROOM)
+    assert third.dispatched == (("a", "w3", "http://w3"), ("a", "w3", "http://w3"))
+    assert supervisor.get_hill("a").active_slots == 2
+
+    # 3) Worker restart (daemon_id change via heartbeat) reclaims slots immediately.
+    assert workers.heartbeat("w3", active_slots=0, daemon_id="d-new", now=201.0) is True
+    # First daemon_id discovery adopts "d-new" without false reclaim; next change reclaims!
+    assert supervisor.tick(202.0, headroom=ROOM).dispatched == ()
+    assert supervisor.get_hill("a").active_slots == 2
+
+    assert workers.heartbeat("w3", active_slots=0, daemon_id="d-restarted", now=203.0) is True
+    restarted = supervisor.tick(204.0, headroom=ROOM)
+    assert restarted.dispatched == (("a", "w3", "http://w3"), ("a", "w3", "http://w3"))
+    assert supervisor.get_hill("a").active_slots == 2
+
+    # 4) Deregister + immediate re-register with same worker_id (no daemon_id) bumps epoch -> reclaims!
+    assert workers.deregister("w3") is True
+    workers.register(WorkerRecord("w3", "http://w3", "cpu", max_slots=2), now=205.0)
+    rereg = supervisor.tick(206.0, headroom=ROOM)
+    assert rereg.dispatched == (("a", "w3", "http://w3"), ("a", "w3", "http://w3"))
+    assert supervisor.get_hill("a").active_slots == 2
+
+    # 5) Explicit release_worker(worker_id) releases across all hills and returns count.
+    assert supervisor.release_worker("w3") == 2
+    assert supervisor.get_hill("a").active_slots == 0
+    assert supervisor.release_worker("w3") == 0
+
+
 def test_reservation_rollback_and_rapid_ticks() -> None:
     calls: list[tuple[str, str, str]] = []
 
@@ -97,13 +545,34 @@ def test_reservation_rollback_and_rapid_ticks() -> None:
     assert first.dispatch_errors and supervisor.get_hill("a").active_slots == 0
     second = supervisor.tick(3, headroom=ROOM)
     assert second.plan.assignments["a"]["w"] == 1
-    assert second.dispatched == (("a", "w", "http://worker"),)
+    assert second.dispatched == (("a", "w", "http://w"),)
     assert supervisor.tick(4, headroom=ROOM).plan.total_allocated == 0
     assert len(calls) == 2
 
 
-def noop(hill: str, worker: str, url: str) -> None:
-    pass
+def test_base_exception_mid_batch_rolls_back_remaining_slots() -> None:
+    """Polish (Neon NB #2): BaseException mid-batch rolls back failed and undispatched slots."""
+
+    class _Abort(BaseException):
+        pass
+
+    dispatched: list[tuple[str, str, str]] = []
+
+    def dispatch(h: str, w: str, url: str) -> None:
+        if len(dispatched) == 1:
+            raise _Abort("interrupted")
+        dispatched.append((h, w, url))
+
+    supervisor = PortfolioSupervisor(registry(size=4), dispatch)
+    supervisor.register_hill(HillSpec("a", "p", "cpu", max_slots=3))
+    with pytest.raises(_Abort):
+        supervisor.tick(2, headroom=ROOM)
+
+    # First slot was dispatched and stays reserved; slots 2 and 3 were rolled back cleanly.
+    assert len(dispatched) == 1
+    assert supervisor.get_hill("a").active_slots == 1
+    assert supervisor.release_worker("w") == 1
+    assert supervisor.get_hill("a").active_slots == 0
 
 
 def test_stall_reallocation() -> None:
@@ -136,32 +605,100 @@ def test_tiers() -> None:
     supervisor = PortfolioSupervisor(registry(2), noop, headroom_probe=probe)
     supervisor.register_hill(HillSpec("a", "p", "cpu", inference_tier="frontier"))
     supervisor.register_hill(HillSpec("b", "p", "cpu", inference_tier="oss", max_slots=1))
-    assert supervisor.tick(2).dispatched == (("b", "w", "http://worker"),)
+    assert supervisor.tick(2).dispatched == (("b", "w", "http://w"),)
     busy["a"] = 1
-    assert supervisor.tick(3).dispatched == (("a", "w", "http://worker"),)
+    assert supervisor.tick(3).dispatched == (("a", "w", "http://w"),)
 
 
-def test_state(tmp_path: Path) -> None:
-    supervisor = PortfolioSupervisor(registry(), noop)
+def test_state_and_hardened_io(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Neon B3 + NB #1: atomic state, symlink/dir/FIFO rejection, FD safety, replace guard."""
+    supervisor = PortfolioSupervisor(registry(daemon_id="d1"), noop)
     supervisor.register_hill(HillSpec("a", "p", "cpu", required_tags=frozenset({"gpu"})))
     supervisor.record_episode_outcome("a", improved=False)
     supervisor.pause_hill("a")
     supervisor.register_hill(HillSpec("b", "p", "cpu"))
     supervisor.tick(2, headroom=ROOM)
-    path = supervisor.save_state(tmp_path / "state")
-    restored = PortfolioSupervisor(registry(), noop)
+    path = supervisor.save_state(tmp_path / "state.json")
+
+    restored = PortfolioSupervisor(registry(daemon_id="d1"), noop)
     assert restored.load_state(path) == 2
     assert restored.list_hills() == supervisor.list_hills()
     assert not restored.tick(3, headroom=ROOM).dispatched
     restored.record_episode_outcome("b", improved=True)
     assert restored.remove_hill("b")
+
+    # Populated idle portfolio refuses load_state unless replace=True.
+    with pytest.raises(ValueError, match="replace=True"):
+        restored.load_state(path)
+    assert restored.get_hill("a").paused
+
+    # Directory rejected by both save_state and load_state.
+    subdir = tmp_path / "adir"
+    subdir.mkdir()
+    with pytest.raises(ValueError):
+        restored.save_state(subdir)
+    with pytest.raises(ValueError):
+        restored.load_state(subdir)
+
+    # Symlink rejected by both save_state and load_state.
     link = tmp_path / "link"
     link.symlink_to(path)
     for operation in (restored.save_state, restored.load_state):
         with pytest.raises(ValueError):
             operation(link)
+
+    # FIFO rejected immediately without blocking (O_NONBLOCK + S_ISREG).
+    fifo_path = tmp_path / "state.fifo"
+    os.mkfifo(fifo_path)
+    t0 = time.monotonic()
+    with pytest.raises(ValueError, match="regular file"):
+        restored.load_state(fifo_path)
+    assert time.monotonic() - t0 < 1.0
+
+    # Corrupt/oversized state files raise ValueError and preserve prior state.
     for content in (b"{", b"{}", b" " * (MAX_STATE_BYTES + 1)):
-        path.write_bytes(content)
+        bad_path = tmp_path / "bad.json"
+        bad_path.write_bytes(content)
         with pytest.raises(ValueError):
-            restored.load_state(path)
+            restored.load_state(bad_path)
     assert restored.get_hill("a").paused
+
+    # Explicit replace=True works on idle populated portfolio, and refuses once active slots exist.
+    assert restored.load_state(path, replace=True) == 2
+    with pytest.raises(ValueError, match="active portfolio"):
+        restored.load_state(path, replace=True)
+
+    # FD ownership safety: read failure after os.fdopen must not double-close fd.
+    fresh = PortfolioSupervisor(registry(), noop)
+    real_fdopen = os.fdopen
+    real_close = os.close
+    opened_fds: list[int] = []
+    closed_via_os_close: list[int] = []
+
+    class _FailingReader:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def __enter__(self) -> "_FailingReader":
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+            self._inner.close()
+
+        def read(self, _size: int = -1) -> bytes:
+            raise OSError("simulated read error")
+
+    def fake_fdopen(fd: int, mode: str = "r") -> Any:
+        opened_fds.append(fd)
+        return _FailingReader(real_fdopen(fd, mode))
+
+    def spy_close(fd: int) -> None:
+        closed_via_os_close.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(daemon_mod.os, "fdopen", fake_fdopen)
+    monkeypatch.setattr(daemon_mod.os, "close", spy_close)
+    with pytest.raises(OSError, match="simulated read error"):
+        fresh.load_state(path)
+    assert len(opened_fds) == 1
+    assert opened_fds[0] not in closed_via_os_close

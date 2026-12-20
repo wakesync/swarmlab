@@ -1,24 +1,28 @@
 """Tick-driven portfolio supervision. Dispatchers enqueue work and return promptly."""
 
+import errno
 import json
 import math
 import os
+import stat
 import tempfile
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
+from dataclasses import replace as _replace
 from pathlib import Path
 from threading import Lock
 from typing import Any, cast
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from swarmlab.cluster.registry import WorkerRecord, WorkerRegistry
+from swarmlab.cluster.registry import WorkerRecord, WorkerRegistry, WorkerSnapshot
 from swarmlab.core.portfolio import AllocationPlan, HillSpec, PoolHeadroom, allocate_portfolio
 
 MAX_STATE_BYTES = 4 * 1024 * 1024
+_READ_CHUNK_BYTES = 16384
 _NO_ROOM = PoolHeadroom(0, 0)
 type Payload = Mapping[str, object]
 type Dispatch = tuple[str, str, str]
@@ -38,6 +42,12 @@ def _count(value: object) -> int:
     return value
 
 
+def _positive_int(value: object) -> int:
+    if type(value) is not int or value < 1:
+        raise ValueError("expected positive integer")
+    return value
+
+
 def _flag(value: object) -> bool:
     if not isinstance(value, bool):
         raise ValueError("expected boolean")
@@ -52,31 +62,150 @@ def _seconds(value: object) -> float:
         or value < 0
     ):
         raise ValueError("invalid duration")
+    return float(value)
+
+
+def _positive_seconds(value: object) -> float:
+    sec = _seconds(value)
+    if sec <= 0:
+        raise ValueError("duration must be > 0")
+    return sec
+
+
+def _token(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise ValueError("invalid auth token")
     return value
 
 
-def parse_router_headroom(payload: Payload, *, safety_margin: int = 0) -> PoolHeadroom:
+def _nonempty_str(value: object, name: str) -> str:
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ValueError(f"expected non-empty {name}")
+    return value
+
+
+@dataclass(frozen=True)
+class RouterHeadroomSnapshot:
+    """Parsed router capacity and instantaneous inflight counts.
+
+    ``frontier_limit`` is already net of ``safety_margin``.
+    """
+
+    frontier_limit: int
+    frontier_inflight: int
+    oss_limit: int
+    oss_inflight: int
+
+    @property
+    def raw_headroom(self) -> PoolHeadroom:
+        return PoolHeadroom(
+            max(0, self.frontier_limit - self.frontier_inflight),
+            max(0, self.oss_limit - self.oss_inflight),
+        )
+
+
+def parse_router_snapshot(payload: Payload, *, safety_margin: int = 0) -> RouterHeadroomSnapshot:
+    """Parse router ``/status`` payload into capacity and inflight totals.
+
+    Matches live ``swarm_router_v2.py`` ``/status`` keys:
+      - ``pool_limits`` / ``pool_inflight``: provider concurrency limits and
+        instantaneous HTTP inflight counts (live router mirrors ``oss-<name>``
+        keys here as well as under ``oss_backends``).
+      - ``oss_backends[name]``: per-backend ``limit``, ``inflight``, and
+        ``cooldown_s`` (backends with ``cooldown_s > 0`` are excluded).
+
+    Optional fallback keys supported for simplified probes/fixtures:
+      - ``oss_limits`` / ``oss_inflight`` when ``oss_backends`` omits them.
+      - ``oss_backends[name].healthy`` (bool, defaults to ``True``).
+
+    ``safety_margin`` reserves frontier slots from ``frontier_limit``.
+    """
     data = _mapping(payload)
     limits = _mapping(data.get("pool_limits", {}))
     busy = _mapping(data.get("pool_inflight", {}))
-    frontier = 0
+    frontier_limit_raw = 0
+    frontier_free_raw = 0
     for name, limit in limits.items():
-        free = max(0, _count(limit) - _count(busy.get(name, 0)))
+        cap = _count(limit)
+        active = _count(busy.get(name, 0))
         # The live router mirrors OSS counters here as well as in oss_backends.
         if not name.startswith("oss-"):
-            frontier += free
+            frontier_limit_raw += cap
+            frontier_free_raw += max(0, cap - active)
+    margin = _count(safety_margin)
+    frontier_limit = max(0, frontier_limit_raw - margin)
+    frontier_free = max(0, frontier_free_raw - margin)
+    frontier_inflight = frontier_limit - frontier_free
+
     backends = _mapping(data.get("oss_backends", {}))
     caps = _mapping(data.get("oss_limits", {}))
     used = _mapping(data.get("oss_inflight", {}))
-    oss = 0
+    oss_limit = 0
+    oss_free = 0
     for name in backends.keys() | caps.keys():
         row = _mapping(backends.get(name, {}))
         key = "oss-" + name
         cap = _count(row.get("limit", caps.get(name, limits.get(key, 0))))
         active = _count(row.get("inflight", used.get(name, busy.get(key, 0))))
         if _seconds(row.get("cooldown_s", 0)) == 0 and _flag(row.get("healthy", True)):
-            oss += max(0, cap - active)
-    return PoolHeadroom(max(0, frontier - _count(safety_margin)), oss)
+            oss_limit += cap
+            oss_free += max(0, cap - active)
+    oss_inflight = oss_limit - oss_free
+    return RouterHeadroomSnapshot(
+        frontier_limit=frontier_limit,
+        frontier_inflight=frontier_inflight,
+        oss_limit=oss_limit,
+        oss_inflight=oss_inflight,
+    )
+
+
+def parse_router_headroom(payload: Payload, *, safety_margin: int = 0) -> PoolHeadroom:
+    """Parse router ``/status`` into raw instantaneous ``PoolHeadroom``.
+
+    ``safety_margin`` applies to ``frontier_slots``. Note that router
+    ``inflight`` counts instantaneous HTTP requests rather than running
+    rollouts; use :func:`adjust_headroom_for_active_rollouts` (which
+    :class:`PortfolioSupervisor` applies automatically when probing via
+    :class:`RouterHeadroomProbe`) to prevent over-admission while rollouts
+    execute tools or witness verification.
+    """
+    return parse_router_snapshot(payload, safety_margin=safety_margin).raw_headroom
+
+
+def adjust_headroom_for_active_rollouts(
+    snapshot: RouterHeadroomSnapshot,
+    *,
+    frontier_active: int = 0,
+    oss_active: int = 0,
+    any_active: int = 0,
+) -> PoolHeadroom:
+    """Compute remaining inference headroom accounting for tracked running rollouts.
+
+    Router ``inflight`` reflects instantaneous LLM HTTP calls, so rollouts in
+    tool execution or witness verification read as 0. Using
+    ``limit - max(router_inflight, tracked)`` per tier prevents both
+    over-admission and double-counting rollouts currently inside an LLM call.
+    ``"any"``-tier rollouts not already covered by unattributed router inflight
+    consume OSS headroom first and spill to frontier (matching Layer-0
+    ``allocate_portfolio``).
+    """
+    f_active = _count(frontier_active)
+    o_active = _count(oss_active)
+    a_active = _count(any_active)
+
+    rem_frontier = max(0, snapshot.frontier_limit - max(snapshot.frontier_inflight, f_active))
+    rem_oss = max(0, snapshot.oss_limit - max(snapshot.oss_inflight, o_active))
+
+    unattributed_inflight = max(0, snapshot.frontier_inflight - f_active) + max(
+        0, snapshot.oss_inflight - o_active
+    )
+    extra_any = max(0, a_active - unattributed_inflight)
+    oss_deduct = min(rem_oss, extra_any)
+    rem_oss -= oss_deduct
+    rem_frontier = max(0, rem_frontier - (extra_any - oss_deduct))
+    return PoolHeadroom(rem_frontier, rem_oss)
 
 
 def _url(url: str) -> str:
@@ -98,14 +227,41 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _fetch(url: str, timeout: float, token: str | None = None) -> Payload:
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    request = Request(_url(url), headers=headers)
-    with build_opener(_NoRedirect()).open(request, timeout=timeout) as response:
-        raw: bytes = response.read(MAX_STATE_BYTES + 1)
-    if len(raw) > MAX_STATE_BYTES:
-        raise ValueError("response too large")
-    return _mapping(json.loads(raw))
+def _fetch(
+    url: str,
+    timeout: float,
+    *,
+    headers: Mapping[str, str] | None = None,
+) -> Payload:
+    timeout = _positive_seconds(timeout)
+    deadline = time.monotonic() + timeout
+    request = Request(_url(url), headers=dict(headers) if headers else {})
+    chunks: list[bytes] = []
+    total = 0
+    # ProxyHandler({}) disables ambient HTTP_PROXY/HTTPS_PROXY/ALL_PROXY env vars
+    # so local/private-mesh probes cannot be intercepted or leak auth tokens.
+    opener = build_opener(ProxyHandler({}), _NoRedirect())
+    with opener.open(request, timeout=timeout) as response:
+        read_chunk: Callable[[int], bytes] = getattr(response, "read1", response.read)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"read deadline exceeded for {url}")
+            fp = getattr(response, "fp", None)
+            if fp is not None:
+                raw_stream = getattr(fp, "raw", None)
+                raw_sock = getattr(raw_stream, "_sock", None)
+                if raw_sock is not None and hasattr(raw_sock, "settimeout"):
+                    raw_sock.settimeout(remaining)
+            to_read = min(_READ_CHUNK_BYTES, MAX_STATE_BYTES + 1 - total)
+            chunk = read_chunk(to_read)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_STATE_BYTES:
+                raise ValueError("response too large")
+            chunks.append(chunk)
+    return _mapping(json.loads(b"".join(chunks)))
 
 
 class RouterHeadroomProbe:
@@ -117,24 +273,35 @@ class RouterHeadroomProbe:
         fetcher: Callable[[str, float], Payload] | None = None,
         *,
         safety_margin: int = 0,
+        bearer_token: str | None = None,
     ):
         self.url = _url(status_url)
-        self.timeout = _seconds(timeout_s)
+        self.timeout = _positive_seconds(timeout_s)
         self.fallback = fallback_headroom
-        self.fetcher = fetcher or _fetch
+        token = _token(bearer_token)
+        self.fetcher: Callable[[str, float], Payload]
+        if fetcher is not None:
+            self.fetcher = fetcher
+        else:
+            headers = {"Authorization": f"Bearer {token}"} if token else None
+            self.fetcher = lambda u, t: _fetch(u, t, headers=headers)
         self.margin = _count(safety_margin)
         self.last_error: str | None = None
 
-    def probe(self) -> PoolHeadroom:
+    def probe_snapshot(self) -> RouterHeadroomSnapshot | None:
         try:
-            result = parse_router_headroom(
+            snapshot = parse_router_snapshot(
                 self.fetcher(self.url, self.timeout), safety_margin=self.margin
             )
         except Exception as exc:
             self.last_error = repr(exc)
-            return self.fallback
+            return None
         self.last_error = None
-        return result
+        return snapshot
+
+    def probe(self) -> PoolHeadroom:
+        snapshot = self.probe_snapshot()
+        return self.fallback if snapshot is None else snapshot.raw_headroom
 
     __call__ = probe
 
@@ -147,60 +314,106 @@ class WorkerHealthPoller:
         registry: WorkerRegistry,
         probe: Callable[[WorkerRecord], Payload] | None = None,
         *,
-        bearer_token: str | None = None,
-        timeout_s: float = 2,
+        worker_token: str | None = None,
+        timeout_s: float = 2.0,
         max_workers: int = 8,
     ):
         self.registry = registry
-        self.timeout = _seconds(timeout_s)
+        self.timeout = _positive_seconds(timeout_s)
+        max_workers = _positive_int(max_workers)
+        token = _token(worker_token)
+        headers = {"X-Swarmlab-Worker-Token": token} if token else None
         self.probe: Callable[[WorkerRecord], Payload] = probe or (
-            lambda w: _fetch(w.url.rstrip("/") + "/v1/health", self.timeout, bearer_token)
+            lambda w: _fetch(w.url.rstrip("/") + "/v1/health", self.timeout, headers=headers)
         )
         self.pool = ThreadPoolExecutor(max_workers=max_workers)
         self.pending: dict[str, Future[Payload]] = {}
+        self._cursor = 0
         self.lock = Lock()
 
     def close(self) -> None:
         self.pool.shutdown(wait=False, cancel_futures=True)
 
-    def _update(self, w: WorkerRecord, data: Payload, now: float | None) -> bool:
-        if not data or not _flag(data.get("ok", True)) or self.registry.get(w.worker_id) != w:
+    def _update(self, snap: WorkerSnapshot, data: Payload, now: float | None) -> bool:
+        w = snap.record
+        if not data or not _flag(data.get("ok", True)):
             return False
-        cap = _count(data.get("max_slots", w.max_slots))
-        active = min(
-            cap, _count(data.get("active_slots", data.get("active_sessions", w.active_slots)))
-        )
-        new = replace(
-            w,
-            max_slots=cap,
-            active_slots=active,
-            draining=_flag(data.get("draining", w.draining)),
-            witness_only=_flag(data.get("witness_only", w.witness_only)),
-        )
-        # Registry.heartbeat supports only counts. Flag changes need a full record.
-        if (new.draining, new.witness_only) != (w.draining, w.witness_only):
-            if now is not None and now < w.last_heartbeat_s:
-                return False
-            self.registry.register(new, now=now)
-            return True
-        return self.registry.heartbeat(w.worker_id, max_slots=cap, active_slots=active, now=now)
+
+        cap: int | None = None
+        if "max_slots" in data:
+            cap = _count(data["max_slots"])
+        elif "max_sessions" in data:
+            cap = _count(data["max_sessions"])
+
+        raw_active: int | None = None
+        if "active_slots" in data:
+            raw_active = _count(data["active_slots"])
+        elif "active_sessions" in data:
+            raw_active = _count(data["active_sessions"])
+
+        witness_only: bool | None = None
+        if "witness_only" in data:
+            witness_only = _flag(data["witness_only"])
+        elif "exclusive_verify" in data:
+            witness_only = _flag(data["exclusive_verify"])
+
+        draining: bool | None = None
+        if "draining" in data:
+            draining = _flag(data["draining"])
+
+        daemon_id: str | None = None
+        if "daemon_id" in data and data["daemon_id"] is not None:
+            daemon_id = _nonempty_str(data["daemon_id"], "daemon_id")
+
+        try:
+            return self.registry.heartbeat(
+                w.worker_id,
+                active_slots=raw_active,
+                max_slots=cap,
+                draining=draining,
+                witness_only=witness_only,
+                daemon_id=daemon_id,
+                expected_epoch=snap.epoch,
+                clamp_active=True,
+                now=now,
+            )
+        except ValueError:
+            return False
 
     def poll(self, now: float | None = None) -> int:
         with self.lock:
-            jobs: dict[Future[Payload], WorkerRecord] = {}
             self.pending = {k: f for k, f in self.pending.items() if not f.done()}
-            for w in self.registry.list_workers():
-                if w.worker_id not in self.pending:
-                    job = self.pool.submit(self.probe, w)
-                    self.pending[w.worker_id] = job
-                    jobs[job] = w
+            snapshots = self.registry.snapshot()
+            if not snapshots:
+                return 0
+            start = self._cursor % len(snapshots)
+            self._cursor += 1
+            ordered = snapshots[start:] + snapshots[:start]
+
+            jobs: dict[Future[Payload], WorkerSnapshot] = {}
+            for snap in ordered:
+                wid = snap.record.worker_id
+                if wid not in self.pending:
+                    job = self.pool.submit(self.probe, snap.record)
+                    self.pending[wid] = job
+                    jobs[job] = snap
+            if not jobs:
+                return 0
+
             done, late = wait(jobs, timeout=self.timeout)
             for job in late:
-                job.cancel()
+                wid = jobs[job].record.worker_id
+                if job.cancel() and self.pending.get(wid) is job:
+                    del self.pending[wid]
+
             updated = 0
             for job in done:
+                snap = jobs[job]
+                wid = snap.record.worker_id
+                if self.pending.get(wid) is job:
+                    del self.pending[wid]
                 try:
-                    updated += self._update(jobs[job], _mapping(job.result()), now)
+                    updated += self._update(snap, _mapping(job.result()), now)
                 except Exception:
                     # A bad response or failed probe must not refresh the worker TTL.
                     continue
@@ -225,15 +438,18 @@ class PortfolioSupervisor:
         *,
         health_poller: WorkerHealthPoller | None = None,
         headroom_probe: Callable[[], PoolHeadroom] | None = None,
+        worker_ttl_s: float = 60.0,
     ):
         self.registry = registry
         self.dispatcher = dispatcher
         self.poller = health_poller
         self.probe = headroom_probe
+        self.worker_ttl_s = _seconds(worker_ttl_s)
         self._lock = Lock()
         self._ticks = Lock()
         self._hills: dict[str, HillSpec] = {}
         self._slots: Counter[tuple[str, str]] = Counter()
+        self._worker_identities: dict[str, tuple[int | None, str]] = {}
 
     def register_hill(self, hill: HillSpec) -> None:
         with self._lock:
@@ -252,11 +468,13 @@ class PortfolioSupervisor:
 
     def pause_hill(self, hill_id: str) -> None:
         with self._lock:
-            self._hills[hill_id] = replace(self._hills[hill_id], paused=True)
+            self._hills[hill_id] = _replace(self._hills[hill_id], paused=True)
 
     def resume_hill(self, hill_id: str) -> None:
         with self._lock:
-            self._hills[hill_id] = replace(self._hills[hill_id], paused=False, consecutive_stalls=0)
+            self._hills[hill_id] = _replace(
+                self._hills[hill_id], paused=False, consecutive_stalls=0
+            )
 
     def get_hill(self, hill_id: str) -> HillSpec:
         with self._lock:
@@ -272,7 +490,26 @@ class PortfolioSupervisor:
             if not self._slots[h, w]:
                 del self._slots[h, w]
             hill = self._hills[h]
-            self._hills[h] = replace(hill, active_slots=hill.active_slots - 1)
+            self._hills[h] = _replace(hill, active_slots=max(0, hill.active_slots - 1))
+            if not any(worker == w for (_, worker) in self._slots):
+                self._worker_identities.pop(w, None)
+
+    def _release_worker_locked(self, worker_id: str) -> int:
+        keys = [(h, w) for (h, w) in self._slots if w == worker_id]
+        released = 0
+        for h, w in keys:
+            count = self._slots.pop((h, w))
+            released += count
+            hill = self._hills[h]
+            self._hills[h] = _replace(hill, active_slots=max(0, hill.active_slots - count))
+        self._worker_identities.pop(worker_id, None)
+        return released
+
+    def release_worker(self, worker_id: str) -> int:
+        """Reclaim all supervisor-tracked slots reserved on ``worker_id``."""
+        _nonempty_str(worker_id, "worker_id")
+        with self._lock:
+            return self._release_worker_locked(worker_id)
 
     def record_episode_outcome(
         self,
@@ -284,7 +521,7 @@ class PortfolioSupervisor:
     ) -> None:
         with self._lock:
             hill = self._hills[hill_id]
-            self._hills[hill_id] = replace(
+            self._hills[hill_id] = _replace(
                 hill,
                 consecutive_stalls=0 if improved else hill.consecutive_stalls + 1,
                 recent_improvements=max(
@@ -297,126 +534,275 @@ class PortfolioSupervisor:
                 if worker_id is not None:
                     self._release(hill_id, worker_id)
 
+    def _reclaim_stale_workers_locked(self, by_id: Mapping[str, WorkerSnapshot]) -> None:
+        reserved_workers = {w for (_, w) in self._slots}
+        for wid in reserved_workers:
+            snap = by_id.get(wid)
+            if snap is None or not snap.capability.healthy:
+                self._release_worker_locked(wid)
+                continue
+            current_daemon = snap.record.metadata.get("daemon_id", "")
+            prior = self._worker_identities.get(wid)
+            if prior is None:
+                self._worker_identities[wid] = (snap.epoch, current_daemon)
+                continue
+            prior_epoch, prior_daemon = prior
+            if (prior_epoch is not None and snap.epoch != prior_epoch) or (
+                prior_daemon and current_daemon != prior_daemon
+            ):
+                self._release_worker_locked(wid)
+            elif prior_epoch is None or (not prior_daemon and current_daemon):
+                self._worker_identities[wid] = (snap.epoch, current_daemon)
+
+    def _tracked_rollouts_by_tier_locked(self) -> tuple[int, int, int]:
+        frontier = 0
+        oss = 0
+        any_tier = 0
+        for hill in self._hills.values():
+            if hill.inference_tier == "frontier":
+                frontier += hill.active_slots
+            elif hill.inference_tier == "oss":
+                oss += hill.active_slots
+            else:
+                any_tier += hill.active_slots
+        return frontier, oss, any_tier
+
     def tick(
-        self, now: float | None = None, *, headroom: PoolHeadroom | None = None
+        self,
+        now: float | None = None,
+        *,
+        headroom: PoolHeadroom | RouterHeadroomSnapshot | None = None,
     ) -> SupervisorTickResult:
         with self._ticks:
             if self.poller:
                 self.poller.poll(now)
+
+            router_snapshot: RouterHeadroomSnapshot | None = None
+            raw_headroom: PoolHeadroom | None = None
             if headroom is None:
-                headroom = self.probe() if self.probe else PoolHeadroom(0, 0)
-            ts = time.time() if now is None else now
+                if isinstance(self.probe, RouterHeadroomProbe):
+                    router_snapshot = self.probe.probe_snapshot()
+                    if router_snapshot is None:
+                        raw_headroom = self.probe.fallback
+                elif self.probe is not None:
+                    raw_headroom = self.probe()
+                else:
+                    raw_headroom = _NO_ROOM
+            elif isinstance(headroom, RouterHeadroomSnapshot):
+                router_snapshot = headroom
+            else:
+                raw_headroom = headroom
+
+            ts = time.time() if now is None else _seconds(now)
             with self._lock:
+                snapshots = self.registry.snapshot(now=ts, ttl_s=self.worker_ttl_s)
+                by_id = {s.record.worker_id: s for s in snapshots}
+                self._reclaim_stale_workers_locked(by_id)
+
+                if router_snapshot is not None:
+                    f_active, o_active, a_active = self._tracked_rollouts_by_tier_locked()
+                    effective_headroom = adjust_headroom_for_active_rollouts(
+                        router_snapshot,
+                        frontier_active=f_active,
+                        oss_active=o_active,
+                        any_active=a_active,
+                    )
+                else:
+                    assert raw_headroom is not None
+                    effective_headroom = raw_headroom
+
                 tracked: Counter[str] = Counter()
                 for (_, worker), count in self._slots.items():
                     tracked[worker] += count
                 workers = [
-                    replace(
-                        w, active_slots=min(w.max_slots, max(w.active_slots, tracked[w.worker_id]))
+                    _replace(
+                        s.capability,
+                        active_slots=min(
+                            s.capability.max_slots,
+                            max(s.capability.active_slots, tracked[s.record.worker_id]),
+                        ),
                     )
-                    for w in self.registry.capabilities(now=ts)
+                    for s in snapshots
                 ]
-                plan = allocate_portfolio(self._hills.values(), workers, headroom)
-                urls = {r.worker_id: r.url for r in self.registry.list_workers()}
+                plan = allocate_portfolio(self._hills.values(), workers, effective_headroom)
                 # Reserve the batch before dropping the state lock for external calls.
                 batch: list[Dispatch] = []
                 for h, placements in sorted(plan.assignments.items()):
                     for w, n in sorted(placements.items()):
-                        if not n or w not in urls:
+                        if not n:
                             continue
+                        snap = by_id[w]
                         self._slots[h, w] += n
+                        self._worker_identities[w] = (
+                            snap.epoch,
+                            snap.record.metadata.get("daemon_id", ""),
+                        )
                         hill = self._hills[h]
-                        self._hills[h] = replace(hill, active_slots=hill.active_slots + n)
-                        batch.extend([(h, w, urls[w])] * n)
+                        self._hills[h] = _replace(hill, active_slots=hill.active_slots + n)
+                        batch.extend([(h, w, snap.record.url)] * n)
+
             sent: list[Dispatch] = []
             errors: list[str] = []
-            for item in batch:
-                try:
-                    self.dispatcher(*item)
-                except Exception as exc:
+            processed = 0
+            try:
+                for item in batch:
+                    try:
+                        self.dispatcher(*item)
+                    except Exception as exc:
+                        with self._lock:
+                            self._release(item[0], item[1])
+                        errors.append(f"{item[0]}/{item[1]}: {exc!r}")
+                        processed += 1
+                    else:
+                        sent.append(item)
+                        processed += 1
+            finally:
+                if processed < len(batch):
                     with self._lock:
-                        self._release(item[0], item[1])
-                    errors.append(f"{item[0]}/{item[1]}: {exc!r}")
-                else:
-                    sent.append(item)
+                        for pending_item in batch[processed:]:
+                            self._release(pending_item[0], pending_item[1])
+
             return SupervisorTickResult(
-                plan, tuple(sent), tuple(errors), headroom, sum(w.healthy for w in workers), ts
+                plan,
+                tuple(sent),
+                tuple(errors),
+                effective_headroom,
+                sum(w.healthy for w in workers),
+                ts,
             )
 
     def save_state(self, path: Path | str) -> Path:
         target = Path(path)
         if target.is_symlink():
-            raise ValueError("symlink state")
+            raise ValueError(f"refusing to overwrite symlink state path: {target}")
+        if target.exists() and target.is_dir():
+            raise ValueError(f"state path is a directory: {target}")
         with self._lock:
-            state = {
+            state: dict[str, object] = {
                 "version": 1,
                 "hills": [
                     dict(asdict(h), required_tags=sorted(h.required_tags))
                     for h in self._hills.values()
                 ],
                 "slots": [[h, w, n] for (h, w), n in self._slots.items()],
+                "worker_daemon_ids": {
+                    w: daemon_id
+                    for w, (_, daemon_id) in sorted(self._worker_identities.items())
+                    if daemon_id
+                },
             }
-        raw = json.dumps(state).encode()
+        raw = json.dumps(state).encode("utf-8")
         if len(raw) > MAX_STATE_BYTES:
             raise ValueError("state too large")
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as f:
-                tmp = Path(f.name)
-                f.write(raw)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, target)
-        finally:
-            if tmp is not None:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp = Path(handle.name)
+            try:
+                handle.write(raw)
+                handle.flush()
+                os.fsync(handle.fileno())
+            except BaseException:
                 tmp.unlink(missing_ok=True)
+                raise
+        try:
+            if target.is_symlink():
+                raise ValueError(f"refusing to overwrite symlink state path: {target}")
+            if target.exists() and target.is_dir():
+                raise ValueError(f"state path is a directory: {target}")
+            os.replace(tmp, target)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
         return target
 
-    def load_state(self, path: Path | str) -> int:
+    def load_state(self, path: Path | str, *, replace: bool = False) -> int:
+        _flag(replace)
         source = Path(path)
-        if source.is_symlink() or not source.is_file():
-            raise ValueError("expected regular state file")
-        with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW), "rb") as f:
-            raw = f.read(MAX_STATE_BYTES + 1)
-        if len(raw) > MAX_STATE_BYTES:
-            raise ValueError("state too large")
-        hills: dict[str, HillSpec] = {}
-        slots: Counter[tuple[str, str]] = Counter()
-        totals: Counter[str] = Counter()
-        try:
-            state = _mapping(json.loads(raw))
-            if _count(state["version"]) != 1:
-                raise ValueError("state version")
-            for entry in _array(state["hills"]):
-                fields: dict[str, Any] = dict(_mapping(entry))
-                fields["required_tags"] = frozenset(_array(fields["required_tags"]))
-                hill = HillSpec(**fields)
-                if hill.hill_id in hills:
-                    raise ValueError("duplicate hill")
-                hills[hill.hill_id] = hill
-            for row in _array(state["slots"]):
-                h, w, n = _array(row)
-                if (
-                    not isinstance(h, str)
-                    or h not in hills
-                    or not isinstance(w, str)
-                    or not w
-                    or (h, w) in slots
-                    or not _count(n)
-                ):
-                    raise ValueError("invalid reservation")
-                slots[h, w] = _count(n)
-                totals[h] += _count(n)
-            if any(totals[k] != v.active_slots for k, v in hills.items()):
-                raise ValueError("slot mismatch")
-        except (KeyError, TypeError, RecursionError) as exc:
-            raise ValueError("invalid state") from exc
-        with self._lock:
-            if self._slots:
-                raise ValueError("cannot replace active portfolio")
-            self._hills, self._slots = hills, slots
-        return len(hills)
+        with self._ticks:
+            if source.is_symlink():
+                raise ValueError(f"refusing symlink state path: {source}")
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            try:
+                fd = os.open(source, flags)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise ValueError(f"refusing symlink state path: {source}") from exc
+                raise
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"state path must be a regular file: {source}")
+                if st.st_size > MAX_STATE_BYTES:
+                    raise ValueError(f"state file exceeds maximum size ({MAX_STATE_BYTES} bytes)")
+                handle = os.fdopen(fd, "rb")
+                fd = -1
+                with handle:
+                    raw = handle.read(MAX_STATE_BYTES + 1)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            if len(raw) > MAX_STATE_BYTES:
+                raise ValueError(f"state file exceeds maximum size ({MAX_STATE_BYTES} bytes)")
+
+            hills: dict[str, HillSpec] = {}
+            slots: Counter[tuple[str, str]] = Counter()
+            totals: Counter[str] = Counter()
+            identities: dict[str, tuple[int | None, str]] = {}
+            try:
+                state = _mapping(json.loads(raw.decode("utf-8")))
+                if _count(state["version"]) != 1:
+                    raise ValueError("state version")
+                for entry in _array(state["hills"]):
+                    fields: dict[str, Any] = dict(_mapping(entry))
+                    fields["required_tags"] = frozenset(_array(fields["required_tags"]))
+                    hill = HillSpec(**fields)
+                    if hill.hill_id in hills:
+                        raise ValueError("duplicate hill")
+                    hills[hill.hill_id] = hill
+                for row in _array(state["slots"]):
+                    h, w, n = _array(row)
+                    if (
+                        not isinstance(h, str)
+                        or h not in hills
+                        or not isinstance(w, str)
+                        or not w
+                        or (h, w) in slots
+                        or not _count(n)
+                    ):
+                        raise ValueError("invalid reservation")
+                    slots[h, w] = _count(n)
+                    totals[h] += _count(n)
+                if any(totals[k] != v.active_slots for k, v in hills.items()):
+                    raise ValueError("slot mismatch")
+                raw_ids = state.get("worker_daemon_ids", {})
+                for wid, did in _mapping(raw_ids).items():
+                    if not isinstance(did, str) or not did or did != did.strip():
+                        raise ValueError("invalid worker_daemon_ids")
+                    identities[wid] = (None, did)
+            except (
+                UnicodeDecodeError,
+                json.JSONDecodeError,
+                KeyError,
+                TypeError,
+                RecursionError,
+            ) as exc:
+                raise ValueError("invalid state") from exc
+
+            with self._lock:
+                if self._slots:
+                    raise ValueError("cannot replace active portfolio")
+                if self._hills and not replace:
+                    raise ValueError("cannot replace populated portfolio without replace=True")
+                self._hills = hills
+                self._slots = slots
+                self._worker_identities = identities
+            return len(hills)
 
 
 def _array(value: object) -> list[object]:

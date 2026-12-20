@@ -1382,6 +1382,74 @@ def test_registry_load_snapshot_no_fd_double_close_on_read_error(
     assert opened_fds[0] not in closed_via_os_close
 
 
+def test_registry_atomic_heartbeat_flags_epochs_and_snapshot() -> None:
+    """Atomic heartbeat flag updates, epoch bumps on restart/reregister, and consistent snapshot."""
+    reg = WorkerRegistry()
+    reg.register(
+        WorkerRecord("w1", "http://10.0.0.1:8080", "cpu_firecracker", max_slots=4),
+        now=100.0,
+    )
+    ep1 = reg.epoch("w1")
+    assert ep1 is not None and ep1 >= 1
+
+    # Omitting draining preserves mark_draining atomically while updating witness_only & daemon_id.
+    assert reg.mark_draining("w1", reason="maint") is True
+    assert (
+        reg.heartbeat(
+            "w1",
+            active_slots=9,
+            max_slots=3,
+            witness_only=True,
+            daemon_id="d1",
+            expected_epoch=ep1,
+            clamp_active=True,
+            now=105.0,
+        )
+        is True
+    )
+    rec = reg.get("w1")
+    assert rec is not None
+    assert rec.draining is True
+    assert rec.metadata["drain_reason"] == "maint"
+    assert rec.metadata["daemon_id"] == "d1"
+    assert rec.witness_only is True
+    assert rec.active_slots == 3
+    assert rec.max_slots == 3
+    assert reg.epoch("w1") == ep1
+
+    # Changing daemon_id bumps registration epoch.
+    assert reg.heartbeat("w1", daemon_id="d2", expected_epoch=ep1, now=106.0) is True
+    ep2 = reg.epoch("w1")
+    assert ep2 is not None and ep2 > ep1
+
+    # Stale expected_epoch is rejected without mutating state.
+    assert reg.heartbeat("w1", active_slots=0, expected_epoch=ep1, now=107.0) is False
+    rec2 = reg.get("w1")
+    assert rec2 is not None and rec2.active_slots == 3
+
+    # Atomic snapshot pairs record, capability, and epoch consistently.
+    snaps = reg.snapshot(now=110.0, ttl_s=60.0)
+    assert len(snaps) == 1
+    assert snaps[0].record.worker_id == "w1"
+    assert snaps[0].capability.healthy is True
+    assert snaps[0].capability.witness_only is True
+    assert snaps[0].epoch == ep2
+
+    # Deregister clears epoch and heartbeat returns False without resurrection.
+    assert reg.deregister("w1") is True
+    assert reg.epoch("w1") is None
+    assert reg.heartbeat("w1", daemon_id="d3", now=111.0) is False
+    assert reg.get("w1") is None
+
+    # Re-registering same worker_id yields a strictly higher epoch.
+    reg.register(
+        WorkerRecord("w1", "http://10.0.0.1:8080", "cpu_firecracker", max_slots=4),
+        now=112.0,
+    )
+    ep3 = reg.epoch("w1")
+    assert ep3 is not None and ep3 > ep2
+
+
 # ---------------------------------------------------------------------------
 # Layering and architecture lint verification
 # ---------------------------------------------------------------------------

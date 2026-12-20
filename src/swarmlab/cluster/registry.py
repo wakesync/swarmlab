@@ -237,12 +237,28 @@ def _deserialize_record(payload: object) -> WorkerRecord:
     )
 
 
+@dataclass(frozen=True)
+class WorkerSnapshot:
+    """Consistent point-in-time view of one registered worker."""
+
+    record: WorkerRecord
+    capability: WorkerCapability
+    epoch: int
+
+
 class WorkerRegistry:
     """Thread-safe registry for heterogeneous cluster workers."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._workers: dict[str, WorkerRecord] = {}
+        self._epochs: dict[str, int] = {}
+        self._next_epoch = 0
+
+    def _bump_epoch_locked(self, worker_id: str) -> int:
+        self._next_epoch += 1
+        self._epochs[worker_id] = self._next_epoch
+        return self._next_epoch
 
     def register(self, record: WorkerRecord, now: float | None = None) -> WorkerRecord:
         """Idempotently register or update a worker.
@@ -257,8 +273,15 @@ class WorkerRegistry:
 
         with self._lock:
             ts = time.time() if explicit_ts is None else explicit_ts
+            existing = self._workers.get(record.worker_id)
             stored = replace(record, last_heartbeat_s=ts, metadata=dict(record.metadata))
             self._workers[stored.worker_id] = stored
+            if (
+                existing is None
+                or existing.url != stored.url
+                or existing.metadata.get("daemon_id") != stored.metadata.get("daemon_id")
+            ):
+                self._bump_epoch_locked(stored.worker_id)
             return _clone_record(stored)
 
     def heartbeat(
@@ -267,28 +290,56 @@ class WorkerRegistry:
         *,
         active_slots: int | None = None,
         max_slots: int | None = None,
+        draining: bool | None = None,
+        witness_only: bool | None = None,
+        daemon_id: str | None = None,
+        expected_epoch: int | None = None,
+        clamp_active: bool = False,
         now: float | None = None,
     ) -> bool:
-        """Refresh a worker's heartbeat timestamp and optional slot counts.
+        """Refresh a worker's heartbeat timestamp and optional live state atomically.
 
         When ``now`` is omitted, ``time.time()`` is sampled inside the registry
         lock so concurrent heartbeats cannot race and overwrite a newer timestamp
         with an older one. When an explicit ``now`` is supplied, timestamps
         moving backwards past the worker's existing ``last_heartbeat_s`` raise
         ``ValueError``.
+
+        Optional ``draining``, ``witness_only``, and ``daemon_id`` updates are
+        applied atomically inside the lock only if ``worker_id`` is still
+        registered (and matches ``expected_epoch`` when provided). Omitting a
+        field preserves its current registry value. If ``daemon_id`` changes
+        from a previously recorded value, the worker's registration epoch
+        advances so supervisors detect process restarts.
         """
         _require_nonempty_str(worker_id, "worker_id")
         if active_slots is not None:
             _require_int(active_slots, "active_slots", minimum=0)
         if max_slots is not None:
             _require_int(max_slots, "max_slots", minimum=0)
-        if active_slots is not None and max_slots is not None and active_slots > max_slots:
+        if draining is not None:
+            _require_bool(draining, "draining")
+        if witness_only is not None:
+            _require_bool(witness_only, "witness_only")
+        if daemon_id is not None:
+            _require_nonempty_str(daemon_id, "daemon_id")
+        if expected_epoch is not None:
+            _require_int(expected_epoch, "expected_epoch", minimum=1)
+        _require_bool(clamp_active, "clamp_active")
+        if (
+            not clamp_active
+            and active_slots is not None
+            and max_slots is not None
+            and active_slots > max_slots
+        ):
             raise ValueError(f"active_slots ({active_slots}) must be <= max_slots ({max_slots})")
         explicit_ts = None if now is None else _require_nonneg_float(now, "now")
 
         with self._lock:
             existing = self._workers.get(worker_id)
             if existing is None:
+                return False
+            if expected_epoch is not None and self._epochs.get(worker_id) != expected_epoch:
                 return False
             if explicit_ts is not None:
                 if explicit_ts < existing.last_heartbeat_s:
@@ -299,14 +350,29 @@ class WorkerRegistry:
                 ts = explicit_ts
             else:
                 ts = time.time()
+            new_max = existing.max_slots if max_slots is None else max_slots
+            new_active = existing.active_slots if active_slots is None else active_slots
+            if clamp_active:
+                new_active = min(new_max, new_active)
+            meta = dict(existing.metadata)
+            daemon_changed = False
+            if daemon_id is not None:
+                prev_daemon = existing.metadata.get("daemon_id")
+                if prev_daemon and prev_daemon != daemon_id:
+                    daemon_changed = True
+                meta["daemon_id"] = daemon_id
             updated = replace(
                 existing,
-                active_slots=existing.active_slots if active_slots is None else active_slots,
-                max_slots=existing.max_slots if max_slots is None else max_slots,
+                active_slots=new_active,
+                max_slots=new_max,
+                draining=existing.draining if draining is None else draining,
+                witness_only=existing.witness_only if witness_only is None else witness_only,
                 last_heartbeat_s=ts,
-                metadata=dict(existing.metadata),
+                metadata=meta,
             )
             self._workers[worker_id] = updated
+            if daemon_changed:
+                self._bump_epoch_locked(worker_id)
             return True
 
     def mark_draining(self, worker_id: str, reason: str = "") -> bool:
@@ -328,7 +394,14 @@ class WorkerRegistry:
         """Remove a worker from the registry."""
         _require_nonempty_str(worker_id, "worker_id")
         with self._lock:
+            self._epochs.pop(worker_id, None)
             return self._workers.pop(worker_id, None) is not None
+
+    def epoch(self, worker_id: str) -> int | None:
+        """Return the current registration epoch for a registered worker, or None."""
+        _require_nonempty_str(worker_id, "worker_id")
+        with self._lock:
+            return self._epochs.get(worker_id)
 
     def get(self, worker_id: str) -> WorkerRecord | None:
         """Fetch a cloned record for a registered worker, or None."""
@@ -341,6 +414,31 @@ class WorkerRegistry:
         """Return all registered workers ordered by worker_id."""
         with self._lock:
             return [_clone_record(self._workers[wid]) for wid in sorted(self._workers)]
+
+    def snapshot(
+        self,
+        now: float | None = None,
+        ttl_s: float = 60.0,
+        *,
+        max_future_skew_s: float = DEFAULT_MAX_FUTURE_SKEW_S,
+    ) -> list[WorkerSnapshot]:
+        """Return consistent record, capability, and epoch snapshots under one lock."""
+        explicit_ts = None if now is None else _require_nonneg_float(now, "now")
+        ttl = _require_nonneg_float(ttl_s, "ttl_s")
+        skew = _require_nonneg_float(max_future_skew_s, "max_future_skew_s")
+        with self._lock:
+            ts = time.time() if explicit_ts is None else explicit_ts
+            return [
+                WorkerSnapshot(
+                    record=_clone_record(rec),
+                    capability=rec.to_capability(
+                        healthy=_is_fresh(rec.last_heartbeat_s, ts, ttl, max_future_skew_s=skew)
+                    ),
+                    epoch=self._epochs[wid],
+                )
+                for wid in sorted(self._workers)
+                for rec in (self._workers[wid],)
+            ]
 
     def active_workers(
         self,
@@ -557,6 +655,9 @@ class WorkerRegistry:
 
         with self._lock:
             self._workers = loaded
+            self._epochs = {}
+            for wid in sorted(loaded):
+                self._bump_epoch_locked(wid)
         return len(loaded)
 
     @classmethod
