@@ -19,6 +19,7 @@ from swarmlab.core.portfolio import WorkerCapability
 
 SNAPSHOT_SCHEMA_VERSION = 1
 MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
+DEFAULT_MAX_FUTURE_SKEW_S = 5.0
 
 
 def _require_instance[T](value: object, expected: type[T], name: str) -> T:
@@ -34,8 +35,8 @@ def _require_str(value: object, name: str) -> str:
 
 
 def _require_nonempty_str(value: object, name: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{name} must be a non-empty string")
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ValueError(f"{name} must be a non-empty string without surrounding whitespace")
     return value
 
 
@@ -67,8 +68,10 @@ def _require_tags(value: object, name: str) -> frozenset[str]:
         raise ValueError(f"{name} must be a frozenset[str]")
     tags: set[str] = set()
     for entry in cast(frozenset[object], value):
-        if not isinstance(entry, str) or not entry.strip():
-            raise ValueError(f"{name} entries must be non-empty strings")
+        if not isinstance(entry, str) or not entry or entry != entry.strip():
+            raise ValueError(
+                f"{name} entries must be non-empty strings without surrounding whitespace"
+            )
         tags.add(entry)
     return frozenset(tags)
 
@@ -104,6 +107,22 @@ def _validate_worker_url(url: object) -> str:
     return url
 
 
+def _is_fresh(
+    last_heartbeat_s: float,
+    now: float,
+    ttl_s: float,
+    *,
+    max_future_skew_s: float = DEFAULT_MAX_FUTURE_SKEW_S,
+) -> bool:
+    """Return True iff ``last_heartbeat_s`` is neither stale nor excessively in the future.
+
+    Accepts slight forward clock skew up to ``max_future_skew_s`` seconds, while
+    failing closed (unhealthy) on severely future-skewed or spoofed timestamps.
+    """
+    age = now - last_heartbeat_s
+    return -max_future_skew_s <= age <= ttl_s
+
+
 @dataclass(frozen=True)
 class WorkerRecord:
     """Registered worker metadata and live capacity state."""
@@ -124,8 +143,10 @@ class WorkerRecord:
         _validate_worker_url(self.url)
         _require_nonempty_str(self.hardware, "hardware")
         _require_tags(self.tags, "tags")
-        _require_int(self.max_slots, "max_slots", minimum=0)
-        _require_int(self.active_slots, "active_slots", minimum=0)
+        max_slots = _require_int(self.max_slots, "max_slots", minimum=0)
+        active_slots = _require_int(self.active_slots, "active_slots", minimum=0)
+        if active_slots > max_slots:
+            raise ValueError(f"active_slots ({active_slots}) must be <= max_slots ({max_slots})")
         _require_bool(self.witness_only, "witness_only")
         _require_bool(self.draining, "draining")
         ts = _require_nonneg_float(self.last_heartbeat_s, "last_heartbeat_s")
@@ -135,7 +156,7 @@ class WorkerRecord:
 
     @property
     def free_slots(self) -> int:
-        return max(0, self.max_slots - self.active_slots)
+        return self.max_slots - self.active_slots
 
     def to_capability(self, *, healthy: bool) -> WorkerCapability:
         return WorkerCapability(
@@ -152,12 +173,6 @@ class WorkerRecord:
 
 def _clone_record(record: WorkerRecord) -> WorkerRecord:
     return replace(record, metadata=dict(record.metadata))
-
-
-def _resolve_now(now: float | None) -> float:
-    if now is None:
-        return time.time()
-    return _require_nonneg_float(now, "now")
 
 
 def _serialize_record(record: WorkerRecord) -> dict[str, object]:
@@ -200,8 +215,10 @@ def _deserialize_record(payload: object) -> WorkerRecord:
         raise ValueError("snapshot worker tags must be a list of strings")
     tags: set[str] = set()
     for item in cast(list[object], raw_tags):
-        if not isinstance(item, str) or not item.strip():
-            raise ValueError("snapshot worker tags entries must be non-empty strings")
+        if not isinstance(item, str) or not item or item != item.strip():
+            raise ValueError(
+                "snapshot worker tags entries must be non-empty strings without surrounding whitespace"
+            )
         tags.add(item)
 
     raw_meta = _require_metadata(obj["metadata"], "metadata")
@@ -228,19 +245,21 @@ class WorkerRegistry:
         self._workers: dict[str, WorkerRecord] = {}
 
     def register(self, record: WorkerRecord, now: float | None = None) -> WorkerRecord:
-        """Idempotently register or update a worker."""
-        _require_instance(record, WorkerRecord, "record")
-        if now is not None:
-            ts = _require_nonneg_float(now, "now")
-        elif record.last_heartbeat_s > 0.0:
-            ts = record.last_heartbeat_s
-        else:
-            ts = time.time()
+        """Idempotently register or update a worker.
 
-        stored = replace(record, last_heartbeat_s=ts, metadata=dict(record.metadata))
+        When ``now`` is omitted, the registry samples ``time.time()`` inside the
+        registry lock so concurrent calls are lock-ordered and caller-supplied
+        timestamps cannot spoof future liveness. Pass an explicit ``now`` for
+        deterministic tests or replay.
+        """
+        _require_instance(record, WorkerRecord, "record")
+        explicit_ts = None if now is None else _require_nonneg_float(now, "now")
+
         with self._lock:
+            ts = time.time() if explicit_ts is None else explicit_ts
+            stored = replace(record, last_heartbeat_s=ts, metadata=dict(record.metadata))
             self._workers[stored.worker_id] = stored
-        return _clone_record(stored)
+            return _clone_record(stored)
 
     def heartbeat(
         self,
@@ -250,18 +269,36 @@ class WorkerRegistry:
         max_slots: int | None = None,
         now: float | None = None,
     ) -> bool:
-        """Refresh a worker's heartbeat timestamp and optional slot counts."""
+        """Refresh a worker's heartbeat timestamp and optional slot counts.
+
+        When ``now`` is omitted, ``time.time()`` is sampled inside the registry
+        lock so concurrent heartbeats cannot race and overwrite a newer timestamp
+        with an older one. When an explicit ``now`` is supplied, timestamps
+        moving backwards past the worker's existing ``last_heartbeat_s`` raise
+        ``ValueError``.
+        """
         _require_nonempty_str(worker_id, "worker_id")
         if active_slots is not None:
             _require_int(active_slots, "active_slots", minimum=0)
         if max_slots is not None:
             _require_int(max_slots, "max_slots", minimum=0)
-        ts = _resolve_now(now)
+        if active_slots is not None and max_slots is not None and active_slots > max_slots:
+            raise ValueError(f"active_slots ({active_slots}) must be <= max_slots ({max_slots})")
+        explicit_ts = None if now is None else _require_nonneg_float(now, "now")
 
         with self._lock:
             existing = self._workers.get(worker_id)
             if existing is None:
                 return False
+            if explicit_ts is not None:
+                if explicit_ts < existing.last_heartbeat_s:
+                    raise ValueError(
+                        "heartbeat timestamp cannot move backwards "
+                        f"({explicit_ts} < {existing.last_heartbeat_s})"
+                    )
+                ts = explicit_ts
+            else:
+                ts = time.time()
             updated = replace(
                 existing,
                 active_slots=existing.active_slots if active_slots is None else active_slots,
@@ -309,28 +346,53 @@ class WorkerRegistry:
         self,
         now: float | None = None,
         ttl_s: float = 60.0,
+        *,
+        include_witness_only: bool = True,
+        max_future_skew_s: float = DEFAULT_MAX_FUTURE_SKEW_S,
     ) -> list[WorkerRecord]:
-        """Return non-draining workers whose last heartbeat is within ttl_s."""
-        ts = _resolve_now(now)
+        """Return non-draining workers with a fresh heartbeat within ``ttl_s``.
+
+        Includes ``witness_only`` workers by default (unlike ``match``, which
+        excludes witness-only workers by default since it selects rollout targets).
+        Pass ``include_witness_only=False`` to filter them out.
+        """
+        explicit_ts = None if now is None else _require_nonneg_float(now, "now")
         ttl = _require_nonneg_float(ttl_s, "ttl_s")
+        _require_bool(include_witness_only, "include_witness_only")
+        skew = _require_nonneg_float(max_future_skew_s, "max_future_skew_s")
         with self._lock:
+            ts = time.time() if explicit_ts is None else explicit_ts
             return [
                 _clone_record(rec)
                 for wid in sorted(self._workers)
-                if not (rec := self._workers[wid]).draining and (ts - rec.last_heartbeat_s) <= ttl
+                if not (rec := self._workers[wid]).draining
+                and (include_witness_only or not rec.witness_only)
+                and _is_fresh(rec.last_heartbeat_s, ts, ttl, max_future_skew_s=skew)
             ]
 
     def capabilities(
         self,
         now: float | None = None,
         ttl_s: float = 60.0,
+        *,
+        max_future_skew_s: float = DEFAULT_MAX_FUTURE_SKEW_S,
     ) -> list[WorkerCapability]:
-        """Convert all registered workers to Layer-0 WorkerCapability records."""
-        ts = _resolve_now(now)
+        """Convert all registered workers to Layer-0 ``WorkerCapability`` snapshots.
+
+        Returns every registered worker (including stale, draining, and
+        ``witness_only`` workers) with ``healthy`` evaluated via the shared
+        heartbeat freshness predicate so Layer-0 ``allocate_portfolio`` can apply
+        rollout eligibility uniformly.
+        """
+        explicit_ts = None if now is None else _require_nonneg_float(now, "now")
         ttl = _require_nonneg_float(ttl_s, "ttl_s")
+        skew = _require_nonneg_float(max_future_skew_s, "max_future_skew_s")
         with self._lock:
+            ts = time.time() if explicit_ts is None else explicit_ts
             return [
-                rec.to_capability(healthy=(ts - rec.last_heartbeat_s) <= ttl)
+                rec.to_capability(
+                    healthy=_is_fresh(rec.last_heartbeat_s, ts, ttl, max_future_skew_s=skew)
+                )
                 for wid in sorted(self._workers)
                 for rec in (self._workers[wid],)
             ]
@@ -344,25 +406,32 @@ class WorkerRegistry:
         now: float | None = None,
         ttl_s: float = 60.0,
         include_witness_only: bool = False,
+        max_future_skew_s: float = DEFAULT_MAX_FUTURE_SKEW_S,
     ) -> list[WorkerRecord]:
-        """Return healthy, non-draining workers matching hardware/tags and free capacity.
+        """Return healthy, non-draining workers matching hardware, tags, and free capacity.
 
-        Results are ordered by most free slots descending, tie-broken by worker_id.
+        Excludes ``witness_only`` workers by default (unlike ``active_workers``,
+        which includes them by default). Pass ``include_witness_only=True`` to
+        include witness-only workers (for example when selecting verification
+        targets). Results are ordered by ``free_slots`` descending, tie-broken
+        by ``worker_id``.
         """
         _require_nonempty_str(hardware, "hardware")
         _require_tags(required_tags, "required_tags")
         _require_int(min_free_slots, "min_free_slots", minimum=0)
         _require_bool(include_witness_only, "include_witness_only")
-        ts = _resolve_now(now)
+        explicit_ts = None if now is None else _require_nonneg_float(now, "now")
         ttl = _require_nonneg_float(ttl_s, "ttl_s")
+        skew = _require_nonneg_float(max_future_skew_s, "max_future_skew_s")
 
         with self._lock:
+            ts = time.time() if explicit_ts is None else explicit_ts
             matched = [
                 _clone_record(rec)
                 for rec in self._workers.values()
                 if not rec.draining
                 and (include_witness_only or not rec.witness_only)
-                and (ts - rec.last_heartbeat_s) <= ttl
+                and _is_fresh(rec.last_heartbeat_s, ts, ttl, max_future_skew_s=skew)
                 and rec.hardware == hardware
                 and required_tags <= rec.tags
                 and rec.free_slots >= min_free_slots
@@ -371,49 +440,68 @@ class WorkerRegistry:
         return matched
 
     def save_snapshot(self, path: Path | str) -> Path:
-        """Atomically persist registry state to a JSON file via temp file + os.replace."""
+        """Atomically persist registry state to a JSON file via temp file + os.replace.
+
+        Clones records under the registry lock, then encodes, enforces
+        ``MAX_SNAPSHOT_BYTES``, writes, fsyncs, and replaces the target outside
+        the lock. If the serialized payload exceeds ``MAX_SNAPSHOT_BYTES``,
+        raises ``ValueError`` before touching or replacing the target file.
+        """
         target = Path(path)
         if target.is_symlink():
             raise ValueError(f"refusing to overwrite symlink snapshot path: {target}")
         if target.exists() and target.is_dir():
             raise ValueError(f"snapshot path is a directory: {target}")
 
-        target.parent.mkdir(parents=True, exist_ok=True)
         with self._lock:
-            payload = {
-                "schema_version": SNAPSHOT_SCHEMA_VERSION,
-                "workers": [_serialize_record(self._workers[wid]) for wid in sorted(self._workers)],
-            }
-            data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            snapshot_records = [_clone_record(self._workers[wid]) for wid in sorted(self._workers)]
 
-            with tempfile.NamedTemporaryFile(
-                mode="wb",
-                dir=target.parent,
-                prefix=f".{target.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as handle:
-                tmp_path = Path(handle.name)
-                try:
-                    handle.write(data)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                except BaseException:
-                    tmp_path.unlink(missing_ok=True)
-                    raise
+        payload = {
+            "schema_version": SNAPSHOT_SCHEMA_VERSION,
+            "workers": [_serialize_record(rec) for rec in snapshot_records],
+        }
+        data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        if len(data) > MAX_SNAPSHOT_BYTES:
+            raise ValueError(
+                f"snapshot payload exceeds maximum size ({len(data)} > {MAX_SNAPSHOT_BYTES} bytes)"
+            )
 
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
             try:
-                if target.is_symlink():
-                    raise ValueError(f"refusing to overwrite symlink snapshot path: {target}")
-                os.replace(tmp_path, target)
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
             except BaseException:
                 tmp_path.unlink(missing_ok=True)
                 raise
 
+        try:
+            if target.is_symlink():
+                raise ValueError(f"refusing to overwrite symlink snapshot path: {target}")
+            os.replace(tmp_path, target)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
         return target
 
     def load_snapshot(self, path: Path | str) -> int:
-        """Load registry state from a JSON snapshot, rejecting symlinks and corrupt files."""
+        """Load registry state from a JSON snapshot, rejecting symlinks and corrupt files.
+
+        Snapshot restoration preserves each worker's persisted ``last_heartbeat_s``
+        verbatim rather than resetting timestamps to current wall time. Workers
+        restored from an old snapshot whose ``last_heartbeat_s`` is older than
+        ``ttl_s`` (or skewed into the future beyond ``max_future_skew_s``) fail
+        safe as unhealthy until they send a fresh heartbeat.
+        """
         source = Path(path)
         if source.is_symlink():
             raise ValueError(f"refusing symlink snapshot path: {source}")
@@ -432,9 +520,10 @@ class WorkerRegistry:
                 raise ValueError(f"snapshot path must be a regular file: {source}")
             if st.st_size > MAX_SNAPSHOT_BYTES:
                 raise ValueError(f"snapshot file exceeds maximum size ({MAX_SNAPSHOT_BYTES} bytes)")
-            with os.fdopen(fd, "rb") as handle:
-                raw_bytes = handle.read(MAX_SNAPSHOT_BYTES + 1)
+            handle = os.fdopen(fd, "rb")
             fd = -1
+            with handle:
+                raw_bytes = handle.read(MAX_SNAPSHOT_BYTES + 1)
         finally:
             if fd >= 0:
                 os.close(fd)
@@ -472,7 +561,11 @@ class WorkerRegistry:
 
     @classmethod
     def from_snapshot(cls, path: Path | str) -> WorkerRegistry:
-        """Create a new WorkerRegistry initialized from a snapshot file."""
+        """Create a new WorkerRegistry initialized from a snapshot file.
+
+        Preserves persisted ``last_heartbeat_s`` values verbatim (see
+        ``load_snapshot``).
+        """
         registry = cls()
         registry.load_snapshot(path)
         return registry

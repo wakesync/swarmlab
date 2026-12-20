@@ -7,11 +7,13 @@ import importlib.util
 import json
 import os
 import threading
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from swarmlab.cluster import registry as registry_mod
 from swarmlab.cluster.registry import WorkerRecord, WorkerRegistry
 from swarmlab.core.portfolio import (
     AllocationPlan,
@@ -38,17 +40,33 @@ def test_portfolio_rejects_bool_as_int_and_invalid_bounds() -> None:
         WorkerCapability("w1", "cpu_firecracker", frozenset(), -1, 0)
     with pytest.raises(ValueError, match="active_slots"):
         WorkerCapability("w1", "cpu_firecracker", frozenset(), 4, -2)
+    with pytest.raises(ValueError, match="active_slots"):
+        WorkerCapability("w1", "cpu_firecracker", frozenset(), 2, 5)
     with pytest.raises(ValueError, match="worker_id"):
         WorkerCapability("   ", "cpu_firecracker", frozenset(), 4, 0)
+    with pytest.raises(ValueError, match="hardware"):
+        WorkerCapability("w1", " cpu_firecracker ", frozenset(), 4, 0)
     with pytest.raises(ValueError, match="tags"):
         WorkerCapability("w1", "cpu_firecracker", frozenset({""}), 4, 0)
+    with pytest.raises(ValueError, match="tags"):
+        WorkerCapability("w1", "cpu_firecracker", frozenset({" avx512"}), 4, 0)
 
+    with pytest.raises(ValueError, match="required_hardware"):
+        HillSpec("h1", "p1", "cpu_firecracker ")
+    with pytest.raises(ValueError, match="required_tags"):
+        HillSpec("h1", "p1", "cpu_firecracker", required_tags=frozenset({"nvme "}))
     with pytest.raises(ValueError, match="max_slots"):
         HillSpec("h1", "p1", "cpu_firecracker", min_slots=5, max_slots=4)
     with pytest.raises(ValueError, match="min_slots"):
         HillSpec("h1", "p1", "cpu_firecracker", min_slots=True, max_slots=4)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="max_slots"):
         HillSpec("h1", "p1", "cpu_firecracker", min_slots=0, max_slots=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="active_slots"):
+        HillSpec("h1", "p1", "cpu_firecracker", active_slots=-1)
+    with pytest.raises(ValueError, match="active_slots"):
+        HillSpec("h1", "p1", "cpu_firecracker", active_slots=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="inference_tier"):
+        HillSpec("h1", "p1", "cpu_firecracker", inference_tier="invalid")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="priority"):
         HillSpec("h1", "p1", "cpu_firecracker", priority=True)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="priority"):
@@ -127,6 +145,27 @@ def test_worker_record_and_registry_reject_bool_and_negative_fields() -> None:
             hardware="cpu_firecracker",
             active_slots=-1,
         )
+    with pytest.raises(ValueError, match="active_slots"):
+        WorkerRecord(
+            worker_id="w1",
+            url="http://10.0.0.1:8080",
+            hardware="cpu_firecracker",
+            max_slots=2,
+            active_slots=3,
+        )
+    with pytest.raises(ValueError, match="hardware"):
+        WorkerRecord(
+            worker_id="w1",
+            url="http://10.0.0.1:8080",
+            hardware=" cpu_firecracker",
+        )
+    with pytest.raises(ValueError, match="tags"):
+        WorkerRecord(
+            worker_id="w1",
+            url="http://10.0.0.1:8080",
+            hardware="cpu_firecracker",
+            tags=frozenset({"nvme "}),
+        )
     with pytest.raises(ValueError, match="last_heartbeat_s"):
         WorkerRecord(
             worker_id="w1",
@@ -158,6 +197,10 @@ def test_worker_record_and_registry_reject_bool_and_negative_fields() -> None:
         reg.heartbeat("w1", active_slots=True, now=105.0)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="max_slots"):
         reg.heartbeat("w1", max_slots=-1, now=105.0)
+    with pytest.raises(ValueError, match="active_slots"):
+        reg.heartbeat("w1", active_slots=5, max_slots=2, now=105.0)
+    with pytest.raises(ValueError, match="active_slots"):
+        reg.heartbeat("w1", active_slots=2, now=105.0)
     with pytest.raises(ValueError, match="min_free_slots"):
         reg.match("cpu_firecracker", min_free_slots=True, now=105.0)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="ttl_s"):
@@ -179,8 +222,8 @@ def test_heterogeneous_hardware_and_worker_exclusion() -> None:
         ),
         WorkerCapability("gpu-1", "gpu_rtx6000", frozenset({"cuda12", "rtx6000"}), 4, 1),
         WorkerCapability("lean-1", "formal_lean", frozenset({"lean4"}), 6, 0),
-        # Capacity reduced below active_slots should contribute 0 free slots safely.
-        WorkerCapability("lean-shrunk", "formal_lean", frozenset({"lean4"}), 2, 5),
+        # Full worker (active_slots == max_slots) contributes 0 free slots safely.
+        WorkerCapability("lean-full", "formal_lean", frozenset({"lean4"}), 2, 2),
     ]
     hills = [
         HillSpec("h-cpu", "fp2", "cpu_firecracker", required_tags=frozenset({"nvme"}), max_slots=8),
@@ -597,8 +640,8 @@ def test_registry_thread_safety_under_concurrent_heartbeats() -> None:
     def reader_worker() -> None:
         try:
             barrier.wait()
-            for step in range(iterations):
-                now = 1000.0 + float(step)
+            for _ in range(iterations):
+                now = 1000.0 + float(iterations)
                 caps = reg.capabilities(now=now, ttl_s=200.0)
                 assert len(caps) == worker_count
                 matched = reg.match("cpu_firecracker", min_free_slots=0, now=now, ttl_s=200.0)
@@ -742,6 +785,530 @@ def test_registry_atomic_snapshot_roundtrip_and_safety(tmp_path: Path) -> None:
         with pytest.raises(ValueError):
             restored.load_snapshot(bad_file)
         assert restored.list_workers() == before_workers
+
+
+# ---------------------------------------------------------------------------
+# Round 2 regression tests (B1-B3, augmenting-path matching, clock/snapshot/FD)
+# ---------------------------------------------------------------------------
+
+
+def _assert_assignment_invariants(
+    plan: AllocationPlan,
+    hills: list[HillSpec],
+    workers: list[WorkerCapability],
+) -> None:
+    hill_map = {h.hill_id: h for h in hills}
+    worker_map = {w.worker_id: w for w in workers}
+    used_by_worker: dict[str, int] = {}
+
+    assert set(plan.assignments.keys()) == set(plan.slots_by_hill.keys())
+    for hill_id, worker_slots in plan.assignments.items():
+        assert sum(worker_slots.values()) == plan.slots_by_hill[hill_id]
+        hill = hill_map[hill_id]
+        for worker_id, count in worker_slots.items():
+            assert count > 0
+            worker = worker_map[worker_id]
+            assert worker.is_rollout_eligible
+            assert worker.hardware == hill.required_hardware
+            assert hill.required_tags <= worker.tags
+            used_by_worker[worker_id] = used_by_worker.get(worker_id, 0) + count
+
+    for worker in workers:
+        assert used_by_worker.get(worker.worker_id, 0) <= worker.free_slots
+
+
+def test_overlapping_tags_augmenting_path_matching_satisfies_both_hills() -> None:
+    """Astra B1: greedy fewer-tags selection fails; augmenting-path matching satisfies both."""
+    workers = [
+        WorkerCapability("w-xy", "cpu_firecracker", frozenset({"x", "y"}), 1, 0),
+        WorkerCapability("w-xzw", "cpu_firecracker", frozenset({"x", "z", "w"}), 1, 0),
+    ]
+    hills = [
+        HillSpec(
+            "h-a",
+            "p1",
+            "cpu_firecracker",
+            required_tags=frozenset({"x"}),
+            priority=50,
+            min_slots=1,
+            max_slots=1,
+        ),
+        HillSpec(
+            "h-b",
+            "p2",
+            "cpu_firecracker",
+            required_tags=frozenset({"x", "y"}),
+            priority=10,
+            min_slots=1,
+            max_slots=1,
+        ),
+    ]
+
+    plan = allocate_portfolio(hills, workers, PoolHeadroom(frontier_slots=4, oss_slots=4))
+    assert plan.slots_by_hill == {"h-a": 1, "h-b": 1}
+    assert plan.assignments == {"h-a": {"w-xzw": 1}, "h-b": {"w-xy": 1}}
+    assert plan.total_allocated == 2
+    assert plan.capped_by_inference is False
+    _assert_assignment_invariants(plan, hills, workers)
+
+    # Identical deterministic result regardless of input order.
+    plan_rev = allocate_portfolio(
+        list(reversed(hills)),
+        list(reversed(workers)),
+        PoolHeadroom(frontier_slots=4, oss_slots=4),
+    )
+    assert plan_rev == plan
+
+    # 3-hop augmenting chain across overlapping tag subsets.
+    chain_workers = [
+        WorkerCapability("w-ab", "cpu_firecracker", frozenset({"a", "b"}), 1, 0),
+        WorkerCapability("w-ac", "cpu_firecracker", frozenset({"a", "c"}), 1, 0),
+        WorkerCapability("w-cd", "cpu_firecracker", frozenset({"c", "d", "e"}), 1, 0),
+    ]
+    chain_hills = [
+        HillSpec(
+            "h-1",
+            "p1",
+            "cpu_firecracker",
+            required_tags=frozenset({"c"}),
+            priority=90,
+            min_slots=1,
+            max_slots=1,
+        ),
+        HillSpec(
+            "h-2",
+            "p2",
+            "cpu_firecracker",
+            required_tags=frozenset({"a"}),
+            priority=50,
+            min_slots=1,
+            max_slots=1,
+        ),
+        HillSpec(
+            "h-3",
+            "p3",
+            "cpu_firecracker",
+            required_tags=frozenset({"a", "b"}),
+            priority=10,
+            min_slots=1,
+            max_slots=1,
+        ),
+    ]
+    chain_plan = allocate_portfolio(
+        chain_hills, chain_workers, PoolHeadroom(frontier_slots=5, oss_slots=5)
+    )
+    assert chain_plan.slots_by_hill == {"h-1": 1, "h-2": 1, "h-3": 1}
+    assert chain_plan.assignments == {
+        "h-1": {"w-cd": 1},
+        "h-2": {"w-ac": 1},
+        "h-3": {"w-ab": 1},
+    }
+    _assert_assignment_invariants(chain_plan, chain_hills, chain_workers)
+
+
+def test_concrete_assignments_avx512_probe_and_plan_immutability() -> None:
+    """Opus B1: concrete per-worker placements + read-only AllocationPlan mappings."""
+    workers = [
+        WorkerCapability("w-avx", "cpu_firecracker", frozenset({"avx512"}), 4, 0),
+        WorkerCapability("w-plain", "cpu_firecracker", frozenset(), 2, 0),
+    ]
+    hills = [
+        HillSpec("h-gen", "p1", "cpu_firecracker", priority=50, max_slots=2),
+        HillSpec(
+            "h-avx",
+            "p2",
+            "cpu_firecracker",
+            required_tags=frozenset({"avx512"}),
+            priority=10,
+            max_slots=4,
+        ),
+    ]
+
+    plan = allocate_portfolio(hills, workers, PoolHeadroom(frontier_slots=10, oss_slots=10))
+    assert plan.slots_by_hill == {"h-avx": 4, "h-gen": 2}
+    assert plan.assignments == {"h-avx": {"w-avx": 4}, "h-gen": {"w-plain": 2}}
+    _assert_assignment_invariants(plan, hills, workers)
+
+    # Verify read-only immutability on all returned mappings.
+    with pytest.raises(TypeError):
+        plan.slots_by_hill["h-gen"] = 99  # type: ignore[index]
+    with pytest.raises(TypeError):
+        plan.assignments["h-gen"] = {}  # type: ignore[index]
+    with pytest.raises(TypeError):
+        plan.assignments["h-gen"]["w-plain"] = 99  # type: ignore[index]
+    with pytest.raises(TypeError):
+        plan.available_compute_by_hardware["cpu_firecracker"] = 99  # type: ignore[index]
+
+    # When h-gen wants 4 slots, it fills w-plain (2) and spills 2 onto w-avx,
+    # leaving 2 on w-avx for h-avx while preserving all capacity invariants.
+    hills_spill = [
+        HillSpec("h-gen", "p1", "cpu_firecracker", priority=50, max_slots=4),
+        HillSpec(
+            "h-avx",
+            "p2",
+            "cpu_firecracker",
+            required_tags=frozenset({"avx512"}),
+            priority=10,
+            max_slots=4,
+        ),
+    ]
+    plan_spill = allocate_portfolio(
+        hills_spill, workers, PoolHeadroom(frontier_slots=10, oss_slots=10)
+    )
+    assert plan_spill.slots_by_hill == {"h-avx": 2, "h-gen": 4}
+    assert plan_spill.assignments == {
+        "h-avx": {"w-avx": 2},
+        "h-gen": {"w-avx": 2, "w-plain": 2},
+    }
+    _assert_assignment_invariants(plan_spill, hills_spill, workers)
+
+
+def test_multitick_hill_active_slots_and_remaining_bounds() -> None:
+    """Opus B2: active_slots prevents re-granting min_slots or exceeding max_slots."""
+    workers = [WorkerCapability("cpu-1", "cpu_firecracker", frozenset(), 10, 0)]
+
+    # Hill already at or above max_slots receives 0 new slots.
+    saturated = [
+        HillSpec("h-at-max", "p1", "cpu_firecracker", min_slots=2, max_slots=4, active_slots=4),
+        HillSpec("h-over-max", "p2", "cpu_firecracker", min_slots=1, max_slots=3, active_slots=5),
+    ]
+    plan_sat = allocate_portfolio(saturated, workers, PoolHeadroom(frontier_slots=5, oss_slots=5))
+    assert plan_sat.slots_by_hill == {"h-at-max": 0, "h-over-max": 0}
+    assert plan_sat.assignments == {"h-at-max": {}, "h-over-max": {}}
+    assert plan_sat.total_allocated == 0
+    assert plan_sat.capped_by_inference is False
+
+    # Hill with active_slots >= min_slots needs 0 in Phase 1, letting a lower-priority
+    # hill satisfy its unmet min_slots first, then still participates in Phase 2 up to max_need.
+    phase_hills = [
+        HillSpec(
+            "h-high",
+            "p1",
+            "cpu_firecracker",
+            priority=80,
+            min_slots=2,
+            max_slots=6,
+            active_slots=2,
+        ),
+        HillSpec(
+            "h-low",
+            "p2",
+            "cpu_firecracker",
+            priority=10,
+            min_slots=2,
+            max_slots=6,
+            active_slots=0,
+        ),
+    ]
+    plan_phase = allocate_portfolio(
+        phase_hills,
+        [WorkerCapability("cpu-1", "cpu_firecracker", frozenset(), 3, 0)],
+        PoolHeadroom(frontier_slots=10, oss_slots=10),
+    )
+    # Phase 1 grants 2 to h-low (h-high has min_need=0); Phase 2 grants remaining 1 to h-high.
+    assert plan_phase.slots_by_hill == {"h-high": 1, "h-low": 2}
+    _assert_assignment_invariants(
+        plan_phase, phase_hills, [WorkerCapability("cpu-1", "cpu_firecracker", frozenset(), 3, 0)]
+    )
+
+    # Multi-tick simulation advancing active_slots never exceeds max_slots or re-grants min_slots.
+    sim_hills = [
+        HillSpec("h-a", "p1", "cpu_firecracker", priority=30, min_slots=2, max_slots=5),
+        HillSpec("h-b", "p2", "cpu_firecracker", priority=10, min_slots=1, max_slots=3),
+    ]
+    worker_active = 0
+    for _tick in range(6):
+        sim_workers = [WorkerCapability("cpu-1", "cpu_firecracker", frozenset(), 10, worker_active)]
+        tick_plan = allocate_portfolio(
+            sim_hills, sim_workers, PoolHeadroom(frontier_slots=2, oss_slots=0)
+        )
+        _assert_assignment_invariants(tick_plan, sim_hills, sim_workers)
+        sim_hills = [
+            replace(h, active_slots=h.active_slots + tick_plan.slots_by_hill[h.hill_id])
+            for h in sim_hills
+        ]
+        worker_active += tick_plan.total_allocated
+        for h in sim_hills:
+            assert h.active_slots <= h.max_slots
+
+    assert {h.hill_id: h.active_slots for h in sim_hills} == {"h-a": 5, "h-b": 3}
+    # Next tick dispatches 0 new slots and is not inference-capped.
+    final_workers = [WorkerCapability("cpu-1", "cpu_firecracker", frozenset(), 10, worker_active)]
+    final_plan = allocate_portfolio(
+        sim_hills, final_workers, PoolHeadroom(frontier_slots=0, oss_slots=0)
+    )
+    assert final_plan.slots_by_hill == {"h-a": 0, "h-b": 0}
+    assert final_plan.capped_by_inference is False
+
+
+def test_inference_tier_isolation_and_oss_first_for_any() -> None:
+    """Opus B3 & N5: separate frontier/oss budgets, any->oss-first, per-tier inference cap."""
+    workers = [WorkerCapability("cpu-1", "cpu_firecracker", frozenset(), 20, 0)]
+    headroom = PoolHeadroom(frontier_slots=1, oss_slots=9)
+
+    # Frontier hill capped at 1 while OSS hill gets up to 9.
+    hills_split = [
+        HillSpec(
+            "h-frontier",
+            "p1",
+            "cpu_firecracker",
+            priority=50,
+            max_slots=8,
+            inference_tier="frontier",
+        ),
+        HillSpec(
+            "h-oss",
+            "p2",
+            "cpu_firecracker",
+            priority=10,
+            max_slots=9,
+            inference_tier="oss",
+        ),
+    ]
+    plan_split = allocate_portfolio(hills_split, workers, headroom)
+    assert plan_split.slots_by_hill == {"h-frontier": 1, "h-oss": 9}
+    assert plan_split.capped_by_inference is True
+    _assert_assignment_invariants(plan_split, hills_split, workers)
+
+    # Even when OSS headroom still has leftover slots, frontier hill hitting 0 sets capped_by_inference.
+    hills_partial_oss = [
+        HillSpec(
+            "h-frontier",
+            "p1",
+            "cpu_firecracker",
+            priority=50,
+            max_slots=4,
+            inference_tier="frontier",
+        ),
+        HillSpec(
+            "h-oss",
+            "p2",
+            "cpu_firecracker",
+            priority=10,
+            max_slots=3,
+            inference_tier="oss",
+        ),
+    ]
+    plan_partial = allocate_portfolio(hills_partial_oss, workers, headroom)
+    assert plan_partial.slots_by_hill == {"h-frontier": 1, "h-oss": 3}
+    assert plan_partial.capped_by_inference is True
+
+    # "any" hill consumes OSS headroom first, preserving frontier headroom for frontier-only hills.
+    hills_any_and_frontier = [
+        HillSpec(
+            "h-any",
+            "p1",
+            "cpu_firecracker",
+            priority=80,
+            min_slots=5,
+            max_slots=5,
+            inference_tier="any",
+        ),
+        HillSpec(
+            "h-frontier",
+            "p2",
+            "cpu_firecracker",
+            priority=10,
+            max_slots=2,
+            inference_tier="frontier",
+        ),
+    ]
+    plan_any_preserve = allocate_portfolio(hills_any_and_frontier, workers, headroom)
+    assert plan_any_preserve.slots_by_hill == {"h-any": 5, "h-frontier": 1}
+    assert plan_any_preserve.capped_by_inference is True
+
+    # "any" hill alone can draw all 9 OSS + 1 frontier = 10 slots.
+    hills_any_only = [
+        HillSpec("h-any", "p1", "cpu_firecracker", max_slots=10, inference_tier="any")
+    ]
+    plan_any_all = allocate_portfolio(hills_any_only, workers, headroom)
+    assert plan_any_all.slots_by_hill == {"h-any": 10}
+    assert plan_any_all.capped_by_inference is False
+
+
+def test_registry_clock_skew_monotonic_heartbeat_and_snapshot_ttl(tmp_path: Path) -> None:
+    """Astra B2 + Opus N1: future skew unhealthy, backwards heartbeat rejected, stale snapshot fails safe."""
+    reg = WorkerRegistry()
+    # Live register(now=None) stamps registry wall clock inside lock, ignoring spoofed 1e12.
+    spoof_rec = WorkerRecord(
+        worker_id="w-wall",
+        url="http://10.0.0.1:8080",
+        hardware="cpu_firecracker",
+        max_slots=4,
+        last_heartbeat_s=1e12,
+    )
+    registered_wall = reg.register(spoof_rec)
+    assert registered_wall.last_heartbeat_s < 1e11
+
+    # Explicit future timestamp (1e12) is treated as unhealthy across all query APIs.
+    reg.register(
+        WorkerRecord(
+            worker_id="w-future",
+            url="http://10.0.0.2:8080",
+            hardware="cpu_firecracker",
+            max_slots=4,
+        ),
+        now=1e12,
+    )
+    # Slight skew within default 5.0s tolerance remains healthy.
+    reg.register(
+        WorkerRecord(
+            worker_id="w-slight-skew",
+            url="http://10.0.0.3:8080",
+            hardware="cpu_firecracker",
+            max_slots=4,
+        ),
+        now=1004.0,
+    )
+    # Witness-only worker to verify active_workers(include_witness_only=False).
+    reg.register(
+        WorkerRecord(
+            worker_id="w-witness",
+            url="http://10.0.0.4:8080",
+            hardware="cpu_firecracker",
+            max_slots=4,
+            witness_only=True,
+        ),
+        now=1000.0,
+    )
+
+    active_all = [w.worker_id for w in reg.active_workers(now=1000.0, ttl_s=60.0)]
+    assert "w-future" not in active_all
+    assert "w-slight-skew" in active_all
+    assert "w-witness" in active_all
+
+    active_no_witness = [
+        w.worker_id for w in reg.active_workers(now=1000.0, ttl_s=60.0, include_witness_only=False)
+    ]
+    assert active_no_witness == ["w-slight-skew"]
+
+    caps = {c.worker_id: c for c in reg.capabilities(now=1000.0, ttl_s=60.0)}
+    assert caps["w-future"].healthy is False
+    assert caps["w-slight-skew"].healthy is True
+
+    matched = [w.worker_id for w in reg.match("cpu_firecracker", now=1000.0, ttl_s=60.0)]
+    assert matched == ["w-slight-skew"]
+
+    # Explicit backwards heartbeat timestamp is rejected without mutating state.
+    with pytest.raises(ValueError, match="backwards"):
+        reg.heartbeat("w-slight-skew", active_slots=1, now=1003.0)
+    unchanged = reg.get("w-slight-skew")
+    assert unchanged is not None
+    assert unchanged.last_heartbeat_s == 1004.0
+    assert unchanged.active_slots == 0
+
+    # Snapshot reload older than ttl_s fails safe as unhealthy until a fresh heartbeat arrives.
+    snap_path = tmp_path / "stale-workers.json"
+    snap_reg = WorkerRegistry()
+    snap_reg.register(
+        WorkerRecord(
+            worker_id="w-old",
+            url="http://10.0.0.9:8080",
+            hardware="cpu_firecracker",
+            max_slots=4,
+        ),
+        now=100.0,
+    )
+    snap_reg.save_snapshot(snap_path)
+
+    restored = WorkerRegistry.from_snapshot(snap_path)
+    assert restored.active_workers(now=500.0, ttl_s=60.0) == []
+    assert restored.match("cpu_firecracker", now=500.0, ttl_s=60.0) == []
+    assert restored.capabilities(now=500.0, ttl_s=60.0)[0].healthy is False
+
+    # Sending a fresh heartbeat revives the worker.
+    assert restored.heartbeat("w-old", now=500.0) is True
+    assert [w.worker_id for w in restored.active_workers(now=500.0, ttl_s=60.0)] == ["w-old"]
+    assert restored.capabilities(now=500.0, ttl_s=60.0)[0].healthy is True
+
+
+def test_registry_save_snapshot_size_cap_preserves_existing_file(tmp_path: Path) -> None:
+    """Astra B3: save_snapshot exceeding MAX_SNAPSHOT_BYTES raises ValueError without clobbering."""
+    snap_path = tmp_path / "workers.json"
+    reg = WorkerRegistry()
+    reg.register(
+        WorkerRecord(
+            worker_id="w-good",
+            url="http://10.0.0.1:8080",
+            hardware="cpu_firecracker",
+            max_slots=4,
+        ),
+        now=1000.0,
+    )
+    reg.save_snapshot(snap_path)
+    original_bytes = snap_path.read_bytes()
+
+    # Add a worker whose metadata pushes serialized JSON over 16 MiB.
+    reg.register(
+        WorkerRecord(
+            worker_id="w-huge",
+            url="http://10.0.0.2:8080",
+            hardware="cpu_firecracker",
+            max_slots=4,
+            metadata={"blob": "x" * (registry_mod.MAX_SNAPSHOT_BYTES + 1024)},
+        ),
+        now=1001.0,
+    )
+
+    with pytest.raises(ValueError, match="maximum size"):
+        reg.save_snapshot(snap_path)
+
+    # Prior valid snapshot on disk is untouched and no temp files remain.
+    assert snap_path.read_bytes() == original_bytes
+    assert [p.name for p in snap_path.parent.iterdir()] == ["workers.json"]
+
+
+def test_registry_load_snapshot_no_fd_double_close_on_read_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Astra B4: if handle.read() raises after os.fdopen(), finally must not double-close fd."""
+    snap_path = tmp_path / "workers.json"
+    reg = WorkerRegistry()
+    reg.register(
+        WorkerRecord(
+            worker_id="w1",
+            url="http://10.0.0.1:8080",
+            hardware="cpu_firecracker",
+            max_slots=4,
+        ),
+        now=1000.0,
+    )
+    reg.save_snapshot(snap_path)
+
+    real_fdopen = os.fdopen
+    real_close = os.close
+    opened_fds: list[int] = []
+    closed_via_os_close: list[int] = []
+
+    class _FailingReader:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def __enter__(self) -> _FailingReader:
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+            self._inner.close()
+
+        def read(self, _size: int = -1) -> bytes:
+            raise OSError("simulated read failure")
+
+    def fake_fdopen(fd: int, mode: str = "r") -> Any:
+        opened_fds.append(fd)
+        return _FailingReader(real_fdopen(fd, mode))
+
+    def spy_close(fd: int) -> None:
+        closed_via_os_close.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(registry_mod.os, "fdopen", fake_fdopen)
+    monkeypatch.setattr(registry_mod.os, "close", spy_close)
+
+    with pytest.raises(OSError, match="simulated read failure"):
+        reg.load_snapshot(snap_path)
+
+    assert len(opened_fds) == 1
+    assert opened_fds[0] not in closed_via_os_close
 
 
 # ---------------------------------------------------------------------------

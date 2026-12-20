@@ -6,11 +6,36 @@ capabilities and global LLM inference headroom. Pure stdlib, no I/O or clocks.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections import deque
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import cmp_to_key
 from math import lcm
-from typing import cast
+from typing import Literal, cast
+
+InferenceTier = Literal["frontier", "oss", "any"]
+_VALID_INFERENCE_TIERS: frozenset[str] = frozenset({"frontier", "oss", "any"})
+
+
+class _FrozenMapping[K, V](Mapping[K, V]):
+    """Read-only Mapping wrapper using only collections.abc (Layer-0 pure stdlib)."""
+
+    __slots__ = ("_data",)
+
+    def __init__(self, data: Mapping[K, V]) -> None:
+        self._data: dict[K, V] = dict(data)
+
+    def __getitem__(self, key: K) -> V:
+        return self._data[key]
+
+    def __iter__(self) -> Iterator[K]:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __repr__(self) -> str:
+        return f"FrozenMapping({self._data!r})"
 
 
 def _require_instance[T](value: object, expected: type[T], name: str) -> T:
@@ -20,8 +45,8 @@ def _require_instance[T](value: object, expected: type[T], name: str) -> T:
 
 
 def _require_nonempty_str(value: object, name: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{name} must be a non-empty string")
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ValueError(f"{name} must be a non-empty string without surrounding whitespace")
     return value
 
 
@@ -52,10 +77,18 @@ def _require_tags(value: object, name: str) -> frozenset[str]:
         raise ValueError(f"{name} must be a frozenset[str]")
     tags: set[str] = set()
     for entry in cast(frozenset[object], value):
-        if not isinstance(entry, str) or not entry.strip():
-            raise ValueError(f"{name} entries must be non-empty strings")
+        if not isinstance(entry, str) or not entry or entry != entry.strip():
+            raise ValueError(
+                f"{name} entries must be non-empty strings without surrounding whitespace"
+            )
         tags.add(entry)
     return frozenset(tags)
+
+
+def _require_inference_tier(value: object, name: str) -> InferenceTier:
+    if not isinstance(value, str) or value not in _VALID_INFERENCE_TIERS:
+        raise ValueError(f"{name} must be one of {sorted(_VALID_INFERENCE_TIERS)}, got {value!r}")
+    return cast(InferenceTier, value)
 
 
 @dataclass(frozen=True)
@@ -75,15 +108,17 @@ class WorkerCapability:
         _require_nonempty_str(self.worker_id, "worker_id")
         _require_nonempty_str(self.hardware, "hardware")
         _require_tags(self.tags, "tags")
-        _require_int(self.max_slots, "max_slots", minimum=0)
-        _require_int(self.active_slots, "active_slots", minimum=0)
+        max_slots = _require_int(self.max_slots, "max_slots", minimum=0)
+        active_slots = _require_int(self.active_slots, "active_slots", minimum=0)
+        if active_slots > max_slots:
+            raise ValueError(f"active_slots ({active_slots}) must be <= max_slots ({max_slots})")
         _require_bool(self.draining, "draining")
         _require_bool(self.healthy, "healthy")
         _require_bool(self.witness_only, "witness_only")
 
     @property
     def free_slots(self) -> int:
-        return max(0, self.max_slots - self.active_slots)
+        return self.max_slots - self.active_slots
 
     @property
     def is_rollout_eligible(self) -> bool:
@@ -92,7 +127,13 @@ class WorkerCapability:
 
 @dataclass(frozen=True)
 class HillSpec:
-    """Scheduling policy and recent progress counters for one optimization hill."""
+    """Scheduling policy and live slot counters for one optimization hill.
+
+    ``active_slots`` tracks rollouts already running for this hill across ticks.
+    ``active_slots`` may temporarily exceed ``max_slots`` if an operator lowers
+    ``max_slots`` while rollouts are in flight; in that case ``remaining_max_slots``
+    clamps cleanly to 0 so no new slots are dispatched.
+    """
 
     hill_id: str
     problem_id: str
@@ -105,6 +146,8 @@ class HillSpec:
     consecutive_stalls: int = 0
     recent_improvements: int = 0
     stall_pause_threshold: int = 12
+    active_slots: int = 0
+    inference_tier: InferenceTier = "any"
 
     def __post_init__(self) -> None:
         _require_nonempty_str(self.hill_id, "hill_id")
@@ -120,10 +163,20 @@ class HillSpec:
         _require_int(self.consecutive_stalls, "consecutive_stalls", minimum=0)
         _require_int(self.recent_improvements, "recent_improvements", minimum=0)
         _require_int(self.stall_pause_threshold, "stall_pause_threshold", minimum=1)
+        _require_int(self.active_slots, "active_slots", minimum=0)
+        _require_inference_tier(self.inference_tier, "inference_tier")
 
     @property
     def is_paused(self) -> bool:
         return self.paused or self.consecutive_stalls >= self.stall_pause_threshold
+
+    @property
+    def remaining_min_slots(self) -> int:
+        return max(0, self.min_slots - self.active_slots)
+
+    @property
+    def remaining_max_slots(self) -> int:
+        return max(0, self.max_slots - self.active_slots)
 
     @property
     def score_numerator(self) -> int:
@@ -140,7 +193,12 @@ class HillSpec:
 
 @dataclass(frozen=True)
 class PoolHeadroom:
-    """Global LLM inference slot ceiling across frontier and OSS router tiers."""
+    """Remaining available LLM inference capacity for new dispatches this tick.
+
+    Both ``frontier_slots`` and ``oss_slots`` represent remaining available
+    inference slots that may be assigned to newly dispatched rollouts on the
+    current scheduling tick (already net of currently running rollouts).
+    """
 
     frontier_slots: int
     oss_slots: int
@@ -156,12 +214,21 @@ class PoolHeadroom:
 
 @dataclass(frozen=True)
 class AllocationPlan:
-    """Deterministic portfolio allocation result for one scheduling tick."""
+    """Immutable, deterministic portfolio allocation result for one scheduling tick.
 
-    slots_by_hill: dict[str, int]
+    ``slots_by_hill`` reports newly allocated rollout slots for each hill this
+    tick. ``assignments`` maps each ``hill_id`` to a read-only mapping of
+    ``worker_id -> newly_allocated_slots`` such that:
+    - ``sum(assignments[h].values()) == slots_by_hill[h]`` for every hill ``h``.
+    - ``sum(assignments[h].get(w, 0) for h in assignments) <= w.free_slots`` for
+      every eligible worker ``w``.
+    """
+
+    slots_by_hill: Mapping[str, int]
+    assignments: Mapping[str, Mapping[str, int]]
     paused_hills: tuple[str, ...]
     total_allocated: int
-    available_compute_by_hardware: dict[str, int]
+    available_compute_by_hardware: Mapping[str, int]
     capped_by_inference: bool
 
 
@@ -177,26 +244,148 @@ def _compare_hills(a: HillSpec, b: HillSpec) -> int:
     return 0
 
 
-def _pick_worker(
-    matching_workers: tuple[WorkerCapability, ...],
-    worker_remaining: dict[str, int],
-) -> str | None:
-    """Choose the least-specialized matching worker with remaining capacity.
+def _available_inference_for_tier(
+    tier: InferenceTier,
+    *,
+    frontier_rem: int,
+    oss_rem: int,
+) -> int:
+    if tier == "frontier":
+        return frontier_rem
+    if tier == "oss":
+        return oss_rem
+    return frontier_rem + oss_rem
 
-    Preferring workers with fewer total tags preserves specialized workers
-    (e.g. avx512 or high-memory nodes) for hills that require those tags.
+
+def _consume_inference_slot(
+    tier: InferenceTier,
+    *,
+    frontier_rem: int,
+    oss_rem: int,
+) -> tuple[int, int] | None:
+    """Consume one inference slot for ``tier`` deterministically.
+
+    Hills with ``inference_tier == "any"`` consume OSS headroom before frontier
+    headroom so scarce frontier capacity is preserved for frontier-only hills.
     """
-    best_id: str | None = None
-    best_key: tuple[int, int, str] | None = None
-    for worker in matching_workers:
-        rem = worker_remaining[worker.worker_id]
-        if rem <= 0:
-            continue
-        key = (len(worker.tags), -rem, worker.worker_id)
-        if best_key is None or key < best_key:
-            best_key = key
-            best_id = worker.worker_id
-    return best_id
+    if tier == "frontier":
+        if frontier_rem <= 0:
+            return None
+        return frontier_rem - 1, oss_rem
+    if tier == "oss":
+        if oss_rem <= 0:
+            return None
+        return frontier_rem, oss_rem - 1
+    if oss_rem > 0:
+        return frontier_rem, oss_rem - 1
+    if frontier_rem > 0:
+        return frontier_rem - 1, oss_rem
+    return None
+
+
+def _find_augmenting_path(
+    start_hill_id: str,
+    matching_by_hill: Mapping[str, tuple[str, ...]],
+    worker_remaining: Mapping[str, int],
+    worker_to_hills: Mapping[str, dict[str, int]],
+) -> list[tuple[str, str]] | None:
+    """Find a deterministic shortest augmenting path from ``start_hill_id`` to a free worker.
+
+    Traverses eligible workers in deterministic ``(len(tags), worker_id)`` order
+    and backward edges from full workers in deterministic ``hill_id`` order.
+    Returns ``[(h_0, w_0), (h_1, w_1), ..., (h_k, w_k)]`` where ``h_0`` gains +1
+    on ``w_0``, each ``h_i`` (``i >= 1``) shifts 1 slot from ``w_{i-1}`` to
+    ``w_i``, and ``worker_remaining[w_k]`` decreases by 1.
+    """
+    parent_worker: dict[str, str] = {}
+    parent_hill: dict[str, str | None] = {start_hill_id: None}
+    queue: deque[str] = deque([start_hill_id])
+
+    while queue:
+        hill_id = queue.popleft()
+        for worker_id in matching_by_hill[hill_id]:
+            if worker_id in parent_worker:
+                continue
+            parent_worker[worker_id] = hill_id
+            if worker_remaining[worker_id] > 0:
+                path: list[tuple[str, str]] = []
+                cur_worker = worker_id
+                while True:
+                    cur_hill = parent_worker[cur_worker]
+                    path.append((cur_hill, cur_worker))
+                    prev_worker = parent_hill[cur_hill]
+                    if prev_worker is None:
+                        break
+                    cur_worker = prev_worker
+                path.reverse()
+                return path
+            for assigned_hill_id in sorted(worker_to_hills[worker_id]):
+                if assigned_hill_id not in parent_hill:
+                    parent_hill[assigned_hill_id] = worker_id
+                    queue.append(assigned_hill_id)
+    return None
+
+
+def _try_assign_one_slot(
+    hill_id: str,
+    matching_by_hill: Mapping[str, tuple[str, ...]],
+    worker_remaining: dict[str, int],
+    assignments: dict[str, dict[str, int]],
+    worker_to_hills: dict[str, dict[str, int]],
+) -> bool:
+    """Grant +1 slot to ``hill_id`` via augmenting-path matching if feasible."""
+    path = _find_augmenting_path(hill_id, matching_by_hill, worker_remaining, worker_to_hills)
+    if path is None:
+        return False
+
+    for idx, (cur_hill, next_worker) in enumerate(path):
+        if idx > 0:
+            prev_worker = path[idx - 1][1]
+            cur_count = assignments[cur_hill][prev_worker]
+            if cur_count <= 1:
+                del assignments[cur_hill][prev_worker]
+                del worker_to_hills[prev_worker][cur_hill]
+            else:
+                assignments[cur_hill][prev_worker] = cur_count - 1
+                worker_to_hills[prev_worker][cur_hill] = cur_count - 1
+
+        next_count = assignments[cur_hill].get(next_worker, 0) + 1
+        assignments[cur_hill][next_worker] = next_count
+        worker_to_hills[next_worker][cur_hill] = next_count
+
+    sink_worker = path[-1][1]
+    worker_remaining[sink_worker] -= 1
+    return True
+
+
+def _reachable_free_slots(
+    demand_hills: Iterable[HillSpec],
+    matching_by_hill: Mapping[str, tuple[str, ...]],
+    worker_remaining: Mapping[str, int],
+    worker_to_hills: Mapping[str, dict[str, int]],
+) -> int:
+    """Sum remaining slots across all workers reachable in the residual graph."""
+    visited_hills: set[str] = set()
+    visited_workers: set[str] = set()
+    queue: deque[str] = deque()
+    for hill in demand_hills:
+        if hill.hill_id not in visited_hills:
+            visited_hills.add(hill.hill_id)
+            queue.append(hill.hill_id)
+
+    total_free = 0
+    while queue:
+        hill_id = queue.popleft()
+        for worker_id in matching_by_hill[hill_id]:
+            if worker_id in visited_workers:
+                continue
+            visited_workers.add(worker_id)
+            total_free += worker_remaining[worker_id]
+            for assigned_hill_id in sorted(worker_to_hills[worker_id]):
+                if assigned_hill_id not in visited_hills:
+                    visited_hills.add(assigned_hill_id)
+                    queue.append(assigned_hill_id)
+    return total_free
 
 
 def allocate_portfolio(
@@ -204,13 +393,19 @@ def allocate_portfolio(
     workers: Iterable[WorkerCapability],
     headroom: PoolHeadroom,
 ) -> AllocationPlan:
-    """Deterministically allocate rollout slots across active hills.
+    """Deterministically allocate new rollout slots across active hills.
 
     1. Excludes unhealthy, draining, and witness-only workers.
     2. Auto-pauses hills with ``paused=True`` or ``consecutive_stalls >= stall_pause_threshold``.
-    3. Satisfies ``min_slots`` in effective-score descending order (tie-break ``hill_id``).
-    4. Distributes remaining compute capacity proportionally by effective score
-       up to each hill's ``max_slots`` and the global inference headroom ceiling.
+    3. Accounts for each hill's already-running ``active_slots`` via remaining
+       minimum need ``max(0, min_slots - active_slots)`` and ceiling
+       ``max(0, max_slots - active_slots)``.
+    4. Enforces separate ``frontier`` vs ``oss`` inference headroom budgets; hills
+       with ``inference_tier == "any"`` consume OSS headroom before frontier.
+    5. Uses deterministic augmenting-path matching over the hill-worker bipartite
+       graph so overlapping worker tag sets never strand feasible hills.
+    6. Satisfies remaining ``min_slots`` in effective-score descending order
+       (tie-break ``hill_id``), then proportionally water-fills remaining capacity.
     """
     _require_instance(headroom, PoolHeadroom, "headroom")
 
@@ -230,7 +425,12 @@ def allocate_portfolio(
             raise ValueError(f"duplicate worker_id: {worker.worker_id}")
         seen_workers.add(worker.worker_id)
 
-    eligible_workers = tuple(w for w in worker_list if w.is_rollout_eligible)
+    eligible_workers = tuple(
+        sorted(
+            (w for w in worker_list if w.is_rollout_eligible),
+            key=lambda w: (len(w.tags), w.worker_id),
+        )
+    )
     available_by_hw: dict[str, int] = {}
     for worker in eligible_workers:
         available_by_hw[worker.hardware] = (
@@ -239,6 +439,7 @@ def allocate_portfolio(
     available_compute_by_hardware = dict(sorted(available_by_hw.items()))
 
     worker_remaining: dict[str, int] = {w.worker_id: w.free_slots for w in eligible_workers}
+    worker_to_hills: dict[str, dict[str, int]] = {w.worker_id: {} for w in eligible_workers}
 
     paused_ids: list[str] = []
     active_unsorted: list[HillSpec] = []
@@ -251,53 +452,91 @@ def allocate_portfolio(
     paused_hills = tuple(sorted(paused_ids))
     active_hills = tuple(sorted(active_unsorted, key=cmp_to_key(_compare_hills)))
 
-    allocated: dict[str, int] = {
-        hill.hill_id: 0 for hill in sorted(hill_list, key=lambda h: h.hill_id)
-    }
-    matching_by_hill: dict[str, tuple[WorkerCapability, ...]] = {
+    sorted_hill_ids = tuple(sorted(hill.hill_id for hill in hill_list))
+    allocated: dict[str, int] = {hid: 0 for hid in sorted_hill_ids}
+    assignments: dict[str, dict[str, int]] = {hid: {} for hid in sorted_hill_ids}
+
+    matching_by_hill: dict[str, tuple[str, ...]] = {
         hill.hill_id: tuple(
-            w
+            w.worker_id
             for w in eligible_workers
             if w.hardware == hill.required_hardware and hill.required_tags <= w.tags
         )
         for hill in active_hills
     }
 
-    inference_remaining = headroom.total_slots
+    frontier_rem = headroom.frontier_slots
+    oss_rem = headroom.oss_slots
 
-    # Phase 1: satisfy min_slots in effective-score descending order.
+    # Phase 1: satisfy remaining min_slots in effective-score descending order.
     for hill in active_hills:
-        matching = matching_by_hill[hill.hill_id]
-        while allocated[hill.hill_id] < hill.min_slots and inference_remaining > 0:
-            chosen = _pick_worker(matching, worker_remaining)
-            if chosen is None:
+        min_need = hill.remaining_min_slots
+        while allocated[hill.hill_id] < min_need:
+            next_headroom = _consume_inference_slot(
+                hill.inference_tier,
+                frontier_rem=frontier_rem,
+                oss_rem=oss_rem,
+            )
+            if next_headroom is None:
                 break
-            worker_remaining[chosen] -= 1
+            if not _try_assign_one_slot(
+                hill.hill_id,
+                matching_by_hill,
+                worker_remaining,
+                assignments,
+                worker_to_hills,
+            ):
+                break
+            frontier_rem, oss_rem = next_headroom
             allocated[hill.hill_id] += 1
-            inference_remaining -= 1
 
-    # Phase 2: proportional water-filling of remaining compute up to max_slots and inference headroom.
-    while inference_remaining > 0:
+    # Phase 2: proportional water-filling up to remaining_max_slots and tier headroom.
+    while frontier_rem > 0 or oss_rem > 0:
         demand_hills = [
             hill
             for hill in active_hills
-            if allocated[hill.hill_id] < hill.max_slots
-            and any(worker_remaining[w.worker_id] > 0 for w in matching_by_hill[hill.hill_id])
+            if allocated[hill.hill_id] < hill.remaining_max_slots
+            and _available_inference_for_tier(
+                hill.inference_tier,
+                frontier_rem=frontier_rem,
+                oss_rem=oss_rem,
+            )
+            > 0
+            and _find_augmenting_path(
+                hill.hill_id,
+                matching_by_hill,
+                worker_remaining,
+                worker_to_hills,
+            )
+            is not None
         ]
         if not demand_hills:
             break
 
-        union_worker_ids = {
-            w.worker_id
-            for hill in demand_hills
-            for w in matching_by_hill[hill.hill_id]
-            if worker_remaining[w.worker_id] > 0
-        }
-        union_free_slots = sum(worker_remaining[wid] for wid in union_worker_ids)
-        remaining_hill_headroom = sum(
-            hill.max_slots - allocated[hill.hill_id] for hill in demand_hills
+        reachable_free = _reachable_free_slots(
+            demand_hills,
+            matching_by_hill,
+            worker_remaining,
+            worker_to_hills,
         )
-        budget = min(inference_remaining, union_free_slots, remaining_hill_headroom)
+        remaining_hill_headroom = sum(
+            hill.remaining_max_slots - allocated[hill.hill_id] for hill in demand_hills
+        )
+        frontier_demand = sum(
+            hill.remaining_max_slots - allocated[hill.hill_id]
+            for hill in demand_hills
+            if hill.inference_tier in ("frontier", "any")
+        )
+        oss_demand = sum(
+            hill.remaining_max_slots - allocated[hill.hill_id]
+            for hill in demand_hills
+            if hill.inference_tier in ("oss", "any")
+        )
+        usable_inference = min(
+            min(frontier_rem, frontier_demand) + min(oss_rem, oss_demand),
+            remaining_hill_headroom,
+        )
+        budget = min(usable_inference, reachable_free, remaining_hill_headroom)
         if budget <= 0:
             break
 
@@ -329,34 +568,64 @@ def allocate_portfolio(
 
         progressed = False
         for hill in demand_hills:
-            target = min(grants[hill.hill_id], hill.max_slots - allocated[hill.hill_id])
+            target = min(
+                grants[hill.hill_id],
+                hill.remaining_max_slots - allocated[hill.hill_id],
+            )
             if target <= 0:
                 continue
-            matching = matching_by_hill[hill.hill_id]
             granted_now = 0
-            while granted_now < target and inference_remaining > 0:
-                chosen = _pick_worker(matching, worker_remaining)
-                if chosen is None:
+            while granted_now < target:
+                next_headroom = _consume_inference_slot(
+                    hill.inference_tier,
+                    frontier_rem=frontier_rem,
+                    oss_rem=oss_rem,
+                )
+                if next_headroom is None:
                     break
-                worker_remaining[chosen] -= 1
+                if not _try_assign_one_slot(
+                    hill.hill_id,
+                    matching_by_hill,
+                    worker_remaining,
+                    assignments,
+                    worker_to_hills,
+                ):
+                    break
+                frontier_rem, oss_rem = next_headroom
                 allocated[hill.hill_id] += 1
-                inference_remaining -= 1
                 granted_now += 1
                 progressed = True
 
         if not progressed:
             break
 
-    capped_by_inference = inference_remaining == 0 and any(
-        allocated[hill.hill_id] < hill.max_slots
-        and any(worker_remaining[w.worker_id] > 0 for w in matching_by_hill[hill.hill_id])
+    capped_by_inference = any(
+        allocated[hill.hill_id] < hill.remaining_max_slots
+        and _available_inference_for_tier(
+            hill.inference_tier,
+            frontier_rem=frontier_rem,
+            oss_rem=oss_rem,
+        )
+        == 0
+        and _find_augmenting_path(
+            hill.hill_id,
+            matching_by_hill,
+            worker_remaining,
+            worker_to_hills,
+        )
+        is not None
         for hill in active_hills
     )
 
+    frozen_assignments: Mapping[str, Mapping[str, int]] = _FrozenMapping(
+        {hid: _FrozenMapping(dict(sorted(assignments[hid].items()))) for hid in sorted_hill_ids}
+    )
+
     return AllocationPlan(
-        slots_by_hill=allocated,
+        slots_by_hill=_FrozenMapping(allocated),
+        assignments=frozen_assignments,
         paused_hills=paused_hills,
         total_allocated=sum(allocated.values()),
-        available_compute_by_hardware=available_compute_by_hardware,
+        available_compute_by_hardware=_FrozenMapping(available_compute_by_hardware),
         capped_by_inference=capped_by_inference,
     )
