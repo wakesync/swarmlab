@@ -844,3 +844,37 @@ def test_state_and_hardened_io(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         fresh.load_state(path)
     assert len(opened_fds) == 1
     assert opened_fds[0] not in closed_via_os_close
+
+
+def test_save_load_state_preserves_worker_epoch_for_tagged_completion(tmp_path: Path) -> None:
+    """Astra R3 regression: worker_epoch survives save_state/load_state round-trip."""
+    workers = WorkerRegistry()
+    workers.register(
+        WorkerRecord("w1", "http://w1", "cpu", max_slots=1, metadata={"daemon_id": "d1"}),
+        now=10.0,
+    )
+    epoch = workers.epoch("w1")
+    assert epoch == 1
+
+    sup = PortfolioSupervisor(workers, noop)
+    sup.register_hill(HillSpec("a", "p", "cpu", max_slots=1))
+    res = sup.tick(11.0, headroom=ROOM)
+    assert res.dispatched_slots == (DispatchedSlot("a", "w1", "http://w1", worker_epoch=1),)
+
+    state_path = tmp_path / "sup_state.json"
+    sup.save_state(state_path)
+
+    restored = PortfolioSupervisor(workers, noop)
+    assert restored.load_state(state_path) == 1
+    assert restored.get_hill("a").active_slots == 1
+
+    # Mismatched epoch must NOT release the restored reservation.
+    restored.record_episode_outcome("a", improved=False, worker_id="w1", worker_epoch=99)
+    assert restored.get_hill("a").active_slots == 1
+
+    # Matching persisted epoch cleanly releases the restored reservation.
+    restored.record_episode_outcome("a", improved=True, worker_id="w1", worker_epoch=1)
+    assert restored.get_hill("a").active_slots == 0
+    assert restored.tick(12.0, headroom=ROOM).dispatched_slots == (
+        DispatchedSlot("a", "w1", "http://w1", worker_epoch=1),
+    )

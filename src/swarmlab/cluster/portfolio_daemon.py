@@ -813,20 +813,29 @@ class PortfolioSupervisor:
         if target.exists() and target.is_dir():
             raise ValueError(f"state path is a directory: {target}")
         with self._lock:
-            aggregated: Counter[tuple[str, str]] = Counter()
-            for (h, w, _), n in self._slots.items():
-                aggregated[h, w] += n
+            slot_rows = [
+                [h, w, n, ep]
+                for (h, w, ep), n in sorted(
+                    self._slots.items(),
+                    key=lambda kv: (kv[0][0], kv[0][1], -1 if kv[0][2] is None else kv[0][2]),
+                )
+            ]
             state: dict[str, object] = {
                 "version": 1,
                 "hills": [
                     dict(asdict(h), required_tags=sorted(h.required_tags))
                     for h in self._hills.values()
                 ],
-                "slots": [[h, w, n] for (h, w), n in aggregated.items()],
+                "slots": slot_rows,
                 "worker_daemon_ids": {
                     w: daemon_id
                     for w, (_, daemon_id) in sorted(self._worker_identities.items())
                     if daemon_id
+                },
+                "worker_epochs": {
+                    w: epoch
+                    for w, (epoch, _) in sorted(self._worker_identities.items())
+                    if epoch is not None
                 },
             }
         raw = json.dumps(state).encode("utf-8")
@@ -904,25 +913,40 @@ class PortfolioSupervisor:
                         raise ValueError("duplicate hill")
                     hills[hill.hill_id] = hill
                 for row in _array(state["slots"]):
-                    h, w, n = _array(row)
+                    parts = _array(row)
+                    if len(parts) == 3:
+                        h, w, n = parts
+                        ep: int | None = None
+                    elif len(parts) == 4:
+                        h, w, n, raw_ep = parts
+                        ep = None if raw_ep is None else _positive_int(raw_ep)
+                    else:
+                        raise ValueError("invalid reservation")
                     if (
                         not isinstance(h, str)
                         or h not in hills
                         or not isinstance(w, str)
                         or not w
-                        or (h, w, None) in slots
+                        or (h, w, ep) in slots
                         or not _count(n)
                     ):
                         raise ValueError("invalid reservation")
-                    slots[h, w, None] = _count(n)
+                    slots[h, w, ep] = _count(n)
                     totals[h] += _count(n)
                 if any(totals[k] != v.active_slots for k, v in hills.items()):
                     raise ValueError("slot mismatch")
                 raw_ids = state.get("worker_daemon_ids", {})
+                parsed_dids: dict[str, str] = {}
                 for wid, did in _mapping(raw_ids).items():
                     if not isinstance(did, str) or not did or did != did.strip():
                         raise ValueError("invalid worker_daemon_ids")
-                    identities[wid] = (None, did)
+                    parsed_dids[wid] = did
+                raw_epochs = state.get("worker_epochs", {})
+                parsed_epochs: dict[str, int] = {}
+                for wid, raw_ep in _mapping(raw_epochs).items():
+                    parsed_epochs[wid] = _positive_int(raw_ep)
+                for wid in parsed_dids.keys() | parsed_epochs.keys():
+                    identities[wid] = (parsed_epochs.get(wid), parsed_dids.get(wid, ""))
             except (
                 UnicodeDecodeError,
                 json.JSONDecodeError,
