@@ -205,6 +205,12 @@ class _FrozenMapping[V](Mapping[str, V]):
     _hash: int
 
     def __init__(self, data: Mapping[str, V]) -> None:
+        try:
+            object.__getattribute__(self, "_items")
+        except AttributeError:
+            pass
+        else:
+            raise TypeError("_FrozenMapping is immutable and cannot be reinitialized")
         items = tuple(sorted(data.items(), key=lambda kv: kv[0]))
         keys = tuple(k for k, _ in items)
         object.__setattr__(self, "_items", items)
@@ -470,27 +476,28 @@ def _normalize_diff_path(raw: str, *, expected_prefix: str | None = None) -> str
             token = token[len(expected_prefix) :]
     elif token.startswith(("a/", "b/")):
         token = token[2:]
-    token = token.strip()
-    if not token:
-        return None
-
-    parts: list[str] = []
-    for segment in token.split("/"):
-        if not segment or segment == ".":
-            continue
-        if segment == "..":
-            if not parts:
-                return None
-            parts.pop()
-            continue
-        parts.append(segment)
-
-    if not parts:
-        return None
-    normalized = "/".join(parts).strip()
-    if not normalized or normalized == ".":
-        return None
-    return normalized
+    while True:
+        token = token.strip()
+        if not token:
+            return None
+        parts: list[str] = []
+        for segment in token.split("/"):
+            if not segment or segment == ".":
+                continue
+            if segment == "..":
+                if not parts:
+                    return None
+                parts.pop()
+                continue
+            parts.append(segment)
+        if not parts:
+            return None
+        normalized = "/".join(parts).strip()
+        if not normalized or normalized == ".":
+            return None
+        if normalized == token:
+            return normalized
+        token = normalized
 
 
 def _parse_binary_files_line(body: str) -> str | None:

@@ -1204,6 +1204,33 @@ def test_offspring_bonus_clamped_and_evicted_recording_is_noop() -> None:
     assert archive.record_offspring_outcome("worse", improved=True) is archive
 
 
+def test_frozen_mapping_rejects_reinitialization() -> None:
+    archive = NicheArchive()
+    archive, res = archive.insert(_make_entry("att-1", "src/a.rs", 10.0))
+    assert res.accepted is True
+    original_hash = hash(archive)
+    original_entries = dict(archive.entries)
+
+    with pytest.raises(TypeError, match="reinitialized"):
+        archive.entries.__init__(cast(dict[str, NicheEntry], {"bad": 1}))  # type: ignore[misc]
+
+    assert dict(archive.entries) == original_entries
+    assert hash(archive) == original_hash
+
+
+def test_diff_path_normalization_rejects_whitespace_masked_traversal() -> None:
+    diff = "--- a/./ ../x\n+++ b/./ ../x\n@@ -1 +1 @@\n-old\n+new\n"
+    desc = describe_unified_diff(diff)
+    assert desc.touched_paths == ()
+    assert desc.primary_path == "<empty>"
+    assert desc.niche_key == "<empty>|single_file"
+
+    nested_diff = "--- a/./ ./ ../x\n+++ b/./ ./ ../x\n@@ -1 +1 @@\n-old\n+new\n"
+    nested_desc = describe_unified_diff(nested_diff)
+    assert nested_desc.touched_paths == ()
+    assert nested_desc.primary_path == "<empty>"
+
+
 def test_direct_constructor_validation_rejects_bad_values() -> None:
     with pytest.raises(ValueError, match="noise_floor_ratio"):
         NicheConfig(noise_floor_ratio=math.nan)
