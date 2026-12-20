@@ -995,3 +995,220 @@ def test_cli_multi_task_directions_and_default_url_fallback(
         )
     )
     assert cfg_priced.referee_hook_factory is not None
+
+
+def test_paid_gate2_referee_enforces_budget_accounting_exhaustion_and_concurrency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Astra + Opus R1 B1: paid Gate 2 judge calls reserve/settle against episode & fleet meters."""
+    monkeypatch.setenv("SWARMLAB_WORKER_TOKEN", WORKER_TOKEN)
+    monkeypatch.setenv("TEST_REFEREE_KEY", "sk-test-referee")
+
+    call_count = 0
+    call_lock = threading.Lock()
+
+    class _PaidJudgeHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            nonlocal call_count
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            with call_lock:
+                call_count += 1
+            body = json.dumps(
+                {
+                    "id": "chatcmpl-ref",
+                    "object": "chat.completion",
+                    "model": "openai:tier:referee",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": json.dumps(
+                                    {
+                                        "action": "stop_plateau",
+                                        "confidence": 92,
+                                        "reason": "no edits across stall window",
+                                    }
+                                ),
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 1000,
+                        "completion_tokens": 500,
+                    },
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _PaidJudgeHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        prob = _write_problem(
+            tmp_path,
+            "paid_ref.json",
+            problem_id="paid-ref-budget",
+            direction=MetricDirection.MINIMIZE,
+        )
+        cfg = config_from_args(
+            build_parser().parse_args(
+                [
+                    *_base_cli_args(tmp_path, prob),
+                    "--llm-url",
+                    base_url,
+                    "--api-key-env",
+                    "TEST_REFEREE_KEY",
+                    "--referee-enabled",
+                    "--referee-model",
+                    "openai:tier:referee",
+                    "--price",
+                    "openai:tier:referee=10.0,20.0",
+                    "--referee-min-turns",
+                    "2",
+                    "--referee-min-tool-calls",
+                    "2",
+                    "--referee-stall-window",
+                    "2",
+                ]
+            )
+        )
+        assert cfg.referee_hook_factory is not None
+
+        # Price: 1000 prompt @ $10/M ($0.01) + 500 completion @ $20/M ($0.01) = $0.02 per call.
+        fleet_meter = BudgetMeter(1.0)
+        ep_meter_1 = BudgetMeter(0.5, parent=fleet_meter)
+        ep_meter_2 = BudgetMeter(0.5, parent=fleet_meter)
+
+        hook1 = cfg.referee_hook_factory()
+        hook2 = cfg.referee_hook_factory()
+
+        results: list[TurnRefereeResult] = []
+        res_lock = threading.Lock()
+
+        def _invoke(hook: Any, meter: BudgetMeter) -> None:
+            res = hook(
+                _turn_input(
+                    problem_id="paid-ref-budget",
+                    turn=4,
+                    tool_calls=4,
+                    turns_without_edit=4,
+                    budget=meter,
+                )
+            )
+            with res_lock:
+                results.append(res)
+
+        t1 = threading.Thread(target=_invoke, args=(hook1, ep_meter_1))
+        t2 = threading.Thread(target=_invoke, args=(hook2, ep_meter_2))
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+
+        assert len(results) == 2
+        assert all(r.stop is True and r.action == "stop_plateau" for r in results)
+        assert call_count == 2
+        assert math.isclose(ep_meter_1.spent_usd, 0.02, rel_tol=1e-6)
+        assert math.isclose(ep_meter_2.spent_usd, 0.02, rel_tol=1e-6)
+        assert math.isclose(fleet_meter.spent_usd, 0.04, rel_tol=1e-6)
+
+        # Exhausted meter must fail safe to CONTINUE without making an upstream LLM call.
+        empty_meter = BudgetMeter(0.0, parent=fleet_meter)
+        hook3 = cfg.referee_hook_factory()
+        exhausted_res = hook3(
+            _turn_input(
+                problem_id="paid-ref-budget",
+                turn=4,
+                tool_calls=4,
+                turns_without_edit=4,
+                budget=empty_meter,
+            )
+        )
+        assert exhausted_res.stop is False
+        assert exhausted_res.action == "continue"
+        assert call_count == 2
+        assert empty_meter.spent_usd == 0.0
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_referee_cross_origin_requires_explicit_api_key_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SWARMLAB_WORKER_TOKEN", WORKER_TOKEN)
+    prob = _write_problem(
+        tmp_path, "cross_origin.json", problem_id="cross-origin", direction=MetricDirection.MINIMIZE
+    )
+    with pytest.raises(ValueError, match="--referee-api-key-env is required"):
+        config_from_args(
+            build_parser().parse_args(
+                [
+                    *_base_cli_args(tmp_path, prob),
+                    "--llm-url",
+                    "http://127.0.0.1:18830",
+                    "--api-key-env",
+                    "MAIN_SECRET_KEY",
+                    "--referee-enabled",
+                    "--referee-model",
+                    "openai:tier:referee",
+                    "--free-model",
+                    "openai:tier:referee",
+                    "--referee-base-url",
+                    "https://other-host.example.com",
+                ]
+            )
+        )
+
+
+def test_paired_reference_bench_scale_not_overridden_by_mismatched_prompt_baseline() -> None:
+    """Opus N2: paired reference_bench median_s must not be compared against 16-run verify_j1_wall_s."""
+    bench_out = (
+        "exit_code=0\n[stdout]\n"
+        "baseline core 0 n 5 median_s 0.0580 spread_s 0.0005\n"
+        "current  core 0 n 5 median_s 0.0640 spread_s 0.0005\n"
+    )
+    steps = (
+        _step(0, "llm.turn", "", exit_code=None),
+        _step(1, "bench", bench_out),
+    )
+    snap = snapshot_from_turn_input(
+        _turn_input(
+            problem_id="fp2-proved-fast-cpu",
+            turn=1,
+            tool_calls=1,
+            steps=steps,
+            turns_without_edit=0,
+            baseline_metric=0.935,  # 16-run prompt baseline on different unit scale
+        )
+    )
+    assert len(snap.bench_samples) == 1
+    assert snap.bench_samples[0].baseline_metric is not None
+    assert math.isclose(snap.bench_samples[0].baseline_metric, 0.0580, rel_tol=1e-9)
+    assert snap.baseline_metric is None
+
+
+def test_huge_int_metric_does_not_raise_overflow_in_adapter_or_dvr() -> None:
+    huge = 10**400
+    steps = (
+        _step(0, "llm.turn", "", exit_code=None),
+        _step(1, "bench", json.dumps({"current_metric": huge})),
+    )
+    assert extract_bench_samples(steps, current_turn=1) == ()
+    projected = project_fleet_payload(
+        "witness.screen",
+        {"metric": huge, "passed": True, "escalated": False, "turn": 3},
+    )
+    assert projected["name"] == "witness_screen_rejected"
+    assert projected["value"] == 0.0

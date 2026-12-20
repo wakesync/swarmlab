@@ -3341,6 +3341,7 @@ class TurnRefereeInput:
     baseline_metric: float | None
     incumbent_metric: float | None
     problem_id: str
+    budget: BudgetMeter | None = None
 
 
 @dataclass(frozen=True)
@@ -3805,7 +3806,9 @@ class LiveMicroVMAgent:
                         baseline_metric=referee_baseline,
                         incumbent_metric=referee_incumbent,
                         problem_id=self._problem.problem_id,
+                        budget=self._budget,
                     )
+                    before_referee_usd = self._budget.spent_usd
                     try:
                         raw_result = cast(object, self._referee_hook(referee_input))
                         if not isinstance(raw_result, TurnRefereeResult):
@@ -3849,6 +3852,10 @@ class LiveMicroVMAgent:
                             outcome.referee_stopped = True
                             outcome.referee_reason = scrubbed_reason
                             break
+                    finally:
+                        referee_spent = self._budget.spent_usd - before_referee_usd
+                        if referee_spent > 0.0:
+                            outcome.cost_usd += referee_spent
             try:
                 diff = self._worker.diff(session.session_id)
             except WorkerError as exc:

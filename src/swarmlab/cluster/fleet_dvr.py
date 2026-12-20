@@ -88,7 +88,11 @@ def episode_vm_id(rollout_id: str) -> str:
 
 def _finite_float(value: object) -> float | None:
     if type(value) is int:
-        return float(value)
+        try:
+            out = float(value)
+        except OverflowError:
+            return None
+        return out if math.isfinite(out) else None
     if type(value) is float and math.isfinite(value):
         return value
     return None

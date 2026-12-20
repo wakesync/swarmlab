@@ -68,7 +68,11 @@ _JSON_BASELINE_KEYS: tuple[str, ...] = (
 
 def _finite_float(value: object) -> float | None:
     if type(value) is int:
-        return float(value)
+        try:
+            out = float(value)
+        except OverflowError:
+            return None
+        return out if isfinite(out) else None
     if type(value) is float and isfinite(value):
         return value
     return None
@@ -233,19 +237,27 @@ def steps_to_recent_dicts(
 
 
 def snapshot_from_turn_input(turn_input: TurnRefereeInput) -> EpisodeSnapshot:
-    """Adapt a :class:`TurnRefereeInput` into an :class:`EpisodeSnapshot`."""
+    """Adapt a :class:`TurnRefereeInput` into an :class:`EpisodeSnapshot`.
+
+    When bench samples already carry their own paired baselines (e.g. from
+    ``reference_bench.py``), leave ``EpisodeSnapshot.baseline_metric`` unset so
+    Gate 1 initializes from the paired sample scale rather than mixing a
+    prompt-only verifier baseline with single-run bench timings.
+    """
+    samples = extract_bench_samples(
+        turn_input.steps,
+        current_turn=turn_input.turn,
+        baseline_metric=turn_input.baseline_metric,
+    )
+    has_paired_baseline = any(s.baseline_metric is not None for s in samples)
     return EpisodeSnapshot(
         turn=turn_input.turn,
         max_turns=turn_input.max_turns,
         tool_calls=turn_input.tool_calls,
         recent_steps=steps_to_recent_dicts(turn_input.steps),
-        bench_samples=extract_bench_samples(
-            turn_input.steps,
-            current_turn=turn_input.turn,
-            baseline_metric=turn_input.baseline_metric,
-        ),
+        bench_samples=samples,
         turns_without_edit=turn_input.turns_without_edit,
-        baseline_metric=turn_input.baseline_metric,
+        baseline_metric=None if has_paired_baseline else turn_input.baseline_metric,
         incumbent_metric=turn_input.incumbent_metric,
         problem_id=turn_input.problem_id,
     )
@@ -267,7 +279,10 @@ def _is_chat_client(obj: object) -> TypeGuard[ChatClient]:
 
 
 def _build_judge(
-    llm_client: RefereeLLMClient | None, *, budget: BudgetMeter | None = None
+    llm_client: RefereeLLMClient | None,
+    *,
+    budget: BudgetMeter | None = None,
+    budget_getter: Callable[[], BudgetMeter | None] | None = None,
 ) -> Judge | None:
     if llm_client is None:
         return None
@@ -275,7 +290,8 @@ def _build_judge(
         client = llm_client
 
         def _judge(messages: list[Message]) -> str:
-            completion = client.complete(messages, tools=None, budget=budget)
+            active_budget = budget_getter() if budget_getter is not None else budget
+            completion = client.complete(messages, tools=None, budget=active_budget)
             return completion.content or ""
 
         return _judge
@@ -296,7 +312,12 @@ def make_two_gate_referee_factory(
     """Return a factory producing an isolated per-episode ``TurnRefereeHook``.
 
     Each invocation of the returned factory constructs fresh :class:`TwoGateReferee`
-    state so concurrent episodes never share Gate 2 throttling cursors.
+    state so concurrent episodes never share Gate 2 throttling cursors. When a
+    ``TurnRefereeInput`` supplies an episode :class:`BudgetMeter`, Gate 2 LLM
+    calls reserve and settle against that episode's meter (and its fleet parent),
+    falling back to *budget* when omitted. An injected *llm_client* may be shared
+    across concurrent episodes and must therefore be thread-safe for concurrent
+    ``complete()`` calls.
     """
     if not isinstance(policy, RefereeConfig):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise TypeError("policy must be a RefereeConfig")
@@ -309,18 +330,27 @@ def make_two_gate_referee_factory(
                 raise ValueError(f"direction for problem {problem_id!r} must be a MetricDirection")
             problem_directions[str(problem_id)] = prob_dir
 
-    judge = _build_judge(llm_client, budget=budget)
+    validation_judge = _build_judge(llm_client, budget=budget)
     default_config = replace(policy, minimize=(direction is MetricDirection.MINIMIZE))
     # Fail fast on setup if referee parameters are invalid.
-    TwoGateReferee(default_config, judge=judge, max_excerpt_chars=max_excerpt_chars)
+    TwoGateReferee(default_config, judge=validation_judge, max_excerpt_chars=max_excerpt_chars)
 
     def _factory() -> TurnRefereeHook:
+        active_budget: list[BudgetMeter | None] = [budget]
+        episode_judge = _build_judge(
+            llm_client,
+            budget=budget,
+            budget_getter=lambda: active_budget[0],
+        )
         default_referee = TwoGateReferee(
-            default_config, judge=judge, max_excerpt_chars=max_excerpt_chars
+            default_config, judge=episode_judge, max_excerpt_chars=max_excerpt_chars
         )
         per_problem: dict[str, TwoGateReferee] = {}
 
         def _hook(turn_input: TurnRefereeInput) -> TurnRefereeResult:
+            previous_budget = active_budget[0]
+            if turn_input.budget is not None:
+                active_budget[0] = turn_input.budget
             try:
                 prob_dir = problem_directions.get(turn_input.problem_id)
                 if prob_dir is None or prob_dir is direction:
@@ -330,7 +360,7 @@ def make_two_gate_referee_factory(
                     if referee is None:
                         referee = TwoGateReferee(
                             replace(policy, minimize=(prob_dir is MetricDirection.MINIMIZE)),
-                            judge=judge,
+                            judge=episode_judge,
                             max_excerpt_chars=max_excerpt_chars,
                         )
                         per_problem[turn_input.problem_id] = referee
@@ -345,6 +375,8 @@ def make_two_gate_referee_factory(
                     confidence=0,
                     reason=f"adapter error: {type(exc).__name__}",
                 )
+            finally:
+                active_budget[0] = previous_budget
 
         return _hook
 

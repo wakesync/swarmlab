@@ -51,6 +51,7 @@ from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Literal, Never, cast
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -3064,6 +3065,17 @@ def _referee_hook_factory_from_args(
             if not referee_api_key_env:
                 raise ValueError("--referee-api-key-env must not be empty")
         else:
+            referee_origin = urlsplit(referee_base_url)
+            main_origin = urlsplit(llm_url)
+            if (
+                raw_base_url is not None
+                and api_key_env
+                and (referee_origin.scheme.lower(), referee_origin.netloc.lower())
+                != (main_origin.scheme.lower(), main_origin.netloc.lower())
+            ):
+                raise ValueError(
+                    "--referee-api-key-env is required when --referee-base-url uses a different origin from --llm-url"
+                )
             referee_api_key_env = api_key_env
         referee_client = OpenAICompatibleLLMClient(
             referee_base_url,
