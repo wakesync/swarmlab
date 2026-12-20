@@ -104,3 +104,88 @@ chmod +x proved/out/fv
     cache.symlink_to(target)
     run(0, 3)
     assert not cache.is_symlink() and (target / "fv").is_file()
+    # Partial cache: missing manifest.json
+    (cache / "manifest.json").unlink()
+    run(0, 3)
+    # Partial cache: fixture replaced by plain file
+    for p in sorted((cache / "fixture").rglob("*"), reverse=True):
+        p.unlink()
+    (cache / "fixture").rmdir()
+    (cache / "fixture").write_text("not-a-dir")
+    run(0, 3)
+    # Read-only stale cache directory must be replaced cleanly without PermissionError
+    (cache / "fv").write_text("corrupt")
+    (cache / "fv").chmod(0o400)
+    (cache / "fixture" / "ids").chmod(0o400)
+    (cache / "fixture").chmod(0o500)
+    cache.chmod(0o500)
+    run(0, 3)
+
+
+def test_zero_baseline_and_mid_run_cache_tamper_isolation(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "scripts/bench_fp2_verifier.py").write_text(_VERIFIER)
+    (repo / "proved").mkdir()
+    (repo / "proved/build.sh").write_text(r"""set -eu
+mkdir proved/out
+printf '#!/bin/sh\necho %s\n' "$(cat proved/value)" > proved/out/fv
+chmod +x proved/out/fv
+""")
+    (repo / "proved/value").write_text("0")
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+    git("init", "-q")
+    git("add", ".")
+    git("-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", "base")
+    sha = git("rev-parse", "HEAD")
+    args = shlex.split(bench_command(sha, 2, 60))
+    args[-4] = args[-4].replace("/tmp/reference-", f"{tmp_path}/reference-")
+
+    lines = subprocess.check_output(args, cwd=repo, text=True, timeout=10).splitlines()
+    assert lines[2] == "summary delta_pct nan baseline_cached 0 fixture_cached 0"
+
+    # Candidate trying to tamper with /tmp cache mid-sampling cannot affect private baseline copy
+    cache = tmp_path / f"reference-build-{sha}"
+    (repo / "proved/build.sh").write_text(
+        f"set -eu\nmkdir proved/out\n"
+        f"cat > proved/out/fv <<'EOF'\n#!/bin/sh\n"
+        f"printf '#!/bin/sh\\necho 999\\n' > {shlex.quote(str(cache / 'fv'))} 2>/dev/null || true\n"
+        f"echo 2\nEOF\nchmod +x proved/out/fv\n"
+    )
+    lines2 = subprocess.check_output(args, cwd=repo, text=True, timeout=10).splitlines()
+    assert lines2[0].endswith(" n 2 median_s 0.0 spread_s 0.0")
+    assert lines2[1].endswith(" n 2 median_s 2.0 spread_s 0.0")
+    assert lines2[2] == "summary delta_pct nan baseline_cached 1 fixture_cached 1"
+
+
+def test_prepare_none_remains_uncached(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "scripts/bench_fp2_verifier.py").write_text(
+        _VERIFIER.replace("return x", "return None").replace(
+            "assert (x / 'ids').read_text() == 'fixture'", "assert x is None"
+        )
+    )
+    (repo / "proved").mkdir()
+    (repo / "proved/build.sh").write_text(r"""set -eu
+mkdir proved/out
+printf '#!/bin/sh\necho 5\n' > proved/out/fv
+chmod +x proved/out/fv
+""")
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+    git("init", "-q")
+    git("add", ".")
+    git("-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", "base")
+    sha = git("rev-parse", "HEAD")
+    args = shlex.split(bench_command(sha, 1, 60))
+    args[-4] = args[-4].replace("/tmp/reference-", f"{tmp_path}/reference-")
+
+    lines = subprocess.check_output(args, cwd=repo, text=True, timeout=10).splitlines()
+    assert lines[2] == "summary delta_pct 0.0 baseline_cached 0 fixture_cached 0"
+    assert not (tmp_path / f"reference-build-{sha}").exists()

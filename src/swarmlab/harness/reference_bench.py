@@ -36,7 +36,8 @@ if not pinned(base):
         fresh.rename(base)
 
 # Reuse the pinned verifier's staging, fixture and honest-proof checks.
-# This advisory sample is not a replacement for the independent Witness.
+# This advisory sample is not a replacement for the independent Witness;
+# /tmp/reference-build-<sha> is an advisory same-UID rollout cache only.
 fp = runpy.run_path(str(base / 'scripts/bench_fp2_verifier.py'))
 core = min(os.sched_getaffinity(0))
 
@@ -53,6 +54,43 @@ def regular(path):
         raise ValueError('invalid cache file')
     return path
 
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(65536), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+def make_writable(path):
+    if path.is_symlink():
+        return
+    if path.is_dir():
+        try:
+            path.chmod(0o700)
+        except OSError:
+            pass
+        for root_dir, dirs, files in os.walk(path):
+            root_path = pathlib.Path(root_dir)
+            for name in dirs:
+                entry = root_path / name
+                if not entry.is_symlink():
+                    try:
+                        entry.chmod(0o700)
+                    except OSError:
+                        pass
+            for name in files:
+                entry = root_path / name
+                if not entry.is_symlink():
+                    try:
+                        entry.chmod(0o600)
+                    except OSError:
+                        pass
+    else:
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass
+
 def manifest(folder):
     fixture = folder / 'fixture'
     if fixture.is_symlink() or not fixture.is_dir():
@@ -65,31 +103,37 @@ def manifest(folder):
     for path in fixture.rglob('*'):
         if path.is_symlink() or not path.is_dir():
             files.append(regular(path))
-    hashes = {}
-    for path in files:
-        with path.open('rb') as stream:
-            hashes[str(path.relative_to(folder))] = hashlib.file_digest(stream, 'sha256').hexdigest()
+    hashes = {str(path.relative_to(folder)): sha256_file(path) for path in files}
     return {'sha': sha, 'files': hashes}
 
-def valid():
+def restore_cache(dest):
+    # Copy-then-verify into private scratch so sampling never reads mutable /tmp cache directly.
     if cache.is_symlink() or not cache.is_dir():
-        return False
+        return None
     try:
-        marker = regular(cache / 'manifest.json')
-        return json.loads(marker.read_text()) == manifest(cache)
+        shutil.copytree(cache, dest, symlinks=True)
+        marker = regular(dest / 'manifest.json')
+        if json.loads(marker.read_text()) != manifest(dest):
+            return None
+        return dest
     except (OSError, ValueError, RecursionError):
-        return False
+        return None
 
 def publish(binary, fixture):
-    with tempfile.TemporaryDirectory(dir=cache.parent) as tmp:
+    with tempfile.TemporaryDirectory(dir=cache.parent, prefix='reference-bench-tmp-') as tmp:
         fresh = pathlib.Path(tmp) / 'build'
         fresh.mkdir(mode=0o700)
         shutil.copy(binary, fresh / 'fv')
         shutil.copytree(fixture, fresh / 'fixture', symlinks=True)
         (fresh / 'manifest.json').write_text(json.dumps(manifest(fresh)))
-        if os.path.lexists(cache):
-            cache.rename(pathlib.Path(tmp) / 'stale')
-        fresh.rename(cache)
+        stale = pathlib.Path(tmp) / 'stale'
+        try:
+            if os.path.lexists(cache):
+                cache.rename(stale)
+            fresh.rename(cache)
+        finally:
+            if os.path.lexists(stale):
+                make_writable(stale)
 
 def stage(tree, scratch, compile_native):
     remaining()
@@ -110,25 +154,36 @@ def sample(run, cmd):
     return total
 
 samples = {'baseline': [], 'current': []}
-hit = valid()
-with tempfile.TemporaryDirectory() as tmp:
+with tempfile.TemporaryDirectory(prefix='reference-bench-run-') as tmp:
     scratch = pathlib.Path(tmp)
+    restored = restore_cache(scratch / 'cache-copy')
+    hit = restored is not None
     baseline, root = stage(base, scratch / 'baseline', not hit)
-    fixture = cache / 'fixture'
-    if not hit:
+    if hit:
+        base_fixture = restored / 'fixture'
+        base_binary = restored / 'fv'
+    else:
         prepared = fp['prepare'](scratch / 'baseline', root)
+        base_fixture = prepared
+        base_binary = None
         # Verifiers without a file-backed fixture remain uncached.
-        if prepared is None:
-            fixture = None
-        else:
-            publish(root / fp['FV'], prepared)
-    # commands and honest only read the prepared inputs. Keep Runner logs,
-    # HOME and the frozen program tree private to this invocation.
-    cmd, _ = fp['commands'](fixture, root)
-    if fixture is not None:
-        cmd[0] = cache / 'fv'
+        if prepared is not None:
+            try:
+                publish(root / fp['FV'], prepared)
+            except (OSError, ValueError):
+                pass
+    # Keep baseline and candidate fixtures isolated in private scratch so
+    # untrusted candidate code cannot mutate baseline inputs mid-sampling.
+    if base_fixture is not None:
+        cand_fixture = scratch / 'current-fixture'
+        shutil.copytree(base_fixture, cand_fixture, symlinks=True)
+    else:
+        cand_fixture = None
+    cmd, _ = fp['commands'](base_fixture, root)
+    if base_binary is not None:
+        cmd[0] = base_binary
     current, candidate = stage(pathlib.Path.cwd(), scratch / 'current', True)
-    candidate_cmd, _ = fp['commands'](fixture, candidate)
+    candidate_cmd, _ = fp['commands'](cand_fixture, candidate)
     builds = {'baseline': (baseline, cmd), 'current': (current, candidate_cmd)}
     os.sched_setaffinity(0, {core})
     for i in range(int(count)):
@@ -138,7 +193,8 @@ medians = {label: statistics.median(values) for label, values in samples.items()
 for label, values in samples.items():
     print(label, 'core', core, 'n', count, 'median_s', medians[label],
           'spread_s', max(values) - min(values))
-delta = (medians['current'] - medians['baseline']) / medians['baseline'] * 100.0
+base_med = medians['baseline']
+delta = (medians['current'] - base_med) / base_med * 100.0 if base_med > 0 else float('nan')
 print('summary delta_pct', delta, 'baseline_cached', int(hit), 'fixture_cached', int(hit))
 """
 
