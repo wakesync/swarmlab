@@ -4,6 +4,8 @@ import http.client
 import http.server
 import json
 import os
+import socket
+import subprocess
 import sys
 import threading
 import time
@@ -13,6 +15,7 @@ from typing import Any, cast
 
 import pytest
 
+from swarmlab.cluster import fleet_runner
 from swarmlab.cluster.portfolio_cli import (
     MAX_CONTROL_BODY_BYTES,
     MAX_MANIFEST_BYTES,
@@ -23,10 +26,11 @@ from swarmlab.cluster.portfolio_cli import (
     PortfolioManifest,
     SubprocessDispatchRunner,
     WorkerBootstrap,
-    _default_fleet_argv,
     build_parser,
     load_manifest,
     main,
+    parse_episode_improved,
+    validate_default_fleet_argv,
 )
 from swarmlab.cluster.portfolio_daemon import WorkerHealthPoller
 from swarmlab.cluster.registry import WorkerRecord, WorkerRegistry
@@ -263,10 +267,11 @@ def test_control_api_full_lifecycle_and_auth() -> None:
     )
     app = PortfolioDaemonApp(
         manifest,
-        dry_run=True,
+        dry_run=False,
         registry=registry,
         health_poller=_noop_poller(registry),
         headroom_probe=lambda: PoolHeadroom(4, 4),
+        dispatcher=DryRunDispatchRunner(epoch_resolver=registry.epoch),
         bind_host="127.0.0.1",
         control_port=0,
         control_token=token,
@@ -463,8 +468,8 @@ def test_control_api_full_lifecycle_and_auth() -> None:
         assert code == 200 and resume_resp["paused"] is False
         assert app.supervisor.get_hill("h2").paused is False
 
-        # /v1/episodes/complete with wrong worker_epoch does NOT release active slot,
-        # while matching worker_epoch releases exactly 1 slot.
+        # /v1/episodes/complete with wrong worker_epoch returns 409 Conflict and
+        # does NOT release active slot or mutate hill stats.
         code, stale_ep = _http_request(
             host,
             port,
@@ -480,9 +485,26 @@ def test_control_api_full_lifecycle_and_auth() -> None:
             ).encode(),
             headers=hdr_x,
         )
-        assert code == 200
-        assert stale_ep["active_slots"] == 2
-        assert stale_ep["consecutive_stalls"] == 1
+        assert code == 409
+        assert stale_ep["ok"] is False
+        assert app.supervisor.get_hill("h1").active_slots == 2
+        assert app.supervisor.get_hill("h1").consecutive_stalls == 0
+
+        # Missing required worker_id or worker_epoch returns 400.
+        code, _ = _http_request(
+            host,
+            port,
+            "POST",
+            "/v1/episodes/complete",
+            body=json.dumps({"hill_id": "h1", "improved": True}).encode(),
+            headers=hdr_x,
+        )
+        assert code == 400
+
+        # Matching dispatch_id + epoch completes once, then duplicate dispatch_id -> 409.
+        h1_slots = [s for s in tick_res.dispatched_slots if s.hill_id == "h1"]
+        assert len(h1_slots) == 2 and h1_slots[0].dispatch_id is not None
+        first_did = h1_slots[0].dispatch_id
 
         code, good_ep = _http_request(
             host,
@@ -495,6 +517,7 @@ def test_control_api_full_lifecycle_and_auth() -> None:
                     "improved": True,
                     "worker_id": "w1",
                     "worker_epoch": epoch1,
+                    "dispatch_id": first_did,
                 }
             ).encode(),
             headers=hdr_bearer,
@@ -503,6 +526,28 @@ def test_control_api_full_lifecycle_and_auth() -> None:
         assert good_ep["active_slots"] == 1
         assert good_ep["consecutive_stalls"] == 0
         assert good_ep["recent_improvements"] == 1
+
+        code, dup_ep = _http_request(
+            host,
+            port,
+            "POST",
+            "/v1/episodes/complete",
+            body=json.dumps(
+                {
+                    "hill_id": "h1",
+                    "improved": False,
+                    "worker_id": "w1",
+                    "worker_epoch": epoch1,
+                    "dispatch_id": first_did,
+                }
+            ).encode(),
+            headers=hdr_bearer,
+        )
+        assert code == 409
+        assert dup_ep["ok"] is False
+        assert app.supervisor.get_hill("h1").active_slots == 1
+        assert app.supervisor.get_hill("h1").consecutive_stalls == 0
+        assert app.supervisor.get_hill("h1").recent_improvements == 1
 
         # Deregister w1 releases all remaining slots (1 on h1 + 1 on h2 = 2).
         code, dereg = _http_request(
@@ -576,8 +621,9 @@ def test_cli_once_and_state_round_trip(tmp_path: Path, monkeypatch: pytest.Monke
             },
         )
         state_path = tmp_path / "portfolio-state.json"
-        monkeypatch.setenv("SWARMLAB_CONTROL_TOKEN", "cli-test-token")
+        monkeypatch.setenv("SWARMLAB_CONTROL_TOKEN", "cli-test-token-123456")
 
+        # Dry-run CLI --once must NOT create or pollute state_path.
         rc = main(
             [
                 "--manifest",
@@ -591,20 +637,15 @@ def test_cli_once_and_state_round_trip(tmp_path: Path, monkeypatch: pytest.Monke
             ]
         )
         assert rc == 0
-        assert state_path.exists()
+        assert not state_path.exists()
 
-        saved = json.loads(state_path.read_text(encoding="utf-8"))
-        assert saved["version"] == 1
-        assert saved["hills"][0]["hill_id"] == "h1"
-        assert saved["hills"][0]["active_slots"] == 1
-
-        # Restart with an updated manifest that adds hill h2; h1's saved state must load.
+        # Multi-tick --dry-run releases simulated slots each tick so tick 2 never starves.
         manifest2 = load_manifest(
             _write_json(
                 tmp_path / "manifest2.json",
                 {
-                    "tick_interval_s": 0.05,
-                    "poll_interval_s": 0.05,
+                    "tick_interval_s": 0.01,
+                    "poll_interval_s": 0.01,
                     "hills": [
                         {"hill_id": "h1", "problem_id": "p1", "max_slots": 1, "priority": 4},
                         {"hill_id": "h2", "problem_id": "p2", "max_slots": 1, "priority": 2},
@@ -625,12 +666,16 @@ def test_cli_once_and_state_round_trip(tmp_path: Path, monkeypatch: pytest.Monke
             dry_run=True,
         )
         try:
-            assert app2.supervisor.get_hill("h1").active_slots == 1
-            assert app2.supervisor.get_hill("h2").active_slots == 0
-            assert app2.run(max_ticks=2) == 0
-            assert app2.ticks == 2
+            assert app2.run(max_ticks=3) == 0
+            assert app2.ticks == 3
             assert isinstance(app2.dispatcher, DryRunDispatchRunner)
-            assert any(rec.hill_id == "h2" for rec in app2.dispatcher.records)
+            # 2 slots per tick x 3 ticks = 6 simulated dispatches (zero starvation).
+            assert len(app2.dispatcher.records) == 6
+            assert app2.supervisor.get_hill("h1").active_slots == 0
+            assert app2.supervisor.get_hill("h2").active_slots == 0
+            assert app2.supervisor.get_hill("h1").consecutive_stalls == 0
+            assert app2.supervisor.get_hill("h1").recent_improvements == 0
+            assert not state_path.exists()
         finally:
             app2.close()
     finally:
@@ -640,7 +685,7 @@ def test_cli_once_and_state_round_trip(tmp_path: Path, monkeypatch: pytest.Monke
 
 
 def test_real_subprocess_dispatch_triggers_epoch_outcome_and_frees_slot(tmp_path: Path) -> None:
-    completed_events: list[tuple[str, bool, str, int | None]] = []
+    completed_events: list[tuple[str, bool, str, int | None, str | None]] = []
     registry = WorkerRegistry()
     hill_cfg = HillConfig(
         hill_id="h-sub",
@@ -650,10 +695,12 @@ def test_real_subprocess_dispatch_triggers_epoch_outcome_and_frees_slot(tmp_path
         problem_path="/tmp/p.yaml",
         repo_path="/tmp/repo",
         ledger_dir="/tmp/ledger",
+        model="openai/gpt-5",
+        max_budget_usd=2.5,
         extra_args=("--max-turns", "4"),
     )
-    # Also verify default fleet_runner argv shape without running it.
-    default_argv = _default_fleet_argv(hill_cfg, "w1", "http://127.0.0.1:18910")
+    # Verify default fleet_runner argv parses cleanly against real fleet_runner.build_parser().
+    default_argv = validate_default_fleet_argv(hill_cfg)
     assert default_argv[:6] == [
         sys.executable,
         "-m",
@@ -662,10 +709,12 @@ def test_real_subprocess_dispatch_triggers_epoch_outcome_and_frees_slot(tmp_path
         "http://127.0.0.1:18910",
         "--episodes",
     ]
-    assert "--problem" in default_argv and "/tmp/p.yaml" in default_argv
-    assert "--repo-path" in default_argv and "/tmp/repo" in default_argv
-    assert "--ledger" in default_argv and "/tmp/ledger" in default_argv
-    assert default_argv[-2:] == ["--max-turns", "4"]
+    parsed_fleet = fleet_runner.build_parser().parse_args(default_argv[3:])
+    assert parsed_fleet.model == ["openai/gpt-5"]
+    assert parsed_fleet.max_budget_usd == 2.5
+    assert parsed_fleet.max_turns == 4
+    assert str(parsed_fleet.problem[0]) == "/tmp/p.yaml"
+    assert str(parsed_fleet.ledger) == "/tmp/ledger"
 
     manifest = PortfolioManifest(
         hills=(HillConfig("h-sub", "p-sub", max_slots=1, priority=5),),
@@ -677,9 +726,15 @@ def test_real_subprocess_dispatch_triggers_epoch_outcome_and_frees_slot(tmp_path
 
     app_ref: list[PortfolioDaemonApp] = []
 
-    def on_complete(hill_id: str, improved: bool, worker_id: str, worker_epoch: int | None) -> None:
-        completed_events.append((hill_id, improved, worker_id, worker_epoch))
-        app_ref[0]._on_subprocess_complete(hill_id, improved, worker_id, worker_epoch)
+    def on_complete(
+        hill_id: str,
+        improved: bool,
+        worker_id: str,
+        worker_epoch: int | None,
+        dispatch_id: str | None,
+    ) -> None:
+        completed_events.append((hill_id, improved, worker_id, worker_epoch, dispatch_id))
+        app_ref[0]._on_subprocess_complete(hill_id, improved, worker_id, worker_epoch, dispatch_id)
 
     runner = SubprocessDispatchRunner(
         {"h-sub": manifest.hills[0]},
@@ -687,7 +742,10 @@ def test_real_subprocess_dispatch_triggers_epoch_outcome_and_frees_slot(tmp_path
         command_template=(
             sys.executable,
             "-c",
-            "import sys; assert sys.argv[1] == 'h-sub'; sys.exit(0)",
+            (
+                "import json, sys; assert sys.argv[1] == 'h-sub'; "
+                "print(json.dumps({'episodes_finished': 1, 'promoted': 1}))"
+            ),
             "{hill_id}",
         ),
         epoch_resolver=registry.epoch,
@@ -708,10 +766,12 @@ def test_real_subprocess_dispatch_triggers_epoch_outcome_and_frees_slot(tmp_path
         res1 = app.run_tick()
         assert len(res1.dispatched_slots) == 1
         assert res1.dispatched_slots[0].worker_epoch == expected_epoch
+        did1 = res1.dispatched_slots[0].dispatch_id
+        assert did1 is not None
 
         # Wait for the real child process to exit and reaper to report outcome.
         assert runner.wait_all(timeout_s=5.0) is True
-        assert completed_events == [("h-sub", True, "w1", expected_epoch)]
+        assert completed_events == [("h-sub", True, "w1", expected_epoch, did1)]
 
         hill_after = app.supervisor.get_hill("h-sub")
         assert hill_after.active_slots == 0
@@ -736,12 +796,18 @@ def test_subprocess_epoch_isolation_across_worker_reregistration(tmp_path: Path)
         workers=(WorkerBootstrap("w1", "http://127.0.0.1:18910", max_slots=1),),
     )
 
-    seen: list[tuple[str, bool, str, int | None]] = []
+    seen: list[tuple[str, bool, str, int | None, str | None]] = []
     app_ref: list[PortfolioDaemonApp] = []
 
-    def on_complete(hill_id: str, improved: bool, worker_id: str, worker_epoch: int | None) -> None:
-        seen.append((hill_id, improved, worker_id, worker_epoch))
-        app_ref[0]._on_subprocess_complete(hill_id, improved, worker_id, worker_epoch)
+    def on_complete(
+        hill_id: str,
+        improved: bool,
+        worker_id: str,
+        worker_epoch: int | None,
+        dispatch_id: str | None,
+    ) -> None:
+        seen.append((hill_id, improved, worker_id, worker_epoch, dispatch_id))
+        app_ref[0]._on_subprocess_complete(hill_id, improved, worker_id, worker_epoch, dispatch_id)
 
     call_num = 0
 
@@ -749,16 +815,17 @@ def test_subprocess_epoch_isolation_across_worker_reregistration(tmp_path: Path)
         nonlocal call_num
         call_num += 1
         if call_num == 1:
-            # Wait until gate_file appears, then exit 0.
+            # Wait until gate_file appears, then emit promoted=1 summary and exit 0.
             return [
                 sys.executable,
                 "-c",
                 (
-                    "import pathlib, time, sys; "
+                    "import json, pathlib, time, sys; "
                     f"p = pathlib.Path({str(gate_file)!r}); "
                     "deadline = time.monotonic() + 5.0\n"
                     "while not p.exists() and time.monotonic() < deadline:\n"
                     "    time.sleep(0.02)\n"
+                    "print(json.dumps({'promoted': 1}))\n"
                     "sys.exit(0)"
                 ),
             ]
@@ -785,6 +852,7 @@ def test_subprocess_epoch_isolation_across_worker_reregistration(tmp_path: Path)
         res1 = app.run_tick()
         assert len(res1.dispatched_slots) == 1
         assert res1.dispatched_slots[0].worker_epoch == 1
+        did1 = res1.dispatched_slots[0].dispatch_id
 
         # Worker restarts on a new URL -> epoch bumps to 2.
         registry.register(
@@ -800,13 +868,15 @@ def test_subprocess_epoch_isolation_across_worker_reregistration(tmp_path: Path)
         assert res2.dispatched_slots[0].worker_epoch == 2
         assert app.supervisor.get_hill("h1").active_slots == 1
 
-        # Now let the old epoch-1 subprocess finish; it must NOT release epoch-2's slot!
+        # Now let the old epoch-1 subprocess finish; it must NOT release epoch-2's slot
+        # or mutate hill stats!
         gate_file.write_text("go", encoding="utf-8")
         deadline = time.monotonic() + 5.0
         while not seen and time.monotonic() < deadline:
             time.sleep(0.02)
-        assert seen == [("h1", True, "w1", 1)]
+        assert seen == [("h1", True, "w1", 1, did1)]
         assert app.supervisor.get_hill("h1").active_slots == 1
+        assert app.supervisor.get_hill("h1").recent_improvements == 0
     finally:
         app.close()
 
@@ -822,11 +892,11 @@ def test_shutdown_reaps_inflight_subprocesses_cleanly() -> None:
         hills=(HillConfig("h-long", "p-long", max_slots=2),),
         workers=(WorkerBootstrap("w1", "http://127.0.0.1:18910", max_slots=2),),
     )
-    completions: list[tuple[str, bool, str, int | None]] = []
+    completions: list[tuple[str, bool, str, int | None, str | None]] = []
 
     runner = SubprocessDispatchRunner(
         {"h-long": manifest.hills[0]},
-        lambda h, imp, w, ep: completions.append((h, imp, w, ep)),
+        lambda h, imp, w, ep, did: completions.append((h, imp, w, ep, did)),
         command_template=(sys.executable, "-c", "import time; time.sleep(60)"),
         epoch_resolver=registry.epoch,
     )
@@ -849,6 +919,11 @@ def test_shutdown_reaps_inflight_subprocesses_cleanly() -> None:
     assert elapsed < 4.0
     assert runner.in_flight_count() == 0
     assert completions == []
+    # Cancelled reservations are released cleanly without fabricating stalls/improvements.
+    hill = app.supervisor.get_hill("h-long")
+    assert hill.active_slots == 0
+    assert hill.consecutive_stalls == 0
+    assert hill.recent_improvements == 0
     # Further dispatches after shutdown are rejected.
     with pytest.raises(RuntimeError, match="shutting down"):
         runner.dispatch("h-long", "w1", "http://127.0.0.1:18910")
@@ -911,8 +986,12 @@ def test_router_probe_integration_and_nonzero_subprocess_stall() -> None:
         app_ref: list[PortfolioDaemonApp] = []
         runner = SubprocessDispatchRunner(
             {"h-fail": manifest.hills[0]},
-            lambda h, imp, w, ep: app_ref[0]._on_subprocess_complete(h, imp, w, ep),
-            command_template=(sys.executable, "-c", "import sys; sys.exit(3)"),
+            lambda h, imp, w, ep, did: app_ref[0]._on_subprocess_complete(h, imp, w, ep, did),
+            command_template=(
+                sys.executable,
+                "-c",
+                "import sys; sys.stderr.write('boom-stderr\\n'); sys.exit(3)",
+            ),
             epoch_resolver=registry.epoch,
         )
         app = PortfolioDaemonApp(
@@ -932,9 +1011,610 @@ def test_router_probe_integration_and_nonzero_subprocess_stall() -> None:
             assert hill.active_slots == 0
             assert hill.consecutive_stalls == 1
             assert hill.recent_improvements == 0
+            assert runner.recent_stderr_tails
+            assert "boom-stderr" in runner.recent_stderr_tails[-1][3]
         finally:
             app.close()
     finally:
         router_srv.shutdown()
         router_thread.join(timeout=3.0)
         router_srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 5. R2 hardening & contract regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_default_fleet_argv_validation_and_startup_fail_fast(tmp_path: Path) -> None:
+    # Valid hill with model + max_budget_usd parses against real fleet_runner.build_parser().
+    valid = HillConfig(
+        hill_id="h-valid",
+        problem_id="p1",
+        problem_path="/srv/p1.yaml",
+        ledger_dir="/srv/ledger1",
+        model="anthropic/claude-opus",
+        max_budget_usd=3.5,
+        extra_args=("--max-turns", "12"),
+    )
+    argv = validate_default_fleet_argv(valid)
+    parsed = fleet_runner.build_parser().parse_args(argv[3:])
+    assert parsed.model == ["anthropic/claude-opus"]
+    assert parsed.max_budget_usd == 3.5
+    assert parsed.episodes == 1
+    assert parsed.concurrency == 1
+    assert parsed.max_turns == 12
+
+    # extra_args can supply/override --model and --max-budget-usd cleanly.
+    via_extra = HillConfig(
+        hill_id="h-extra",
+        problem_id="p2",
+        problem_path="/srv/p2.yaml",
+        ledger_dir="/srv/ledger2",
+        extra_args=("--model", "openai/gpt-5", "--max-budget-usd", "7.25"),
+    )
+    argv_extra = validate_default_fleet_argv(via_extra)
+    parsed_extra = fleet_runner.build_parser().parse_args(argv_extra[3:])
+    assert parsed_extra.model == ["openai/gpt-5"]
+    assert parsed_extra.max_budget_usd == 7.25
+
+    # HillConfig rejects invalid model / max_budget_usd eagerly.
+    with pytest.raises(ValueError, match="model"):
+        HillConfig("h-bad", "p1", model="   ")
+    for bad_budget in (0, -1.5, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="max_budget_usd"):
+            HillConfig("h-bad", "p1", max_budget_usd=bad_budget)  # type: ignore[arg-type]
+
+    # Missing required flags fail fast at startup for non-dry-run default dispatch.
+    missing_cases = [
+        HillConfig("h-no-prob", "p1", ledger_dir="/l", model="m", max_budget_usd=1.0),
+        HillConfig("h-no-ledger", "p1", problem_path="/p", model="m", max_budget_usd=1.0),
+        HillConfig("h-no-model", "p1", problem_path="/p", ledger_dir="/l", max_budget_usd=1.0),
+        HillConfig("h-no-budget", "p1", problem_path="/p", ledger_dir="/l", model="m"),
+        HillConfig(
+            "h-bad-flag",
+            "p1",
+            problem_path="/p",
+            ledger_dir="/l",
+            model="m",
+            max_budget_usd=1.0,
+            extra_args=("--unknown-fleet-flag",),
+        ),
+    ]
+    for bad_hill in missing_cases:
+        with pytest.raises(ValueError):
+            PortfolioDaemonApp(PortfolioManifest(hills=(bad_hill,)), dry_run=False)
+
+    # CLI returns exit code 2 immediately on invalid non-dry-run manifest.
+    bad_manifest_path = _write_json(
+        tmp_path / "bad-default.json",
+        {"hills": [{"hill_id": "h1", "problem_id": "p1"}]},
+    )
+    assert main(["--manifest", str(bad_manifest_path), "--once"]) == 2
+
+
+def test_structured_outcome_parsing_and_subprocess_stall_vs_improve() -> None:
+    # Direct unit matrix on parse_episode_improved.
+    assert parse_episode_improved(0, b'{"promoted": 1, "episodes_finished": 1}\n') is True
+    assert parse_episode_improved(0, b'{"promoted": 0, "episodes_finished": 1}\n') is False
+    assert parse_episode_improved(0, b'{"improved": true}\n') is True
+    assert parse_episode_improved(0, b'{"improved": false}\n') is False
+    assert parse_episode_improved(0, b'{"summary": {"promoted": 2}}\n') is True
+    assert parse_episode_improved(0, b'{"summary": {"promoted": 0}}\n') is False
+    assert parse_episode_improved(0, b'{"promoted": true}\n') is False
+    assert parse_episode_improved(0, b"plain text ok\n") is False
+    assert parse_episode_improved(0, b"") is False
+    assert parse_episode_improved(1, b'{"promoted": 5, "improved": true}\n') is False
+
+    # End-to-end subprocess checks:
+    # 1) rc == 0 with promoted == 0 -> improved=False (increments stall counter)
+    # 2) rc == 0 with promoted == 1 -> improved=True (resets stall counter)
+    # 3) rc != 0 even with promoted == 1 -> improved=False (increments stall counter)
+    registry = WorkerRegistry()
+    manifest = PortfolioManifest(
+        hills=(HillConfig("h1", "p1", max_slots=1),),
+        workers=(WorkerBootstrap("w1", "http://127.0.0.1:18910", max_slots=1),),
+    )
+    scripts = [
+        "import json; print(json.dumps({'episodes_finished': 1, 'promoted': 0}))",
+        "import json; print(json.dumps({'episodes_finished': 1, 'promoted': 1}))",
+        "import json, sys; print(json.dumps({'promoted': 1})); sys.exit(2)",
+    ]
+    idx = 0
+    app_ref: list[PortfolioDaemonApp] = []
+
+    def cmd_builder(_hill: HillConfig, _wid: str, _url: str) -> list[str]:
+        nonlocal idx
+        code = scripts[idx]
+        idx += 1
+        return [sys.executable, "-c", code]
+
+    runner = SubprocessDispatchRunner(
+        {"h1": manifest.hills[0]},
+        lambda h, imp, w, ep, did: app_ref[0]._on_subprocess_complete(h, imp, w, ep, did),
+        command_builder=cmd_builder,
+        epoch_resolver=registry.epoch,
+    )
+    app = PortfolioDaemonApp(
+        manifest,
+        registry=registry,
+        health_poller=_noop_poller(registry),
+        headroom_probe=lambda: PoolHeadroom(2, 2),
+        dispatcher=runner,
+    )
+    app_ref.append(app)
+    try:
+        # Episode 1: rc=0, promoted=0 -> stall=1.
+        app.run_tick()
+        assert runner.wait_all(timeout_s=5.0) is True
+        h = app.supervisor.get_hill("h1")
+        assert h.active_slots == 0 and h.consecutive_stalls == 1 and h.recent_improvements == 0
+
+        # Episode 2: rc=0, promoted=1 -> stall reset to 0, recent_improvements=1.
+        app.run_tick()
+        assert runner.wait_all(timeout_s=5.0) is True
+        h = app.supervisor.get_hill("h1")
+        assert h.active_slots == 0 and h.consecutive_stalls == 0 and h.recent_improvements == 1
+
+        # Episode 3: rc=2 with promoted=1 -> improved=False -> stall=1, recent_improvements=0.
+        app.run_tick()
+        assert runner.wait_all(timeout_s=5.0) is True
+        h = app.supervisor.get_hill("h1")
+        assert h.active_slots == 0 and h.consecutive_stalls == 1 and h.recent_improvements == 0
+    finally:
+        app.close()
+
+
+def test_restart_resets_active_slots_reconciles_manifest_and_worker_mutations(
+    tmp_path: Path,
+) -> None:
+    state_path = tmp_path / "state.json"
+    token = "restart-control-secret-1234"
+    reg1 = WorkerRegistry()
+    manifest1 = PortfolioManifest(
+        hills=(
+            HillConfig("h-keep", "p1", max_slots=1, priority=2, inference_tier="oss"),
+            HillConfig("h-drop", "p2", max_slots=1, priority=1),
+        ),
+        workers=(
+            WorkerBootstrap("w-manifest", "http://127.0.0.1:18910", max_slots=2),
+            WorkerBootstrap("w-dereg", "http://127.0.0.1:18911", max_slots=2),
+        ),
+    )
+    rec1 = DryRunDispatchRunner(epoch_resolver=reg1.epoch)
+    app1 = PortfolioDaemonApp(
+        manifest1,
+        state_path=state_path,
+        registry=reg1,
+        health_poller=_noop_poller(reg1),
+        headroom_probe=lambda: PoolHeadroom(6, 6),
+        dispatcher=rec1,
+        control_token=token,
+    )
+    try:
+        # Tick 1 dispatches active slots on both hills.
+        t1 = app1.run_tick()
+        assert app1.supervisor.get_hill("h-keep").active_slots == 1
+        assert app1.supervisor.get_hill("h-drop").active_slots == 1
+
+        # Complete h-keep with stall=1, then dispatch again so active_slots=1 is saved on disk!
+        slot_keep = next(s for s in t1.dispatched_slots if s.hill_id == "h-keep")
+        app1.control_complete_episode(
+            {
+                "hill_id": "h-keep",
+                "improved": False,
+                "worker_id": slot_keep.worker_id,
+                "worker_epoch": slot_keep.worker_epoch,
+                "dispatch_id": slot_keep.dispatch_id,
+            }
+        )
+        assert app1.supervisor.get_hill("h-keep").consecutive_stalls == 1
+        app1.run_tick()
+        assert app1.supervisor.get_hill("h-keep").active_slots == 1
+
+        # Apply HTTP worker mutations: register w-dyn, drain w-manifest, deregister w-dereg.
+        app1.control_register_worker(
+            {
+                "worker_id": "w-dyn",
+                "url": "http://127.0.0.1:18920",
+                "max_slots": 4,
+            }
+        )
+        app1.control_drain_worker({"worker_id": "w-manifest", "draining": True, "reason": "maint"})
+        app1.control_deregister_worker({"worker_id": "w-dereg"})
+
+        # Simulate crash persistence with active_slots=1 still saved in state_path.
+        app1._persist_state_if_needed(force=True)
+    finally:
+        app1.close()
+
+    # Overwrite saved state with active_slots=1 on h-keep to simulate hard crash before close.
+    raw_state = json.loads(state_path.read_text(encoding="utf-8"))
+    for h_entry in raw_state["hills"]:
+        if h_entry["hill_id"] == "h-keep":
+            h_entry["active_slots"] = 1
+    raw_state["slots"] = [["h-keep", "w-manifest", 1, 1]]
+    raw_state["reservations"] = [["d-99-99", "h-keep", "w-manifest", 1]]
+    state_path.write_text(json.dumps(raw_state), encoding="utf-8")
+
+    # Restart with updated manifest: h-drop removed, h-keep policy updated, h-new added,
+    # w-manifest max_slots updated to 6, w-added added.
+    manifest2 = PortfolioManifest(
+        hills=(
+            HillConfig("h-keep", "p1", max_slots=4, priority=9, inference_tier="frontier"),
+            HillConfig("h-new", "p3", max_slots=2, priority=5),
+        ),
+        workers=(
+            WorkerBootstrap("w-manifest", "http://127.0.0.1:18910", max_slots=6),
+            WorkerBootstrap("w-dereg", "http://127.0.0.1:18911", max_slots=2),
+            WorkerBootstrap("w-added", "http://127.0.0.1:18912", max_slots=3),
+        ),
+    )
+    reg2 = WorkerRegistry()
+    rec2 = DryRunDispatchRunner(epoch_resolver=reg2.epoch)
+    app2 = PortfolioDaemonApp(
+        manifest2,
+        state_path=state_path,
+        registry=reg2,
+        health_poller=_noop_poller(reg2),
+        headroom_probe=lambda: PoolHeadroom(10, 10),
+        dispatcher=rec2,
+    )
+    try:
+        # 1) Removed hill dropped; updated policy applied; active_slots reset to 0; stalls kept!
+        assert [h.hill_id for h in app2.supervisor.list_hills()] == ["h-keep", "h-new"]
+        hk = app2.supervisor.get_hill("h-keep")
+        assert hk.active_slots == 0
+        assert hk.consecutive_stalls == 1
+        assert hk.max_slots == 4
+        assert hk.priority == 9
+        assert hk.inference_tier == "frontier"
+
+        # 2) Worker mutations reconciled alongside manifest updates:
+        # - w-dereg remains deregistered
+        assert reg2.get("w-dereg") is None
+        # - w-manifest has updated max_slots=6 from manifest AND stays draining from HTTP mutation
+        wm = reg2.get("w-manifest")
+        assert wm is not None and wm.max_slots == 6 and wm.draining is True
+        # - w-dyn survived restart from HTTP register
+        wd = reg2.get("w-dyn")
+        assert wd is not None and wd.max_slots == 4
+        # - w-added bootstrapped from updated manifest
+        wa = reg2.get("w-added")
+        assert wa is not None and wa.max_slots == 3
+
+        # 3) Next tick dispatches cleanly onto healthy non-draining workers (active_slots reset).
+        res_after = app2.run_tick()
+        assert len(res_after.dispatched_slots) == 6
+        assert app2.supervisor.get_hill("h-keep").active_slots == 4
+        assert app2.supervisor.get_hill("h-new").active_slots == 2
+    finally:
+        app2.close()
+
+
+def test_dead_manifest_worker_awaits_first_health_probe_before_tick1() -> None:
+    # A manifest worker whose probe fails must NOT receive tick-1 dispatches.
+    registry = WorkerRegistry()
+    manifest = PortfolioManifest(
+        hills=(HillConfig("h1", "p1", max_slots=2),),
+        workers=(WorkerBootstrap("w-dead", "http://127.0.0.1:1", max_slots=2),),
+        worker_ttl_s=30.0,
+    )
+
+    def failing_probe(_w: WorkerRecord) -> dict[str, object]:
+        raise ConnectionRefusedError("worker down")
+
+    poller = WorkerHealthPoller(registry, probe=failing_probe, timeout_s=0.5)
+    runner = DryRunDispatchRunner(epoch_resolver=registry.epoch)
+    app = PortfolioDaemonApp(
+        manifest,
+        registry=registry,
+        health_poller=poller,
+        headroom_probe=lambda: PoolHeadroom(4, 4),
+        dispatcher=runner,
+    )
+    try:
+        assert app.health_snapshot()["healthy_workers"] == 0
+        res = app.run_tick()
+        assert res.healthy_workers == 0
+        assert res.dispatched == ()
+        assert runner.records == ()
+    finally:
+        app.close()
+
+
+def test_bounded_once_drains_real_child_and_forced_shutdown_releases_slots(
+    tmp_path: Path,
+) -> None:
+    # Part A: --once drains a short real child so its outcome is recorded and persisted.
+    state_a = tmp_path / "drain-ok.json"
+    reg_a = WorkerRegistry()
+    manifest_a = PortfolioManifest(
+        hills=(HillConfig("h-drain", "p1", max_slots=1),),
+        workers=(WorkerBootstrap("w1", "http://127.0.0.1:18910", max_slots=1),),
+    )
+    app_a_ref: list[PortfolioDaemonApp] = []
+    runner_a = SubprocessDispatchRunner(
+        {"h-drain": manifest_a.hills[0]},
+        lambda h, imp, w, ep, did: app_a_ref[0]._on_subprocess_complete(h, imp, w, ep, did),
+        command_template=(
+            sys.executable,
+            "-c",
+            "import json, time; time.sleep(0.15); print(json.dumps({'promoted': 1}))",
+        ),
+        epoch_resolver=reg_a.epoch,
+    )
+    app_a = PortfolioDaemonApp(
+        manifest_a,
+        state_path=state_a,
+        drain_timeout_s=5.0,
+        registry=reg_a,
+        health_poller=_noop_poller(reg_a),
+        headroom_probe=lambda: PoolHeadroom(2, 2),
+        dispatcher=runner_a,
+    )
+    app_a_ref.append(app_a)
+    assert app_a.run(once=True) == 0
+    saved_a = json.loads(state_a.read_text(encoding="utf-8"))
+    assert saved_a["hills"][0]["active_slots"] == 0
+    assert saved_a["hills"][0]["recent_improvements"] == 1
+    assert saved_a["hills"][0]["consecutive_stalls"] == 0
+    assert saved_a["slots"] == []
+
+    # Part B: Forced shutdown (short drain timeout on slow child) terminates child and
+    # releases its cancelled reservation BEFORE saving state, with ZERO fabricated stalls.
+    state_b = tmp_path / "drain-timeout.json"
+    reg_b = WorkerRegistry()
+    manifest_b = PortfolioManifest(
+        hills=(HillConfig("h-slow", "p1", max_slots=1),),
+        workers=(WorkerBootstrap("w1", "http://127.0.0.1:18910", max_slots=1),),
+        tick_interval_s=0.01,
+    )
+    app_b_ref: list[PortfolioDaemonApp] = []
+    runner_b = SubprocessDispatchRunner(
+        {"h-slow": manifest_b.hills[0]},
+        lambda h, imp, w, ep, did: app_b_ref[0]._on_subprocess_complete(h, imp, w, ep, did),
+        command_template=(sys.executable, "-c", "import time; time.sleep(60)"),
+        epoch_resolver=reg_b.epoch,
+    )
+    app_b = PortfolioDaemonApp(
+        manifest_b,
+        state_path=state_b,
+        drain_timeout_s=0.1,
+        registry=reg_b,
+        health_poller=_noop_poller(reg_b),
+        headroom_probe=lambda: PoolHeadroom(2, 2),
+        dispatcher=runner_b,
+    )
+    app_b_ref.append(app_b)
+    assert app_b.run(max_ticks=1) == 0
+    saved_b = json.loads(state_b.read_text(encoding="utf-8"))
+    assert saved_b["hills"][0]["active_slots"] == 0
+    assert saved_b["hills"][0]["consecutive_stalls"] == 0
+    assert saved_b["hills"][0]["recent_improvements"] == 0
+    assert saved_b["slots"] == []
+    assert saved_b["reservations"] == []
+
+
+def test_reaper_thread_start_failure_cleans_up_child_and_preserves_binding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = WorkerRegistry()
+    registry.register(WorkerRecord("w1", "http://127.0.0.1:18910", "cpu", max_slots=2), now=100.0)
+    manifest = PortfolioManifest(
+        hills=(HillConfig("h1", "p1", max_slots=2),),
+        workers=(),
+    )
+    spawned_procs: list[subprocess.Popen[Any]] = []
+    real_popen = subprocess.Popen
+
+    def spy_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
+        proc: subprocess.Popen[Any] = real_popen(*args, **kwargs)
+        spawned_procs.append(proc)
+        return proc
+
+    real_start = threading.Thread.start
+    start_calls = 0
+
+    def fail_first_reaper_start(self: threading.Thread) -> None:
+        nonlocal start_calls
+        if self.name.startswith("swarmlab-reaper-"):
+            start_calls += 1
+            if start_calls == 1:
+                raise RuntimeError("simulated thread exhaustion")
+        real_start(self)
+
+    monkeypatch.setattr(subprocess, "Popen", spy_popen)
+    monkeypatch.setattr(threading.Thread, "start", fail_first_reaper_start)
+
+    completions: list[tuple[str, bool, str, int | None, str | None]] = []
+    app_ref: list[PortfolioDaemonApp] = []
+    runner = SubprocessDispatchRunner(
+        {"h1": manifest.hills[0]},
+        lambda h, imp, w, ep, did: (
+            completions.append((h, imp, w, ep, did)),
+            app_ref[0]._on_subprocess_complete(h, imp, w, ep, did),
+        )[-1],
+        command_template=(
+            sys.executable,
+            "-c",
+            "import json, time; time.sleep(0.05); print(json.dumps({'promoted': 1}))",
+        ),
+        epoch_resolver=registry.epoch,
+    )
+    app = PortfolioDaemonApp(
+        manifest,
+        registry=registry,
+        health_poller=_noop_poller(registry),
+        headroom_probe=lambda: PoolHeadroom(2, 2),
+        dispatcher=runner,
+        clock=lambda: 100.0,
+    )
+    app_ref.append(app)
+    try:
+        res = app.run_tick()
+        # Slot 1 failed reaper.start(), slot 2 succeeded.
+        assert len(res.dispatch_errors) == 1
+        assert "simulated thread exhaustion" in res.dispatch_errors[0]
+        assert len(res.dispatched_slots) == 1
+        assert len(spawned_procs) == 2
+        # First child must already be terminated & reaped (no unmanaged survivor!).
+        assert spawned_procs[0].poll() is not None
+
+        # Second child completes cleanly with its exact dispatch_id (no positional shift!).
+        assert runner.wait_all(timeout_s=5.0) is True
+        assert runner.in_flight_count() == 0
+        assert len(completions) == 1
+        assert completions[0][4] == res.dispatched_slots[0].dispatch_id
+        assert app.supervisor.get_hill("h1").active_slots == 0
+        assert app.supervisor.get_hill("h1").recent_improvements == 1
+    finally:
+        app.close()
+
+
+def _raw_http_status(host: str, port: int, raw_request: bytes) -> tuple[int, dict[str, Any]]:
+    with socket.create_connection((host, port), timeout=5.0) as sock:
+        sock.sendall(raw_request)
+        chunks: list[bytes] = []
+        while True:
+            part = sock.recv(4096)
+            if not part:
+                break
+            chunks.append(part)
+    data = b"".join(chunks)
+    head, _, body = data.partition(b"\r\n\r\n")
+    status_line = head.split(b"\r\n", 1)[0].decode("ascii")
+    status_code = int(status_line.split(" ", 2)[1])
+    parsed = cast(dict[str, Any], json.loads(body.decode("utf-8"))) if body else {}
+    return status_code, parsed
+
+
+def test_http_framing_duplicate_keys_safe_bind_and_loop_resilience(tmp_path: Path) -> None:
+    # 1) Duplicate JSON keys rejected recursively in load_manifest.
+    dup_top = tmp_path / "dup_top.json"
+    dup_top.write_text('{"hills": [], "hills": []}', encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        load_manifest(dup_top)
+
+    dup_nested = tmp_path / "dup_nested.json"
+    dup_nested.write_text(
+        '{"hills": [{"hill_id": "h1", "problem_id": "p1", "priority": 1, "priority": 2}]}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        load_manifest(dup_nested)
+
+    # 2) Short token (<16 bytes) rejected via service_guard.require_safe_bind.
+    manifest = PortfolioManifest(hills=(HillConfig("h1", "p1"),))
+    reg = WorkerRegistry()
+    token = "valid-control-token-123456"
+    app = PortfolioDaemonApp(
+        manifest,
+        dry_run=True,
+        registry=reg,
+        health_poller=_noop_poller(reg),
+        bind_host="127.0.0.1",
+        control_port=0,
+        control_token=token,
+    )
+    with pytest.raises(ValueError, match="at least 16 bytes"):
+        PortfolioControlServer(app, host="0.0.0.0", port=0, control_token="short-tok")
+    with pytest.raises(ValueError, match="at least 16 bytes"):
+        PortfolioControlServer(app, host="127.0.0.1", port=0, control_token="too-short")
+
+    with app:
+        assert app.control_server is not None
+        host = app.control_server.host
+        port = app.control_server.port
+
+        # 3) Missing Content-Length -> 411.
+        code, _ = _raw_http_status(
+            host,
+            port,
+            (
+                f"POST /v1/hills/pause HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                f"Authorization: Bearer {token}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode(),
+        )
+        assert code == 411
+
+        # 4) Transfer-Encoding: chunked -> 400.
+        code, _ = _raw_http_status(
+            host,
+            port,
+            (
+                f"POST /v1/hills/pause HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                f"Authorization: Bearer {token}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Transfer-Encoding: chunked\r\n"
+                f"Connection: close\r\n\r\n"
+                f'16\r\n{{"hill_id":"h1"}}\r\n0\r\n\r\n'
+            ).encode(),
+        )
+        assert code == 400
+
+        # 5) Invalid Content-Length ("5_0", "+5") -> 400.
+        for bad_cl in ("5_0", "+5", "-1"):
+            code, _ = _raw_http_status(
+                host,
+                port,
+                (
+                    f"POST /v1/hills/pause HTTP/1.1\r\n"
+                    f"Host: {host}:{port}\r\n"
+                    f"Authorization: Bearer {token}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {bad_cl}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode(),
+            )
+            assert code == 400
+
+        # 6) Duplicate JSON keys in HTTP body -> 400.
+        code, err = _http_request(
+            host,
+            port,
+            "POST",
+            "/v1/hills/pause",
+            body=b'{"hill_id": "h1", "paused": true, "paused": false}',
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert code == 400
+        assert "duplicate JSON key" in err["error"]
+
+    # 7) Dirty flag stays set until save_state() succeeds AND daemon run loop retries transient
+    # tick exceptions rather than crashing.
+    state_path = tmp_path / "retry-state.json"
+    reg2 = WorkerRegistry()
+    app2 = PortfolioDaemonApp(
+        PortfolioManifest(
+            hills=(HillConfig("h1", "p1", max_slots=1),),
+            workers=(WorkerBootstrap("w1", "http://127.0.0.1:18910", max_slots=1),),
+            tick_interval_s=0.01,
+        ),
+        state_path=state_path,
+        registry=reg2,
+        health_poller=_noop_poller(reg2),
+        headroom_probe=lambda: PoolHeadroom(2, 2),
+        dispatcher=DryRunDispatchRunner(epoch_resolver=reg2.epoch),
+    )
+    real_save = app2.supervisor.save_state
+    save_attempts = 0
+
+    def flaky_save(path: Path | str, *, extra: Mapping[str, object] | None = None) -> Path:
+        nonlocal save_attempts
+        save_attempts += 1
+        if save_attempts == 1:
+            raise OSError("transient disk error")
+        return real_save(path, extra=extra)
+
+    app2.supervisor.save_state = flaky_save  # type: ignore[method-assign]
+    assert app2.run(max_ticks=2) == 0
+    assert app2.tick_errors == 1
+    assert app2.ticks == 2
+    assert save_attempts >= 2
+    assert state_path.exists()
+    assert not app2.is_state_dirty

@@ -4,6 +4,14 @@ Composes ``WorkerRegistry``, ``WorkerHealthPoller``, ``RouterHeadroomProbe``, an
 ``PortfolioSupervisor`` into a Layer-2 daemon process with declarative JSON
 manifests, pluggable dispatch runners, atomic state persistence, and a bounded
 local/cluster HTTP control plane.
+
+Control-plane authentication scope:
+    ``GET /v1/health`` is intentionally unauthenticated for liveness/load-balancer
+    probes and exposes only coarse aggregate counters (``ok``, ``ticks``,
+    ``healthy_workers``, ``active_slots``) with no tokens, URLs, worker IDs, or
+    hill configuration. All other endpoints require authentication when a control
+    token is configured (and non-loopback binds require a >=16-byte token via
+    ``service_guard.require_safe_bind``).
 """
 
 from __future__ import annotations
@@ -12,8 +20,10 @@ import argparse
 import contextlib
 import errno
 import hmac
+import io
 import ipaddress
 import json
+import logging
 import math
 import os
 import signal
@@ -21,17 +31,20 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import FrameType
-from typing import Any, cast
+from typing import Any, BinaryIO, cast
 from urllib.parse import urlsplit
 
+from swarmlab.cluster import fleet_runner
 from swarmlab.cluster.portfolio_daemon import (
     DispatchedSlot,
     PortfolioSupervisor,
@@ -41,12 +54,17 @@ from swarmlab.cluster.portfolio_daemon import (
     WorkerHealthPoller,
 )
 from swarmlab.cluster.registry import WorkerRecord, WorkerRegistry
-from swarmlab.cluster.service_guard import BoundedThreadingHTTPServer, is_loopback_host
+from swarmlab.cluster.service_guard import BoundedThreadingHTTPServer, require_safe_bind
 from swarmlab.core.portfolio import HillSpec, InferenceTier, PoolHeadroom
 
 __all__ = [
+    "DEFAULT_DRAIN_TIMEOUT_S",
+    "MAX_CHILD_STDERR_BYTES",
+    "MAX_CHILD_STDOUT_BYTES",
     "MAX_CONTROL_BODY_BYTES",
     "MAX_MANIFEST_BYTES",
+    "ControlConflictError",
+    "ControlNotFoundError",
     "DispatchExecutor",
     "DryRunDispatchRunner",
     "HillConfig",
@@ -58,10 +76,17 @@ __all__ = [
     "build_parser",
     "load_manifest",
     "main",
+    "parse_episode_improved",
+    "validate_default_fleet_argv",
 ]
+
+_LOGGER = logging.getLogger(__name__)
 
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_CONTROL_BODY_BYTES = 64 * 1024
+MAX_CHILD_STDOUT_BYTES = 64 * 1024
+MAX_CHILD_STDERR_BYTES = 8 * 1024
+DEFAULT_DRAIN_TIMEOUT_S = 30.0
 DEFAULT_CONTROL_MAX_CONNECTIONS = 32
 DEFAULT_WORKER_TOKEN_ENV = "SWARMLAB_WORKER_TOKEN"
 DEFAULT_CONTROL_TOKEN_ENV = "SWARMLAB_CONTROL_TOKEN"
@@ -93,6 +118,8 @@ _HILL_KEYS = frozenset(
         "problem_path",
         "repo_path",
         "ledger_dir",
+        "model",
+        "max_budget_usd",
         "extra_args",
     }
 )
@@ -110,8 +137,33 @@ _WORKER_KEYS = frozenset(
 _VALID_TIERS: frozenset[str] = frozenset({"frontier", "oss", "any"})
 
 
+class ControlNotFoundError(Exception):
+    """Raised when a control-plane target (worker or hill) does not exist."""
+
+
+class ControlConflictError(Exception):
+    """Raised when a control-plane mutation conflicts with active reservation state."""
+
+
 def _reject_nonfinite(token: str) -> object:
     raise ValueError(f"non-finite JSON constant not permitted: {token!r}")
+
+
+def _no_duplicate_keys_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key not permitted: {key!r}")
+        out[key] = value
+    return out
+
+
+def _loads_strict_json(text: str) -> object:
+    return json.loads(
+        text,
+        parse_constant=_reject_nonfinite,
+        object_pairs_hook=_no_duplicate_keys_hook,
+    )
 
 
 def _require_mapping(value: object, name: str) -> Mapping[str, object]:
@@ -240,14 +292,21 @@ def _validate_http_url(value: object, name: str = "url") -> str:
     return value
 
 
-def _validate_control_token(token: object) -> bytes | None:
-    if token is None:
-        return None
-    if not isinstance(token, str) or not token or token != token.strip():
-        raise ValueError("control token must be a non-empty string without surrounding whitespace")
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in token):
-        raise ValueError("control token must not contain control characters")
-    return token.encode("utf-8")
+def _validate_control_token(host: str, token: object) -> bytes | None:
+    clean_token: str | None = None
+    if token is not None:
+        if not isinstance(token, str) or not token or token != token.strip():
+            raise ValueError(
+                "control token must be a non-empty string without surrounding whitespace"
+            )
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in token):
+            raise ValueError("control token must not contain control characters")
+        clean_token = token
+    return require_safe_bind(
+        host,
+        clean_token,
+        service="portfolio control server",
+    )
 
 
 @dataclass(frozen=True)
@@ -267,6 +326,8 @@ class HillConfig:
     problem_path: str | None = None
     repo_path: str | None = None
     ledger_dir: str | None = None
+    model: str | None = None
+    max_budget_usd: float | None = None
     extra_args: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -286,6 +347,13 @@ class HillConfig:
         _require_optional_path_str(self.problem_path, "problem_path")
         _require_optional_path_str(self.repo_path, "repo_path")
         _require_optional_path_str(self.ledger_dir, "ledger_dir")
+        _require_optional_path_str(self.model, "model")
+        if self.max_budget_usd is not None:
+            object.__setattr__(
+                self,
+                "max_budget_usd",
+                _require_positive_float(self.max_budget_usd, "max_budget_usd"),
+            )
         args = _require_extra_args(self.extra_args, "extra_args")
         object.__setattr__(self, "extra_args", args)
         # Verify HillSpec construction eagerly so manifest errors surface on load.
@@ -481,6 +549,14 @@ def _parse_hill_config(entry: object, index: int) -> HillConfig:
         ),
         repo_path=_require_optional_path_str(data.get("repo_path"), f"hills[{index}].repo_path"),
         ledger_dir=_require_optional_path_str(data.get("ledger_dir"), f"hills[{index}].ledger_dir"),
+        model=_require_optional_path_str(data.get("model"), f"hills[{index}].model"),
+        max_budget_usd=(
+            None
+            if data.get("max_budget_usd") is None
+            else _require_positive_float(
+                data.get("max_budget_usd"), f"hills[{index}].max_budget_usd"
+            )
+        ),
         extra_args=_require_extra_args(data.get("extra_args", ()), f"hills[{index}].extra_args"),
     )
 
@@ -510,8 +586,8 @@ def load_manifest(path: Path | str) -> PortfolioManifest:
     """Strictly load and validate a bounded JSON portfolio manifest."""
     raw = _read_bounded_regular_file(path, max_bytes=MAX_MANIFEST_BYTES, label="manifest")
     try:
-        decoded: object = json.loads(raw.decode("utf-8"), parse_constant=_reject_nonfinite)
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        decoded: object = _loads_strict_json(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise ValueError(f"malformed manifest JSON: {exc}") from exc
 
     root = _require_mapping(decoded, "manifest")
@@ -580,10 +656,10 @@ class DispatchExecutor(ABC):
         del timeout_s
         return True
 
-    def shutdown(self, timeout_s: float = 5.0) -> None:
-        """Stop accepting dispatches and reap any tracked background work."""
+    def shutdown(self, timeout_s: float = 5.0) -> tuple[DispatchedSlot, ...]:
+        """Stop accepting dispatches, reap tracked work, and return uncompleted slots."""
         del timeout_s
-        return None
+        return ()
 
     def __call__(self, hill_id: str, worker_id: str, url: str) -> None:
         self.dispatch(hill_id, worker_id, url)
@@ -649,10 +725,15 @@ class _TrackedSubprocess:
     worker_id: str
     url: str
     proc: subprocess.Popen[bytes]
+    stdout_file: BinaryIO
+    stderr_file: BinaryIO
     bound: threading.Event = field(default_factory=threading.Event)
     done: threading.Event = field(default_factory=threading.Event)
     worker_epoch: int | None = None
+    dispatch_id: str | None = None
     terminated_by_shutdown: bool = False
+    reporting: bool = False
+    outcome_reported: bool = False
     reaper: threading.Thread | None = None
 
 
@@ -675,8 +756,49 @@ def _default_fleet_argv(hill: HillConfig, worker_id: str, worker_url: str) -> li
         argv.extend(["--repo-path", hill.repo_path])
     if hill.ledger_dir is not None:
         argv.extend(["--ledger", hill.ledger_dir])
+    if hill.model is not None:
+        argv.extend(["--model", hill.model])
+    if hill.max_budget_usd is not None:
+        argv.extend(["--max-budget-usd", str(hill.max_budget_usd)])
     if hill.extra_args:
         argv.extend(hill.extra_args)
+    return argv
+
+
+def validate_default_fleet_argv(hill: HillConfig) -> list[str]:
+    """Validate that a hill's default ``fleet_runner`` argv satisfies its CLI parser.
+
+    Requires ``problem_path`` and ``ledger_dir`` on ``hill`` and parses the
+    effective built flags (including ``model``, ``max_budget_usd``, and
+    ``extra_args``) against ``fleet_runner.build_parser().parse_args(...)``.
+    Raises ``ValueError`` on any missing or invalid arguments so misconfigured
+    manifests fail fast at daemon startup before scheduling begins.
+    """
+    if hill.problem_path is None:
+        raise ValueError(
+            f"hill {hill.hill_id!r} requires 'problem_path' for default fleet_runner dispatch"
+        )
+    if hill.ledger_dir is None:
+        raise ValueError(
+            f"hill {hill.hill_id!r} requires 'ledger_dir' for default fleet_runner dispatch"
+        )
+    argv = _default_fleet_argv(hill, "startup-check", "http://127.0.0.1:18910")
+    flags = argv[3:]
+    parser = fleet_runner.build_parser()
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            parser.parse_args(flags)
+    except SystemExit as exc:
+        detail = (
+            err_buf.getvalue().strip()
+            or out_buf.getvalue().strip()
+            or f"fleet_runner exited with code {exc.code}"
+        )
+        raise ValueError(
+            f"hill {hill.hill_id!r} default fleet_runner argv failed validation: {detail}"
+        ) from None
     return argv
 
 
@@ -694,6 +816,8 @@ def _render_command_template(
         "{problem_path}": hill.problem_path or "",
         "{repo_path}": hill.repo_path or "",
         "{ledger_dir}": hill.ledger_dir or "",
+        "{model}": hill.model or "",
+        "{max_budget_usd}": "" if hill.max_budget_usd is None else str(hill.max_budget_usd),
     }
     rendered: list[str] = []
     for token in template:
@@ -707,18 +831,112 @@ def _render_command_template(
     return rendered
 
 
+def _read_bounded_tail(fh: BinaryIO, max_bytes: int) -> bytes:
+    fh.seek(0, os.SEEK_END)
+    size = fh.tell()
+    start = max(0, size - max_bytes)
+    fh.seek(start)
+    return fh.read(max_bytes)
+
+
+def _extract_outcome_marker(obj: Mapping[str, object]) -> bool | None:
+    """Inspect a parsed JSON summary dict for an explicit improvement outcome.
+
+    Returns ``True``/``False`` when an explicit marker is present, or ``None``
+    when the object carries no outcome fields.
+    """
+    if "improved" in obj and isinstance(obj["improved"], bool):
+        return obj["improved"]
+    if "promoted" in obj:
+        promoted = obj["promoted"]
+        if type(promoted) is int:
+            return promoted > 0
+    raw_summary = obj.get("summary")
+    if isinstance(raw_summary, Mapping):
+        summary = cast(Mapping[str, object], raw_summary)
+        if "improved" in summary and isinstance(summary["improved"], bool):
+            return summary["improved"]
+        if "promoted" in summary:
+            promoted = summary["promoted"]
+            if type(promoted) is int:
+                return promoted > 0
+    return None
+
+
+def parse_episode_improved(returncode: int, stdout_tail: bytes) -> bool:
+    """Determine whether a finished episode improved the hill from exit code and stdout.
+
+    Outcome contract:
+    - ``returncode != 0`` -> ``False`` (always).
+    - ``returncode == 0`` with a structured JSON summary line (such as
+      ``fleet_runner.main()``'s trailing ``summary.to_dict()`` JSON line or a
+      custom command JSON line) containing explicit ``"improved": true`` or
+      integer ``"promoted" > 0`` (at top-level or under ``"summary"``) -> ``True``.
+    - ``returncode == 0`` with ``"improved": false``, ``"promoted": 0``, or no
+      structured positive improvement marker -> ``False`` (fail-closed; exit 0
+      alone never counts as an improvement).
+    """
+    if returncode != 0:
+        return False
+    text = stdout_tail.decode("utf-8", errors="replace")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    for line in reversed(lines):
+        if not line.startswith("{"):
+            continue
+        try:
+            parsed: object = json.loads(line, parse_constant=_reject_nonfinite)
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            continue
+        if isinstance(parsed, dict):
+            marker = _extract_outcome_marker(cast(Mapping[str, object], parsed))
+            if marker is not None:
+                return marker
+    stripped = text.strip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            parsed_whole: object = json.loads(stripped, parse_constant=_reject_nonfinite)
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            return False
+        if isinstance(parsed_whole, dict):
+            marker = _extract_outcome_marker(cast(Mapping[str, object], parsed_whole))
+            if marker is not None:
+                return marker
+    return False
+
+
+def _terminate_and_reap(proc: subprocess.Popen[bytes], *, timeout_s: float = 1.0) -> None:
+    if proc.poll() is None:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(OSError):
+                proc.wait(timeout=2.0)
+
+
 class SubprocessDispatchRunner(DispatchExecutor):
     """Launches single-episode subprocesses without a shell and reaps them asynchronously.
 
-    Each child process is tracked by a daemon reaper thread that waits for exact
-    ``worker_epoch`` binding from ``DispatchedSlot`` before reporting episode
-    completion to the supervisor, ensuring generation-safe slot release.
+    Each child process writes stdout and stderr to unlinked temporary files
+    (avoiding ``PIPE`` buffer deadlocks while preserving bounded tails) and is
+    tracked by a daemon reaper thread that waits for exact ``(worker_epoch,
+    dispatch_id)`` binding from ``DispatchedSlot`` before reporting episode
+    completion to the supervisor.
+
+    Episode improvement is parsed strictly via :func:`parse_episode_improved`:
+    non-zero exit codes always report ``improved=False`` (and log the bounded
+    stderr tail), and exit code 0 requires an explicit structured JSON summary
+    marker (``"improved": true`` or integer ``"promoted" > 0``).
     """
 
     def __init__(
         self,
         hills: Mapping[str, HillConfig],
-        on_complete: Callable[[str, bool, str, int | None], None],
+        on_complete: Callable[[str, bool, str, int | None, str | None], None],
         *,
         command_builder: Callable[[HillConfig, str, str], Sequence[str]] | None = None,
         command_template: Sequence[str] | None = None,
@@ -733,6 +951,9 @@ class SubprocessDispatchRunner(DispatchExecutor):
             for token in command_template:
                 _require_str_no_nul(token, "command_template item")
         self._hills: dict[str, HillConfig] = dict(hills)
+        if command_builder is None and command_template is None:
+            for hill in self._hills.values():
+                validate_default_fleet_argv(hill)
         self._on_complete = on_complete
         self._command_builder = command_builder
         self._command_template = None if command_template is None else tuple(command_template)
@@ -743,11 +964,17 @@ class SubprocessDispatchRunner(DispatchExecutor):
         self._active: list[_TrackedSubprocess] = []
         self._pending_tick: list[_TrackedSubprocess] | None = None
         self._completion_errors: list[str] = []
+        self._recent_stderr_tails: deque[tuple[str, str, int, str]] = deque(maxlen=64)
 
     @property
     def completion_errors(self) -> tuple[str, ...]:
         with self._lock:
             return tuple(self._completion_errors)
+
+    @property
+    def recent_stderr_tails(self) -> tuple[tuple[str, str, int, str], ...]:
+        with self._lock:
+            return tuple(self._recent_stderr_tails)
 
     def _build_argv(self, hill_id: str, worker_id: str, url: str) -> list[str]:
         hill = self._hills.get(hill_id)
@@ -779,45 +1006,59 @@ class SubprocessDispatchRunner(DispatchExecutor):
             child_env = dict(os.environ)
             child_env.update(self._extra_env)
 
-        proc: subprocess.Popen[bytes] = subprocess.Popen(
-            argv,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            shell=False,
-            env=child_env,
-        )
-        handle = _TrackedSubprocess(hill_id=hill_id, worker_id=worker_id, url=url, proc=proc)
-        if not in_tick:
-            handle.worker_epoch = (
-                None if self._epoch_resolver is None else self._epoch_resolver(worker_id)
+        with contextlib.ExitStack() as temp_stack:
+            stdout_file: BinaryIO = temp_stack.enter_context(tempfile.TemporaryFile(mode="w+b"))
+            stderr_file: BinaryIO = temp_stack.enter_context(tempfile.TemporaryFile(mode="w+b"))
+            proc: subprocess.Popen[bytes] = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=stdout_file,
+                stderr=stderr_file,
+                shell=False,
+                env=child_env,
             )
-            handle.bound.set()
+            handle = _TrackedSubprocess(
+                hill_id=hill_id,
+                worker_id=worker_id,
+                url=url,
+                proc=proc,
+                stdout_file=stdout_file,
+                stderr_file=stderr_file,
+            )
+            reaper = threading.Thread(
+                target=self._reap,
+                args=(handle,),
+                name=f"swarmlab-reaper-{hill_id}-{worker_id}",
+                daemon=True,
+            )
+            handle.reaper = reaper
 
-        with self._lock:
-            if self._shutting_down:
-                # Shutdown raced with Popen; reap immediately without reporting.
-                handle.terminated_by_shutdown = True
-                handle.bound.set()
-                proc.terminate()
-                try:
-                    proc.wait(timeout=1.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
-                raise RuntimeError("subprocess dispatcher is shutting down")
-            self._active.append(handle)
-            if self._pending_tick is not None:
-                self._pending_tick.append(handle)
-
-        reaper = threading.Thread(
-            target=self._reap,
-            args=(handle,),
-            name=f"swarmlab-reaper-{hill_id}-{worker_id}",
-            daemon=True,
-        )
-        handle.reaper = reaper
-        reaper.start()
+            # Transactional registration: only append to _active / _pending_tick
+            # AFTER reaper.start() succeeds so a Thread.start() failure can never
+            # leak an unmanaged child or shift positional slot binding.
+            reaper_started = False
+            try:
+                with self._lock:
+                    if self._shutting_down:
+                        raise RuntimeError("subprocess dispatcher is shutting down")
+                    reaper.start()
+                    reaper_started = True
+                    if not in_tick:
+                        handle.worker_epoch = (
+                            None
+                            if self._epoch_resolver is None
+                            else self._epoch_resolver(worker_id)
+                        )
+                        handle.bound.set()
+                    self._active.append(handle)
+                    if self._pending_tick is not None:
+                        self._pending_tick.append(handle)
+            except BaseException:
+                if not reaper_started:
+                    _terminate_and_reap(proc)
+                raise
+            # Transfer temp file ownership to the running reaper thread.
+            temp_stack.pop_all()
 
     def bind_tick_slots(self, slots: Sequence[DispatchedSlot]) -> None:
         with self._lock:
@@ -830,12 +1071,14 @@ class SubprocessDispatchRunner(DispatchExecutor):
             for idx, handle in enumerate(pending):
                 if idx < len(slots):
                     handle.worker_epoch = slots[idx].worker_epoch
+                    handle.dispatch_id = slots[idx].dispatch_id
                 elif self._epoch_resolver is not None:
                     handle.worker_epoch = self._epoch_resolver(handle.worker_id)
                 handle.bound.set()
             return
         for handle, slot in zip(pending, slots, strict=True):
             handle.worker_epoch = slot.worker_epoch
+            handle.dispatch_id = slot.dispatch_id
             handle.bound.set()
 
     def abort_tick(self) -> None:
@@ -850,25 +1093,66 @@ class SubprocessDispatchRunner(DispatchExecutor):
             handle.bound.set()
 
     def _reap(self, handle: _TrackedSubprocess) -> None:
+        stdout_tail = b""
+        stderr_tail_text = ""
+        rc = -1
         try:
             rc = handle.proc.wait()
+            with contextlib.suppress(OSError):
+                stdout_tail = _read_bounded_tail(handle.stdout_file, MAX_CHILD_STDOUT_BYTES)
+            if rc != 0:
+                with contextlib.suppress(OSError):
+                    raw_err = _read_bounded_tail(handle.stderr_file, MAX_CHILD_STDERR_BYTES)
+                    stderr_tail_text = raw_err.decode("utf-8", errors="replace").strip()
+                with self._lock:
+                    self._recent_stderr_tails.append(
+                        (handle.hill_id, handle.worker_id, rc, stderr_tail_text)
+                    )
+                if stderr_tail_text:
+                    _LOGGER.warning(
+                        "episode subprocess failed hill=%s worker=%s rc=%d stderr_tail=%s",
+                        handle.hill_id,
+                        handle.worker_id,
+                        rc,
+                        stderr_tail_text,
+                    )
+                else:
+                    _LOGGER.warning(
+                        "episode subprocess failed hill=%s worker=%s rc=%d",
+                        handle.hill_id,
+                        handle.worker_id,
+                        rc,
+                    )
             handle.bound.wait()
             with self._lock:
-                skip_report = handle.terminated_by_shutdown
-            if not skip_report:
+                if handle.terminated_by_shutdown:
+                    should_report = False
+                else:
+                    handle.reporting = True
+                    should_report = True
+            if should_report:
+                improved = parse_episode_improved(rc, stdout_tail)
                 try:
                     self._on_complete(
                         handle.hill_id,
-                        rc == 0,
+                        improved,
                         handle.worker_id,
                         handle.worker_epoch,
+                        handle.dispatch_id,
                     )
                 except Exception as exc:
                     with self._lock:
                         self._completion_errors.append(
                             f"{handle.hill_id}/{handle.worker_id}: {exc!r}"
                         )
+                else:
+                    with self._lock:
+                        handle.outcome_reported = True
         finally:
+            with contextlib.suppress(OSError):
+                handle.stdout_file.close()
+            with contextlib.suppress(OSError):
+                handle.stderr_file.close()
             with self._lock, contextlib.suppress(ValueError):
                 self._active.remove(handle)
             handle.done.set()
@@ -890,23 +1174,25 @@ class SubprocessDispatchRunner(DispatchExecutor):
                     return False
                 handle.done.wait(timeout=remaining)
 
-    def shutdown(self, timeout_s: float = 5.0) -> None:
+    def shutdown(self, timeout_s: float = 5.0) -> tuple[DispatchedSlot, ...]:
         timeout = _require_positive_float(timeout_s, "timeout_s")
         with self._lock:
             self._shutting_down = True
             pending = self._pending_tick
             self._pending_tick = None
             active = list(self._active)
-
-        if pending is not None:
-            for handle in pending:
-                handle.terminated_by_shutdown = True
-                handle.bound.set()
+            if pending is not None:
+                for handle in pending:
+                    if not handle.reporting and not handle.outcome_reported:
+                        handle.terminated_by_shutdown = True
+                        handle.bound.set()
+            for handle in active:
+                if not handle.reporting and not handle.outcome_reported:
+                    handle.terminated_by_shutdown = True
+                    handle.bound.set()
 
         for handle in active:
-            handle.terminated_by_shutdown = True
-            handle.bound.set()
-            if handle.proc.poll() is None:
+            if handle.terminated_by_shutdown and handle.proc.poll() is None:
                 with contextlib.suppress(OSError):
                     handle.proc.terminate()
 
@@ -926,6 +1212,21 @@ class SubprocessDispatchRunner(DispatchExecutor):
             if handle.reaper is not None and handle.reaper is not threading.current_thread():
                 remaining = max(0.05, deadline - time.monotonic())
                 handle.reaper.join(timeout=remaining)
+
+        cancelled: list[DispatchedSlot] = []
+        with self._lock:
+            for handle in active:
+                if not handle.outcome_reported:
+                    cancelled.append(
+                        DispatchedSlot(
+                            hill_id=handle.hill_id,
+                            worker_id=handle.worker_id,
+                            url=handle.url,
+                            worker_epoch=handle.worker_epoch,
+                            dispatch_id=handle.dispatch_id,
+                        )
+                    )
+        return tuple(cancelled)
 
 
 class _DualStackControlHTTPServer(BoundedThreadingHTTPServer):
@@ -958,7 +1259,19 @@ class _HTTPError(Exception):
 
 
 class PortfolioControlServer:
-    """Authenticated local/cluster HTTP control server for ``PortfolioDaemonApp``."""
+    """Authenticated local/cluster HTTP control server for ``PortfolioDaemonApp``.
+
+    Bind safety and token length (>=16 bytes) are enforced via
+    :func:`swarmlab.cluster.service_guard.require_safe_bind`.
+
+    Authentication scope:
+        ``GET /v1/health`` is intentionally unauthenticated for load-balancer
+        and supervisor liveness probes and returns only coarse aggregate counts
+        (``ok``, ``ticks``, ``healthy_workers``, ``active_slots``). All other
+        routes (``/v1/status`` and all ``POST`` mutating routes) require a
+        matching token via ``X-Swarmlab-Control-Token`` or ``Authorization:
+        Bearer`` whenever a control token is configured.
+    """
 
     def __init__(
         self,
@@ -971,11 +1284,7 @@ class PortfolioControlServer:
     ) -> None:
         clean_host = _require_nonempty_str(host, "host")
         clean_port = _require_int(port, "port", minimum=0, maximum=65535)
-        token_bytes = _validate_control_token(control_token)
-        if token_bytes is None and not is_loopback_host(clean_host):
-            raise ValueError(
-                f"refusing non-loopback control server bind ({clean_host!r}) without a control token"
-            )
+        token_bytes = _validate_control_token(clean_host, control_token)
         self._app = app
         self._host = clean_host
         self._requested_port = clean_port
@@ -1070,12 +1379,10 @@ class PortfolioControlServer:
                 lengths = self.headers.get_all("Content-Length") or []
                 if len(lengths) != 1:
                     raise _HTTPError(411, "single Content-Length header required")
-                try:
-                    size = int(lengths[0].strip())
-                except ValueError as exc:
-                    raise _HTTPError(400, "invalid Content-Length header") from exc
-                if size < 0:
-                    raise _HTTPError(400, "negative Content-Length header")
+                raw_len = lengths[0].strip()
+                if not raw_len or not (raw_len.isascii() and raw_len.isdigit()):
+                    raise _HTTPError(400, "invalid Content-Length header")
+                size = int(raw_len)
                 if size > MAX_CONTROL_BODY_BYTES:
                     raise _HTTPError(
                         413,
@@ -1087,9 +1394,7 @@ class PortfolioControlServer:
                 if len(raw) != size:
                     raise _HTTPError(400, "truncated request body")
                 try:
-                    parsed: object = json.loads(
-                        raw.decode("utf-8"), parse_constant=_reject_nonfinite
-                    )
+                    parsed: object = _loads_strict_json(raw.decode("utf-8"))
                 except (
                     UnicodeDecodeError,
                     json.JSONDecodeError,
@@ -1105,6 +1410,7 @@ class PortfolioControlServer:
             def _dispatch(self, method: str) -> tuple[int, Mapping[str, object]]:
                 path = urlsplit(self.path).path
                 if path == "/v1/health":
+                    # Intentionally unauthenticated liveness endpoint: coarse aggregate counts only.
                     if method != "GET":
                         raise _HTTPError(405, "method not allowed", headers={"Allow": "GET"})
                     return 200, app.health_snapshot()
@@ -1150,8 +1456,11 @@ class PortfolioControlServer:
                         extra_headers=exc.headers,
                     )
                     return
-                except KeyError as exc:
-                    self._send_json(404, {"ok": False, "error": f"not found: {exc.args[0]!r}"})
+                except ControlNotFoundError as exc:
+                    self._send_json(404, {"ok": False, "error": str(exc)})
+                    return
+                except ControlConflictError as exc:
+                    self._send_json(409, {"ok": False, "error": str(exc)})
                     return
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
@@ -1216,6 +1525,52 @@ class PortfolioControlServer:
         self.stop()
 
 
+def _parse_worker_mutations_from_state(
+    path: Path,
+) -> tuple[dict[str, WorkerRecord], dict[str, str], set[str]]:
+    raw = _read_bounded_regular_file(path, max_bytes=MAX_MANIFEST_BYTES, label="state")
+    try:
+        decoded = _loads_strict_json(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+        raise ValueError(f"malformed state JSON: {exc}") from exc
+    root = _require_mapping(decoded, "state")
+    raw_muts = root.get("worker_mutations")
+    if raw_muts is None:
+        return {}, {}, set()
+    muts = _require_mapping(raw_muts, "state.worker_mutations")
+    _check_allowed_keys(
+        muts,
+        frozenset({"registered", "drained", "deregistered"}),
+        "state.worker_mutations",
+    )
+    registered: dict[str, WorkerRecord] = {}
+    raw_reg = muts.get("registered", [])
+    if not isinstance(raw_reg, list):
+        raise ValueError("state.worker_mutations.registered must be a list")
+    for idx, entry in enumerate(cast(list[object], raw_reg)):
+        wb = _parse_worker_bootstrap(entry, idx)
+        if wb.worker_id in registered:
+            raise ValueError(f"duplicate worker_id in saved worker_mutations: {wb.worker_id!r}")
+        registered[wb.worker_id] = wb.to_worker_record(last_heartbeat_s=0.0)
+
+    drained: dict[str, str] = {}
+    raw_drained = muts.get("drained", {})
+    for wid, reason in _require_mapping(raw_drained, "state.worker_mutations.drained").items():
+        clean_wid = _require_nonempty_str(wid, "drained worker_id")
+        if not isinstance(reason, str):
+            raise ValueError("drained reason must be a string")
+        drained[clean_wid] = reason
+
+    deregistered: set[str] = set()
+    raw_dereg = muts.get("deregistered", [])
+    if not isinstance(raw_dereg, list):
+        raise ValueError("state.worker_mutations.deregistered must be a list")
+    for item in cast(list[object], raw_dereg):
+        deregistered.add(_require_nonempty_str(item, "deregistered worker_id"))
+
+    return registered, drained, deregistered
+
+
 class PortfolioDaemonApp:
     """Runnable 24/7 portfolio supervisor daemon composing registry, poller, probe, and HTTP control."""
 
@@ -1227,6 +1582,7 @@ class PortfolioDaemonApp:
         tick_interval_s: float | None = None,
         poll_interval_s: float | None = None,
         worker_ttl_s: float | None = None,
+        drain_timeout_s: float = DEFAULT_DRAIN_TIMEOUT_S,
         router_url: str | None = None,
         worker_token: str | None = None,
         router_token: str | None = None,
@@ -1259,6 +1615,7 @@ class PortfolioDaemonApp:
             if worker_ttl_s is None
             else _require_positive_float(worker_ttl_s, "worker_ttl_s")
         )
+        self.drain_timeout_s = _require_positive_float(drain_timeout_s, "drain_timeout_s")
         effective_router_url = manifest.router_url if router_url is None else router_url
         self.router_url = (
             None
@@ -1273,17 +1630,54 @@ class PortfolioDaemonApp:
         self._tick_lock = threading.Lock()
         self._meta_lock = threading.Lock()
         self._ticks = 0
+        self._tick_errors = 0
+        self._last_tick_error: str | None = None
         self._last_tick: SupervisorTickResult | None = None
         self._last_poll_mono: float | None = None
-        self._state_dirty = False
+        self._state_version = 0
+        self._saved_version = 0
         self._closed = False
 
+        self._registered_workers: dict[str, WorkerRecord] = {}
+        self._drained_workers: dict[str, str] = {}
+        self._deregistered_workers: set[str] = set()
+
         self.hills_by_id: dict[str, HillConfig] = {h.hill_id: h for h in manifest.hills}
+        self._manifest_worker_ids: frozenset[str] = frozenset(w.worker_id for w in manifest.workers)
         self.registry = WorkerRegistry() if registry is None else registry
-        boot_now = self._clock()
+
+        # Load persisted worker mutations (if any) before reconciling workers so
+        # HTTP register/drain/deregister mutations survive restart while keeping
+        # manifest updates authoritative for manifest-defined workers.
+        has_state_file = self.state_path is not None and (
+            self.state_path.exists() or self.state_path.is_symlink()
+        )
+        if has_state_file and self.state_path is not None:
+            saved_reg, saved_drained, saved_dereg = _parse_worker_mutations_from_state(
+                self.state_path
+            )
+            self._registered_workers = saved_reg
+            self._drained_workers = saved_drained
+            self._deregistered_workers = saved_dereg
+
+        # Register manifest bootstrap workers as awaiting their first health probe
+        # (last_heartbeat_s=0.0) so dead manifest workers never receive tick-1 work
+        # before passing a health check.
         for worker_cfg in manifest.workers:
+            if worker_cfg.worker_id in self._deregistered_workers:
+                continue
             if self.registry.get(worker_cfg.worker_id) is None:
-                self.registry.register(worker_cfg.to_worker_record(), now=boot_now)
+                self.registry.register(worker_cfg.to_worker_record(), now=0.0)
+
+        for wid, rec in sorted(self._registered_workers.items()):
+            if wid in self._deregistered_workers or wid in self._manifest_worker_ids:
+                continue
+            if self.registry.get(wid) is None:
+                self.registry.register(rec, now=0.0)
+
+        for wid, reason in sorted(self._drained_workers.items()):
+            if self.registry.get(wid) is not None:
+                self.registry.mark_draining(wid, reason=reason)
 
         self.poller = (
             health_poller
@@ -1322,13 +1716,14 @@ class PortfolioDaemonApp:
             worker_ttl_s=self.worker_ttl_s,
         )
 
-        if self.state_path is not None and self.state_path.exists():
+        if has_state_file and self.state_path is not None:
             self.supervisor.load_state(self.state_path, replace=True)
+            # A newly started daemon process owns zero live child processes: clear
+            # all restored slot reservations while preserving runtime progress counters.
+            self.supervisor.clear_reservations()
 
-        existing_ids = {h.hill_id for h in self.supervisor.list_hills()}
-        for hill_cfg in manifest.hills:
-            if hill_cfg.hill_id not in existing_ids:
-                self.supervisor.register_hill(hill_cfg.to_hill_spec())
+        # Manifest is the source of truth for the active hill set and static policy.
+        self.supervisor.reconcile_hills([hill_cfg.to_hill_spec() for hill_cfg in manifest.hills])
 
         self.control_server: PortfolioControlServer | None = None
         if control_port is not None:
@@ -1345,13 +1740,44 @@ class PortfolioDaemonApp:
 
     def _mark_dirty(self) -> None:
         with self._meta_lock:
-            self._state_dirty = True
+            self._state_version += 1
 
-    def _consume_dirty(self) -> bool:
+    @property
+    def is_state_dirty(self) -> bool:
         with self._meta_lock:
-            was_dirty = self._state_dirty
-            self._state_dirty = False
-            return was_dirty
+            return self._state_version > self._saved_version
+
+    def _worker_mutations_extra(self) -> dict[str, object]:
+        with self._meta_lock:
+            return {
+                "worker_mutations": {
+                    "registered": [
+                        {
+                            "worker_id": rec.worker_id,
+                            "url": rec.url,
+                            "hardware": rec.hardware,
+                            "tags": sorted(rec.tags),
+                            "max_slots": rec.max_slots,
+                            "witness_only": rec.witness_only,
+                            "metadata": dict(sorted(rec.metadata.items())),
+                        }
+                        for _, rec in sorted(self._registered_workers.items())
+                    ],
+                    "drained": dict(sorted(self._drained_workers.items())),
+                    "deregistered": sorted(self._deregistered_workers),
+                }
+            }
+
+    def _persist_state_if_needed(self, *, force: bool = False) -> None:
+        if self.state_path is None or self.dry_run:
+            return
+        with self._meta_lock:
+            target_version = self._state_version
+            if not force and target_version <= self._saved_version:
+                return
+        self.supervisor.save_state(self.state_path, extra=self._worker_mutations_extra())
+        with self._meta_lock:
+            self._saved_version = max(self._saved_version, target_version)
 
     def _on_subprocess_complete(
         self,
@@ -1359,20 +1785,33 @@ class PortfolioDaemonApp:
         improved: bool,
         worker_id: str,
         worker_epoch: int | None,
+        dispatch_id: str | None = None,
     ) -> None:
-        self.supervisor.record_episode_outcome(
+        applied = self.supervisor.record_episode_outcome(
             hill_id,
             improved=improved,
             worker_id=worker_id,
             worker_epoch=worker_epoch,
+            dispatch_id=dispatch_id,
             release_slot=True,
         )
-        self._mark_dirty()
+        if applied:
+            self._mark_dirty()
 
     @property
     def ticks(self) -> int:
         with self._meta_lock:
             return self._ticks
+
+    @property
+    def tick_errors(self) -> int:
+        with self._meta_lock:
+            return self._tick_errors
+
+    @property
+    def last_tick_error(self) -> str | None:
+        with self._meta_lock:
+            return self._last_tick_error
 
     @property
     def last_tick(self) -> SupervisorTickResult | None:
@@ -1413,34 +1852,76 @@ class PortfolioDaemonApp:
                 raise
             self.dispatcher.bind_tick_slots(result.dispatched_slots)
 
+            if self.dry_run:
+                # Release simulated reservations immediately without fabricating
+                # stall/improvement outcomes so multi-tick dry runs never starve.
+                for slot in result.dispatched_slots:
+                    with contextlib.suppress(KeyError):
+                        self.supervisor.release_slot(
+                            slot.hill_id,
+                            worker_id=slot.worker_id,
+                            worker_epoch=slot.worker_epoch,
+                            dispatch_id=slot.dispatch_id,
+                        )
+
             after_hills = tuple(self.supervisor.list_hills())
-            changed = bool(result.dispatched) or (before_hills != after_hills)
+            changed = (not self.dry_run) and (
+                bool(result.dispatched) or (before_hills != after_hills)
+            )
             with self._meta_lock:
                 self._ticks += 1
                 self._last_tick = result
-                dirty = self._state_dirty or changed
-                if dirty and self.state_path is not None:
-                    self._state_dirty = False
-            if dirty and self.state_path is not None:
-                self.supervisor.save_state(self.state_path)
+                if changed:
+                    self._state_version += 1
+            self._persist_state_if_needed()
             return result
 
-    def run(self, *, once: bool = False, max_ticks: int | None = None) -> int:
+    def _drain_active_dispatches(self, timeout_s: float) -> bool:
+        deadline = self._monotonic() + timeout_s
+        while not self.stop_event.is_set() and self.dispatcher.in_flight_count() > 0:
+            remaining = deadline - self._monotonic()
+            if remaining <= 0.0:
+                return False
+            if self.dispatcher.wait_all(timeout_s=min(0.1, remaining)):
+                return True
+        return self.dispatcher.in_flight_count() == 0
+
+    def run(
+        self,
+        *,
+        once: bool = False,
+        max_ticks: int | None = None,
+        drain_timeout_s: float | None = None,
+    ) -> int:
         _require_bool(once, "once")
         if max_ticks is not None:
             _require_int(max_ticks, "max_ticks", minimum=1)
+        effective_drain = (
+            self.drain_timeout_s
+            if drain_timeout_s is None
+            else _require_positive_float(drain_timeout_s, "drain_timeout_s")
+        )
         self.start()
         try:
             if once:
                 self.run_tick(force_poll=True)
+                self._drain_active_dispatches(effective_drain)
                 return 0
             completed = 0
             while not self.stop_event.is_set():
-                self.run_tick(force_poll=(completed == 0))
+                try:
+                    self.run_tick(force_poll=(completed == 0))
+                except Exception as exc:
+                    _LOGGER.warning("portfolio tick failed (will retry): %s", exc, exc_info=True)
+                    with self._meta_lock:
+                        self._tick_errors += 1
+                        self._last_tick_error = repr(exc)
                 completed += 1
                 if max_ticks is not None and completed >= max_ticks:
                     break
                 self.stop_event.wait(timeout=self.tick_interval_s)
+            if max_ticks is not None:
+                self._drain_active_dispatches(effective_drain)
             return 0
         finally:
             self.close()
@@ -1454,9 +1935,18 @@ class PortfolioDaemonApp:
         if self.control_server is not None:
             self.control_server.stop()
         self.poller.close()
-        self.dispatcher.shutdown()
-        if self.state_path is not None:
-            self.supervisor.save_state(self.state_path)
+        with self._tick_lock:
+            cancelled = self.dispatcher.shutdown()
+            for slot in cancelled:
+                with contextlib.suppress(KeyError):
+                    self.supervisor.release_slot(
+                        slot.hill_id,
+                        worker_id=slot.worker_id,
+                        worker_epoch=slot.worker_epoch,
+                        dispatch_id=slot.dispatch_id,
+                    )
+            if self.state_path is not None and not self.dry_run:
+                self._persist_state_if_needed(force=True)
 
     def __enter__(self) -> PortfolioDaemonApp:
         self.start()
@@ -1468,6 +1958,7 @@ class PortfolioDaemonApp:
     # -- Control server operations --
 
     def health_snapshot(self) -> dict[str, object]:
+        """Return coarse unauthenticated liveness counters (no secrets or topology details)."""
         now = self._clock()
         snaps = self.registry.snapshot(now=now, ttl_s=self.worker_ttl_s)
         hills = self.supervisor.list_hills()
@@ -1549,6 +2040,11 @@ class PortfolioDaemonApp:
             metadata=_require_metadata(body.get("metadata", {}), "metadata"),
         )
         stored = self.registry.register(record, now=self._clock())
+        with self._meta_lock:
+            self._deregistered_workers.discard(stored.worker_id)
+            self._drained_workers.pop(stored.worker_id, None)
+            self._registered_workers[stored.worker_id] = stored
+        self._mark_dirty()
         epoch = self.registry.epoch(stored.worker_id)
         return {"ok": True, "worker_id": stored.worker_id, "epoch": epoch}
 
@@ -1563,13 +2059,15 @@ class PortfolioDaemonApp:
             raise ValueError("reason must be a string")
         if draining:
             if not self.registry.mark_draining(worker_id, reason=raw_reason):
-                raise KeyError(worker_id)
+                raise ControlNotFoundError(f"unknown worker_id: {worker_id!r}")
+            with self._meta_lock:
+                self._drained_workers[worker_id] = raw_reason
         else:
             updated = False
             for _ in range(3):
                 existing = self.registry.get(worker_id)
                 if existing is None:
-                    raise KeyError(worker_id)
+                    raise ControlNotFoundError(f"unknown worker_id: {worker_id!r}")
                 try:
                     updated = self.registry.heartbeat(
                         worker_id,
@@ -1580,7 +2078,10 @@ class PortfolioDaemonApp:
                 except ValueError:
                     continue
             if not updated:
-                raise KeyError(worker_id)
+                raise ControlNotFoundError(f"unknown worker_id: {worker_id!r}")
+            with self._meta_lock:
+                self._drained_workers.pop(worker_id, None)
+        self._mark_dirty()
         return {"ok": True, "worker_id": worker_id, "draining": draining}
 
     def control_deregister_worker(self, body: Mapping[str, object]) -> dict[str, object]:
@@ -1591,9 +2092,13 @@ class PortfolioDaemonApp:
         removed = self.registry.deregister(worker_id)
         released = self.supervisor.release_worker(worker_id)
         if not removed and released == 0:
-            raise KeyError(worker_id)
-        if released > 0:
-            self._mark_dirty()
+            raise ControlNotFoundError(f"unknown worker_id: {worker_id!r}")
+        with self._meta_lock:
+            self._registered_workers.pop(worker_id, None)
+            self._drained_workers.pop(worker_id, None)
+            if worker_id in self._manifest_worker_ids:
+                self._deregistered_workers.add(worker_id)
+        self._mark_dirty()
         return {
             "ok": True,
             "worker_id": worker_id,
@@ -1607,39 +2112,53 @@ class PortfolioDaemonApp:
             raise ValueError("hill_id is required")
         hill_id = _require_nonempty_str(body["hill_id"], "hill_id")
         paused = _require_bool(body.get("paused", True), "paused")
-        if paused:
-            self.supervisor.pause_hill(hill_id)
-        else:
-            self.supervisor.resume_hill(hill_id)
+        try:
+            if paused:
+                self.supervisor.pause_hill(hill_id)
+            else:
+                self.supervisor.resume_hill(hill_id)
+        except KeyError as exc:
+            raise ControlNotFoundError(f"unknown hill_id: {hill_id!r}") from exc
         self._mark_dirty()
         return {"ok": True, "hill_id": hill_id, "paused": paused}
 
     def control_complete_episode(self, body: Mapping[str, object]) -> dict[str, object]:
         _check_allowed_keys(
             body,
-            frozenset({"hill_id", "improved", "worker_id", "worker_epoch", "release_slot"}),
+            frozenset({"hill_id", "improved", "worker_id", "worker_epoch", "dispatch_id"}),
             "episode complete body",
         )
         if "hill_id" not in body:
             raise ValueError("hill_id is required")
         if "improved" not in body:
             raise ValueError("improved is required")
+        if "worker_id" not in body:
+            raise ValueError("worker_id is required")
+        if "worker_epoch" not in body:
+            raise ValueError("worker_epoch is required")
         hill_id = _require_nonempty_str(body["hill_id"], "hill_id")
         improved = _require_bool(body["improved"], "improved")
-        raw_wid = body.get("worker_id")
-        worker_id = None if raw_wid is None else _require_nonempty_str(raw_wid, "worker_id")
-        raw_epoch = body.get("worker_epoch")
-        worker_epoch = (
-            None if raw_epoch is None else _require_int(raw_epoch, "worker_epoch", minimum=1)
-        )
-        release_slot = _require_bool(body.get("release_slot", True), "release_slot")
-        self.supervisor.record_episode_outcome(
-            hill_id,
-            improved=improved,
-            worker_id=worker_id,
-            worker_epoch=worker_epoch,
-            release_slot=release_slot,
-        )
+        worker_id = _require_nonempty_str(body["worker_id"], "worker_id")
+        worker_epoch = _require_int(body["worker_epoch"], "worker_epoch", minimum=1)
+        raw_did = body.get("dispatch_id")
+        dispatch_id = None if raw_did is None else _require_nonempty_str(raw_did, "dispatch_id")
+        try:
+            applied = self.supervisor.record_episode_outcome(
+                hill_id,
+                improved=improved,
+                worker_id=worker_id,
+                worker_epoch=worker_epoch,
+                dispatch_id=dispatch_id,
+                release_slot=True,
+            )
+        except KeyError as exc:
+            raise ControlNotFoundError(f"unknown hill_id: {hill_id!r}") from exc
+        if not applied:
+            raise ControlConflictError(
+                "stale, duplicate, or unmatched episode reservation for "
+                f"hill={hill_id!r} worker={worker_id!r} epoch={worker_epoch}"
+                + ("" if dispatch_id is None else f" dispatch_id={dispatch_id!r}")
+            )
         self._mark_dirty()
         hill = self.supervisor.get_hill(hill_id)
         return {
@@ -1732,6 +2251,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Stop cleanly after N scheduling ticks (for bounded/integration runs).",
     )
+    parser.add_argument(
+        "--drain-timeout-s",
+        type=float,
+        default=DEFAULT_DRAIN_TIMEOUT_S,
+        help=(
+            "Max seconds to wait for active dispatched children to finish before shutdown "
+            f"on bounded (--once / --max-ticks) runs (default: {DEFAULT_DRAIN_TIMEOUT_S})."
+        ),
+    )
     return parser
 
 
@@ -1762,6 +2290,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     once = cast(bool, args.once)
     dry_run = cast(bool, args.dry_run)
     max_ticks = cast(int | None, args.max_ticks)
+    drain_timeout_s = cast(float, args.drain_timeout_s)
 
     if max_ticks is not None and max_ticks < 1:
         sys.stderr.write("error: --max-ticks must be >= 1\n")
@@ -1776,6 +2305,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             tick_interval_s=tick_s,
             poll_interval_s=poll_s,
             worker_ttl_s=worker_ttl_s,
+            drain_timeout_s=drain_timeout_s,
             router_url=router_url,
             worker_token=_env_token(worker_token_env),
             router_token=_env_token(DEFAULT_ROUTER_TOKEN_ENV),

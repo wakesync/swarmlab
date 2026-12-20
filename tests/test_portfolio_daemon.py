@@ -637,7 +637,9 @@ def test_stale_epoch_completion_does_not_release_replacement_slot() -> None:
     # 1) Dispatch on w1 (epoch 1).
     first = supervisor.tick(11.0, headroom=ROOM)
     assert first.dispatched == (("a", "w1", "http://w1"),)
-    assert first.dispatched_slots == (DispatchedSlot("a", "w1", "http://w1", worker_epoch=1),)
+    assert first.dispatched_slots == (
+        DispatchedSlot("a", "w1", "http://w1", worker_epoch=1, dispatch_id="d-1-1"),
+    )
     assert supervisor.get_hill("a").active_slots == 1
 
     # 2) w1 restarts -> epoch bumps to 2.
@@ -647,13 +649,18 @@ def test_stale_epoch_completion_does_not_release_replacement_slot() -> None:
     # 3) tick() reclaims epoch 1 and dispatches replacement slot on w1 (epoch 2).
     second = supervisor.tick(13.0, headroom=ROOM)
     assert second.dispatched == (("a", "w1", "http://w1"),)
-    assert second.dispatched_slots == (DispatchedSlot("a", "w1", "http://w1", worker_epoch=2),)
+    assert second.dispatched_slots == (
+        DispatchedSlot("a", "w1", "http://w1", worker_epoch=2, dispatch_id="d-2-2"),
+    )
     assert supervisor.get_hill("a").active_slots == 1
 
-    # 4) Delayed completion from epoch 1 arrives -> epoch-2 slot stays intact!
-    supervisor.record_episode_outcome("a", improved=False, worker_id="w1", worker_epoch=1)
+    # 4) Delayed completion from epoch 1 arrives -> epoch-2 slot AND hill stats stay intact!
+    assert (
+        supervisor.record_episode_outcome("a", improved=False, worker_id="w1", worker_epoch=1)
+        is False
+    )
     assert supervisor.get_hill("a").active_slots == 1
-    assert supervisor.get_hill("a").consecutive_stalls == 1
+    assert supervisor.get_hill("a").consecutive_stalls == 0
     # Next tick must NOT over-dispatch because epoch-2 slot is still active.
     assert supervisor.tick(14.0, headroom=ROOM).dispatched == ()
 
@@ -668,9 +675,31 @@ def test_stale_epoch_completion_does_not_release_replacement_slot() -> None:
             )
     assert supervisor.get_hill("a").active_slots == 1
 
-    # 6) Completion from epoch 2 releases the slot cleanly.
-    supervisor.record_episode_outcome("a", improved=True, worker_id="w1", worker_epoch=2)
+    # 6) Completion from epoch 2 releases the slot cleanly and is idempotent on replay.
+    assert (
+        supervisor.record_episode_outcome(
+            "a",
+            improved=True,
+            worker_id="w1",
+            worker_epoch=2,
+            dispatch_id="d-2-2",
+        )
+        is True
+    )
     assert supervisor.get_hill("a").active_slots == 0
+    assert supervisor.get_hill("a").recent_improvements == 1
+    assert (
+        supervisor.record_episode_outcome(
+            "a",
+            improved=False,
+            worker_id="w1",
+            worker_epoch=2,
+            dispatch_id="d-2-2",
+        )
+        is False
+    )
+    assert supervisor.get_hill("a").consecutive_stalls == 0
+    assert supervisor.get_hill("a").recent_improvements == 1
 
 
 def test_reservation_rollback_and_rapid_ticks() -> None:
@@ -859,7 +888,9 @@ def test_save_load_state_preserves_worker_epoch_for_tagged_completion(tmp_path: 
     sup = PortfolioSupervisor(workers, noop)
     sup.register_hill(HillSpec("a", "p", "cpu", max_slots=1))
     res = sup.tick(11.0, headroom=ROOM)
-    assert res.dispatched_slots == (DispatchedSlot("a", "w1", "http://w1", worker_epoch=1),)
+    assert res.dispatched_slots == (
+        DispatchedSlot("a", "w1", "http://w1", worker_epoch=1, dispatch_id="d-1-1"),
+    )
 
     state_path = tmp_path / "sup_state.json"
     sup.save_state(state_path)
@@ -868,13 +899,98 @@ def test_save_load_state_preserves_worker_epoch_for_tagged_completion(tmp_path: 
     assert restored.load_state(state_path) == 1
     assert restored.get_hill("a").active_slots == 1
 
-    # Mismatched epoch must NOT release the restored reservation.
-    restored.record_episode_outcome("a", improved=False, worker_id="w1", worker_epoch=99)
+    # Mismatched epoch must NOT release the restored reservation or mutate hill stats.
+    assert (
+        restored.record_episode_outcome("a", improved=False, worker_id="w1", worker_epoch=99)
+        is False
+    )
     assert restored.get_hill("a").active_slots == 1
+    assert restored.get_hill("a").consecutive_stalls == 0
 
     # Matching persisted epoch cleanly releases the restored reservation.
-    restored.record_episode_outcome("a", improved=True, worker_id="w1", worker_epoch=1)
-    assert restored.get_hill("a").active_slots == 0
-    assert restored.tick(12.0, headroom=ROOM).dispatched_slots == (
-        DispatchedSlot("a", "w1", "http://w1", worker_epoch=1),
+    assert (
+        restored.record_episode_outcome(
+            "a", improved=True, worker_id="w1", worker_epoch=1, dispatch_id="d-1-1"
+        )
+        is True
     )
+    assert restored.get_hill("a").active_slots == 0
+    next_tick = restored.tick(12.0, headroom=ROOM)
+    assert len(next_tick.dispatched_slots) == 1
+    assert next_tick.dispatched_slots[0].hill_id == "a"
+    assert next_tick.dispatched_slots[0].worker_id == "w1"
+    assert next_tick.dispatched_slots[0].worker_epoch == 1
+    assert next_tick.dispatched_slots[0].dispatch_id == "d-2-2"
+
+
+def test_release_slot_clear_reservations_and_reconcile_hills() -> None:
+    workers = registry(size=3, worker_id="w1", daemon_id="d1")
+    sup = PortfolioSupervisor(workers, noop)
+    sup.register_hill(HillSpec("h1", "p1", "cpu", max_slots=2, priority=2))
+    sup.register_hill(HillSpec("h2", "p2", "cpu", max_slots=1, priority=1))
+
+    res = sup.tick(10.0, headroom=ROOM)
+    assert len(res.dispatched_slots) == 3
+    ids = [s.dispatch_id for s in res.dispatched_slots]
+    assert len(set(ids)) == 3 and all(d is not None for d in ids)
+
+    # release_slot drops a reservation without mutating stall/improvement counters.
+    s0 = res.dispatched_slots[0]
+    assert (
+        sup.release_slot(
+            s0.hill_id,
+            worker_id=s0.worker_id,
+            worker_epoch=s0.worker_epoch,
+            dispatch_id=s0.dispatch_id,
+        )
+        is True
+    )
+    # Replaying release_slot on the same dispatch_id is a no-op returning False.
+    assert (
+        sup.release_slot(
+            s0.hill_id,
+            worker_id=s0.worker_id,
+            worker_epoch=s0.worker_epoch,
+            dispatch_id=s0.dispatch_id,
+        )
+        is False
+    )
+    assert sup.get_hill(s0.hill_id).consecutive_stalls == 0
+    assert sup.get_hill(s0.hill_id).recent_improvements == 0
+
+    # Record one stall on h1 before clearing remaining reservations.
+    h1_slot = next(s for s in res.dispatched_slots[1:] if s.hill_id == "h1")
+    assert (
+        sup.record_episode_outcome(
+            "h1",
+            improved=False,
+            worker_id=h1_slot.worker_id,
+            worker_epoch=h1_slot.worker_epoch,
+            dispatch_id=h1_slot.dispatch_id,
+        )
+        is True
+    )
+    assert sup.get_hill("h1").consecutive_stalls == 1
+
+    # reconcile_hills refuses while reservations remain active.
+    with pytest.raises(ValueError, match="reservations are active"):
+        sup.reconcile_hills([HillSpec("h1", "p1", "cpu", max_slots=4, priority=9)])
+
+    # clear_reservations resets active_slots=0 while preserving stalls/improvements.
+    assert sup.clear_reservations() == 1
+    assert sup.get_hill("h1").active_slots == 0
+    assert sup.get_hill("h2").active_slots == 0
+    assert sup.get_hill("h1").consecutive_stalls == 1
+
+    # reconcile_hills updates h1 policy, preserves stalls, drops h2, adds h3.
+    sup.reconcile_hills(
+        [
+            HillSpec("h1", "p1", "cpu", max_slots=6, priority=9, inference_tier="frontier"),
+            HillSpec("h3", "p3", "cpu", max_slots=2, priority=3),
+        ]
+    )
+    assert [h.hill_id for h in sup.list_hills()] == ["h1", "h3"]
+    h1 = sup.get_hill("h1")
+    assert h1.max_slots == 6 and h1.priority == 9 and h1.inference_tier == "frontier"
+    assert h1.consecutive_stalls == 1 and h1.active_slots == 0
+    assert sup.get_hill("h3").max_slots == 2
