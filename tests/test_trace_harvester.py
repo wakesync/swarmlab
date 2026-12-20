@@ -2076,3 +2076,202 @@ def test_cross_run_dedup_index_validation_sqlite_wal_append_corrupt_and_cli_erro
     detail_str = cast(str, trace_steps[0]["detail"])
     assert len(detail_str) <= 64
     assert detail_str.endswith("[TRUNCATED]")
+
+
+def test_conflicting_duplicate_leg_and_screen_telemetry_fail_closed(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run-conflicting-dup-telemetry"
+    store = LedgerStore(run_dir / "ledger")
+    problem = _build_real_problem(problem_id="prob-conflict-tel", baseline_metric=1.0)
+    store.save_problem(problem)
+
+    att_leg = _build_real_attempt(problem, created_offset_s=1)
+    store.save_attempt(att_leg)
+    rec_leg = _build_real_receipt(problem, att_leg, metric_value=0.90)
+    store.save_receipt(rec_leg)
+
+    att_screen = _build_real_attempt(
+        problem,
+        patch_diff=(
+            "diff --git a/src/fast.rs b/src/fast.rs\n"
+            "--- a/src/fast.rs\n"
+            "+++ b/src/fast.rs\n"
+            "@@ -1 +1 @@\n"
+            "-old2\n"
+            "+new2\n"
+        ),
+        created_offset_s=2,
+    )
+    store.save_attempt(att_screen)
+    rec_screen = _build_real_receipt(problem, att_screen, metric_value=0.88)
+    store.save_receipt(rec_screen)
+    _write_json(
+        run_dir / "ledger" / "relay" / f"{problem.problem_id}.json",
+        [[rec_leg.receipt_id] * 3, [rec_screen.receipt_id] * 3],
+    )
+
+    run_id = "run-conflict-dup-1"
+    _write_json(run_dir / "status.json", {"run_id": run_id})
+    with TelemetryStore(run_dir / "telemetry.sqlite") as tel:
+        # Conflicting duplicate leg.completed: worker_error overwritten by ok.
+        tel.append(
+            run_id,
+            kind=EventKind.LEG_COMPLETED,
+            tick=1,
+            ts_ms=100,
+            payload={
+                "rollout_id": "r-leg",
+                "attempt_id": att_leg.attempt_id,
+                "stop_reason": "worker_error",
+                "replicates": 1,
+            },
+        )
+        tel.append(
+            run_id,
+            kind=EventKind.LEG_COMPLETED,
+            tick=2,
+            ts_ms=200,
+            payload={
+                "rollout_id": "r-leg",
+                "attempt_id": att_leg.attempt_id,
+                "stop_reason": "ok",
+                "replicates": 3,
+            },
+        )
+        # Conflicting duplicate witness.screen: escalated=False overwritten by escalated=True.
+        tel.append(
+            run_id,
+            kind=EventKind.TOOL_EXEC,
+            tick=1,
+            ts_ms=300,
+            payload={
+                "event": "witness.screen",
+                "rollout_id": "r-scr",
+                "attempt_id": att_screen.attempt_id,
+                "passed": False,
+                "escalated": False,
+                "reason": "below_reference",
+            },
+        )
+        tel.append(
+            run_id,
+            kind=EventKind.TOOL_EXEC,
+            tick=2,
+            ts_ms=400,
+            payload={
+                "event": "witness.screen",
+                "rollout_id": "r-scr",
+                "attempt_id": att_screen.attempt_id,
+                "passed": True,
+                "escalated": True,
+                "reason": "ok",
+            },
+        )
+
+    traces, report = harvest_run(
+        run_dir,
+        HarvestConfig(min_replicates=3, min_evidence_level=2, include_negatives=True),
+    )
+    assert traces == []
+    assert report.records_written == 0
+    assert report.skipped_corrupt >= 2
+    assert report.rejected_unverified == 2
+
+
+def test_screen_rejected_with_pass_receipts_fails_closed(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run-screen-reject-plus-pass"
+    store = LedgerStore(run_dir / "ledger")
+    problem = _build_real_problem(problem_id="prob-screen-contradict", baseline_metric=1.0)
+    store.save_problem(problem)
+
+    attempt = _build_real_attempt(problem)
+    store.save_attempt(attempt)
+    receipt = _build_real_receipt(problem, attempt, metric_value=0.90)
+    store.save_receipt(receipt)
+    _write_json(
+        run_dir / "ledger" / "relay" / f"{problem.problem_id}.json",
+        [[receipt.receipt_id] * 3],
+    )
+
+    run_id = "run-screen-contradict-1"
+    _write_json(run_dir / "status.json", {"run_id": run_id})
+    with TelemetryStore(run_dir / "telemetry.sqlite") as tel:
+        tel.append(
+            run_id,
+            kind=EventKind.TOOL_EXEC,
+            tick=1,
+            ts_ms=100,
+            payload={
+                "event": "witness.screen",
+                "rollout_id": "r-scr-pass",
+                "attempt_id": attempt.attempt_id,
+                "passed": False,
+                "escalated": False,
+                "reason": "screen_failed",
+            },
+        )
+
+    traces, report = harvest_run(
+        run_dir,
+        HarvestConfig(min_replicates=3, min_evidence_level=2, include_negatives=True),
+    )
+    assert traces == []
+    assert report.records_written == 0
+    assert report.sft_positive == 0
+    assert report.rlvr_positive == 0
+    assert report.rlvr_negative == 0
+    assert report.rejected_unverified == 1
+
+
+def test_explicit_null_direction_fails_closed(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run-null-direction"
+    _write_json(
+        run_dir / "ledger" / "problems" / "prob-null-dir.json",
+        {
+            "problem_id": "prob-null-dir",
+            "base_sha": "9ceee97713fe8b4602481994976cd52176591d5b",
+            "baseline_metric": 1.0,
+            "verifier": {"direction": None},
+        },
+    )
+    _write_json(
+        run_dir / "ledger" / "attempts" / "att-null-dir.json",
+        {
+            "attempt_id": "att-null-dir",
+            "problem_id": "prob-null-dir",
+            "patch_diff": (
+                "diff --git a/src/fast.rs b/src/fast.rs\n"
+                "--- a/src/fast.rs\n"
+                "+++ b/src/fast.rs\n"
+                "@@ -1 +1 @@\n"
+                "-old\n"
+                "+new\n"
+            ),
+            "metadata": {},
+        },
+    )
+    _write_json(
+        run_dir / "ledger" / "receipts" / "rec-null-dir.json",
+        {
+            "receipt_id": "rec-null-dir",
+            "attempt_id": "att-null-dir",
+            "problem_id": "prob-null-dir",
+            "verdict": "pass",
+            "metric_value": 0.85,
+            "evidence_level": 2,
+            "security_acceptance": True,
+            "verified_at": "2026-12-20T05:00:00Z",
+        },
+    )
+    _write_json(
+        run_dir / "ledger" / "relay" / "prob-null-dir.json",
+        [["rec-null-dir"] * 3],
+    )
+
+    traces, report = harvest_run(
+        run_dir,
+        HarvestConfig(min_replicates=3, min_evidence_level=2, include_negatives=True),
+    )
+    assert traces == []
+    assert report.records_written == 0
+    assert report.skipped_corrupt >= 1
+    assert report.rejected_unverified == 1

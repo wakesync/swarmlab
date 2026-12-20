@@ -677,6 +677,8 @@ class _TelemetryIndex:
         self.ambiguous_rollouts: set[str] = set()
         self.ambiguous_attempts: set[str] = set()
         self.conflicting_oracle_attempts: set[str] = set()
+        self.conflicting_leg_attempts: set[str] = set()
+        self.conflicting_screen_attempts: set[str] = set()
         self.oracle_by_attempt: dict[str, _TaggedPayload] = {}
         self.leg_by_attempt: dict[str, _TaggedPayload] = {}
         self.screen_by_attempt: dict[str, _TaggedPayload] = {}
@@ -753,9 +755,18 @@ def _load_problems(
             problems.pop(problem_id, None)
             continue
 
-        # Distinguish genuinely absent direction from invalid direction values.
-        raw_verifier_dir = verifier.get("direction") if verifier is not None else None
-        raw_top_dir = obj.get("direction")
+        # Distinguish genuinely absent direction from explicit null or invalid values.
+        has_verifier_dir = verifier is not None and "direction" in verifier
+        has_top_dir = "direction" in obj
+        raw_verifier_dir = (
+            verifier.get("direction") if has_verifier_dir and verifier is not None else None
+        )
+        raw_top_dir = obj.get("direction") if has_top_dir else None
+        if (has_verifier_dir and raw_verifier_dir is None) or (has_top_dir and raw_top_dir is None):
+            counters.skipped_corrupt += 1
+            corrupt_problems.add(problem_id)
+            problems.pop(problem_id, None)
+            continue
         if (
             raw_verifier_dir is not None
             and raw_top_dir is not None
@@ -1133,9 +1144,14 @@ def _open_sqlite_readonly(db_path: Path) -> sqlite3.Connection:
             raise ValueError(f"refusing symlink sqlite sidecar: {sidecar}")
 
     base_uri = db_path.absolute().as_uri()
+    con: sqlite3.Connection | None = None
     try:
-        return sqlite3.connect(f"{base_uri}?mode=ro", uri=True)
+        con = sqlite3.connect(f"{base_uri}?mode=ro", uri=True)
+        con.execute("SELECT 1").fetchone()
+        return con
     except sqlite3.OperationalError as exc:
+        if con is not None:
+            con.close()
         has_uncheckpointed = any(
             (db_path.parent / f"{db_path.name}-{suffix}").exists() for suffix in ("wal", "journal")
         )
@@ -1249,6 +1265,26 @@ def _oracle_signature(payload: Mapping[str, object]) -> tuple[object, ...]:
         _as_int(payload.get("replicates")),
         _as_int(payload.get("evidence_level")),
         _as_bool(payload.get("security_acceptance")),
+    )
+
+
+def _leg_signature(payload: Mapping[str, object]) -> tuple[object, ...]:
+    raw_reps = payload.get("replicates")
+    reps_key: object = (type(raw_reps).__name__, raw_reps)
+    return (
+        _as_nonempty_str(payload.get("stop_reason")),
+        reps_key,
+        _as_bool(payload.get("promoted")),
+    )
+
+
+def _screen_signature(payload: Mapping[str, object]) -> tuple[object, ...]:
+    return (
+        _as_bool(payload.get("passed")),
+        _as_bool(payload.get("escalated")),
+        _as_finite_float(payload.get("metric")),
+        _as_finite_float(payload.get("reference")),
+        _as_nonempty_str(payload.get("reason")),
     )
 
 
@@ -1369,13 +1405,25 @@ def _load_telemetry(
             else:
                 index.oracle_by_attempt[attempt_id] = tagged
         elif kind_raw == "leg.completed" and attempt_id is not None:
-            index.leg_by_attempt[attempt_id] = tagged
+            prev_leg = index.leg_by_attempt.get(attempt_id)
+            if prev_leg is not None and _leg_signature(prev_leg.payload) != _leg_signature(payload):
+                index.conflicting_leg_attempts.add(attempt_id)
+                counters.skipped_corrupt += 1
+            else:
+                index.leg_by_attempt[attempt_id] = tagged
         elif (
             kind_raw == "witness.screen"
             or _as_str(payload.get("event")) == "witness.screen"
             or (_as_str(payload.get("name")) or "").startswith("witness_screen")
         ) and attempt_id is not None:
-            index.screen_by_attempt[attempt_id] = tagged
+            prev_screen = index.screen_by_attempt.get(attempt_id)
+            if prev_screen is not None and _screen_signature(
+                prev_screen.payload
+            ) != _screen_signature(payload):
+                index.conflicting_screen_attempts.add(attempt_id)
+                counters.skipped_corrupt += 1
+            else:
+                index.screen_by_attempt[attempt_id] = tagged
 
         trace_entry = _classify_telemetry_trace_event(kind_raw, payload, seq=seq, ts_ms=ts_ms)
         if trace_entry is not None:
@@ -2037,10 +2085,12 @@ def _harvest_single_run(
             counters.rejected_unverified += 1
             continue
 
-        # Fail closed on tainted/corrupt receipts or conflicting oracle telemetry.
+        # Fail closed on tainted/corrupt receipts or conflicting telemetry payloads.
         if (
             attempt_id in receipt_index.tainted_attempts
             or attempt_id in telemetry.conflicting_oracle_attempts
+            or attempt_id in telemetry.conflicting_leg_attempts
+            or attempt_id in telemetry.conflicting_screen_attempts
         ):
             counters.rejected_unverified += 1
             continue
@@ -2146,9 +2196,7 @@ def _harvest_single_run(
         if status_says_screen_rejected and screen_escalated is True:
             counters.rejected_unverified += 1
             continue
-        is_screen_rejected = status_says_screen_rejected or (
-            not samples and screen_escalated is False
-        )
+        is_screen_rejected = status_says_screen_rejected or (screen_escalated is False)
         if is_screen_rejected and (samples or attempt_receipts or oracle_payload is not None):
             # Contradictory: Tier-1 screen rejection combined with full verification evidence.
             counters.rejected_unverified += 1
