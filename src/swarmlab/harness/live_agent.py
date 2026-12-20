@@ -2821,11 +2821,20 @@ _RELAY_BATCHES = TypeAdapter(list[list[str]])
 
 
 def guarded_frontier(
-    root: Path, problem: ProblemSpec, floor: EvidenceLevel, policy: relay.Policy
+    root: Path,
+    problem: ProblemSpec,
+    floor: EvidenceLevel,
+    policy: relay.Policy,
+    *,
+    baseline_metric: float | None = None,
 ) -> tuple[relay.SeedCandidate | None, float, list[list[str]], set[str]]:
     # Caller holds the ledger lock. Preserve publication order across restarts;
     # timestamps order only previously unseen imports. Each position in a batch
     # denotes a separate RPC, even when deterministic receipts hash identically.
+    if baseline_metric is not None and (
+        isinstance(baseline_metric, bool) or not math.isfinite(baseline_metric)
+    ):
+        raise ValueError("baseline_metric must be a finite number")
     store = LedgerStore(root)
     path = root / "relay" / f"{problem.problem_id}.json"
     receipts = {r.receipt_id: r for r in store.list_receipts(problem.problem_id)}
@@ -2849,7 +2858,7 @@ def guarded_frontier(
         publish_batch(root, problem, batches)
     seen: set[str] = set()
     seed = None
-    score = problem.baseline_metric
+    score = baseline_metric if baseline_metric is not None else problem.baseline_metric
     delta = 0.0
     for batch in batches:
         samples = [receipts[rid] for rid in batch]
@@ -2883,6 +2892,7 @@ def record_live_attempt(
     sensitive_values: Sequence[str] = (),
     policy: relay.Policy = DEFAULT_POLICY,
     additional: Sequence[VerificationReceipt] = (),
+    baseline_metric: float | None = None,
 ) -> RecordedAttempt:
     """Persist problem, attempt, receipt, trajectory and the scrubbed full transcript.
 
@@ -2895,13 +2905,24 @@ def record_live_attempt(
     Transcripts live in ``<ledger>/transcripts/<trajectory_id>.json``, outside
     every directory the ledger auditor scans.
     """
+    if baseline_metric is not None and (
+        isinstance(baseline_metric, bool) or not math.isfinite(baseline_metric)
+    ):
+        raise ValueError("baseline_metric must be a finite number")
     leak = find_sensitive_content(attempt.patch_diff, sensitive_values)
     if leak is not None:
         raise SensitivePatchError(f"patch contains sensitive content ({leak}); not persisted")
+    effective_baseline = baseline_metric if baseline_metric is not None else problem.baseline_metric
     store = LedgerStore(ledger_root)
     store.save_problem(problem)
-    seed, _, batches, seen = guarded_frontier(ledger_root, problem, evidence_floor, policy)
-    reference = seed.metric if seed else problem.baseline_metric
+    seed, _, batches, seen = guarded_frontier(
+        ledger_root,
+        problem,
+        evidence_floor,
+        policy,
+        baseline_metric=effective_baseline,
+    )
+    reference = seed.metric if seed else effective_baseline
     samples = [receipt, *additional]
     candidate = measured_candidate(problem, attempt, samples, evidence_floor)
     trusted = all(is_eligible_receipt(r, evidence_floor) for r in samples)
@@ -3567,6 +3588,12 @@ class LiveMicroVMAgent:
     def journal(self) -> ExecJournal:
         return self._journal
 
+    def _effective_baseline_metric(self) -> float | None:
+        """Return runtime baseline override if configured, else the problem spec baseline."""
+        if self._limits.baseline_metric is not None:
+            return self._limits.baseline_metric
+        return self._problem.baseline_metric
+
     def _emit(self, kind: str, payload: dict[str, object]) -> None:
         if self._on_event is not None:
             try:
@@ -3589,9 +3616,7 @@ class LiveMicroVMAgent:
         self._bench = limits.v2 and self._problem.problem_id == "fp2-proved-fast-cpu"
         self._remaining = limits.tool_output_bytes
         if limits.v2:
-            baseline = limits.baseline_metric
-            if baseline is None:
-                baseline = self._problem.baseline_metric
+            baseline = self._effective_baseline_metric()
             task_prompt = task_prompt.replace(
                 f"Baseline metric: {self._problem.baseline_metric}",
                 f"Baseline metric: {baseline if baseline is not None else 'unmeasured'}",
@@ -3728,16 +3753,16 @@ class LiveMicroVMAgent:
         diff: DiffResult | None = None
         finished = False
         turns_without_edit = 0
-        referee_baseline = (
-            limits.baseline_metric
-            if limits.baseline_metric is not None
-            else self._problem.baseline_metric
-        )
+        referee_baseline = self._effective_baseline_metric()
         referee_incumbent = hint.best_metric if hint is not None else None
         if self._referee_hook is not None and referee_incumbent is None:
             with contextlib.suppress(ValueError, OSError), self._ledger_lock:
                 seed_candidate, _, _, _ = guarded_frontier(
-                    self._ledger_root, self._problem, self._evidence_floor, self._policy
+                    self._ledger_root,
+                    self._problem,
+                    self._evidence_floor,
+                    self._policy,
+                    baseline_metric=referee_baseline,
                 )
                 if seed_candidate is not None:
                     referee_incumbent = seed_candidate.metric
@@ -4258,11 +4283,16 @@ class LiveMicroVMAgent:
                     cancelled=self._replay_cancelled,
                     allow_same_node_witness=self._allow_same_node_witness,
                 )
+                effective_baseline = self._effective_baseline_metric()
                 with self._ledger_lock:
                     seed_candidate, _, _, _ = guarded_frontier(
-                        self._ledger_root, problem, self._evidence_floor, self._policy
+                        self._ledger_root,
+                        problem,
+                        self._evidence_floor,
+                        self._policy,
+                        baseline_metric=effective_baseline,
                     )
-                reference = seed_candidate.metric if seed_candidate else problem.baseline_metric
+                reference = seed_candidate.metric if seed_candidate else effective_baseline
                 escalated, screen_reason = _witness_screen_escalate(
                     screen,
                     policy=self._witness_screen,
@@ -4330,13 +4360,18 @@ class LiveMicroVMAgent:
         receipt, trace = evaluate()
         traces = [trace]
         additional: list[VerificationReceipt] = []
+        effective_baseline = self._effective_baseline_metric()
         first = measured_candidate(problem, attempt, [receipt], self._evidence_floor)
         if first and self._policy.quorum > 1:
             with self._ledger_lock:
                 seed, _, _, seen = guarded_frontier(
-                    self._ledger_root, problem, self._evidence_floor, self._policy
+                    self._ledger_root,
+                    problem,
+                    self._evidence_floor,
+                    self._policy,
+                    baseline_metric=effective_baseline,
                 )
-            reference = seed.metric if seed else problem.baseline_metric
+            reference = seed.metric if seed else effective_baseline
             if attempt.patch_diff not in seen and relay.Policy(
                 self._policy.min_delta, self._policy.noise_floor_ratio
             ).accepts(first, reference, problem.verifier.direction.value == "minimize"):
@@ -4427,6 +4462,7 @@ class LiveMicroVMAgent:
                 sensitive_values=self._sensitive_values,
                 policy=self._policy,
                 additional=additional,
+                baseline_metric=effective_baseline,
             )
         outcome.candidate = recorded.candidate
         outcome.replicates = 1 + len(additional)
