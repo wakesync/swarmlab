@@ -127,6 +127,7 @@ from swarmlab.harness.live_agent import (
     WorkerHealth,
     WorkerProtocolError,
     guarded_frontier,
+    resolve_effective_baseline,
     sanitize_untrusted_hint,
     validate_worker_token,
     witness_rpc,
@@ -1196,11 +1197,18 @@ class FleetRunner:
 
     def _refresh_frontier_locked(self, problem: ProblemSpec) -> _Frontier:
         store = LedgerStore(self._config.ledger_root)
+        effective_baseline = resolve_effective_baseline(
+            problem, self._config.limits.baseline_metric
+        )
         with self._ledger_lock:
             seed, delta, _, _ = guarded_frontier(
-                self._config.ledger_root, problem, self._config.evidence_floor, self._policy
+                self._config.ledger_root,
+                problem,
+                self._config.evidence_floor,
+                self._policy,
+                baseline_metric=self._config.limits.baseline_metric,
             )
-        score = seed.metric if seed else problem.baseline_metric
+        score = seed.metric if seed else effective_baseline
         summary = ""
         contributor = None
         if seed:
@@ -2666,7 +2674,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--per-run-budget-usd", type=float, default=1.0)
     parser.add_argument("--max-turns", type=int, default=24)
     parser.add_argument("--harness-profile", choices=("v1", "v2"), default="v1")
-    parser.add_argument("--baseline-metric", type=float, help="Prompt only, not a spec override")
+    parser.add_argument(
+        "--baseline-metric",
+        type=float,
+        help=(
+            "Fallback baseline metric for prompts, Tier 1 Witness screening, Tier 2 quorum "
+            "confirmation, and initial promotion when ProblemSpec.baseline_metric is None "
+            "(never overrides a non-None spec baseline)."
+        ),
+    )
     parser.add_argument("--noise-floor-pct", type=float, default=0.5)
     parser.add_argument("--profile-summary", default="")
     parser.add_argument(

@@ -60,7 +60,9 @@ from swarmlab.harness.live_agent import (
     WitnessScreenResult,
     WorkerHealth,
     _witness_screen_escalate,
+    build_live_task_prompt,
     guarded_frontier,
+    resolve_effective_baseline,
     sha256_utf8,
 )
 from test_live_agent_and_rlvr import WORKER_TOKEN, FakeWorker, _git
@@ -76,6 +78,7 @@ class ScriptedChatClient:
     def __init__(self, turns: Sequence[ChatCompletion]) -> None:
         self._turns = list(turns)
         self.calls = 0
+        self.seen_messages: list[list[Mapping[str, object]]] = []
         self.model_info = ModelInfo(family="test", model_name="scripted-model")
 
     def complete(
@@ -85,6 +88,7 @@ class ScriptedChatClient:
         tools: Sequence[Mapping[str, object]] | None = None,
         budget: BudgetMeter | None = None,
     ) -> ChatCompletion:
+        self.seen_messages.append(list(messages))
         idx = min(self.calls, len(self._turns) - 1)
         self.calls += 1
         return self._turns[idx]
@@ -1836,3 +1840,455 @@ def test_limits_baseline_metric_maximize_direction_parity(tmp_path: Path) -> Non
     assert out_win.reference_best == 100.0
     assert math.isclose(out_win.marginal_delta, 2.2, rel_tol=1e-9)
     assert problem.baseline_metric is None
+
+
+def test_fleet_refresh_and_relay_seed_validation_respect_fallback_baseline(
+    tmp_path: Path,
+) -> None:
+    """Fleet replay and relay seed verification must share the same fallback baseline."""
+    problem = _make_problem(direction=MetricDirection.MINIMIZE, baseline_metric=None)
+    policy = relay.Policy(noise_floor_ratio=0.005, quorum=3)
+    ledger_root = tmp_path / "ledger"
+
+    # Persist a quorum-3 noisy batch whose first replicate (0.920) triggers quorum
+    # confirmation, while replicates [0.920, 0.945, 0.960] have median 0.945 > 0.935.
+    noisy_scores = [0.920, 0.945, 0.960]
+    noisy_idx = 0
+
+    def noisy_verify(_cmd: str, _patch: str) -> tuple[int, str, bool, bool]:
+        nonlocal noisy_idx
+        score = noisy_scores[noisy_idx]
+        noisy_idx += 1
+        return 0, json.dumps({"score": score}), False, True
+
+    noisy_patch = _sample_patch("app.py", "noisy")
+    agent = LiveMicroVMAgent(
+        problem=problem,
+        llm=ScriptedChatClient([_tool_turn("finish", {"summary": "noisy"}, "c1")]),
+        worker=StubWorker(  # type: ignore[arg-type]
+            node="work-1",
+            daemon_id="daemon-work",
+            base_sha=problem.base_sha,
+            diff_text=noisy_patch,
+        ),
+        witness=StubWorker(  # type: ignore[arg-type]
+            node="witness-1",
+            daemon_id="daemon-witness",
+            base_sha=problem.base_sha,
+            verify_handler=noisy_verify,
+        ),
+        gate=PatchGuardGate(),
+        ledger_root=ledger_root,
+        limits=AgentLimits(max_turns=4, baseline_metric=0.935),
+        policy=policy,
+    )
+    out = agent.run()
+    assert out.status == "submitted"
+    assert out.replicates == 3
+    assert out.promoted is False
+    assert out.attempt is not None
+
+    # Sanity check: without fallback baseline, raw guarded_frontier would falsely promote
+    # this rejected noisy batch (demonstrating why fleet_runner and relay seed checks must pass it).
+    drifted_seed, _, _, _ = guarded_frontier(ledger_root, problem, EvidenceLevel.LIMITED, policy)
+    assert drifted_seed is not None
+    assert drifted_seed.attempt_id == out.attempt.attempt_id
+
+    # FleetRunner._refresh_frontier_locked must pass limits.baseline_metric into
+    # guarded_frontier and use resolve_effective_baseline for empty-frontier best_metric.
+    cfg = FleetConfig(
+        tasks=(FleetTask(problem=problem, source=RepoSource(repo_path=str(tmp_path))),),
+        worker_urls=("http://127.0.0.1:18081", "http://127.0.0.1:18082"),
+        llm_factory=lambda _i: ScriptedChatClient([]),
+        ledger_root=ledger_root,
+        concurrency=1,
+        episodes=1,
+        max_budget_usd=1.0,
+        worker_token=WORKER_TOKEN,
+        limits=AgentLimits(max_turns=4, baseline_metric=0.935),
+        noise_floor_ratio=0.005,
+        min_witness_replicates=3,
+    )
+    runner = FleetRunner(cfg)
+    frontier = runner._refresh_frontier_locked(problem)  # pyright: ignore[reportPrivateUsage]
+    assert frontier.seed is None
+    assert frontier.best_attempt_id is None
+    assert frontier.best_metric == 0.935
+
+    hint = runner.frontier_hint(problem.problem_id)
+    assert hint is not None
+    assert hint.seed_patch is None
+    assert hint.seed_attempt_id is None
+    assert hint.best_attempt_id is None
+    assert hint.best_metric == 0.935
+
+    # Relay seed validation in LiveMicroVMAgent.run must reject a stale/unpromoted seed
+    # pointing at the rejected noisy batch.
+    stale_hint = FrontierHint(
+        best_metric=0.945,
+        best_attempt_id=out.attempt.attempt_id,
+        seed_patch=noisy_patch,
+        seed_attempt_id=out.attempt.attempt_id,
+        handoff="code",
+    )
+    seeded_agent = LiveMicroVMAgent(
+        problem=problem,
+        llm=ScriptedChatClient([_tool_turn("finish", {"summary": "child"}, "c1")]),
+        worker=StubWorker(  # type: ignore[arg-type]
+            node="work-1",
+            daemon_id="daemon-work",
+            base_sha=problem.base_sha,
+            diff_text=_sample_patch("app.py", "child"),
+        ),
+        witness=StubWorker(  # type: ignore[arg-type]
+            node="witness-1",
+            daemon_id="daemon-witness",
+            base_sha=problem.base_sha,
+        ),
+        gate=PatchGuardGate(),
+        ledger_root=ledger_root,
+        limits=AgentLimits(max_turns=4, baseline_metric=0.935),
+        policy=policy,
+        parent_attempt_id=out.attempt.attempt_id,
+    )
+    seeded_out = seeded_agent.run(hint=stale_hint)
+    assert seeded_out.status == "worker_error"
+    assert seeded_out.seed_stale is True
+    assert seeded_out.error == "stale or mismatched relay seed"
+
+
+def test_spec_baseline_takes_strict_precedence_over_limits_baseline_both_directions(
+    tmp_path: Path,
+) -> None:
+    """Authoritative ProblemSpec.baseline_metric cannot be weakened or tightened by runtime fallback."""
+    problem = _make_problem(direction=MetricDirection.MINIMIZE, baseline_metric=0.900)
+    screen_cmd = ("python3", "verify_screen.py")
+    screen_cmd_str = shlex.join(screen_cmd)
+    full_cmd_str = shlex.join(problem.verifier.command)
+
+    # Resolver precedence in both directions + eager validation of invalid fallback even when spec is set.
+    assert resolve_effective_baseline(problem, 0.935) == 0.900
+    assert resolve_effective_baseline(problem, 0.850) == 0.900
+    for bad in (True, False, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="baseline_metric must be a finite number"):
+            resolve_effective_baseline(problem, bad)  # type: ignore[arg-type]
+
+    # Direction 1 (attempting to weaken): problem=0.900, limits=0.935.
+    # Candidate 0.920 beats 0.935 but is worse than authoritative spec 0.900 -> MUST NOT promote.
+    weaken_llm = ScriptedChatClient([_tool_turn("finish", {"summary": "weaken"}, "c1")])
+    weaken_ledger = tmp_path / "ledger_weaken"
+    weaken_agent = LiveMicroVMAgent(
+        problem=problem,
+        llm=weaken_llm,
+        worker=StubWorker(  # type: ignore[arg-type]
+            node="work-1",
+            daemon_id="daemon-work",
+            base_sha=problem.base_sha,
+            diff_text=_sample_patch("app.py", "weaken"),
+        ),
+        witness=StubWorker(  # type: ignore[arg-type]
+            node="witness-1",
+            daemon_id="daemon-witness",
+            base_sha=problem.base_sha,
+            verify_handler=lambda _cmd, _patch: (0, json.dumps({"score": 0.920}), False, True),
+        ),
+        gate=PatchGuardGate(),
+        ledger_root=weaken_ledger,
+        limits=AgentLimits(max_turns=4, harness_profile="v1", baseline_metric=0.935),
+    )
+    out_weaken = weaken_agent.run()
+    assert out_weaken.status == "submitted"
+    assert out_weaken.promoted is False
+    assert out_weaken.reference_best == 0.900
+    assert out_weaken.marginal_delta == 0.0
+    user_prompt_weaken = str(weaken_llm.seen_messages[0][1]["content"])
+    assert "Baseline metric: 0.9" in user_prompt_weaken
+    assert "Baseline metric: 0.935" not in user_prompt_weaken
+
+    seed_weaken, _, _, _ = guarded_frontier(
+        weaken_ledger, problem, EvidenceLevel.LIMITED, relay.Policy(), baseline_metric=0.935
+    )
+    assert seed_weaken is None
+
+    # Tier 1 screen also enforces spec 0.900 against weakening fallback 0.935.
+    tier2_weaken_calls = 0
+
+    def weaken_screen_handler(cmd: str, _patch: str) -> tuple[int, str, bool, bool]:
+        nonlocal tier2_weaken_calls
+        if cmd == screen_cmd_str:
+            return 0, json.dumps({"score": 0.920}), False, True
+        assert cmd == full_cmd_str
+        tier2_weaken_calls += 1
+        return 0, json.dumps({"score": 0.920}), False, True
+
+    out_weaken_screen = LiveMicroVMAgent(
+        problem=problem,
+        llm=ScriptedChatClient([_tool_turn("finish", {"summary": "weaken-screen"}, "c1")]),
+        worker=StubWorker(  # type: ignore[arg-type]
+            node="work-1",
+            daemon_id="daemon-work",
+            base_sha=problem.base_sha,
+            diff_text=_sample_patch("app.py", "weaken-screen"),
+        ),
+        witness=StubWorker(  # type: ignore[arg-type]
+            node="witness-1",
+            daemon_id="daemon-witness",
+            base_sha=problem.base_sha,
+            verify_handler=weaken_screen_handler,
+        ),
+        gate=PatchGuardGate(),
+        ledger_root=tmp_path / "ledger_weaken_screen",
+        limits=AgentLimits(max_turns=4, baseline_metric=0.935),
+        witness_screen=WitnessScreenPolicy(
+            command=screen_cmd, timeout_seconds=60, margin_ratio=0.0
+        ),
+    ).run()
+    assert tier2_weaken_calls == 0
+    assert out_weaken_screen.status == "screen_rejected"
+    assert out_weaken_screen.reference_best == 0.900
+
+    # Fleet refresh also keeps spec 0.900 and refuses to promote 0.920.
+    weaken_runner = FleetRunner(
+        FleetConfig(
+            tasks=(FleetTask(problem=problem, source=RepoSource(repo_path=str(tmp_path))),),
+            worker_urls=("http://127.0.0.1:18081", "http://127.0.0.1:18082"),
+            llm_factory=lambda _i: ScriptedChatClient([]),
+            ledger_root=weaken_ledger,
+            concurrency=1,
+            episodes=1,
+            max_budget_usd=1.0,
+            worker_token=WORKER_TOKEN,
+            limits=AgentLimits(max_turns=4, baseline_metric=0.935),
+        )
+    )
+    weaken_frontier = weaken_runner._refresh_frontier_locked(  # pyright: ignore[reportPrivateUsage]
+        problem
+    )
+    assert weaken_frontier.seed is None
+    assert weaken_frontier.best_metric == 0.900
+
+    # Direction 2 (attempting to tighten): problem=0.900, limits=0.850.
+    # Candidate 0.880 beats authoritative spec 0.900 -> MUST escalate and promote against 0.900.
+    tighten_ledger = tmp_path / "ledger_tighten"
+    tighten_tier2_calls = 0
+
+    def tighten_handler(cmd: str, _patch: str) -> tuple[int, str, bool, bool]:
+        nonlocal tighten_tier2_calls
+        if cmd == screen_cmd_str:
+            return 0, json.dumps({"score": 0.880}), False, True
+        assert cmd == full_cmd_str
+        tighten_tier2_calls += 1
+        return 0, json.dumps({"score": 0.880}), False, True
+
+    out_tighten = LiveMicroVMAgent(
+        problem=problem,
+        llm=ScriptedChatClient([_tool_turn("finish", {"summary": "tighten"}, "c1")]),
+        worker=StubWorker(  # type: ignore[arg-type]
+            node="work-1",
+            daemon_id="daemon-work",
+            base_sha=problem.base_sha,
+            diff_text=_sample_patch("app.py", "tighten"),
+        ),
+        witness=StubWorker(  # type: ignore[arg-type]
+            node="witness-1",
+            daemon_id="daemon-witness",
+            base_sha=problem.base_sha,
+            verify_handler=tighten_handler,
+        ),
+        gate=PatchGuardGate(),
+        ledger_root=tighten_ledger,
+        limits=AgentLimits(max_turns=4, baseline_metric=0.850),
+        witness_screen=WitnessScreenPolicy(
+            command=screen_cmd, timeout_seconds=60, margin_ratio=0.0
+        ),
+    ).run()
+    assert tighten_tier2_calls == 1
+    assert out_tighten.status == "submitted"
+    assert out_tighten.promoted is True
+    assert out_tighten.reference_best == 0.900
+    assert math.isclose(out_tighten.marginal_delta, 0.020, rel_tol=1e-9)
+
+    seed_tighten, _, _, _ = guarded_frontier(
+        tighten_ledger, problem, EvidenceLevel.LIMITED, relay.Policy(), baseline_metric=0.850
+    )
+    assert seed_tighten is not None
+    assert math.isclose(seed_tighten.metric, 0.880, rel_tol=1e-9)
+
+
+def test_agent_limits_rejects_boolean_and_non_finite_baseline_metric() -> None:
+    for bad in (True, False, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="baseline_metric must be a finite number"):
+            AgentLimits(baseline_metric=bad)  # type: ignore[arg-type]
+
+
+def test_non_v2_prompt_and_cli_help_align_with_fallback_baseline(tmp_path: Path) -> None:
+    problem_unset = _make_problem(direction=MetricDirection.MINIMIZE, baseline_metric=None)
+    llm_v1 = ScriptedChatClient([_tool_turn("finish", {"summary": "v1"}, "c1")])
+    LiveMicroVMAgent(
+        problem=problem_unset,
+        llm=llm_v1,
+        worker=StubWorker(  # type: ignore[arg-type]
+            node="work-1",
+            daemon_id="daemon-work",
+            base_sha=problem_unset.base_sha,
+            diff_text=_sample_patch("app.py", "v1"),
+        ),
+        witness=StubWorker(  # type: ignore[arg-type]
+            node="witness-1",
+            daemon_id="daemon-witness",
+            base_sha=problem_unset.base_sha,
+            verify_handler=lambda _cmd, _patch: (0, json.dumps({"score": 0.900}), False, True),
+        ),
+        gate=PatchGuardGate(),
+        ledger_root=tmp_path / "ledger_v1",
+        limits=AgentLimits(max_turns=4, harness_profile="v1", baseline_metric=0.935),
+    ).run()
+    v1_prompt = str(llm_v1.seen_messages[0][1]["content"])
+    assert "Baseline metric: 0.935" in v1_prompt
+    assert "Baseline metric: None" not in v1_prompt
+    assert "Baseline metric: unmeasured" in build_live_task_prompt(problem_unset)
+    assert "Baseline metric: 0.935" in build_live_task_prompt(problem_unset, baseline_metric=0.935)
+
+    parser = build_parser()
+    baseline_action = next(
+        action for action in parser._actions if "--baseline-metric" in action.option_strings
+    )
+    help_text = (baseline_action.help or "").lower()
+    assert "prompt only" not in help_text
+    assert "fallback" in help_text
+    assert "tier 1" in help_text
+    assert "tier 2" in help_text
+    assert "never overrides" in help_text
+
+
+@pytest.mark.parametrize(
+    ("direction", "fallback", "worse_score", "better_score", "expected_delta", "expected_reward"),
+    [
+        (MetricDirection.MINIMIZE, 0.0, 0.5, -0.5, 0.5, 2.0),
+        (MetricDirection.MAXIMIZE, 0.0, -0.5, 0.5, 0.5, 2.0),
+        (MetricDirection.MINIMIZE, -10.0, -9.0, -12.0, 2.0, 1.2),
+        (MetricDirection.MAXIMIZE, -10.0, -12.0, -8.0, 2.0, 1.2),
+    ],
+)
+def test_zero_and_negative_fallback_baseline_promotion_and_reward_scalar(
+    tmp_path: Path,
+    direction: MetricDirection,
+    fallback: float,
+    worse_score: float,
+    better_score: float,
+    expected_delta: float,
+    expected_reward: float,
+) -> None:
+    """Zero (falsy) and negative fallback baselines must work across minimize/maximize and rewards."""
+    problem = _make_problem(direction=direction, baseline_metric=None)
+    screen_cmd = ("python3", "verify_screen.py")
+    screen_cmd_str = shlex.join(screen_cmd)
+    full_cmd_str = shlex.join(problem.verifier.command)
+
+    # 1. Worse score is rejected at Tier 1 screen against the zero/negative fallback baseline.
+    tier2_screen_calls = 0
+
+    def worse_screen(cmd: str, _patch: str) -> tuple[int, str, bool, bool]:
+        nonlocal tier2_screen_calls
+        if cmd == screen_cmd_str:
+            return 0, json.dumps({"score": worse_score}), False, True
+        assert cmd == full_cmd_str
+        tier2_screen_calls += 1
+        return 0, json.dumps({"score": worse_score}), False, True
+
+    out_screen = LiveMicroVMAgent(
+        problem=problem,
+        llm=ScriptedChatClient([_tool_turn("finish", {"summary": "worse-screen"}, "c1")]),
+        worker=StubWorker(  # type: ignore[arg-type]
+            node="work-1",
+            daemon_id="daemon-work",
+            base_sha=problem.base_sha,
+            diff_text=_sample_patch("app.py", "worse-screen"),
+        ),
+        witness=StubWorker(  # type: ignore[arg-type]
+            node="witness-1",
+            daemon_id="daemon-witness",
+            base_sha=problem.base_sha,
+            verify_handler=worse_screen,
+        ),
+        gate=PatchGuardGate(),
+        ledger_root=tmp_path / "ledger_screen",
+        limits=AgentLimits(max_turns=4, baseline_metric=fallback),
+        witness_screen=WitnessScreenPolicy(
+            command=screen_cmd, timeout_seconds=60, margin_ratio=0.0
+        ),
+    ).run()
+    assert tier2_screen_calls == 0
+    assert out_screen.status == "screen_rejected"
+    assert out_screen.reference_best == fallback
+
+    # 2. Worse score without screen is persisted as non-improving PASS (reward == 0.1).
+    out_worse = LiveMicroVMAgent(
+        problem=problem,
+        llm=ScriptedChatClient([_tool_turn("finish", {"summary": "worse"}, "c1")]),
+        worker=StubWorker(  # type: ignore[arg-type]
+            node="work-1",
+            daemon_id="daemon-work",
+            base_sha=problem.base_sha,
+            diff_text=_sample_patch("app.py", "worse"),
+        ),
+        witness=StubWorker(  # type: ignore[arg-type]
+            node="witness-1",
+            daemon_id="daemon-witness",
+            base_sha=problem.base_sha,
+            verify_handler=lambda _cmd, _patch: (
+                0,
+                json.dumps({"score": worse_score}),
+                False,
+                True,
+            ),
+        ),
+        gate=PatchGuardGate(),
+        ledger_root=tmp_path / "ledger_worse",
+        limits=AgentLimits(max_turns=4, baseline_metric=fallback),
+    ).run()
+    assert out_worse.status == "submitted"
+    assert out_worse.promoted is False
+    assert out_worse.reference_best == fallback
+    assert out_worse.marginal_delta == 0.0
+    assert out_worse.trajectory is not None
+    assert math.isclose(out_worse.trajectory.reward_scalar, 0.1, rel_tol=1e-9)
+
+    # 3. Better score promotes with exact delta and bounded reward scalar.
+    ledger_better = tmp_path / "ledger_better"
+    out_better = LiveMicroVMAgent(
+        problem=problem,
+        llm=ScriptedChatClient([_tool_turn("finish", {"summary": "better"}, "c1")]),
+        worker=StubWorker(  # type: ignore[arg-type]
+            node="work-1",
+            daemon_id="daemon-work",
+            base_sha=problem.base_sha,
+            diff_text=_sample_patch("app.py", "better"),
+        ),
+        witness=StubWorker(  # type: ignore[arg-type]
+            node="witness-1",
+            daemon_id="daemon-witness",
+            base_sha=problem.base_sha,
+            verify_handler=lambda _cmd, _patch: (
+                0,
+                json.dumps({"score": better_score}),
+                False,
+                True,
+            ),
+        ),
+        gate=PatchGuardGate(),
+        ledger_root=ledger_better,
+        limits=AgentLimits(max_turns=4, baseline_metric=fallback),
+    ).run()
+    assert out_better.status == "submitted"
+    assert out_better.promoted is True
+    assert out_better.reference_best == fallback
+    assert math.isclose(out_better.marginal_delta, expected_delta, rel_tol=1e-9)
+    assert out_better.trajectory is not None
+    assert math.isclose(out_better.trajectory.reward_scalar, expected_reward, rel_tol=1e-9)
+
+    seed_better, _, _, _ = guarded_frontier(
+        ledger_better, problem, EvidenceLevel.LIMITED, relay.Policy(), baseline_metric=fallback
+    )
+    assert seed_better is not None
+    assert math.isclose(seed_better.metric, better_score, rel_tol=1e-9)

@@ -540,6 +540,7 @@ def test_reference_v2_cap_prefix_and_digest(
 ) -> None:
     from swarmlab.harness.live_agent import BoardReadResult
 
+    problem = problem.model_copy(update={"baseline_metric": None})
     original = problem.baseline_metric
     server = FakeLLM(_good_script()[:4]).start()
     try:
