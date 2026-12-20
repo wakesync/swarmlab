@@ -4,7 +4,7 @@ import re
 import shlex
 
 _GUEST = """
-import os, pathlib, runpy, signal, statistics, subprocess, sys, tempfile, time
+import hashlib, json, os, pathlib, runpy, shutil, signal, statistics, subprocess, sys, tempfile, time
 
 def terminate(signum, frame):
     raise SystemExit(124)
@@ -40,33 +40,106 @@ if not pinned(base):
 fp = runpy.run_path(str(base / 'scripts/bench_fp2_verifier.py'))
 core = min(os.sched_getaffinity(0))
 
-def build(tree, scratch):
+cache = base.with_name('reference-build-' + sha)
+
+def remaining():
+    left = int(deadline - time.monotonic())
+    if left < 1:
+        sys.exit('bench deadline exceeded')
+    return left
+
+def regular(path):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError('invalid cache file')
+    return path
+
+def manifest(folder):
+    fixture = folder / 'fixture'
+    if fixture.is_symlink() or not fixture.is_dir():
+        raise ValueError('invalid fixture')
+    binary = regular(folder / 'fv')
+    if not os.access(binary, os.X_OK):
+        raise ValueError('invalid executable')
+    regular(fixture / 'ids')
+    files = [binary]
+    for path in fixture.rglob('*'):
+        if path.is_symlink() or not path.is_dir():
+            files.append(regular(path))
+    hashes = {}
+    for path in files:
+        with path.open('rb') as stream:
+            hashes[str(path.relative_to(folder))] = hashlib.file_digest(stream, 'sha256').hexdigest()
+    return {'sha': sha, 'files': hashes}
+
+def valid():
+    if cache.is_symlink() or not cache.is_dir():
+        return False
+    try:
+        marker = regular(cache / 'manifest.json')
+        return json.loads(marker.read_text()) == manifest(cache)
+    except (OSError, ValueError, RecursionError):
+        return False
+
+def publish(binary, fixture):
+    with tempfile.TemporaryDirectory(dir=cache.parent) as tmp:
+        fresh = pathlib.Path(tmp) / 'build'
+        fresh.mkdir(mode=0o700)
+        shutil.copy(binary, fresh / 'fv')
+        shutil.copytree(fixture, fresh / 'fixture', symlinks=True)
+        (fresh / 'manifest.json').write_text(json.dumps(manifest(fresh)))
+        if os.path.lexists(cache):
+            cache.rename(pathlib.Path(tmp) / 'stale')
+        fresh.rename(cache)
+
+def stage(tree, scratch, compile_native):
+    remaining()
     scratch.mkdir()
     root = scratch / 'source'
     fp['frozen'](tree, False, root)
-    remaining = int(deadline - time.monotonic())
-    if remaining < 1:
-        sys.exit('bench deadline exceeded')
-    runner = fp['Runner'](remaining, scratch, root)
-    runner.run(['sh', 'proved/build.sh', 'native'], budget=min(600, remaining, max(1, int(seconds) * 2 // 5)))
-    fixture = fp['prepare'](scratch, root)
-    cmd, _ = fp['commands'](fixture, root)
-    return runner.run, cmd
+    runner = fp['Runner'](remaining(), scratch, root)
+    if compile_native:
+        budget = min(600, remaining(), max(1, int(seconds) * 2 // 5))
+        runner.run(['sh', 'proved/build.sh', 'native'], budget=budget)
+    return runner.run, root
 
 def sample(run, cmd):
-    return sum(fp['honest'](run, cmd, [core])[1] for _ in range(fp['FV_BATCH']))
+    total = 0.0
+    for _ in range(fp['FV_BATCH']):
+        remaining()
+        total += fp['honest'](run, cmd, [core])[1]
+    return total
 
 samples = {'baseline': [], 'current': []}
+hit = valid()
 with tempfile.TemporaryDirectory() as tmp:
-    pair = [('baseline', base), ('current', pathlib.Path.cwd())]
-    builds = {label: build(tree, pathlib.Path(tmp) / label) for label, tree in pair}
+    scratch = pathlib.Path(tmp)
+    baseline, root = stage(base, scratch / 'baseline', not hit)
+    fixture = cache / 'fixture'
+    if not hit:
+        prepared = fp['prepare'](scratch / 'baseline', root)
+        # Verifiers without a file-backed fixture remain uncached.
+        if prepared is None:
+            fixture = None
+        else:
+            publish(root / fp['FV'], prepared)
+    # commands and honest only read the prepared inputs. Keep Runner logs,
+    # HOME and the frozen program tree private to this invocation.
+    cmd, _ = fp['commands'](fixture, root)
+    if fixture is not None:
+        cmd[0] = cache / 'fv'
+    current, candidate = stage(pathlib.Path.cwd(), scratch / 'current', True)
+    candidate_cmd, _ = fp['commands'](fixture, candidate)
+    builds = {'baseline': (baseline, cmd), 'current': (current, candidate_cmd)}
     os.sched_setaffinity(0, {core})
     for i in range(int(count)):
-        for label, _ in (pair[::-1] if i % 2 else pair):
+        for label in (reversed(builds) if i % 2 else builds):
             samples[label].append(sample(*builds[label]))
+medians = {label: statistics.median(values) for label, values in samples.items()}
 for label, values in samples.items():
-    print(label, 'core', core, 'n', count, 'median_s', statistics.median(values),
+    print(label, 'core', core, 'n', count, 'median_s', medians[label],
           'spread_s', max(values) - min(values))
+delta = (medians['current'] - medians['baseline']) / medians['baseline'] * 100.0
+print('summary delta_pct', delta, 'baseline_cached', int(hit), 'fixture_cached', int(hit))
 """
 
 
