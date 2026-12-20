@@ -46,6 +46,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from swarmlab.adapters.flashprove import DEFAULT_ALLOWED_PATHS, DEFAULT_FROZEN_PATHS
 from swarmlab.adapters.flashprove2 import BASE_SHA, FP2_PACKS
+from swarmlab.contracts.fp2 import fp2_screen_command_allowed
 from swarmlab.contracts.hashing import canonical_sha256
 from swarmlab.core.thin_storage import RETIRING, ThinPressure, ThinUnavailable
 from swarmlab.core.witness_pool import Pool, accepts_shape
@@ -182,8 +183,10 @@ class _Verify(_Repo):
 
 def _stage_fp2(dest: Path, sha: str | None, command: str) -> dict[str, str]:
     """Replace only a disposable verification checkout, before guest patch application."""
-    for pack in FP2_PACKS.values():
-        if command != shlex.join(pack.verifier.command):
+    for problem_id, pack in FP2_PACKS.items():
+        if command != shlex.join(pack.verifier.command) and not fp2_screen_command_allowed(
+            problem_id, command
+        ):
             continue
         if sha != BASE_SHA:
             raise ValueError("unreviewed FP2 base")

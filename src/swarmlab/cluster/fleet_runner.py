@@ -37,7 +37,9 @@ import os
 import queue
 import re
 import secrets
+import shlex
 import signal
+import stat
 import sys
 import tempfile
 import threading
@@ -93,7 +95,7 @@ from swarmlab.contracts import (
     RecordNotFoundError,
     Verdict,
 )
-from swarmlab.contracts.fp2 import FP2_IDS
+from swarmlab.contracts.fp2 import FP2_IDS, fp2_screen_command_allowed
 from swarmlab.core import fleet_runner as lifecycle
 from swarmlab.core import relay
 from swarmlab.core.witness_pool import accepts_shape, has_slot
@@ -114,8 +116,10 @@ from swarmlab.harness.live_agent import (
     ReplayDeferred,
     RepoSource,
     SubmissionGate,
+    TurnRefereeHook,
     VMShape,
     WitnessReservation,
+    WitnessScreenPolicy,
     WorkerError,
     WorkerHealth,
     WorkerProtocolError,
@@ -827,6 +831,9 @@ class FleetConfig:
     witness_concurrency: int = 1
     witness_drain_s: float = 300.0
     witness_hosts: tuple[str, ...] = ()
+    witness_screen: WitnessScreenPolicy | None = None
+    referee_hook: TurnRefereeHook | None = None
+    referee_hook_factory: Callable[[], TurnRefereeHook] | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -860,6 +867,19 @@ class FleetConfig:
             )
         if self.witness_hosts and self.allow_same_node_witness:
             raise ValueError("witness_host conflicts with allow_same_node_witness")
+        if self.witness_screen is not None and self.allow_same_node_witness:
+            raise ValueError("witness_screen conflicts with allow_same_node_witness")
+        if self.referee_hook is not None and self.referee_hook_factory is not None:
+            raise ValueError("referee_hook and referee_hook_factory are mutually exclusive")
+        if self.witness_screen is not None:
+            for task in self.tasks:
+                if task.problem.problem_id in FP2_IDS and not fp2_screen_command_allowed(
+                    task.problem.problem_id, self.witness_screen.command
+                ):
+                    raise ValueError(
+                        "witness_screen command is not an allowlisted FP2 screen command for "
+                        f"{task.problem.problem_id}"
+                    )
         if not self.tasks:
             raise ValueError("at least one task is required")
         if (
@@ -1629,11 +1649,19 @@ class FleetRunner:
                         active.phase = RolloutPhase.WITNESS_VM
                         attempt_id = payload.get("attempt_id")
                         active.attempt_id = attempt_id if isinstance(attempt_id, str) else None
+                    elif kind == "witness.screen":
+                        active.phase = RolloutPhase.WITNESS_VM
+                        active.last_line = (
+                            f"screen passed={payload.get('passed')} "
+                            f"escalated={payload.get('escalated')}"
+                        )
+                    elif kind == "referee.verdict" and payload.get("stop"):
+                        active.last_line = f"referee stop={payload.get('action')}"
                     elif kind == "oracle.verdict":
                         active.phase = RolloutPhase.RECORDED
                         active.last_line = f"verdict={payload.get('verdict')}"
                 extra: dict[str, object] = {}
-                if kind in ("oracle.started", "oracle.verdict"):
+                if kind in ("oracle.started", "oracle.verdict", "witness.screen"):
                     # Witness placement is recorded separately from research placement.
                     extra["witness_node_id"] = (
                         witness.node_id if witness is not None else node.node_id
@@ -1702,6 +1730,12 @@ class FleetRunner:
                 sensitive_values=tuple(v for v in (self._config.worker_token,) if v),
                 board_reader=board_reader,
                 policy=self._policy,
+                witness_screen=self._config.witness_screen,
+                referee_hook=(
+                    self._config.referee_hook_factory()
+                    if self._config.referee_hook_factory is not None
+                    else self._config.referee_hook
+                ),
             )
             try:
                 agent.witness_reservation = reservation
@@ -2631,6 +2665,29 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--baseline-metric", type=float, help="Prompt only, not a spec override")
     parser.add_argument("--noise-floor-pct", type=float, default=0.5)
     parser.add_argument("--profile-summary", default="")
+    parser.add_argument(
+        "--profile-summary-file",
+        type=Path,
+        default=None,
+        help="Regular non-symlink UTF-8 file (truncated at 4096 bytes) for v2 profile summary text.",
+    )
+    parser.add_argument(
+        "--witness-screen-cmd",
+        default=None,
+        help="Optional Tier 1 fast isolated Witness screen command (parsed with shlex.split).",
+    )
+    parser.add_argument(
+        "--witness-screen-timeout-s",
+        type=int,
+        default=300,
+        help="Timeout in seconds for Tier 1 Witness screen execution (default: 300).",
+    )
+    parser.add_argument(
+        "--witness-screen-margin-ratio",
+        type=float,
+        default=0.0,
+        help="Relative margin around incumbent/baseline allowed to escalate from Tier 1 to Tier 2 (default: 0.0).",
+    )
     parser.add_argument("--tool-output-bytes", type=int, default=8000, help="v2 per-call cap")
     parser.add_argument("--bench-timeout-s", type=int, default=900)
     parser.add_argument("--exec-timeout-s", type=int, default=120)
@@ -2823,6 +2880,78 @@ def parse_price_table(entries: Sequence[str]) -> dict[str, ModelPricing]:
     return table
 
 
+_MAX_PROFILE_SUMMARY_BYTES = 4096
+
+
+def _load_profile_summary(args: argparse.Namespace) -> str:
+    inline = str(getattr(args, "profile_summary", "") or "")
+    summary_file = cast(Path | None, getattr(args, "profile_summary_file", None))
+    if summary_file is None:
+        return inline
+    if inline:
+        raise ValueError("--profile-summary and --profile-summary-file are mutually exclusive")
+    if summary_file.is_symlink():
+        raise ValueError(f"--profile-summary-file must not be a symlink: {summary_file}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(summary_file, flags)
+    except FileNotFoundError:
+        raise ValueError(f"--profile-summary-file does not exist: {summary_file}") from None
+    except OSError as exc:
+        raise ValueError(
+            f"cannot open --profile-summary-file {summary_file}: {exc.strerror or type(exc).__name__}"
+        ) from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"--profile-summary-file must be a regular file: {summary_file}")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(_MAX_PROFILE_SUMMARY_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    chunk = raw[:_MAX_PROFILE_SUMMARY_BYTES]
+    if len(raw) > _MAX_PROFILE_SUMMARY_BYTES:
+        for trim in range(4):
+            candidate = chunk[: len(chunk) - trim] if trim else chunk
+            try:
+                return candidate.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                if exc.reason != "unexpected end of data":
+                    raise ValueError(
+                        f"--profile-summary-file must be valid UTF-8: {summary_file}"
+                    ) from exc
+        raise ValueError(f"--profile-summary-file must be valid UTF-8: {summary_file}")
+    try:
+        return chunk.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"--profile-summary-file must be valid UTF-8: {summary_file}") from exc
+
+
+def _witness_screen_from_args(args: argparse.Namespace) -> WitnessScreenPolicy | None:
+    raw_cmd = cast(str | None, getattr(args, "witness_screen_cmd", None))
+    timeout_s = int(getattr(args, "witness_screen_timeout_s", 300))
+    margin_ratio = float(getattr(args, "witness_screen_margin_ratio", 0.0))
+    if raw_cmd is None:
+        if timeout_s < 1 or timeout_s > 86400:
+            raise ValueError("--witness-screen-timeout-s must be an integer in 1..86400")
+        if not math.isfinite(margin_ratio) or margin_ratio < 0.0:
+            raise ValueError("--witness-screen-margin-ratio must be finite and >= 0.0")
+        return None
+    try:
+        parts = tuple(shlex.split(raw_cmd))
+    except ValueError as exc:
+        raise ValueError(f"invalid --witness-screen-cmd: {exc}") from None
+    if not parts:
+        raise ValueError("--witness-screen-cmd must not be empty")
+    return WitnessScreenPolicy(
+        command=parts,
+        timeout_seconds=timeout_s,
+        margin_ratio=margin_ratio,
+    )
+
+
 def config_from_args(args: argparse.Namespace) -> FleetConfig:
     models = cast(list[str], args.model)
     prices = parse_price_table(cast(list[str], args.price))
@@ -2884,6 +3013,8 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
         extra["share_frontier_summary"] = share_summary
     if floor_name is not None:
         extra["evidence_floor"] = EVIDENCE_FLOOR_CHOICES[floor_name]
+    profile_summary = _load_profile_summary(args)
+    witness_screen = _witness_screen_from_args(args)
     return FleetConfig(
         tasks=tuple(tasks),
         worker_urls=tuple(cast(list[str], args.worker)),
@@ -2899,7 +3030,7 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
             harness_profile=args.harness_profile,
             baseline_metric=args.baseline_metric,
             noise_floor_pct=args.noise_floor_pct,
-            profile_summary=args.profile_summary,
+            profile_summary=profile_summary,
             tool_output_bytes=args.tool_output_bytes,
             exec_timeout_s=int(args.exec_timeout_s),
             bench_timeout_s=args.bench_timeout_s,
@@ -2920,6 +3051,7 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
             mem_mib=args.mem_mib if args.witness_mem_mib is None else args.witness_mem_mib,
             work_mib=args.work_mib if args.witness_work_mib is None else args.witness_work_mib,
         ),
+        witness_screen=witness_screen,
         journal_dir=args.journal_dir,
         status_path=args.status_path,
         telemetry_db=args.telemetry_db,

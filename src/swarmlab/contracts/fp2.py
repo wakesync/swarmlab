@@ -3,6 +3,8 @@
 import hashlib
 import json
 import math
+import shlex
+from collections.abc import Sequence
 from typing import cast
 
 from .models import ProblemSpec
@@ -21,6 +23,43 @@ FP2_CORE = "fp2-proved-core-verified"
 FP2_PLAN = "fp2-planner-protocol-opt"
 FP2_GPU = "fp2-gpu-prover-h100"
 FP2_IDS = frozenset((FP2_FAST, FP2_INDEX, FP2_CORE, FP2_PLAN, FP2_GPU))
+_FP2_SCREEN_PROFILES: dict[str, str] = {
+    FP2_FAST: "proved-fast",
+    FP2_INDEX: "verifier-indexer",
+}
+
+
+def fp2_screen_command_allowed(problem_id: str, command: Sequence[str] | str) -> bool:
+    """Return True iff *command* is an allowlisted FP2 Tier 1 Witness screen command.
+
+    Only certified CPU packs (`fp2-proved-fast-cpu`, `fp2-verifier-indexer-cpu`)
+    support Tier 1 screening, and only via the frozen `scripts/bench_fp2_verifier.py`
+    entry point with `--reps` in 1..5 and `--warmup` in 0..1 so the worker stages
+    the identical narrow FP2 mirror and emits the identical `fp2_schema=1` scale.
+    """
+    profile = _FP2_SCREEN_PROFILES.get(problem_id)
+    if profile is None:
+        return False
+    if isinstance(command, str):
+        try:
+            argv = tuple(shlex.split(command))
+        except ValueError:
+            return False
+        if shlex.join(argv) != command:
+            return False
+    else:
+        argv = tuple(command)
+    if len(argv) != 10:
+        return False
+    return (
+        argv[:5] == ("python3", "-B", "scripts/bench_fp2_verifier.py", "--profile", profile)
+        and argv[5] == "--reps"
+        and argv[6] in ("1", "2", "3", "4", "5")
+        and argv[7] == "--warmup"
+        and argv[8] in ("0", "1")
+        and argv[9] == "--json"
+    )
+
 
 FP2_SCHEMA_VERSION = 1
 FP2_COMMON_INT_KEYS: frozenset[str] = frozenset(

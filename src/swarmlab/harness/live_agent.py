@@ -83,7 +83,15 @@ from swarmlab.contracts import (
     sha256_text,
 )
 from swarmlab.contracts.board import BoardError, BoardIntegrityError, board_read_event
-from swarmlab.contracts.fp2 import FP2_IDS, fp2_bound, fp2_invalid_output, fp2_rejection_reason
+from swarmlab.contracts.fp2 import (
+    FP2_FAST,
+    FP2_IDS,
+    FP2_INDEX,
+    fp2_bound,
+    fp2_invalid_output,
+    fp2_rejection_reason,
+    fp2_screen_command_allowed,
+)
 from swarmlab.contracts.frontier import FrontierSnapshot, receipt_replay_key
 from swarmlab.contracts.invariants import max_evidence_level
 from swarmlab.core import relay
@@ -134,7 +142,12 @@ __all__ = [
     "SessionInfo",
     "SubmissionGate",
     "ToolResult",
+    "TurnRefereeHook",
+    "TurnRefereeInput",
+    "TurnRefereeResult",
     "VMShape",
+    "WitnessScreenPolicy",
+    "WitnessScreenResult",
     "WitnessTrace",
     "WorkerError",
     "WorkerHealth",
@@ -153,6 +166,7 @@ __all__ = [
     "parse_verify_envelope",
     "record_live_attempt",
     "sanitize_untrusted_hint",
+    "screen_with_remote_witness",
     "sha256_utf8",
     "validate_worker_token",
     "verify_with_remote_witness",
@@ -2020,6 +2034,320 @@ class WitnessReservation:
     retry: Callable[[float], RemoteWorkerClient] | None = None
 
 
+@dataclass(frozen=True)
+class WitnessScreenPolicy:
+    """Runtime-only Tier 1 fast isolated Witness screening policy.
+
+    Stored on runtime configuration (``LiveMicroVMAgent`` / ``FleetConfig``),
+    never on ``ProblemSpec``, preserving cryptographic ``fp2_digest`` pins.
+    """
+
+    command: tuple[str, ...]
+    timeout_seconds: int = 300
+    margin_ratio: float = 0.0
+    min_delta: float = 0.0
+
+    def __post_init__(self) -> None:
+        if (
+            not self.command
+            or any(type(part) is not str or "\x00" in part for part in self.command)
+            or not self.command[0].strip()
+        ):
+            raise ValueError(
+                "WitnessScreenPolicy.command must be a non-empty tuple of shell-free strings"
+            )
+        if type(self.timeout_seconds) is not int or not 1 <= self.timeout_seconds <= 86400:
+            raise ValueError("WitnessScreenPolicy.timeout_seconds must be an integer in 1..86400")
+        if (
+            isinstance(self.margin_ratio, bool)
+            or not math.isfinite(self.margin_ratio)
+            or self.margin_ratio < 0.0
+        ):
+            raise ValueError("WitnessScreenPolicy.margin_ratio must be finite and >= 0.0")
+        if (
+            isinstance(self.min_delta, bool)
+            or not math.isfinite(self.min_delta)
+            or self.min_delta < 0.0
+        ):
+            raise ValueError("WitnessScreenPolicy.min_delta must be finite and >= 0.0")
+
+
+@dataclass(frozen=True)
+class WitnessScreenResult:
+    """Outcome of a Tier 1 fast isolated Witness screen."""
+
+    passed: bool
+    security_acceptance: bool
+    metric: float | None
+    reason: str
+    vm_wall_ms: float = 0.0
+    node: str | None = None
+    daemon_id: str | None = None
+    run_id: str | None = None
+    gate: GateDecision | None = None
+    infra_error: bool = False
+
+
+def _witness_screen_escalate(
+    screen: WitnessScreenResult,
+    *,
+    policy: WitnessScreenPolicy,
+    direction: str,
+    reference: float | None,
+) -> tuple[bool, str]:
+    """Return ``(escalate_to_tier2, reason)`` for a Tier 1 Witness screen."""
+    if not screen.passed:
+        return False, screen.reason or "screen failed"
+    if not screen.security_acceptance:
+        return (
+            False,
+            "screen not security accepted" if screen.reason in ("", "ok") else screen.reason,
+        )
+    if screen.metric is None or not math.isfinite(screen.metric):
+        return False, screen.reason or "screen metric missing or non-finite"
+    if reference is None:
+        return True, "no_reference"
+    if direction == "minimize":
+        threshold = reference + abs(reference) * policy.margin_ratio - policy.min_delta
+        if screen.metric <= threshold:
+            return True, "competitive"
+        return False, f"screen metric {screen.metric:.6g} > threshold {threshold:.6g}"
+    threshold = reference - abs(reference) * policy.margin_ratio + policy.min_delta
+    if screen.metric >= threshold:
+        return True, "competitive"
+    return False, f"screen metric {screen.metric:.6g} < threshold {threshold:.6g}"
+
+
+def screen_with_remote_witness(
+    problem: ProblemSpec,
+    attempt: Attempt,
+    *,
+    policy: WitnessScreenPolicy,
+    gate: SubmissionGate,
+    witness: RemoteWorkerClient | Callable[[], RemoteWorkerClient],
+    source: RepoSource,
+    session_daemon_id: str | None,
+    session_base_sha: str | None,
+    shape: VMShape | None = None,
+    allow_same_node_witness: bool = False,
+    cancelled: Callable[[], bool] | None = None,
+    reservation: WitnessReservation | None = None,
+) -> WitnessScreenResult:
+    """Run static gate against the unmodified problem, then Tier 1 remote Witness screen."""
+    shape = shape or VMShape()
+    decision = gate.inspect(problem, attempt.patch_diff)
+    if not decision.ok:
+        return WitnessScreenResult(
+            passed=False,
+            security_acceptance=False,
+            metric=None,
+            reason=decision.reason or "submission gate rejected the patch",
+            gate=decision,
+        )
+    if (
+        not fp2_bound(problem)
+        or attempt.problem_id != problem.problem_id
+        or attempt.base_sha != problem.base_sha
+        or not _SHA_RE.fullmatch(problem.base_sha)
+    ):
+        return WitnessScreenResult(
+            passed=False,
+            security_acceptance=False,
+            metric=None,
+            reason="replay error: attempt base mismatch",
+            gate=decision,
+            infra_error=True,
+        )
+    if session_base_sha != problem.base_sha:
+        return WitnessScreenResult(
+            passed=False,
+            security_acceptance=False,
+            metric=None,
+            reason="replay error: session diff base does not match the pinned base",
+            gate=decision,
+            infra_error=True,
+        )
+    if session_daemon_id is None and not allow_same_node_witness:
+        return WitnessScreenResult(
+            passed=False,
+            security_acceptance=False,
+            metric=None,
+            reason="witness unavailable: work session daemon identity unknown",
+            gate=decision,
+            infra_error=True,
+        )
+
+    screen_cmd = shlex.join(policy.command)
+    timeout_s = policy.timeout_seconds
+    forbidden = None if allow_same_node_witness else session_daemon_id
+    primary: RemoteVerifyResult | None = None
+    transport_error: str | None = None
+    attestation_error: str | None = None
+    setup_rejected = False
+    passed = False
+    metric: float | None = None
+    reason = ""
+
+    try:
+        client = witness() if callable(witness) else witness
+        deadline = time.monotonic() + timeout_s
+        retrying = False
+
+        def retry_cancelled() -> bool:
+            if cancelled and cancelled():
+                return True
+            if time.monotonic() >= deadline:
+                raise _SetupRejected("screen replay deadline exceeded")
+            return False
+
+        while True:
+            try:
+                stop = retry_cancelled if retrying else cancelled
+                preflight = witness_rpc(stop, client.health)
+                if not preflight.ok:
+                    raise WorkerError("witness unhealthy")
+                if reservation is not None:
+                    if reservation.host and preflight.node.strip().lower() != reservation.host:
+                        raise _WitnessRejected("reserved witness hostname changed")
+                    if reservation.daemon_id and preflight.daemon_id != reservation.daemon_id:
+                        raise _WitnessRejected("reserved witness daemon changed")
+                    if reservation.require_jailed and preflight.jailed_verify is not True:
+                        raise _WitnessRejected("reserved witness lost jailed verification")
+                if preflight.verify_pins and shape.vcpus != 1:
+                    raise _SetupRejected("pinned witness requires vcpus=1")
+                if forbidden is not None and preflight.daemon_id == forbidden:
+                    raise _SetupRejected("witness daemon is the work session daemon")
+                if retrying and retry_cancelled():
+                    raise ReplayDeferred
+                primary = witness_rpc(
+                    cancelled,
+                    client.verify,
+                    source,
+                    problem.base_sha,
+                    attempt.patch_diff,
+                    screen_cmd,
+                    timeout_s=timeout_s,
+                    vcpus=shape.vcpus,
+                    mem_mib=shape.mem_mib,
+                    work_mib=shape.work_mib,
+                )
+                break
+            except WorkerError as exc:
+                if (
+                    isinstance(exc, WorkerProtocolError)
+                    or exc.status not in (None, 429, 503)
+                    or not reservation
+                    or not reservation.retry
+                    or time.monotonic() >= deadline
+                ):
+                    raise
+                if cancelled and cancelled():
+                    raise ReplayDeferred from exc
+                reservation.host = reservation.daemon_id = None
+                reservation.failed = False
+                client = reservation.retry(deadline)
+                retrying = True
+
+        if problem.problem_id in FP2_IDS and primary.mirror_tree_sha256 != problem.tags[-1]:
+            attestation_error = "FP2 mirror mismatch"
+        else:
+            attestation_error = check_verify_envelope(
+                primary,
+                expected_base_sha=problem.base_sha,
+                patch=attempt.patch_diff,
+                verify_cmd=screen_cmd,
+                forbidden_daemon_id=forbidden,
+                expected_daemon_id=preflight.daemon_id,
+                expected_witness_host=preflight.node,
+            )
+        if attestation_error is not None:
+            raise _WitnessRejected(attestation_error)
+        if primary.timed_out:
+            reason = "screen timed out"
+        elif problem.problem_id in FP2_IDS and (
+            primary.exit_code == 4 or problem.problem_id not in (FP2_FAST, FP2_INDEX)
+        ):
+            reason = fp2_rejection_reason(problem.problem_id)
+        elif primary.exit_code:
+            reason = f"screen exited nonzero ({primary.exit_code})"
+        else:
+            if problem.verifier.parse_mode == "exit_code":
+                metrics = {problem.verifier.metric_key: 1.0}
+            else:
+                metrics = _parse_metrics(primary.stdout)
+                if (
+                    problem.problem_id in FP2_IDS
+                    and "fp2_schema" in primary.stdout
+                    and fp2_invalid_output(problem.problem_id, primary.stdout)
+                ):
+                    reason = fp2_rejection_reason(problem.problem_id)
+            if not reason:
+                parsed = metrics.get(problem.verifier.metric_key)
+                if parsed is None or not math.isfinite(parsed):
+                    reason = "screen missing numeric metric"
+                else:
+                    vacuous = gate.check_verifier_output(primary.stdout)
+                    if vacuous is not None:
+                        reason = "anti-vacuity: " + vacuous
+                    else:
+                        metric = parsed
+                        passed = True
+                        reason = "ok"
+    except _WitnessRejected as exc:
+        setup_rejected = isinstance(exc, _SetupRejected)
+        attestation_error = attestation_error or str(exc)
+        reason = "witness attestation rejected: " + str(exc)
+        metric = None
+        passed = False
+    except WorkerError as exc:
+        transport_error = str(exc)
+        reason = "witness transport error"
+        metric = None
+        passed = False
+    except (ValueError, RecursionError) as exc:
+        reason = "screen parse error: " + type(exc).__name__
+        metric = None
+        passed = False
+
+    if reservation is not None:
+        reservation.failed = not setup_rejected and (
+            transport_error is not None or attestation_error is not None
+        )
+    attested = primary is not None and attestation_error is None and transport_error is None
+    same_daemon = (
+        primary is not None
+        and session_daemon_id is not None
+        and primary.daemon_id == session_daemon_id
+    )
+    security_acceptance = (
+        primary is not None
+        and attested
+        and primary.security_acceptance is True
+        and not same_daemon
+        and not allow_same_node_witness
+    )
+    if passed and not security_acceptance:
+        if same_daemon:
+            reason = "witness daemon matches work session daemon"
+        elif allow_same_node_witness:
+            reason = "same-node witness not security accepted"
+        else:
+            reason = "witness screen not security accepted"
+    infra_error = transport_error is not None or attestation_error is not None
+    return WitnessScreenResult(
+        passed=passed,
+        security_acceptance=security_acceptance,
+        metric=metric,
+        reason=_scrubbed(reason, 4096) if reason else "",
+        vm_wall_ms=primary.vm_wall_ms if primary else 0.0,
+        node=primary.node if primary else None,
+        daemon_id=primary.daemon_id if primary else None,
+        run_id=primary.run_id if primary else None,
+        gate=decision,
+        infra_error=infra_error,
+    )
+
+
 def verify_with_remote_witness(
     problem: ProblemSpec,
     attempt: Attempt,
@@ -2978,6 +3306,7 @@ class AgentLimits:
 type RunStatus = Literal[
     "submitted",
     "no_patch",
+    "screen_rejected",
     "budget_exhausted",
     "max_turns",
     "llm_error",
@@ -2986,6 +3315,67 @@ type RunStatus = Literal[
     "sensitive_patch",
 ]
 type EventSink = Callable[[str, dict[str, object]], None]
+
+_VALID_REFEREE_ACTIONS: frozenset[str] = frozenset(("continue", "stop_plateau", "stop_regressed"))
+_HARMLESS_REDIR_RE = re.compile(r"(?:\d*>&\d+|&?>>?\s*/dev/null)")
+_SHELL_MUTATION_RE = re.compile(
+    r"(?:(?:^|[;&|(\s])(?:"
+    r"sed\s+(?:-[a-zA-Z]*i|--in-place)\b"
+    r"|perl\s+-[a-zA-Z]*i"
+    r"|patch\b"
+    r"|git\s+(?:apply|checkout|restore|reset|revert|am|cherry-pick)\b"
+    r"|tee\b|cp\b|mv\b|rm\b|touch\b|truncate\b|dd\b"
+    r")|(?<![-=<])>>?(?!=)|\.write_text\(|\.write_bytes\(|open\([^)]*['\"][wax+])"
+)
+
+
+@dataclass(frozen=True)
+class TurnRefereeInput:
+    """Snapshot passed to an optional per-turn plateau referee hook."""
+
+    turn: int
+    max_turns: int
+    tool_calls: int
+    steps: tuple[ToolStep, ...]
+    turns_without_edit: int
+    baseline_metric: float | None
+    incumbent_metric: float | None
+    problem_id: str
+
+
+@dataclass(frozen=True)
+class TurnRefereeResult:
+    """Decision returned by a per-turn plateau referee hook."""
+
+    stop: bool
+    action: str = "continue"
+    gate: str = "gate1_pass"
+    confidence: int = 100
+    reason: str = ""
+
+    def __post_init__(self) -> None:
+        if self.action not in _VALID_REFEREE_ACTIONS:
+            raise ValueError(
+                f"TurnRefereeResult.action must be one of {sorted(_VALID_REFEREE_ACTIONS)}"
+            )
+
+
+type TurnRefereeHook = Callable[[TurnRefereeInput], TurnRefereeResult]
+
+
+def _is_edit_tool_call(name: str, args: Mapping[str, object], result: ToolResult) -> bool:
+    """Return True when a completed tool call mutated workspace files."""
+    if not result.ok or (result.exit_code is not None and result.exit_code != 0):
+        return False
+    if name in ("write_file", "edit_file", "patch"):
+        return True
+    if name == "bash":
+        cmd = args.get("cmd", args.get("command"))
+        if not isinstance(cmd, str) or not cmd.strip():
+            return False
+        cleaned = _HARMLESS_REDIR_RE.sub("", cmd)
+        return bool(_SHELL_MUTATION_RE.search(cleaned))
+    return False
 
 
 @dataclass
@@ -3013,6 +3403,11 @@ class LiveRunOutcome:
     reference_best: float | None = None
     error: str | None = None
     submitted_reason: str | None = None
+    screen_rejected: bool = False
+    screen_metric: float | None = None
+    screen_reason: str | None = None
+    referee_stopped: bool = False
+    referee_reason: str | None = None
     tool_calls: int = 0
     unknown_calls: list[str] = field(default_factory=list[str])
     consecutive_unknown_execs: int = 0
@@ -3108,6 +3503,8 @@ class LiveMicroVMAgent:
         board_reader: BoardReader | None = None,
         policy: relay.Policy = DEFAULT_POLICY,
         max_board_reads: int = MAX_BOARD_READS_PER_EPISODE,
+        witness_screen: WitnessScreenPolicy | None = None,
+        referee_hook: TurnRefereeHook | None = None,
     ) -> None:
         if (
             type(max_board_reads) is not int
@@ -3148,6 +3545,18 @@ class LiveMicroVMAgent:
         self._policy = policy
         self._seed_patch: str | None = None
         self._max_board_reads = max_board_reads
+        if witness_screen is not None and allow_same_node_witness:
+            raise ValueError("witness_screen conflicts with allow_same_node_witness")
+        if (
+            witness_screen is not None
+            and problem.problem_id in FP2_IDS
+            and not fp2_screen_command_allowed(problem.problem_id, witness_screen.command)
+        ):
+            raise ValueError(
+                f"witness_screen command is not an allowlisted FP2 screen command for {problem.problem_id}"
+            )
+        self._witness_screen = witness_screen
+        self._referee_hook = referee_hook
 
     @property
     def budget(self) -> BudgetMeter:
@@ -3317,6 +3726,20 @@ class LiveMicroVMAgent:
         )
         diff: DiffResult | None = None
         finished = False
+        turns_without_edit = 0
+        referee_baseline = (
+            limits.baseline_metric
+            if limits.baseline_metric is not None
+            else self._problem.baseline_metric
+        )
+        referee_incumbent = hint.best_metric if hint is not None else None
+        if self._referee_hook is not None and referee_incumbent is None:
+            with contextlib.suppress(ValueError, OSError), self._ledger_lock:
+                seed_candidate, _, _, _ = guarded_frontier(
+                    self._ledger_root, self._problem, self._evidence_floor, self._policy
+                )
+                if seed_candidate is not None:
+                    referee_incumbent = seed_candidate.metric
         try:
             meter = (
                 ResourceMeter(10**9, int(self._budget.cap_usd * 1e6), 86400) if limits.v2 else None
@@ -3366,11 +3789,66 @@ class LiveMicroVMAgent:
                         "tool_calls": [c.name for c in completion.tool_calls],
                     },
                 )
-                finished = self._handle_completion(
+                finished, edited = self._handle_completion(
                     completion, messages, steps, toolbox, outcome, turn, board_state
                 )
+                turns_without_edit = 0 if edited else turns_without_edit + 1
                 if finished:
                     break
+                if self._referee_hook is not None:
+                    referee_input = TurnRefereeInput(
+                        turn=outcome.turns,
+                        max_turns=limits.max_turns,
+                        tool_calls=outcome.tool_calls,
+                        steps=tuple(steps),
+                        turns_without_edit=turns_without_edit,
+                        baseline_metric=referee_baseline,
+                        incumbent_metric=referee_incumbent,
+                        problem_id=self._problem.problem_id,
+                    )
+                    try:
+                        raw_result = cast(object, self._referee_hook(referee_input))
+                        if not isinstance(raw_result, TurnRefereeResult):
+                            raise TypeError(
+                                f"expected TurnRefereeResult, got {type(raw_result).__name__}"
+                            )
+                        referee_result = raw_result
+                    except Exception as exc:
+                        self._emit(
+                            "referee.error",
+                            {
+                                "turn": outcome.turns,
+                                "error": type(exc).__name__,
+                                "detail": _diagnostic(str(exc)),
+                            },
+                        )
+                    else:
+                        scrubbed_reason = _diagnostic(
+                            referee_result.reason.replace("\x00", ""), self._sensitive_values
+                        )
+                        if referee_result.stop or referee_result.gate not in (
+                            "gate1_pass",
+                            "disabled",
+                            "gate2_throttled",
+                        ):
+                            self._emit(
+                                "referee.verdict",
+                                {
+                                    "turn": outcome.turns,
+                                    "max_turns": limits.max_turns,
+                                    "tool_calls": outcome.tool_calls,
+                                    "turns_without_edit": turns_without_edit,
+                                    "stop": referee_result.stop,
+                                    "action": referee_result.action,
+                                    "gate": referee_result.gate,
+                                    "confidence": referee_result.confidence,
+                                    "reason": scrubbed_reason,
+                                },
+                            )
+                        if referee_result.stop:
+                            outcome.referee_stopped = True
+                            outcome.referee_reason = scrubbed_reason
+                            break
             try:
                 diff = self._worker.diff(session.session_id)
             except WorkerError as exc:
@@ -3392,12 +3870,12 @@ class LiveMicroVMAgent:
             outcome.status = "no_patch"
             return outcome
         if not diff.diff.strip():
-            if finished:
+            if finished or outcome.referee_stopped:
                 outcome.status = "no_patch"
             return outcome
         if outcome.status in ("budget_exhausted", "llm_error") and not limits.submit_on_exhaustion:
             return outcome
-        if finished:
+        if finished or outcome.referee_stopped:
             outcome.status = "submitted"
 
         def submit() -> None:
@@ -3523,7 +4001,7 @@ class LiveMicroVMAgent:
         outcome: LiveRunOutcome,
         turn: int,
         board_state: _EpisodeBoardState,
-    ) -> bool:
+    ) -> tuple[bool, bool]:
         limits = self._limits
         allowed_tools = (
             (*TOOL_NAMES, BOARD_TOOL_NAME) if self._board_reader is not None else TOOL_NAMES
@@ -3576,8 +4054,9 @@ class LiveMicroVMAgent:
                     "content": "No tool call found. Call one of: " + ", ".join(allowed_tools) + ".",
                 }
             )
-            return False
+            return False, False
         finished = False
+        edited = False
         observations: list[str] = []
         for index, call in enumerate(calls):
             call_id = f"t{turn}-{index}-{_SAFE_ID_RE.sub('-', call.call_id)[:64]}"
@@ -3609,6 +4088,8 @@ class LiveMicroVMAgent:
                 self._remaining = max(0, self._remaining - len(visible.encode()))
                 result = replace(result, observation=visible)
             outcome.tool_calls += 1
+            if _is_edit_tool_call(call.name, call.arguments, result):
+                edited = True
             if result.unknown:
                 outcome.unknown_calls.append(call_id)
                 outcome.consecutive_unknown_execs += 1
@@ -3670,7 +4151,7 @@ class LiveMicroVMAgent:
                 break
         if observations:
             messages.append({"role": "user", "content": "\n\n".join(observations)})
-        return finished
+        return finished, edited
 
     def _submit(
         self,
@@ -3729,6 +4210,10 @@ class LiveMicroVMAgent:
             metadata["board_observed_hashes"] = ",".join(outcome.observed_board_hashes)
         if outcome.board_reads:
             metadata["board_read_count"] = str(len(outcome.board_reads))
+        if outcome.referee_stopped:
+            metadata["referee_stopped"] = "true"
+            if outcome.referee_reason:
+                metadata["referee_reason"] = outcome.referee_reason
         attempt = build_live_attempt(
             problem,
             contributor_id=self._contributor,
@@ -3739,6 +4224,86 @@ class LiveMicroVMAgent:
             parent_attempt_id=parent,
         )
         self._emit("oracle.started", {"attempt_id": attempt.attempt_id})
+
+        if self._witness_screen is not None:
+            pre_decision = self._gate.inspect(problem, attempt.patch_diff)
+            pre_flight_ok = (
+                pre_decision.ok
+                and fp2_bound(problem)
+                and attempt.problem_id == problem.problem_id
+                and attempt.base_sha == problem.base_sha
+                and bool(_SHA_RE.fullmatch(problem.base_sha))
+                and diff.base_sha == problem.base_sha
+                and (bool(session.daemon_id) or self._allow_same_node_witness)
+            )
+            if pre_flight_ok:
+                screen = screen_with_remote_witness(
+                    problem,
+                    attempt,
+                    policy=self._witness_screen,
+                    gate=self._gate,
+                    witness=self._witness,
+                    reservation=self.witness_reservation,
+                    source=self._source,
+                    session_daemon_id=session.daemon_id,
+                    session_base_sha=diff.base_sha,
+                    shape=self._witness_shape,
+                    cancelled=self._replay_cancelled,
+                    allow_same_node_witness=self._allow_same_node_witness,
+                )
+                with self._ledger_lock:
+                    seed_candidate, _, _, _ = guarded_frontier(
+                        self._ledger_root, problem, self._evidence_floor, self._policy
+                    )
+                reference = seed_candidate.metric if seed_candidate else problem.baseline_metric
+                escalated, screen_reason = _witness_screen_escalate(
+                    screen,
+                    policy=self._witness_screen,
+                    direction=problem.verifier.direction.value,
+                    reference=reference,
+                )
+                self._emit(
+                    "witness.screen",
+                    {
+                        "attempt_id": attempt.attempt_id,
+                        "passed": screen.passed,
+                        "metric": screen.metric,
+                        "reference": reference,
+                        "escalated": escalated,
+                        "reason": screen_reason,
+                        "vm_wall_ms": screen.vm_wall_ms,
+                        "node": screen.node,
+                    },
+                )
+                steps.append(
+                    ToolStep(
+                        step_index=len(steps),
+                        tool_name="witness.screen",
+                        input_summary=f"screen_cmd={shlex.join(self._witness_screen.command)}",
+                        output_summary=_scrubbed(
+                            f"passed={screen.passed} metric={screen.metric} reference={reference} "
+                            f"escalated={escalated} node={screen.node} reason={screen_reason}",
+                            self._limits.max_step_chars,
+                        ),
+                        exit_code=None,
+                        duration_ms=max(0, int(screen.vm_wall_ms)),
+                    )
+                )
+                if not escalated:
+                    outcome.screen_metric = screen.metric
+                    outcome.screen_reason = screen_reason
+                    outcome.reference_best = reference
+                    outcome.witness_node = screen.node
+                    outcome.witness_daemon_id = screen.daemon_id
+                    outcome.witness_run_id = screen.run_id
+                    if screen.infra_error:
+                        outcome.status = "worker_error"
+                        outcome.error = screen_reason
+                        outcome.screen_rejected = False
+                    else:
+                        outcome.status = "screen_rejected"
+                        outcome.screen_rejected = True
+                    return
 
         def evaluate() -> tuple[VerificationReceipt, WitnessTrace]:
             return verify_with_remote_witness(
