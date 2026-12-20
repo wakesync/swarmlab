@@ -51,6 +51,7 @@ from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Literal, Never, cast
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -91,6 +92,7 @@ from swarmlab.cluster.service_guard import (
 from swarmlab.contracts import (
     EvidenceLevel,
     LedgerStore,
+    MetricDirection,
     ProblemSpec,
     RecordNotFoundError,
     Verdict,
@@ -98,6 +100,7 @@ from swarmlab.contracts import (
 from swarmlab.contracts.fp2 import FP2_IDS, fp2_screen_command_allowed
 from swarmlab.core import fleet_runner as lifecycle
 from swarmlab.core import relay
+from swarmlab.core.referee import RefereeConfig
 from swarmlab.core.witness_pool import accepts_shape, has_slot
 from swarmlab.harness.live_agent import (
     DEFAULT_EVIDENCE_FLOOR,
@@ -128,6 +131,7 @@ from swarmlab.harness.live_agent import (
     validate_worker_token,
     witness_rpc,
 )
+from swarmlab.harness.referee_adapter import make_two_gate_referee_factory
 from swarmlab.sandbox.anti_vacuity import AntiVacuityConfig
 from swarmlab.telemetry.schema import RUN_ID_PATTERN, EventKind, LegRecord
 from swarmlab.telemetry.store import TelemetryStore
@@ -2688,6 +2692,51 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.0,
         help="Relative margin around incumbent/baseline allowed to escalate from Tier 1 to Tier 2 (default: 0.0).",
     )
+    parser.add_argument(
+        "--referee-enabled",
+        action="store_true",
+        default=False,
+        help="Enable the per-turn two-gate plateau referee (Gate 1 deterministic-only unless --referee-model is set).",
+    )
+    parser.add_argument(
+        "--referee-model",
+        default=None,
+        help="Optional Gate 2 referee LLM model id (e.g. openai:tier:referee); requires --referee-enabled and --price or --free-model unless ending in :free.",
+    )
+    parser.add_argument(
+        "--referee-base-url",
+        default=None,
+        help="Optional OpenAI-compatible base URL for the Gate 2 referee (defaults to --llm-url).",
+    )
+    parser.add_argument(
+        "--referee-api-key-env",
+        default=None,
+        help="Optional env var holding the Gate 2 referee API key (defaults to --api-key-env).",
+    )
+    parser.add_argument(
+        "--referee-min-turns",
+        type=int,
+        default=10,
+        help="Minimum turns before Gate 1 can escalate (default: 10).",
+    )
+    parser.add_argument(
+        "--referee-min-tool-calls",
+        type=int,
+        default=8,
+        help="Minimum tool calls before Gate 1 can escalate (default: 8).",
+    )
+    parser.add_argument(
+        "--referee-stall-window",
+        type=int,
+        default=6,
+        help="Turns without improvement before Gate 1 escalates (default: 6).",
+    )
+    parser.add_argument(
+        "--referee-confidence-threshold",
+        type=int,
+        default=80,
+        help="Minimum Gate 2 confidence (0..100) required to stop an episode (default: 80).",
+    )
     parser.add_argument("--tool-output-bytes", type=int, default=8000, help="v2 per-call cap")
     parser.add_argument("--bench-timeout-s", type=int, default=900)
     parser.add_argument("--exec-timeout-s", type=int, default=120)
@@ -2952,6 +3001,115 @@ def _witness_screen_from_args(args: argparse.Namespace) -> WitnessScreenPolicy |
     )
 
 
+def _referee_hook_factory_from_args(
+    args: argparse.Namespace,
+    *,
+    tasks: Sequence[FleetTask],
+    llm_url: str,
+    api_key_env: str | None,
+    prices: dict[str, ModelPricing],
+    free: set[str],
+    max_tokens: int,
+    max_tokens_field: Literal["auto", "max_tokens", "max_completion_tokens"],
+) -> Callable[[], TurnRefereeHook] | None:
+    enabled = bool(getattr(args, "referee_enabled", False))
+    raw_model = cast(str | None, getattr(args, "referee_model", None))
+    raw_base_url = cast(str | None, getattr(args, "referee_base_url", None))
+    raw_api_key_env = cast(str | None, getattr(args, "referee_api_key_env", None))
+    min_turns = getattr(args, "referee_min_turns", 10)
+    min_tool_calls = getattr(args, "referee_min_tool_calls", 8)
+    stall_window = getattr(args, "referee_stall_window", 6)
+    confidence_threshold = getattr(args, "referee_confidence_threshold", 80)
+
+    # Validate bounds unconditionally so malformed referee flags fail fast even
+    # when --referee-enabled is omitted.
+    policy = RefereeConfig(
+        enabled=enabled,
+        min_turns=min_turns,
+        min_tool_calls=min_tool_calls,
+        stall_window=stall_window,
+        confidence_threshold=confidence_threshold,
+        gate1_only=(raw_model is None),
+    )
+
+    if not enabled:
+        if raw_model is not None:
+            raise ValueError("--referee-model requires --referee-enabled")
+        if raw_base_url is not None:
+            raise ValueError("--referee-base-url requires --referee-enabled")
+        if raw_api_key_env is not None:
+            raise ValueError("--referee-api-key-env requires --referee-enabled")
+        return None
+
+    referee_client: ChatClient | None = None
+    if raw_model is not None:
+        referee_model = raw_model.strip()
+        if not referee_model:
+            raise ValueError("--referee-model must not be empty")
+        if (
+            referee_model not in prices
+            and referee_model not in free
+            and not referee_model.endswith(":free")
+        ):
+            raise ValueError(
+                f"no verified --price ceiling for paid referee model {referee_model!r}"
+            )
+        if raw_base_url is not None:
+            referee_base_url = raw_base_url.strip()
+            if not referee_base_url:
+                raise ValueError("--referee-base-url must not be empty")
+        else:
+            referee_base_url = llm_url
+        if raw_api_key_env is not None:
+            referee_api_key_env: str | None = raw_api_key_env.strip()
+            if not referee_api_key_env:
+                raise ValueError("--referee-api-key-env must not be empty")
+        else:
+            referee_origin = urlsplit(referee_base_url)
+            main_origin = urlsplit(llm_url)
+            if (
+                raw_base_url is not None
+                and api_key_env
+                and (referee_origin.scheme.lower(), referee_origin.netloc.lower())
+                != (main_origin.scheme.lower(), main_origin.netloc.lower())
+            ):
+                raise ValueError(
+                    "--referee-api-key-env is required when --referee-base-url uses a different origin from --llm-url"
+                )
+            referee_api_key_env = api_key_env
+        referee_client = OpenAICompatibleLLMClient(
+            referee_base_url,
+            referee_model,
+            api_key_env=referee_api_key_env,
+            pricing=prices.get(referee_model),
+            is_free_route=referee_model in free,
+            timeout_s=30.0,
+            max_tokens=min(512, max_tokens),
+            max_tokens_field=max_tokens_field,
+        )
+    else:
+        if raw_base_url is not None:
+            raise ValueError("--referee-base-url requires --referee-model")
+        if raw_api_key_env is not None:
+            raise ValueError("--referee-api-key-env requires --referee-model")
+
+    directions_by_problem: dict[str, MetricDirection] = {}
+    for task in tasks:
+        pid = task.problem.problem_id
+        direction = task.problem.verifier.direction
+        existing = directions_by_problem.get(pid)
+        if existing is not None and existing is not direction:
+            raise ValueError(f"conflicting verifier directions for problem {pid!r}")
+        directions_by_problem[pid] = direction
+    default_direction = tasks[0].problem.verifier.direction if tasks else MetricDirection.MINIMIZE
+    return make_two_gate_referee_factory(
+        policy,
+        llm_client=referee_client,
+        direction=default_direction,
+        directions_by_problem=directions_by_problem,
+    )
+
+
 def config_from_args(args: argparse.Namespace) -> FleetConfig:
     models = cast(list[str], args.model)
     prices = parse_price_table(cast(list[str], args.price))
@@ -3015,6 +3173,16 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
         extra["evidence_floor"] = EVIDENCE_FLOOR_CHOICES[floor_name]
     profile_summary = _load_profile_summary(args)
     witness_screen = _witness_screen_from_args(args)
+    referee_hook_factory = _referee_hook_factory_from_args(
+        args,
+        tasks=tasks,
+        llm_url=llm_url,
+        api_key_env=api_key_env,
+        prices=prices,
+        free=free,
+        max_tokens=max_tokens,
+        max_tokens_field=max_tokens_field,
+    )
     return FleetConfig(
         tasks=tuple(tasks),
         worker_urls=tuple(cast(list[str], args.worker)),
@@ -3052,6 +3220,7 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
             work_mib=args.work_mib if args.witness_work_mib is None else args.witness_work_mib,
         ),
         witness_screen=witness_screen,
+        referee_hook_factory=referee_hook_factory,
         journal_dir=args.journal_dir,
         status_path=args.status_path,
         telemetry_db=args.telemetry_db,

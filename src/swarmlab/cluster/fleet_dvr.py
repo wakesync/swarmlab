@@ -12,6 +12,7 @@ the public bundle stay semantically aligned.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 
 from swarmlab.contracts.board import board_read_event
@@ -39,6 +40,11 @@ FLEET_EVENT_KINDS: dict[str, EventKind] = {
     # so DVR consumers never read a start as an outcome.
     "oracle.started": EventKind.METRIC_SAMPLE,
     "oracle.verdict": EventKind.ORACLE_VERDICT,
+    # Tier 1 Witness screening and plateau referee events are operational signals,
+    # never Witness oracle verdicts.
+    "witness.screen": EventKind.METRIC_SAMPLE,
+    "referee.verdict": EventKind.METRIC_SAMPLE,
+    "referee.error": EventKind.METRIC_SAMPLE,
     "frontier.update": EventKind.FRONTIER_UPDATE,
     "run.lifecycle": EventKind.RUN_LIFECYCLE,
     "metric.sample": EventKind.METRIC_SAMPLE,
@@ -50,11 +56,13 @@ FLEET_EVENT_KINDS: dict[str, EventKind] = {
 _VM_STATES = {"started": "ready", "deleted": "reaped"}
 _TOOL_CATEGORY = {
     "bash": "shell",
+    "bench": "shell",
     "search": "shell",
     "read_file": "editor",
     "write_file": "editor",
     "finish": "editor",
 }
+_REFEREE_ACTIONS = frozenset({"continue", "stop_plateau", "stop_regressed"})
 # live_agent CostSource -> scrubber SPEND_PROVENANCE. "free"/"held" have no
 # honest public provenance, so they stay private.
 _SPEND_PROVENANCE = {"provider": "provider", "pricing": "estimated"}
@@ -76,6 +84,18 @@ def episode_vm_id(rollout_id: str) -> str:
     private payload.
     """
     return f"{rollout_id}-vm"
+
+
+def _finite_float(value: object) -> float | None:
+    if type(value) is int:
+        try:
+            out = float(value)
+        except OverflowError:
+            return None
+        return out if math.isfinite(out) else None
+    if type(value) is float and math.isfinite(value):
+        return value
+    return None
 
 
 def project_fleet_payload(kind: str, payload: Mapping[str, object]) -> dict[str, object]:
@@ -102,6 +122,40 @@ def project_fleet_payload(kind: str, payload: Mapping[str, object]) -> dict[str,
     elif kind == "oracle.started":
         out.setdefault("name", "oracle_started")
         out.setdefault("value", 1.0)
+    elif kind == "witness.screen":
+        escalated = out.get("escalated")
+        if "name" not in out:
+            if escalated is True:
+                out["name"] = "witness_screen_escalated"
+            elif escalated is False:
+                out["name"] = "witness_screen_rejected"
+            else:
+                out["name"] = "witness_screen"
+        if "value" not in out:
+            metric = _finite_float(out.get("metric"))
+            out["value"] = metric if metric is not None else (1.0 if escalated is True else 0.0)
+    elif kind == "referee.verdict":
+        action = out.get("action")
+        if "name" not in out:
+            out["name"] = (
+                f"referee_verdict:{action}"
+                if isinstance(action, str) and action in _REFEREE_ACTIONS
+                else "referee_verdict"
+            )
+        if "value" not in out:
+            confidence = _finite_float(out.get("confidence"))
+            out["value"] = (
+                confidence if confidence is not None else (1.0 if out.get("stop") is True else 0.0)
+            )
+        turn = out.get("turn")
+        if type(turn) is int and "step" not in out:
+            out["step"] = turn
+    elif kind == "referee.error":
+        out.setdefault("name", "referee_error")
+        out.setdefault("value", 1.0)
+        turn = out.get("turn")
+        if type(turn) is int and "step" not in out:
+            out["step"] = turn
     return out
 
 
