@@ -247,40 +247,56 @@ def _compare_hills(a: HillSpec, b: HillSpec) -> int:
 def _available_inference_for_tier(
     tier: InferenceTier,
     *,
-    frontier_rem: int,
-    oss_rem: int,
+    frontier_cap: int,
+    oss_cap: int,
+    frontier_used: int,
+    oss_used: int,
+    any_used: int,
 ) -> int:
+    """Return remaining feasible inference slots for ``tier`` via 2-bucket Hall bounds.
+
+    Tracking ``(frontier_used, oss_used, any_used)`` separately guarantees a feasible
+    bucket assignment exists iff ``frontier_used <= frontier_cap``,
+    ``oss_used <= oss_cap``, and ``frontier_used + oss_used + any_used <= frontier_cap + oss_cap``.
+    Thus ``"any"`` hills never starve either ``"oss"``-only or ``"frontier"``-only hills.
+    """
+    total_rem = (frontier_cap + oss_cap) - (frontier_used + oss_used + any_used)
+    if total_rem <= 0:
+        return 0
     if tier == "frontier":
-        return frontier_rem
+        return min(frontier_cap - frontier_used, total_rem)
     if tier == "oss":
-        return oss_rem
-    return frontier_rem + oss_rem
+        return min(oss_cap - oss_used, total_rem)
+    return total_rem
 
 
 def _consume_inference_slot(
     tier: InferenceTier,
     *,
-    frontier_rem: int,
-    oss_rem: int,
-) -> tuple[int, int] | None:
-    """Consume one inference slot for ``tier`` deterministically.
-
-    Hills with ``inference_tier == "any"`` consume OSS headroom before frontier
-    headroom so scarce frontier capacity is preserved for frontier-only hills.
-    """
+    frontier_cap: int,
+    oss_cap: int,
+    frontier_used: int,
+    oss_used: int,
+    any_used: int,
+) -> tuple[int, int, int] | None:
+    """Reserve one inference slot for ``tier`` if the 2-bucket feasibility bounds hold."""
+    if (
+        _available_inference_for_tier(
+            tier,
+            frontier_cap=frontier_cap,
+            oss_cap=oss_cap,
+            frontier_used=frontier_used,
+            oss_used=oss_used,
+            any_used=any_used,
+        )
+        <= 0
+    ):
+        return None
     if tier == "frontier":
-        if frontier_rem <= 0:
-            return None
-        return frontier_rem - 1, oss_rem
+        return frontier_used + 1, oss_used, any_used
     if tier == "oss":
-        if oss_rem <= 0:
-            return None
-        return frontier_rem, oss_rem - 1
-    if oss_rem > 0:
-        return frontier_rem, oss_rem - 1
-    if frontier_rem > 0:
-        return frontier_rem - 1, oss_rem
-    return None
+        return frontier_used, oss_used + 1, any_used
+    return frontier_used, oss_used, any_used + 1
 
 
 def _find_augmenting_path(
@@ -400,8 +416,9 @@ def allocate_portfolio(
     3. Accounts for each hill's already-running ``active_slots`` via remaining
        minimum need ``max(0, min_slots - active_slots)`` and ceiling
        ``max(0, max_slots - active_slots)``.
-    4. Enforces separate ``frontier`` vs ``oss`` inference headroom budgets; hills
-       with ``inference_tier == "any"`` consume OSS headroom before frontier.
+    4. Enforces separate ``frontier`` vs ``oss`` inference headroom budgets via
+       exact 2-bucket feasibility bounds so flexible ``"any"`` hills never starve
+       either ``"oss"``-only or ``"frontier"``-only hills.
     5. Uses deterministic augmenting-path matching over the hill-worker bipartite
        graph so overlapping worker tag sets never strand feasible hills.
     6. Satisfies remaining ``min_slots`` in effective-score descending order
@@ -465,19 +482,26 @@ def allocate_portfolio(
         for hill in active_hills
     }
 
-    frontier_rem = headroom.frontier_slots
-    oss_rem = headroom.oss_slots
+    frontier_cap = headroom.frontier_slots
+    oss_cap = headroom.oss_slots
+    total_cap = frontier_cap + oss_cap
+    frontier_used = 0
+    oss_used = 0
+    any_used = 0
 
     # Phase 1: satisfy remaining min_slots in effective-score descending order.
     for hill in active_hills:
         min_need = hill.remaining_min_slots
         while allocated[hill.hill_id] < min_need:
-            next_headroom = _consume_inference_slot(
+            next_usage = _consume_inference_slot(
                 hill.inference_tier,
-                frontier_rem=frontier_rem,
-                oss_rem=oss_rem,
+                frontier_cap=frontier_cap,
+                oss_cap=oss_cap,
+                frontier_used=frontier_used,
+                oss_used=oss_used,
+                any_used=any_used,
             )
-            if next_headroom is None:
+            if next_usage is None:
                 break
             if not _try_assign_one_slot(
                 hill.hill_id,
@@ -487,19 +511,22 @@ def allocate_portfolio(
                 worker_to_hills,
             ):
                 break
-            frontier_rem, oss_rem = next_headroom
+            frontier_used, oss_used, any_used = next_usage
             allocated[hill.hill_id] += 1
 
     # Phase 2: proportional water-filling up to remaining_max_slots and tier headroom.
-    while frontier_rem > 0 or oss_rem > 0:
-        demand_hills = [
+    while frontier_used + oss_used + any_used < total_cap:
+        demand_hills: list[HillSpec] = [
             hill
             for hill in active_hills
             if allocated[hill.hill_id] < hill.remaining_max_slots
             and _available_inference_for_tier(
                 hill.inference_tier,
-                frontier_rem=frontier_rem,
-                oss_rem=oss_rem,
+                frontier_cap=frontier_cap,
+                oss_cap=oss_cap,
+                frontier_used=frontier_used,
+                oss_used=oss_used,
+                any_used=any_used,
             )
             > 0
             and _find_augmenting_path(
@@ -522,20 +549,29 @@ def allocate_portfolio(
         remaining_hill_headroom = sum(
             hill.remaining_max_slots - allocated[hill.hill_id] for hill in demand_hills
         )
-        frontier_demand = sum(
+        total_rem = total_cap - (frontier_used + oss_used + any_used)
+        frontier_only_cap = min(
+            frontier_cap - frontier_used,
+            sum(
+                hill.remaining_max_slots - allocated[hill.hill_id]
+                for hill in demand_hills
+                if hill.inference_tier == "frontier"
+            ),
+        )
+        oss_only_cap = min(
+            oss_cap - oss_used,
+            sum(
+                hill.remaining_max_slots - allocated[hill.hill_id]
+                for hill in demand_hills
+                if hill.inference_tier == "oss"
+            ),
+        )
+        any_demand = sum(
             hill.remaining_max_slots - allocated[hill.hill_id]
             for hill in demand_hills
-            if hill.inference_tier in ("frontier", "any")
+            if hill.inference_tier == "any"
         )
-        oss_demand = sum(
-            hill.remaining_max_slots - allocated[hill.hill_id]
-            for hill in demand_hills
-            if hill.inference_tier in ("oss", "any")
-        )
-        usable_inference = min(
-            min(frontier_rem, frontier_demand) + min(oss_rem, oss_demand),
-            remaining_hill_headroom,
-        )
+        usable_inference = min(total_rem, frontier_only_cap + oss_only_cap + any_demand)
         budget = min(usable_inference, reachable_free, remaining_hill_headroom)
         if budget <= 0:
             break
@@ -559,12 +595,16 @@ def allocate_portfolio(
 
         leftover = budget - assigned_floor
         if leftover > 0:
-            remainder_order = sorted(
-                demand_hills,
-                key=lambda h: (-remainders[h.hill_id], -weights[h.hill_id], h.hill_id),
+            ranked_indices = sorted(
+                range(len(demand_hills)),
+                key=lambda idx: (
+                    -remainders[demand_hills[idx].hill_id],
+                    -weights[demand_hills[idx].hill_id],
+                    demand_hills[idx].hill_id,
+                ),
             )
-            for hill in remainder_order[:leftover]:
-                grants[hill.hill_id] += 1
+            for idx in ranked_indices[:leftover]:
+                grants[demand_hills[idx].hill_id] += 1
 
         progressed = False
         for hill in demand_hills:
@@ -576,12 +616,15 @@ def allocate_portfolio(
                 continue
             granted_now = 0
             while granted_now < target:
-                next_headroom = _consume_inference_slot(
+                next_usage = _consume_inference_slot(
                     hill.inference_tier,
-                    frontier_rem=frontier_rem,
-                    oss_rem=oss_rem,
+                    frontier_cap=frontier_cap,
+                    oss_cap=oss_cap,
+                    frontier_used=frontier_used,
+                    oss_used=oss_used,
+                    any_used=any_used,
                 )
-                if next_headroom is None:
+                if next_usage is None:
                     break
                 if not _try_assign_one_slot(
                     hill.hill_id,
@@ -591,7 +634,7 @@ def allocate_portfolio(
                     worker_to_hills,
                 ):
                     break
-                frontier_rem, oss_rem = next_headroom
+                frontier_used, oss_used, any_used = next_usage
                 allocated[hill.hill_id] += 1
                 granted_now += 1
                 progressed = True
@@ -603,8 +646,11 @@ def allocate_portfolio(
         allocated[hill.hill_id] < hill.remaining_max_slots
         and _available_inference_for_tier(
             hill.inference_tier,
-            frontier_rem=frontier_rem,
-            oss_rem=oss_rem,
+            frontier_cap=frontier_cap,
+            oss_cap=oss_cap,
+            frontier_used=frontier_used,
+            oss_used=oss_used,
+            any_used=any_used,
         )
         == 0
         and _find_augmenting_path(

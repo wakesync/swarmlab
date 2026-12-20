@@ -1125,6 +1125,77 @@ def test_inference_tier_isolation_and_oss_first_for_any() -> None:
     assert plan_any_all.slots_by_hill == {"h-any": 10}
     assert plan_any_all.capped_by_inference is False
 
+    # Opus R2 B3 regression #1 (Phase 1): high-priority "any" hill must not starve an "oss" hill
+    # when frontier headroom is available (a->frontier, b->oss satisfies both minimums).
+    w_small = [WorkerCapability("cpu-1", "cpu_firecracker", frozenset(), 4, 0)]
+    hills_p1_no_starve = [
+        HillSpec(
+            "a",
+            "p1",
+            "cpu_firecracker",
+            priority=10,
+            min_slots=1,
+            max_slots=1,
+            inference_tier="any",
+        ),
+        HillSpec(
+            "b",
+            "p2",
+            "cpu_firecracker",
+            priority=1,
+            min_slots=1,
+            max_slots=1,
+            inference_tier="oss",
+        ),
+    ]
+    plan_p1 = allocate_portfolio(
+        hills_p1_no_starve, w_small, PoolHeadroom(frontier_slots=1, oss_slots=1)
+    )
+    assert plan_p1.slots_by_hill == {"a": 1, "b": 1}
+    assert plan_p1.capped_by_inference is False
+    _assert_assignment_invariants(plan_p1, hills_p1_no_starve, w_small)
+
+    # Opus R2 B3 regression #2 (Phase 2): equal-priority "any" and "oss" hills share 2+2 fairly (2, 2).
+    w_eight = [WorkerCapability("cpu-1", "cpu_firecracker", frozenset(), 8, 0)]
+    hills_p2_fair = [
+        HillSpec("a", "p1", "cpu_firecracker", priority=10, max_slots=4, inference_tier="any"),
+        HillSpec("b", "p2", "cpu_firecracker", priority=10, max_slots=4, inference_tier="oss"),
+    ]
+    plan_p2 = allocate_portfolio(
+        hills_p2_fair, w_eight, PoolHeadroom(frontier_slots=2, oss_slots=2)
+    )
+    assert plan_p2.slots_by_hill == {"a": 2, "b": 2}
+    assert plan_p2.capped_by_inference is True
+    _assert_assignment_invariants(plan_p2, hills_p2_fair, w_eight)
+
+    # Symmetric check: high-priority "any" + "frontier" in Phase 1 with frontier=1, oss=1.
+    hills_p1_frontier = [
+        HillSpec(
+            "a",
+            "p1",
+            "cpu_firecracker",
+            priority=10,
+            min_slots=1,
+            max_slots=1,
+            inference_tier="any",
+        ),
+        HillSpec(
+            "b",
+            "p2",
+            "cpu_firecracker",
+            priority=1,
+            min_slots=1,
+            max_slots=1,
+            inference_tier="frontier",
+        ),
+    ]
+    plan_p1_f = allocate_portfolio(
+        hills_p1_frontier, w_small, PoolHeadroom(frontier_slots=1, oss_slots=1)
+    )
+    assert plan_p1_f.slots_by_hill == {"a": 1, "b": 1}
+    assert plan_p1_f.capped_by_inference is False
+    _assert_assignment_invariants(plan_p1_f, hills_p1_frontier, w_small)
+
 
 def test_registry_clock_skew_monotonic_heartbeat_and_snapshot_ttl(tmp_path: Path) -> None:
     """Astra B2 + Opus N1: future skew unhealthy, backwards heartbeat rejected, stale snapshot fails safe."""
