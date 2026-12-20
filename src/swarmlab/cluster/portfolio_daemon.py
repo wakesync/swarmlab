@@ -8,7 +8,7 @@ import stat
 import tempfile
 import time
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from dataclasses import replace as _replace
 from pathlib import Path
@@ -512,12 +512,13 @@ class WorkerHealthPoller:
 
 @dataclass(frozen=True)
 class DispatchedSlot:
-    """One dispatched slot tagged with the worker registration epoch."""
+    """One dispatched slot tagged with the worker registration epoch and dispatch id."""
 
     hill_id: str
     worker_id: str
     url: str
     worker_epoch: int | None = None
+    dispatch_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -550,6 +551,9 @@ class PortfolioSupervisor:
         self._ticks = Lock()
         self._hills: dict[str, HillSpec] = {}
         self._slots: Counter[tuple[str, str, int | None]] = Counter()
+        self._reservations: dict[str, tuple[str, str, int | None]] = {}
+        self._tick_seq = 0
+        self._dispatch_seq = 0
         self._worker_identities: dict[str, tuple[int | None, str]] = {}
 
     def register_hill(self, hill: HillSpec) -> None:
@@ -585,25 +589,154 @@ class PortfolioSupervisor:
         with self._lock:
             return [self._hills[k] for k in sorted(self._hills)]
 
-    def _release(self, h: str, w: str, *, worker_epoch: int | None = None) -> bool:
-        if worker_epoch is not None:
-            key: tuple[str, str, int | None] | None = (
-                (h, w, worker_epoch) if self._slots[h, w, worker_epoch] else None
-            )
-        else:
-            key = next(
-                (k for k in self._slots if k[0] == h and k[1] == w and self._slots[k] > 0),
-                None,
-            )
-        if key is None:
-            return False
+    def active_reservations(self) -> dict[str, tuple[str, str, int | None]]:
+        """Return a snapshot mapping active ``dispatch_id`` to ``(hill_id, worker_id, epoch)``."""
+        with self._lock:
+            return dict(self._reservations)
+
+    def clear_reservations(self) -> int:
+        """Drop all tracked slot reservations and reset ``active_slots`` to 0 across all hills.
+
+        Preserves per-hill runtime progress counters (``consecutive_stalls``,
+        ``recent_improvements``, ``paused``). Intended for startup recovery
+        after ``load_state`` when a new daemon process owns zero live children.
+        """
+        with self._lock:
+            cleared = sum(self._slots.values())
+            self._slots.clear()
+            self._reservations.clear()
+            self._worker_identities.clear()
+            for hid, hill in list(self._hills.items()):
+                if hill.active_slots:
+                    self._hills[hid] = _replace(hill, active_slots=0)
+            return cleared
+
+    def reconcile_hills(self, desired_hills: Sequence[HillSpec]) -> None:
+        """Reconcile hills to match ``desired_hills`` while preserving runtime progress.
+
+        Requires all active reservations to be cleared first (e.g. startup after
+        ``clear_reservations()``). Static policy config is taken from
+        ``desired_hills``; runtime progress (``consecutive_stalls``,
+        ``recent_improvements``, and persisted ``paused`` state) is carried over
+        for hills still present; hills absent from ``desired_hills`` are dropped.
+        """
+        with self._lock:
+            if self._slots or self._reservations:
+                raise ValueError("cannot reconcile hills while reservations are active")
+            reconciled: dict[str, HillSpec] = {}
+            for desired in desired_hills:
+                if desired.hill_id in reconciled:
+                    raise ValueError(f"duplicate hill_id in reconcile_hills: {desired.hill_id!r}")
+                if desired.active_slots:
+                    raise ValueError(f"desired hill {desired.hill_id!r} must have active_slots=0")
+                prev = self._hills.get(desired.hill_id)
+                if prev is not None:
+                    reconciled[desired.hill_id] = _replace(
+                        desired,
+                        consecutive_stalls=prev.consecutive_stalls,
+                        recent_improvements=prev.recent_improvements,
+                        paused=prev.paused,
+                        active_slots=0,
+                    )
+                else:
+                    reconciled[desired.hill_id] = desired
+            self._hills = reconciled
+
+    def list_reservations(self) -> tuple[DispatchedSlot, ...]:
+        """Return a snapshot of all currently active slot reservations."""
+        with self._lock:
+            items = sorted(self._reservations.items(), key=lambda kv: kv[0])
+            result: list[DispatchedSlot] = []
+            for did, (rh, rw, rep) in items:
+                rec = self.registry.get(rw)
+                url = rec.url if rec is not None else ""
+                result.append(
+                    DispatchedSlot(
+                        hill_id=rh,
+                        worker_id=rw,
+                        url=url,
+                        worker_epoch=rep,
+                        dispatch_id=did,
+                    )
+                )
+            return tuple(result)
+
+    def _find_reservation_locked(
+        self,
+        h: str,
+        w: str | None,
+        *,
+        worker_epoch: int | None = None,
+        dispatch_id: str | None = None,
+    ) -> tuple[str, tuple[str, str, int | None]] | None:
+        if dispatch_id is not None:
+            rec = self._reservations.get(dispatch_id)
+            if rec is None:
+                return None
+            rh, rw, rep = rec
+            if rh != h:
+                return None
+            if w is not None and rw != w:
+                return None
+            if worker_epoch is not None and rep != worker_epoch:
+                return None
+            return dispatch_id, (rh, rw, rep)
+        for did, (rh, rw, rep) in self._reservations.items():
+            if rh == h and (w is None or rw == w) and (worker_epoch is None or rep == worker_epoch):
+                return did, (rh, rw, rep)
+        return None
+
+    def _consume_reservation_locked(self, matched_id: str) -> None:
+        key = self._reservations.pop(matched_id)
         self._slots[key] -= 1
-        if not self._slots[key]:
+        if self._slots[key] <= 0:
             del self._slots[key]
-        hill = self._hills[h]
-        self._hills[h] = _replace(hill, active_slots=max(0, hill.active_slots - 1))
-        if not any(worker == w for (_, worker, _) in self._slots):
-            self._worker_identities.pop(w, None)
+        hill = self._hills[key[0]]
+        self._hills[key[0]] = _replace(hill, active_slots=max(0, hill.active_slots - 1))
+        worker_name = key[1]
+        if not any(worker == worker_name for (_, worker, _) in self._slots):
+            self._worker_identities.pop(worker_name, None)
+
+    def _release_stale_worker_epochs_locked(self, worker_id: str, current_epoch: int | None) -> int:
+        keys = [
+            (h, w, e)
+            for (h, w, e) in self._slots
+            if w == worker_id and (current_epoch is None or e != current_epoch)
+        ]
+        released = 0
+        for h, w, e in keys:
+            count = self._slots.pop((h, w, e))
+            released += count
+            hill = self._hills[h]
+            self._hills[h] = _replace(hill, active_slots=max(0, hill.active_slots - count))
+        stale_ids = [
+            did
+            for did, (_, rw, rep) in self._reservations.items()
+            if rw == worker_id and (current_epoch is None or rep != current_epoch)
+        ]
+        for did in stale_ids:
+            del self._reservations[did]
+        if not any(worker == worker_id for (_, worker, _) in self._slots):
+            self._worker_identities.pop(worker_id, None)
+        return released
+
+    def _release(
+        self,
+        h: str,
+        w: str | None,
+        *,
+        worker_epoch: int | None = None,
+        dispatch_id: str | None = None,
+    ) -> bool:
+        found = self._find_reservation_locked(
+            h,
+            w,
+            worker_epoch=worker_epoch,
+            dispatch_id=dispatch_id,
+        )
+        if found is None:
+            return False
+        self._consume_reservation_locked(found[0])
         return True
 
     def _release_worker_locked(self, worker_id: str) -> int:
@@ -614,8 +747,37 @@ class PortfolioSupervisor:
             released += count
             hill = self._hills[h]
             self._hills[h] = _replace(hill, active_slots=max(0, hill.active_slots - count))
+        stale_ids = [did for did, (_, rw, _) in self._reservations.items() if rw == worker_id]
+        for did in stale_ids:
+            del self._reservations[did]
         self._worker_identities.pop(worker_id, None)
         return released
+
+    def release_slot(
+        self,
+        hill_id: str,
+        *,
+        worker_id: str | None = None,
+        worker_epoch: int | None = None,
+        dispatch_id: str | None = None,
+    ) -> bool:
+        """Release one tracked slot reservation without mutating stall/improvement stats."""
+        _nonempty_str(hill_id, "hill_id")
+        if worker_id is not None:
+            _nonempty_str(worker_id, "worker_id")
+        if worker_epoch is not None:
+            _positive_int(worker_epoch)
+        if dispatch_id is not None:
+            _nonempty_str(dispatch_id, "dispatch_id")
+        with self._lock:
+            if hill_id not in self._hills:
+                raise KeyError(hill_id)
+            return self._release(
+                hill_id,
+                worker_id,
+                worker_epoch=worker_epoch,
+                dispatch_id=dispatch_id,
+            )
 
     def release_worker(self, worker_id: str) -> int:
         """Reclaim all supervisor-tracked slots reserved on ``worker_id``."""
@@ -630,15 +792,57 @@ class PortfolioSupervisor:
         improved: bool,
         worker_id: str | None = None,
         worker_epoch: int | None = None,
+        dispatch_id: str | None = None,
         release_slot: bool = True,
-    ) -> None:
+    ) -> bool:
+        """Record an episode outcome and optionally consume its active slot reservation.
+
+        When a reservation identity (``dispatch_id`` or ``worker_epoch``) is supplied,
+        the matching active reservation is atomically verified and consumed FIRST
+        under lock. If no matching reservation exists (stale epoch, unknown worker,
+        or duplicate completion of an already-consumed ``dispatch_id``), hill
+        stall/improvement stats are NOT mutated and ``False`` is returned.
+        """
         _flag(improved)
         _flag(release_slot)
         if worker_id is not None:
             _nonempty_str(worker_id, "worker_id")
         if worker_epoch is not None:
             _positive_int(worker_epoch)
+        if dispatch_id is not None:
+            _nonempty_str(dispatch_id, "dispatch_id")
+        has_identity = dispatch_id is not None or worker_epoch is not None
+        if has_identity and not release_slot:
+            raise ValueError("release_slot must be True when a reservation identity is supplied")
         with self._lock:
+            if hill_id not in self._hills:
+                raise KeyError(hill_id)
+            if has_identity:
+                found = self._find_reservation_locked(
+                    hill_id,
+                    worker_id,
+                    worker_epoch=worker_epoch,
+                    dispatch_id=dispatch_id,
+                )
+                if found is None:
+                    return False
+                matched_id, (_, rw, rep) = found
+                if rep is not None:
+                    current_epoch = self.registry.epoch(rw)
+                    if current_epoch is None or current_epoch != rep:
+                        self._release_stale_worker_epochs_locked(rw, current_epoch)
+                        return False
+                self._consume_reservation_locked(matched_id)
+                hill = self._hills[hill_id]
+                self._hills[hill_id] = _replace(
+                    hill,
+                    consecutive_stalls=0 if improved else hill.consecutive_stalls + 1,
+                    recent_improvements=max(
+                        0, min(16, hill.recent_improvements + (1 if improved else -1))
+                    ),
+                )
+                return True
+
             hill = self._hills[hill_id]
             self._hills[hill_id] = _replace(
                 hill,
@@ -648,17 +852,8 @@ class PortfolioSupervisor:
                 ),
             )
             if release_slot:
-                if worker_id is None:
-                    worker_id = next(
-                        (
-                            w
-                            for h, w, e in self._slots
-                            if h == hill_id and (worker_epoch is None or e == worker_epoch)
-                        ),
-                        None,
-                    )
-                if worker_id is not None:
-                    self._release(hill_id, worker_id, worker_epoch=worker_epoch)
+                self._release(hill_id, worker_id, worker_epoch=None, dispatch_id=None)
+            return True
 
     def _reclaim_stale_workers_locked(self, by_id: Mapping[str, WorkerSnapshot]) -> None:
         reserved_workers = {w for (_, w, _) in self._slots}
@@ -752,6 +947,8 @@ class PortfolioSupervisor:
                 ]
                 plan = allocate_portfolio(self._hills.values(), workers, effective_headroom)
                 # Reserve the batch before dropping the state lock for external calls.
+                self._tick_seq += 1
+                tick_num = self._tick_seq
                 batch: list[DispatchedSlot] = []
                 for h, placements in sorted(plan.assignments.items()):
                     for w, n in sorted(placements.items()):
@@ -765,7 +962,19 @@ class PortfolioSupervisor:
                         )
                         hill = self._hills[h]
                         self._hills[h] = _replace(hill, active_slots=hill.active_slots + n)
-                        batch.extend([DispatchedSlot(h, w, snap.record.url, snap.epoch)] * n)
+                        for _ in range(n):
+                            self._dispatch_seq += 1
+                            did = f"d-{tick_num}-{self._dispatch_seq}"
+                            self._reservations[did] = (h, w, snap.epoch)
+                            batch.append(
+                                DispatchedSlot(
+                                    h,
+                                    w,
+                                    snap.record.url,
+                                    snap.epoch,
+                                    dispatch_id=did,
+                                )
+                            )
 
             sent: list[Dispatch] = []
             sent_slots: list[DispatchedSlot] = []
@@ -778,7 +987,10 @@ class PortfolioSupervisor:
                     except Exception as exc:
                         with self._lock:
                             self._release(
-                                item.hill_id, item.worker_id, worker_epoch=item.worker_epoch
+                                item.hill_id,
+                                item.worker_id,
+                                worker_epoch=item.worker_epoch,
+                                dispatch_id=item.dispatch_id,
                             )
                         errors.append(f"{item.hill_id}/{item.worker_id}: {exc!r}")
                         processed += 1
@@ -794,6 +1006,7 @@ class PortfolioSupervisor:
                                 pending_item.hill_id,
                                 pending_item.worker_id,
                                 worker_epoch=pending_item.worker_epoch,
+                                dispatch_id=pending_item.dispatch_id,
                             )
 
             return SupervisorTickResult(
@@ -806,12 +1019,33 @@ class PortfolioSupervisor:
                 dispatched_slots=tuple(sent_slots),
             )
 
-    def save_state(self, path: Path | str) -> Path:
+    def save_state(
+        self,
+        path: Path | str,
+        *,
+        extra: Mapping[str, object] | None = None,
+    ) -> Path:
         target = Path(path)
         if target.is_symlink():
             raise ValueError(f"refusing to overwrite symlink state path: {target}")
         if target.exists() and target.is_dir():
             raise ValueError(f"state path is a directory: {target}")
+        reserved_keys = frozenset(
+            {
+                "version",
+                "hills",
+                "slots",
+                "reservations",
+                "worker_daemon_ids",
+                "worker_epochs",
+            }
+        )
+        extra_map: Mapping[str, object] | None = None
+        if extra is not None:
+            extra_map = _mapping(extra)
+            overlap = set(extra_map.keys()) & reserved_keys
+            if overlap:
+                raise ValueError(f"extra state keys collide with reserved keys: {sorted(overlap)}")
         with self._lock:
             slot_rows = [
                 [h, w, n, ep]
@@ -820,6 +1054,9 @@ class PortfolioSupervisor:
                     key=lambda kv: (kv[0][0], kv[0][1], -1 if kv[0][2] is None else kv[0][2]),
                 )
             ]
+            reservation_rows = [
+                [did, h, w, ep] for did, (h, w, ep) in sorted(self._reservations.items())
+            ]
             state: dict[str, object] = {
                 "version": 1,
                 "hills": [
@@ -827,6 +1064,7 @@ class PortfolioSupervisor:
                     for h in self._hills.values()
                 ],
                 "slots": slot_rows,
+                "reservations": reservation_rows,
                 "worker_daemon_ids": {
                     w: daemon_id
                     for w, (_, daemon_id) in sorted(self._worker_identities.items())
@@ -838,6 +1076,8 @@ class PortfolioSupervisor:
                     if epoch is not None
                 },
             }
+            if extra_map is not None:
+                state.update(extra_map)
         raw = json.dumps(state).encode("utf-8")
         if len(raw) > MAX_STATE_BYTES:
             raise ValueError("state too large")
@@ -899,6 +1139,7 @@ class PortfolioSupervisor:
 
             hills: dict[str, HillSpec] = {}
             slots: Counter[tuple[str, str, int | None]] = Counter()
+            reservations: dict[str, tuple[str, str, int | None]] = {}
             totals: Counter[str] = Counter()
             identities: dict[str, tuple[int | None, str]] = {}
             try:
@@ -935,6 +1176,36 @@ class PortfolioSupervisor:
                     totals[h] += _count(n)
                 if any(totals[k] != v.active_slots for k, v in hills.items()):
                     raise ValueError("slot mismatch")
+                if "reservations" in state:
+                    res_counts: Counter[tuple[str, str, int | None]] = Counter()
+                    for row in _array(state["reservations"]):
+                        parts = _array(row)
+                        if len(parts) != 4:
+                            raise ValueError("invalid reservation row")
+                        did, rh, rw, raw_ep = parts
+                        did_str = _nonempty_str(did, "dispatch_id")
+                        ep_val = None if raw_ep is None else _positive_int(raw_ep)
+                        if (
+                            did_str in reservations
+                            or not isinstance(rh, str)
+                            or rh not in hills
+                            or not isinstance(rw, str)
+                            or not rw
+                        ):
+                            raise ValueError("invalid reservation row")
+                        reservations[did_str] = (rh, rw, ep_val)
+                        res_counts[rh, rw, ep_val] += 1
+                    if res_counts != slots:
+                        raise ValueError("reservation mismatch")
+                else:
+                    syn_seq = 0
+                    for (h, w, ep), count in sorted(
+                        slots.items(),
+                        key=lambda kv: (kv[0][0], kv[0][1], -1 if kv[0][2] is None else kv[0][2]),
+                    ):
+                        for _ in range(count):
+                            syn_seq += 1
+                            reservations[f"restored-{syn_seq}"] = (h, w, ep)
                 raw_ids = state.get("worker_daemon_ids", {})
                 parsed_dids: dict[str, str] = {}
                 for wid, did in _mapping(raw_ids).items():
@@ -963,7 +1234,19 @@ class PortfolioSupervisor:
                     raise ValueError("cannot replace populated portfolio without replace=True")
                 self._hills = hills
                 self._slots = slots
+                self._reservations = reservations
                 self._worker_identities = identities
+                # Advance monotonic counters past any restored d-<tick>-<seq> ids.
+                for did_str in reservations:
+                    parts_id = did_str.split("-")
+                    if (
+                        len(parts_id) == 3
+                        and parts_id[0] == "d"
+                        and parts_id[1].isdigit()
+                        and parts_id[2].isdigit()
+                    ):
+                        self._tick_seq = max(self._tick_seq, int(parts_id[1]))
+                        self._dispatch_seq = max(self._dispatch_seq, int(parts_id[2]))
             return len(hills)
 
 
