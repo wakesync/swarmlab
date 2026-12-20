@@ -6,11 +6,26 @@ import hashlib
 import json
 import math
 import sqlite3
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
 
 import pytest
 
+from swarmlab.contracts import (
+    Attempt,
+    EvidenceLevel,
+    LedgerStore,
+    MetricDirection,
+    ModelInfo,
+    ProblemSpec,
+    SandboxKind,
+    Verdict,
+    VerificationReceipt,
+    VerifierSpec,
+    compute_attempt_id,
+    compute_receipt_id,
+)
 from swarmlab.rlvr.trace_harvester import (
     SCHEMA_VERSION,
     HarvestConfig,
@@ -19,9 +34,11 @@ from swarmlab.rlvr.trace_harvester import (
     harvest_run,
     harvest_runs,
     harvest_to_jsonl,
+    load_existing_record_ids,
     main,
     redact_secrets,
 )
+from swarmlab.telemetry import EventKind, TelemetryStore
 
 
 def _sha256(text: str) -> str:
@@ -878,7 +895,6 @@ def test_incremental_dedup_corrupt_resilience_and_symlink_refusal(tmp_path: Path
     expected_rid = compute_record_id(
         attempt_id,
         cast(str | None, first_record["receipt_id"]),
-        run_id,
     )
     assert first_record["record_id"] == expected_rid
 
@@ -1107,3 +1123,956 @@ def test_mixed_receipts_bounds_and_corrupt_sqlite(tmp_path: Path) -> None:
     assert len(traces[0].patch_diff.encode("utf-8")) <= 128
     assert traces[0].patch_diff.endswith("[TRUNCATED]")
     assert len(traces[0].tool_trace) == 4
+
+
+def _build_real_problem(
+    *,
+    problem_id: str = "real-writer-bench",
+    direction: MetricDirection = MetricDirection.MINIMIZE,
+    baseline_metric: float | None = 1.0,
+    base_sha: str = "9ceee97713fe8b4602481994976cd52176591d5b",
+) -> ProblemSpec:
+    return ProblemSpec(
+        problem_id=problem_id,
+        title=f"Problem {problem_id}",
+        description="Real-writer integration test problem",
+        repo_url="https://example.invalid/repo",
+        base_sha=base_sha,
+        allowed_paths=("src/fast.rs",),
+        frozen_paths=("tests/**",),
+        verifier=VerifierSpec(
+            command=("python3", "verify.py"),
+            timeout_seconds=120,
+            metric_key="wall_s",
+            direction=direction,
+            parse_mode="json_stdout",
+        ),
+        baseline_metric=baseline_metric,
+    )
+
+
+def _build_real_attempt(
+    problem: ProblemSpec,
+    *,
+    patch_diff: str = "diff --git a/src/fast.rs b/src/fast.rs\n--- a/src/fast.rs\n+++ b/src/fast.rs\n@@ -1 +1 @@\n-old\n+new\n",
+    created_offset_s: int = 0,
+    metadata: dict[str, str] | None = None,
+) -> Attempt:
+    draft = Attempt(
+        attempt_id="0" * 64,
+        problem_id=problem.problem_id,
+        base_sha=problem.base_sha,
+        contributor_id="fleet-real-test",
+        model=ModelInfo(
+            family="openai-compatible",
+            model_name="auto-gpt-6.3-astra",
+            inference_mode="api",
+        ),
+        hypothesis="real-writer integration patch",
+        patch_diff=patch_diff,
+        changed_paths=("src/fast.rs",),
+        created_at=datetime(2026, 12, 20, 6, 0, 0, tzinfo=UTC)
+        + timedelta(seconds=created_offset_s),
+        metadata=metadata or {"run_status": "submitted"},
+    )
+    return draft.model_copy(update={"attempt_id": compute_attempt_id(draft)})
+
+
+def _build_real_receipt(
+    problem: ProblemSpec,
+    attempt: Attempt,
+    *,
+    verdict: Verdict = Verdict.PASS,
+    metric_value: float | None = 0.85,
+    evidence_level: EvidenceLevel = EvidenceLevel.LIMITED,
+    security_acceptance: bool = True,
+    sandbox_kind: SandboxKind = SandboxKind.OPENSWARM_FIRECRACKER,
+    verified_offset_s: int = 0,
+    duration_seconds: float = 10.0,
+    environment_digest: str = "c" * 64,
+    replayed_from_base_sha: str | None = None,
+) -> VerificationReceipt:
+    draft = VerificationReceipt(
+        receipt_id="0" * 64,
+        attempt_id=attempt.attempt_id,
+        problem_id=problem.problem_id,
+        verdict=verdict,
+        metric_value=metric_value,
+        metrics={"wall_s": metric_value} if metric_value is not None else {},
+        evidence_level=evidence_level,
+        sandbox_kind=sandbox_kind,
+        security_acceptance=security_acceptance,
+        allow_unsandboxed_reason=(
+            "unit test" if sandbox_kind is SandboxKind.LOCAL_PROCESS else None
+        ),
+        stdout_sha256="a" * 64,
+        stderr_sha256="b" * 64,
+        duration_seconds=duration_seconds,
+        environment_digest=environment_digest,
+        replayed_from_base_sha=replayed_from_base_sha or problem.base_sha,
+        verified_at=datetime(2026, 12, 20, 6, 5, 0, tzinfo=UTC)
+        + timedelta(seconds=verified_offset_s),
+    )
+    return draft.model_copy(update={"receipt_id": compute_receipt_id(draft)})
+
+
+def test_real_writers_deterministic_replicates_relay_and_telemetry(tmp_path: Path) -> None:
+    # 1. Deterministic 3-replicate witness stored as ONE receipt file on disk,
+    #    referenced 3 times in ledger/relay/<problem_id>.json and attested in TelemetryStore.
+    run_relay = tmp_path / "run-det-relay"
+    run_id = "run-det-relay-001"
+    problem = _build_real_problem(baseline_metric=1.0)
+    attempt = _build_real_attempt(problem)
+    r1 = _build_real_receipt(problem, attempt, metric_value=0.85, verified_offset_s=0)
+    r2 = _build_real_receipt(
+        problem, attempt, metric_value=0.85, verified_offset_s=15, duration_seconds=11.2
+    )
+    r3 = _build_real_receipt(
+        problem, attempt, metric_value=0.85, verified_offset_s=30, duration_seconds=9.8
+    )
+    # Content-addressed deterministic receipts share one receipt_id and one file on disk.
+    assert r1.receipt_id == r2.receipt_id == r3.receipt_id
+
+    store = LedgerStore(run_relay / "ledger")
+    store.save_problem(problem)
+    store.save_attempt(attempt)
+    store.save_receipt(r1)
+    assert len(list((run_relay / "ledger" / "receipts").glob("*.json"))) == 1
+
+    _write_json(
+        run_relay / "ledger" / "relay" / f"{problem.problem_id}.json",
+        [[r1.receipt_id, r2.receipt_id, r3.receipt_id]],
+    )
+    _write_json(run_relay / "status.json", {"run_id": run_id})
+    with TelemetryStore(run_relay / "telemetry.sqlite") as tel:
+        tel.append(
+            run_id,
+            kind=EventKind.ORACLE_VERDICT,
+            tick=1,
+            ts_ms=1000,
+            model_id="auto-gpt-6.3-astra",
+            payload={
+                "attempt_id": attempt.attempt_id,
+                "receipt_id": r1.receipt_id,
+                "rollout_id": f"{run_id}-leg-000",
+                "verdict": "pass",
+                "metric_value": 0.85,
+                "replicates": 3,
+                "promoted": True,
+                "evidence_level": int(EvidenceLevel.LIMITED),
+                "security_acceptance": True,
+                "witness_node": "witness-01",
+            },
+        )
+        tel.append(
+            run_id,
+            kind=EventKind.LEG_COMPLETED,
+            tick=2,
+            ts_ms=2000,
+            model_id="auto-gpt-6.3-astra",
+            payload={
+                "attempt_id": attempt.attempt_id,
+                "leg_id": f"{run_id}-leg-000",
+                "stop_reason": "submitted",
+                "replicates": 3,
+                "promoted": True,
+            },
+        )
+
+    traces, report = harvest_run(run_relay, HarvestConfig(min_replicates=3, min_evidence_level=2))
+    assert report.records_written == 1
+    assert report.sft_positive == 1
+    assert traces[0].replicates == 3
+    assert traces[0].receipt_id == r1.receipt_id
+    assert traces[0].metric == 0.85
+
+    # 2. Single receipt file on disk WITHOUT relay/<problem_id>.json, attested via telemetry.
+    run_tel = tmp_path / "run-det-tel"
+    store2 = LedgerStore(run_tel / "ledger")
+    store2.save_problem(problem)
+    store2.save_attempt(attempt)
+    store2.save_receipt(r1)
+    _write_json(run_tel / "status.json", {"run_id": "run-det-tel-001"})
+    with TelemetryStore(run_tel / "telemetry.sqlite") as tel:
+        tel.append(
+            "run-det-tel-001",
+            kind=EventKind.ORACLE_VERDICT,
+            tick=1,
+            ts_ms=1000,
+            payload={
+                "attempt_id": attempt.attempt_id,
+                "receipt_id": r1.receipt_id,
+                "rollout_id": "run-det-tel-001-leg-000",
+                "verdict": "pass",
+                "metric_value": 0.85,
+                "replicates": 3,
+                "promoted": True,
+                "evidence_level": int(EvidenceLevel.LIMITED),
+                "security_acceptance": True,
+            },
+        )
+
+    traces2, report2 = harvest_run(run_tel, HarvestConfig(min_replicates=3, min_evidence_level=2))
+    assert report2.records_written == 1
+    assert report2.sft_positive == 1
+    assert traces2[0].replicates == 3
+
+    # 3. Never inflate replicates when a receipt in the relay batch is missing or fails security.
+    run_bad_relay = tmp_path / "run-bad-relay"
+    store3 = LedgerStore(run_bad_relay / "ledger")
+    store3.save_problem(problem)
+    att_missing = _build_real_attempt(problem, created_offset_s=1)
+    rec_ok = _build_real_receipt(problem, att_missing, metric_value=0.80)
+    store3.save_attempt(att_missing)
+    store3.save_receipt(rec_ok)
+
+    att_unsec = _build_real_attempt(problem, created_offset_s=2)
+    rec_unsec = _build_real_receipt(
+        problem,
+        att_unsec,
+        metric_value=0.80,
+        security_acceptance=False,
+        sandbox_kind=SandboxKind.DOCKER,
+    )
+    store3.save_attempt(att_unsec)
+    store3.save_receipt(rec_unsec)
+
+    _write_json(
+        run_bad_relay / "ledger" / "relay" / f"{problem.problem_id}.json",
+        [
+            [rec_ok.receipt_id, "f" * 64, rec_ok.receipt_id],
+            [rec_unsec.receipt_id, rec_unsec.receipt_id, rec_unsec.receipt_id],
+        ],
+    )
+    bad_traces, bad_report = harvest_run(
+        run_bad_relay,
+        HarvestConfig(min_replicates=3, min_evidence_level=2, include_negatives=True),
+    )
+    assert bad_traces == []
+    assert bad_report.records_written == 0
+    assert bad_report.rejected_unverified == 2
+    assert bad_report.skipped_corrupt >= 1
+
+
+def test_conservative_witnessed_median_even_quorum(tmp_path: Path) -> None:
+    # Minimize: baseline=0.95, noise_floor=0.005 (threshold 0.94525).
+    # 4 receipts: [0.90, 0.94, 0.95, 0.96].
+    # Averaged median = 0.945 (would pass sft_positive); conservative witnessed_median = 0.95 (rejects sft_positive).
+    run_min = tmp_path / "run-even-min"
+    _make_problem(run_min, direction="minimize", baseline_metric=0.95)
+    min_att = "a" * 32
+    _make_attempt(run_min, attempt_id=min_att)
+    for idx, val in enumerate((0.90, 0.94, 0.95, 0.96)):
+        _make_receipt(
+            run_min,
+            receipt_id=f"a{idx}" + "0" * 30,
+            attempt_id=min_att,
+            verdict="pass",
+            metric_value=val,
+            evidence_level=2,
+            security_acceptance=True,
+        )
+
+    min_traces, min_report = harvest_run(
+        run_min,
+        HarvestConfig(
+            noise_floor_ratio=0.005,
+            min_replicates=4,
+            min_evidence_level=2,
+            include_non_improving=True,
+        ),
+    )
+    assert min_report.sft_positive == 0
+    assert min_report.rlvr_positive == 1
+    assert len(min_traces) == 1
+    assert min_traces[0].split == "rlvr_positive"
+    assert min_traces[0].metric == 0.95
+    assert min_traces[0].replicates == 4
+
+    # Maximize: baseline=0.80, noise_floor=0.005 (threshold 0.804).
+    # 4 receipts: [0.79, 0.80, 0.81, 0.90].
+    # Averaged median = 0.805 (would pass sft_positive); conservative witnessed_median = 0.80 (rejects sft_positive).
+    run_max = tmp_path / "run-even-max"
+    _make_problem(run_max, direction="maximize", baseline_metric=0.80)
+    max_att = "b" * 32
+    _make_attempt(run_max, attempt_id=max_att)
+    for idx, val in enumerate((0.79, 0.80, 0.81, 0.90)):
+        _make_receipt(
+            run_max,
+            receipt_id=f"b{idx}" + "0" * 30,
+            attempt_id=max_att,
+            verdict="pass",
+            metric_value=val,
+            evidence_level=2,
+            security_acceptance=True,
+        )
+
+    max_traces, max_report = harvest_run(
+        run_max,
+        HarvestConfig(
+            noise_floor_ratio=0.005,
+            min_replicates=4,
+            min_evidence_level=2,
+            include_non_improving=True,
+        ),
+    )
+    assert max_report.sft_positive == 0
+    assert max_report.rlvr_positive == 1
+    assert len(max_traces) == 1
+    assert max_traces[0].split == "rlvr_positive"
+    assert max_traces[0].metric == 0.80
+    assert max_traces[0].replicates == 4
+
+
+def test_receipt_attribution_replicate_consistency_and_provenance(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run-attrib"
+    _make_problem(run_dir, problem_id="prob-a", direction="minimize", baseline_metric=1.0)
+    _make_problem(run_dir, problem_id="prob-b", direction="minimize", baseline_metric=1.0)
+
+    # 1. Cross-problem receipt mismatch (attempt belongs to prob-a, receipts belong to prob-b).
+    att_cross = "1" * 32
+    _make_attempt(run_dir, attempt_id=att_cross, problem_id="prob-a")
+    for idx in range(3):
+        _make_receipt(
+            run_dir,
+            receipt_id=f"1{idx}" + "0" * 30,
+            attempt_id=att_cross,
+            problem_id="prob-b",
+            verdict="pass",
+            metric_value=0.80,
+            evidence_level=2,
+            security_acceptance=True,
+        )
+
+    # 2. Inconsistent replicate set: 3 qualifying PASS + 1 unsecure PASS -> disqualified.
+    att_inconsistent_sec = "2" * 32
+    _make_attempt(run_dir, attempt_id=att_inconsistent_sec, problem_id="prob-a")
+    for idx in range(3):
+        _make_receipt(
+            run_dir,
+            receipt_id=f"2{idx}" + "0" * 30,
+            attempt_id=att_inconsistent_sec,
+            problem_id="prob-a",
+            verdict="pass",
+            metric_value=0.80,
+            evidence_level=2,
+            security_acceptance=True,
+        )
+    _make_receipt(
+        run_dir,
+        receipt_id="29" + "0" * 30,
+        attempt_id=att_inconsistent_sec,
+        problem_id="prob-a",
+        verdict="pass",
+        metric_value=0.80,
+        evidence_level=2,
+        security_acceptance=False,
+    )
+
+    # 3. 3 qualifying PASS + 1 malformed receipt referencing same attempt_id -> disqualified.
+    att_corrupt_rep = "3" * 32
+    _make_attempt(run_dir, attempt_id=att_corrupt_rep, problem_id="prob-a")
+    for idx in range(3):
+        _make_receipt(
+            run_dir,
+            receipt_id=f"3{idx}" + "0" * 30,
+            attempt_id=att_corrupt_rep,
+            problem_id="prob-a",
+            verdict="pass",
+            metric_value=0.80,
+            evidence_level=2,
+            security_acceptance=True,
+        )
+    _write_json(
+        run_dir / "ledger" / "receipts" / "39-malformed.json",
+        {
+            "receipt_id": "39" + "0" * 30,
+            "attempt_id": att_corrupt_rep,
+            "problem_id": "prob-a",
+            "verdict": "pass",
+            "evidence_level": 2,
+            "security_acceptance": "not-a-bool",
+        },
+    )
+
+    # 4. Inconsistent environment_digest across passing replicates -> disqualified.
+    att_env_mismatch = "4" * 32
+    _make_attempt(run_dir, attempt_id=att_env_mismatch, problem_id="prob-a")
+    for idx, env_dig in enumerate(("c" * 64, "c" * 64, "d" * 64)):
+        _write_json(
+            run_dir / "ledger" / "receipts" / f"4{idx}{'0' * 30}.json",
+            {
+                "receipt_id": f"4{idx}" + "0" * 30,
+                "attempt_id": att_env_mismatch,
+                "problem_id": "prob-a",
+                "verdict": "pass",
+                "metric_value": 0.80,
+                "evidence_level": 2,
+                "security_acceptance": True,
+                "environment_digest": env_dig,
+                "replayed_from_base_sha": "9ceee97713fe8b4602481994976cd52176591d5b",
+                "verified_at": "2026-12-20T05:10:00+00:00",
+            },
+        )
+
+    # 5. replayed_from_base_sha disagrees with attempt.base_sha -> disqualified.
+    att_sha_mismatch = "5" * 32
+    _make_attempt(run_dir, attempt_id=att_sha_mismatch, problem_id="prob-a")
+    for idx in range(3):
+        _write_json(
+            run_dir / "ledger" / "receipts" / f"5{idx}{'0' * 30}.json",
+            {
+                "receipt_id": f"5{idx}" + "0" * 30,
+                "attempt_id": att_sha_mismatch,
+                "problem_id": "prob-a",
+                "verdict": "pass",
+                "metric_value": 0.80,
+                "evidence_level": 2,
+                "security_acceptance": True,
+                "environment_digest": "c" * 64,
+                "replayed_from_base_sha": "1111111111111111111111111111111111111111",
+                "verified_at": "2026-12-20T05:10:00+00:00",
+            },
+        )
+
+    traces, report = harvest_run(
+        run_dir,
+        HarvestConfig(min_replicates=3, min_evidence_level=2, include_negatives=True),
+    )
+    assert traces == []
+    assert report.records_written == 0
+    assert report.rejected_unverified == 5
+    assert report.skipped_corrupt >= 4
+
+
+def test_error_precedence_and_mixed_contradictory_receipts_with_negatives(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run-mixed-neg"
+    _make_problem(run_dir, direction="minimize", baseline_metric=1.0)
+
+    # 1. Mixed pass + fail (flaky) with include_negatives=True -> emit NEITHER split.
+    att_pass_fail = "1" * 32
+    _make_attempt(run_dir, attempt_id=att_pass_fail)
+    for idx in range(3):
+        _make_receipt(
+            run_dir,
+            receipt_id=f"1{idx}" + "0" * 30,
+            attempt_id=att_pass_fail,
+            verdict="pass",
+            metric_value=0.80,
+        )
+    _make_receipt(
+        run_dir,
+        receipt_id="1f" + "0" * 30,
+        attempt_id=att_pass_fail,
+        verdict="fail",
+        metric_value=None,
+    )
+
+    # 2. Mixed error + fail -> error precedence rejects completely.
+    att_err_fail = "2" * 32
+    _make_attempt(run_dir, attempt_id=att_err_fail)
+    _make_receipt(
+        run_dir,
+        receipt_id="20" + "0" * 30,
+        attempt_id=att_err_fail,
+        verdict="error",
+        metric_value=None,
+    )
+    _make_receipt(
+        run_dir,
+        receipt_id="21" + "0" * 30,
+        attempt_id=att_err_fail,
+        verdict="fail",
+        metric_value=None,
+    )
+
+    # 3. Mixed error + rejected_hostile -> error precedence rejects completely.
+    att_err_hostile = "3" * 32
+    _make_attempt(run_dir, attempt_id=att_err_hostile)
+    _make_receipt(
+        run_dir,
+        receipt_id="30" + "0" * 30,
+        attempt_id=att_err_hostile,
+        verdict="error",
+        metric_value=None,
+    )
+    _make_receipt(
+        run_dir,
+        receipt_id="31" + "0" * 30,
+        attempt_id=att_err_hostile,
+        verdict="rejected_hostile",
+        metric_value=None,
+        evidence_level=0,
+        security_acceptance=False,
+    )
+
+    # 4. TIMEOUT receipt -> treated as infra/error, never emitted as rlvr_negative.
+    att_timeout = "4" * 32
+    _make_attempt(run_dir, attempt_id=att_timeout)
+    _make_receipt(
+        run_dir,
+        receipt_id="40" + "0" * 30,
+        attempt_id=att_timeout,
+        verdict="timeout",
+        metric_value=None,
+    )
+
+    # 5. screen_rejected combined with a conflicting receipt -> rejected cleanly.
+    att_screen_conflict = "5" * 32
+    _make_attempt(
+        run_dir,
+        attempt_id=att_screen_conflict,
+        metadata={"run_status": "screen_rejected"},
+    )
+    _make_receipt(
+        run_dir,
+        receipt_id="50" + "0" * 30,
+        attempt_id=att_screen_conflict,
+        verdict="fail",
+        metric_value=None,
+    )
+
+    # 6. worker_error combined with rejected_hostile -> rejected cleanly.
+    att_worker_err = "6" * 32
+    _make_attempt(
+        run_dir,
+        attempt_id=att_worker_err,
+        metadata={"run_status": "worker_error"},
+    )
+    _make_receipt(
+        run_dir,
+        receipt_id="60" + "0" * 30,
+        attempt_id=att_worker_err,
+        verdict="rejected_hostile",
+        metric_value=None,
+        evidence_level=0,
+        security_acceptance=False,
+    )
+
+    traces, report = harvest_run(
+        run_dir,
+        HarvestConfig(min_replicates=3, min_evidence_level=2, include_negatives=True),
+    )
+    assert traces == []
+    assert report.records_written == 0
+    assert report.sft_positive == 0
+    assert report.rlvr_positive == 0
+    assert report.rlvr_negative == 0
+    assert report.rejected_unverified == 6
+
+
+def test_strict_rollout_and_run_attribution(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run-ambig-rollout"
+    run_id = "run-ambig-001"
+    problem = _build_real_problem(baseline_metric=1.0)
+    att1 = _build_real_attempt(problem, created_offset_s=1)
+    att2 = _build_real_attempt(problem, created_offset_s=2)
+    att_clean = _build_real_attempt(problem, created_offset_s=3)
+
+    store = LedgerStore(run_dir / "ledger")
+    store.save_problem(problem)
+    relay_batches: list[list[str]] = []
+    for att in (att1, att2, att_clean):
+        store.save_attempt(att)
+        rec = _build_real_receipt(problem, att, metric_value=0.80)
+        store.save_receipt(rec)
+        relay_batches.append([rec.receipt_id, rec.receipt_id, rec.receipt_id])
+    _write_json(run_dir / "ledger" / "relay" / f"{problem.problem_id}.json", relay_batches)
+    _write_json(run_dir / "status.json", {"run_id": run_id})
+
+    shared_rollout = f"{run_id}-leg-shared"
+    clean_rollout = f"{run_id}-leg-clean"
+    with TelemetryStore(run_dir / "telemetry.sqlite") as tel:
+        # Shared rollout mapped to BOTH att1 and att2 -> ambiguous!
+        tel.append(
+            run_id,
+            kind=EventKind.TOOL_EXEC,
+            tick=1,
+            ts_ms=1000,
+            payload={"rollout_id": shared_rollout, "tool": "shared_tool", "ok": True},
+        )
+        tel.append(
+            run_id,
+            kind=EventKind.LEG_COMPLETED,
+            tick=2,
+            ts_ms=1100,
+            payload={"rollout_id": shared_rollout, "attempt_id": att1.attempt_id, "replicates": 3},
+        )
+        tel.append(
+            run_id,
+            kind=EventKind.LEG_COMPLETED,
+            tick=3,
+            ts_ms=1200,
+            payload={"rollout_id": shared_rollout, "attempt_id": att2.attempt_id, "replicates": 3},
+        )
+        # Clean rollout owned uniquely by att_clean in run_id.
+        tel.append(
+            run_id,
+            kind=EventKind.TOOL_EXEC,
+            tick=4,
+            ts_ms=1300,
+            payload={"rollout_id": clean_rollout, "tool": "clean_tool", "ok": True},
+        )
+        tel.append(
+            run_id,
+            kind=EventKind.LEG_COMPLETED,
+            tick=5,
+            ts_ms=1400,
+            payload={
+                "rollout_id": clean_rollout,
+                "attempt_id": att_clean.attempt_id,
+                "replicates": 3,
+            },
+        )
+        # Cross-run rollout_id reuse: same rollout_id appears under a second run_id -> ambiguous.
+        tel.append(
+            "foreign-run-999",
+            kind=EventKind.TOOL_EXEC,
+            tick=1,
+            ts_ms=1500,
+            payload={"rollout_id": shared_rollout, "tool": "foreign_run_tool", "ok": True},
+        )
+
+    # Journal for shared_rollout must NOT attach to att1 or att2.
+    journals_dir = run_dir / "journals"
+    journals_dir.mkdir(parents=True, exist_ok=True)
+    (journals_dir / f"{shared_rollout}.jsonl").write_text(
+        json.dumps({"event": "exec_started", "tool": "leaked_journal_step"}) + "\n",
+        encoding="utf-8",
+    )
+    # Journal for clean_rollout has one valid line and one foreign-attempt line.
+    (journals_dir / f"{clean_rollout}.jsonl").write_text(
+        json.dumps(
+            {
+                "event": "exec_started",
+                "run_id": run_id,
+                "rollout_id": clean_rollout,
+                "attempt_id": att_clean.attempt_id,
+                "tool": "owned_journal_step",
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "event": "exec_started",
+                "run_id": run_id,
+                "rollout_id": clean_rollout,
+                "attempt_id": att1.attempt_id,
+                "tool": "foreign_attempt_step",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    traces, report = harvest_run(run_dir, HarvestConfig(min_replicates=3, min_evidence_level=2))
+    assert report.skipped_corrupt >= 2
+    by_att = {t.attempt_id: t for t in traces}
+    assert by_att[att1.attempt_id].tool_trace == ()
+    assert by_att[att2.attempt_id].tool_trace == ()
+    clean_tools = [step.get("tool") for step in by_att[att_clean.attempt_id].tool_trace]
+    assert "owned_journal_step" in clean_tools
+    assert "clean_tool" in clean_tools
+    assert "foreign_attempt_step" not in clean_tools
+    assert "leaked_journal_step" not in clean_tools
+
+
+def test_invalid_vs_absent_problem_metric_metadata(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run-bad-meta"
+
+    # 1. Invalid direction value must fail closed (never silently default to minimize).
+    _write_json(
+        run_dir / "ledger" / "problems" / "prob-bad-dir.json",
+        {
+            "problem_id": "prob-bad-dir",
+            "base_sha": "9ceee97713fe8b4602481994976cd52176591d5b",
+            "baseline_metric": 1.0,
+            "verifier": {"direction": "sideways"},
+        },
+    )
+    att_bad_dir = "1" * 32
+    _make_attempt(run_dir, attempt_id=att_bad_dir, problem_id="prob-bad-dir")
+    for idx in range(3):
+        _make_receipt(
+            run_dir,
+            receipt_id=f"1{idx}" + "0" * 30,
+            attempt_id=att_bad_dir,
+            problem_id="prob-bad-dir",
+            metric_value=0.50,
+        )
+
+    # 2. Malformed baseline_metric (bool, str, NaN) must fail closed even if promoted=True.
+    for tag, raw_baseline in (("bool", "true"), ("str", '"0.95"'), ("nan", "NaN")):
+        pid = f"prob-bad-base-{tag}"
+        pfile = run_dir / "ledger" / "problems" / f"{pid}.json"
+        pfile.parent.mkdir(parents=True, exist_ok=True)
+        pfile.write_text(
+            f'{{"problem_id": "{pid}", "base_sha": "9ceee97713fe8b4602481994976cd52176591d5b", '
+            f'"baseline_metric": {raw_baseline}, "verifier": {{"direction": "minimize"}}}}\n',
+            encoding="utf-8",
+        )
+        aid = f"{tag[0]}{tag[1]}" + "0" * 30
+        _make_attempt(run_dir, attempt_id=aid, problem_id=pid)
+        for idx in range(3):
+            _make_receipt(
+                run_dir,
+                receipt_id=f"{tag[0]}{idx}" + "0" * 30,
+                attempt_id=aid,
+                problem_id=pid,
+                metric_value=0.50,
+            )
+
+    # 3. Genuinely absent baseline_metric (null) + frontier promotion still emits sft_positive.
+    _make_problem(
+        run_dir, problem_id="prob-absent-base", direction="minimize", baseline_metric=None
+    )
+    att_ok = "9" * 32
+    _make_attempt(run_dir, attempt_id=att_ok, problem_id="prob-absent-base")
+    for idx in range(3):
+        _make_receipt(
+            run_dir,
+            receipt_id=f"9{idx}" + "0" * 30,
+            attempt_id=att_ok,
+            problem_id="prob-absent-base",
+            metric_value=0.50,
+        )
+    _write_json(
+        run_dir / "status.json",
+        {
+            "run_id": "run-bad-meta-001",
+            "cluster_state": {
+                "frontier": [
+                    {"problem_id": "prob-bad-base-bool", "best_attempt_id": "bo" + "0" * 30},
+                    {"problem_id": "prob-absent-base", "best_attempt_id": att_ok},
+                ]
+            },
+        },
+    )
+
+    traces, report = harvest_run(run_dir, HarvestConfig(min_replicates=3, min_evidence_level=2))
+    assert report.skipped_corrupt == 4
+    assert report.rejected_unverified == 4
+    assert report.records_written == 1
+    assert traces[0].attempt_id == att_ok
+    assert traces[0].split == "sft_positive"
+
+
+def test_secret_redaction_patterns_and_extra_secret_idempotency() -> None:
+    fake_home = "/ho" + "me/alice/keys/id_rsa"
+    sample = (
+        "OPENAI_API_KEY=oai_secret_value_123\n"
+        "SWARMLAB_WORKER_TOKEN=sw_worker_tok_987\n"
+        "ANTHROPIC_API_KEY=ant_key_456\n"
+        "CUSTOM_SERVICE_TOKEN=svc_tok_abc\n"
+        "DB_SECRET=topsecret_db_val\n"
+        "PG_PASSWORD=pg_pass_val\n"
+        "SERVICE_API_KEY=svc_api_val\n"
+        "x-api-key: hdr_x_api_val\n"
+        "api-key: hdr_api_val\n"
+        "X-Swarmlab-Control-Token: ctrl_tok_val\n"
+        "X-Swarmlab-Worker-Token: wrk_tok_val\n"
+        "Authorization: Basic dXNlcjpwYXNz\n"
+        '{"password": "json_pw_val", "api_key": "json_key_val", '
+        '"token": "json_tok_val", "secret": "json_sec_val"}\n'
+        "postgres://dbuser:dbpass99@db.internal:5432/prod\n"
+        "https://botuser:botpass88@api.example.invalid/v1\n"
+        f"path={fake_home} email=alice@example.com\n"
+        "let token = 0;\n"
+    )
+    redacted = redact_secrets(sample)
+    for leaked in (
+        "oai_secret_value_123",
+        "sw_worker_tok_987",
+        "ant_key_456",
+        "svc_tok_abc",
+        "topsecret_db_val",
+        "pg_pass_val",
+        "svc_api_val",
+        "hdr_x_api_val",
+        "hdr_api_val",
+        "ctrl_tok_val",
+        "wrk_tok_val",
+        "dXNlcjpwYXNz",
+        "json_pw_val",
+        "json_key_val",
+        "json_tok_val",
+        "json_sec_val",
+        "dbpass99",
+        "botpass88",
+        "alice",
+    ):
+        assert leaked not in redacted
+    assert "let token = 0;" in redacted
+    assert redact_secrets(redacted) == redacted
+
+    # True idempotency when extra_secrets are substrings of "[REDACTED]" or blank.
+    extras = ("RED", "ACT", "REDACTED", "", "   ")
+    text = "alpha RED beta ACT gamma [REDACTED] delta"
+    once = redact_secrets(text, extra_secrets=extras)
+    twice = redact_secrets(once, extra_secrets=extras)
+    assert once == "alpha [REDACTED] beta [REDACTED] gamma [REDACTED] delta"
+    assert twice == once
+    assert "[[" not in once
+
+
+def test_cross_run_dedup_index_validation_sqlite_wal_append_corrupt_and_cli_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. Cross-run shared-ledger dedup: different run_ids, same (attempt_id, receipt_id).
+    problem = _build_real_problem(baseline_metric=1.0)
+    attempt = _build_real_attempt(problem)
+    receipt = _build_real_receipt(problem, attempt, metric_value=0.80)
+
+    run_a = tmp_path / "run-alpha"
+    run_b = tmp_path / "run-beta"
+    for rdir, rid in ((run_a, "run-alpha-001"), (run_b, "run-beta-002")):
+        st = LedgerStore(rdir / "ledger")
+        st.save_problem(problem)
+        st.save_attempt(attempt)
+        st.save_receipt(receipt)
+        _write_json(
+            rdir / "ledger" / "relay" / f"{problem.problem_id}.json",
+            [[receipt.receipt_id, receipt.receipt_id, receipt.receipt_id]],
+        )
+        _write_json(rdir / "status.json", {"run_id": rid})
+
+    traces, report = harvest_runs([run_a, run_b], HarvestConfig(min_replicates=3))
+    assert report.runs_scanned == 2
+    assert report.records_written == 1
+    assert report.duplicates_skipped == 1
+    assert traces[0].record_id == compute_record_id(attempt.attempt_id, receipt.receipt_id)
+
+    # 2. JSONL record_id validation in load_existing_record_ids matches 64-hex SHA-256 format.
+    idx_file = tmp_path / "index.jsonl"
+    valid_rid = compute_record_id(attempt.attempt_id, receipt.receipt_id)
+    idx_file.write_text(
+        json.dumps({"record_id": valid_rid})
+        + "\n"
+        + json.dumps({"record_id": "not-a-64-hex-sha256"})
+        + "\n"
+        + "not-a-64-hex-plaintext\n",
+        encoding="utf-8",
+    )
+    ids, lines, corrupt_cnt = load_existing_record_ids(idx_file)
+    assert ids == {valid_rid}
+    assert len(lines) == 1
+    assert corrupt_cnt == 2
+
+    # 3. --append-dedup refuses to silently drop corrupt lines from existing --out.
+    corrupt_out = tmp_path / "existing-corrupt.jsonl"
+    original_content = json.dumps({"record_id": valid_rid}) + "\n{truncated-corrupt-line\n"
+    corrupt_out.write_text(original_content, encoding="utf-8")
+    with pytest.raises(ValueError, match="corrupt JSONL line"):
+        harvest_to_jsonl([run_a], corrupt_out, HarvestConfig(min_replicates=3), append_dedup=True)
+    assert corrupt_out.read_text(encoding="utf-8") == original_content
+
+    # 4. SQLite WAL: active WAL reads cleanly in mode=ro; refuses symlink and refuses
+    #    falling back to immutable=1 when -wal exists and mode=ro fails.
+    wal_run = tmp_path / "run-wal"
+    st_w = LedgerStore(wal_run / "ledger")
+    st_w.save_problem(problem)
+    st_w.save_attempt(attempt)
+    st_w.save_receipt(receipt)
+    _write_json(
+        wal_run / "ledger" / "relay" / f"{problem.problem_id}.json",
+        [[receipt.receipt_id, receipt.receipt_id, receipt.receipt_id]],
+    )
+    _write_json(wal_run / "status.json", {"run_id": "run-wal-001"})
+    tel = TelemetryStore(wal_run / "telemetry.sqlite")
+    try:
+        tel.append(
+            "run-wal-001",
+            kind=EventKind.ORACLE_VERDICT,
+            tick=1,
+            ts_ms=1000,
+            payload={
+                "attempt_id": attempt.attempt_id,
+                "receipt_id": receipt.receipt_id,
+                "rollout_id": "run-wal-001-leg-000",
+                "verdict": "pass",
+                "metric_value": 0.80,
+                "replicates": 3,
+                "promoted": True,
+                "evidence_level": int(EvidenceLevel.LIMITED),
+                "security_acceptance": True,
+                "witness_node": "wal-witness-node",
+            },
+        )
+        # While TelemetryStore connection is still open, WAL sidecar holds uncheckpointed rows.
+        assert (wal_run / "telemetry.sqlite-wal").exists()
+        wal_traces, wal_report = harvest_run(wal_run, HarvestConfig(min_replicates=3))
+        assert wal_report.records_written == 1
+        assert wal_traces[0].witness_meta["witness_node"] == "wal-witness-node"
+
+        # Simulate mode=ro failing while -wal exists -> must refuse immutable=1 fallback.
+        real_connect = sqlite3.connect
+
+        def _fail_ro(database: str, *args: object, **kwargs: object) -> sqlite3.Connection:
+            if "mode=ro" in database and "immutable=1" not in database:
+                raise sqlite3.OperationalError("readonly directory")
+            return real_connect(database, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(sqlite3, "connect", _fail_ro)
+        with pytest.raises(ValueError, match="uncheckpointed SQLite WAL"):
+            harvest_run(wal_run, HarvestConfig(min_replicates=3))
+        monkeypatch.setattr(sqlite3, "connect", real_connect)
+    finally:
+        tel.close()
+
+    # Symlink telemetry.sqlite is refused strictly.
+    sym_run = tmp_path / "run-sym-db"
+    sym_run.mkdir(parents=True)
+    (sym_run / "telemetry.sqlite").symlink_to(wal_run / "telemetry.sqlite")
+    with pytest.raises(ValueError, match="symlink"):
+        harvest_run(sym_run, HarvestConfig(min_replicates=3))
+
+    # 5. CLI error handling (no raw tracebacks) and --max-trace-field-chars flag.
+    with pytest.raises(SystemExit) as missing_exc:
+        main(["--run-dir", str(tmp_path / "does-not-exist"), "--out", str(tmp_path / "x.jsonl")])
+    assert missing_exc.value.code == 2
+    assert "does-not-exist" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as bad_cfg_exc:
+        main(
+            [
+                "--run-dir",
+                str(run_a),
+                "--out",
+                str(tmp_path / "x.jsonl"),
+                "--max-trace-field-chars",
+                "10",
+            ]
+        )
+    assert bad_cfg_exc.value.code == 2
+    assert "max_trace_field_chars" in capsys.readouterr().err
+
+    # Verify --max-trace-field-chars actually truncates long fields in tool_trace.
+    jpath = run_a / "journals" / f"{attempt.attempt_id}.jsonl"
+    jpath.parent.mkdir(parents=True, exist_ok=True)
+    jpath.write_text(
+        json.dumps({"event": "exec_started", "detail": "X" * 200}) + "\n",
+        encoding="utf-8",
+    )
+    out_trunc = tmp_path / "out-trunc.jsonl"
+    rc = main(
+        [
+            "--run-dir",
+            str(run_a),
+            "--out",
+            str(out_trunc),
+            "--min-replicates",
+            "3",
+            "--max-trace-field-chars",
+            "64",
+        ]
+    )
+    assert rc == 0
+    _ = capsys.readouterr()
+    rec_row = cast(dict[str, object], json.loads(out_trunc.read_text(encoding="utf-8").strip()))
+    trace_steps = cast(list[dict[str, object]], rec_row["tool_trace"])
+    assert len(trace_steps) == 1
+    detail_str = cast(str, trace_steps[0]["detail"])
+    assert len(detail_str) <= 64
+    assert detail_str.endswith("[TRUNCATED]")

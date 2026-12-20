@@ -8,19 +8,41 @@ Security and quality invariants:
 
 - Vacuous/empty patches (``patch_diff.strip() == ""``) never enter positive
   splits (``sft_positive`` or ``rlvr_positive``).
-- ``worker_error``, ``infra_error``, missing-receipt, and
-  ``security_acceptance == False`` attempts never enter positive splits.
-- ``sft_positive`` requires ``verdict == "pass"``, ``security_acceptance is True``,
+- ``worker_error``, ``infra_error``, missing-receipt, malformed-receipt,
+  ``Verdict.ERROR``, ``Verdict.TIMEOUT``, contradictory mixed-verdict, and
+  ``security_acceptance == False`` attempts fail closed and emit neither
+  positive splits nor ``rlvr_negative``.
+- Replicate counting supports deterministic verifiers whose content-addressed
+  receipts deduplicate to a single receipt file on disk, reading replicate
+  batches from ``relay/<problem_id>.json`` and/or cross-checked telemetry
+  (``oracle.verdict.replicates`` / ``leg.completed.replicates``) without ever
+  inflating replicates when any receipt in the batch is missing, corrupt,
+  mismatched, or disqualified.
+- ``sft_positive`` requires unanimous ``verdict == "pass"``,
+  ``security_acceptance is True`` across every replicate, consistent
+  ``replayed_from_base_sha`` and ``environment_digest``,
   ``evidence_level >= config.min_evidence_level``,
   ``replicates >= config.min_replicates``, and genuine direction-aware
-  improvement over ``baseline_metric`` beyond ``noise_floor_ratio`` (or a
-  verified frontier promotion when ``baseline_metric`` is unknown).
+  improvement over ``baseline_metric`` beyond ``noise_floor_ratio`` using
+  SwarmLab's conservative ``witnessed_median`` (or a verified frontier
+  promotion when ``baseline_metric`` is genuinely absent).
+- ``screen_rejected`` telemetry-only note: in live SwarmLab runs
+  (``swarmlab.harness.live_agent``), Tier-1 witness screen rejections return
+  before ``record_live_attempt`` and therefore emit telemetry without writing
+  ``ledger/attempts/<attempt_id>.json``. A ``screen_rejected`` attempt is only
+  harvested into ``rlvr_negative`` when an attempt artifact is explicitly
+  persisted in ``ledger/attempts/`` alongside a consistent non-escalated screen
+  signal and zero full-verification receipts.
 - All text fields (``patch_diff``, ``tool_trace``, ``model_id``,
-  ``witness_meta``) pass through deterministic secret redaction.
+  ``witness_meta``) pass through deterministic, idempotent secret redaction
+  plus ``swarmlab.harness.scrub.scrub_text``.
 - Output files refuse symlinks and write atomically via temp file + fsync +
-  ``os.replace`` with cross-run incremental deduplication.
+  ``os.replace`` with cross-run incremental deduplication keyed on
+  ``(attempt_id, receipt_id)``.
 - Corrupt or truncated journal/ledger/telemetry entries are counted in
-  ``HarvestReport.skipped_corrupt`` instead of aborting the harvest.
+  ``HarvestReport.skipped_corrupt`` instead of aborting the harvest, while
+  ``--append-dedup`` refuses to silently drop corrupt lines from an existing
+  output corpus.
 """
 
 from __future__ import annotations
@@ -33,7 +55,6 @@ import math
 import os
 import re
 import sqlite3
-import statistics
 import sys
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
@@ -41,9 +62,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, Literal, cast
-from urllib.parse import quote
 
 from swarmlab.contracts import EvidenceLevel, MetricDirection, Verdict
+from swarmlab.core.relay import witnessed_median
+from swarmlab.harness.scrub import scrub_text
 
 __all__ = [
     "DEFAULT_MAX_PATCH_BYTES",
@@ -83,6 +105,7 @@ _VALID_SPLITS: Final[frozenset[str]] = frozenset({"sft_positive", "rlvr_positive
 _VALID_DIRECTIONS: Final[frozenset[str]] = frozenset(
     {MetricDirection.MINIMIZE.value, MetricDirection.MAXIMIZE.value}
 )
+_VALID_VERDICTS: Final[frozenset[str]] = frozenset(v.value for v in Verdict)
 _INFRA_ERROR_STATUSES: Final[frozenset[str]] = frozenset(
     {
         "worker_error",
@@ -94,10 +117,15 @@ _INFRA_ERROR_STATUSES: Final[frozenset[str]] = frozenset(
         "budget_exhausted",
     }
 )
+_ERROR_VERDICTS: Final[frozenset[str]] = frozenset(
+    {
+        Verdict.ERROR.value,
+        Verdict.TIMEOUT.value,
+    }
+)
 _VERIFIED_NEGATIVE_VERDICTS: Final[frozenset[str]] = frozenset(
     {
         Verdict.FAIL.value,
-        Verdict.TIMEOUT.value,
         Verdict.REJECTED_VACUOUS.value,
     }
 )
@@ -105,10 +133,11 @@ _NEGATIVE_REWARDS: Final[dict[str, float]] = {
     Verdict.REJECTED_HOSTILE.value: -1.0,
     Verdict.REJECTED_VACUOUS.value: -0.75,
     Verdict.FAIL.value: -0.5,
-    Verdict.TIMEOUT.value: -0.5,
     "screen_rejected": -0.25,
 }
 _REDACTED: Final[str] = "[REDACTED]"
+_REDACTED_TAG_RE: Final[re.Pattern[str]] = re.compile(r"\[REDACTED(?::[a-z_]+)?\]")
+_RECORD_ID_RE: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{64}")
 _MAX_REDACT_PASSES: Final[int] = 8
 _MAX_READ_FILE_BYTES: Final[int] = 64 * 1024 * 1024
 
@@ -125,24 +154,34 @@ _REDACT_RULES: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
         ),
         _REDACTED,
     ),
+    # URL embedded credentials (scheme://user:password@host).
+    (
+        re.compile(
+            r"([A-Za-z][A-Za-z0-9+.-]*://)"
+            r"(?!\[REDACTED(?::[a-z_]+)?\]@)[^\s/:@\"'`]*:[^\s/@\"'`]+(?=@)"
+        ),
+        r"\1" + _REDACTED,
+    ),
     # Authorization header values (Bearer, Basic, Token, or bare credential).
     (
         re.compile(
-            r"(?i)(Authorization[ \t]*:[ \t]*)(?!\[REDACTED\])"
+            r"(?i)(Authorization[ \t]*:[ \t]*)(?!\[REDACTED(?::[a-z_]+)?\])"
             r"(?:(?:Bearer|Basic|Token)[ \t]+)?[^\s\r\n,;\"'`]+"
         ),
         r"\1" + _REDACTED,
     ),
-    # SwarmLab worker auth header (either ':' or '=' separator).
+    # Auth / API-key HTTP headers (either ':' or '=' separator).
     (
         re.compile(
-            r"(?i)(X-Swarmlab-Worker-Token[ \t]*[:=][ \t]*)(?!\[REDACTED\])[^\s\r\n,;\"'`]+"
+            r"(?i)((?:X-Swarmlab-(?:Worker|Control)-Token|X-Api-Key|Api-Key)"
+            r"[ \t]*[:=][ \t]*)(?!(?:[\"']?\[REDACTED(?::[a-z_]+)?\]))"
+            r"(?:\"[^\"\r\n]+\"|'[^'\r\n]+'|[^\s\r\n,;\"'`]+)"
         ),
         r"\1" + _REDACTED,
     ),
     # Standalone Bearer tokens outside an Authorization header.
     (
-        re.compile(r"(?i)\bBearer[ \t]+(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{8,}"),
+        re.compile(r"(?i)\bBearer[ \t]+(?!\[REDACTED(?::[a-z_]+)?\])[A-Za-z0-9._~+/=-]{8,}"),
         _REDACTED,
     ),
     # Anthropic / OpenAI API keys.
@@ -185,19 +224,38 @@ _REDACT_RULES: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
         re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),
         _REDACTED,
     ),
-    # Explicit credential key=value assignments (api_key=, secret=, password=, etc.).
+    # JSON double-quoted credential key-value pairs.
     (
         re.compile(
-            r"""(?i)(\b(?:api_key|apikey|access_token|auth_token|worker_token|secret|password)"""
-            r"""[ \t]*=[ \t]*)(?!\[REDACTED\])"""
-            r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s;&,'"`]{6,})"""
+            r'(?i)("(?:[A-Za-z0-9_-]*(?:password|secret|api[_-]?key|apikey|token))"'
+            r'[ \t]*:[ \t]*")(?!\[REDACTED(?::[a-z_]+)?\])[^"\r\n]+(")'
+        ),
+        r"\1" + _REDACTED + r"\2",
+    ),
+    # Single-quoted dict credential key-value pairs.
+    (
+        re.compile(
+            r"(?i)('(?:[A-Za-z0-9_-]*(?:password|secret|api[_-]?key|apikey|token))'"
+            r"[ \t]*:[ \t]*')(?!\[REDACTED(?::[a-z_]+)?\])[^'\r\n]+(')"
+        ),
+        r"\1" + _REDACTED + r"\2",
+    ),
+    # Env-var and key=value credential assignments, including underscore-prefixed
+    # names such as OPENAI_API_KEY=, SWARMLAB_WORKER_TOKEN=, ANTHROPIC_API_KEY=,
+    # *_TOKEN=, *_SECRET=, *_PASSWORD=, and *_API_KEY=.
+    (
+        re.compile(
+            r"""(?i)(\b(?:[A-Za-z0-9_]+_(?:api_key|apikey|token|secret|password)|"""
+            r"""api_key|apikey|access_token|auth_token|worker_token|control_token|"""
+            r"""secret|password)[ \t]*=[ \t]*)(?!(?:["']?\[REDACTED(?::[a-z_]+)?\]))"""
+            r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s;&,'"`]+)"""
         ),
         r"\1" + _REDACTED,
     ),
-    # Hex or high-entropy values assigned to token=.
+    # Hex or high-entropy values assigned to bare token=.
     (
         re.compile(
-            r"""(?i)(\btoken[ \t]*=[ \t]*)(?!\[REDACTED\])"""
+            r"""(?i)(\btoken[ \t]*=[ \t]*)(?!(?:["']?\[REDACTED(?::[a-z_]+)?\]))"""
             r"""(?:"[A-Za-z0-9._~+/=-]{8,}"|'[A-Za-z0-9._~+/=-]{8,}'|"""
             r"""[0-9a-fA-F]{8,}\b|[A-Za-z0-9._~+/=-]{16,})"""
         ),
@@ -209,24 +267,34 @@ _REDACT_RULES: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
 def redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
     """Deterministically redact credentials, tokens, and caller secrets from text.
 
-    Replaces matched secrets with ``[REDACTED]``. Calling this function on
-    already-redacted text is idempotent.
+    Replaces matched secrets with ``[REDACTED]`` and also applies
+    ``swarmlab.harness.scrub.scrub_text``. Caller ``extra_secrets`` are matched
+    in a single non-re-entrant pass that preserves already-emitted ``[REDACTED]``
+    markers, guaranteeing strict idempotency even for substrings of ``[REDACTED]``.
     """
     if not text:
         return text
-    current = text
+
     cleaned_extras = sorted(
-        {secret for secret in extra_secrets if secret},
+        {secret for secret in extra_secrets if secret and secret.strip()},
         key=len,
         reverse=True,
     )
+    extra_pattern: re.Pattern[str] | None = None
+    if cleaned_extras:
+        extra_pattern = re.compile(
+            r"\[REDACTED(?::[a-z_]+)?\]|" + "|".join(re.escape(secret) for secret in cleaned_extras)
+        )
+
+    current = text
     for _ in range(_MAX_REDACT_PASSES):
         previous = current
-        for secret in cleaned_extras:
-            if secret in current:
-                current = current.replace(secret, _REDACTED)
         for pattern, replacement in _REDACT_RULES:
             current = pattern.sub(replacement, current)
+        scrubbed, _ = scrub_text(current)
+        current = _REDACTED_TAG_RE.sub(_REDACTED, scrubbed)
+        if extra_pattern is not None:
+            current = extra_pattern.sub(_REDACTED, current)
         if current == previous:
             return current
     return current
@@ -276,10 +344,14 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     return trimmed + suffix
 
 
-def compute_record_id(attempt_id: str, receipt_id: str | None, run_id: str) -> str:
-    """Compute a deterministic SHA-256 record identifier for cross-run deduplication."""
+def compute_record_id(attempt_id: str, receipt_id: str | None) -> str:
+    """Compute a deterministic SHA-256 record identifier for cross-run deduplication.
+
+    Keyed strictly on ``(attempt_id, receipt_id)`` (omitting ``run_id``) so
+    harvesting a shared ledger across multiple run directories deduplicates cleanly.
+    """
     payload = json.dumps(
-        [attempt_id, receipt_id or "", run_id],
+        [attempt_id, receipt_id or ""],
         separators=(",", ":"),
         ensure_ascii=True,
     )
@@ -530,6 +602,28 @@ class _ParsedReceipt:
     security_acceptance: bool
     verified_at: datetime
     failure_reason: str | None
+    replayed_from_base_sha: str | None
+    environment_digest: str | None
+
+    def evidence_signature(self) -> tuple[object, ...]:
+        return (
+            self.attempt_id,
+            self.problem_id,
+            self.verdict,
+            self.metric_value,
+            self.evidence_level,
+            self.security_acceptance,
+            self.replayed_from_base_sha,
+            self.environment_digest,
+        )
+
+
+class _ReceiptIndex:
+    def __init__(self) -> None:
+        self.by_attempt: dict[str, list[_ParsedReceipt]] = {}
+        self.by_id: dict[str, _ParsedReceipt] = {}
+        self.tainted_attempts: set[str] = set()
+        self.tainted_receipt_ids: set[str] = set()
 
 
 @dataclass(frozen=True)
@@ -550,32 +644,45 @@ class _ProblemMeta:
     base_sha: str | None
 
 
-@dataclass
-class _TelemetryIndex:
-    run_id: str | None = None
-    attempt_to_rollout: dict[str, str] | None = None
-    oracle_by_attempt: dict[str, dict[str, object]] | None = None
-    leg_by_attempt: dict[str, dict[str, object]] | None = None
-    screen_by_attempt: dict[str, dict[str, object]] | None = None
-    model_by_rollout: dict[str, str] | None = None
-    trace_by_rollout: dict[str, list[dict[str, object]]] | None = None
-    trace_by_attempt: dict[str, list[dict[str, object]]] | None = None
+@dataclass(frozen=True)
+class _TaggedTraceEntry:
+    run_id: str | None
+    rollout_id: str | None
+    attempt_id: str | None
+    entry: dict[str, object]
 
-    def __post_init__(self) -> None:
-        if self.attempt_to_rollout is None:
-            self.attempt_to_rollout = {}
-        if self.oracle_by_attempt is None:
-            self.oracle_by_attempt = {}
-        if self.leg_by_attempt is None:
-            self.leg_by_attempt = {}
-        if self.screen_by_attempt is None:
-            self.screen_by_attempt = {}
-        if self.model_by_rollout is None:
-            self.model_by_rollout = {}
-        if self.trace_by_rollout is None:
-            self.trace_by_rollout = {}
-        if self.trace_by_attempt is None:
-            self.trace_by_attempt = {}
+
+@dataclass(frozen=True)
+class _TaggedPayload:
+    run_id: str | None
+    rollout_id: str | None
+    payload: dict[str, object]
+
+
+@dataclass(frozen=True)
+class _StatusMetadata:
+    run_id: str | None
+    leg_by_attempt: dict[str, dict[str, object]]
+    frontier_best: set[str]
+    ambiguous_rollouts: set[str]
+    ambiguous_attempts: set[str]
+
+
+class _TelemetryIndex:
+    def __init__(self) -> None:
+        self.run_id: str | None = None
+        self.has_multiple_runs: bool = False
+        self.attempt_to_rollout: dict[str, str] = {}
+        self.rollout_to_attempt: dict[str, str] = {}
+        self.ambiguous_rollouts: set[str] = set()
+        self.ambiguous_attempts: set[str] = set()
+        self.conflicting_oracle_attempts: set[str] = set()
+        self.oracle_by_attempt: dict[str, _TaggedPayload] = {}
+        self.leg_by_attempt: dict[str, _TaggedPayload] = {}
+        self.screen_by_attempt: dict[str, _TaggedPayload] = {}
+        self.model_by_rollout: dict[str, str] = {}
+        self.trace_by_rollout: dict[str, list[_TaggedTraceEntry]] = {}
+        self.trace_by_attempt: dict[str, list[_TaggedTraceEntry]] = {}
 
 
 def _read_text_nofollow(path: Path, *, max_bytes: int = _MAX_READ_FILE_BYTES) -> str:
@@ -615,35 +722,90 @@ def _load_json_object(path: Path, counters: _MutableCounters) -> dict[str, objec
     return obj
 
 
-def _load_problems(ledger_dir: Path, counters: _MutableCounters) -> dict[str, _ProblemMeta]:
+def _load_problems(
+    ledger_dir: Path, counters: _MutableCounters
+) -> tuple[dict[str, _ProblemMeta], set[str]]:
     problems: dict[str, _ProblemMeta] = {}
+    corrupt_problems: set[str] = set()
     problems_dir = ledger_dir / "problems"
     if problems_dir.is_symlink() or not problems_dir.is_dir():
-        return problems
+        return problems, corrupt_problems
+
     for entry in sorted(problems_dir.glob("*.json")):
+        if entry.is_symlink() or not entry.is_file():
+            continue
         obj = _load_json_object(entry, counters)
         if obj is None:
+            corrupt_problems.add(entry.stem)
             continue
+
         problem_id = _as_nonempty_str(obj.get("problem_id"))
         if problem_id is None:
             counters.skipped_corrupt += 1
+            corrupt_problems.add(entry.stem)
             continue
-        verifier = _as_dict(obj.get("verifier"))
-        raw_dir = _as_str(verifier.get("direction")) if verifier else None
-        direction: DirectionKind = (
-            cast(DirectionKind, raw_dir)
-            if raw_dir in _VALID_DIRECTIONS
-            else MetricDirection.MINIMIZE.value
-        )
-        baseline = _as_finite_float(obj.get("baseline_metric"))
+
+        raw_verifier = obj.get("verifier")
+        verifier = _as_dict(raw_verifier)
+        if raw_verifier is not None and verifier is None:
+            counters.skipped_corrupt += 1
+            corrupt_problems.add(problem_id)
+            problems.pop(problem_id, None)
+            continue
+
+        # Distinguish genuinely absent direction from invalid direction values.
+        raw_verifier_dir = verifier.get("direction") if verifier is not None else None
+        raw_top_dir = obj.get("direction")
+        if (
+            raw_verifier_dir is not None
+            and raw_top_dir is not None
+            and raw_verifier_dir != raw_top_dir
+        ):
+            counters.skipped_corrupt += 1
+            corrupt_problems.add(problem_id)
+            problems.pop(problem_id, None)
+            continue
+        raw_dir = raw_verifier_dir if raw_verifier_dir is not None else raw_top_dir
+        if raw_dir is None:
+            direction: DirectionKind = MetricDirection.MINIMIZE.value
+        elif isinstance(raw_dir, str) and raw_dir in _VALID_DIRECTIONS:
+            direction = cast(DirectionKind, raw_dir)
+        else:
+            counters.skipped_corrupt += 1
+            corrupt_problems.add(problem_id)
+            problems.pop(problem_id, None)
+            continue
+
+        # Distinguish genuinely absent baseline_metric from malformed values.
+        raw_baseline = obj.get("baseline_metric")
+        if raw_baseline is None:
+            baseline: float | None = None
+        else:
+            baseline = _as_finite_float(raw_baseline)
+            if baseline is None:
+                counters.skipped_corrupt += 1
+                corrupt_problems.add(problem_id)
+                problems.pop(problem_id, None)
+                continue
+
         base_sha = _as_nonempty_str(obj.get("base_sha"))
-        problems[problem_id] = _ProblemMeta(
+        meta = _ProblemMeta(
             problem_id=problem_id,
             direction=direction,
             baseline_metric=baseline,
             base_sha=base_sha,
         )
-    return problems
+        if problem_id in corrupt_problems:
+            continue
+        existing = problems.get(problem_id)
+        if existing is not None and existing != meta:
+            counters.skipped_corrupt += 1
+            corrupt_problems.add(problem_id)
+            problems.pop(problem_id, None)
+            continue
+        problems[problem_id] = meta
+
+    return problems, corrupt_problems
 
 
 def _load_attempts(ledger_dir: Path, counters: _MutableCounters) -> dict[str, _ParsedAttempt]:
@@ -682,67 +844,166 @@ def _load_attempts(ledger_dir: Path, counters: _MutableCounters) -> dict[str, _P
     return attempts
 
 
-def _load_receipts(ledger_dir: Path, counters: _MutableCounters) -> dict[str, list[_ParsedReceipt]]:
-    by_attempt: dict[str, list[_ParsedReceipt]] = {}
-    seen_receipts: set[str] = set()
+def _load_receipts(ledger_dir: Path, counters: _MutableCounters) -> _ReceiptIndex:
+    index = _ReceiptIndex()
     receipts_dir = ledger_dir / "receipts"
     if receipts_dir.is_symlink() or not receipts_dir.is_dir():
-        return by_attempt
+        return index
+
     for entry in sorted(receipts_dir.glob("*.json")):
+        if entry.is_symlink() or not entry.is_file():
+            continue
         obj = _load_json_object(entry, counters)
         if obj is None:
+            index.tainted_receipt_ids.add(entry.stem)
             continue
+
         receipt_id = _as_nonempty_str(obj.get("receipt_id"))
         attempt_id = _as_nonempty_str(obj.get("attempt_id"))
         problem_id = _as_nonempty_str(obj.get("problem_id"))
         verdict = _as_nonempty_str(obj.get("verdict"))
         evidence_level = _as_int(obj.get("evidence_level"))
         security_acceptance = _as_bool(obj.get("security_acceptance"))
+
+        raw_replayed = obj.get("replayed_from_base_sha")
+        replayed_from_base_sha = (
+            _as_nonempty_str(raw_replayed) if raw_replayed is not None else None
+        )
+        replayed_invalid = raw_replayed is not None and replayed_from_base_sha is None
+
+        raw_env = obj.get("environment_digest")
+        environment_digest = _as_nonempty_str(raw_env) if raw_env is not None else None
+        env_invalid = raw_env is not None and environment_digest is None
+
+        raw_metric = obj.get("metric_value")
+        metric_value = _as_finite_float(raw_metric) if raw_metric is not None else None
+        metric_invalid = raw_metric is not None and metric_value is None
+
         if (
             receipt_id is None
             or attempt_id is None
             or problem_id is None
             or verdict is None
+            or verdict not in _VALID_VERDICTS
             or evidence_level is None
             or evidence_level < 0
             or security_acceptance is None
+            or metric_invalid
+            or replayed_invalid
+            or env_invalid
         ):
             counters.skipped_corrupt += 1
+            if attempt_id is not None:
+                index.tainted_attempts.add(attempt_id)
+            if receipt_id is not None:
+                index.tainted_receipt_ids.add(receipt_id)
+            index.tainted_receipt_ids.add(entry.stem)
             continue
-        if receipt_id in seen_receipts:
-            continue
-        seen_receipts.add(receipt_id)
-        metric_value = _as_finite_float(obj.get("metric_value"))
-        if obj.get("metric_value") is not None and metric_value is None:
-            counters.skipped_corrupt += 1
-            continue
+
         verified_at = _parse_iso_utc(_as_str(obj.get("verified_at")))
         failure_reason = _as_str(obj.get("failure_reason"))
-        by_attempt.setdefault(attempt_id, []).append(
-            _ParsedReceipt(
-                receipt_id=receipt_id,
-                attempt_id=attempt_id,
-                problem_id=problem_id,
-                verdict=verdict,
-                metric_value=metric_value,
-                evidence_level=evidence_level,
-                security_acceptance=security_acceptance,
-                verified_at=verified_at,
-                failure_reason=failure_reason,
-            )
+        parsed = _ParsedReceipt(
+            receipt_id=receipt_id,
+            attempt_id=attempt_id,
+            problem_id=problem_id,
+            verdict=verdict,
+            metric_value=metric_value,
+            evidence_level=evidence_level,
+            security_acceptance=security_acceptance,
+            verified_at=verified_at,
+            failure_reason=failure_reason,
+            replayed_from_base_sha=replayed_from_base_sha,
+            environment_digest=environment_digest,
         )
-    for receipts in by_attempt.values():
+
+        existing = index.by_id.get(receipt_id)
+        if existing is not None:
+            if existing.evidence_signature() != parsed.evidence_signature():
+                counters.skipped_corrupt += 1
+                index.tainted_receipt_ids.add(receipt_id)
+                index.tainted_attempts.add(existing.attempt_id)
+                index.tainted_attempts.add(parsed.attempt_id)
+            continue
+
+        index.by_id[receipt_id] = parsed
+        index.by_attempt.setdefault(attempt_id, []).append(parsed)
+
+    for receipts in index.by_attempt.values():
         receipts.sort(key=lambda r: (r.verified_at, r.receipt_id))
-    return by_attempt
+    return index
+
+
+def _load_relay_batches(
+    run_dir: Path, ledger_dir: Path, counters: _MutableCounters
+) -> tuple[dict[str, list[list[str]]], set[str]]:
+    """Read ``relay/<problem_id>.json`` batch lists from ``ledger/relay`` (or ``run_dir/relay``)."""
+    batches_by_problem: dict[str, list[list[str]]] = {}
+    corrupt_problems: set[str] = set()
+
+    relay_dirs: list[Path] = []
+    ledger_relay = ledger_dir / "relay"
+    run_relay = run_dir / "relay"
+    if ledger_relay.is_symlink():
+        raise ValueError(f"refusing symlink relay directory: {ledger_relay}")
+    if run_relay.is_symlink():
+        raise ValueError(f"refusing symlink relay directory: {run_relay}")
+    if ledger_relay.is_dir():
+        relay_dirs.append(ledger_relay)
+    elif run_relay.is_dir():
+        relay_dirs.append(run_relay)
+
+    for relay_dir in relay_dirs:
+        for entry in sorted(relay_dir.glob("*.json")):
+            if entry.is_symlink():
+                raise ValueError(f"refusing symlink relay file: {entry}")
+            if not entry.is_file():
+                continue
+            problem_id = entry.stem
+            try:
+                raw = _read_text_nofollow(entry)
+                parsed: object = json.loads(raw)
+            except (OSError, ValueError):
+                counters.skipped_corrupt += 1
+                corrupt_problems.add(problem_id)
+                continue
+            outer = _as_list(parsed)
+            if outer is None:
+                counters.skipped_corrupt += 1
+                corrupt_problems.add(problem_id)
+                continue
+            validated_batches: list[list[str]] = []
+            valid = True
+            for raw_batch in outer:
+                inner = _as_list(raw_batch)
+                if inner is None or not inner:
+                    valid = False
+                    break
+                batch: list[str] = []
+                for item in inner:
+                    rid = _as_nonempty_str(item)
+                    if rid is None:
+                        valid = False
+                        break
+                    batch.append(rid)
+                if not valid:
+                    break
+                validated_batches.append(batch)
+            if not valid:
+                counters.skipped_corrupt += 1
+                corrupt_problems.add(problem_id)
+                continue
+            batches_by_problem[problem_id] = validated_batches
+
+    return batches_by_problem, corrupt_problems
 
 
 def _load_trajectory_steps(
     ledger_dir: Path, counters: _MutableCounters
-) -> dict[str, list[dict[str, object]]]:
-    steps_by_attempt: dict[str, list[dict[str, object]]] = {}
+) -> dict[tuple[str, str], list[dict[str, object]]]:
+    steps_by_key: dict[tuple[str, str], list[dict[str, object]]] = {}
     traj_dir = ledger_dir / "trajectories"
     if traj_dir.is_symlink() or not traj_dir.is_dir():
-        return steps_by_attempt
+        return steps_by_key
     for entry in sorted(traj_dir.glob("*.jsonl")):
         if entry.is_symlink() or not entry.is_file():
             continue
@@ -765,10 +1026,11 @@ def _load_trajectory_steps(
                 counters.skipped_corrupt += 1
                 continue
             attempt_id = _as_nonempty_str(obj.get("attempt_id"))
+            problem_id = _as_nonempty_str(obj.get("problem_id"))
             steps_raw = _as_list(obj.get("steps"))
-            if attempt_id is None or steps_raw is None:
+            if attempt_id is None or problem_id is None or steps_raw is None:
                 continue
-            bucket = steps_by_attempt.setdefault(attempt_id, [])
+            bucket = steps_by_key.setdefault((attempt_id, problem_id), [])
             for item in steps_raw:
                 step = _as_dict(item)
                 if step is None:
@@ -787,21 +1049,25 @@ def _load_trajectory_steps(
                     "duration_ms": _as_int(step.get("duration_ms")),
                 }
                 bucket.append(normalized)
-    return steps_by_attempt
+    return steps_by_key
 
 
-def _load_status_metadata(
-    run_dir: Path, counters: _MutableCounters
-) -> tuple[str | None, dict[str, dict[str, object]], set[str]]:
-    """Return ``(run_id, leg_by_attempt, frontier_best_attempts)`` from status.json."""
+def _load_status_metadata(run_dir: Path, counters: _MutableCounters) -> _StatusMetadata:
+    """Return status.json metadata with conflict detection across leg mappings."""
     status_path = run_dir / "status.json"
     if not status_path.exists() and not status_path.is_symlink():
-        return None, {}, set()
+        return _StatusMetadata(None, {}, set(), set(), set())
     obj = _load_json_object(status_path, counters)
     if obj is None:
-        return None, {}, set()
+        return _StatusMetadata(None, {}, set(), set(), set())
+
     run_id = _as_nonempty_str(obj.get("run_id"))
     leg_by_attempt: dict[str, dict[str, object]] = {}
+    rollout_to_attempts: dict[str, set[str]] = {}
+    attempt_to_rollouts: dict[str, set[str]] = {}
+    ambiguous_rollouts: set[str] = set()
+    ambiguous_attempts: set[str] = set()
+
     summary = _as_dict(obj.get("summary"))
     if summary is not None:
         legs = _as_list(summary.get("legs"))
@@ -811,8 +1077,30 @@ def _load_status_metadata(
                 if leg is None:
                     continue
                 attempt_id = _as_nonempty_str(leg.get("attempt_id"))
-                if attempt_id is not None:
-                    leg_by_attempt[attempt_id] = leg
+                leg_id = _as_nonempty_str(leg.get("leg_id")) or _as_nonempty_str(
+                    leg.get("rollout_id")
+                )
+                if attempt_id is None:
+                    continue
+                if attempt_id in leg_by_attempt and leg_by_attempt[attempt_id] != leg:
+                    ambiguous_attempts.add(attempt_id)
+                leg_by_attempt[attempt_id] = leg
+                if leg_id is not None:
+                    rollout_to_attempts.setdefault(leg_id, set()).add(attempt_id)
+                    attempt_to_rollouts.setdefault(attempt_id, set()).add(leg_id)
+
+    for leg_id, aids in rollout_to_attempts.items():
+        if len(aids) > 1:
+            ambiguous_rollouts.add(leg_id)
+            ambiguous_attempts.update(aids)
+            counters.skipped_corrupt += 1
+    for attempt_id, lids in attempt_to_rollouts.items():
+        if len(lids) > 1:
+            if attempt_id not in ambiguous_attempts:
+                counters.skipped_corrupt += 1
+            ambiguous_attempts.add(attempt_id)
+            ambiguous_rollouts.update(lids)
+
     frontier_best: set[str] = set()
     cluster_state = _as_dict(obj.get("cluster_state"))
     if cluster_state is not None:
@@ -825,15 +1113,37 @@ def _load_status_metadata(
                 best_id = _as_nonempty_str(entry.get("best_attempt_id"))
                 if best_id is not None:
                     frontier_best.add(best_id)
-    return run_id, leg_by_attempt, frontier_best
+
+    return _StatusMetadata(
+        run_id=run_id,
+        leg_by_attempt=leg_by_attempt,
+        frontier_best=frontier_best,
+        ambiguous_rollouts=ambiguous_rollouts,
+        ambiguous_attempts=ambiguous_attempts,
+    )
 
 
 def _open_sqlite_readonly(db_path: Path) -> sqlite3.Connection:
-    encoded = quote(str(db_path))
+    """Open SQLite read-only without silently dropping uncheckpointed WAL/journal."""
+    if db_path.is_symlink():
+        raise ValueError(f"refusing symlink sqlite path: {db_path}")
+    for suffix in ("wal", "shm", "journal"):
+        sidecar = db_path.parent / f"{db_path.name}-{suffix}"
+        if sidecar.is_symlink():
+            raise ValueError(f"refusing symlink sqlite sidecar: {sidecar}")
+
+    base_uri = db_path.absolute().as_uri()
     try:
-        return sqlite3.connect(f"file:{encoded}?mode=ro", uri=True)
-    except sqlite3.OperationalError:
-        return sqlite3.connect(f"file:{encoded}?mode=ro&immutable=1", uri=True)
+        return sqlite3.connect(f"{base_uri}?mode=ro", uri=True)
+    except sqlite3.OperationalError as exc:
+        has_uncheckpointed = any(
+            (db_path.parent / f"{db_path.name}-{suffix}").exists() for suffix in ("wal", "journal")
+        )
+        if has_uncheckpointed:
+            raise ValueError(
+                f"refusing immutable read on uncheckpointed SQLite WAL/journal: {db_path}"
+            ) from exc
+        return sqlite3.connect(f"{base_uri}?mode=ro&immutable=1", uri=True)
 
 
 def _classify_telemetry_trace_event(
@@ -931,39 +1241,70 @@ def _classify_telemetry_trace_event(
     return None
 
 
-def _load_telemetry(run_dir: Path, counters: _MutableCounters) -> _TelemetryIndex:
+def _oracle_signature(payload: Mapping[str, object]) -> tuple[object, ...]:
+    return (
+        _as_nonempty_str(payload.get("receipt_id")),
+        _as_nonempty_str(payload.get("verdict")),
+        _as_finite_float(payload.get("metric_value")),
+        _as_int(payload.get("replicates")),
+        _as_int(payload.get("evidence_level")),
+        _as_bool(payload.get("security_acceptance")),
+    )
+
+
+def _load_telemetry(
+    run_dir: Path,
+    counters: _MutableCounters,
+    *,
+    expected_run_id: str | None = None,
+) -> _TelemetryIndex:
     index = _TelemetryIndex()
     db_path = run_dir / "telemetry.sqlite"
-    if db_path.is_symlink() or not db_path.is_file():
+    if db_path.is_symlink():
+        raise ValueError(f"refusing symlink telemetry database: {db_path}")
+    if not db_path.is_file():
         return index
-    assert index.attempt_to_rollout is not None
-    assert index.oracle_by_attempt is not None
-    assert index.leg_by_attempt is not None
-    assert index.screen_by_attempt is not None
-    assert index.model_by_rollout is not None
-    assert index.trace_by_rollout is not None
-    assert index.trace_by_attempt is not None
 
     try:
         with contextlib.closing(_open_sqlite_readonly(db_path)) as con:
+            runs_table_ids: list[str] = []
             try:
-                run_row = con.execute("SELECT run_id FROM runs LIMIT 1").fetchone()
-                if run_row and isinstance(run_row[0], str) and run_row[0].strip():
-                    index.run_id = run_row[0].strip()
+                for run_row in con.execute("SELECT run_id FROM runs").fetchall():
+                    if run_row and isinstance(run_row[0], str) and run_row[0].strip():
+                        runs_table_ids.append(run_row[0].strip())
             except sqlite3.DatabaseError:
                 pass
-            rows = con.execute(
-                "SELECT seq, kind, event_json FROM events ORDER BY seq ASC"
-            ).fetchall()
+            distinct_runs = sorted(set(runs_table_ids))
+            if len(distinct_runs) == 1:
+                index.run_id = distinct_runs[0]
+            elif len(distinct_runs) > 1:
+                index.has_multiple_runs = True
+
+            try:
+                rows = con.execute(
+                    "SELECT run_id, seq, kind, event_json FROM events ORDER BY run_id ASC, seq ASC"
+                ).fetchall()
+            except sqlite3.DatabaseError:
+                raw_rows = con.execute(
+                    "SELECT seq, kind, event_json FROM events ORDER BY seq ASC"
+                ).fetchall()
+                rows = [(None, r[0], r[1], r[2]) for r in raw_rows]
     except sqlite3.DatabaseError:
         counters.skipped_corrupt += 1
         return index
 
+    rollout_to_attempts: dict[str, set[str]] = {}
+    attempt_to_rollouts: dict[str, set[str]] = {}
+    rollout_run_ids: dict[str, set[str]] = {}
+    attempt_run_ids: dict[str, set[str]] = {}
+    model_candidates: dict[str, set[str]] = {}
+    seen_event_run_ids: set[str] = set()
+
     for row in rows:
-        if len(row) != 3:
+        if len(row) != 4:
             counters.skipped_corrupt += 1
             continue
-        seq_raw, kind_raw, event_json_raw = row
+        row_run_raw, seq_raw, kind_raw, event_json_raw = row
         if not isinstance(kind_raw, str) or not isinstance(event_json_raw, str):
             counters.skipped_corrupt += 1
             continue
@@ -976,13 +1317,19 @@ def _load_telemetry(run_dir: Path, counters: _MutableCounters) -> _TelemetryInde
         if event_obj is None:
             counters.skipped_corrupt += 1
             continue
+
+        row_run_id = _as_nonempty_str(row_run_raw)
+        ev_run_id = _as_nonempty_str(event_obj.get("run_id"))
+        if row_run_id is not None and ev_run_id is not None and row_run_id != ev_run_id:
+            counters.skipped_corrupt += 1
+            continue
+        event_run_id = ev_run_id or row_run_id
+        if event_run_id is not None:
+            seen_event_run_ids.add(event_run_id)
+
         payload = _as_dict(event_obj.get("payload")) or {}
         seq = _as_int(seq_raw) if _as_int(seq_raw) is not None else _as_int(event_obj.get("seq"))
         ts_ms = _as_int(event_obj.get("ts_ms"))
-        if index.run_id is None:
-            ev_run_id = _as_nonempty_str(event_obj.get("run_id"))
-            if ev_run_id is not None:
-                index.run_id = ev_run_id
 
         rollout_id = _as_nonempty_str(payload.get("rollout_id")) or _as_nonempty_str(
             payload.get("leg_id")
@@ -990,35 +1337,123 @@ def _load_telemetry(run_dir: Path, counters: _MutableCounters) -> _TelemetryInde
         attempt_id = _as_nonempty_str(payload.get("attempt_id"))
         model_id = _as_nonempty_str(event_obj.get("model_id"))
 
-        if rollout_id is not None and model_id is not None:
-            index.model_by_rollout.setdefault(rollout_id, model_id)
+        # Track ownership mappings across ALL rows first so cross-run / cross-attempt
+        # collisions are always caught even when expected_run_id is specified.
+        if rollout_id is not None and event_run_id is not None:
+            rollout_run_ids.setdefault(rollout_id, set()).add(event_run_id)
+        if attempt_id is not None and event_run_id is not None:
+            attempt_run_ids.setdefault(attempt_id, set()).add(event_run_id)
         if attempt_id is not None and rollout_id is not None:
-            index.attempt_to_rollout[attempt_id] = rollout_id
+            rollout_to_attempts.setdefault(rollout_id, set()).add(attempt_id)
+            attempt_to_rollouts.setdefault(attempt_id, set()).add(rollout_id)
 
+        # Do not ingest foreign-run events into payloads/traces when expected_run_id is known.
+        if (
+            expected_run_id is not None
+            and event_run_id is not None
+            and event_run_id != expected_run_id
+        ):
+            continue
+
+        if rollout_id is not None and model_id is not None:
+            model_candidates.setdefault(rollout_id, set()).add(model_id)
+
+        tagged = _TaggedPayload(run_id=event_run_id, rollout_id=rollout_id, payload=payload)
         if kind_raw == "oracle.verdict" and attempt_id is not None:
-            index.oracle_by_attempt[attempt_id] = payload
+            prev_oracle = index.oracle_by_attempt.get(attempt_id)
+            if prev_oracle is not None and _oracle_signature(
+                prev_oracle.payload
+            ) != _oracle_signature(payload):
+                index.conflicting_oracle_attempts.add(attempt_id)
+                counters.skipped_corrupt += 1
+            else:
+                index.oracle_by_attempt[attempt_id] = tagged
         elif kind_raw == "leg.completed" and attempt_id is not None:
-            index.leg_by_attempt[attempt_id] = payload
+            index.leg_by_attempt[attempt_id] = tagged
         elif (
             kind_raw == "witness.screen"
             or _as_str(payload.get("event")) == "witness.screen"
             or (_as_str(payload.get("name")) or "").startswith("witness_screen")
         ) and attempt_id is not None:
-            index.screen_by_attempt[attempt_id] = payload
+            index.screen_by_attempt[attempt_id] = tagged
 
         trace_entry = _classify_telemetry_trace_event(kind_raw, payload, seq=seq, ts_ms=ts_ms)
         if trace_entry is not None:
+            tagged_trace = _TaggedTraceEntry(
+                run_id=event_run_id,
+                rollout_id=rollout_id,
+                attempt_id=attempt_id,
+                entry=trace_entry,
+            )
             if rollout_id is not None:
-                index.trace_by_rollout.setdefault(rollout_id, []).append(trace_entry)
+                index.trace_by_rollout.setdefault(rollout_id, []).append(tagged_trace)
             elif attempt_id is not None:
-                index.trace_by_attempt.setdefault(attempt_id, []).append(trace_entry)
+                index.trace_by_attempt.setdefault(attempt_id, []).append(tagged_trace)
+
+    if index.run_id is None and not index.has_multiple_runs:
+        if len(seen_event_run_ids) == 1:
+            index.run_id = next(iter(seen_event_run_ids))
+        elif len(seen_event_run_ids) > 1:
+            index.has_multiple_runs = True
+
+    # Identify all ambiguous/conflicting rollout_id <-> attempt_id and run_id mappings.
+    for rollout_id, mapped_attempts in rollout_to_attempts.items():
+        if len(mapped_attempts) > 1:
+            index.ambiguous_rollouts.add(rollout_id)
+            index.ambiguous_attempts.update(mapped_attempts)
+            counters.skipped_corrupt += 1
+
+    for rollout_id, rids in rollout_run_ids.items():
+        if len(rids) > 1:
+            if rollout_id not in index.ambiguous_rollouts:
+                counters.skipped_corrupt += 1
+            index.ambiguous_rollouts.add(rollout_id)
+            index.ambiguous_attempts.update(rollout_to_attempts.get(rollout_id, ()))
+
+    for attempt_id, mapped_rollouts in attempt_to_rollouts.items():
+        if len(mapped_rollouts) > 1:
+            if attempt_id not in index.ambiguous_attempts:
+                counters.skipped_corrupt += 1
+            index.ambiguous_attempts.add(attempt_id)
+            index.ambiguous_rollouts.update(mapped_rollouts)
+
+    for attempt_id, rids in attempt_run_ids.items():
+        if len(rids) > 1:
+            if attempt_id not in index.ambiguous_attempts:
+                counters.skipped_corrupt += 1
+            index.ambiguous_attempts.add(attempt_id)
+            index.ambiguous_rollouts.update(attempt_to_rollouts.get(attempt_id, ()))
+
+    # Populate only unambiguous 1-to-1 rollout <-> attempt bindings and models.
+    for attempt_id, mapped_rollouts in attempt_to_rollouts.items():
+        if attempt_id in index.ambiguous_attempts or len(mapped_rollouts) != 1:
+            continue
+        rollout_id = next(iter(mapped_rollouts))
+        if rollout_id in index.ambiguous_rollouts:
+            continue
+        index.attempt_to_rollout[attempt_id] = rollout_id
+        index.rollout_to_attempt[rollout_id] = attempt_id
+
+    for rollout_id, models in model_candidates.items():
+        if rollout_id in index.ambiguous_rollouts:
+            continue
+        if len(models) == 1:
+            index.model_by_rollout[rollout_id] = next(iter(models))
 
     return index
 
 
-def _load_journals(run_dir: Path, counters: _MutableCounters) -> dict[str, list[dict[str, object]]]:
+@dataclass(frozen=True)
+class _JournalEntry:
+    run_id: str | None
+    rollout_id: str | None
+    attempt_id: str | None
+    entry: dict[str, object]
+
+
+def _load_journals(run_dir: Path, counters: _MutableCounters) -> dict[str, list[_JournalEntry]]:
     """Read ``journals/*.jsonl`` keyed by filename stem (rollout_id or attempt_id)."""
-    journals: dict[str, list[dict[str, object]]] = {}
+    journals: dict[str, list[_JournalEntry]] = {}
     journals_dir = run_dir / "journals"
     if journals_dir.is_symlink() or not journals_dir.is_dir():
         return journals
@@ -1030,7 +1465,7 @@ def _load_journals(run_dir: Path, counters: _MutableCounters) -> dict[str, list[
         except (OSError, ValueError):
             counters.skipped_corrupt += 1
             continue
-        events: list[dict[str, object]] = []
+        events: list[_JournalEntry] = []
         for raw_line in text.splitlines():
             line = raw_line.strip()
             if not line:
@@ -1044,6 +1479,12 @@ def _load_journals(run_dir: Path, counters: _MutableCounters) -> dict[str, list[
             if obj is None:
                 counters.skipped_corrupt += 1
                 continue
+            entry_run_id = _as_nonempty_str(obj.get("run_id"))
+            entry_rollout_id = _as_nonempty_str(obj.get("rollout_id")) or _as_nonempty_str(
+                obj.get("leg_id")
+            )
+            entry_attempt_id = _as_nonempty_str(obj.get("attempt_id"))
+
             normalized: dict[str, object] = {"source": "journal"}
             for key in (
                 "event",
@@ -1067,11 +1508,17 @@ def _load_journals(run_dir: Path, counters: _MutableCounters) -> dict[str, list[
             ):
                 if key in obj:
                     normalized[key] = obj[key]
-            # Preserve any extra string/scalar detail fields if no standard event key matched.
             if len(normalized) == 1:
                 for k, v in obj.items():
                     normalized[k] = v
-            events.append(normalized)
+            events.append(
+                _JournalEntry(
+                    run_id=entry_run_id,
+                    rollout_id=entry_rollout_id,
+                    attempt_id=entry_attempt_id,
+                    entry=normalized,
+                )
+            )
         journals[entry.stem] = events
     return journals
 
@@ -1129,9 +1576,12 @@ def _compute_positive_reward(
 def _select_canonical_pass_receipt(
     receipts: Sequence[_ParsedReceipt],
     oracle_receipt_id: str | None,
+    *,
+    direction: DirectionKind,
 ) -> tuple[_ParsedReceipt, float]:
     metrics = [cast(float, r.metric_value) for r in receipts]
-    median_metric = float(statistics.median(metrics))
+    minimize = direction == MetricDirection.MINIMIZE.value
+    median_metric = witnessed_median(metrics, minimize=minimize)
     if oracle_receipt_id is not None:
         for receipt in receipts:
             if receipt.receipt_id == oracle_receipt_id:
@@ -1147,28 +1597,97 @@ def _select_canonical_pass_receipt(
     return canonical, median_metric
 
 
+def _ownership_matches(
+    *,
+    item_run_id: str | None,
+    item_rollout_id: str | None,
+    item_attempt_id: str | None,
+    run_id: str,
+    rollout_id: str | None,
+    attempt_id: str,
+) -> bool:
+    if item_run_id is not None and item_run_id != run_id:
+        return False
+    if item_attempt_id is not None and item_attempt_id != attempt_id:
+        return False
+    return not (
+        item_rollout_id is not None and (rollout_id is None or item_rollout_id != rollout_id)
+    )
+
+
 def _build_tool_trace(
     *,
+    run_id: str,
     attempt_id: str,
+    problem_id: str,
     rollout_id: str | None,
-    journals: Mapping[str, list[dict[str, object]]],
+    is_ambiguous_attempt: bool,
+    ambiguous_rollouts: set[str],
+    journals: Mapping[str, list[_JournalEntry]],
     telemetry: _TelemetryIndex,
-    trajectory_steps: Mapping[str, list[dict[str, object]]],
+    trajectory_steps: Mapping[tuple[str, str], list[dict[str, object]]],
     config: HarvestConfig,
+    counters: _MutableCounters,
 ) -> tuple[dict[str, object], ...]:
     raw_entries: list[dict[str, object]] = []
-    if rollout_id is not None and rollout_id in journals:
-        raw_entries.extend(journals[rollout_id])
-    elif attempt_id in journals:
-        raw_entries.extend(journals[attempt_id])
+    rollout_allowed = (
+        rollout_id is not None and not is_ambiguous_attempt and rollout_id not in ambiguous_rollouts
+    )
 
-    if telemetry.trace_by_rollout is not None and rollout_id is not None:
-        raw_entries.extend(telemetry.trace_by_rollout.get(rollout_id, ()))
-    if telemetry.trace_by_attempt is not None:
-        raw_entries.extend(telemetry.trace_by_attempt.get(attempt_id, ()))
+    if rollout_allowed and rollout_id is not None and rollout_id in journals:
+        for jentry in journals[rollout_id]:
+            if _ownership_matches(
+                item_run_id=jentry.run_id,
+                item_rollout_id=jentry.rollout_id,
+                item_attempt_id=jentry.attempt_id,
+                run_id=run_id,
+                rollout_id=rollout_id,
+                attempt_id=attempt_id,
+            ):
+                raw_entries.append(jentry.entry)
+            else:
+                counters.skipped_corrupt += 1
+    elif not is_ambiguous_attempt and attempt_id in journals:
+        for jentry in journals[attempt_id]:
+            if _ownership_matches(
+                item_run_id=jentry.run_id,
+                item_rollout_id=jentry.rollout_id,
+                item_attempt_id=jentry.attempt_id,
+                run_id=run_id,
+                rollout_id=rollout_id,
+                attempt_id=attempt_id,
+            ):
+                raw_entries.append(jentry.entry)
+            else:
+                counters.skipped_corrupt += 1
 
-    if attempt_id in trajectory_steps:
-        raw_entries.extend(trajectory_steps[attempt_id])
+    if rollout_allowed and rollout_id is not None:
+        for tentry in telemetry.trace_by_rollout.get(rollout_id, ()):
+            if _ownership_matches(
+                item_run_id=tentry.run_id,
+                item_rollout_id=tentry.rollout_id,
+                item_attempt_id=tentry.attempt_id,
+                run_id=run_id,
+                rollout_id=rollout_id,
+                attempt_id=attempt_id,
+            ):
+                raw_entries.append(tentry.entry)
+
+    if not is_ambiguous_attempt:
+        for tentry in telemetry.trace_by_attempt.get(attempt_id, ()):
+            if _ownership_matches(
+                item_run_id=tentry.run_id,
+                item_rollout_id=tentry.rollout_id,
+                item_attempt_id=tentry.attempt_id,
+                run_id=run_id,
+                rollout_id=rollout_id,
+                attempt_id=attempt_id,
+            ):
+                raw_entries.append(tentry.entry)
+
+    traj_key = (attempt_id, problem_id)
+    if traj_key in trajectory_steps:
+        raw_entries.extend(trajectory_steps[traj_key])
 
     bounded = raw_entries[: config.max_trace_events]
     redacted_entries: list[dict[str, object]] = []
@@ -1220,6 +1739,197 @@ def _extract_witness_meta(
     }
 
 
+def _parse_positive_replicates(
+    payload: Mapping[str, object] | None,
+) -> tuple[int | None, bool]:
+    """Return ``(replicates, is_invalid)`` from a telemetry or status payload."""
+    if payload is None or "replicates" not in payload or payload["replicates"] is None:
+        return None, False
+    val = _as_int(payload["replicates"])
+    if val is None or val < 1:
+        return None, True
+    return val, False
+
+
+def _resolve_attempt_rollouts(
+    attempts: Mapping[str, _ParsedAttempt],
+    status: _StatusMetadata,
+    telemetry: _TelemetryIndex,
+    counters: _MutableCounters,
+) -> tuple[dict[str, str], set[str], set[str]]:
+    """Resolve unambiguous 1-to-1 ``attempt_id -> rollout_id`` across all sources."""
+    ambiguous_rollouts = set(telemetry.ambiguous_rollouts) | set(status.ambiguous_rollouts)
+    ambiguous_attempts = set(telemetry.ambiguous_attempts) | set(status.ambiguous_attempts)
+
+    candidates_by_attempt: dict[str, set[str]] = {}
+    attempts_by_rollout: dict[str, set[str]] = {}
+
+    for attempt_id, attempt in attempts.items():
+        rids: set[str] = set()
+        tel_rid = telemetry.attempt_to_rollout.get(attempt_id)
+        if tel_rid is not None:
+            rids.add(tel_rid)
+        status_leg = status.leg_by_attempt.get(attempt_id)
+        if status_leg is not None:
+            s_rid = _as_nonempty_str(status_leg.get("leg_id")) or _as_nonempty_str(
+                status_leg.get("rollout_id")
+            )
+            if s_rid is not None:
+                rids.add(s_rid)
+        meta_rid = _as_nonempty_str(attempt.metadata.get("rollout_id")) or _as_nonempty_str(
+            attempt.metadata.get("leg_id")
+        )
+        if meta_rid is not None:
+            rids.add(meta_rid)
+        candidates_by_attempt[attempt_id] = rids
+        for rid in rids:
+            attempts_by_rollout.setdefault(rid, set()).add(attempt_id)
+
+    for rid, aids in attempts_by_rollout.items():
+        if len(aids) > 1:
+            if rid not in ambiguous_rollouts:
+                counters.skipped_corrupt += 1
+            ambiguous_rollouts.add(rid)
+            ambiguous_attempts.update(aids)
+
+    for aid, rids in candidates_by_attempt.items():
+        if len(rids) > 1:
+            if aid not in ambiguous_attempts:
+                counters.skipped_corrupt += 1
+            ambiguous_attempts.add(aid)
+            ambiguous_rollouts.update(rids)
+
+    resolved: dict[str, str] = {}
+    for aid, rids in candidates_by_attempt.items():
+        if aid in ambiguous_attempts or len(rids) != 1:
+            continue
+        rid = next(iter(rids))
+        if rid in ambiguous_rollouts:
+            continue
+        resolved[aid] = rid
+
+    return resolved, ambiguous_rollouts, ambiguous_attempts
+
+
+def _resolve_relay_batch_for_attempt(
+    *,
+    attempt: _ParsedAttempt,
+    problem_batches: Sequence[Sequence[str]],
+    receipt_index: _ReceiptIndex,
+    oracle_receipt_id: str | None,
+    counters: _MutableCounters,
+) -> tuple[list[_ParsedReceipt] | None, bool]:
+    """Resolve the authoritative relay batch for ``attempt``.
+
+    Returns ``(samples, failed_closed)``. ``samples`` is ``None`` when no batch
+    in ``problem_batches`` references ``attempt``. If any batch touching
+    ``attempt`` references a missing, corrupt, or mismatched receipt, returns
+    ``(None, True)``.
+    """
+    touching_batches: list[list[str]] = []
+    for batch in problem_batches:
+        touches = False
+        for rid in batch:
+            rec = receipt_index.by_id.get(rid)
+            if rec is not None and rec.attempt_id == attempt.attempt_id:
+                touches = True
+                break
+            if oracle_receipt_id is not None and rid == oracle_receipt_id:
+                touches = True
+                break
+        if touches:
+            touching_batches.append(list(batch))
+
+    if not touching_batches:
+        return None, False
+
+    resolved_batches: list[list[_ParsedReceipt]] = []
+    for batch in touching_batches:
+        samples: list[_ParsedReceipt] = []
+        for rid in batch:
+            if rid in receipt_index.tainted_receipt_ids:
+                counters.skipped_corrupt += 1
+                return None, True
+            rec = receipt_index.by_id.get(rid)
+            if rec is None:
+                counters.skipped_corrupt += 1
+                return None, True
+            if rec.attempt_id != attempt.attempt_id or rec.problem_id != attempt.problem_id:
+                counters.skipped_corrupt += 1
+                return None, True
+            samples.append(rec)
+        resolved_batches.append(samples)
+
+    if len(resolved_batches) == 1:
+        return resolved_batches[0], False
+
+    if oracle_receipt_id is not None:
+        matching = [
+            b for b in resolved_batches if any(r.receipt_id == oracle_receipt_id for r in b)
+        ]
+        if len(matching) == 1:
+            return matching[0], False
+
+    # Multiple distinct touching batches with no unique authoritative match.
+    first_sig = [r.receipt_id for r in resolved_batches[0]]
+    if all([r.receipt_id for r in b] == first_sig for b in resolved_batches[1:]):
+        return resolved_batches[0], False
+    counters.skipped_corrupt += 1
+    return None, True
+
+
+def _check_batch_provenance_consistency(
+    samples: Sequence[_ParsedReceipt],
+    attempt: _ParsedAttempt,
+) -> bool:
+    """Verify ``replayed_from_base_sha`` and ``environment_digest`` consistency."""
+    replayed_shas = {r.replayed_from_base_sha for r in samples}
+    if len(replayed_shas) > 1:
+        return False
+    sole_replayed = next(iter(replayed_shas))
+    if (
+        sole_replayed is not None
+        and attempt.base_sha is not None
+        and sole_replayed != attempt.base_sha
+    ):
+        return False
+
+    env_digests = {r.environment_digest for r in samples}
+    return len(env_digests) <= 1
+
+
+def _oracle_matches_receipt(
+    oracle_payload: Mapping[str, object],
+    receipt: _ParsedReceipt,
+) -> bool:
+    o_rid = _as_nonempty_str(oracle_payload.get("receipt_id"))
+    if o_rid is not None and o_rid != receipt.receipt_id:
+        return False
+    o_verdict = _as_nonempty_str(oracle_payload.get("verdict"))
+    if o_verdict is not None and o_verdict != receipt.verdict:
+        return False
+    if (
+        "security_acceptance" in oracle_payload
+        and oracle_payload["security_acceptance"] is not None
+    ):
+        o_sec = _as_bool(oracle_payload.get("security_acceptance"))
+        if o_sec is None or o_sec != receipt.security_acceptance:
+            return False
+    if "evidence_level" in oracle_payload and oracle_payload["evidence_level"] is not None:
+        o_ev = _as_int(oracle_payload.get("evidence_level"))
+        if o_ev is None or o_ev != receipt.evidence_level:
+            return False
+    if "metric_value" in oracle_payload and oracle_payload["metric_value"] is not None:
+        o_metric = _as_finite_float(oracle_payload.get("metric_value"))
+        if (
+            o_metric is None
+            or receipt.metric_value is None
+            or not math.isclose(o_metric, receipt.metric_value, rel_tol=1e-12, abs_tol=1e-12)
+        ):
+            return False
+    return True
+
+
 def _harvest_single_run(
     run_dir: Path,
     config: HarvestConfig,
@@ -1231,27 +1941,29 @@ def _harvest_single_run(
 
     counters.runs_scanned += 1
 
-    status_run_id, status_legs, frontier_best_attempts = _load_status_metadata(run_dir, counters)
-    telemetry = _load_telemetry(run_dir, counters)
+    status = _load_status_metadata(run_dir, counters)
+    telemetry = _load_telemetry(run_dir, counters, expected_run_id=status.run_id)
     journals = _load_journals(run_dir, counters)
 
     ledger_dir = run_dir / "ledger"
-    problems = _load_problems(ledger_dir, counters)
+    problems, corrupt_problems = _load_problems(ledger_dir, counters)
     attempts = _load_attempts(ledger_dir, counters)
-    receipts_by_attempt = _load_receipts(ledger_dir, counters)
+    receipt_index = _load_receipts(ledger_dir, counters)
+    relay_batches, corrupt_relay_problems = _load_relay_batches(run_dir, ledger_dir, counters)
     trajectory_steps = _load_trajectory_steps(ledger_dir, counters)
 
-    run_id = status_run_id or telemetry.run_id or run_dir.name
+    run_id = status.run_id or telemetry.run_id or run_dir.name
+    resolved_rollouts, ambiguous_rollouts, ambiguous_attempts = _resolve_attempt_rollouts(
+        attempts, status, telemetry, counters
+    )
     traces: list[HarvestedTrace] = []
-
-    assert telemetry.attempt_to_rollout is not None
-    assert telemetry.oracle_by_attempt is not None
-    assert telemetry.leg_by_attempt is not None
-    assert telemetry.screen_by_attempt is not None
-    assert telemetry.model_by_rollout is not None
 
     for attempt_id in sorted(attempts):
         attempt = attempts[attempt_id]
+        if attempt.problem_id in corrupt_problems or attempt.problem_id in corrupt_relay_problems:
+            counters.rejected_unverified += 1
+            continue
+
         problem_meta = problems.get(attempt.problem_id)
         direction: DirectionKind = (
             config.direction
@@ -1268,40 +1980,179 @@ def _harvest_single_run(
             else (problem_meta.baseline_metric if problem_meta is not None else None)
         )
 
-        oracle_payload = telemetry.oracle_by_attempt.get(attempt_id)
-        leg_payload = telemetry.leg_by_attempt.get(attempt_id) or status_legs.get(attempt_id)
-        screen_payload = telemetry.screen_by_attempt.get(attempt_id)
+        is_ambiguous_attempt = attempt_id in ambiguous_attempts
+        rollout_id = resolved_rollouts.get(attempt_id)
 
-        rollout_id = (
-            telemetry.attempt_to_rollout.get(attempt_id)
-            or (_as_nonempty_str(leg_payload.get("leg_id")) if leg_payload else None)
-            or _as_nonempty_str(attempt.metadata.get("rollout_id"))
-            or _as_nonempty_str(attempt.metadata.get("leg_id"))
-        )
+        # Only trust telemetry payloads whose ownership is unambiguous and matches run_id.
+        oracle_tagged = telemetry.oracle_by_attempt.get(attempt_id)
+        oracle_payload: dict[str, object] | None = None
+        if (
+            oracle_tagged is not None
+            and not is_ambiguous_attempt
+            and (oracle_tagged.run_id is None or oracle_tagged.run_id == run_id)
+            and (
+                oracle_tagged.rollout_id is None
+                or oracle_tagged.rollout_id not in ambiguous_rollouts
+            )
+        ):
+            oracle_payload = oracle_tagged.payload
+
+        leg_tagged = telemetry.leg_by_attempt.get(attempt_id)
+        telemetry_leg_payload: dict[str, object] | None = None
+        if (
+            leg_tagged is not None
+            and not is_ambiguous_attempt
+            and (leg_tagged.run_id is None or leg_tagged.run_id == run_id)
+            and (leg_tagged.rollout_id is None or leg_tagged.rollout_id not in ambiguous_rollouts)
+        ):
+            telemetry_leg_payload = leg_tagged.payload
+
+        status_leg = status.leg_by_attempt.get(attempt_id)
+        leg_payload = telemetry_leg_payload or status_leg
+
+        screen_tagged = telemetry.screen_by_attempt.get(attempt_id)
+        screen_payload: dict[str, object] | None = None
+        if (
+            screen_tagged is not None
+            and not is_ambiguous_attempt
+            and (screen_tagged.run_id is None or screen_tagged.run_id == run_id)
+            and (
+                screen_tagged.rollout_id is None
+                or screen_tagged.rollout_id not in ambiguous_rollouts
+            )
+        ):
+            screen_payload = screen_tagged.payload
 
         meta_run_status = _as_nonempty_str(attempt.metadata.get("run_status")) or ""
         leg_stop_reason = (
             _as_nonempty_str(leg_payload.get("stop_reason")) if leg_payload else None
         ) or ""
-        status_leg = status_legs.get(attempt_id)
         status_stop_reason = (
             _as_nonempty_str(status_leg.get("stop_reason")) if status_leg else None
         ) or ""
         observed_statuses = {s for s in (meta_run_status, leg_stop_reason, status_stop_reason) if s}
 
-        # Fail closed on worker/infra errors regardless of any partial artifacts.
+        # Error precedence FIRST: fail closed on worker/infra errors regardless of partial artifacts.
         if observed_statuses & _INFRA_ERROR_STATUSES:
             counters.rejected_unverified += 1
             continue
 
-        attempt_receipts = receipts_by_attempt.get(attempt_id, [])
+        # Fail closed on tainted/corrupt receipts or conflicting oracle telemetry.
+        if (
+            attempt_id in receipt_index.tainted_attempts
+            or attempt_id in telemetry.conflicting_oracle_attempts
+        ):
+            counters.rejected_unverified += 1
+            continue
 
-        # Determine whether this attempt is a screen_rejected negative.
-        is_screen_rejected = "screen_rejected" in observed_statuses or (
-            not attempt_receipts
-            and screen_payload is not None
-            and _as_bool(screen_payload.get("escalated")) is False
+        # Enforce strict receipt.problem_id == attempt.problem_id attribution.
+        raw_attempt_receipts = receipt_index.by_attempt.get(attempt_id, [])
+        mismatched_receipts = [
+            r for r in raw_attempt_receipts if r.problem_id != attempt.problem_id
+        ]
+        if mismatched_receipts:
+            counters.skipped_corrupt += len(mismatched_receipts)
+            counters.rejected_unverified += 1
+            continue
+        attempt_receipts = raw_attempt_receipts
+
+        # Validate replicate counts reported in telemetry / status.
+        oracle_reps, oracle_reps_bad = _parse_positive_replicates(oracle_payload)
+        leg_reps, leg_reps_bad = _parse_positive_replicates(telemetry_leg_payload)
+        status_reps, status_reps_bad = _parse_positive_replicates(status_leg)
+        if oracle_reps_bad or leg_reps_bad or status_reps_bad:
+            counters.skipped_corrupt += 1
+            counters.rejected_unverified += 1
+            continue
+        non_none_reps = {r for r in (oracle_reps, leg_reps, status_reps) if r is not None}
+        if len(non_none_reps) > 1:
+            counters.rejected_unverified += 1
+            continue
+        telemetry_replicates = next(iter(non_none_reps)) if non_none_reps else None
+
+        oracle_receipt_id = (
+            _as_nonempty_str(oracle_payload.get("receipt_id"))
+            if oracle_payload is not None
+            else None
         )
+
+        # Resolve replicate samples from relay/<problem_id>.json if present.
+        problem_batches = relay_batches.get(attempt.problem_id, ())
+        relay_samples, relay_failed = _resolve_relay_batch_for_attempt(
+            attempt=attempt,
+            problem_batches=problem_batches,
+            receipt_index=receipt_index,
+            oracle_receipt_id=oracle_receipt_id,
+            counters=counters,
+        )
+        if relay_failed:
+            counters.rejected_unverified += 1
+            continue
+
+        samples: list[_ParsedReceipt]
+        if relay_samples is not None:
+            if telemetry_replicates is not None and telemetry_replicates != len(relay_samples):
+                counters.rejected_unverified += 1
+                continue
+            if oracle_receipt_id is not None and not any(
+                r.receipt_id == oracle_receipt_id for r in relay_samples
+            ):
+                counters.rejected_unverified += 1
+                continue
+            # Ensure no extra disk receipt for this attempt contradicts or fails outside the batch.
+            batch_ids = {r.receipt_id for r in relay_samples}
+            extra_disk_receipts = [r for r in attempt_receipts if r.receipt_id not in batch_ids]
+            if extra_disk_receipts:
+                counters.rejected_unverified += 1
+                continue
+            samples = relay_samples
+        elif len(attempt_receipts) == 1 and telemetry_replicates is not None:
+            sole = attempt_receipts[0]
+            if oracle_payload is not None and not _oracle_matches_receipt(oracle_payload, sole):
+                counters.rejected_unverified += 1
+                continue
+            if (
+                telemetry_replicates > 1
+                and sole.verdict == Verdict.PASS.value
+                and sole.security_acceptance
+                and sole.evidence_level >= config.min_evidence_level
+                and sole.metric_value is not None
+                and not is_ambiguous_attempt
+            ):
+                # Deterministic verifier: single content-addressed receipt on disk
+                # attested as N agreeing replicates in unambiguous telemetry.
+                samples = [sole] * telemetry_replicates
+            elif telemetry_replicates == 1:
+                samples = [sole]
+            else:
+                # Never inflate non-qualifying or ambiguous receipts.
+                counters.rejected_unverified += 1
+                continue
+        else:
+            if (
+                attempt_receipts
+                and telemetry_replicates is not None
+                and telemetry_replicates != len(attempt_receipts)
+            ):
+                counters.rejected_unverified += 1
+                continue
+            samples = list(attempt_receipts)
+
+        # Check screen_rejected status and detect contradictory combinations FIRST.
+        status_says_screen_rejected = "screen_rejected" in observed_statuses
+        screen_escalated = (
+            _as_bool(screen_payload.get("escalated")) if screen_payload is not None else None
+        )
+        if status_says_screen_rejected and screen_escalated is True:
+            counters.rejected_unverified += 1
+            continue
+        is_screen_rejected = status_says_screen_rejected or (
+            not samples and screen_escalated is False
+        )
+        if is_screen_rejected and (samples or attempt_receipts or oracle_payload is not None):
+            # Contradictory: Tier-1 screen rejection combined with full verification evidence.
+            counters.rejected_unverified += 1
+            continue
 
         # Build redacted patch_diff (check vacuity before truncation).
         raw_patch = attempt.patch_diff
@@ -1312,7 +2163,9 @@ def _harvest_single_run(
         )
 
         raw_model_id = attempt.model_id or (
-            telemetry.model_by_rollout.get(rollout_id) if rollout_id is not None else None
+            telemetry.model_by_rollout.get(rollout_id)
+            if rollout_id is not None and not is_ambiguous_attempt
+            else None
         )
         model_id = (
             redact_secrets(raw_model_id, config.extra_secrets) if raw_model_id is not None else None
@@ -1338,14 +2191,14 @@ def _harvest_single_run(
                 continue
             split = "rlvr_negative"
             final_verdict = "screen_rejected"
-            final_receipt_id = attempt_receipts[0].receipt_id if attempt_receipts else None
-            final_evidence_level = attempt_receipts[0].evidence_level if attempt_receipts else 0
-            final_replicates = len(attempt_receipts)
+            final_receipt_id = None
+            final_evidence_level = 0
+            final_replicates = 0
             final_promoted = False
             final_metric = (
                 _as_finite_float(screen_payload.get("metric"))
                 if screen_payload is not None
-                else (attempt_receipts[0].metric_value if attempt_receipts else None)
+                else None
             )
             if final_metric is not None and baseline_metric is not None:
                 _, final_delta_pct, _ = _compute_improvement(
@@ -1355,59 +2208,84 @@ def _harvest_single_run(
                     noise_floor_ratio=config.noise_floor_ratio,
                 )
             final_reward = _NEGATIVE_REWARDS["screen_rejected"]
-            final_security_acceptance = (
-                attempt_receipts[0].security_acceptance if attempt_receipts else False
-            )
-        elif not attempt_receipts:
+            final_security_acceptance = False
+        elif not samples:
             counters.rejected_unverified += 1
             continue
         else:
-            # Classify based on authoritative ledger receipts.
-            hostile_receipts = [
-                r for r in attempt_receipts if r.verdict == Verdict.REJECTED_HOSTILE.value
-            ]
-            error_receipts = [r for r in attempt_receipts if r.verdict == Verdict.ERROR.value]
-            negative_receipts = [
-                r for r in attempt_receipts if r.verdict in _VERIFIED_NEGATIVE_VERDICTS
-            ]
-            pass_receipts = [r for r in attempt_receipts if r.verdict == Verdict.PASS.value]
+            # Error and contradiction precedence BEFORE assigning any positive or negative split.
+            if any(r.verdict in _ERROR_VERDICTS for r in samples):
+                counters.rejected_unverified += 1
+                continue
 
-            if hostile_receipts:
+            distinct_verdicts = {r.verdict for r in samples}
+            if len(distinct_verdicts) != 1:
+                # Contradictory verdicts across replicates (e.g. pass + fail, pass + hostile).
+                counters.rejected_unverified += 1
+                continue
+
+            if not _check_batch_provenance_consistency(samples, attempt):
+                counters.rejected_unverified += 1
+                continue
+
+            sole_verdict = next(iter(distinct_verdicts))
+
+            # Cross-check oracle telemetry against resolved ledger samples when present.
+            if oracle_payload is not None:
+                o_verdict = _as_nonempty_str(oracle_payload.get("verdict"))
+                if o_verdict is not None and o_verdict != sole_verdict:
+                    counters.rejected_unverified += 1
+                    continue
+                if oracle_receipt_id is not None:
+                    matched_oracle = next(
+                        (r for r in samples if r.receipt_id == oracle_receipt_id), None
+                    )
+                    if matched_oracle is None or not _oracle_matches_receipt(
+                        oracle_payload, matched_oracle
+                    ):
+                        counters.rejected_unverified += 1
+                        continue
+                elif (
+                    "security_acceptance" in oracle_payload
+                    and oracle_payload["security_acceptance"] is not None
+                    and sole_verdict == Verdict.PASS.value
+                    and _as_bool(oracle_payload.get("security_acceptance")) is not True
+                ):
+                    counters.rejected_unverified += 1
+                    continue
+
+            if sole_verdict == Verdict.REJECTED_HOSTILE.value:
                 if not config.include_negatives:
                     continue
                 if patch_is_vacuous:
                     counters.rejected_vacuous += 1
                     continue
-                rep = hostile_receipts[0]
+                rep = samples[0]
                 split = "rlvr_negative"
                 final_verdict = Verdict.REJECTED_HOSTILE.value
                 final_receipt_id = rep.receipt_id
-                final_evidence_level = rep.evidence_level
-                final_replicates = len(hostile_receipts)
+                final_evidence_level = min(r.evidence_level for r in samples)
+                final_replicates = len(samples)
                 final_promoted = False
                 final_metric = rep.metric_value
                 final_reward = _NEGATIVE_REWARDS[Verdict.REJECTED_HOSTILE.value]
-                final_security_acceptance = rep.security_acceptance
-            elif error_receipts and not negative_receipts:
-                counters.rejected_unverified += 1
-                continue
-            elif negative_receipts:
-                # Fail closed: any attested failure disqualifies positive splits.
-                attested_negatives = [r for r in negative_receipts if r.security_acceptance]
-                if not attested_negatives:
+                final_security_acceptance = all(r.security_acceptance for r in samples)
+            elif sole_verdict in _VERIFIED_NEGATIVE_VERDICTS:
+                # Require unanimous security_acceptance across all negative replicates.
+                if not all(r.security_acceptance for r in samples):
                     counters.rejected_unverified += 1
                     continue
                 if not config.include_negatives:
                     continue
-                rep = attested_negatives[0]
-                if patch_is_vacuous and rep.verdict != Verdict.REJECTED_VACUOUS.value:
+                if patch_is_vacuous and sole_verdict != Verdict.REJECTED_VACUOUS.value:
                     counters.rejected_vacuous += 1
                     continue
+                rep = samples[0]
                 split = "rlvr_negative"
-                final_verdict = rep.verdict
+                final_verdict = sole_verdict
                 final_receipt_id = rep.receipt_id
-                final_evidence_level = min(r.evidence_level for r in attested_negatives)
-                final_replicates = len(attested_negatives)
+                final_evidence_level = min(r.evidence_level for r in samples)
+                final_replicates = len(samples)
                 final_promoted = False
                 final_metric = rep.metric_value
                 if final_metric is not None and baseline_metric is not None:
@@ -1417,34 +2295,30 @@ def _harvest_single_run(
                         direction=direction,
                         noise_floor_ratio=config.noise_floor_ratio,
                     )
-                final_reward = _NEGATIVE_REWARDS.get(rep.verdict, -0.5)
+                final_reward = _NEGATIVE_REWARDS.get(sole_verdict, -0.5)
                 final_security_acceptance = True
-            elif pass_receipts:
+            elif sole_verdict == Verdict.PASS.value:
                 if patch_is_vacuous:
                     counters.rejected_vacuous += 1
                     continue
-                qualifying = [
-                    r
-                    for r in pass_receipts
-                    if r.security_acceptance
+                # Every replicate in the set must qualify; never drop bad replicates to pass quorum.
+                all_qualify = all(
+                    r.security_acceptance
                     and r.evidence_level >= config.min_evidence_level
                     and r.metric_value is not None
-                ]
-                if len(qualifying) < config.min_replicates:
+                    for r in samples
+                )
+                if not all_qualify or len(samples) < config.min_replicates:
                     counters.rejected_unverified += 1
                     continue
-                oracle_receipt_id = (
-                    _as_nonempty_str(oracle_payload.get("receipt_id"))
-                    if oracle_payload is not None
-                    else None
-                )
+
                 canonical, median_metric = _select_canonical_pass_receipt(
-                    qualifying, oracle_receipt_id
+                    samples, oracle_receipt_id, direction=direction
                 )
                 final_verdict = Verdict.PASS.value
                 final_receipt_id = canonical.receipt_id
-                final_evidence_level = min(r.evidence_level for r in qualifying)
-                final_replicates = len(qualifying)
+                final_evidence_level = min(r.evidence_level for r in samples)
+                final_replicates = len(samples)
                 final_metric = median_metric
                 final_security_acceptance = True
 
@@ -1454,7 +2328,7 @@ def _harvest_single_run(
                     else (
                         _as_bool(leg_payload.get("promoted"))
                         if leg_payload is not None and "promoted" in leg_payload
-                        else (attempt_id in frontier_best_attempts)
+                        else (attempt_id in status.frontier_best)
                     )
                 )
                 final_promoted = bool(raw_promoted)
@@ -1501,18 +2375,23 @@ def _harvest_single_run(
                 continue
 
         assert split is not None
-        record_id = compute_record_id(attempt_id, final_receipt_id, run_id)
+        record_id = compute_record_id(attempt_id, final_receipt_id)
         if record_id in seen_record_ids:
             counters.duplicates_skipped += 1
             continue
 
         tool_trace = _build_tool_trace(
+            run_id=run_id,
             attempt_id=attempt_id,
+            problem_id=attempt.problem_id,
             rollout_id=rollout_id,
+            is_ambiguous_attempt=is_ambiguous_attempt,
+            ambiguous_rollouts=ambiguous_rollouts,
             journals=journals,
             telemetry=telemetry,
             trajectory_steps=trajectory_steps,
             config=config,
+            counters=counters,
         )
         witness_meta = _extract_witness_meta(
             attempt=attempt,
@@ -1588,52 +2467,71 @@ def harvest_runs(
     return all_traces, counters.freeze()
 
 
-def load_existing_record_ids(path: Path | str) -> tuple[set[str], list[str], int]:
-    """Load existing ``record_id`` values from a JSONL corpus or newline index.
-
-    Refuses symlinks via ``is_symlink()`` and ``O_NOFOLLOW``. Returns
-    ``(record_ids, valid_jsonl_lines, skipped_corrupt)``.
-    """
-    target = Path(path)
-    if target.is_symlink():
-        raise ValueError(f"refusing symlink index path: {target}")
-    if not target.exists():
+def _load_record_index_file(
+    path: Path, *, require_valid_jsonl: bool
+) -> tuple[set[str], list[str], int]:
+    if path.is_symlink():
+        raise ValueError(f"refusing symlink index path: {path}")
+    if not path.exists():
         return set(), [], 0
-    if not target.is_file():
-        raise ValueError(f"index path is not a regular file: {target}")
+    if not path.is_file():
+        raise ValueError(f"index path is not a regular file: {path}")
 
-    text = _read_text_nofollow(target)
+    text = _read_text_nofollow(path)
     record_ids: set[str] = set()
     valid_lines: list[str] = []
     skipped_corrupt = 0
 
-    for raw_line in text.splitlines():
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
         line = raw_line.strip()
         if not line:
             continue
         if line.startswith("{"):
             try:
                 parsed: object = json.loads(line)
-            except ValueError:
+            except ValueError as exc:
+                if require_valid_jsonl:
+                    raise ValueError(
+                        f"corrupt JSONL line {line_no} in existing output file: {path}"
+                    ) from exc
                 skipped_corrupt += 1
                 continue
             obj = _as_dict(parsed)
             if obj is None:
+                if require_valid_jsonl:
+                    raise ValueError(
+                        f"non-object JSONL line {line_no} in existing output file: {path}"
+                    )
                 skipped_corrupt += 1
                 continue
             rid = _as_nonempty_str(obj.get("record_id"))
-            if rid is None:
+            if rid is None or _RECORD_ID_RE.fullmatch(rid) is None:
+                if require_valid_jsonl:
+                    raise ValueError(
+                        f"invalid or missing SHA-256 record_id on line {line_no} in {path}"
+                    )
                 skipped_corrupt += 1
                 continue
             record_ids.add(rid)
             valid_lines.append(line)
         else:
-            # Support plain newline-delimited record_id index files.
-            if re.fullmatch(r"[0-9a-f]{64}", line):
+            if require_valid_jsonl:
+                raise ValueError(f"non-JSONL line {line_no} in existing output file: {path}")
+            if _RECORD_ID_RE.fullmatch(line) is not None:
                 record_ids.add(line)
             else:
                 skipped_corrupt += 1
     return record_ids, valid_lines, skipped_corrupt
+
+
+def load_existing_record_ids(path: Path | str) -> tuple[set[str], list[str], int]:
+    """Load existing ``record_id`` values from a JSONL corpus or newline index.
+
+    Refuses symlinks via ``is_symlink()`` and ``O_NOFOLLOW``, and validates both
+    JSONL and plaintext ``record_id`` values against the 64-hex SHA-256 format.
+    Returns ``(record_ids, valid_jsonl_lines, skipped_corrupt)``.
+    """
+    return _load_record_index_file(Path(path), require_valid_jsonl=False)
 
 
 def _atomic_write_text(target: Path, payload: str) -> None:
@@ -1718,10 +2616,10 @@ def harvest_to_jsonl(
         extra_corrupt += idx_corrupt
 
     if append_dedup and target.exists():
-        out_ids, out_lines, out_corrupt = load_existing_record_ids(target)
+        # Refuse to silently delete corrupt/unparseable lines in an existing output file.
+        out_ids, out_lines, _ = _load_record_index_file(target, require_valid_jsonl=True)
         seen_ids.update(out_ids)
         preserved_lines.extend(out_lines)
-        extra_corrupt += out_corrupt
 
     traces, raw_report = harvest_runs(run_dirs, config=config, existing_record_ids=seen_ids)
     report = HarvestReport(
@@ -1837,6 +2735,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum number of normalized tool_trace entries per record.",
     )
     parser.add_argument(
+        "--max-trace-field-chars",
+        type=int,
+        default=DEFAULT_MAX_TRACE_FIELD_CHARS,
+        help="Maximum character length for individual string fields inside tool_trace entries.",
+    )
+    parser.add_argument(
         "--report-json",
         default=None,
         help="Optional path to write the structured HarvestReport JSON.",
@@ -1848,26 +2752,30 @@ def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for harvesting SwarmLab traces into a JSONL corpus."""
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
-    config = HarvestConfig(
-        baseline_metric=cast(float | None, args.baseline_metric),
-        direction=cast(DirectionKind | None, args.direction),
-        noise_floor_ratio=cast(float, args.noise_floor_ratio),
-        min_replicates=cast(int, args.min_replicates),
-        min_evidence_level=cast(int, args.min_evidence_level),
-        include_non_improving=not bool(args.exclude_non_improving),
-        include_negatives=bool(args.include_negatives),
-        extra_secrets=tuple(cast(list[str], args.extra_secrets)),
-        max_patch_bytes=cast(int, args.max_patch_bytes),
-        max_trace_events=cast(int, args.max_trace_events),
-    )
-    report = harvest_to_jsonl(
-        run_dirs=cast(list[str], args.run_dirs),
-        out_path=cast(str, args.out),
-        config=config,
-        existing_index=cast(str | None, args.existing_index),
-        append_dedup=bool(args.append_dedup),
-        report_json=cast(str | None, args.report_json),
-    )
+    try:
+        config = HarvestConfig(
+            baseline_metric=cast(float | None, args.baseline_metric),
+            direction=cast(DirectionKind | None, args.direction),
+            noise_floor_ratio=cast(float, args.noise_floor_ratio),
+            min_replicates=cast(int, args.min_replicates),
+            min_evidence_level=cast(int, args.min_evidence_level),
+            include_non_improving=not bool(args.exclude_non_improving),
+            include_negatives=bool(args.include_negatives),
+            extra_secrets=tuple(cast(list[str], args.extra_secrets)),
+            max_patch_bytes=cast(int, args.max_patch_bytes),
+            max_trace_events=cast(int, args.max_trace_events),
+            max_trace_field_chars=cast(int, args.max_trace_field_chars),
+        )
+        report = harvest_to_jsonl(
+            run_dirs=cast(list[str], args.run_dirs),
+            out_path=cast(str, args.out),
+            config=config,
+            existing_index=cast(str | None, args.existing_index),
+            append_dedup=bool(args.append_dedup),
+            report_json=cast(str | None, args.report_json),
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     sys.stdout.write(json.dumps(report.to_dict(), sort_keys=True, allow_nan=False) + "\n")
     return 0
 
