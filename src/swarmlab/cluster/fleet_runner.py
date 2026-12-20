@@ -95,7 +95,7 @@ from swarmlab.contracts import (
     RecordNotFoundError,
     Verdict,
 )
-from swarmlab.contracts.fp2 import FP2_IDS
+from swarmlab.contracts.fp2 import FP2_IDS, fp2_screen_command_allowed
 from swarmlab.core import fleet_runner as lifecycle
 from swarmlab.core import relay
 from swarmlab.core.witness_pool import accepts_shape, has_slot
@@ -833,6 +833,7 @@ class FleetConfig:
     witness_hosts: tuple[str, ...] = ()
     witness_screen: WitnessScreenPolicy | None = None
     referee_hook: TurnRefereeHook | None = None
+    referee_hook_factory: Callable[[], TurnRefereeHook] | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -868,6 +869,17 @@ class FleetConfig:
             raise ValueError("witness_host conflicts with allow_same_node_witness")
         if self.witness_screen is not None and self.allow_same_node_witness:
             raise ValueError("witness_screen conflicts with allow_same_node_witness")
+        if self.referee_hook is not None and self.referee_hook_factory is not None:
+            raise ValueError("referee_hook and referee_hook_factory are mutually exclusive")
+        if self.witness_screen is not None:
+            for task in self.tasks:
+                if task.problem.problem_id in FP2_IDS and not fp2_screen_command_allowed(
+                    task.problem.problem_id, self.witness_screen.command
+                ):
+                    raise ValueError(
+                        "witness_screen command is not an allowlisted FP2 screen command for "
+                        f"{task.problem.problem_id}"
+                    )
         if not self.tasks:
             raise ValueError("at least one task is required")
         if (
@@ -1719,7 +1731,11 @@ class FleetRunner:
                 board_reader=board_reader,
                 policy=self._policy,
                 witness_screen=self._config.witness_screen,
-                referee_hook=self._config.referee_hook,
+                referee_hook=(
+                    self._config.referee_hook_factory()
+                    if self._config.referee_hook_factory is not None
+                    else self._config.referee_hook
+                ),
             )
             try:
                 agent.witness_reservation = reservation
@@ -2653,7 +2669,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--profile-summary-file",
         type=Path,
         default=None,
-        help="Regular non-symlink UTF-8 file (up to 4096 bytes) for v2 profile summary text.",
+        help="Regular non-symlink UTF-8 file (truncated at 4096 bytes) for v2 profile summary text.",
     )
     parser.add_argument(
         "--witness-screen-cmd",

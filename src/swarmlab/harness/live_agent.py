@@ -90,6 +90,7 @@ from swarmlab.contracts.fp2 import (
     fp2_bound,
     fp2_invalid_output,
     fp2_rejection_reason,
+    fp2_screen_command_allowed,
 )
 from swarmlab.contracts.frontier import FrontierSnapshot, receipt_replay_key
 from swarmlab.contracts.invariants import max_evidence_level
@@ -3546,6 +3547,14 @@ class LiveMicroVMAgent:
         self._max_board_reads = max_board_reads
         if witness_screen is not None and allow_same_node_witness:
             raise ValueError("witness_screen conflicts with allow_same_node_witness")
+        if (
+            witness_screen is not None
+            and problem.problem_id in FP2_IDS
+            and not fp2_screen_command_allowed(problem.problem_id, witness_screen.command)
+        ):
+            raise ValueError(
+                f"witness_screen command is not an allowlisted FP2 screen command for {problem.problem_id}"
+            )
         self._witness_screen = witness_screen
         self._referee_hook = referee_hook
 
@@ -3814,7 +3823,14 @@ class LiveMicroVMAgent:
                             },
                         )
                     else:
-                        if referee_result.stop or referee_result.gate != "gate1_pass":
+                        scrubbed_reason = _diagnostic(
+                            referee_result.reason.replace("\x00", ""), self._sensitive_values
+                        )
+                        if referee_result.stop or referee_result.gate not in (
+                            "gate1_pass",
+                            "disabled",
+                            "gate2_throttled",
+                        ):
                             self._emit(
                                 "referee.verdict",
                                 {
@@ -3826,12 +3842,12 @@ class LiveMicroVMAgent:
                                     "action": referee_result.action,
                                     "gate": referee_result.gate,
                                     "confidence": referee_result.confidence,
-                                    "reason": referee_result.reason,
+                                    "reason": scrubbed_reason,
                                 },
                             )
                         if referee_result.stop:
                             outcome.referee_stopped = True
-                            outcome.referee_reason = referee_result.reason
+                            outcome.referee_reason = scrubbed_reason
                             break
             try:
                 diff = self._worker.diff(session.session_id)
@@ -4210,73 +4226,84 @@ class LiveMicroVMAgent:
         self._emit("oracle.started", {"attempt_id": attempt.attempt_id})
 
         if self._witness_screen is not None:
-            screen = screen_with_remote_witness(
-                problem,
-                attempt,
-                policy=self._witness_screen,
-                gate=self._gate,
-                witness=self._witness,
-                reservation=self.witness_reservation,
-                source=self._source,
-                session_daemon_id=session.daemon_id,
-                session_base_sha=diff.base_sha,
-                shape=self._witness_shape,
-                cancelled=self._replay_cancelled,
-                allow_same_node_witness=self._allow_same_node_witness,
+            pre_decision = self._gate.inspect(problem, attempt.patch_diff)
+            pre_flight_ok = (
+                pre_decision.ok
+                and fp2_bound(problem)
+                and attempt.problem_id == problem.problem_id
+                and attempt.base_sha == problem.base_sha
+                and bool(_SHA_RE.fullmatch(problem.base_sha))
+                and diff.base_sha == problem.base_sha
+                and (bool(session.daemon_id) or self._allow_same_node_witness)
             )
-            with self._ledger_lock:
-                seed_candidate, _, _, _ = guarded_frontier(
-                    self._ledger_root, problem, self._evidence_floor, self._policy
+            if pre_flight_ok:
+                screen = screen_with_remote_witness(
+                    problem,
+                    attempt,
+                    policy=self._witness_screen,
+                    gate=self._gate,
+                    witness=self._witness,
+                    reservation=self.witness_reservation,
+                    source=self._source,
+                    session_daemon_id=session.daemon_id,
+                    session_base_sha=diff.base_sha,
+                    shape=self._witness_shape,
+                    cancelled=self._replay_cancelled,
+                    allow_same_node_witness=self._allow_same_node_witness,
                 )
-            reference = seed_candidate.metric if seed_candidate else problem.baseline_metric
-            escalated, screen_reason = _witness_screen_escalate(
-                screen,
-                policy=self._witness_screen,
-                direction=problem.verifier.direction.value,
-                reference=reference,
-            )
-            self._emit(
-                "witness.screen",
-                {
-                    "attempt_id": attempt.attempt_id,
-                    "passed": screen.passed,
-                    "metric": screen.metric,
-                    "reference": reference,
-                    "escalated": escalated,
-                    "reason": screen_reason,
-                    "vm_wall_ms": screen.vm_wall_ms,
-                    "node": screen.node,
-                },
-            )
-            steps.append(
-                ToolStep(
-                    step_index=len(steps),
-                    tool_name="witness.screen",
-                    input_summary=f"screen_cmd={shlex.join(self._witness_screen.command)}",
-                    output_summary=_scrubbed(
-                        f"passed={screen.passed} metric={screen.metric} reference={reference} "
-                        f"escalated={escalated} node={screen.node} reason={screen_reason}",
-                        self._limits.max_step_chars,
-                    ),
-                    exit_code=None,
-                    duration_ms=max(0, int(screen.vm_wall_ms)),
+                with self._ledger_lock:
+                    seed_candidate, _, _, _ = guarded_frontier(
+                        self._ledger_root, problem, self._evidence_floor, self._policy
+                    )
+                reference = seed_candidate.metric if seed_candidate else problem.baseline_metric
+                escalated, screen_reason = _witness_screen_escalate(
+                    screen,
+                    policy=self._witness_screen,
+                    direction=problem.verifier.direction.value,
+                    reference=reference,
                 )
-            )
-            if not escalated:
-                outcome.screen_metric = screen.metric
-                outcome.screen_reason = screen_reason
-                outcome.reference_best = reference
-                outcome.witness_node = screen.node
-                outcome.witness_daemon_id = screen.daemon_id
-                outcome.witness_run_id = screen.run_id
-                if screen.infra_error:
-                    outcome.status = "worker_error"
-                    outcome.error = screen_reason
-                    outcome.screen_rejected = False
-                else:
-                    outcome.status = "screen_rejected"
-                    outcome.screen_rejected = True
-                return
+                self._emit(
+                    "witness.screen",
+                    {
+                        "attempt_id": attempt.attempt_id,
+                        "passed": screen.passed,
+                        "metric": screen.metric,
+                        "reference": reference,
+                        "escalated": escalated,
+                        "reason": screen_reason,
+                        "vm_wall_ms": screen.vm_wall_ms,
+                        "node": screen.node,
+                    },
+                )
+                steps.append(
+                    ToolStep(
+                        step_index=len(steps),
+                        tool_name="witness.screen",
+                        input_summary=f"screen_cmd={shlex.join(self._witness_screen.command)}",
+                        output_summary=_scrubbed(
+                            f"passed={screen.passed} metric={screen.metric} reference={reference} "
+                            f"escalated={escalated} node={screen.node} reason={screen_reason}",
+                            self._limits.max_step_chars,
+                        ),
+                        exit_code=None,
+                        duration_ms=max(0, int(screen.vm_wall_ms)),
+                    )
+                )
+                if not escalated:
+                    outcome.screen_metric = screen.metric
+                    outcome.screen_reason = screen_reason
+                    outcome.reference_best = reference
+                    outcome.witness_node = screen.node
+                    outcome.witness_daemon_id = screen.daemon_id
+                    outcome.witness_run_id = screen.run_id
+                    if screen.infra_error:
+                        outcome.status = "worker_error"
+                        outcome.error = screen_reason
+                        outcome.screen_rejected = False
+                    else:
+                        outcome.status = "screen_rejected"
+                        outcome.screen_rejected = True
+                    return
 
         def evaluate() -> tuple[VerificationReceipt, WitnessTrace]:
             return verify_with_remote_witness(

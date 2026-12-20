@@ -22,6 +22,7 @@ from swarmlab.cluster.fleet_runner import (
     config_from_args,
 )
 from swarmlab.cluster.live_gate import PatchGuardGate
+from swarmlab.cluster.worker_daemon import _stage_fp2  # pyright: ignore[reportPrivateUsage]
 from swarmlab.contracts import (
     EvidenceLevel,
     LedgerStore,
@@ -31,7 +32,13 @@ from swarmlab.contracts import (
     Verdict,
     VerifierSpec,
 )
-from swarmlab.contracts.fp2 import FP2_FAST, fp2_bound
+from swarmlab.contracts.fp2 import (
+    FP2_CORE,
+    FP2_FAST,
+    FP2_INDEX,
+    fp2_bound,
+    fp2_screen_command_allowed,
+)
 from swarmlab.harness.live_agent import (
     AgentLimits,
     BudgetMeter,
@@ -396,13 +403,16 @@ def test_tier1_static_gate_rejects_before_remote_witness_call(tmp_path: Path) ->
 
     outcome = agent.run()
 
-    assert outcome.status == "screen_rejected"
-    assert outcome.screen_rejected is True
+    # Hostile patches must bypass Tier 1 screening and still record REJECTED_HOSTILE
+    # in the ledger with zero remote witness RPCs.
     assert witness.verify_cmds == []
-    screen_events = [payload for kind, payload in events if kind == "witness.screen"]
-    assert len(screen_events) == 1
-    assert screen_events[0]["passed"] is False
-    assert screen_events[0]["escalated"] is False
+    assert outcome.screen_rejected is False
+    assert outcome.receipt is not None
+    assert outcome.receipt.verdict is Verdict.REJECTED_HOSTILE
+    receipts = LedgerStore(tmp_path / "ledger").list_receipts(problem.problem_id)
+    assert len(receipts) == 1
+    assert receipts[0].verdict is Verdict.REJECTED_HOSTILE
+    assert [p for k, p in events if k == "witness.screen"] == []
 
 
 def test_tier1_escalates_and_only_tier2_can_promote_frontier(tmp_path: Path) -> None:
@@ -1159,3 +1169,167 @@ def test_fleet_witness_screen_transport_outage_trips_error_circuit_breaker(
         w1.stop()
         w2.stop()
         w3.stop()
+
+
+def test_fp2_screen_command_allowlist_and_stage_fp2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fast_screen = (
+        "python3",
+        "-B",
+        "scripts/bench_fp2_verifier.py",
+        "--profile",
+        "proved-fast",
+        "--reps",
+        "1",
+        "--warmup",
+        "0",
+        "--json",
+    )
+    index_screen = (
+        "python3",
+        "-B",
+        "scripts/bench_fp2_verifier.py",
+        "--profile",
+        "verifier-indexer",
+        "--reps",
+        "2",
+        "--warmup",
+        "0",
+        "--json",
+    )
+    assert fp2_screen_command_allowed(FP2_FAST, fast_screen) is True
+    assert fp2_screen_command_allowed(FP2_FAST, shlex.join(fast_screen)) is True
+    assert fp2_screen_command_allowed(FP2_INDEX, index_screen) is True
+    # Wrong profile, out-of-bounds reps, extra flags, uncertified pack, or arbitrary commands fail.
+    assert fp2_screen_command_allowed(FP2_FAST, index_screen) is False
+    assert fp2_screen_command_allowed(FP2_CORE, fast_screen) is False
+    assert fp2_screen_command_allowed(FP2_FAST, ("python3", "scripts/custom.py")) is False
+    assert (
+        fp2_screen_command_allowed(
+            FP2_FAST,
+            "python3 -B scripts/bench_fp2_verifier.py --profile proved-fast --reps 0 --warmup 0 --json",
+        )
+        is False
+    )
+
+    # FleetConfig & LiveMicroVMAgent reject non-allowlisted screen commands for FP2 packs,
+    # while accepting allowlisted FP2 screen commands.
+    fp2_problem = build_fp2_problem(FP2_FAST)
+    assert fp2_bound(fp2_problem)
+    with pytest.raises(ValueError, match="allowlisted FP2 screen command"):
+        FleetConfig(
+            tasks=(FleetTask(problem=fp2_problem, source=RepoSource(repo_path=str(tmp_path))),),
+            worker_urls=("http://127.0.0.1:19999",),
+            llm_factory=lambda _i: ScriptedChatClient([]),
+            ledger_root=tmp_path / "ledger",
+            concurrency=1,
+            episodes=1,
+            max_budget_usd=1.0,
+            worker_token=WORKER_TOKEN,
+            witness_screen=WitnessScreenPolicy(command=("python3", "custom_screen.py")),
+        )
+    valid_cfg = FleetConfig(
+        tasks=(FleetTask(problem=fp2_problem, source=RepoSource(repo_path=str(tmp_path))),),
+        worker_urls=("http://127.0.0.1:19999",),
+        llm_factory=lambda _i: ScriptedChatClient([]),
+        ledger_root=tmp_path / "ledger",
+        concurrency=1,
+        episodes=1,
+        max_budget_usd=1.0,
+        worker_token=WORKER_TOKEN,
+        witness_screen=WitnessScreenPolicy(command=fast_screen),
+    )
+    assert valid_cfg.witness_screen is not None
+
+    # Verify _stage_fp2 stages the narrow mirror for allowlisted screen commands too.
+    staged: list[str] = []
+
+    @dataclass(frozen=True)
+    class _FakeManifest:
+        tree_sha256: str = "a" * 64
+
+    def fake_build_mirror(
+        src: Path, mirror: Path, *, base_sha: str, budget: object
+    ) -> _FakeManifest:
+        del src, budget
+        staged.append(base_sha)
+        mirror.mkdir(parents=True, exist_ok=True)
+        return _FakeManifest()
+
+    monkeypatch.setattr("swarmlab.cluster.worker_daemon.build_narrow_mirror", fake_build_mirror)
+    dest = tmp_path / "checkout"
+    dest.mkdir()
+    binding = _stage_fp2(dest, fp2_problem.base_sha, shlex.join(fast_screen))
+    assert binding == {"mirror_tree_sha256": "a" * 64}
+    assert staged == [fp2_problem.base_sha]
+    # Unrecognized command does NOT stage FP2.
+    assert _stage_fp2(dest, fp2_problem.base_sha, "python3 custom_screen.py") == {}
+
+
+def test_referee_hook_factory_per_episode_isolation_and_reason_scrubbing(tmp_path: Path) -> None:
+    problem = _make_problem(direction=MetricDirection.MINIMIZE, baseline_metric=10.0)
+    work = StubWorker(
+        node="work-1", daemon_id="daemon-work", base_sha=problem.base_sha, diff_text=""
+    )
+    witness = StubWorker(
+        node="witness-1",
+        daemon_id="daemon-witness",
+        base_sha=problem.base_sha,
+        verify_handler=lambda _cmd, _patch: (0, json.dumps({"score": 9.0}), False, True),
+    )
+    llm = ScriptedChatClient(
+        [
+            _tool_turn("read_file", {"path": "app.py"}, "c1"),
+            _tool_turn("read_file", {"path": "app.py"}, "c2"),
+        ]
+    )
+    events: list[tuple[str, dict[str, object]]] = []
+    noisy_reason = "plateau\x00\n" + ("x" * 700)
+
+    def hook(inp: TurnRefereeInput) -> TurnRefereeResult:
+        if inp.turn == 1:
+            return TurnRefereeResult(stop=False, action="continue", gate="gate2_throttled")
+        return TurnRefereeResult(
+            stop=True,
+            action="stop_plateau",
+            gate="gate2_llm",
+            confidence=95,
+            reason=noisy_reason,
+        )
+
+    agent = LiveMicroVMAgent(
+        problem=problem,
+        llm=llm,
+        worker=work,  # type: ignore[arg-type]
+        witness=witness,  # type: ignore[arg-type]
+        gate=PatchGuardGate(),
+        ledger_root=tmp_path / "ledger",
+        limits=AgentLimits(max_turns=5),
+        referee_hook=hook,
+        on_event=lambda kind, payload: events.append((kind, payload)),
+    )
+    outcome = agent.run()
+    assert outcome.referee_stopped is True
+    assert outcome.referee_reason is not None
+    assert "\x00" not in outcome.referee_reason
+    assert len(outcome.referee_reason) <= 512
+    # Turn 1's gate2_throttled must NOT spam referee.verdict; only Turn 2 stop emits.
+    verdict_events = [p for k, p in events if k == "referee.verdict"]
+    assert len(verdict_events) == 1
+    assert verdict_events[0]["stop"] is True
+
+    # FleetConfig rejects setting both referee_hook and referee_hook_factory.
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        FleetConfig(
+            tasks=(FleetTask(problem=problem, source=RepoSource(repo_path=str(tmp_path))),),
+            worker_urls=("http://127.0.0.1:19999",),
+            llm_factory=lambda _i: ScriptedChatClient([]),
+            ledger_root=tmp_path / "ledger",
+            concurrency=1,
+            episodes=1,
+            max_budget_usd=1.0,
+            worker_token=WORKER_TOKEN,
+            referee_hook=hook,
+            referee_hook_factory=lambda: hook,
+        )
