@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import math
@@ -92,6 +93,12 @@ def _make_entry(
     ],
 )
 def test_pure_sha256_matches_hashlib(text: str) -> None:
+    expected = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    assert _sha256_hex(text) == expected
+
+
+@given(text=st.text(alphabet=st.characters(blacklist_categories=("Cs",))))
+def test_pure_sha256_matches_hashlib_property(text: str) -> None:
     expected = hashlib.sha256(text.encode("utf-8")).hexdigest()
     assert _sha256_hex(text) == expected
 
@@ -313,6 +320,141 @@ def test_describe_rejects_invalid_arguments() -> None:
         describe_unified_diff("", max_primary_paths=0)
     with pytest.raises(ValueError, match="max_primary_paths"):
         describe_unified_diff("", max_primary_paths=cast(int, True))
+
+
+def test_describe_binary_files_with_and_in_filename_no_phantom_niche() -> None:
+    # Git diff with `Binary files a/x and y and b/x and y differ` must yield ONLY `x and y`.
+    git_bin = (
+        "diff --git a/x and y b/x and y\n"
+        "index 1111111..2222222 100644\n"
+        "Binary files a/x and y and b/x and y differ\n"
+    )
+    desc = describe_unified_diff(git_bin)
+    assert desc.touched_paths == ("x and y",)
+    assert desc.primary_path == "x and y"
+    assert desc.scope_bucket == "single_file"
+    assert desc.churn_lines == 0
+    assert desc.niche_key == "x and y|single_file"
+
+    # Standalone `Binary files ... differ` without preceding `diff --git` header.
+    standalone_sym = "Binary files a/x and y and b/x and y differ\n"
+    desc_sym = describe_unified_diff(standalone_sym)
+    assert desc_sym.touched_paths == ("x and y",)
+    assert desc_sym.scope_bucket == "single_file"
+
+    standalone_add = "Binary files /dev/null and b/x and y differ\n"
+    assert describe_unified_diff(standalone_add).touched_paths == ("x and y",)
+
+    standalone_del = "Binary files a/x and y and /dev/null differ\n"
+    assert describe_unified_diff(standalone_del).touched_paths == ("x and y",)
+
+    # Binary rename containing ` b/` must use reconciled `rename to` path only.
+    renamed_bin = (
+        "diff --git a/z b/x b/y\n"
+        "similarity index 50%\n"
+        "rename from z\n"
+        "rename to x b/y\n"
+        "Binary files a/z and b/x b/y differ\n"
+    )
+    desc_ren = describe_unified_diff(renamed_bin)
+    assert desc_ren.touched_paths == ("x b/y",)
+    assert desc_ren.primary_path == "x b/y"
+    assert desc_ren.scope_bucket == "single_file"
+
+
+def test_describe_rename_with_embedded_b_prefix_no_phantom_niche() -> None:
+    # Pure rename `z` -> `x b/y` must NOT commit provisional `y` as a phantom niche.
+    pure_rename = "diff --git a/z b/x b/y\nsimilarity index 100%\nrename from z\nrename to x b/y\n"
+    desc = describe_unified_diff(pure_rename)
+    assert desc.touched_paths == ("x b/y",)
+    assert desc.primary_path == "x b/y"
+    assert desc.scope_bucket == "single_file"
+    assert desc.churn_lines == 0
+
+    # Rename with content edits reconciles both `rename to` and `+++` cleanly.
+    rename_with_edits = (
+        "diff --git a/z b/x b/y\n"
+        "similarity index 80%\n"
+        "rename from z\n"
+        "rename to x b/y\n"
+        "--- a/z\n"
+        "+++ b/x b/y\n"
+        "@@ -1,1 +1,2 @@\n"
+        "-old\n"
+        "+new1\n"
+        "+new2\n"
+    )
+    desc_edited = describe_unified_diff(rename_with_edits)
+    assert desc_edited.touched_paths == ("x b/y",)
+    assert desc_edited.primary_path == "x b/y"
+    assert desc_edited.scope_bucket == "single_file"
+    assert desc_edited.churn_lines == 3
+
+    # Rename without explicit `rename from/to` still reconciles via `---`/`+++`.
+    header_only = "diff --git a/z b/x b/y\n--- a/z\n+++ b/x b/y\n@@ -1,1 +1,1 @@\n-old\n+new\n"
+    desc_hdr = describe_unified_diff(header_only)
+    assert desc_hdr.touched_paths == ("x b/y",)
+    assert desc_hdr.scope_bucket == "single_file"
+    assert desc_hdr.churn_lines == 2
+
+
+def test_describe_path_normalization_backslashes_dot_and_dotdot() -> None:
+    variants = [
+        _make_diff([("src/sub/file.py", 1, 1)]),
+        (
+            "diff --git a/src\\sub\\file.py b/src\\sub\\file.py\n"
+            "--- a/src\\sub\\file.py\n"
+            "+++ b/src\\sub\\file.py\n"
+            "@@ -1,1 +1,1 @@\n-old\n+new\n"
+        ),
+        (
+            "diff --git a/./src/./sub//file.py b/./src/./sub///file.py\n"
+            "--- a/./src/./sub//file.py\n"
+            "+++ b/./src/./sub///file.py\n"
+            "@@ -1,1 +1,1 @@\n-old\n+new\n"
+        ),
+        (
+            "diff --git a/src/other/../sub/file.py b/src/other/../sub/file.py\n"
+            "--- a/src/other/../sub/file.py\n"
+            "+++ b/src/other/../sub/file.py\n"
+            "@@ -1,1 +1,1 @@\n-old\n+new\n"
+        ),
+    ]
+    canonical = describe_unified_diff(variants[0])
+    assert canonical.touched_paths == ("src/sub/file.py",)
+    for variant in variants[1:]:
+        assert describe_unified_diff(variant) == canonical
+
+    # Escaping `..` above repository root is rejected cleanly.
+    escaping = (
+        "diff --git a/../../etc/passwd b/../../etc/passwd\n"
+        "--- a/../../etc/passwd\n"
+        "+++ b/../../etc/passwd\n"
+        "@@ -1,1 +1,1 @@\n-old\n+new\n"
+    )
+    esc_desc = describe_unified_diff(escaping)
+    assert esc_desc.touched_paths == ()
+    assert esc_desc.primary_path == "<empty>"
+    assert esc_desc.churn_lines == 0
+
+
+def test_describe_ignores_unicode_line_separators_and_control_chars_in_churn() -> None:
+    for sep in ("\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e"):
+        diff = (
+            "diff --git a/src/u.py b/src/u.py\n"
+            "--- a/src/u.py\n"
+            "+++ b/src/u.py\n"
+            "@@ -0,0 +1,1 @@\n"
+            f"+a{sep}+b\n"
+        )
+        desc = describe_unified_diff(diff)
+        assert desc.touched_paths == ("src/u.py",)
+        assert desc.churn_lines == 1, f"separator {sep!r} split line into multiple churn lines"
+
+    # CRLF line endings produce the exact same descriptor as LF.
+    lf_diff = _make_diff([("src/crlf.py", 2, 3)])
+    crlf_diff = lf_diff.replace("\n", "\r\n")
+    assert describe_unified_diff(crlf_diff) == describe_unified_diff(lf_diff)
 
 
 # ---------------------------------------------------------------------------
@@ -780,7 +922,19 @@ def test_from_json_rejects_malformed_payloads() -> None:
 
     # Exceeds max_niches.
     tiny_cfg = dict(cast(dict[str, object], valid_obj["config"]), max_niches=1)
-    entry_copy = dict(entry0, attempt_id="att-2", niche_key="src/b.rs|single_file")
+    desc_b = dict(
+        cast(dict[str, object], entry0["descriptor"]),
+        touched_paths=["src/b.rs"],
+        primary_path="src/b.rs",
+        primary_paths=["src/b.rs"],
+        niche_key="src/b.rs|single_file",
+    )
+    entry_copy = dict(
+        entry0,
+        attempt_id="att-2",
+        niche_key="src/b.rs|single_file",
+        descriptor=desc_b,
+    )
     with pytest.raises(ValueError, match="max_niches"):
         NicheArchive.from_json(
             dump(
@@ -792,6 +946,262 @@ def test_from_json_rejects_malformed_payloads() -> None:
                 )
             )
         )
+
+
+def test_niche_identity_and_axis_invariant_enforced_everywhere() -> None:
+    desc_path_scope = describe_unified_diff(_make_diff([("src/a.rs", 1, 1)]), axis="path_scope")
+    desc_path = describe_unified_diff(_make_diff([("src/a.rs", 1, 1)]), axis="path")
+
+    # 1. Direct NicheEntry construction rejects mismatched niche_key vs descriptor.niche_key.
+    with pytest.raises(ValueError, match=r"descriptor\.niche_key"):
+        NicheEntry(
+            attempt_id="att-bad-key",
+            niche_key="src/other.rs|single_file",
+            metric=1.0,
+            parent_attempt_id=None,
+            descriptor=desc_path_scope,
+        )
+
+    # 2. Direct NicheArchive construction rejects entries key mismatch and wrong axis.
+    valid_path_entry = NicheEntry(
+        attempt_id="att-path",
+        niche_key=desc_path.niche_key,
+        metric=1.0,
+        parent_attempt_id=None,
+        descriptor=desc_path,
+    )
+    with pytest.raises(ValueError, match=r"does not match entry\.niche_key"):
+        NicheArchive(
+            config=NicheConfig(axis="path"),
+            entries={"wrong-key": valid_path_entry},
+        )
+    with pytest.raises(ValueError, match="archive axis"):
+        NicheArchive(
+            config=NicheConfig(axis="path_scope"),
+            entries={valid_path_entry.niche_key: valid_path_entry},
+        )
+
+    # 3. Direct insert() rejects wrong axis even when baseline or duplicate would otherwise return early.
+    archive = NicheArchive(
+        direction="minimize",
+        baseline_metric=5.0,
+        config=NicheConfig(axis="dir_scope"),
+    )
+    with pytest.raises(ValueError, match="archive axis"):
+        archive.insert(valid_path_entry)
+
+    worse_wrong_axis = NicheEntry(
+        attempt_id="att-worse-wrong-axis",
+        niche_key=desc_path.niche_key,
+        metric=999.0,
+        parent_attempt_id=None,
+        descriptor=desc_path,
+    )
+    with pytest.raises(ValueError, match="archive axis"):
+        archive.insert(worse_wrong_axis)
+
+    # 4. Tampered from_json payloads with mismatched niche_key or wrong axis raise ValueError.
+    good = NicheArchive(direction="minimize", config=NicheConfig(axis="path_scope"))
+    good, _ = good.insert(_make_entry("att-1", "src/a.rs", 5.0, axis="path_scope"))
+    payload = cast(dict[str, object], json.loads(good.to_json()))
+    entry0 = dict(cast(list[dict[str, object]], payload["entries"])[0])
+
+    # Tampered entry.niche_key != descriptor.niche_key.
+    bad_entry_key = dict(entry0, niche_key="src/tampered.rs|single_file")
+    with pytest.raises(ValueError, match="niche_key"):
+        NicheArchive.from_json(json.dumps(dict(payload, entries=[bad_entry_key])))
+
+    # Both entry.niche_key and descriptor.niche_key tampered to a bogus key.
+    bad_desc = dict(cast(dict[str, object], entry0["descriptor"]), niche_key="src/bogus.rs")
+    bad_both = dict(entry0, niche_key="src/bogus.rs", descriptor=bad_desc)
+    with pytest.raises(ValueError, match="archive axis"):
+        NicheArchive.from_json(json.dumps(dict(payload, entries=[bad_both])))
+
+    # Config axis tampered from path_scope to dir_scope while entries stay path_scope.
+    bad_cfg = dict(cast(dict[str, object], payload["config"]), axis="dir_scope")
+    with pytest.raises(ValueError, match="archive axis"):
+        NicheArchive.from_json(json.dumps(dict(payload, config=bad_cfg)))
+
+
+def test_frozen_mapping_deep_immutability_and_archive_hashability() -> None:
+    archive_a = NicheArchive(direction="minimize", baseline_metric=20.0)
+    archive_a, _ = archive_a.insert(_make_entry("att-1", "src/a.rs", 10.0, step_added=0))
+    archive_a, _ = archive_a.insert(_make_entry("att-2", "src/b.rs", 12.0, step_added=1))
+
+    archive_b = NicheArchive(direction="minimize", baseline_metric=20.0)
+    archive_b, _ = archive_b.insert(_make_entry("att-2", "src/b.rs", 12.0, step_added=1))
+    archive_b, _ = archive_b.insert(_make_entry("att-1", "src/a.rs", 10.0, step_added=0))
+
+    entries = archive_a.entries
+    assert not hasattr(entries, "_data")
+    assert not hasattr(entries, "_proxy")
+    assert not any(isinstance(ref, dict) for ref in gc.get_referents(entries))
+
+    # Mutation via item assignment/deletion and attribute assignment/deletion must fail.
+    with pytest.raises(TypeError):
+        cast(dict[str, NicheEntry], entries)["src/c.rs|single_file"] = _make_entry(
+            "att-3", "src/c.rs", 1.0
+        )
+    with pytest.raises(TypeError):
+        del cast(dict[str, NicheEntry], entries)["src/a.rs|single_file"]
+    for attr_name in ("_items", "_keys", "injected"):
+        with pytest.raises(TypeError):
+            setattr(entries, attr_name, ())
+    with pytest.raises(TypeError):
+        delattr(entries, "_items")
+
+    # Lookup & equality semantics.
+    assert "src/a.rs|single_file" in entries
+    assert "missing" not in entries
+    assert 123 not in entries
+    assert entries == dict(entries)
+    with pytest.raises(KeyError):
+        _ = entries["missing"]
+
+    # Hashing succeeds and is consistent across insertion orders and JSON round-trips.
+    assert archive_a == archive_b
+    assert hash(archive_a) == hash(archive_b)
+    assert hash(archive_a.entries) == hash(archive_b.entries)
+    restored = NicheArchive.from_json(archive_a.to_json())
+    assert restored == archive_a
+    assert hash(restored) == hash(archive_a)
+    assert len({archive_a, archive_b, restored}) == 1
+
+
+def test_numeric_overflow_and_huge_int_bounds_raise_value_error() -> None:
+    huge = 10**400
+
+    with pytest.raises(ValueError, match="out of finite float range"):
+        NicheConfig(min_delta=huge)
+    with pytest.raises(ValueError, match="out of finite float range"):
+        NicheConfig(noise_floor_ratio=huge)
+    with pytest.raises(ValueError, match="out of finite float range"):
+        NicheConfig(exploration_c=huge)
+    with pytest.raises(ValueError, match="max_niches"):
+        NicheConfig(max_niches=huge)
+    with pytest.raises(ValueError, match="out of finite float range"):
+        NicheArchive(baseline_metric=huge)
+    with pytest.raises(ValueError, match="out of finite float range"):
+        _make_entry("att-huge-metric", "src/a.rs", huge)
+
+    # Huge counters rejected at NicheEntry construction.
+    with pytest.raises(ValueError, match="selections"):
+        _make_entry("att-huge-sel", "src/a.rs", 1.0, selections=huge)
+    with pytest.raises(ValueError, match="offspring_improvements"):
+        _make_entry("att-huge-imp", "src/a.rs", 1.0, offspring_improvements=huge)
+    with pytest.raises(ValueError, match="step_added"):
+        _make_entry("att-huge-step", "src/a.rs", 1.0, step_added=huge)
+
+    # Huge JSON integer metric (10**400) and float overflow (1e400) rejected cleanly.
+    archive = NicheArchive(direction="minimize")
+    archive, _ = archive.insert(_make_entry("att-1", "src/a.rs", 8.0, step_added=1))
+    raw_json = archive.to_json()
+
+    huge_metric_json = raw_json.replace('"metric":8.0', f'"metric":{huge}')
+    with pytest.raises(ValueError, match="out of finite float range"):
+        NicheArchive.from_json(huge_metric_json)
+
+    inf_float_json = raw_json.replace('"metric":8.0', '"metric":1e400')
+    with pytest.raises(ValueError, match="finite"):
+        NicheArchive.from_json(inf_float_json)
+
+    huge_sel_json = raw_json.replace('"selections":0', f'"selections":{huge}')
+    with pytest.raises(ValueError, match="selections"):
+        NicheArchive.from_json(huge_sel_json)
+
+    # Huge seed_step / count / selection counter overflow rejected cleanly.
+    with pytest.raises(ValueError, match="seed_step"):
+        archive.select_parents(1, seed_step=huge)
+    with pytest.raises(ValueError, match="count"):
+        archive.record_selection("att-1", count=huge)
+
+    max_safe = (1 << 63) - 1
+    near_max = NicheArchive(direction="minimize")
+    near_max, _ = near_max.insert(_make_entry("att-max", "src/a.rs", 1.0, selections=max_safe))
+    with pytest.raises(ValueError, match="selections"):
+        near_max.record_selection("att-max", count=1)
+
+
+def test_lone_surrogate_strings_rejected() -> None:
+    with pytest.raises(ValueError, match="UTF-8"):
+        _make_entry("att-\ud800", "src/a.rs", 1.0)
+    with pytest.raises(ValueError, match="UTF-8"):
+        _make_entry("att-1", "src/a.rs", 1.0, parent_attempt_id="par-\udfff")
+
+    archive = NicheArchive(direction="minimize")
+    archive, _ = archive.insert(_make_entry("att-1", "src/a.rs", 8.0))
+    with pytest.raises(ValueError, match="UTF-8"):
+        archive.select_parents(1, exclude_attempt_ids=frozenset({"bad-\ud800"}))
+
+    # Escaped lone surrogate in JSON payload must be rejected cleanly.
+    surrogate_json = archive.to_json().replace('"att-1"', '"att-\\ud800"')
+    with pytest.raises(ValueError, match="UTF-8"):
+        NicheArchive.from_json(surrogate_json)
+
+    # Lone surrogate in diff path rejected cleanly.
+    bad_diff = (
+        "diff --git a/src/\ud800.py b/src/\ud800.py\n"
+        "--- a/src/\ud800.py\n"
+        "+++ b/src/\ud800.py\n"
+        "@@ -1,1 +1,1 @@\n-a\n+b\n"
+    )
+    with pytest.raises(ValueError, match="UTF-8"):
+        describe_unified_diff(bad_diff)
+
+
+def test_from_json_rejects_duplicate_object_keys_recursively() -> None:
+    archive = NicheArchive(direction="minimize", baseline_metric=10.0)
+    archive, _ = archive.insert(_make_entry("att-1", "src/a.rs", 8.0, step_added=1))
+    raw = archive.to_json()
+
+    # Duplicate top-level key.
+    dup_root = raw.replace(
+        '"direction":"minimize"', '"direction":"minimize","direction":"maximize"'
+    )
+    with pytest.raises(ValueError, match="duplicate JSON object key"):
+        NicheArchive.from_json(dup_root)
+
+    # Duplicate nested config key.
+    dup_cfg = raw.replace('"axis":"path_scope"', '"axis":"path_scope","axis":"path"')
+    with pytest.raises(ValueError, match="duplicate JSON object key"):
+        NicheArchive.from_json(dup_cfg)
+
+    # Duplicate nested entry key.
+    dup_entry = raw.replace('"metric":8.0', '"metric":8.0,"metric":1.0')
+    with pytest.raises(ValueError, match="duplicate JSON object key"):
+        NicheArchive.from_json(dup_entry)
+
+    # Duplicate nested descriptor key.
+    dup_desc = raw.replace('"churn_lines":6', '"churn_lines":6,"churn_lines":10')
+    with pytest.raises(ValueError, match="duplicate JSON object key"):
+        NicheArchive.from_json(dup_desc)
+
+
+def test_offspring_bonus_clamped_and_evicted_recording_is_noop() -> None:
+    # With exploration_c=0.0 and two niches:
+    # - `best` has rank fitness 1.0, 0 selections, 1 improvement -> bonus min(1.0, 1/1) = 1.0 -> total 2.0
+    # - `worse` has rank fitness 0.0, 0 selections, 50 improvements -> bonus clamped to 1.0 -> total 1.0
+    # Unclamped bonus would give `worse` 50.0 > 2.0 and invert ordering.
+    archive = NicheArchive(
+        direction="minimize", config=NicheConfig(exploration_c=0.0, max_niches=2)
+    )
+    archive, _ = archive.insert(_make_entry("best", "src/a.rs", 5.0, step_added=0))
+    archive, _ = archive.insert(_make_entry("worse", "src/b.rs", 10.0, step_added=1))
+
+    archive = archive.record_offspring_outcome("best", improved=True)
+    for _ in range(50):
+        archive = archive.record_offspring_outcome("worse", improved=True)
+
+    assert archive.entries["src/b.rs|single_file"].offspring_improvements == 50
+    picks = archive.select_parents(2, seed_step=0, reserve_global_best=False)
+    assert [e.attempt_id for e in picks] == ["best", "worse"]
+
+    # Evicted/superseded attempt_ids are safe no-ops for record_selection/record_offspring_outcome.
+    archive, res = archive.insert(_make_entry("evictor", "src/c.rs", 6.0, step_added=2))
+    assert res.accepted is True
+    assert res.replaced_attempt_id == "worse"
+    assert archive.record_selection("worse") is archive
+    assert archive.record_offspring_outcome("worse", improved=True) is archive
 
 
 def test_direct_constructor_validation_rejects_bad_values() -> None:

@@ -28,10 +28,11 @@ _VALID_NICHE_AXES: frozenset[str] = frozenset({"path", "path_size", "path_scope"
 _VALID_DIRECTIONS: frozenset[str] = frozenset({"minimize", "maximize"})
 
 _EMPTY_PATH = "<empty>"
+_MAX_SAFE_INT = (1 << 63) - 1
 
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
-_BINARY_FILES_RE = re.compile(r"^Binary files (.+) and (.+) differ$")
-_MULTI_SLASH_RE = re.compile(r"/+")
+_BINARY_FILES_PREFIX = "Binary files "
+_BINARY_FILES_SUFFIX = " differ"
 
 _TOP_LEVEL_KEYS: frozenset[str] = frozenset(
     {"version", "direction", "baseline_metric", "config", "entries", "seen_attempt_ids"}
@@ -194,31 +195,91 @@ def _sha256_hex(text: str) -> str:
     return f"{h0:08x}{h1:08x}{h2:08x}{h3:08x}{h4:08x}{h5:08x}{h6:08x}{h7:08x}"
 
 
-class _FrozenMapping[K, V](Mapping[K, V]):
-    """Read-only Mapping wrapper using only collections.abc (Layer-0 pure stdlib)."""
+class _FrozenMapping[V](Mapping[str, V]):
+    """Deeply immutable, hashable, tuple-backed Mapping (Layer-0 pure stdlib)."""
 
-    __slots__ = ("_data",)
+    __slots__ = ("_hash", "_items", "_keys")
 
-    def __init__(self, data: Mapping[K, V]) -> None:
-        self._data: dict[K, V] = dict(data)
+    _keys: tuple[str, ...]
+    _items: tuple[tuple[str, V], ...]
+    _hash: int
 
-    def __getitem__(self, key: K) -> V:
-        return self._data[key]
+    def __init__(self, data: Mapping[str, V]) -> None:
+        items = tuple(sorted(data.items(), key=lambda kv: kv[0]))
+        keys = tuple(k for k, _ in items)
+        object.__setattr__(self, "_items", items)
+        object.__setattr__(self, "_keys", keys)
+        object.__setattr__(self, "_hash", hash(items))
 
-    def __iter__(self) -> Iterator[K]:
-        return iter(self._data)
+    def __setattr__(self, name: str, value: object) -> None:
+        raise TypeError("_FrozenMapping is immutable and does not support attribute assignment")
+
+    def __delattr__(self, name: str) -> None:
+        raise TypeError("_FrozenMapping is immutable and does not support attribute deletion")
+
+    def _find_index(self, key: object) -> int:
+        if type(key) is not str:
+            return -1
+        keys = self._keys
+        lo = 0
+        hi = len(keys)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            mid_key = keys[mid]
+            if mid_key == key:
+                return mid
+            if mid_key < key:
+                lo = mid + 1
+            else:
+                hi = mid
+        return -1
+
+    def __getitem__(self, key: str) -> V:
+        idx = self._find_index(key)
+        if idx < 0:
+            raise KeyError(key)
+        return self._items[idx][1]
+
+    def __contains__(self, key: object) -> bool:
+        return self._find_index(key) >= 0
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._keys)
 
     def __len__(self) -> int:
-        return len(self._data)
+        return len(self._items)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _FrozenMapping):
+            typed_frozen = cast(_FrozenMapping[object], other)
+            return self._items == typed_frozen._items
+        if isinstance(other, Mapping):
+            typed_other = cast(Mapping[object, object], other)
+            if len(self._items) != len(typed_other):
+                return False
+            return all(k in typed_other and typed_other[k] == v for k, v in self._items)
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return self._hash
 
     def __repr__(self) -> str:
-        return f"FrozenMapping({self._data!r})"
+        inner = ", ".join(f"{k!r}: {v!r}" for k, v in self._items)
+        return f"FrozenMapping({{{inner}}})"
+
+
+def _require_valid_utf8_str(value: str, name: str) -> str:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"{name} must be valid UTF-8 (no lone surrogates)") from exc
+    return value
 
 
 def _require_nonempty_str(value: object, name: str) -> str:
     if type(value) is not str or not value or value != value.strip():
         raise ValueError(f"{name} must be a non-empty string without surrounding whitespace")
-    return value
+    return _require_valid_utf8_str(value, name)
 
 
 def _require_int(
@@ -226,7 +287,7 @@ def _require_int(
     name: str,
     *,
     minimum: int = 0,
-    maximum: int | None = None,
+    maximum: int | None = _MAX_SAFE_INT,
 ) -> int:
     if type(value) is not int:
         raise ValueError(f"{name} must be an int (not bool)")
@@ -245,7 +306,10 @@ def _require_finite_float(
 ) -> float:
     if type(value) not in (int, float):
         raise ValueError(f"{name} must be a finite float (not bool)")
-    numeric = float(cast(int | float, value))
+    try:
+        numeric = float(cast(int | float, value))
+    except OverflowError as exc:
+        raise ValueError(f"{name} out of finite float range") from exc
     if not isfinite(numeric):
         raise ValueError(f"{name} must be finite, got {value!r}")
     if minimum is not None and numeric < minimum:
@@ -309,9 +373,20 @@ def _primary_dir(primary_path: str) -> str:
     return primary_path.rsplit("/", 1)[0]
 
 
+def _split_diff_lines(text: str) -> list[str]:
+    """Split diff text strictly on LF/CRLF without splitting on Unicode line separators."""
+    if not text:
+        return []
+    raw_lines = text.split("\n")
+    if raw_lines and raw_lines[-1] == "":
+        raw_lines.pop()
+    return [line[:-1] if line.endswith("\r") else line for line in raw_lines]
+
+
 def _unescape_git_path(quoted: str) -> str:
     """Decode a git C-quoted path token (strips surrounding double quotes)."""
     body = quoted[1:-1]
+    _require_valid_utf8_str(body, "quoted diff path")
     out = bytearray()
     i = 0
     length = len(body)
@@ -366,8 +441,15 @@ def _extract_quoted_token(raw: str) -> str:
 
 
 def _normalize_diff_path(raw: str, *, expected_prefix: str | None = None) -> str | None:
-    """Normalize a unified diff path token; return None for /dev/null or empty."""
-    token = raw.rstrip("\r")
+    """Normalize a unified diff path token; return None for /dev/null, empty, or escaping `..`.
+
+    Assumes standard git diff default `a/` and `b/` prefixes (as produced by
+    `git diff` without `--no-prefix` or custom `--src-prefix`/`--dst-prefix`).
+    Normalizes backslashes to forward slashes, collapses redundant `.` and empty
+    segments, resolves in-tree `..` segments, and rejects paths that traverse
+    above the repository root.
+    """
+    token = raw[:-1] if raw.endswith("\r") else raw
     if not token:
         return None
     if token.startswith('"'):
@@ -380,25 +462,100 @@ def _normalize_diff_path(raw: str, *, expected_prefix: str | None = None) -> str
         token = token.split("\t", 1)[0]
     if not token or token == "/dev/null":
         return None
+    token = token.replace("\\", "/")
+    if token == "/dev/null":
+        return None
     if expected_prefix is not None:
         if expected_prefix and token.startswith(expected_prefix):
             token = token[len(expected_prefix) :]
     elif token.startswith(("a/", "b/")):
         token = token[2:]
-    token = _MULTI_SLASH_RE.sub("/", token)
-    while token.startswith(("/", "./")):
-        token = token[2:] if token.startswith("./") else token[1:]
-    if not token or token == "." or token != token.strip():
-        stripped = token.strip()
-        if not stripped or stripped == ".":
-            return None
-        token = stripped
-    return token
+    token = token.strip()
+    if not token:
+        return None
+
+    parts: list[str] = []
+    for segment in token.split("/"):
+        if not segment or segment == ".":
+            continue
+        if segment == "..":
+            if not parts:
+                return None
+            parts.pop()
+            continue
+        parts.append(segment)
+
+    if not parts:
+        return None
+    normalized = "/".join(parts).strip()
+    if not normalized or normalized == ".":
+        return None
+    return normalized
+
+
+def _parse_binary_files_line(body: str) -> str | None:
+    """Extract the target path from the body of a standalone `Binary files <body> differ` line."""
+    if not body:
+        return None
+    if body.startswith("/dev/null and "):
+        return _normalize_diff_path(body[len("/dev/null and ") :], expected_prefix="b/")
+    if body.endswith(" and /dev/null"):
+        return _normalize_diff_path(body[: -len(" and /dev/null")], expected_prefix="a/")
+
+    sep = " and "
+    sep_len = len(sep)
+    if len(body) > sep_len and (len(body) - sep_len) % 2 == 0:
+        side_len = (len(body) - sep_len) // 2
+        if body[side_len : side_len + sep_len] == sep:
+            left_raw = body[:side_len]
+            right_raw = body[side_len + sep_len :]
+            if (
+                left_raw[:2] in ("a/", "a\\")
+                and right_raw[:2] in ("b/", "b\\")
+                and left_raw[2:] == right_raw[2:]
+            ):
+                return _normalize_diff_path(right_raw, expected_prefix="b/")
+            if (
+                left_raw.startswith('"a/')
+                and left_raw.endswith('"')
+                and right_raw.startswith('"b/')
+                and right_raw.endswith('"')
+                and left_raw[3:] == right_raw[3:]
+            ):
+                return _normalize_diff_path(right_raw, expected_prefix="b/")
+
+    if body.startswith('"'):
+        quoted_left = _extract_quoted_token(body)
+        if quoted_left.endswith('"') and len(quoted_left) >= 2:
+            after = body[len(quoted_left) :]
+            if after.startswith(sep):
+                left = _normalize_diff_path(quoted_left, expected_prefix="a/")
+                right = _normalize_diff_path(after[sep_len:], expected_prefix="b/")
+                return right if right is not None else left
+
+    quoted_b = body.find(' and "b/')
+    if quoted_b != -1:
+        left = _normalize_diff_path(body[:quoted_b], expected_prefix="a/")
+        right = _normalize_diff_path(body[quoted_b + sep_len :], expected_prefix="b/")
+        return right if right is not None else left
+
+    plain_b = body.rfind(" and b/")
+    if plain_b != -1:
+        left = _normalize_diff_path(body[:plain_b], expected_prefix="a/")
+        right = _normalize_diff_path(body[plain_b + sep_len :], expected_prefix="b/")
+        return right if right is not None else left
+
+    if sep in body:
+        left_raw, right_raw = body.split(sep, 1)
+        left = _normalize_diff_path(left_raw, expected_prefix="a/")
+        right = _normalize_diff_path(right_raw, expected_prefix="b/")
+        return right if right is not None else left
+    return None
 
 
 def _split_git_diff_header(rest: str) -> tuple[str | None, str | None]:
     """Parse `<old> <new>` from a `diff --git <old> <new>` line, including spaces."""
-    rest = rest.rstrip("\r")
+    rest = rest[:-1] if rest.endswith("\r") else rest
     if not rest:
         return (None, None)
 
@@ -567,35 +724,86 @@ def describe_unified_diff(
     axis: NicheAxis = "path_scope",
     max_primary_paths: int = 2,
 ) -> DiffDescriptor:
-    """Extract a deterministic DiffDescriptor from a standard unified diff."""
+    """Extract a deterministic DiffDescriptor from a standard unified diff.
+
+    Assumes standard git diff default `a/` and `b/` path prefixes. Splits lines
+    strictly on LF/CRLF (never Unicode line separators), treats `diff --git`
+    headers as provisional until reconciled with explicit `rename`/`copy` and
+    `---`/`+++` headers, and prefers the active file record's reconciled path
+    on `Binary files ... differ` lines.
+    """
     if type(patch_diff) is not str:
         raise ValueError("patch_diff must be a str")
     checked_axis = _require_axis(axis, "axis")
     max_primary = _require_int(max_primary_paths, "max_primary_paths", minimum=1)
 
     churn_by_path: dict[str, int] = {}
-    current_file: str | None = None
-    pending_old: str | None = None
-    has_pending_old = False
+    has_record = False
+    in_git_record = False
+    git_old: str | None = None
+    git_new: str | None = None
+    rename_from: str | None = None
+    rename_to: str | None = None
+    header_old: str | None = None
+    header_new: str | None = None
+    seen_old_header = False
+    seen_new_header = False
+    binary_path: str | None = None
+    seen_binary = False
+    record_churn = 0
     in_binary_patch = False
     old_remaining = 0
     new_remaining = 0
 
-    for raw_line in patch_diff.splitlines():
-        line = raw_line.rstrip("\r")
+    def flush_record() -> None:
+        nonlocal has_record, in_git_record, git_old, git_new
+        nonlocal rename_from, rename_to, header_old, header_new
+        nonlocal seen_old_header, seen_new_header, binary_path, seen_binary
+        nonlocal record_churn, in_binary_patch, old_remaining, new_remaining
 
+        if has_record:
+            resolved: str | None = None
+            if rename_to is not None:
+                resolved = rename_to
+            elif seen_old_header or seen_new_header:
+                resolved = header_new if header_new is not None else header_old
+            elif binary_path is not None:
+                resolved = binary_path
+            elif rename_from is not None:
+                resolved = rename_from
+            elif git_new is not None:
+                resolved = git_new
+            elif git_old is not None:
+                resolved = git_old
+
+            if resolved is not None:
+                churn_by_path[resolved] = churn_by_path.get(resolved, 0) + record_churn
+
+        has_record = False
+        in_git_record = False
+        git_old = None
+        git_new = None
+        rename_from = None
+        rename_to = None
+        header_old = None
+        header_new = None
+        seen_old_header = False
+        seen_new_header = False
+        binary_path = None
+        seen_binary = False
+        record_churn = 0
+        in_binary_patch = False
+        old_remaining = 0
+        new_remaining = 0
+
+    binary_min_len = len(_BINARY_FILES_PREFIX) + len(_BINARY_FILES_SUFFIX)
+
+    for line in _split_diff_lines(patch_diff):
         if line.startswith("diff --git "):
-            if has_pending_old and pending_old is not None and current_file is None:
-                churn_by_path.setdefault(pending_old, 0)
-            old_path, new_path = _split_git_diff_header(line[len("diff --git ") :])
-            current_file = new_path if new_path is not None else old_path
-            if current_file is not None:
-                churn_by_path.setdefault(current_file, 0)
-            pending_old = old_path
-            has_pending_old = False
-            in_binary_patch = False
-            old_remaining = 0
-            new_remaining = 0
+            flush_record()
+            git_old, git_new = _split_git_diff_header(line[len("diff --git ") :])
+            has_record = True
+            in_git_record = True
             continue
 
         if in_binary_patch:
@@ -603,14 +811,14 @@ def describe_unified_diff(
 
         if old_remaining > 0 or new_remaining > 0:
             if line.startswith("+"):
-                if current_file is not None:
-                    churn_by_path[current_file] = churn_by_path.get(current_file, 0) + 1
+                if has_record:
+                    record_churn += 1
                 if new_remaining > 0:
                     new_remaining -= 1
                 continue
             if line.startswith("-"):
-                if current_file is not None:
-                    churn_by_path[current_file] = churn_by_path.get(current_file, 0) + 1
+                if has_record:
+                    record_churn += 1
                 if old_remaining > 0:
                     old_remaining -= 1
                 continue
@@ -626,40 +834,72 @@ def describe_unified_diff(
             old_remaining = 0
             new_remaining = 0
 
+        if line.startswith("rename from "):
+            has_record = True
+            rename_from = _normalize_diff_path(line[len("rename from ") :], expected_prefix="")
+            continue
+
         if line.startswith("rename to "):
-            renamed = _normalize_diff_path(line[len("rename to ") :], expected_prefix="")
-            if renamed is not None:
-                current_file = renamed
-                churn_by_path.setdefault(renamed, 0)
+            has_record = True
+            rename_to = _normalize_diff_path(line[len("rename to ") :], expected_prefix="")
+            continue
+
+        if line.startswith("copy from "):
+            has_record = True
+            rename_from = _normalize_diff_path(line[len("copy from ") :], expected_prefix="")
+            continue
+
+        if line.startswith("copy to "):
+            has_record = True
+            rename_to = _normalize_diff_path(line[len("copy to ") :], expected_prefix="")
             continue
 
         if line == "GIT binary patch":
             in_binary_patch = True
             continue
 
-        binary_match = _BINARY_FILES_RE.match(line)
-        if binary_match is not None:
-            left_bin = _normalize_diff_path(binary_match.group(1), expected_prefix="a/")
-            right_bin = _normalize_diff_path(binary_match.group(2), expected_prefix="b/")
-            chosen_bin = right_bin if right_bin is not None else left_bin
-            if chosen_bin is not None:
-                current_file = chosen_bin
-                churn_by_path.setdefault(chosen_bin, 0)
-            has_pending_old = False
+        if (
+            len(line) > binary_min_len
+            and line.startswith(_BINARY_FILES_PREFIX)
+            and line.endswith(_BINARY_FILES_SUFFIX)
+        ):
+            body = line[len(_BINARY_FILES_PREFIX) : -len(_BINARY_FILES_SUFFIX)]
+            if in_git_record and not seen_binary:
+                seen_binary = True
+                if (
+                    rename_to is None
+                    and rename_from is None
+                    and git_new is None
+                    and git_old is None
+                ):
+                    binary_path = _parse_binary_files_line(body)
+            else:
+                flush_record()
+                has_record = True
+                seen_binary = True
+                binary_path = _parse_binary_files_line(body)
             continue
 
         if line.startswith("--- "):
-            pending_old = _normalize_diff_path(line[4:], expected_prefix="a/")
-            has_pending_old = True
+            if has_record and (
+                not in_git_record
+                or seen_old_header
+                or seen_new_header
+                or seen_binary
+                or record_churn > 0
+            ):
+                flush_record()
+            has_record = True
+            header_old = _normalize_diff_path(line[4:], expected_prefix="a/")
+            seen_old_header = True
             continue
 
         if line.startswith("+++ "):
-            new_hdr = _normalize_diff_path(line[4:], expected_prefix="b/")
-            chosen = new_hdr if new_hdr is not None else pending_old
-            if chosen is not None:
-                current_file = chosen
-                churn_by_path.setdefault(chosen, 0)
-            has_pending_old = False
+            if has_record and (seen_new_header or seen_binary or record_churn > 0):
+                flush_record()
+            has_record = True
+            header_new = _normalize_diff_path(line[4:], expected_prefix="b/")
+            seen_new_header = True
             continue
 
         hunk_match = _HUNK_HEADER_RE.match(line)
@@ -669,11 +909,10 @@ def describe_unified_diff(
             continue
 
         # Fallback for minimal synthetic unified diffs without `@@` hunk headers.
-        if current_file is not None and (line.startswith("+") or line.startswith("-")):
-            churn_by_path[current_file] = churn_by_path.get(current_file, 0) + 1
+        if has_record and (line.startswith("+") or line.startswith("-")):
+            record_churn += 1
 
-    if has_pending_old and pending_old is not None and current_file is None:
-        churn_by_path.setdefault(pending_old, 0)
+    flush_record()
 
     touched_paths = tuple(sorted(churn_by_path))
     ranked_paths = sorted(touched_paths, key=lambda p: (-churn_by_path[p], p))
@@ -705,7 +944,15 @@ def describe_unified_diff(
 
 @dataclass(frozen=True)
 class NicheEntry:
-    """Verified elite occupying a single structural niche in the archive."""
+    """Verified elite occupying a single structural niche in the archive.
+
+    `niche_key` must match `descriptor.niche_key`. `offspring_improvements`
+    counts verified improving children spawned from this elite; multiple
+    improvements per selection (for example from parallel fan-out) are allowed,
+    so `offspring_improvements` may exceed `selections`, and UCB parent scoring
+    clamps the derived empirical success rate `offspring_improvements /
+    (selections + 1)` to `[0.0, 1.0]`.
+    """
 
     attempt_id: str
     niche_key: str
@@ -725,6 +972,11 @@ class NicheEntry:
             _require_nonempty_str(self.parent_attempt_id, "parent_attempt_id")
         if not isinstance(self.descriptor, DiffDescriptor):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ValueError("descriptor must be a DiffDescriptor")
+        if self.niche_key != self.descriptor.niche_key:
+            raise ValueError(
+                f"entry.niche_key {self.niche_key!r} does not match "
+                f"descriptor.niche_key {self.descriptor.niche_key!r}"
+            )
         _require_int(self.selections, "selections", minimum=0)
         _require_int(self.offspring_improvements, "offspring_improvements", minimum=0)
         _require_int(self.step_added, "step_added", minimum=0)
@@ -790,6 +1042,29 @@ def _reject_nonfinite_json_constant(constant: str) -> object:
     raise ValueError(f"non-finite JSON numeric constant is forbidden: {constant!r}")
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        result[key] = value
+    return result
+
+
+def _validate_entry_for_axis(entry: NicheEntry, axis: NicheAxis) -> None:
+    if entry.niche_key != entry.descriptor.niche_key:
+        raise ValueError(
+            f"entry.niche_key {entry.niche_key!r} does not match "
+            f"descriptor.niche_key {entry.descriptor.niche_key!r}"
+        )
+    expected_key = compute_niche_key(entry.descriptor, axis)
+    if entry.niche_key != expected_key:
+        raise ValueError(
+            f"entry.niche_key {entry.niche_key!r} does not match archive axis "
+            f"{axis!r} (expected {expected_key!r})"
+        )
+
+
 def _require_exact_keys(
     obj: object,
     expected_keys: frozenset[str],
@@ -851,6 +1126,7 @@ class NicheArchive:
                 raise ValueError(
                     f"entries key {key!r} does not match entry.niche_key {entry.niche_key!r}"
                 )
+            _validate_entry_for_axis(entry, self.config.axis)
             if entry.attempt_id in active_attempt_ids:
                 raise ValueError(f"duplicate active attempt_id in archive: {entry.attempt_id!r}")
             active_attempt_ids.add(entry.attempt_id)
@@ -900,6 +1176,7 @@ class NicheArchive:
         if not isinstance(entry, NicheEntry):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ValueError("entry must be a NicheEntry")
         _require_bool(allow_worse_than_baseline, "allow_worse_than_baseline")
+        _validate_entry_for_axis(entry, self.config.axis)
 
         if entry.attempt_id in self.seen_attempt_ids:
             return (
@@ -1046,7 +1323,11 @@ class NicheArchive:
         )
 
     def record_selection(self, attempt_id: str, *, count: int = 1) -> NicheArchive:
-        """Increment an active elite's selection counter, returning a new archive."""
+        """Increment an active elite's selection counter, returning a new archive.
+
+        If `attempt_id` is unknown, superseded, or evicted (not currently active
+        in `self.entries`), returns `self` unchanged.
+        """
         _require_nonempty_str(attempt_id, "attempt_id")
         delta = _require_int(count, "count", minimum=1)
         target = self.get_by_attempt_id(attempt_id)
@@ -1069,7 +1350,15 @@ class NicheArchive:
         *,
         improved: bool,
     ) -> NicheArchive:
-        """Record whether a child spawned from `parent_attempt_id` improved."""
+        """Record whether a child spawned from `parent_attempt_id` improved.
+
+        If `improved` is `False` or `parent_attempt_id` is unknown, superseded,
+        or evicted (not currently active in `self.entries`), returns `self`
+        unchanged. Multiple improving offspring per selection (for example from
+        parallel fan-out) are allowed; UCB parent scoring clamps the derived
+        empirical success rate `offspring_improvements / (selections + 1)` to
+        `[0.0, 1.0]`.
+        """
         _require_nonempty_str(parent_attempt_id, "parent_attempt_id")
         did_improve = _require_bool(improved, "improved")
         if not did_improve:
@@ -1126,7 +1415,12 @@ class NicheArchive:
         exclude_attempt_ids: frozenset[str] = frozenset(),
         reserve_global_best: bool = True,
     ) -> tuple[NicheEntry, ...]:
-        """Deterministically select up to `count` distinct parent elites via UCB diversity."""
+        """Deterministically select up to `count` distinct parent elites via UCB diversity.
+
+        Combines tie-aware rank fitness in `[0.0, 1.0]`, UCB exploration term,
+        and empirical offspring success bonus `min(1.0, offspring_improvements /
+        (selections + 1))`, breaking ties via SHA-256 over `seed_step:attempt_id`.
+        """
         requested = _require_int(count, "count", minimum=0)
         step = _require_int(seed_step, "seed_step", minimum=0)
         if not isinstance(exclude_attempt_ids, frozenset):  # pyright: ignore[reportUnnecessaryIsInstance]
@@ -1134,6 +1428,7 @@ class NicheArchive:
         for excluded in cast(frozenset[object], exclude_attempt_ids):
             if type(excluded) is not str:
                 raise ValueError("exclude_attempt_ids entries must be strings")
+            _require_valid_utf8_str(excluded, "exclude_attempt_ids entry")
         reserve_best = _require_bool(reserve_global_best, "reserve_global_best")
 
         if requested == 0 or not self.entries:
@@ -1164,7 +1459,7 @@ class NicheArchive:
         def ucb_key(entry: NicheEntry) -> tuple[float, str, str]:
             fitness = rank_fitness[entry.attempt_id]
             curiosity = self.config.exploration_c * sqrt(log_term / (entry.selections + 1))
-            offspring_bonus = entry.offspring_improvements / (entry.selections + 1)
+            offspring_bonus = min(1.0, entry.offspring_improvements / (entry.selections + 1))
             total_score = fitness + curiosity + offspring_bonus
             tie_hash = _sha256_hex(f"{step}:{entry.attempt_id}")
             return (-total_score, tie_hash, entry.attempt_id)
@@ -1246,7 +1541,11 @@ class NicheArchive:
         if type(raw) is not str:
             raise ValueError("raw payload must be a str")
         try:
-            decoded: object = json.loads(raw, parse_constant=_reject_nonfinite_json_constant)
+            decoded: object = json.loads(
+                raw,
+                parse_constant=_reject_nonfinite_json_constant,
+                object_pairs_hook=_reject_duplicate_json_keys,
+            )
         except json.JSONDecodeError as exc:
             raise ValueError(f"invalid JSON payload: {exc}") from exc
 
