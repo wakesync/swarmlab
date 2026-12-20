@@ -866,6 +866,8 @@ class FleetConfig:
             )
         if self.witness_hosts and self.allow_same_node_witness:
             raise ValueError("witness_host conflicts with allow_same_node_witness")
+        if self.witness_screen is not None and self.allow_same_node_witness:
+            raise ValueError("witness_screen conflicts with allow_same_node_witness")
         if not self.tasks:
             raise ValueError("at least one task is required")
         if (
@@ -2874,7 +2876,7 @@ def _load_profile_summary(args: argparse.Namespace) -> str:
         raise ValueError("--profile-summary and --profile-summary-file are mutually exclusive")
     if summary_file.is_symlink():
         raise ValueError(f"--profile-summary-file must not be a symlink: {summary_file}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(summary_file, flags)
     except FileNotFoundError:

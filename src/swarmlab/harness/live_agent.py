@@ -2084,6 +2084,7 @@ class WitnessScreenResult:
     daemon_id: str | None = None
     run_id: str | None = None
     gate: GateDecision | None = None
+    infra_error: bool = False
 
 
 def _witness_screen_escalate(
@@ -2097,7 +2098,10 @@ def _witness_screen_escalate(
     if not screen.passed:
         return False, screen.reason or "screen failed"
     if not screen.security_acceptance:
-        return False, screen.reason or "screen not security accepted"
+        return (
+            False,
+            "screen not security accepted" if screen.reason in ("", "ok") else screen.reason,
+        )
     if screen.metric is None or not math.isfinite(screen.metric):
         return False, screen.reason or "screen metric missing or non-finite"
     if reference is None:
@@ -2151,6 +2155,7 @@ def screen_with_remote_witness(
             metric=None,
             reason="replay error: attempt base mismatch",
             gate=decision,
+            infra_error=True,
         )
     if session_base_sha != problem.base_sha:
         return WitnessScreenResult(
@@ -2159,6 +2164,7 @@ def screen_with_remote_witness(
             metric=None,
             reason="replay error: session diff base does not match the pinned base",
             gate=decision,
+            infra_error=True,
         )
     if session_daemon_id is None and not allow_same_node_witness:
         return WitnessScreenResult(
@@ -2167,6 +2173,7 @@ def screen_with_remote_witness(
             metric=None,
             reason="witness unavailable: work session daemon identity unknown",
             gate=decision,
+            infra_error=True,
         )
 
     screen_cmd = shlex.join(policy.command)
@@ -2318,6 +2325,14 @@ def screen_with_remote_witness(
         and not same_daemon
         and not allow_same_node_witness
     )
+    if passed and not security_acceptance:
+        if same_daemon:
+            reason = "witness daemon matches work session daemon"
+        elif allow_same_node_witness:
+            reason = "same-node witness not security accepted"
+        else:
+            reason = "witness screen not security accepted"
+    infra_error = transport_error is not None or attestation_error is not None
     return WitnessScreenResult(
         passed=passed,
         security_acceptance=security_acceptance,
@@ -2328,6 +2343,7 @@ def screen_with_remote_witness(
         daemon_id=primary.daemon_id if primary else None,
         run_id=primary.run_id if primary else None,
         gate=decision,
+        infra_error=infra_error,
     )
 
 
@@ -3528,6 +3544,8 @@ class LiveMicroVMAgent:
         self._policy = policy
         self._seed_patch: str | None = None
         self._max_board_reads = max_board_reads
+        if witness_screen is not None and allow_same_node_witness:
+            raise ValueError("witness_screen conflicts with allow_same_node_witness")
         self._witness_screen = witness_screen
         self._referee_hook = referee_hook
 
@@ -4245,14 +4263,19 @@ class LiveMicroVMAgent:
                 )
             )
             if not escalated:
-                outcome.status = "screen_rejected"
-                outcome.screen_rejected = True
                 outcome.screen_metric = screen.metric
                 outcome.screen_reason = screen_reason
                 outcome.reference_best = reference
                 outcome.witness_node = screen.node
                 outcome.witness_daemon_id = screen.daemon_id
                 outcome.witness_run_id = screen.run_id
+                if screen.infra_error:
+                    outcome.status = "worker_error"
+                    outcome.error = screen_reason
+                    outcome.screen_rejected = False
+                else:
+                    outcome.status = "screen_rejected"
+                    outcome.screen_rejected = True
                 return
 
         def evaluate() -> tuple[VerificationReceipt, WitnessTrace]:

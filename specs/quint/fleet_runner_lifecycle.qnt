@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/fleet_runner.py, src/swarmlab/cluster/fleet_runner.py, src/swarmlab/harness/live_agent.py
-// last_checked_digest: f889f6cce0fc3d9ae38f10937251692b213a470c732d7237baacdf306feaa721
+// last_checked_digest: 8ca6825e674b532993a6574dc45d7897d410c525c80b85c6ce8d9bd0bf6aaea8
 // One accepted episode. A deadline and a second signal share the force edge.
 module fleet_runner_lifecycle {
   type Fleet = { phase: str, reason: str, grace: bool, overridden: bool, fatal: bool, code: int, work: str,

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+import os
 import shlex
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -47,7 +49,9 @@ from swarmlab.harness.live_agent import (
     TurnRefereeInput,
     TurnRefereeResult,
     WitnessScreenPolicy,
+    WitnessScreenResult,
     WorkerHealth,
+    _witness_screen_escalate,
     guarded_frontier,
     sha256_utf8,
 )
@@ -492,14 +496,15 @@ def test_tier1_escalates_and_only_tier2_can_promote_frontier(tmp_path: Path) -> 
     assert out2.screen_rejected is False
     assert out2.promoted is True
     assert out2.receipt is not None and out2.receipt.verdict is Verdict.PASS
-    assert out2.receipt.metric_value == pytest.approx(0.82)
+    assert out2.receipt.metric_value is not None
+    assert math.isclose(out2.receipt.metric_value, 0.82, rel_tol=1e-9)
     screen_events = [payload for kind, payload in events if kind == "witness.screen"]
     assert len(screen_events) == 1 and screen_events[0]["escalated"] is True
     seed_after_pass, _, _, _ = guarded_frontier(
         ledger, problem, EvidenceLevel.LIMITED, agent2._policy
     )
     assert seed_after_pass is not None
-    assert seed_after_pass.metric == pytest.approx(0.82)
+    assert math.isclose(seed_after_pass.metric, 0.82, rel_tol=1e-9)
 
 
 @pytest.mark.parametrize(
@@ -1001,3 +1006,156 @@ def test_fleet_runner_wires_witness_screen_and_accounts_cleanly(tmp_path: Path) 
     finally:
         w1.stop()
         w2.stop()
+
+
+def test_witness_screen_security_acceptance_false_never_returns_ok_reason() -> None:
+    policy = WitnessScreenPolicy(command=("python3", "screen.py"), margin_ratio=0.0)
+    screen = WitnessScreenResult(
+        passed=True,
+        security_acceptance=False,
+        metric=0.5,
+        reason="ok",
+    )
+    escalated, reason = _witness_screen_escalate(
+        screen, policy=policy, direction="minimize", reference=1.0
+    )
+    assert escalated is False
+    assert reason != "ok"
+    assert "security" in reason.lower()
+
+
+def test_witness_screen_rejects_same_node_config(tmp_path: Path) -> None:
+    problem = _make_problem()
+    policy = WitnessScreenPolicy(command=("python3", "screen.py"))
+    with pytest.raises(ValueError, match="allow_same_node_witness"):
+        FleetConfig(
+            tasks=(FleetTask(problem=problem, source=RepoSource(repo_path=str(tmp_path))),),
+            worker_urls=("http://127.0.0.1:19999",),
+            llm_factory=lambda _i: ScriptedChatClient([]),
+            ledger_root=tmp_path / "ledger",
+            concurrency=1,
+            episodes=1,
+            max_budget_usd=1.0,
+            worker_token=WORKER_TOKEN,
+            allow_same_node_witness=True,
+            witness_screen=policy,
+        )
+
+
+def test_profile_summary_file_rejects_fifo_without_blocking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("mkfifo not supported on platform")
+    monkeypatch.setenv("SWARMLAB_WORKER_TOKEN", WORKER_TOKEN)
+    fifo = tmp_path / "profile.fifo"
+    os.mkfifo(fifo)
+    args = build_parser().parse_args(
+        [
+            *_base_cli_args(tmp_path),
+            "--profile-summary-file",
+            str(fifo),
+        ]
+    )
+    with pytest.raises(ValueError, match="regular file"):
+        config_from_args(args)
+
+
+def test_fleet_witness_screen_transport_outage_trips_error_circuit_breaker(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "app.py").write_text("VALUE = 10\n", encoding="utf-8")
+    (repo / "verify_screen.py").write_text(
+        "import json, app; print(json.dumps({'score': float(app.VALUE)}))\n", encoding="utf-8"
+    )
+    (repo / "verify_full.py").write_text(
+        "import json, app; print(json.dumps({'score': float(app.VALUE)}))\n", encoding="utf-8"
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "init")
+    sha = _git(repo, "rev-parse", "HEAD").strip()
+
+    problem = ProblemSpec(
+        problem_id="fleet-screen-outage-e2e",
+        title="Fleet Screen Outage E2E",
+        description="Minimize app.VALUE",
+        repo_url=str(repo),
+        base_sha=sha,
+        allowed_paths=("app.py",),
+        frozen_paths=("verify_screen.py", "verify_full.py"),
+        verifier=VerifierSpec(
+            command=("python3", "verify_full.py"),
+            timeout_seconds=30,
+            metric_key="score",
+            direction=MetricDirection.MINIMIZE,
+            parse_mode="json_stdout",
+        ),
+        baseline_metric=10.0,
+    )
+
+    verify_attempts: list[str] = []
+
+    class BrokenVerifyWorker(FakeWorker):
+        def route(
+            self, method: str, path: str, body: dict[str, object]
+        ) -> tuple[int, dict[str, object]]:
+            if (method, path) == ("POST", "/v1/verify"):
+                verify_attempts.append(self.node)
+                return 500, {"error": "witness down"}
+            return super().route(method, path, body)
+
+    w1_dir = tmp_path / "w1"
+    w2_dir = tmp_path / "w2"
+    w3_dir = tmp_path / "w3"
+    w1_dir.mkdir()
+    w2_dir.mkdir()
+    w3_dir.mkdir()
+    w1 = FakeWorker("node-1", w1_dir, token=WORKER_TOKEN).start()
+    w2 = BrokenVerifyWorker("node-2", w2_dir, token=WORKER_TOKEN).start()
+    w3 = BrokenVerifyWorker("node-3", w3_dir, token=WORKER_TOKEN).start()
+    try:
+
+        def llm_factory(_index: int) -> ScriptedChatClient:
+            return ScriptedChatClient(
+                [
+                    _tool_turn("write_file", {"path": "app.py", "content": "VALUE = 5\n"}, "c1"),
+                    _tool_turn("finish", {"summary": "improved edit"}, "c2"),
+                ]
+            )
+
+        cfg = FleetConfig(
+            tasks=(FleetTask(problem=problem, source=RepoSource(repo_path=str(repo))),),
+            worker_urls=(w1.url, w2.url, w3.url),
+            witness_host="node-2,node-3",
+            llm_factory=llm_factory,
+            ledger_root=tmp_path / "ledger",
+            concurrency=1,
+            episodes=5,
+            max_consecutive_errors=2,
+            acquire_timeout_s=1.0,
+            idle_backoff_s=0.05,
+            max_budget_usd=1.0,
+            worker_token=WORKER_TOKEN,
+            limits=AgentLimits(max_turns=4),
+            witness_screen=WitnessScreenPolicy(
+                command=("python3", "verify_screen.py"),
+                timeout_seconds=10,
+                margin_ratio=0.0,
+            ),
+        )
+        runner = FleetRunner(cfg)
+        summary = runner.run()
+
+        assert len(verify_attempts) == 2
+        assert summary.episodes_finished == 2
+        assert summary.errors == 2
+        assert summary.verdicts.get("worker_error") == 2
+        assert summary.verdicts.get("screen_rejected", 0) == 0
+        assert summary.stop_reason == "too many consecutive errors"
+    finally:
+        w1.stop()
+        w2.stop()
+        w3.stop()
