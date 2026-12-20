@@ -13,6 +13,7 @@ import pytest
 from swarmlab.cluster import portfolio_daemon as daemon_mod
 from swarmlab.cluster.portfolio_daemon import (
     MAX_STATE_BYTES,
+    DispatchedSlot,
     PortfolioSupervisor,
     RouterHeadroomProbe,
     RouterHeadroomSnapshot,
@@ -159,18 +160,42 @@ def test_real_router_status_fixture_and_tracked_rollout_headroom() -> None:
     )
     assert parse_router_headroom(payload, safety_margin=1) == PoolHeadroom(7, 9)
 
-    # Tracked rollouts exceed instantaneous router inflight (e.g. tool exec / witness verify).
+    # Default conservative bound subtracts both router inflight and tracked rollouts
+    # so unrelated clients sharing the router can never cause over-admission.
     assert adjust_headroom_for_active_rollouts(
         snap, frontier_active=6, oss_active=8
-    ) == PoolHeadroom(3, 4)
-    # No double-counting when tracked rollout is itself the active router HTTP call.
+    ) == PoolHeadroom(1, 1)
     assert adjust_headroom_for_active_rollouts(
         snap, frontier_active=2, oss_active=3
+    ) == PoolHeadroom(5, 6)
+    # Opt-in exclusive-router mode avoids double-counting when this supervisor is the sole client.
+    assert adjust_headroom_for_active_rollouts(
+        snap, frontier_active=6, oss_active=8, assume_exclusive_router=True
+    ) == PoolHeadroom(3, 4)
+    assert adjust_headroom_for_active_rollouts(
+        snap, frontier_active=2, oss_active=3, assume_exclusive_router=True
     ) == PoolHeadroom(7, 9)
-    # "any" tracked rollouts consume OSS first, then spill to frontier.
+
+    # Astra R2 regression: shared router with unrelated client inflight must not over-admit.
+    shared_frontier = RouterHeadroomSnapshot(
+        frontier_limit=4, frontier_inflight=2, oss_limit=0, oss_inflight=0
+    )
+    assert adjust_headroom_for_active_rollouts(shared_frontier, frontier_active=2) == PoolHeadroom(
+        0, 0
+    )
+    assert adjust_headroom_for_active_rollouts(shared_frontier, any_active=2) == PoolHeadroom(0, 0)
+    shared_both = RouterHeadroomSnapshot(
+        frontier_limit=4, frontier_inflight=2, oss_limit=4, oss_inflight=2
+    )
+    assert adjust_headroom_for_active_rollouts(shared_both, any_active=3) == PoolHeadroom(1, 0)
+    assert adjust_headroom_for_active_rollouts(shared_both, any_active=4) == PoolHeadroom(0, 0)
+
+    # When router inflight is 0 (all rollouts in tool exec), conservative bound is exact.
     idle_snap = RouterHeadroomSnapshot(
         frontier_limit=4, frontier_inflight=0, oss_limit=4, oss_inflight=0
     )
+    assert adjust_headroom_for_active_rollouts(idle_snap, frontier_active=2) == PoolHeadroom(2, 4)
+    # "any" tracked rollouts consume OSS first, then spill to frontier.
     assert adjust_headroom_for_active_rollouts(idle_snap, any_active=3) == PoolHeadroom(4, 1)
     assert adjust_headroom_for_active_rollouts(idle_snap, any_active=6) == PoolHeadroom(2, 0)
     # OSS cooldown (oss_limit=0) with in-flight OSS rollouts must NOT eat frontier headroom.
@@ -205,13 +230,20 @@ def test_real_router_status_fixture_and_tracked_rollout_headroom() -> None:
     assert second.dispatched == ()
     assert supervisor.get_hill("f").active_slots == 3
 
-    # One rollout completes while 1 of the remaining 2 is mid-LLM-call (inflight=1):
-    # limit(3) - max(inflight=1, tracked=2) == 1 slot available (no double counting).
+    # One rollout completes while 1 inflight request is active on the router (could be
+    # an unrelated client): conservative limit(3) - inflight(1) - tracked(2) == 0.
     supervisor.record_episode_outcome("f", improved=True, worker_id="w")
     state["anthropic"] = 1
     third = supervisor.tick(4)
-    assert third.headroom.frontier_slots == 1
-    assert len(third.dispatched) == 1
+    assert third.headroom.frontier_slots == 0
+    assert third.dispatched == ()
+    assert supervisor.get_hill("f").active_slots == 2
+
+    # Once the router HTTP call settles (inflight=0), limit(3) - 0 - 2 == 1 slot admits cleanly.
+    state["anthropic"] = 0
+    fourth = supervisor.tick(5)
+    assert fourth.headroom.frontier_slots == 1
+    assert len(fourth.dispatched) == 1
     assert supervisor.get_hill("f").active_slots == 3
 
 
@@ -436,6 +468,65 @@ def test_poller_hung_worker_does_not_starve_healthy_workers() -> None:
     assert call_counts["c-ok"] == 4
 
 
+def test_poller_hung_worker_does_not_starve_healthy_worker_when_max_workers_one() -> None:
+    """Astra R2 regression: even with max_workers=1, a hung probe never starves healthy workers."""
+    workers = WorkerRegistry()
+    workers.register(WorkerRecord("a-hung", "http://a-hung", "cpu"), now=1.0)
+    workers.register(WorkerRecord("b-ok", "http://b-ok", "cpu"), now=1.0)
+
+    hung_started = Event()
+    release_hung = Event()
+    hung_finished = Event()
+    call_counts: dict[str, int] = {"a-hung": 0, "b-ok": 0}
+    lock = threading.Lock()
+
+    def probe(w: WorkerRecord) -> dict[str, object]:
+        with lock:
+            call_counts[w.worker_id] += 1
+        if w.worker_id == "a-hung":
+            hung_started.set()
+            release_hung.wait(5.0)
+            hung_finished.set()
+        return {"ok": True, "active_sessions": 0, "max_sessions": 2}
+
+    poller = WorkerHealthPoller(workers, probe, timeout_s=0.15, max_workers=1)
+    try:
+        # Poll 1 pins a-hung and times out; slot is released for future polls while a-hung stays in-flight.
+        first_updated = poller.poll(now=10.0)
+        assert hung_started.is_set()
+        assert first_updated == 0
+
+        # Subsequent polls immediately probe b-ok without being blocked by a-hung!
+        for step in range(1, 4):
+            updated = poller.poll(now=10.0 + step)
+            assert updated == 1
+            healthy = workers.get("b-ok")
+            assert healthy is not None
+            assert healthy.last_heartbeat_s == 10.0 + step
+
+        assert call_counts["a-hung"] == 1
+        assert call_counts["b-ok"] == 3
+
+        # Once a-hung unwinds, it cleans up cleanly (no semaphore overflow) and resumes probing.
+        release_hung.set()
+        assert hung_finished.wait(2.0)
+        # Allow finally block to clear in-flight entry, then verify a-hung is probed again.
+        deadline = time.monotonic() + 1.0
+        recovered = False
+        while time.monotonic() < deadline:
+            poller.poll(now=20.0)
+            rec = workers.get("a-hung")
+            if rec is not None and rec.last_heartbeat_s == 20.0:
+                recovered = True
+                break
+            time.sleep(0.01)
+        assert recovered
+        assert call_counts["a-hung"] >= 2
+    finally:
+        release_hung.set()
+        poller.close()
+
+
 def test_fetch_enforces_wall_clock_read_deadline() -> None:
     """Neon B5: slow-trickle server cannot defeat _fetch wall-clock deadline."""
     stop = Event()
@@ -529,6 +620,57 @@ def test_reclaim_slots_on_deregister_ttl_restart_and_release_worker() -> None:
     assert supervisor.release_worker("w3") == 2
     assert supervisor.get_hill("a").active_slots == 0
     assert supervisor.release_worker("w3") == 0
+
+
+def test_stale_epoch_completion_does_not_release_replacement_slot() -> None:
+    """Astra R2 regression: late completion from reclaimed epoch never decrements new epoch slot."""
+    workers = WorkerRegistry()
+    workers.register(
+        WorkerRecord("w1", "http://w1", "cpu", max_slots=1, metadata={"daemon_id": "d1"}),
+        now=10.0,
+    )
+    assert workers.epoch("w1") == 1
+
+    supervisor = PortfolioSupervisor(workers, noop)
+    supervisor.register_hill(HillSpec("a", "p", "cpu", max_slots=1))
+
+    # 1) Dispatch on w1 (epoch 1).
+    first = supervisor.tick(11.0, headroom=ROOM)
+    assert first.dispatched == (("a", "w1", "http://w1"),)
+    assert first.dispatched_slots == (DispatchedSlot("a", "w1", "http://w1", worker_epoch=1),)
+    assert supervisor.get_hill("a").active_slots == 1
+
+    # 2) w1 restarts -> epoch bumps to 2.
+    assert workers.heartbeat("w1", active_slots=0, daemon_id="d2", now=12.0) is True
+    assert workers.epoch("w1") == 2
+
+    # 3) tick() reclaims epoch 1 and dispatches replacement slot on w1 (epoch 2).
+    second = supervisor.tick(13.0, headroom=ROOM)
+    assert second.dispatched == (("a", "w1", "http://w1"),)
+    assert second.dispatched_slots == (DispatchedSlot("a", "w1", "http://w1", worker_epoch=2),)
+    assert supervisor.get_hill("a").active_slots == 1
+
+    # 4) Delayed completion from epoch 1 arrives -> epoch-2 slot stays intact!
+    supervisor.record_episode_outcome("a", improved=False, worker_id="w1", worker_epoch=1)
+    assert supervisor.get_hill("a").active_slots == 1
+    assert supervisor.get_hill("a").consecutive_stalls == 1
+    # Next tick must NOT over-dispatch because epoch-2 slot is still active.
+    assert supervisor.tick(14.0, headroom=ROOM).dispatched == ()
+
+    # 5) Invalid worker_epoch values fail closed.
+    for bad_epoch in (0, -1, True):
+        with pytest.raises(ValueError):
+            supervisor.record_episode_outcome(
+                "a",
+                improved=True,
+                worker_id="w1",
+                worker_epoch=bad_epoch,  # type: ignore[arg-type]
+            )
+    assert supervisor.get_hill("a").active_slots == 1
+
+    # 6) Completion from epoch 2 releases the slot cleanly.
+    supervisor.record_episode_outcome("a", improved=True, worker_id="w1", worker_epoch=2)
+    assert supervisor.get_hill("a").active_slots == 0
 
 
 def test_reservation_rollback_and_rapid_ticks() -> None:

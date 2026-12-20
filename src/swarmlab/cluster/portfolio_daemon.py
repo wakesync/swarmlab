@@ -9,11 +9,10 @@ import tempfile
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass
 from dataclasses import replace as _replace
 from pathlib import Path
-from threading import Lock
+from threading import BoundedSemaphore, Event, Lock, Thread
 from typing import Any, cast
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -180,28 +179,37 @@ def adjust_headroom_for_active_rollouts(
     frontier_active: int = 0,
     oss_active: int = 0,
     any_active: int = 0,
+    assume_exclusive_router: bool = False,
 ) -> PoolHeadroom:
     """Compute remaining inference headroom accounting for tracked running rollouts.
 
     Router ``inflight`` reflects instantaneous LLM HTTP calls, so rollouts in
-    tool execution or witness verification read as 0. Using
-    ``limit - max(router_inflight, tracked)`` per tier prevents both
-    over-admission and double-counting rollouts currently inside an LLM call.
-    ``"any"``-tier rollouts not already covered by unattributed router inflight
-    consume OSS headroom first and spill to frontier (matching Layer-0
-    ``allocate_portfolio``).
+    tool execution or witness verification read as 0. By default
+    (``assume_exclusive_router=False``), router inflight requests may belong to
+    unrelated clients sharing the router, so this uses the conservative
+    non-overlapping bound ``limit - router_inflight - tracked`` per tier and
+    deducts ``"any"`` tracked rollouts from remaining OSS then frontier
+    headroom (matching Layer-0 ``allocate_portfolio``). Pass
+    ``assume_exclusive_router=True`` only when this supervisor is the sole
+    client of the router and ``limit - max(router_inflight, tracked)`` is safe.
     """
     f_active = _count(frontier_active)
     o_active = _count(oss_active)
     a_active = _count(any_active)
+    exclusive = _flag(assume_exclusive_router)
 
-    rem_frontier = max(0, snapshot.frontier_limit - max(snapshot.frontier_inflight, f_active))
-    rem_oss = max(0, snapshot.oss_limit - max(snapshot.oss_inflight, o_active))
+    if exclusive:
+        rem_frontier = max(0, snapshot.frontier_limit - max(snapshot.frontier_inflight, f_active))
+        rem_oss = max(0, snapshot.oss_limit - max(snapshot.oss_inflight, o_active))
+        unattributed_inflight = max(0, snapshot.frontier_inflight - f_active) + max(
+            0, snapshot.oss_inflight - o_active
+        )
+        extra_any = max(0, a_active - unattributed_inflight)
+    else:
+        rem_frontier = max(0, snapshot.frontier_limit - snapshot.frontier_inflight - f_active)
+        rem_oss = max(0, snapshot.oss_limit - snapshot.oss_inflight - o_active)
+        extra_any = a_active
 
-    unattributed_inflight = max(0, snapshot.frontier_inflight - f_active) + max(
-        0, snapshot.oss_inflight - o_active
-    )
-    extra_any = max(0, a_active - unattributed_inflight)
     oss_deduct = min(rem_oss, extra_any)
     rem_oss -= oss_deduct
     rem_frontier = max(0, rem_frontier - (extra_any - oss_deduct))
@@ -306,8 +314,26 @@ class RouterHeadroomProbe:
     __call__ = probe
 
 
+class _ProbeRun:
+    __slots__ = ("done", "error", "result", "slot_released", "snap")
+
+    def __init__(self, snap: WorkerSnapshot) -> None:
+        self.snap = snap
+        self.done = Event()
+        self.result: Payload | None = None
+        self.error: BaseException | None = None
+        self.slot_released = False
+
+
 class WorkerHealthPoller:
-    """Reuse a bounded pool across ticks. Late results never write to the registry."""
+    """Poll worker health on isolated daemon threads with bounded active concurrency.
+
+    At most one daemon thread exists per in-flight worker at any time. Timed-out
+    probes release their active concurrency permit for subsequent polls while
+    remaining marked in-flight until they unwind, so hung workers can never
+    starve healthy workers (even when ``max_workers == 1``) and late results
+    never write to the registry.
+    """
 
     def __init__(
         self,
@@ -320,19 +346,42 @@ class WorkerHealthPoller:
     ):
         self.registry = registry
         self.timeout = _positive_seconds(timeout_s)
-        max_workers = _positive_int(max_workers)
+        self.max_workers = _positive_int(max_workers)
         token = _token(worker_token)
         headers = {"X-Swarmlab-Worker-Token": token} if token else None
         self.probe: Callable[[WorkerRecord], Payload] = probe or (
             lambda w: _fetch(w.url.rstrip("/") + "/v1/health", self.timeout, headers=headers)
         )
-        self.pool = ThreadPoolExecutor(max_workers=max_workers)
-        self.pending: dict[str, Future[Payload]] = {}
+        self._slots_sem = BoundedSemaphore(self.max_workers)
+        self._in_flight_workers: dict[str, _ProbeRun] = {}
+        self._closed = False
         self._cursor = 0
+        self._state_lock = Lock()
         self.lock = Lock()
 
     def close(self) -> None:
-        self.pool.shutdown(wait=False, cancel_futures=True)
+        with self._state_lock:
+            self._closed = True
+
+    def _release_slot_once(self, run: _ProbeRun) -> None:
+        with self._state_lock:
+            if run.slot_released:
+                return
+            run.slot_released = True
+        self._slots_sem.release()
+
+    def _run_probe(self, run: _ProbeRun) -> None:
+        wid = run.snap.record.worker_id
+        try:
+            run.result = self.probe(run.snap.record)
+        except BaseException as exc:
+            run.error = exc
+        finally:
+            with self._state_lock:
+                if self._in_flight_workers.get(wid) is run:
+                    del self._in_flight_workers[wid]
+            run.done.set()
+            self._release_slot_once(run)
 
     def _update(self, snap: WorkerSnapshot, data: Payload, now: float | None) -> bool:
         w = snap.record
@@ -382,7 +431,9 @@ class WorkerHealthPoller:
 
     def poll(self, now: float | None = None) -> int:
         with self.lock:
-            self.pending = {k: f for k, f in self.pending.items() if not f.done()}
+            with self._state_lock:
+                if self._closed:
+                    return 0
             snapshots = self.registry.snapshot()
             if not snapshots:
                 return 0
@@ -390,34 +441,83 @@ class WorkerHealthPoller:
             self._cursor += 1
             ordered = snapshots[start:] + snapshots[:start]
 
-            jobs: dict[Future[Payload], WorkerSnapshot] = {}
-            for snap in ordered:
-                wid = snap.record.worker_id
-                if wid not in self.pending:
-                    job = self.pool.submit(self.probe, snap.record)
-                    self.pending[wid] = job
-                    jobs[job] = snap
-            if not jobs:
-                return 0
+            deadline = time.monotonic() + self.timeout
+            wave: list[_ProbeRun] = []
+            try:
+                for snap in ordered:
+                    wid = snap.record.worker_id
+                    with self._state_lock:
+                        if self._closed:
+                            break
+                        if wid in self._in_flight_workers:
+                            continue
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not self._slots_sem.acquire(timeout=remaining):
+                        break
 
-            done, late = wait(jobs, timeout=self.timeout)
-            for job in late:
-                wid = jobs[job].record.worker_id
-                if job.cancel() and self.pending.get(wid) is job:
-                    del self.pending[wid]
+                    run = _ProbeRun(snap)
+                    with self._state_lock:
+                        if self._closed or wid in self._in_flight_workers:
+                            skip = True
+                        else:
+                            self._in_flight_workers[wid] = run
+                            skip = False
+                    if skip:
+                        self._release_slot_once(run)
+                        continue
+
+                    thread = Thread(
+                        target=self._run_probe,
+                        args=(run,),
+                        name=f"swarmlab-health-probe-{wid}",
+                        daemon=True,
+                    )
+                    try:
+                        thread.start()
+                    except BaseException:
+                        with self._state_lock:
+                            if self._in_flight_workers.get(wid) is run:
+                                del self._in_flight_workers[wid]
+                        self._release_slot_once(run)
+                        raise
+                    wave.append(run)
+
+                for run in wave:
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0 and not run.done.is_set():
+                        run.done.wait(remaining)
+            except BaseException:
+                for run in wave:
+                    if not run.done.is_set():
+                        self._release_slot_once(run)
+                raise
 
             updated = 0
-            for job in done:
-                snap = jobs[job]
-                wid = snap.record.worker_id
-                if self.pending.get(wid) is job:
-                    del self.pending[wid]
+            for run in wave:
+                if not run.done.is_set():
+                    # Release the active concurrency slot so future waves are never
+                    # starved, while keeping wid in _in_flight_workers until the
+                    # daemon thread unwinds.
+                    self._release_slot_once(run)
+                    continue
+                if run.error is not None or run.result is None:
+                    continue
                 try:
-                    updated += self._update(snap, _mapping(job.result()), now)
+                    updated += self._update(run.snap, _mapping(run.result), now)
                 except Exception:
                     # A bad response or failed probe must not refresh the worker TTL.
                     continue
             return updated
+
+
+@dataclass(frozen=True)
+class DispatchedSlot:
+    """One dispatched slot tagged with the worker registration epoch."""
+
+    hill_id: str
+    worker_id: str
+    url: str
+    worker_epoch: int | None = None
 
 
 @dataclass(frozen=True)
@@ -428,6 +528,7 @@ class SupervisorTickResult:
     headroom: PoolHeadroom
     healthy_workers: int
     timestamp_s: float
+    dispatched_slots: tuple[DispatchedSlot, ...] = ()
 
 
 class PortfolioSupervisor:
@@ -448,7 +549,7 @@ class PortfolioSupervisor:
         self._lock = Lock()
         self._ticks = Lock()
         self._hills: dict[str, HillSpec] = {}
-        self._slots: Counter[tuple[str, str]] = Counter()
+        self._slots: Counter[tuple[str, str, int | None]] = Counter()
         self._worker_identities: dict[str, tuple[int | None, str]] = {}
 
     def register_hill(self, hill: HillSpec) -> None:
@@ -484,21 +585,32 @@ class PortfolioSupervisor:
         with self._lock:
             return [self._hills[k] for k in sorted(self._hills)]
 
-    def _release(self, h: str, w: str) -> None:
-        if self._slots[h, w]:
-            self._slots[h, w] -= 1
-            if not self._slots[h, w]:
-                del self._slots[h, w]
-            hill = self._hills[h]
-            self._hills[h] = _replace(hill, active_slots=max(0, hill.active_slots - 1))
-            if not any(worker == w for (_, worker) in self._slots):
-                self._worker_identities.pop(w, None)
+    def _release(self, h: str, w: str, *, worker_epoch: int | None = None) -> bool:
+        if worker_epoch is not None:
+            key: tuple[str, str, int | None] | None = (
+                (h, w, worker_epoch) if self._slots[h, w, worker_epoch] else None
+            )
+        else:
+            key = next(
+                (k for k in self._slots if k[0] == h and k[1] == w and self._slots[k] > 0),
+                None,
+            )
+        if key is None:
+            return False
+        self._slots[key] -= 1
+        if not self._slots[key]:
+            del self._slots[key]
+        hill = self._hills[h]
+        self._hills[h] = _replace(hill, active_slots=max(0, hill.active_slots - 1))
+        if not any(worker == w for (_, worker, _) in self._slots):
+            self._worker_identities.pop(w, None)
+        return True
 
     def _release_worker_locked(self, worker_id: str) -> int:
-        keys = [(h, w) for (h, w) in self._slots if w == worker_id]
+        keys = [(h, w, e) for (h, w, e) in self._slots if w == worker_id]
         released = 0
-        for h, w in keys:
-            count = self._slots.pop((h, w))
+        for h, w, e in keys:
+            count = self._slots.pop((h, w, e))
             released += count
             hill = self._hills[h]
             self._hills[h] = _replace(hill, active_slots=max(0, hill.active_slots - count))
@@ -517,8 +629,15 @@ class PortfolioSupervisor:
         *,
         improved: bool,
         worker_id: str | None = None,
+        worker_epoch: int | None = None,
         release_slot: bool = True,
     ) -> None:
+        _flag(improved)
+        _flag(release_slot)
+        if worker_id is not None:
+            _nonempty_str(worker_id, "worker_id")
+        if worker_epoch is not None:
+            _positive_int(worker_epoch)
         with self._lock:
             hill = self._hills[hill_id]
             self._hills[hill_id] = _replace(
@@ -530,12 +649,19 @@ class PortfolioSupervisor:
             )
             if release_slot:
                 if worker_id is None:
-                    worker_id = next((w for h, w in self._slots if h == hill_id), None)
+                    worker_id = next(
+                        (
+                            w
+                            for h, w, e in self._slots
+                            if h == hill_id and (worker_epoch is None or e == worker_epoch)
+                        ),
+                        None,
+                    )
                 if worker_id is not None:
-                    self._release(hill_id, worker_id)
+                    self._release(hill_id, worker_id, worker_epoch=worker_epoch)
 
     def _reclaim_stale_workers_locked(self, by_id: Mapping[str, WorkerSnapshot]) -> None:
-        reserved_workers = {w for (_, w) in self._slots}
+        reserved_workers = {w for (_, w, _) in self._slots}
         for wid in reserved_workers:
             snap = by_id.get(wid)
             if snap is None or not snap.capability.healthy:
@@ -612,7 +738,7 @@ class PortfolioSupervisor:
                     effective_headroom = raw_headroom
 
                 tracked: Counter[str] = Counter()
-                for (_, worker), count in self._slots.items():
+                for (_, worker, _), count in self._slots.items():
                     tracked[worker] += count
                 workers = [
                     _replace(
@@ -626,41 +752,49 @@ class PortfolioSupervisor:
                 ]
                 plan = allocate_portfolio(self._hills.values(), workers, effective_headroom)
                 # Reserve the batch before dropping the state lock for external calls.
-                batch: list[Dispatch] = []
+                batch: list[DispatchedSlot] = []
                 for h, placements in sorted(plan.assignments.items()):
                     for w, n in sorted(placements.items()):
                         if not n:
                             continue
                         snap = by_id[w]
-                        self._slots[h, w] += n
+                        self._slots[h, w, snap.epoch] += n
                         self._worker_identities[w] = (
                             snap.epoch,
                             snap.record.metadata.get("daemon_id", ""),
                         )
                         hill = self._hills[h]
                         self._hills[h] = _replace(hill, active_slots=hill.active_slots + n)
-                        batch.extend([(h, w, snap.record.url)] * n)
+                        batch.extend([DispatchedSlot(h, w, snap.record.url, snap.epoch)] * n)
 
             sent: list[Dispatch] = []
+            sent_slots: list[DispatchedSlot] = []
             errors: list[str] = []
             processed = 0
             try:
                 for item in batch:
                     try:
-                        self.dispatcher(*item)
+                        self.dispatcher(item.hill_id, item.worker_id, item.url)
                     except Exception as exc:
                         with self._lock:
-                            self._release(item[0], item[1])
-                        errors.append(f"{item[0]}/{item[1]}: {exc!r}")
+                            self._release(
+                                item.hill_id, item.worker_id, worker_epoch=item.worker_epoch
+                            )
+                        errors.append(f"{item.hill_id}/{item.worker_id}: {exc!r}")
                         processed += 1
                     else:
-                        sent.append(item)
+                        sent.append((item.hill_id, item.worker_id, item.url))
+                        sent_slots.append(item)
                         processed += 1
             finally:
                 if processed < len(batch):
                     with self._lock:
                         for pending_item in batch[processed:]:
-                            self._release(pending_item[0], pending_item[1])
+                            self._release(
+                                pending_item.hill_id,
+                                pending_item.worker_id,
+                                worker_epoch=pending_item.worker_epoch,
+                            )
 
             return SupervisorTickResult(
                 plan,
@@ -669,6 +803,7 @@ class PortfolioSupervisor:
                 effective_headroom,
                 sum(w.healthy for w in workers),
                 ts,
+                dispatched_slots=tuple(sent_slots),
             )
 
     def save_state(self, path: Path | str) -> Path:
@@ -678,13 +813,16 @@ class PortfolioSupervisor:
         if target.exists() and target.is_dir():
             raise ValueError(f"state path is a directory: {target}")
         with self._lock:
+            aggregated: Counter[tuple[str, str]] = Counter()
+            for (h, w, _), n in self._slots.items():
+                aggregated[h, w] += n
             state: dict[str, object] = {
                 "version": 1,
                 "hills": [
                     dict(asdict(h), required_tags=sorted(h.required_tags))
                     for h in self._hills.values()
                 ],
-                "slots": [[h, w, n] for (h, w), n in self._slots.items()],
+                "slots": [[h, w, n] for (h, w), n in aggregated.items()],
                 "worker_daemon_ids": {
                     w: daemon_id
                     for w, (_, daemon_id) in sorted(self._worker_identities.items())
@@ -751,7 +889,7 @@ class PortfolioSupervisor:
                 raise ValueError(f"state file exceeds maximum size ({MAX_STATE_BYTES} bytes)")
 
             hills: dict[str, HillSpec] = {}
-            slots: Counter[tuple[str, str]] = Counter()
+            slots: Counter[tuple[str, str, int | None]] = Counter()
             totals: Counter[str] = Counter()
             identities: dict[str, tuple[int | None, str]] = {}
             try:
@@ -772,11 +910,11 @@ class PortfolioSupervisor:
                         or h not in hills
                         or not isinstance(w, str)
                         or not w
-                        or (h, w) in slots
+                        or (h, w, None) in slots
                         or not _count(n)
                     ):
                         raise ValueError("invalid reservation")
-                    slots[h, w] = _count(n)
+                    slots[h, w, None] = _count(n)
                     totals[h] += _count(n)
                 if any(totals[k] != v.active_slots for k, v in hills.items()):
                     raise ValueError("slot mismatch")
