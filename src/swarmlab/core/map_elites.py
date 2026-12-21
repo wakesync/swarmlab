@@ -1504,9 +1504,9 @@ class NicheArchive:
             "niches_by_metric": niches_by_metric,
         }
 
-    def to_json(self) -> str:
-        """Serialize the archive losslessly to canonical deterministic JSON."""
-        payload: dict[str, object] = {
+    def to_dict(self) -> dict[str, object]:
+        """Serialize the archive losslessly to a canonical JSON-compatible dictionary."""
+        return {
             "version": ARCHIVE_SCHEMA_VERSION,
             "direction": self.direction,
             "baseline_metric": self.baseline_metric,
@@ -1540,7 +1540,10 @@ class NicheArchive:
             ],
             "seen_attempt_ids": sorted(self.seen_attempt_ids),
         }
-        return json.dumps(payload, sort_keys=True, allow_nan=False, separators=(",", ":"))
+
+    def to_json(self) -> str:
+        """Serialize the archive losslessly to canonical deterministic JSON."""
+        return json.dumps(self.to_dict(), sort_keys=True, allow_nan=False, separators=(",", ":"))
 
     @classmethod
     def from_json(cls, raw: str) -> NicheArchive:
@@ -1555,7 +1558,11 @@ class NicheArchive:
             )
         except json.JSONDecodeError as exc:
             raise ValueError(f"invalid JSON payload: {exc}") from exc
+        return cls.from_dict(decoded)
 
+    @classmethod
+    def from_dict(cls, decoded: object) -> NicheArchive:
+        """Deserialize and strictly validate a version-1 NicheArchive mapping."""
         root = _require_exact_keys(decoded, _TOP_LEVEL_KEYS, "archive")
         version = _require_int(root["version"], "version", minimum=1)
         if version != ARCHIVE_SCHEMA_VERSION:

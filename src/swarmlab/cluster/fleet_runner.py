@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import itertools
 import json
 import logging
@@ -90,6 +91,7 @@ from swarmlab.cluster.service_guard import (
     require_safe_bind,
 )
 from swarmlab.contracts import (
+    Attempt,
     EvidenceLevel,
     LedgerStore,
     MetricDirection,
@@ -100,6 +102,14 @@ from swarmlab.contracts import (
 from swarmlab.contracts.fp2 import FP2_IDS, fp2_screen_command_allowed
 from swarmlab.core import fleet_runner as lifecycle
 from swarmlab.core import relay
+from swarmlab.core.map_elites import (
+    InsertResult,
+    NicheArchive,
+    NicheAxis,
+    NicheConfig,
+    NicheEntry,
+    describe_unified_diff,
+)
 from swarmlab.core.referee import RefereeConfig
 from swarmlab.core.witness_pool import accepts_shape, has_slot
 from swarmlab.harness.live_agent import (
@@ -114,6 +124,7 @@ from swarmlab.harness.live_agent import (
     LiveMicroVMAgent,
     LiveRunOutcome,
     ModelPricing,
+    NicheReference,
     OpenAICompatibleLLMClient,
     RemoteWorkerClient,
     ReplayDeferred,
@@ -127,9 +138,11 @@ from swarmlab.harness.live_agent import (
     WorkerHealth,
     WorkerProtocolError,
     guarded_frontier,
+    is_substantive_unified_diff,
     resolve_effective_baseline,
     sanitize_untrusted_hint,
     validate_worker_token,
+    verify_ledger_attempt,
     witness_rpc,
 )
 from swarmlab.harness.referee_adapter import make_two_gate_referee_factory
@@ -150,11 +163,316 @@ __all__ = [
 ]
 
 _NODE_ID_RE = re.compile(r"[^a-z0-9._-]+")
+_SAFE_ARCHIVE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _HINT_DIFF_CHARS = 1500
+_NICHE_AXIS_CHOICES: tuple[NicheAxis, ...] = ("path", "path_size", "path_scope", "dir_scope")
+_NICHE_ELIGIBLE_STATUSES: frozenset[str] = frozenset({"submitted", "max_turns", "budget_exhausted"})
+_FLEET_ARCHIVE_VERSION = 1
+_MAX_ARCHIVE_BYTES = 8 * 1024 * 1024
+_FLEET_ARCHIVE_KEYS: frozenset[str] = frozenset(
+    {
+        "fleet_archive_version",
+        "problem_id",
+        "base_sha",
+        "evidence_floor",
+        "min_replicates",
+        "archive",
+    }
+)
 _JAIL_ERROR = (
     "verified_oracle requires an independent healthy Witness reporting jailed_verify=true "
     "on /v1/health; start the Witness with --jailed-verify and check --witness-host"
 )
+
+
+@dataclass(frozen=True)
+class _FleetArchiveEnvelope:
+    """Metadata header binding a persisted NicheArchive to one problem, base, and policy."""
+
+    problem_id: str
+    base_sha: str
+    evidence_floor: str
+    min_replicates: int
+
+    def wrap(self, archive: NicheArchive) -> dict[str, object]:
+        return {
+            "fleet_archive_version": _FLEET_ARCHIVE_VERSION,
+            "problem_id": self.problem_id,
+            "base_sha": self.base_sha,
+            "evidence_floor": self.evidence_floor,
+            "min_replicates": self.min_replicates,
+            "archive": archive.to_dict(),
+        }
+
+
+@dataclass
+class _NicheReservation:
+    """Transient in-flight seed reservation separated from committed archive selections."""
+
+    attempt_id: str
+    niche_key: str
+    slot: int
+    problem_id: str
+    committed: bool = False
+    released: bool = False
+
+
+def _default_archive_path(ledger_root: Path, problem: ProblemSpec) -> Path:
+    safe_pid = _SAFE_ARCHIVE_ID_RE.sub("_", problem.problem_id).strip("._-") or "problem"
+    safe_pid = safe_pid[:64]
+    safe_sha = re.sub(r"[^A-Za-z0-9_-]+", "", problem.base_sha)[:12] or "base"
+    return ledger_root / f"niche_archive_{safe_pid}_{safe_sha}.json"
+
+
+def _anchor_path(path: Path) -> Path:
+    return path if path.is_absolute() else Path.cwd() / path
+
+
+def _reject_symlink_path(path: Path, *, trusted_root: Path | None = None) -> None:
+    """Reject symlinks at/inside ``trusted_root`` and ``path`` while tolerating symlinked host ancestors."""
+    anchored = _anchor_path(path)
+    if anchored.is_symlink():
+        raise ValueError(f"niche archive path must not be a symlink: {path}")
+    if trusted_root is None:
+        if anchored.parent.is_symlink():
+            raise ValueError(f"niche archive path ancestor must not be a symlink: {path.parent}")
+        return
+    root = _anchor_path(trusted_root)
+    if root.is_symlink():
+        raise ValueError(f"niche archive ledger root must not be a symlink: {trusted_root}")
+    root_parts = root.parts
+    target_parts = anchored.parts
+    common_len = 0
+    for rp, tp in zip(root_parts, target_parts, strict=False):
+        if rp != tp:
+            break
+        common_len += 1
+    if common_len == 0:
+        if anchored.parent.is_symlink():
+            raise ValueError(f"niche archive path ancestor must not be a symlink: {path.parent}")
+        return
+    start = common_len if common_len < len(target_parts) else max(1, len(target_parts) - 1)
+    cursor = Path(*target_parts[:start])
+    if cursor == root and cursor.is_symlink():
+        raise ValueError(f"niche archive path ancestor must not be a symlink: {cursor}")
+    for part in target_parts[start:]:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise ValueError(f"niche archive path must not be a symlink: {cursor}")
+
+
+def _reject_nonfinite_archive_json(constant: str) -> object:
+    raise ValueError(f"niche archive contains forbidden non-finite JSON constant: {constant!r}")
+
+
+def _reject_duplicate_archive_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"niche archive contains duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _parse_archive_envelope(raw_text: str) -> tuple[_FleetArchiveEnvelope, NicheArchive]:
+    try:
+        decoded: object = json.loads(
+            raw_text,
+            parse_constant=_reject_nonfinite_archive_json,
+            object_pairs_hook=_reject_duplicate_archive_keys,
+        )
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid niche archive JSON: {exc}") from exc
+    if type(decoded) is not dict:
+        raise ValueError("niche archive root must be a JSON object")
+    obj = cast(dict[object, object], decoded)
+    keys = {k for k in obj if type(k) is str}
+    if len(keys) != len(obj):
+        raise ValueError("niche archive keys must be strings")
+    missing = _FLEET_ARCHIVE_KEYS - keys
+    extra = keys - _FLEET_ARCHIVE_KEYS
+    if missing:
+        raise ValueError(f"niche archive envelope missing required keys: {sorted(missing)}")
+    if extra:
+        raise ValueError(f"niche archive envelope contains unexpected keys: {sorted(extra)}")
+    version = obj["fleet_archive_version"]
+    if type(version) is not int or version != _FLEET_ARCHIVE_VERSION:
+        raise ValueError(
+            f"unsupported fleet_archive_version {version!r} (expected {_FLEET_ARCHIVE_VERSION})"
+        )
+    problem_id = obj["problem_id"]
+    if type(problem_id) is not str or not problem_id.strip():
+        raise ValueError("niche archive problem_id must be a non-empty string")
+    base_sha = obj["base_sha"]
+    if type(base_sha) is not str or not base_sha.strip():
+        raise ValueError("niche archive base_sha must be a non-empty string")
+    evidence_floor = obj["evidence_floor"]
+    if type(evidence_floor) is not str or not evidence_floor.strip():
+        raise ValueError("niche archive evidence_floor must be a non-empty string")
+    min_replicates = obj["min_replicates"]
+    if type(min_replicates) is not int or min_replicates < 1:
+        raise ValueError("niche archive min_replicates must be an int >= 1")
+    archive = NicheArchive.from_dict(obj["archive"])
+    return (
+        _FleetArchiveEnvelope(
+            problem_id=problem_id,
+            base_sha=base_sha,
+            evidence_floor=evidence_floor,
+            min_replicates=min_replicates,
+        ),
+        archive,
+    )
+
+
+def _load_archive(
+    path: Path, *, trusted_root: Path | None = None
+) -> tuple[_FleetArchiveEnvelope, NicheArchive] | None:
+    """Load and strictly validate a versioned fleet NicheArchive JSON file, refusing symlinks and FIFOs."""
+    _reject_symlink_path(path, trusted_root=trusted_root)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"niche archive path must not be a symlink: {path}") from None
+        raise ValueError(
+            f"cannot open niche archive {path}: {exc.strerror or type(exc).__name__}"
+        ) from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"niche archive path must be a regular file: {path}")
+        if st.st_size > _MAX_ARCHIVE_BYTES:
+            raise ValueError(
+                f"niche archive exceeds maximum size of {_MAX_ARCHIVE_BYTES} bytes: {path}"
+            )
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw_bytes = handle.read(_MAX_ARCHIVE_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw_bytes) > _MAX_ARCHIVE_BYTES:
+        raise ValueError(
+            f"niche archive exceeds maximum size of {_MAX_ARCHIVE_BYTES} bytes: {path}"
+        )
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"niche archive is not valid UTF-8: {path}") from exc
+    return _parse_archive_envelope(raw_text)
+
+
+def _save_archive(
+    path: Path,
+    archive: NicheArchive,
+    *,
+    envelope: _FleetArchiveEnvelope,
+    trusted_root: Path | None = None,
+) -> None:
+    """Persist ``archive`` wrapped in ``envelope`` atomically via temp file + fsync + os.replace."""
+    _reject_symlink_path(path, trusted_root=trusted_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _reject_symlink_path(path, trusted_root=trusted_root)
+    parent_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        parent_fd = os.open(path.parent, parent_flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(
+                f"niche archive parent directory must not be a symlink: {path.parent}"
+            ) from None
+        raise
+    os.close(parent_fd)
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        existing_fd = os.open(path, flags)
+    except FileNotFoundError:
+        existing_fd = -1
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"niche archive path must not be a symlink: {path}") from None
+        raise
+    if existing_fd >= 0:
+        try:
+            st = os.fstat(existing_fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"niche archive path must be a regular file: {path}")
+        finally:
+            os.close(existing_fd)
+
+    payload_text = json.dumps(
+        envelope.wrap(archive), sort_keys=True, allow_nan=False, separators=(",", ":")
+    )
+    data = (payload_text + "\n").encode("utf-8")
+    if len(data) > _MAX_ARCHIVE_BYTES:
+        raise ValueError(
+            f"serialized niche archive exceeds maximum size of {_MAX_ARCHIVE_BYTES} bytes"
+        )
+    fd, tmp = tempfile.mkstemp(prefix=".niche-archive-", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if path.is_symlink():
+            raise ValueError(f"niche archive path must not be a symlink: {path}")
+        os.replace(tmp, path)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        Path(tmp).unlink(missing_ok=True)
+    try:
+        dir_fd = os.open(path.parent, parent_flags)
+    except OSError:
+        return
+    try:
+        with contextlib.suppress(OSError):
+            os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _format_frontier_niches_summary(
+    archive: NicheArchive, *, selected_niche_key: str, max_items: int = 8
+) -> str:
+    summary = archive.lineage_summary()
+    niches = cast(list[dict[str, object]], summary["niches_by_metric"])
+    if not niches:
+        return ""
+    lines = [
+        f"Active niches ({len(niches)}/{archive.config.max_niches}, axis={archive.config.axis}):"
+    ]
+    for item in niches[:max_items]:
+        key = re.sub(r"[\r\n\x00-\x1f\x7f]+", " ", str(item["niche_key"]))[:128]
+        primary = re.sub(r"[\r\n\x00-\x1f\x7f]+", " ", str(item["primary_path"]))[:128]
+        marker = "*" if str(item["niche_key"]) == selected_niche_key else "-"
+        lines.append(
+            f"  {marker} {key}: metric={item['metric']} "
+            f"path={primary} churn={item['churn_lines']} "
+            f"sel={item['selections']} imp={item['offspring_improvements']}"
+        )
+    if len(niches) > max_items:
+        lines.append(f"  ... ({len(niches) - max_items} more niches)")
+    return "\n".join(lines)
+
+
+def _improves_over(
+    metric: float,
+    reference: float,
+    *,
+    direction: Literal["minimize", "maximize"],
+    min_delta: float,
+    noise_floor_ratio: float,
+) -> bool:
+    threshold = max(min_delta, abs(reference) * noise_floor_ratio)
+    if direction == "minimize":
+        return metric < reference - threshold
+    return metric > reference + threshold
 
 
 def _now_iso() -> str:
@@ -839,8 +1157,27 @@ class FleetConfig:
     witness_screen: WitnessScreenPolicy | None = None
     referee_hook: TurnRefereeHook | None = None
     referee_hook_factory: Callable[[], TurnRefereeHook] | None = None
+    niche_archive: bool = False
+    niche_axis: NicheAxis = "path"
+    niche_max_niches: int = 32
+    niche_exploration_c: float = 1.414
+    niche_archive_path: Path | None = None
 
     def __post_init__(self) -> None:
+        if self.niche_axis not in _NICHE_AXIS_CHOICES:
+            raise ValueError(
+                f"niche_axis must be one of {_NICHE_AXIS_CHOICES}, got {self.niche_axis!r}"
+            )
+        if type(self.niche_max_niches) is not int or self.niche_max_niches < 1:
+            raise ValueError("niche_max_niches must be an int >= 1")
+        if (
+            isinstance(self.niche_exploration_c, bool)
+            or not math.isfinite(self.niche_exploration_c)
+            or self.niche_exploration_c < 0
+        ):
+            raise ValueError("niche_exploration_c must be finite and >= 0")
+        if self.niche_archive and len({task.problem.problem_id for task in self.tasks}) > 1:
+            raise ValueError("niche_archive requires a single problem")
         if (
             self.handoff not in ("code", "code+notes", "code+summary", "none")
             or self.min_witness_replicates < 1
@@ -927,6 +1264,9 @@ class FleetSummary:
     stop_reason: str = ""
     verdicts: dict[str, int] = field(default_factory=dict[str, int])
     legs: list[LegRecord] = field(default_factory=list[LegRecord])
+    leg_niches: list[dict[str, object] | None] = field(
+        default_factory=list[dict[str, object] | None]
+    )
     best: dict[str, float | None] = field(default_factory=dict[str, float | None])
 
     def to_dict(self) -> dict[str, object]:
@@ -943,7 +1283,7 @@ class FleetSummary:
             "stop_reason": self.stop_reason,
             "verdicts": dict(sorted(self.verdicts.items())),
             "best": dict(sorted(self.best.items())),
-            **leg_table(self.legs),
+            **leg_table(self.legs, niche_meta=self.leg_niches or None),
         }
 
 
@@ -1125,8 +1465,155 @@ class FleetRunner:
             if config.gateway is not None
             else None
         )
+        self._archive_lock = threading.Lock()
+        self._archive: NicheArchive | None = None
+        self._archive_path: Path | None = None
+        self._archive_envelope: _FleetArchiveEnvelope | None = None
+        self._niche_inflight: dict[str, int] = {}
+        self._niche_wave_selected: set[str] = set()
+        if config.niche_archive:
+            self._init_niche_archive()
         for task in config.tasks:
             self._refresh_frontier(task.problem)
+
+    def _init_niche_archive(self) -> None:
+        config = self._config
+        problem = config.tasks[0].problem
+        archive_path = (
+            config.niche_archive_path
+            if config.niche_archive_path is not None
+            else _default_archive_path(config.ledger_root, problem)
+        )
+        direction = problem.verifier.direction.value
+        effective_baseline = resolve_effective_baseline(problem, config.limits.baseline_metric)
+        expected_envelope = _FleetArchiveEnvelope(
+            problem_id=problem.problem_id,
+            base_sha=problem.base_sha,
+            evidence_floor=config.evidence_floor.name.lower(),
+            min_replicates=config.min_witness_replicates,
+        )
+        expected_cfg = NicheConfig(
+            axis=config.niche_axis,
+            max_niches=config.niche_max_niches,
+            noise_floor_ratio=config.noise_floor_ratio,
+            min_delta=config.min_delta,
+            exploration_c=config.niche_exploration_c,
+        )
+        loaded = _load_archive(archive_path, trusted_root=config.ledger_root)
+        if loaded is not None:
+            loaded_env, loaded_archive = loaded
+            if loaded_env.problem_id != expected_envelope.problem_id:
+                raise ValueError(
+                    f"niche archive problem_id {loaded_env.problem_id!r} does not match "
+                    f"problem {expected_envelope.problem_id!r}"
+                )
+            if loaded_env.base_sha != expected_envelope.base_sha:
+                raise ValueError(
+                    f"niche archive base_sha {loaded_env.base_sha!r} does not match "
+                    f"problem base_sha {expected_envelope.base_sha!r}"
+                )
+            if loaded_env.evidence_floor != expected_envelope.evidence_floor:
+                raise ValueError(
+                    f"niche archive evidence_floor {loaded_env.evidence_floor!r} does not match "
+                    f"configured evidence_floor {expected_envelope.evidence_floor!r}"
+                )
+            if loaded_env.min_replicates != expected_envelope.min_replicates:
+                raise ValueError(
+                    f"niche archive min_replicates {loaded_env.min_replicates!r} does not match "
+                    f"configured min_witness_replicates {expected_envelope.min_replicates!r}"
+                )
+            if loaded_archive.direction != direction:
+                raise ValueError(
+                    f"niche archive direction {loaded_archive.direction!r} does not match "
+                    f"problem direction {direction!r}"
+                )
+            if loaded_archive.baseline_metric != effective_baseline:
+                raise ValueError(
+                    f"niche archive baseline_metric {loaded_archive.baseline_metric!r} does not "
+                    f"match problem baseline {effective_baseline!r}"
+                )
+            for cfg_field in (
+                "axis",
+                "max_niches",
+                "noise_floor_ratio",
+                "min_delta",
+                "exploration_c",
+            ):
+                loaded_val = getattr(loaded_archive.config, cfg_field)
+                expected_val = getattr(expected_cfg, cfg_field)
+                if loaded_val != expected_val:
+                    raise ValueError(
+                        f"niche archive config.{cfg_field} {loaded_val!r} does not match "
+                        f"configured {cfg_field} {expected_val!r}"
+                    )
+
+            valid_entries: dict[str, NicheEntry] = {}
+            dropped_ids: set[str] = set()
+            with self._ledger_lock:
+                for key, entry in sorted(loaded_archive.entries.items()):
+                    verified = verify_ledger_attempt(
+                        config.ledger_root,
+                        problem,
+                        entry.attempt_id,
+                        config.evidence_floor,
+                        config.min_witness_replicates,
+                    )
+                    if verified is None:
+                        dropped_ids.add(entry.attempt_id)
+                        continue
+                    attempt, candidate = verified
+                    recomputed = describe_unified_diff(attempt.patch_diff, axis=config.niche_axis)
+                    baseline_ok = effective_baseline is None or (
+                        candidate.metric <= effective_baseline
+                        if direction == "minimize"
+                        else candidate.metric >= effective_baseline
+                    )
+                    if (
+                        recomputed != entry.descriptor
+                        or recomputed.niche_key != entry.niche_key
+                        or candidate.metric != entry.metric
+                        or attempt.parent_attempt_id != entry.parent_attempt_id
+                        or not baseline_ok
+                    ):
+                        dropped_ids.add(entry.attempt_id)
+                        continue
+                    valid_entries[key] = entry
+            if dropped_ids:
+                logging.getLogger(__name__).warning(
+                    "Dropped %d niche archive entries failing ledger reconciliation for %s",
+                    len(dropped_ids),
+                    problem.problem_id,
+                )
+                archive = NicheArchive(
+                    direction=loaded_archive.direction,
+                    baseline_metric=loaded_archive.baseline_metric,
+                    config=loaded_archive.config,
+                    entries=valid_entries,
+                    seen_attempt_ids=loaded_archive.seen_attempt_ids - dropped_ids,
+                )
+                _save_archive(
+                    archive_path,
+                    archive,
+                    envelope=expected_envelope,
+                    trusted_root=config.ledger_root,
+                )
+            else:
+                archive = loaded_archive
+        else:
+            archive = NicheArchive(
+                direction=direction,
+                baseline_metric=effective_baseline,
+                config=expected_cfg,
+            )
+            _save_archive(
+                archive_path,
+                archive,
+                envelope=expected_envelope,
+                trusted_root=config.ledger_root,
+            )
+        self._archive_path = archive_path
+        self._archive_envelope = expected_envelope
+        self._archive = archive
 
     @property
     def budget(self) -> BudgetMeter:
@@ -1378,7 +1865,27 @@ class FleetRunner:
         # plain direct runs.
         if board_status is not None or self._config.evidence_floor != DEFAULT_EVIDENCE_FLOOR:
             status["evidence_floor"] = self._config.evidence_floor.name.lower()
+        niche_status = self._niche_archive_status()
+        if niche_status is not None:
+            status["niche_archive"] = niche_status
         return status
+
+    def _niche_archive_status(self) -> dict[str, object] | None:
+        if not self._config.niche_archive:
+            return None
+        with self._archive_lock:
+            archive = self._archive
+            path = self._archive_path
+        if archive is None:
+            return None
+        return {
+            "enabled": True,
+            "axis": archive.config.axis,
+            "max_niches": archive.config.max_niches,
+            "exploration_c": archive.config.exploration_c,
+            "archive_path": str(path) if path is not None else None,
+            **archive.lineage_summary(),
+        }
 
     def write_status(self) -> None:
         path = self._config.status_path
@@ -1694,106 +2201,154 @@ class FleetRunner:
                 )
 
             slot_number = int(slot.split("-")[-1]) if slot.split("-")[-1].isdigit() else index
-            hint = self._with_board_notes(
-                self._episode_frontier_hint(problem, slot_number),
-                board_notes,
-                board_post_seqs=board_post_seqs,
-                board_post_hashes=board_post_hashes,
-            )
-            if self._config.handoff in ("code", "none") and hint:
-                hint = replace(
-                    hint,
-                    handoff=self._config.handoff,
-                    board_notes="",
-                    board_post_seqs=(),
-                    board_post_hashes=(),
-                )
-            board_reader = (
-                self._make_board_reader(board_episode)
-                if board_episode is not None
-                and self._config.handoff in ("code+notes", "code+summary")
-                else None
-            )
-            journal_dir = self._config.journal_dir
-            agent = LiveMicroVMAgent(
-                problem=problem,
-                llm=llm,
-                worker=node.client,
-                witness=witness_client,
-                gate=task.gate,
-                ledger_root=self._config.ledger_root,
-                contributor_id=f"fleet-{_node_slug(model_name)}",
-                limits=self._config.limits,
-                shape=self._config.shape,
-                witness_shape=self._config.witness_shape,
-                replay_cancelled=lambda: (
-                    not lifecycle.may_publish(cancelled=self._cancel_replay.is_set())
-                ),
-                source=task.source,
-                budget=self._budget,
-                tool_mode=self._config.tool_mode,
-                on_event=on_event,
-                ledger_lock=self._ledger_lock,
-                allow_same_node_witness=self._config.allow_same_node_witness,
-                journal_path=(
-                    journal_dir / f"{rollout_id}.jsonl" if journal_dir is not None else None
-                ),
-                evidence_floor=self._config.evidence_floor,
-                sensitive_values=tuple(v for v in (self._config.worker_token,) if v),
-                board_reader=board_reader,
-                policy=self._policy,
-                witness_screen=self._config.witness_screen,
-                referee_hook=(
-                    self._config.referee_hook_factory()
-                    if self._config.referee_hook_factory is not None
-                    else self._config.referee_hook
-                ),
-            )
+            niche_reservation: _NicheReservation | None = None
+            excluded_seeds: set[str] = set()
             try:
-                agent.witness_reservation = reservation
-                if self._replays is not None:
-                    agent.defer_submission = True
-                outcome = agent.run(hint)
-                if hint and outcome.seed_stale:
-                    self._refresh_frontier(problem)
-                    hint = self._with_board_notes(
-                        self._episode_frontier_hint(problem, slot_number),
-                        hint.board_notes,
-                        board_post_seqs=hint.board_post_seqs,
-                        board_post_hashes=hint.board_post_hashes,
-                    )
-                    outcome = agent.run(hint)
-                if hint and hint.seed_attempt_id and outcome.seed_rejected:
-                    with self._lock:
-                        self._quarantined.add(hint.seed_attempt_id)
+                base_episode_hint, niche_reservation = self._prepare_episode_frontier_hint(
+                    problem, slot_number
+                )
+                hint = self._with_board_notes(
+                    base_episode_hint,
+                    board_notes,
+                    board_post_seqs=board_post_seqs,
+                    board_post_hashes=board_post_hashes,
+                )
+                if self._config.handoff in ("code", "none") and hint:
                     hint = replace(
                         hint,
-                        seed_attempt_id=None,
-                        seed_patch=None,
-                        summary="",
-                        hint_tier=None,
-                        stretch_target=None,
+                        handoff=self._config.handoff,
+                        board_notes="",
+                        board_post_seqs=(),
+                        board_post_hashes=(),
+                        frontier_niches_summary="",
                     )
-                    outcome = agent.run(hint)
-                if self._replays is not None:
-                    submission = agent.pending_submission
-                    agent.pending_submission = None
-                failed = outcome.status == "worker_error"
-            except Exception as exc:
-                failed = True
-                outcome = agent.partial_outcome or LiveRunOutcome(
-                    status="worker_error",
-                    turns=0,
-                    cost_usd=0.0,
-                    prompt_tokens=0,
-                    completion_tokens=0,
+                board_reader = (
+                    self._make_board_reader(board_episode)
+                    if board_episode is not None
+                    and self._config.handoff in ("code+notes", "code+summary")
+                    else None
                 )
-                outcome.status = "worker_error"
-                if isinstance(exc, BoardIntegrityError):
-                    outcome.error = "board integrity failure"
-                    self.stop("board integrity failure")
-                else:
-                    outcome.error = f"agent crashed: {type(exc).__name__}"
+
+                def on_seed_committed(attempt_id: str) -> None:
+                    if niche_reservation is not None and niche_reservation.attempt_id == attempt_id:
+                        self._commit_niche_reservation(niche_reservation)
+
+                journal_dir = self._config.journal_dir
+                agent = LiveMicroVMAgent(
+                    problem=problem,
+                    llm=llm,
+                    worker=node.client,
+                    witness=witness_client,
+                    gate=task.gate,
+                    ledger_root=self._config.ledger_root,
+                    contributor_id=f"fleet-{_node_slug(model_name)}",
+                    limits=self._config.limits,
+                    shape=self._config.shape,
+                    witness_shape=self._config.witness_shape,
+                    replay_cancelled=lambda: (
+                        not lifecycle.may_publish(cancelled=self._cancel_replay.is_set())
+                    ),
+                    source=task.source,
+                    budget=self._budget,
+                    tool_mode=self._config.tool_mode,
+                    on_event=on_event,
+                    ledger_lock=self._ledger_lock,
+                    allow_same_node_witness=self._config.allow_same_node_witness,
+                    journal_path=(
+                        journal_dir / f"{rollout_id}.jsonl" if journal_dir is not None else None
+                    ),
+                    evidence_floor=self._config.evidence_floor,
+                    sensitive_values=tuple(v for v in (self._config.worker_token,) if v),
+                    board_reader=board_reader,
+                    policy=self._policy,
+                    witness_screen=self._config.witness_screen,
+                    referee_hook=(
+                        self._config.referee_hook_factory()
+                        if self._config.referee_hook_factory is not None
+                        else self._config.referee_hook
+                    ),
+                    niche_reference=(
+                        self._niche_reference_for_patch if self._config.niche_archive else None
+                    ),
+                    on_seed_committed=(on_seed_committed if self._config.niche_archive else None),
+                )
+                try:
+                    agent.witness_reservation = reservation
+                    if self._replays is not None:
+                        agent.defer_submission = True
+                    outcome = agent.run(hint)
+                    if hint and outcome.seed_stale:
+                        if self._config.niche_archive and hint.seed_attempt_id:
+                            excluded_seeds.add(hint.seed_attempt_id)
+                        self._release_niche_reservation(niche_reservation, remove_from_wave=True)
+                        niche_reservation = None
+                        self._refresh_frontier(problem)
+                        retry_hint, niche_reservation = self._prepare_episode_frontier_hint(
+                            problem,
+                            slot_number,
+                            exclude_attempt_ids=frozenset(excluded_seeds),
+                        )
+                        hint = self._with_board_notes(
+                            retry_hint,
+                            hint.board_notes,
+                            board_post_seqs=hint.board_post_seqs,
+                            board_post_hashes=hint.board_post_hashes,
+                        )
+                        if self._config.handoff in ("code", "none") and hint:
+                            hint = replace(
+                                hint,
+                                handoff=self._config.handoff,
+                                board_notes="",
+                                board_post_seqs=(),
+                                board_post_hashes=(),
+                                frontier_niches_summary="",
+                            )
+                        outcome = agent.run(hint)
+                    if hint and hint.seed_attempt_id and outcome.seed_rejected:
+                        self._release_niche_reservation(niche_reservation, remove_from_wave=True)
+                        niche_reservation = None
+                        with self._lock:
+                            self._quarantined.add(hint.seed_attempt_id)
+                        hint = replace(
+                            hint,
+                            seed_attempt_id=None,
+                            seed_patch=None,
+                            seed_niche_key=None,
+                            seed_primary_path=None,
+                            seed_parent_metric=None,
+                            frontier_niches_summary="",
+                            summary="",
+                            hint_tier=None,
+                            stretch_target=None,
+                        )
+                        outcome = agent.run(hint)
+                    if self._replays is not None:
+                        submission = agent.pending_submission
+                        agent.pending_submission = None
+                    failed = outcome.status == "worker_error"
+                except Exception as exc:
+                    failed = True
+                    outcome = agent.partial_outcome or LiveRunOutcome(
+                        status="worker_error",
+                        turns=0,
+                        cost_usd=0.0,
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                    )
+                    outcome.status = "worker_error"
+                    if isinstance(exc, BoardIntegrityError):
+                        outcome.error = "board integrity failure"
+                        self.stop("board integrity failure")
+                    else:
+                        outcome.error = f"agent crashed: {type(exc).__name__}"
+            finally:
+                self._release_niche_reservation(
+                    niche_reservation,
+                    remove_from_wave=not (
+                        niche_reservation.committed if niche_reservation is not None else False
+                    ),
+                )
+                niche_reservation = None
         except Exception as exc:
             failed = True
             outcome = LiveRunOutcome(
@@ -1813,7 +2368,15 @@ class FleetRunner:
             self._pool.release(node, failed=failed)
         outcome.leg_id = rollout_id
         outcome.leg_hint = (
-            replace(hint, seed_patch=None, summary="", board_notes="") if hint else None
+            replace(
+                hint,
+                seed_patch=None,
+                summary="",
+                board_notes="",
+                frontier_niches_summary="",
+            )
+            if hint
+            else None
         )
         if submission is not None and self._replays is not None:
             self._budget_stop_check(outcome)
@@ -1995,12 +2558,23 @@ class FleetRunner:
         hint = outcome.leg_hint
         attempt = outcome.attempt
         receipt = outcome.receipt
+        seed_niche_key = hint.seed_niche_key if hint else None
+        leg_niche_idx: int | None = None
         with self._lock:
             win = outcome.candidate if outcome.promoted else None
             if win:
                 summary.promoted += 1
             state = self._relay.get(problem.problem_id, relay.RelayState())
             self._relay[problem.problem_id] = relay.record_leg_outcome(state, win)
+            seed_score = (
+                (
+                    hint.seed_parent_metric
+                    if hint.seed_parent_metric is not None
+                    else hint.best_metric
+                )
+                if hint
+                else None
+            )
             try:
                 leg = LegRecord(
                     leg_id=outcome.leg_id,
@@ -2009,7 +2583,7 @@ class FleetRunner:
                     if attempt
                     else (hint.seed_attempt_id if hint else None),
                     seed_attempt_id=hint.seed_attempt_id if hint else None,
-                    seed_score=hint.best_metric if hint else None,
+                    seed_score=seed_score,
                     leg_best=outcome.candidate.metric
                     if outcome.candidate
                     else (receipt.metric_value if receipt and verdict is Verdict.PASS else None),
@@ -2025,24 +2599,223 @@ class FleetRunner:
                 )
                 return
             self._summary.legs.append(leg)
+            if self._config.niche_archive:
+                self._summary.leg_niches.append(
+                    {
+                        "seed_niche_key": seed_niche_key,
+                        "result_niche_key": None,
+                    }
+                )
+                leg_niche_idx = len(self._summary.leg_niches) - 1
             stalls = self._relay[problem.problem_id].stalls
-        self._emit(
-            "leg.completed",
-            {
-                "problem_id": problem.problem_id,
-                **leg.model_dump(),
-                "metric": outcome.candidate.metric if outcome.candidate else None,
-                "promoted": leg.improved,
-                "stretch_tier": leg.hint_tier,
-                "stretch_target": hint.stretch_target if hint else None,
-                "replicates": outcome.replicates,
-                "stalls": stalls,
-            },
+
+        result_niche_key: str | None = None
+        if self._config.niche_archive:
+            insert_result = self._insert_niche(problem, outcome)
+            result_niche_key = insert_result.niche_key if insert_result is not None else None
+            if leg_niche_idx is not None:
+                with self._lock:
+                    meta = self._summary.leg_niches[leg_niche_idx]
+                    if meta is not None:
+                        meta["result_niche_key"] = result_niche_key
+
+        leg_payload: dict[str, object] = {
+            "problem_id": problem.problem_id,
+            **leg.model_dump(),
+            "metric": outcome.candidate.metric if outcome.candidate else None,
+            "promoted": leg.improved,
+            "stretch_tier": leg.hint_tier,
+            "stretch_target": hint.stretch_target if hint else None,
+            "replicates": outcome.replicates,
+            "stalls": stalls,
+        }
+        if self._config.niche_archive:
+            leg_payload["seed_niche_key"] = seed_niche_key
+            leg_payload["result_niche_key"] = result_niche_key
+        self._emit("leg.completed", leg_payload)
+
+    def _niche_reference_for_patch(self, patch_diff: str) -> NicheReference | None:
+        """Return niche escalation target for ``patch_diff``, or None if not niche-eligible."""
+        if not self._config.niche_archive or not is_substantive_unified_diff(patch_diff):
+            return None
+        with self._archive_lock:
+            archive = self._archive
+        if archive is None:
+            return None
+        descriptor = describe_unified_diff(patch_diff, axis=archive.config.axis)
+        if not descriptor.touched_paths:
+            return None
+        existing = archive.entries.get(descriptor.niche_key)
+        if existing is not None:
+            return NicheReference(
+                reference=existing.metric,
+                niche_key=descriptor.niche_key,
+                allow_equal=False,
+            )
+        if len(archive.entries) < archive.config.max_niches:
+            return NicheReference(
+                reference=archive.baseline_metric,
+                niche_key=descriptor.niche_key,
+                allow_equal=True,
+            )
+        best = archive.global_best()
+        non_best = [
+            item
+            for item in archive.entries.values()
+            if best is None or item.niche_key != best.niche_key
+        ]
+        if not non_best:
+            return None
+        minimize = archive.direction == "minimize"
+        worst = max(
+            non_best,
+            key=lambda e: (e.metric if minimize else -e.metric, e.attempt_id),
         )
+        return NicheReference(
+            reference=worst.metric,
+            niche_key=descriptor.niche_key,
+            allow_equal=False,
+        )
+
+    def _insert_niche(self, problem: ProblemSpec, outcome: LiveRunOutcome) -> InsertResult | None:
+        """Zero-trust insertion gate for verified Tier-2 Witness PASS attempts."""
+        if not self._config.niche_archive or self._archive_path is None:
+            return None
+        if outcome.screen_rejected or outcome.status not in _NICHE_ELIGIBLE_STATUSES:
+            return None
+        attempt = outcome.attempt
+        receipt = outcome.receipt
+        candidate = outcome.candidate
+        if attempt is None or receipt is None or candidate is None:
+            return None
+        if (
+            outcome.replicates < self._config.min_witness_replicates
+            or candidate.witness_replicates < self._config.min_witness_replicates
+        ):
+            return None
+        if (
+            attempt.problem_id != problem.problem_id
+            or attempt.base_sha != problem.base_sha
+            or not is_substantive_unified_diff(attempt.patch_diff)
+        ):
+            return None
+        if (
+            receipt.attempt_id != attempt.attempt_id
+            or receipt.problem_id != problem.problem_id
+            or receipt.replayed_from_base_sha != problem.base_sha
+            or receipt.verdict is not Verdict.PASS
+            or receipt.security_acceptance is not True
+            or receipt.evidence_level < self._config.evidence_floor
+            or receipt.metric_value is None
+            or not math.isfinite(receipt.metric_value)
+        ):
+            return None
+        if (
+            candidate.attempt_id != attempt.attempt_id
+            or candidate.problem_id != problem.problem_id
+            or candidate.base_sha != problem.base_sha
+            or candidate.patch_diff != attempt.patch_diff
+            or candidate.security_accepted is not True
+            or candidate.passed is not True
+            or candidate.evidence < int(self._config.evidence_floor)
+            or not math.isfinite(candidate.metric)
+        ):
+            return None
+        descriptor = describe_unified_diff(attempt.patch_diff, axis=self._config.niche_axis)
+        if not descriptor.touched_paths:
+            return None
+
+        event_kind: str | None = None
+        event_payload: dict[str, object] | None = None
+        error_payload: dict[str, object] | None = None
+        returned_result: InsertResult | None = None
+        with self._archive_lock:
+            archive = self._archive
+            envelope = self._archive_envelope
+            if archive is None or envelope is None:
+                return None
+            step_added = len(archive.seen_attempt_ids) + 1
+            entry = NicheEntry(
+                attempt_id=attempt.attempt_id,
+                niche_key=descriptor.niche_key,
+                metric=candidate.metric,
+                parent_attempt_id=attempt.parent_attempt_id,
+                descriptor=descriptor,
+                step_added=step_added,
+            )
+            parent_entry = (
+                archive.get_by_attempt_id(attempt.parent_attempt_id)
+                if attempt.parent_attempt_id
+                else None
+            )
+            next_archive, insert_result = archive.insert(entry)
+            returned_result = insert_result
+            if insert_result.accepted:
+                if (
+                    attempt.parent_attempt_id is not None
+                    and parent_entry is not None
+                    and _improves_over(
+                        entry.metric,
+                        parent_entry.metric,
+                        direction=next_archive.direction,
+                        min_delta=next_archive.config.min_delta,
+                        noise_floor_ratio=next_archive.config.noise_floor_ratio,
+                    )
+                ):
+                    next_archive = next_archive.record_offspring_outcome(
+                        attempt.parent_attempt_id, improved=True
+                    )
+                try:
+                    _save_archive(
+                        self._archive_path,
+                        next_archive,
+                        envelope=envelope,
+                        trusted_root=self._config.ledger_root,
+                    )
+                except (OSError, ValueError) as exc:
+                    logging.getLogger(__name__).warning(
+                        "Non-fatal niche archive persistence failure on insert for %s: %s",
+                        problem.problem_id,
+                        exc,
+                    )
+                    error_payload = {
+                        "problem_id": problem.problem_id,
+                        "operation": "insert",
+                        "niche_key": insert_result.niche_key,
+                        "attempt_id": entry.attempt_id,
+                        "error_type": type(exc).__name__,
+                        "error": str(exc)[:256],
+                    }
+                    returned_result = None
+                else:
+                    self._archive = next_archive
+                    event_kind = (
+                        "niche.updated"
+                        if insert_result.reason == "replaced_incumbent"
+                        else "niche.inserted"
+                    )
+                    event_payload = {
+                        "problem_id": problem.problem_id,
+                        "niche_key": insert_result.niche_key,
+                        "primary_path": descriptor.primary_path,
+                        "attempt_id": entry.attempt_id,
+                        "parent_attempt_id": entry.parent_attempt_id,
+                        "replaced_attempt_id": insert_result.replaced_attempt_id,
+                        "metric": entry.metric,
+                        "is_global_best": insert_result.is_global_best,
+                        "reason": insert_result.reason,
+                        "niche_count": len(next_archive.entries),
+                        "step": entry.step_added,
+                    }
+        if error_payload is not None:
+            self._emit("niche.error", error_payload)
+        elif event_kind is not None and event_payload is not None:
+            self._emit(event_kind, event_payload)
+        return returned_result
 
     def leg_table(self) -> dict[str, list[dict[str, object]]]:
         with self._lock:
-            return leg_table(self._summary.legs)
+            return leg_table(self._summary.legs, niche_meta=self._summary.leg_niches or None)
 
     def _worker_loop(self, slot_index: int) -> None:
         if not self._config.daemon and slot_index >= (self._config.episodes or 0):
@@ -2302,20 +3075,276 @@ class FleetRunner:
 
         return read_board
 
-    def _episode_frontier_hint(self, problem: ProblemSpec, slot: int = 0) -> FrontierHint | None:
-        with self._lock:
-            hint = self.frontier_hint(problem.problem_id)
-            stalls = self._relay.get(problem.problem_id, relay.RelayState()).stalls
-        if not hint:
+    def _reserve_niche_seed(
+        self,
+        problem: ProblemSpec,
+        slot: int,
+        *,
+        exclude_attempt_ids: frozenset[str] = frozenset(),
+    ) -> tuple[NicheEntry, Attempt, str, _NicheReservation] | None:
+        """Reserve a diverse verified niche parent without committing persisted selection counts."""
+        if not self._config.niche_archive or self._archive_path is None:
             return None
-        cfg = self._config
-        if not cfg.share_frontier_summary:
-            hint = replace(hint, summary="")
         with self._lock:
-            if hint.seed_attempt_id in self._quarantined:
-                hint = replace(hint, seed_attempt_id=None, seed_patch=None, summary="")
+            quarantined = frozenset(self._quarantined)
+        cfg = self._config
+        include_overview = cfg.share_frontier_summary and cfg.handoff in (
+            "code+notes",
+            "code+summary",
+        )
+        with self._archive_lock:
+            archive = self._archive
+            if archive is None or not archive.entries:
+                return None
+            unusable: set[str] = set()
+            while True:
+                if len(self._niche_wave_selected) >= max(1, cfg.concurrency):
+                    self._niche_wave_selected.clear()
+                inflight_ids = frozenset(
+                    aid for aid, count in self._niche_inflight.items() if count > 0
+                )
+                hard_excluded = quarantined | unusable | exclude_attempt_ids
+                spread_excluded = hard_excluded | inflight_ids | self._niche_wave_selected
+                reserve_best = (
+                    cfg.concurrency > 1 and not inflight_ids and not self._niche_wave_selected
+                )
+                inflight_total = sum(self._niche_inflight.values())
+                step = archive.total_selections + inflight_total + max(0, slot)
+                picked = archive.select_parents(
+                    1,
+                    seed_step=step,
+                    exclude_attempt_ids=spread_excluded,
+                    reserve_global_best=reserve_best,
+                )
+                if not picked and self._niche_wave_selected:
+                    self._niche_wave_selected.clear()
+                    picked = archive.select_parents(
+                        1,
+                        seed_step=step,
+                        exclude_attempt_ids=hard_excluded | inflight_ids,
+                        reserve_global_best=cfg.concurrency > 1 and not inflight_ids,
+                    )
+                if not picked and inflight_ids:
+                    # All eligible niches are currently in-flight: pick among least-loaded niches.
+                    eligible_entries = [
+                        e for e in archive.entries.values() if e.attempt_id not in hard_excluded
+                    ]
+                    if eligible_entries:
+                        min_load = min(
+                            self._niche_inflight.get(e.attempt_id, 0) for e in eligible_entries
+                        )
+                        overloaded = frozenset(
+                            e.attempt_id
+                            for e in eligible_entries
+                            if self._niche_inflight.get(e.attempt_id, 0) > min_load
+                        )
+                        picked = archive.select_parents(
+                            1,
+                            seed_step=step,
+                            exclude_attempt_ids=hard_excluded | overloaded,
+                            reserve_global_best=False,
+                        )
+                if not picked:
+                    return None
+                candidate_entry = picked[0]
+                with self._ledger_lock:
+                    verified = verify_ledger_attempt(
+                        cfg.ledger_root,
+                        problem,
+                        candidate_entry.attempt_id,
+                        cfg.evidence_floor,
+                        cfg.min_witness_replicates,
+                    )
+                if verified is None:
+                    unusable.add(candidate_entry.attempt_id)
+                    continue
+                verified_attempt, verified_candidate = verified
+                recomputed = describe_unified_diff(
+                    verified_attempt.patch_diff, axis=archive.config.axis
+                )
+                if (
+                    recomputed != candidate_entry.descriptor
+                    or recomputed.niche_key != candidate_entry.niche_key
+                    or verified_candidate.metric != candidate_entry.metric
+                ):
+                    unusable.add(candidate_entry.attempt_id)
+                    continue
+                self._niche_inflight[candidate_entry.attempt_id] = (
+                    self._niche_inflight.get(candidate_entry.attempt_id, 0) + 1
+                )
+                self._niche_wave_selected.add(candidate_entry.attempt_id)
+                reservation = _NicheReservation(
+                    attempt_id=candidate_entry.attempt_id,
+                    niche_key=candidate_entry.niche_key,
+                    slot=slot,
+                    problem_id=problem.problem_id,
+                )
+                niches_summary = (
+                    _format_frontier_niches_summary(
+                        archive, selected_niche_key=candidate_entry.niche_key
+                    )
+                    if include_overview
+                    else ""
+                )
+                return candidate_entry, verified_attempt, niches_summary, reservation
+
+    def _commit_niche_reservation(self, reservation: _NicheReservation) -> None:
+        """Persist ``record_selection`` only after a verified seed has booted on a worker."""
+        event_payload: dict[str, object] | None = None
+        error_payload: dict[str, object] | None = None
+        with self._archive_lock:
+            if (
+                reservation.committed
+                or reservation.released
+                or self._archive is None
+                or self._archive_path is None
+                or self._archive_envelope is None
+            ):
+                return
+            archive = self._archive
+            envelope = self._archive_envelope
+            if archive.get_by_attempt_id(reservation.attempt_id) is None:
+                reservation.committed = True
+                return
+            updated_archive = archive.record_selection(reservation.attempt_id)
+            try:
+                _save_archive(
+                    self._archive_path,
+                    updated_archive,
+                    envelope=envelope,
+                    trusted_root=self._config.ledger_root,
+                )
+            except (OSError, ValueError) as exc:
+                logging.getLogger(__name__).warning(
+                    "Non-fatal niche archive persistence failure on select for %s: %s",
+                    reservation.problem_id,
+                    exc,
+                )
+                reservation.committed = True
+                error_payload = {
+                    "problem_id": reservation.problem_id,
+                    "operation": "select",
+                    "niche_key": reservation.niche_key,
+                    "attempt_id": reservation.attempt_id,
+                    "error_type": type(exc).__name__,
+                    "error": str(exc)[:256],
+                }
+            else:
+                self._archive = updated_archive
+                reservation.committed = True
+                updated_entry = updated_archive.get_by_attempt_id(reservation.attempt_id)
+                if updated_entry is not None:
+                    event_payload = {
+                        "problem_id": reservation.problem_id,
+                        "niche_key": updated_entry.niche_key,
+                        "primary_path": updated_entry.descriptor.primary_path,
+                        "attempt_id": updated_entry.attempt_id,
+                        "metric": updated_entry.metric,
+                        "selections": updated_entry.selections,
+                        "total_selections": updated_archive.total_selections,
+                        "niche_count": len(updated_archive.entries),
+                        "slot": reservation.slot,
+                        "step": updated_archive.total_selections,
+                    }
+        if error_payload is not None:
+            self._emit("niche.error", error_payload)
+        elif event_payload is not None:
+            self._emit("niche.selected", event_payload)
+
+    def _release_niche_reservation(
+        self, reservation: _NicheReservation | None, *, remove_from_wave: bool = False
+    ) -> None:
+        """Release transient in-flight spread reservation when an episode finishes or fails."""
+        if reservation is None:
+            return
+        with self._archive_lock:
+            if reservation.released:
+                return
+            reservation.released = True
+            current = self._niche_inflight.get(reservation.attempt_id, 0)
+            if current <= 1:
+                self._niche_inflight.pop(reservation.attempt_id, None)
+            else:
+                self._niche_inflight[reservation.attempt_id] = current - 1
+            if remove_from_wave:
+                self._niche_wave_selected.discard(reservation.attempt_id)
+
+    def _prepare_episode_frontier_hint(
+        self,
+        problem: ProblemSpec,
+        slot: int = 0,
+        *,
+        exclude_attempt_ids: frozenset[str] = frozenset(),
+    ) -> tuple[FrontierHint | None, _NicheReservation | None]:
+        cfg = self._config
+        with self._lock:
+            base_hint = self.frontier_hint(problem.problem_id)
+            stalls = self._relay.get(problem.problem_id, relay.RelayState()).stalls
+        hint = base_hint
+        reservation: _NicheReservation | None = None
+        if cfg.niche_archive and cfg.handoff != "none":
+            chosen = self._reserve_niche_seed(
+                problem, slot, exclude_attempt_ids=exclude_attempt_ids
+            )
+            if chosen is not None:
+                entry, attempt, niches_summary, reservation = chosen
+                summary = ""
+                if cfg.share_frontier_summary and cfg.handoff == "code+summary":
+                    diff = attempt.patch_diff
+                    if len(diff) > _HINT_DIFF_CHARS:
+                        diff = diff[:_HINT_DIFF_CHARS] + "\n...[diff truncated]"
+                    summary = sanitize_untrusted_hint(
+                        f"niche {entry.niche_key} attempt {attempt.attempt_id[:16]} "
+                        f"by {attempt.contributor_id} (metric {entry.metric}): "
+                        f"{attempt.hypothesis[:600]}\nverified diff:\n{diff}"
+                    )
+                global_best_metric = base_hint.best_metric if base_hint is not None else None
+                global_best_attempt_id = (
+                    base_hint.best_attempt_id if base_hint is not None else None
+                )
+                hint = FrontierHint(
+                    best_metric=global_best_metric,
+                    best_attempt_id=global_best_attempt_id,
+                    summary=summary,
+                    handoff=cfg.handoff,
+                    seed_patch=attempt.patch_diff,
+                    seed_attempt_id=entry.attempt_id,
+                    seed_niche_key=entry.niche_key,
+                    seed_primary_path=entry.descriptor.primary_path,
+                    seed_parent_metric=entry.metric,
+                    frontier_niches_summary=niches_summary,
+                )
+        if not hint:
+            self._release_niche_reservation(reservation, remove_from_wave=True)
+            return None, None
+        if not cfg.share_frontier_summary or cfg.handoff in ("code", "none"):
+            hint = replace(hint, summary="", frontier_niches_summary="")
+        with self._lock:
+            is_quarantined = hint.seed_attempt_id in self._quarantined
+        is_excluded = bool(
+            exclude_attempt_ids
+            and (
+                hint.seed_attempt_id in exclude_attempt_ids
+                or (reservation is None and hint.best_attempt_id in exclude_attempt_ids)
+            )
+        )
+        if is_quarantined or is_excluded:
+            self._release_niche_reservation(reservation, remove_from_wave=True)
+            reservation = None
+            hint = replace(
+                hint,
+                seed_attempt_id=None,
+                seed_patch=None,
+                seed_niche_key=None,
+                seed_primary_path=None,
+                seed_parent_metric=None,
+                frontier_niches_summary="",
+                summary="",
+                hint_tier=None,
+                stretch_target=None,
+            )
         if not hint.seed_patch:
-            return hint
+            return hint, reservation
         tier = (
             relay.select_stretch_tier(slot, stalls)
             if cfg.enable_stretch_tiers and hint.best_metric is not None
@@ -2328,11 +3357,20 @@ class FleetRunner:
             if tier and hint.best_metric is not None
             else None
         )
-        return replace(
-            hint,
-            hint_tier=cast(Literal["tight", "medium", "bold"], tier.name.lower()) if tier else None,
-            stretch_target=target,
+        return (
+            replace(
+                hint,
+                hint_tier=(
+                    cast(Literal["tight", "medium", "bold"], tier.name.lower()) if tier else None
+                ),
+                stretch_target=target,
+            ),
+            reservation,
         )
+
+    def _episode_frontier_hint(self, problem: ProblemSpec, slot: int = 0) -> FrontierHint | None:
+        hint, _ = self._prepare_episode_frontier_hint(problem, slot)
+        return hint
 
     @staticmethod
     def _with_board_notes(
@@ -2801,6 +3839,36 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--noise-floor-ratio", type=float, default=0.0)
     parser.add_argument("--min-witness-replicates", type=int, default=1)
     parser.add_argument(
+        "--niche-archive",
+        action="store_true",
+        default=False,
+        help="Enable MAP-Elites branched niche frontier archive (default: off).",
+    )
+    parser.add_argument(
+        "--niche-axis",
+        choices=_NICHE_AXIS_CHOICES,
+        default="path",
+        help="Structural diff niche axis for MAP-Elites archive (default: path).",
+    )
+    parser.add_argument(
+        "--niche-max-niches",
+        type=int,
+        default=32,
+        help="Maximum active niches in the MAP-Elites archive (default: 32, must be >= 1).",
+    )
+    parser.add_argument(
+        "--niche-exploration-c",
+        type=float,
+        default=1.414,
+        help="UCB exploration coefficient for niche parent selection (default: 1.414, finite >= 0).",
+    )
+    parser.add_argument(
+        "--niche-archive-path",
+        type=Path,
+        default=None,
+        help="Path to persist the MAP-Elites archive JSON (defaults to <ledger>/niche_archive_<problem_id>_<base_sha[:12]>.json).",
+    )
+    parser.add_argument(
         "--board-db",
         type=Path,
         default=None,
@@ -3237,6 +4305,11 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
         ),
         witness_screen=witness_screen,
         referee_hook_factory=referee_hook_factory,
+        niche_archive=bool(getattr(args, "niche_archive", False)),
+        niche_axis=cast(NicheAxis, getattr(args, "niche_axis", "path")),
+        niche_max_niches=int(getattr(args, "niche_max_niches", 32)),
+        niche_exploration_c=float(getattr(args, "niche_exploration_c", 1.414)),
+        niche_archive_path=getattr(args, "niche_archive_path", None),
         journal_dir=args.journal_dir,
         status_path=args.status_path,
         telemetry_db=args.telemetry_db,
