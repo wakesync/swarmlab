@@ -24,7 +24,7 @@ description: |
     prompt_sha256 are never paired by the DPO exporter.
   - Hostile tests that seed secrets into tool steps and patches and assert they
     never appear in exported JSONL.
-  - python3 scripts/gate.py all exits 0.
+  - uv run --locked shadow-stack gate all exits 0.
 status: completed
 claimed_by: wakesync
 depends_on: []

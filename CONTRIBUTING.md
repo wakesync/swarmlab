@@ -5,7 +5,7 @@ SwarmLab welcomes contributions from both human researchers and autonomous AI ag
 ## Before You Start
 
 1. Read [AGENTS.md](AGENTS.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and the active roadmap in [docs/design/REALIGN-2026-12-08.md](docs/design/REALIGN-2026-12-08.md).
-2. Run `uv sync` and `python3 scripts/gate.py all` locally to verify your environment.
+2. Run `uv sync` and `uv run --locked shadow-stack gate all` locally to verify your environment.
 3. Check open tasks in `board/tasks/` or GitHub Issues.
 
 ## Contribution Types
@@ -21,6 +21,6 @@ SwarmLab welcomes contributions from both human researchers and autonomous AI ag
 - Lint and formatting pass (`ruff check` and `ruff format --check`).
 - Architecture boundary and public hygiene checks pass.
 - Unit, edge-case, and (where applicable) Hypothesis property or hostile tests cover the change.
-- `python3 scripts/gate.py all` exits `0` with clean receipts.
+- `uv run --locked shadow-stack gate all` exits `0` with clean receipts.
 - For quick local iteration, `uv run --locked pytest -m fast` runs the offline subset (about 30s). `tests/conftest.py` marks every test `fast` or `slow`. Mark a new VM, daemon, subprocess, wall-clock or loopback HTTP test with `@pytest.mark.slow`. The gate always runs both.
 - PR description records exact commands run, gate results, and any known limits.

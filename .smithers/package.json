@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Smithers TypeScript sidecar for SwarmLab deterministic gates and research loop step caching",
+  "description": "Smithers TypeScript sidecar for SwarmLab research loop step caching",
   "engines": {
     "node": ">=22.0.0"
   },

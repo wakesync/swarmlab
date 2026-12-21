@@ -30,7 +30,7 @@ Adapted from pstack one-rule engineering handles. When citing a principle in a P
 git clone https://github.com/wakesync/swarmlab
 cd swarmlab
 uv sync
-python3 -B scripts/gate.py all
+uv run --locked shadow-stack gate all
 ```
 
 The last command must exit `0` before you change anything. If it fails on a clean clone, follow [docs/playbooks/gate-triage.md](playbooks/gate-triage.md) or file an issue instead of working around it.
@@ -66,7 +66,7 @@ Imports flow strictly downward:
 
 - Add unit tests for the change, Hypothesis property tests for invariants, and hostile tests for anything touching untrusted input.
 - For lifecycle changes, replay the [Quint models and counterexamples](design/FORMAL_METHODS.md) with `python3 -B scripts/check_quint.py`.
-- Run `python3 -B scripts/gate.py all` and confirm all 7 gates (`lint`, `types`, `quint`, `test`, `arch`, `docs`, `locks`) exit `0`.
+- Run `uv run --locked shadow-stack gate all --no-cache` and confirm exit code `0`.
 - Include the task ID, exact commands executed, gate receipt path (`.runs/gates/receipt-*.json`), and any known follow-ups in your PR description.
 
 ## 7. Avoid Hostile-Patch and Vacuity Rejections

@@ -1,7 +1,7 @@
 /**
  * Shared sanitized child-environment builder for the SwarmLab Smithers sidecar.
  *
- * Both `gate-runner.ts` and `workflows/research-loop.ts` spawn child commands
+ * `workflows/research-loop.ts` spawns child commands
  * through `buildChildEnv`, so every child sees the same allowlisted environment
  * and every step cache key folds in the same semantic env digest.
  *
@@ -14,8 +14,6 @@
  *   3. Keys in `ALLOWED_ENV_KEYS` or starting with one of `ALLOWED_ENV_PREFIXES`
  *      are forwarded. Everything else is dropped.
  *
- * `scripts/gate.py` mirrors these exact constants for the `--no-smithers`
- * python-fallback path, and `tests/test_smithers_sidecar.py` asserts parity.
  */
 
 import { createHash } from "node:crypto";
@@ -83,7 +81,6 @@ export const EXCLUDED_ENV_KEYS: ReadonlyArray<string> = [
 ];
 
 // Credential-bearing key names are never forwarded, whatever their prefix.
-// The same pattern source is mirrored in scripts/gate.py (re.IGNORECASE).
 export const SENSITIVE_ENV_KEY_PATTERN =
   "(^|_)(API_?KEYS?|ACCESS_?KEYS?|PRIVATE_?KEYS?|SECRETS?|TOKENS?|PASSWORDS?|PASSWD|CREDENTIALS?|AUTH|COOKIES?)(_|$)";
 const SENSITIVE_ENV_KEY_RE = new RegExp(SENSITIVE_ENV_KEY_PATTERN, "i");

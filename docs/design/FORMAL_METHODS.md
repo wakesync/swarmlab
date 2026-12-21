@@ -16,7 +16,7 @@ It requires both fixed runs to pass, every coverage witness to occur, and each
 negative control to exit 1 naming only its intended invariant. The Rust backend
 may need to download its evaluator on first use. CI installs the pinned CLI.
 
-The full gate command (`python3 -B scripts/gate.py all`) runs the
+The full gate command (`uv run --locked shadow-stack gate all`) runs the
 [simulation test](../../tests/test_quint_specs.py) in the uncached `quint` gate
 and deselects only that test from the general pytest command. Standalone pytest
 still runs it. Missing Quint or a version mismatch fails the check.

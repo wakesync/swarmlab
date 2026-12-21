@@ -1,20 +1,22 @@
+export PYTHONDONTWRITEBYTECODE := "1"
+
 check:
-    python3 -B scripts/gate.py all
+    uv run --locked shadow-stack gate all --no-cache
 
 lint:
-    python3 -B scripts/gate.py lint
+    uv run --locked shadow-stack gate lint
 
 types:
-    python3 -B scripts/gate.py types
+    uv run --locked shadow-stack gate types
 
 arch:
-    python3 -B scripts/gate.py arch
+    uv run --locked shadow-stack gate arch runtime_lint hygiene
 
 docs:
-    python3 -B scripts/gate.py docs
+    uv run --locked shadow-stack gate docs
 
 test:
-    python3 -B scripts/gate.py test
+    uv run --locked shadow-stack gate test
 
 fmt:
     uv run --locked ruff format --no-cache src tests scripts

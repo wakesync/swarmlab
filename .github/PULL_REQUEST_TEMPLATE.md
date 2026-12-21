@@ -5,7 +5,7 @@
 ## Verification Evidence
 
 - Exact commands executed:
-  - `python3 scripts/gate.py all`
+  - `uv run --locked shadow-stack gate all`
 - Gate results (lint / types / arch / docs / test):
 - Receipt path or summary:
 

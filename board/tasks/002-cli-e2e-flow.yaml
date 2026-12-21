@@ -17,7 +17,7 @@ description: |
   Acceptance:
   - Every subcommand returns a nonzero exit code on invalid input.
   - The integration test is deterministic and needs no network access.
-  - python3 scripts/gate.py all exits 0.
+  - uv run --locked shadow-stack gate all exits 0.
 status: completed
 claimed_by: wakesync
 depends_on:

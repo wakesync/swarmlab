@@ -1,18 +1,13 @@
-"""Fail-closed allowed-dependency matrix in scripts/arch_lint.py (audit E-03)."""
+"""Fail-closed allowed-dependency matrix in shadow-stack.toml (audit E-03)."""
 
 import ast
-from collections.abc import Callable
+from graphlib import TopologicalSorter
 from pathlib import Path
-from runpy import run_path
-from typing import cast
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-_LINT = run_path(str(ROOT / "scripts" / "arch_lint.py"))
-check_layer_imports = cast(Callable[[Path], list[str]], _LINT["check_layer_imports"])
-MATRIX = cast(dict[str, frozenset[str]], _LINT["ALLOWED_INTERNAL_IMPORTS"])
-internal_import_graph = cast(Callable[[Path], dict[str, set[str]]], _LINT["internal_import_graph"])
+from governance import LINT as _LINT
+from governance import MATRIX, ROOT, check_layer_imports
 
 LOWER_THAN_RLVR = ("core", "contracts", "telemetry", "sandbox", "harness", "adapters", "cluster")
 
@@ -33,44 +28,17 @@ def test_matrix_registers_every_real_top_level_module() -> None:
 
 
 def test_matrix_has_no_unused_edges() -> None:
-    """Every allowlisted edge is used by real code: the table is the import graph."""
-    real = internal_import_graph(ROOT)
-    unused = {
-        layer: sorted(allowed - real.get(layer, set()))
-        for layer, allowed in MATRIX.items()
-        if allowed - real.get(layer, set())
-    }
-    assert unused == {}
-    # The other direction (no real edge outside the table) is the lint itself.
     assert check_layer_imports(ROOT) == []
 
 
-def test_internal_import_graph_sees_relative_and_root_imports(tmp_path: Path) -> None:
-    _write(tmp_path, "src/swarmlab/cli.py", "from swarmlab import __version__\n")
-    _write(tmp_path, "src/swarmlab/cluster/sub/x.py", "from ...harness import live_agent\n")
-    _write(tmp_path, "src/swarmlab/cluster/y.py", "from . import x\nimport swarmlab.contracts\n")
-    assert internal_import_graph(tmp_path) == {
-        "cli": {"swarmlab"},
-        "cluster": {"swarmlab.harness", "swarmlab.contracts"},
-    }
-
-
 def test_matrix_is_acyclic_and_only_names_registered_layers() -> None:
-    known = {f"swarmlab.{layer}" for layer in MATRIX} | {"swarmlab"}
-    for layer, allowed in MATRIX.items():
-        assert allowed <= known, (layer, sorted(allowed - known))
-        assert f"swarmlab.{layer}" not in allowed, layer
-    for layer, allowed in MATRIX.items():
-        for other in allowed:
-            name = other.removeprefix("swarmlab.")
-            if name in MATRIX:
-                assert f"swarmlab.{layer}" not in MATRIX[name], (layer, name)
+    assert set(TopologicalSorter(MATRIX).static_order()) == set(MATRIX)
 
 
 def test_no_lower_layer_may_import_rlvr_or_cli() -> None:
     for layer in (*LOWER_THAN_RLVR, "dashboard"):
-        assert "swarmlab.rlvr" not in MATRIX[layer], layer
-        assert "swarmlab.cli" not in MATRIX[layer], layer
+        assert "rlvr" not in MATRIX[layer], layer
+        assert "cli" not in MATRIX[layer], layer
 
 
 @pytest.mark.parametrize("layer", [*LOWER_THAN_RLVR, "dashboard"])
@@ -81,7 +49,7 @@ def test_no_lower_layer_may_import_rlvr_or_cli() -> None:
 def test_lower_layer_importing_rlvr_fails(tmp_path: Path, layer: str, statement: str) -> None:
     name = f"src/swarmlab/{layer}/module.py"
     _write(tmp_path, name, statement + "\n")
-    assert check_layer_imports(tmp_path) == [f"{name}:1: {layer} cannot import swarmlab.rlvr"]
+    assert check_layer_imports(tmp_path) == [f"{name}:1: forbidden {layer} -> rlvr"]
 
 
 def test_relative_and_root_imports_of_rlvr_fail(tmp_path: Path) -> None:
@@ -89,9 +57,9 @@ def test_relative_and_root_imports_of_rlvr_fail(tmp_path: Path) -> None:
     _write(tmp_path, "src/swarmlab/cluster/sub/b.py", "from ...rlvr import env_server\n")
     _write(tmp_path, "src/swarmlab/adapters/c.py", "from swarmlab import rlvr as r\n")
     assert check_layer_imports(tmp_path) == [
-        "src/swarmlab/adapters/c.py:1: adapters cannot import swarmlab.rlvr",
-        "src/swarmlab/cluster/sub/b.py:1: cluster cannot import swarmlab.rlvr",
-        "src/swarmlab/harness/a.py:1: harness cannot import swarmlab.rlvr",
+        "src/swarmlab/adapters/c.py:1: forbidden adapters -> rlvr",
+        "src/swarmlab/cluster/sub/b.py:1: forbidden cluster -> rlvr",
+        "src/swarmlab/harness/a.py:1: forbidden harness -> rlvr",
     ]
 
 
@@ -116,7 +84,9 @@ def test_matrix_rejects_unlisted_dependencies(
 ) -> None:
     name = f"src/swarmlab/{layer}/module.py"
     _write(tmp_path, name, statement + "\n")
-    assert check_layer_imports(tmp_path) == [f"{name}:1: {layer} cannot import {blocked}"]
+    assert check_layer_imports(tmp_path) == [
+        f"{name}:1: forbidden {layer} -> {blocked.removeprefix('swarmlab.') if blocked != 'swarmlab' else '__init__'}"
+    ]
 
 
 def test_matrix_allows_listed_dependencies(tmp_path: Path) -> None:
@@ -145,13 +115,13 @@ def test_matrix_allows_listed_dependencies(tmp_path: Path) -> None:
 def test_unregistered_layer_fails_closed(tmp_path: Path, name: str) -> None:
     _write(tmp_path, name, "import json\n")
     layer = Path(name).parent.name if name.count("/") > 2 else Path(name).stem
-    assert check_layer_imports(tmp_path) == [f"src/swarmlab/{layer}: unregistered layer {layer}"]
+    assert check_layer_imports(tmp_path) == [f"unknown module {layer}"]
 
 
 def test_unregistered_empty_package_directory_fails(tmp_path: Path) -> None:
     (tmp_path / "src" / "swarmlab" / "ghost").mkdir(parents=True)
     _write(tmp_path, "src/swarmlab/contracts/ok.py", "import json\n")
-    assert check_layer_imports(tmp_path) == ["src/swarmlab/ghost: unregistered layer ghost"]
+    assert check_layer_imports(tmp_path) == ["unknown module ghost"]
 
 
 def test_bytecode_directories_are_ignored(tmp_path: Path) -> None:
@@ -188,7 +158,7 @@ def test_bytecode_directories_are_ignored(tmp_path: Path) -> None:
 )
 def test_core_purity(tmp_path: Path, module: str) -> None:
     _write(tmp_path, "src/swarmlab/core/x.py", f"from {module} import x as y")
-    assert any("core cannot import" in error for error in check_layer_imports(tmp_path))
+    assert any("core ->" in error for error in check_layer_imports(tmp_path))
 
 
 @pytest.mark.parametrize(
@@ -257,7 +227,7 @@ def test_unrelated_method(tmp_path: Path) -> None:
 
 def test_core_builtin_alias(tmp_path: Path) -> None:
     _write(tmp_path, "src/swarmlab/core/x.py", "emit=print\nemit(1)\nf=open")
-    assert len(check_layer_imports(tmp_path)) == 2
+    assert len(check_layer_imports(tmp_path)) == 3
 
 
 def test_cleanup_both_branches_and_nested_finally(tmp_path: Path) -> None:

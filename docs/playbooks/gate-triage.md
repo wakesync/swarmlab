@@ -1,19 +1,19 @@
 # Playbook: Gate Triage
 
-Use this playbook when `python3 scripts/gate.py all` or GitHub CI fails.
+Use this playbook when `uv run --locked shadow-stack gate all` or GitHub CI fails.
 
 Read [AGENTS.md](../../AGENTS.md) first. Never weaken a gate, delete a hostile test, or add lint/type suppressions to make CI green.
 
 ## 1. Identify the Exact Failing Gate and Verdict
 
-Inspect the latest receipt under `.runs/gates/receipt-*.json` or rerun a single target:
+Inspect the latest receipt under `.runs/gates/latest.json` or rerun a single target:
 
 ```bash
-python3 -B scripts/gate.py lint
-python3 -B scripts/gate.py types
-python3 -B scripts/gate.py test
-python3 -B scripts/gate.py arch
-python3 -B scripts/gate.py docs
+uv run --locked shadow-stack gate lint
+uv run --locked shadow-stack gate types
+uv run --locked shadow-stack gate test
+uv run --locked shadow-stack gate arch
+uv run --locked shadow-stack gate docs
 ```
 
 Distinguish between `FAILED` (a deterministic check found a real defect) and `INFRA_FAIL` (dirty source tree, forbidden bytecode artifacts, timeout, or missing sidecar dependency).
@@ -26,7 +26,7 @@ Distinguish between `FAILED` (a deterministic check found a real defect) and `IN
   find src tests scripts -name __pycache__ -type d -exec rm -rf {} +
   ```
 - **`[gate:lint]` failures:**
-  Run `uv run --locked ruff format src tests scripts` for formatting and fix lint findings cleanly in code. Do not add `noqa`.
+  Run `uv run --locked ruff format --no-cache src tests scripts` for formatting and fix lint findings cleanly in code. Do not add `noqa`.
 - **`[gate:types]` failures:**
   Fix strict annotations for `pyright --strict`. Do not add `type: ignore` or `pyright: ignore`.
 - **`[gate:arch]` failures:**
@@ -34,9 +34,8 @@ Distinguish between `FAILED` (a deterministic check found a real defect) and `IN
   - Hygiene violation: remove API key prefixes, PEM headers, absolute home paths, or em dashes from code, comments, and Markdown.
 - **`[gate:docs]` failures:**
   Every Markdown file under `docs/` must be linked from at least one entry point (`README.md`, `docs/ARCHITECTURE.md`, or `CONTRIBUTING.md`), and every relative link must resolve to an existing file.
-- **Smithers sidecar mismatch or timeout:**
-  Verify with `python3 -B scripts/gate.py all --no-smithers` to separate sidecar cache issues from Python gate failures, then check `.smithers/pnpm-lock.yaml` (`pnpm install --frozen-lockfile && pnpm run typecheck`).
+- **Research loop type errors:** run `pnpm install --frozen-lockfile` and `pnpm run typecheck` in `.smithers/`.
 
 ## 3. Keep Findings as Findings
 
-If a test or invariant catches a real bug, fix the implementation and keep or strengthen the regression test. Record the final green receipt path after `python3 -B scripts/gate.py all` exits `0`.
+If a test or invariant catches a real bug, fix the implementation and keep or strengthen the regression test. Record the final green receipt path after `uv run --locked shadow-stack gate all` exits `0`.

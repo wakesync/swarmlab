@@ -10,7 +10,7 @@ description: |
   Acceptance:
   - Hostile test mutating verifier.command or frozen_paths fails lock verification.
   - Interrogate runner unit test drops unproven claims and retains proven failures.
-  - python3 -B scripts/gate.py all exits 0.
+  - uv run --locked shadow-stack gate all exits 0.
 status: open
 claimed_by: null
 depends_on:

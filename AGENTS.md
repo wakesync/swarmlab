@@ -9,7 +9,7 @@ Mode router and operating contract for every AI agent and human contributor work
 | Running benchmark iterations, repair episodes, or `arena` fan-outs | [docs/playbooks/research-attempt.md](docs/playbooks/research-attempt.md) |
 | Building or updating a problem adapter, hostile mutants, or `lock.json` | [docs/playbooks/adapter-build.md](docs/playbooks/adapter-build.md) |
 | Reviewing a PR across model families or auditing a frontier claim | [docs/playbooks/adversarial-review.md](docs/playbooks/adversarial-review.md) |
-| Diagnosing a `gate.py`, CI, or Smithers sidecar failure | [docs/playbooks/gate-triage.md](docs/playbooks/gate-triage.md) |
+| Diagnosing a `shadow-stack gate`, CI, or Smithers sidecar failure | [docs/playbooks/gate-triage.md](docs/playbooks/gate-triage.md) |
 | General repo onboarding, claiming tasks, and engineering principles | [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) |
 
 ## Canonical Commands
@@ -17,15 +17,16 @@ Mode router and operating contract for every AI agent and human contributor work
 Run from repository root after `uv sync`:
 
 ```bash
-python3 -B scripts/gate.py all      # Run all deterministic gates with tamper-evident receipts
-python3 -B scripts/gate.py lint     # ruff check + format check
-python3 -B scripts/gate.py types    # pyright --strict
-python3 -B scripts/gate.py test     # pytest (unit, property, hostile, integration)
-python3 -B scripts/gate.py arch     # AST layer boundaries + public hygiene scan
-python3 -B scripts/gate.py docs     # local Markdown link + index discoverability check
+uv run --locked shadow-stack gate all      # Run all deterministic gates with tamper-evident receipts
+uv run --locked shadow-stack gate lint     # ruff check + format check
+uv run --locked shadow-stack gate types    # pyright --strict
+uv run --locked shadow-stack gate test     # pytest (unit, property, hostile, integration)
+uv run --locked shadow-stack gate arch     # AST layer boundaries
+uv run --locked shadow-stack gate runtime_lint  # pipe cleanup, signal handlers, telemetry network access
+uv run --locked shadow-stack gate docs     # local Markdown link + index discoverability check
 ```
 
-Keep all caches, build artifacts, and run logs outside `src/` and `tests/` (`.runs/`, `.build/`, `.venv/`, `.flows/`). `scripts/gate.py` hashes `src/`, `tests/`, `scripts/`, and root manifests before and after each gate and fails if any command mutates tracked source trees or leaves bytecode behind.
+Keep all caches, build artifacts, and run logs outside `src/` and `tests/` (`.runs/`, `.build/`, `.venv/`, `.flows/`). `uv run --locked shadow-stack gate` hashes `src/`, `tests/`, `scripts/`, and root manifests before and after each gate and fails if any command mutates tracked source trees or leaves bytecode behind.
 
 ## Module Architecture and Layer Boundaries
 
@@ -59,7 +60,7 @@ swarmlab.cli         (Layer 3: thin CLI entrypoint; only layer allowed to call p
 1. Claim or reference a single scoped task from `board/tasks/` or GitHub Issues.
 2. Load only the matching playbook from the Mode Router above and read the target module and its tests before writing code.
 3. Make the smallest clean change that satisfies the contract, with unit + edge-case tests (and Hypothesis property tests or hostile tests for invariants).
-4. Run `python3 -B scripts/gate.py all` and confirm exit code `0`.
+4. Run `uv run --locked shadow-stack gate all` and confirm exit code `0`.
 5. Keep diffs focused, commit cleanly, and include the exact commands and gate receipt path in your PR description.
 
 ## Style Rules

@@ -8,7 +8,7 @@ Every collected test gets exactly one of two markers:
 - ``fast``: everything else (pure offline unit, property and contract tests).
 
 Run the quick subset with ``uv run --locked pytest -m fast``. The full suite
-(``scripts/gate.py all`` / ``gate.py test``) still runs every test with no
+(``uv run --locked shadow-stack gate all`` / ``shadow-stack gate test``) still runs every test with no
 marker filter; these markers only add a selection option.
 
 A test can opt in explicitly with ``@pytest.mark.slow``. Classification here is
@@ -27,7 +27,7 @@ SLOW_MODULES = frozenset(
         "test_live_agent_and_rlvr.py",
         "test_live_cluster_integration.py",
         "test_quint_specs.py",
-        "test_smithers_sidecar.py",
+        "test_research_loop_sidecar.py",
     }
 )
 

@@ -58,7 +58,7 @@ SwarmLab treats every submitted patch, agent trace, and self-reported metric as 
 | Farm frontier credit by re-submitting records, ties, or regressions | `swarmlab.contracts.frontier` deduplicates by content-addressed record identity, replays verified receipts deterministically, and credits only strict improvements | Ties and regressions earn no credit; only strict improvements advance the frontier |
 | Read real API keys from inside a worker or leak recognized secrets into trajectories | Host-side `swarmlab.cluster.inference_gateway` (real keys held on host, ephemeral slot tokens, outbound header allowlist) + pattern-based `swarmlab.harness.scrub` | Guests are given slot tokens, not provider keys; recognized secret patterns are redacted before trajectory storage/export |
 | Present a local or Docker run as hostile-code microVM containment | Layer 0 schema invariants in `contracts/models.py` enforce `security_acceptance=False` for `docker` and `local_process`, and require `allow_unsandboxed_reason` for `local_process` | Validation error if mislabeled; trust tier stays visible in receipts and static explorer |
-| Have a development gate mutate source or leave stale bytecode | `scripts/gate.py` hashes watched paths (`src/`, `tests/`, `scripts/`, root manifests) before and after each gate run | Gate fails if a watched tree changes or bytecode is left behind (development gates, not Witness runs) |
+| Have a development gate mutate source or leave stale bytecode | `uv run --locked shadow-stack gate` hashes watched paths (`src/`, `tests/`, `scripts/`, root manifests) before and after each gate run | Gate fails if a watched tree changes or bytecode is left behind (development gates, not Witness runs) |
 
 See [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) for the full threat model, including what content digests do and do not prove (digests detect tampering, not issuer identity).
 
@@ -82,7 +82,7 @@ There is no fixed 300-agent limit in SwarmLab.
 | Cluster coordinator & host-side inference gateway (`cluster`) | **Shipped on `main`** | Authenticated heartbeats, SSE telemetry, per-slot token reservations and accounting, deadlines, header allowlist |
 | Read-only dashboard & atomic static frontier explorer (`dashboard`) | **Shipped on `main`** | Zero-CDN export, SHA-256 manifest, fail-closed verify mode, atomic directory swap |
 | Problem packs (`problems/flashprove`, `problems/dafny-repair-mini`) | **Shipped on `main`** | Adapters, importers, and lock checks implemented; first live multi-node FlashProve run not yet executed |
-| Repo self-governance (`scripts/gate.py`, `spec_lock.py`, `interrogate.py`, `.smithers/`) | **Shipped on `main`** | 6 deterministic gates (lint, types, test, arch, docs, locks) + standalone PR interrogation tool |
+| Repo self-governance (`shadow-stack.toml`, `spec_lock.py`, `interrogate.py`) | Local and CI | 12 gates plus standalone PR interrogation |
 | Tick-by-tick telemetry firehose, R2 publisher & OpenSwarm log importer (`Slice 1`) | **In progress** | `SwarmEvent` v1, SQLite WAL store, fail-closed scrubbing + `summary_only`, gzip chunks/keyframes, DVR UI |
 | Upstream `dmarzzz/OpenSwarm` native Firecracker adapter (`sandbox/openswarm.py`) | **Prototype (unverified)** | Implemented prototype exists on `main`, pending alignment with upstream CLI/TOML contracts in Slice 2 |
 | Multi-node Firecracker 300-VM density shakedown & signed agent board (`Slice 2`) | **Planned** | 6-node bare-metal ramp (`60 -> 150 -> 300`) + Ed25519-signed vsock board |
@@ -97,7 +97,7 @@ There is no fixed 300-agent limit in SwarmLab.
 
 ## Architecture
 
-Imports flow strictly downward, enforced by `scripts/arch_lint.py` in the `arch` gate target (including `gate.py all`):
+Imports flow strictly downward, enforced by `shadow-stack arch check`:
 
 ```
 Layer 0: Contracts & Ledger (swarmlab.contracts)
@@ -113,7 +113,7 @@ Layer 2: Adapters, Cluster & Dashboard (swarmlab.adapters, swarmlab.cluster, swa
   FlashProve & dafny-repair-mini packs | Multi-node coordinator & host-side inference gateway |
   Read-only telemetry server & deterministic static frontier explorer
         ^
-Layer 3: Thin CLI & Deterministic Gates (swarmlab.cli, scripts/, .smithers/)
+Layer 3: Thin CLI & Deterministic Gates (swarmlab.cli, shadow-stack.toml)
   swarmlab CLI verbs, Smithers JSON stdio step protocol, 6-target gate runner with tree hashing
 ```
 
@@ -139,7 +139,7 @@ Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/).
 git clone https://github.com/wakesync/swarmlab
 cd swarmlab
 uv sync
-python3 -B scripts/gate.py all
+uv run --locked shadow-stack gate all
 uv run swarmlab doctor
 ```
 
@@ -159,7 +159,7 @@ uv run swarmlab doctor
 
 Additional repository scripts under `scripts/`:
 
-- `python3 -B scripts/gate.py all`: run all 6 deterministic verification gates (`lint`, `types`, `test`, `arch`, `docs`, `locks`) and emit a JSON receipt under `.runs/gates/`.
+- `uv run --locked shadow-stack gate all --no-cache`: run hygiene, vacuity, drift, docs, arch, runtime_lint, locks, lint, types, quint, itf and test. Verify the receipt with `uv run --locked shadow-stack gate --verify-receipt .runs/gates/latest.json`.
 - `python3 -B scripts/spec_lock.py` (CI gate): verify frozen problem spec and verifier hashes.
 - `python3 -B scripts/interrogate.py --claims <path>` (standalone helper): run cross-family PR claim interrogation checks.
 - `python3 -B scripts/run_arena_benchmark.py`: run Claim 1A multi-model arena and grafting benchmarks.
@@ -183,8 +183,8 @@ Additional repository scripts under `scripts/`:
 | `src/swarmlab/cli.py` | Layer 3 thin CLI entrypoint |
 | `problems/` | Frozen problem specifications and locks (`flashprove/`, `dafny-repair-mini/`) |
 | `scripts/` | Gate runner, AST architecture linter, doc checker, spec-lock verifier, benchmark and export runners |
-| `.smithers/` | Durable Smithers gate-runner and research-loop workflow sidecars |
-| `shadow-stack.toml` | Optional local Shadow Stack gate, hygiene, vacuity, formal spec-drift (`.qnt`/`.dfy`), and anti-doom-loop config (`scripts/gate.py` remains authoritative for CI and sanitized execution; `locks` remains authoritative for JSON problem locks) |
+| `.smithers/` | Durable Smithers research-loop workflow |
+| `shadow-stack.toml` | Authoritative schema v2 governance and gate configuration |
 | `board/` | Git-native YAML task board (`board/tasks/`) and protocol ([board/README.md](board/README.md)) |
 | `docs/` | Architecture, security model, trajectory flywheel, agent guide, and mode-routed playbooks |
 | `tests/` | Unit, Hypothesis property, hostile-sandbox, anti-vacuity, cluster, CLI, and static-export test suites |
@@ -202,21 +202,21 @@ Mode-routed operational playbooks via [AGENTS.md](AGENTS.md):
 - [docs/playbooks/research-attempt.md](docs/playbooks/research-attempt.md): frontier iterations, bounded repair episodes, and `arena` fan-outs.
 - [docs/playbooks/adapter-build.md](docs/playbooks/adapter-build.md): authoring problem packs, hostile mutants, and `lock.json`.
 - [docs/playbooks/adversarial-review.md](docs/playbooks/adversarial-review.md): cross-family `interrogate` review protocol.
-- [docs/playbooks/gate-triage.md](docs/playbooks/gate-triage.md): diagnosing `gate.py` and Smithers failures without weakening checks.
+- [docs/playbooks/gate-triage.md](docs/playbooks/gate-triage.md): diagnosing `shadow-stack gate` and Smithers failures without weakening checks.
 - [docs/playbooks/swarm_experiments.md](docs/playbooks/swarm_experiments.md): offline Collaborative Lift and Evidence Relay experiment harnesses.
 
 ## Development
 
 ```bash
 uv sync
-python3 -B scripts/gate.py all      # lint (ruff), types (pyright --strict), test (pytest), arch, docs, locks
-python3 -B scripts/gate.py lint     # ruff check + format check
-python3 -B scripts/gate.py types    # pyright --strict
-python3 -B scripts/gate.py arch     # AST layer boundaries + public hygiene scan
-python3 -B scripts/gate.py docs     # local Markdown link + index discoverability check
+uv run --locked shadow-stack gate all      # full governance and verification suite
+uv run --locked shadow-stack gate lint     # ruff check + format check
+uv run --locked shadow-stack gate types    # pyright --strict
+uv run --locked shadow-stack gate arch     # AST layer boundaries
+uv run --locked shadow-stack gate docs     # local Markdown link + index discoverability check
 ```
 
-Keep caches and run outputs out of `src/`, `tests/`, and `scripts/` (`.runs/`, `.build/`, `.venv/`). `just check` runs the full gate suite via [justfile](justfile). When `shadow-stack` is installed, `shadow-stack gate` runs the same gate set alongside `hygiene` and `vacuity` via [shadow-stack.toml](shadow-stack.toml); `scripts/gate.py` remains authoritative for CI and sanitized-environment execution, and the `locks` gate (not `shadow-stack drift`, which tracks formal `.qnt`/`.dfy` specs) remains authoritative for JSON problem locks.
+`just check` runs the full CI suite via [justfile](justfile). `locks` checks JSON problem locks; `drift` checks formal specs. Keep run outputs outside watched paths.
 
 ## Contributing
 
@@ -224,7 +224,7 @@ SwarmLab is built to be developed and operated by both human maintainers and aut
 
 1. Read [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md), then load the single playbook matching your task.
 2. Check open tasks in [board/tasks/](board/tasks/) or GitHub Issues.
-3. Implement your change in a focused branch with unit, property, or hostile tests and run `python3 -B scripts/gate.py all`.
+3. Implement your change in a focused branch with unit, property, or hostile tests and run `uv run --locked shadow-stack gate all`.
 4. Open a pull request with your gate receipt summary and exact commands executed.
 
 ## Security

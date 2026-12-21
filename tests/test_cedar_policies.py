@@ -1,4 +1,4 @@
-"""Run the same mandatory Cedar checks in pytest and scripts/gate.py all."""
+"""Run the same mandatory Cedar checks in pytest and uv run --locked shadow-stack gate all."""
 
 import subprocess
 import sys

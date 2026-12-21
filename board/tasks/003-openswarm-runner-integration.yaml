@@ -18,7 +18,7 @@ description: |
     verifier tampering produces verdict rejected_hostile or fail, never pass.
   - Tests that need KVM are skipped with an explicit reason when unavailable,
     and CI still exercises the label and fallback logic with a fake runner.
-  - python3 scripts/gate.py all exits 0.
+  - uv run --locked shadow-stack gate all exits 0.
 status: completed
 claimed_by: wakesync
 depends_on: []

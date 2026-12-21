@@ -1,7 +1,11 @@
+schema_version = 2
+strict = true
+
 [project]
 name = "swarmlab"
 watched_paths = [
   "specs",
+  "docs", "board", "problems", ".github", "uv.lock", "justfile", "CONTRIBUTING.md", ".smithers/workflows",
   "src",
   "tests",
   "scripts",
@@ -36,7 +40,8 @@ exclude = [
 forbid_secrets = true
 forbid_home_paths = true
 forbid_em_dash = true
-denylist = []
+# Match short prefixes as well as the built-in full credential patterns.
+denylist = ['gh[pousr]_|github[_]pat_|xox[abprs]-']
 
 [vacuity]
 quint_globs = ["specs/**/*.qnt", "packages/**/quint/**/*.qnt"]
@@ -62,8 +67,64 @@ max_consecutive_same_test_fail = 3
 reviewer_families = ["anthropic", "openai", "google"]
 state_dir = ".runs/doom-loop"
 
+[patch_guard]
+frozen_paths = [".github/workflows/**"]
+# The CI entry point itself is maintained alongside this file.
+allow_frozen = [".github/workflows/ci.yml"]
+forbid_binary = true
+include_untracked = true
+
+[docs]
+docs_dir = "docs"
+scan_paths = ["README.md", "CONTRIBUTING.md", "AGENTS.md", "CLAUDE.md", "NOTICE.md", "SECURITY.md", "docs", "board"]
+indexes = ["README.md", "docs/ARCHITECTURE.md", "CONTRIBUTING.md"]
+require_indexed = true
+fail_on_symlink = true
+
+[arch]
+package = "swarmlab"
+src_root = "src"
+fail_on_unknown = true
+fail_on_unused_edges = true
+
+[arch.layers]
+core = []
+contracts = []
+telemetry = ["contracts"]
+sandbox = ["contracts", "core"]
+harness = ["contracts", "core"]
+adapters = ["contracts", "sandbox"]
+cluster = ["core", "contracts", "telemetry", "sandbox", "harness", "adapters"]
+dashboard = ["contracts"]
+rlvr = ["core", "contracts", "harness", "cluster"]
+rsi = ["contracts", "core"]
+cli = ["__init__", "contracts", "telemetry", "sandbox", "harness", "adapters", "cluster"]
+__init__ = []
+
+[arch.forbidden_imports]
+core = [
+  "threading", "multiprocessing", "concurrent", "asyncio", "subprocess", "os", "signal",
+  "socket", "http", "urllib", "httpx", "requests", "ssl", "time", "datetime", "random",
+  "tempfile", "shutil", "pathlib", "sqlite3", "io", "sys", "secrets", "logging", "importlib",
+  "ctypes", "queue", "sched", "selectors", "select", "mmap", "glob", "pickle", "uuid", "_thread", "posix",
+]
+contracts = ["subprocess", "urllib", "http", "socket", "httpx", "requests", "ssl", "ftplib", "smtplib", "asyncio.subprocess", "multiprocessing"]
+dashboard = ["subprocess", "multiprocessing", "asyncio.subprocess"]
+telemetry = ["subprocess", "multiprocessing", "asyncio.subprocess"]
+
+[arch.allowed_external_imports]
+core = ["__future__", "collections", "dataclasses", "enum", "functools", "itertools", "json", "math", "operator", "re", "typing"]
+
+[arch.forbidden_loads]
+core = ["open", "input", "print", "eval", "exec", "__import__", "breakpoint"]
+
+[arch.forbidden_calls]
+core = ["__import__", "importlib.import_module", "os.system", "os.popen"]
+contracts = ["__import__", "importlib.import_module", "os.system", "os.popen"]
+telemetry = ["__import__", "importlib.import_module", "os.system", "os.popen"]
+
 [gates.hygiene]
-commands = [["shadow-stack", "hygiene"]]
+commands = [["uv", "run", "--locked", "shadow-stack", "hygiene"]]
 inputs = [
   "src/**/*",
   "tests/**/*",
@@ -81,7 +142,7 @@ allow_cache = false
 timeout_seconds = 60
 
 [gates.vacuity]
-commands = [["shadow-stack", "vacuity"]]
+commands = [["uv", "run", "--locked", "shadow-stack", "vacuity"]]
 inputs = [
   "specs/**/*",
   "packages/**/quint/**/*.qnt",
@@ -97,8 +158,8 @@ timeout_seconds = 60
 
 [gates.lint]
 commands = [
-  ["uv", "run", "--locked", "ruff", "check", "src", "tests", "scripts"],
-  ["uv", "run", "--locked", "ruff", "format", "--check", "src", "tests", "scripts"],
+  ["uv", "run", "--locked", "ruff", "check", "--no-cache", "src", "tests", "scripts"],
+  ["uv", "run", "--locked", "ruff", "format", "--check", "--no-cache", "src", "tests", "scripts"],
 ]
 inputs = ["src/**/*", "tests/**/*", "scripts/**/*", "pyproject.toml", "uv.lock"]
 depends_on = ["hygiene", "vacuity"]
@@ -133,6 +194,11 @@ allow_cache = false
 timeout_seconds = 600
 
 [gates.arch]
+commands = [["uv", "run", "--locked", "shadow-stack", "arch", "check"]]
+inputs = ["src/**/*", "shadow-stack.toml"]
+allow_cache = false
+
+[gates.runtime_lint]
 commands = [["uv", "run", "--locked", "python3", "-B", "scripts/arch_lint.py"]]
 inputs = [
   "src/**/*",
@@ -151,8 +217,8 @@ allow_cache = false
 timeout_seconds = 120
 
 [gates.docs]
-commands = [["uv", "run", "--locked", "python3", "-B", "scripts/docs_check.py"]]
-inputs = ["docs/**/*.md", "board/**/*.md", "*.md", "scripts/docs_check.py"]
+commands = [["uv", "run", "--locked", "shadow-stack", "docs", "check"]]
+inputs = ["docs/**/*.md", "board/**/*.md", "*.md", "shadow-stack.toml"]
 depends_on = ["hygiene", "vacuity"]
 allow_cache = false
 timeout_seconds = 120
@@ -183,6 +249,6 @@ depends_on = ["hygiene", "vacuity", "drift"]
 allow_cache = false
 
 [gates.drift]
-commands = [["shadow-stack", "drift"]]
+commands = [["uv", "run", "--locked", "shadow-stack", "drift"]]
 inputs = ["specs/**/*", "src/**/*", "tests/test_itf_jobticket.py", "shadow-stack.toml"]
 allow_cache = false

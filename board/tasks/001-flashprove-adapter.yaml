@@ -17,7 +17,7 @@ description: |
   - Imports only from swarmlab.contracts (no upward or sideways imports).
   - Unit tests over a checked-in fixture copy of results.yaml, plus hostile tests
     for malformed schema versions and missing metrics.
-  - python3 scripts/gate.py all exits 0.
+  - uv run --locked shadow-stack gate all exits 0.
 status: completed
 claimed_by: wakesync
 depends_on: []

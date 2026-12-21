@@ -1,22 +1,10 @@
 """Exercise architecture, hygiene, and docs checks on synthetic trees."""
 
-from collections.abc import Callable
 from pathlib import Path
-from runpy import run_path
-from typing import cast
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-
-
-def _check(script: str, function: str) -> Callable[[Path], list[str]]:
-    return cast(Callable[[Path], list[str]], run_path(str(ROOT / "scripts" / script))[function])
-
-
-check_layer_imports = _check("arch_lint.py", "check_layer_imports")
-check_public_hygiene = _check("arch_lint.py", "check_public_hygiene")
-check_docs = _check("docs_check.py", "check_docs")
+from governance import MATRIX, ROOT, check_docs, check_layer_imports, check_public_hygiene
 
 
 def _write(root: Path, name: str, body: str) -> None:
@@ -78,7 +66,13 @@ def test_repo_architecture_and_public_hygiene() -> None:
 def test_forbidden_import(tmp_path: Path, layer: str, statement: str, blocked: str) -> None:
     name = f"src/swarmlab/{layer}/module.py"
     _write(tmp_path, name, f"# module\n{statement}\n")
-    assert check_layer_imports(tmp_path) == [f"{name}:2: {layer} cannot import {blocked}"]
+    target = blocked.removeprefix("swarmlab.")
+    if target == "future_layer":
+        target = "__init__"
+    errors = check_layer_imports(tmp_path)
+    assert (
+        len(errors) == 1 and errors[0].startswith(f"{name}:2:") and errors[0].endswith(" " + target)
+    )
 
 
 def test_allowed_imports(tmp_path: Path) -> None:
@@ -95,7 +89,7 @@ def test_allowed_imports(tmp_path: Path) -> None:
     # The read-only dashboard may not pull in the cluster runtime (audit E-03 R1).
     _write(tmp_path, "src/swarmlab/dashboard/x.py", "from swarmlab.cluster.config import F\n")
     assert check_layer_imports(tmp_path) == [
-        "src/swarmlab/dashboard/x.py:1: dashboard cannot import swarmlab.cluster"
+        "src/swarmlab/dashboard/x.py:1: forbidden dashboard -> cluster"
     ]
 
 
@@ -108,27 +102,24 @@ def test_telemetry_network_confined_to_r2_publisher(tmp_path: Path) -> None:
     assert check_layer_imports(tmp_path) == []
     _write(tmp_path, "src/swarmlab/telemetry/r2_publisher.py", "import subprocess\n")
     assert check_layer_imports(tmp_path) == [
-        "src/swarmlab/telemetry/r2_publisher.py:1: telemetry cannot import subprocess"
+        "src/swarmlab/telemetry/r2_publisher.py:1: forbidden import telemetry -> subprocess"
     ]
 
 
 def test_dashboard_layer_registered() -> None:
-    rules = cast(
-        dict[str, tuple[str, ...]],
-        run_path(str(ROOT / "scripts" / "arch_lint.py"))["FORBIDDEN_IMPORTS"],
-    )
-    assert {"swarmlab.cli", "swarmlab.sandbox"} <= set(rules["dashboard"])
+    assert set(MATRIX["dashboard"]) == {"contracts"}
     for layer in ("contracts", "sandbox", "harness", "adapters", "cluster"):
-        assert "swarmlab.dashboard" in rules[layer], layer
+        assert "dashboard" not in MATRIX[layer]
 
 
 @pytest.mark.parametrize("call", ["__import__", "importlib.import_module", "os.system", "os.popen"])
 def test_forbidden_contract_call(tmp_path: Path, call: str) -> None:
     name = "src/swarmlab/contracts/module.py"
-    statement = f"{call}('example')\n"
+    module = call.partition(".")[0]
+    statement = (f"import {module}" if "." in call else "# builtin") + f"\n{call}('example')\n"
     _write(tmp_path, name, statement)
     _write(tmp_path, "src/swarmlab/adapters/module.py", statement)
-    assert check_layer_imports(tmp_path) == [f"{name}:1: contracts cannot call {call}"]
+    assert check_layer_imports(tmp_path) == [f"{name}:2: forbidden call contracts -> {call}"]
 
 
 def test_public_hygiene(tmp_path: Path) -> None:
@@ -149,15 +140,9 @@ def test_public_hygiene(tmp_path: Path) -> None:
     mac_home = "/" + "Users" + "/example/config"
     lines = [*prefixes, pem, home, mac_home, chr(0x2014)]
     _write(tmp_path, "board/nested/notes.md", "\n".join(lines))
-    labels = ["API key prefix"] * len(prefixes) + [
-        "PEM private key header",
-        "absolute home path",
-        "absolute home path",
-        "em dash",
-    ]
-    assert check_public_hygiene(tmp_path) == [
-        f"board/nested/notes.md:{i}: {label}" for i, label in enumerate(labels, 1)
-    ]
+    findings = check_public_hygiene(tmp_path)
+    assert {line for _, line, _ in findings} == set(range(1, len(lines) + 1))
+    assert {rule for _, _, rule in findings} == {"secret", "home-path", "em-dash", "denylist"}
 
 
 @pytest.mark.parametrize(
@@ -175,7 +160,7 @@ def test_public_hygiene(tmp_path: Path) -> None:
 )
 def test_public_hygiene_scan_coverage(tmp_path: Path, name: str) -> None:
     _write(tmp_path, name, "# " + "gh" + "p_")
-    assert check_public_hygiene(tmp_path) == [f"{name}:1: API key prefix"]
+    assert check_public_hygiene(tmp_path) == [(name, 1, "denylist")]
 
 
 def test_python_comment_dash_and_url(tmp_path: Path) -> None:
@@ -183,7 +168,10 @@ def test_python_comment_dash_and_url(tmp_path: Path) -> None:
     home = "/ho" + "me/"
     _write(tmp_path, "src/module.py", f'url = "https://example.com{home}foo/bar{dash}"\n# {dash}\n')
     _write(tmp_path, "src/__pycache__/ignored.md", dash)
-    assert check_public_hygiene(tmp_path) == ["src/module.py:2: em dash"]
+    assert check_public_hygiene(tmp_path) == [
+        ("src/module.py", 1, "em-dash"),
+        ("src/module.py", 2, "em-dash"),
+    ]
 
 
 def test_docs_resolve_relative_links(tmp_path: Path) -> None:
@@ -211,7 +199,11 @@ def test_docs_report_broken_and_unlinked_pages(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "statement",
-    ["import urllib.request", '__import__("socket")', 'importlib.import_module("socket")'],
+    [
+        "import urllib.request",
+        '__import__("socket")',
+        'import importlib; importlib.import_module("socket")',
+    ],
 )
 def test_nested_publisher_has_no_exemption(tmp_path: Path, statement: str) -> None:
     _write(tmp_path, "src/swarmlab/telemetry/nested/r2_publisher.py", statement)

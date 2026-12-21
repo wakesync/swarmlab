@@ -1,194 +1,18 @@
 #!/usr/bin/env python3
-"""Enforce SwarmLab's static import boundaries and public hygiene."""
+"""Check runtime safety and telemetry network boundaries."""
 
 from __future__ import annotations
 
 import ast
-import re
-import tokenize
 from collections.abc import Iterator
 from importlib.util import resolve_name
-from io import StringIO
 from pathlib import Path
 from typing import cast
-
-# Fail-closed allowed-dependency matrix over SwarmLab's own packages (audit E-03).
-# Every top-level module under src/swarmlab/ must be registered here: an unknown
-# package or root module is itself a violation. A layer may import only itself
-# and the internal packages listed for it; any other `swarmlab.*` import fails.
-# Keys are layers (package directories, or root module stems such as `cli`).
-# Order follows docs/ARCHITECTURE.md, lowest layer first.
-# The table is exactly the current import graph: tests/test_arch_matrix.py fails
-# on any listed edge the code does not use, so a new edge is a deliberate,
-# reviewed widening and a removed one must tighten the table.
-ALLOWED_INTERNAL_IMPORTS: dict[str, frozenset[str]] = {
-    # Layer 0: models, hashing, ledger, frontier math. Depends on nothing internal.
-    "core": frozenset(),
-    "contracts": frozenset(),
-    # Telemetry is a domain-agnostic firehose over contracts only.
-    "telemetry": frozenset({"swarmlab.contracts"}),
-    # Layer 1: sandbox and harness use contracts and deterministic core.
-    # The live agent talks to workers over HTTP and never imports the sandbox.
-    "sandbox": frozenset({"swarmlab.contracts", "swarmlab.core"}),
-    "harness": frozenset({"swarmlab.contracts", "swarmlab.core"}),
-    # Layer 2: problem packs, cluster runtime, read-only dashboard. Problem packs
-    # never reach into the cluster runtime (cluster composes adapters, not the
-    # reverse), and the dashboard never executes work.
-    "adapters": frozenset({"swarmlab.contracts", "swarmlab.sandbox"}),
-    "cluster": frozenset(
-        {
-            "swarmlab.core",
-            "swarmlab.contracts",
-            "swarmlab.telemetry",
-            "swarmlab.sandbox",
-            "swarmlab.harness",
-            "swarmlab.adapters",
-        }
-    ),
-    "dashboard": frozenset({"swarmlab.contracts"}),
-    # The RLVR bridge composes cluster + harness for external trainers. Nothing
-    # below Layer 3 may import it.
-    "rlvr": frozenset(
-        {"swarmlab.core", "swarmlab.contracts", "swarmlab.harness", "swarmlab.cluster"}
-    ),
-    "rsi": frozenset({"swarmlab.contracts", "swarmlab.core"}),
-    # Layer 3: thin CLI and the package root.
-    "cli": frozenset(
-        {
-            "swarmlab",
-            "swarmlab.contracts",
-            "swarmlab.telemetry",
-            "swarmlab.sandbox",
-            "swarmlab.harness",
-            "swarmlab.adapters",
-            "swarmlab.cluster",
-        }
-    ),
-    "__init__": frozenset(),
-}
-
-# Stdlib and third-party deny lists that apply on top of the internal matrix.
-FORBIDDEN_IMPORTS = {
-    "core": (
-        "threading",
-        "multiprocessing",
-        "concurrent",
-        "asyncio",
-        "subprocess",
-        "os",
-        "signal",
-        "socket",
-        "http",
-        "urllib",
-        "httpx",
-        "requests",
-        "ssl",
-        "time",
-        "datetime",
-        "random",
-        "tempfile",
-        "shutil",
-        "pathlib",
-        "sqlite3",
-        "io",
-        "sys",
-        "secrets",
-        "logging",
-        "importlib",
-        "ctypes",
-        "queue",
-        "sched",
-        "selectors",
-        "select",
-        "mmap",
-        "glob",
-        "pickle",
-        "uuid",
-        "_thread",
-        "posix",
-        *(f"swarmlab.{layer}" for layer in ALLOWED_INTERNAL_IMPORTS if layer != "core"),
-    ),
-    "contracts": (
-        "swarmlab.sandbox",
-        "swarmlab.harness",
-        "swarmlab.adapters",
-        "swarmlab.cluster",
-        "swarmlab.dashboard",
-        "swarmlab.telemetry",
-        "swarmlab.cli",
-        "subprocess",
-        "urllib",
-        "http",
-        "socket",
-        "httpx",
-        "requests",
-        "ssl",
-        "ftplib",
-        "smtplib",
-        "asyncio.subprocess",
-        "multiprocessing",
-    ),
-    "sandbox": (
-        "swarmlab.harness",
-        "swarmlab.adapters",
-        "swarmlab.cluster",
-        "swarmlab.dashboard",
-        "swarmlab.cli",
-    ),
-    "harness": ("swarmlab.sandbox", "swarmlab.adapters", "swarmlab.dashboard", "swarmlab.cli"),
-    "adapters": ("swarmlab.dashboard", "swarmlab.cli"),
-    "cluster": ("swarmlab.dashboard", "swarmlab.cli"),
-    # The RLVR bridge composes cluster + harness for external trainers; it never
-    # drives the CLI or the read-only dashboard.
-    "rlvr": ("swarmlab.dashboard", "swarmlab.cli"),
-    # The dashboard is a read-only telemetry viewer: stdlib HTTP plus its own package.
-    # It may read contracts/cluster schemas but never executes work or drives the CLI.
-    "dashboard": (
-        "swarmlab.sandbox",
-        "swarmlab.harness",
-        "swarmlab.adapters",
-        "swarmlab.cli",
-        "subprocess",
-        "multiprocessing",
-        "asyncio.subprocess",
-    ),
-    # Telemetry is a domain-agnostic firehose: contracts plus stdlib only. It never
-    # executes work; network I/O is confined to r2_publisher.py (see below).
-    "telemetry": (
-        "subprocess",
-        "multiprocessing",
-        "asyncio.subprocess",
-    ),
-}
 
 # Network modules allowed only in specific files of a layer.
 NETWORK_MODULES = ("urllib", "http", "socket", "ssl", "httpx", "requests")
 NETWORK_ALLOWED_FILES = {"telemetry": frozenset({"src/swarmlab/telemetry/r2_publisher.py"})}
-
-FORBIDDEN_CONTRACT_CALLS = {"__import__", "importlib.import_module", "os.system", "os.popen"}
 SKIP_DIRS = {".git", ".venv", ".build", ".runs", "__pycache__", ".pytest_cache", ".ruff_cache"}
-
-HYGIENE_PATTERNS = (
-    (
-        "API key prefix",
-        re.compile(
-            r"sk"
-            + r"-(?:ant-|proj-|[A-Za-z0-9]{20,})"
-            + r"|gh"
-            + r"[pousr]_"
-            + r"|github"
-            + r"_pat_"
-            + r"|xox"
-            + r"[abprs]-"
-            + r"|AI"
-            + r"za[0-9A-Za-z_-]{20,}"
-            + r"|AK"
-            + r"IA[0-9A-Z]{16}"
-        ),
-    ),
-    ("PEM private key header", re.compile(r"-----BEGIN " + r"(?:[A-Z0-9]+ )*PRIVATE KEY-----")),
-    ("absolute home path", re.compile(r"(?<![\w.:/])/" + r"(?:home|Users)/[A-Za-z0-9._-]+/")),
-)
 
 
 def _call_name(func: ast.expr) -> str:
@@ -209,63 +33,6 @@ def _import_names(node: ast.Import | ast.ImportFrom, package: str) -> Iterator[s
         module = resolve_name("." * node.level + module, package)
     yield module
     yield from (f"{module}.{alias.name}" for alias in node.names)
-
-
-def _internal_targets(node: ast.Import | ast.ImportFrom, names: tuple[str, ...]) -> set[str]:
-    """Top-level SwarmLab packages an import statement reaches.
-
-    ``from swarmlab import x`` reaches ``swarmlab.x`` (a subpackage or module);
-    dunder names and ``*`` (``from swarmlab import __version__``) and a bare
-    ``import swarmlab`` reach the package root ``swarmlab`` itself.
-    """
-    targets: set[str] = set()
-    if isinstance(node, ast.Import):
-        for name in names:
-            if name == "swarmlab":
-                targets.add("swarmlab")
-            elif name.startswith("swarmlab."):
-                targets.add(".".join(name.split(".")[:2]))
-        return targets
-    module, *imported = names
-    if module == "swarmlab":
-        for name in imported:
-            leaf = name.split(".")[1]
-            root_only = leaf == "*" or (leaf.startswith("__") and leaf.endswith("__"))
-            targets.add("swarmlab" if root_only else f"swarmlab.{leaf}")
-    elif module.startswith("swarmlab."):
-        targets.add(".".join(module.split(".")[:2]))
-    return targets
-
-
-def _root_names(src: Path) -> set[str]:
-    base = src / "swarmlab"
-    if not base.is_dir():
-        return set()
-    return {p.stem for p in base.glob("*.py")} | {
-        p.name for p in base.iterdir() if p.is_dir() and p.name not in SKIP_DIRS
-    }
-
-
-def internal_import_graph(root: Path) -> dict[str, set[str]]:
-    """Internal edges each layer actually imports (own layer excluded).
-
-    Uses the same parser and target mapping as :func:`check_layer_imports`, so
-    tests can hold ``ALLOWED_INTERNAL_IMPORTS`` to exactly the real graph.
-    """
-    src = root / "src"
-    graph: dict[str, set[str]] = {}
-    for path in sorted((src / "swarmlab").rglob("*.py")):
-        parts = path.relative_to(src).parts
-        if any(part in SKIP_DIRS for part in parts):
-            continue
-        layer = parts[1] if len(parts) > 2 else path.stem
-        edges = graph.setdefault(layer, set())
-        package = ".".join(parts[:-1])
-        for node in ast.walk(ast.parse(path.read_bytes(), filename=str(path))):
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
-                names = tuple(_import_names(node, package))
-                edges |= _internal_targets(node, names) - {f"swarmlab.{layer}"}
-    return graph
 
 
 def _runtime_checks(tree: ast.Module, relative: Path) -> Iterator[str]:
@@ -510,25 +277,21 @@ def _runtime_checks(tree: ast.Module, relative: Path) -> Iterator[str]:
                 yield f"{relative}:{node.lineno}: signal handler must not acquire locks"
 
 
-def check_layer_imports(root: Path) -> list[str]:
-    """Report imports from prohibited layers and restricted calls in contracts."""
+def check_runtime(root: Path) -> list[str]:
     violations: list[str] = []
     src = root / "src"
-    for name in sorted(_root_names(src) - set(ALLOWED_INTERNAL_IMPORTS)):
-        violations.append(f"src/swarmlab/{name}: unregistered layer {name}")
     for path in sorted((src / "swarmlab").rglob("*.py")):
         relative = path.relative_to(root)
         parts = path.relative_to(src).parts
         if any(part in SKIP_DIRS for part in parts):
             continue
         layer = parts[1] if len(parts) > 2 else path.stem
-        allowed = ALLOWED_INTERNAL_IMPORTS.get(layer)
-        forbidden = FORBIDDEN_IMPORTS.get(layer, ())
+        forbidden: tuple[str, ...] = ()
         if (
             layer in NETWORK_ALLOWED_FILES
             and relative.as_posix() not in NETWORK_ALLOWED_FILES[layer]
         ):
-            forbidden = (*forbidden, *NETWORK_MODULES)
+            forbidden = NETWORK_MODULES
         try:
             tree = ast.parse(path.read_bytes(), filename=str(relative))
         except SyntaxError as exc:
@@ -538,18 +301,6 @@ def check_layer_imports(root: Path) -> list[str]:
         package = ".".join(parts[:-1])
         violations.extend(_runtime_checks(tree, relative))
         for node in ast.walk(tree):
-            if (
-                layer == "core"
-                and isinstance(node, ast.Name)
-                and isinstance(node.ctx, ast.Load)
-                and node.id
-                in {"open", "input", "print", "eval", "exec", "__import__", "breakpoint"}
-            ):
-                violations.append(f"{relative}:{node.lineno}: core cannot load {node.id}")
-            if layer in {"core", "contracts", "telemetry"} and isinstance(node, ast.Call):
-                call = _call_name(node.func)
-                if call in FORBIDDEN_CONTRACT_CALLS:
-                    violations.append(f"{relative}:{node.lineno}: {layer} cannot call {call}")
             if not isinstance(node, (ast.Import, ast.ImportFrom)):
                 continue
             try:
@@ -557,89 +308,15 @@ def check_layer_imports(root: Path) -> list[str]:
             except ImportError:
                 violations.append(f"{relative}:{node.lineno}: invalid relative import")
                 continue
-            internal = _internal_targets(node, names)
-            reported: set[str] = set()
-            if allowed is not None:
-                own = f"swarmlab.{layer}"
-                for other in sorted(internal - allowed - {own}):
-                    reported.add(other)
-                    violations.append(f"{relative}:{node.lineno}: {layer} cannot import {other}")
-            if layer == "core":
-                # Review new dependencies explicitly, including third-party I/O wrappers.
-                pure = {
-                    "__future__",
-                    "collections",
-                    "dataclasses",
-                    "enum",
-                    "functools",
-                    "itertools",
-                    "json",
-                    "math",
-                    "operator",
-                    "re",
-                    "typing",
-                    "swarmlab",
-                }
-                for module in sorted(
-                    {target.partition(".")[0] for target in names} - pure - set(forbidden)
-                ):
-                    violations.append(f"{relative}:{node.lineno}: core cannot import {module}")
             for name in forbidden:
-                if name in reported:
-                    continue
                 if any(target == name or target.startswith(f"{name}.") for target in names):
                     violations.append(f"{relative}:{node.lineno}: {layer} cannot import {name}")
     return violations
 
 
-def _public_paths(root: Path) -> Iterator[Path]:
-    yield from (p for p in root.iterdir() if p.suffix.lower() in {".md", ".markdown"})
-    yield root / "pyproject.toml"
-    for name in ("src", "scripts", "tests", "docs", "board", ".github"):
-        base = root / name
-        if not base.is_symlink():
-            for directory, subdirs, files in base.walk():
-                subdirs[:] = [name for name in subdirs if name not in SKIP_DIRS]
-                yield from (directory / name for name in files)
-
-
-def _python_comment_dashes(text: str) -> set[int]:
-    lines: set[int] = set()
-    try:
-        for token in tokenize.generate_tokens(StringIO(text).readline):
-            if token.type == tokenize.COMMENT and "\u2014" in token.string:
-                lines.add(token.start[0])
-    except (SyntaxError, tokenize.TokenError):
-        # Syntax validation belongs to the lint gate.
-        pass
-    return lines
-
-
-def check_public_hygiene(root: Path) -> list[str]:
-    """Report public hygiene violations without printing the offending text."""
-    violations: list[str] = []
-    for path in sorted(_public_paths(root)):
-        relative = path.relative_to(root)
-        if path.is_symlink() or not path.is_file():
-            continue
-        data = path.read_bytes()
-        if b"\0" in data:
-            continue
-        text = data.decode("utf-8", errors="replace")
-        markdown = path.suffix.lower() in {".md", ".markdown"} or relative.parts[0] == "docs"
-        comment_dashes: set[int] = _python_comment_dashes(text) if path.suffix == ".py" else set()
-        for line_number, line in enumerate(text.split("\n"), 1):
-            for label, pattern in HYGIENE_PATTERNS:
-                if pattern.search(line):
-                    violations.append(f"{relative}:{line_number}: {label}")
-            if (markdown and "\u2014" in line) or line_number in comment_dashes:
-                violations.append(f"{relative}:{line_number}: em dash")
-    return violations
-
-
 def main() -> int:
     root = Path(__file__).resolve().parents[1]
-    violations = check_layer_imports(root) + check_public_hygiene(root)
+    violations = check_runtime(root)
     for violation in violations:
         print(violation)
     return int(bool(violations))

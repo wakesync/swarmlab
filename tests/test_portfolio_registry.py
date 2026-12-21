@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import importlib.util
 import json
 import os
 import threading
@@ -13,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from governance import POLICY, check_layer_imports, check_public_hygiene
 from swarmlab.cluster import registry as registry_mod
 from swarmlab.cluster.registry import WorkerRecord, WorkerRegistry
 from swarmlab.core.portfolio import (
@@ -1526,19 +1526,7 @@ def test_registry_atomic_heartbeat_flags_epochs_and_snapshot() -> None:
 def test_core_portfolio_is_pure_stdlib_and_passes_arch_lint() -> None:
     portfolio_path = REPO_ROOT / "src" / "swarmlab" / "core" / "portfolio.py"
     tree = ast.parse(portfolio_path.read_text(encoding="utf-8"), filename=str(portfolio_path))
-    allowed_pure_roots = {
-        "__future__",
-        "collections",
-        "dataclasses",
-        "enum",
-        "functools",
-        "itertools",
-        "json",
-        "math",
-        "operator",
-        "re",
-        "typing",
-    }
+    allowed_pure_roots = set(POLICY["arch"]["allowed_external_imports"]["core"])
     imported_roots: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -1551,12 +1539,5 @@ def test_core_portfolio_is_pure_stdlib_and_passes_arch_lint() -> None:
 
     assert imported_roots <= allowed_pure_roots
 
-    # Run scripts/arch_lint.py checks directly.
-    spec = importlib.util.spec_from_file_location(
-        "arch_lint", REPO_ROOT / "scripts" / "arch_lint.py"
-    )
-    assert spec is not None and spec.loader is not None
-    arch_lint: Any = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(arch_lint)
-    assert arch_lint.check_layer_imports(REPO_ROOT) == []
-    assert arch_lint.check_public_hygiene(REPO_ROOT) == []
+    assert check_layer_imports(REPO_ROOT) == []
+    assert check_public_hygiene(REPO_ROOT) == []
