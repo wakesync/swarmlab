@@ -649,7 +649,7 @@ def parse_verify_envelope(obj: Mapping[str, object]) -> RemoteVerifyResult:
         "verify_cmd_sha256",
         "runner_receipt",
     }
-    if set(obj) - {"security_acceptance", "mirror_tree_sha256"} != expected:
+    if set(obj) - {"security_acceptance", "mirror_tree_sha256", "host_telemetry"} != expected:
         raise ValueError("verify envelope fields do not match the daemon contract")
     raw = _as_dict(obj.get("runner_receipt"), "runner_receipt")
     runner = RunnerReceipt(

@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from swarmlab.contracts.models import SandboxKind
+from swarmlab.contracts.models import HostTelemetry, SandboxKind
 
 
 @dataclass(frozen=True)
@@ -25,6 +25,7 @@ class ExecutionOutput:
     security_acceptance: bool
     allow_unsandboxed_reason: str | None
     environment_digest: str
+    host_telemetry: HostTelemetry | None = None
 
 
 class ExecutionBackend(Protocol):

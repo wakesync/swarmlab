@@ -34,7 +34,7 @@ from typing import Literal, Self, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from swarmlab.contracts.models import SandboxKind
+from swarmlab.contracts.models import HostTelemetry, SandboxKind
 from swarmlab.sandbox.openswarm import scrub_credentials
 from swarmlab.sandbox.protocol import ExecutionOutput, ExecutionRequest
 from swarmlab.sandbox.thin_storage import DmThinPool
@@ -949,6 +949,7 @@ class RunReceipt(BaseModel):
     guest_uid: int
     network_interfaces: int
     firecracker_rc: int
+    host_telemetry: HostTelemetry | None = None
 
     @model_validator(mode="after")
     def isolated(self) -> Self:
@@ -1153,6 +1154,7 @@ class FirecrackerBackend:
             False,
             None,
             digest,
+            result.host_telemetry,
         )
 
 
@@ -1323,6 +1325,22 @@ class FirecrackerInteractiveSession:
         self._bridge: _GatewayBridge | None = None
         self._closed = False
         self.teardown_clean = False
+
+    @property
+    def telemetry_target(self) -> tuple[int, int, Path, Path, str, str] | None:
+        pid, start, cg = self._vmm_pid, self._vmm_starttime, self.cgroup_dir
+        root, parent = self.cgroup_root, self.parent_cgroup
+        if (
+            not self.jailed
+            or self._closed
+            or not pid
+            or start is None
+            or cg is None
+            or not _validate_vm_cgroup_path(cg, root, parent, self.vm_id)
+            or not _is_process_same(pid, start)
+        ):
+            return None
+        return pid, start, cg, root, parent, self.vm_id
 
     def _persist_record(self) -> None:
         if self._record_path is None or self._owner_id is None or self._namespace_root is None:

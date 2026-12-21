@@ -381,6 +381,7 @@ def verify_attempt(
         stdout_sha256=_sha(output.stdout if output else ""),
         stderr_sha256=_sha(output.stderr if output else ""),
         duration_seconds=output.duration_seconds if output else 0,
+        host_telemetry=output.host_telemetry if output else None,
         environment_digest=output.environment_digest if output else _sha("not executed"),
         replayed_from_base_sha=problem.base_sha,
         verified_at=datetime.now(UTC),
