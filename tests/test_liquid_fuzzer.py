@@ -269,11 +269,13 @@ def test_probe(fuzz_seed):
                 SEED_ENV: "42",
                 REPORT_FD_ENV: str(wfd),
                 "PROBE_FD_COPY": str(wfd),
+                "PYTHONDONTWRITEBYTECODE": "1",
                 "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
             }
             proc = subprocess.Popen(
                 [
                     sys.executable,
+                    "-B",
                     "-m",
                     "pytest",
                     "-c",
@@ -672,7 +674,7 @@ def test_invalid_input(tmp_path: Path, data: bytes) -> None:
 
 def test_cli(tmp_path: Path) -> None:
     submission(tmp_path, "def test_x(): demo.reciprocal(0)")
-    command = [sys.executable, "-m", "swarmlab.adapters.liquid_fuzzer"]
+    command = [sys.executable, "-B", "-m", "swarmlab.adapters.liquid_fuzzer"]
     spec = subprocess.check_output([*command, "spec", "--preset", PRESET.problem_id])
     parsed_spec = json.loads(spec)
     assert parsed_spec["problem_id"] == PRESET.problem_id
@@ -727,6 +729,7 @@ def test_import_liquid_fuzzer_without_pytest(tmp_path: Path) -> None:
     adapter_src = str(Path(liquid_fuzzer.__file__).resolve().parents[2])
     env = dict(os.environ)
     env["PYTHONPATH"] = adapter_src
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     probe = (
         "import json, sys\n"
         "sys.modules['pytest'] = None\n"
@@ -735,7 +738,7 @@ def test_import_liquid_fuzzer_without_pytest(tmp_path: Path) -> None:
         "spec = lf.build_liquid_fuzzer_problem(lf.get_liquid_fuzzer_preset('swarmlab-core-fuzz'))\n"
         "print(json.dumps({'problem_id': spec.problem_id}))\n"
     )
-    out = subprocess.check_output([sys.executable, "-c", probe], env=env, text=True)
+    out = subprocess.check_output([sys.executable, "-B", "-c", probe], env=env, text=True)
     assert json.loads(out)["problem_id"] == PRESET.problem_id
 
     # Also verify pinned plugin ignores any decoy plugin inside the submitted repo.
@@ -1320,11 +1323,13 @@ def test_tamper_globals():
                 "PYTHONPATH": f"{tmp_path / 'src'}{os.pathsep}{adapter_src}",
                 SEED_ENV: "99",
                 REPORT_FD_ENV: str(wfd),
+                "PYTHONDONTWRITEBYTECODE": "1",
                 "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
             }
             proc = subprocess.Popen(
                 [
                     sys.executable,
+                    "-B",
                     "-m",
                     "pytest",
                     "-c",

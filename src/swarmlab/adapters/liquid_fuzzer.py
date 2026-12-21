@@ -1832,6 +1832,7 @@ def _run_pytest_replay(
     plugin_path, py_path = _plugin_launch_config(root)
     cmd = [
         sys.executable,
+        "-B",
         str(plugin_path),
         "-c",
         os.devnull,
