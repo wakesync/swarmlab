@@ -557,6 +557,7 @@ class HarvestReport:
     rejected_vacuous: int = 0
     rejected_unverified: int = 0
     skipped_corrupt: int = 0
+    unverified_transcripts: int = 0
     schema_version: int = SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, object]:
@@ -571,6 +572,7 @@ class HarvestReport:
             "rejected_vacuous": self.rejected_vacuous,
             "rejected_unverified": self.rejected_unverified,
             "skipped_corrupt": self.skipped_corrupt,
+            "unverified_transcripts": self.unverified_transcripts,
         }
 
 
@@ -585,6 +587,7 @@ class _MutableCounters:
     rejected_vacuous: int = 0
     rejected_unverified: int = 0
     skipped_corrupt: int = 0
+    unverified_transcripts: int = 0
 
     def freeze(self) -> HarvestReport:
         return HarvestReport(
@@ -597,6 +600,7 @@ class _MutableCounters:
             rejected_vacuous=self.rejected_vacuous,
             rejected_unverified=self.rejected_unverified,
             skipped_corrupt=self.skipped_corrupt,
+            unverified_transcripts=self.unverified_transcripts,
         )
 
 
@@ -1017,6 +1021,125 @@ def _load_relay_batches(
     return batches_by_problem, corrupt_problems
 
 
+# live_agent appends this budget reminder to the previous message AFTER
+# recording its ToolStep. Preserve it in replay, including on the user turn.
+_METER = re.compile(
+    r"\nTurn [0-9]+/[0-9]+\. (?:75% warning: prepare to finish\.|90% warning: finish now\.)? "
+    r"Tokens used: [0-9]+; spent: [0-9]+ microdollars; tool output cap per call: [0-9]+ bytes\."
+)
+
+
+def _visible(summary: object, content: object) -> str:
+    # Both ledger surfaces are already scrubbed. Compare before the harvester's
+    # additional lossy redaction. Never accept either storage boundary.
+    if not isinstance(summary, str) or not isinstance(content, str):
+        raise ValueError
+    if (
+        summary.endswith("... [TRUNCATED]")
+        or len(summary) >= 16000
+        or len(content) >= 65536
+        or not content.startswith(summary)
+    ):
+        raise ValueError
+    if content != summary and not _METER.fullmatch(content[len(summary) :]):
+        raise ValueError
+    return content
+
+
+def _verify_transcript(
+    ledger: Path, trajectory: dict[str, object], steps: list[dict[str, object]]
+) -> str:
+    tid = _as_str(trajectory.get("trajectory_id")) or ""
+    directory = ledger / "transcripts"
+    if not re.fullmatch("[a-f0-9]{64}", tid) or directory.is_symlink():
+        return "missing_transcript"
+    path = directory / f"{tid}.json"
+    try:
+        if not path.is_file():
+            return "missing_transcript"
+        raw = _read_text_nofollow(path)
+        if "\ufffd" in raw:
+            raise ValueError
+        doc = _as_dict(json.loads(raw, object_pairs_hook=_unique_fields)) or {}
+        messages = _as_list((_as_dict(doc.get("transcript")) or {}).get("messages"))
+        if not messages or len(messages) < 3:
+            raise ValueError
+    except (ValueError, OSError, RecursionError):
+        return "invalid_transcript"
+    if any(
+        doc.get(key) != trajectory.get(key) for key in ("trajectory_id", "attempt_id", "problem_id")
+    ):
+        return "transcript_mismatch"
+    try:
+        system, user = (_as_dict(x) or {} for x in messages[:2])
+        if (
+            system.get("role") != "system"
+            or user.get("role") != "user"
+            or not isinstance(system.get("content"), str)
+            or not isinstance(user.get("content"), str)
+            or steps[0].get("tool") != "prompt"
+        ):
+            raise ValueError
+        prompt = _visible(
+            steps[0].get("input_summary"), str(system["content"]) + "\n\n" + str(user["content"])
+        )
+        seen: set[str] = set()
+        outputs: list[tuple[int, str]] = []
+        i, j = 1, 2
+        while j < len(messages):
+            turn = _as_dict(messages[j]) or {}
+            calls = _as_list(turn.get("tool_calls"))
+            if turn.get("role") != "assistant" or not calls or steps[i]["tool"] != "llm.turn":
+                raise ValueError
+            action = (
+                _as_dict(
+                    json.loads(str(steps[i]["output_summary"]), object_pairs_hook=_unique_fields)
+                )
+                or {}
+            )
+            # Native tool-only turns serialize absent assistant text as null or "".
+            expected, actual = action.get("content"), turn.get("content")
+            if expected != actual and not (expected in (None, "") and actual in (None, "")):
+                raise ValueError
+            i += 1
+            j += 1
+            for item in calls:
+                call = _as_dict(item) or {}
+                fn = _as_dict(call.get("function")) or {}
+                cid = _as_nonempty_str(call.get("id"))
+                result = _as_dict(messages[j]) or {}
+                if (
+                    not cid
+                    or cid in seen
+                    or result.get("role") != "tool"
+                    or result.get("tool_call_id") != cid
+                    or fn.get("name") != steps[i]["tool"]
+                ):
+                    raise ValueError
+                seen.add(cid)
+                args = [
+                    json.dumps(
+                        json.loads(_as_str(value) or "", object_pairs_hook=_unique_fields),
+                        sort_keys=True,
+                        allow_nan=False,
+                    )
+                    for value in (fn["arguments"], steps[i]["input_summary"])
+                ]
+                if args[0] != args[1]:
+                    raise ValueError
+                outputs.append((i, _visible(steps[i]["output_summary"], result.get("content"))))
+                i += 1
+                j += 1
+        if any(s["tool"] not in ("witness.verify", "witness.screen") for s in steps[i:]):
+            raise ValueError
+    except (IndexError, KeyError, ValueError, RecursionError):
+        return "transcript_mismatch"
+    steps[0]["input_summary"] = prompt
+    for index, visible in outputs:
+        steps[index].update(output_summary=visible, observation_complete=True)
+    return "verified"
+
+
 def _load_trajectory_steps(
     ledger_dir: Path, counters: _MutableCounters
 ) -> dict[tuple[str, str], list[dict[str, object]]]:
@@ -1037,8 +1160,8 @@ def _load_trajectory_steps(
             if not line:
                 continue
             try:
-                parsed: object = json.loads(line)
-            except ValueError:
+                parsed: object = json.loads(line, object_pairs_hook=_unique_fields)
+            except (ValueError, RecursionError):
                 counters.skipped_corrupt += 1
                 continue
             obj = _as_dict(parsed)
@@ -1051,6 +1174,7 @@ def _load_trajectory_steps(
             if attempt_id is None or problem_id is None or steps_raw is None:
                 continue
             bucket = steps_by_key.setdefault((attempt_id, problem_id), [])
+            start = len(bucket)
             for item in steps_raw:
                 step = _as_dict(item)
                 if step is None:
@@ -1064,11 +1188,21 @@ def _load_trajectory_steps(
                     "step_index": _as_int(step.get("step_index")),
                     "tool": tool_name,
                     "input_summary": _as_str(step.get("input_summary")) or "",
-                    "output_summary": _as_str(step.get("output_summary")) or "",
+                    "output_summary": _as_str(step.get("output_summary")),
                     "exit_code": _as_int(step.get("exit_code")),
                     "duration_ms": _as_int(step.get("duration_ms")),
                 }
                 bucket.append(normalized)
+            segment = bucket[start:]
+            reason = (
+                _verify_transcript(ledger_dir, obj, segment)
+                if len(segment) == len(steps_raw)
+                else "transcript_mismatch"
+            )
+            if reason != "verified":
+                counters.unverified_transcripts += 1
+                for record in segment:
+                    record.update(observation_complete=False, observation_error=reason)
     return steps_by_key
 
 

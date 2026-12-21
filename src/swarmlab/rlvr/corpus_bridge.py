@@ -958,11 +958,11 @@ def _validate_call(tools: _Chat, name: str, args: dict[str, object]) -> None:
     raise _Drop("invalid_arguments")
 
 
-def _complete_text(value: object) -> str:
+def _complete_text(value: object, *, verified: bool = False) -> str:
     if (
         not isinstance(value, str)
         or value.endswith("... [TRUNCATED]")
-        or re.search(r"\.\.\.\[truncated \d+ chars\]\.\.\.", value)
+        or (not verified and re.search(r"\.\.\.\[truncated \d+ chars\]\.\.\.", value))
     ):
         raise ValueError("missing or clipped field")
     value.encode("utf-8")
@@ -1043,7 +1043,21 @@ def _build_sft_messages(
                 {"id": call_id, "type": "function", "function": {"name": name, "arguments": args}}
             )
             try:
-                observation = context(result.get("output_summary"))
+                if result.get("observation_complete") is not True:
+                    reason = result.get("observation_error")
+                    if isinstance(reason, str) and reason in (
+                        "missing_transcript",
+                        "invalid_transcript",
+                        "transcript_mismatch",
+                    ):
+                        raise _Drop(reason)
+                    raise _Drop("unknown_observation_provenance")
+                text = _complete_text(result.get("output_summary"), verified=True)
+                observation = _complete_text(
+                    _defensive_redact_obj(text, extra_secrets), verified=True
+                )
+            except _Drop:
+                raise
             except UnicodeError:
                 raise _Drop("invalid_unicode") from None
             except ValueError:

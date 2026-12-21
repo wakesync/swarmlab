@@ -90,9 +90,30 @@ def _episode(command: str, task: str = "Optimize this benchmark") -> list[dict[s
                 "tool": name,
                 "input_summary": json.dumps(args),
                 "output_summary": result,
+                "observation_complete": True,
             }
         )
     return steps
+
+
+def _messages(steps: list[dict[str, object]]) -> list[dict[str, object]]:
+    messages: list[dict[str, object]] = [
+        {"role": "system", "content": "Use tools."},
+        {"role": "user", "content": "Optimize this benchmark"},
+    ]
+    for i in (2, 4):
+        fn = {"name": steps[i]["tool"], "arguments": steps[i]["input_summary"]}
+        messages.append(
+            {
+                "role": "assistant",
+                "content": "Checking",
+                "tool_calls": [{"id": str(i), "function": fn}],
+            }
+        )
+        messages.append(
+            {"role": "tool", "tool_call_id": str(i), "content": steps[i]["output_summary"]}
+        )
+    return messages
 
 
 def _make_trace_dict(
@@ -2244,10 +2265,17 @@ def test_r2_end_to_end_real_harvest_to_jsonl_into_corpus_bridge(tmp_path: Path) 
         trajectories = run_dir / "ledger" / "trajectories"
         trajectories.mkdir(exist_ok=True)
         steps = _episode(aid + "x" * 4500)
+        tid = hashlib.sha256(aid.encode()).hexdigest()
+        identity = {"problem_id": problem_id, "attempt_id": aid, "trajectory_id": tid}
+        transcripts = run_dir / "ledger" / "transcripts"
+        transcripts.mkdir(exist_ok=True)
+        (transcripts / f"{tid}.json").write_text(
+            json.dumps({**identity, "transcript": {"messages": _messages(steps)}})
+        )
         for step in steps:
             step["tool_name"] = step.pop("tool")
         (trajectories / f"{aid}.jsonl").write_text(
-            json.dumps({"problem_id": problem_id, "attempt_id": aid, "steps": steps}),
+            json.dumps({**identity, "steps": steps}),
             encoding="utf-8",
         )
         (run_dir / "ledger" / "attempts" / f"{aid}.json").write_text(
@@ -2397,6 +2425,73 @@ def test_replay_target_guard(tmp_path: Path, raw: str, reason: str) -> None:
     assert not (tmp_path / "out/sft_train.jsonl").read_bytes()
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "loop",
+        "literal",
+        "post",
+        "both",
+        "limit",
+        "mismatch",
+        "missing",
+        "corrupt",
+        "symlink",
+        "oversized",
+    ],
+)
+def test_transcript_provenance(tmp_path: Path, case: str) -> None:
+    from swarmlab.rlvr import trace_harvester as h
+
+    steps = _episode("ls")
+    marker = "\n...[truncated 92 chars]...\n"
+    text = "x" * (8000 - len(marker)) + marker if case in ("loop", "both") else "printed" + marker
+    visible = text
+    if case == "loop":
+        visible += "\nTurn 2/10.  Tokens used: 1; spent: 2 microdollars; tool output cap per call: 9000 bytes."
+    if case in ("post", "both"):
+        visible = (text if case == "both" else "").ljust(20000, "x")
+        text = visible[:10600] + marker + visible[-(5400 - len(marker)) :]
+    if case == "limit":
+        text = visible = text.ljust(65536, "x")
+    steps[2]["output_summary"] = text
+    identity = {"attempt_id": "a", "problem_id": "p", "trajectory_id": "a" * 64}
+    messages = _messages(steps)
+    messages[3]["content"] = visible
+    if case == "mismatch":
+        messages[3]["tool_call_id"] = "wrong"
+    (tmp_path / "trajectories").mkdir()
+    (tmp_path / "trajectories/t.jsonl").write_text(
+        json.dumps({**identity, "steps": [dict(s, tool_name=s["tool"]) for s in steps]})
+    )
+    (tmp_path / "transcripts").mkdir()
+    path = tmp_path / "transcripts" / (identity["trajectory_id"] + ".json")
+    if case == "symlink":
+        path.symlink_to(tmp_path / "trajectories/t.jsonl")
+    elif case == "oversized":
+        with path.open("wb") as stream:
+            stream.truncate(64 * 1024 * 1024 + 1)
+    elif case != "missing":
+        path.write_text(
+            "{"
+            if case == "corrupt"
+            else json.dumps({**identity, "transcript": {"messages": messages}})
+        )
+    counters = h._MutableCounters()
+    loaded = h._load_trajectory_steps(tmp_path, counters)["a", "p"]
+    accepted = case in ("loop", "literal")
+    assert loaded[2]["observation_complete"] is accepted
+    assert counters.unverified_transcripts == int(not accepted)
+    source = tmp_path / "in"
+    source.write_text(json.dumps(_make_trace_dict(tool_trace=loaded)))
+    out = tmp_path / "out"
+    assert corpus_bridge_main(["--in", str(source), "--out-dir", str(out), "--val-ratio", "0"]) == 0
+    emitted = (out / "sft_train.jsonl").read_text()
+    assert bool(emitted) is accepted
+    if accepted:
+        assert json.loads(emitted)["messages"][3]["content"] == visible
+
+
 def test_replay_context_and_cli_counts(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     from swarmlab.rlvr.corpus_bridge import main
 
@@ -2431,7 +2526,13 @@ def test_replay_context_and_cli_counts(tmp_path: Path, capsys: pytest.CaptureFix
             }
         )
         steps[2].update(tool="read_board", input_summary="{}", output_summary=obs)
+        if i == 1:
+            steps[2].pop("observation_complete")
         rows.append(_make_trace_dict(attempt_id=str(i), tool_trace=steps))
+    for reason in ("missing_transcript", "invalid_transcript", "transcript_mismatch"):
+        steps = _episode("ls")
+        steps[2].update(observation_complete=False, observation_error=reason)
+        rows.append(_make_trace_dict(attempt_id=reason, tool_trace=steps))
     source = tmp_path / "in"
     source.write_text("\n".join(map(json.dumps, rows)))
     out = tmp_path / "out"
@@ -2441,7 +2542,11 @@ def test_replay_context_and_cli_counts(tmp_path: Path, capsys: pytest.CaptureFix
         report["chat_drops_by_reason"]
         == json.loads((out / "manifest.json").read_text())["counts"]["chat_drops_by_reason"]
         == {
-            "clipped_observation": 2,
+            "clipped_observation": 1,
+            "unknown_observation_provenance": 1,
+            "missing_transcript": 1,
+            "invalid_transcript": 1,
+            "transcript_mismatch": 1,
             "invalid_unicode": 1,
             "redacted_target": 1,
             "invalid_or_incomplete": 1,
