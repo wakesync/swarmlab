@@ -590,6 +590,54 @@ def test_reference_v2_cap_prefix_and_digest(
     assert "90% warning" in history[3][-1]["content"]
 
 
+def test_rejected_finish_returns_to_agent_and_corrected_diff_is_submitted(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    from swarmlab.contracts.fp2 import FP2_INDEX
+    from swarmlab.harness.live_agent import GateDecision
+
+    class RejectTwo(PatchGuardGate):
+        def inspect(self, problem: ProblemSpec, patch_diff: str) -> GateDecision:
+            if "+2" in patch_diff:
+                return GateDecision(False, Verdict.REJECTED_HOSTILE, "protected inline tests")
+            return GateDecision(True, touched_paths=("value.txt",))
+
+    def turn(name: str, **args: object) -> dict[str, Any]:
+        return {"role": "assistant", "content": None, "tool_calls": [tool_call(name, **args)]}
+
+    server = FakeLLM(
+        [
+            turn("write_file", path="value.txt", content="2\n"),
+            turn("finish", summary="first"),
+            turn("write_file", path="value.txt", content="7\n"),
+            turn("finish", summary="second"),
+        ]
+    ).start()
+    try:
+        outcome = LiveMicroVMAgent(
+            problem=problem.model_copy(update={"problem_id": FP2_INDEX}),
+            llm=OpenAICompatibleLLMClient(
+                server.url,
+                "test/model",
+                api_key=server.secret,
+                max_tokens=256,
+                pricing=ModelPricing(3.0, 15.0),
+            ),
+            worker=RemoteWorkerClient(workers[0].url),
+            witness=RemoteWorkerClient(workers[1].url),
+            gate=RejectTwo(),
+            ledger_root=tmp_path / "ledger",
+            limits=AgentLimits(max_turns=8),
+        ).run()
+    finally:
+        server.stop()
+    assert outcome.turns == 4 and outcome.finish_prechecks_failed == 1
+    assert outcome.submitted_reason == "second"
+    assert outcome.attempt is not None and "+7" in outcome.attempt.patch_diff
+    feedback = server.requests[2]["messages"][-1]
+    assert feedback["role"] == "tool" and "protected inline tests" in feedback["content"]
+
+
 def test_reference_v2_default_output_cap_and_validation() -> None:
     from swarmlab.harness.live_agent import (
         MAX_TOOL_OUTPUT_BYTES,

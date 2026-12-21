@@ -23,6 +23,20 @@ FP2_CORE = "fp2-proved-core-verified"
 FP2_PLAN = "fp2-planner-protocol-opt"
 FP2_GPU = "fp2-gpu-prover-h100"
 FP2_IDS = frozenset((FP2_FAST, FP2_INDEX, FP2_CORE, FP2_PLAN, FP2_GPU))
+# Problems whose Rust sources carry protected inline tests.
+FP2_INLINE_TEST_IDS = frozenset((FP2_INDEX, FP2_CORE))
+_FP2_INLINE_TEST_RULES = """\
+Rust source rules (checked on your diff before any benchmark runs; a violation rejects the attempt):
+- Inline tests are protected. Never edit, move, wrap, remove or disable a #[test] item, a #[cfg(test)] item or an existing `mod name;` declaration, and do not add tests.
+- Do not add #[ignore], #[should_panic], #[cfg_attr(...)] or #[cfg(...)] attributes. The only exception is a plain platform gate on non-test code: #[cfg(target_os = "...")], #[cfg(target_arch = "...")], or either one inside a single not(...).
+- No added line may contain `unsafe`, std::process, std::fs, std::net, exit(0), a macro definition, include!/include_str!/include_bytes!, a path attribute, or a cfg test condition. A line you move, re-indent or rewrite counts as added, even if the base already had it."""
+
+
+def fp2_inline_test_rules(problem_id: str) -> str | None:
+    """Agent-facing source rules for packs with protected inline tests, else ``None``."""
+    return _FP2_INLINE_TEST_RULES if problem_id in FP2_INLINE_TEST_IDS else None
+
+
 _FP2_SCREEN_PROFILES: dict[str, str] = {
     FP2_FAST: "proved-fast",
     FP2_INDEX: "verifier-indexer",

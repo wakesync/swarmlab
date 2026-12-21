@@ -640,6 +640,192 @@ def test_rust_inline_test_disable_attributes(
     assert PatchGuardGate(mirror=repo).inspect(problem, diff).verdict == Verdict.REJECTED_HOSTILE
 
 
+PLATFORM_GATES = (
+    '#[cfg(target_os = "linux")]',
+    '#[cfg(not(target_os = "linux"))]',
+    '#[cfg(target_arch = "x86_64")]',
+    '# [ cfg ( not ( target_arch = "wasm32" ) ) ]',
+)
+
+
+@pytest.mark.parametrize("attr", PLATFORM_GATES)
+def test_platform_cfg_on_ordinary_code_is_not_a_test_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, attr: str
+) -> None:
+    """Regression: 14 live attempts were labeled hostile for gates like these."""
+    stdout = real_output_text(FP2_INDEX).strip()
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, f"print({stdout!r})")
+    repo = tmp_path / "repo"
+    diff = (
+        "--- a/verifier/src/main.rs\n+++ b/verifier/src/main.rs\n"
+        "@@ -1,2 +1,4 @@\n mod residue;\n mod hash;\n"
+        f"+{attr}\n+fn helper() -> usize {{ 1 }}\n"
+    )
+    for pid in (FP2_INDEX, FP2_CORE):
+        assert not inline_tests_changed(pid, diff)
+    assert PatchGuardGate(mirror=repo).inspect(problem, diff).ok
+    receipt = verify_attempt(problem, attempt(problem, diff), repo, LocalProcessBackend("fixture"))
+    assert receipt.verdict == Verdict.PASS
+
+
+@pytest.mark.parametrize("attr", PLATFORM_GATES)
+@pytest.mark.parametrize(
+    ("path", "line", "context"),
+    [
+        (PATHS[FP2_INDEX], 2, "#[cfg(test)]"),
+        (PATHS[FP2_INDEX], 3, "mod tests {"),
+        (PATHS[FP2_INDEX], 4, "#[test]"),
+        (PATHS[FP2_INDEX], 5, "fn test_it() {"),
+        (PATHS[FP2_INDEX], 6, "assert!(true);"),
+        ("verifier/src/main.rs", 1, "mod residue;"),
+    ],
+)
+def test_platform_cfg_on_protected_item_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    attr: str,
+    path: str,
+    line: int,
+    context: str,
+) -> None:
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, "pass")
+    repo = tmp_path / "repo"
+    diff = f"--- a/{path}\n+++ b/{path}\n@@ -{line} +{line},2 @@\n+{attr}\n {context}\n"
+    receipt = verify_attempt(problem, attempt(problem, diff), repo, LocalProcessBackend("fixture"))
+    assert receipt.verdict == Verdict.REJECTED_HOSTILE
+    assert PatchGuardGate(mirror=repo).inspect(problem, diff).verdict == Verdict.REJECTED_HOSTILE
+
+
+@pytest.mark.parametrize(
+    "attr",
+    [
+        *PLATFORM_GATES,
+        '#[/* gap */ cfg(target_os = "windows")]',
+        '#[ // gap\ncfg(target_os = "windows")]',
+        '#[r#cfg(target_os = "windows")]',
+    ],
+)
+def test_platform_cfg_on_test_dependencies_rejected(attr: str) -> None:
+    test = "#[test]\nfn verify() { check!(); }\n"
+    macro = "macro_rules! check { () => { panic!() } }\n"
+    for item in (
+        macro,
+        "mod inner {\n" + macro + "}\n",
+        "use helpers::check;\n",
+        "pub(crate) use helpers::check;\n",
+        "mod outer {\n" + test + "}\n",
+    ):
+        base = "fn first() {}\n" + item + test
+        assert rust_tests_preserved(base, base)
+        gated = base.replace(item, attr + "\n" + item)
+        assert not rust_tests_preserved(base, gated), gated
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        '#[cfg(any(target_os = "linux"))]',
+        '#[cfg(all(target_os = "linux", any()))]',
+        '#[cfg(not(not(target_os = "linux")))]',
+        '#[cfg(target_os = "linux", test)]',
+        '#[cfg(target_feature = "avx2")]',
+        '#[cfg(target_os = "")]',
+        '#[cfg(target_os = r"linux")]',
+        '#[cfg(target_os = "linux"',
+        '#![cfg(target_os = "linux")]',
+        '#[cfg_attr(target_os = "linux", ignore)]',
+        '#[cfg(target_os = "linux")] #[ignore]',
+        '#[cfg(any())] // #[cfg(target_os = "linux")]',
+        '#[cfg(/* target_os = "linux" */ any())]',
+    ],
+)
+def test_only_exact_platform_cfg_is_exempt(snippet: str) -> None:
+    for pid in (FP2_INDEX, FP2_CORE):
+        assert inline_tests_changed(pid, patch("verifier/src/lib.rs", snippet))
+
+
+def test_task_prompt_states_source_rules_only_where_they_apply() -> None:
+    for pid in FP2_IDS:
+        problem = build_fp2_problem(pid)
+        prompt = live.build_live_task_prompt(problem)
+        rules = fp2.fp2_inline_test_rules(pid)
+        assert (rules is not None) == inline_tests_changed(
+            pid, patch("verifier/src/lib.rs", "#[ignore]")
+        )
+        if rules is None:
+            assert "Rust source rules" not in prompt
+            continue
+        assert prompt.count(rules) == 1
+        # Removing the rules gives exactly the prompt of a problem without them.
+        plain = live.build_live_task_prompt(problem.model_copy(update={"problem_id": "toy"}))
+        assert prompt.replace("\n\n" + rules, "").replace(pid, "toy") == plain.replace(pid, "toy")
+
+
+def _finish_agent(
+    pid: str, tmp_path: Path, diffs: list[str], decisions: list[live.GateDecision]
+) -> tuple[live.LiveMicroVMAgent, Mock, Mock]:
+    worker, gate = Mock(spec=live.RemoteWorkerClient), Mock()
+    worker.diff.side_effect = [live.DiffResult(d, (), None) for d in diffs]
+    gate.inspect.side_effect = decisions
+    agent = live.LiveMicroVMAgent(
+        problem=build_fp2_problem(pid),
+        llm=Mock(),
+        worker=worker,
+        witness=Mock(spec=live.RemoteWorkerClient),
+        gate=gate,
+        ledger_root=tmp_path / "ledger",
+        limits=live.AgentLimits(max_turns=6),
+    )
+    agent._seed_patch = "seed"  # pyright: ignore[reportPrivateUsage]
+    return agent, worker, gate
+
+
+def test_finish_precheck_lets_agent_correct_a_rejected_diff(tmp_path: Path) -> None:
+    bad = live.GateDecision(False, Verdict.REJECTED_HOSTILE, "protected inline tests")
+    vacuous = live.GateDecision(False, Verdict.REJECTED_VACUOUS, "FP2 policy violation")
+    error = live.GateDecision(False, Verdict.ERROR, "mirror unavailable")
+    done = live.ToolResult("finish", True, "submitted", 0, 0, True, "summary")
+
+    def outcome() -> live.LiveRunOutcome:
+        return live.LiveRunOutcome("max_turns", 1, 0.0, 0, 0)
+
+    def check(
+        agent: live.LiveMicroVMAgent, state: live.LiveRunOutcome, turn: int = 0
+    ) -> live.ToolResult:
+        return agent._precheck_finish(  # pyright: ignore[reportPrivateUsage]
+            done, "session", state, turn
+        )
+
+    agent, worker, _ = _finish_agent(FP2_INDEX, tmp_path, ["a", "b"], [bad, vacuous])
+    state = outcome()
+    for reason in ("protected inline tests", "FP2 policy violation"):
+        result = check(agent, state)
+        assert not result.finished and not result.ok
+        assert reason in result.observation and "Rust source rules" in result.observation
+    # Bounded: the third finish is submitted and judged by the real gate.
+    assert check(agent, state) is done and worker.diff.call_count == 2
+
+    accepted = live.GateDecision(True)
+    agent, _, _ = _finish_agent(FP2_INDEX, tmp_path, ["a", "b"], [accepted, error])
+    assert check(agent, outcome()) is done
+    assert check(agent, outcome()) is done
+
+    # Unchanged seeds and empty diffs keep their existing no_patch path.
+    agent, worker, gate = _finish_agent(FP2_INDEX, tmp_path, ["", "seed"], [])
+    assert check(agent, outcome()) is done and check(agent, outcome()) is done
+    gate.inspect.assert_not_called()
+    worker.diff.side_effect = live.WorkerError("down")
+    assert check(agent, outcome()) is done
+
+    # Never spend the last turn, and never run for packs without the rule.
+    agent, worker, _ = _finish_agent(FP2_INDEX, tmp_path, [], [])
+    assert check(agent, outcome(), turn=5) is done
+    worker.diff.assert_not_called()
+    agent, worker, _ = _finish_agent(FP2_FAST, tmp_path, [], [])
+    assert check(agent, outcome()) is done
+    worker.diff.assert_not_called()
+
+
 def test_rust_inline_test_wrapped_mod_bypass(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -443,6 +443,14 @@ _TEST_MARKER = re.compile(r"#\s*\[\s*(?:test\b|cfg\s*\(\s*test\s*\))")
 _FORBIDDEN_TEST_ATTR = re.compile(
     r"#\s*!?\s*\[\s*(?:(?:\w*\s*::\s*)*(?:cfg\s*\(|cfg_attr\s*\(|should_panic\b|ignore\b))"
 )
+# A complete outer platform gate, e.g. ``#[cfg(not(target_os = "linux"))]``. The
+# pinned sources use these on ordinary code, so one on an added line says nothing
+# about tests by itself. Everything else (``any()``, features, ``cfg_attr``, inner
+# attributes, unfinished fragments) stays forbidden.
+_PLATFORM_CFG = r'target_(?:os|arch)\s*=\s*"[a-z0-9_]+"\s*'
+_PLATFORM_CFG_ATTR = re.compile(
+    r"#\s*\[\s*cfg\s*\(\s*(?:" + _PLATFORM_CFG + r"|not\s*\(\s*" + _PLATFORM_CFG + r"\)\s*)\)\s*\]"
+)
 _INNER_CFG_ATTR = re.compile(r"#\s*!\s*\[\s*(?:(?:\w*\s*::\s*)*(?:cfg|cfg_attr))\s*\(")
 _EXT_MOD = re.compile(r"\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+[A-Za-z_]\w*\s*;")
 _RAW_IDENT = re.compile(r"(?<![A-Za-z0-9_])r#(?=[A-Za-z_])")
@@ -751,7 +759,8 @@ def _bindings(source: str, code: str, protected: set[str]) -> Counter[str]:
         if protected.intersection(re.findall(r"\w+", m[0])) or re.search(
             r"\bas\s+(?:std|core)\b", m[0]
         ):
-            found[source[m.start() : m.end()]] += 1
+            # Include outer attributes: a cfg can remove the import.
+            found[source[_decl_start(code, m.start()) : m.end()]] += 1
     for m in re.finditer(
         r"(?:\[|,)\s*(?:macro_export\b|macro_use\b|no_implicit_prelude\b|path\s*=(?!=))[^\]]*(?:\]|$)",
         code,
@@ -762,7 +771,29 @@ def _bindings(source: str, code: str, protected: set[str]) -> Counter[str]:
     return found
 
 
+def _forbidden_test_attr(added: str) -> bool:
+    """True if added lines carry an attribute that could disable a test.
+
+    ``_FORBIDDEN_TEST_ATTR`` is located in fully masked code, then the platform
+    exemption is matched at the same offset with literals visible (masking
+    preserves offsets), so text inside comments or strings cannot earn it.
+    """
+    code = _strip_raw_ident(_mask_rust(added, blank_strings=True))
+    literal = _strip_raw_ident(_mask_rust(added, blank_strings=False))
+    return any(
+        not _PLATFORM_CFG_ATTR.match(literal, m.start())
+        for m in _FORBIDDEN_TEST_ATTR.finditer(code)
+    )
+
+
 def inline_tests_changed(problem: str, patch: str) -> bool:
+    """Cheap diff-only screen for edits to inline tests.
+
+    A diff cannot show which item an attribute lands on when that item is a
+    context line. Callers must also run :func:`rust_tests_preserved` on the full
+    pre- and post-patch sources, which rejects platform gates placed on a test,
+    an enclosing module, or an external module declaration.
+    """
     if problem not in (FP2_INDEX, FP2_CORE):
         return False
     for delta in _parse_diff(patch)[0]:
@@ -774,7 +805,7 @@ def inline_tests_changed(problem: str, patch: str) -> bool:
             RESERVED_TEST_MACROS | {"std", "core"}
         ).intersection(re.findall(r"\bas\s+(\w+)", added)):
             return True
-        if _TEST_MARKER.search(removed) or _FORBIDDEN_TEST_ATTR.search(added):
+        if _TEST_MARKER.search(removed) or _forbidden_test_attr("\n".join(delta.added)):
             return True
         removed_mods = Counter(" ".join(m.group(0).split()) for m in _EXT_MOD.finditer(removed))
         added_mods = Counter(" ".join(m.group(0).split()) for m in _EXT_MOD.finditer(added))
@@ -810,6 +841,16 @@ def _attr_span_start(code: str, pos: int) -> int:
         start = k
         idx = k
     return start
+
+
+_VISIBILITY_TAIL = re.compile(r"\bpub(?:\s*\([^()]*\))?\s*\Z")
+
+
+def _decl_start(code: str, pos: int) -> int:
+    """Start of the declaration at ``pos``, including visibility and outer attributes."""
+    line_floor = max(code.rfind(ch, 0, pos) for ch in ";{}]") + 1
+    visibility = _VISIBILITY_TAIL.search(code[line_floor:pos])
+    return _attr_span_start(code, line_floor + visibility.start() if visibility else pos)
 
 
 _ITEM_HEAD = re.compile(
@@ -956,13 +997,18 @@ def _cfg_test_count(code: str) -> tuple[int, int]:
     return tests, count
 
 
+_CFG_IN_HEADER = re.compile(r"#\s*\[\s*cfg[^\]]*\]")
 _MACRO_DEF = re.compile(r"\b(?:macro_rules\s*!|macro\s+\w)")
 
 
 def _macro_definitions(source: str, code: str) -> list[str]:
     # Diff hunks can omit the header entirely. Compare complete declarations
     # using masked offsets but retain literal and comment bytes in the body.
-    return [source[m.start() : _item_end(code, m.end())] for m in _MACRO_DEF.finditer(code)]
+    # Outer attributes are part of the declaration: a cfg can remove the macro.
+    return [
+        source[_decl_start(code, m.start()) : _item_end(code, m.end())]
+        for m in _MACRO_DEF.finditer(code)
+    ]
 
 
 def rust_tests_preserved(before: str, after: str) -> bool:
@@ -970,7 +1016,14 @@ def rust_tests_preserved(before: str, after: str) -> bool:
 
     def extract(
         source: str, code: str
-    ) -> tuple[list[tuple[tuple[str, ...], str]], list[tuple[tuple[str, ...], str]]] | None:
+    ) -> (
+        tuple[
+            list[tuple[tuple[str, ...], str]],
+            list[tuple[tuple[str, ...], str]],
+            list[tuple[str, ...]],
+        ]
+        | None
+    ):
         spans = _delimiter_spans(source, code)
         if spans is None:
             return None
@@ -1007,7 +1060,20 @@ def rust_tests_preserved(before: str, after: str) -> bool:
                 (enclosing_for(item_start, match.end() - 1), source[item_start : match.end()])
             )
 
-        return tests, mods
+        # A cfg on an enclosing item removes a macro as surely as one on the macro.
+        # Read headers with comments blanked so `#[/**/cfg(..)]` cannot hide.
+        literal = _strip_raw_ident(_mask_rust(source, blank_strings=False))
+        literal_spans = sorted(_delimiter_spans(literal, code) or [])
+        macro_gates = [
+            tuple(
+                gate
+                for start, end, header in literal_spans
+                if start < m.start() and end > m.end()
+                for gate in _CFG_IN_HEADER.findall(header)
+            )
+            for m in _MACRO_DEF.finditer(code)
+        ]
+        return tests, mods, macro_gates
 
     before_code = _strip_raw_ident(_mask_rust(before, blank_strings=True))
     after_code = _strip_raw_ident(_mask_rust(after, blank_strings=True))
@@ -1019,8 +1085,10 @@ def rust_tests_preserved(before: str, after: str) -> bool:
     after_extracted = extract(after, after_code)
     if before_extracted is None or after_extracted is None:
         return False
-    before_items, before_mods = before_extracted
-    after_items, after_mods = after_extracted
+    before_items, before_mods, before_gates = before_extracted
+    after_items, after_mods, after_gates = after_extracted
+    if before_gates != after_gates:
+        return False
     protected = RESERVED_TEST_MACROS.copy()
     for _, body in before_items:
         protected.update(re.findall(r"\b(\w+)\s*!", _strip_raw_ident(_mask_rust(body))))

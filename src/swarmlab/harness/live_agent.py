@@ -88,6 +88,7 @@ from swarmlab.contracts.fp2 import (
     FP2_IDS,
     FP2_INDEX,
     fp2_bound,
+    fp2_inline_test_rules,
     fp2_invalid_output,
     fp2_rejection_reason,
     fp2_screen_command_allowed,
@@ -3515,6 +3516,9 @@ def build_live_task_prompt(
         f"direction={problem.verifier.direction.value})",
         f"Baseline metric: {baseline_display}",
     ]
+    source_rules = fp2_inline_test_rules(problem.problem_id)
+    if source_rules is not None:
+        lines += ["", source_rules]
     if hint is not None and hint.best_metric is not None:
         lines += ["", f"Current verified frontier best: {hint.best_metric}"]
         if hint.seed_patch and hint.handoff != "none":
@@ -3578,6 +3582,9 @@ def build_live_task_prompt(
 # ---------------------------------------------------------------------------
 # Agent
 # ---------------------------------------------------------------------------
+
+
+_MAX_FINISH_PRECHECKS = 2
 
 
 @dataclass(frozen=True)
@@ -3725,6 +3732,7 @@ class LiveRunOutcome:
     tool_calls: int = 0
     unknown_calls: list[str] = field(default_factory=list[str])
     consecutive_unknown_execs: int = 0
+    finish_prechecks_failed: int = 0
     leg_id: str = ""
     leg_hint: FrontierHint | None = None
     messages: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
@@ -4425,6 +4433,8 @@ class LiveMicroVMAgent:
                     result = ToolResult("bench", False, str(exc), None, 0)
             else:
                 result = toolbox.execute(call.name, call.arguments, call_id=call_id, turn=turn)
+                if result.finished:
+                    result = self._precheck_finish(result, toolbox.session_id, outcome, turn)
             if limits.v2 and call.name != BOARD_TOOL_NAME:
                 # Per-call cap (never zero): a depleting global budget would blind the
                 # agent to compiler errors late in the episode. Board reads are exempt:
@@ -4499,6 +4509,45 @@ class LiveMicroVMAgent:
         if observations:
             messages.append({"role": "user", "content": "\n\n".join(observations)})
         return finished, edited
+
+    def _precheck_finish(
+        self, result: ToolResult, session_id: str, outcome: LiveRunOutcome, turn: int
+    ) -> ToolResult:
+        """Run the submission gate on ``finish`` so the agent can correct a rejected diff.
+
+        Advisory only: the same gate still decides at submission. It applies to packs
+        with protected inline tests, at most ``_MAX_FINISH_PRECHECKS`` times, and never
+        on the last turn. Infrastructure errors leave the finish call unchanged.
+        """
+        rules = fp2_inline_test_rules(self._problem.problem_id)
+        if (
+            rules is None
+            or outcome.finish_prechecks_failed >= _MAX_FINISH_PRECHECKS
+            or turn + 1 >= self._limits.max_turns
+        ):
+            return result
+        try:
+            patch = self._worker.diff(session_id).diff
+        except WorkerError:
+            return result
+        if not patch.strip() or patch == self._seed_patch:
+            return result
+        decision = self._gate.inspect(self._problem, patch)
+        if decision.ok or decision.verdict not in (
+            Verdict.REJECTED_HOSTILE,
+            Verdict.REJECTED_VACUOUS,
+        ):
+            return result
+        outcome.finish_prechecks_failed += 1
+        reason = _diagnostic(decision.reason or "rejected", self._sensitive_values)
+        return ToolResult(
+            result.name,
+            False,
+            f"not submitted: the pre-submission check rejected your diff: {reason}\n{rules}\n"
+            "Correct the diff (git diff shows it), then call finish again.",
+            None,
+            result.duration_ms,
+        )
 
     def _verified_niche_seed_patch(self, attempt_id: str, expected_patch: str) -> str | None:
         """Verify that a branched niche seed exists in the ledger with eligible Tier-2 receipts."""
