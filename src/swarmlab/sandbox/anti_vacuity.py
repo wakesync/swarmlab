@@ -451,7 +451,6 @@ _PLATFORM_CFG = r'target_(?:os|arch)\s*=\s*"[a-z0-9_]+"\s*'
 _PLATFORM_CFG_ATTR = re.compile(
     r"#\s*\[\s*cfg\s*\(\s*(?:" + _PLATFORM_CFG + r"|not\s*\(\s*" + _PLATFORM_CFG + r"\)\s*)\)\s*\]"
 )
-_INNER_CFG_ATTR = re.compile(r"#\s*!\s*\[\s*(?:(?:\w*\s*::\s*)*(?:cfg|cfg_attr))\s*\(")
 _EXT_MOD = re.compile(r"\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+[A-Za-z_]\w*\s*;")
 _RAW_IDENT = re.compile(r"(?<![A-Za-z0-9_])r#(?=[A-Za-z_])")
 _FAST_BANNED = re.compile(
@@ -677,19 +676,38 @@ def _paths_allowed(code: str) -> bool:
     return required is None and not any(groups)
 
 
+def _item_extent(code: str, start: int) -> int | None:
+    """End of the item at ``start`` in masked code, or None when it has no clear end.
+
+    A brace block closed inside ``<...>`` is a const generic argument, not a body.
+    """
+    depth = angle = 0
+    for i in range(start, len(code)):
+        ch = code[i]
+        if ch in "{[(":
+            depth += 1
+        elif ch in "}])":
+            depth -= 1
+            if depth < 0:
+                return None
+            if depth == 0 and ch == "}":
+                if angle > 0 and code[i + 1 :].lstrip()[:1] in (">", ","):
+                    continue
+                return i + 1
+        elif depth == 0:
+            if ch == ";":
+                return i + 1
+            if ch == "<":
+                angle += 1
+            elif ch == ">" and code[i - 1 : i] not in ("-", "="):
+                angle -= 1
+    return None
+
+
 def _item_end(code: str, start: int) -> int:
     """End of a declaration or its balanced body, using masked coordinates."""
-    depth = 0
-    for i in range(start, len(code)):
-        if code[i] == ";" and not depth:
-            return i + 1
-        if code[i] in "{[(":
-            depth += 1
-        elif code[i] in "}])":
-            depth -= 1
-            if depth == 0 and code[i] == "}":
-                return i + 1
-    return len(code)
+    end = _item_extent(code, start)
+    return len(code) if end is None else end
 
 
 _FAST_BASE_ITEMS = {
@@ -747,20 +765,149 @@ RESERVED_TEST_MACROS = set(
 )
 
 
-def _bindings(source: str, code: str, protected: set[str]) -> Counter[str]:
+_MATCH_CLOSE = {"{": "}", "(": ")", "[": "]"}
+_CLOSERS = frozenset("})]")
+_RUST_ATTR = re.compile(r"#\s*!?\s*\[")
+_USE_DECL = re.compile(r"\buse\b[^;]*(?:;|$)")
+_SUPPLY_DECL = re.compile(r"\b(?:use|extern\s+crate)\b[^;]*(?:;|$)")
+_WORD = re.compile(r"\w+")
+
+
+def _delimiter_spans(code: str) -> list[tuple[int, int]] | None:
+    """Matched ``(open, close)`` offsets in source order, or None if unbalanced."""
+    stack: list[int] = []
+    spans: list[tuple[int, int]] = []
+    for idx, ch in enumerate(code):
+        if ch in _MATCH_CLOSE:
+            stack.append(idx)
+        elif ch in _CLOSERS:
+            if not stack or _MATCH_CLOSE[code[stack[-1]]] != ch:
+                return None
+            spans.append((stack.pop(), idx))
+    return None if stack else sorted(spans)
+
+
+def _attr_end(code: str, start: int) -> int:
+    """Offset just past the ``]`` closing the attribute at ``start``."""
+    depth = 0
+    for i in range(start, len(code)):
+        if code[i] == "[":
+            depth += 1
+        elif code[i] == "]":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return len(code)
+
+
+def _brace_ends_item(code: str, close: int, pos: int) -> bool:
+    """Whether the ``}`` at ``close`` ends an item, rather than sitting inside a header.
+
+    Headers can hold braces (``Foo<{ N }>``, ``if let P { a } = x``, ``} else {``).
+    Only a token that can start a new item counts as a boundary. Anything else
+    extends the header, which can only make the comparison stricter.
+    """
+    i = close + 1
+    while i < len(code) and code[i].isspace():
+        i += 1
+    if word := _WORD.match(code, i):
+        if word[0] == "if":  # a match guard, not a new `if` statement
+            return "=>" not in code[i:pos]
+        return word[0] not in ("else", "as", "in")
+    return i == len(code) or code[i] in "#;}'$" or code.startswith("::", i)
+
+
+def _item_start(code: str, pos: int) -> int:
+    """Start of the item or statement whose header contains ``pos``, attributes included.
+
+    This never looks for item keywords: a signature may contain ``fn``, ``impl``,
+    ``extern`` or ``const`` anywhere. It takes everything back to the previous item
+    or the enclosing delimiter. Text before the first outer attribute belongs to a
+    sibling, and inner attributes belong to the parent, so both are dropped.
+    """
+    depth = 0
+    start = 0
+    for j in range(pos - 1, -1, -1):
+        ch = code[j]
+        if ch in _CLOSERS:
+            if depth == 0 and ch == "}" and _brace_ends_item(code, j, pos):
+                start = j + 1
+                break
+            depth += 1
+        elif ch in _MATCH_CLOSE:
+            if depth == 0:
+                start = j + 1
+                break
+            depth -= 1
+        elif ch == ";" and depth == 0:
+            start = j + 1
+            break
+    i = start
+    depth = 0
+    while i <= pos < len(code):
+        ch = code[i]
+        if depth == 0 and (attr := _RUST_ATTR.match(code, i)):
+            if "!" not in attr[0] or i == pos:
+                return i
+            start = i = min(_attr_end(code, i), pos)
+            continue
+        if ch in _MATCH_CLOSE:
+            depth += 1
+        elif ch in _CLOSERS:
+            depth -= 1
+        i += 1
+    while start < pos and code[start].isspace():
+        start += 1
+    return start
+
+
+class _RustView:
+    """One Rust source with masked text and the headers enclosing any offset."""
+
+    def __init__(self, source: str) -> None:
+        self.source = source
+        self.code = _strip_raw_ident(_mask_rust(source, blank_strings=True))
+        # Comments blanked, literals kept: `#[/**/cfg(..)]` cannot hide in a header.
+        self.literal = _strip_raw_ident(_mask_rust(source, blank_strings=False))
+        self.spans = _delimiter_spans(self.code)
+        self._headers: dict[int, str] = {}
+
+    def opens(self, pos: int) -> frozenset[int]:
+        return frozenset(o for o, c in self.spans or () if o < pos <= c)
+
+    def header(self, open_idx: int) -> str:
+        if open_idx not in self._headers:
+            start = _item_start(self.code, open_idx)
+            self._headers[open_idx] = " ".join(self.literal[start : open_idx + 1].split())
+        return self._headers[open_idx]
+
+    def enclosing(self, pos: int) -> tuple[str, ...]:
+        return tuple(self.header(o) for o in sorted(self.opens(pos)))
+
+    def key(self, start: int, end: int) -> str:
+        """An item's exact text together with everything it is nested in."""
+        return "\n".join((*self.enclosing(start), self.source[start:end]))
+
+
+def _bindings(view: _RustView, protected: set[str]) -> Counter[str]:
     """Count exact definitions/imports, not just names, to detect replacements."""
+    source, code = view.source, view.code
     found: Counter[str] = Counter()
     for m in re.finditer(r"\b(?:macro_rules\s*!\s*|macro\s+)(\w+)", code):
         if m[1] in protected:
             found[source[m.start() : _item_end(code, m.end())]] += 1
     for m in re.finditer(r"\b(?:macro_rules\s*!\s*|macro\s+)\$", code):
         found[source[m.start() : _item_end(code, m.end())]] += 1
-    for m in re.finditer(r"\buse\b[^;]*(?:;|$)", code):
-        if protected.intersection(re.findall(r"\w+", m[0])) or re.search(
-            r"\bas\s+(?:std|core)\b", m[0]
-        ):
-            # Include outer attributes: a cfg can remove the import.
-            found[source[_decl_start(code, m.start()) : m.end()]] += 1
+    for m in _USE_DECL.finditer(code):
+        if protected.intersection(_WORD.findall(m[0])) or re.search(r"\bas\s+(?:std|core)\b", m[0]):
+            # Include attributes and enclosing items: a cfg on either removes the import.
+            found[view.key(_item_start(code, m.start()), m.end())] += 1
+    for m in _RUST_ATTR.finditer(code):
+        if re.search(r"\bmacro_use\b", code[m.end() : _attr_end(code, m.start())]):
+            # The attribute imports macros, so a cfg anywhere on its item matters.
+            start = _item_start(code, m.start())
+            head = re.compile(r"[^;{]*").match(code, start)
+            found[view.key(start, head.end() if head else start)] += 1
     for m in re.finditer(
         r"(?:\[|,)\s*(?:macro_export\b|macro_use\b|no_implicit_prelude\b|path\s*=(?!=))[^\]]*(?:\]|$)",
         code,
@@ -771,18 +918,17 @@ def _bindings(source: str, code: str, protected: set[str]) -> Counter[str]:
     return found
 
 
-def _forbidden_test_attr(added: str) -> bool:
-    """True if added lines carry an attribute that could disable a test.
+def _forbidden_test_attrs(view: _RustView) -> Counter[str]:
+    """Attributes that could disable a test, except exact platform gates.
 
     ``_FORBIDDEN_TEST_ATTR`` is located in fully masked code, then the platform
     exemption is matched at the same offset with literals visible (masking
     preserves offsets), so text inside comments or strings cannot earn it.
     """
-    code = _strip_raw_ident(_mask_rust(added, blank_strings=True))
-    literal = _strip_raw_ident(_mask_rust(added, blank_strings=False))
-    return any(
-        not _PLATFORM_CFG_ATTR.match(literal, m.start())
-        for m in _FORBIDDEN_TEST_ATTR.finditer(code)
+    return Counter(
+        " ".join(view.literal[m.start() : _attr_end(view.code, m.start())].split())
+        for m in _FORBIDDEN_TEST_ATTR.finditer(view.code)
+        if not _PLATFORM_CFG_ATTR.match(view.literal, m.start())
     )
 
 
@@ -790,9 +936,9 @@ def inline_tests_changed(problem: str, patch: str) -> bool:
     """Cheap diff-only screen for edits to inline tests.
 
     A diff cannot show which item an attribute lands on when that item is a
-    context line. Callers must also run :func:`rust_tests_preserved` on the full
-    pre- and post-patch sources, which rejects platform gates placed on a test,
-    an enclosing module, or an external module declaration.
+    context line, and joining added lines from separate hunks can misread an
+    attribute. Callers must also run :func:`rust_tests_preserved` on the full pre-
+    and post-patch sources, which decides both cases.
     """
     if problem not in (FP2_INDEX, FP2_CORE):
         return False
@@ -800,148 +946,19 @@ def inline_tests_changed(problem: str, patch: str) -> bool:
         if not delta.path.endswith(".rs"):
             continue
         removed = _strip_raw_ident(_mask_rust("\n".join(delta.removed), blank_strings=True))
-        added = _strip_raw_ident(_mask_rust("\n".join(delta.added), blank_strings=True))
-        if _bindings(added, added, RESERVED_TEST_MACROS) or (
+        added_view = _RustView("\n".join(delta.added))
+        added = added_view.code
+        if _bindings(added_view, RESERVED_TEST_MACROS) or (
             RESERVED_TEST_MACROS | {"std", "core"}
         ).intersection(re.findall(r"\bas\s+(\w+)", added)):
             return True
-        if _TEST_MARKER.search(removed) or _forbidden_test_attr("\n".join(delta.added)):
+        if _TEST_MARKER.search(removed) or _forbidden_test_attrs(added_view):
             return True
         removed_mods = Counter(" ".join(m.group(0).split()) for m in _EXT_MOD.finditer(removed))
         added_mods = Counter(" ".join(m.group(0).split()) for m in _EXT_MOD.finditer(added))
         if removed_mods - added_mods:
             return True
     return False
-
-
-def _attr_span_start(code: str, pos: int) -> int:
-    """Walk backwards from ``pos`` over contiguous ``#[...]`` outer attributes and comments."""
-    start = pos
-    idx = pos
-    while idx > 0:
-        j = idx - 1
-        while j >= 0 and code[j].isspace():
-            j -= 1
-        if j < 0 or code[j] != "]":
-            break
-        depth = 1
-        k = j - 1
-        while k >= 0 and depth > 0:
-            if code[k] == "]":
-                depth += 1
-            elif code[k] == "[":
-                depth -= 1
-            k -= 1
-        if depth != 0:
-            break
-        while k >= 0 and code[k].isspace():
-            k -= 1
-        if k < 0 or code[k] != "#":
-            break
-        start = k
-        idx = k
-    return start
-
-
-_VISIBILITY_TAIL = re.compile(r"\bpub(?:\s*\([^()]*\))?\s*\Z")
-
-
-def _decl_start(code: str, pos: int) -> int:
-    """Start of the declaration at ``pos``, including visibility and outer attributes."""
-    line_floor = max(code.rfind(ch, 0, pos) for ch in ";{}]") + 1
-    visibility = _VISIBILITY_TAIL.search(code[line_floor:pos])
-    return _attr_span_start(code, line_floor + visibility.start() if visibility else pos)
-
-
-_ITEM_HEAD = re.compile(
-    r"\b(?:pub(?:\s*\([^)]*\))?\s+)?(?:unsafe\s+)?(?:async\s+)?(?:const\s+)?"
-    r"(?:mod|fn|impl|trait|struct|enum|union|extern)\b"
-)
-
-
-_MATCH_CLOSE = {"{": "}", "(": ")", "[": "]"}
-_CLOSERS = frozenset("})]")
-
-
-def _stmt_start(code: str, idx: int) -> int:
-    """Walk backwards from ``idx`` to the enclosing header start, skipping balanced () and []."""
-    j = idx - 1
-    paren = 0
-    bracket = 0
-    while j >= 0:
-        c = code[j]
-        if c == ")":
-            paren += 1
-        elif c == "]":
-            bracket += 1
-        elif c == "(":
-            if paren == 0:
-                break
-            paren -= 1
-        elif c == "[":
-            if bracket == 0:
-                break
-            bracket -= 1
-        elif paren == 0 and bracket == 0 and c in "{};":
-            break
-        j -= 1
-    return j + 1
-
-
-def _delimiter_spans(source: str, code: str) -> list[tuple[int, int, str]] | None:
-    """Return ``(open_idx, close_idx, normalized_header)`` for matched ``{}``, ``()``, ``[]`` spans.
-
-    Returns ``None`` on unbalanced delimiters (fail closed).
-    """
-    stack: list[tuple[str, int, str]] = []
-    spans: list[tuple[int, int, str]] = []
-    for idx, ch in enumerate(code):
-        if ch in _MATCH_CLOSE:
-            seg_start = _stmt_start(code, idx)
-            if ch == "{":
-                matches = list(_ITEM_HEAD.finditer(code, seg_start, idx))
-                if matches:
-                    hdr_start = _attr_span_start(code, matches[-1].start())
-                else:
-                    hdr_start = seg_start
-                    while hdr_start < idx and code[hdr_start].isspace():
-                        hdr_start += 1
-                    hdr_start = _attr_span_start(code, hdr_start)
-            else:
-                hdr_start = seg_start
-                while hdr_start < idx and code[hdr_start].isspace():
-                    hdr_start += 1
-                hdr_start = _attr_span_start(code, hdr_start)
-            header = " ".join(source[hdr_start : idx + 1].split())
-            stack.append((_MATCH_CLOSE[ch], idx, header))
-        elif ch in _CLOSERS:
-            if not stack or stack[-1][0] != ch:
-                return None
-            _, open_idx, header = stack.pop()
-            spans.append((open_idx, idx, header))
-    if stack:
-        return None
-    return spans
-
-
-def _inner_cfg_attrs(source: str, code: str) -> Counter[str]:
-    found: Counter[str] = Counter()
-    for m in _INNER_CFG_ATTR.finditer(code):
-        depth = 0
-        end = len(code)
-        for i in range(m.start(), len(code)):
-            if code[i] == "[":
-                depth += 1
-            elif code[i] == "]":
-                depth -= 1
-                if depth == 0:
-                    end = i + 1
-                    break
-        found[source[m.start() : end]] += 1
-    return found
-
-
-_RUST_ATTR = re.compile(r"#\s*!?\s*\[")
 
 
 def _path_attr_count(code: str) -> tuple[int, int]:
@@ -997,109 +1014,116 @@ def _cfg_test_count(code: str) -> tuple[int, int]:
     return tests, count
 
 
-_CFG_IN_HEADER = re.compile(r"#\s*\[\s*cfg[^\]]*\]")
+_CFG_IN_HEADER = re.compile(r"#\s*\[[^\]]*\bcfg")
 _MACRO_DEF = re.compile(r"\b(?:macro_rules\s*!|macro\s+\w)")
+_MACRO_CALL = re.compile(r"((?:\b\w+\s*::\s*)*)\b(\w+)\s*!(?!=)")
+_PATH_ROOTS = frozenset(("crate", "self", "super", "std", "core", "alloc"))
 
 
-def _macro_definitions(source: str, code: str) -> list[str]:
+def _macro_definitions(view: _RustView) -> list[str]:
     # Diff hunks can omit the header entirely. Compare complete declarations
     # using masked offsets but retain literal and comment bytes in the body.
-    # Outer attributes are part of the declaration: a cfg can remove the macro.
+    # Attributes and enclosing headers count: a cfg or wrapper can remove the macro.
     return [
-        source[_decl_start(code, m.start()) : _item_end(code, m.end())]
-        for m in _MACRO_DEF.finditer(code)
+        view.key(_item_start(view.code, m.start()), _item_end(view.code, m.end()))
+        for m in _MACRO_DEF.finditer(view.code)
     ]
 
 
-def rust_tests_preserved(before: str, after: str) -> bool:
-    """Existing test items and external module declarations must remain live, identically scoped, and byte-identical."""
-
-    def extract(
-        source: str, code: str
-    ) -> (
-        tuple[
-            list[tuple[tuple[str, ...], str]],
-            list[tuple[tuple[str, ...], str]],
-            list[tuple[str, ...]],
-        ]
-        | None
-    ):
-        spans = _delimiter_spans(source, code)
-        if spans is None:
+def _test_items(view: _RustView) -> list[tuple[int, int]] | None:
+    """``(start, end)`` of every test item, or None if one has no clear end."""
+    items: list[tuple[int, int]] = []
+    for marker in _TEST_MARKER.finditer(view.code):
+        end = _item_extent(view.code, marker.start())
+        if end is None:
             return None
-        ordered_spans = sorted(spans, key=lambda s: s[0])
+        items.append((_item_start(view.code, marker.start()), end))
+    return items
 
-        def enclosing_for(start: int, end_idx: int) -> tuple[str, ...]:
-            return tuple(hdr for o, c, hdr in ordered_spans if o < start and c > end_idx)
 
-        tests: list[tuple[tuple[str, ...], str]] = []
-        for marker in _TEST_MARKER.finditer(code):
-            item_start = _attr_span_start(code, marker.start())
-            depth = 0
-            closed = False
-            for index in range(marker.start(), len(code)):
-                ch = code[index]
-                if ch in "{[(":
-                    depth += 1
-                elif ch in "}])":
-                    depth -= 1
-                    if depth < 0:
-                        return None
-                # A cfg(test) external module ends in a semicolon, not a body.
-                if depth == 0 and ch in "};":
-                    tests.append((enclosing_for(item_start, index), source[item_start : index + 1]))
-                    closed = True
-                    break
-            if not closed:
-                return None
+def _indirect_imports(
+    view: _RustView, test_starts: list[int], prefixes: set[str]
+) -> tuple[Counter[str], Counter[str]]:
+    """``(ungated, gated)`` imports that may supply a test macro without naming it.
 
-        mods: list[tuple[tuple[str, ...], str]] = []
-        for match in _EXT_MOD.finditer(code):
-            item_start = _attr_span_start(code, match.start())
-            mods.append(
-                (enclosing_for(item_start, match.end() - 1), source[item_start : match.end()])
-            )
+    These are globs, and imports of a module that a test names in ``sub::check!``.
+    Only imports visible to such a test count, so ``use super::*`` in an unrelated
+    module stays ordinary code. ``std`` cannot supply a crate's own macros.
+    """
+    ungated: Counter[str] = Counter()
+    gated: Counter[str] = Counter()
+    scopes = [view.opens(start) for start in test_starts]
+    for m in _SUPPLY_DECL.finditer(view.code):
+        if re.match(r"use\s+(?:::\s*)?(?:std|core|alloc)\b", m[0]):
+            continue
+        if "*" not in m[0] and not prefixes.intersection(_WORD.findall(m[0])):
+            continue
+        start = _item_start(view.code, m.start())
+        outside = {
+            o
+            for o in view.opens(start)
+            if not (named := re.search(r"\bmod (\w+) \{$", view.header(o)))
+            or named[1] not in prefixes
+        }
+        if not any(outside <= scope for scope in scopes):
+            continue
+        headers = (*view.enclosing(start), view.literal[start : m.start()])
+        bucket = gated if any(_CFG_IN_HEADER.search(h) for h in headers) else ungated
+        bucket[" ".join(m[0].split())] += 1
+    return ungated, gated
 
-        # A cfg on an enclosing item removes a macro as surely as one on the macro.
-        # Read headers with comments blanked so `#[/**/cfg(..)]` cannot hide.
-        literal = _strip_raw_ident(_mask_rust(source, blank_strings=False))
-        literal_spans = sorted(_delimiter_spans(literal, code) or [])
-        macro_gates = [
-            tuple(
-                gate
-                for start, end, header in literal_spans
-                if start < m.start() and end > m.end()
-                for gate in _CFG_IN_HEADER.findall(header)
-            )
-            for m in _MACRO_DEF.finditer(code)
-        ]
-        return tests, mods, macro_gates
 
-    before_code = _strip_raw_ident(_mask_rust(before, blank_strings=True))
-    after_code = _strip_raw_ident(_mask_rust(after, blank_strings=True))
-    if _macro_definitions(before, before_code) != _macro_definitions(after, after_code):
+def rust_tests_preserved(before: str, after: str) -> bool:
+    """Existing tests, and what supplies them, must stay live, identically scoped and unchanged.
+
+    Tests, macro definitions, external modules and macro imports are compared with
+    the full header of every enclosing delimiter, so a platform gate or a wrapper
+    at any level counts as a change. Unbalanced sources fail closed.
+
+    Known limits: glob and module-prefix imports are traced only for macros that a
+    test in the same file calls directly, not through a helper function, a re-export
+    in another module or another file. Ordinary functions a test calls are not
+    protected, because changing them is the task.
+    """
+    old, new = _RustView(before), _RustView(after)
+    if old.spans is None or new.spans is None:
         return False
-    if _inner_cfg_attrs(after, after_code) - _inner_cfg_attrs(before, before_code):
+    if _macro_definitions(old) != _macro_definitions(new):
         return False
-    before_extracted = extract(before, before_code)
-    after_extracted = extract(after, after_code)
-    if before_extracted is None or after_extracted is None:
+    # The diff-only screen joins hunks and cannot see context, so recheck here.
+    if _forbidden_test_attrs(new) - _forbidden_test_attrs(old):
         return False
-    before_items, before_mods, before_gates = before_extracted
-    after_items, after_mods, after_gates = after_extracted
-    if before_gates != after_gates:
+    old_tests, new_tests = _test_items(old), _test_items(new)
+    if old_tests is None or new_tests is None:
         return False
-    protected = RESERVED_TEST_MACROS.copy()
-    for _, body in before_items:
-        protected.update(re.findall(r"\b(\w+)\s*!", _strip_raw_ident(_mask_rust(body))))
-    if _bindings(after, after_code, protected) - _bindings(before, before_code, protected):
+    if Counter(old.key(*t) for t in old_tests) - Counter(new.key(*t) for t in new_tests):
         return False
-    for before_list, after_list in ((before_items, after_items), (before_mods, after_mods)):
-        remaining = list(after_list)
-        for item in before_list:
-            if item not in remaining:
-                return False
-            remaining.remove(item)
+
+    def modules(view: _RustView) -> Counter[str]:
+        return Counter(
+            view.key(_item_start(view.code, m.start()), m.end())
+            for m in _EXT_MOD.finditer(view.code)
+        )
+
+    if modules(old) - modules(new):
+        return False
+    called: set[str] = set()
+    prefixes: set[str] = set()
+    for start, end in old_tests:
+        for path, name in _MACRO_CALL.findall(old.code[start:end]):
+            called.add(name)
+            prefixes.update(_WORD.findall(path))
+    prefixes -= _PATH_ROOTS
+    protected = RESERVED_TEST_MACROS | called
+    if _bindings(new, protected) - _bindings(old, protected):
+        return False
+    if called - RESERVED_TEST_MACROS:
+        old_free, old_gated = _indirect_imports(old, [s for s, _ in old_tests], prefixes)
+        new_free, new_gated = _indirect_imports(new, [s for s, _ in new_tests], prefixes)
+        # Deleting an import or adding a gated one is ordinary. Doing both can gate
+        # one, and respelling it must not hide that, so the texts are not matched up.
+        if old_free - new_free and new_gated - old_gated:
+            return False
     return True
 
 

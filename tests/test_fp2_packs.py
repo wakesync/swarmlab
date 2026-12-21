@@ -5,6 +5,7 @@ import json
 import os
 import shlex
 import subprocess
+from concurrent.futures import CancelledError
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -721,6 +722,140 @@ def test_platform_cfg_on_test_dependencies_rejected(attr: str) -> None:
         assert not rust_tests_preserved(base, gated), gated
 
 
+WINDOWS_GATE = '#[cfg(target_os = "windows")]'
+TEST_FN = "#[test] fn verify() { assert!(true); }"
+MACRO_DEF = "macro_rules! check { () => { panic!() } }"
+
+
+@pytest.mark.parametrize("prefix", ["", "#[inline]\n", "/// Doc.\n#[allow(unused)] // why\n"])
+@pytest.mark.parametrize("inner", [TEST_FN, MACRO_DEF, "mod external;"])
+@pytest.mark.parametrize(
+    "header",
+    [
+        "pub fn outer(cb: fn())",
+        'pub extern "C" fn outer()',
+        "fn outer() -> impl Fn()",
+        "pub const unsafe fn outer()",
+        'pub(crate) const async unsafe extern "C" fn outer()',
+        "pub(in crate::a) fn outer<T>(x: T) where T: Fn() -> fn(), for<'a> &'a T: Send",
+        "fn outer(x: Foo<{ 1 + 1 }>) -> [u8; { 2 }]",
+        "fn outer() -> Foo<{ N }, { M }>",
+        "fn outer(/* fn { */ x: &str)",
+        'fn outer(#[allow(unused)] x: [u8; "};{".len()])',
+        "impl Foo<{ N }> for Bar<{ M }>",
+        "unsafe impl<const N: usize> Foo for fn()",
+        "pub mod outer",
+        "const _: () =",
+    ],
+)
+def test_platform_cfg_on_any_enclosing_item_rejected(header: str, inner: str, prefix: str) -> None:
+    item = f"{prefix}{header} {{\n    {inner}\n}}"
+    if header.endswith("="):
+        item += ";"
+    for lead in ("", "fn first() {}\n", "struct S;\n", "#![allow(unused)]\n"):
+        base = lead + item + "\nfn last() {}\n"
+        assert rust_tests_preserved(base, base)
+        assert rust_tests_preserved(base, base + WINDOWS_GATE + "\nfn extra() {}\n")
+        assert not rust_tests_preserved(
+            base, lead + WINDOWS_GATE + "\n" + item + "\nfn last() {}\n"
+        )
+
+
+def test_platform_cfg_on_method_enclosing_test_rejected() -> None:
+    base = "impl Foo for fn() {\nfn bar() {\n" + TEST_FN + "\n}\n}\n"
+    assert rust_tests_preserved(base, base)
+    assert not rust_tests_preserved(base, WINDOWS_GATE + "\n" + base)
+    assert not rust_tests_preserved(base, base.replace("fn bar", WINDOWS_GATE + "\nfn bar"))
+
+
+def test_macro_wrapped_in_plain_module_rejected() -> None:
+    base = MACRO_DEF + "\nfn run() {}\n"
+    assert not rust_tests_preserved(base, "mod hide {\n" + MACRO_DEF + "\n}\nfn run() {}\n")
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "mod inner { pub use helpers::check; }",
+        "mod inner { pub use helpers::*; }",
+        "#[macro_use]\nextern crate helpers;",
+        "#[macro_use]\n#[allow(unused)]\nmod helpers { pub fn f() {} }",
+        "use helpers::*;",
+        "use helpers::inner;",
+        "use helpers::{other, inner};",
+        "extern crate inner;",
+        "extern crate helpers as inner;",
+    ],
+)
+def test_platform_cfg_on_macro_supplier_rejected(item: str) -> None:
+    test = "\n#[test]\nfn verify() { inner::check!(); }\n"
+    for lead in ("", "fn first() {}\n"):
+        base = lead + item + test
+        assert rust_tests_preserved(base, base)
+        assert not rust_tests_preserved(base, lead + WINDOWS_GATE + "\n" + item + test)
+    if item == "use helpers::*;":  # respelling the import does not hide the gate
+        gated = WINDOWS_GATE + "\nuse helpers::{*};" + test
+        assert not rust_tests_preserved(item + test, gated)
+
+
+def test_platform_cfg_on_unrelated_imports_and_items_allowed() -> None:
+    base = (
+        "use std::collections::*;\nuse crate::field::F;\n"
+        "mod wide {\n    use super::*;\n    pub fn f(cb: fn()) { cb() }\n}\n"
+        "fn helper() -> usize { 1 }\n"
+        "#[test]\nfn verify() { check!(helper() == 1); }\n"
+    )
+    for target in (
+        "use std::",
+        "use crate::",
+        "mod wide",
+        "    use super",
+        "    pub fn f",
+        "fn helper",
+    ):
+        gated = base.replace(target, WINDOWS_GATE + "\n" + target, 1)
+        assert gated != base
+        assert rust_tests_preserved(base, gated), target
+
+
+def test_split_attribute_rechecked_in_full_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Joined added lines read as a platform gate, but the patched file has another one."""
+    main = DEFAULT_MAIN + "#[allow(\nunused,\n)]\nfn helper() {}\n"
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, "pass", main)
+    repo = tmp_path / "repo"
+    diff = (
+        "--- a/verifier/src/main.rs\n+++ b/verifier/src/main.rs\n@@ -3,4 +3,5 @@\n"
+        "-#[allow(\n+#[cfg(\n unused,\n-)]\n"
+        '+target_os = "linux"\n+ )]\n fn helper() {}\n'
+    )
+    assert not inline_tests_changed(FP2_INDEX, diff)
+    assert PatchGuardGate(mirror=repo).inspect(problem, diff).verdict == Verdict.REJECTED_HOSTILE
+    receipt = verify_attempt(problem, attempt(problem, diff), repo, LocalProcessBackend("fixture"))
+    assert receipt.verdict == Verdict.REJECTED_HOSTILE
+
+
+def test_real_field_rs_macro_scopes_are_protected() -> None:
+    repo = os.environ.get("FLASHPROVE_REPO")
+    if not repo:
+        pytest.skip("FLASHPROVE_REPO not set")
+    base = subprocess.check_output(
+        ("git", "show", fp2.BASE_SHA + ":verifier/src/field.rs"), cwd=repo, text=True
+    )
+    lines = base.splitlines(keepends=True)
+    signature = "pub fn of(&self, cells: &[[u8; 16]; 32], set: impl Fn(usize, F)) {"
+    found = [i for i, line in enumerate(lines) if line.strip() == signature]
+    assert len(found) == 3
+    for n, index in enumerate(found):
+        gated = "".join((*lines[:index], WINDOWS_GATE + "\n", *lines[index:]))
+        # The first `of` encloses no macro, so gating it stays ordinary code.
+        assert rust_tests_preserved(base, gated) == (n == 0), index
+    for target in ("pub fn eq_table", "impl Dot {", "use std::hint", "pub fn bits_for"):
+        gated = base.replace(target, WINDOWS_GATE + "\n" + target, 1)
+        assert gated != base and rust_tests_preserved(base, gated), target
+
+
 @pytest.mark.parametrize(
     "snippet",
     [
@@ -765,10 +900,11 @@ def _finish_agent(
     pid: str, tmp_path: Path, diffs: list[str], decisions: list[live.GateDecision]
 ) -> tuple[live.LiveMicroVMAgent, Mock, Mock]:
     worker, gate = Mock(spec=live.RemoteWorkerClient), Mock()
-    worker.diff.side_effect = [live.DiffResult(d, (), None) for d in diffs]
+    problem = build_fp2_problem(pid)
+    worker.diff.side_effect = [live.DiffResult(d, (), problem.base_sha) for d in diffs]
     gate.inspect.side_effect = decisions
     agent = live.LiveMicroVMAgent(
-        problem=build_fp2_problem(pid),
+        problem=problem,
         llm=Mock(),
         worker=worker,
         witness=Mock(spec=live.RemoteWorkerClient),
@@ -824,6 +960,50 @@ def test_finish_precheck_lets_agent_correct_a_rejected_diff(tmp_path: Path) -> N
     agent, worker, _ = _finish_agent(FP2_FAST, tmp_path, [], [])
     assert check(agent, outcome()) is done
     worker.diff.assert_not_called()
+
+
+def test_finish_precheck_errors_are_advisory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    done = live.ToolResult("finish", True, "submitted", 0, 5, True, "summary")
+    bad = live.GateDecision(False, Verdict.REJECTED_HOSTILE, "protected inline tests")
+
+    def check(agent: live.LiveMicroVMAgent) -> live.ToolResult:
+        state = live.LiveRunOutcome("max_turns", 1, 0.0, 0, 0)
+        result = agent._precheck_finish(  # pyright: ignore[reportPrivateUsage]
+            done, "session", state, 0
+        )
+        assert state.finish_prechecks_failed == (result is not done)
+        return result
+
+    for error in (RuntimeError("gate bug"), RecursionError(), OSError("mirror")):
+        agent, _, gate = _finish_agent(FP2_INDEX, tmp_path, ["a"], [])
+        gate.inspect.side_effect = error
+        assert check(agent) is done
+
+    for stop in (KeyboardInterrupt(), SystemExit(), live.ReplayDeferred(), CancelledError()):
+        agent, _, gate = _finish_agent(FP2_INDEX, tmp_path, ["a"], [])
+        gate.inspect.side_effect = stop
+        with pytest.raises(type(stop)):
+            check(agent)
+
+    # A session on another base is left to the submission path to report.
+    agent, worker, gate = _finish_agent(FP2_INDEX, tmp_path, [], [])
+    for base in (None, "0" * 40):
+        worker.diff.side_effect = [live.DiffResult("a", (), base)]
+        assert check(agent) is done
+    gate.inspect.assert_not_called()
+
+    # A stopping run spends no time on the advisory check.
+    agent, worker, _ = _finish_agent(FP2_INDEX, tmp_path, ["a"], [bad])
+    agent._replay_cancelled = lambda: True  # pyright: ignore[reportPrivateUsage]
+    assert check(agent) is done
+    worker.diff.assert_not_called()
+
+    agent, _, _ = _finish_agent(FP2_INDEX, tmp_path, ["a"], [bad])
+    clock = Mock(side_effect=[10.0, 10.25])
+    monkeypatch.setattr(live.time, "monotonic", clock)
+    assert check(agent).duration_ms == 255
 
 
 def test_rust_inline_test_wrapped_mod_bypass(

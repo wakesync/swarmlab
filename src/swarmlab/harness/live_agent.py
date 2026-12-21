@@ -55,7 +55,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import Future, wait
+from concurrent.futures import CancelledError, Future, wait
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from http.client import HTTPMessage
@@ -4517,7 +4517,8 @@ class LiveMicroVMAgent:
 
         Advisory only: the same gate still decides at submission. It applies to packs
         with protected inline tests, at most ``_MAX_FINISH_PRECHECKS`` times, and never
-        on the last turn. Infrastructure errors leave the finish call unchanged.
+        on the last turn or once the run is stopping. Any ordinary error here leaves
+        the finish call unchanged; cancellation still propagates.
         """
         rules = fp2_inline_test_rules(self._problem.problem_id)
         if (
@@ -4526,27 +4527,34 @@ class LiveMicroVMAgent:
             or turn + 1 >= self._limits.max_turns
         ):
             return result
+        started = time.monotonic()
         try:
-            patch = self._worker.diff(session_id).diff
-        except WorkerError:
-            return result
-        if not patch.strip() or patch == self._seed_patch:
-            return result
-        decision = self._gate.inspect(self._problem, patch)
-        if decision.ok or decision.verdict not in (
-            Verdict.REJECTED_HOSTILE,
-            Verdict.REJECTED_VACUOUS,
-        ):
+            if self._replay_cancelled is not None and self._replay_cancelled():
+                return result
+            diff = self._worker.diff(session_id)
+            if diff.base_sha != self._problem.base_sha:
+                return result  # _submit reports this as a worker error
+            if not diff.diff.strip() or diff.diff == self._seed_patch:
+                return result
+            decision = self._gate.inspect(self._problem, diff.diff)
+            if decision.ok or decision.verdict not in (
+                Verdict.REJECTED_HOSTILE,
+                Verdict.REJECTED_VACUOUS,
+            ):
+                return result
+            reason = _diagnostic(decision.reason or "rejected", self._sensitive_values)
+        except (ReplayDeferred, CancelledError):
+            raise
+        except Exception:
             return result
         outcome.finish_prechecks_failed += 1
-        reason = _diagnostic(decision.reason or "rejected", self._sensitive_values)
         return ToolResult(
             result.name,
             False,
             f"not submitted: the pre-submission check rejected your diff: {reason}\n{rules}\n"
             "Correct the diff (git diff shows it), then call finish again.",
             None,
-            result.duration_ms,
+            result.duration_ms + max(0, int((time.monotonic() - started) * 1000)),
         )
 
     def _verified_niche_seed_patch(self, attempt_id: str, expected_patch: str) -> str | None:

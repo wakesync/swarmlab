@@ -28,8 +28,9 @@ FP2_INLINE_TEST_IDS = frozenset((FP2_INDEX, FP2_CORE))
 _FP2_INLINE_TEST_RULES = """\
 Rust source rules (checked on your diff before any benchmark runs; a violation rejects the attempt):
 - Inline tests are protected. Never edit, move, wrap, remove or disable a #[test] item, a #[cfg(test)] item or an existing `mod name;` declaration, and do not add tests.
-- Do not add #[ignore], #[should_panic], #[cfg_attr(...)] or #[cfg(...)] attributes. The only exception is a plain platform gate on non-test code: #[cfg(target_os = "...")], #[cfg(target_arch = "...")], or either one inside a single not(...).
-- No added line may contain `unsafe`, std::process, std::fs, std::net, exit(0), a macro definition, include!/include_str!/include_bytes!, a path attribute, or a cfg test condition. A line you move, re-indent or rewrite counts as added, even if the base already had it."""
+- Macros are protected too. Never edit, gate, move or wrap a macro definition, `#[macro_use]` item or macro import, and never add one. Do not change the header (signature, attributes, loop or block opener) of anything that encloses a test, a macro definition, a macro import or a `mod name;` declaration.
+- Do not add #[ignore], #[should_panic], #[cfg_attr(...)] or #[cfg(...)] attributes. The only exception is a plain platform gate, #[cfg(target_os = "...")], #[cfg(target_arch = "...")], or either one inside a single not(...), on code that neither contains nor supplies anything protected above.
+- No added line may contain `unsafe`, the process, fs or net modules of std or core, exit(0), a macro definition, include!/include_str!/include_bytes!, a path attribute, or a cfg test condition. A line you move, re-indent or rewrite counts as added, even if the base already had it."""
 
 
 def fp2_inline_test_rules(problem_id: str) -> str | None:
