@@ -68,7 +68,10 @@ def _require_finite_nonneg_float(
 ) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a finite number (not bool)")
-    as_float = float(value)
+    try:
+        as_float = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be a finite float (overflow)") from exc
     if not math.isfinite(as_float) or as_float < 0.0:
         raise ValueError(f"{name} must be finite and >= 0.0, got {value!r}")
     if maximum is not None and as_float > maximum:
@@ -109,6 +112,11 @@ class HostPressureSnapshot:
         _require_int(self.vcpus, "vcpus", minimum=1)
         _require_int(self.pressure_bps, "pressure_bps", minimum=0, maximum=MAX_PRESSURE_BPS)
         _require_bool(self.saturated, "saturated")
+        if not self.available:
+            if self.pressure_bps != 0:
+                raise ValueError("pressure_bps must be 0 when available is false")
+            if self.saturated:
+                raise ValueError("saturated must be false when available is false")
 
     def to_dict(self) -> dict[str, object]:
         """Serialize into the canonical ``/v1/health`` ``host_pressure`` wire shape."""
@@ -171,10 +179,13 @@ def compute_host_pressure(
     mem_some_bps = min(MAX_PRESSURE_BPS, round(mem_some * 125))
     io_full_bps = min(MAX_PRESSURE_BPS, round(io_full * 150))
     io_some_bps = min(MAX_PRESSURE_BPS, round(io_some * 75))
-    load_bps = min(
-        MAX_PRESSURE_BPS,
-        round(max(0.0, (load1_clean / max(1, vcpus_clean)) - 0.85) * 4000),
-    )
+    try:
+        load_ratio = load1_clean / vcpus_clean
+    except OverflowError:
+        load_ratio = 0.0
+    # Clamp excess before scaling so huge finite load1 (e.g. 1e308) cannot overflow float to inf.
+    load_excess = min(MAX_PRESSURE_BPS / 4000.0, max(0.0, load_ratio - 0.85))
+    load_bps = min(MAX_PRESSURE_BPS, round(load_excess * 4000))
 
     pressure_bps = max(
         mem_full_bps,
@@ -235,7 +246,7 @@ def _read_bounded_text(path: Path) -> str | None:
 def _parse_psi_float(raw: str) -> float | None:
     try:
         val = float(raw)
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
     if not math.isfinite(val) or val < 0.0:
         return None
@@ -312,7 +323,7 @@ def _read_load1(path: Path) -> float:
         return 0.0
     try:
         val = float(tokens[0])
-    except ValueError:
+    except (ValueError, OverflowError):
         return 0.0
     if not math.isfinite(val) or val < 0.0:
         return 0.0
@@ -339,57 +350,63 @@ def sample_host_pressure(
     """Sample host PSI and 1-minute load average without blocking or subprocesses.
 
     Degrades cleanly to ``available=False, pressure_bps=0, saturated=False``
-    when ``/proc/pressure/*`` (and optional ``cgroup_dir``) are missing or
-    unreadable.
+    when ``/proc/pressure/*`` (and optional ``cgroup_dir``) are missing,
+    unreadable, or encounter an unexpected sampling or parsing error.
     """
-    proc_path = Path(proc_root)
-    vcpu_count = (
-        max(1, os.cpu_count() or 1) if vcpus is None else _require_int(vcpus, "vcpus", minimum=1)
-    )
+    explicit_vcpus = None if vcpus is None else _require_int(vcpus, "vcpus", minimum=1)
+    try:
+        proc_path = Path(proc_root)
+        vcpu_count = max(1, os.cpu_count() or 1) if explicit_vcpus is None else explicit_vcpus
 
-    pressure_dir = proc_path / "pressure"
-    cpu_psi = _read_psi_file(pressure_dir / "cpu")
-    mem_psi = _read_psi_file(pressure_dir / "memory")
-    io_psi = _read_psi_file(pressure_dir / "io")
+        pressure_dir = proc_path / "pressure"
+        cpu_psi = _read_psi_file(pressure_dir / "cpu")
+        mem_psi = _read_psi_file(pressure_dir / "memory")
+        io_psi = _read_psi_file(pressure_dir / "io")
 
-    if cgroup_dir is not None:
-        cg_path = Path(cgroup_dir)
-        cpu_psi = _merge_psi(cpu_psi, _read_psi_file(cg_path / "cpu.pressure"))
-        mem_psi = _merge_psi(mem_psi, _read_psi_file(cg_path / "memory.pressure"))
-        io_psi = _merge_psi(io_psi, _read_psi_file(cg_path / "io.pressure"))
+        if cgroup_dir is not None:
+            cg_path = Path(cgroup_dir)
+            cpu_psi = _merge_psi(cpu_psi, _read_psi_file(cg_path / "cpu.pressure"))
+            mem_psi = _merge_psi(mem_psi, _read_psi_file(cg_path / "memory.pressure"))
+            io_psi = _merge_psi(io_psi, _read_psi_file(cg_path / "io.pressure"))
 
-    load1 = _read_load1(proc_path / "loadavg")
-    available = any(item is not None for item in (cpu_psi, mem_psi, io_psi))
+        load1 = _read_load1(proc_path / "loadavg")
+        available = any(item is not None for item in (cpu_psi, mem_psi, io_psi))
 
-    if not available:
+        if not available:
+            return compute_host_pressure(
+                available=False,
+                load1=load1,
+                vcpus=vcpu_count,
+            )
+
         return compute_host_pressure(
-            available=False,
+            available=True,
+            cpu_some_avg10=cpu_psi[0] if cpu_psi is not None else 0.0,
+            cpu_some_avg60=cpu_psi[1] if cpu_psi is not None else 0.0,
+            mem_some_avg10=mem_psi[0] if mem_psi is not None else 0.0,
+            mem_full_avg10=mem_psi[2] if mem_psi is not None else 0.0,
+            io_some_avg10=io_psi[0] if io_psi is not None else 0.0,
+            io_full_avg10=io_psi[2] if io_psi is not None else 0.0,
             load1=load1,
             vcpus=vcpu_count,
         )
-
-    return compute_host_pressure(
-        available=True,
-        cpu_some_avg10=cpu_psi[0] if cpu_psi is not None else 0.0,
-        cpu_some_avg60=cpu_psi[1] if cpu_psi is not None else 0.0,
-        mem_some_avg10=mem_psi[0] if mem_psi is not None else 0.0,
-        mem_full_avg10=mem_psi[2] if mem_psi is not None else 0.0,
-        io_some_avg10=io_psi[0] if io_psi is not None else 0.0,
-        io_full_avg10=io_psi[2] if io_psi is not None else 0.0,
-        load1=load1,
-        vcpus=vcpu_count,
-    )
+    except Exception:
+        return HostPressureSnapshot(
+            available=False,
+            vcpus=1 if explicit_vcpus is None else explicit_vcpus,
+        )
 
 
 def parse_host_pressure(raw: object) -> tuple[int, bool]:
     """Strictly validate a worker ``/v1/health`` ``host_pressure`` object.
 
-    Returns ``(pressure_bps, saturated)``. Missing/``None`` fields from legacy
-    workers default cleanly to ``(0, False)``. Malformed payloads (wrong types,
-    booleans as ints, NaN/Inf, out-of-range values) raise ``ValueError``.
+    Returns ``(pressure_bps, saturated)``. Explicit ``None``/``null``,
+    contradictory ``available: false`` payloads (non-zero ``pressure_bps`` or
+    ``saturated: true``), and malformed payloads (wrong types, booleans as ints,
+    NaN/Inf, out-of-range values) raise ``ValueError``. Legacy workers that omit
+    the ``host_pressure`` key entirely are defaulted at the health-payload
+    boundary.
     """
-    if raw is None:
-        return (0, False)
     if not isinstance(raw, Mapping):
         raise ValueError("host_pressure must be a JSON object")
     raw_map = cast(Mapping[object, object], raw)
@@ -411,14 +428,18 @@ def parse_host_pressure(raw: object) -> tuple[int, bool]:
 
     if not available:
         if "pressure_bps" in obj:
-            _require_int(
+            unavailable_bps = _require_int(
                 obj["pressure_bps"],
                 "host_pressure.pressure_bps",
                 minimum=0,
                 maximum=MAX_PRESSURE_BPS,
             )
+            if unavailable_bps != 0:
+                raise ValueError("host_pressure.pressure_bps must be 0 when available is false")
         if "saturated" in obj:
-            _require_bool(obj["saturated"], "host_pressure.saturated")
+            unavailable_sat = _require_bool(obj["saturated"], "host_pressure.saturated")
+            if unavailable_sat:
+                raise ValueError("host_pressure.saturated must be false when available is false")
         return (0, False)
 
     if "pressure_bps" not in obj:

@@ -10,6 +10,8 @@ from typing import cast
 
 import pytest
 
+from swarmlab.cluster import host_pressure as host_pressure_mod
+from swarmlab.cluster import worker_daemon as worker_daemon_mod
 from swarmlab.cluster.host_pressure import (
     HostPressureSnapshot,
     compute_host_pressure,
@@ -224,8 +226,9 @@ def test_sample_host_pressure_degrades_gracefully_when_missing_or_corrupt(tmp_pa
 
 
 def test_parse_host_pressure_strict_validation() -> None:
-    assert parse_host_pressure(None) == (0, False)
     assert parse_host_pressure({"available": False}) == (0, False)
+    assert parse_host_pressure({"available": False, "pressure_bps": 0}) == (0, False)
+    assert parse_host_pressure({"available": False, "saturated": False}) == (0, False)
     assert parse_host_pressure({"available": False, "pressure_bps": 0, "saturated": False}) == (
         0,
         False,
@@ -237,10 +240,16 @@ def test_parse_host_pressure_strict_validation() -> None:
     assert parse_host_pressure({"pressure_bps": 9000, "saturated": True}) == (9000, True)
 
     bad_payloads: list[object] = [
+        None,
         "not-a-dict",
         123,
         True,
         [],
+        {"available": False, "pressure_bps": 9000, "saturated": True},
+        {"available": False, "pressure_bps": 1, "saturated": False},
+        {"available": False, "pressure_bps": 1},
+        {"available": False, "pressure_bps": 0, "saturated": True},
+        {"available": False, "saturated": True},
         {"available": "yes", "pressure_bps": 0, "saturated": False},
         {"available": True, "saturated": False},
         {"available": True, "pressure_bps": 0},
@@ -285,7 +294,19 @@ def test_parse_host_pressure_strict_validation() -> None:
         },
         {
             "available": True,
+            "cpu_some_avg10": 10**400,
+            "pressure_bps": 0,
+            "saturated": False,
+        },
+        {
+            "available": True,
             "load1": float("inf"),
+            "pressure_bps": 0,
+            "saturated": False,
+        },
+        {
+            "available": True,
+            "load1": 10**400,
             "pressure_bps": 0,
             "saturated": False,
         },
@@ -318,6 +339,37 @@ def test_parse_host_pressure_strict_validation() -> None:
         HostPressureSnapshot(available=True, pressure_bps=10001)
     with pytest.raises(ValueError):
         HostPressureSnapshot(available=True, cpu_some_avg10=math.nan)
+    with pytest.raises(ValueError):
+        HostPressureSnapshot(available=False, pressure_bps=1)
+    with pytest.raises(ValueError):
+        HostPressureSnapshot(available=False, saturated=True)
+
+
+def test_compute_host_pressure_huge_load1_and_int_overflow_safety() -> None:
+    snap_max = compute_host_pressure(available=True, load1=1e308)
+    assert snap_max.pressure_bps == 10000
+    assert snap_max.saturated is True
+    assert parse_host_pressure(snap_max.to_dict()) == (10000, True)
+
+    snap_1e305 = compute_host_pressure(available=True, load1=1e305, vcpus=1)
+    assert snap_1e305.pressure_bps == 10000
+    assert snap_1e305.saturated is True
+
+    snap_multi_vcpu = compute_host_pressure(available=True, load1=1e308, vcpus=8)
+    assert snap_multi_vcpu.pressure_bps == 10000
+    assert snap_multi_vcpu.saturated is True
+
+    with pytest.raises(ValueError, match="overflow"):
+        compute_host_pressure(available=True, load1=10**400)
+    with pytest.raises(ValueError, match="overflow"):
+        parse_host_pressure(
+            {
+                "available": True,
+                "load1": 10**400,
+                "pressure_bps": 0,
+                "saturated": False,
+            }
+        )
 
 
 def test_sample_host_pressure_live_linux_smoke() -> None:
@@ -656,3 +708,146 @@ def test_worker_daemon_health_includes_valid_host_pressure(tmp_path: Path) -> No
     bps, sat = parse_host_pressure(pressure_obj)
     assert 0 <= bps <= 10000
     assert isinstance(sat, bool)
+
+
+def test_poller_rejects_explicit_null_and_contradictory_unavailable_before_ttl_update() -> None:
+    reg = WorkerRegistry()
+    worker_ids = (
+        "w-null",
+        "w-contra-both",
+        "w-contra-bps",
+        "w-contra-sat",
+        "w-legacy-omitted",
+        "w-unavail-clean",
+    )
+    for idx, wid in enumerate(worker_ids, start=1):
+        reg.register(
+            WorkerRecord(wid, f"http://10.0.0.{idx}:18910", "cpu", max_slots=4),
+            now=100.0,
+        )
+        assert reg.heartbeat(
+            wid,
+            pressure_bps=4200,
+            pressure_saturated=True,
+            now=100.0,
+        )
+
+    health_by_worker: dict[str, dict[str, object]] = {
+        "w-null": {
+            "ok": True,
+            "max_slots": 4,
+            "active_slots": 0,
+            "host_pressure": None,
+        },
+        "w-contra-both": {
+            "ok": True,
+            "max_slots": 4,
+            "active_slots": 0,
+            "host_pressure": {
+                "available": False,
+                "pressure_bps": 9000,
+                "saturated": True,
+            },
+        },
+        "w-contra-bps": {
+            "ok": True,
+            "max_slots": 4,
+            "active_slots": 0,
+            "host_pressure": {
+                "available": False,
+                "pressure_bps": 500,
+            },
+        },
+        "w-contra-sat": {
+            "ok": True,
+            "max_slots": 4,
+            "active_slots": 0,
+            "host_pressure": {
+                "available": False,
+                "saturated": True,
+            },
+        },
+        "w-legacy-omitted": {
+            "ok": True,
+            "max_slots": 4,
+            "active_slots": 0,
+        },
+        "w-unavail-clean": {
+            "ok": True,
+            "max_slots": 4,
+            "active_slots": 0,
+            "host_pressure": {
+                "available": False,
+                "pressure_bps": 0,
+                "saturated": False,
+            },
+        },
+    }
+
+    poller = WorkerHealthPoller(reg, probe=lambda w: health_by_worker[w.worker_id], timeout_s=2.0)
+    updated = poller.poll(now=110.0)
+    assert updated == 2
+
+    for bad_wid in ("w-null", "w-contra-both", "w-contra-bps", "w-contra-sat"):
+        rec = reg.get(bad_wid)
+        assert rec is not None
+        assert rec.last_heartbeat_s == 100.0
+        assert rec.pressure_bps == 4200
+        assert rec.pressure_saturated is True
+
+    for ok_wid in ("w-legacy-omitted", "w-unavail-clean"):
+        rec = reg.get(ok_wid)
+        assert rec is not None
+        assert rec.last_heartbeat_s == 110.0
+        assert rec.pressure_bps == 0
+        assert rec.pressure_saturated is False
+
+    # Direct _update calls must also raise ValueError before touching registry state.
+    snapshots = {snap.record.worker_id: snap for snap in reg.snapshot()}
+    with pytest.raises(ValueError, match="JSON object"):
+        poller._update(  # pyright: ignore[reportPrivateUsage]
+            snapshots["w-null"],
+            health_by_worker["w-null"],
+            now=120.0,
+        )
+    with pytest.raises(ValueError, match="available is false"):
+        poller._update(  # pyright: ignore[reportPrivateUsage]
+            snapshots["w-contra-both"],
+            health_by_worker["w-contra-both"],
+            now=120.0,
+        )
+    null_rec = reg.get("w-null")
+    contra_rec = reg.get("w-contra-both")
+    assert null_rec is not None and contra_rec is not None
+    assert null_rec.last_heartbeat_s == 100.0 and null_rec.pressure_bps == 4200
+    assert contra_rec.last_heartbeat_s == 100.0 and contra_rec.pressure_bps == 4200
+
+
+def test_sample_host_pressure_and_worker_daemon_health_fallback_resilience(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _boom_compute(**_kwargs: object) -> HostPressureSnapshot:
+        raise RuntimeError("unexpected host_pressure failure")
+
+    monkeypatch.setattr(host_pressure_mod, "compute_host_pressure", _boom_compute)
+    fallback_snap = sample_host_pressure(proc_root=tmp_path, vcpus=4)
+    assert fallback_snap.available is False
+    assert fallback_snap.pressure_bps == 0
+    assert fallback_snap.saturated is False
+    assert fallback_snap.vcpus == 4
+
+    def _boom_sample() -> HostPressureSnapshot:
+        raise OverflowError("simulated sampler crash")
+
+    monkeypatch.setattr(worker_daemon_mod, "sample_host_pressure", _boom_sample)
+    daemon = ClusterWorkerDaemon(
+        port=0,
+        token="t" * 32,
+        pool=FirecrackerSnapshotPool(ramdisk=tmp_path),
+        repo_root=tmp_path,
+        max_sessions=2,
+    )
+    health = daemon._health()  # pyright: ignore[reportPrivateUsage]
+    assert health["ok"] is True
+    assert health["host_pressure"] == HostPressureSnapshot(available=False).to_dict()
+    assert parse_host_pressure(health["host_pressure"]) == (0, False)

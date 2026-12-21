@@ -415,6 +415,8 @@ class WorkerHealthPoller:
         if "daemon_id" in data and data["daemon_id"] is not None:
             daemon_id = _nonempty_str(data["daemon_id"], "daemon_id")
 
+        # Reserve legacy (0, False) defaults strictly for payloads omitting host_pressure;
+        # explicit null or contradictory/malformed payloads raise ValueError before heartbeat.
         pressure_bps, pressure_saturated = (
             parse_host_pressure(data["host_pressure"]) if "host_pressure" in data else (0, False)
         )

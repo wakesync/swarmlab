@@ -77,7 +77,7 @@ from swarmlab.sandbox.patch_guard import inspect_unified_diff
 from swarmlab.sandbox.protocol import ExecutionRequest
 from swarmlab.sandbox.thin_storage import DmThinPool, ThinPoolConfig, maintenance_budget, pressure
 
-from .host_pressure import sample_host_pressure
+from .host_pressure import HostPressureSnapshot, sample_host_pressure
 from .worker_ticket import TicketEnforcer
 
 MIN_WORKER_TOKEN_BYTES = 32
@@ -2231,6 +2231,13 @@ class ClusterWorkerDaemon:
             maximum = min(
                 self.max_sessions, active + min(free_cap, cast(int, gpu["available_gpu_slots"]))
             )
+        try:
+            host_pressure = sample_host_pressure().to_dict()
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "host pressure sampling failed: %s", type(exc).__name__
+            )
+            host_pressure = HostPressureSnapshot(available=False).to_dict()
         return {
             **gpu,
             "hardware": self.hardware,
@@ -2255,7 +2262,7 @@ class ClusterWorkerDaemon:
             "jailed_verify": bool(self.jailed_verify),
             "max_sessions": self.max_sessions,
             "snapshots_cached": self.pool.cached(),
-            "host_pressure": sample_host_pressure().to_dict(),
+            "host_pressure": host_pressure,
         }
 
     def _route(self, method: str, path: str, raw: bytes) -> dict[str, object]:
