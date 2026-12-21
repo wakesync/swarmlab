@@ -1,0 +1,19 @@
+{
+  "lean_toolchain": "leanprover/lean4:v4.14.0",
+  "manifest_sha256": "e78e94dd8411bc6f2c262838a71adcf1ff7bafeb5da93ebfd2b9216deb1106c4",
+  "pack_id": "lean4-proof-mini",
+  "pack_version": 1,
+  "task_count": 10,
+  "task_digests": {
+    "lean4-proof-01-nat-add-comm": "432bffe5858b6c1a6dfd184b42449c1c29841130bb28ce3755e408ff964479c9",
+    "lean4-proof-02-nat-add-assoc": "ac97c4c88a63a43696cf9ac552bd8f3d01007137a629bcf820e75a1e675d0736",
+    "lean4-proof-03-list-append-assoc": "940c0e51fd166fe23879859819a1df43962eb0bfdd205bc7041318cdca0ec7b9",
+    "lean4-proof-04-list-length-reverse": "232e5fea0237a184dbba5d1465b6f6920dcfc05753a437f6a8b250110ca64333",
+    "lean4-proof-05-bool-demorgan": "a896c16d3840ff6c52fa15bdfce39ad7ac1f72d9ea238b7087d96c602225e575",
+    "lean4-proof-06-nat-mul-zero": "883b8b68ba5f4170e1eda3b88563a480b57e5acf83c839a0281ee742b3ffd9d7",
+    "lean4-proof-07-option-map-comp": "100120e961822e299d5eb6ea69b835d1e89dc45decb86bc501654082fcc57eb7",
+    "lean4-proof-08-list-reverse-involutive": "046b9634689513f08e56c9a4df0892d2b27b8d4885229dd5320ef224e29dc151",
+    "lean4-proof-09-nat-succ-add": "6d9a76cd8a46a07f8f398b4d4d827095cf6db7a549cc8a8f83577b13c558e0fe",
+    "lean4-proof-10-tree-mirror-size": "db4de9449d07223c06c50318afa0f376eda6ecaec66c66165bbcbbf29628cb9d"
+  }
+}
