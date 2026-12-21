@@ -184,7 +184,7 @@ Additional repository scripts under `scripts/`:
 | `src/swarmlab/dashboard/` | Layer 2 read-only dashboard server and deterministic static frontier explorer exporter |
 | `src/swarmlab/cli.py` | Layer 3 thin CLI entrypoint |
 | `problems/` | Frozen problem specifications and locks (`flashprove/`, `dafny-repair-mini/`) |
-| `scripts/` | Gate runner, AST architecture linter, doc checker, spec-lock verifier, benchmark and export runners |
+| `scripts/` | Runtime architecture linter, Quint and spec-lock verifiers, interrogation, benchmark, and export runners |
 | `.smithers/` | Durable Smithers research-loop workflow |
 | `shadow-stack.toml` | Authoritative schema v2 governance and gate configuration |
 | `board/` | Git-native YAML task board (`board/tasks/`) and protocol ([board/README.md](board/README.md)) |

@@ -44,7 +44,7 @@ Distinguish between `FAILED` (a deterministic check found a real defect) and `IN
 - **`[gate:runtime_lint]` failures:**
   - Check runtime guards, forbidden calls and file-specific network imports in `scripts/arch_lint.py`.
 - **`[gate:patch_guard]` failures:**
-  - Verify `SHADOW_STACK_PATCH_GUARD_BASE` against the trusted comparison commit. Revert unintended workflow edits or request maintainer approval scoped to the exact HEAD and frozen path.
+  - Verify `SHADOW_STACK_PATCH_GUARD_BASE` against the trusted comparison commit. Frozen paths are `.github/workflows/**`, `shadow-stack.toml`, `pyproject.toml`, and `uv.lock`; revert unintended edits to those files or request maintainer approval scoped to the exact HEAD and frozen paths.
 - **`[gate:hygiene]` failures:**
   - Hygiene violation: remove API key prefixes, PEM headers, absolute home paths, or em dashes from code, comments, and Markdown.
 - **`[gate:docs]` failures:**

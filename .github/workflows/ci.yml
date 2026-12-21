@@ -16,9 +16,11 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
-  gates:
+  patch-guard:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 10
+    outputs:
+      diff_base: ${{ steps.base.outputs.diff_base }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -26,6 +28,7 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Resolve trusted patch-guard base
+        id: base
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -55,8 +58,91 @@ jobs:
           if [ "$EVENT_NAME" = pull_request ]; then
             DIFF_BASE="$(git merge-base "$base" HEAD)"
           fi
+          if [ -z "$DIFF_BASE" ]; then
+            echo "::error::Failed to resolve patch guard diff base"
+            exit 1
+          fi
           echo "POLICY_SHA=$base" >> "$GITHUB_ENV"
           echo "SHADOW_STACK_PATCH_GUARD_BASE=$DIFF_BASE" >> "$GITHUB_ENV"
+          echo "diff_base=$DIFF_BASE" >> "$GITHUB_OUTPUT"
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Enforce trusted patch-guard policy
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          TRANSITION_BASE_SHA: 3a76eb81d7724f254830a8b226b0e3b380527625
+          BOOTSTRAP_SHADOW_STACK_REV: 6f673e12e382b69a6c6f95e2f68a72f6e48064bd
+          SHADOW_STACK_FROZEN_APPROVAL: ${{ vars.SHADOW_STACK_FROZEN_APPROVAL }}
+        run: |
+          set -euo pipefail
+          if git show "$POLICY_SHA:shadow-stack.toml" > "$RUNNER_TEMP/policy.toml" 2>/dev/null &&
+             grep -q '^\[patch_guard\]' "$RUNNER_TEMP/policy.toml"; then
+            if ! git show "$POLICY_SHA:uv.lock" > "$RUNNER_TEMP/uv.lock" 2>/dev/null; then
+              echo "::error::Trusted base lacks uv.lock for pinned shadow-stack revision"
+              exit 1
+            fi
+            SHADOW_STACK_REV="$(python3 -I - "$RUNNER_TEMP/uv.lock" <<'PY'
+          import re
+          import sys
+          import tomllib
+
+          with open(sys.argv[1], "rb") as f:
+              data = tomllib.load(f)
+          for pkg in data.get("package", []):
+              if pkg.get("name") == "shadow-stack":
+                  source = pkg.get("source")
+                  git_url = source.get("git", "") if isinstance(source, dict) else ""
+                  match = re.fullmatch(
+                      r"https://github\.com/wakesync/shadow-stack\.git(?:\?[^#]*)?#([0-9a-fA-F]{40})",
+                      git_url,
+                  )
+                  if match:
+                      print(match.group(1).lower())
+                      raise SystemExit(0)
+          raise SystemExit(1)
+          PY
+          )"
+            if [ -z "$SHADOW_STACK_REV" ]; then
+              echo "::error::Trusted base uv.lock lacks a pinned wakesync/shadow-stack revision"
+              exit 1
+            fi
+          elif [[ "$GITHUB_EVENT_NAME" == pull_request && "$PR_NUMBER" == 179 ]] ||
+               [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main && "$POLICY_SHA" == "$TRANSITION_BASE_SHA" ]]; then
+            # Initial adoption: use explicit hardcoded trusted bootstrap policy and runner revision.
+            SHADOW_STACK_REV="$BOOTSTRAP_SHADOW_STACK_REV"
+            cat > "$RUNNER_TEMP/policy.toml" <<'EOF'
+          schema_version = 2
+          strict = true
+
+          [patch_guard]
+          frozen_paths = [".github/workflows/**", "shadow-stack.toml", "pyproject.toml", "uv.lock"]
+          allow_frozen = []
+          forbid_binary = true
+          include_untracked = true
+          EOF
+          else
+            echo "::error::Trusted base lacks a patch_guard policy"
+            exit 1
+          fi
+          cd "$RUNNER_TEMP"
+          uvx --no-config --isolated --no-env-file \
+            --from "shadow-stack @ git+https://github.com/wakesync/shadow-stack.git@${SHADOW_STACK_REV}" \
+            shadow-stack --root "$GITHUB_WORKSPACE" patch-guard \
+            --base "$SHADOW_STACK_PATCH_GUARD_BASE" \
+            --policy-config "$RUNNER_TEMP/policy.toml"
+
+  gates:
+    needs: [patch-guard]
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
@@ -77,25 +163,6 @@ jobs:
           key: quint-${{ runner.os }}-${{ runner.arch }}-0.33.1
       - run: npm install -g @informalsystems/quint@0.33.1
       - run: uv sync --locked
-      - name: Enforce trusted patch-guard policy
-        env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          TRANSITION_BASE_SHA: 3a76eb81d7724f254830a8b226b0e3b380527625
-          SHADOW_STACK_FROZEN_APPROVAL: ${{ vars.SHADOW_STACK_FROZEN_APPROVAL }}
-        run: |
-          set -euo pipefail
-          if git show "$POLICY_SHA:shadow-stack.toml" > "$RUNNER_TEMP/policy.toml" &&
-             grep -q '^\[patch_guard\]' "$RUNNER_TEMP/policy.toml"; then
-            uv run --locked shadow-stack patch-guard --base "$SHADOW_STACK_PATCH_GUARD_BASE" \
-              --policy-config "$RUNNER_TEMP/policy.toml"
-          elif [[ "$GITHUB_EVENT_NAME" == pull_request && "$PR_NUMBER" == 179 ]] ||
-               [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main && "$POLICY_SHA" == "$TRANSITION_BASE_SHA" ]]; then
-            # Only the initial adoption can use the candidate policy.
-            uv run --locked shadow-stack patch-guard --base "$SHADOW_STACK_PATCH_GUARD_BASE"
-          else
-            echo "::error::Trusted base lacks a patch_guard policy"
-            exit 1
-          fi
       - name: Install Smithers sidecar dependencies
         working-directory: .smithers
         run: pnpm install --frozen-lockfile
@@ -104,6 +171,7 @@ jobs:
         run: pnpm run typecheck
       - run: uv run --locked shadow-stack gate all --no-cache
         env:
+          SHADOW_STACK_PATCH_GUARD_BASE: ${{ needs.patch-guard.outputs.diff_base }}
           SHADOW_STACK_FROZEN_APPROVAL: ${{ vars.SHADOW_STACK_FROZEN_APPROVAL }}
       - run: uv run --locked shadow-stack gate --verify-receipt .runs/gates/latest.json
       - uses: actions/upload-artifact@v4

@@ -68,7 +68,7 @@ reviewer_families = ["anthropic", "openai", "google"]
 state_dir = ".runs/doom-loop"
 
 [patch_guard]
-frozen_paths = [".github/workflows/**"]
+frozen_paths = [".github/workflows/**", "shadow-stack.toml", "pyproject.toml", "uv.lock"]
 allow_frozen = []
 forbid_binary = true
 include_untracked = true
@@ -243,8 +243,8 @@ allow_cache = false
 timeout_seconds = 120
 
 [gates.quint]
-commands = [["uv", "run", "--locked", "python3", "-B", "scripts/check_quint.py"]]
-inputs = ["specs/quint/*.qnt", "scripts/check_quint.py", "scripts/check_spec_drift.py", "pyproject.toml", "uv.lock"]
+commands = [["uv", "run", "--locked", "pytest", "-s", "tests/test_quint_specs.py::test_lifecycle_simulations"]]
+inputs = ["specs/quint/*.qnt", "scripts/check_quint.py", "scripts/check_spec_drift.py", "tests/test_quint_specs.py", "pyproject.toml", "uv.lock"]
 depends_on = ["hygiene", "vacuity", "drift"]
 allow_cache = false
 
