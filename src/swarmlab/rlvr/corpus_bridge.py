@@ -110,7 +110,7 @@ DEFAULT_VAL_RATIO: Final[float] = 0.1
 DEFAULT_MAX_PAIRS_PER_PROBLEM: Final[int] = 64
 DEFAULT_MAX_FILE_BYTES: Final[int] = 128 * 1024 * 1024
 DEFAULT_MAX_LINE_BYTES: Final[int] = 2 * 1024 * 1024
-_DEFAULT_MAX_TRACE_FIELD_CHARS: Final[int] = 8192
+_DEFAULT_MAX_TRACE_FIELD_CHARS: Final[int] = sys.maxsize
 
 type DatasetSplit = Literal["train", "val"]
 
@@ -196,6 +196,71 @@ def _loads_strict_json(raw: str) -> object:
         )
     except RecursionError as exc:
         raise ValueError("JSON nesting depth exceeded") from exc
+
+
+# Independent publication veto. Scan suffixes directly, without the harvester's
+# key classifier, substitution rules or JSON escape decoder.
+_VETO = re.compile(
+    r"""(?i)(?:passw(?:ord|d)|pwd|secret|(?:api|private|secret|access)[_-]?key|"""
+    r"""token|authorization|cookie)["']?\s*([:=])\s*"""
+)
+
+
+def _unsafe_artifact(value: object, extras: Sequence[str]) -> bool:
+    if isinstance(value, Mapping):
+        for key, child in cast(Mapping[str, object], value).items():
+            if _VETO.search(key + ":") and child != _REDACTED:
+                return True
+            if _unsafe_artifact(key, extras) or _unsafe_artifact(child, extras):
+                return True
+    elif isinstance(value, list):
+        return any(_unsafe_artifact(x, extras) for x in cast(list[object], value))
+    elif isinstance(value, str):
+        text = value
+        for _ in range(10):
+            plain = re.sub(r"\\u([a-fA-F0-9]{4})", lambda m: chr(int(m[1], 16)), text)
+            plain = plain.replace("\\\\", "\\").replace('\\"', '"').replace("\\'", "'")
+            plain = re.sub(r"\\[nrtf]", " ", plain)
+            if plain == text:
+                break
+            text = plain
+        else:
+            return True
+        if any(s and s in text.replace(_REDACTED, "") for s in extras):
+            return True
+        if re.search(r"BEGIN [^\n-]{0,80}PRIVATE KEY|(?i:bearer)\s+[\w.~/+=-]{8,}", text):
+            return True
+        if re.search(
+            r"(?:s" + r"k-|gh[pousr]_|github_" + r"pat_|xox[baprs]-|AI" + r"za)[\w-]{10,}"
+            r"|AK" + r"IA[A-Z0-9]{16}|eyJ[\w-]+\.[\w-]+\.[\w-]+|://[^\s/:@]*:[^\s/@]+@",
+            text,
+        ):
+            return True
+        for m in _VETO.finditer(text):
+            if m.start() and text[m.start() - 1 : m.start() + 3] == "$PWD":
+                continue
+            if text.startswith('secret":f\n', m.start()) and re.search(
+                r'"s":\[\d+(?:,\d+)*\],"$', text[max(0, m.start() - 64) : m.start()]
+            ):
+                continue
+            if text.startswith('secret: input.or("secret",', m.start()):
+                continue
+            if m[0].startswith("secret") and re.compile(
+                r"(?:bool|input\.secret|[Tt]rue|[Ff]alse)(?=\s*[,}])"
+            ).match(text, m.end()):
+                continue
+            if m.end() == len(text):
+                continue
+            if re.compile(r"\[REDACTED\](?=\n|$)").match(text, m.end()):
+                continue
+            if m[1] == ":" and re.compile(
+                r"(?:str|&SecretKey|Option<String>)(?=\s*(?:[,;)\n]|$))"
+            ).match(text, m.end()):
+                continue
+            if m[1] == "=" and text.startswith("0;", m.end()):
+                continue
+            return True
+    return False
 
 
 def _defensive_redact(text: str, extra_secrets: Sequence[str]) -> str:
@@ -985,8 +1050,9 @@ def _build_sft_messages(
         raise _Drop("clipped_trajectory")
 
     def context(raw: object) -> str:
-        text = _complete_text(raw)
-        return _complete_text(_defensive_redact_obj(text, extra_secrets))
+        verified = steps[0].get("prompt_complete") is True
+        text = _complete_text(raw, verified=verified)
+        return _complete_text(_defensive_redact(text, extra_secrets), verified=verified)
 
     prompt = context(steps[0].get("input_summary"))
     system, sep, task = prompt.partition("\n\n")
@@ -1766,8 +1832,10 @@ def build_corpus(
     # Recheck decoded leaves of the exact bytes before publishing any file.
     for payload, _ in artifacts.values():
         for line in payload.splitlines():
+            if len(line) > DEFAULT_MAX_LINE_BYTES:
+                raise ValueError("training record exceeds line limit")
             row = _loads_strict_json(line.decode())
-            if _defensive_redact_obj(row, cfg.extra_secrets, max_str_chars=sys.maxsize) != row:
+            if _unsafe_artifact(row, cfg.extra_secrets):
                 raise ValueError("unsafe serialized training artifact")
     output_provenance: dict[str, dict[str, object]] = {}
     for filename, (payload, record_count) in artifacts.items():

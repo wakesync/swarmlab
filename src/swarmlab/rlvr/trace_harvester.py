@@ -97,7 +97,7 @@ DEFAULT_MIN_EVIDENCE_LEVEL: Final[int] = int(EvidenceLevel.LIMITED)
 DEFAULT_MAX_PATCH_BYTES: Final[int] = 262_144
 DEFAULT_MAX_TRACE_EVENTS: Final[int] = 256
 # Retain larger JSON actions; the bridge rejects marked overflows as incomplete.
-DEFAULT_MAX_TRACE_FIELD_CHARS: Final[int] = 8192
+DEFAULT_MAX_TRACE_FIELD_CHARS: Final[int] = 65_536
 
 type SplitKind = Literal["sft_positive", "rlvr_positive", "rlvr_negative"]
 type DirectionKind = Literal["minimize", "maximize"]
@@ -158,7 +158,7 @@ _REDACT_RULES: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
     # URL embedded credentials (scheme://user:password@host).
     (
         re.compile(
-            r"([A-Za-z][A-Za-z0-9+.-]*://)"
+            r"(\b[A-Za-z][A-Za-z0-9+.-]*://)"
             r"(?!\[REDACTED(?::[a-z_]+)?\]@)[^\s/:@\"'`]*:[^\s/@\"'`]+(?=@)"
         ),
         r"\1" + _REDACTED,
@@ -290,6 +290,7 @@ def redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
     current = text
     for _ in range(_MAX_REDACT_PASSES):
         previous = current
+        current = _mask_assignments(current)
         for pattern, replacement in _REDACT_RULES:
             current = pattern.sub(replacement, current)
         scrubbed, _ = scrub_text(current)
@@ -302,7 +303,92 @@ def redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
 
 
 def credential_key(key: str) -> bool:
-    return bool(re.search(r"(?i)(password|secret|api[_-]?key|token|authorization)$", key))
+    name = key.lower().replace("_", "").replace("-", "")
+    return name.endswith(
+        (
+            "password",
+            "passwd",
+            "pwd",
+            "secret",
+            "apikey",
+            "accesskey",
+            "secretkey",
+            "privatekey",
+            "token",
+            "authorization",
+            "cookie",
+        )
+    )
+
+
+_ASSIGN = re.compile(r"""(?<![\w-])([\w-]+)(["']?)\s*([:=])\s*""")
+_TYPE = re.compile(r"(?:str|Option<String>|&SecretKey)(?=\s*(?:[,;)\n]|$))")
+_ESCAPE = re.compile(r'\\(?:u[0-9a-fA-F]{4}|["\\nrtbf/])')
+
+
+def _mask_assignments(text: str) -> str:
+    # Decode only into a detection view: never re-serialize clean code. Mask
+    # the line through its end, or the entire leaf for ambiguous boundaries
+    # (nested strings, multiline data), rather than guessing where a value ends.
+    view = text
+    for _ in range(8):
+        decoded = _ESCAPE.sub(lambda m: str(json.loads('"' + m[0] + '"')), view.replace("\\'", "'"))
+        if decoded == view:
+            break
+        view = decoded
+    else:
+        return _REDACTED
+    if re.search(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", view):
+        return _REDACTED
+    spans: list[tuple[int, int]] = []
+    for match in _ASSIGN.finditer(view):
+        key, quote, op = match.groups()
+        start = match.end()
+        if not credential_key(key) or start == len(view):
+            continue
+        if key == "PWD" and match.start() and view[match.start() - 1] == "$":
+            continue
+        # FlashProve prints clipped tensor metadata (the leading f of false)
+        # and Rust struct initializers. Neither is a credential assignment.
+        if (
+            key == "secret"
+            and view.startswith("f\n", start)
+            and re.search(r'"s":\[[0-9,]+\],"$', view[max(0, match.start() - 64) : match.start()])
+        ):
+            continue
+        if key == "secret" and view.startswith('input.or("secret",', start):
+            continue
+        if (
+            key == "secret"
+            and op == ":"
+            and re.compile(r"(?:[Tt]rue|[Ff]alse|bool|input\.secret)(?=\s*[,}])").match(view, start)
+        ):
+            continue
+        if not quote and op == ":" and _TYPE.match(view, start):
+            continue
+        if key.lower() == "token" and op == "=" and view.startswith("0;", start):
+            continue
+        if view.startswith("[REDACTED]", start) and view[start + 10 : start + 11] in ("", "\n"):
+            continue
+        if view != text or view[start] in "[{|>" or "\n" in match[0]:
+            return _REDACTED
+        if spans and start <= spans[-1][1]:
+            continue
+        end = view.find("\n", start)
+        if (
+            view[start] in ('"', "'")
+            and view.find(view[start], start + 1, None if end < 0 else end) < 0
+        ):
+            return _REDACTED
+        spans.append((start, len(view) if end < 0 else end))
+    if not spans:
+        return text
+    parts: list[str] = []
+    offset = 0
+    for start, end in spans:
+        parts.extend((text[offset:start], _REDACTED))
+        offset = end
+    return "".join(parts) + text[offset:]
 
 
 def _redact_obj(
@@ -1024,12 +1110,12 @@ def _load_relay_batches(
 # live_agent appends this budget reminder to the previous message AFTER
 # recording its ToolStep. Preserve it in replay, including on the user turn.
 _METER = re.compile(
-    r"\nTurn [0-9]+/[0-9]+\. (?:75% warning: prepare to finish\.|90% warning: finish now\.)? "
+    r"\nTurn ([0-9]{1,9})/([0-9]{1,9})\. (?:75% warning: prepare to finish\.|90% warning: finish now\.)? "
     r"Tokens used: [0-9]+; spent: [0-9]+ microdollars; tool output cap per call: [0-9]+ bytes\."
 )
 
 
-def _visible(summary: object, content: object) -> str:
+def _visible(summary: object, content: object, turn: int) -> str:
     # Both ledger surfaces are already scrubbed. Compare before the harvester's
     # additional lossy redaction. Never accept either storage boundary.
     if not isinstance(summary, str) or not isinstance(content, str):
@@ -1041,8 +1127,10 @@ def _visible(summary: object, content: object) -> str:
         or not content.startswith(summary)
     ):
         raise ValueError
-    if content != summary and not _METER.fullmatch(content[len(summary) :]):
-        raise ValueError
+    if content != summary:
+        meter = _METER.fullmatch(content[len(summary) :])
+        if not turn or not meter or int(meter[1]) != turn or int(meter[2]) < turn:
+            raise ValueError
     return content
 
 
@@ -1070,6 +1158,12 @@ def _verify_transcript(
         doc.get(key) != trajectory.get(key) for key in ("trajectory_id", "attempt_id", "problem_id")
     ):
         return "transcript_mismatch"
+    if (
+        "receipt_id" in doc
+        and "receipt_id" in trajectory
+        and doc["receipt_id"] != trajectory["receipt_id"]
+    ):
+        return "transcript_mismatch"
     try:
         system, user = (_as_dict(x) or {} for x in messages[:2])
         if (
@@ -1081,12 +1175,14 @@ def _verify_transcript(
         ):
             raise ValueError
         prompt = _visible(
-            steps[0].get("input_summary"), str(system["content"]) + "\n\n" + str(user["content"])
+            steps[0].get("input_summary"), str(system["content"]) + "\n\n" + str(user["content"]), 1
         )
         seen: set[str] = set()
         outputs: list[tuple[int, str]] = []
         i, j = 1, 2
+        number = 1
         while j < len(messages):
+            number += 1
             turn = _as_dict(messages[j]) or {}
             calls = _as_list(turn.get("tool_calls"))
             if turn.get("role") != "assistant" or not calls or steps[i]["tool"] != "llm.turn":
@@ -1127,14 +1223,16 @@ def _verify_transcript(
                 ]
                 if args[0] != args[1]:
                     raise ValueError
-                outputs.append((i, _visible(steps[i]["output_summary"], result.get("content"))))
+                position = number if item is calls[-1] and j + 1 < len(messages) else 0
+                visible = _visible(steps[i]["output_summary"], result.get("content"), position)
+                outputs.append((i, visible))
                 i += 1
                 j += 1
         if any(s["tool"] not in ("witness.verify", "witness.screen") for s in steps[i:]):
             raise ValueError
     except (IndexError, KeyError, ValueError, RecursionError):
         return "transcript_mismatch"
-    steps[0]["input_summary"] = prompt
+    steps[0].update(input_summary=prompt, prompt_complete=True)
     for index, visible in outputs:
         steps[index].update(output_summary=visible, observation_complete=True)
     return "verified"
@@ -1896,6 +1994,7 @@ def _build_tool_trace(
         encoded: str | None = None
         if (
             entry.get("source") == "trajectory"
+            and entry.get("tool") != "prompt"
             and isinstance(raw, str)
             and raw.lstrip().startswith("{")
         ):
@@ -2167,6 +2266,8 @@ def _harvest_single_run(
     journals = _load_journals(run_dir, counters)
 
     ledger_dir = run_dir / "ledger"
+    if ledger_dir.is_symlink():
+        raise ValueError("symlinked ledger")
     problems, corrupt_problems = _load_problems(ledger_dir, counters)
     attempts = _load_attempts(ledger_dir, counters)
     receipt_index = _load_receipts(ledger_dir, counters)
@@ -2845,6 +2946,7 @@ def harvest_to_jsonl(
     traces, raw_report = harvest_runs(run_dirs, config=config, existing_record_ids=seen_ids)
     report = HarvestReport(
         runs_scanned=raw_report.runs_scanned,
+        unverified_transcripts=raw_report.unverified_transcripts,
         records_written=raw_report.records_written,
         sft_positive=raw_report.sft_positive,
         rlvr_positive=raw_report.rlvr_positive,
@@ -2856,6 +2958,8 @@ def harvest_to_jsonl(
     )
 
     output_lines = [*preserved_lines, *(trace.to_json() for trace in traces)]
+    if any(len(line.encode()) > 2 * 1024 * 1024 for line in output_lines):
+        raise ValueError("harvest record exceeds line limit")
     serialized = ("\n".join(output_lines) + "\n") if output_lines else ""
     _atomic_write_text(target, serialized)
 

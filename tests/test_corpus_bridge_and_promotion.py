@@ -2429,6 +2429,9 @@ def test_replay_target_guard(tmp_path: Path, raw: str, reason: str) -> None:
     "case",
     [
         "loop",
+        "bad_turn",
+        "bad_receipt",
+        "prompt_marker",
         "literal",
         "post",
         "both",
@@ -2458,12 +2461,24 @@ def test_transcript_provenance(tmp_path: Path, case: str) -> None:
     identity = {"attempt_id": "a", "problem_id": "p", "trajectory_id": "a" * 64}
     messages = _messages(steps)
     messages[3]["content"] = visible
+    if case == "bad_turn":
+        messages[3]["content"] = (
+            visible
+            + "\nTurn 3/10.  Tokens used: 1; spent: 2 microdollars; tool output cap per call: 9000 bytes."
+        )
+    if case == "bad_receipt":
+        identity["receipt_id"] = "one"
+    if case == "prompt_marker":
+        steps[0]["input_summary"] = str(steps[0]["input_summary"]) + marker
+        messages[1]["content"] = str(messages[1]["content"]) + marker
     if case == "mismatch":
         messages[3]["tool_call_id"] = "wrong"
     (tmp_path / "trajectories").mkdir()
     (tmp_path / "trajectories/t.jsonl").write_text(
         json.dumps({**identity, "steps": [dict(s, tool_name=s["tool"]) for s in steps]})
     )
+    if case == "bad_receipt":
+        identity["receipt_id"] = "two"
     (tmp_path / "transcripts").mkdir()
     path = tmp_path / "transcripts" / (identity["trajectory_id"] + ".json")
     if case == "symlink":
@@ -2479,7 +2494,7 @@ def test_transcript_provenance(tmp_path: Path, case: str) -> None:
         )
     counters = h._MutableCounters()
     loaded = h._load_trajectory_steps(tmp_path, counters)["a", "p"]
-    accepted = case in ("loop", "literal")
+    accepted = case in ("loop", "literal", "prompt_marker")
     assert loaded[2]["observation_complete"] is accepted
     assert counters.unverified_transcripts == int(not accepted)
     source = tmp_path / "in"
@@ -2490,6 +2505,99 @@ def test_transcript_provenance(tmp_path: Path, case: str) -> None:
     assert bool(emitted) is accepted
     if accepted:
         assert json.loads(emitted)["messages"][3]["content"] == visible
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "api_key:\ncanary",
+        r"{\"password\":\"canary\"}",
+        json.dumps(json.dumps({"password": "canary"})),
+        r'prefix {"p\u0061ssword":"canary"}',
+        r'{"password":"first\"canary"}',
+        "-----BEGIN " + "PRIVATE KEY-----\ncanary",
+        *(
+            form.format(key)
+            for key in (
+                "AWS_SECRET_ACCESS_KEY",
+                "SECRET_KEY",
+                "PRIVATE_KEY",
+                "access_key",
+                "DB_PASSWD",
+                "DB_PWD",
+                "authorization",
+                "X-Auth-Token",
+                "Cookie",
+                "api_key",
+                "db_password",
+                "client_secret",
+            )
+            for form in ("{}=canary", "{}: canary", '{{"{}":"canary"}}')
+        ),
+    ],
+)
+def test_text_credentials(payload: str) -> None:
+    from swarmlab.rlvr import corpus_bridge as b
+    from swarmlab.rlvr.trace_harvester import redact_secrets
+
+    assert b._unsafe_artifact(payload, ())
+    assert "canary" not in redact_secrets(payload)
+    for position in ("prompt", "observation", "argument", "assistant"):
+        steps = _episode(payload if position == "argument" else "ls")
+        if position == "prompt":
+            steps[0]["input_summary"] = "Use tools.\n\n" + payload
+        elif position == "observation":
+            steps[2]["output_summary"] = payload
+        elif position == "assistant":
+            action = json.loads(str(steps[1]["output_summary"]))
+            action["content"] = payload
+            steps[1]["output_summary"] = json.dumps(action)
+        trace = b._parse_and_validate_record(_make_trace_dict(tool_trace=steps), extra_secrets=())
+        if position in ("argument", "assistant"):
+            with pytest.raises(ValueError, match="redacted_target"):
+                b._build_sft_messages(trace, ())
+        else:
+            assert "canary" not in json.dumps(b._build_sft_messages(trace, ()))
+
+
+def test_publication_veto(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from swarmlab.rlvr import corpus_bridge as b
+
+    source = tmp_path / "input"
+    source.write_text(json.dumps(_make_trace_dict(tool_trace=_episode("ls"))))
+    out = tmp_path / "out"
+
+    # Simulate a missed credential introduced after all redaction.
+    def unsafe(_: object) -> bytes:
+        return b'{"text":"DB_PWD: canary"}\n'
+
+    monkeypatch.setattr(b, "_serialize_jsonl", unsafe)
+    with pytest.raises(ValueError, match=r"^unsafe serialized training artifact$"):
+        build_corpus(source, out)
+    assert not list(out.iterdir())
+
+
+def test_long_replay_and_code(tmp_path: Path) -> None:
+    import time
+
+    from swarmlab.rlvr import corpus_bridge as b
+    from swarmlab.rlvr import trace_harvester as h
+
+    code = "token: str, password: Option<String>, let key = h; secret_key: &SecretKey, $PWD=."
+    start = time.monotonic()
+    for text in (code, "a" * 200000 + ":", "x:" * 80000):
+        assert h.redact_secrets(text) == text
+        assert not b._unsafe_artifact(text, ())
+    assert time.monotonic() - start < 5
+    long = "a" * 14000
+    steps = _episode(long, long + "...[truncated 92 chars]...")
+    steps[0]["prompt_complete"] = True
+    steps[2]["output_summary"] = long
+    trace = b._parse_and_validate_record(_make_trace_dict(tool_trace=steps), extra_secrets=())
+    assert json.dumps(b._build_sft_messages(trace, ())).count(long) == 3
+    (tmp_path / "ledger").symlink_to(tmp_path)
+    with pytest.raises(ValueError, match="symlink"):
+        h.harvest_runs([tmp_path])
 
 
 def test_replay_context_and_cli_counts(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
