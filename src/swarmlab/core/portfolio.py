@@ -72,6 +72,18 @@ def _require_bool(value: object, name: str) -> bool:
     return value
 
 
+def _require_stderr_tails(value: object, name: str) -> tuple[str, ...]:
+    if not isinstance(value, tuple):
+        raise ValueError(f"{name} must be a tuple of strings")
+    for item in cast(tuple[object, ...], value):
+        if not isinstance(item, str):
+            raise ValueError(f"{name} entries must be strings")
+    return tuple(
+        "".join(c if c.isprintable() else " " for c in tail[-1024:]).strip() or "infra error"
+        for tail in cast(tuple[str, ...], value)[-5:]
+    )
+
+
 def _require_tags(value: object, name: str) -> frozenset[str]:
     if not isinstance(value, frozenset):
         raise ValueError(f"{name} must be a frozenset[str]")
@@ -171,10 +183,7 @@ class HillSpec:
         _require_int(self.infra_error_pause_threshold, "infra_error_pause_threshold", minimum=0)
         _require_int(self.consecutive_infra_errors, "consecutive_infra_errors", minimum=0)
         _require_int(self.infra_error_count, "infra_error_count", minimum=0)
-        tails = tuple(
-            "".join(c if c.isprintable() else " " for c in tail[-1024:])
-            for tail in self.recent_stderr_tails[-5:]
-        )
+        tails = _require_stderr_tails(self.recent_stderr_tails, "recent_stderr_tails")
         object.__setattr__(self, "recent_stderr_tails", tails)
         _require_int(self.consecutive_stalls, "consecutive_stalls", minimum=0)
         _require_int(self.recent_improvements, "recent_improvements", minimum=0)

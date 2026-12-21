@@ -937,8 +937,9 @@ class SubprocessDispatchRunner(DispatchExecutor):
     completion to the supervisor.
 
     Episode improvement is parsed strictly via :func:`parse_episode_improved`:
-    non-zero exit codes always report ``improved=False`` (and log the bounded
-    stderr tail), and exit code 0 requires an explicit structured JSON summary
+    non-zero exits report infrastructure errors with bounded stderr via
+    ``on_error`` when configured, otherwise they report ``improved=False``.
+    Exit code 0 requires an explicit structured JSON summary
     marker (``"improved": true`` or integer ``"promoted" > 0``).
     """
 
@@ -1827,7 +1828,7 @@ class PortfolioDaemonApp:
             hill_id,
             improved=improved,
             errored=stderr_tail is not None,
-            stderr_tail=stderr_tail,
+            stderr_tail=stderr_tail if stderr_tail is not None else "",
             worker_id=worker_id,
             worker_epoch=worker_epoch,
             dispatch_id=dispatch_id,

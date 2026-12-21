@@ -456,6 +456,11 @@ def test_control_api_full_lifecycle_and_auth() -> None:
         )
         assert code == 200 and pause_resp["paused"] is True
         assert app.supervisor.get_hill("h2").paused is True
+        for _ in range(app.supervisor.get_hill("h2").infra_error_pause_threshold):
+            app.supervisor.record_episode_outcome(
+                "h2", improved=False, errored=True, release_slot=False
+            )
+        assert app.supervisor.get_hill("h2").circuit_open
 
         code, resume_resp = _http_request(
             host,
@@ -466,7 +471,7 @@ def test_control_api_full_lifecycle_and_auth() -> None:
             headers=hdr_x,
         )
         assert code == 200 and resume_resp["paused"] is False
-        assert app.supervisor.get_hill("h2").paused is False
+        assert app.supervisor.get_hill("h2").pause_reason is None
 
         # Matching dispatch_id + epoch completes once, then duplicate dispatch_id -> 409.
         h1_slots = [s for s in tick_res.dispatched_slots if s.hill_id == "h1"]
