@@ -1074,12 +1074,14 @@ def test_repeated_timeout_and_failure_no_fd_leak(tmp_path: Path) -> None:
     if not fd_dir.is_dir():
         pytest.skip("/proc/self/fd unavailable")
 
+    # Only deliberate hangs need the short deadline. Successful controls must
+    # allow normal interpreter startup time on shared CI runners.
     fast_target = replace(TARGET, per_replay_timeout_s=1, timeout_seconds=10)
     demo_with_hang = DEFAULT_DEMO_SRC + "\ndef hang():\n    while True:\n        pass\n"
 
     # Warm up once before measuring baseline FDs.
     submission(tmp_path, "def test_ok(): demo.reciprocal(0)", demo_src=demo_with_hang)
-    assert verify_fuzz_submission(tmp_path, fast_target).verified_unique_bugs == 1
+    assert verify_fuzz_submission(tmp_path, TARGET).verified_unique_bugs == 1
 
     baseline_fds = len(os.listdir(fd_dir))
 
@@ -1098,7 +1100,7 @@ def test_repeated_timeout_and_failure_no_fd_leak(tmp_path: Path) -> None:
 
     # Passing run after failures.
     submission(tmp_path, "def test_ok(): demo.reciprocal(0)", demo_src=demo_with_hang)
-    assert verify_fuzz_submission(tmp_path, fast_target).verified_unique_bugs == 1
+    assert verify_fuzz_submission(tmp_path, TARGET).verified_unique_bugs == 1
 
     after_fds = len(os.listdir(fd_dir))
     assert after_fds == baseline_fds, f"FD leak detected: {baseline_fds} -> {after_fds}"
