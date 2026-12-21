@@ -15,8 +15,14 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Mapping, Sequence
+from typing import cast
 
 from swarmlab.contracts.board import board_read_event
+from swarmlab.harness.live_agent import (
+    HostTelemetrySummary,
+    host_telemetry_compact,
+    parse_host_telemetry,
+)
 from swarmlab.telemetry.schema import EventKind, LegRecord
 
 from .board import BoardPost
@@ -27,6 +33,7 @@ __all__ = [
     "board_read_event",
     "episode_vm_id",
     "frontier_event",
+    "host_telemetry_payload",
     "leg_table",
     "project_fleet_payload",
 ]
@@ -118,9 +125,39 @@ def _finite_float(value: object) -> float | None:
     return None
 
 
+_HOST_TELEMETRY_EVENT_KINDS: frozenset[str] = frozenset(
+    {"oracle.verdict", "witness.screen", "niche.inserted", "niche.updated"}
+)
+
+
+def host_telemetry_payload(
+    raw: HostTelemetrySummary | Mapping[str, object] | None,
+) -> dict[str, object] | None:
+    """Strictly re-validated compact host telemetry dict, or ``None`` when absent/invalid."""
+    if raw is None:
+        return None
+    if isinstance(raw, HostTelemetrySummary):
+        return host_telemetry_compact(raw)
+    try:
+        parsed = parse_host_telemetry(raw)
+    except (ValueError, TypeError):
+        return None
+    return host_telemetry_compact(parsed) if parsed is not None else None
+
+
 def project_fleet_payload(kind: str, payload: Mapping[str, object]) -> dict[str, object]:
     """Add the SwarmEvent v1 keys the DVR fold and summary projection read."""
     out = dict(payload)
+    if kind in _HOST_TELEMETRY_EVENT_KINDS and "host_telemetry" in out:
+        # Only re-validated, bounded host-attested numbers reach the event store.
+        raw_hw = out.pop("host_telemetry")
+        compact = (
+            host_telemetry_payload(cast(Mapping[str, object], raw_hw))
+            if isinstance(raw_hw, Mapping)
+            else None
+        )
+        if compact is not None:
+            out["host_telemetry"] = compact
     if kind == "vm.session":
         phase = out.get("phase")
         state = _VM_STATES.get(phase) if isinstance(phase, str) else None
@@ -213,8 +250,14 @@ def frontier_event(
     best_attempt_id: str | None,
     marginal_delta: float,
     step: int,
+    best_host_telemetry: HostTelemetrySummary | None = None,
 ) -> dict[str, object]:
-    """Frontier payload with the numeric ``value`` and monotonic ``step`` the DVR keeps."""
+    """Frontier payload with the numeric ``value`` and monotonic ``step`` the DVR keeps.
+
+    ``best_host_telemetry`` (the host-attested Witness hardware profile of the
+    frontier best) is added only when known, so legacy payloads are unchanged
+    and the DVR keyframe ``frontier`` entry carries it verbatim.
+    """
     payload: dict[str, object] = {
         "problem_id": problem_id,
         "step": step,
@@ -224,6 +267,8 @@ def frontier_event(
     if best_metric is not None:
         payload["value"] = float(best_metric)
         payload["best_metric"] = best_metric
+    if best_host_telemetry is not None:
+        payload["best_host_telemetry"] = host_telemetry_compact(best_host_telemetry)
     return payload
 
 

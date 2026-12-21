@@ -121,6 +121,7 @@ from swarmlab.harness.live_agent import (
     BudgetMeter,
     ChatClient,
     FrontierHint,
+    HostTelemetrySummary,
     LiveMicroVMAgent,
     LiveRunOutcome,
     ModelPricing,
@@ -138,6 +139,7 @@ from swarmlab.harness.live_agent import (
     WorkerHealth,
     WorkerProtocolError,
     guarded_frontier,
+    host_telemetry_compact,
     is_substantive_unified_diff,
     resolve_effective_baseline,
     sanitize_untrusted_hint,
@@ -163,6 +165,7 @@ __all__ = [
 ]
 
 _NODE_ID_RE = re.compile(r"[^a-z0-9._-]+")
+_MAX_HOST_TELEMETRY_ENTRIES = 1024
 _SAFE_ARCHIVE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _HINT_DIFF_CHARS = 1500
 _NICHE_AXIS_CHOICES: tuple[NicheAxis, ...] = ("path", "path_size", "path_scope", "dir_scope")
@@ -1471,6 +1474,9 @@ class FleetRunner:
         self._archive_envelope: _FleetArchiveEnvelope | None = None
         self._niche_inflight: dict[str, int] = {}
         self._niche_wave_selected: set[str] = set()
+        # Host-attested Witness hardware profiles keyed by trusted attempt id.
+        # In-memory only, bounded, and recorded for security-accepted PASS only.
+        self._host_telemetry: dict[str, HostTelemetrySummary] = {}
         if config.niche_archive:
             self._init_niche_archive()
         for task in config.tasks:
@@ -1732,6 +1738,8 @@ class FleetRunner:
             frontier = self._frontiers.get(problem_id)
         if frontier is None:
             return None
+        best_hw = self.host_telemetry_for(frontier.best_attempt_id)
+        seeded = self._config.handoff != "none"
         return FrontierHint(
             frontier.best_metric,
             frontier.best_attempt_id,
@@ -1739,11 +1747,54 @@ class FleetRunner:
             if self._config.share_frontier_summary and self._config.handoff == "code+summary"
             else "",
             handoff=self._config.handoff,
-            seed_patch=frontier.seed.patch_diff
-            if frontier.seed and self._config.handoff != "none"
-            else None,
-            seed_attempt_id=frontier.best_attempt_id if self._config.handoff != "none" else None,
+            seed_patch=frontier.seed.patch_diff if frontier.seed and seeded else None,
+            seed_attempt_id=frontier.best_attempt_id if seeded else None,
+            best_host_telemetry=best_hw,
+            seed_host_telemetry=best_hw if seeded and frontier.seed else None,
         )
+
+    def host_telemetry_for(self, attempt_id: str | None) -> HostTelemetrySummary | None:
+        """Host-attested Witness hardware profile recorded for ``attempt_id``, if any."""
+        if attempt_id is None:
+            return None
+        with self._lock:
+            return self._host_telemetry.get(attempt_id)
+
+    def _record_host_telemetry(self, outcome: LiveRunOutcome) -> None:
+        telemetry = outcome.host_telemetry
+        attempt = outcome.attempt
+        receipt = outcome.receipt
+        if (
+            telemetry is None
+            or attempt is None
+            or receipt is None
+            or receipt.attempt_id != attempt.attempt_id
+            or receipt.verdict is not Verdict.PASS
+            or receipt.security_acceptance is not True
+        ):
+            return
+        with self._archive_lock:
+            archive = self._archive
+            elites = (
+                {entry.attempt_id for entry in archive.entries.values()}
+                if archive is not None
+                else set[str]()
+            )
+        with self._lock:
+            store = self._host_telemetry
+            store.pop(attempt.attempt_id, None)
+            store[attempt.attempt_id] = telemetry
+            if len(store) > _MAX_HOST_TELEMETRY_ENTRIES:
+                protected = elites | {
+                    f.best_attempt_id
+                    for f in self._frontiers.values()
+                    if f.best_attempt_id is not None
+                }
+                for key in list(store):
+                    if len(store) <= _MAX_HOST_TELEMETRY_ENTRIES:
+                        break
+                    if key not in protected and key != attempt.attempt_id:
+                        del store[key]
 
     # -- status -----------------------------------------------------------
 
@@ -2316,6 +2367,7 @@ class FleetRunner:
                             seed_niche_key=None,
                             seed_primary_path=None,
                             seed_parent_metric=None,
+                            seed_host_telemetry=None,
                             frontier_niches_summary="",
                             summary="",
                             hint_tier=None,
@@ -2548,6 +2600,7 @@ class FleetRunner:
             too_many = self._consecutive_errors >= self._config.max_consecutive_errors
         if too_many:
             self.stop("too many consecutive errors")
+        self._record_host_telemetry(outcome)
         if outcome.receipt is not None:
             with self._frontier_lock:
                 before = self.frontier_hint(problem.problem_id)
@@ -2807,6 +2860,10 @@ class FleetRunner:
                         "niche_count": len(next_archive.entries),
                         "step": entry.step_added,
                     }
+                    if outcome.host_telemetry is not None:
+                        event_payload["host_telemetry"] = host_telemetry_compact(
+                            outcome.host_telemetry
+                        )
         if error_payload is not None:
             self._emit("niche.error", error_payload)
         elif event_kind is not None and event_payload is not None:
@@ -2999,6 +3056,7 @@ class FleetRunner:
                     best_attempt_id=frontier.best_attempt_id,
                     marginal_delta=frontier.marginal_delta,
                     step=self._frontier_step,
+                    best_host_telemetry=self.host_telemetry_for(frontier.best_attempt_id),
                 ),
             )
 
@@ -3313,6 +3371,10 @@ class FleetRunner:
                     seed_primary_path=entry.descriptor.primary_path,
                     seed_parent_metric=entry.metric,
                     frontier_niches_summary=niches_summary,
+                    best_host_telemetry=(
+                        base_hint.best_host_telemetry if base_hint is not None else None
+                    ),
+                    seed_host_telemetry=self.host_telemetry_for(entry.attempt_id),
                 )
         if not hint:
             self._release_niche_reservation(reservation, remove_from_wave=True)
@@ -3338,6 +3400,7 @@ class FleetRunner:
                 seed_niche_key=None,
                 seed_primary_path=None,
                 seed_parent_metric=None,
+                seed_host_telemetry=None,
                 frontier_niches_summary="",
                 summary="",
                 hint_tier=None,
