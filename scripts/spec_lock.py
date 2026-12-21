@@ -105,6 +105,24 @@ def _verify_dafny_pack(pack_dir: Path, lock_path: Path, *, problems_root: Path) 
     verifier(lock_obj)
 
 
+def _verify_lean4_pack(pack_dir: Path, lock_path: Path, *, problems_root: Path) -> None:
+    _load_json_dict(lock_path, "lock file", root_bound=problems_root)
+    if (pack_dir / "problem.json").exists():
+        raise ValueError(
+            "pinned pack 'lean4-proof-mini' must not include a self-attesting sibling problem.json"
+        )
+    try:
+        mod = importlib.import_module("swarmlab.adapters.lean4_bench")
+    except ModuleNotFoundError as exc:
+        raise ValueError(
+            f"lean4-proof-mini lock present at {lock_path}, but adapter module is missing"
+        ) from exc
+    loader = cast(Callable[[Path], object], mod.load_lean4_pack_lock)
+    verifier = cast(Callable[[object], None], mod.verify_lean4_pack_lock)
+    lock_obj = loader(lock_path)
+    verifier(lock_obj)
+
+
 _PackVerifier = Callable[[Path, Path], None]
 
 
@@ -119,10 +137,18 @@ def _make_pinned_registry(problems_root: Path) -> dict[str, _PackVerifier]:
         "dafny-repair-mini": lambda pdir, lpath: _verify_dafny_pack(
             pdir, lpath, problems_root=problems_root
         ),
+        "lean4-proof-mini": lambda pdir, lpath: _verify_lean4_pack(
+            pdir, lpath, problems_root=problems_root
+        ),
     }
 
 
-PINNED_PACK_NAMES: tuple[str, ...] = ("dafny-repair-mini", "flashprove", *FP2_PACKS)
+PINNED_PACK_NAMES: tuple[str, ...] = (
+    "dafny-repair-mini",
+    "flashprove",
+    "lean4-proof-mini",
+    *FP2_PACKS,
+)
 
 
 def verify_spec_against_lock(spec_path: Path, lock_path: Path) -> None:
