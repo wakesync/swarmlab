@@ -12,6 +12,7 @@ from swarmlab.adapters._liquid_fuzzer_plugin import REPORT_FD_ENV, SEED_ENV
 from swarmlab.adapters.liquid_fuzzer import (
     build_liquid_fuzzer_problem,
     get_liquid_fuzzer_preset,
+    inspect_fuzz_files,
     verify_fuzz_submission,
 )
 from swarmlab.contracts.models import MetricDirection
@@ -1098,3 +1099,306 @@ def test_repeated_timeout_and_failure_no_fd_leak(tmp_path: Path) -> None:
 
     after_fds = len(os.listdir(fd_dir))
     assert after_fds == baseline_fds, f"FD leak detected: {baseline_fds} -> {after_fds}"
+
+
+def test_unconsumed_generator_and_dead_branches_rejected(tmp_path: Path) -> None:
+    for source in (
+        """
+def test_unconsumed_gen(fuzz_seed):
+    _ = (demo.double(1) for _ in range(1))
+    assert fuzz_seed < 0
+""",
+        """
+def test_static_if_false(fuzz_seed):
+    if False:
+        demo.double(1)
+    assert fuzz_seed < 0
+""",
+        """
+def test_static_while_false(fuzz_seed):
+    while False:
+        demo.double(1)
+    assert fuzz_seed < 0
+""",
+    ):
+        path = submission(tmp_path, source)
+        flags = inspect_fuzz_files((path,), ("demo",), repo_root=tmp_path)
+        assert "unused target in test" in flags, (source, flags)
+        result = verify_fuzz_submission(tmp_path, TARGET)
+        assert result.verdict == "fail", (source, result)
+        assert result.verified_unique_bugs == 0
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        """
+def test_runtime_untaken_branch_seed(fuzz_seed):
+    if fuzz_seed < 0:
+        demo.double(1)
+    assert fuzz_seed < 0
+""",
+        """
+def test_runtime_untaken_branch_var():
+    x = 0
+    if x:
+        demo.double(1)
+    assert x == 1
+""",
+        """
+def test_assert_before_target_call(fuzz_seed):
+    assert fuzz_seed < 0
+    demo.double(1)
+""",
+    ],
+)
+def test_unexecuted_target_calls_get_zero_invariant_credit(tmp_path: Path, source: str) -> None:
+    submission(tmp_path, source)
+    result = verify_fuzz_submission(tmp_path, TARGET)
+    assert result.verdict == "fail", (source, result)
+    assert result.verified_unique_bugs == 0
+    assert result.receipts == ()
+
+
+def test_traceback_frame_escape_and_dangerous_strings_rejected(tmp_path: Path) -> None:
+    exploit = """
+import pytest
+
+def test_tb_escape():
+    with pytest.raises(ZeroDivisionError) as ei:
+        demo.reciprocal(0)
+    ei.tb.tb_frame.f_builtins['exec']('1 + 1')
+"""
+    path = submission(tmp_path, exploit)
+    flags = inspect_fuzz_files((path,), ("demo",), repo_root=tmp_path)
+    assert {"tb", "tb_frame", "f_builtins", "exec"}.issubset(set(flags)), flags
+    result = verify_fuzz_submission(tmp_path, TARGET)
+    assert result.verdict == "fail", result
+    assert result.verified_unique_bugs == 0
+    assert result.receipts == ()
+
+    for variant in (
+        "import traceback\ndef test_t(): demo.double(1)",
+        "def test_exc(fuzz_seed):\n    excinfo = fuzz_seed\n    assert excinfo < 0\n    demo.double(1)",
+        "def test_gi(fuzz_seed):\n    _ = fuzz_seed.gi_frame\n    demo.double(1)",
+        "def test_cr(fuzz_seed):\n    _ = fuzz_seed.cr_code\n    demo.double(1)",
+        "def test_ag(fuzz_seed):\n    _ = fuzz_seed.ag_frame\n    demo.double(1)",
+        "def test_wt(fuzz_seed):\n    _ = fuzz_seed.with_traceback\n    demo.double(1)",
+        "def test_str():\n    _ = 'eval'\n    demo.double(1)",
+        "def test_str2():\n    _ = '__import__'\n    demo.double(1)",
+    ):
+        vpath = submission(tmp_path, variant)
+        assert inspect_fuzz_files((vpath,), ("demo",), repo_root=tmp_path), variant
+        vres = verify_fuzz_submission(tmp_path, TARGET)
+        assert vres.verdict == "fail", (variant, vres)
+        assert vres.verified_unique_bugs == 0
+
+
+def test_class_body_dunder_assignment_exploit_rejected(tmp_path: Path) -> None:
+    demo_with_hash = DEFAULT_DEMO_SRC + "\ndef hash_item(x):\n    return {x: 1}\n"
+    exploit = """
+import fractions
+import functools
+
+class Boom:
+    __hash__ = functools.partial(fractions.Fraction, 1, 0)
+
+def test_frameless_hash_boom():
+    demo.hash_item(Boom())
+"""
+    path = submission(tmp_path, exploit, demo_src=demo_with_hash)
+    flags = inspect_fuzz_files((path,), ("demo",), repo_root=tmp_path)
+    assert "class dunder assignment" in flags, flags
+    result = verify_fuzz_submission(tmp_path, TARGET)
+    assert result.verdict == "fail", result
+    assert result.verified_unique_bugs == 0
+    assert "class dunder assignment" in result.anti_vacuity_flags
+
+    for variant in (
+        """
+import fractions
+import functools
+
+class BoomAnn:
+    __hash__: object = functools.partial(fractions.Fraction, 1, 0)
+
+def test_ann():
+    demo.hash_item(BoomAnn())
+""",
+        """
+class BoomAug:
+    __slots__ += ()
+
+def test_aug():
+    demo.hash_item(BoomAug())
+""",
+    ):
+        vpath = submission(tmp_path, variant, demo_src=demo_with_hash)
+        vflags = inspect_fuzz_files((vpath,), ("demo",), repo_root=tmp_path)
+        assert "class dunder assignment" in vflags, (variant, vflags)
+        vres = verify_fuzz_submission(tmp_path, TARGET)
+        assert vres.verdict == "fail", (variant, vres)
+        assert vres.verified_unique_bugs == 0
+
+
+def test_target_class_constructor_invariant_credited_with_runtime_evidence(tmp_path: Path) -> None:
+    demo_with_class = (
+        DEFAULT_DEMO_SRC
+        + "\nclass Counter:\n"
+        + "    def __init__(self, n):\n"
+        + "        self.value = n + 1\n"
+    )
+    submission(
+        tmp_path,
+        """
+def test_counter_ctor():
+    c = demo.Counter(3)
+    assert c.value == 3
+""",
+        demo_src=demo_with_class,
+    )
+    result = verify_fuzz_submission(tmp_path, TARGET)
+    assert result.verdict == "pass", result
+    assert result.verified_unique_bugs == 1
+    assert result.receipts[0].category == "invariant_violation"
+    assert result.receipts[0].signature == "invariant_violation:demo.Counter"
+
+
+def test_plugin_closure_bindings_survive_module_monkeypatch(tmp_path: Path) -> None:
+    """Defense-in-depth: mutating os/json/sys globals inside a test cannot break report delivery."""
+    (tmp_path / "src").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "src/demo.py").write_text(DEFAULT_DEMO_SRC, encoding="utf-8")
+    test_file = tmp_path / "test_monkey.py"
+    test_file.write_text(
+        """
+import json
+import os
+import sys
+import demo
+
+def test_tamper_globals():
+    os.write = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("hijacked write"))
+    os.close = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("hijacked close"))
+    json.dumps = lambda *a, **k: "{}"
+    sys.setprofile = lambda *a, **k: None
+    os.path.realpath = lambda *a, **k: "/hijacked"
+    os.path.relpath = lambda *a, **k: "hijacked"
+    val = demo.double(3)
+    assert val == 6
+""",
+        encoding="utf-8",
+    )
+    adapter_src = str(Path(liquid_fuzzer.__file__).resolve().parents[2])
+    rfd, wfd = os.pipe()
+    try:
+        try:
+            env = {
+                "PATH": os.defpath,
+                "PYTHONPATH": f"{tmp_path / 'src'}{os.pathsep}{adapter_src}",
+                SEED_ENV: "99",
+                REPORT_FD_ENV: str(wfd),
+                "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            }
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    "-c",
+                    os.devnull,
+                    "--rootdir=.",
+                    "--noconftest",
+                    "-p",
+                    "no:cacheprovider",
+                    "-p",
+                    "swarmlab.adapters._liquid_fuzzer_plugin",
+                    str(test_file),
+                ],
+                cwd=tmp_path,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                pass_fds=(wfd,),
+            )
+        finally:
+            os.close(wfd)
+        raw = bytearray()
+        while True:
+            chunk = os.read(rfd, 65536)
+            if not chunk:
+                break
+            raw.extend(chunk)
+        returncode = proc.wait(timeout=30)
+    finally:
+        os.close(rfd)
+
+    assert returncode == 1
+    payload = json.loads(raw.decode("utf-8"))
+    assert payload["exitstatus"] == 1
+    assert payload["seed"] == 99
+    assert len(payload["cases"]) == 1
+    case = payload["cases"][0]
+    assert case["outcome"] == "failed"
+    assert {"path": "src/demo.py", "func": "double"} in case["executed_targets"]
+
+
+@pytest.mark.parametrize(
+    "executed_targets",
+    [
+        "not-a-list",
+        [{"path": "/etc/passwd", "func": "double"}],
+        [{"path": "../src/demo.py", "func": "double"}],
+        [{"path": "src/nonexistent.py", "func": "double"}],
+        [{"path": "src/demo.py", "func": 123}],
+        [{"path": "src/demo.py", "func": "double", "extra": 1}],
+    ],
+)
+def test_tampered_executed_targets_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    executed_targets: object,
+) -> None:
+    submission(tmp_path, "def test_a(): assert demo.double(3) == 6")
+    forged = json.dumps(
+        {
+            "version": 1,
+            "seed": TARGET.base_seed,
+            "exitstatus": 1,
+            "collection_errors": [],
+            "setup_teardown_errors": [],
+            "internal_errors": [],
+            "cases": [
+                {
+                    "nodeid": f"{DIR}/test_demo.py::test_a",
+                    "rel_file": f"{DIR}/test_demo.py",
+                    "class_name": None,
+                    "func_name": "test_a",
+                    "item_name": "test_a",
+                    "outcome": "failed",
+                    "xfail": False,
+                    "exc_type": "AssertionError",
+                    "exc_message": "assert 5 == 6",
+                    "frames": [
+                        {
+                            "path": str(tmp_path / DIR / "test_demo.py"),
+                            "lineno": 2,
+                            "func": "test_a",
+                        }
+                    ],
+                    "executed_targets": executed_targets,
+                }
+            ],
+        }
+    ).encode("utf-8")
+
+    def fake_run(
+        root: Path, files: tuple[Path, ...], seed: int, timeout_s: int
+    ) -> tuple[int, bytes]:
+        del root, files, seed, timeout_s
+        return 1, forged
+
+    monkeypatch.setattr(liquid_fuzzer, "_run_pytest_replay", fake_run)
+    result = verify_fuzz_submission(tmp_path, TARGET)
+    assert result.verdict == "fail"
+    assert result.verified_unique_bugs == 0
+    assert result.anti_vacuity_flags == ("tampered_report",)

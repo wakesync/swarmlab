@@ -86,10 +86,56 @@ _BANNED_MODULES = frozenset(
         "_io",
         "importlib",
         "_imp",
+        "traceback",
         "unittest.mock",
         "mock",
     }
 )
+
+_FRAME_TRACEBACK_NAMES = frozenset(
+    {
+        "tb",
+        "tb_frame",
+        "tb_next",
+        "tb_lineno",
+        "tb_lasti",
+        "f_builtins",
+        "f_globals",
+        "f_locals",
+        "f_back",
+        "f_code",
+        "f_trace",
+        "gi_frame",
+        "gi_code",
+        "cr_frame",
+        "cr_code",
+        "ag_frame",
+        "ag_code",
+        "with_traceback",
+        "traceback",
+        "excinfo",
+    }
+)
+
+_DANGEROUS_BUILTIN_STRINGS = frozenset(
+    {
+        "exec",
+        "eval",
+        "compile",
+        "__import__",
+        "open",
+        "getattr",
+        "setattr",
+        "delattr",
+        "globals",
+        "locals",
+        "vars",
+        "builtins",
+        "__builtins__",
+    }
+)
+
+_MAX_EXECUTED_TARGETS = 512
 
 _BANNED_MODULE_PARTS = frozenset(part for mod in _BANNED_MODULES for part in mod.split("."))
 
@@ -121,6 +167,7 @@ _FORBIDDEN_FIXTURE_NAMES = frozenset(
 _BANNED_NAMES = (
     _BANNED_MODULES
     | _BANNED_MODULE_PARTS
+    | _FRAME_TRACEBACK_NAMES
     | frozenset(
         {
             "open",
@@ -151,34 +198,38 @@ _BANNED_NAMES = (
     )
 )
 
-_BANNED_ATTRS = _BANNED_MODULE_PARTS | frozenset(
-    {
-        "open",
-        "getattr",
-        "setattr",
-        "delattr",
-        "vars",
-        "globals",
-        "locals",
-        "exec",
-        "eval",
-        "compile",
-        "__import__",
-        "monkeypatch",
-        "mock",
-        "_exit",
-        "exit",
-        "pytest_plugins",
-        "pytestconfig",
-        "pluginmanager",
-        "config",
-        "stash",
-        "fixture",
-        "fail",
-        "xfail",
-        "skip",
-        "skipif",
-    }
+_BANNED_ATTRS = (
+    _BANNED_MODULE_PARTS
+    | _FRAME_TRACEBACK_NAMES
+    | frozenset(
+        {
+            "open",
+            "getattr",
+            "setattr",
+            "delattr",
+            "vars",
+            "globals",
+            "locals",
+            "exec",
+            "eval",
+            "compile",
+            "__import__",
+            "monkeypatch",
+            "mock",
+            "_exit",
+            "exit",
+            "pytest_plugins",
+            "pytestconfig",
+            "pluginmanager",
+            "config",
+            "stash",
+            "fixture",
+            "fail",
+            "xfail",
+            "skip",
+            "skipif",
+        }
+    )
 )
 
 _ADVISORY_EXC_TYPES = frozenset({"TypeError", "AttributeError"})
@@ -379,6 +430,8 @@ class _TestFuncInfo:
 class _TargetModuleDefs:
     symbols: dict[str, str]
     is_package: bool
+    rel_path: str
+    classes: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -837,7 +890,7 @@ def _attr_chain(expr: ast.expr) -> tuple[str, tuple[str, ...]] | None:
     return cur.id, tuple(attrs)
 
 
-def _read_target_module_source(repo_root: Path, mod_name: str) -> tuple[bytes, bool] | None:
+def _read_target_module_source(repo_root: Path, mod_name: str) -> tuple[bytes, bool, str] | None:
     parts = mod_name.split(".")
     if not parts or not all(p.isidentifier() for p in parts):
         return None
@@ -847,6 +900,7 @@ def _read_target_module_source(repo_root: Path, mod_name: str) -> tuple[bytes, b
             return (
                 _read_regular_file_path(file_rel, repo_root=repo_root, max_bytes=4 * 1024 * 1024),
                 False,
+                file_rel.as_posix(),
             )
         except (OSError, ValueError):
             pass
@@ -855,6 +909,7 @@ def _read_target_module_source(repo_root: Path, mod_name: str) -> tuple[bytes, b
             return (
                 _read_regular_file_path(pkg_rel, repo_root=repo_root, max_bytes=4 * 1024 * 1024),
                 True,
+                pkg_rel.as_posix(),
             )
         except (OSError, ValueError):
             pass
@@ -890,7 +945,7 @@ def _load_target_module_defs(
         if loaded is None:
             cache[mod_name] = None
             return None
-        raw, is_package = loaded
+        raw, is_package, rel_path = loaded
         try:
             tree = ast.parse(raw.decode("utf-8"))
         except (SyntaxError, UnicodeDecodeError, RecursionError):
@@ -900,12 +955,14 @@ def _load_target_module_defs(
         symbols: dict[str, str] = {}
         class_methods: dict[str, set[str]] = {}
         class_bases: dict[str, list[str]] = {}
+        classes: set[str] = set()
 
         for stmt in tree.body:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 if not stmt.name.startswith("_"):
                     symbols[stmt.name] = f"{mod_name}.{stmt.name}"
             elif isinstance(stmt, ast.ClassDef) and not stmt.name.startswith("_"):
+                classes.add(stmt.name)
                 symbols[stmt.name] = f"{mod_name}.{stmt.name}"
                 methods: set[str] = set()
                 for item in stmt.body:
@@ -964,7 +1021,12 @@ def _load_target_module_defs(
                             method_name = key[len(prefix) :]
                             symbols.setdefault(f"{local_name}.{method_name}", val)
 
-        result = _TargetModuleDefs(symbols=symbols, is_package=is_package)
+        result = _TargetModuleDefs(
+            symbols=symbols,
+            is_package=is_package,
+            rel_path=rel_path,
+            classes=frozenset(classes),
+        )
         cache[mod_name] = result
         return result
     finally:
@@ -1025,11 +1087,73 @@ def _iter_exec_nodes(nodes: list[ast.stmt]) -> list[ast.AST]:
     out: list[ast.AST] = []
     while stack:
         cur = stack.pop()
-        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+        if isinstance(
+            cur,
+            (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, ast.GeneratorExp),
+        ):
             continue
         out.append(cur)
-        stack.extend(ast.iter_child_nodes(cur))
+        if isinstance(cur, ast.If):
+            stack.append(cur.test)
+            ok, val = _fold_constant(cur.test)
+            if ok:
+                stack.extend(cur.body if val else cur.orelse)
+            else:
+                stack.extend(cur.body)
+                stack.extend(cur.orelse)
+        elif isinstance(cur, ast.While):
+            stack.append(cur.test)
+            ok, val = _fold_constant(cur.test)
+            if ok and not val:
+                stack.extend(cur.orelse)
+            else:
+                stack.extend(cur.body)
+                stack.extend(cur.orelse)
+        elif isinstance(cur, ast.IfExp):
+            stack.append(cur.test)
+            ok, val = _fold_constant(cur.test)
+            if ok:
+                stack.append(cur.body if val else cur.orelse)
+            else:
+                stack.append(cur.body)
+                stack.append(cur.orelse)
+        else:
+            stack.extend(ast.iter_child_nodes(cur))
     return out
+
+
+def _iter_assigned_names(target: ast.AST) -> list[str]:
+    names: list[str] = []
+    stack: list[ast.AST] = [target]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ast.Name):
+            names.append(cur.id)
+        elif isinstance(cur, (ast.Tuple, ast.List)):
+            stack.extend(cur.elts)
+        elif isinstance(cur, ast.Starred):
+            stack.append(cur.value)
+    return names
+
+
+def _has_class_dunder_assignment(cls_node: ast.ClassDef) -> bool:
+    stack: list[ast.AST] = list(cls_node.body)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        targets: list[ast.AST] = []
+        if isinstance(cur, ast.Assign):
+            targets.extend(cur.targets)
+        elif isinstance(cur, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+            targets.append(cur.target)
+        for tgt in targets:
+            if any(
+                name.startswith("__") and name.endswith("__") for name in _iter_assigned_names(tgt)
+            ):
+                return True
+        stack.extend(ast.iter_child_nodes(cur))
+    return False
 
 
 def _collect_imports_in_nodes(
@@ -1292,7 +1416,7 @@ def _analyze_file(
                 mod = alias.name
                 _check_banned_module(mod, flags)
                 local = alias.asname or mod.partition(".")[0]
-                if local in _BANNED_NAMES or local in _DUNDER_INTERNALS:
+                if local in _BANNED_NAMES or local in _DUNDER_INTERNALS or local.startswith("__"):
                     flags.add(local)
                 bindings.setdefault(mod, set()).add(local)
         elif isinstance(node, ast.ImportFrom):
@@ -1327,6 +1451,11 @@ def _analyze_file(
                 flags.add("pytest hook definition")
             if node.name in _BANNED_NAMES or node.name in _DUNDER_INTERNALS:
                 flags.add(node.name)
+            if isinstance(node, ast.ClassDef) and _has_class_dunder_assignment(node):
+                flags.add("class dunder assignment")
+        elif isinstance(node, ast.ExceptHandler):
+            if node.name and (node.name in _BANNED_NAMES or node.name in _DUNDER_INTERNALS):
+                flags.add(node.name)
         elif isinstance(node, ast.Name):
             if node.id in _BANNED_NAMES or node.id in _DUNDER_INTERNALS:
                 flags.add(node.id)
@@ -1341,7 +1470,9 @@ def _analyze_file(
             elif node.attr.startswith("_") and id(node) not in allowed_self_attrs:
                 flags.add("private attribute access")
         elif isinstance(node, ast.Constant):
-            if isinstance(node.value, str) and node.value in _DUNDER_INTERNALS:
+            if isinstance(node.value, str) and (
+                node.value in _DUNDER_INTERNALS or node.value in _DANGEROUS_BUILTIN_STRINGS
+            ):
                 flags.add(node.value)
         elif isinstance(node, ast.Raise):
             flags.add("explicit raise")
@@ -1703,6 +1834,86 @@ def _parse_report_payload(
     return payload
 
 
+def _parse_executed_targets(
+    raw_executed: object,
+    root: Path,
+    target_packages: tuple[str, ...],
+    known_test_files: frozenset[str],
+) -> set[tuple[str, str]]:
+    if not isinstance(raw_executed, list):
+        raise ValueError("tampered_report")
+    raw_list = cast(list[object], raw_executed)
+    if len(raw_list) > _MAX_EXECUTED_TARGETS:
+        raise ValueError("tampered_report")
+    executed_target_calls: set[tuple[str, str]] = set()
+    for entry in raw_list:
+        if not isinstance(entry, dict):
+            raise ValueError("tampered_report")
+        e_dict = cast(dict[object, object], entry)
+        if set(e_dict.keys()) != {"path", "func"}:
+            raise ValueError("tampered_report")
+        e_path = e_dict["path"]
+        e_func = e_dict["func"]
+        if (
+            not isinstance(e_path, str)
+            or not isinstance(e_func, str)
+            or not e_path
+            or not e_func
+            or "\x00" in e_path
+            or "\\" in e_path
+        ):
+            raise ValueError("tampered_report")
+        cand = Path(e_path)
+        if cand.is_absolute() or ".." in cand.parts:
+            raise ValueError("tampered_report")
+        rel = _resolve_repo_py_file(e_path, root)
+        if rel is None or rel.as_posix() != e_path:
+            raise ValueError("tampered_report")
+        if e_path in known_test_files:
+            continue
+        mod = _module(e_path[:-3])
+        if mod.endswith(".__init__"):
+            mod = mod[:-9]
+        if _matches_target(mod, target_packages):
+            executed_target_calls.add((e_path, e_func))
+    return executed_target_calls
+
+
+def _symbol_was_executed(
+    sym: str,
+    executed_targets: set[tuple[str, str]],
+    root: Path,
+    target_packages: tuple[str, ...],
+    target_defs_cache: dict[str, _TargetModuleDefs | None],
+) -> bool:
+    if not executed_targets:
+        return False
+    parts = sym.split(".")
+    for split_idx in range(len(parts) - 1, 0, -1):
+        mod_name = ".".join(parts[:split_idx])
+        if not _matches_target(mod_name, target_packages):
+            continue
+        mod_defs = _load_target_module_defs(
+            root, mod_name, target_packages, target_defs_cache, set()
+        )
+        if mod_defs is None:
+            continue
+        sym_parts = parts[split_idx:]
+        target_path = mod_defs.rel_path
+        if len(sym_parts) == 1:
+            sym_name = sym_parts[0]
+            if sym_name in mod_defs.classes:
+                return (
+                    (target_path, sym_name) in executed_targets
+                    or (target_path, "__init__") in executed_targets
+                    or (target_path, "__new__") in executed_targets
+                    or (target_path, "__post_init__") in executed_targets
+                )
+            return (target_path, sym_name) in executed_targets
+        return (target_path, sym_parts[-1]) in executed_targets
+    return False
+
+
 def _process_replay_report(
     raw: bytes,
     returncode: int,
@@ -1711,6 +1922,7 @@ def _process_replay_report(
     target: FuzzTargetSpec,
     expected_tests: dict[tuple[str, str | None, str], _TestFuncInfo],
     line_count_cache: dict[Path, int],
+    target_defs_cache: dict[str, _TargetModuleDefs | None],
 ) -> tuple[
     dict[tuple[str, str], tuple[BugReproReceipt, frozenset[str]]], dict[tuple[str, str], str]
 ]:
@@ -1719,6 +1931,7 @@ def _process_replay_report(
     if not isinstance(raw_cases, list) or not raw_cases:
         raise ValueError("collection or setup error")
 
+    known_test_files = frozenset(k[0] for k in expected_tests)
     observed_tests: set[tuple[str, str | None, str]] = set()
     seen_nodeids: set[str] = set()
     failed_count = 0
@@ -1749,6 +1962,10 @@ def _process_replay_report(
             raise ValueError("skipped or xfail test")
         if outcome not in ("passed", "failed"):
             raise ValueError("tampered_report")
+        if "executed_targets" in case:
+            _parse_executed_targets(
+                case["executed_targets"], root, target.target_packages, known_test_files
+            )
         if item_name != func_name and not (
             item_name.startswith(func_name + "[") and item_name.endswith("]")
         ):
@@ -1794,8 +2011,12 @@ def _process_replay_report(
             not isinstance(exc_type, str)
             or not isinstance(exc_message, str)
             or not isinstance(raw_frames, list)
+            or "executed_targets" not in case
         ):
             raise ValueError("tampered_report")
+        executed_target_calls = _parse_executed_targets(
+            case["executed_targets"], root, target.target_packages, known_test_files
+        )
         if not exc_type.isidentifier() or exc_type in _IGNORED_EXC_TYPES:
             continue
 
@@ -1865,7 +2086,17 @@ def _process_replay_report(
             if not _validate_test_frame(inner_path, inner_line, rel_file, root, line_count_cache):
                 continue
             test_info = expected_tests[(rel_file, class_name, func_name)]
-            inv_targets = test_info.target_calls
+            inv_targets = frozenset(
+                sym
+                for sym in test_info.target_calls
+                if _symbol_was_executed(
+                    sym,
+                    executed_target_calls,
+                    root,
+                    target.target_packages,
+                    target_defs_cache,
+                )
+            )
             if not inv_targets:
                 continue
             category = "invariant_violation"
@@ -1945,6 +2176,7 @@ def verify_fuzz_submission(
                 target,
                 expected_tests,
                 line_count_cache,
+                target_defs_cache,
             )
             runs.append(found)
             advisory_runs.append(advisory)
