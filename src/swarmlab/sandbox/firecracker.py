@@ -976,6 +976,8 @@ class FirecrackerBackend:
     work_mib: int | None = None
     artifact_cache: ArtifactCache | None = field(default=None, repr=False, compare=False)
     uses_custom_artifact_cache: bool = field(init=False, default=False, repr=False, compare=False)
+    # Per-request backend copies only. None means a custom runner supplied no launch signal.
+    runner_started: bool | None = field(init=False, default=None, repr=False, compare=False)
     sandbox_kind: SandboxKind = field(init=False, default=SandboxKind.OPENSWARM_FIRECRACKER)
     # Guest isolation fields do not attest host jailer execution.
     security_acceptance: bool = field(init=False, default=False)
@@ -1090,6 +1092,8 @@ class FirecrackerBackend:
             stderr=subprocess.DEVNULL,
         )
 
+        self.runner_started = True
+
         def terminate() -> None:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -1130,6 +1134,7 @@ class FirecrackerBackend:
             return self._exec_pinned_receipt(request, local_pinned)
 
     def run_verified_receipt(self, request: ExecutionRequest) -> tuple[RunReceipt, str]:
+        self.runner_started = False
         if not self.is_available() or not request.network_disabled:
             raise RuntimeError("isolated runner or images unavailable")
         with self.pin_generation() as pinned:
