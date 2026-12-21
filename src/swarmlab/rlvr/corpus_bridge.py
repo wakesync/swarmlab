@@ -42,8 +42,9 @@ Security and quality invariants:
   directions or ambiguous zero-baseline records without authoritative direction
   fail closed.
 - Both chosen and rejected records are partitioned into train vs val strictly on
-  ``sha256(f"{problem_id}\\0{attempt_id}")`` BEFORE DPO pairing, preventing any
-  ``attempt_id`` leakage across train/val splits in SFT or DPO.
+  global ``sha256(attempt_id)`` BEFORE DPO pairing, preventing any
+  ``attempt_id`` leakage across train/val splits in SFT or DPO even if an
+  ``attempt_id`` appears under multiple problems.
 """
 
 from __future__ import annotations
@@ -458,12 +459,18 @@ def assign_dataset_split(
     *,
     val_ratio: float = DEFAULT_VAL_RATIO,
 ) -> DatasetSplit:
-    """Deterministically assign ``'train'`` or ``'val'`` from ``sha256(problem_id\\0attempt_id)``."""
+    """Deterministically assign ``'train'`` or ``'val'`` from global ``sha256(attempt_id)``.
+
+    ``problem_id`` is kept in the signature for API compatibility; hashing
+    ``attempt_id`` globally guarantees identical ``attempt_id`` values can never
+    land in opposite train/val splits even if reused across problems.
+    """
+    _ = problem_id
     if not _is_finite_number(val_ratio) or not (0.0 <= val_ratio <= 0.5):
         raise ValueError(f"val_ratio must be finite and in [0.0, 0.5], got {val_ratio!r}")
     if val_ratio == 0.0:
         return "train"
-    digest = hashlib.sha256(f"{problem_id}\0{attempt_id}".encode()).digest()
+    digest = hashlib.sha256(attempt_id.encode("utf-8")).digest()
     bucket = int.from_bytes(digest[:8], "big") / (1 << 64)
     return "val" if bucket < val_ratio else "train"
 
@@ -993,7 +1000,8 @@ def _compute_dpo_margin(
             return None
         margin = chosen.reward - rejected.reward
         if math.isfinite(margin) and margin > 0.0:
-            return round(margin, 12)
+            rounded = round(margin, 12)
+            return rounded if rounded > 0.0 else None
         return None
 
     if rejected.split == "rlvr_positive":
@@ -1004,7 +1012,8 @@ def _compute_dpo_margin(
         if chosen.improvement_ratio is not None and rejected.improvement_ratio is not None:
             margin = chosen.improvement_ratio - rejected.improvement_ratio
             if math.isfinite(margin) and margin > 0.0:
-                return round(margin, 12)
+                rounded = round(margin, 12)
+                return rounded if rounded > 0.0 else None
             return None
         if chosen.metric is not None and rejected.metric is not None:
             raw_diff = (
@@ -1013,10 +1022,21 @@ def _compute_dpo_margin(
                 else chosen.metric - rejected.metric
             )
             if math.isfinite(raw_diff) and raw_diff > 0.0:
-                return round(raw_diff, 12)
+                rounded = round(raw_diff, 12)
+                return rounded if rounded > 0.0 else None
         return None
 
     return None
+
+
+def _heap_neg_margin(c_score: float, r_score: float) -> float:
+    """Return min-heap score key ``-round(c_score - r_score, 12)`` without overflowing."""
+    diff = c_score - r_score
+    if math.isnan(diff):
+        return float("inf")
+    if not math.isfinite(diff):
+        return -math.inf if diff > 0.0 else math.inf
+    return -round(diff, 12)
 
 
 def _best_first_top_pairs(
@@ -1029,7 +1049,16 @@ def _best_first_top_pairs(
     direction: DirectionKind,
     limit: int,
 ) -> list[_DpoCandidate]:
-    """Select top ``limit`` DPO pairs via best-first search without materializing O(C*R)."""
+    """Select top ``limit`` DPO pairs via bounded best-first search in O(limit * log(limit)).
+
+    ``chosen_items`` is ordered by ``(-score, record_id)`` and ``rejected_items``
+    by ``(score, record_id)``. Because score is monotone along both axes and ties
+    break strictly ascending by ``record_id``, every neighbor ``(ci + 1, ri)``
+    and ``(ci, ri + 1)`` has lexicographic key ``(-margin, c.record_id, r.record_id)``
+    >= ``(ci, ri)``. Popping from the min-heap therefore yields pairs in exact
+    final deterministic order, allowing immediate termination at ``len(accepted) == limit``
+    even when all chosen/rejected rewards are identical.
+    """
     if not chosen_items or not rejected_items or limit <= 0:
         return []
 
@@ -1039,53 +1068,53 @@ def _best_first_top_pairs(
     r_scores = [rejected_score(t) for t in r_sorted]
 
     heap: list[tuple[float, str, str, int, int]] = [
-        (-(c_scores[0] - r_scores[0]), c_sorted[0].record_id, r_sorted[0].record_id, 0, 0)
+        (
+            _heap_neg_margin(c_scores[0], r_scores[0]),
+            c_sorted[0].record_id,
+            r_sorted[0].record_id,
+            0,
+            0,
+        )
     ]
     visited: set[tuple[int, int]] = {(0, 0)}
     accepted: list[_DpoCandidate] = []
-    cutoff_margin: float | None = None
 
-    while heap:
-        neg_raw, _, _, i, j = heapq.heappop(heap)
-        raw_diff = -neg_raw
-        if not math.isfinite(raw_diff) or raw_diff <= 0.0:
-            break
-        if cutoff_margin is not None and raw_diff < cutoff_margin - 1e-11:
+    while heap and len(accepted) < limit:
+        neg_margin, _, _, ci, ri = heapq.heappop(heap)
+        if math.isnan(neg_margin) or neg_margin >= 0.0:
             break
 
-        if i + 1 < len(c_sorted) and (i + 1, j) not in visited:
-            visited.add((i + 1, j))
+        margin = _compute_dpo_margin(c_sorted[ci], r_sorted[ri], direction=direction)
+        if margin is not None:
+            sort_key = (-margin, priority, c_sorted[ci].record_id, r_sorted[ri].record_id)
+            accepted.append((sort_key, c_sorted[ci], r_sorted[ri], margin))
+            if len(accepted) >= limit:
+                break
+
+        if ci + 1 < len(c_sorted) and (ci + 1, ri) not in visited:
+            visited.add((ci + 1, ri))
             heapq.heappush(
                 heap,
                 (
-                    -(c_scores[i + 1] - r_scores[j]),
-                    c_sorted[i + 1].record_id,
-                    r_sorted[j].record_id,
-                    i + 1,
-                    j,
+                    _heap_neg_margin(c_scores[ci + 1], r_scores[ri]),
+                    c_sorted[ci + 1].record_id,
+                    r_sorted[ri].record_id,
+                    ci + 1,
+                    ri,
                 ),
             )
-        if j + 1 < len(r_sorted) and (i, j + 1) not in visited:
-            visited.add((i, j + 1))
+        if ri + 1 < len(r_sorted) and (ci, ri + 1) not in visited:
+            visited.add((ci, ri + 1))
             heapq.heappush(
                 heap,
                 (
-                    -(c_scores[i] - r_scores[j + 1]),
-                    c_sorted[i].record_id,
-                    r_sorted[j + 1].record_id,
-                    i,
-                    j + 1,
+                    _heap_neg_margin(c_scores[ci], r_scores[ri + 1]),
+                    c_sorted[ci].record_id,
+                    r_sorted[ri + 1].record_id,
+                    ci,
+                    ri + 1,
                 ),
             )
-
-        margin = _compute_dpo_margin(c_sorted[i], r_sorted[j], direction=direction)
-        if margin is None:
-            continue
-        sort_key = (-margin, priority, c_sorted[i].record_id, r_sorted[j].record_id)
-        accepted.append((sort_key, c_sorted[i], r_sorted[j], margin))
-        if len(accepted) == limit:
-            accepted.sort(key=lambda item: item[0])
-            cutoff_margin = accepted[-1][3]
 
     accepted.sort(key=lambda item: item[0])
     return accepted[:limit]

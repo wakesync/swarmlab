@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import os
 import subprocess
@@ -510,7 +511,7 @@ def test_corpus_bridge_deterministic_split_and_dpo_cap(tmp_path: Path) -> None:
     ):
         assert (out_a / fname).read_bytes() == (out_b / fname).read_bytes()
 
-    # Check direct split key formula matches sha256(f"{problem_id}\0{attempt_id}").
+    # Check direct split key formula matches global sha256(attempt_id).
     sft_val = _read_jsonl(out_a / "sft_val.jsonl")
     for item in sft_val:
         meta = cast(dict[str, object], item["metadata"])
@@ -1658,7 +1659,7 @@ def test_r2_b5_canonical_record_id_and_complete_canary_redaction(tmp_path: Path)
     canary_in = secret_dir / f"traces_{file_canary}.jsonl"
 
     records: list[dict[str, object]] = []
-    for idx in range(12):
+    for idx in range(20):
         records.append(
             _make_trace_dict(
                 problem_id=f"prob_{id_canary}",
@@ -1702,6 +1703,7 @@ def test_r2_b5_canonical_record_id_and_complete_canary_redaction(tmp_path: Path)
         out_dir,
         BridgeConfig(
             val_ratio=0.4,
+            max_pairs_per_problem=256,
             extra_secrets=(
                 _FAKE_CUSTOM_SECRET,
                 dir_canary,
@@ -2317,3 +2319,400 @@ def test_r2_end_to_end_real_harvest_to_jsonl_into_corpus_bridge(tmp_path: Path) 
     assert task["problem_id"] == problem_id
     assert task["direction"] == "minimize"
     assert task["best_metric"] == 81.0
+
+
+# ---------------------------------------------------------------------------
+# Part 4: Round 3 precision regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_r3_b1_router_tier_canonical_oss_target_and_tier_validation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary = _synthetic_bakeoff_report(pack_scores={"p1": ([0.10] * 8, [0.30] * 8)})
+    decision = evaluate_promotion(
+        primary, policy=PromotionPolicy(baseline_arm="base", candidate_arm="cand")
+    )
+    assert decision.verdict == "PROMOTE"
+
+    # 1. Bare candidate_backend_id="cand" canonicalizes to "oss:cand" with zero duplicates,
+    #    preserving valid OSS and frontier route fallbacks.
+    cfg_path = tmp_path / "oss_backends.json"
+    cfg = {
+        "backends": {
+            "base": _valid_router_backend(8001, upstream_model="qwen-base"),
+            "cand": _valid_router_backend(8002, upstream_model="qwen-cand"),
+        },
+        "tiers": {
+            "tier:oss-fast": ["oss:base", "oss:cand", "auto-claude-opus-5-5"],
+        },
+    }
+    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+    res = apply_router_promotion(
+        cfg_path,
+        tier_name="tier:oss-fast",
+        candidate_backend_id="cand",
+        decision=decision,
+    )
+    assert res.candidate_backend_id == "oss:cand"
+    assert res.updated_tier == ("oss:cand", "oss:base", "auto-claude-opus-5-5")
+
+    written = json.loads(cfg_path.read_text(encoding="utf-8"))
+    tier_targets = cast(list[str], written["tiers"]["tier:oss-fast"])
+    backend_keys = set(cast(dict[str, object], written["backends"]).keys())
+    assert tier_targets == ["oss:cand", "oss:base", "auto-claude-opus-5-5"]
+    assert len(tier_targets) == len(set(tier_targets))
+    # Verify swarm_router_v2.load_oss_config target rules: every oss:* target exists in
+    # backends and no bare backend name appears in tiers.
+    for target in tier_targets:
+        assert target not in backend_keys
+        if target.startswith("oss:"):
+            assert target.removeprefix("oss:") in backend_keys
+
+    # 2. CLI --candidate-backend cand --arm-backend cand=cand writes canonical ["oss:cand", ...].
+    cli_cfg_path = tmp_path / "cli_oss_backends.json"
+    cli_cfg = {
+        "backends": {
+            "base": _valid_router_backend(8001, upstream_model="qwen-base"),
+            "cand": _valid_router_backend(8002, upstream_model="qwen-cand"),
+        },
+        "tiers": {"tier:oss-fast": ["oss:base", "oss:cand"]},
+    }
+    cli_cfg_path.write_text(json.dumps(cli_cfg, indent=2) + "\n", encoding="utf-8")
+    report_path = tmp_path / "bakeoff.json"
+    report_path.write_text(json.dumps(primary), encoding="utf-8")
+
+    rc = promotion_gate_main(
+        [
+            "--report",
+            str(report_path),
+            "--baseline-arm",
+            "base",
+            "--candidate-arm",
+            "cand",
+            "--router-config",
+            str(cli_cfg_path),
+            "--tier",
+            "tier:oss-fast",
+            "--candidate-backend",
+            "cand",
+            "--arm-backend",
+            "cand=cand",
+            "--apply-on-promote",
+        ]
+    )
+    assert rc == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["router_promotion"]["candidate_backend_id"] == "oss:cand"
+    assert cli_out["router_promotion"]["updated_tier"] == ["oss:cand", "oss:base"]
+    cli_written = json.loads(cli_cfg_path.read_text(encoding="utf-8"))
+    assert cli_written["tiers"]["tier:oss-fast"] == ["oss:cand", "oss:base"]
+
+    # 3. Malformed existing tier entries (bare backend key, unknown oss:<missing>, nested tier)
+    #    are rejected fail-closed BEFORE any backup or file write.
+    for bad_tier, match in (
+        (["base", "oss:cand"], "bare backend target"),
+        (["oss:missing", "oss:base"], "unknown or invalid OSS backend target"),
+        (["tier:frontier", "oss:base"], "nested tier target"),
+    ):
+        bad_cfg_path = tmp_path / f"bad_{abs(hash(tuple(bad_tier)))}.json"
+        bad_cfg = {
+            "backends": {
+                "base": _valid_router_backend(8001, upstream_model="qwen-base"),
+                "cand": _valid_router_backend(8002, upstream_model="qwen-cand"),
+            },
+            "tiers": {"tier:oss-fast": bad_tier},
+        }
+        bad_cfg_path.write_text(json.dumps(bad_cfg, indent=2) + "\n", encoding="utf-8")
+        before = bad_cfg_path.read_bytes()
+        with pytest.raises(ValueError, match=match):
+            apply_router_promotion(
+                bad_cfg_path,
+                tier_name="tier:oss-fast",
+                candidate_backend_id="cand",
+                decision=decision,
+            )
+        assert bad_cfg_path.read_bytes() == before
+
+
+def test_r3_b4_bounded_deterministic_dpo_selection_on_equal_rewards(tmp_path: Path) -> None:
+    # 300 chosen x 300 rejected = 90,000 equal-reward pairs (all margin == 1.3).
+    # Best-first min-heap must terminate in O(limit * log(limit)) pops/pushes (<= 50).
+    rows: list[dict[str, object]] = []
+    chosen_ids: list[tuple[str, str]] = []
+    rejected_ids: list[tuple[str, str]] = []
+
+    for idx in range(300):
+        c_aid = f"att_eq_c_{idx:03d}"
+        c_rid = f"rcpt_eq_c_{idx:03d}"
+        c_rec = _make_trace_dict(
+            problem_id="prob_equal_ties",
+            attempt_id=c_aid,
+            receipt_id=c_rid,
+            split="sft_positive",
+            metric=80.0,
+            baseline_metric=100.0,
+            delta_pct=20.0,
+            reward=0.8,
+            patch_diff=f"diff --git a/m.py b/m.py\n@@ -1 +1 @@\n-x\n+chosen={idx}\n",
+        )
+        rows.append(c_rec)
+        chosen_ids.append((cast(str, c_rec["record_id"]), c_aid))
+
+        r_aid = f"att_eq_r_{idx:03d}"
+        r_rid = f"rcpt_eq_r_{idx:03d}"
+        r_rec = _make_trace_dict(
+            problem_id="prob_equal_ties",
+            attempt_id=r_aid,
+            receipt_id=r_rid,
+            split="rlvr_negative",
+            verdict="fail",
+            promoted=False,
+            replicates=1,
+            metric=None,
+            baseline_metric=100.0,
+            delta_pct=None,
+            reward=-0.5,
+            patch_diff=f"diff --git a/m.py b/m.py\n@@ -1 +1 @@\n-x\n+rejected={idx}\n",
+        )
+        rows.append(r_rec)
+        rejected_ids.append((cast(str, r_rec["record_id"]), r_aid))
+
+    # Also add a rejected record sharing attempt_id with the lexicographically smallest chosen
+    # record to confirm same-attempt pairs are skipped without breaking boundedness or order.
+    chosen_ids.sort(key=lambda pair: pair[0])
+    rejected_ids.sort(key=lambda pair: pair[0])
+    first_chosen_rec_id, first_chosen_aid = chosen_ids[0]
+    same_att_neg = _make_trace_dict(
+        problem_id="prob_equal_ties",
+        attempt_id=first_chosen_aid,
+        receipt_id="rcpt_same_att_neg",
+        split="rlvr_negative",
+        verdict="fail",
+        promoted=False,
+        replicates=1,
+        metric=None,
+        baseline_metric=100.0,
+        delta_pct=None,
+        reward=-0.5,
+        patch_diff="diff --git a/m.py b/m.py\n@@ -1 +1 @@\n-x\n+same_att_neg\n",
+    )
+    rows.append(same_att_neg)
+
+    in_path = tmp_path / "equal_ties.jsonl"
+    in_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    out_dir = tmp_path / "equal_ties_out"
+
+    with (
+        patch("swarmlab.rlvr.corpus_bridge.heapq.heappop", wraps=heapq.heappop) as pop_spy,
+        patch("swarmlab.rlvr.corpus_bridge.heapq.heappush", wraps=heapq.heappush) as push_spy,
+    ):
+        rep = build_corpus(
+            in_path,
+            out_dir,
+            BridgeConfig(val_ratio=0.0, max_pairs_per_problem=5),
+        )
+
+    assert rep.dpo_train_count == 5
+    assert pop_spy.call_count <= 50, f"expected <= 50 heap pops, got {pop_spy.call_count}"
+    assert push_spy.call_count <= 50, f"expected <= 50 heap pushes, got {push_spy.call_count}"
+
+    dpo_rows = _read_jsonl(out_dir / "dpo_train.jsonl")
+    assert len(dpo_rows) == 5
+    expected_pairs = [(first_chosen_rec_id, r_id) for r_id, _ in rejected_ids[:5]]
+    actual_pairs = [
+        (cast(str, row["chosen_record_id"]), cast(str, row["rejected_record_id"]))
+        for row in dpo_rows
+    ]
+    assert actual_pairs == expected_pairs
+    assert all(row["margin"] == 1.3 for row in dpo_rows)
+
+
+def test_r3_b3_reject_explicit_null_pools() -> None:
+    policy = PromotionPolicy(baseline_arm="base", candidate_arm="cand")
+    valid_primary = _synthetic_bakeoff_report(pack_scores={"p1": ([0.10] * 8, [0.30] * 8)})
+
+    null_pools_report: dict[str, object] = {
+        "control": "base",
+        "arms": {
+            "base": {"relative_improvement": 0.8, "failed_pools": 0},
+            "cand": {"relative_improvement": 2.0, "failed_pools": 0},
+        },
+        "pools": None,
+        "policies": [{"name": "p1"}],
+        "comparisons": {
+            "cand": {
+                "mean_delta": 0.15,
+                "nonzero": 8,
+                "p_value": 0.00390625,
+                "significant": True,
+                "pairs": [
+                    {"pack": "p1", "seed": i, "delta": 0.15, "outcome": "win"} for i in range(8)
+                ],
+                "failed_pairs": [],
+                "pack_deltas": {"p1": [0.15] * 8},
+            }
+        },
+    }
+
+    dec_primary = evaluate_promotion(null_pools_report, policy=policy)
+    assert dec_primary.verdict == "REJECT"
+    assert any("malformed 'pools'" in r for r in dec_primary.reasons)
+
+    dec_holdout = evaluate_promotion(
+        valid_primary,
+        policy=PromotionPolicy(baseline_arm="base", candidate_arm="cand", require_holdout=True),
+        holdout_reports=(null_pools_report,),
+    )
+    assert dec_holdout.verdict == "REJECT"
+    assert any("malformed 'pools'" in r for r in dec_holdout.reasons)
+
+
+def test_r3_b4_global_attempt_id_split_disjoint_across_problems(tmp_path: Path) -> None:
+    # Identical attempt_id must map to the exact same split across any problem_id.
+    for idx in range(50):
+        aid = f"shared_att_{idx:03d}"
+        split_a = assign_dataset_split("prob_alpha", aid, val_ratio=0.5)
+        split_b = assign_dataset_split("prob_beta", aid, val_ratio=0.5)
+        assert split_a == split_b
+
+    rows: list[dict[str, object]] = []
+    rec_to_attempt: dict[str, str] = {}
+    for idx in range(25):
+        shared_aid = f"att_reused_{idx:03d}"
+        for prob_idx, pid in enumerate(("prob_one", "prob_two")):
+            pos = _make_trace_dict(
+                problem_id=pid,
+                attempt_id=shared_aid,
+                receipt_id=f"rcpt_pos_{prob_idx}_{idx:03d}",
+                split="sft_positive",
+                metric=75.0 + idx * 0.2,
+                baseline_metric=100.0,
+                delta_pct=25.0 - idx * 0.2,
+                reward=0.85,
+                patch_diff=f"diff --git a/p.py b/p.py\n@@ -1 +1 @@\n-old\n+v={prob_idx}_{idx}\n",
+            )
+            rows.append(pos)
+            rec_to_attempt[cast(str, pos["record_id"])] = shared_aid
+
+            neg_aid = f"att_neg_reused_{idx:03d}"
+            neg = _make_trace_dict(
+                problem_id=pid,
+                attempt_id=neg_aid,
+                receipt_id=f"rcpt_neg_{prob_idx}_{idx:03d}",
+                split="rlvr_negative",
+                verdict="fail",
+                promoted=False,
+                replicates=1,
+                metric=None,
+                baseline_metric=100.0,
+                delta_pct=None,
+                reward=-0.5,
+                patch_diff=f"diff --git a/p.py b/p.py\n@@ -1 +1 @@\n-old\n+bad={prob_idx}_{idx}\n",
+            )
+            rows.append(neg)
+            rec_to_attempt[cast(str, neg["record_id"])] = neg_aid
+
+    in_path = tmp_path / "global_split.jsonl"
+    in_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    out_dir = tmp_path / "global_split_out"
+
+    rep = build_corpus(in_path, out_dir, BridgeConfig(val_ratio=0.4, max_pairs_per_problem=32))
+    assert rep.sft_train_count > 0 and rep.sft_val_count > 0
+    assert rep.dpo_train_count > 0 and rep.dpo_val_count > 0
+
+    train_attempts: set[str] = set()
+    val_attempts: set[str] = set()
+    for row in _read_jsonl(out_dir / "sft_train.jsonl"):
+        train_attempts.add(cast(str, cast(dict[str, object], row["metadata"])["attempt_id"]))
+    for row in _read_jsonl(out_dir / "sft_val.jsonl"):
+        val_attempts.add(cast(str, cast(dict[str, object], row["metadata"])["attempt_id"]))
+    for row in _read_jsonl(out_dir / "dpo_train.jsonl"):
+        train_attempts.add(rec_to_attempt[cast(str, row["chosen_record_id"])])
+        train_attempts.add(rec_to_attempt[cast(str, row["rejected_record_id"])])
+    for row in _read_jsonl(out_dir / "dpo_val.jsonl"):
+        val_attempts.add(rec_to_attempt[cast(str, row["chosen_record_id"])])
+        val_attempts.add(rec_to_attempt[cast(str, row["rejected_record_id"])])
+
+    assert train_attempts.isdisjoint(val_attempts)
+
+
+def test_r3_nb1_failed_baseline_row_mirrors_bakeoff_comparison() -> None:
+    # Mirror bakeoff._comparison on failed pairs: use min(-1.0, -abs(base_rel)) whenever
+    # base_row["relative_improvement"] is a finite float, even when base_row["valid"] is False.
+    pools: list[dict[str, object]] = []
+    for seed in range(8):
+        if seed == 0:
+            pools.append(
+                {
+                    "run_id": f"pool-base-p1-{seed}",
+                    "arm": "base",
+                    "pack": "p1",
+                    "seed": seed,
+                    "budget": 2.0,
+                    "valid": False,
+                    "relative_improvement": 2.5,
+                    "failure": "execution failed: late_error",
+                }
+            )
+            pools.append(
+                {
+                    "run_id": f"pool-cand-p1-{seed}",
+                    "arm": "cand",
+                    "pack": "p1",
+                    "seed": seed,
+                    "budget": 2.0,
+                    "valid": True,
+                    "relative_improvement": 0.30,
+                }
+            )
+        else:
+            pools.append(
+                {
+                    "run_id": f"pool-base-p1-{seed}",
+                    "arm": "base",
+                    "pack": "p1",
+                    "seed": seed,
+                    "budget": 2.0,
+                    "valid": True,
+                    "relative_improvement": 0.10,
+                }
+            )
+            pools.append(
+                {
+                    "run_id": f"pool-cand-p1-{seed}",
+                    "arm": "cand",
+                    "pack": "p1",
+                    "seed": seed,
+                    "budget": 2.0,
+                    "valid": True,
+                    "relative_improvement": 0.30,
+                }
+            )
+
+    expected_deltas = [-2.5, *([0.20] * 7)]
+    expected_mean = sum(expected_deltas) / len(expected_deltas)
+    report_obj: dict[str, object] = {
+        "control": "base",
+        "arms": {
+            "base": {"relative_improvement": 0.70, "failed_pools": 1},
+            "cand": {"relative_improvement": 2.40, "failed_pools": 0},
+        },
+        "policies": [{"name": "p1"}],
+        "pools": pools,
+        "comparisons": {
+            "cand": {
+                "mean_delta": expected_mean,
+                "nonzero": 8,
+                "pack_deltas": {"p1": expected_deltas},
+            }
+        },
+    }
+
+    dec = evaluate_promotion(
+        report_obj, policy=PromotionPolicy(baseline_arm="base", candidate_arm="cand")
+    )
+    assert dec.verdict == "REJECT"
+    assert not any("inconsistent with recomputed" in r for r in dec.reasons)
+    assert dec.mean_delta is not None and abs(dec.mean_delta - expected_mean) < 1e-12

@@ -33,11 +33,13 @@ Fail-closed invariants:
   between ``decision.candidate_arm`` and ``candidate_backend_id``, validates the
   target backend schema against ``swarm_router_v2.py``'s contract (``base_url``,
   ``upstream_model``, positive ``inflight``, optional ``rates``/``timeout_s``/
-  ``cooldown_s``), refuses symlinks and FIFOs (``O_NOFOLLOW | O_NONBLOCK``),
+  ``cooldown_s``), canonicalizes the promoted target to ``oss:<name>``, rejects
+  malformed existing tier entries (bare backend names or unknown ``oss:*``
+  references), refuses symlinks and FIFOs (``O_NOFOLLOW | O_NONBLOCK``),
   parses strict JSON (no duplicate keys or non-finite constants), writes and
   fsyncs a durable rollback backup snapshot (file AND parent directory) before
-  atomically updating ``tiers[tier_name]`` with ``candidate_backend_id`` at
-  index 0 while preserving deduplicated existing entries as fallbacks.
+  atomically updating ``tiers[tier_name]`` with the canonical ``oss:<name>``
+  target at index 0 while preserving deduplicated existing entries as fallbacks.
 
 CLI exit codes:
 
@@ -831,11 +833,7 @@ def _analyze_report_from_pools(
                 cand_vals.append(c_rel)
             else:
                 failed_pairs += 1
-                base_rel_obj = (
-                    base_row.get("relative_improvement", 0.0)
-                    if base_row.get("valid") is True
-                    else 0.0
-                )
+                base_rel_obj = base_row.get("relative_improvement", 0.0)
                 base_rel = (
                     float(cast(int | float, base_rel_obj))
                     if _is_finite_number(base_rel_obj)
@@ -1435,20 +1433,21 @@ def _analyze_bakeoff_report(
                 (),
             )
 
-    raw_pools = report.get("pools")
-    pools = _as_list(raw_pools)
-    if raw_pools is not None and pools is None:
-        return _ReportAnalysis(
-            f"{source}[{report_index}]: malformed 'pools' field (expected list)",
-            None,
-            None,
-            None,
-            0,
-            0,
-            False,
-            None,
-            (),
-        )
+    pools: list[object] | None = None
+    if "pools" in report:
+        pools = _as_list(report["pools"])
+        if pools is None:
+            return _ReportAnalysis(
+                f"{source}[{report_index}]: malformed 'pools' field (expected list)",
+                None,
+                None,
+                None,
+                0,
+                0,
+                False,
+                None,
+                (),
+            )
 
     if pools is not None and len(pools) > 0:
         return _analyze_report_from_pools(
@@ -1643,7 +1642,13 @@ def _validate_arm_backend_binding(
                 f"evaluated candidate arm {candidate_arm!r} is not bound in arm_to_backend"
             )
         bound = arm_to_backend[candidate_arm]
-        if bound != candidate_backend_id:
+        bound_canonical = bound if bound.startswith("oss:") else f"oss:{bound}"
+        cand_canonical = (
+            candidate_backend_id
+            if candidate_backend_id.startswith("oss:")
+            else f"oss:{candidate_backend_id}"
+        )
+        if bound_canonical != cand_canonical:
             raise ValueError(
                 f"arm-to-backend mismatch: arm {candidate_arm!r} is bound to {bound!r}, "
                 f"not {candidate_backend_id!r}"
@@ -1661,8 +1666,8 @@ def _validate_arm_backend_binding(
 def _resolve_and_validate_backend(
     backends: Mapping[str, object],
     candidate_backend_id: str,
-) -> None:
-    """Validate that ``candidate_backend_id`` is registered and meets swarm_router_v2's schema."""
+) -> str:
+    """Validate ``candidate_backend_id`` against swarm_router_v2's schema and return canonical ``oss:<name>``."""
     if candidate_backend_id.startswith("oss:"):
         backend_key = candidate_backend_id.removeprefix("oss:")
     else:
@@ -1747,6 +1752,8 @@ def _resolve_and_validate_backend(
             f"router backend {backend_key!r} cannot specify both 'api_key_file' and 'api_key_env'"
         )
 
+    return f"oss:{backend_key}"
+
 
 def _plan_backup_path(
     config_path: Path,
@@ -1820,7 +1827,7 @@ def apply_router_promotion(
     backends = _as_dict(config.get("backends"))
     if backends is None:
         raise ValueError(f"router config {config_path} missing 'backends' object")
-    _resolve_and_validate_backend(backends, candidate_backend_id)
+    canonical_target = _resolve_and_validate_backend(backends, candidate_backend_id)
 
     tiers = _as_dict(config.get("tiers"))
     if tiers is None:
@@ -1829,14 +1836,29 @@ def apply_router_promotion(
         raise ValueError(f"tier {tier_name!r} not found in router config 'tiers'")
     raw_tier_entries = _as_list(tiers[tier_name])
     if raw_tier_entries is None or not all(
-        isinstance(item, str) and item.strip() for item in raw_tier_entries
+        isinstance(item, str) and bool(item) and item == item.strip() for item in raw_tier_entries
     ):
         raise ValueError(f"tiers[{tier_name!r}] must be a list of non-empty backend strings")
 
     previous_tier = tuple(cast(list[str], raw_tier_entries))
-    updated_tier_list: list[str] = [candidate_backend_id]
     for entry in previous_tier:
-        if entry != candidate_backend_id and entry not in updated_tier_list:
+        if entry.startswith("oss:"):
+            ref_key = entry.removeprefix("oss:")
+            if not ref_key or not _OSS_BACKEND_NAME_RE.match(ref_key) or ref_key not in backends:
+                raise ValueError(
+                    f"tiers[{tier_name!r}] contains unknown or invalid OSS backend target {entry!r}"
+                )
+        elif entry in backends:
+            raise ValueError(
+                f"tiers[{tier_name!r}] contains bare backend target {entry!r}; "
+                f"expected canonical 'oss:{entry}'"
+            )
+        elif entry.startswith("tier:"):
+            raise ValueError(f"tiers[{tier_name!r}] contains invalid nested tier target {entry!r}")
+
+    updated_tier_list: list[str] = [canonical_target]
+    for entry in previous_tier:
+        if entry != canonical_target and entry not in updated_tier_list:
             updated_tier_list.append(entry)
 
     backup_path = _plan_backup_path(
@@ -1870,7 +1892,7 @@ def apply_router_promotion(
         backup_path=str(backup_path),
         tier_name=tier_name,
         candidate_arm=decision.candidate_arm,
-        candidate_backend_id=candidate_backend_id,
+        candidate_backend_id=canonical_target,
         previous_tier=previous_tier,
         updated_tier=tuple(updated_tier_list),
         previous_sha256=previous_sha,
