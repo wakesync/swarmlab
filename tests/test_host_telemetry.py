@@ -52,6 +52,30 @@ def test_scaling() -> None:
         assert ht._metrics(events)["instructions"] is None
 
 
+def test_idle_sibling() -> None:
+    samples = [struct.pack("=QQQ", 42, 100, 100), bytes(24)]
+    with patch.object(os, "read", side_effect=samples):
+        t = HostTelemetry.model_validate(ht._metrics([("instructions", 1), ("instructions", 2)]))
+    assert t.instructions == 42 and t.pmu_available
+    assert t.pmu_min_coverage == 1.0 and not t.pmu_multiplexed
+
+
+def test_idle_guest() -> None:
+    with patch.object(os, "read", return_value=bytes(24)):
+        t = HostTelemetry.model_validate(ht._metrics([("instructions", 1)]))
+    assert t.instructions == 0 and t.pmu_available
+    assert t.pmu_min_coverage == 1.0 and not t.pmu_multiplexed
+    assert ht.detect_telemetry_anomalies(t, verdict_passed=True) == ("zero_guest_instructions",)
+
+
+def test_starved_event() -> None:
+    with patch.object(os, "read", return_value=struct.pack("=QQQ", 0, 100, 0)):
+        t = HostTelemetry.model_validate(ht._metrics([("instructions", 1)]))
+    assert t.instructions is None and not t.pmu_available
+    assert t.pmu_scope == "none" and t.pmu_unavailable_reason == "not scheduled"
+    assert t.pmu_min_coverage == 0.0 and t.pmu_multiplexed
+
+
 @pytest.fixture
 def target(tmp_path: Path) -> ht.Target:
     task = tmp_path / "42/task/43"
@@ -62,6 +86,18 @@ def target(tmp_path: Path) -> ht.Target:
     cg.mkdir(parents=True)
     (cg / "cgroup.procs").write_text("42\n")
     return 42, 123, cg, tmp_path, "group", "vm"
+
+
+def test_first_io(target: ht.Target, tmp_path: Path) -> None:
+    io = target[2] / "io.stat"
+    io.touch()
+    with (
+        patch.object(ht, "_open_event", side_effect=PermissionError),
+        ht.HostTelemetryCollector(target, proc=tmp_path) as collector,
+    ):
+        io.write_text("1:0 rbytes=12 wbytes=34")
+    t = collector.telemetry
+    assert (t.io_read_bytes, t.io_write_bytes) == (12, 34)
 
 
 def test_partial_open_and_deltas(target: ht.Target, tmp_path: Path) -> None:
@@ -78,7 +114,7 @@ def test_partial_open_and_deltas(target: ht.Target, tmp_path: Path) -> None:
         (cg / "cpu.stat").write_text("usage_usec 23\nuser_usec 4")
         (cg / "memory.events").write_text("oom_kill 1")
         (cg / "memory.current").write_text("987")
-        (cg / "cpu.pressure").write_text("some total=33\nfull total=99")
+        (cg / "cpu.pressure").write_text("some total=33 avg10=0.00\nfull total=99")
         (cg / "io.stat").write_text("1:0 rbytes=5 wbytes=3\n1:1 rbytes=6 wbytes=2")
     with pytest.raises(OSError):
         os.fstat(fd)

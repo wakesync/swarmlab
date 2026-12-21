@@ -7,6 +7,7 @@ import platform
 import struct
 import sys
 from contextlib import ExitStack, suppress
+from functools import cache
 from pathlib import Path
 from types import TracebackType
 from typing import Self
@@ -25,15 +26,28 @@ _EVENTS = {
 _RESET, _ENABLE, _DISABLE = 0x2403, 0x2400, 0x2401
 
 
+@cache
+def _libc() -> ctypes.CDLL:
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    libc.syscall.argtypes = [
+        ctypes.c_long,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_ulong,
+    ]
+    return libc
+
+
 def _open_event(tid: int, kind: int, config: int) -> int:
     number = {"x86_64": 298, "aarch64": 241}.get(platform.machine())
     if sys.platform != "linux" or not number:
         raise OSError(errno.ENOSYS, "unsupported platform")
     # PERF_ATTR_SIZE_VER0: both time fields; disabled and exclude_host only.
     attr = struct.pack("=II5Q16x", kind, 64, config, 0, 0, 3, 1 | (1 << 19))
-    libc = ctypes.CDLL(None, use_errno=True)
-    libc.syscall.restype = ctypes.c_long
-    fd = int(libc.syscall(number, attr, tid, -1, -1, 8))  # PERF_FLAG_FD_CLOEXEC
+    fd = int(_libc().syscall(number, attr, tid, -1, -1, 8))  # PERF_FLAG_FD_CLOEXEC
     if fd < 0:
         raise OSError(ctypes.get_errno(), "perf_event_open")
     return fd
@@ -77,28 +91,33 @@ def _snapshot(directory: int) -> dict[str, int]:
         if values and values[0].isdecimal():
             result["memory_peak_bytes"] = int(values[0])
             break
-    for line in lines("io.stat"):
-        for item in line.split()[1:]:
-            key, _, value = item.partition("=")
-            if key in ("rbytes", "wbytes") and value.isdecimal():
-                field = "io_read_bytes" if key == "rbytes" else "io_write_bytes"
-                result[field] = result.get(field, 0) + int(value)
+    with suppress(OSError, ValueError):
+        io = _read(directory, "io.stat")
+        result["io_read_bytes"] = result["io_write_bytes"] = 0
+        for line in io.splitlines():
+            for item in line.split()[1:]:
+                key, _, value = item.partition("=")
+                if key in ("rbytes", "wbytes") and value.isdecimal():
+                    field = "io_read_bytes" if key == "rbytes" else "io_write_bytes"
+                    result[field] += int(value)
     for resource in ("cpu", "memory", "io"):
         for line in lines(f"{resource}.pressure"):
             if line.startswith("some "):
-                total = line.partition("total=")[2].strip()
-                if total.isdecimal():
-                    result[f"psi_{resource[:3]}_some_usec"] = int(total)
+                for item in line.split()[1:]:
+                    if item.startswith("total=") and item[6:].isdecimal():
+                        result[f"psi_{resource[:3]}_some_usec"] = int(item[6:])
     return result
 
 
 def _metrics(events: list[tuple[str, int]]) -> dict[str, object]:
     counts: dict[str, int | None] = {}
-    coverage = 1.0
+    coverage: float | None = None
     for name, fd in events:
         raw, enabled, running = struct.unpack("=QQQ", os.read(fd, 24))
-        coverage = min(coverage, running / enabled if enabled else 0.0)
-        previous = counts.get(name, 0)
+        previous = counts.setdefault(name, 0)
+        if not enabled:  # Idle vCPU, not PMU starvation.
+            continue
+        coverage = min(1.0 if coverage is None else coverage, running / enabled)
         if not running or previous is None:
             counts[name] = None
         else:
@@ -110,13 +129,15 @@ def _metrics(events: list[tuple[str, int]]) -> dict[str, object]:
 
     rate = ratio("branch_misses", "branch_instructions")
     available = any(value is not None for value in counts.values())
+    if coverage is None and events:
+        coverage = 1.0
     return {
         **counts,
         "pmu_available": available,
         "pmu_unavailable_reason": None if available else "not scheduled",
-        "pmu_scope": "guest_only",
+        "pmu_scope": "guest_only" if available else "none",
         "pmu_min_coverage": coverage,
-        "pmu_multiplexed": coverage < 1,
+        "pmu_multiplexed": coverage is not None and coverage < 1,
         "ipc": ratio("instructions", "cycles"),
         "l1i_mpki": ratio("l1i_read_misses", "instructions", 1000),
         "llc_mpki": ratio("llc_read_misses", "instructions", 1000),
@@ -183,11 +204,11 @@ class HostTelemetryCollector:
         validate(directory)
         self.directory = directory
         tasks = process / "task"
-        threads = [
-            task
-            for task in tasks.iterdir()
-            if task.name.isdecimal() and (task / "comm").read_bytes().startswith(b"fc_vcpu")
-        ]
+        threads: list[Path] = []
+        for task in tasks.iterdir():
+            with suppress(OSError):
+                if task.name.isdecimal() and (task / "comm").read_bytes().startswith(b"fc_vcpu"):
+                    threads.append(task)
         self.fields["pmu_vcpu_threads"] = len(threads)
         if not threads:
             raise ProcessLookupError(errno.ESRCH, "no vCPU")
@@ -206,6 +227,15 @@ class HostTelemetryCollector:
 
     def __enter__(self) -> Self:
         try:
+            self._start()
+        except BaseException:
+            with suppress(OSError):
+                self.stack.close()
+            raise
+        return self
+
+    def _start(self) -> None:
+        try:
             if sys.platform != "linux" or not self.target:
                 raise OSError(errno.ENODEV, "no jailed target")
             self._attach(self.target)
@@ -220,7 +250,6 @@ class HostTelemetryCollector:
         except Exception as exc:
             self.events.clear()
             self._failure(exc)
-        return self
 
     def __exit__(
         self,
@@ -238,10 +267,10 @@ class HostTelemetryCollector:
                     self._failure(exc)
             if self.directory is not None:
                 after = _snapshot(self.directory)
-                self.fields["cgroup_available"] = bool(after or self.before)
+                self.fields["cgroup_available"] = bool(after)
                 for key, value in after.items():
                     if key == "memory_peak_bytes":
-                        self.fields[key] = value
+                        self.fields[key] = max(self.before.get(key, 0), value)
                     elif key in self.before:
                         self.fields[key] = max(0, value - self.before[key])
             self.telemetry = HostTelemetry.model_validate(self.fields)
