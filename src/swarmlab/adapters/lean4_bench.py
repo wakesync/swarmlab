@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import difflib
+import inspect
 import json
 import math
 import os
@@ -34,7 +35,13 @@ LEAN_TOOLCHAIN = "leanprover/lean4:v4.14.0"
 _LIMIT = 256 * 1024
 _CMD = ("lake", "env", "lean")
 _HARNESS = "Lean4Bench/AxiomCheck.lean"
-_LAKE = 'name = "Lean4Bench"\n\n[[lean_lib]]\nname = "Lean4Bench"\n'
+_LAKE = """name = "Lean4Bench"
+defaultTargets = ["Lean4Bench"]
+
+[[lean_lib]]
+name = "Lean4Bench"
+globs = ["Lean4Bench.+"]
+"""
 
 
 class Lean4BenchError(ValueError):
@@ -227,7 +234,11 @@ _BANNED = re.compile(
     r"\b(?:sorry|admit|axiom|unsafe|partial|opaque|implemented_by|extern|native_decide|"
     r"trustCompiler|skipKernelTC|unusedVariables|set_option|macro|macro_rules|elab|elab_rules|"
     r"syntax|declare_syntax_cat|import|unsafeRun|lcProof|sorryAx|run_tac|run_cmd|initialize|"
-    r"notation|infix|prefix|postfix|attribute|builtin_initialize|where)\b|#\s*\w+"
+    r"infixl|infixr|ofReduceBool|reduceBool|ofReduceNat|reduceNat|unsafeCast|dbg_trace|"
+    r"command_elab|term_elab|builtin_init|init|csimp|namespace|section|end|open|variable|"
+    r"def|abbrev|lemma|example|instance|class|structure|inductive|mutual|private|protected|"
+    r"noncomputable|local|scoped|export|universe|universes|constant|axioms|deriving|"
+    r"notation|infix|prefix|postfix|attribute|builtin_initialize|where)\b|#\s*\w*"
 )
 
 
@@ -251,6 +262,20 @@ def _code(text: str) -> str:
             i = text.find("\n", i)
             if i < 0:
                 break
+        elif text[i] == "«":
+            raise Lean4BenchError("escaped_identifier_forbidden")
+        elif text[i] == "r" and re.compile('r#*"').match(text, i):
+            raise Lean4BenchError("raw_string_forbidden")
+        elif text.startswith('!"', i):
+            raise Lean4BenchError("interpolated_string_forbidden")
+        elif text[i] == "'" and not (i and (text[i - 1].isalnum() or text[i - 1] in "_'")):
+            char = re.compile(
+                r"""'(?:[^'\\\r\n]|\\(?:['"\\nrt0]|x[\da-fA-F]{2}|u[\da-fA-F]{4}))'"""
+            ).match(text, i)
+            if not char:
+                raise Lean4BenchError("malformed character literal")
+            out.append("''")
+            i = char.end()
         elif text[i] == '"':
             out.append('""')
             i += 1
@@ -288,6 +313,8 @@ def inspect_lean4_source(source: str | bytes, task: Lean4ProofTask) -> tuple[str
     errors: list[str] = []
     if not code.startswith(header + " ") or re.search(r"\btheorem\b", body):
         errors.append("theorem_signature")
+    if re.search(r"@\s*\[", body):
+        errors.append("attribute_annotation_forbidden")
     found = _BANNED.search(body)
     if found:
         errors.append(found[0][:80])
@@ -319,18 +346,9 @@ def build_lean4_problem_spec(
     repo_url: str = "https://github.com/wakesync/swarmlab#lean4-proof-mini",
     base_sha: str | None = None,
     verifier_command: Sequence[str] | None = None,
+    lean_cmd: Sequence[str] | None = None,
 ) -> ProblemSpec:
-    command = (
-        "python3",
-        "-m",
-        "swarmlab.adapters.lean4_bench",
-        "verify",
-        "--task",
-        task.task_id,
-        "--repo-root",
-        ".",
-        "--json",
-    )
+    command = ("python3", "-I", "-B", "-c", _standalone(task, lean_cmd))
     if verifier_command is not None:
         command = tuple(verifier_command)
         if not command or not all(command):
@@ -368,6 +386,17 @@ def _project(root: Path) -> None:
     (root / "lakefile.toml").write_text(_LAKE)
 
 
+def _harness(task: Lean4ProofTask) -> str:
+    module = task.file_path[:-5].replace("/", ".")
+    statement = task.theorem_signature.removeprefix(f"theorem {task.theorem_name} ")
+    binders, prop = statement.removesuffix(" :=").split(") : ", 1)
+    return (
+        f"import {module}\n"
+        f"example : ∀ {binders}), {prop} := {task.theorem_name}\n"
+        f"#print axioms {task.theorem_name}\n"
+    )
+
+
 def materialize_lean4_task_repo(task: Lean4ProofTask, dest_dir: Path) -> tuple[Path, str]:
     dest_dir.mkdir(parents=True, exist_ok=True)
     if dest_dir.is_symlink() or any(dest_dir.iterdir()):
@@ -375,8 +404,7 @@ def materialize_lean4_task_repo(task: Lean4ProofTask, dest_dir: Path) -> tuple[P
     _project(dest_dir)
     (dest_dir / "Lean4Bench").mkdir()
     (dest_dir / task.file_path).write_text(task.broken_source, encoding="utf-8")
-    module = task.file_path[:-5].replace("/", ".")
-    (dest_dir / _HARNESS).write_text(f"import {module}\n#print axioms {task.theorem_name}\n")
+    (dest_dir / _HARNESS).write_text(_harness(task), encoding="utf-8")
 
     def git(*args: str) -> str:
         return subprocess.check_output(["git", *args], cwd=dest_dir, text=True).strip()
@@ -416,41 +444,46 @@ def _run(command: Sequence[str], root: Path, timeout: float) -> str:
             start_new_session=True,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE,
+            env={**os.environ, "LEAN_PATH": str(root)},
         ) as proc,
         selectors.DefaultSelector() as selector,
     ):
-        assert proc.stdout is not None
-        selector.register(proc.stdout, selectors.EVENT_READ)
-        output = bytearray()
+        assert proc.stdout is not None and proc.stderr is not None
+        stdout, stderr = bytearray(), bytearray()
         try:
-            while True:
+            selector.register(proc.stdout, selectors.EVENT_READ, stdout)
+            selector.register(proc.stderr, selectors.EVENT_READ, stderr)
+            while selector.get_map():
                 remaining = deadline - time.monotonic()
-                if remaining <= 0 or not selector.select(remaining):
+                if remaining <= 0 or not (events := selector.select(remaining)):
                     raise Lean4BenchError("timeout")
-                chunk = os.read(proc.stdout.fileno(), 8192)
-                if not chunk:
-                    break
-                output.extend(chunk)
-                if len(output) > _LIMIT:
-                    raise Lean4BenchError("output limit exceeded")
+                for key, _ in events:
+                    chunk = os.read(key.fd, 8192)
+                    if not chunk:
+                        selector.unregister(key.fd)
+                        continue
+                    key.data.extend(chunk)
+                    if len(key.data) > _LIMIT:
+                        raise Lean4BenchError("output limit exceeded")
             if proc.wait(timeout=max(0, deadline - time.monotonic())):
                 raise Lean4BenchError("Lean exited nonzero")
         except subprocess.TimeoutExpired as exc:
             raise Lean4BenchError("timeout") from exc
         finally:
-            if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-    return output.decode().strip()
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+    for stream in (stdout, stderr):
+        if re.search(rb"warning:|error:|sorry", stream, re.I):
+            raise Lean4BenchError("Lean diagnostic")
+    return stdout.decode().removesuffix("\n")
 
 
 def _check_axioms(output: str, name: str) -> None:
-    # Lake may announce creation of a fresh manifest before invoking Lean.
-    output = re.sub(r"\A(?:info: Lean4Bench: [^\n]*\n)+", "", output)
     if output == f"'{name}' does not depend on any axioms":
         return
-    report = re.fullmatch(rf"'{re.escape(name)}' depends on axioms:\s*\[([^\]]+)\]", output)
+    report = re.fullmatch(rf"'{re.escape(name)}' depends on axioms: \[([^\]\r\n]+)\]", output)
     if not report:
         raise Lean4BenchError("missing or ambiguous axiom report")
     for item in report[1].split(","):
@@ -465,36 +498,88 @@ def verify_lean4_submission(
     lean_cmd: Sequence[str] = _CMD,
     timeout_seconds: float = 60.0,
 ) -> dict[str, object]:
-    if not lean_cmd or not all(lean_cmd) or not 0 < timeout_seconds <= 86400:
+    if (
+        not lean_cmd
+        or not all(lean_cmd)
+        or type(timeout_seconds) not in (int, float)
+        or not 0 < timeout_seconds <= 86400
+        or not math.isfinite(timeout_seconds)
+    ):
         raise Lean4BenchError("invalid command or timeout")
     try:
         text = _candidate(repo_root, task)
         if text.startswith("--- a/" + task.file_path + "\n+++ b/"):
             raise Lean4BenchError("expected source, not patch")
-        report = check_static_anti_vacuity(text, build_lean4_anti_vacuity_config(task))
-        if not report.ok:
-            raise Lean4BenchError(report.diagnostics)
+        issues = inspect_lean4_source(text, task)
+        if issues:
+            raise Lean4BenchError("; ".join(issues))
         # Never reopen candidate paths, load stale oleans, or execute a submitted Lake project.
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             _project(root)
             path = root / task.file_path
             path.parent.mkdir()
-            path.write_text(text + f"\n\n#print axioms {task.theorem_name}\n", encoding="utf-8")
-            output = _run((*lean_cmd, task.file_path), root, timeout_seconds)
+            path.write_text(text, encoding="utf-8")
+            compile_cmd = (*lean_cmd, "-o", str(path.with_suffix(".olean")), str(path))
+            deadline = time.monotonic() + timeout_seconds
+            _run(compile_cmd, root, timeout_seconds)
+            check = root / _HARNESS
+            check.write_text(_harness(task), encoding="utf-8")
+            output = _run((*lean_cmd, str(check)), root, deadline - time.monotonic())
             _check_axioms(output, task.theorem_name)
     except (OSError, ValueError) as exc:
         return {"verdict": "fail", "lean4_verified": 0.0, "violations": [str(exc)]}
     return {"verdict": "pass", "lean4_verified": 1.0, "violations": []}
 
 
+def _standalone(task: Lean4ProofTask, lean_cmd: Sequence[str] | None) -> str:
+    """Ship the same verifier without package dependencies or reference proofs."""
+    if lean_cmd is not None and (not lean_cmd or not all(lean_cmd)):
+        raise Lean4BenchError("empty Lean command")
+    metadata = task.model_dump(
+        include={"file_path", "theorem_name", "theorem_signature", "broken_source"}
+    )
+    definitions = (
+        Lean4BenchError,
+        render_lean4_unified_diff,
+        _code,
+        inspect_lean4_source,
+        _project,
+        _harness,
+        _candidate,
+        _run,
+        _check_axioms,
+        verify_lean4_submission,
+    )
+    return f"""from __future__ import annotations
+import contextlib, difflib, json, math, os, re, selectors, shlex, shutil
+import signal, stat, subprocess, tempfile, time
+from pathlib import Path
+from types import SimpleNamespace
+_LIMIT = {_LIMIT}
+_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_LAKE = {_LAKE!r}
+_HARNESS = {_HARNESS!r}
+LEAN_TOOLCHAIN = {LEAN_TOOLCHAIN!r}
+_BANNED = re.compile({_BANNED.pattern!r})
+_CMD = {_CMD!r}
+{"".join(map(inspect.getsource, definitions))}
+task = SimpleNamespace(**{metadata!r})
+cmd = {tuple(lean_cmd or ())!r} or shlex.split(os.getenv('LEAN4_VERIFY_CMD', ''))
+if not cmd:
+    cmd = [shutil.which('lean') or str(Path.home() / '.elan/bin/lean')]
+result = verify_lean4_submission(task, Path('.'), lean_cmd=cmd)
+print(json.dumps(result))
+raise SystemExit(int(result['verdict'] != 'pass'))
+"""
+
+
 def _write(path: Path, data: str) -> None:
+    if not path.name or path.name in {".", ".."}:
+        raise Lean4BenchError("unsafe output path")
     with contextlib.ExitStack() as stack:
-        parent = os.open(path.anchor or ".", _DIR)
+        parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         stack.callback(os.close, parent)
-        for part in path.parent.parts[bool(path.anchor) :]:
-            parent = os.open(part, _DIR, dir_fd=parent)
-            stack.callback(os.close, parent)
         with contextlib.suppress(FileNotFoundError):
             if not stat.S_ISREG(os.stat(path.name, dir_fd=parent, follow_symlinks=False).st_mode):
                 raise Lean4BenchError("output must be regular")

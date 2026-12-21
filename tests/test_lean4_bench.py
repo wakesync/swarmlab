@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -188,3 +189,103 @@ def test_cli(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert bench.main(["spec", "--task", "missing"]) == 2
     assert bench.main(["bad"]) == 2
     assert bench.main([*args, "--timeout", "nan"]) == 2
+
+
+def test_literals_and_commands() -> None:
+    ref = FIRST.reference_solution
+    for char in ("'\"'", r"'\''", r"'\\'", r"'\n'", r"'\x41'", r"'\u0041'"):
+        assert not bench.inspect_lean4_source(ref + char, FIRST)
+        for token in ("axiom", "#eval"):
+            assert token in bench.inspect_lean4_source(ref + f"{char}\n{token}\n{char}", FIRST)
+    for bad in ("'", "'ab'", r"'\x1'", r"'\q'", "«_/-» sorry «_-/»", "«--» sorry"):
+        assert bench.inspect_lean4_source(ref + bad, FIRST)
+    for raw in ('r"\\"\n#eval', 'r#"abc"#', 'r##"abc"##'):
+        assert "raw_string_forbidden" in bench.inspect_lean4_source(ref + raw, FIRST)
+    for prefix in ("s", "m"):
+        source = ref + prefix + '!"{(by sorry : Nat)}"'
+        assert "interpolated_string_forbidden" in bench.inspect_lean4_source(source, FIRST)
+    assert "attribute_annotation_forbidden" in bench.inspect_lean4_source(
+        ref + "@[init evil]", FIRST
+    )
+    commands = (
+        "infixl infixr ofReduceBool reduceBool ofReduceNat reduceNat unsafeCast dbg_trace "
+        "command_elab term_elab builtin_init init csimp namespace section end open variable "
+        "def abbrev lemma example instance class structure inductive mutual private protected "
+        "noncomputable local scoped export"
+    )
+    for token in commands.split():
+        assert token in bench.inspect_lean4_source(ref + token + " extra", FIRST)
+
+
+def test_standalone(repo: Path) -> None:
+    script = fake(
+        repo,
+        """set -eu
+if [ "$1" = -o ]; then
+    ! grep -q '#print' "$3" || exit 1
+    touch "$2"
+    exit 0
+fi
+test -f "$LEAN_PATH/Lean4Bench/Task01.olean"
+grep -q '^import Lean4Bench.Task01' "$1"
+echo 'info: Lake' >&2
+"""
+        + report("propext"),
+    )
+    command = bench.build_lean4_problem_spec(FIRST, lean_cmd=(script,)).verifier.command
+    for source, code in ((FIRST.reference_solution, 0), (FIRST.hostile_mutants[0].source, 1)):
+        (repo / FIRST.file_path).write_text(source)
+        run = subprocess.run(command, cwd=repo, env={"PATH": os.defpath}, capture_output=True)
+        assert run.returncode == code and not run.stderr, run.stderr
+        assert json.loads(run.stdout)["lean4_verified"] == 1 - code
+
+
+def test_diagnostics(repo: Path) -> None:
+    for body in (
+        report("propext") + " >&2",
+        "echo warning: >&2\n" + report("propext"),
+        "echo error:\n" + report("propext"),
+        "yes noise >&2",
+        report("propext") + "\n" + report("propext"),
+    ):
+        cmd = (fake(repo, body),)
+        assert bench.verify_lean4_submission(FIRST, repo, lean_cmd=cmd)["verdict"] == "fail"
+    with pytest.raises(bench.Lean4BenchError):
+        bench.verify_lean4_submission(FIRST, repo, timeout_seconds=True)
+    alias = repo.parent / "alias"
+    alias.symlink_to(repo)
+    assert bench.main(["lock", "--out", str(alias / "lock.json")]) == 0
+    bench.verify_lean4_pack_lock(bench.load_lean4_pack_lock(repo / "lock.json"))
+
+
+def tool(name: str) -> str:
+    path = shutil.which(name) or str(Path.home() / ".elan/bin" / name)
+    if not Path(path).is_file():
+        pytest.skip(f"{name} not installed")
+    return path
+
+
+def test_real_lean(repo: Path) -> None:
+    lean = tool("lean")
+    assert "version 4.14.0" in subprocess.check_output([lean, "--version"], cwd=repo, text=True)
+    for task in TASKS:
+        (repo / task.file_path).write_text(task.reference_solution)
+        result = bench.verify_lean4_submission(task, repo, lean_cmd=(lean,))
+        assert result["verdict"] == "pass", (task.task_id, result)
+    subprocess.run(
+        bench.build_lean4_problem_spec(FIRST).verifier.command,
+        cwd=repo,
+        env={"PATH": os.defpath},
+        check=True,
+    )
+    bad = FIRST.reference_solution + '«_/-» native_decide macro "#print" «_-/»'
+    (repo / FIRST.file_path).write_text(bad)
+    result = bench.verify_lean4_submission(FIRST, repo, lean_cmd=(lean,))
+    assert result["violations"] == ["escaped_identifier_forbidden"]
+
+
+def test_real_lake(repo: Path) -> None:
+    lake = tool("lake")
+    result = bench.verify_lean4_submission(FIRST, repo, lean_cmd=(lake, "env", "lean"))
+    assert result["verdict"] == "pass", result
+    subprocess.run([lake, "build"], cwd=repo, check=True)
