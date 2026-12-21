@@ -13,7 +13,11 @@ Containment invariants:
   current user and not group/world writable. Captures live in one flat
   subdirectory per event; nothing outside it is ever created or deleted.
 * ``vm_id`` is a strict identifier; ``api_sock`` must be a real (non-symlink)
-  Unix socket, inside ``jail_root`` when the VM is jailed.
+  Unix socket, inside ``jail_root`` when the VM is jailed. ``forensic_dir``
+  and ``jail_root`` must be disjoint (neither may contain the other), so the
+  guest-reachable chroot can never see or plant quarantine contents.
+* Cross-device moves copy through an ``O_NOFOLLOW | O_NONBLOCK`` descriptor
+  re-checked as a regular file, with the byte budget enforced mid-copy.
 * Disk is bounded: every capture is capped by ``max_snapshot_bytes`` and the
   number of retained captures by ``max_retained_snapshots`` (deterministic
   oldest-first eviction before and after capture).
@@ -26,6 +30,7 @@ Containment invariants:
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import http.client
 import json
@@ -258,11 +263,27 @@ def _regular_size(path: Path) -> int:
     return info.st_size
 
 
-def _sha256_file(path: Path, limit: int) -> str:
-    digest = hashlib.sha256()
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+
+
+def _open_regular_nofollow(path: Path) -> int:
+    """Open ``path`` read-only without following symlinks or blocking on FIFOs."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | _O_NONBLOCK)
     try:
-        total = 0
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ForensicCaptureError("snapshot artifact is not a regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _sha256_file(path: Path, limit: int) -> tuple[str, int]:
+    """Return ``(sha256 hex, exact hashed byte count)``, failing past ``limit`` bytes."""
+    digest = hashlib.sha256()
+    fd = _open_regular_nofollow(path)
+    total = 0
+    try:
         while True:
             chunk = os.read(fd, _HASH_CHUNK)
             if not chunk:
@@ -273,7 +294,7 @@ def _sha256_file(path: Path, limit: int) -> str:
             digest.update(chunk)
     finally:
         os.close(fd)
-    return digest.hexdigest()
+    return digest.hexdigest(), total
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, object]) -> None:
@@ -291,30 +312,45 @@ def _atomic_write_json(path: Path, payload: Mapping[str, object]) -> None:
     os.replace(tmp, path)
 
 
-def _collect(source: Path, dest: Path) -> None:
-    """Move a Firecracker-written artifact from the jail into the capture directory."""
+def _collect(source: Path, dest: Path, max_bytes: int) -> None:
+    """Move a Firecracker-written artifact from the jail into the capture directory.
+
+    Same-filesystem moves are a single ``rename``. On ``EXDEV`` the artifact is
+    copied through a ``O_NOFOLLOW | O_NONBLOCK`` descriptor re-checked as a
+    regular file, with ``max_bytes`` enforced during the copy; a partial
+    destination is removed immediately on any failure.
+    """
     if source == dest:
         return
     _regular_size(source)
     try:
         os.rename(source, dest)
         return
-    except OSError:
-        pass
-    src_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+    src_fd = _open_regular_nofollow(source)
     try:
         dst_fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
+            copied = 0
             while True:
                 chunk = os.read(src_fd, _HASH_CHUNK)
                 if not chunk:
                     break
+                copied += len(chunk)
+                if copied > max_bytes:
+                    raise ForensicCaptureError("snapshot exceeds max_snapshot_bytes")
                 view = memoryview(chunk)
                 while view:
                     view = view[os.write(dst_fd, view) :]
             os.fsync(dst_fd)
-        finally:
+        except BaseException:
             os.close(dst_fd)
+            with contextlib.suppress(OSError):
+                dest.unlink()
+            raise
+        os.close(dst_fd)
     finally:
         os.close(src_fd)
     source.unlink(missing_ok=True)
@@ -363,6 +399,8 @@ def capture_forensic_snapshot(
                 raise ForensicCaptureError("timeouts must be in (0, 600] seconds")
         root = _validate_root(forensic_dir)
         jail = _validate_jail_root(jail_root)
+        if jail is not None and (root.is_relative_to(jail) or jail.is_relative_to(root)):
+            raise ForensicCaptureError("forensic_dir and jail_root must not overlap")
         sock = _validate_socket(api_sock, jail)
         telemetry = _telemetry_json(host_telemetry)
         safe_reason = _safe_text(str(reason), _MAX_REASON_CHARS) or "unspecified"
@@ -407,11 +445,11 @@ def capture_forensic_snapshot(
         mem_size = _regular_size(mem_src)
         if snap_size + mem_size > max_snapshot_bytes:
             raise ForensicCaptureError("snapshot exceeds max_snapshot_bytes")
-        _collect(snap_src, snap_dest)
-        _collect(mem_src, mem_dest)
+        _collect(snap_src, snap_dest, max_snapshot_bytes)
+        snap_sha, snap_bytes = _sha256_file(snap_dest, max_snapshot_bytes)
+        _collect(mem_src, mem_dest, max_snapshot_bytes - snap_bytes)
         jail_files = []
-        snap_sha = _sha256_file(snap_dest, max_snapshot_bytes)
-        mem_sha = _sha256_file(mem_dest, max_snapshot_bytes - snap_size)
+        mem_sha, mem_bytes = _sha256_file(mem_dest, max_snapshot_bytes - snap_bytes)
         for artifact in (snap_dest, mem_dest):
             with contextlib.suppress(OSError):
                 os.chmod(artifact, 0o400)
@@ -424,8 +462,8 @@ def capture_forensic_snapshot(
             "snapshot_type": "Full",
             "snapshot_path": _VMSTATE_NAME,
             "mem_file_path": _MEM_NAME,
-            "snapshot_bytes": snap_size,
-            "mem_bytes": mem_size,
+            "snapshot_bytes": snap_bytes,
+            "mem_bytes": mem_bytes,
             "snapshot_sha256": snap_sha,
             "mem_sha256": mem_sha,
             "capture_ms": elapsed_ms,
@@ -443,8 +481,8 @@ def capture_forensic_snapshot(
             manifest_path=manifest_path,
             snapshot_path=snap_dest,
             mem_file_path=mem_dest,
-            snapshot_bytes=snap_size,
-            mem_bytes=mem_size,
+            snapshot_bytes=snap_bytes,
+            mem_bytes=mem_bytes,
             snapshot_sha256=snap_sha,
             mem_sha256=mem_sha,
             evicted=tuple(evicted),

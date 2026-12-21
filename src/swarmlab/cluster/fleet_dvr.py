@@ -136,28 +136,39 @@ def host_telemetry_payload(
     """Strictly re-validated compact host telemetry dict, or ``None`` when absent/invalid."""
     if raw is None:
         return None
-    if isinstance(raw, HostTelemetrySummary):
-        return host_telemetry_compact(raw)
     try:
-        parsed = parse_host_telemetry(raw)
+        # Dataclass instances are re-validated too: construction is unchecked.
+        parsed = parse_host_telemetry(
+            host_telemetry_compact(raw) if isinstance(raw, HostTelemetrySummary) else raw
+        )
     except (ValueError, TypeError):
         return None
     return host_telemetry_compact(parsed) if parsed is not None else None
 
 
+def _coerce_host_telemetry(raw: object) -> dict[str, object] | None:
+    if isinstance(raw, HostTelemetrySummary):
+        return host_telemetry_payload(raw)
+    if isinstance(raw, Mapping):
+        return host_telemetry_payload(cast(Mapping[str, object], raw))
+    return None
+
+
 def project_fleet_payload(kind: str, payload: Mapping[str, object]) -> dict[str, object]:
     """Add the SwarmEvent v1 keys the DVR fold and summary projection read."""
     out = dict(payload)
-    if kind in _HOST_TELEMETRY_EVENT_KINDS and "host_telemetry" in out:
+    hw_key = (
+        "host_telemetry"
+        if kind in _HOST_TELEMETRY_EVENT_KINDS
+        else "best_host_telemetry"
+        if kind == "frontier.update"
+        else None
+    )
+    if hw_key is not None and hw_key in out:
         # Only re-validated, bounded host-attested numbers reach the event store.
-        raw_hw = out.pop("host_telemetry")
-        compact = (
-            host_telemetry_payload(cast(Mapping[str, object], raw_hw))
-            if isinstance(raw_hw, Mapping)
-            else None
-        )
+        compact = _coerce_host_telemetry(out.pop(hw_key))
         if compact is not None:
-            out["host_telemetry"] = compact
+            out[hw_key] = compact
     if kind == "vm.session":
         phase = out.get("phase")
         state = _VM_STATES.get(phase) if isinstance(phase, str) else None

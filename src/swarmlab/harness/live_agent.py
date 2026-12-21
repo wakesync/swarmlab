@@ -106,6 +106,7 @@ __all__ = [
     "DEFAULT_EVIDENCE_FLOOR",
     "DEFAULT_LOCAL_GATEWAY_URL",
     "DEFAULT_OPENROUTER_URL",
+    "HOST_TELEMETRY_ANOMALY_TAGS",
     "MAX_BOARD_READS_PER_EPISODE",
     "MAX_BOARD_READ_BYTES",
     "MAX_BOARD_READ_CHARS",
@@ -475,17 +476,19 @@ _HOST_TELEMETRY_FIELDS: frozenset[str] = frozenset(
     }
 )
 _HOST_PMU_SCOPES: frozenset[str] = frozenset({"guest_only", "all", "none"})
-_MAX_HOST_COUNTER = (1 << 63) - 1
-_MAX_HOST_RATIO = 1e9
-_MAX_HOST_VCPU_THREADS = 4096
-_MAX_HOST_ANOMALIES = 32
-_MAX_HOST_ANOMALY_CHARS = 64
-_MAX_HOST_REASON_CHARS = 256
-_HOST_ANOMALY_RE = re.compile(r"^[A-Za-z0-9_.:=-]{1,64}$")
+# Exact anomaly vocabulary emitted by S4-A ``detect_telemetry_anomalies``
+# (``swarmlab.sandbox.host_telemetry``). Only these labels are ever rendered
+# into agent prompts; anything else is summarized as an integer count.
+HOST_TELEMETRY_ANOMALY_TAGS: tuple[str, ...] = (
+    "zero_guest_instructions",
+    "cgroup_oom_kill",
+    "high_host_cpu_psi",
+    "pmu_low_coverage",
+)
+_HOST_ANOMALY_ALLOWLIST: frozenset[str] = frozenset(HOST_TELEMETRY_ANOMALY_TAGS)
 _HOST_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _MAX_HOST_BRIEF_CHARS = 900
 _MAX_HOST_BRIEF_LABEL_CHARS = 96
-_MAX_HOST_BRIEF_ANOMALIES = 8
 
 
 @dataclass(frozen=True)
@@ -494,7 +497,8 @@ class HostTelemetrySummary:
 
     Collected by the trusted worker daemon from outside the KVM boundary
     (``perf_event_open`` on ``fc_vcpu`` threads plus cgroup v2), so guest code
-    cannot forge them. Field names and bounds match the S4 wire contract.
+    cannot forge them. Field names and bounds match S4-A
+    ``swarmlab.contracts.models.HostTelemetry`` 1:1.
     """
 
     schema_version: int = 1
@@ -537,12 +541,12 @@ def _host_opt_counter(obj: Mapping[str, object], key: str) -> int | None:
         return None
     if type(value) is not int:
         raise ValueError(f"host_telemetry.{key} must be an integer or null")
-    if not 0 <= value <= _MAX_HOST_COUNTER:
+    if value < 0:
         raise ValueError(f"host_telemetry.{key} out of range")
     return value
 
 
-def _host_opt_ratio(obj: Mapping[str, object], key: str, *, upper: float) -> float | None:
+def _host_opt_ratio(obj: Mapping[str, object], key: str, *, upper: float | None) -> float | None:
     value = obj.get(key)
     if value is None:
         return None
@@ -554,7 +558,7 @@ def _host_opt_ratio(obj: Mapping[str, object], key: str, *, upper: float) -> flo
         raise ValueError(f"host_telemetry.{key} out of range") from None
     if not math.isfinite(result):
         raise ValueError(f"host_telemetry.{key} must be finite")
-    if not 0.0 <= result <= upper:
+    if result < 0.0 or (upper is not None and result > upper):
         raise ValueError(f"host_telemetry.{key} out of range")
     return result
 
@@ -569,10 +573,13 @@ def _host_bool(obj: Mapping[str, object], key: str) -> bool:
 def parse_host_telemetry(raw: object) -> HostTelemetrySummary | None:
     """Strictly validate an optional ``host_telemetry`` wire object.
 
-    ``None`` (legacy daemons omit the field) yields ``None``. Anything that is
-    not a JSON object, carries unknown keys, uses ``bool`` where a number is
-    expected, holds NaN/Inf, negative counters, out-of-range ratios, or unsafe
-    strings raises :class:`ValueError`.
+    ``None`` (legacy daemons omit the field) yields ``None``. Bounds mirror
+    S4-A ``HostTelemetry`` exactly, so every payload S4-A can emit (counters
+    of any non-negative size, any finite non-negative ``ipc``/MPKI) parses.
+    Anything that is not a JSON object, carries unknown keys, uses ``bool``
+    where a number is expected, holds NaN/Inf, negative numbers, unit ratios
+    outside ``[0, 1]``, an invalid scope, or control characters in strings
+    raises :class:`ValueError`.
     """
     if raw is None:
         return None
@@ -592,29 +599,25 @@ def parse_host_telemetry(raw: object) -> HostTelemetrySummary | None:
     if not isinstance(scope, str) or scope not in _HOST_PMU_SCOPES:
         raise ValueError("host_telemetry.pmu_scope is invalid")
     threads = fields.get("pmu_vcpu_threads", 0)
-    if type(threads) is not int or not 0 <= threads <= _MAX_HOST_VCPU_THREADS:
+    if type(threads) is not int or threads < 0:
         raise ValueError("host_telemetry.pmu_vcpu_threads is invalid")
     reason = fields.get("pmu_unavailable_reason")
     if reason is not None:
-        if not isinstance(reason, str):
+        if type(reason) is not str:
             raise ValueError("host_telemetry.pmu_unavailable_reason must be a string or null")
-        if len(reason) > _MAX_HOST_REASON_CHARS or _HOST_CONTROL_RE.search(reason):
+        if _HOST_CONTROL_RE.search(reason):
             raise ValueError("host_telemetry.pmu_unavailable_reason is unsafe")
     raw_anomalies = fields.get("anomalies", [])
     if not isinstance(raw_anomalies, (list, tuple)):
         raise ValueError("host_telemetry.anomalies must be a list")
     anomaly_items = cast(Sequence[object], raw_anomalies)
-    if len(anomaly_items) > _MAX_HOST_ANOMALIES:
-        raise ValueError("host_telemetry.anomalies has too many entries")
     anomalies: list[str] = []
     for item in anomaly_items:
-        if not isinstance(item, str) or not _HOST_ANOMALY_RE.fullmatch(item):
-            raise ValueError("host_telemetry.anomalies entries must be short safe tags")
+        if type(item) is not str or _HOST_CONTROL_RE.search(item):
+            raise ValueError("host_telemetry.anomalies entries must be control-free strings")
         anomalies.append(item)
     counters = {key: _host_opt_counter(fields, key) for key in _HOST_TELEMETRY_COUNTERS}
-    ratios = {
-        key: _host_opt_ratio(fields, key, upper=_MAX_HOST_RATIO) for key in _HOST_TELEMETRY_RATIOS
-    }
+    ratios = {key: _host_opt_ratio(fields, key, upper=None) for key in _HOST_TELEMETRY_RATIOS}
     unit = {key: _host_opt_ratio(fields, key, upper=1.0) for key in _HOST_TELEMETRY_UNIT_RATIOS}
     return HostTelemetrySummary(
         schema_version=1,
@@ -692,8 +695,10 @@ def format_host_telemetry_brief(
 ) -> str:
     """Render a bounded, prompt-safe microarchitectural brief for optimization agents.
 
-    Only validated numbers and pattern-checked anomaly tags reach the output;
-    free-form host strings (``pmu_unavailable_reason``) are never echoed.
+    Only validated numbers and anomaly labels from the fixed S4-A vocabulary
+    (:data:`HOST_TELEMETRY_ANOMALY_TAGS`) reach the output. Unrecognized
+    anomaly tags are summarized as an integer count, and free-form host
+    strings (``pmu_unavailable_reason``) are never echoed.
     """
     safe_label = " ".join(_HOST_CONTROL_RE.sub(" ", label).split())[:_MAX_HOST_BRIEF_LABEL_CHARS]
     safe_label = safe_label or "Host hardware profile"
@@ -737,11 +742,14 @@ def format_host_telemetry_brief(
             cg.append(f"OOM kills {telemetry.memory_oom_kill_events}")
         if cg:
             parts.append("cgroup: " + ", ".join(cg))
-    tags = [tag for tag in telemetry.anomalies if _HOST_ANOMALY_RE.fullmatch(tag)]
-    if tags:
-        shown = tags[:_MAX_HOST_BRIEF_ANOMALIES]
-        more = len(tags) - len(shown)
-        parts.append("anomalies: " + ", ".join(shown) + (f" (+{more} more)" if more else ""))
+    present = set(telemetry.anomalies) & _HOST_ANOMALY_ALLOWLIST
+    known = [tag for tag in HOST_TELEMETRY_ANOMALY_TAGS if tag in present]
+    other = sum(1 for tag in telemetry.anomalies if tag not in _HOST_ANOMALY_ALLOWLIST)
+    anomaly_parts = list(known)
+    if other:
+        anomaly_parts.append(f"other_anomalies={other}")
+    if anomaly_parts:
+        parts.append("anomalies: " + ", ".join(anomaly_parts))
     text = f"{safe_label}: " + "; ".join(parts)
     return text[:_MAX_HOST_BRIEF_CHARS]
 
@@ -5041,7 +5049,9 @@ class LiveMicroVMAgent:
                     outcome.witness_node = screen.node
                     outcome.witness_daemon_id = screen.daemon_id
                     outcome.witness_run_id = screen.run_id
-                    outcome.host_telemetry = screen.host_telemetry
+                    # Screen-only exits never carry a security-accepted Witness
+                    # PASS receipt, so the hardware profile is not propagated.
+                    outcome.host_telemetry = None
                     if screen.infra_error:
                         outcome.status = "worker_error"
                         outcome.error = screen_reason
@@ -5219,8 +5229,15 @@ class LiveMicroVMAgent:
         outcome.witness_node = trace.node
         outcome.witness_daemon_id = trace.daemon_id
         outcome.witness_run_id = trace.run_id
-        outcome.host_telemetry = trace.host_telemetry
+        # Only an attested, security-accepted Witness PASS may feed hardware
+        # profiles back to agents (trace.host_telemetry is attested-only).
+        outcome.host_telemetry = (
+            trace.host_telemetry
+            if receipt.verdict is Verdict.PASS and receipt.security_acceptance is True
+            else None
+        )
         verdict_payload: dict[str, object] = {
+            "attempt_id": attempt.attempt_id,
             "receipt_id": receipt.receipt_id,
             "verdict": receipt.verdict.value,
             "metric_value": receipt.metric_value,

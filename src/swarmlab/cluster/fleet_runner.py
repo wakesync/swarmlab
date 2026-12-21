@@ -166,6 +166,42 @@ __all__ = [
 
 _NODE_ID_RE = re.compile(r"[^a-z0-9._-]+")
 _MAX_HOST_TELEMETRY_ENTRIES = 1024
+
+
+def _bounded_telemetry_insert(
+    store: dict[str, HostTelemetrySummary],
+    key: str,
+    telemetry: HostTelemetrySummary,
+    *,
+    max_entries: int,
+    protected: set[str],
+    frontier_bests: set[str],
+) -> bool:
+    """Insert ``telemetry`` under a hard ``len(store) <= max(0, max_entries)`` bound.
+
+    Eviction order (insertion-ordered dict, oldest first): unprotected entries,
+    then protected entries that are not a global frontier best (niche elites),
+    then other frontier bests only when ``key`` is itself a frontier best.
+    If no victim exists the insert is skipped. Returns whether ``key`` is stored.
+    """
+    store.pop(key, None)
+    if max_entries <= 0:
+        store.clear()
+        return False
+    is_best = key in frontier_bests
+    while len(store) >= max_entries:
+        victim = next((k for k in store if k not in protected), None)
+        if victim is None:
+            victim = next((k for k in store if k not in frontier_bests), None)
+        if victim is None and is_best:
+            victim = next(iter(store), None)
+        if victim is None:
+            return False
+        del store[victim]
+    store[key] = telemetry
+    return True
+
+
 _SAFE_ARCHIVE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _HINT_DIFF_CHARS = 1500
 _NICHE_AXIS_CHOICES: tuple[NicheAxis, ...] = ("path", "path_size", "path_scope", "dir_scope")
@@ -1781,20 +1817,17 @@ class FleetRunner:
                 else set[str]()
             )
         with self._lock:
-            store = self._host_telemetry
-            store.pop(attempt.attempt_id, None)
-            store[attempt.attempt_id] = telemetry
-            if len(store) > _MAX_HOST_TELEMETRY_ENTRIES:
-                protected = elites | {
-                    f.best_attempt_id
-                    for f in self._frontiers.values()
-                    if f.best_attempt_id is not None
-                }
-                for key in list(store):
-                    if len(store) <= _MAX_HOST_TELEMETRY_ENTRIES:
-                        break
-                    if key not in protected and key != attempt.attempt_id:
-                        del store[key]
+            bests = {
+                f.best_attempt_id for f in self._frontiers.values() if f.best_attempt_id is not None
+            }
+            _bounded_telemetry_insert(
+                self._host_telemetry,
+                attempt.attempt_id,
+                telemetry,
+                max_entries=_MAX_HOST_TELEMETRY_ENTRIES,
+                protected=elites | bests,
+                frontier_bests=bests,
+            )
 
     # -- status -----------------------------------------------------------
 
@@ -2600,11 +2633,14 @@ class FleetRunner:
             too_many = self._consecutive_errors >= self._config.max_consecutive_errors
         if too_many:
             self.stop("too many consecutive errors")
-        self._record_host_telemetry(outcome)
         if outcome.receipt is not None:
             with self._frontier_lock:
                 before = self.frontier_hint(problem.problem_id)
                 frontier = self._refresh_frontier(problem)
+                # Recorded after the refresh so a brand-new global best is
+                # recognized as such by the bounded cache, and before the emit
+                # so frontier.update carries its profile.
+                self._record_host_telemetry(outcome)
                 if before is None or frontier.best_attempt_id != before.best_attempt_id:
                     self._emit_frontier(problem.problem_id, frontier)
 
