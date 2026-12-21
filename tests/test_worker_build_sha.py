@@ -534,6 +534,55 @@ def test_resolve_build_sha_chained_symrefs_cycles_and_loose_overrides_packed(
     assert resolve_build_sha(repo_dir=repo_deep, env={}) is None
 
 
+def test_resolve_build_sha_handles_filesystem_symlink_loops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _no_git(*_args: object, **_kwargs: object) -> object:
+        raise FileNotFoundError("git not found")
+
+    monkeypatch.setattr(worker_daemon.subprocess, "run", _no_git)
+
+    # 1. Loose ref symlinked to itself (Python 3.12 Path.resolve raises RuntimeError).
+    # Must return None cleanly without raising or falling back to packed-refs.
+    repo_ref_loop = tmp_path / "ref_loop"
+    heads = repo_ref_loop / ".git" / "refs" / "heads"
+    heads.mkdir(parents=True)
+    (repo_ref_loop / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (heads / "main").symlink_to(heads / "main")
+    (repo_ref_loop / ".git" / "packed-refs").write_text(
+        f"{'a' * 40} refs/heads/main\n", encoding="utf-8"
+    )
+    assert resolve_build_sha(repo_dir=repo_ref_loop, env={}) is None
+
+    # 2. .git entry symlinked to itself.
+    repo_dotgit_loop = tmp_path / "dotgit_loop"
+    repo_dotgit_loop.mkdir()
+    (repo_dotgit_loop / ".git").symlink_to(repo_dotgit_loop / ".git")
+    assert resolve_build_sha(repo_dir=repo_dotgit_loop, env={}) is None
+
+    # 3. .git file gitdir pointer targeting a symlink loop.
+    repo_gitdir_loop = tmp_path / "gitdir_loop"
+    repo_gitdir_loop.mkdir()
+    (repo_gitdir_loop / "loop_dir").symlink_to(repo_gitdir_loop / "loop_dir")
+    (repo_gitdir_loop / ".git").write_text("gitdir: loop_dir\n", encoding="utf-8")
+    assert resolve_build_sha(repo_dir=repo_gitdir_loop, env={}) is None
+
+    # 4. commondir pointing to a symlink loop.
+    repo_common_loop = tmp_path / "common_loop"
+    (repo_common_loop / ".git").mkdir(parents=True)
+    (repo_common_loop / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (repo_common_loop / ".git" / "loop_common").symlink_to(
+        repo_common_loop / ".git" / "loop_common"
+    )
+    (repo_common_loop / ".git" / "commondir").write_text("loop_common\n", encoding="utf-8")
+    assert resolve_build_sha(repo_dir=repo_common_loop, env={}) is None
+
+    # 5. repo_dir itself is a symlink loop.
+    repo_root_loop = tmp_path / "root_loop"
+    repo_root_loop.symlink_to(repo_root_loop)
+    assert resolve_build_sha(repo_dir=repo_root_loop, env={}) is None
+
+
 # ---------------------------------------------------------------------------
 # 5. R2 registry semantics: transition-only warnings & stale SHA clearing
 # ---------------------------------------------------------------------------

@@ -178,7 +178,7 @@ def _probe_git_dir_head(start_dir: Path) -> str | None:
     """Pure-Python read-only fallback that resolves HEAD from .git metadata."""
     try:
         current = start_dir.resolve()
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return None
 
     git_dir: Path | None = None
@@ -208,7 +208,7 @@ def _probe_git_dir_head(start_dir: Path) -> str | None:
                 git_dir = candidate
             else:
                 return None
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             return None
         break
 
@@ -235,7 +235,7 @@ def _probe_git_dir_head(start_dir: Path) -> str | None:
                 common_dir = (git_dir / common_str).resolve()
                 if common_dir.is_dir() and common_dir != git_dir:
                     search_dirs.append(common_dir)
-            except (OSError, ValueError):
+            except (OSError, ValueError, RuntimeError):
                 pass
 
     seen_refs: set[str] = {ref_name}
@@ -246,7 +246,7 @@ def _probe_git_dir_head(start_dir: Path) -> str | None:
                 candidate_path = base / ref_name
                 ref_path = candidate_path.resolve()
                 ref_path.relative_to(base)
-            except (OSError, ValueError):
+            except (OSError, ValueError, RuntimeError):
                 return None
             exists, ref_text = _read_bounded_text_status(candidate_path, _GIT_META_MAX_BYTES)
             if not exists:
@@ -317,7 +317,7 @@ def resolve_build_sha(
 
     try:
         probe_dir = Path(__file__).resolve().parent if repo_dir is None else repo_dir
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return None
     git_env = {k: v for k, v in environ.items() if not k.startswith("GIT_")}
     try:
