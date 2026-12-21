@@ -174,6 +174,12 @@ def validate_lineage(attempts: Sequence[Attempt]) -> None:
         settled.update(path)
 
 
+# Only additive, None-defaulted fields may be absent from historical records.
+_OPTIONAL_OMITTABLE_FIELDS: dict[type[BaseModel], set[str]] = {
+    VerificationReceipt: {"host_telemetry"},
+}
+
+
 class LedgerStore:
     """Filesystem-backed append-only ledger with content-addressed idempotency.
 
@@ -228,14 +234,15 @@ class LedgerStore:
     # Low-level I/O ---------------------------------------------------------
 
     @staticmethod
-    def _encode(record: BaseModel) -> bytes:
-        return (canonical_json(record) + "\n").encode("utf-8")
+    def _encode(record: BaseModel, *, omit: set[str] | None = None) -> bytes:
+        data = record.model_dump(mode="python", exclude=omit)
+        return (canonical_json(data) + "\n").encode("utf-8")
 
     def _write_once(self, path: Path, record: BaseModel) -> Path:
         payload = self._encode(record)
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():
-            self._check_existing(path, payload)
+            self._check_existing(path, payload, type(record))
             return path
         fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".part", dir=path.parent)
         tmp_path = Path(tmp_name)
@@ -247,14 +254,16 @@ class LedgerStore:
             try:
                 os.link(tmp_path, path)
             except FileExistsError:
-                self._check_existing(path, payload)
+                self._check_existing(path, payload, type(record))
         finally:
             tmp_path.unlink(missing_ok=True)
         return path
 
     @staticmethod
-    def _check_existing(path: Path, payload: bytes) -> None:
-        if path.read_bytes() != payload:
+    def _check_existing(path: Path, payload: bytes, model: type[BaseModel]) -> None:
+        # Validate historical bytes before comparing full current payloads, not just IDs.
+        existing = LedgerStore._read(path, model)
+        if LedgerStore._encode(existing) != payload:
             raise LedgerIntegrityError(
                 f"refusing to overwrite {path.parent.name}/{path.name} with a different payload"
             )
@@ -270,7 +279,12 @@ class LedgerStore:
             raise LedgerIntegrityError(
                 f"corrupt record {path.parent.name}/{path.name}: {exc}"
             ) from exc
-        if LedgerStore._encode(record) != raw:
+        omitted = {
+            field
+            for field in _OPTIONAL_OMITTABLE_FIELDS.get(model, set())
+            if field not in record.model_fields_set and getattr(record, field) is None
+        }
+        if LedgerStore._encode(record, omit=omitted) != raw:
             raise LedgerIntegrityError(
                 f"record {path.parent.name}/{path.name} is not in canonical form"
             )

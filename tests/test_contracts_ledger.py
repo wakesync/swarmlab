@@ -52,10 +52,72 @@ from swarmlab.contracts import (
 )
 from swarmlab.contracts import frontier as frontier_module
 from swarmlab.contracts.hashing import RECEIPT_ID_DOMAIN, RECEIPT_ID_EXCLUDED_FIELDS
+from swarmlab.contracts.models import HostTelemetry
 
 T0 = datetime(2026, 1, 1, tzinfo=UTC)
 BASE_SHA = "3439e485"
 MODEL = ModelInfo(family="scripted", model_name="mock-solver", inference_mode="unknown")
+
+
+# Frozen canonical bytes from before S4-A, independent of the current serializer.
+_LEGACY_ID = "4642a86756510d2bda1dafc0ffa0d7435ff121c1ac6b2d37317475d17356f184"
+_LEGACY = (
+    b'{"allow_unsandboxed_reason":null,"attempt_id":"'
+    b'b29c1f03f96d52133170ece8cbebc219be497015f7addc44a756b832faab3a6c",'
+    b'"duration_seconds":1.0,"environment_digest":"'
+    b'b77349bf1fa9b26d45d545d7d64dad96737e9cfbb3cbb5f5d10fb77b0fcc44ad",'
+    b'"evidence_level":3,"failure_reason":null,"metric_value":1.5,"metrics":{},'
+    b'"problem_id":"toy-problem","receipt_id":"'
+    b'4642a86756510d2bda1dafc0ffa0d7435ff121c1ac6b2d37317475d17356f184",'
+    b'"replayed_from_base_sha":"3439e485","sandbox_kind":"docker",'
+    b'"security_acceptance":false,"stderr_sha256":"'
+    b'7e6b710b765404cccbad9eedcff7615fc37b269d6db12cd81a58be541d93083c",'
+    b'"stdout_sha256":"a91efde84fcd675f1c7c402ab139cb0f78e877ea0b6986c963dff494e464f06e",'
+    b'"verdict":"pass","verified_at":"2026-01-01T00:00:01+00:00"}\n'
+)
+
+
+@pytest.mark.parametrize("extension", [b"", b'"host_telemetry":null,'])
+def test_receipt_compatibility(tmp_path: Path, extension: bytes) -> None:
+    store = LedgerStore(tmp_path, verify_content_ids=True)
+    path = store.receipt_path(_LEGACY_ID)
+    path.parent.mkdir()
+    raw = _LEGACY.replace(b'"metric_value"', extension + b'"metric_value"')
+    path.write_bytes(raw)
+    receipt = store.load_receipt(_LEGACY_ID)
+    assert receipt.host_telemetry is None
+    assert store.list_receipts() == [receipt]
+    store.save_receipt(receipt.model_copy(update={"host_telemetry": None}))
+    observed = receipt.model_copy(update={"host_telemetry": HostTelemetry(cycles=12)})
+    with pytest.raises(LedgerIntegrityError, match="overwrite"):
+        store.save_receipt(observed)
+    assert path.read_bytes() == raw
+    fresh = LedgerStore(tmp_path / "fresh")
+    fresh.save_receipt(observed)
+    assert fresh.load_receipt(_LEGACY_ID) == observed
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (b"{", b"{ "),
+        (b'"metric_value":1.5,"metrics":{}', b'"metrics":{},"metric_value":1.5'),
+        (b"1.5", b"1.6"),
+        (b"1.5", b"1.50"),
+        (b"+00:00", b"Z"),
+        (b"\n", b"garbage\n"),
+        (b'"failure_reason":null,', b""),
+        (b'"metric_value"', b'"host_telemetry":"bad","metric_value"'),
+        (b'"metric_value"', b'"invalid":null,"metric_value"'),
+    ],
+)
+def test_invalid_legacy_receipt(tmp_path: Path, before: bytes, after: bytes) -> None:
+    store = LedgerStore(tmp_path, verify_content_ids=True)
+    path = store.receipt_path(_LEGACY_ID)
+    path.parent.mkdir()
+    path.write_bytes(_LEGACY.replace(before, after, 1))
+    with pytest.raises(LedgerIntegrityError):
+        store.load_receipt(_LEGACY_ID)
 
 
 def _problem(
