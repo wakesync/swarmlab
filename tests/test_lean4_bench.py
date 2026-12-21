@@ -46,7 +46,7 @@ def test_surface(task: bench.Lean4ProofTask) -> None:
 def test_lexer() -> None:
     ref = FIRST.reference_solution
     prefix = "/- /- sorry -/ -/ -- admit\n"
-    assert not bench.inspect_lean4_source(prefix + ref + '  let s := "sorry \\" admit"', FIRST)
+    assert not bench.inspect_lean4_source(prefix + ref + " -- 'a' \"sorry\"", FIRST)
     assert not bench.inspect_lean4_source(ref.replace("theorem ", "theorem\n  "), FIRST)
     for text in (
         "",
@@ -194,16 +194,14 @@ def test_cli(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
 def test_literals_and_commands() -> None:
     ref = FIRST.reference_solution
     for char in ("'\"'", r"'\''", r"'\\'", r"'\n'", r"'\x41'", r"'\u0041'"):
-        assert not bench.inspect_lean4_source(ref + char, FIRST)
-        for token in ("axiom", "#eval"):
-            assert token in bench.inspect_lean4_source(ref + f"{char}\n{token}\n{char}", FIRST)
+        assert bench.inspect_lean4_source(ref + char, FIRST) == ("char_literal_forbidden",)
     for bad in ("'", "'ab'", r"'\x1'", r"'\q'", "«_/-» sorry «_-/»", "«--» sorry"):
         assert bench.inspect_lean4_source(ref + bad, FIRST)
     for raw in ('r"\\"\n#eval', 'r#"abc"#', 'r##"abc"##'):
-        assert "raw_string_forbidden" in bench.inspect_lean4_source(ref + raw, FIRST)
+        assert "string_literal_forbidden" in bench.inspect_lean4_source(ref + raw, FIRST)
     for prefix in ("s", "m"):
         source = ref + prefix + '!"{(by sorry : Nat)}"'
-        assert "interpolated_string_forbidden" in bench.inspect_lean4_source(source, FIRST)
+        assert "string_literal_forbidden" in bench.inspect_lean4_source(source, FIRST)
     assert "attribute_annotation_forbidden" in bench.inspect_lean4_source(
         ref + "@[init evil]", FIRST
     )
@@ -211,10 +209,58 @@ def test_literals_and_commands() -> None:
         "infixl infixr ofReduceBool reduceBool ofReduceNat reduceNat unsafeCast dbg_trace "
         "command_elab term_elab builtin_init init csimp namespace section end open variable "
         "def abbrev lemma example instance class structure inductive mutual private protected "
-        "noncomputable local scoped export"
+        "noncomputable local scoped export register_tactic_tag init_quot simproc dsimproc "
+        "simproc_decl dsimproc_decl builtin_simproc builtin_dsimproc builtin_simproc_decl "
+        "builtin_dsimproc_decl add_decl_doc binder_predicate tactic_extension "
+        "declare_simp_like_tactic unif_hint by_elab panic"
     )
     for token in commands.split():
         assert token in bench.inspect_lean4_source(ref + token + " extra", FIRST)
+
+
+PRIMED = "/- /- sorry -/ -/\n" + FIRST.reference_solution.replace(
+    "exact Nat.add_comm a b", "have ih' := Nat.add_comm a b\n  exact ih'"
+)
+
+
+def lexer_cases() -> list[tuple[str, str]]:
+    ref = FIRST.reference_solution
+    cases = [
+        (ref + "/-/-/\naxiom cheat : False\n-- -/ -/\n", "axiom"),
+        (ref + "/--/", "unclosed_comment"),
+        (ref + "/-!-/\naxiom cheat : False", "axiom"),
+        (ref + "-/", "unmatched_comment_close"),
+        (ref + "'a'", "char_literal_forbidden"),
+        (ref + '"sorry"', "string_literal_forbidden"),
+    ]
+    for prefix in ("λ", "1", "0"):
+        proof = f"first | exact Nat.add_comm a b | exact ({prefix}'\"' => (0:Nat))\n#eval 1\n-- \""
+        cases.append((ref.replace("exact Nat.add_comm a b", proof), "char_literal_forbidden"))
+    for literal in (
+        's! "{(by sorry : Nat)}"',
+        'f! "{dbg_trace 1; 0}"',
+        's! /- c -/ "{(by sorry : Nat)}"',
+        's!\n"{dbg_trace 1; 0}"',
+    ):
+        cases.append((ref + "  let _ := " + literal, "string_literal_forbidden"))
+    return cases
+
+
+def test_lexer_boundaries() -> None:
+    assert "ih'" in PRIMED and not bench.inspect_lean4_source(PRIMED, FIRST)
+    for source, reason in lexer_cases():
+        assert bench.inspect_lean4_source(source, FIRST) == (reason,), source
+
+
+def test_exhausted_budget(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    run = Mock()
+    monkeypatch.setattr(bench, "_run", run)
+    monkeypatch.setattr(bench.time, "monotonic", Mock(side_effect=[0, 1]))
+    result = bench.verify_lean4_submission(FIRST, repo, lean_cmd=("lean",), timeout_seconds=1)
+    assert result["violations"] == ["timeout"]
+    run.assert_called_once()
 
 
 def test_standalone(repo: Path) -> None:
@@ -278,6 +324,12 @@ def test_real_lean(repo: Path) -> None:
         env={"PATH": os.defpath},
         check=True,
     )
+    (repo / FIRST.file_path).write_text(PRIMED)
+    assert bench.verify_lean4_submission(FIRST, repo, lean_cmd=(lean,))["verdict"] == "pass"
+    for source, reason in lexer_cases():
+        (repo / FIRST.file_path).write_text(source)
+        result = bench.verify_lean4_submission(FIRST, repo, lean_cmd=(lean,))
+        assert result["violations"] == [reason], source
     bad = FIRST.reference_solution + '«_/-» native_decide macro "#print" «_-/»'
     (repo / FIRST.file_path).write_text(bad)
     result = bench.verify_lean4_submission(FIRST, repo, lean_cmd=(lean,))

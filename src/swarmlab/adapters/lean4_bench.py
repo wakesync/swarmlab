@@ -238,57 +238,57 @@ _BANNED = re.compile(
     r"command_elab|term_elab|builtin_init|init|csimp|namespace|section|end|open|variable|"
     r"def|abbrev|lemma|example|instance|class|structure|inductive|mutual|private|protected|"
     r"noncomputable|local|scoped|export|universe|universes|constant|axioms|deriving|"
-    r"notation|infix|prefix|postfix|attribute|builtin_initialize|where)\b|#\s*\w*"
+    r"register_tactic_tag|init_quot|simproc|dsimproc|simproc_decl|dsimproc_decl|"
+    r"builtin_simproc|builtin_dsimproc|builtin_simproc_decl|builtin_dsimproc_decl|"
+    r"add_decl_doc|binder_predicate|tactic_extension|declare_simp_like_tactic|unif_hint|"
+    r"by_elab|panic|notation|infix|prefix|postfix|attribute|builtin_initialize|where)\b|#\s*\w*"
 )
 
 
 def _code(text: str) -> str:
-    """Mask literals with a token (not whitespace), comments with whitespace."""
+    """Mask comments and reject literals outside the core proof subset."""
     out: list[str] = []
     i = depth = 0
+    in_ascii_ident = False
     while i < len(text):
+        ch = text[i]
         pair = text[i : i + 2]
-        if pair == "/-":
-            depth += 1
-            out.append(" ")
-            i += 2
-        elif depth:
-            if pair == "-/":
-                depth -= 1
+        if depth:
+            if pair in ("/-", "-/"):
+                depth += 1 if pair == "/-" else -1
                 i += 2
             else:
+                if ch == "\n":
+                    out.append(ch)
                 i += 1
+        elif pair == "/-":
+            # Lean 4.14 consumes a third character only for the outer opener.
+            if i + 2 >= len(text):
+                raise Lean4BenchError("unclosed_comment")
+            depth = 1
+            in_ascii_ident = False
+            out.append("\n" if text[i + 2] == "\n" else " ")
+            i += 3
+        elif pair == "-/":
+            raise Lean4BenchError("unmatched_comment_close")
         elif pair == "--":
             i = text.find("\n", i)
             if i < 0:
                 break
-        elif text[i] == "«":
+        elif ch in "«»":
             raise Lean4BenchError("escaped_identifier_forbidden")
-        elif text[i] == "r" and re.compile('r#*"').match(text, i):
-            raise Lean4BenchError("raw_string_forbidden")
-        elif text.startswith('!"', i):
-            raise Lean4BenchError("interpolated_string_forbidden")
-        elif text[i] == "'" and not (i and (text[i - 1].isalnum() or text[i - 1] in "_'")):
-            char = re.compile(
-                r"""'(?:[^'\\\r\n]|\\(?:['"\\nrt0]|x[\da-fA-F]{2}|u[\da-fA-F]{4}))'"""
-            ).match(text, i)
-            if not char:
-                raise Lean4BenchError("malformed character literal")
-            out.append("''")
-            i = char.end()
-        elif text[i] == '"':
-            out.append('""')
-            i += 1
-            while i < len(text) and text[i] != '"':
-                i += 2 if text[i] == "\\" else 1
-            if i >= len(text):
-                raise Lean4BenchError("unclosed string")
-            i += 1
+        elif ch == '"':
+            raise Lean4BenchError("string_literal_forbidden")
+        elif ch == "'" and not in_ascii_ident:
+            raise Lean4BenchError("char_literal_forbidden")
         else:
-            out.append(text[i])
+            in_ascii_ident = ch.isascii() and (
+                ch.isalpha() or ch == "_" or (in_ascii_ident and (ch.isdigit() or ch == "'"))
+            )
+            out.append(ch)
             i += 1
     if depth:
-        raise Lean4BenchError("unclosed comment")
+        raise Lean4BenchError("unclosed_comment")
     return " ".join("".join(out).split())
 
 
@@ -525,7 +525,10 @@ def verify_lean4_submission(
             _run(compile_cmd, root, timeout_seconds)
             check = root / _HARNESS
             check.write_text(_harness(task), encoding="utf-8")
-            output = _run((*lean_cmd, str(check)), root, deadline - time.monotonic())
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Lean4BenchError("timeout")
+            output = _run((*lean_cmd, str(check)), root, remaining)
             _check_axioms(output, task.theorem_name)
     except (OSError, ValueError) as exc:
         return {"verdict": "fail", "lean4_verified": 0.0, "violations": [str(exc)]}
