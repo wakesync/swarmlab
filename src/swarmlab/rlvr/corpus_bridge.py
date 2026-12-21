@@ -70,14 +70,28 @@ import stat
 import sys
 import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Final, Literal, cast
 
 from swarmlab.contracts import MetricDirection, Verdict
 from swarmlab.harness.live_agent import openai_tool_schemas
-from swarmlab.harness.scrub import scrub_text
+from swarmlab.harness.scrub import scrub_pii
+from swarmlab.rlvr._secret_guard import (
+    REDACTED as _REDACTED,
+)
+from swarmlab.rlvr._secret_guard import (
+    classify_credential_key,
+    detect_credential,
+    detect_in_object,
+    load_secrets_from_files,
+    redact_context_field,
+    redact_secrets,
+)
+from swarmlab.rlvr._secret_guard import (
+    refuse_symlinks_in_path as _refuse_symlinks_in_path,
+)
 from swarmlab.rlvr.trace_harvester import (
     DEFAULT_MIN_EVIDENCE_LEVEL,
     DEFAULT_MIN_REPLICATES,
@@ -86,8 +100,6 @@ from swarmlab.rlvr.trace_harvester import (
     DirectionKind,
     SplitKind,
     compute_record_id,
-    credential_key,
-    redact_secrets,
 )
 
 __all__ = [
@@ -127,26 +139,7 @@ _SYSTEM_PROMPT: Final[str] = (
     "run targeted diagnostics, and emit a minimal, verified unified git diff patch "
     "that measurably improves the target benchmark metric."
 )
-_REDACTED: Final[str] = "[REDACTED]"
 _HUNK_HEADER_RE: Final[re.Pattern[str]] = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
-# Catch credential tokens even when embedded after '_' inside identifiers.
-_EMBEDDED_SECRET_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
-    re.compile(
-        r"(?<![A-Za-z0-9])"
-        + r"sk"
-        + r"-(?:ant-[A-Za-z0-9_-]{8,}|(?:proj-|live-|test-)[A-Za-z0-9_-]{10,})"
-    ),
-    re.compile(
-        r"(?<![A-Za-z0-9])(?:"
-        + r"gh"
-        + r"[pousr]_[A-Za-z0-9]{10,}|"
-        + r"github"
-        + r"_pat_[A-Za-z0-9_]{12,})"
-    ),
-    re.compile(r"(?<![A-Za-z0-9])" + r"xox" + r"[abprs]-[A-Za-z0-9-]{8,}"),
-    re.compile(r"(?<![A-Za-z0-9])" + r"AI" + r"za[0-9A-Za-z_-]{16,}"),
-    re.compile(r"(?<![A-Z0-9])" + r"AK" + r"IA[0-9A-Z]{16}(?![A-Z0-9])"),
-)
 
 
 def _is_finite_number(value: object) -> bool:
@@ -174,15 +167,15 @@ def _as_nonempty_str(value: object) -> str | None:
     return value if isinstance(value, str) and value.strip() else None
 
 
-def _reject_non_finite_constant(token: str) -> object:
-    raise ValueError(f"non-finite JSON constant rejected: {token!r}")
+def _reject_non_finite_constant(_token: str) -> object:
+    raise ValueError("non-finite JSON constant rejected")
 
 
 def _strict_object_pairs_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
     out: dict[str, object] = {}
     for key, value in pairs:
         if key in out:
-            raise ValueError(f"duplicate JSON key rejected: {key!r}")
+            raise ValueError("duplicate JSON key rejected")
         out[key] = value
     return out
 
@@ -198,81 +191,13 @@ def _loads_strict_json(raw: str) -> object:
         raise ValueError("JSON nesting depth exceeded") from exc
 
 
-# Independent publication veto. Scan suffixes directly, without the harvester's
-# key classifier, substitution rules or JSON escape decoder.
-_VETO = re.compile(
-    r"""(?i)(?:passw(?:ord|d)|pwd|secret|(?:api|private|secret|access)[_-]?key|"""
-    r"""token|authorization|cookie)["']?\s*([:=])\s*"""
-)
-
-
 def _unsafe_artifact(value: object, extras: Sequence[str]) -> bool:
-    if isinstance(value, Mapping):
-        for key, child in cast(Mapping[str, object], value).items():
-            if _VETO.search(key + ":") and child != _REDACTED:
-                return True
-            if _unsafe_artifact(key, extras) or _unsafe_artifact(child, extras):
-                return True
-    elif isinstance(value, list):
-        return any(_unsafe_artifact(x, extras) for x in cast(list[object], value))
-    elif isinstance(value, str):
-        text = value
-        for _ in range(10):
-            plain = re.sub(r"\\u([a-fA-F0-9]{4})", lambda m: chr(int(m[1], 16)), text)
-            plain = plain.replace("\\\\", "\\").replace('\\"', '"').replace("\\'", "'")
-            plain = re.sub(r"\\[nrtf]", " ", plain)
-            if plain == text:
-                break
-            text = plain
-        else:
-            return True
-        if any(s and s in text.replace(_REDACTED, "") for s in extras):
-            return True
-        if re.search(r"BEGIN [^\n-]{0,80}PRIVATE KEY|(?i:bearer)\s+[\w.~/+=-]{8,}", text):
-            return True
-        if re.search(
-            r"(?:s" + r"k-|gh[pousr]_|github_" + r"pat_|xox[baprs]-|AI" + r"za)[\w-]{10,}"
-            r"|AK" + r"IA[A-Z0-9]{16}|eyJ[\w-]+\.[\w-]+\.[\w-]+|://[^\s/:@]*:[^\s/@]+@",
-            text,
-        ):
-            return True
-        for m in _VETO.finditer(text):
-            if m.start() and text[m.start() - 1 : m.start() + 3] == "$PWD":
-                continue
-            if text.startswith('secret":f\n', m.start()) and re.search(
-                r'"s":\[\d+(?:,\d+)*\],"$', text[max(0, m.start() - 64) : m.start()]
-            ):
-                continue
-            if text.startswith('secret: input.or("secret",', m.start()):
-                continue
-            if m[0].startswith("secret") and re.compile(
-                r"(?:bool|input\.secret|[Tt]rue|[Ff]alse)(?=\s*[,}])"
-            ).match(text, m.end()):
-                continue
-            if m.end() == len(text):
-                continue
-            if re.compile(r"\[REDACTED\](?=\n|$)").match(text, m.end()):
-                continue
-            if m[1] == ":" and re.compile(
-                r"(?:str|&SecretKey|Option<String>)(?=\s*(?:[,;)\n]|$))"
-            ).match(text, m.end()):
-                continue
-            if m[1] == "=" and text.startswith("0;", m.end()):
-                continue
-            return True
-    return False
+    """Return True if ``value`` contains any credential per the shared detector."""
+    return detect_in_object(value, extras) is not None
 
 
 def _defensive_redact(text: str, extra_secrets: Sequence[str]) -> str:
-    redacted = redact_secrets(text, extra_secrets)
-    for pattern in _EMBEDDED_SECRET_PATTERNS:
-        redacted = pattern.sub(_REDACTED, redacted)
-    scrubbed, _ = scrub_text(redacted)
-    if extra_secrets:
-        scrubbed = redact_secrets(scrubbed, extra_secrets)
-    for pattern in _EMBEDDED_SECRET_PATTERNS:
-        scrubbed = pattern.sub(_REDACTED, scrubbed)
-    return scrubbed
+    return redact_secrets(text, extra_secrets)
 
 
 def _defensive_redact_obj(
@@ -287,7 +212,7 @@ def _defensive_redact_obj(
         return value
     if isinstance(value, float):
         if not math.isfinite(value):
-            raise ValueError(f"non-finite float encountered: {value!r}")
+            raise ValueError("non-finite float encountered")
         return value
     if isinstance(value, str):
         cleaned = _defensive_redact(value, extra_secrets)
@@ -299,11 +224,15 @@ def _defensive_redact_obj(
         out: dict[str, object] = {}
         for key, item in mapping.items():
             clean_key = _defensive_redact(str(key), extra_secrets)
-            out[clean_key] = (
-                _REDACTED
-                if credential_key(str(key))
-                else _defensive_redact_obj(item, extra_secrets, max_str_chars=max_str_chars)
-            )
+            key_class = classify_credential_key(str(key))
+            if key_class == "strong" or (
+                key_class == "ambiguous" and isinstance(item, (str, Mapping, list, tuple))
+            ):
+                out[clean_key] = _REDACTED
+            else:
+                out[clean_key] = _defensive_redact_obj(
+                    item, extra_secrets, max_str_chars=max_str_chars
+                )
         return out
     if isinstance(value, (list, tuple)):
         seq = cast(Sequence[object], value)
@@ -314,12 +243,6 @@ def _defensive_redact_obj(
     if len(cleaned) > max_str_chars:
         return cleaned[: max_str_chars - 15] + "... [TRUNCATED]"
     return cleaned
-
-
-def _refuse_symlinks_in_path(path: Path) -> None:
-    for part in (*reversed(path.parents), path):
-        if part.is_symlink():
-            raise ValueError(f"refusing symlink path component: {part}")
 
 
 def _paths_collide(left: Path, right: Path) -> bool:
@@ -422,6 +345,7 @@ class BridgeConfig:
     direction: DirectionKind | None = None
     strict: bool = False
     extra_secrets: tuple[str, ...] = ()
+    extra_secrets_files: tuple[str | Path, ...] = ()
     include_dpo: bool = False
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
     max_line_bytes: int = DEFAULT_MAX_LINE_BYTES
@@ -464,9 +388,14 @@ class BridgeConfig:
             "direction": self.direction,
             "strict": self.strict,
             "extra_secrets_count": len(self.extra_secrets),
+            "extra_secrets_files_count": len(self.extra_secrets_files),
             "max_file_bytes": self.max_file_bytes,
             "max_line_bytes": self.max_line_bytes,
         }
+
+
+def _empty_reason_counts() -> dict[str, int]:
+    return {}
 
 
 @dataclass(frozen=True)
@@ -495,6 +424,8 @@ class BridgeReport:
     dpo_no_common_decision: int
     dpo_duplicate_decisions: int
     dpo_missing_base: int
+    dropped_unsafe_rows: int = 0
+    unsafe_row_drops_by_reason: dict[str, int] = field(default_factory=_empty_reason_counts)
     schema_version: int = BRIDGE_SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, object]:
@@ -525,6 +456,8 @@ class BridgeReport:
             "dpo_no_common_decision": self.dpo_no_common_decision,
             "dpo_duplicate_decisions": self.dpo_duplicate_decisions,
             "dpo_missing_base": self.dpo_missing_base,
+            "dropped_unsafe_rows": self.dropped_unsafe_rows,
+            "unsafe_row_drops_by_reason": dict(sorted(self.unsafe_row_drops_by_reason.items())),
         }
 
 
@@ -734,14 +667,12 @@ def _parse_and_validate_record(
     elif isinstance(raw_receipt, str) and raw_receipt.strip():
         raw_receipt_id = raw_receipt
     else:
-        raise ValueError(f"invalid receipt_id: {raw_receipt!r}")
+        raise ValueError("invalid receipt_id")
 
     # Enforce canonical record_id == compute_record_id(attempt_id, receipt_id).
     expected_record_id = compute_record_id(raw_attempt_id, raw_receipt_id)
     if raw_record_id != expected_record_id:
-        raise ValueError(
-            f"canonical record_id mismatch: expected {expected_record_id!r}, got {raw_record_id!r}"
-        )
+        raise ValueError("canonical record_id mismatch")
 
     # Defensively redact/sanitize all exported identifiers.
     record_id = _defensive_redact(raw_record_id, extra_secrets)
@@ -759,7 +690,7 @@ def _parse_and_validate_record(
         cleaned_model = _defensive_redact(raw_model, extra_secrets).strip()
         model_id = cleaned_model or None
     else:
-        raise ValueError(f"invalid model_id: {raw_model!r}")
+        raise ValueError("invalid model_id")
 
     raw_base_sha = obj.get("base_sha")
     if raw_base_sha is None:
@@ -767,16 +698,16 @@ def _parse_and_validate_record(
     elif isinstance(raw_base_sha, str) and raw_base_sha.strip():
         base_sha = _defensive_redact(raw_base_sha, extra_secrets)
     else:
-        raise ValueError(f"invalid base_sha: {raw_base_sha!r}")
+        raise ValueError("invalid base_sha")
 
     raw_split = obj.get("split")
     if not isinstance(raw_split, str) or raw_split not in _VALID_SPLITS:
-        raise ValueError(f"invalid split: {raw_split!r}")
+        raise ValueError("invalid split")
     split = cast(SplitKind, raw_split)
 
     raw_verdict = obj.get("verdict")
     if not isinstance(raw_verdict, str) or raw_verdict not in _VALID_VERDICTS:
-        raise ValueError(f"invalid verdict: {raw_verdict!r}")
+        raise ValueError("invalid verdict")
     verdict = raw_verdict
 
     evidence_level = obj.get("evidence_level")
@@ -862,7 +793,7 @@ def _parse_and_validate_record(
     explicit_direction: DirectionKind | None = None
     if raw_direction is not None:
         if not isinstance(raw_direction, str) or raw_direction not in _VALID_DIRECTIONS:
-            raise ValueError(f"invalid direction: {raw_direction!r}")
+            raise ValueError("invalid direction")
         explicit_direction = cast(DirectionKind, raw_direction)
 
     inferred_direction, improvement_ratio, consistent = _infer_direction_and_ratio(
@@ -1034,6 +965,44 @@ def _complete_text(value: object, *, verified: bool = False) -> str:
     return value
 
 
+def _assert_complete_leaves(value: object, *, verified: bool = False) -> None:
+    """Validate completeness and UTF-8 validity on every string leaf recursively."""
+    if isinstance(value, str):
+        _complete_text(value, verified=verified)
+        return
+    if isinstance(value, Mapping):
+        for key, child in cast(Mapping[object, object], value).items():
+            _assert_complete_leaves(key, verified=verified)
+            _assert_complete_leaves(child, verified=verified)
+        return
+    if isinstance(value, (list, tuple)):
+        for item in cast(Sequence[object], value):
+            _assert_complete_leaves(item, verified=verified)
+
+
+def _has_pii_leaf(value: object) -> bool:
+    if isinstance(value, str):
+        _, count = scrub_pii(value)
+        return count > 0
+    if isinstance(value, Mapping):
+        for key, child in cast(Mapping[object, object], value).items():
+            if _has_pii_leaf(key) or _has_pii_leaf(child):
+                return True
+        return False
+    if isinstance(value, (list, tuple)):
+        return any(_has_pii_leaf(item) for item in cast(Sequence[object], value))
+    return False
+
+
+def _target_is_tainted(obj: object, extra_secrets: Sequence[str]) -> bool:
+    """Return True if an assistant target contains credentials, PII, or redaction markers."""
+    if detect_in_object(obj, extra_secrets) is not None:
+        return True
+    if "[REDACTED" in json.dumps(obj, ensure_ascii=False):
+        return True
+    return _has_pii_leaf(obj)
+
+
 def _build_sft_messages(
     trace: _ParsedTrace, extra_secrets: Sequence[str]
 ) -> tuple[_Chat, _Chat, bool]:
@@ -1049,15 +1018,17 @@ def _build_sft_messages(
     if any(s.get("trajectory_clipped") for s in steps):
         raise _Drop("clipped_trajectory")
 
-    def context(raw: object) -> str:
-        verified = steps[0].get("prompt_complete") is True
-        text = _complete_text(raw, verified=verified)
-        return _complete_text(_defensive_redact(text, extra_secrets), verified=verified)
-
-    prompt = context(steps[0].get("input_summary"))
-    system, sep, task = prompt.partition("\n\n")
+    prompt_verified = steps[0].get("prompt_complete") is True
+    raw_prompt = _complete_text(steps[0].get("input_summary"), verified=prompt_verified)
+    raw_system, sep, raw_task = raw_prompt.partition("\n\n")
     if not sep:
-        system, task = "Use the available tools and call finish when done.", prompt
+        raw_system, raw_task = "Use the available tools and call finish when done.", raw_prompt
+    _complete_text(raw_system, verified=prompt_verified)
+    _complete_text(raw_task, verified=prompt_verified)
+    system = _complete_text(
+        redact_context_field(raw_system, extra_secrets), verified=prompt_verified
+    )
+    task = _complete_text(redact_context_field(raw_task, extra_secrets), verified=prompt_verified)
     if not system.strip() or not task.strip():
         raise ValueError("empty prompt")
     tools, fallback = _tools(system, steps)
@@ -1070,12 +1041,11 @@ def _build_sft_messages(
         if not _complete_text(step.get("input_summary")).endswith("finish_reason=tool_calls"):
             raise ValueError("incomplete generation")
         raw = _complete_text(step.get("output_summary"))
-        # Decode before redacting again: escaped secrets must not survive JSON decoding.
+        # Decode before scanning: escaped secrets must not survive JSON decoding.
         action = _as_dict(_loads_strict_json(raw)) or {}
-        if _defensive_redact_obj(action, extra_secrets) != action or "[REDACTED" in json.dumps(
-            action
-        ):
+        if _target_is_tainted(action, extra_secrets):
             raise _Drop("redacted_target")
+        _assert_complete_leaves(action)
         content = _complete_text(
             "" if "content" in action and action["content"] is None else action.get("content")
         )
@@ -1091,15 +1061,15 @@ def _build_sft_messages(
             args = _as_dict(call.get("arguments"))
             if args is None or "__invalid_json__" in json.dumps(args) or i >= len(steps):
                 raise _Drop("invalid_arguments")
+            _assert_complete_leaves(args)
             _validate_call(tools, name, args)
             result = steps[i]
             if result.get("tool") != name or result.get("step_index") != i:
                 raise ValueError("unmatched result")
             executed = _loads_strict_json(_complete_text(result.get("input_summary")))
-            if _defensive_redact_obj(
-                executed, extra_secrets
-            ) != executed or "[REDACTED" in json.dumps(executed):
+            if _target_is_tainted(executed, extra_secrets):
                 raise _Drop("redacted_target")
+            _assert_complete_leaves(executed)
             if json.dumps(executed, sort_keys=True) != json.dumps(args, sort_keys=True):
                 raise ValueError("mismatched arguments")
             encoded = json.dumps(args, ensure_ascii=False, allow_nan=False)
@@ -1120,7 +1090,7 @@ def _build_sft_messages(
                     raise _Drop("unknown_observation_provenance")
                 text = _complete_text(result.get("output_summary"), verified=True)
                 observation = _complete_text(
-                    _defensive_redact_obj(text, extra_secrets), verified=True
+                    redact_context_field(text, extra_secrets), verified=True
                 )
             except _Drop:
                 raise
@@ -1414,6 +1384,20 @@ def _serialize_jsonl(rows: Sequence[Mapping[str, object]]) -> bytes:
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
+def _check_serialized_row(row: Mapping[str, object], extras: Sequence[str]) -> str | None:
+    """Verify a serialized row via the shared detector; return a fixed drop reason or None."""
+    encoded = json.dumps(row, sort_keys=True, allow_nan=False).encode("utf-8")
+    if len(encoded) > DEFAULT_MAX_LINE_BYTES:
+        return "line_limit_exceeded"
+    parsed = _loads_strict_json(encoded.decode("utf-8"))
+    return detect_in_object(parsed, extras)
+
+
+def _safe_manifest_record_id(record_id: str, extras: Sequence[str]) -> str:
+    cleaned = _defensive_redact(record_id, extras)
+    return cleaned if detect_credential(cleaned, extras) is None else _REDACTED
+
+
 def build_corpus(
     inputs: Path | str | Sequence[Path | str],
     out_dir: Path | str,
@@ -1421,6 +1405,11 @@ def build_corpus(
 ) -> BridgeReport:
     """Build deterministic SFT, DPO, and RLVR task datasets from HarvestedTrace JSONL."""
     cfg = config or BridgeConfig()
+    effective_extras: tuple[str, ...] = (
+        (*cfg.extra_secrets, *load_secrets_from_files(cfg.extra_secrets_files))
+        if cfg.extra_secrets_files
+        else cfg.extra_secrets
+    )
     input_paths = [Path(inputs)] if isinstance(inputs, (Path, str)) else [Path(p) for p in inputs]
     if not input_paths:
         raise ValueError("at least one input JSONL file is required")
@@ -1471,7 +1460,7 @@ def build_corpus(
         # Store sanitized basename + digest only; never persist raw host filesystem paths.
         input_provenance.append(
             {
-                "filename": _defensive_redact(input_path.name, cfg.extra_secrets),
+                "filename": _defensive_redact(input_path.name, effective_extras),
                 "sha256": input_sha256,
                 "bytes": len(raw_bytes),
             }
@@ -1491,7 +1480,7 @@ def build_corpus(
             try:
                 line_text = raw_line.decode("utf-8")
                 parsed_json = _loads_strict_json(line_text)
-                trace = _parse_and_validate_record(parsed_json, extra_secrets=cfg.extra_secrets)
+                trace = _parse_and_validate_record(parsed_json, extra_secrets=effective_extras)
             except (UnicodeDecodeError, ValueError, OverflowError, RecursionError) as exc:
                 if cfg.strict:
                     raise ValueError(f"{input_path.name}:{line_no}: {exc}") from exc
@@ -1607,11 +1596,24 @@ def build_corpus(
     context_mismatches = 0
     no_decision = 0
     duplicate_decisions = 0
+    dropped_unsafe_rows: list[dict[str, str]] = []
+    unsafe_row_drops_by_reason: dict[str, int] = {}
+
+    def _record_unsafe_drop(artifact: str, record_id: str, reason: str) -> None:
+        dropped_unsafe_rows.append(
+            {
+                "artifact": artifact,
+                "record_id": _safe_manifest_record_id(record_id, effective_extras),
+                "reason": reason,
+            }
+        )
+        unsafe_row_drops_by_reason[reason] = unsafe_row_drops_by_reason.get(reason, 0) + 1
+
     for pool in (sft_by_problem, rejected_pool_by_problem):
         for traces in pool.values():
             for candidate in traces:
                 try:
-                    chat, schemas, unknown = _build_sft_messages(candidate, cfg.extra_secrets)
+                    chat, schemas, unknown = _build_sft_messages(candidate, effective_extras)
                     chats[candidate.record_id] = chat
                     inventories[candidate.record_id] = schemas
                     fallbacks += int(unknown)
@@ -1650,6 +1652,11 @@ def build_corpus(
             trace.attempt_id,
             val_ratio=cfg.val_ratio,
         )
+        artifact_name = "sft_val.jsonl" if split_name == "val" else "sft_train.jsonl"
+        row_drop_reason = _check_serialized_row(sft_row, effective_extras)
+        if row_drop_reason is not None:
+            _record_unsafe_drop(artifact_name, trace.record_id, row_drop_reason)
+            continue
         if split_name == "val":
             sft_val_rows.append(sft_row)
             _bump_problem(trace.problem_id, "sft_val")
@@ -1738,7 +1745,6 @@ def build_corpus(
             if decision in seen_decisions:
                 duplicate_decisions += 1
                 continue
-            seen_decisions.add(decision)
             dpo_row: dict[str, object] = {
                 "prompt": win[:idx],
                 "chosen": [win[idx]],
@@ -1748,6 +1754,14 @@ def build_corpus(
                 "rejected_record_id": rejected.record_id,
                 "margin": margin,
             }
+            dpo_artifact = "dpo_val.jsonl" if split_name == "val" else "dpo_train.jsonl"
+            dpo_drop_reason = _check_serialized_row(dpo_row, effective_extras)
+            if dpo_drop_reason is not None:
+                _record_unsafe_drop(
+                    dpo_artifact, f"{chosen.record_id}:{rejected.record_id}", dpo_drop_reason
+                )
+                continue
+            seen_decisions.add(decision)
             if split_name == "val":
                 dpo_val_rows.append(dpo_row)
                 _bump_problem(problem_id, "dpo_val")
@@ -1798,24 +1812,27 @@ def build_corpus(
                 baseline_metric=baseline_metric,
                 direction=direction,
             ),
-            cfg.extra_secrets,
+            effective_extras,
         )
-        rlvr_task_rows.append(
-            {
-                "schema_version": BRIDGE_SCHEMA_VERSION,
-                "task_id": problem_id,
-                "problem_id": problem_id,
-                "system_prompt": _SYSTEM_PROMPT,
-                "prompt": task_prompt,
-                "base_sha": base_sha,
-                "direction": direction,
-                "baseline_metric": baseline_metric,
-                "best_metric": best_trace.metric,
-                "best_improvement_ratio": best_trace.improvement_ratio,
-                "best_record_id": best_trace.record_id,
-                "verified_positive_count": len(positives),
-            }
-        )
+        rlvr_row: dict[str, object] = {
+            "schema_version": BRIDGE_SCHEMA_VERSION,
+            "task_id": problem_id,
+            "problem_id": problem_id,
+            "system_prompt": _SYSTEM_PROMPT,
+            "prompt": task_prompt,
+            "base_sha": base_sha,
+            "direction": direction,
+            "baseline_metric": baseline_metric,
+            "best_metric": best_trace.metric,
+            "best_improvement_ratio": best_trace.improvement_ratio,
+            "best_record_id": best_trace.record_id,
+            "verified_positive_count": len(positives),
+        }
+        rlvr_drop_reason = _check_serialized_row(rlvr_row, effective_extras)
+        if rlvr_drop_reason is not None:
+            _record_unsafe_drop("rlvr_tasks.jsonl", best_trace.record_id, rlvr_drop_reason)
+            continue
+        rlvr_task_rows.append(rlvr_row)
         _bump_problem(problem_id, "rlvr_tasks")
 
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -1829,33 +1846,28 @@ def build_corpus(
         "rlvr_tasks.jsonl": (_serialize_jsonl(rlvr_task_rows), len(rlvr_task_rows)),
     }
 
-    # Recheck decoded leaves of the exact bytes before publishing any file.
-    for payload, _ in artifacts.values():
-        for line in payload.splitlines():
-            if len(line) > DEFAULT_MAX_LINE_BYTES:
-                raise ValueError("training record exceeds line limit")
-            row = _loads_strict_json(line.decode())
-            if _unsafe_artifact(row, cfg.extra_secrets):
-                raise ValueError("unsafe serialized training artifact")
-    output_provenance: dict[str, dict[str, object]] = {}
-    for filename, (payload, record_count) in artifacts.items():
-        file_sha = _atomic_write_bytes(target_dir / filename, payload)
-        output_provenance[filename] = {
-            "sha256": file_sha,
+    output_provenance: dict[str, dict[str, object]] = {
+        filename: {
+            "sha256": hashlib.sha256(payload).hexdigest(),
             "bytes": len(payload),
             "records": record_count,
         }
+        for filename, (payload, record_count) in artifacts.items()
+    }
 
     manifest_payload: dict[str, object] = {
         "schema_version": BRIDGE_SCHEMA_VERSION,
         "inputs": input_provenance,
         "outputs": output_provenance,
+        "dropped_unsafe_rows": dropped_unsafe_rows,
         "counts": {
             "records_read": records_read,
             "records_valid": len(parsed_traces),
             "invalid_or_incomplete_chats": sum(invalid_chats.values()),
             "chat_drops_by_source_split": invalid_chats,
             "chat_drops_by_reason": reasons,
+            "dropped_unsafe_rows": len(dropped_unsafe_rows),
+            "unsafe_row_drops_by_reason": dict(sorted(unsafe_row_drops_by_reason.items())),
             "tool_schema_fallbacks": fallbacks,
             "dpo_missing_base": missing_base,
             "dpo_context_mismatches": context_mismatches,
@@ -1880,6 +1892,22 @@ def build_corpus(
     manifest_bytes = (
         json.dumps(manifest_payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
     ).encode("utf-8")
+
+    # Final pre-publication verification over exact bytes of all 6 artifacts
+    # (including manifest.json) before writing a single file.
+    for payload, _ in artifacts.values():
+        for line in payload.splitlines():
+            if len(line) > DEFAULT_MAX_LINE_BYTES:
+                raise ValueError("training record exceeds line limit")
+            row = _loads_strict_json(line.decode("utf-8"))
+            if _unsafe_artifact(row, effective_extras):
+                raise ValueError("unsafe serialized training artifact")
+    parsed_manifest = _loads_strict_json(manifest_bytes.decode("utf-8"))
+    if _unsafe_artifact(parsed_manifest, effective_extras):
+        raise ValueError("unsafe serialized training artifact")
+
+    for filename, (payload, _) in artifacts.items():
+        _atomic_write_bytes(target_dir / filename, payload)
     manifest_path = target_dir / "manifest.json"
     manifest_sha = _atomic_write_bytes(manifest_path, manifest_bytes)
 
@@ -1906,6 +1934,8 @@ def build_corpus(
         dpo_context_mismatches=context_mismatches,
         dpo_no_common_decision=no_decision,
         dpo_duplicate_decisions=duplicate_decisions,
+        dropped_unsafe_rows=len(dropped_unsafe_rows),
+        unsafe_row_drops_by_reason=dict(sorted(unsafe_row_drops_by_reason.items())),
     )
 
 
@@ -1979,6 +2009,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Additional literal secret string to redact defensively (repeatable).",
     )
     parser.add_argument(
+        "--secrets-file",
+        action="append",
+        default=[],
+        dest="extra_secrets_files",
+        help="Path to a file of exact-match secrets (one per line) to redact (repeatable).",
+    )
+    parser.add_argument(
         "--strict",
         action="store_true",
         help="Fail closed on any malformed or schema-invalid input line instead of skipping.",
@@ -2001,6 +2038,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             direction=cast(DirectionKind | None, args.direction),
             strict=bool(args.strict),
             extra_secrets=tuple(cast(list[str], args.extra_secrets)),
+            extra_secrets_files=tuple(cast(list[str], args.extra_secrets_files)),
         )
         report = build_corpus(
             inputs=cast(list[str], args.inputs),

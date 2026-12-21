@@ -15,45 +15,86 @@ class ScrubError(ValueError):
     """Raised when a record cannot be made safe for export."""
 
 
-_SCRUB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
-    # Private key PEM blocks must be matched before single-line token patterns.
-    (
-        re.compile(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
-        ),
-        "[REDACTED:private_key]",
-    ),
+_PEM_BEGIN_RE = re.compile(r"-----" + r"BEGIN [A-Z0-9 ]{0,80}PRIVATE " + r"KEY(?: BLOCK)?-----")
+_PEM_END_RE = re.compile(r"-----" + r"END [A-Z0-9 ]{0,80}PRIVATE " + r"KEY(?: BLOCK)?-----")
+
+
+def _scrub_pem_blocks(text: str) -> tuple[str, int]:
+    """Linear-time PEM private key block redaction (immune to unclosed-BEGIN O(N^2))."""
+    if "PRIVATE KEY" not in text or "-----END " not in text:
+        return text, 0
+    parts: list[str] = []
+    pos = 0
+    count = 0
+    while True:
+        begin = _PEM_BEGIN_RE.search(text, pos)
+        if begin is None:
+            break
+        end = _PEM_END_RE.search(text, begin.end())
+        if end is None:
+            break
+        parts.append(text[pos : begin.start()])
+        parts.append("[REDACTED:private_key]")
+        pos = end.end()
+        count += 1
+    if count == 0:
+        return text, 0
+    parts.append(text[pos:])
+    return "".join(parts), count
+
+
+# Each entry is (optional fast-path literal triggers, compiled regex, replacement).
+# A rule only runs when at least one trigger is present (case-insensitively when needed).
+_SCRUB_RULES: tuple[tuple[tuple[str, ...], re.Pattern[str], str], ...] = (
     # HTTP Bearer tokens (matched before individual API key prefixes so
     # "Bearer sk-..." collapses to a single deterministic placeholder).
     (
-        re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"),
+        ("bearer",),
+        re.compile(r"(?i)(?<![A-Za-z0-9])Bearer[ \t]+[A-Za-z0-9._~+/=-]{8,}"),
         "[REDACTED:bearer_token]",
     ),
     # API keys (Anthropic, OpenAI project, live, test, and legacy secret key prefixes).
     # Literal prefixes are assembled by concatenation so the repository hygiene lint
     # (scripts/arch_lint.py) never sees a key-shaped literal in source.
     (
+        ("sk" + "-",),
         re.compile(
-            r"(?<![A-Za-z0-9_])sk-(?:ant-[A-Za-z0-9_-]{8,}|(?:proj-|live-|test-)?[A-Za-z0-9_-]{10,})"
+            r"(?<![A-Za-z0-9])"
+            + r"sk"
+            + r"-(?:ant-[A-Za-z0-9_-]{8,}|(?:proj-|live-|test-)?[A-Za-z0-9_-]{10,})"
         ),
         "[REDACTED:api_key]",
     ),
     # GitHub personal access and OAuth tokens.
     (
+        ("gh" + "p_", "gh" + "o_", "gh" + "u_", "gh" + "s_", "gh" + "r_", "github" + "_pat_"),
         re.compile(
-            r"(?<![A-Za-z0-9_])(?:"
+            r"(?<![A-Za-z0-9])(?:"
             + r"gh"
-            + r"p_[A-Za-z0-9]{10,}|"
-            + r"gh"
-            + r"o_[A-Za-z0-9]{10,}|"
+            + r"[pousr]_[A-Za-z0-9]{10,}|"
             + r"github"
             + r"_pat_[A-Za-z0-9_]{12,})"
         ),
         "[REDACTED:github_token]",
     ),
-    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]+"), "[REDACTED:slack_token]"),
-    (re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"), "[REDACTED:jwt]"),
     (
+        ("xox", "xapp-"),
+        re.compile(
+            r"(?<![A-Za-z0-9])(?:" + r"xox" + r"[baprs]-[A-Za-z0-9-]+|xapp-\d-[A-Za-z0-9-]+)"
+        ),
+        "[REDACTED:slack_token]",
+    ),
+    (
+        ("eyJ",),
+        re.compile(
+            r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{4,}"
+            r"(?:\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+            r"|\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)"
+        ),
+        "[REDACTED:jwt]",
+    ),
+    (
+        ("=",),
         re.compile(
             r"""(?i)\b(?:password|secret)[ \t]*=[ \t]*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&,]+)"""
         ),
@@ -61,28 +102,31 @@ _SCRUB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     # Google API keys.
     (
-        re.compile(r"(?<![A-Za-z0-9_])AIza[0-9A-Za-z_-]{16,}"),
+        ("AI" + "za",),
+        re.compile(r"(?<![A-Za-z0-9])" + r"AI" + r"za[0-9A-Za-z_-]{16,}"),
         "[REDACTED:google_api_key]",
     ),
-    # AWS access key IDs.
+    # AWS access key IDs (long-term AKIA and temporary STS ASIA).
     (
-        re.compile(r"(?<![A-Z0-9])AKIA[0-9A-Z]{16}(?![A-Z0-9])"),
+        ("AK" + "IA", "AS" + "IA"),
+        re.compile(r"(?<![A-Z0-9])(?:" + r"AK" + r"IA|" + r"AS" + r"IA)[0-9A-Z]{16}(?![A-Z0-9])"),
         "[REDACTED:aws_access_key]",
     ),
     # Absolute local home paths (a home or Users root followed by a user segment). No
     # lookbehind, so a nested home segment after a backup directory is redacted in the
     # same pass.
     (
+        ("/home/", "/Users/"),
         re.compile(r"(?:/home|/Users)/[A-Za-z0-9._-]+(?=/|$|[\s\"'`),;:\]])"),
         "[REDACTED:home_path]",
     ),
-    # Email addresses. The local part must start with an alphanumeric or underscore so a
-    # leading diff marker (+ or -) stays outside the match, and a trailing sentence period
-    # is not treated as part of the domain.
+    # Email addresses. Local part is bounded to RFC 5321's 64 chars to prevent
+    # quadratic backtracking when '-' or '+' repeats without an '@'.
     (
+        ("@",),
         re.compile(
-            r"(?<![A-Za-z0-9._%])[A-Za-z0-9_][A-Za-z0-9._%+-]*"
-            r"@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}"
+            r"(?<![A-Za-z0-9._%])[A-Za-z0-9_][A-Za-z0-9._%+-]{0,63}"
+            r"@(?:[A-Za-z0-9-]{1,63}\.){1,10}[A-Za-z]{2,24}"
             r"(?![A-Za-z0-9_%+-]|\.[A-Za-z0-9])"
         ),
         "[REDACTED:email]",
@@ -90,6 +134,32 @@ _SCRUB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 _MAX_SCRUB_PASSES = 16
+
+
+_HOME_PATH_RE = re.compile(r"(?:/home|/Users)/[A-Za-z0-9._-]+(?=/|$|[\s\"'`),;:\]])")
+_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%])[A-Za-z0-9_][A-Za-z0-9._%+-]{0,63}"
+    r"@(?:[A-Za-z0-9-]{1,63}\.){1,10}[A-Za-z]{2,24}"
+    r"(?![A-Za-z0-9_%+-]|\.[A-Za-z0-9])"
+)
+
+
+def scrub_pii(text: str) -> tuple[str, int]:
+    """Deterministically scrub local home paths and email addresses in linear time."""
+    current = text
+    total = 0
+    for _ in range(_MAX_SCRUB_PASSES):
+        pass_count = 0
+        if "/home/" in current or "/Users/" in current:
+            current, c = _HOME_PATH_RE.subn("[REDACTED:home_path]", current)
+            pass_count += c
+        if "@" in current:
+            current, c = _EMAIL_RE.subn("[REDACTED:email]", current)
+            pass_count += c
+        total += pass_count
+        if pass_count == 0:
+            return current, total
+    raise ScrubError("PII scrubbing did not converge to a fixed point")
 
 
 def scrub_text(text: str) -> tuple[str, int]:
@@ -104,9 +174,21 @@ def scrub_text(text: str) -> tuple[str, int]:
     # when one redaction exposes a new match for an earlier rule.
     for _ in range(_MAX_SCRUB_PASSES):
         pass_redactions = 0
-        for pattern, replacement in _SCRUB_RULES:
+        current, pem_count = _scrub_pem_blocks(current)
+        pass_redactions += pem_count
+        lowered: str | None = None
+        for triggers, pattern, replacement in _SCRUB_RULES:
+            if triggers == ("bearer",):
+                if lowered is None:
+                    lowered = current.lower()
+                if "bearer" not in lowered:
+                    continue
+            elif not any(t in current for t in triggers):
+                continue
             current, count = pattern.subn(replacement, current)
-            pass_redactions += count
+            if count:
+                pass_redactions += count
+                lowered = None
         total_redactions += pass_redactions
         if pass_redactions == 0:
             return current, total_redactions

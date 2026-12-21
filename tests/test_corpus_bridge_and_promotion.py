@@ -3308,3 +3308,531 @@ def test_r3_nb1_failed_baseline_row_mirrors_bakeoff_comparison() -> None:
     assert dec.verdict == "REJECT"
     assert not any("inconsistent with recomputed" in r for r in dec.reasons)
     assert dec.mean_delta is not None and abs(dec.mean_delta - expected_mean) < 1e-12
+
+
+# ---------------------------------------------------------------------------
+# Part 5: Round 5 unified secret guard, completeness, and provenance regressions
+# ---------------------------------------------------------------------------
+
+_R5_CANARY = "CANARY_SECRET_77419"
+
+
+def _r5_adversarial_payloads() -> list[tuple[str, str]]:
+    """Every credential form from R5 blockers 1-5 and Opus gaps (synthetic only)."""
+    c = _R5_CANARY
+    return [
+        # Blocker 1: 11 multiline assignment forms
+        ("ml_triple_dq", 'api_key = """\n' + c + '\n"""'),
+        ("ml_triple_sq", "api_key = '''\n" + c + "\n'''"),
+        ("ml_triple_r", 'api_key = r"""\n' + c + '\n"""'),
+        ("ml_triple_f", 'api_key = f"""\n' + c + '\n"""'),
+        ("ml_triple_b", "api_key = b'''\n" + c + "\n'''"),
+        ("ml_paren", 'api_key = (\n  "' + c + '"\n)'),
+        ("ml_backtick", "const api_key = `\n" + c + "\n`;"),
+        ("ml_backslash", "export API_KEY=\\\n" + c),
+        ("ml_backslash_ws", "export API_KEY=\\ \n" + c),
+        ("ml_yaml_comment", "api_key: # prod\n  " + c),
+        ("ml_yaml_anchor", "api_key: &a\n  " + c),
+        ("ml_yaml_tag", "api_key: !!str\n  " + c),
+        # Blocker 2: JSON-escaped URLs on localhost/IP/internal hosts + userinfo-only URLs
+        ("url_esc_localhost", r'{"url": "https:\/\/admin:' + c + r'@localhost:5432\/app"}'),
+        ("url_esc_ip", r"postgres:\/\/user:" + c + r"@10.0.0.1:5432\/prod"),
+        ("url_esc_internal", r"redis:\/\/:" + c + r"@redis-primary:6379\/0"),
+        ("url_userinfo_only", "https://" + c + "@10.0.0.1/org/repo.git"),
+        # Blocker 3: redactor/veto parity (must never crash build_corpus)
+        (
+            "pgp_block",
+            "-----BEGIN "
+            + "PGP PRIVATE KEY BLOCK-----\n"
+            + c
+            + "\n-----END "
+            + "PGP PRIVATE KEY BLOCK-----",
+        ),
+        ("underscore_sk", "foo_" + "sk" + "-" + c + "abcdef"),
+        ("underscore_jwt", "jwt_eyJhbGciOiJIUzI1NiJ9." + c + ".sig123456"),
+        ("unicode_sk", r"\u0073k-ant-api03-" + c),
+        ("unicode_ghp", r"\u0067hp_" + c + "12345"),
+        ("unicode_bearer", r"\u0042earer " + c + "token"),
+        ("unicode_url", r"https://admin:" + c + r"\u0040localhost:5432/db"),
+        # Blocker 4: PEM END-only tail, truncation-split, ASIA, suffixed vars, curl -u, xapp-, 5-part JWE
+        ("pem_end_tail", c + "\n-----END " + "RSA PRIVATE KEY-----"),
+        ("pgp_end_tail", c + "\n-----END " + "PGP PRIVATE KEY BLOCK-----"),
+        ("trunc_split_assign", "API_KEY=head\n...[truncated 92 chars]...\n" + c),
+        ("trunc_split_sk", "sk" + "-ant-api03-abcd\n...[truncated 92 chars]...\n" + c),
+        ("aws_asia", "AWS_ACCESS_KEY_ID=" + "AS" + "IAIOSFODNN7EXAMPLE"),
+        ("suffix_api_key", "OPENAI_API_KEY_PROD=" + c),
+        ("suffix_auth_token", "AUTH_TOKEN_V2=" + c),
+        ("suffix_db_password", "DB_PASSWORD_PRIMARY=" + c),
+        ("suffix_private_key", "PRIVATE_KEY_HEX=" + c),
+        ("curl_short_u", "curl -u admin:" + c + " https://example.invalid/api"),
+        ("curl_long_user", "curl --user admin:" + c + " https://example.invalid/api"),
+        ("curl_long_user_eq", "curl --user=admin:" + c + " https://example.invalid/api"),
+        ("slack_xapp", "xapp" + "-1-A0123-" + c),
+        ("jwe_5part_dir", "eyJhbGciOiJkaXIifQ..iv1234." + c + ".tag9012"),
+        ("jwe_5part_rsa", "eyJhbGciOiJSU0EifQ.enckey.iv1234." + c + ".tag9012"),
+        # Blocker 5: exempt-code prefix bypasses
+        ("exempt_token_semi", "token=0;" + c),
+        ("exempt_password_semi", "password=0;" + c),
+        ("exempt_input_or", 'secret: input.or("secret", "' + c + '")'),
+        ("exempt_type_comma", "password: str," + c),
+        ("exempt_type_semi", "api_key: str;" + c),
+        ("exempt_secret_true", "secret: true," + c),
+        ("exempt_dollar_pwd", "$PWD=" + c),
+        # Opus additions
+        ("cli_token_flag", "tool --token " + c),
+        ("cli_password_flag", "tool --password " + c),
+        ("passphrase_assign", "passphrase=" + c),
+        ("credentials_yaml", "credentials: " + c),
+        ("hf_token", "hf" + "_" + "aBcDeFgHiJkLmNoP123456"),
+        ("npm_token", "npm" + "_" + "aBcDeFgHiJkLmNoP123456"),
+        ("board_seed_hex", "SWARMLAB_BOARD_SEED=0123456789abcdef0123456789abcdef"),
+    ]
+
+
+def _make_r5_e2e_run(
+    run_dir: Path,
+    *,
+    attempt_id: str,
+    steps: list[dict[str, object]],
+    messages: list[dict[str, object]],
+    run_id: str = "run_r5",
+    problem_id: str = "prob_r5",
+    receipt_id: str = "rcpt_r5_0",
+    model_id: str = "oss:qwen3-coder",
+    witness_node: str = "node-r5",
+    traj_receipt_id: str | None = "rcpt_r5_0",
+    trans_receipt_id: str | None = "rcpt_r5_0",
+    include_traj_rid: bool = True,
+    include_trans_rid: bool = True,
+) -> None:
+    base_sha = "9ceee97713fe8b4602481994976cd52176591d5b"
+    (run_dir / "ledger" / "problems").mkdir(parents=True, exist_ok=True)
+    (run_dir / "ledger" / "attempts").mkdir(parents=True, exist_ok=True)
+    (run_dir / "ledger" / "receipts").mkdir(parents=True, exist_ok=True)
+    (run_dir / "ledger" / "trajectories").mkdir(parents=True, exist_ok=True)
+    (run_dir / "ledger" / "transcripts").mkdir(parents=True, exist_ok=True)
+
+    (run_dir / "status.json").write_text(json.dumps({"run_id": run_id}), encoding="utf-8")
+    (run_dir / "ledger" / "problems" / f"{problem_id}.json").write_text(
+        json.dumps(
+            {
+                "problem_id": problem_id,
+                "base_sha": base_sha,
+                "baseline_metric": 100.0,
+                "verifier": {"direction": "minimize"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    tid = hashlib.sha256(attempt_id.encode("utf-8")).hexdigest()
+    traj_doc: dict[str, object] = {
+        "problem_id": problem_id,
+        "attempt_id": attempt_id,
+        "trajectory_id": tid,
+        "steps": [
+            {("tool_name" if k == "tool" else k): v for k, v in step.items()} for step in steps
+        ],
+    }
+    if include_traj_rid:
+        traj_doc["receipt_id"] = traj_receipt_id
+    (run_dir / "ledger" / "trajectories" / f"{attempt_id}.jsonl").write_text(
+        json.dumps(traj_doc) + "\n", encoding="utf-8"
+    )
+    trans_doc: dict[str, object] = {
+        "problem_id": problem_id,
+        "attempt_id": attempt_id,
+        "trajectory_id": tid,
+        "transcript": {"messages": messages},
+    }
+    if include_trans_rid:
+        trans_doc["receipt_id"] = trans_receipt_id
+    (run_dir / "ledger" / "transcripts" / f"{tid}.json").write_text(
+        json.dumps(trans_doc), encoding="utf-8"
+    )
+    (run_dir / "ledger" / "attempts" / f"{attempt_id}.json").write_text(
+        json.dumps(
+            {
+                "attempt_id": attempt_id,
+                "problem_id": problem_id,
+                "base_sha": base_sha,
+                "model": {"family": "openai-compatible", "model_name": model_id},
+                "patch_diff": (
+                    "diff --git a/app.py b/app.py\n"
+                    "--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-slow()\n+fast()\n"
+                ),
+                "metadata": {"run_status": "submitted", "witness_node": witness_node},
+            }
+        ),
+        encoding="utf-8",
+    )
+    for idx, metric in enumerate((80.0, 81.0, 82.0)):
+        rid = receipt_id if idx == 0 else f"{receipt_id}_{idx}"
+        (run_dir / "ledger" / "receipts" / f"{rid}.json").write_text(
+            json.dumps(
+                {
+                    "receipt_id": rid,
+                    "attempt_id": attempt_id,
+                    "problem_id": problem_id,
+                    "verdict": "pass",
+                    "metric_value": metric,
+                    "evidence_level": 2,
+                    "security_acceptance": True,
+                    "environment_digest": "c" * 64,
+                    "replayed_from_base_sha": base_sha,
+                    "verified_at": f"2026-12-21T00:0{idx}:00+00:00",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+
+@pytest.mark.parametrize(("name", "payload"), _r5_adversarial_payloads())
+def test_r5_all_credential_forms_end_to_end_all_positions(
+    tmp_path: Path, name: str, payload: str
+) -> None:
+    """Every R5 credential form is redacted in context/metadata and dropped in targets, e2e."""
+    from swarmlab.rlvr._secret_guard import detect_credential, redact_secrets
+
+    assert detect_credential(payload) is not None, f"detector missed {name}"
+    redacted = redact_secrets(payload)
+    assert detect_credential(redacted) is None, f"redactor/detector disagree on {name}"
+
+    # Determine the secret token substring that must never survive in any artifact.
+    if _R5_CANARY in payload:
+        must_not_leak = _R5_CANARY
+    elif "AS" + "IA" in payload:
+        must_not_leak = "AS" + "IAIOSFODNN7EXAMPLE"
+    elif "aBcDeFgHiJkLmNoP123456" in payload:
+        must_not_leak = "aBcDeFgHiJkLmNoP123456"
+    else:
+        must_not_leak = "0123456789abcdef0123456789abcdef"
+
+    assert must_not_leak not in redacted, f"redact_secrets leaked {name}"
+
+    for position in ("system", "user", "tool_result", "assistant", "tool_arg", "metadata"):
+        run_dir = tmp_path / f"{name}_{position}_run"
+        steps = _episode(payload if position == "tool_arg" else "ls")
+        if position == "system":
+            steps[0]["input_summary"] = payload + "\n\nOptimize benchmark"
+        elif position == "user":
+            steps[0]["input_summary"] = "Use tools.\n\n" + payload
+        elif position == "tool_result":
+            steps[2]["output_summary"] = payload
+        elif position == "assistant":
+            act = json.loads(str(steps[1]["output_summary"]))
+            act["content"] = payload
+            steps[1]["output_summary"] = json.dumps(act)
+
+        msgs = _messages(steps)
+        if position == "system":
+            msgs[0]["content"] = payload
+            msgs[1]["content"] = "Optimize benchmark"
+        elif position == "user":
+            msgs[1]["content"] = payload
+        elif position == "assistant":
+            msgs[2]["content"] = payload
+
+        meta_kwargs: dict[str, Any] = {}
+        if position == "metadata":
+            meta_kwargs["run_id"] = payload
+            meta_kwargs["model_id"] = payload
+            meta_kwargs["witness_node"] = payload
+
+        _make_r5_e2e_run(
+            run_dir,
+            attempt_id=f"att_{name}_{position}",
+            steps=steps,
+            messages=msgs,
+            **meta_kwargs,
+        )
+        harvest_out = tmp_path / f"{name}_{position}_harvest.jsonl"
+        harvest_to_jsonl([run_dir], harvest_out, HarvestConfig(min_replicates=3))
+        assert must_not_leak not in harvest_out.read_text(encoding="utf-8"), (
+            f"leaked into harvest.jsonl for {name} @ {position}"
+        )
+
+        out_dir = tmp_path / f"{name}_{position}_corpus"
+        rep = build_corpus(harvest_out, out_dir, BridgeConfig(val_ratio=0.0, min_replicates=3))
+        for fname in (
+            "sft_train.jsonl",
+            "sft_val.jsonl",
+            "dpo_train.jsonl",
+            "dpo_val.jsonl",
+            "rlvr_tasks.jsonl",
+            "manifest.json",
+        ):
+            blob = (out_dir / fname).read_text(encoding="utf-8")
+            assert must_not_leak not in blob, f"leaked into {fname} for {name} @ {position}"
+
+        if position in ("assistant", "tool_arg"):
+            assert rep.sft_train_count == 0, f"target secret should drop episode: {name}@{position}"
+            assert rep.chat_drops_by_reason.get("redacted_target", 0) == 1
+        elif position in ("system", "user", "tool_result"):
+            assert rep.sft_train_count == 1, (
+                f"context secret should redact whole field: {name}@{position}"
+            )
+            row = _read_jsonl(out_dir / "sft_train.jsonl")[0]
+            emitted_msgs = cast(list[dict[str, object]], row["messages"])
+            if position == "system":
+                assert emitted_msgs[0]["content"] == "[REDACTED]"
+            elif position == "user":
+                assert emitted_msgs[1]["content"] == "[REDACTED]"
+            elif position == "tool_result":
+                assert emitted_msgs[3]["content"] == "[REDACTED]"
+
+
+def test_r5_ordinary_word_and_code_negatives_preserved(tmp_path: Path) -> None:
+    """Ordinary words with sk-, Rust PASSWD OnceLock, and benign code never trigger false positives."""
+    from swarmlab.rlvr._secret_guard import detect_credential, redact_secrets
+
+    benign_lines = [
+        "disk-throughput-bench.py",
+        "task-decomposition",
+        "risk-adjusted-notes.md",
+        "static PASSWD: OnceLock<String> = OnceLock::new();",
+        "self.token = token",
+        "self.token = self.slot, self.span, self.pos",
+        'eos_token = "<|endoftext|>"',
+        "pad_token = tokenizer.pad_token",
+        "next_token = logits.argmax(-1)",
+        "pwd = os.getcwd()",
+        "OLD_PWD=$(pwd)",
+        "def decode(token: int = 0) -> str:",
+        "def f(token: Optional[str] = None):",
+        "is_secret = False",
+        "is_secret: bool = False",
+        "let token = iter.next();",
+        "token := lexer.Next()",
+        "const token: Token = parse();",
+        '{"eos_token": "<|im_end|>"}',
+        '{"b": "1092", "s": [896, 1], "secret": false, "pow": 1}',
+        '--remap-path-prefix "$PWD=." --remap-path-prefix "$root=/rustc"',
+    ]
+    for sample in benign_lines:
+        assert detect_credential(sample) is None, f"false positive detection on {sample!r}"
+        assert redact_secrets(sample) == sample, f"false positive redaction on {sample!r}"
+
+    # End-to-end: all benign snippets survive intact inside assistant args and tool output.
+    joined = "\n".join(benign_lines)
+    steps = _episode(joined)
+    steps[2]["output_summary"] = joined
+    run_dir = tmp_path / "benign_run"
+    _make_r5_e2e_run(run_dir, attempt_id="att_benign", steps=steps, messages=_messages(steps))
+    harvest_out = tmp_path / "benign.jsonl"
+    harvest_to_jsonl([run_dir], harvest_out)
+    out_dir = tmp_path / "benign_corpus"
+    rep = build_corpus(harvest_out, out_dir, BridgeConfig(val_ratio=0.0))
+    assert rep.sft_train_count == 1
+    row = _read_jsonl(out_dir / "sft_train.jsonl")[0]
+    msgs = cast(list[dict[str, object]], row["messages"])
+    assert msgs[3]["content"] == joined
+
+
+def test_r5_blocker7_truncated_tool_arg_leaves_and_system_rejected(tmp_path: Path) -> None:
+    """Truncated argument leaves (`... [TRUNCATED]`) and clipped system prompts never enter SFT."""
+    # Case 1: write_file argument leaf ending in "... [TRUNCATED]"
+    steps_write = _episode("ls")
+    write_args = {"path": "src/a.py", "content": "def f():\n    return 1... [TRUNCATED]"}
+    steps_write[1]["output_summary"] = json.dumps(
+        {"content": "Writing file", "tool_calls": [{"name": "write_file", "arguments": write_args}]}
+    )
+    steps_write[2].update(
+        tool="write_file", input_summary=json.dumps(write_args), output_summary="ok"
+    )
+
+    # Case 2: bash argument leaf ending in "... [TRUNCATED]"
+    steps_bash = _episode("echo hi... [TRUNCATED]")
+
+    # Case 3: system prompt ending in "... [TRUNCATED]" before "\n\n" + task
+    steps_sys = _episode("ls")
+    steps_sys[0]["input_summary"] = "Use tools... [TRUNCATED]\n\nOptimize benchmark"
+
+    rows = [
+        _make_trace_dict(attempt_id="trunc_write", tool_trace=steps_write),
+        _make_trace_dict(attempt_id="trunc_bash", tool_trace=steps_bash),
+        _make_trace_dict(attempt_id="trunc_sys", tool_trace=steps_sys),
+    ]
+    source = tmp_path / "trunc_leaves.jsonl"
+    source.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    out = tmp_path / "trunc_out"
+    rep = build_corpus(source, out, BridgeConfig(val_ratio=0.0))
+    assert rep.sft_train_count == 0
+    assert rep.chat_drops_by_reason == {"invalid_or_incomplete": 3}
+    assert not (out / "sft_train.jsonl").read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("case", "traj_rid", "trans_rid", "inc_traj", "inc_trans"),
+    [
+        ("traj_only", "rcpt_r5_0", None, True, False),
+        ("trans_forged_only", None, "rcpt_FORGED_999", False, True),
+        (
+            "both_forged_not_in_ledger",
+            "rcpt_FORGED_NOT_IN_LEDGER",
+            "rcpt_FORGED_NOT_IN_LEDGER",
+            True,
+            True,
+        ),
+    ],
+)
+def test_r5_blocker8_forged_or_mismatched_receipt_id_rejected(
+    tmp_path: Path,
+    case: str,
+    traj_rid: str | None,
+    trans_rid: str | None,
+    inc_traj: bool,
+    inc_trans: bool,
+) -> None:
+    """Forged or asymmetric receipt_id on trajectory/transcript fails closed as transcript_mismatch."""
+    run_dir = tmp_path / f"run_{case}"
+    steps = _episode("ls")
+    _make_r5_e2e_run(
+        run_dir,
+        attempt_id=f"att_{case}",
+        steps=steps,
+        messages=_messages(steps),
+        traj_receipt_id=traj_rid,
+        trans_receipt_id=trans_rid,
+        include_traj_rid=inc_traj,
+        include_trans_rid=inc_trans,
+    )
+    harvest_out = tmp_path / f"{case}.jsonl"
+    hrep = harvest_to_jsonl([run_dir], harvest_out)
+    assert hrep.unverified_transcripts == 1
+    out = tmp_path / f"out_{case}"
+    brep = build_corpus(harvest_out, out, BridgeConfig(val_ratio=0.0))
+    assert brep.sft_train_count == 0
+    assert brep.chat_drops_by_reason == {"transcript_mismatch": 1}
+
+
+def test_r5_row_level_drop_continues_build_and_records_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A suspicious serialized row is dropped with record_id+reason in manifest while clean rows publish."""
+    from swarmlab.rlvr import corpus_bridge as b
+
+    good_rec = _make_trace_dict(attempt_id="att_clean_row", receipt_id="rcpt_clean_row")
+    bad_rec = _make_trace_dict(attempt_id="att_bad_row", receipt_id="rcpt_bad_row")
+    bad_rid = str(bad_rec["record_id"])
+    source = tmp_path / "mixed.jsonl"
+    source.write_text(json.dumps(good_rec) + "\n" + json.dumps(bad_rec) + "\n", encoding="utf-8")
+
+    # Simulate an unsafe value slipping into one serialized SFT row only.
+    real_check = b._check_serialized_row
+
+    def injected_check(row: dict[str, object], extras: tuple[str, ...]) -> str | None:
+        meta = row.get("metadata")
+        if isinstance(meta, dict) and cast(dict[str, object], meta).get("record_id") == bad_rid:
+            return "key_value_leak"
+        return real_check(row, extras)
+
+    monkeypatch.setattr(b, "_check_serialized_row", injected_check)
+    out = tmp_path / "row_drop_out"
+    rep = build_corpus(source, out, BridgeConfig(val_ratio=0.0))
+    assert rep.sft_train_count == 1
+    assert rep.dropped_unsafe_rows == 1
+    assert rep.unsafe_row_drops_by_reason == {"key_value_leak": 1}
+
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["counts"]["dropped_unsafe_rows"] == 1
+    assert manifest["dropped_unsafe_rows"] == [
+        {
+            "artifact": "sft_train.jsonl",
+            "record_id": bad_rid,
+            "reason": "key_value_leak",
+        }
+    ]
+    published = _read_jsonl(out / "sft_train.jsonl")
+    assert len(published) == 1
+    assert cast(dict[str, object], published[0]["metadata"])["attempt_id"] == "att_clean_row"
+
+
+def test_r5_secrets_file_cli_and_no_logging_in_manifest(tmp_path: Path) -> None:
+    """Known live secret values passed via --secrets-file are redacted/dropped and never logged."""
+    live_secret_a = "synthetic-live-pool-key-alpha-99812"
+    live_secret_b = "synthetic-live-pool-key-beta-77451"
+    sec_file = tmp_path / "live_secrets.txt"
+    sec_file.write_text(f"{live_secret_a}\n\n{live_secret_b}\n", encoding="utf-8")
+
+    # Episode 1: secret in tool_result (context -> redacted whole field, episode kept)
+    run_ctx = tmp_path / "run_ctx"
+    steps_ctx = _episode("ls")
+    steps_ctx[2]["output_summary"] = f"loaded {live_secret_a} from env"
+    _make_r5_e2e_run(
+        run_ctx, attempt_id="att_ctx_sf", steps=steps_ctx, messages=_messages(steps_ctx)
+    )
+
+    # Episode 2: secret in assistant arg (target -> episode dropped)
+    run_tgt = tmp_path / "run_tgt"
+    steps_tgt = _episode(f"echo {live_secret_b}")
+    _make_r5_e2e_run(
+        run_tgt, attempt_id="att_tgt_sf", steps=steps_tgt, messages=_messages(steps_tgt)
+    )
+
+    harvest_out = tmp_path / "sf_harvest.jsonl"
+    from swarmlab.rlvr.trace_harvester import main as harvester_main
+
+    assert (
+        harvester_main(
+            [
+                "--run-dir",
+                str(run_ctx),
+                "--run-dir",
+                str(run_tgt),
+                "--out",
+                str(harvest_out),
+                "--secrets-file",
+                str(sec_file),
+            ]
+        )
+        == 0
+    )
+    h_blob = harvest_out.read_text(encoding="utf-8")
+    assert live_secret_a not in h_blob and live_secret_b not in h_blob
+
+    out_dir = tmp_path / "sf_corpus"
+    assert (
+        corpus_bridge_main(
+            [
+                "--in",
+                str(harvest_out),
+                "--out-dir",
+                str(out_dir),
+                "--val-ratio",
+                "0",
+                "--secrets-file",
+                str(sec_file),
+            ]
+        )
+        == 0
+    )
+    for fname in ("sft_train.jsonl", "sft_val.jsonl", "rlvr_tasks.jsonl", "manifest.json"):
+        blob = (out_dir / fname).read_text(encoding="utf-8")
+        assert live_secret_a not in blob
+        assert live_secret_b not in blob
+        assert str(sec_file) not in blob
+        assert "live_secrets.txt" not in blob
+
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["config"]["extra_secrets_files_count"] == 1
+    assert manifest["counts"]["splits"]["sft_train"] == 1
+    assert manifest["counts"]["chat_drops_by_reason"].get("redacted_target") == 1
+
+
+def test_r5_strict_errors_do_not_echo_secrets_and_manifest_veto_atomic(tmp_path: Path) -> None:
+    """Strict-mode errors never echo raw secret values, and symlinked secrets file fails closed."""
+    fake_ant = "sk" + "-ant-api03-strict-error-canary-123456"
+    bad = _make_trace_dict()
+    bad["direction"] = fake_ant
+    src = tmp_path / "strict_bad.jsonl"
+    src.write_text(json.dumps(bad) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError) as exc_info:
+        build_corpus(src, tmp_path / "strict_out", BridgeConfig(strict=True))
+    assert fake_ant not in str(exc_info.value)
+
+    # Duplicate key error also never echoes secret key name.
+    dup_src = tmp_path / "dup_bad.jsonl"
+    dup_src.write_text(f'{{"{fake_ant}": 1, "{fake_ant}": 2}}\n', encoding="utf-8")
+    with pytest.raises(ValueError) as dup_exc:
+        build_corpus(dup_src, tmp_path / "dup_out", BridgeConfig(strict=True))
+    assert fake_ant not in str(dup_exc.value)

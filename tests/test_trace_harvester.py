@@ -2311,3 +2311,155 @@ def test_explicit_null_direction_fails_closed(tmp_path: Path) -> None:
     assert report.records_written == 0
     assert report.skipped_corrupt >= 1
     assert report.rejected_unverified == 1
+
+
+def test_r5_niche_selected_does_not_taint_earlier_attempt(tmp_path: Path) -> None:
+    """niche.selected referencing an archived attempt in a later run is not conflicting ownership."""
+    run_dir = tmp_path / "run-niche-ref"
+    problem_id = "prob-niche"
+    attempt_id = "n" * 32
+    _make_problem(run_dir, problem_id=problem_id, direction="minimize", baseline_metric=1.0)
+    _make_attempt(
+        run_dir,
+        attempt_id=attempt_id,
+        problem_id=problem_id,
+        model_name="",
+        patch_diff="diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-x\n+y\n",
+    )
+    for idx in range(3):
+        _make_receipt(
+            run_dir,
+            receipt_id=f"d{idx}" + "0" * 30,
+            attempt_id=attempt_id,
+            problem_id=problem_id,
+            verdict="pass",
+            metric_value=0.80,
+            evidence_level=2,
+            security_acceptance=True,
+        )
+    with TelemetryStore(run_dir / "telemetry.sqlite") as tel:
+        tel.append(
+            "fleet-run-1",
+            kind=EventKind.ORACLE_VERDICT,
+            tick=1,
+            ts_ms=1000,
+            model_id="tier:frontier",
+            payload={
+                "attempt_id": attempt_id,
+                "rollout_id": "fleet-run-1-leg-0",
+                "verdict": "pass",
+                "metric_value": 0.80,
+                "replicates": 3,
+            },
+        )
+        tel.append(
+            "fleet-run-1",
+            kind=EventKind.LEG_COMPLETED,
+            tick=2,
+            ts_ms=1100,
+            model_id="tier:frontier",
+            payload={
+                "attempt_id": attempt_id,
+                "leg_id": "fleet-run-1-leg-0",
+                "stop_reason": "finish",
+                "replicates": 3,
+            },
+        )
+        # Later runs pick this attempt from the persistent MAP-Elites niche archive.
+        tel.append(
+            "fleet-run-2",
+            kind=EventKind.METRIC_SAMPLE,
+            tick=1,
+            ts_ms=2000,
+            payload={
+                "event": "niche.selected",
+                "name": "niche_selected",
+                "attempt_id": attempt_id,
+                "problem_id": problem_id,
+                "niche_key": "src/a.rs",
+            },
+        )
+        tel.append(
+            "fleet-run-3",
+            kind=EventKind.METRIC_SAMPLE,
+            tick=1,
+            ts_ms=3000,
+            payload={
+                "event": "niche.error",
+                "name": "niche_error",
+                "operation": "select",
+                "attempt_id": attempt_id,
+                "problem_id": problem_id,
+            },
+        )
+    traces, report = harvest_run(run_dir, HarvestConfig(min_replicates=3, min_evidence_level=2))
+    assert report.skipped_corrupt == 0
+    assert report.sft_positive == 1
+    assert len(traces) == 1
+    assert traces[0].model_id == "tier:frontier"
+
+
+def test_r5_ancestor_symlink_output_and_secrets_file_refusal(tmp_path: Path) -> None:
+    """harvest_to_jsonl refuses symlinked ancestor directories and symlinked secrets files."""
+    run_dir = tmp_path / "run-anc"
+    _make_problem(run_dir, direction="minimize", baseline_metric=1.0)
+    _make_attempt(run_dir, attempt_id="b" * 32)
+    for idx in range(3):
+        _make_receipt(run_dir, receipt_id=f"e{idx}" + "0" * 30, attempt_id="b" * 32)
+
+    real_dir = tmp_path / "real_out"
+    real_dir.mkdir()
+    sym_parent = tmp_path / "sym_parent"
+    sym_parent.symlink_to(real_dir)
+    with pytest.raises(ValueError, match="symlink"):
+        harvest_to_jsonl([run_dir], sym_parent / "sub" / "harvest.jsonl")
+
+    real_sec = tmp_path / "real_secrets.txt"
+    real_sec.write_text("CANARY_FROM_FILE_8821\n", encoding="utf-8")
+    sym_sec = tmp_path / "sym_secrets.txt"
+    sym_sec.symlink_to(real_sec)
+    with pytest.raises(ValueError, match="symlink"):
+        harvest_to_jsonl(
+            [run_dir],
+            tmp_path / "ok.jsonl",
+            HarvestConfig(extra_secrets_files=(sym_sec,)),
+        )
+
+
+def test_r5_scaling_large_patch_and_adversarial_inputs(tmp_path: Path) -> None:
+    """Redaction and 2 MiB patch harvesting scale linearly without quadratic stalls."""
+    import time
+
+    from swarmlab.harness.scrub import scrub_text
+    from swarmlab.rlvr._secret_guard import detect_credential
+
+    payloads = [
+        "-a" * 32_768,
+        "-a" * 1_048_576,
+        "eyJ" + "a." * 32_000,
+        "eyJ" + "a." * 500_000,
+        ("-----BEGIN " + "PRIVATE KEY----- ") * 2_000,
+        ("-----END " + "PRIVATE KEY----- ") + ("-----BEGIN " + "PRIVATE KEY----- ") * 5_000,
+    ]
+    start = time.monotonic()
+    for text in payloads:
+        _ = redact_secrets(text)
+        _ = detect_credential(text)
+        _ = scrub_text(text)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"expected linear-time redaction/scrub, took {elapsed:.2f}s"
+
+    # 2 MiB patch in harvest_to_jsonl stays fast and bounded.
+    run_dir = tmp_path / "run-2mb-patch"
+    _make_problem(run_dir, direction="minimize", baseline_metric=1.0)
+    big_patch = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n+" + (
+        "-a" * 1_048_576
+    )
+    _make_attempt(run_dir, attempt_id="f" * 32, patch_diff=big_patch)
+    for idx in range(3):
+        _make_receipt(run_dir, receipt_id=f"f{idx}" + "0" * 30, attempt_id="f" * 32)
+    t0 = time.monotonic()
+    out_file = tmp_path / "big_harvest.jsonl"
+    report = harvest_to_jsonl([run_dir], out_file)
+    assert report.sft_positive == 1
+    assert time.monotonic() - t0 < 2.0
