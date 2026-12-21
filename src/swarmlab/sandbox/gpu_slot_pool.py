@@ -1,4 +1,8 @@
-"""Process-local GPU admission and per-launch device selectors (not a device ACL)."""
+"""Process-local GPU admission and per-launch device selectors (not a device ACL).
+
+For non-passthrough Firecracker, quarantine only exposed leases with failed or
+unverified teardown (including wedged runners), never preflight errors or clean timeouts.
+"""
 
 from __future__ import annotations
 
@@ -43,6 +47,10 @@ class GpuDeviceSpec:
                 raise ValueError("invalid GPU metadata")
         if not self.name.strip() or not re.fullmatch(r"[A-Za-z0-9_.-]+", self.uuid):
             raise ValueError("invalid GPU name or UUID")
+        if self.pci_bus_id and not re.fullmatch(
+            r"(?:[\da-fA-F]{4,8}:)?[\da-fA-F]{2}:[\da-fA-F]{2}\.[0-7]", self.pci_bus_id, re.ASCII
+        ):
+            raise ValueError("invalid PCI bus ID")
         if self.compute_capability and not re.fullmatch(r"[0-9]+\.[0-9]+", self.compute_capability):
             raise ValueError("invalid compute capability")
 
@@ -77,12 +85,7 @@ def parse_nvidia_smi_csv(stdout: str) -> tuple[GpuDeviceSpec, ...]:
         for row in csv.reader(io.StringIO(stdout), skipinitialspace=True, strict=True):
             index, uid, name, mem, cap, bus = (v.strip(" ") for v in row)
             device = GpuDeviceSpec(_number(index), uid, name, _number(mem), cap, bus)
-            if (
-                device.selector != uid
-                or not uid.startswith("GPU-")
-                or not cap
-                or not re.fullmatch(r"(?:[\da-fA-F]{4,8}:)?[\da-fA-F]{2}:[\da-fA-F]{2}\.[0-7]", bus)
-            ):
+            if device.selector != uid or not uid.startswith("GPU-") or not cap or not bus:
                 raise ValueError("incomplete GPU inventory")
             devices.append(device)
         return _validated(devices)
@@ -115,8 +118,10 @@ def parse_gpu_device_specs(raw_specs: Sequence[str]) -> tuple[GpuDeviceSpec, ...
     """Bare indices use a conservative 1 MiB placeholder, not an inferred capacity."""
     devices: list[GpuDeviceSpec] = []
     for raw in raw_specs:
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+            raise ValueError("control character in GPU specification")
         for spec in raw.split(","):
-            parts = spec.strip().split(":", 5)
+            parts = spec.strip(" ").split(":", 5)
             index = _number(parts[0])
             if len(parts) == 1:
                 devices.append(GpuDeviceSpec(index, f"index-{index}", "unknown", 1))
@@ -180,10 +185,12 @@ class GpuSlotPool:
 
     def quarantine(self, index: int, reason: str) -> None:
         _natural(index)
+        if type(reason) is not str or not reason.isprintable() or not reason.strip():
+            raise ValueError("invalid quarantine reason")
         with self._lock:
             if index not in self._indices:
                 raise ValueError("unknown GPU")
-            self._quarantine[index] = reason
+            self._quarantine[index] = reason.strip()
 
     def clear_quarantine(self, index: int) -> None:
         """Operator only, after reset and hardware validation."""
@@ -198,6 +205,7 @@ class GpuSlotPool:
             self._check(lease)
         visible = ",".join(d.selector for d in lease.devices)
         return {
+            "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
             "CUDA_VISIBLE_DEVICES": visible,
             "NVIDIA_VISIBLE_DEVICES": visible,
             "SWARMLAB_GPU_INDICES": ",".join(str(d.index) for d in lease.devices),
@@ -209,7 +217,12 @@ class GpuSlotPool:
             self._check(lease)
         return tuple(f"nvidia.com/gpu={d.selector}" for d in lease.devices)
 
+    def supports_vram(self, minimum: int) -> bool:
+        _natural(minimum)
+        return any(d.vram_mib >= minimum for d in self._devices)
+
     def health_snapshot(self, *, min_vram_mib: int = 0) -> dict[str, object]:
+        _natural(min_vram_mib)
         with self._lock:
             return dict(
                 gpu_slots=len(self._devices),

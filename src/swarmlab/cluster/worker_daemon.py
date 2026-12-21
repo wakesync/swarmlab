@@ -562,6 +562,25 @@ class _Flight:
     retiring: threading.Event | None = None
 
 
+def _validate_inventory(
+    hardware: str, tags: tuple[str, ...], gpu_pool: GpuSlotPool | None, minimum: int
+) -> None:
+    for label in (hardware, *tags):
+        if type(label) is not str or not label.isprintable() or not label.strip():
+            raise ValueError("invalid --hardware or --worker-tag")
+        if label != label.strip():
+            raise ValueError("unexpected whitespace in --hardware or --worker-tag")
+    if type(minimum) is not int or minimum < 0:
+        raise ValueError("invalid --gpu-min-vram-mib")
+    if gpu_pool is None:
+        if minimum or hardware.startswith("gpu_"):
+            raise ValueError("GPU hardware and VRAM constraints require a configured GPU pool")
+    elif hardware == "cpu_firecracker":
+        raise ValueError("GPU pool requires explicit GPU --hardware")
+    elif not gpu_pool.supports_vram(minimum):
+        raise ValueError("no configured GPU meets --gpu-min-vram-mib")
+
+
 class ClusterWorkerDaemon:
     def __init__(
         self,
@@ -653,12 +672,7 @@ class ClusterWorkerDaemon:
             raise ValueError("verify slots require exclusive jailed verify")
         self.cores = _witness_cores(verify_slots) if verify_slots is not None else []
         self.pins = Pool(tuple(core[0] for core in self.cores[1:]))
-        if gpu_min_vram_mib < 0 or (
-            gpu_pool is None and (gpu_min_vram_mib or hardware.startswith("gpu_"))
-        ):
-            raise ValueError(
-                "GPU hardware and VRAM constraints require a configured GPU pool and nonnegative minimum"
-            )
+        _validate_inventory(hardware, tags, gpu_pool, gpu_min_vram_mib)
         self.hardware = hardware
         self.tags = sorted(set(tags))
         self.gpu_pool = gpu_pool
@@ -1616,28 +1630,35 @@ class ClusterWorkerDaemon:
         if lease is not None and self.gpu_pool is not None:
             self.gpu_pool.release(lease, dirty=fault is not None, fault_reason=fault)
 
-    @staticmethod
-    def _gpu_fault(exc: BaseException) -> str | None:
-        if isinstance(exc, _HTTPError) and (exc.code < 500 or exc.code == 503):
-            return None
-        if isinstance(exc, _PatchRejected):
-            return None
-        return type(exc).__name__
+    def _close_gpu_vm(self, vm: FirecrackerInteractiveSession | None, gpu: GpuLease | None) -> None:
+        """Non-passthrough VMs quarantine only on failed or unverified teardown.
+
+        No VM means no exposure. Neither preflight failures nor cleanly reaped
+        timeouts dirty a lease, regardless of jailer or security acceptance.
+        """
+        fault = None
+        try:
+            if vm is not None:
+                fault = "VM teardown failed"
+                vm.close()
+                if gpu is None or vm.teardown_clean:
+                    fault = None
+        finally:
+            self._release_gpu(gpu, fault)
 
     def _create(self, req: _Create) -> dict[str, object]:
-        gpu = self._reserve_gpu("session")
-        try:
-            return self._create_session(req, gpu)
-        except BaseException as exc:
-            self._release_gpu(gpu, self._gpu_fault(exc))
-            raise
-
-    def _create_session(self, req: _Create, gpu: GpuLease | None) -> dict[str, object]:
         self._acquire(verify=False)
+        gpu = None
         req_mem = 0
         req_disk = 0
         vm: FirecrackerInteractiveSession | None = None
         try:
+            gpu = self._reserve_gpu("session")
+            if (
+                req.seed_patch
+                and not inspect_unified_diff(req.seed_patch, self.patch_paths, self.frozen_paths).ok
+            ):
+                raise _HTTPError(400, "seed patch rejected")
             if self.thin_config and self.thin is None:
                 raise _HTTPError(503, "thin pool offline")
             # Join repo flights before contending with dd; import and snapshot check pressure.
@@ -1695,8 +1716,6 @@ class ClusterWorkerDaemon:
                         vsock_port=req.vsock_port,
                     )
             if req.seed_patch:
-                if not inspect_unified_diff(req.seed_patch, self.patch_paths, self.frozen_paths).ok:
-                    raise _HTTPError(400, "seed patch rejected")
                 self._seed_guest(vm, req.seed_patch)
             sid = uuid.uuid4().hex
             response: dict[str, object] = {
@@ -1710,23 +1729,23 @@ class ClusterWorkerDaemon:
             with self.lock:
                 if self.stop_event.is_set():
                     raise _HTTPError(503, "worker stopping")
-                self.sessions[sid] = _Slot(
+                slot = _Slot(
                     vm,
                     gpu=gpu,
                     mem_mib=req.mem_mib,
                     work_mib=req.work_mib if self.thin is None else 0,
                 )
                 assert self._reserved_mem_mib >= req_mem >= 0
-                self._reserved_mem_mib -= req_mem
                 assert self._reserved_ramdisk_mib >= req_disk >= 0
+                self._reserved_mem_mib -= req_mem
                 self._reserved_ramdisk_mib -= req_disk
                 req_mem = 0
                 req_disk = 0
+                self.sessions[sid] = slot
             return response
         except BaseException as error:
             try:
-                if vm is not None:
-                    vm.close()
+                self._close_gpu_vm(vm, gpu)
             finally:
                 if req_mem or req_disk:
                     self._release_resources(req_mem, req_disk)
@@ -1738,39 +1757,22 @@ class ClusterWorkerDaemon:
             raise
 
     def _verify(self, req: _Verify) -> dict[str, object]:
-        gpu = self._reserve_gpu("verify")
-        fault = None
-        try:
-            response = self._run_verify(req, gpu)
-            if gpu is not None:
-                receipt = cast(dict[str, object], response["runner_receipt"])
-                if receipt["timed_out"]:
-                    fault = "verify timeout"
-                elif receipt.get("firecracker_rc") or (
-                    self.jailed_verify and not response["security_acceptance"]
-                ):
-                    fault = "unclean verification"
-            return response
-        except BaseException as exc:
-            fault = self._gpu_fault(exc)
-            raise
-        finally:
-            self._release_gpu(gpu, fault)
-
-    def _run_verify(self, req: _Verify, gpu: GpuLease | None) -> dict[str, object]:
         """Run one-shot verification and return daemon-attested metadata plus raw runner receipt.
 
         Output is daemon-attested execution metadata, not frontier evidence until a trusted
         Witness independently replays and binds the problem specification.
         """
         if self.jailed_verify:
-            return self._verify_jailed(req, gpu)
+            return self._verify_jailed(req)
         if not self.runner_supports_work_mib and req.work_mib != LEGACY_RUNNER_WORK_MIB:
             raise _HTTPError(400, f"legacy runner requires work_mib={LEGACY_RUNNER_WORK_MIB}")
         self._acquire(verify=True)
+        gpu = None
+        fault = None
         req_mem = 0
         req_disk = 0
         try:
+            gpu = self._reserve_gpu("verify")
             req_mem, req_disk = self._reserve_resources(
                 req.mem_mib,
                 req.work_mib,
@@ -1819,14 +1821,21 @@ class ClusterWorkerDaemon:
                     mem_mib=req.mem_mib,
                     work_mib=req.work_mib if self.runner_supports_work_mib else None,
                 )
+                request = ExecutionRequest(
+                    dest, ("bash", "-c", self._gpu_command(gpu, script)), req.timeout_s, {}
+                )
                 try:
-                    receipt, environment_digest = backend.run_verified_receipt(
-                        ExecutionRequest(
-                            dest, ("bash", "-c", self._gpu_command(gpu, script)), req.timeout_s, {}
-                        )
-                    )
+                    fault = "runner failed without clean receipt"
+                    receipt, environment_digest = backend.run_verified_receipt(request)
+                    if not receipt.firecracker_rc or (
+                        receipt.timed_out and receipt.firecracker_rc == 124
+                    ):
+                        fault = None
                 except ValidationError as exc:
                     raise _HTTPError(502, "invalid runner receipt") from exc
+                finally:
+                    if backend.runner_started is False:
+                        fault = None
                 if (
                     failure is not None
                     and receipt.exit_code == 125
@@ -1847,13 +1856,14 @@ class ClusterWorkerDaemon:
                     "security_acceptance": backend.security_acceptance,
                 }
         finally:
+            self._release_gpu(gpu, fault)
             with self.lock:
                 self.active_verifies -= 1
             if req_mem or req_disk:
                 self._release_resources(req_mem, req_disk)
             self.capacity.release()
 
-    def _verify_jailed(self, req: _Verify, gpu: GpuLease | None = None) -> dict[str, object]:
+    def _verify_jailed(self, req: _Verify) -> dict[str, object]:
         """Run one-shot verification inside a fresh jailed Firecracker microVM.
 
         The VM is cold booted (never restored from a snapshot), has no gateway bridge and
@@ -1871,6 +1881,7 @@ class ClusterWorkerDaemon:
         if not accepts_shape(bool(self.cores), req.vcpus):
             raise _HTTPError(400, "pinned verify requires one vCPU")
         cpu = self._acquire(verify=True, vcpus=req.vcpus)
+        gpu = None
         attempted = False
         timed_out = False
         req_mem = 0
@@ -1890,6 +1901,7 @@ class ClusterWorkerDaemon:
             base_sha: str | None = None
             setup: str | None = None
             try:
+                gpu = self._reserve_gpu("verify")
                 with self._workspace(req) as (dest, sha, source):
                     base_sha = sha
                     binding = _stage_fp2(dest, sha, req.verify_cmd)
@@ -1951,11 +1963,9 @@ class ClusterWorkerDaemon:
                     vm_wall_ms = (time.monotonic() - exec_start) * 1000
                     timed_out = _guest_timed_out(result, verify_timeout_s, vm_wall_ms)
             finally:
-                if vm is not None:
-                    vm.close()
-            if vm is None:
-                raise _HTTPError(503, "jailed verify did not boot")
+                self._close_gpu_vm(vm, gpu)
             total_ms = (time.monotonic() - start) * 1000
+            assert vm is not None
             artifact_digest = vm.artifact_digest
             if not isinstance(artifact_digest, str) or not _HEX64_RE.fullmatch(artifact_digest):
                 raise _HTTPError(502, "invalid VM artifact digest")
@@ -2055,13 +2065,9 @@ class ClusterWorkerDaemon:
                     return
                 raise _HTTPError(409, "session busy")
             del self.sessions[sid]
-        fault = "session teardown failed"
         try:
-            slot.vm.close()
-            if slot.gpu is None or slot.vm.teardown_clean:
-                fault = None
+            self._close_gpu_vm(slot.vm, slot.gpu)
         finally:
-            self._release_gpu(slot.gpu, fault)
             slot.lock.release()
             self._release_session()
 
@@ -2199,6 +2205,9 @@ class ClusterWorkerDaemon:
             if self.exclusive_verify and self._admitted_sessions:
                 free = 0
             snapshot = self.pins.health(self.cores[1:], slots, free)
+            free_cap = max(0, self.max_sessions - self._admitted_sessions - verifies)
+            if self.exclusive_verify:
+                free_cap = min(free_cap, free, cast(int, snapshot["available_verify_slots"]))
         gpu = (
             self.gpu_pool.health_snapshot(min_vram_mib=self.gpu_min_vram_mib)
             if self.gpu_pool
@@ -2206,7 +2215,12 @@ class ClusterWorkerDaemon:
         )
         active = cast(int, gpu.get("active_gpu_slots", count))
         # Poller computes free slots by subtraction. Exclude quarantined and undersized GPUs.
-        maximum = active + cast(int, gpu["available_gpu_slots"]) if gpu else self.max_sessions
+        maximum = self.max_sessions
+        if gpu:
+            active = min(active, self.max_sessions)
+            maximum = min(
+                self.max_sessions, active + min(free_cap, cast(int, gpu["available_gpu_slots"]))
+            )
         return {
             **gpu,
             "hardware": self.hardware,
@@ -2289,14 +2303,13 @@ class ClusterWorkerDaemon:
                 if self.sessions.get(sid) is slot:
                     del self.sessions[sid]
                     evicted_on_fault = True
-            slot.vm.close()
+            self._close_gpu_vm(slot.vm, slot.gpu)
             raise
         finally:
             with self.lock:
                 slot.touched = time.monotonic()
                 slot.lock.release()
             if evicted_on_fault:
-                self._release_gpu(slot.gpu, "session timeout or execution fault")
                 self._release_session()
             elif self.stop_event.is_set():
                 self._delete(sid, idle_only=True)
@@ -2502,6 +2515,7 @@ def main(argv: list[str] | None = None) -> int:
             gpu_pool = GpuSlotPool(discover_nvidia_gpus())
         elif args.gpu_devices is not None:
             gpu_pool = GpuSlotPool(parse_gpu_device_specs([args.gpu_devices]))
+        _validate_inventory(args.hardware, tuple(args.worker_tag), gpu_pool, args.gpu_min_vram_mib)
     except (GpuDiscoveryError, ValueError) as exc:
         parser.error(str(exc))
     thin_config = None
