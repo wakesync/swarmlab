@@ -587,7 +587,7 @@ class PortfolioSupervisor:
     def resume_hill(self, hill_id: str) -> None:
         with self._lock:
             self._hills[hill_id] = _replace(
-                self._hills[hill_id], paused=False, consecutive_stalls=0
+                self._hills[hill_id], paused=False, consecutive_stalls=0, consecutive_infra_errors=0
             )
 
     def get_hill(self, hill_id: str) -> HillSpec:
@@ -606,8 +606,8 @@ class PortfolioSupervisor:
     def clear_reservations(self) -> int:
         """Drop all tracked slot reservations and reset ``active_slots`` to 0 across all hills.
 
-        Preserves per-hill runtime progress counters (``consecutive_stalls``,
-        ``recent_improvements``, ``paused``). Intended for startup recovery
+        Preserves stalls, improvements, manual pause, infra error streaks,
+        totals and stderr history. Intended for startup recovery
         after ``load_state`` when a new daemon process owns zero live children.
         """
         with self._lock:
@@ -626,7 +626,8 @@ class PortfolioSupervisor:
         Requires all active reservations to be cleared first (e.g. startup after
         ``clear_reservations()``). Static policy config is taken from
         ``desired_hills``; runtime progress (``consecutive_stalls``,
-        ``recent_improvements``, and persisted ``paused`` state) is carried over
+        ``recent_improvements``, manual pause, infra error streaks, totals
+        and stderr history) is carried over
         for hills still present; hills absent from ``desired_hills`` are dropped.
         """
         with self._lock:
@@ -643,6 +644,9 @@ class PortfolioSupervisor:
                     reconciled[desired.hill_id] = _replace(
                         desired,
                         consecutive_stalls=prev.consecutive_stalls,
+                        consecutive_infra_errors=prev.consecutive_infra_errors,
+                        infra_error_count=prev.infra_error_count,
+                        recent_stderr_tails=prev.recent_stderr_tails,
                         recent_improvements=prev.recent_improvements,
                         paused=prev.paused,
                         active_slots=0,
@@ -700,8 +704,9 @@ class PortfolioSupervisor:
         self._slots[key] -= 1
         if self._slots[key] <= 0:
             del self._slots[key]
-        hill = self._hills[key[0]]
-        self._hills[key[0]] = _replace(hill, active_slots=max(0, hill.active_slots - 1))
+        hill = self._hills.get(key[0])
+        if hill is not None:
+            self._hills[key[0]] = _replace(hill, active_slots=max(0, hill.active_slots - 1))
         worker_name = key[1]
         if not any(worker == worker_name for (_, worker, _) in self._slots):
             self._worker_identities.pop(worker_name, None)
@@ -794,11 +799,23 @@ class PortfolioSupervisor:
         with self._lock:
             return self._release_worker_locked(worker_id)
 
+    def _record_infra_error_locked(self, hill_id: str, tail: str) -> None:
+        hill = self._hills.get(hill_id)
+        if hill is not None:
+            self._hills[hill_id] = _replace(
+                hill,
+                consecutive_infra_errors=hill.consecutive_infra_errors + 1,
+                infra_error_count=hill.infra_error_count + 1,
+                recent_stderr_tails=(*hill.recent_stderr_tails, tail),
+            )
+
     def record_episode_outcome(
         self,
         hill_id: str,
         *,
         improved: bool,
+        errored: bool = False,
+        stderr_tail: str = "",
         worker_id: str | None = None,
         worker_epoch: int | None = None,
         dispatch_id: str | None = None,
@@ -813,6 +830,10 @@ class PortfolioSupervisor:
         stall/improvement stats are NOT mutated and ``False`` is returned.
         """
         _flag(improved)
+        _flag(errored)
+        if not isinstance(stderr_tail, str):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ValueError("stderr_tail must be a str")
+        stderr_tail = stderr_tail.strip()
         _flag(release_slot)
         if worker_id is not None:
             _nonempty_str(worker_id, "worker_id")
@@ -842,25 +863,21 @@ class PortfolioSupervisor:
                         self._release_stale_worker_epochs_locked(rw, current_epoch)
                         return False
                 self._consume_reservation_locked(matched_id)
-                hill = self._hills[hill_id]
+            hill = self._hills[hill_id]
+            if errored:
+                self._record_infra_error_locked(hill_id, stderr_tail)
+            else:
                 self._hills[hill_id] = _replace(
                     hill,
+                    consecutive_infra_errors=hill.consecutive_infra_errors
+                    if hill.circuit_open
+                    else 0,
                     consecutive_stalls=0 if improved else hill.consecutive_stalls + 1,
                     recent_improvements=max(
                         0, min(16, hill.recent_improvements + (1 if improved else -1))
                     ),
                 )
-                return True
-
-            hill = self._hills[hill_id]
-            self._hills[hill_id] = _replace(
-                hill,
-                consecutive_stalls=0 if improved else hill.consecutive_stalls + 1,
-                recent_improvements=max(
-                    0, min(16, hill.recent_improvements + (1 if improved else -1))
-                ),
-            )
-            if release_slot:
+            if release_slot and not has_identity:
                 self._release(hill_id, worker_id, worker_epoch=None, dispatch_id=None)
             return True
 
@@ -991,16 +1008,30 @@ class PortfolioSupervisor:
             processed = 0
             try:
                 for item in batch:
+                    if item.dispatch_id is None:
+                        processed += 1
+                        continue
+                    with self._lock:
+                        reservation = self._reservations.get(item.dispatch_id)
+                        hill = self._hills.get(item.hill_id)
+                        if (
+                            reservation is None
+                            or reservation[2] != self.registry.epoch(item.worker_id)
+                            or hill is None
+                            or hill.is_paused
+                        ):
+                            if reservation is not None:
+                                self._consume_reservation_locked(item.dispatch_id)
+                            processed += 1
+                            continue
                     try:
                         self.dispatcher(item.hill_id, item.worker_id, item.url)
                     except Exception as exc:
+                        tail = repr(exc)
                         with self._lock:
-                            self._release(
-                                item.hill_id,
-                                item.worker_id,
-                                worker_epoch=item.worker_epoch,
-                                dispatch_id=item.dispatch_id,
-                            )
+                            if item.dispatch_id in self._reservations:
+                                self._consume_reservation_locked(item.dispatch_id)
+                            self._record_infra_error_locked(item.hill_id, tail)
                         errors.append(f"{item.hill_id}/{item.worker_id}: {exc!r}")
                         processed += 1
                     else:
@@ -1158,6 +1189,10 @@ class PortfolioSupervisor:
                 for entry in _array(state["hills"]):
                     fields: dict[str, Any] = dict(_mapping(entry))
                     fields["required_tags"] = frozenset(_array(fields["required_tags"]))
+                    tails = _array(fields.get("recent_stderr_tails", []))
+                    if not all(isinstance(t, str) for t in tails):
+                        raise ValueError("invalid stderr tails")
+                    fields["recent_stderr_tails"] = tuple(tails)
                     hill = HillSpec(**fields)
                     if hill.hill_id in hills:
                         raise ValueError("duplicate hill")
