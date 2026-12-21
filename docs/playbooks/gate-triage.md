@@ -6,7 +6,7 @@ Read [AGENTS.md](../../AGENTS.md) first. Never weaken a gate, delete a hostile t
 
 ## 1. Identify the Exact Failing Gate and Verdict
 
-Inspect the latest receipt under `.runs/gates/latest.json` or rerun a single target:
+Inspect the latest receipt under `.runs/gates/latest.json` or rerun one of the 13 targets:
 
 ```bash
 uv run --locked shadow-stack gate lint
@@ -14,6 +14,14 @@ uv run --locked shadow-stack gate types
 uv run --locked shadow-stack gate test
 uv run --locked shadow-stack gate arch
 uv run --locked shadow-stack gate docs
+uv run --locked shadow-stack gate hygiene
+uv run --locked shadow-stack gate runtime_lint
+uv run --locked shadow-stack gate vacuity
+uv run --locked shadow-stack gate drift
+uv run --locked shadow-stack gate patch_guard
+uv run --locked shadow-stack gate locks
+uv run --locked shadow-stack gate quint
+uv run --locked shadow-stack gate itf
 ```
 
 Distinguish between `FAILED` (a deterministic check found a real defect) and `INFRA_FAIL` (dirty source tree, forbidden bytecode artifacts, timeout, or missing sidecar dependency).
@@ -31,6 +39,11 @@ Distinguish between `FAILED` (a deterministic check found a real defect) and `IN
   Fix strict annotations for `pyright --strict`. Do not add `type: ignore` or `pyright: ignore`.
 - **`[gate:arch]` failures:**
   - Layer violation: move shared pure types into `swarmlab.contracts` or inject callbacks instead of importing upward/sideways (`harness` must never import `sandbox` or `adapters`).
+- **`[gate:runtime_lint]` failures:**
+  - Check runtime guards, forbidden calls and file-specific network imports in `scripts/arch_lint.py`.
+- **`[gate:patch_guard]` failures:**
+  - Verify `SHADOW_STACK_PATCH_GUARD_BASE` against the trusted comparison commit. Revert unintended workflow edits or request maintainer approval scoped to the exact HEAD and frozen path.
+- **`[gate:hygiene]` failures:**
   - Hygiene violation: remove API key prefixes, PEM headers, absolute home paths, or em dashes from code, comments, and Markdown.
 - **`[gate:docs]` failures:**
   Every Markdown file under `docs/` must be linked from at least one entry point (`README.md`, `docs/ARCHITECTURE.md`, or `CONTRIBUTING.md`), and every relative link must resolve to an existing file.

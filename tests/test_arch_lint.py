@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from governance import MATRIX, ROOT, check_docs, check_layer_imports, check_public_hygiene
+from governance import MATRIX, POLICY, ROOT, check_docs, check_layer_imports, check_public_hygiene
 
 
 def _write(root: Path, name: str, body: str) -> None:
@@ -70,9 +70,13 @@ def test_forbidden_import(tmp_path: Path, layer: str, statement: str, blocked: s
     if target == "future_layer":
         target = "__init__"
     errors = check_layer_imports(tmp_path)
-    assert (
-        len(errors) == 1 and errors[0].startswith(f"{name}:2:") and errors[0].endswith(" " + target)
-    )
+    if blocked.startswith("swarmlab."):
+        expected = f"forbidden {layer} -> {target}"
+    elif layer == "telemetry" and blocked in {"urllib", "socket"}:
+        expected = f"{layer} cannot import {target}"
+    else:
+        expected = f"forbidden import {layer} -> {target}"
+    assert errors == [f"{name}:2: {expected}"]
 
 
 def test_allowed_imports(tmp_path: Path) -> None:
@@ -119,7 +123,29 @@ def test_forbidden_contract_call(tmp_path: Path, call: str) -> None:
     statement = (f"import {module}" if "." in call else "# builtin") + f"\n{call}('example')\n"
     _write(tmp_path, name, statement)
     _write(tmp_path, "src/swarmlab/adapters/module.py", statement)
-    assert check_layer_imports(tmp_path) == [f"{name}:2: forbidden call contracts -> {call}"]
+    assert check_layer_imports(tmp_path) == [
+        f"{name}:2: forbidden call contracts -> {call}",
+        f"{name}:2: contracts cannot call {call}",
+    ]
+
+
+def test_root_markdown_coverage() -> None:
+    assert {p.name for p in ROOT.glob("*.md")} <= set(POLICY["docs"]["scan_paths"])
+
+
+def test_late_import(tmp_path: Path) -> None:
+    name = "src/swarmlab/telemetry/module.py"
+    _write(tmp_path, name, 'def f(): importlib.import_module("socket")\nimport importlib\n')
+    assert f"{name}:1: telemetry cannot call importlib.import_module" in check_layer_imports(
+        tmp_path
+    )
+
+
+@pytest.mark.parametrize("layer", ["contracts", "core"])
+def test_conditional_import(tmp_path: Path, layer: str) -> None:
+    name = f"src/swarmlab/{layer}/module.py"
+    _write(tmp_path, name, 'try: import os\nexcept ImportError: os = None\nos.system("x")\n')
+    assert f"{name}:3: {layer} cannot call os.system" in check_layer_imports(tmp_path)
 
 
 def test_public_hygiene(tmp_path: Path) -> None:
@@ -207,4 +233,4 @@ def test_docs_report_broken_and_unlinked_pages(tmp_path: Path) -> None:
 )
 def test_nested_publisher_has_no_exemption(tmp_path: Path, statement: str) -> None:
     _write(tmp_path, "src/swarmlab/telemetry/nested/r2_publisher.py", statement)
-    assert len(check_layer_imports(tmp_path)) == 1
+    assert len(check_layer_imports(tmp_path)) == (1 if statement == "import urllib.request" else 2)

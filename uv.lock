@@ -418,7 +418,7 @@ wheels = [
 [[package]]
 name = "shadow-stack"
 version = "0.2.0"
-source = { git = "https://github.com/wakesync/shadow-stack.git?rev=v0.2.0#6f673e12e382b69a6c6f95e2f68a72f6e48064bd" }
+source = { git = "https://github.com/wakesync/shadow-stack.git?rev=6f673e12e382b69a6c6f95e2f68a72f6e48064bd#6f673e12e382b69a6c6f95e2f68a72f6e48064bd" }
 
 [[package]]
 name = "sortedcontainers"
@@ -461,7 +461,7 @@ dev = [
     { name = "pyright", specifier = ">=1.1.390,<2.0.0" },
     { name = "pytest", specifier = ">=8.3.0,<9.0.0" },
     { name = "ruff", specifier = ">=0.8.0,<1.0.0" },
-    { name = "shadow-stack", git = "https://github.com/wakesync/shadow-stack.git?rev=v0.2.0" },
+    { name = "shadow-stack", git = "https://github.com/wakesync/shadow-stack.git?rev=6f673e12e382b69a6c6f95e2f68a72f6e48064bd" },
 ]
 
 [[package]]

@@ -82,7 +82,7 @@ There is no fixed 300-agent limit in SwarmLab.
 | Cluster coordinator & host-side inference gateway (`cluster`) | **Shipped on `main`** | Authenticated heartbeats, SSE telemetry, per-slot token reservations and accounting, deadlines, header allowlist |
 | Read-only dashboard & atomic static frontier explorer (`dashboard`) | **Shipped on `main`** | Zero-CDN export, SHA-256 manifest, fail-closed verify mode, atomic directory swap |
 | Problem packs (`problems/flashprove`, `problems/dafny-repair-mini`) | **Shipped on `main`** | Adapters, importers, and lock checks implemented; first live multi-node FlashProve run not yet executed |
-| Repo self-governance (`shadow-stack.toml`, `spec_lock.py`, `interrogate.py`) | Local and CI | 12 gates plus standalone PR interrogation |
+| Repo self-governance (`shadow-stack.toml`, `spec_lock.py`, `interrogate.py`) | Local and CI | 13 gates plus standalone PR interrogation |
 | Tick-by-tick telemetry firehose, R2 publisher & OpenSwarm log importer (`Slice 1`) | **In progress** | `SwarmEvent` v1, SQLite WAL store, fail-closed scrubbing + `summary_only`, gzip chunks/keyframes, DVR UI |
 | Upstream `dmarzzz/OpenSwarm` native Firecracker adapter (`sandbox/openswarm.py`) | **Prototype (unverified)** | Implemented prototype exists on `main`, pending alignment with upstream CLI/TOML contracts in Slice 2 |
 | Multi-node Firecracker 300-VM density shakedown & signed agent board (`Slice 2`) | **Planned** | 6-node bare-metal ramp (`60 -> 150 -> 300`) + Ed25519-signed vsock board |
@@ -114,7 +114,7 @@ Layer 2: Adapters, Cluster & Dashboard (swarmlab.adapters, swarmlab.cluster, swa
   Read-only telemetry server & deterministic static frontier explorer
         ^
 Layer 3: Thin CLI & Deterministic Gates (swarmlab.cli, shadow-stack.toml)
-  swarmlab CLI verbs, Smithers JSON stdio step protocol, 6-target gate runner with tree hashing
+  swarmlab CLI verbs, Smithers JSON stdio step protocol, shadow-stack v0.2.0 13-gate runner with tree hashing
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the detailed layer specification.
@@ -159,7 +159,7 @@ uv run swarmlab doctor
 
 Additional repository scripts under `scripts/`:
 
-- `uv run --locked shadow-stack gate all --no-cache`: run hygiene, vacuity, drift, docs, arch, runtime_lint, locks, lint, types, quint, itf and test. Verify the receipt with `uv run --locked shadow-stack gate --verify-receipt .runs/gates/latest.json`.
+- `uv run --locked shadow-stack gate all --no-cache`: run patch_guard, hygiene, vacuity, drift, docs, arch, runtime_lint, locks, lint, types, quint, itf and test. Verify the receipt with `uv run --locked shadow-stack gate --verify-receipt .runs/gates/latest.json`.
 - `python3 -B scripts/spec_lock.py` (CI gate): verify frozen problem spec and verifier hashes.
 - `python3 -B scripts/interrogate.py --claims <path>` (standalone helper): run cross-family PR claim interrogation checks.
 - `python3 -B scripts/run_arena_benchmark.py`: run Claim 1A multi-model arena and grafting benchmarks.

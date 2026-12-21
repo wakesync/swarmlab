@@ -24,6 +24,39 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Resolve trusted patch-guard base
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PUSH_AFTER_SHA: ${{ github.event.after }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          base=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base="$PR_BASE_SHA"
+          else
+            test "$(git rev-parse HEAD)" = "$PUSH_AFTER_SHA"
+            if [ "$PUSH_BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
+              # No previous default-branch tree exists on initial creation.
+              test "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH"
+              base="$(git merge-base "refs/remotes/origin/$DEFAULT_BRANCH" HEAD)"
+            else
+              base="$PUSH_BEFORE_SHA"
+            fi
+          fi
+          if [ -z "$base" ] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            echo "::error::No trusted base commit is available for patch guard (fail-closed)"
+            exit 1
+          fi
+          DIFF_BASE="$base"
+          if [ "$EVENT_NAME" = pull_request ]; then
+            DIFF_BASE="$(git merge-base "$base" HEAD)"
+          fi
+          echo "POLICY_SHA=$base" >> "$GITHUB_ENV"
+          echo "SHADOW_STACK_PATCH_GUARD_BASE=$DIFF_BASE" >> "$GITHUB_ENV"
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
@@ -51,6 +84,9 @@ jobs:
         working-directory: .smithers
         run: pnpm run typecheck
       - run: uv run --locked shadow-stack gate all --no-cache
+        env:
+          SHADOW_STACK_FROZEN_APPROVAL: ${{ vars.SHADOW_STACK_FROZEN_APPROVAL }}
+      - run: uv run --locked shadow-stack gate --verify-receipt .runs/gates/latest.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:

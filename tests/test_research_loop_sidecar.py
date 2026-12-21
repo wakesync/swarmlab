@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
+import sys
+import time
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SIDECAR_DIR = REPO_ROOT / ".smithers"
@@ -722,3 +727,118 @@ def test_research_loop_solution_found_vs_ok(tmp_path: Path) -> None:
     assert rejected["status"] == "NO_PATCH_PASSED_GUARD"
     assert rejected["ok"] is False
     assert rejected["solution_found"] is False
+
+
+def _wait_process_dead(pid: int, timeout_seconds: float = 1.5) -> bool:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def _force_kill_if_alive(pid: int) -> None:
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, sigkill)
+
+
+@requires_smithers
+def test_timeout_reaps_witness_grandchild(tmp_path: Path) -> None:
+    repo = tmp_path
+    rl_pid_file = tmp_path / "rl_grandchild.pid"
+    rl_step = tmp_path / "rl_spawn_step.py"
+    rl_step.write_text(
+        "import json, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "verb = sys.argv[1]\n"
+        "_ = json.loads(sys.stdin.read())\n"
+        "if verb == 'propose':\n"
+        "    sys.stdout.write(json.dumps({'ok': True, 'patch_diff': '+pg\\n'}) + '\\n')\n"
+        "elif verb == 'guard':\n"
+        "    sys.stdout.write(json.dumps({'ok': True, 'allowed': True}) + '\\n')\n"
+        "elif verb == 'witness':\n"
+        "    gc = subprocess.Popen(\n"
+        "        [sys.executable, '-c',\n"
+        "         'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'],\n"
+        "        stdout=subprocess.DEVNULL,\n"
+        "        stderr=subprocess.DEVNULL,\n"
+        "    )\n"
+        f"    Path({str(rl_pid_file)!r}).write_text(str(gc.pid), encoding='utf-8')\n"
+        "    time.sleep(30)\n"
+        "elif verb == 'record':\n"
+        "    sys.stdout.write(json.dumps({'ok': True}) + '\\n')\n",
+        encoding="utf-8",
+    )
+    proc_rl = subprocess.run(
+        [
+            "node",
+            str(SIDECAR_DIR / "workflows" / "research-loop.ts"),
+            "--root",
+            str(repo),
+            "--flows-dir",
+            str(tmp_path / "rl-pg-flows"),
+            "--problem-id",
+            "prob-pg-001",
+            "--base-sha",
+            "abcd",
+            "--verifier-spec",
+            "{}",
+            "--iterations",
+            "1",
+            "--step-timeout-ms",
+            "400",
+            "--step-argv-json",
+            json.dumps([sys.executable, "-B", str(rl_step), "{verb}"]),
+        ],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_rl.returncode == 1
+    summary_rl = cast(dict[str, Any], json.loads(proc_rl.stdout))
+    assert summary_rl["ok"] is False
+    assert summary_rl["iterations"][0]["witness"]["verdict"] == "INFRA_FAIL"
+    assert rl_pid_file.is_file(), "research-loop witness did not record grandchild PID"
+    rl_grandchild_pid = int(rl_pid_file.read_text(encoding="utf-8").strip())
+    try:
+        assert _wait_process_dead(rl_grandchild_pid), (
+            f"research-loop left orphan grandchild pid={rl_grandchild_pid}"
+        )
+    finally:
+        _force_kill_if_alive(rl_grandchild_pid)
+
+
+def test_ci_workflow_installs_smithers_sidecar_deps() -> None:
+    """CI workflow installs Node/pnpm and .smithers deps before running gates, and CI must not skip."""
+    ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+    workflow = cast(dict[str, Any], yaml.safe_load(ci_path.read_text(encoding="utf-8")))
+    steps = cast(list[dict[str, Any]], workflow["jobs"]["gates"]["steps"])
+
+    node_idx: int | None = None
+    pnpm_install_idx: int | None = None
+    gate_idx: int | None = None
+    for idx, step in enumerate(steps):
+        uses = str(step.get("uses", ""))
+        run_cmd = str(step.get("run", ""))
+        workdir = str(step.get("working-directory", ""))
+        if uses.startswith("actions/setup-node@"):
+            node_idx = idx
+        if "pnpm install --frozen-lockfile" in run_cmd and workdir == ".smithers":
+            pnpm_install_idx = idx
+        if "shadow-stack gate all" in run_cmd:
+            gate_idx = idx
+
+    assert node_idx is not None, "CI workflow must set up Node"
+    assert pnpm_install_idx is not None, (
+        "CI workflow must run pnpm install --frozen-lockfile in .smithers"
+    )
+    assert gate_idx is not None, "CI workflow must run shadow-stack gate all"
+    assert node_idx < pnpm_install_idx < gate_idx
+
+    if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+        assert _smithers_ready(), "Smithers sidecar tests must not skip in CI"

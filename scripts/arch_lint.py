@@ -9,6 +9,8 @@ from importlib.util import resolve_name
 from pathlib import Path
 from typing import cast
 
+FORBIDDEN_CONTRACT_CALLS = {"__import__", "importlib.import_module", "os.system", "os.popen"}
+
 # Network modules allowed only in specific files of a layer.
 NETWORK_MODULES = ("urllib", "http", "socket", "ssl", "httpx", "requests")
 NETWORK_ALLOWED_FILES = {"telemetry": frozenset({"src/swarmlab/telemetry/r2_publisher.py"})}
@@ -301,6 +303,11 @@ def check_runtime(root: Path) -> list[str]:
         package = ".".join(parts[:-1])
         violations.extend(_runtime_checks(tree, relative))
         for node in ast.walk(tree):
+            # Preserve syntactic coverage independent of lexical import order.
+            if layer in {"core", "contracts", "telemetry"} and isinstance(node, ast.Call):
+                call = _call_name(node.func)
+                if call in FORBIDDEN_CONTRACT_CALLS:
+                    violations.append(f"{relative}:{node.lineno}: {layer} cannot call {call}")
             if not isinstance(node, (ast.Import, ast.ImportFrom)):
                 continue
             try:

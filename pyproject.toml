@@ -20,7 +20,7 @@ swarmlab = "swarmlab.cli:main"
 
 [dependency-groups]
 dev = [
-    "shadow-stack @ git+https://github.com/wakesync/shadow-stack.git@v0.2.0",
+    "shadow-stack @ git+https://github.com/wakesync/shadow-stack.git@6f673e12e382b69a6c6f95e2f68a72f6e48064bd",
     "cedarpy==4.12.2",
     "hypothesis>=6.122.0,<7.0.0",
     "pyright>=1.1.390,<2.0.0",

@@ -37,7 +37,8 @@ def check_public_hygiene(root: Path) -> list[tuple[str, int, str]]:
 
 
 def check_docs(root: Path) -> list[str]:
-    for name in POLICY["docs"]["scan_paths"]:
-        if name.endswith(".md"):
-            (root / name).touch()
+    if root != ROOT:
+        for name in POLICY["docs"]["scan_paths"]:
+            if name.endswith(".md"):
+                (root / name).touch()
     return docs_check.check(root, POLICY["docs"])

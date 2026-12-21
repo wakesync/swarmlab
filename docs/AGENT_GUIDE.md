@@ -66,7 +66,7 @@ Imports flow strictly downward:
 
 - Add unit tests for the change, Hypothesis property tests for invariants, and hostile tests for anything touching untrusted input.
 - For lifecycle changes, replay the [Quint models and counterexamples](design/FORMAL_METHODS.md) with `python3 -B scripts/check_quint.py`.
-- Run `uv run --locked shadow-stack gate all --no-cache` and confirm exit code `0`.
+- Run `uv run --locked shadow-stack gate all --no-cache` and confirm all 13 gates return exit code `0`.
 - Include the task ID, exact commands executed, gate receipt path (`.runs/gates/receipt-*.json`), and any known follow-ups in your PR description.
 
 ## 7. Avoid Hostile-Patch and Vacuity Rejections

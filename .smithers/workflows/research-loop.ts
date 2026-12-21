@@ -553,7 +553,7 @@ function computeDeterministicStepDigest(
 }
 
 /**
- * Sanitized step child env: the same allowlist as gate-runner.ts. Secrets such
+ * Sanitized step child env: an explicit allowlist for research steps. Secrets such
  * as `*_API_KEY`, `*_TOKEN` or `*_SECRET` are never forwarded. Step commands
  * that need configuration should read `SWARMLAB_*` (non-credential) variables
  * or the standard toolchain prefixes listed in `child-env.ts`.
