@@ -26,10 +26,10 @@ from typing import cast
 
 from pydantic import ValidationError
 
-from swarmlab.adapters._liquid_fuzzer_plugin import (
+from swarmlab.adapters._liquid_fuzzer_protocol import (
     MAX_REPORT_BYTES,
     REPORT_FD_ENV,
-    REPORT_VERSION,
+    REPORT_SCHEMA_VERSION,
     SEED_ENV,
 )
 from swarmlab.contracts.models import MetricDirection, ProblemSpec, VerifierSpec
@@ -91,31 +91,67 @@ _BANNED_MODULES = frozenset(
     }
 )
 
-_BANNED_NAMES = _BANNED_MODULES | frozenset(
+_BANNED_MODULE_PARTS = frozenset(part for mod in _BANNED_MODULES for part in mod.split("."))
+
+_FORBIDDEN_FIXTURE_NAMES = frozenset(
     {
-        "open",
-        "getattr",
-        "setattr",
-        "delattr",
-        "vars",
-        "globals",
-        "locals",
-        "exec",
-        "eval",
-        "compile",
-        "__import__",
+        "request",
+        "pytestconfig",
         "monkeypatch",
-        "_exit",
-        "exit",
-        "pytest_plugins",
-        "fail",
-        "xfail",
-        "skip",
-        "skipif",
+        "tmp_path",
+        "tmp_path_factory",
+        "tmpdir",
+        "tmpdir_factory",
+        "capfd",
+        "capsys",
+        "capfdbinary",
+        "capsysbinary",
+        "caplog",
+        "recwarn",
+        "cache",
+        "doctest_namespace",
+        "pytester",
+        "testdir",
+        "record_property",
+        "record_xml_attribute",
+        "record_testsuite_property",
     }
 )
 
-_BANNED_ATTRS = frozenset(
+_BANNED_NAMES = (
+    _BANNED_MODULES
+    | _BANNED_MODULE_PARTS
+    | frozenset(
+        {
+            "open",
+            "getattr",
+            "setattr",
+            "delattr",
+            "vars",
+            "globals",
+            "locals",
+            "exec",
+            "eval",
+            "compile",
+            "__import__",
+            "monkeypatch",
+            "_exit",
+            "exit",
+            "pytest_plugins",
+            "pytestconfig",
+            "pluginmanager",
+            "config",
+            "stash",
+            "fixture",
+            "fail",
+            "xfail",
+            "skip",
+            "skipif",
+        }
+    )
+)
+
+_BANNED_ATTRS = _BANNED_MODULE_PARTS | frozenset(
     {
         "open",
         "getattr",
@@ -133,6 +169,11 @@ _BANNED_ATTRS = frozenset(
         "_exit",
         "exit",
         "pytest_plugins",
+        "pytestconfig",
+        "pluginmanager",
+        "config",
+        "stash",
+        "fixture",
         "fail",
         "xfail",
         "skip",
@@ -332,7 +373,12 @@ class _TestFuncInfo:
     class_name: str | None
     func_name: str
     target_calls: frozenset[str]
-    target_refs: frozenset[str]
+
+
+@dataclass(frozen=True)
+class _TargetModuleDefs:
+    symbols: dict[str, str]
+    is_package: bool
 
 
 @dataclass(frozen=True)
@@ -791,11 +837,147 @@ def _attr_chain(expr: ast.expr) -> tuple[str, tuple[str, ...]] | None:
     return cur.id, tuple(attrs)
 
 
-def _resolve_target_expr(
+def _read_target_module_source(repo_root: Path, mod_name: str) -> tuple[bytes, bool] | None:
+    parts = mod_name.split(".")
+    if not parts or not all(p.isidentifier() for p in parts):
+        return None
+    for base in (("src",), ()):
+        file_rel = Path(*base, *parts[:-1], f"{parts[-1]}.py")
+        try:
+            return (
+                _read_regular_file_path(file_rel, repo_root=repo_root, max_bytes=4 * 1024 * 1024),
+                False,
+            )
+        except (OSError, ValueError):
+            pass
+        pkg_rel = Path(*base, *parts, "__init__.py")
+        try:
+            return (
+                _read_regular_file_path(pkg_rel, repo_root=repo_root, max_bytes=4 * 1024 * 1024),
+                True,
+            )
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def _resolve_relative_module(
+    mod_name: str, is_package: bool, level: int, module: str | None
+) -> str:
+    pkg_parts = mod_name.split(".") if is_package else mod_name.split(".")[:-1]
+    up = level - 1
+    if up > len(pkg_parts):
+        return ""
+    base_parts = pkg_parts[: len(pkg_parts) - up]
+    extra = module.split(".") if module else []
+    return ".".join((*base_parts, *extra))
+
+
+def _load_target_module_defs(
+    repo_root: Path,
+    mod_name: str,
+    target_packages: tuple[str, ...],
+    cache: dict[str, _TargetModuleDefs | None],
+    visiting: set[str],
+) -> _TargetModuleDefs | None:
+    if mod_name in cache:
+        return cache[mod_name]
+    if mod_name in visiting:
+        return None
+    visiting.add(mod_name)
+    try:
+        loaded = _read_target_module_source(repo_root, mod_name)
+        if loaded is None:
+            cache[mod_name] = None
+            return None
+        raw, is_package = loaded
+        try:
+            tree = ast.parse(raw.decode("utf-8"))
+        except (SyntaxError, UnicodeDecodeError, RecursionError):
+            cache[mod_name] = None
+            return None
+
+        symbols: dict[str, str] = {}
+        class_methods: dict[str, set[str]] = {}
+        class_bases: dict[str, list[str]] = {}
+
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if not stmt.name.startswith("_"):
+                    symbols[stmt.name] = f"{mod_name}.{stmt.name}"
+            elif isinstance(stmt, ast.ClassDef) and not stmt.name.startswith("_"):
+                symbols[stmt.name] = f"{mod_name}.{stmt.name}"
+                methods: set[str] = set()
+                for item in stmt.body:
+                    if isinstance(
+                        item, (ast.FunctionDef, ast.AsyncFunctionDef)
+                    ) and not item.name.startswith("_"):
+                        symbols[f"{stmt.name}.{item.name}"] = f"{mod_name}.{stmt.name}.{item.name}"
+                        methods.add(item.name)
+                class_methods[stmt.name] = methods
+                class_bases[stmt.name] = [
+                    b.id for b in stmt.bases if isinstance(b, ast.Name) and b.id != stmt.name
+                ]
+
+        # Propagate public methods across same-module class inheritance.
+        for _ in range(len(class_methods) + 1):
+            progressed = False
+            for cls_name, bases in class_bases.items():
+                own = class_methods[cls_name]
+                for base_name in bases:
+                    if base_name in class_methods:
+                        for m in class_methods[base_name]:
+                            if m not in own:
+                                own.add(m)
+                                symbols[f"{cls_name}.{m}"] = f"{mod_name}.{cls_name}.{m}"
+                                progressed = True
+            if not progressed:
+                break
+
+        # Follow first-party target-package re-exports (never stdlib/third-party imports).
+        for stmt in tree.body:
+            if not isinstance(stmt, ast.ImportFrom):
+                continue
+            if stmt.level == 0:
+                src_mod = stmt.module or ""
+            else:
+                src_mod = _resolve_relative_module(mod_name, is_package, stmt.level, stmt.module)
+            if not src_mod or not _matches_target(src_mod, target_packages):
+                continue
+            src_defs = _load_target_module_defs(
+                repo_root, src_mod, target_packages, cache, visiting
+            )
+            if src_defs is None:
+                continue
+            for alias in stmt.names:
+                if alias.name == "*" or alias.name.startswith("_"):
+                    continue
+                local_name = alias.asname or alias.name
+                if local_name.startswith("_") or local_name in symbols:
+                    continue
+                canonical = src_defs.symbols.get(alias.name)
+                if canonical is not None:
+                    symbols[local_name] = canonical
+                    prefix = alias.name + "."
+                    for key, val in src_defs.symbols.items():
+                        if key.startswith(prefix):
+                            method_name = key[len(prefix) :]
+                            symbols.setdefault(f"{local_name}.{method_name}", val)
+
+        result = _TargetModuleDefs(symbols=symbols, is_package=is_package)
+        cache[mod_name] = result
+        return result
+    finally:
+        visiting.discard(mod_name)
+
+
+def _resolve_target_call(
     expr: ast.expr,
     alias_to_targets: dict[str, set[str]],
     shadowed: set[str],
     target_packages: tuple[str, ...],
+    repo_root: Path | None,
+    target_defs_cache: dict[str, _TargetModuleDefs | None],
 ) -> set[str]:
     chain = _attr_chain(expr)
     if chain is None:
@@ -803,20 +985,47 @@ def _resolve_target_expr(
     root, attrs = chain
     if root in shadowed or root not in alias_to_targets:
         return set()
+    if any(a.startswith("_") or a in _BANNED_MODULE_PARTS or a in _BANNED_ATTRS for a in attrs):
+        return set()
     resolved: set[str] = set()
     for prefix in alias_to_targets[root]:
-        full = ".".join((prefix, *attrs)) if attrs else prefix
-        if _matches_target(full, target_packages):
-            resolved.add(full)
+        parts = (*prefix.split("."), *attrs)
+        if any(p.startswith("_") or p in _BANNED_MODULE_PARTS for p in parts):
+            continue
+        full = ".".join(parts)
+        if not _matches_target(full, target_packages):
+            continue
+        if repo_root is None:
+            if any(
+                len(parts) > len(_module(pkg).split("."))
+                for pkg in target_packages
+                if _matches_target(full, (pkg,))
+            ):
+                resolved.add(full)
+            continue
+        for split_idx in range(len(parts) - 1, 0, -1):
+            mod_name = ".".join(parts[:split_idx])
+            if not _matches_target(mod_name, target_packages):
+                continue
+            mod_defs = _load_target_module_defs(
+                repo_root, mod_name, target_packages, target_defs_cache, set()
+            )
+            if mod_defs is None:
+                continue
+            sym_key = ".".join(parts[split_idx:])
+            canonical = mod_defs.symbols.get(sym_key)
+            if canonical is not None:
+                resolved.add(canonical)
+            break
     return resolved
 
 
-def _iter_scope_nodes(nodes: list[ast.stmt]) -> list[ast.AST]:
+def _iter_exec_nodes(nodes: list[ast.stmt]) -> list[ast.AST]:
     stack: list[ast.AST] = list(nodes)
     out: list[ast.AST] = []
     while stack:
         cur = stack.pop()
-        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
             continue
         out.append(cur)
         stack.extend(ast.iter_child_nodes(cur))
@@ -829,7 +1038,7 @@ def _collect_imports_in_nodes(
 ) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
     bindings: dict[str, set[str]] = {}
     alias_to_targets: dict[str, set[str]] = {}
-    for node in _iter_scope_nodes(nodes):
+    for node in _iter_exec_nodes(nodes):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 mod = alias.name
@@ -863,11 +1072,135 @@ def _param_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
     return names
 
 
+def _extract_parametrize_names(
+    decorators: list[ast.expr],
+    pytest_aliases: set[str],
+    mark_aliases: set[str],
+    flags: set[str],
+) -> set[str]:
+    names: set[str] = set()
+    for dec in decorators:
+        if not isinstance(dec, ast.Call):
+            continue
+        chain = _attr_chain(dec.func)
+        if chain is None:
+            continue
+        root, attrs = chain
+        is_parametrize = (root in pytest_aliases and attrs == ("mark", "parametrize")) or (
+            root in mark_aliases and attrs == ("parametrize",)
+        )
+        if not is_parametrize:
+            continue
+        if any(kw.arg == "indirect" for kw in dec.keywords):
+            flags.add("indirect parametrize")
+            continue
+        argnames_node: ast.expr | None = dec.args[0] if dec.args else None
+        if argnames_node is None:
+            for kw in dec.keywords:
+                if kw.arg == "argnames":
+                    argnames_node = kw.value
+                    break
+        if argnames_node is None:
+            continue
+        parsed: list[str] = []
+        if isinstance(argnames_node, ast.Constant) and isinstance(argnames_node.value, str):
+            for seg in argnames_node.value.split(","):
+                stripped = seg.strip()
+                if stripped:
+                    if not stripped.isidentifier():
+                        parsed = []
+                        break
+                    parsed.append(stripped)
+        elif isinstance(argnames_node, (ast.List, ast.Tuple)):
+            ok = True
+            for elt in argnames_node.elts:
+                if (
+                    isinstance(elt, ast.Constant)
+                    and isinstance(elt.value, str)
+                    and elt.value.isidentifier()
+                ):
+                    parsed.append(elt.value)
+                else:
+                    ok = False
+                    break
+            if not ok:
+                parsed = []
+        for param in parsed:
+            if (
+                param in _FORBIDDEN_FIXTURE_NAMES
+                or param in _BANNED_NAMES
+                or param in _DUNDER_INTERNALS
+                or param.startswith("_")
+            ):
+                flags.add("disallowed test parameter")
+            else:
+                names.add(param)
+    return names
+
+
+def _validate_test_parameters(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    *,
+    is_method: bool,
+    parametrized_names: set[str],
+    flags: set[str],
+) -> None:
+    if fn.args.vararg is not None or fn.args.kwarg is not None:
+        flags.add("disallowed test parameter")
+        return
+    positional = [*fn.args.posonlyargs, *fn.args.args]
+    if is_method and positional and positional[0].arg in {"self", "cls"}:
+        check_args = [*positional[1:], *fn.args.kwonlyargs]
+    else:
+        check_args = [*positional, *fn.args.kwonlyargs]
+    allowed = {"fuzz_seed"} | parametrized_names
+    for arg in check_args:
+        if arg.arg not in allowed or arg.arg in _FORBIDDEN_FIXTURE_NAMES:
+            flags.add("disallowed test parameter")
+
+
+def _collect_allowed_self_attr_nodes(tree: ast.Module) -> set[int]:
+    allowed_ids: set[int] = set()
+    for cls_node in ast.walk(tree):
+        if not isinstance(cls_node, ast.ClassDef):
+            continue
+        for item in cls_node.body:
+            if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            positional = [*item.args.posonlyargs, *item.args.args]
+            if not positional or positional[0].arg not in {"self", "cls"}:
+                continue
+            receiver = positional[0].arg
+            exec_nodes = _iter_exec_nodes(item.body)
+            rebound = any(
+                isinstance(n, ast.Name)
+                and isinstance(n.ctx, (ast.Store, ast.Del))
+                and n.id == receiver
+                for n in exec_nodes
+            )
+            if rebound:
+                continue
+            for n in exec_nodes:
+                if (
+                    isinstance(n, ast.Attribute)
+                    and isinstance(n.value, ast.Name)
+                    and n.value.id == receiver
+                    and n.attr.startswith("_")
+                    and not n.attr.startswith("__")
+                ):
+                    allowed_ids.add(id(n))
+    return allowed_ids
+
+
 def _analyze_function_body(
     fn: ast.FunctionDef | ast.AsyncFunctionDef,
     module_alias_map: dict[str, set[str]],
     target_packages: tuple[str, ...],
-) -> tuple[set[str], set[str], set[str]]:
+    *,
+    repo_root: Path | None,
+    target_defs_cache: dict[str, _TargetModuleDefs | None],
+    enclosing_class: str | None = None,
+) -> tuple[set[str], set[str]]:
     local_alias_map: dict[str, set[str]] = {k: set(v) for k, v in module_alias_map.items()}
     shadowed = _param_names(fn)
     _, fn_alias_map = _collect_imports_in_nodes(fn.body, target_packages)
@@ -875,28 +1208,37 @@ def _analyze_function_body(
         shadowed.discard(local)
         local_alias_map.setdefault(local, set()).update(targets)
 
+    exec_nodes = _iter_exec_nodes(fn.body)
+    for node in exec_nodes:
+        if (
+            isinstance(node, ast.Name)
+            and isinstance(node.ctx, (ast.Store, ast.Del))
+            and node.id in local_alias_map
+        ):
+            shadowed.add(node.id)
+
     target_calls: set[str] = set()
-    target_refs: set[str] = set()
     helper_calls: set[str] = set()
-    for node in ast.walk(fn):
-        if isinstance(node, ast.Call):
-            resolved = _resolve_target_expr(node.func, local_alias_map, shadowed, target_packages)
-            if resolved:
-                target_calls.update(resolved)
-                target_refs.update(resolved)
-            elif isinstance(node.func, ast.Name):
-                helper_calls.add(node.func.id)
-            elif (
-                isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id in {"self", "cls"}
-            ):
+    for node in exec_nodes:
+        if not isinstance(node, ast.Call):
+            continue
+        resolved = _resolve_target_call(
+            node.func,
+            local_alias_map,
+            shadowed,
+            target_packages,
+            repo_root,
+            target_defs_cache,
+        )
+        if resolved:
+            target_calls.update(resolved)
+        elif isinstance(node.func, ast.Name):
+            helper_calls.add(node.func.id)
+        elif isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+            recv = node.func.value.id
+            if recv in {"self", "cls"} or (enclosing_class is not None and recv == enclosing_class):
                 helper_calls.add(f"self.{node.func.attr}")
-        elif isinstance(node, (ast.Attribute, ast.Name)) and isinstance(node.ctx, ast.Load):
-            resolved_ref = _resolve_target_expr(node, local_alias_map, shadowed, target_packages)
-            if resolved_ref:
-                target_refs.update(resolved_ref)
-    return target_calls, target_refs, helper_calls
+    return target_calls, helper_calls
 
 
 def _check_banned_module(mod: str, flags: set[str]) -> None:
@@ -914,8 +1256,10 @@ def _analyze_file(
     rel_file: str,
     target_packages: tuple[str, ...],
     repo_root: Path | None,
+    target_defs_cache: dict[str, _TargetModuleDefs | None] | None = None,
 ) -> _FileAnalysis:
     flags: set[str] = set()
+    defs_cache = target_defs_cache if target_defs_cache is not None else {}
     try:
         raw = _read_regular_file_path(file, repo_root=repo_root, max_bytes=MAX_SOURCE_BYTES)
         tree = ast.parse(raw.decode("utf-8"))
@@ -928,6 +1272,19 @@ def _analyze_file(
 
     bindings: dict[str, set[str]] = {}
     _, module_alias_map = _collect_imports_in_nodes(tree.body, target_packages)
+    allowed_self_attrs = _collect_allowed_self_attr_nodes(tree)
+
+    pytest_aliases: set[str] = set()
+    mark_aliases: set[str] = set()
+    for stmt in _iter_exec_nodes(tree.body):
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                if alias.name == "pytest":
+                    pytest_aliases.add(alias.asname or "pytest")
+        elif isinstance(stmt, ast.ImportFrom) and stmt.module == "pytest" and stmt.level == 0:
+            for alias in stmt.names:
+                if alias.name == "mark":
+                    mark_aliases.add(alias.asname or "mark")
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -951,10 +1308,18 @@ def _analyze_file(
                         continue
                     imported = f"{mod}.{alias.name}"
                     _check_banned_module(imported, flags)
-                    if alias.name in _BANNED_NAMES or alias.name in _DUNDER_INTERNALS:
+                    if (
+                        alias.name in _BANNED_NAMES
+                        or alias.name in _DUNDER_INTERNALS
+                        or alias.name.startswith("__")
+                    ):
                         flags.add(alias.name)
                     local = alias.asname or alias.name
-                    if local in _BANNED_NAMES or local in _DUNDER_INTERNALS:
+                    if (
+                        local in _BANNED_NAMES
+                        or local in _DUNDER_INTERNALS
+                        or local.startswith("__")
+                    ):
                         flags.add(local)
                     bindings.setdefault(imported, set()).add(local)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -971,6 +1336,10 @@ def _analyze_file(
         elif isinstance(node, ast.Attribute):
             if node.attr in _DUNDER_INTERNALS or node.attr in _BANNED_ATTRS:
                 flags.add(node.attr)
+            elif node.attr.startswith("__"):
+                flags.add("dunder attribute access")
+            elif node.attr.startswith("_") and id(node) not in allowed_self_attrs:
+                flags.add("private attribute access")
         elif isinstance(node, ast.Constant):
             if isinstance(node.value, str) and node.value in _DUNDER_INTERNALS:
                 flags.add(node.value)
@@ -1012,49 +1381,73 @@ def _analyze_file(
     if not target_bindings:
         flags.add("missing target import")
 
-    # Collect helper and test functions, propagating target usage through same-file helpers.
-    helper_info: dict[str, tuple[set[str], set[str], set[str]]] = {}
-    raw_tests: list[tuple[str | None, str, set[str], set[str], set[str]]] = []
+    # Collect helper and test functions, propagating target calls through same-file helpers.
+    helper_info: dict[str, tuple[set[str], set[str]]] = {}
+    raw_tests: list[tuple[str | None, str, set[str], set[str]]] = []
 
     for stmt in tree.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            t_calls, t_refs, h_calls = _analyze_function_body(
-                stmt, module_alias_map, target_packages
+            t_calls, h_calls = _analyze_function_body(
+                stmt,
+                module_alias_map,
+                target_packages,
+                repo_root=repo_root,
+                target_defs_cache=defs_cache,
             )
             if stmt.name.startswith("test_"):
-                raw_tests.append((None, stmt.name, t_calls, t_refs, h_calls))
+                param_names = _extract_parametrize_names(
+                    stmt.decorator_list, pytest_aliases, mark_aliases, flags
+                )
+                _validate_test_parameters(
+                    stmt,
+                    is_method=False,
+                    parametrized_names=param_names,
+                    flags=flags,
+                )
+                raw_tests.append((None, stmt.name, t_calls, h_calls))
             else:
-                helper_info[stmt.name] = (t_calls, t_refs, h_calls)
+                helper_info[stmt.name] = (t_calls, h_calls)
         elif isinstance(stmt, ast.ClassDef) and stmt.name.startswith("Test"):
-            class_helpers: dict[str, tuple[set[str], set[str], set[str]]] = {}
-            class_tests: list[tuple[str, set[str], set[str], set[str]]] = []
+            class_param_names = _extract_parametrize_names(
+                stmt.decorator_list, pytest_aliases, mark_aliases, flags
+            )
             for item in stmt.body:
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    t_calls, t_refs, h_calls = _analyze_function_body(
-                        item, module_alias_map, target_packages
+                    t_calls, h_calls = _analyze_function_body(
+                        item,
+                        module_alias_map,
+                        target_packages,
+                        repo_root=repo_root,
+                        target_defs_cache=defs_cache,
+                        enclosing_class=stmt.name,
                     )
+                    scoped_calls = {
+                        f"{stmt.name}.{h}" if h.startswith("self.") else h for h in h_calls
+                    }
                     if item.name.startswith("test_"):
-                        class_tests.append((item.name, t_calls, t_refs, h_calls))
+                        method_param_names = class_param_names | _extract_parametrize_names(
+                            item.decorator_list, pytest_aliases, mark_aliases, flags
+                        )
+                        _validate_test_parameters(
+                            item,
+                            is_method=True,
+                            parametrized_names=method_param_names,
+                            flags=flags,
+                        )
+                        raw_tests.append((stmt.name, item.name, t_calls, scoped_calls))
                     else:
-                        class_helpers[f"self.{item.name}"] = (t_calls, t_refs, h_calls)
-            # Propagate within class helpers + module helpers
-            for name, entry in class_helpers.items():
-                helper_info[f"{stmt.name}.{name}"] = entry
-            for test_name, t_calls, t_refs, h_calls in class_tests:
-                scoped_calls = {f"{stmt.name}.{h}" if h.startswith("self.") else h for h in h_calls}
-                raw_tests.append((stmt.name, test_name, t_calls, t_refs, scoped_calls))
+                        helper_info[f"{stmt.name}.self.{item.name}"] = (t_calls, scoped_calls)
 
     # Fixed-point propagation across helper graph.
     for _ in range(len(helper_info) + 1):
         progressed = False
-        for _, (h_tcalls, h_trefs, h_callees) in helper_info.items():
+        for _, (h_tcalls, h_callees) in helper_info.items():
             for callee in h_callees:
                 if callee in helper_info:
-                    c_calls, c_refs, _ = helper_info[callee]
-                    before = (len(h_tcalls), len(h_trefs))
+                    c_calls, _ = helper_info[callee]
+                    before = len(h_tcalls)
                     h_tcalls.update(c_calls)
-                    h_trefs.update(c_refs)
-                    if (len(h_tcalls), len(h_trefs)) != before:
+                    if len(h_tcalls) != before:
                         progressed = True
         if not progressed:
             break
@@ -1062,13 +1455,12 @@ def _analyze_file(
     tests: dict[tuple[str, str | None, str], _TestFuncInfo] = {}
     if not raw_tests:
         flags.add("no test functions")
-    for class_name, func_name, t_calls, t_refs, h_calls in raw_tests:
+    for class_name, func_name, t_calls, h_calls in raw_tests:
         for callee in h_calls:
             if callee in helper_info:
-                c_calls, c_refs, _ = helper_info[callee]
+                c_calls, _ = helper_info[callee]
                 t_calls.update(c_calls)
-                t_refs.update(c_refs)
-        if not (t_calls or t_refs):
+        if not t_calls:
             flags.add("unused target in test")
         key = (rel_file, class_name, func_name)
         tests[key] = _TestFuncInfo(
@@ -1076,7 +1468,6 @@ def _analyze_file(
             class_name=class_name,
             func_name=func_name,
             target_calls=frozenset(t_calls),
-            target_refs=frozenset(t_refs),
         )
 
     return _FileAnalysis(tuple(sorted(flags)), tests)
@@ -1089,13 +1480,20 @@ def inspect_fuzz_files(
     repo_root: Path | None = None,
 ) -> tuple[str, ...]:
     flags: set[str] = set()
+    defs_cache: dict[str, _TargetModuleDefs | None] = {}
     for file in files:
         rel_file = (
             file.relative_to(repo_root).as_posix()
             if repo_root is not None and file.is_absolute()
             else file.as_posix()
         )
-        analysis = _analyze_file(file, rel_file, target_packages, repo_root=repo_root)
+        analysis = _analyze_file(
+            file,
+            rel_file,
+            target_packages,
+            repo_root=repo_root,
+            target_defs_cache=defs_cache,
+        )
         flags.update(analysis.flags)
     return tuple(sorted(flags))
 
@@ -1105,6 +1503,10 @@ def _unique_json_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     if len(result) != len(pairs):
         raise ValueError("tampered_report")
     return result
+
+
+def _reject_nonfinite(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant: {token}")
 
 
 def _file_line_count(root: Path, rel_path: Path, cache: dict[Path, int]) -> int | None:
@@ -1199,17 +1601,11 @@ def _read_pipe_bounded(
                 raise ValueError("tampered_report")
 
 
-def _plugin_launch_config(root: Path) -> tuple[str, str]:
-    adapter_dir = Path(__file__).resolve().parent
-    adapter_src = adapter_dir.parents[1]
+def _plugin_launch_config(root: Path) -> tuple[Path, str]:
+    plugin_path = Path(__file__).resolve().with_name("_liquid_fuzzer_plugin.py")
     repo_src = root / "src"
-    if (repo_src / "swarmlab").exists() and not (
-        repo_src / "swarmlab" / "adapters" / "_liquid_fuzzer_plugin.py"
-    ).exists():
-        py_path = f"{repo_src}{os.pathsep}{adapter_dir}"
-        return "_liquid_fuzzer_plugin", py_path
-    py_path = str(repo_src) if adapter_src == repo_src else f"{repo_src}{os.pathsep}{adapter_src}"
-    return "swarmlab.adapters._liquid_fuzzer_plugin", py_path
+    py_path = f"{repo_src}{os.pathsep}{root}" if repo_src != root else str(root)
+    return plugin_path, py_path
 
 
 def _run_pytest_replay(
@@ -1218,11 +1614,10 @@ def _run_pytest_replay(
     seed: int,
     timeout_s: int,
 ) -> tuple[int, bytes]:
-    plugin_mod, py_path = _plugin_launch_config(root)
+    plugin_path, py_path = _plugin_launch_config(root)
     cmd = [
         sys.executable,
-        "-m",
-        "pytest",
+        str(plugin_path),
         "-c",
         os.devnull,
         "--rootdir=.",
@@ -1230,8 +1625,6 @@ def _run_pytest_replay(
         "--import-mode=importlib",
         "-p",
         "no:cacheprovider",
-        "-p",
-        plugin_mod,
         "--tb=short",
         *(p.relative_to(root).as_posix() for p in files),
     ]
@@ -1284,13 +1677,18 @@ def _parse_report_payload(
     if not raw or len(raw) > MAX_REPORT_BYTES:
         raise ValueError("tampered_report")
     try:
-        decoded: object = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_json_pairs)
+        decoded: object = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_unique_json_pairs,
+            parse_constant=_reject_nonfinite,
+        )
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         raise ValueError("tampered_report") from exc
     if not isinstance(decoded, dict):
         raise ValueError("tampered_report")
     payload = cast(dict[str, object], decoded)
-    if payload.get("version") != REPORT_VERSION:
+    version = payload.get("version")
+    if type(version) is not int or version != REPORT_SCHEMA_VERSION:
         raise ValueError("tampered_report")
     if type(payload.get("seed")) is not int or payload["seed"] != expected_seed:
         raise ValueError("tampered_report")
@@ -1412,16 +1810,36 @@ def _process_replay_report(
                 raise ValueError("tampered_report")
             frames.append((f_path, f_line))
         if not frames:
+            raise ValueError("tampered_report")
+
+        first_path, first_line = frames[0]
+        if not _validate_test_frame(first_path, first_line, rel_file, root, line_count_cache):
+            if _resolve_repo_py_file(first_path, root) is not None:
+                raise ValueError("tampered_report")
             continue
+
+        any_target_frame = False
+        for f_path, f_line in frames:
+            if (
+                _validate_target_frame(
+                    f_path, f_line, root, target.target_packages, line_count_cache
+                )
+                is not None
+            ):
+                any_target_frame = True
+                break
 
         target_frame: str | None = None
         for f_path, f_line in reversed(frames):
+            rel = _resolve_repo_py_file(f_path, root)
+            if rel is None:
+                continue
             validated = _validate_target_frame(
                 f_path, f_line, root, target.target_packages, line_count_cache
             )
             if validated is not None:
                 target_frame = validated
-                break
+            break
 
         excerpt = _sanitize_excerpt(exc_message, exc_type, limit=300)
 
@@ -1442,12 +1860,12 @@ def _process_replay_report(
             signature = f"{exc_type}:{target_frame}"
             inv_targets: frozenset[str] = frozenset()
             frame_out: str | None = target_frame
-        elif exc_type == "AssertionError":
+        elif exc_type == "AssertionError" and not any_target_frame:
             inner_path, inner_line = frames[-1]
             if not _validate_test_frame(inner_path, inner_line, rel_file, root, line_count_cache):
                 continue
             test_info = expected_tests[(rel_file, class_name, func_name)]
-            inv_targets = test_info.target_calls or test_info.target_refs
+            inv_targets = test_info.target_calls
             if not inv_targets:
                 continue
             category = "invariant_violation"
@@ -1496,9 +1914,16 @@ def verify_fuzz_submission(
 
         flags: set[str] = set()
         expected_tests: dict[tuple[str, str | None, str], _TestFuncInfo] = {}
+        target_defs_cache: dict[str, _TargetModuleDefs | None] = {}
         for file in files:
             rel_file = file.relative_to(root).as_posix()
-            analysis = _analyze_file(file, rel_file, target.target_packages, repo_root=root)
+            analysis = _analyze_file(
+                file,
+                rel_file,
+                target.target_packages,
+                repo_root=root,
+                target_defs_cache=target_defs_cache,
+            )
             flags.update(analysis.flags)
             expected_tests.update(analysis.tests)
         if flags or not expected_tests:

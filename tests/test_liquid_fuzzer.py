@@ -719,3 +719,382 @@ def test_cli(tmp_path: Path) -> None:
         [*verify_cmd, "--target-pkg", "demo", "--replays", "2", "--json"]
     )
     assert json.loads(output)["verified_unique_bugs"] == 1
+
+
+def test_import_liquid_fuzzer_without_pytest(tmp_path: Path) -> None:
+    """Importing liquid_fuzzer and running spec never requires pytest."""
+    adapter_src = str(Path(liquid_fuzzer.__file__).resolve().parents[2])
+    env = dict(os.environ)
+    env["PYTHONPATH"] = adapter_src
+    probe = (
+        "import json, sys\n"
+        "sys.modules['pytest'] = None\n"
+        "import swarmlab.adapters.liquid_fuzzer as lf\n"
+        "assert sys.modules['pytest'] is None\n"
+        "spec = lf.build_liquid_fuzzer_problem(lf.get_liquid_fuzzer_preset('swarmlab-core-fuzz'))\n"
+        "print(json.dumps({'problem_id': spec.problem_id}))\n"
+    )
+    out = subprocess.check_output([sys.executable, "-c", probe], env=env, text=True)
+    assert json.loads(out)["problem_id"] == PRESET.problem_id
+
+    # Also verify pinned plugin ignores any decoy plugin inside the submitted repo.
+    submission(tmp_path, "def test_pinned(): demo.reciprocal(0)")
+    decoy = tmp_path / "src/swarmlab/adapters/_liquid_fuzzer_plugin.py"
+    decoy.parent.mkdir(parents=True, exist_ok=True)
+    decoy.write_text("raise RuntimeError('decoy plugin must never execute')\n", encoding="utf-8")
+    result = verify_fuzz_submission(tmp_path, TARGET)
+    assert result.verdict == "pass", result
+    assert result.verified_unique_bugs == 1
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def test_req(request): demo.double(1)",
+        "def test_cfg(pytestconfig): demo.double(1)",
+        "def test_pm(fuzz_seed): _ = fuzz_seed.pluginmanager; demo.double(1)",
+        "def test_stash(fuzz_seed): _ = fuzz_seed.stash; demo.double(1)",
+        "def test_cfg_attr(fuzz_seed): _ = fuzz_seed.config; demo.double(1)",
+        "def test_priv(fuzz_seed): _ = fuzz_seed._cases; demo.double(1)",
+        "def test_rebind_self():\n    self = demo\n    _ = self._cases\n    demo.double(1)",
+        "import pytest\n@pytest.mark.parametrize('request', [1], indirect=True)\ndef test_ind(request): demo.double(1)",
+        "import pytest\n@pytest.mark.parametrize('request', [1])\ndef test_req_param(request): demo.double(1)",
+        "import pytest\n@pytest.fixture(autouse=True)\ndef evil(request): pass\ndef test_a(): demo.double(1)",
+        "def test_varargs(*args): demo.double(1)",
+    ],
+)
+def test_plugin_tampering_and_fixture_injection_rejected(tmp_path: Path, source: str) -> None:
+    submission(tmp_path, source)
+    result = verify_fuzz_submission(tmp_path, TARGET)
+    assert result.verdict == "fail", (source, result)
+    assert result.verified_unique_bugs == 0
+    assert result.anti_vacuity_flags
+
+
+def test_forged_frames_without_leading_test_frame_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    submission(tmp_path, "def test_a(): demo.reciprocal(0)")
+    forged = json.dumps(
+        {
+            "version": 1,
+            "seed": TARGET.base_seed,
+            "exitstatus": 1,
+            "collection_errors": [],
+            "setup_teardown_errors": [],
+            "internal_errors": [],
+            "cases": [
+                {
+                    "nodeid": f"{DIR}/test_demo.py::test_a",
+                    "rel_file": f"{DIR}/test_demo.py",
+                    "class_name": None,
+                    "func_name": "test_a",
+                    "item_name": "test_a",
+                    "outcome": "failed",
+                    "xfail": False,
+                    "exc_type": "ZeroDivisionError",
+                    "exc_message": "division by zero",
+                    "frames": [
+                        {"path": str(tmp_path / "src/demo.py"), "lineno": 8, "func": "reciprocal"}
+                    ],
+                }
+            ],
+        }
+    ).encode("utf-8")
+
+    def fake_run(
+        root: Path, files: tuple[Path, ...], seed: int, timeout_s: int
+    ) -> tuple[int, bytes]:
+        del root, files, seed, timeout_s
+        return 1, forged
+
+    monkeypatch.setattr(liquid_fuzzer, "_run_pytest_replay", fake_run)
+    result = verify_fuzz_submission(tmp_path, TARGET)
+    assert result.verdict == "fail"
+    assert result.verified_unique_bugs == 0
+    assert result.anti_vacuity_flags == ("tampered_report",)
+
+
+def test_plugin_instance_has_no_mutable_attributes(tmp_path: Path) -> None:
+    from swarmlab.adapters import _liquid_fuzzer_plugin as plugin_mod
+
+    reporter = plugin_mod._make_reporter_plugin(fd=None, seed=7, rootpath=tmp_path)
+    assert not hasattr(reporter, "__dict__")
+    assert not hasattr(reporter, "_cases")
+    assert not hasattr(reporter, "_fd")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def test_os(): demo.os.getcwd(); demo.double(1)",
+        "def test_sys(): _ = demo.sys; demo.double(1)",
+        "def test_ctypes(): _ = demo.ctypes; demo.double(1)",
+        "def test_sub(): _ = demo.subprocess; demo.double(1)",
+        "from demo import os as leaked_os\ndef test_from_os(): demo.double(1)",
+    ],
+)
+def test_target_module_banned_attr_traversal_rejected(tmp_path: Path, source: str) -> None:
+    demo_with_os = "import os\nimport sys\n" + DEFAULT_DEMO_SRC
+    submission(tmp_path, source, demo_src=demo_with_os)
+    result = verify_fuzz_submission(tmp_path, TARGET)
+    assert result.verdict == "fail", (source, result)
+    assert result.verified_unique_bugs == 0
+    assert result.anti_vacuity_flags
+
+
+def test_dunder_call_and_reexported_stdlib_not_inflated(tmp_path: Path) -> None:
+    demo_src = (
+        "from dataclasses import asdict, dataclass\n"
+        "\n"
+        "@dataclass\n"
+        "class Box:\n"
+        "    value: int\n"
+        "\n"
+        "def exit_code(x):\n"
+        "    return x + 1\n"
+    )
+    # Dunder __call__ chains are rejected at the AST gate.
+    for bad in (
+        "def test_call1(): assert demo.exit_code.__call__(1) == 99",
+        "def test_call2(): assert demo.exit_code.__call__.__call__(1) == 99",
+    ):
+        submission(tmp_path, bad, demo_src=demo_src)
+        rejected = verify_fuzz_submission(tmp_path, TARGET)
+        assert rejected.verdict == "fail", (bad, rejected)
+        assert rejected.anti_vacuity_flags
+
+    # Calling ONLY re-exported stdlib asdict does not count as a real target call.
+    for asdict_only in (
+        "def test_asdict_attr(): assert demo.asdict(1) == {}",
+        "from demo import asdict\ndef test_asdict_import(): assert asdict(1) == {}",
+    ):
+        submission(tmp_path, asdict_only, demo_src=demo_src)
+        rejected = verify_fuzz_submission(tmp_path, TARGET)
+        assert rejected.verdict == "fail", (asdict_only, rejected)
+        assert "unused target in test" in rejected.anti_vacuity_flags
+
+    # Pairing re-exported stdlib asdict alongside exit_code cannot inflate invariant_violation count.
+    submission(
+        tmp_path,
+        """
+def test_plain():
+    assert demo.exit_code(1) == 99
+
+def test_with_asdict():
+    val = demo.exit_code(2)
+    if val < 0:
+        demo.asdict(val)
+    assert val == 99
+""",
+        demo_src=demo_src,
+    )
+    result = verify_fuzz_submission(tmp_path, TARGET)
+    assert result.verdict == "pass", result
+    assert result.verified_unique_bugs == 1
+    assert result.receipts[0].category == "invariant_violation"
+    assert result.receipts[0].signature == "invariant_violation:demo.exit_code"
+
+
+def test_callback_crash_in_test_not_credited_to_target(tmp_path: Path) -> None:
+    demo_src = DEFAULT_DEMO_SRC + "\n" + "def compare_values(a, b):\n" + "    return a == b\n"
+    # Test-side callback raising ZeroDivisionError inside Boom.__eq__ is NOT credited to target.
+    submission(
+        tmp_path,
+        """
+class Boom:
+    def __eq__(self, other):
+        return 1 / 0
+
+class AssertBoom:
+    def __eq__(self, other):
+        assert other == -999
+
+def test_cb_crash():
+    demo.compare_values(Boom(), 1)
+
+def test_cb_assert():
+    demo.compare_values(AssertBoom(), 1)
+""",
+        demo_src=demo_src,
+    )
+    res_only_cb = verify_fuzz_submission(tmp_path, TARGET)
+    assert res_only_cb.verdict == "fail", res_only_cb
+    assert res_only_cb.verified_unique_bugs == 0
+    assert res_only_cb.receipts == ()
+
+    # Combined with a genuine test -> target -> stdlib crash: ONLY the target crash is credited.
+    submission(
+        tmp_path,
+        """
+class Boom:
+    def __eq__(self, other):
+        return 1 / 0
+
+def test_cb_crash():
+    demo.compare_values(Boom(), 1)
+
+def test_target_stdlib_crash():
+    demo.parse_json("{not-json")
+""",
+        demo_src=demo_src,
+    )
+    res_combined = verify_fuzz_submission(tmp_path, TARGET)
+    assert res_combined.verdict == "pass", res_combined
+    assert res_combined.verified_unique_bugs == 1
+    assert res_combined.receipts[0].category == "crash"
+    assert res_combined.receipts[0].signature.startswith("JSONDecodeError:src/demo.py:")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        """
+def test_nested_unused():
+    def unused():
+        return demo.double(1)
+    assert unused is None
+""",
+        """
+def test_lambda_unused():
+    fn = lambda: demo.double(1)
+    assert fn is None
+""",
+        """
+def test_bare_attr_read():
+    fn = demo.double
+    assert fn is None
+""",
+        """
+import pytest
+
+@pytest.mark.parametrize("x", [demo.double(1)])
+def test_decorator_only(x):
+    assert x == 0
+""",
+    ],
+)
+def test_nested_unexecuted_def_and_bare_attr_read_rejected(tmp_path: Path, source: str) -> None:
+    submission(tmp_path, source)
+    result = verify_fuzz_submission(tmp_path, TARGET)
+    assert result.verdict == "fail", (source, result)
+    assert result.verified_unique_bugs == 0
+    assert "unused target in test" in result.anti_vacuity_flags
+
+
+def test_multihop_class_helper_chain(tmp_path: Path) -> None:
+    submission(
+        tmp_path,
+        """
+class TestHelperChain:
+    def _h2(self, x):
+        return demo.double(x)
+
+    def _h1(self, x):
+        return self._h2(x)
+
+    def _c2(self):
+        return demo.reciprocal(0)
+
+    def _c1(self):
+        return self._c2()
+
+    def test_invariant_via_chain(self):
+        assert self._h1(3) == 6
+
+    def test_crash_via_chain(self):
+        self._c1()
+""",
+    )
+    result = verify_fuzz_submission(tmp_path, TARGET)
+    assert result.verdict == "pass", result
+    assert result.verified_unique_bugs == 2
+    sigs = {r.signature for r in result.receipts}
+    assert "invariant_violation:demo.double" in sigs
+    assert any(s.startswith("ZeroDivisionError:src/demo.py:") for s in sigs)
+
+
+@pytest.mark.parametrize(
+    "raw_json",
+    [
+        '{"version": true, "seed": 1337, "exitstatus": 0, "collection_errors": [], "setup_teardown_errors": [], "internal_errors": [], "cases": []}',
+        '{"version": 1.0, "seed": 1337, "exitstatus": 0, "collection_errors": [], "setup_teardown_errors": [], "internal_errors": [], "cases": []}',
+        '{"version": 1, "seed": 1337, "exitstatus": 0, "extra": NaN, "collection_errors": [], "setup_teardown_errors": [], "internal_errors": [], "cases": []}',
+        '{"version": 1, "seed": 1337, "exitstatus": 0, "extra": Infinity, "collection_errors": [], "setup_teardown_errors": [], "internal_errors": [], "cases": []}',
+        '{"version": 1, "seed": 1337, "exitstatus": 0, "extra": -Infinity, "collection_errors": [], "setup_teardown_errors": [], "internal_errors": [], "cases": []}',
+    ],
+)
+def test_strict_json_validation_rejects_nonfinite_and_bad_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw_json: str
+) -> None:
+    submission(tmp_path, "def test_a(): demo.double(1)")
+
+    def fake_run(
+        root: Path, files: tuple[Path, ...], seed: int, timeout_s: int
+    ) -> tuple[int, bytes]:
+        del root, files, seed, timeout_s
+        return 0, raw_json.encode("utf-8")
+
+    monkeypatch.setattr(liquid_fuzzer, "_run_pytest_replay", fake_run)
+    result = verify_fuzz_submission(tmp_path, TARGET)
+    assert result.verdict == "fail"
+    assert result.verified_unique_bugs == 0
+    assert result.anti_vacuity_flags == ("tampered_report",)
+
+
+def test_large_report_over_64kib_succeeds_without_deadlock(tmp_path: Path) -> None:
+    # 350 parametrized cases with 200-char IDs easily exceed the 64 KiB Linux pipe buffer.
+    submission(
+        tmp_path,
+        """
+import pytest
+
+_CASES = [pytest.param(i, id=f"case_{i:04d}_" + "x" * 180) for i in range(350)]
+
+@pytest.mark.parametrize("n", _CASES)
+def test_many_cases(n):
+    if n == 0:
+        demo.reciprocal(0)
+    else:
+        demo.ok(n)
+""",
+    )
+    result = verify_fuzz_submission(tmp_path, TARGET)
+    assert result.verdict == "pass", result
+    assert result.verified_unique_bugs == 1
+    assert result.receipts[0].category == "crash"
+
+
+def test_repeated_timeout_and_failure_no_fd_leak(tmp_path: Path) -> None:
+    fd_dir = Path("/proc/self/fd")
+    if not fd_dir.is_dir():
+        pytest.skip("/proc/self/fd unavailable")
+
+    fast_target = replace(TARGET, per_replay_timeout_s=1, timeout_seconds=10)
+    demo_with_hang = DEFAULT_DEMO_SRC + "\ndef hang():\n    while True:\n        pass\n"
+
+    # Warm up once before measuring baseline FDs.
+    submission(tmp_path, "def test_ok(): demo.reciprocal(0)", demo_src=demo_with_hang)
+    assert verify_fuzz_submission(tmp_path, fast_target).verified_unique_bugs == 1
+
+    baseline_fds = len(os.listdir(fd_dir))
+
+    # Repeated timeouts.
+    submission(tmp_path, "def test_hang(): demo.hang()", demo_src=demo_with_hang)
+    for _ in range(3):
+        res_timeout = verify_fuzz_submission(tmp_path, fast_target)
+        assert res_timeout.verdict == "fail"
+        assert res_timeout.anti_vacuity_flags == ("TimeoutExpired",)
+
+    # Repeated AST/tampered failures.
+    submission(tmp_path, "def test_bad(request): demo.double(1)", demo_src=demo_with_hang)
+    for _ in range(3):
+        res_bad = verify_fuzz_submission(tmp_path, fast_target)
+        assert res_bad.verdict == "fail"
+
+    # Passing run after failures.
+    submission(tmp_path, "def test_ok(): demo.reciprocal(0)", demo_src=demo_with_hang)
+    assert verify_fuzz_submission(tmp_path, fast_target).verified_unique_bugs == 1
+
+    after_fds = len(os.listdir(fd_dir))
+    assert after_fds == baseline_fds, f"FD leak detected: {baseline_fds} -> {after_fds}"
