@@ -118,6 +118,19 @@ def test_pinned_registry_blocks_downgrade_deletion_symlinks_and_hidden_entries(
     (dafny_dir / "lock.json").write_text(saved_dafny_lock, encoding="utf-8")
     assert mod.check_all_problem_locks(work) == []
 
+    # B1a2: Replacing lean4-proof-mini lock with self-attesting problem.json + problem_lock fails.
+    lean4_dir = work / "problems" / "lean4-proof-mini"
+    saved_lean4_lock = (lean4_dir / "lock.json").read_text(encoding="utf-8")
+    (lean4_dir / "problem.json").write_text(
+        json.dumps(forged_problem.model_dump(mode="json")), encoding="utf-8"
+    )
+    (lean4_dir / "lock.json").write_text(render_problem_lock(forged_problem), encoding="utf-8")
+    violations_lean4 = mod.check_all_problem_locks(work)
+    assert any("lean4-proof-mini" in v for v in violations_lean4)
+    (lean4_dir / "problem.json").unlink()
+    (lean4_dir / "lock.json").write_text(saved_lean4_lock, encoding="utf-8")
+    assert mod.check_all_problem_locks(work) == []
+
     # B1b: Replacing flashprove lock with altered problem_id + sibling problem.json fails.
     fp_dir = work / "problems" / "flashprove"
     saved_fp_lock = (fp_dir / "lock.json").read_text(encoding="utf-8")
@@ -174,6 +187,10 @@ def test_pinned_registry_blocks_downgrade_deletion_symlinks_and_hidden_entries(
     (fp_dir / "lock.json").write_text(saved_fp_lock, encoding="utf-8")
 
     # B2: Deleting a pinned pack or the entire problems/ directory fails closed.
+    shutil.rmtree(lean4_dir)
+    violations_del_lean4 = mod.check_all_problem_locks(work)
+    assert any("lean4-proof-mini" in v and "missing" in v for v in violations_del_lean4)
+
     shutil.rmtree(dafny_dir)
     violations_del_pack = mod.check_all_problem_locks(work)
     assert any("dafny-repair-mini" in v and "missing" in v for v in violations_del_pack)
