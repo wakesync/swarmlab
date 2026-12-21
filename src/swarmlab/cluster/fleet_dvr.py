@@ -13,7 +13,7 @@ the public bundle stay semantically aligned.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 from swarmlab.contracts.board import board_read_event
 from swarmlab.telemetry.schema import EventKind, LegRecord
@@ -45,6 +45,11 @@ FLEET_EVENT_KINDS: dict[str, EventKind] = {
     "witness.screen": EventKind.METRIC_SAMPLE,
     "referee.verdict": EventKind.METRIC_SAMPLE,
     "referee.error": EventKind.METRIC_SAMPLE,
+    # MAP-Elites branched frontier telemetry (operational archive signals,
+    # never Witness oracle verdicts).
+    "niche.selected": EventKind.METRIC_SAMPLE,
+    "niche.inserted": EventKind.METRIC_SAMPLE,
+    "niche.updated": EventKind.METRIC_SAMPLE,
     "frontier.update": EventKind.FRONTIER_UPDATE,
     "run.lifecycle": EventKind.RUN_LIFECYCLE,
     "metric.sample": EventKind.METRIC_SAMPLE,
@@ -156,6 +161,17 @@ def project_fleet_payload(kind: str, payload: Mapping[str, object]) -> dict[str,
         turn = out.get("turn")
         if type(turn) is int and "step" not in out:
             out["step"] = turn
+    elif kind in ("niche.selected", "niche.inserted", "niche.updated"):
+        out.setdefault("name", kind.replace(".", "_"))
+        if "value" not in out:
+            metric = _finite_float(out.get("metric"))
+            out["value"] = metric if metric is not None else 1.0
+        if type(out.get("step")) is not int:
+            for key in ("step_added", "total_selections"):
+                candidate = out.get(key)
+                if type(candidate) is int:
+                    out["step"] = candidate
+                    break
     return out
 
 
@@ -206,5 +222,17 @@ def board_post_event(
     return payload, identity
 
 
-def leg_table(records: list[LegRecord]) -> dict[str, list[dict[str, object]]]:
-    return {"legs": [leg.model_dump() for leg in records]}
+def leg_table(
+    records: list[LegRecord],
+    *,
+    niche_meta: Sequence[Mapping[str, object] | None] | None = None,
+) -> dict[str, list[dict[str, object]]]:
+    rows: list[dict[str, object]] = []
+    for idx, leg in enumerate(records):
+        row = leg.model_dump()
+        if niche_meta is not None and idx < len(niche_meta):
+            extra = niche_meta[idx]
+            if extra:
+                row.update(extra)
+        rows.append(row)
+    return {"legs": rows}
