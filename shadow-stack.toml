@@ -191,7 +191,8 @@ inputs = [
 ]
 depends_on = ["hygiene", "vacuity"]
 allow_cache = false
-timeout_seconds = 600
+# Full replay and subprocess suite can exceed ten minutes on shared runners.
+timeout_seconds = 1200
 
 [gates.arch]
 commands = [["uv", "run", "--locked", "shadow-stack", "arch", "check"]]
