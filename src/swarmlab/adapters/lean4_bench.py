@@ -231,17 +231,18 @@ def render_lean4_unified_diff(task: Lean4ProofTask, source: str) -> str:
 
 
 _BANNED = re.compile(
-    r"\b(?:sorry|admit|axiom|unsafe|partial|opaque|implemented_by|extern|native_decide|"
-    r"trustCompiler|skipKernelTC|unusedVariables|set_option|macro|macro_rules|elab|elab_rules|"
-    r"syntax|declare_syntax_cat|import|unsafeRun|lcProof|sorryAx|run_tac|run_cmd|initialize|"
-    r"infixl|infixr|ofReduceBool|reduceBool|ofReduceNat|reduceNat|unsafeCast|dbg_trace|"
-    r"command_elab|term_elab|builtin_init|init|csimp|namespace|section|end|open|variable|"
-    r"def|abbrev|lemma|example|instance|class|structure|inductive|mutual|private|protected|"
-    r"noncomputable|local|scoped|export|universe|universes|constant|axioms|deriving|"
-    r"register_tactic_tag|init_quot|simproc|dsimproc|simproc_decl|dsimproc_decl|"
+    r"(?<![A-Za-z0-9_'])(?:sorry|admit|axiom|unsafe|partial|opaque|implemented_by|extern|"
+    r"native_decide|trustCompiler|skipKernelTC|unusedVariables|set_option|macro|macro_rules|"
+    r"elab|elab_rules|syntax|declare_syntax_cat|import|unsafeRun|lcProof|sorryAx|run_tac|"
+    r"run_cmd|initialize|infixl|infixr|ofReduceBool|reduceBool|ofReduceNat|reduceNat|"
+    r"unsafeCast|dbg_trace|command_elab|term_elab|builtin_init|init|csimp|namespace|section|"
+    r"end|open|variable|def|abbrev|lemma|example|instance|class|structure|inductive|mutual|"
+    r"private|protected|noncomputable|local|scoped|export|universe|universes|constant|axioms|"
+    r"deriving|register_tactic_tag|init_quot|simproc|dsimproc|simproc_decl|dsimproc_decl|"
     r"builtin_simproc|builtin_dsimproc|builtin_simproc_decl|builtin_dsimproc_decl|"
     r"add_decl_doc|binder_predicate|tactic_extension|declare_simp_like_tactic|unif_hint|"
-    r"by_elab|panic|notation|infix|prefix|postfix|attribute|builtin_initialize|where)\b|#\s*\w*"
+    r"by_elab|panic|notation|infix|prefix|postfix|attribute|builtin_initialize|where)"
+    r"(?![A-Za-z0-9_'])|#\s*\w*"
 )
 
 
@@ -262,9 +263,12 @@ def _code(text: str) -> str:
                     out.append(ch)
                 i += 1
         elif pair == "/-":
-            # Lean 4.14 consumes a third character only for the outer opener.
+            # Lean 4.14 consumes a third character only for the outer opener, and
+            # parses /-- and /-! as doc-comment tokens with post-token whitespace.
             if i + 2 >= len(text):
                 raise Lean4BenchError("unclosed_comment")
+            if text[i + 2] in "-!":
+                raise Lean4BenchError("doc_comment_forbidden")
             depth = 1
             in_ascii_ident = False
             out.append("\n" if text[i + 2] == "\n" else " ")
@@ -272,6 +276,7 @@ def _code(text: str) -> str:
         elif pair == "-/":
             raise Lean4BenchError("unmatched_comment_close")
         elif pair == "--":
+            in_ascii_ident = False
             i = text.find("\n", i)
             if i < 0:
                 break
@@ -282,8 +287,16 @@ def _code(text: str) -> str:
         elif ch == "'" and not in_ascii_ident:
             raise Lean4BenchError("char_literal_forbidden")
         else:
-            in_ascii_ident = ch.isascii() and (
-                ch.isalpha() or ch == "_" or (in_ascii_ident and (ch.isdigit() or ch == "'"))
+            is_ident_start = ch.isascii() and (ch.isalpha() or ch == "_")
+            if (
+                is_ident_start
+                and not in_ascii_ident
+                and out
+                and (out[-1].isalnum() or out[-1] == "_")
+            ):
+                out.append(" ")
+            in_ascii_ident = is_ident_start or (
+                in_ascii_ident and ch.isascii() and (ch.isdigit() or ch == "'")
             )
             out.append(ch)
             i += 1
@@ -311,7 +324,9 @@ def inspect_lean4_source(source: str | bytes, task: Lean4ProofTask) -> tuple[str
     header = _code(task.broken_source.removesuffix(" by sorry\n"))
     body = code.removeprefix(header)
     errors: list[str] = []
-    if not code.startswith(header + " ") or re.search(r"\btheorem\b", body):
+    if not code.startswith(header + " ") or re.search(
+        r"(?<![A-Za-z0-9_'])theorem(?![A-Za-z0-9_'])", body
+    ):
         errors.append("theorem_signature")
     if re.search(r"@\s*\[", body):
         errors.append("attribute_annotation_forbidden")

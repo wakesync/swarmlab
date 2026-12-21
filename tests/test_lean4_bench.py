@@ -225,10 +225,21 @@ PRIMED = "/- /- sorry -/ -/\n" + FIRST.reference_solution.replace(
 
 def lexer_cases() -> list[tuple[str, str]]:
     ref = FIRST.reference_solution
+    num_ref = ref.replace("exact Nat.add_comm a b", "exact (fun _ => Nat.add_comm a b) 0")
     cases = [
         (ref + "/-/-/\naxiom cheat : False\n-- -/ -/\n", "axiom"),
-        (ref + "/--/", "unclosed_comment"),
-        (ref + "/-!-/\naxiom cheat : False", "axiom"),
+        (ref + "/--/", "doc_comment_forbidden"),
+        (ref + "/-!-/\naxiom cheat : False", "doc_comment_forbidden"),
+        (ref + "/-! -- /-\n-/\n#eval 1\n-- -/\n", "doc_comment_forbidden"),
+        (ref + "/-- -- /-\n-/\ndef smuggled : Nat := 1\n-- -/\n", "doc_comment_forbidden"),
+        (ref + "/-! /-/- -/\n-/\ndef smuggled_ws : Nat := 1\n-- -/\n", "doc_comment_forbidden"),
+        (num_ref.rstrip("\n") + "axiom cheat : False\n", "axiom"),
+        (num_ref.rstrip("\n") + "theorem zz : True := trivial\n", "theorem_signature"),
+        (num_ref.rstrip("\n") + "set_option pp.all true in def zz := 1\n", "set_option"),
+        (
+            ref.replace("exact Nat.add_comm a b", "exact Nat.add_comm a b\nλaxiom cheat : False"),
+            "axiom",
+        ),
         (ref + "-/", "unmatched_comment_close"),
         (ref + "'a'", "char_literal_forbidden"),
         (ref + '"sorry"', "string_literal_forbidden"),
