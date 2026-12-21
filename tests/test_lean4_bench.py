@@ -288,6 +288,34 @@ def lexer_cases() -> list[tuple[str, str]]:
         (
             ref.replace(
                 "exact Nat.add_comm a b",
+                "exact (fun (_ : Float) => Nat.add_comm a b) 1.e0axiom cheat : False",
+            ),
+            "axiom",
+        ),
+        (
+            ref.replace(
+                "exact Nat.add_comm a b",
+                "exact (fun (_ : Float) => Nat.add_comm a b) 1.E0axiom cheat : False",
+            ),
+            "axiom",
+        ),
+        (
+            ref.replace(
+                "exact Nat.add_comm a b",
+                "exact (fun (_ : Float) => Nat.add_comm a b) 1.e0initialize pure ()",
+            ),
+            "initialize",
+        ),
+        (
+            ref.replace(
+                "exact Nat.add_comm a b",
+                "exact (fun (_ : Float) (_ : Char) => Nat.add_comm a b) 1.e0'a'",
+            ),
+            "char_literal_forbidden",
+        ),
+        (
+            ref.replace(
+                "exact Nat.add_comm a b",
                 "exact (fun _ => Nat.add_comm a b) 1_0axiom cheat : False",
             ),
             "axiom",
