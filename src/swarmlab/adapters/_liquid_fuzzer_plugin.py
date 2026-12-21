@@ -266,8 +266,6 @@ def _make_reporter_plugin(fd: int | None, seed: int, rootpath: Path) -> object:
                 co_name = code.co_name
                 co_qualname = code.co_qualname
                 rel = _resolve_cached_rel(code.co_filename)
-                if rel is not None and rel != item_rel_file:
-                    executed.add((rel, co_name, co_qualname))
 
                 if co_name in ("__init__", "__post_init__"):
                     if len(executed) >= _max_executed_targets:
@@ -304,35 +302,38 @@ def _make_reporter_plugin(fd: int | None, seed: int, rootpath: Path) -> object:
                         if resolved_cls is not None:
                             cls_rel, cls_qualname = resolved_cls
                             executed.add((cls_rel, "__new__", f"{cls_qualname}.__new__"))
-                elif (
-                    rel is not None
-                    and rel != item_rel_file
-                    and "." in co_qualname
-                    and not co_name.startswith("_")
-                    and len(executed) < _max_executed_targets
-                ):
-                    owner_qual = co_qualname.rsplit(".", 1)[0]
-                    f_locals = frame.f_locals
-                    inst_cls: type[object] | None = None
-                    if "self" in f_locals:
-                        inst_val: object = f_locals["self"]
-                        inst_cls = _type(inst_val)
-                    elif "cls" in f_locals:
-                        cand_cls: object = f_locals["cls"]
-                        if _isinstance(cand_cls, _type):
-                            inst_cls = cand_cls
-                    if inst_cls is not None:
-                        try:
-                            mro = _getattr(inst_cls, "__mro__", ())
-                            if _getattr(inst_cls, "__qualname__", None) != owner_qual and any(
-                                _getattr(base, "__qualname__", None) == owner_qual for base in mro
-                            ):
-                                resolved_cls = _resolve_cls_rel(inst_cls)
-                                if resolved_cls is not None:
-                                    cls_rel, cls_qualname = resolved_cls
-                                    executed.add((cls_rel, co_name, f"{cls_qualname}.{co_name}"))
-                        except Exception:
-                            pass
+                elif rel is not None and rel != item_rel_file:
+                    executed.add((rel, co_name, co_qualname))
+                    if (
+                        "." in co_qualname
+                        and not co_name.startswith("_")
+                        and len(executed) < _max_executed_targets
+                    ):
+                        owner_qual = co_qualname.rsplit(".", 1)[0]
+                        f_locals = frame.f_locals
+                        inst_cls: type[object] | None = None
+                        if "self" in f_locals:
+                            inst_val: object = f_locals["self"]
+                            inst_cls = _type(inst_val)
+                        elif "cls" in f_locals:
+                            cand_cls: object = f_locals["cls"]
+                            if _isinstance(cand_cls, _type):
+                                inst_cls = cand_cls
+                        if inst_cls is not None:
+                            try:
+                                mro = _getattr(inst_cls, "__mro__", ())
+                                if _getattr(inst_cls, "__qualname__", None) != owner_qual and any(
+                                    _getattr(base, "__qualname__", None) == owner_qual
+                                    for base in mro
+                                ):
+                                    resolved_cls = _resolve_cls_rel(inst_cls)
+                                    if resolved_cls is not None:
+                                        cls_rel, cls_qualname = resolved_cls
+                                        executed.add(
+                                            (cls_rel, co_name, f"{cls_qualname}.{co_name}")
+                                        )
+                            except Exception:
+                                pass
 
             prev_profile = _sys_getprofile()
             _sys_setprofile(_profile)

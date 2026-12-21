@@ -1464,6 +1464,9 @@ def test_operator_escape():
         "import unittest\ndef test_a(): demo.double(1)",
         "from pytest import _pytest\ndef test_a(): demo.double(1)",
         "import hypothesis._internal\ndef test_a(): demo.double(1)",
+        "import hypothesis.internal.reflection\ndef test_a(): demo.double(1)",
+        "import typing\ndef test_a(): demo.double(1)",
+        "import string\ndef test_a(): demo.double(1)",
     ):
         bpath = submission(tmp_path, bad_import)
         bflags = inspect_fuzz_files((bpath,), ("demo",), repo_root=tmp_path)
@@ -1472,7 +1475,17 @@ def test_operator_escape():
         assert bres.verdict == "fail", (bad_import, bres)
         assert bres.verified_unique_bugs == 0
 
-    # Allowed reflection-free stdlib/test modules (including hypothesis.*) pass static screening.
+    # Embedded dunder names inside longer strings (format/get_type_hints gadgets) are rejected.
+    for dunder_str_src in (
+        'def test_fmt():\n    _ = "{0.__globals__}".format(demo.double)\n    assert demo.double(1) == 3\n',
+        'def h(x: "demo.double(1) if __import__(1) else 0"): return x\n'
+        "def test_ann():\n    assert demo.double(1) == 3\n",
+    ):
+        dpath = submission(tmp_path, dunder_str_src)
+        dflags = inspect_fuzz_files((dpath,), ("demo",), repo_root=tmp_path)
+        assert "dunder string literal" in dflags, (dunder_str_src, dflags)
+
+    # Allowed reflection-free stdlib/test modules pass static screening.
     allowed_src = """
 import base64
 import bisect
@@ -1484,6 +1497,8 @@ import decimal
 import enum
 import hashlib
 import heapq
+import hypothesis
+import hypothesis.stateful
 import hypothesis.strategies as st
 import itertools
 import json
@@ -1492,15 +1507,13 @@ import pytest
 import random
 import re
 import statistics
-import string
-import typing
 import uuid
 
 def test_allowed_imports():
     _ = (
         base64, bisect, collections, copy, dataclasses, datetime, decimal, enum,
-        hashlib, heapq, st, itertools, json, math, pytest, random, re,
-        statistics, string, typing, uuid,
+        hashlib, heapq, hypothesis, hypothesis.stateful, st, itertools, json,
+        math, pytest, random, re, statistics, uuid,
     )
     assert demo.double(3) == 6
 """
@@ -1669,12 +1682,15 @@ def test_other_method_does_not_credit_target(fuzz_seed):
     assert "demo.TargetClass.run" not in res_method_disambig.receipts[0].signature
     assert "demo.OtherClass.run" in res_method_disambig.receipts[0].signature
 
-    # 2. Inherited constructor: SubClass() inheriting Base.__init__ receives legitimate credit.
+    # 2. Inherited constructor: SubClass() inheriting Base.__init__ receives legitimate credit,
+    # and does NOT credit a statically present but unexecuted Base() call.
     submission(
         tmp_path,
         """
-def test_inherited_ctor():
+def test_inherited_ctor(fuzz_seed):
     s = demo.SubClass(3)
+    if fuzz_seed < 0:
+        demo.Base(3)
     assert s.value == 3
 """,
         demo_src=demo_src,
@@ -1684,6 +1700,7 @@ def test_inherited_ctor():
     assert res_inherited.verified_unique_bugs == 1
     assert res_inherited.receipts[0].category == "invariant_violation"
     assert res_inherited.receipts[0].signature == "invariant_violation:demo.SubClass"
+    assert "demo.Base" not in res_inherited.receipts[0].signature
 
     # Inherited method: SubClass.compute() inheriting Base.compute receives legitimate credit.
     submission(

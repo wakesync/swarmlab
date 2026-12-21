@@ -64,16 +64,16 @@ _ALLOWED_IMPORTS = frozenset(
     {
         "pytest",
         "hypothesis",
+        "hypothesis.strategies",
+        "hypothesis.stateful",
         "math",
         "decimal",
         "datetime",
         "re",
         "json",
         "random",
-        "string",
         "itertools",
         "collections",
-        "typing",
         "enum",
         "dataclasses",
         "uuid",
@@ -203,6 +203,16 @@ _BANNED_NAMES = (
             "attrgetter",
             "methodcaller",
             "itemgetter",
+            "Formatter",
+            "get_field",
+            "format_map",
+            "get_type_hints",
+            "ForwardRef",
+            "evaluate_forward_ref",
+            "source_exec_as_module",
+            "make_dataclass",
+            "namedtuple",
+            "internal",
             "vars",
             "globals",
             "locals",
@@ -239,6 +249,16 @@ _BANNED_ATTRS = (
             "attrgetter",
             "methodcaller",
             "itemgetter",
+            "Formatter",
+            "get_field",
+            "format_map",
+            "get_type_hints",
+            "ForwardRef",
+            "evaluate_forward_ref",
+            "source_exec_as_module",
+            "make_dataclass",
+            "namedtuple",
+            "internal",
             "vars",
             "globals",
             "locals",
@@ -1431,9 +1451,7 @@ def _is_allowed_import(mod: str, target_packages: tuple[str, ...]) -> bool:
         return False
     if _matches_target(mod, target_packages):
         return True
-    if mod in _ALLOWED_IMPORTS:
-        return True
-    return len(parts) >= 2 and parts[0] == "hypothesis"
+    return mod in _ALLOWED_IMPORTS
 
 
 def _analyze_file(
@@ -1534,10 +1552,11 @@ def _analyze_file(
             elif node.attr.startswith("_") and id(node) not in allowed_self_attrs:
                 flags.add("private attribute access")
         elif isinstance(node, ast.Constant):
-            if isinstance(node.value, str) and (
-                node.value in _DUNDER_INTERNALS or node.value in _DANGEROUS_BUILTIN_STRINGS
-            ):
-                flags.add(node.value)
+            if isinstance(node.value, str):
+                if node.value in _DUNDER_INTERNALS or node.value in _DANGEROUS_BUILTIN_STRINGS:
+                    flags.add(node.value)
+                elif "__" in node.value:
+                    flags.add("dunder string literal")
         elif isinstance(node, ast.Raise):
             flags.add("explicit raise")
         elif isinstance(node, ast.Assert) and _is_statically_falsy_assertion(node.test):
