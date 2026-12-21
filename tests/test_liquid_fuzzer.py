@@ -1475,7 +1475,7 @@ def test_operator_escape():
         assert bres.verdict == "fail", (bad_import, bres)
         assert bres.verified_unique_bugs == 0
 
-    # Embedded dunder names inside longer strings (format/get_type_hints gadgets) are rejected.
+    # Embedded dunder names inside longer strings and .format() attribute reflection are rejected.
     for dunder_str_src in (
         'def test_fmt():\n    _ = "{0.__globals__}".format(demo.double)\n    assert demo.double(1) == 3\n',
         'def h(x: "demo.double(1) if __import__(1) else 0"): return x\n'
@@ -1484,6 +1484,15 @@ def test_operator_escape():
         dpath = submission(tmp_path, dunder_str_src)
         dflags = inspect_fuzz_files((dpath,), ("demo",), repo_root=tmp_path)
         assert "dunder string literal" in dflags, (dunder_str_src, dflags)
+
+    for split_fmt_src in (
+        'def test_fmt_concat():\n    s = "{0._" + "_globals_" + "_}"\n    _ = s.format(demo.double)\n    assert demo.double(1) == 3\n',
+        'def test_fmt_pct():\n    s = "{0.%sglobals%s}" % ("_" * 2, "_" * 2)\n    _ = s.format(demo.double)\n    assert demo.double(1) == 3\n',
+        'def test_fmt_cls():\n    s = "{0._%s}" % ("_cl" + "ass_" + "_")\n    _ = s.format(demo.double)\n    assert demo.double(1) == 3\n',
+    ):
+        fpath = submission(tmp_path, split_fmt_src)
+        fflags = inspect_fuzz_files((fpath,), ("demo",), repo_root=tmp_path)
+        assert "format" in fflags, (split_fmt_src, fflags)
 
     # Allowed reflection-free stdlib/test modules pass static screening.
     allowed_src = """

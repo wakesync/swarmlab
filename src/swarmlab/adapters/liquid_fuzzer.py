@@ -251,6 +251,7 @@ _BANNED_ATTRS = (
             "itemgetter",
             "Formatter",
             "get_field",
+            "format",
             "format_map",
             "get_type_hints",
             "ForwardRef",
