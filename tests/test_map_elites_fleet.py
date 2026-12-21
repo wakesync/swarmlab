@@ -1291,6 +1291,199 @@ def test_transient_reservation_release_and_stale_exclusion(tmp_path: Path) -> No
     runner._release_niche_reservation(res2, remove_from_wave=True)
 
 
+def _make_healthy_pool() -> fleet.NodePool:
+    clients = {
+        "http://127.0.0.1:9101": _FakeAttestedWitness(
+            daemon_id="daemon-research",
+            node="node-research",
+            screen_scores=[],
+            verify_scores=[],
+        ),
+        "http://127.0.0.1:9102": _FakeAttestedWitness(
+            daemon_id="daemon-witness",
+            node="node-witness",
+            screen_scores=[],
+            verify_scores=[],
+        ),
+    }
+    return fleet.NodePool(
+        list(clients.keys()),
+        client_factory=lambda url: cast(live.RemoteWorkerClient, clients[url]),
+    )
+
+
+def test_single_elite_stale_seed_retry_falls_back_unseeded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _make_config(tmp_path, handoff="code+summary")
+    problem = cfg.tasks[0].problem
+    runner = fleet.FleetRunner(cfg, pool=_make_healthy_pool())
+    only = _make_outcome(cfg, "a.rs", 4.0)
+    assert only.attempt is not None
+    only_id = only.attempt.attempt_id
+    runner._account(problem, only)
+
+    # With only 1 elite in both archive and global frontier, excluding it must yield an unseeded fallback.
+    hint1, res1 = runner._prepare_episode_frontier_hint(problem, 0)
+    assert hint1 is not None and res1 is not None
+    assert hint1.seed_attempt_id == only_id
+    assert hint1.seed_patch == only.attempt.patch_diff
+    runner._release_niche_reservation(res1, remove_from_wave=True)
+
+    retry_hint, retry_res = runner._prepare_episode_frontier_hint(
+        problem, 0, exclude_attempt_ids=frozenset({only_id})
+    )
+    assert retry_res is None
+    assert retry_hint is not None
+    assert retry_hint.seed_patch is None
+    assert retry_hint.seed_attempt_id is None
+    assert retry_hint.seed_niche_key is None
+    assert retry_hint.seed_primary_path is None
+    assert retry_hint.seed_parent_metric is None
+    assert retry_hint.summary == ""
+    assert retry_hint.frontier_niches_summary == ""
+    assert retry_hint.hint_tier is None
+    assert retry_hint.stretch_target is None
+
+    # End-to-end episode retry: first run reports seed_stale, retry receives unseeded fallback.
+    seen_hints: list[live.FrontierHint | None] = []
+
+    class _StaleThenUnseededAgent:
+        def __init__(self, **_kwargs: Any) -> None:
+            self.witness_reservation: Any = None
+            self.defer_submission = False
+            self.pending_submission: Any = None
+            self.partial_outcome: live.LiveRunOutcome | None = None
+
+        def run(self, hint: live.FrontierHint | None) -> live.LiveRunOutcome:
+            seen_hints.append(hint)
+            if len(seen_hints) == 1:
+                return live.LiveRunOutcome(
+                    status="worker_error",
+                    turns=0,
+                    cost_usd=0.0,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    error="stale niche seed",
+                    seed_stale=True,
+                )
+            return live.LiveRunOutcome(
+                status="no_patch",
+                turns=1,
+                cost_usd=0.0,
+                prompt_tokens=10,
+                completion_tokens=5,
+            )
+
+    monkeypatch.setattr(fleet, "LiveMicroVMAgent", _StaleThenUnseededAgent)
+    outcome = runner.run_episode(0, "slot-00")
+    assert outcome is not None
+    assert outcome.status == "no_patch"
+    assert len(seen_hints) == 2
+    first_hint, second_hint = seen_hints
+    assert first_hint is not None and first_hint.seed_attempt_id == only_id
+    assert first_hint.seed_patch == only.attempt.patch_diff
+    assert second_hint is not None
+    assert second_hint.seed_attempt_id is None
+    assert second_hint.seed_patch is None
+    assert second_hint.seed_niche_key is None
+    assert second_hint.seed_primary_path is None
+    assert second_hint.seed_parent_metric is None
+    assert second_hint.summary == ""
+    assert second_hint.frontier_niches_summary == ""
+    assert runner._niche_inflight == {}
+    assert runner._niche_wave_selected == set()
+
+
+@pytest.mark.parametrize("failure_mode", ["referee_hook_factory", "agent_constructor"])
+def test_episode_setup_exceptions_release_niche_reservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_mode: str
+) -> None:
+    def failing_hook_factory() -> Any:
+        raise RuntimeError("referee hook init boom")
+
+    cfg = _make_config(tmp_path)
+    if failure_mode == "referee_hook_factory":
+        cfg = replace(cfg, referee_hook_factory=failing_hook_factory)
+    problem = cfg.tasks[0].problem
+    runner = fleet.FleetRunner(cfg, pool=_make_healthy_pool())
+    only = _make_outcome(cfg, "a.rs", 4.0)
+    assert only.attempt is not None
+    runner._account(problem, only)
+
+    if failure_mode == "agent_constructor":
+
+        def failing_agent_ctor(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("agent ctor boom")
+
+        monkeypatch.setattr(fleet, "LiveMicroVMAgent", failing_agent_ctor)
+
+    outcome = runner.run_episode(0, "slot-00")
+    assert outcome is not None
+    assert outcome.status == "worker_error"
+    assert outcome.error == "episode setup failed: RuntimeError"
+    assert runner._niche_inflight == {}
+    assert runner._niche_wave_selected == set()
+    assert runner._archive is not None and runner._archive.total_selections == 0
+
+    # Reservation state is clean, so a subsequent episode can reserve the elite cleanly.
+    next_hint, next_res = runner._prepare_episode_frontier_hint(problem, 0)
+    assert next_hint is not None and next_res is not None
+    assert next_hint.seed_attempt_id == only.attempt.attempt_id
+    runner._release_niche_reservation(next_res, remove_from_wave=True)
+    assert runner._niche_inflight == {}
+    assert runner._niche_wave_selected == set()
+
+
+def test_baseline_only_global_frontier_preserves_identity_with_niche_seed(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path, baseline_metric=10.0, min_delta=5.0, handoff="code+notes")
+    problem = cfg.tasks[0].problem
+    runner = fleet.FleetRunner(cfg)
+
+    # Metric 12.0 meets baseline (10.0) for the niche archive, but does not clear min_delta (5.0)
+    # for the global frontier, leaving the global frontier baseline-only (best_attempt_id=None).
+    elite = _make_outcome(cfg, "a.rs", 12.0)
+    assert elite.attempt is not None
+    runner._account(problem, elite)
+
+    base_hint = runner.frontier_hint(problem.problem_id)
+    assert base_hint is not None
+    assert base_hint.best_metric == 10.0
+    assert base_hint.best_attempt_id is None
+
+    hint, res = runner._prepare_episode_frontier_hint(problem, 0)
+    assert hint is not None and res is not None
+    try:
+        assert hint.best_metric == 10.0
+        assert hint.best_attempt_id is None
+        assert hint.seed_attempt_id == elite.attempt.attempt_id
+        assert hint.seed_patch == elite.attempt.patch_diff
+        assert hint.seed_niche_key == "a.rs"
+        assert hint.seed_primary_path == "a.rs"
+        assert hint.seed_parent_metric == 12.0
+        prompt = live.build_live_task_prompt(problem, hint)
+        assert "Current verified frontier best: 10.0" in prompt
+        assert "Seed parent (niche elite) metric: 12.0" in prompt
+    finally:
+        runner._release_niche_reservation(res, remove_from_wave=True)
+
+    # Even with no global frontier at all (base_hint=None), global fields stay None while seed fields populate.
+    with runner._lock:
+        runner._frontiers.pop(problem.problem_id, None)
+    hint_no_global, res_no_global = runner._prepare_episode_frontier_hint(problem, 0)
+    assert hint_no_global is not None and res_no_global is not None
+    try:
+        assert hint_no_global.best_metric is None
+        assert hint_no_global.best_attempt_id is None
+        assert hint_no_global.seed_attempt_id == elite.attempt.attempt_id
+        assert hint_no_global.seed_patch == elite.attempt.patch_diff
+        assert hint_no_global.seed_niche_key == "a.rs"
+        assert hint_no_global.seed_primary_path == "a.rs"
+        assert hint_no_global.seed_parent_metric == 12.0
+    finally:
+        runner._release_niche_reservation(res_no_global, remove_from_wave=True)
+
+
 def test_live_agent_branched_niche_seed_verification_and_prompt(tmp_path: Path) -> None:
     cfg = _make_config(tmp_path)
     problem: ProblemSpec = cfg.tasks[0].problem

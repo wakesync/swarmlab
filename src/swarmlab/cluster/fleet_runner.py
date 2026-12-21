@@ -2203,143 +2203,144 @@ class FleetRunner:
             slot_number = int(slot.split("-")[-1]) if slot.split("-")[-1].isdigit() else index
             niche_reservation: _NicheReservation | None = None
             excluded_seeds: set[str] = set()
-            base_episode_hint, niche_reservation = self._prepare_episode_frontier_hint(
-                problem, slot_number
-            )
-            hint = self._with_board_notes(
-                base_episode_hint,
-                board_notes,
-                board_post_seqs=board_post_seqs,
-                board_post_hashes=board_post_hashes,
-            )
-            if self._config.handoff in ("code", "none") and hint:
-                hint = replace(
-                    hint,
-                    handoff=self._config.handoff,
-                    board_notes="",
-                    board_post_seqs=(),
-                    board_post_hashes=(),
-                    frontier_niches_summary="",
-                )
-            board_reader = (
-                self._make_board_reader(board_episode)
-                if board_episode is not None
-                and self._config.handoff in ("code+notes", "code+summary")
-                else None
-            )
-
-            def on_seed_committed(attempt_id: str) -> None:
-                if niche_reservation is not None and niche_reservation.attempt_id == attempt_id:
-                    self._commit_niche_reservation(niche_reservation)
-
-            journal_dir = self._config.journal_dir
-            agent = LiveMicroVMAgent(
-                problem=problem,
-                llm=llm,
-                worker=node.client,
-                witness=witness_client,
-                gate=task.gate,
-                ledger_root=self._config.ledger_root,
-                contributor_id=f"fleet-{_node_slug(model_name)}",
-                limits=self._config.limits,
-                shape=self._config.shape,
-                witness_shape=self._config.witness_shape,
-                replay_cancelled=lambda: (
-                    not lifecycle.may_publish(cancelled=self._cancel_replay.is_set())
-                ),
-                source=task.source,
-                budget=self._budget,
-                tool_mode=self._config.tool_mode,
-                on_event=on_event,
-                ledger_lock=self._ledger_lock,
-                allow_same_node_witness=self._config.allow_same_node_witness,
-                journal_path=(
-                    journal_dir / f"{rollout_id}.jsonl" if journal_dir is not None else None
-                ),
-                evidence_floor=self._config.evidence_floor,
-                sensitive_values=tuple(v for v in (self._config.worker_token,) if v),
-                board_reader=board_reader,
-                policy=self._policy,
-                witness_screen=self._config.witness_screen,
-                referee_hook=(
-                    self._config.referee_hook_factory()
-                    if self._config.referee_hook_factory is not None
-                    else self._config.referee_hook
-                ),
-                niche_reference=(
-                    self._niche_reference_for_patch if self._config.niche_archive else None
-                ),
-                on_seed_committed=(on_seed_committed if self._config.niche_archive else None),
-            )
             try:
-                agent.witness_reservation = reservation
-                if self._replays is not None:
-                    agent.defer_submission = True
-                outcome = agent.run(hint)
-                if hint and outcome.seed_stale:
-                    if hint.seed_attempt_id:
-                        excluded_seeds.add(hint.seed_attempt_id)
-                    self._release_niche_reservation(niche_reservation, remove_from_wave=True)
-                    niche_reservation = None
-                    self._refresh_frontier(problem)
-                    retry_hint, niche_reservation = self._prepare_episode_frontier_hint(
-                        problem,
-                        slot_number,
-                        exclude_attempt_ids=frozenset(excluded_seeds),
-                    )
-                    hint = self._with_board_notes(
-                        retry_hint,
-                        hint.board_notes,
-                        board_post_seqs=hint.board_post_seqs,
-                        board_post_hashes=hint.board_post_hashes,
-                    )
-                    if self._config.handoff in ("code", "none") and hint:
-                        hint = replace(
-                            hint,
-                            handoff=self._config.handoff,
-                            board_notes="",
-                            board_post_seqs=(),
-                            board_post_hashes=(),
-                            frontier_niches_summary="",
-                        )
-                    outcome = agent.run(hint)
-                if hint and hint.seed_attempt_id and outcome.seed_rejected:
-                    self._release_niche_reservation(niche_reservation, remove_from_wave=True)
-                    niche_reservation = None
-                    with self._lock:
-                        self._quarantined.add(hint.seed_attempt_id)
+                base_episode_hint, niche_reservation = self._prepare_episode_frontier_hint(
+                    problem, slot_number
+                )
+                hint = self._with_board_notes(
+                    base_episode_hint,
+                    board_notes,
+                    board_post_seqs=board_post_seqs,
+                    board_post_hashes=board_post_hashes,
+                )
+                if self._config.handoff in ("code", "none") and hint:
                     hint = replace(
                         hint,
-                        seed_attempt_id=None,
-                        seed_patch=None,
-                        seed_niche_key=None,
-                        seed_primary_path=None,
-                        seed_parent_metric=None,
+                        handoff=self._config.handoff,
+                        board_notes="",
+                        board_post_seqs=(),
+                        board_post_hashes=(),
                         frontier_niches_summary="",
-                        summary="",
-                        hint_tier=None,
-                        stretch_target=None,
                     )
-                    outcome = agent.run(hint)
-                if self._replays is not None:
-                    submission = agent.pending_submission
-                    agent.pending_submission = None
-                failed = outcome.status == "worker_error"
-            except Exception as exc:
-                failed = True
-                outcome = agent.partial_outcome or LiveRunOutcome(
-                    status="worker_error",
-                    turns=0,
-                    cost_usd=0.0,
-                    prompt_tokens=0,
-                    completion_tokens=0,
+                board_reader = (
+                    self._make_board_reader(board_episode)
+                    if board_episode is not None
+                    and self._config.handoff in ("code+notes", "code+summary")
+                    else None
                 )
-                outcome.status = "worker_error"
-                if isinstance(exc, BoardIntegrityError):
-                    outcome.error = "board integrity failure"
-                    self.stop("board integrity failure")
-                else:
-                    outcome.error = f"agent crashed: {type(exc).__name__}"
+
+                def on_seed_committed(attempt_id: str) -> None:
+                    if niche_reservation is not None and niche_reservation.attempt_id == attempt_id:
+                        self._commit_niche_reservation(niche_reservation)
+
+                journal_dir = self._config.journal_dir
+                agent = LiveMicroVMAgent(
+                    problem=problem,
+                    llm=llm,
+                    worker=node.client,
+                    witness=witness_client,
+                    gate=task.gate,
+                    ledger_root=self._config.ledger_root,
+                    contributor_id=f"fleet-{_node_slug(model_name)}",
+                    limits=self._config.limits,
+                    shape=self._config.shape,
+                    witness_shape=self._config.witness_shape,
+                    replay_cancelled=lambda: (
+                        not lifecycle.may_publish(cancelled=self._cancel_replay.is_set())
+                    ),
+                    source=task.source,
+                    budget=self._budget,
+                    tool_mode=self._config.tool_mode,
+                    on_event=on_event,
+                    ledger_lock=self._ledger_lock,
+                    allow_same_node_witness=self._config.allow_same_node_witness,
+                    journal_path=(
+                        journal_dir / f"{rollout_id}.jsonl" if journal_dir is not None else None
+                    ),
+                    evidence_floor=self._config.evidence_floor,
+                    sensitive_values=tuple(v for v in (self._config.worker_token,) if v),
+                    board_reader=board_reader,
+                    policy=self._policy,
+                    witness_screen=self._config.witness_screen,
+                    referee_hook=(
+                        self._config.referee_hook_factory()
+                        if self._config.referee_hook_factory is not None
+                        else self._config.referee_hook
+                    ),
+                    niche_reference=(
+                        self._niche_reference_for_patch if self._config.niche_archive else None
+                    ),
+                    on_seed_committed=(on_seed_committed if self._config.niche_archive else None),
+                )
+                try:
+                    agent.witness_reservation = reservation
+                    if self._replays is not None:
+                        agent.defer_submission = True
+                    outcome = agent.run(hint)
+                    if hint and outcome.seed_stale:
+                        if self._config.niche_archive and hint.seed_attempt_id:
+                            excluded_seeds.add(hint.seed_attempt_id)
+                        self._release_niche_reservation(niche_reservation, remove_from_wave=True)
+                        niche_reservation = None
+                        self._refresh_frontier(problem)
+                        retry_hint, niche_reservation = self._prepare_episode_frontier_hint(
+                            problem,
+                            slot_number,
+                            exclude_attempt_ids=frozenset(excluded_seeds),
+                        )
+                        hint = self._with_board_notes(
+                            retry_hint,
+                            hint.board_notes,
+                            board_post_seqs=hint.board_post_seqs,
+                            board_post_hashes=hint.board_post_hashes,
+                        )
+                        if self._config.handoff in ("code", "none") and hint:
+                            hint = replace(
+                                hint,
+                                handoff=self._config.handoff,
+                                board_notes="",
+                                board_post_seqs=(),
+                                board_post_hashes=(),
+                                frontier_niches_summary="",
+                            )
+                        outcome = agent.run(hint)
+                    if hint and hint.seed_attempt_id and outcome.seed_rejected:
+                        self._release_niche_reservation(niche_reservation, remove_from_wave=True)
+                        niche_reservation = None
+                        with self._lock:
+                            self._quarantined.add(hint.seed_attempt_id)
+                        hint = replace(
+                            hint,
+                            seed_attempt_id=None,
+                            seed_patch=None,
+                            seed_niche_key=None,
+                            seed_primary_path=None,
+                            seed_parent_metric=None,
+                            frontier_niches_summary="",
+                            summary="",
+                            hint_tier=None,
+                            stretch_target=None,
+                        )
+                        outcome = agent.run(hint)
+                    if self._replays is not None:
+                        submission = agent.pending_submission
+                        agent.pending_submission = None
+                    failed = outcome.status == "worker_error"
+                except Exception as exc:
+                    failed = True
+                    outcome = agent.partial_outcome or LiveRunOutcome(
+                        status="worker_error",
+                        turns=0,
+                        cost_usd=0.0,
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                    )
+                    outcome.status = "worker_error"
+                    if isinstance(exc, BoardIntegrityError):
+                        outcome.error = "board integrity failure"
+                        self.stop("board integrity failure")
+                    else:
+                        outcome.error = f"agent crashed: {type(exc).__name__}"
             finally:
                 self._release_niche_reservation(
                     niche_reservation,
@@ -3297,21 +3298,9 @@ class FleetRunner:
                         f"by {attempt.contributor_id} (metric {entry.metric}): "
                         f"{attempt.hypothesis[:600]}\nverified diff:\n{diff}"
                     )
-                with self._archive_lock:
-                    archive_global = self._archive.global_best() if self._archive else None
-                global_best_metric = (
-                    base_hint.best_metric
-                    if base_hint is not None and base_hint.best_metric is not None
-                    else (archive_global.metric if archive_global is not None else entry.metric)
-                )
+                global_best_metric = base_hint.best_metric if base_hint is not None else None
                 global_best_attempt_id = (
-                    base_hint.best_attempt_id
-                    if base_hint is not None and base_hint.best_attempt_id is not None
-                    else (
-                        archive_global.attempt_id
-                        if archive_global is not None
-                        else entry.attempt_id
-                    )
+                    base_hint.best_attempt_id if base_hint is not None else None
                 )
                 hint = FrontierHint(
                     best_metric=global_best_metric,
@@ -3332,7 +3321,14 @@ class FleetRunner:
             hint = replace(hint, summary="", frontier_niches_summary="")
         with self._lock:
             is_quarantined = hint.seed_attempt_id in self._quarantined
-        if is_quarantined:
+        is_excluded = bool(
+            exclude_attempt_ids
+            and (
+                hint.seed_attempt_id in exclude_attempt_ids
+                or (reservation is None and hint.best_attempt_id in exclude_attempt_ids)
+            )
+        )
+        if is_quarantined or is_excluded:
             self._release_niche_reservation(reservation, remove_from_wave=True)
             reservation = None
             hint = replace(
@@ -3344,6 +3340,8 @@ class FleetRunner:
                 seed_parent_metric=None,
                 frontier_niches_summary="",
                 summary="",
+                hint_tier=None,
+                stretch_target=None,
             )
         if not hint.seed_patch:
             return hint, reservation
