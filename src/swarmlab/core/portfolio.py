@@ -299,47 +299,73 @@ def _consume_inference_slot(
     return frontier_used, oss_used, any_used + 1
 
 
+def _prefer_worker(a: str, b: str, capacity: Mapping[str, int], free: Mapping[str, int]) -> bool:
+    # Only free sinks compete. Capacity minus residual includes active and new slots.
+    used_a, used_b = capacity[a] - free[a], capacity[b] - free[b]
+    lhs, rhs = used_a * capacity[b], used_b * capacity[a]
+    if lhs != rhs:
+        return lhs < rhs
+    return (used_a, -free[a], a) < (used_b, -free[b], b)
+
+
 def _find_augmenting_path(
     start_hill_id: str,
     matching_by_hill: Mapping[str, tuple[str, ...]],
     worker_remaining: Mapping[str, int],
     worker_to_hills: Mapping[str, dict[str, int]],
+    spread_capacity: Mapping[str, int] | None = None,
 ) -> list[tuple[str, str]] | None:
     """Find a deterministic shortest augmenting path from ``start_hill_id`` to a free worker.
 
     Traverses eligible workers in deterministic ``(len(tags), worker_id)`` order
     and backward edges from full workers in deterministic ``hill_id`` order.
+    Spread compares all free destinations at the first feasible BFS depth;
+    pack and feasibility probes accept the first reachable destination.
     Returns ``[(h_0, w_0), (h_1, w_1), ..., (h_k, w_k)]`` where ``h_0`` gains +1
     on ``w_0``, each ``h_i`` (``i >= 1``) shifts 1 slot from ``w_{i-1}`` to
     ``w_i``, and ``worker_remaining[w_k]`` decreases by 1.
     """
     parent_worker: dict[str, str] = {}
     parent_hill: dict[str, str | None] = {start_hill_id: None}
-    queue: deque[str] = deque([start_hill_id])
-
-    while queue:
-        hill_id = queue.popleft()
-        for worker_id in matching_by_hill[hill_id]:
-            if worker_id in parent_worker:
-                continue
-            parent_worker[worker_id] = hill_id
-            if worker_remaining[worker_id] > 0:
-                path: list[tuple[str, str]] = []
-                cur_worker = worker_id
-                while True:
-                    cur_hill = parent_worker[cur_worker]
-                    path.append((cur_hill, cur_worker))
-                    prev_worker = parent_hill[cur_hill]
-                    if prev_worker is None:
+    frontier = [start_hill_id]
+    sink: str | None = None
+    while frontier and sink is None:
+        next_frontier: list[str] = []
+        for hill_id in frontier:
+            for worker_id in matching_by_hill[hill_id]:
+                if worker_id in parent_worker:
+                    continue
+                parent_worker[worker_id] = hill_id
+                if worker_remaining[worker_id] > 0:
+                    if spread_capacity is None:
+                        sink = worker_id
                         break
-                    cur_worker = prev_worker
-                path.reverse()
-                return path
-            for assigned_hill_id in sorted(worker_to_hills[worker_id]):
-                if assigned_hill_id not in parent_hill:
-                    parent_hill[assigned_hill_id] = worker_id
-                    queue.append(assigned_hill_id)
-    return None
+                    if sink is None or _prefer_worker(
+                        worker_id, sink, spread_capacity, worker_remaining
+                    ):
+                        sink = worker_id
+                elif sink is None:
+                    for assigned_hill_id in sorted(worker_to_hills[worker_id]):
+                        if assigned_hill_id not in parent_hill:
+                            parent_hill[assigned_hill_id] = worker_id
+                            next_frontier.append(assigned_hill_id)
+            if sink is not None and spread_capacity is None:
+                break
+        frontier = next_frontier
+
+    if sink is None:
+        return None
+    path: list[tuple[str, str]] = []
+    cur_worker = sink
+    while True:
+        cur_hill = parent_worker[cur_worker]
+        path.append((cur_hill, cur_worker))
+        prev_worker = parent_hill[cur_hill]
+        if prev_worker is None:
+            break
+        cur_worker = prev_worker
+    path.reverse()
+    return path
 
 
 def _try_assign_one_slot(
@@ -348,9 +374,12 @@ def _try_assign_one_slot(
     worker_remaining: dict[str, int],
     assignments: dict[str, dict[str, int]],
     worker_to_hills: dict[str, dict[str, int]],
+    spread_capacity: Mapping[str, int] | None,
 ) -> bool:
     """Grant +1 slot to ``hill_id`` via augmenting-path matching if feasible."""
-    path = _find_augmenting_path(hill_id, matching_by_hill, worker_remaining, worker_to_hills)
+    path = _find_augmenting_path(
+        hill_id, matching_by_hill, worker_remaining, worker_to_hills, spread_capacity
+    )
     if path is None:
         return False
 
@@ -408,6 +437,8 @@ def allocate_portfolio(
     hills: Iterable[HillSpec],
     workers: Iterable[WorkerCapability],
     headroom: PoolHeadroom,
+    *,
+    placement_strategy: Literal["spread", "pack"] = "spread",
 ) -> AllocationPlan:
     """Deterministically allocate new rollout slots across active hills.
 
@@ -423,8 +454,12 @@ def allocate_portfolio(
        graph so overlapping worker tag sets never strand feasible hills.
     6. Satisfies remaining ``min_slots`` in effective-score descending order
        (tie-break ``hill_id``), then proportionally water-fills remaining capacity.
+    7. Spreads across least-utilized workers by default. ``pack`` retains
+       legacy fewest-tags-first, then worker ID placement.
     """
     _require_instance(headroom, PoolHeadroom, "headroom")
+    if _require_instance(placement_strategy, str, "placement_strategy") not in ("spread", "pack"):
+        raise ValueError("placement_strategy must be 'spread' or 'pack'")
 
     hill_list = tuple(hills)
     seen_hills: set[str] = set()
@@ -457,6 +492,12 @@ def allocate_portfolio(
 
     worker_remaining: dict[str, int] = {w.worker_id: w.free_slots for w in eligible_workers}
     worker_to_hills: dict[str, dict[str, int]] = {w.worker_id: {} for w in eligible_workers}
+
+    spread_capacity = (
+        {w.worker_id: w.max_slots for w in eligible_workers}
+        if placement_strategy == "spread"
+        else None
+    )
 
     paused_ids: list[str] = []
     active_unsorted: list[HillSpec] = []
@@ -509,6 +550,7 @@ def allocate_portfolio(
                 worker_remaining,
                 assignments,
                 worker_to_hills,
+                spread_capacity,
             ):
                 break
             frontier_used, oss_used, any_used = next_usage
@@ -632,6 +674,7 @@ def allocate_portfolio(
                     worker_remaining,
                     assignments,
                     worker_to_hills,
+                    spread_capacity,
                 ):
                     break
                 frontier_used, oss_used, any_used = next_usage

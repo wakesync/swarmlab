@@ -212,6 +212,74 @@ def test_worker_record_and_registry_reject_bool_and_negative_fields() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_spread_cluster_across_both_phases_and_pack_compatibility() -> None:
+    workers = [
+        WorkerCapability(f"robot-swarm-{i}", "cpu_firecracker", frozenset(), 60, 0)
+        for i in range(1, 6)
+    ]
+    hills = [HillSpec("h", "fp2", "cpu_firecracker", min_slots=3, max_slots=10)]
+    budget = PoolHeadroom(10, 0)
+    plan = allocate_portfolio(hills, workers, budget)
+    assert plan.assignments["h"] == {w.worker_id: 2 for w in workers}
+    for order in ([3, 1, 4, 0, 2], [4, 3, 2, 1, 0], [0, 1, 2, 3, 4]):
+        assert allocate_portfolio(hills, [workers[i] for i in order], budget) == plan
+    packed = allocate_portfolio(hills, reversed(workers), budget, placement_strategy="pack")
+    assert packed.assignments["h"] == {"robot-swarm-1": 10}
+    workers[0] = replace(workers[0], active_slots=4)
+    partial = allocate_portfolio(hills, reversed(workers), PoolHeadroom(5, 0))
+    assert partial.assignments["h"] == {
+        "robot-swarm-2": 2,
+        "robot-swarm-3": 1,
+        "robot-swarm-4": 1,
+        "robot-swarm-5": 1,
+    }
+
+
+@pytest.mark.parametrize("bad", ["", "Spread", "pack ", None, False, []])
+def test_invalid_placement_strategy(bad: Any) -> None:
+    with pytest.raises(ValueError, match="placement_strategy"):
+        allocate_portfolio([], [], PoolHeadroom(0, 0), placement_strategy=bad)
+
+
+def test_spread_exact_utilization_and_ties() -> None:
+    hills = [HillSpec("h", "p", "cpu", max_slots=14)]
+    workers = [
+        WorkerCapability("a", "cpu", frozenset(), 10, 0),
+        WorkerCapability("b", "cpu", frozenset(), 60, 0),
+    ]
+    assert allocate_portfolio(hills, workers, PoolHeadroom(1, 0)).assignments["h"] == {"b": 1}
+    assert allocate_portfolio(hills, workers, PoolHeadroom(14, 0)).assignments["h"] == {
+        "a": 2,
+        "b": 12,
+    }
+    # Equal nonzero ratios favor fewer occupied slots, even against worker ID.
+    tied = [replace(workers[0], worker_id="z", active_slots=1), replace(workers[1], active_slots=6)]
+    assert allocate_portfolio(hills, tied, PoolHeadroom(1, 0)).assignments["h"] == {"z": 1}
+    # Both ratios round to 0.5 as floats; the busier large worker is less utilized.
+    n = 2**60
+    close = [
+        replace(workers[0], max_slots=2 * n, active_slots=n + 1),
+        replace(workers[1], max_slots=4 * n, active_slots=2 * n),
+    ]
+    assert allocate_portfolio(hills, close, PoolHeadroom(1, 0)).assignments["h"] == {"b": 1}
+
+
+def test_spread_compares_sinks_across_shortest_augmenting_paths() -> None:
+    workers = [
+        WorkerCapability("a", "cpu", frozenset("xy"), 2, 0),
+        WorkerCapability("b", "cpu", frozenset("xz"), 4, 3),
+        WorkerCapability("c", "cpu", frozenset("yz"), 3, 2),
+    ]
+    hills = [
+        HillSpec(name, "p", "cpu", frozenset(tags), min_slots=1, max_slots=1)
+        for name, tags in [("first", "x"), ("second", "y"), ("third", "xy")]
+    ]
+    plan = allocate_portfolio(hills, workers, PoolHeadroom(3, 0), placement_strategy="spread")
+    assert plan.total_allocated == 3
+    assert plan.assignments == {"first": {"a": 1}, "second": {"c": 1}, "third": {"a": 1}}
+    _assert_assignment_invariants(plan, hills, workers)
+
+
 def test_heterogeneous_hardware_and_worker_exclusion() -> None:
     workers = [
         WorkerCapability("cpu-1", "cpu_firecracker", frozenset({"nvme"}), 10, 2),

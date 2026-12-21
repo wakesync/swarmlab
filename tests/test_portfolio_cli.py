@@ -1255,8 +1255,7 @@ def test_restart_resets_active_slots_reconciles_manifest_and_worker_mutations(
     # Overwrite saved state with active_slots=1 on h-keep to simulate hard crash before close.
     raw_state = json.loads(state_path.read_text(encoding="utf-8"))
     for h_entry in raw_state["hills"]:
-        if h_entry["hill_id"] == "h-keep":
-            h_entry["active_slots"] = 1
+        h_entry["active_slots"] = 1 if h_entry["hill_id"] == "h-keep" else 0
     raw_state["slots"] = [["h-keep", "w-manifest", 1, 1]]
     raw_state["reservations"] = [["d-99-99", "h-keep", "w-manifest", 1]]
     state_path.write_text(json.dumps(raw_state), encoding="utf-8")
