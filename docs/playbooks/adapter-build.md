@@ -26,6 +26,8 @@ Every problem adapter must make oracle gaming detectable before credit or positi
 
 ## 4. Verification Before PR
 
+Gate subprocesses default to `CI=true` even locally, so `patch_guard` requires `SHADOW_STACK_PATCH_GUARD_BASE`. Use `origin/main` for branch changes or `HEAD` for working tree changes only (`just check` defaults to `HEAD`).
+
 1. Remove any stray `__pycache__` directories under `src/`, `tests/`, and `scripts/`.
-2. Run `uv run --locked shadow-stack gate all` and confirm all 13 gates (`patch_guard`, `hygiene`, `vacuity`, `drift`, `runtime_lint`, `itf`, `lint`, `types`, `quint`, `test`, `arch`, `docs`, `locks`) exit `0`.
+2. Run `SHADOW_STACK_PATCH_GUARD_BASE=origin/main uv run --locked shadow-stack gate all` and confirm all 13 gates (`patch_guard`, `hygiene`, `vacuity`, `drift`, `runtime_lint`, `itf`, `lint`, `types`, `quint`, `test`, `arch`, `docs`, `locks`) exit `0`.
 3. Include the gate receipt path and exact command output in your PR description.

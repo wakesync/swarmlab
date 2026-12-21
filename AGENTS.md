@@ -14,10 +14,12 @@ Mode router and operating contract for every AI agent and human contributor work
 
 ## Canonical Commands
 
+Gate subprocesses default to `CI=true` even locally, so `patch_guard` requires `SHADOW_STACK_PATCH_GUARD_BASE`. Use `origin/main` for branch changes or `HEAD` for working tree changes only (`just check` defaults to `HEAD`).
+
 Run from repository root after `uv sync`:
 
 ```bash
-uv run --locked shadow-stack gate all      # Run all deterministic gates with tamper-evident receipts
+SHADOW_STACK_PATCH_GUARD_BASE=origin/main uv run --locked shadow-stack gate all      # Run all deterministic gates with tamper-evident receipts
 uv run --locked shadow-stack gate lint     # ruff check + format check
 uv run --locked shadow-stack gate types    # pyright --strict
 uv run --locked shadow-stack gate test     # pytest (unit, property, hostile, integration)
@@ -60,7 +62,7 @@ swarmlab.cli         (Layer 3: thin CLI entrypoint; only layer allowed to call p
 1. Claim or reference a single scoped task from `board/tasks/` or GitHub Issues.
 2. Load only the matching playbook from the Mode Router above and read the target module and its tests before writing code.
 3. Make the smallest clean change that satisfies the contract, with unit + edge-case tests (and Hypothesis property tests or hostile tests for invariants).
-4. Run `uv run --locked shadow-stack gate all` and confirm exit code `0`.
+4. Run `SHADOW_STACK_PATCH_GUARD_BASE=origin/main uv run --locked shadow-stack gate all` and confirm exit code `0`.
 5. Keep diffs focused, commit cleanly, and include the exact commands and gate receipt path in your PR description.
 
 ## Style Rules

@@ -133,13 +133,15 @@ Separately from sandbox tier, each receipt carries an orthogonal `EvidenceLevel`
 
 ## Quickstart
 
+Gate subprocesses default to `CI=true` even locally, so `patch_guard` requires `SHADOW_STACK_PATCH_GUARD_BASE`. Use `origin/main` for branch changes or `HEAD` for working tree changes only (`just check` defaults to `HEAD`).
+
 Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 git clone https://github.com/wakesync/swarmlab
 cd swarmlab
 uv sync
-uv run --locked shadow-stack gate all
+SHADOW_STACK_PATCH_GUARD_BASE=origin/main uv run --locked shadow-stack gate all
 uv run swarmlab doctor
 ```
 
@@ -159,7 +161,7 @@ uv run swarmlab doctor
 
 Additional repository scripts under `scripts/`:
 
-- `uv run --locked shadow-stack gate all --no-cache`: run patch_guard, hygiene, vacuity, drift, docs, arch, runtime_lint, locks, lint, types, quint, itf and test. Verify the receipt with `uv run --locked shadow-stack gate --verify-receipt .runs/gates/latest.json`.
+- `SHADOW_STACK_PATCH_GUARD_BASE=origin/main uv run --locked shadow-stack gate all --no-cache`: run patch_guard, hygiene, vacuity, drift, docs, arch, runtime_lint, locks, lint, types, quint, itf and test. Verify the receipt with `uv run --locked shadow-stack gate --verify-receipt .runs/gates/latest.json`.
 - `python3 -B scripts/spec_lock.py` (CI gate): verify frozen problem spec and verifier hashes.
 - `python3 -B scripts/interrogate.py --claims <path>` (standalone helper): run cross-family PR claim interrogation checks.
 - `python3 -B scripts/run_arena_benchmark.py`: run Claim 1A multi-model arena and grafting benchmarks.
@@ -209,7 +211,7 @@ Mode-routed operational playbooks via [AGENTS.md](AGENTS.md):
 
 ```bash
 uv sync
-uv run --locked shadow-stack gate all      # full governance and verification suite
+SHADOW_STACK_PATCH_GUARD_BASE=origin/main uv run --locked shadow-stack gate all      # full governance and verification suite
 uv run --locked shadow-stack gate lint     # ruff check + format check
 uv run --locked shadow-stack gate types    # pyright --strict
 uv run --locked shadow-stack gate arch     # AST layer boundaries
@@ -224,7 +226,7 @@ SwarmLab is built to be developed and operated by both human maintainers and aut
 
 1. Read [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md), then load the single playbook matching your task.
 2. Check open tasks in [board/tasks/](board/tasks/) or GitHub Issues.
-3. Implement your change in a focused branch with unit, property, or hostile tests and run `uv run --locked shadow-stack gate all`.
+3. Implement your change in a focused branch with unit, property, or hostile tests and run `SHADOW_STACK_PATCH_GUARD_BASE=origin/main uv run --locked shadow-stack gate all`.
 4. Open a pull request with your gate receipt summary and exact commands executed.
 
 ## Security

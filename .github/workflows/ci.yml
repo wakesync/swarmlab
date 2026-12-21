@@ -77,6 +77,25 @@ jobs:
           key: quint-${{ runner.os }}-${{ runner.arch }}-0.33.1
       - run: npm install -g @informalsystems/quint@0.33.1
       - run: uv sync --locked
+      - name: Enforce trusted patch-guard policy
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          TRANSITION_BASE_SHA: 3a76eb81d7724f254830a8b226b0e3b380527625
+          SHADOW_STACK_FROZEN_APPROVAL: ${{ vars.SHADOW_STACK_FROZEN_APPROVAL }}
+        run: |
+          set -euo pipefail
+          if git show "$POLICY_SHA:shadow-stack.toml" > "$RUNNER_TEMP/policy.toml" &&
+             grep -q '^\[patch_guard\]' "$RUNNER_TEMP/policy.toml"; then
+            uv run --locked shadow-stack patch-guard --base "$SHADOW_STACK_PATCH_GUARD_BASE" \
+              --policy-config "$RUNNER_TEMP/policy.toml"
+          elif [[ "$GITHUB_EVENT_NAME" == pull_request && "$PR_NUMBER" == 179 ]] ||
+               [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main && "$POLICY_SHA" == "$TRANSITION_BASE_SHA" ]]; then
+            # Only the initial adoption can use the candidate policy.
+            uv run --locked shadow-stack patch-guard --base "$SHADOW_STACK_PATCH_GUARD_BASE"
+          else
+            echo "::error::Trusted base lacks a patch_guard policy"
+            exit 1
+          fi
       - name: Install Smithers sidecar dependencies
         working-directory: .smithers
         run: pnpm install --frozen-lockfile

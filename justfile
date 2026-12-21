@@ -1,7 +1,7 @@
 export PYTHONDONTWRITEBYTECODE := "1"
 
 check:
-    uv run --locked shadow-stack gate all --no-cache
+    SHADOW_STACK_PATCH_GUARD_BASE="${SHADOW_STACK_PATCH_GUARD_BASE:-HEAD}" uv run --locked shadow-stack gate all --no-cache
 
 lint:
     uv run --locked shadow-stack gate lint

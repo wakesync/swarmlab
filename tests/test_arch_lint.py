@@ -136,16 +136,31 @@ def test_root_markdown_coverage() -> None:
 def test_late_import(tmp_path: Path) -> None:
     name = "src/swarmlab/telemetry/module.py"
     _write(tmp_path, name, 'def f(): importlib.import_module("socket")\nimport importlib\n')
-    assert f"{name}:1: telemetry cannot call importlib.import_module" in check_layer_imports(
-        tmp_path
-    )
+    assert check_layer_imports(tmp_path) == [
+        f"{name}:1: telemetry cannot call importlib.import_module"
+    ]
 
 
 @pytest.mark.parametrize("layer", ["contracts", "core"])
 def test_conditional_import(tmp_path: Path, layer: str) -> None:
     name = f"src/swarmlab/{layer}/module.py"
     _write(tmp_path, name, 'try: import os\nexcept ImportError: os = None\nos.system("x")\n')
-    assert f"{name}:3: {layer} cannot call os.system" in check_layer_imports(tmp_path)
+    expected = [f"{name}:1: forbidden import core -> os"] if layer == "core" else []
+    expected.append(f"{name}:3: {layer} cannot call os.system")
+    assert check_layer_imports(tmp_path) == expected
+
+
+@pytest.mark.parametrize("layer", ["contracts", "core", "telemetry"])
+def test_global_import(tmp_path: Path, layer: str) -> None:
+    name = f"src/swarmlab/{layer}/module.py"
+    _write(
+        tmp_path,
+        name,
+        'def load():\n    global os\n    import os\ndef run():\n    os.system("x")\n',
+    )
+    expected = [f"{name}:3: forbidden import core -> os"] if layer == "core" else []
+    expected.append(f"{name}:5: {layer} cannot call os.system")
+    assert check_layer_imports(tmp_path) == expected
 
 
 def test_public_hygiene(tmp_path: Path) -> None:

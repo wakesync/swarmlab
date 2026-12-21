@@ -1,6 +1,8 @@
 # Playbook: Gate Triage
 
-Use this playbook when `uv run --locked shadow-stack gate all` or GitHub CI fails.
+Gate subprocesses default to `CI=true` even locally, so `patch_guard` requires `SHADOW_STACK_PATCH_GUARD_BASE`. Use `origin/main` for branch changes or `HEAD` for working tree changes only (`just check` defaults to `HEAD`).
+
+Use this playbook when `SHADOW_STACK_PATCH_GUARD_BASE=origin/main uv run --locked shadow-stack gate all` or GitHub CI fails.
 
 Read [AGENTS.md](../../AGENTS.md) first. Never weaken a gate, delete a hostile test, or add lint/type suppressions to make CI green.
 
@@ -51,4 +53,4 @@ Distinguish between `FAILED` (a deterministic check found a real defect) and `IN
 
 ## 3. Keep Findings as Findings
 
-If a test or invariant catches a real bug, fix the implementation and keep or strengthen the regression test. Record the final green receipt path after `uv run --locked shadow-stack gate all` exits `0`.
+If a test or invariant catches a real bug, fix the implementation and keep or strengthen the regression test. Record the final green receipt path after `SHADOW_STACK_PATCH_GUARD_BASE=origin/main uv run --locked shadow-stack gate all` exits `0`.
