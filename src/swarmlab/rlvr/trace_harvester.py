@@ -301,6 +301,10 @@ def redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
     return current
 
 
+def credential_key(key: str) -> bool:
+    return bool(re.search(r"(?i)(password|secret|api[_-]?key|token|authorization)$", key))
+
+
 def _redact_obj(
     value: object,
     extra_secrets: Sequence[str],
@@ -323,7 +327,11 @@ def _redact_obj(
         out: dict[str, object] = {}
         for k, v in mapping.items():
             key_str = redact_secrets(str(k), extra_secrets)
-            out[key_str] = _redact_obj(v, extra_secrets, max_str_chars=max_str_chars)
+            out[key_str] = (
+                _REDACTED
+                if credential_key(str(k))
+                else _redact_obj(v, extra_secrets, max_str_chars=max_str_chars)
+            )
         return out
     if isinstance(value, (list, tuple)):
         seq = cast(Sequence[object], value)
@@ -1664,6 +1672,13 @@ def _ownership_matches(
     )
 
 
+def _unique_fields(items: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError("duplicate field")
+    return result
+
+
 def _build_tool_trace(
     *,
     run_id: str,
@@ -1735,12 +1750,33 @@ def _build_tool_trace(
                 raw_entries.append(tentry.entry)
 
     traj_key = (attempt_id, problem_id)
-    if traj_key in trajectory_steps:
-        raw_entries.extend(trajectory_steps[traj_key])
-
-    bounded = raw_entries[: config.max_trace_events]
+    steps = trajectory_steps.get(traj_key, [])
+    bounded = (steps + raw_entries)[: config.max_trace_events]
+    if len(steps) > config.max_trace_events:
+        bounded[0] = {**bounded[0], "trajectory_clipped": True}
     redacted_entries: list[dict[str, object]] = []
     for entry in bounded:
+        # Decode the JSON envelope before applying regexes to its string leaves.
+        field = "output_summary" if entry.get("tool") == "llm.turn" else "input_summary"
+        raw = entry.get(field)
+        encoded: str | None = None
+        if (
+            entry.get("source") == "trajectory"
+            and isinstance(raw, str)
+            and raw.lstrip().startswith("{")
+        ):
+            try:
+                decoded: object = json.loads(raw, object_pairs_hook=_unique_fields)
+                safe = _redact_obj(
+                    decoded, config.extra_secrets, max_str_chars=config.max_trace_field_chars
+                )
+                encoded = json.dumps(safe, ensure_ascii=False) if safe != decoded else raw
+                encoded.encode("utf-8")
+                if len(encoded) > config.max_trace_field_chars:
+                    encoded = "... [TRUNCATED]"
+            except (ValueError, RecursionError):
+                encoded = "... [TRUNCATED]"
+            entry = {**entry, field: ""}
         cleaned = _redact_obj(
             entry,
             config.extra_secrets,
@@ -1748,6 +1784,8 @@ def _build_tool_trace(
         )
         cleaned_dict = _as_dict(cleaned)
         if cleaned_dict is not None:
+            if encoded is not None:
+                cleaned_dict[field] = encoded
             redacted_entries.append(cleaned_dict)
     return tuple(redacted_entries)
 

@@ -10,7 +10,11 @@ deterministically split, secret-redacted, atomically written training artifacts:
   ``{id, type: function, function: {name, arguments: object}}``; each tool
   response has the corresponding ``tool_call_id``. Keep argument objects
   sparse when loading (do not pad absent parameters with nulls).
-- ``dpo_train.jsonl`` and ``dpo_val.jsonl``: Preference pairs
+  ``tools`` uses live_agent schemas selected by the recorded system prompt.
+  For legacy prompts without an inventory, use base tools plus observed optional
+  tools and count each replay using that fallback in ``tool_schema_fallbacks``.
+- ``dpo_train.jsonl`` and ``dpo_val.jsonl``: Experimental, empty unless
+  ``--include-dpo`` is set. Preference pairs
   ``{prompt, chosen, rejected, problem_id, chosen_record_id, rejected_record_id, margin}``
   pairing verified ``sft_positive`` records against verified ``rlvr_negative``
   or strictly worse ``rlvr_positive`` records on the same ``problem_id``,
@@ -65,13 +69,14 @@ import re
 import stat
 import sys
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Final, Literal, cast
 
 from swarmlab.contracts import MetricDirection, Verdict
+from swarmlab.harness.live_agent import openai_tool_schemas
 from swarmlab.harness.scrub import scrub_text
 from swarmlab.rlvr.trace_harvester import (
     DEFAULT_MIN_EVIDENCE_LEVEL,
@@ -81,6 +86,7 @@ from swarmlab.rlvr.trace_harvester import (
     DirectionKind,
     SplitKind,
     compute_record_id,
+    credential_key,
     redact_secrets,
 )
 
@@ -228,7 +234,11 @@ def _defensive_redact_obj(
         out: dict[str, object] = {}
         for key, item in mapping.items():
             clean_key = _defensive_redact(str(key), extra_secrets)
-            out[clean_key] = _defensive_redact_obj(item, extra_secrets, max_str_chars=max_str_chars)
+            out[clean_key] = (
+                _REDACTED
+                if credential_key(str(key))
+                else _defensive_redact_obj(item, extra_secrets, max_str_chars=max_str_chars)
+            )
         return out
     if isinstance(value, (list, tuple)):
         seq = cast(Sequence[object], value)
@@ -347,6 +357,7 @@ class BridgeConfig:
     direction: DirectionKind | None = None
     strict: bool = False
     extra_secrets: tuple[str, ...] = ()
+    include_dpo: bool = False
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
     max_line_bytes: int = DEFAULT_MAX_LINE_BYTES
 
@@ -359,6 +370,8 @@ class BridgeConfig:
             raise ValueError("min_evidence_level must be an integer in 0..4")
         if not _is_finite_number(self.min_improvement_ratio) or self.min_improvement_ratio < 0.0:
             raise ValueError("min_improvement_ratio must be finite and >= 0.0")
+        if type(self.include_dpo) is not bool:
+            raise ValueError("include_dpo must be a bool")
         if type(self.max_pairs_per_problem) is not int or self.max_pairs_per_problem < 1:
             raise ValueError("max_pairs_per_problem must be an integer >= 1")
         if self.direction is not None and self.direction not in _VALID_DIRECTIONS:
@@ -382,6 +395,7 @@ class BridgeConfig:
             "min_evidence_level": self.min_evidence_level,
             "min_improvement_ratio": self.min_improvement_ratio,
             "max_pairs_per_problem": self.max_pairs_per_problem,
+            "include_dpo": self.include_dpo,
             "direction": self.direction,
             "strict": self.strict,
             "extra_secrets_count": len(self.extra_secrets),
@@ -409,6 +423,13 @@ class BridgeReport:
     counts_by_model: dict[str, int]
     manifest_path: str
     manifest_sha256: str
+    chat_drops_by_reason: dict[str, int]
+    chat_drops_by_source_split: dict[str, int]
+    tool_schema_fallbacks: int
+    dpo_context_mismatches: int
+    dpo_no_common_decision: int
+    dpo_duplicate_decisions: int
+    dpo_missing_base: int
     schema_version: int = BRIDGE_SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, object]:
@@ -431,6 +452,14 @@ class BridgeReport:
             "counts_by_model": dict(sorted(self.counts_by_model.items())),
             "manifest_path": self.manifest_path,
             "manifest_sha256": self.manifest_sha256,
+            "invalid_or_incomplete_chats": sum(self.chat_drops_by_reason.values()),
+            "chat_drops_by_reason": self.chat_drops_by_reason,
+            "chat_drops_by_source_split": self.chat_drops_by_source_split,
+            "tool_schema_fallbacks": self.tool_schema_fallbacks,
+            "dpo_context_mismatches": self.dpo_context_mismatches,
+            "dpo_no_common_decision": self.dpo_no_common_decision,
+            "dpo_duplicate_decisions": self.dpo_duplicate_decisions,
+            "dpo_missing_base": self.dpo_missing_base,
         }
 
 
@@ -729,6 +758,11 @@ def _parse_and_validate_record(
         entry = _as_dict(item)
         if entry is None:
             raise ValueError("each tool_trace entry must be a JSON object")
+        # Do not run credential regexes on serialized calls. Only replay emits
+        # trajectory data, after strict decoding and target validation below.
+        if entry.get("source") == "trajectory":
+            tool_trace_list.append(entry)
+            continue
         cleaned_entry = _defensive_redact_obj(entry, extra_secrets)
         cleaned_dict = _as_dict(cleaned_entry)
         if cleaned_dict is None:
@@ -883,14 +917,61 @@ def _build_task_prompt(
 type _Chat = list[dict[str, object]]
 
 
+class _Drop(ValueError):
+    pass
+
+
+def _tools(system: str, steps: _Chat) -> tuple[_Chat, bool]:
+    # Older/custom prompts omit the inventory. Use the base set plus observed
+    # optional tools only, and report this fallback separately.
+    inventory = next((line for line in system.splitlines() if line.startswith("Tools: bash(")), "")
+    observed = [s.get("tool") for s in steps] if not inventory else []
+    return openai_tool_schemas(
+        include_board_read="read_board(" in inventory or "read_board" in observed,
+        bench="\nAdditional tool: bench(" in system or "bench" in observed,
+    ), not inventory
+
+
+def _validate_call(tools: _Chat, name: str, args: dict[str, object]) -> None:
+    for tool in tools:
+        function = _as_dict(tool["function"]) or {}
+        if function.get("name") != name:
+            continue
+        params = _as_dict(function["parameters"]) or {}
+        props = _as_dict(params["properties"]) or {}
+        if not set(cast(list[str], params["required"])) <= args.keys() <= props.keys():
+            break
+        for key, value in args.items():
+            spec = _as_dict(props[key]) or {}
+            if spec["type"] == "integer":
+                if type(value) is not int or not cast(
+                    int, spec.get("minimum", -sys.maxsize)
+                ) <= value <= cast(int, spec.get("maximum", sys.maxsize)):
+                    raise _Drop("invalid_arguments")
+            elif (
+                spec["type"] != "string"
+                or not isinstance(value, str)
+                or ("enum" in spec and value not in cast(list[str], spec["enum"]))
+            ):
+                raise _Drop("invalid_arguments")
+        return
+    raise _Drop("invalid_arguments")
+
+
 def _complete_text(value: object) -> str:
-    if not isinstance(value, str) or "[truncated" in value.lower():
+    if (
+        not isinstance(value, str)
+        or value.endswith("... [TRUNCATED]")
+        or re.search(r"\.\.\.\[truncated \d+ chars\]\.\.\.", value)
+    ):
         raise ValueError("missing or clipped field")
     value.encode("utf-8")
     return value
 
 
-def _build_sft_messages(trace: _ParsedTrace, extra_secrets: Sequence[str]) -> _Chat:
+def _build_sft_messages(
+    trace: _ParsedTrace, extra_secrets: Sequence[str]
+) -> tuple[_Chat, _Chat, bool]:
     """Replay live_agent ToolSteps as HF/Qwen chat (use assistant-only loss).
 
     Calls have object-valued function.arguments, with positional IDs since the
@@ -900,12 +981,20 @@ def _build_sft_messages(trace: _ParsedTrace, extra_secrets: Sequence[str]) -> _C
     steps = [s for s in trace.tool_trace if s.get("source") == "trajectory"]
     if not steps or steps[0].get("tool") != "prompt":
         raise ValueError("missing trajectory prompt")
-    prompt = _complete_text(steps[0].get("input_summary"))
+    if any(s.get("trajectory_clipped") for s in steps):
+        raise _Drop("clipped_trajectory")
+
+    def context(raw: object) -> str:
+        text = _complete_text(raw)
+        return _complete_text(_defensive_redact_obj(text, extra_secrets))
+
+    prompt = context(steps[0].get("input_summary"))
     system, sep, task = prompt.partition("\n\n")
     if not sep:
         system, task = "Use the available tools and call finish when done.", prompt
     if not system.strip() or not task.strip():
         raise ValueError("empty prompt")
+    tools, fallback = _tools(system, steps)
     messages: _Chat = [{"role": "system", "content": system}, {"role": "user", "content": task}]
     i = 1
     while i < len(steps):
@@ -916,8 +1005,14 @@ def _build_sft_messages(trace: _ParsedTrace, extra_secrets: Sequence[str]) -> _C
             raise ValueError("incomplete generation")
         raw = _complete_text(step.get("output_summary"))
         # Decode before redacting again: escaped secrets must not survive JSON decoding.
-        action = _as_dict(_defensive_redact_obj(_loads_strict_json(raw), extra_secrets)) or {}
-        content = _complete_text(action.get("content"))
+        action = _as_dict(_loads_strict_json(raw)) or {}
+        if _defensive_redact_obj(action, extra_secrets) != action or "[REDACTED" in json.dumps(
+            action
+        ):
+            raise _Drop("redacted_target")
+        content = _complete_text(
+            "" if "content" in action and action["content"] is None else action.get("content")
+        )
         calls = _as_list(action.get("tool_calls"))
         if not calls:
             raise ValueError("missing calls")
@@ -928,17 +1023,18 @@ def _build_sft_messages(trace: _ParsedTrace, extra_secrets: Sequence[str]) -> _C
             call = _as_dict(item) or {}
             name = _complete_text(call.get("name"))
             args = _as_dict(call.get("arguments"))
-            if (
-                args is None
-                or name not in {"bash", "read_file", "write_file", "search", "bench", "finish"}
-                or i >= len(steps)
-            ):
-                raise ValueError("invalid tool call")
+            if args is None or "__invalid_json__" in json.dumps(args) or i >= len(steps):
+                raise _Drop("invalid_arguments")
+            _validate_call(tools, name, args)
             result = steps[i]
             if result.get("tool") != name or result.get("step_index") != i:
                 raise ValueError("unmatched result")
             executed = _loads_strict_json(_complete_text(result.get("input_summary")))
-            if _defensive_redact_obj(executed, extra_secrets) != args:
+            if _defensive_redact_obj(
+                executed, extra_secrets
+            ) != executed or "[REDACTED" in json.dumps(executed):
+                raise _Drop("redacted_target")
+            if json.dumps(executed, sort_keys=True) != json.dumps(args, sort_keys=True):
                 raise ValueError("mismatched arguments")
             encoded = json.dumps(args, ensure_ascii=False, allow_nan=False)
             _complete_text(encoded)
@@ -946,9 +1042,12 @@ def _build_sft_messages(trace: _ParsedTrace, extra_secrets: Sequence[str]) -> _C
             functions.append(
                 {"id": call_id, "type": "function", "function": {"name": name, "arguments": args}}
             )
-            observation = result.get("output_summary")
-            if not isinstance(observation, str):
-                raise ValueError("missing observation")
+            try:
+                observation = context(result.get("output_summary"))
+            except UnicodeError:
+                raise _Drop("invalid_unicode") from None
+            except ValueError:
+                raise _Drop("clipped_observation") from None
             messages.append(
                 {"role": "tool", "tool_call_id": call_id, "name": name, "content": observation}
             )
@@ -958,7 +1057,7 @@ def _build_sft_messages(trace: _ParsedTrace, extra_secrets: Sequence[str]) -> _C
                     s.get("tool") not in ("witness.verify", "witness.screen") for s in steps[i:]
                 ):
                     raise ValueError("nonterminal finish")
-                return messages
+                return messages, tools, fallback
     raise ValueError("missing finish")
 
 
@@ -1059,9 +1158,8 @@ def _best_first_top_pairs(
     rejected_score: Callable[[_ParsedTrace], float],
     priority: int,
     direction: DirectionKind,
-    limit: int,
-) -> list[_DpoCandidate]:
-    """Select top ``limit`` DPO pairs via exact-margin best-first search.
+) -> Iterator[_DpoCandidate]:
+    """Stream DPO pairs via exact-margin best-first search.
 
     Both ``chosen_items`` and ``rejected_items`` are scored with exact rational
     values (``Fraction(score)``) and ordered by ``(-score, record_id)`` and
@@ -1071,10 +1169,8 @@ def _best_first_top_pairs(
     has lexicographic key ``(-exact_margin, c.record_id, r.record_id)`` strictly
     greater than ``(ci, ri)``. Popping from the min-heap therefore yields pairs
     in exact exhaustive deterministic order, allowing immediate termination at
-    ``len(accepted) == limit`` even on exact ties or sub-ULP score differences.
+    the accepted decision cap even on exact ties or sub-ULP score differences.
     """
-    if not chosen_items or not rejected_items or limit <= 0:
-        return []
 
     c_scored: list[tuple[_ParsedTrace, Fraction]] = []
     for item in chosen_items:
@@ -1087,7 +1183,7 @@ def _best_first_top_pairs(
         if math.isfinite(raw):
             r_scored.append((item, Fraction(raw)))
     if not c_scored or not r_scored:
-        return []
+        return
 
     c_sorted = sorted(c_scored, key=lambda pair: (-pair[1], pair[0].record_id))
     r_sorted = sorted(r_scored, key=lambda pair: (pair[1], pair[0].record_id))
@@ -1102,9 +1198,7 @@ def _best_first_top_pairs(
         )
     ]
     visited: set[tuple[int, int]] = {(0, 0)}
-    accepted: list[_DpoCandidate] = []
-
-    while heap and len(accepted) < limit:
+    while heap:
         neg_exact_margin, _, _, ci, ri = heapq.heappop(heap)
         if neg_exact_margin >= 0:
             break
@@ -1123,9 +1217,7 @@ def _best_first_top_pairs(
         if margin is not None:
             # Rank by exact rational margin while keeping rounded ``margin`` for JSON output.
             sort_key = (neg_exact_margin, priority, c_trace.record_id, r_trace.record_id)
-            accepted.append((sort_key, c_trace, r_trace, margin))
-            if len(accepted) >= limit:
-                break
+            yield sort_key, c_trace, r_trace, margin
 
         if ci + 1 < len(c_sorted) and (ci + 1, ri) not in visited:
             visited.add((ci + 1, ri))
@@ -1152,27 +1244,21 @@ def _best_first_top_pairs(
                 ),
             )
 
-    accepted.sort(key=lambda item: item[0])
-    return accepted[:limit]
-
 
 def _select_top_dpo_pairs_for_bucket(
     chosen_bucket: Sequence[_ParsedTrace],
     rejected_bucket: Sequence[_ParsedTrace],
     *,
     direction: DirectionKind,
-    limit: int,
-) -> list[_DpoCandidate]:
-    """Select at most ``limit`` deterministic DPO pairs within a single train/val split."""
-    if not chosen_bucket or not rejected_bucket or limit <= 0:
-        return []
+) -> Iterator[_DpoCandidate]:
+    """Merge score streams without materializing the Cartesian product."""
 
     neg_rejected = [r for r in rejected_bucket if r.split == "rlvr_negative"]
     pos_rejected = [r for r in rejected_bucket if r.split == "rlvr_positive"]
 
-    candidates: list[_DpoCandidate] = []
+    candidates: list[Iterator[_DpoCandidate]] = []
     if neg_rejected:
-        candidates.extend(
+        candidates.append(
             _best_first_top_pairs(
                 chosen_bucket,
                 neg_rejected,
@@ -1180,7 +1266,6 @@ def _select_top_dpo_pairs_for_bucket(
                 rejected_score=lambda t: t.reward,
                 priority=0,
                 direction=direction,
-                limit=limit,
             )
         )
 
@@ -1195,7 +1280,7 @@ def _select_top_dpo_pairs_for_bucket(
         ]
 
         if chosen_with_ratio and pos_with_ratio:
-            candidates.extend(
+            candidates.append(
                 _best_first_top_pairs(
                     chosen_with_ratio,
                     pos_with_ratio,
@@ -1203,7 +1288,6 @@ def _select_top_dpo_pairs_for_bucket(
                     rejected_score=lambda t: cast(float, t.improvement_ratio),
                     priority=1,
                     direction=direction,
-                    limit=limit,
                 )
             )
 
@@ -1217,7 +1301,7 @@ def _select_top_dpo_pairs_for_bucket(
 
         if pos_without_ratio:
             chosen_with_metric = [c for c in chosen_bucket if c.metric is not None]
-            candidates.extend(
+            candidates.append(
                 _best_first_top_pairs(
                     chosen_with_metric,
                     pos_without_ratio,
@@ -1225,12 +1309,11 @@ def _select_top_dpo_pairs_for_bucket(
                     rejected_score=_metric_rejected_score,
                     priority=1,
                     direction=direction,
-                    limit=limit,
                 )
             )
         if chosen_without_ratio and pos_with_ratio:
             pos_with_ratio_metric = [r for r in pos_with_ratio if r.metric is not None]
-            candidates.extend(
+            candidates.append(
                 _best_first_top_pairs(
                     chosen_without_ratio,
                     pos_with_ratio_metric,
@@ -1238,12 +1321,10 @@ def _select_top_dpo_pairs_for_bucket(
                     rejected_score=_metric_rejected_score,
                     priority=1,
                     direction=direction,
-                    limit=limit,
                 )
             )
 
-    candidates.sort(key=lambda item: item[0])
-    return candidates[:limit]
+    return heapq.merge(*candidates, key=lambda item: item[0])
 
 
 def _serialize_jsonl(rows: Sequence[Mapping[str, object]]) -> bytes:
@@ -1439,6 +1520,9 @@ def build_corpus(
         bucket[key] += 1
 
     chats: dict[str, _Chat] = {}
+    inventories: dict[str, _Chat] = {}
+    reasons: dict[str, int] = {}
+    fallbacks = missing_base = 0
     invalid_chats: dict[str, int] = {}
     context_mismatches = 0
     no_decision = 0
@@ -1447,8 +1531,13 @@ def build_corpus(
         for traces in pool.values():
             for candidate in traces:
                 try:
-                    chats[candidate.record_id] = _build_sft_messages(candidate, cfg.extra_secrets)
-                except (ValueError, RecursionError, OverflowError):
+                    chat, schemas, unknown = _build_sft_messages(candidate, cfg.extra_secrets)
+                    chats[candidate.record_id] = chat
+                    inventories[candidate.record_id] = schemas
+                    fallbacks += int(unknown)
+                except (ValueError, RecursionError, OverflowError) as exc:
+                    reason = str(exc) if isinstance(exc, _Drop) else "invalid_or_incomplete"
+                    reasons[reason] = reasons.get(reason, 0) + 1
                     # Count only fixed labels. Parser errors can contain private input.
                     label = candidate.split
                     invalid_chats[label] = invalid_chats.get(label, 0) + 1
@@ -1459,6 +1548,7 @@ def build_corpus(
             continue
         sft_row: dict[str, object] = {
             "messages": messages,
+            "tools": inventories[trace.record_id],
             "metadata": {
                 "record_id": trace.record_id,
                 "problem_id": trace.problem_id,
@@ -1492,7 +1582,7 @@ def build_corpus(
     dpo_train_rows: list[dict[str, object]] = []
     dpo_val_rows: list[dict[str, object]] = []
 
-    for problem_id in sorted(sft_by_problem):
+    for problem_id in sorted(sft_by_problem) if cfg.include_dpo else ():
         chosen_list = sft_by_problem[problem_id]
         rejected_list = rejected_pool_by_problem.get(problem_id, [])
         if not rejected_list:
@@ -1524,39 +1614,37 @@ def build_corpus(
         # Partition before ranking so incompatible seeds cannot exhaust top-k.
         def compatible_pairs(
             left: list[_ParsedTrace], right: list[_ParsedTrace], resolved: DirectionKind
-        ) -> list[_DpoCandidate]:
-            nonlocal context_mismatches
+        ) -> Iterator[_DpoCandidate]:
+            nonlocal context_mismatches, missing_base
             groups: dict[tuple[str | None, str], tuple[list[_ParsedTrace], list[_ParsedTrace]]] = {}
             for side, bucket in enumerate((left, right)):
                 for item in bucket:
-                    context = json.dumps(chats[item.record_id][:2], sort_keys=True)
+                    if not item.base_sha or not item.base_sha.strip():
+                        missing_base += 1
+                        continue
+                    context = json.dumps(
+                        [chats[item.record_id][:2], inventories[item.record_id]], sort_keys=True
+                    )
                     groups.setdefault((item.base_sha, context), ([], []))[side].append(item)
-            context_mismatches += len(left) * len(right)
-            pairs: list[_DpoCandidate] = []
+            context_mismatches += sum(len(a) for a, _ in groups.values()) * sum(
+                len(b) for _, b in groups.values()
+            )
+            pairs: list[Iterator[_DpoCandidate]] = []
             for good, bad in groups.values():
                 context_mismatches -= len(good) * len(bad)
-                pairs.extend(
-                    _select_top_dpo_pairs_for_bucket(
-                        good, bad, direction=resolved, limit=cfg.max_pairs_per_problem
-                    )
-                )
-            return pairs
+                pairs.append(_select_top_dpo_pairs_for_bucket(good, bad, direction=resolved))
+            return heapq.merge(*pairs, key=lambda item: item[0])
 
         train_pairs = compatible_pairs(chosen_train, rejected_train, direction)
         val_pairs = compatible_pairs(chosen_val, rejected_val, direction)
 
-        tagged: list[
-            tuple[tuple[Fraction, int, str, str], DatasetSplit, _ParsedTrace, _ParsedTrace, float]
-        ] = []
-        for key, c, r, margin in train_pairs:
-            tagged.append((key, "train", c, r, margin))
-        for key, c, r, margin in val_pairs:
-            tagged.append((key, "val", c, r, margin))
-        tagged.sort(key=lambda item: (item[0], item[1]))
-        selected = tagged[: cfg.max_pairs_per_problem]
-
         seen_decisions: set[str] = set()
-        for _, split_name, chosen, rejected, margin in selected:
+        for _, chosen, rejected, margin in heapq.merge(
+            train_pairs, val_pairs, key=lambda item: item[0]
+        ):
+            split_name = assign_dataset_split(
+                problem_id, chosen.attempt_id, val_ratio=cfg.val_ratio
+            )
             # TRL conversational DPO: compare the first divergent decision under
             # identical history. Never optimize likelihood of environment output.
             win, loss = chats[chosen.record_id], chats[rejected.record_id]
@@ -1586,6 +1674,8 @@ def build_corpus(
             else:
                 dpo_train_rows.append(dpo_row)
                 _bump_problem(problem_id, "dpo_train")
+            if len(seen_decisions) >= cfg.max_pairs_per_problem:
+                break
 
     rlvr_task_rows: list[dict[str, object]] = []
     for problem_id in sorted(verified_positives_by_problem):
@@ -1659,6 +1749,12 @@ def build_corpus(
         "rlvr_tasks.jsonl": (_serialize_jsonl(rlvr_task_rows), len(rlvr_task_rows)),
     }
 
+    # Recheck decoded leaves of the exact bytes before publishing any file.
+    for payload, _ in artifacts.values():
+        for line in payload.splitlines():
+            row = _loads_strict_json(line.decode())
+            if _defensive_redact_obj(row, cfg.extra_secrets, max_str_chars=sys.maxsize) != row:
+                raise ValueError("unsafe serialized training artifact")
     output_provenance: dict[str, dict[str, object]] = {}
     for filename, (payload, record_count) in artifacts.items():
         file_sha = _atomic_write_bytes(target_dir / filename, payload)
@@ -1677,6 +1773,9 @@ def build_corpus(
             "records_valid": len(parsed_traces),
             "invalid_or_incomplete_chats": sum(invalid_chats.values()),
             "chat_drops_by_source_split": invalid_chats,
+            "chat_drops_by_reason": reasons,
+            "tool_schema_fallbacks": fallbacks,
+            "dpo_missing_base": missing_base,
             "dpo_context_mismatches": context_mismatches,
             "dpo_no_common_decision": no_decision,
             "dpo_duplicate_decisions": duplicate_decisions,
@@ -1718,6 +1817,13 @@ def build_corpus(
         counts_by_model=counts_by_model,
         manifest_path=str(manifest_path),
         manifest_sha256=manifest_sha,
+        chat_drops_by_reason=reasons,
+        chat_drops_by_source_split=invalid_chats,
+        tool_schema_fallbacks=fallbacks,
+        dpo_missing_base=missing_base,
+        dpo_context_mismatches=context_mismatches,
+        dpo_no_common_decision=no_decision,
+        dpo_duplicate_decisions=duplicate_decisions,
     )
 
 
@@ -1767,6 +1873,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Minimum relative improvement ratio required for SFT / DPO chosen records (default: 0.005).",
     )
     parser.add_argument(
+        "--include-dpo",
+        action="store_true",
+        help="Enable experimental DPO decision pairs (off by default).",
+    )
+    parser.add_argument(
         "--max-pairs-per-problem",
         type=int,
         default=DEFAULT_MAX_PAIRS_PER_PROBLEM,
@@ -1803,6 +1914,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             min_replicates=cast(int, args.min_replicates),
             min_evidence_level=cast(int, args.min_evidence_level),
             min_improvement_ratio=cast(float, args.min_improvement_ratio),
+            include_dpo=args.include_dpo,
             max_pairs_per_problem=cast(int, args.max_pairs_per_problem),
             direction=cast(DirectionKind | None, args.direction),
             strict=bool(args.strict),

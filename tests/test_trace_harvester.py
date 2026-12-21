@@ -1857,6 +1857,42 @@ def test_invalid_vs_absent_problem_metric_metadata(tmp_path: Path) -> None:
     assert traces[0].split == "sft_positive"
 
 
+def test_trajectory_budget_and_structured_redaction() -> None:
+    import swarmlab.rlvr.trace_harvester as h
+
+    steps: list[dict[str, object]] = [
+        {
+            "source": "trajectory",
+            "tool": "llm.turn",
+            "output_summary": r'{"arguments":{"\u0061pi_key":"private-value","cmd":"export password=x"}}',
+        }
+    ]
+
+    def harvest() -> tuple[dict[str, object], ...]:
+        return h._build_tool_trace(
+            run_id="r",
+            attempt_id="a",
+            problem_id="p",
+            rollout_id=None,
+            is_ambiguous_attempt=False,
+            ambiguous_rollouts=set(),
+            journals={"a": [h._JournalEntry("r", None, "a", {"source": "journal"})]},
+            telemetry=h._TelemetryIndex(),
+            trajectory_steps={("a", "p"): steps},
+            config=HarvestConfig(max_trace_events=1),
+            counters=h._MutableCounters(),
+        )
+
+    (step,) = harvest()
+    assert not step.get("trajectory_clipped")
+    assert json.loads(str(step["output_summary"]))["arguments"] == {
+        "api_key": "[REDACTED]",
+        "cmd": "export [REDACTED]",
+    }
+    steps.append({"source": "trajectory", "tool": "finish"})
+    assert harvest()[0]["trajectory_clipped"]
+
+
 def test_secret_redaction_patterns_and_extra_secret_idempotency() -> None:
     fake_home = "/ho" + "me/alice/keys/id_rsa"
     sample = (

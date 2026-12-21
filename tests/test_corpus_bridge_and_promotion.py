@@ -249,7 +249,7 @@ def test_corpus_bridge_end_to_end_sft_dpo_rlvr_and_manifest(tmp_path: Path) -> N
         encoding="utf-8",
     )
 
-    cfg = BridgeConfig(val_ratio=0.0)
+    cfg = BridgeConfig(val_ratio=0.0, include_dpo=True)
     rep = build_corpus(harvest_path, out_dir, cfg)
     assert rep.schema_version == BRIDGE_SCHEMA_VERSION
     assert rep.records_read == 5
@@ -443,7 +443,7 @@ def test_corpus_bridge_defensive_redaction_and_symlinks(tmp_path: Path) -> None:
         assert _FAKE_ANTHROPIC_KEY not in blob
         assert _FAKE_GH_TOKEN not in blob
         assert _FAKE_CUSTOM_SECRET not in blob
-    assert "[REDACTED]" in (out_dir / "sft_train.jsonl").read_text(encoding="utf-8")
+    assert not (out_dir / "sft_train.jsonl").read_bytes()
 
     # Refuse symlink input file.
     link_in = tmp_path / "link_in.jsonl"
@@ -510,7 +510,7 @@ def test_corpus_bridge_deterministic_split_and_dpo_cap(tmp_path: Path) -> None:
     in_a.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
     in_b.write_text("\n".join(json.dumps(r) for r in reversed(rows)) + "\n", encoding="utf-8")
 
-    cfg = BridgeConfig(val_ratio=0.25, max_pairs_per_problem=12)
+    cfg = BridgeConfig(include_dpo=True, val_ratio=0.25, max_pairs_per_problem=12)
     out_a = tmp_path / "out_a"
     out_b = tmp_path / "out_b"
     rep_a = build_corpus(in_a, out_a, cfg)
@@ -1586,7 +1586,9 @@ def test_r2_b4_dpo_train_val_disjoint_across_chosen_and_rejected(tmp_path: Path)
     in_path = tmp_path / "disjoint.jsonl"
     in_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
     out_dir = tmp_path / "out"
-    rep = build_corpus(in_path, out_dir, BridgeConfig(val_ratio=0.35, max_pairs_per_problem=50))
+    rep = build_corpus(
+        in_path, out_dir, BridgeConfig(include_dpo=True, val_ratio=0.35, max_pairs_per_problem=50)
+    )
     assert rep.dpo_train_count > 0
     assert rep.dpo_val_count > 0
     assert rep.dpo_train_count + rep.dpo_val_count == 50
@@ -1649,7 +1651,9 @@ def test_r2_b4_dpo_train_val_disjoint_across_chosen_and_rejected(tmp_path: Path)
     big_in = tmp_path / "big.jsonl"
     big_in.write_text("\n".join(json.dumps(r) for r in big_rows) + "\n", encoding="utf-8")
     big_rep = build_corpus(
-        big_in, tmp_path / "big_out", BridgeConfig(val_ratio=0.0, max_pairs_per_problem=16)
+        big_in,
+        tmp_path / "big_out",
+        BridgeConfig(include_dpo=True, val_ratio=0.0, max_pairs_per_problem=16),
     )
     assert big_rep.dpo_train_count == 16
     top_row = _read_jsonl(tmp_path / "big_out" / "dpo_train.jsonl")[0]
@@ -1694,13 +1698,14 @@ def test_r2_b5_canonical_record_id_and_complete_canary_redaction(tmp_path: Path)
                 delta_pct=30.0 - idx,
                 reward=0.85,
                 patch_diff=f"diff --git a/c.py b/c.py\n@@ -1 +1 @@\n-old\n+v={idx} # {_FAKE_CUSTOM_SECRET}\n",
-                tool_trace=_episode(f"echo {_FAKE_ANTHROPIC_KEY}"),
+                tool_trace=_episode(f"echo positive{idx}"),
             )
         )
         records.append(
             _make_trace_dict(
                 problem_id=f"prob_{id_canary}",
                 attempt_id=f"att_neg_{idx}_{id_canary}",
+                tool_trace=_episode(f"echo negative{idx}"),
                 base_sha=f"sha_{id_canary}",
                 receipt_id=f"rcpt_neg_{idx}_{_FAKE_GH_TOKEN}",
                 run_id=f"run_{_FAKE_ANTHROPIC_KEY}",
@@ -1724,6 +1729,7 @@ def test_r2_b5_canonical_record_id_and_complete_canary_redaction(tmp_path: Path)
         out_dir,
         BridgeConfig(
             val_ratio=0.4,
+            include_dpo=True,
             max_pairs_per_problem=256,
             extra_secrets=(
                 _FAKE_CUSTOM_SECRET,
@@ -2339,7 +2345,7 @@ def test_r2_end_to_end_real_harvest_to_jsonl_into_corpus_bridge(tmp_path: Path) 
     b_report = build_corpus(
         harvested_jsonl,
         corpus_dir,
-        BridgeConfig(val_ratio=0.0, strict=True),
+        BridgeConfig(val_ratio=0.0, strict=True, include_dpo=True),
     )
     assert b_report.skipped_invalid == 0
     assert b_report.sft_train_count == 1
@@ -2361,6 +2367,148 @@ def test_r2_end_to_end_real_harvest_to_jsonl_into_corpus_bridge(tmp_path: Path) 
     assert pair["prompt"] == chat[:2]
     assert pair["chosen"] == [chat[2]]
     assert pair["rejected"][0]["tool_calls"][0]["function"]["arguments"]["cmd"].startswith(neg_aid)
+
+
+@pytest.mark.parametrize(
+    ("raw", "reason"),
+    [
+        (r'{"cmd":[{"\u0061pi_key":"private-value"}]}', "redacted_target"),
+        ('{"cmd":{"api_key":\n"private-value"}}', "redacted_target"),
+        ('{"cmd":"export password=x"}', "redacted_target"),
+        ('{"cmd":"[REDACTED]"}', "redacted_target"),
+        ('{"cmd":"__invalid_json__"}', "invalid_arguments"),
+        ('{"cmd":{"__invalid_json__":true}}', "invalid_arguments"),
+        ('{"cmd":"ls","timeout_s":true}', "invalid_arguments"),
+        ('{"cmd":"ls","timeout_s":0}', "invalid_arguments"),
+        ('{"command":"ls"}', "invalid_arguments"),
+        ("{}", "invalid_arguments"),
+    ],
+)
+def test_replay_target_guard(tmp_path: Path, raw: str, reason: str) -> None:
+    steps = _episode("ls")
+    steps[1]["output_summary"] = (
+        '{"content":null,"tool_calls":[{"name":"bash","arguments":' + raw + "}]}"
+    )
+    steps[2]["input_summary"] = raw
+    source = tmp_path / "input"
+    source.write_text(json.dumps(_make_trace_dict(tool_trace=steps)))
+    report = build_corpus(source, tmp_path / "out")
+    assert report.chat_drops_by_reason == {reason: 1}
+    assert not (tmp_path / "out/sft_train.jsonl").read_bytes()
+
+
+def test_replay_context_and_cli_counts(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from swarmlab.rlvr.corpus_bridge import main
+
+    rows: list[dict[str, object]] = []
+    for i, obs in enumerate(
+        [
+            "x" * 2033 + "... [TRUNCATED]",
+            "a\n...[truncated 92 chars]...\nb",
+            "\ud800",
+            "[truncated: 400 bytes total]",
+            "ok",
+            "ok",
+            "ok",
+        ]
+    ):
+        steps = _episode("ls")
+        steps[0]["input_summary"] = (
+            "Tools: bash(cmd, timeout_s?), read_board(after_seq?, kind?), finish(summary).\nAdditional tool: bench(reps=3)\n\nTask"
+        )
+        steps[1]["output_summary"] = json.dumps(
+            {
+                "content": [
+                    None,
+                    None,
+                    None,
+                    None,
+                    "quoting [truncated",
+                    "export password=x",
+                    False,
+                ][i],
+                "tool_calls": [{"name": "read_board", "arguments": {}}],
+            }
+        )
+        steps[2].update(tool="read_board", input_summary="{}", output_summary=obs)
+        rows.append(_make_trace_dict(attempt_id=str(i), tool_trace=steps))
+    source = tmp_path / "in"
+    source.write_text("\n".join(map(json.dumps, rows)))
+    out = tmp_path / "out"
+    assert main(["--in", str(source), "--out-dir", str(out), "--val-ratio", "0"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert (
+        report["chat_drops_by_reason"]
+        == json.loads((out / "manifest.json").read_text())["counts"]["chat_drops_by_reason"]
+        == {
+            "clipped_observation": 2,
+            "invalid_unicode": 1,
+            "redacted_target": 1,
+            "invalid_or_incomplete": 1,
+        }
+    )
+    chats = [json.loads(line) for line in (out / "sft_train.jsonl").read_text().splitlines()]
+    assert sorted(row["messages"][2]["content"] for row in chats) == ["", "quoting [truncated"]
+    assert {"bench", "read_board"} <= {t["function"]["name"] for t in chats[0]["tools"]}
+    assert report["tool_schema_fallbacks"] == 0
+
+
+def test_serialized_guard_precedes_publication(tmp_path: Path) -> None:
+    source = tmp_path / "input"
+    source.write_text(json.dumps(_make_trace_dict()))
+    out = tmp_path / "out"
+    with (
+        patch(
+            "swarmlab.rlvr.corpus_bridge._serialize_jsonl",
+            return_value=b'{"nested":[{"\\u0061pi_key":"private-value"}]}\n',
+        ),
+        pytest.raises(ValueError, match="unsafe serialized"),
+    ):
+        build_corpus(source, out)
+    assert not list(out.glob("*.jsonl"))
+
+
+def test_truncated_after_finish_is_not_complete(tmp_path: Path) -> None:
+    steps = _episode("ls")
+    steps[0]["trajectory_clipped"] = True
+    source = tmp_path / "input"
+    source.write_text(json.dumps(_make_trace_dict(tool_trace=steps)))
+    report = build_corpus(source, tmp_path / "out")
+    assert report.chat_drops_by_reason == {"clipped_trajectory": 1}
+    assert report.sft_train_count + report.sft_val_count == 0
+
+
+def test_experimental_pairs_backfill(tmp_path: Path) -> None:
+    rows = [_make_trace_dict(tool_trace=_episode("ls"))]
+    for i, cmd in enumerate(["ls", "pwd", "pwd", "cat"]):
+        rows.append(
+            _make_trace_dict(
+                attempt_id=f"n{i}",
+                split="rlvr_negative",
+                verdict="fail",
+                promoted=False,
+                metric=None,
+                delta_pct=None,
+                reward=-1 + i / 10,
+                tool_trace=_episode(cmd),
+                patch_diff="diff --git a/x b/x\n+broken\n",
+            )
+        )
+    source = tmp_path / "in"
+    source.write_text("\n".join(map(json.dumps, rows)))
+    assert not build_corpus(source, tmp_path / "off", BridgeConfig(val_ratio=0)).dpo_train_count
+    cfg = BridgeConfig(val_ratio=0, include_dpo=True, max_pairs_per_problem=2)
+    report = build_corpus(source, tmp_path / "on", cfg)
+    assert (
+        report.dpo_train_count,
+        report.dpo_duplicate_decisions,
+        report.dpo_no_common_decision,
+    ) == (2, 1, 1)
+    assert report.tool_schema_fallbacks == 5
+    for row in rows:
+        row["base_sha"] = None
+    source.write_text("\n".join(map(json.dumps, rows)))
+    assert not build_corpus(source, tmp_path / "missing", cfg).dpo_train_count
 
 
 def test_incomplete_actions_and_seed_mismatch(tmp_path: Path) -> None:
@@ -2404,7 +2552,7 @@ def test_incomplete_actions_and_seed_mismatch(tmp_path: Path) -> None:
     source = tmp_path / "records.jsonl"
     source.write_text("\n".join(map(json.dumps, records)))
     out = tmp_path / "out"
-    report = build_corpus(source, out, BridgeConfig(val_ratio=0.0))
+    report = build_corpus(source, out, BridgeConfig(val_ratio=0.0, include_dpo=True))
     assert report.sft_train_count == 1 and report.dpo_train_count == 1
     counts = json.loads((out / "manifest.json").read_text())["counts"]
     assert counts["invalid_or_incomplete_chats"] == 6
@@ -2602,7 +2750,7 @@ def test_r3_b4_bounded_deterministic_dpo_selection_on_equal_rewards(tmp_path: Pa
         rep = build_corpus(
             in_path,
             out_dir,
-            BridgeConfig(val_ratio=0.0, max_pairs_per_problem=5),
+            BridgeConfig(include_dpo=True, val_ratio=0.0, max_pairs_per_problem=5),
         )
 
     assert rep.dpo_train_count == 5
@@ -2691,7 +2839,7 @@ def test_r4_b4_near_equal_scores_match_exhaustive_ordering(tmp_path: Path) -> No
         rep = build_corpus(
             in_path,
             out_dir,
-            BridgeConfig(val_ratio=0.0, max_pairs_per_problem=limit),
+            BridgeConfig(include_dpo=True, val_ratio=0.0, max_pairs_per_problem=limit),
         )
         assert rep.dpo_train_count == limit
         dpo_rows = _read_jsonl(out_dir / "dpo_train.jsonl")
@@ -2749,7 +2897,7 @@ def test_r5_b4_tiny_positive_margins_terminate_in_constant_heap_work(tmp_path: P
         rep = build_corpus(
             in_path,
             out_dir,
-            BridgeConfig(val_ratio=0.0, max_pairs_per_problem=1),
+            BridgeConfig(include_dpo=True, val_ratio=0.0, max_pairs_per_problem=1),
         )
 
     assert rep.dpo_train_count == 0
@@ -2847,7 +2995,9 @@ def test_r3_b4_global_attempt_id_split_disjoint_across_problems(tmp_path: Path) 
     in_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
     out_dir = tmp_path / "global_split_out"
 
-    rep = build_corpus(in_path, out_dir, BridgeConfig(val_ratio=0.4, max_pairs_per_problem=32))
+    rep = build_corpus(
+        in_path, out_dir, BridgeConfig(include_dpo=True, val_ratio=0.4, max_pairs_per_problem=32)
+    )
     assert rep.sft_train_count > 0 and rep.sft_val_count > 0
     assert rep.dpo_train_count > 0 and rep.dpo_val_count > 0
 
