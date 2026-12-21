@@ -321,6 +321,20 @@ def _get_str_list(obj: Mapping[str, object], key: str) -> tuple[str, ...]:
     return tuple(cast(list[str], items))
 
 
+def _get_optional_build_sha(obj: Mapping[str, object], key: str = "build_sha") -> str | None:
+    value = obj.get(key)
+    if not isinstance(value, str):
+        return None
+    if (
+        not value
+        or value != value.strip()
+        or len(value) > 128
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
+    ):
+        return None
+    return value
+
+
 def _origin(url: str) -> tuple[str, str, int | None]:
     parts = urllib.parse.urlsplit(url)
     scheme = parts.scheme.lower()
@@ -444,6 +458,7 @@ class WorkerHealth:
     available_verify_slots: int | None = None
     verify_pins: bool = False
     exclusive_verify: bool = False
+    build_sha: str | None = None
 
     @property
     def free_slots(self) -> int:
@@ -785,6 +800,7 @@ class RemoteWorkerClient:
                 active_verifies=(
                     _get_int(obj, "active_verifies") if "active_verifies" in obj else 0
                 ),
+                build_sha=_get_optional_build_sha(obj),
             )
         )
 

@@ -18,7 +18,12 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from swarmlab.cluster.host_pressure import parse_host_pressure
-from swarmlab.cluster.registry import WorkerRecord, WorkerRegistry, WorkerSnapshot
+from swarmlab.cluster.registry import (
+    WorkerRecord,
+    WorkerRegistry,
+    WorkerSnapshot,
+    parse_worker_build_sha,
+)
 from swarmlab.core.portfolio import AllocationPlan, HillSpec, PoolHeadroom, allocate_portfolio
 
 MAX_STATE_BYTES = 4 * 1024 * 1024
@@ -421,6 +426,12 @@ class WorkerHealthPoller:
             parse_host_pressure(data["host_pressure"]) if "host_pressure" in data else (0, False)
         )
 
+        # Malformed build_sha degrades to None and must never fail worker liveness.
+        try:
+            build_sha = parse_worker_build_sha(data)
+        except ValueError:
+            build_sha = None
+
         try:
             return self.registry.heartbeat(
                 w.worker_id,
@@ -431,6 +442,7 @@ class WorkerHealthPoller:
                 daemon_id=daemon_id,
                 pressure_bps=pressure_bps,
                 pressure_saturated=pressure_saturated,
+                build_sha=build_sha,
                 expected_epoch=snap.epoch,
                 clamp_active=True,
                 now=now,

@@ -29,6 +29,13 @@ _BUILD_SHA_MAX_LEN = 128
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$", re.ASCII)
 
 
+class _UnsetType:
+    __slots__ = ()
+
+
+_UNSET = _UnsetType()
+
+
 def _require_instance[T](value: object, expected: type[T], name: str) -> T:
     if not isinstance(value, expected):
         raise ValueError(f"{name} must be a {expected.__name__}")
@@ -409,8 +416,12 @@ class WorkerRegistry:
                 or existing.metadata.get("daemon_id") != stored.metadata.get("daemon_id")
             ):
                 self._bump_epoch_locked(stored.worker_id)
-            if self._expected_build_sha is not None and stored.has_sha_mismatch(
+            prev_mismatch = existing is not None and existing.has_sha_mismatch(
                 self._expected_build_sha
+            )
+            updated_mismatch = stored.has_sha_mismatch(self._expected_build_sha)
+            if updated_mismatch and (
+                not prev_mismatch or existing is None or existing.build_sha != stored.build_sha
             ):
                 logger.warning(
                     "worker build_sha mismatch on register: worker_id=%s build_sha=%s expected_build_sha=%s",
@@ -431,7 +442,7 @@ class WorkerRegistry:
         daemon_id: str | None = None,
         pressure_bps: int | None = None,
         pressure_saturated: bool | None = None,
-        build_sha: str | None = None,
+        build_sha: str | _UnsetType | None = _UNSET,
         expected_epoch: int | None = None,
         clamp_active: bool = False,
         now: float | None = None,
@@ -447,9 +458,12 @@ class WorkerRegistry:
         Optional ``draining``, ``witness_only``, and ``daemon_id`` updates are
         applied atomically inside the lock only if ``worker_id`` is still
         registered (and matches ``expected_epoch`` when provided). Omitting a
-        field preserves its current registry value. If ``daemon_id`` changes
-        from a previously recorded value, the worker's registration epoch
-        advances so supervisors detect process restarts.
+        field preserves its current registry value, except ``build_sha``: when
+        omitted, ``build_sha`` is preserved only if ``daemon_id`` did not change
+        (a daemon replacement clears stale predecessor ``build_sha`` to ``None``),
+        and passing ``build_sha=None`` explicitly clears any stored ``build_sha``.
+        If ``daemon_id`` changes from a previously recorded value, the worker's
+        registration epoch advances so supervisors detect process restarts.
         """
         _require_nonempty_str(worker_id, "worker_id")
         if active_slots is not None:
@@ -466,7 +480,7 @@ class WorkerRegistry:
             _require_int(pressure_bps, "pressure_bps", minimum=0, maximum=10000)
         if pressure_saturated is not None:
             _require_bool(pressure_saturated, "pressure_saturated")
-        if build_sha is not None:
+        if not isinstance(build_sha, _UnsetType):
             _require_optional_build_sha(build_sha, "build_sha")
         if expected_epoch is not None:
             _require_int(expected_epoch, "expected_epoch", minimum=1)
@@ -506,6 +520,11 @@ class WorkerRegistry:
                 if prev_daemon and prev_daemon != daemon_id:
                     daemon_changed = True
                 meta["daemon_id"] = daemon_id
+            prev_mismatch = existing.has_sha_mismatch(self._expected_build_sha)
+            if isinstance(build_sha, _UnsetType):
+                next_build_sha: str | None = None if daemon_changed else existing.build_sha
+            else:
+                next_build_sha = build_sha
             updated = replace(
                 existing,
                 active_slots=new_active,
@@ -520,16 +539,13 @@ class WorkerRegistry:
                     if pressure_saturated is None
                     else pressure_saturated
                 ),
-                build_sha=existing.build_sha if build_sha is None else build_sha,
+                build_sha=next_build_sha,
             )
             self._workers[worker_id] = updated
             if daemon_changed:
                 self._bump_epoch_locked(worker_id)
-            if (
-                build_sha is not None
-                and self._expected_build_sha is not None
-                and updated.has_sha_mismatch(self._expected_build_sha)
-            ):
+            updated_mismatch = updated.has_sha_mismatch(self._expected_build_sha)
+            if updated_mismatch and (not prev_mismatch or existing.build_sha != updated.build_sha):
                 logger.warning(
                     "worker build_sha mismatch on heartbeat: worker_id=%s build_sha=%s expected_build_sha=%s",
                     worker_id,
