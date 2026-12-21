@@ -103,6 +103,8 @@ class WorkerCapability:
     draining: bool = False
     healthy: bool = True
     witness_only: bool = False
+    pressure_bps: int = 0
+    pressure_saturated: bool = False
 
     def __post_init__(self) -> None:
         _require_nonempty_str(self.worker_id, "worker_id")
@@ -115,6 +117,8 @@ class WorkerCapability:
         _require_bool(self.draining, "draining")
         _require_bool(self.healthy, "healthy")
         _require_bool(self.witness_only, "witness_only")
+        _require_int(self.pressure_bps, "pressure_bps", minimum=0, maximum=10000)
+        _require_bool(self.pressure_saturated, "pressure_saturated")
 
     @property
     def free_slots(self) -> int:
@@ -299,12 +303,39 @@ def _consume_inference_slot(
     return frontier_used, oss_used, any_used + 1
 
 
-def _prefer_worker(a: str, b: str, capacity: Mapping[str, int], free: Mapping[str, int]) -> bool:
-    # Only free sinks compete. Capacity minus residual includes active and new slots.
-    used_a, used_b = capacity[a] - free[a], capacity[b] - free[b]
-    lhs, rhs = used_a * capacity[b], used_b * capacity[a]
-    if lhs != rhs:
-        return lhs < rhs
+@dataclass(frozen=True, slots=True)
+class _SpreadContext:
+    """Exact integer capacity and host pressure state for spread placement."""
+
+    capacity: Mapping[str, int]
+    pressure_bps: Mapping[str, int]
+    pressure_saturated: Mapping[str, bool]
+
+
+def _prefer_worker(
+    a: str,
+    b: str,
+    spread: _SpreadContext,
+    free: Mapping[str, int],
+) -> bool:
+    # Only free sinks compete. Unsaturated workers always beat saturated ones.
+    sat_a = spread.pressure_saturated[a]
+    sat_b = spread.pressure_saturated[b]
+    if sat_a != sat_b:
+        return not sat_a
+    cap_a, cap_b = spread.capacity[a], spread.capacity[b]
+    used_a, used_b = cap_a - free[a], cap_b - free[b]
+    press_a, press_b = spread.pressure_bps[a], spread.pressure_bps[b]
+    eff_a = max(used_a * 10000, press_a * cap_a)
+    eff_b = max(used_b * 10000, press_b * cap_b)
+    eff_lhs, eff_rhs = eff_a * cap_b, eff_b * cap_a
+    if eff_lhs != eff_rhs:
+        return eff_lhs < eff_rhs
+    slot_lhs, slot_rhs = used_a * cap_b, used_b * cap_a
+    if slot_lhs != slot_rhs:
+        return slot_lhs < slot_rhs
+    if press_a != press_b:
+        return press_a < press_b
     return (used_a, -free[a], a) < (used_b, -free[b], b)
 
 
@@ -313,7 +344,7 @@ def _find_augmenting_path(
     matching_by_hill: Mapping[str, tuple[str, ...]],
     worker_remaining: Mapping[str, int],
     worker_to_hills: Mapping[str, dict[str, int]],
-    spread_capacity: Mapping[str, int] | None = None,
+    spread_context: _SpreadContext | None = None,
 ) -> list[tuple[str, str]] | None:
     """Find a deterministic shortest augmenting path from ``start_hill_id`` to a free worker.
 
@@ -337,11 +368,11 @@ def _find_augmenting_path(
                     continue
                 parent_worker[worker_id] = hill_id
                 if worker_remaining[worker_id] > 0:
-                    if spread_capacity is None:
+                    if spread_context is None:
                         sink = worker_id
                         break
                     if sink is None or _prefer_worker(
-                        worker_id, sink, spread_capacity, worker_remaining
+                        worker_id, sink, spread_context, worker_remaining
                     ):
                         sink = worker_id
                 elif sink is None:
@@ -349,7 +380,7 @@ def _find_augmenting_path(
                         if assigned_hill_id not in parent_hill:
                             parent_hill[assigned_hill_id] = worker_id
                             next_frontier.append(assigned_hill_id)
-            if sink is not None and spread_capacity is None:
+            if sink is not None and spread_context is None:
                 break
         frontier = next_frontier
 
@@ -374,11 +405,11 @@ def _try_assign_one_slot(
     worker_remaining: dict[str, int],
     assignments: dict[str, dict[str, int]],
     worker_to_hills: dict[str, dict[str, int]],
-    spread_capacity: Mapping[str, int] | None,
+    spread_context: _SpreadContext | None,
 ) -> bool:
     """Grant +1 slot to ``hill_id`` via augmenting-path matching if feasible."""
     path = _find_augmenting_path(
-        hill_id, matching_by_hill, worker_remaining, worker_to_hills, spread_capacity
+        hill_id, matching_by_hill, worker_remaining, worker_to_hills, spread_context
     )
     if path is None:
         return False
@@ -493,8 +524,12 @@ def allocate_portfolio(
     worker_remaining: dict[str, int] = {w.worker_id: w.free_slots for w in eligible_workers}
     worker_to_hills: dict[str, dict[str, int]] = {w.worker_id: {} for w in eligible_workers}
 
-    spread_capacity = (
-        {w.worker_id: w.max_slots for w in eligible_workers}
+    spread_context = (
+        _SpreadContext(
+            capacity={w.worker_id: w.max_slots for w in eligible_workers},
+            pressure_bps={w.worker_id: w.pressure_bps for w in eligible_workers},
+            pressure_saturated={w.worker_id: w.pressure_saturated for w in eligible_workers},
+        )
         if placement_strategy == "spread"
         else None
     )
@@ -550,7 +585,7 @@ def allocate_portfolio(
                 worker_remaining,
                 assignments,
                 worker_to_hills,
-                spread_capacity,
+                spread_context,
             ):
                 break
             frontier_used, oss_used, any_used = next_usage
@@ -674,7 +709,7 @@ def allocate_portfolio(
                     worker_remaining,
                     assignments,
                     worker_to_hills,
-                    spread_capacity,
+                    spread_context,
                 ):
                     break
                 frontier_used, oss_used, any_used = next_usage

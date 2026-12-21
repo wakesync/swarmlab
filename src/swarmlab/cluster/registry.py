@@ -40,11 +40,19 @@ def _require_nonempty_str(value: object, name: str) -> str:
     return value
 
 
-def _require_int(value: object, name: str, *, minimum: int = 0) -> int:
+def _require_int(
+    value: object,
+    name: str,
+    *,
+    minimum: int = 0,
+    maximum: int | None = None,
+) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{name} must be an int (not bool)")
     if value < minimum:
         raise ValueError(f"{name} must be >= {minimum}, got {value}")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"{name} must be <= {maximum}, got {value}")
     return value
 
 
@@ -137,6 +145,8 @@ class WorkerRecord:
     draining: bool = False
     last_heartbeat_s: float = 0.0
     metadata: dict[str, str] = field(default_factory=dict[str, str])
+    pressure_bps: int = 0
+    pressure_saturated: bool = False
 
     def __post_init__(self) -> None:
         _require_nonempty_str(self.worker_id, "worker_id")
@@ -151,6 +161,8 @@ class WorkerRecord:
         _require_bool(self.draining, "draining")
         ts = _require_nonneg_float(self.last_heartbeat_s, "last_heartbeat_s")
         meta = _require_metadata(self.metadata, "metadata")
+        _require_int(self.pressure_bps, "pressure_bps", minimum=0, maximum=10000)
+        _require_bool(self.pressure_saturated, "pressure_saturated")
         object.__setattr__(self, "last_heartbeat_s", ts)
         object.__setattr__(self, "metadata", meta)
 
@@ -168,6 +180,8 @@ class WorkerRecord:
             draining=self.draining,
             healthy=healthy,
             witness_only=self.witness_only,
+            pressure_bps=self.pressure_bps,
+            pressure_saturated=self.pressure_saturated,
         )
 
 
@@ -187,6 +201,8 @@ def _serialize_record(record: WorkerRecord) -> dict[str, object]:
         "draining": record.draining,
         "last_heartbeat_s": record.last_heartbeat_s,
         "metadata": dict(sorted(record.metadata.items())),
+        "pressure_bps": record.pressure_bps,
+        "pressure_saturated": record.pressure_saturated,
     }
 
 
@@ -222,6 +238,16 @@ def _deserialize_record(payload: object) -> WorkerRecord:
         tags.add(item)
 
     raw_meta = _require_metadata(obj["metadata"], "metadata")
+    pressure_bps = (
+        _require_int(obj["pressure_bps"], "pressure_bps", minimum=0, maximum=10000)
+        if "pressure_bps" in obj
+        else 0
+    )
+    pressure_saturated = (
+        _require_bool(obj["pressure_saturated"], "pressure_saturated")
+        if "pressure_saturated" in obj
+        else False
+    )
 
     return WorkerRecord(
         worker_id=_require_nonempty_str(obj["worker_id"], "worker_id"),
@@ -234,6 +260,8 @@ def _deserialize_record(payload: object) -> WorkerRecord:
         draining=_require_bool(obj["draining"], "draining"),
         last_heartbeat_s=_require_nonneg_float(obj["last_heartbeat_s"], "last_heartbeat_s"),
         metadata=raw_meta,
+        pressure_bps=pressure_bps,
+        pressure_saturated=pressure_saturated,
     )
 
 
@@ -293,6 +321,8 @@ class WorkerRegistry:
         draining: bool | None = None,
         witness_only: bool | None = None,
         daemon_id: str | None = None,
+        pressure_bps: int | None = None,
+        pressure_saturated: bool | None = None,
         expected_epoch: int | None = None,
         clamp_active: bool = False,
         now: float | None = None,
@@ -323,6 +353,10 @@ class WorkerRegistry:
             _require_bool(witness_only, "witness_only")
         if daemon_id is not None:
             _require_nonempty_str(daemon_id, "daemon_id")
+        if pressure_bps is not None:
+            _require_int(pressure_bps, "pressure_bps", minimum=0, maximum=10000)
+        if pressure_saturated is not None:
+            _require_bool(pressure_saturated, "pressure_saturated")
         if expected_epoch is not None:
             _require_int(expected_epoch, "expected_epoch", minimum=1)
         _require_bool(clamp_active, "clamp_active")
@@ -369,6 +403,12 @@ class WorkerRegistry:
                 witness_only=existing.witness_only if witness_only is None else witness_only,
                 last_heartbeat_s=ts,
                 metadata=meta,
+                pressure_bps=existing.pressure_bps if pressure_bps is None else pressure_bps,
+                pressure_saturated=(
+                    existing.pressure_saturated
+                    if pressure_saturated is None
+                    else pressure_saturated
+                ),
             )
             self._workers[worker_id] = updated
             if daemon_changed:

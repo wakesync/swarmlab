@@ -2023,6 +2023,8 @@ class PortfolioDaemonApp:
                     "witness_only": s.record.witness_only,
                     "active_slots": s.record.active_slots,
                     "max_slots": s.record.max_slots,
+                    "pressure_bps": s.record.pressure_bps,
+                    "pressure_saturated": s.record.pressure_saturated,
                     "epoch": s.epoch,
                 }
                 for s in snaps

@@ -77,6 +77,7 @@ from swarmlab.sandbox.patch_guard import inspect_unified_diff
 from swarmlab.sandbox.protocol import ExecutionRequest
 from swarmlab.sandbox.thin_storage import DmThinPool, ThinPoolConfig, maintenance_budget, pressure
 
+from .host_pressure import sample_host_pressure
 from .worker_ticket import TicketEnforcer
 
 MIN_WORKER_TOKEN_BYTES = 32
@@ -2254,6 +2255,7 @@ class ClusterWorkerDaemon:
             "jailed_verify": bool(self.jailed_verify),
             "max_sessions": self.max_sessions,
             "snapshots_cached": self.pool.cached(),
+            "host_pressure": sample_host_pressure().to_dict(),
         }
 
     def _route(self, method: str, path: str, raw: bytes) -> dict[str, object]:

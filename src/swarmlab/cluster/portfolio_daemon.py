@@ -17,6 +17,7 @@ from typing import Any, cast
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from swarmlab.cluster.host_pressure import parse_host_pressure
 from swarmlab.cluster.registry import WorkerRecord, WorkerRegistry, WorkerSnapshot
 from swarmlab.core.portfolio import AllocationPlan, HillSpec, PoolHeadroom, allocate_portfolio
 
@@ -414,6 +415,10 @@ class WorkerHealthPoller:
         if "daemon_id" in data and data["daemon_id"] is not None:
             daemon_id = _nonempty_str(data["daemon_id"], "daemon_id")
 
+        pressure_bps, pressure_saturated = (
+            parse_host_pressure(data["host_pressure"]) if "host_pressure" in data else (0, False)
+        )
+
         try:
             return self.registry.heartbeat(
                 w.worker_id,
@@ -422,6 +427,8 @@ class WorkerHealthPoller:
                 draining=draining,
                 witness_only=witness_only,
                 daemon_id=daemon_id,
+                pressure_bps=pressure_bps,
+                pressure_saturated=pressure_saturated,
                 expected_epoch=snap.epoch,
                 clamp_active=True,
                 now=now,
