@@ -61,6 +61,7 @@ import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from fractions import Fraction
 from pathlib import Path
 from typing import Final, Literal, cast
 
@@ -940,7 +941,7 @@ def _build_sft_messages(
     return messages
 
 
-type _DpoCandidate = tuple[tuple[float, int, str, str], _ParsedTrace, _ParsedTrace, float]
+type _DpoCandidate = tuple[tuple[Fraction, int, str, str], _ParsedTrace, _ParsedTrace, float]
 
 
 def _resolve_problem_direction(
@@ -1029,16 +1030,6 @@ def _compute_dpo_margin(
     return None
 
 
-def _heap_neg_margin(c_score: float, r_score: float) -> float:
-    """Return min-heap score key ``-round(c_score - r_score, 12)`` without overflowing."""
-    diff = c_score - r_score
-    if math.isnan(diff):
-        return float("inf")
-    if not math.isfinite(diff):
-        return -math.inf if diff > 0.0 else math.inf
-    return -round(diff, 12)
-
-
 def _best_first_top_pairs(
     chosen_items: Sequence[_ParsedTrace],
     rejected_items: Sequence[_ParsedTrace],
@@ -1049,29 +1040,42 @@ def _best_first_top_pairs(
     direction: DirectionKind,
     limit: int,
 ) -> list[_DpoCandidate]:
-    """Select top ``limit`` DPO pairs via bounded best-first search in O(limit * log(limit)).
+    """Select top ``limit`` DPO pairs via exact-margin best-first search.
 
-    ``chosen_items`` is ordered by ``(-score, record_id)`` and ``rejected_items``
-    by ``(score, record_id)``. Because score is monotone along both axes and ties
-    break strictly ascending by ``record_id``, every neighbor ``(ci + 1, ri)``
-    and ``(ci, ri + 1)`` has lexicographic key ``(-margin, c.record_id, r.record_id)``
-    >= ``(ci, ri)``. Popping from the min-heap therefore yields pairs in exact
-    final deterministic order, allowing immediate termination at ``len(accepted) == limit``
-    even when all chosen/rejected rewards are identical.
+    Both ``chosen_items`` and ``rejected_items`` are scored with exact rational
+    values (``Fraction(score)``) and ordered by ``(-score, record_id)`` and
+    ``(score, record_id)`` respectively. Because exact rational subtraction
+    ``Fraction(c) - Fraction(r)`` has zero floating-point rounding or
+    quantization collisions, every neighbor ``(ci + 1, ri)`` and ``(ci, ri + 1)``
+    has lexicographic key ``(-exact_margin, c.record_id, r.record_id)`` strictly
+    greater than ``(ci, ri)``. Popping from the min-heap therefore yields pairs
+    in exact exhaustive deterministic order, allowing immediate termination at
+    ``len(accepted) == limit`` even on exact ties or sub-ULP score differences.
     """
     if not chosen_items or not rejected_items or limit <= 0:
         return []
 
-    c_sorted = sorted(chosen_items, key=lambda t: (-chosen_score(t), t.record_id))
-    r_sorted = sorted(rejected_items, key=lambda t: (rejected_score(t), t.record_id))
-    c_scores = [chosen_score(t) for t in c_sorted]
-    r_scores = [rejected_score(t) for t in r_sorted]
+    c_scored: list[tuple[_ParsedTrace, Fraction]] = []
+    for item in chosen_items:
+        raw = chosen_score(item)
+        if math.isfinite(raw):
+            c_scored.append((item, Fraction(raw)))
+    r_scored: list[tuple[_ParsedTrace, Fraction]] = []
+    for item in rejected_items:
+        raw = rejected_score(item)
+        if math.isfinite(raw):
+            r_scored.append((item, Fraction(raw)))
+    if not c_scored or not r_scored:
+        return []
 
-    heap: list[tuple[float, str, str, int, int]] = [
+    c_sorted = sorted(c_scored, key=lambda pair: (-pair[1], pair[0].record_id))
+    r_sorted = sorted(r_scored, key=lambda pair: (pair[1], pair[0].record_id))
+
+    heap: list[tuple[Fraction, str, str, int, int]] = [
         (
-            _heap_neg_margin(c_scores[0], r_scores[0]),
-            c_sorted[0].record_id,
-            r_sorted[0].record_id,
+            -(c_sorted[0][1] - r_sorted[0][1]),
+            c_sorted[0][0].record_id,
+            r_sorted[0][0].record_id,
             0,
             0,
         )
@@ -1080,14 +1084,16 @@ def _best_first_top_pairs(
     accepted: list[_DpoCandidate] = []
 
     while heap and len(accepted) < limit:
-        neg_margin, _, _, ci, ri = heapq.heappop(heap)
-        if math.isnan(neg_margin) or neg_margin >= 0.0:
+        neg_exact_margin, _, _, ci, ri = heapq.heappop(heap)
+        if neg_exact_margin >= 0:
             break
 
-        margin = _compute_dpo_margin(c_sorted[ci], r_sorted[ri], direction=direction)
+        c_trace = c_sorted[ci][0]
+        r_trace = r_sorted[ri][0]
+        margin = _compute_dpo_margin(c_trace, r_trace, direction=direction)
         if margin is not None:
-            sort_key = (-margin, priority, c_sorted[ci].record_id, r_sorted[ri].record_id)
-            accepted.append((sort_key, c_sorted[ci], r_sorted[ri], margin))
+            sort_key = (neg_exact_margin, priority, c_trace.record_id, r_trace.record_id)
+            accepted.append((sort_key, c_trace, r_trace, margin))
             if len(accepted) >= limit:
                 break
 
@@ -1096,9 +1102,9 @@ def _best_first_top_pairs(
             heapq.heappush(
                 heap,
                 (
-                    _heap_neg_margin(c_scores[ci + 1], r_scores[ri]),
-                    c_sorted[ci + 1].record_id,
-                    r_sorted[ri].record_id,
+                    -(c_sorted[ci + 1][1] - r_sorted[ri][1]),
+                    c_sorted[ci + 1][0].record_id,
+                    r_sorted[ri][0].record_id,
                     ci + 1,
                     ri,
                 ),
@@ -1108,9 +1114,9 @@ def _best_first_top_pairs(
             heapq.heappush(
                 heap,
                 (
-                    _heap_neg_margin(c_scores[ci], r_scores[ri + 1]),
-                    c_sorted[ci].record_id,
-                    r_sorted[ri + 1].record_id,
+                    -(c_sorted[ci][1] - r_sorted[ri + 1][1]),
+                    c_sorted[ci][0].record_id,
+                    r_sorted[ri + 1][0].record_id,
                     ci,
                     ri + 1,
                 ),
@@ -1479,7 +1485,7 @@ def build_corpus(
         )
 
         tagged: list[
-            tuple[tuple[float, int, str, str], DatasetSplit, _ParsedTrace, _ParsedTrace, float]
+            tuple[tuple[Fraction, int, str, str], DatasetSplit, _ParsedTrace, _ParsedTrace, float]
         ] = []
         for key, c, r, margin in train_pairs:
             tagged.append((key, "train", c, r, margin))

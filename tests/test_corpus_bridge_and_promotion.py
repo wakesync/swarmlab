@@ -2529,6 +2529,88 @@ def test_r3_b4_bounded_deterministic_dpo_selection_on_equal_rewards(tmp_path: Pa
     assert all(row["margin"] == 1.3 for row in dpo_rows)
 
 
+def test_r4_b4_near_equal_scores_match_exhaustive_ordering(tmp_path: Path) -> None:
+    # Regression for distinct scores that round to the same 12-decimal margin:
+    # chosen_hi (0.8000000000001) vs chosen_lo (0.8) against rejected (-0.5)
+    # both round to margin 1.3, plus exact ties on 0.8 and -0.5.
+    # Exact-rational heap ranking must match exhaustive ordering for every limit.
+    chosen_specs = [
+        ("att_near_c_hi", "rcpt_near_c_hi", 0.8000000000001),
+        ("att_near_c_lo1", "rcpt_near_c_lo1", 0.8),
+        ("att_near_c_lo2", "rcpt_near_c_lo2", 0.8),
+        ("att_near_c_sub", "rcpt_near_c_sub", 0.80000000000005),
+    ]
+    rejected_specs = [
+        ("att_near_r_1", "rcpt_near_r_1", -0.5),
+        ("att_near_r_2", "rcpt_near_r_2", -0.5),
+        ("att_near_r_3", "rcpt_near_r_3", -0.5000000000001),
+    ]
+    rows: list[dict[str, object]] = []
+    chosen_recs: list[tuple[str, float]] = []
+    rejected_recs: list[tuple[str, float]] = []
+    for idx, (aid, rid, rew) in enumerate(chosen_specs):
+        rec = _make_trace_dict(
+            problem_id="prob_near_equal",
+            attempt_id=aid,
+            receipt_id=rid,
+            split="sft_positive",
+            metric=80.0,
+            baseline_metric=100.0,
+            delta_pct=20.0,
+            reward=rew,
+            patch_diff=f"diff --git a/m.py b/m.py\n@@ -1 +1 @@\n-x\n+near_c={idx}\n",
+        )
+        rows.append(rec)
+        chosen_recs.append((cast(str, rec["record_id"]), rew))
+    for idx, (aid, rid, rew) in enumerate(rejected_specs):
+        rec = _make_trace_dict(
+            problem_id="prob_near_equal",
+            attempt_id=aid,
+            receipt_id=rid,
+            split="rlvr_negative",
+            verdict="fail",
+            promoted=False,
+            replicates=1,
+            metric=None,
+            baseline_metric=100.0,
+            delta_pct=None,
+            reward=rew,
+            patch_diff=f"diff --git a/m.py b/m.py\n@@ -1 +1 @@\n-x\n+near_r={idx}\n",
+        )
+        rows.append(rec)
+        rejected_recs.append((cast(str, rec["record_id"]), rew))
+
+    in_path = tmp_path / "near_equal.jsonl"
+    in_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    # Exhaustive reference ranking over all 12 pairs using exact rational margins.
+    from fractions import Fraction
+
+    exhaustive_all = sorted(
+        [
+            (-(Fraction(c_rew) - Fraction(r_rew)), c_id, r_id)
+            for c_id, c_rew in chosen_recs
+            for r_id, r_rew in rejected_recs
+        ]
+    )
+    expected_full = [(c_id, r_id) for _, c_id, r_id in exhaustive_all]
+
+    for limit in (1, 2, 3, 5, len(expected_full)):
+        out_dir = tmp_path / f"near_equal_out_{limit}"
+        rep = build_corpus(
+            in_path,
+            out_dir,
+            BridgeConfig(val_ratio=0.0, max_pairs_per_problem=limit),
+        )
+        assert rep.dpo_train_count == limit
+        dpo_rows = _read_jsonl(out_dir / "dpo_train.jsonl")
+        actual = [
+            (cast(str, row["chosen_record_id"]), cast(str, row["rejected_record_id"]))
+            for row in dpo_rows
+        ]
+        assert actual == expected_full[:limit]
+
+
 def test_r3_b3_reject_explicit_null_pools() -> None:
     policy = PromotionPolicy(baseline_arm="base", candidate_arm="cand")
     valid_primary = _synthetic_bakeoff_report(pack_scores={"p1": ([0.10] * 8, [0.30] * 8)})
