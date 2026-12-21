@@ -1,0 +1,1276 @@
+"""Fail-closed bridge from verified HarvestedTrace JSONL to SFT, DPO, and RLVR corpora.
+
+Consumes JSONL records emitted by ``swarmlab.rlvr.trace_harvester`` and emits
+deterministically split, secret-redacted, atomically written training artifacts:
+
+- ``sft_train.jsonl`` and ``sft_val.jsonl``: OpenAI/ChatML ``messages`` plus
+  structured ``metadata`` for verified ``sft_positive`` records meeting all
+  fail-closed gates and ``min_improvement_ratio``.
+- ``dpo_train.jsonl`` and ``dpo_val.jsonl``: Preference pairs
+  ``{prompt, chosen, rejected, problem_id, chosen_record_id, rejected_record_id, margin}``
+  pairing verified ``sft_positive`` records against verified ``rlvr_negative``
+  or strictly worse ``rlvr_positive`` records on the same ``problem_id``,
+  deterministically ordered and capped per problem.
+- ``rlvr_tasks.jsonl``: Unique verified task prompts per ``problem_id`` with
+  reference baseline/best metric and direction ready for ``env_server.py`` and
+  ``spot_gpu_bridge.py``.
+- ``manifest.json``: Provenance manifest containing ``schema_version``, SHA-256
+  digests of every input and output file, exact counts per split/problem/model,
+  and sanitized configuration (never persisting ``extra_secrets``).
+
+Security and quality invariants:
+
+- Refuses symlinks on every input file, output directory, and output file
+  (both via path checks and ``O_NOFOLLOW``).
+- Enforces bounded file and line sizes and strict JSON parsing (rejecting
+  ``NaN``/``Infinity`` constants and duplicate object keys).
+- Re-applies ``redact_secrets`` and ``scrub_text`` defensively on every text
+  field, including optional caller-supplied ``extra_secrets``.
+- Vacuous/empty ``patch_diff`` NEVER enters SFT or DPO ``chosen``.
+- Records with ``security_acceptance is not True``,
+  ``replicates < min_replicates``, ``evidence_level < min_evidence_level``, or
+  ``verdict != "pass"`` NEVER enter SFT or DPO ``chosen``.
+- Train/val split is keyed strictly on ``sha256(f"{problem_id}\\0{attempt_id}")``
+  with no PRNG or wall-clock drift.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import stat
+import sys
+import tempfile
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final, Literal, cast
+
+from swarmlab.contracts import MetricDirection, Verdict
+from swarmlab.harness.scrub import scrub_text
+from swarmlab.rlvr.trace_harvester import (
+    DEFAULT_MIN_EVIDENCE_LEVEL,
+    DEFAULT_MIN_REPLICATES,
+    DEFAULT_NOISE_FLOOR_RATIO,
+    SCHEMA_VERSION,
+    DirectionKind,
+    SplitKind,
+    redact_secrets,
+)
+
+__all__ = [
+    "BRIDGE_SCHEMA_VERSION",
+    "DEFAULT_MAX_FILE_BYTES",
+    "DEFAULT_MAX_LINE_BYTES",
+    "DEFAULT_MAX_PAIRS_PER_PROBLEM",
+    "DEFAULT_VAL_RATIO",
+    "BridgeConfig",
+    "BridgeReport",
+    "DatasetSplit",
+    "assign_dataset_split",
+    "build_corpus",
+    "build_parser",
+    "main",
+]
+
+BRIDGE_SCHEMA_VERSION: Final[int] = 1
+DEFAULT_VAL_RATIO: Final[float] = 0.1
+DEFAULT_MAX_PAIRS_PER_PROBLEM: Final[int] = 64
+DEFAULT_MAX_FILE_BYTES: Final[int] = 128 * 1024 * 1024
+DEFAULT_MAX_LINE_BYTES: Final[int] = 2 * 1024 * 1024
+_DEFAULT_MAX_TRACE_FIELD_CHARS: Final[int] = 4096
+
+type DatasetSplit = Literal["train", "val"]
+
+_VALID_SPLITS: Final[frozenset[str]] = frozenset({"sft_positive", "rlvr_positive", "rlvr_negative"})
+_VALID_DIRECTIONS: Final[frozenset[str]] = frozenset(
+    {MetricDirection.MINIMIZE.value, MetricDirection.MAXIMIZE.value}
+)
+_VALID_VERDICTS: Final[frozenset[str]] = frozenset({*(v.value for v in Verdict), "screen_rejected"})
+_DISALLOWED_TRAINING_VERDICTS: Final[frozenset[str]] = frozenset(
+    {Verdict.ERROR.value, Verdict.TIMEOUT.value}
+)
+_SYSTEM_PROMPT: Final[str] = (
+    "You are an autonomous SwarmLab research engineer. Inspect the repository, "
+    "run targeted diagnostics, and emit a minimal, verified unified git diff patch "
+    "that measurably improves the target benchmark metric."
+)
+_REDACTED: Final[str] = "[REDACTED]"
+
+
+def _is_finite_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _as_dict(value: object) -> dict[str, object] | None:
+    if isinstance(value, dict):
+        return cast(dict[str, object], value)
+    return None
+
+
+def _as_list(value: object) -> list[object] | None:
+    if isinstance(value, list):
+        return cast(list[object], value)
+    return None
+
+
+def _as_nonempty_str(value: object) -> str | None:
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _reject_non_finite_constant(token: str) -> object:
+    raise ValueError(f"non-finite JSON constant rejected: {token!r}")
+
+
+def _strict_object_pairs_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key rejected: {key!r}")
+        out[key] = value
+    return out
+
+
+def _loads_strict_json(raw: str) -> object:
+    return json.loads(
+        raw,
+        parse_constant=_reject_non_finite_constant,
+        object_pairs_hook=_strict_object_pairs_hook,
+    )
+
+
+def _defensive_redact(text: str, extra_secrets: Sequence[str]) -> str:
+    redacted = redact_secrets(text, extra_secrets)
+    scrubbed, _ = scrub_text(redacted)
+    if extra_secrets:
+        scrubbed = redact_secrets(scrubbed, extra_secrets)
+    return scrubbed
+
+
+def _defensive_redact_obj(
+    value: object,
+    extra_secrets: Sequence[str],
+    *,
+    max_str_chars: int = _DEFAULT_MAX_TRACE_FIELD_CHARS,
+) -> object:
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite float encountered: {value!r}")
+        return value
+    if isinstance(value, str):
+        cleaned = _defensive_redact(value, extra_secrets)
+        if len(cleaned) > max_str_chars:
+            return cleaned[: max_str_chars - 15] + "... [TRUNCATED]"
+        return cleaned
+    if isinstance(value, Mapping):
+        mapping = cast(Mapping[object, object], value)
+        out: dict[str, object] = {}
+        for key, item in mapping.items():
+            clean_key = _defensive_redact(str(key), extra_secrets)
+            out[clean_key] = _defensive_redact_obj(item, extra_secrets, max_str_chars=max_str_chars)
+        return out
+    if isinstance(value, (list, tuple)):
+        seq = cast(Sequence[object], value)
+        return [
+            _defensive_redact_obj(item, extra_secrets, max_str_chars=max_str_chars) for item in seq
+        ]
+    cleaned = _defensive_redact(str(value), extra_secrets)
+    if len(cleaned) > max_str_chars:
+        return cleaned[: max_str_chars - 15] + "... [TRUNCATED]"
+    return cleaned
+
+
+def _refuse_symlinks_in_path(path: Path) -> None:
+    for part in (*reversed(path.parents), path):
+        if part.is_symlink():
+            raise ValueError(f"refusing symlink path component: {part}")
+
+
+def _read_bytes_nofollow(path: Path, *, max_bytes: int) -> bytes:
+    _refuse_symlinks_in_path(path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"unable to open input file {path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"input path is not a regular file: {path}")
+        if st.st_size > max_bytes:
+            raise ValueError(
+                f"input file exceeds maximum size ({st.st_size} > {max_bytes} bytes): {path}"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65_536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(
+                    f"input file exceeds maximum read size ({max_bytes} bytes): {path}"
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> str:
+    _refuse_symlinks_in_path(target)
+    if target.exists() and target.is_dir():
+        raise ValueError(f"output path is a directory: {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _refuse_symlinks_in_path(target.parent)
+
+    with tempfile.NamedTemporaryFile(
+        mode="wb",
+        dir=target.parent,
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        delete=False,
+    ) as handle:
+        tmp_path = Path(handle.name)
+        try:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    try:
+        if target.is_symlink():
+            raise ValueError(f"refusing to replace symlink output path: {target}")
+        os.replace(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        dir_fd = os.open(target.parent, dir_flags)
+    except OSError:
+        return hashlib.sha256(data).hexdigest()
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+    return hashlib.sha256(data).hexdigest()
+
+
+@dataclass(frozen=True)
+class BridgeConfig:
+    """Configuration for the fail-closed trace-to-corpus bridge."""
+
+    val_ratio: float = DEFAULT_VAL_RATIO
+    min_replicates: int = DEFAULT_MIN_REPLICATES
+    min_evidence_level: int = DEFAULT_MIN_EVIDENCE_LEVEL
+    min_improvement_ratio: float = DEFAULT_NOISE_FLOOR_RATIO
+    max_pairs_per_problem: int = DEFAULT_MAX_PAIRS_PER_PROBLEM
+    strict: bool = False
+    extra_secrets: tuple[str, ...] = ()
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
+    max_line_bytes: int = DEFAULT_MAX_LINE_BYTES
+
+    def __post_init__(self) -> None:
+        if not _is_finite_number(self.val_ratio) or not (0.0 <= self.val_ratio <= 0.5):
+            raise ValueError(f"val_ratio must be finite and in [0.0, 0.5], got {self.val_ratio!r}")
+        if type(self.min_replicates) is not int or self.min_replicates < 1:
+            raise ValueError("min_replicates must be an integer >= 1")
+        if type(self.min_evidence_level) is not int or not (0 <= self.min_evidence_level <= 4):
+            raise ValueError("min_evidence_level must be an integer in 0..4")
+        if not _is_finite_number(self.min_improvement_ratio) or self.min_improvement_ratio < 0.0:
+            raise ValueError("min_improvement_ratio must be finite and >= 0.0")
+        if type(self.max_pairs_per_problem) is not int or self.max_pairs_per_problem < 1:
+            raise ValueError("max_pairs_per_problem must be an integer >= 1")
+        if type(self.strict) is not bool:
+            raise ValueError("strict must be a bool")
+        if type(self.max_file_bytes) is not int or self.max_file_bytes < 1024:
+            raise ValueError("max_file_bytes must be an integer >= 1024")
+        if type(self.max_line_bytes) is not int or self.max_line_bytes < 256:
+            raise ValueError("max_line_bytes must be an integer >= 256")
+        if self.max_line_bytes > self.max_file_bytes:
+            raise ValueError("max_line_bytes cannot exceed max_file_bytes")
+
+    def to_manifest_dict(self) -> dict[str, object]:
+        """Serialize configuration for manifest.json without leaking extra_secrets."""
+        return {
+            "val_ratio": self.val_ratio,
+            "min_replicates": self.min_replicates,
+            "min_evidence_level": self.min_evidence_level,
+            "min_improvement_ratio": self.min_improvement_ratio,
+            "max_pairs_per_problem": self.max_pairs_per_problem,
+            "strict": self.strict,
+            "extra_secrets_count": len(self.extra_secrets),
+            "max_file_bytes": self.max_file_bytes,
+            "max_line_bytes": self.max_line_bytes,
+        }
+
+
+@dataclass(frozen=True)
+class BridgeReport:
+    """Structured summary of a corpus bridge run."""
+
+    records_read: int
+    records_valid: int
+    skipped_invalid: int
+    duplicates_skipped: int
+    rejected_vacuous: int
+    rejected_gate: int
+    sft_train_count: int
+    sft_val_count: int
+    dpo_train_count: int
+    dpo_val_count: int
+    rlvr_tasks_count: int
+    counts_by_problem: dict[str, dict[str, int]]
+    counts_by_model: dict[str, int]
+    manifest_path: str
+    manifest_sha256: str
+    schema_version: int = BRIDGE_SCHEMA_VERSION
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": self.schema_version,
+            "records_read": self.records_read,
+            "records_valid": self.records_valid,
+            "skipped_invalid": self.skipped_invalid,
+            "duplicates_skipped": self.duplicates_skipped,
+            "rejected_vacuous": self.rejected_vacuous,
+            "rejected_gate": self.rejected_gate,
+            "sft_train_count": self.sft_train_count,
+            "sft_val_count": self.sft_val_count,
+            "dpo_train_count": self.dpo_train_count,
+            "dpo_val_count": self.dpo_val_count,
+            "rlvr_tasks_count": self.rlvr_tasks_count,
+            "counts_by_problem": {
+                pid: dict(counts) for pid, counts in sorted(self.counts_by_problem.items())
+            },
+            "counts_by_model": dict(sorted(self.counts_by_model.items())),
+            "manifest_path": self.manifest_path,
+            "manifest_sha256": self.manifest_sha256,
+        }
+
+
+@dataclass(frozen=True)
+class _ParsedTrace:
+    record_id: str
+    run_id: str
+    problem_id: str
+    attempt_id: str
+    receipt_id: str | None
+    model_id: str | None
+    base_sha: str | None
+    split: SplitKind
+    verdict: str
+    evidence_level: int
+    replicates: int
+    promoted: bool
+    security_acceptance: bool
+    metric: float | None
+    baseline_metric: float | None
+    delta_pct: float | None
+    improvement_ratio: float | None
+    direction: DirectionKind | None
+    reward: float
+    patch_diff: str
+    tool_trace: tuple[dict[str, object], ...]
+    witness_meta: dict[str, object]
+
+
+def assign_dataset_split(
+    problem_id: str,
+    attempt_id: str,
+    *,
+    val_ratio: float = DEFAULT_VAL_RATIO,
+) -> DatasetSplit:
+    """Deterministically assign ``'train'`` or ``'val'`` from ``sha256(problem_id\\0attempt_id)``."""
+    if not _is_finite_number(val_ratio) or not (0.0 <= val_ratio <= 0.5):
+        raise ValueError(f"val_ratio must be finite and in [0.0, 0.5], got {val_ratio!r}")
+    if val_ratio == 0.0:
+        return "train"
+    digest = hashlib.sha256(f"{problem_id}\0{attempt_id}".encode()).digest()
+    bucket = int.from_bytes(digest[:8], "big") / (1 << 64)
+    return "val" if bucket < val_ratio else "train"
+
+
+def _infer_direction_and_ratio(
+    *,
+    metric: float | None,
+    baseline_metric: float | None,
+    delta_pct: float | None,
+    explicit_direction: DirectionKind | None,
+) -> tuple[DirectionKind | None, float | None, bool]:
+    """Return ``(direction, improvement_ratio, is_consistent)``."""
+    if metric is not None and baseline_metric is not None and baseline_metric != 0.0:
+        min_ratio = (baseline_metric - metric) / abs(baseline_metric)
+        max_ratio = (metric - baseline_metric) / abs(baseline_metric)
+        if not (math.isfinite(min_ratio) and math.isfinite(max_ratio)):
+            return explicit_direction, None, False
+        if delta_pct is not None:
+            from_delta = delta_pct / 100.0
+            tol = 1e-4 * max(1.0, abs(min_ratio), abs(max_ratio))
+            min_match = abs(from_delta - min_ratio) <= tol
+            max_match = abs(from_delta - max_ratio) <= tol
+            if explicit_direction == MetricDirection.MINIMIZE.value:
+                if not min_match:
+                    return explicit_direction, None, False
+                return MetricDirection.MINIMIZE.value, min_ratio, True
+            if explicit_direction == MetricDirection.MAXIMIZE.value:
+                if not max_match:
+                    return explicit_direction, None, False
+                return MetricDirection.MAXIMIZE.value, max_ratio, True
+            if min_match and not max_match:
+                return MetricDirection.MINIMIZE.value, min_ratio, True
+            if max_match and not min_match:
+                return MetricDirection.MAXIMIZE.value, max_ratio, True
+            if min_match and max_match:
+                return None, 0.0, True
+            return None, None, False
+        if explicit_direction == MetricDirection.MAXIMIZE.value:
+            return MetricDirection.MAXIMIZE.value, max_ratio, True
+        if explicit_direction == MetricDirection.MINIMIZE.value:
+            return MetricDirection.MINIMIZE.value, min_ratio, True
+        return None, min_ratio, True
+
+    if metric is not None and baseline_metric is not None and baseline_metric == 0.0:
+        if explicit_direction == MetricDirection.MAXIMIZE.value:
+            raw = metric - baseline_metric
+            return MetricDirection.MAXIMIZE.value, raw if math.isfinite(raw) else None, True
+        raw = baseline_metric - metric
+        return explicit_direction, raw if math.isfinite(raw) else None, True
+
+    if delta_pct is not None:
+        ratio = delta_pct / 100.0
+        return explicit_direction, ratio if math.isfinite(ratio) else None, math.isfinite(ratio)
+
+    return explicit_direction, None, True
+
+
+def _parse_and_validate_record(
+    raw_obj: object,
+    *,
+    extra_secrets: Sequence[str],
+) -> _ParsedTrace:
+    obj = _as_dict(raw_obj)
+    if obj is None:
+        raise ValueError("JSONL record must be a JSON object")
+
+    schema_version = obj.get("schema_version")
+    if type(schema_version) is not int or schema_version != SCHEMA_VERSION:
+        raise ValueError(f"unsupported or missing schema_version: {schema_version!r}")
+
+    record_id = _as_nonempty_str(obj.get("record_id"))
+    run_id = _as_nonempty_str(obj.get("run_id"))
+    problem_id = _as_nonempty_str(obj.get("problem_id"))
+    attempt_id = _as_nonempty_str(obj.get("attempt_id"))
+    if record_id is None or run_id is None or problem_id is None or attempt_id is None:
+        raise ValueError("record_id, run_id, problem_id, and attempt_id must be non-empty strings")
+
+    raw_receipt = obj.get("receipt_id")
+    if raw_receipt is None:
+        receipt_id: str | None = None
+    elif isinstance(raw_receipt, str) and raw_receipt.strip():
+        receipt_id = raw_receipt
+    else:
+        raise ValueError(f"invalid receipt_id: {raw_receipt!r}")
+
+    raw_model = obj.get("model_id")
+    if raw_model is None:
+        model_id: str | None = None
+    elif isinstance(raw_model, str):
+        cleaned_model = _defensive_redact(raw_model, extra_secrets).strip()
+        model_id = cleaned_model or None
+    else:
+        raise ValueError(f"invalid model_id: {raw_model!r}")
+
+    raw_base_sha = obj.get("base_sha")
+    if raw_base_sha is None:
+        base_sha: str | None = None
+    elif isinstance(raw_base_sha, str) and raw_base_sha.strip():
+        base_sha = _defensive_redact(raw_base_sha, extra_secrets)
+    else:
+        raise ValueError(f"invalid base_sha: {raw_base_sha!r}")
+
+    raw_split = obj.get("split")
+    if not isinstance(raw_split, str) or raw_split not in _VALID_SPLITS:
+        raise ValueError(f"invalid split: {raw_split!r}")
+    split = cast(SplitKind, raw_split)
+
+    raw_verdict = obj.get("verdict")
+    if not isinstance(raw_verdict, str) or raw_verdict not in _VALID_VERDICTS:
+        raise ValueError(f"invalid verdict: {raw_verdict!r}")
+    verdict = raw_verdict
+
+    evidence_level = obj.get("evidence_level")
+    if type(evidence_level) is not int or not (0 <= evidence_level <= 4):
+        raise ValueError(f"invalid evidence_level: {evidence_level!r}")
+
+    replicates = obj.get("replicates")
+    if type(replicates) is not int or replicates < 0:
+        raise ValueError(f"invalid replicates: {replicates!r}")
+
+    promoted = obj.get("promoted")
+    if type(promoted) is not bool:
+        raise ValueError(f"invalid promoted: {promoted!r}")
+
+    def _opt_finite(field_name: str) -> float | None:
+        val = obj.get(field_name)
+        if val is None:
+            return None
+        if not _is_finite_number(val):
+            raise ValueError(f"{field_name} must be finite or null, got {val!r}")
+        return float(cast(int | float, val))
+
+    metric = _opt_finite("metric")
+    baseline_metric = _opt_finite("baseline_metric")
+    delta_pct = _opt_finite("delta_pct")
+
+    raw_reward = obj.get("reward")
+    if not _is_finite_number(raw_reward):
+        raise ValueError(f"reward must be finite, got {raw_reward!r}")
+    reward = float(cast(int | float, raw_reward))
+    if not (-1.0 <= reward <= 1.0):
+        raise ValueError(f"reward must be in [-1.0, 1.0], got {reward!r}")
+
+    raw_patch = obj.get("patch_diff")
+    if not isinstance(raw_patch, str):
+        raise ValueError("patch_diff must be a string")
+    patch_diff = _defensive_redact(raw_patch, extra_secrets)
+
+    raw_trace = _as_list(obj.get("tool_trace"))
+    if raw_trace is None:
+        raise ValueError("tool_trace must be a list of JSON objects")
+    tool_trace_list: list[dict[str, object]] = []
+    for item in raw_trace:
+        entry = _as_dict(item)
+        if entry is None:
+            raise ValueError("each tool_trace entry must be a JSON object")
+        cleaned_entry = _defensive_redact_obj(entry, extra_secrets)
+        cleaned_dict = _as_dict(cleaned_entry)
+        if cleaned_dict is None:
+            raise ValueError("redacted tool_trace entry is not a JSON object")
+        tool_trace_list.append(cleaned_dict)
+
+    raw_witness_meta = _as_dict(obj.get("witness_meta"))
+    if raw_witness_meta is None:
+        raise ValueError("witness_meta must be a JSON object")
+
+    has_meta_sec = "security_acceptance" in raw_witness_meta
+    has_top_sec = "security_acceptance" in obj
+    if not has_meta_sec and not has_top_sec:
+        raise ValueError("missing required security_acceptance boolean")
+    meta_sec = raw_witness_meta.get("security_acceptance")
+    top_sec = obj.get("security_acceptance")
+    if has_meta_sec and type(meta_sec) is not bool:
+        raise ValueError(f"witness_meta.security_acceptance must be bool, got {meta_sec!r}")
+    if has_top_sec and type(top_sec) is not bool:
+        raise ValueError(f"security_acceptance must be bool, got {top_sec!r}")
+    if has_meta_sec and has_top_sec and meta_sec != top_sec:
+        raise ValueError(
+            "contradictory security_acceptance values between top-level and witness_meta"
+        )
+    security_acceptance = cast(bool, meta_sec if has_meta_sec else top_sec)
+
+    cleaned_meta_obj = _defensive_redact_obj(raw_witness_meta, extra_secrets)
+    witness_meta = _as_dict(cleaned_meta_obj)
+    if witness_meta is None:
+        raise ValueError("redacted witness_meta is not a JSON object")
+    witness_meta["security_acceptance"] = security_acceptance
+
+    raw_direction = obj.get("direction", raw_witness_meta.get("direction"))
+    explicit_direction: DirectionKind | None = None
+    if raw_direction is not None:
+        if not isinstance(raw_direction, str) or raw_direction not in _VALID_DIRECTIONS:
+            raise ValueError(f"invalid direction: {raw_direction!r}")
+        explicit_direction = cast(DirectionKind, raw_direction)
+
+    inferred_direction, improvement_ratio, consistent = _infer_direction_and_ratio(
+        metric=metric,
+        baseline_metric=baseline_metric,
+        delta_pct=delta_pct,
+        explicit_direction=explicit_direction,
+    )
+    if not consistent:
+        raise ValueError("inconsistent metric, baseline_metric, and delta_pct")
+
+    return _ParsedTrace(
+        record_id=record_id,
+        run_id=_defensive_redact(run_id, extra_secrets),
+        problem_id=_defensive_redact(problem_id, extra_secrets),
+        attempt_id=_defensive_redact(attempt_id, extra_secrets),
+        receipt_id=receipt_id,
+        model_id=model_id,
+        base_sha=base_sha,
+        split=split,
+        verdict=verdict,
+        evidence_level=evidence_level,
+        replicates=replicates,
+        promoted=promoted,
+        security_acceptance=security_acceptance,
+        metric=metric,
+        baseline_metric=baseline_metric,
+        delta_pct=delta_pct,
+        improvement_ratio=improvement_ratio,
+        direction=inferred_direction,
+        reward=reward,
+        patch_diff=patch_diff,
+        tool_trace=tuple(tool_trace_list),
+        witness_meta=witness_meta,
+    )
+
+
+def _passes_positive_security_gate(trace: _ParsedTrace, config: BridgeConfig) -> tuple[bool, str]:
+    """Return ``(ok, reason_category)`` for positive SFT / DPO-chosen eligibility."""
+    if not trace.patch_diff.strip():
+        return False, "vacuous"
+    if trace.receipt_id is None:
+        return False, "gate"
+    if trace.security_acceptance is not True:
+        return False, "gate"
+    if trace.replicates < config.min_replicates:
+        return False, "gate"
+    if trace.evidence_level < config.min_evidence_level:
+        return False, "gate"
+    if trace.verdict != Verdict.PASS.value:
+        return False, "gate"
+    return True, "ok"
+
+
+def _qualifies_for_sft(trace: _ParsedTrace, config: BridgeConfig) -> tuple[bool, str]:
+    if trace.split != "sft_positive":
+        return False, "not_sft"
+    ok, category = _passes_positive_security_gate(trace, config)
+    if not ok:
+        return False, category
+    if trace.improvement_ratio is None:
+        if config.min_improvement_ratio == 0.0 and trace.promoted:
+            return True, "ok"
+        return False, "gate"
+    if (
+        not math.isfinite(trace.improvement_ratio)
+        or trace.improvement_ratio < config.min_improvement_ratio
+    ):
+        return False, "gate"
+    return True, "ok"
+
+
+def _build_task_prompt(
+    *,
+    problem_id: str,
+    base_sha: str | None,
+    baseline_metric: float | None,
+    direction: DirectionKind,
+) -> str:
+    lines = [
+        f"Problem ID: {problem_id}",
+        f"Optimization Direction: {direction}",
+    ]
+    if base_sha is not None:
+        lines.append(f"Base Commit SHA: {base_sha}")
+    if baseline_metric is not None:
+        lines.append(f"Baseline Metric: {baseline_metric}")
+    lines.append(
+        "Goal: Produce a verified unified git diff patch that improves the target metric "
+        "without weakening tests, security constraints, or verifier invariants."
+    )
+    return "\n".join(lines)
+
+
+def _format_patch_response(patch_diff: str, *, verdict: str) -> str:
+    if patch_diff.strip():
+        return f"```diff\n{patch_diff.rstrip()}\n```"
+    return f"[EMPTY_PATCH verdict={verdict}]"
+
+
+def _build_sft_messages(
+    trace: _ParsedTrace,
+    *,
+    direction: DirectionKind,
+    extra_secrets: Sequence[str],
+) -> list[dict[str, str]]:
+    user_prompt = _build_task_prompt(
+        problem_id=trace.problem_id,
+        base_sha=trace.base_sha,
+        baseline_metric=trace.baseline_metric,
+        direction=direction,
+    )
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": _SYSTEM_PROMPT},
+        {"role": "user", "content": _defensive_redact(user_prompt, extra_secrets)},
+    ]
+
+    for step in trace.tool_trace:
+        tool_name = _as_nonempty_str(step.get("tool")) or _as_nonempty_str(step.get("tool_name"))
+        if tool_name is not None:
+            action_payload: dict[str, object] = {"tool": tool_name}
+            if "input_summary" in step and step["input_summary"] not in (None, ""):
+                action_payload["input"] = step["input_summary"]
+            elif "args" in step and step["args"] is not None:
+                action_payload["args"] = step["args"]
+            action_text = _defensive_redact(
+                json.dumps(action_payload, sort_keys=True, allow_nan=False),
+                extra_secrets,
+            )
+            messages.append({"role": "assistant", "content": action_text})
+
+            obs_parts: list[str] = []
+            if "exit_code" in step and step["exit_code"] is not None:
+                obs_parts.append(f"exit_code={step['exit_code']}")
+            output_val = step.get("output_summary", step.get("output"))
+            if isinstance(output_val, str) and output_val.strip():
+                obs_parts.append(output_val)
+            elif output_val is not None and not isinstance(output_val, str):
+                obs_parts.append(json.dumps(output_val, sort_keys=True, allow_nan=False))
+            obs_text = _defensive_redact("\n".join(obs_parts) if obs_parts else "ok", extra_secrets)
+            messages.append({"role": "tool", "content": obs_text})
+            continue
+
+        role = step.get("role")
+        content = step.get("content")
+        if role in ("assistant", "tool") and isinstance(content, str) and content.strip():
+            messages.append(
+                {
+                    "role": cast(str, role),
+                    "content": _defensive_redact(content, extra_secrets),
+                }
+            )
+
+    final_content = _defensive_redact(
+        _format_patch_response(trace.patch_diff, verdict=trace.verdict),
+        extra_secrets,
+    )
+    messages.append({"role": "assistant", "content": final_content})
+    return messages
+
+
+def _resolve_problem_directions(traces: Sequence[_ParsedTrace]) -> dict[str, DirectionKind]:
+    votes: dict[str, set[DirectionKind]] = {}
+    for trace in traces:
+        if trace.direction is not None:
+            votes.setdefault(trace.problem_id, set()).add(trace.direction)
+    resolved: dict[str, DirectionKind] = {}
+    for trace in traces:
+        pid = trace.problem_id
+        if pid in resolved:
+            continue
+        seen = votes.get(pid, set())
+        if len(seen) == 1:
+            resolved[pid] = next(iter(seen))
+        else:
+            resolved[pid] = MetricDirection.MINIMIZE.value
+    return resolved
+
+
+def _compute_dpo_margin(
+    chosen: _ParsedTrace,
+    rejected: _ParsedTrace,
+    *,
+    direction: DirectionKind,
+) -> float | None:
+    """Return strictly positive finite margin if ``chosen`` strictly beats ``rejected``."""
+    if chosen.record_id == rejected.record_id or chosen.attempt_id == rejected.attempt_id:
+        return None
+    if chosen.patch_diff.strip() == rejected.patch_diff.strip():
+        return None
+
+    if rejected.split == "rlvr_negative":
+        if rejected.verdict in _DISALLOWED_TRAINING_VERDICTS:
+            return None
+        margin = chosen.reward - rejected.reward
+        if math.isfinite(margin) and margin > 0.0:
+            return round(margin, 12)
+        return None
+
+    if rejected.split == "rlvr_positive":
+        if rejected.verdict != Verdict.PASS.value:
+            return None
+        if not rejected.patch_diff.strip():
+            return None
+        if chosen.improvement_ratio is not None and rejected.improvement_ratio is not None:
+            margin = chosen.improvement_ratio - rejected.improvement_ratio
+            if math.isfinite(margin) and margin > 0.0:
+                return round(margin, 12)
+            return None
+        if chosen.metric is not None and rejected.metric is not None:
+            raw_diff = (
+                rejected.metric - chosen.metric
+                if direction == MetricDirection.MINIMIZE.value
+                else chosen.metric - rejected.metric
+            )
+            if math.isfinite(raw_diff) and raw_diff > 0.0:
+                return round(raw_diff, 12)
+        return None
+
+    return None
+
+
+def _serialize_jsonl(rows: Sequence[Mapping[str, object]]) -> bytes:
+    if not rows:
+        return b""
+    lines = [json.dumps(row, sort_keys=True, allow_nan=False) for row in rows]
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def build_corpus(
+    inputs: Path | str | Sequence[Path | str],
+    out_dir: Path | str,
+    config: BridgeConfig | None = None,
+) -> BridgeReport:
+    """Build deterministic SFT, DPO, and RLVR task datasets from HarvestedTrace JSONL."""
+    cfg = config or BridgeConfig()
+    input_paths = [Path(inputs)] if isinstance(inputs, (Path, str)) else [Path(p) for p in inputs]
+    if not input_paths:
+        raise ValueError("at least one input JSONL file is required")
+
+    target_dir = Path(out_dir)
+    _refuse_symlinks_in_path(target_dir)
+    if target_dir.exists() and not target_dir.is_dir():
+        raise ValueError(f"output directory path exists and is not a directory: {target_dir}")
+
+    output_names = (
+        "sft_train.jsonl",
+        "sft_val.jsonl",
+        "dpo_train.jsonl",
+        "dpo_val.jsonl",
+        "rlvr_tasks.jsonl",
+        "manifest.json",
+    )
+    for name in output_names:
+        candidate = target_dir / name
+        if candidate.is_symlink():
+            raise ValueError(f"refusing symlink output file: {candidate}")
+        if candidate.exists() and candidate.is_dir():
+            raise ValueError(f"output file path is a directory: {candidate}")
+
+    input_provenance: list[dict[str, object]] = []
+    parsed_traces: list[_ParsedTrace] = []
+    seen_record_ids: set[str] = set()
+    records_read = 0
+    skipped_invalid = 0
+    duplicates_skipped = 0
+
+    for input_path in input_paths:
+        raw_bytes = _read_bytes_nofollow(input_path, max_bytes=cfg.max_file_bytes)
+        input_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        input_provenance.append(
+            {
+                "path": str(input_path),
+                "sha256": input_sha256,
+                "bytes": len(raw_bytes),
+            }
+        )
+
+        for line_no, raw_line in enumerate(raw_bytes.splitlines(), 1):
+            if not raw_line.strip():
+                continue
+            records_read += 1
+            if len(raw_line) > cfg.max_line_bytes:
+                if cfg.strict:
+                    raise ValueError(
+                        f"{input_path}:{line_no}: line exceeds max_line_bytes ({cfg.max_line_bytes})"
+                    )
+                skipped_invalid += 1
+                continue
+            try:
+                line_text = raw_line.decode("utf-8")
+                parsed_json = _loads_strict_json(line_text)
+                trace = _parse_and_validate_record(parsed_json, extra_secrets=cfg.extra_secrets)
+            except (UnicodeDecodeError, ValueError) as exc:
+                if cfg.strict:
+                    raise ValueError(f"{input_path}:{line_no}: {exc}") from exc
+                skipped_invalid += 1
+                continue
+
+            if trace.record_id in seen_record_ids:
+                duplicates_skipped += 1
+                continue
+            seen_record_ids.add(trace.record_id)
+            parsed_traces.append(trace)
+
+    # Sort deterministically so downstream order never depends on input file ordering.
+    parsed_traces.sort(key=lambda t: (t.problem_id, t.attempt_id, t.record_id))
+    directions = _resolve_problem_directions(parsed_traces)
+
+    rejected_vacuous = 0
+    rejected_gate = 0
+    qualified_sft: list[_ParsedTrace] = []
+    verified_positives_by_problem: dict[str, list[_ParsedTrace]] = {}
+    sft_by_problem: dict[str, list[_ParsedTrace]] = {}
+    rejected_pool_by_problem: dict[str, list[_ParsedTrace]] = {}
+
+    for trace in parsed_traces:
+        if trace.split == "sft_positive":
+            ok, reason = _qualifies_for_sft(trace, cfg)
+            if ok:
+                qualified_sft.append(trace)
+                sft_by_problem.setdefault(trace.problem_id, []).append(trace)
+                verified_positives_by_problem.setdefault(trace.problem_id, []).append(trace)
+            elif reason == "vacuous":
+                rejected_vacuous += 1
+            else:
+                rejected_gate += 1
+        elif trace.split == "rlvr_positive":
+            ok, reason = _passes_positive_security_gate(trace, cfg)
+            if ok:
+                verified_positives_by_problem.setdefault(trace.problem_id, []).append(trace)
+                rejected_pool_by_problem.setdefault(trace.problem_id, []).append(trace)
+            elif reason == "vacuous":
+                rejected_vacuous += 1
+            else:
+                rejected_gate += 1
+        elif trace.split == "rlvr_negative":
+            if trace.verdict not in _DISALLOWED_TRAINING_VERDICTS:
+                rejected_pool_by_problem.setdefault(trace.problem_id, []).append(trace)
+            else:
+                rejected_gate += 1
+
+    sft_train_rows: list[dict[str, object]] = []
+    sft_val_rows: list[dict[str, object]] = []
+    counts_by_problem: dict[str, dict[str, int]] = {}
+    counts_by_model: dict[str, int] = {}
+
+    def _bump_problem(pid: str, key: str) -> None:
+        bucket = counts_by_problem.setdefault(
+            pid,
+            {
+                "sft_train": 0,
+                "sft_val": 0,
+                "dpo_train": 0,
+                "dpo_val": 0,
+                "rlvr_tasks": 0,
+            },
+        )
+        bucket[key] += 1
+
+    for trace in qualified_sft:
+        direction = directions[trace.problem_id]
+        messages = _build_sft_messages(trace, direction=direction, extra_secrets=cfg.extra_secrets)
+        sft_row: dict[str, object] = {
+            "messages": messages,
+            "metadata": {
+                "record_id": trace.record_id,
+                "problem_id": trace.problem_id,
+                "attempt_id": trace.attempt_id,
+                "receipt_id": trace.receipt_id,
+                "run_id": trace.run_id,
+                "base_sha": trace.base_sha,
+                "metric": trace.metric,
+                "baseline_metric": trace.baseline_metric,
+                "improvement_ratio": trace.improvement_ratio,
+                "delta_pct": trace.delta_pct,
+                "evidence_level": trace.evidence_level,
+                "replicates": trace.replicates,
+                "model_id": trace.model_id,
+            },
+        }
+        split_name = assign_dataset_split(
+            trace.problem_id,
+            trace.attempt_id,
+            val_ratio=cfg.val_ratio,
+        )
+        if split_name == "val":
+            sft_val_rows.append(sft_row)
+            _bump_problem(trace.problem_id, "sft_val")
+        else:
+            sft_train_rows.append(sft_row)
+            _bump_problem(trace.problem_id, "sft_train")
+        model_key = trace.model_id or "unknown"
+        counts_by_model[model_key] = counts_by_model.get(model_key, 0) + 1
+
+    dpo_train_rows: list[dict[str, object]] = []
+    dpo_val_rows: list[dict[str, object]] = []
+
+    for problem_id in sorted(sft_by_problem):
+        chosen_list = sft_by_problem[problem_id]
+        rejected_list = rejected_pool_by_problem.get(problem_id, [])
+        if not rejected_list:
+            continue
+        direction = directions[problem_id]
+
+        candidates: list[tuple[tuple[float, int, str, str], _ParsedTrace, _ParsedTrace, float]] = []
+        for chosen in chosen_list:
+            for rejected in rejected_list:
+                margin = _compute_dpo_margin(chosen, rejected, direction=direction)
+                if margin is None:
+                    continue
+                priority = 0 if rejected.split == "rlvr_negative" else 1
+                sort_key = (-margin, priority, chosen.record_id, rejected.record_id)
+                candidates.append((sort_key, chosen, rejected, margin))
+
+        candidates.sort(key=lambda item: item[0])
+        selected = candidates[: cfg.max_pairs_per_problem]
+
+        for _, chosen, rejected, margin in selected:
+            prompt_text = _defensive_redact(
+                _build_task_prompt(
+                    problem_id=problem_id,
+                    base_sha=chosen.base_sha,
+                    baseline_metric=chosen.baseline_metric,
+                    direction=direction,
+                ),
+                cfg.extra_secrets,
+            )
+            chosen_text = _defensive_redact(
+                _format_patch_response(chosen.patch_diff, verdict=chosen.verdict),
+                cfg.extra_secrets,
+            )
+            rejected_text = _defensive_redact(
+                _format_patch_response(rejected.patch_diff, verdict=rejected.verdict),
+                cfg.extra_secrets,
+            )
+            dpo_row: dict[str, object] = {
+                "prompt": prompt_text,
+                "chosen": chosen_text,
+                "rejected": rejected_text,
+                "problem_id": problem_id,
+                "chosen_record_id": chosen.record_id,
+                "rejected_record_id": rejected.record_id,
+                "margin": margin,
+            }
+            # Key DPO split on the chosen attempt so SFT and DPO never leak across train/val.
+            split_name = assign_dataset_split(
+                chosen.problem_id,
+                chosen.attempt_id,
+                val_ratio=cfg.val_ratio,
+            )
+            if split_name == "val":
+                dpo_val_rows.append(dpo_row)
+                _bump_problem(problem_id, "dpo_val")
+            else:
+                dpo_train_rows.append(dpo_row)
+                _bump_problem(problem_id, "dpo_train")
+
+    rlvr_task_rows: list[dict[str, object]] = []
+    for problem_id in sorted(verified_positives_by_problem):
+        positives = verified_positives_by_problem[problem_id]
+        direction = directions[problem_id]
+        with_metric = [t for t in positives if t.metric is not None]
+        best_trace: _ParsedTrace
+        if with_metric:
+            if direction == MetricDirection.MAXIMIZE.value:
+                best_trace = max(
+                    with_metric,
+                    key=lambda t: (cast(float, t.metric), t.replicates, t.record_id),
+                )
+            else:
+                best_trace = min(
+                    with_metric,
+                    key=lambda t: (cast(float, t.metric), -t.replicates, t.record_id),
+                )
+        else:
+            best_trace = positives[0]
+
+        baseline_metric = best_trace.baseline_metric
+        if baseline_metric is None:
+            for item in positives:
+                if item.baseline_metric is not None:
+                    baseline_metric = item.baseline_metric
+                    break
+
+        base_sha = best_trace.base_sha
+        if base_sha is None:
+            for item in positives:
+                if item.base_sha is not None:
+                    base_sha = item.base_sha
+                    break
+
+        task_prompt = _defensive_redact(
+            _build_task_prompt(
+                problem_id=problem_id,
+                base_sha=base_sha,
+                baseline_metric=baseline_metric,
+                direction=direction,
+            ),
+            cfg.extra_secrets,
+        )
+        rlvr_task_rows.append(
+            {
+                "schema_version": BRIDGE_SCHEMA_VERSION,
+                "task_id": problem_id,
+                "problem_id": problem_id,
+                "system_prompt": _SYSTEM_PROMPT,
+                "prompt": task_prompt,
+                "base_sha": base_sha,
+                "direction": direction,
+                "baseline_metric": baseline_metric,
+                "best_metric": best_trace.metric,
+                "best_improvement_ratio": best_trace.improvement_ratio,
+                "best_record_id": best_trace.record_id,
+                "verified_positive_count": len(positives),
+            }
+        )
+        _bump_problem(problem_id, "rlvr_tasks")
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    _refuse_symlinks_in_path(target_dir)
+
+    artifacts: dict[str, tuple[bytes, int]] = {
+        "sft_train.jsonl": (_serialize_jsonl(sft_train_rows), len(sft_train_rows)),
+        "sft_val.jsonl": (_serialize_jsonl(sft_val_rows), len(sft_val_rows)),
+        "dpo_train.jsonl": (_serialize_jsonl(dpo_train_rows), len(dpo_train_rows)),
+        "dpo_val.jsonl": (_serialize_jsonl(dpo_val_rows), len(dpo_val_rows)),
+        "rlvr_tasks.jsonl": (_serialize_jsonl(rlvr_task_rows), len(rlvr_task_rows)),
+    }
+
+    output_provenance: dict[str, dict[str, object]] = {}
+    for filename, (payload, record_count) in artifacts.items():
+        file_sha = _atomic_write_bytes(target_dir / filename, payload)
+        output_provenance[filename] = {
+            "sha256": file_sha,
+            "bytes": len(payload),
+            "records": record_count,
+        }
+
+    manifest_payload: dict[str, object] = {
+        "schema_version": BRIDGE_SCHEMA_VERSION,
+        "inputs": input_provenance,
+        "outputs": output_provenance,
+        "counts": {
+            "records_read": records_read,
+            "records_valid": len(parsed_traces),
+            "skipped_invalid": skipped_invalid,
+            "duplicates_skipped": duplicates_skipped,
+            "rejected_vacuous": rejected_vacuous,
+            "rejected_gate": rejected_gate,
+            "splits": {
+                "sft_train": len(sft_train_rows),
+                "sft_val": len(sft_val_rows),
+                "dpo_train": len(dpo_train_rows),
+                "dpo_val": len(dpo_val_rows),
+                "rlvr_tasks": len(rlvr_task_rows),
+            },
+            "by_problem": {pid: dict(counts) for pid, counts in sorted(counts_by_problem.items())},
+            "by_model": dict(sorted(counts_by_model.items())),
+        },
+        "config": cfg.to_manifest_dict(),
+    }
+    manifest_bytes = (
+        json.dumps(manifest_payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    ).encode("utf-8")
+    manifest_path = target_dir / "manifest.json"
+    manifest_sha = _atomic_write_bytes(manifest_path, manifest_bytes)
+
+    return BridgeReport(
+        records_read=records_read,
+        records_valid=len(parsed_traces),
+        skipped_invalid=skipped_invalid,
+        duplicates_skipped=duplicates_skipped,
+        rejected_vacuous=rejected_vacuous,
+        rejected_gate=rejected_gate,
+        sft_train_count=len(sft_train_rows),
+        sft_val_count=len(sft_val_rows),
+        dpo_train_count=len(dpo_train_rows),
+        dpo_val_count=len(dpo_val_rows),
+        rlvr_tasks_count=len(rlvr_task_rows),
+        counts_by_problem=counts_by_problem,
+        counts_by_model=counts_by_model,
+        manifest_path=str(manifest_path),
+        manifest_sha256=manifest_sha,
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build CLI argument parser for ``python3 -m swarmlab.rlvr.corpus_bridge``."""
+    parser = argparse.ArgumentParser(
+        prog="swarmlab.rlvr.corpus_bridge",
+        description=(
+            "Convert verified HarvestedTrace JSONL files into deterministic SFT, DPO, "
+            "and RLVR task datasets with provenance manifest."
+        ),
+    )
+    parser.add_argument(
+        "--in",
+        dest="inputs",
+        action="append",
+        required=True,
+        help="Input HarvestedTrace JSONL file path (repeatable).",
+    )
+    parser.add_argument(
+        "--out-dir",
+        required=True,
+        help="Destination directory for SFT, DPO, RLVR task files, and manifest.json.",
+    )
+    parser.add_argument(
+        "--val-ratio",
+        type=float,
+        default=DEFAULT_VAL_RATIO,
+        help="Deterministic validation split ratio in [0.0, 0.5] (default: 0.1).",
+    )
+    parser.add_argument(
+        "--min-replicates",
+        type=int,
+        default=DEFAULT_MIN_REPLICATES,
+        help="Minimum witness replicates required for SFT / DPO chosen records (default: 3).",
+    )
+    parser.add_argument(
+        "--min-evidence-level",
+        type=int,
+        default=DEFAULT_MIN_EVIDENCE_LEVEL,
+        help="Minimum EvidenceLevel (0-4) required for SFT / DPO chosen records (default: 2).",
+    )
+    parser.add_argument(
+        "--min-improvement-ratio",
+        type=float,
+        default=DEFAULT_NOISE_FLOOR_RATIO,
+        help="Minimum relative improvement ratio required for SFT / DPO chosen records (default: 0.005).",
+    )
+    parser.add_argument(
+        "--max-pairs-per-problem",
+        type=int,
+        default=DEFAULT_MAX_PAIRS_PER_PROBLEM,
+        help="Maximum DPO preference pairs emitted per problem_id (default: 64).",
+    )
+    parser.add_argument(
+        "--extra-secret",
+        action="append",
+        default=[],
+        dest="extra_secrets",
+        help="Additional literal secret string to redact defensively (repeatable).",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail closed on any malformed or schema-invalid input line instead of skipping.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for building SFT/DPO/RLVR datasets from verified traces."""
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    try:
+        config = BridgeConfig(
+            val_ratio=cast(float, args.val_ratio),
+            min_replicates=cast(int, args.min_replicates),
+            min_evidence_level=cast(int, args.min_evidence_level),
+            min_improvement_ratio=cast(float, args.min_improvement_ratio),
+            max_pairs_per_problem=cast(int, args.max_pairs_per_problem),
+            strict=bool(args.strict),
+            extra_secrets=tuple(cast(list[str], args.extra_secrets)),
+        )
+        report = build_corpus(
+            inputs=cast(list[str], args.inputs),
+            out_dir=cast(str, args.out_dir),
+            config=config,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    sys.stdout.write(json.dumps(report.to_dict(), sort_keys=True, allow_nan=False) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
