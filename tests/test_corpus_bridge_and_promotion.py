@@ -59,6 +59,42 @@ _FAKE_GH_TOKEN = "gh" + "p_abcdefghijklmnopqrstuvwxyz123456"
 _FAKE_CUSTOM_SECRET = "swarmlab-super-secret-canary-99182"
 
 
+def _episode(command: str, task: str = "Optimize this benchmark") -> list[dict[str, object]]:
+    steps: list[dict[str, object]] = [
+        {
+            "source": "trajectory",
+            "step_index": 0,
+            "tool": "prompt",
+            "input_summary": "Use tools.\n\n" + task,
+        }
+    ]
+    for name, args, result in (
+        ("bash", {"cmd": command}, "12 passed"),
+        ("finish", {"summary": "done"}, "finished"),
+    ):
+        steps.append(
+            {
+                "source": "trajectory",
+                "step_index": len(steps),
+                "tool": "llm.turn",
+                "input_summary": "model=test finish_reason=tool_calls",
+                "output_summary": json.dumps(
+                    {"content": "Checking", "tool_calls": [{"name": name, "arguments": args}]}
+                ),
+            }
+        )
+        steps.append(
+            {
+                "source": "trajectory",
+                "step_index": len(steps),
+                "tool": name,
+                "input_summary": json.dumps(args),
+                "output_summary": result,
+            }
+        )
+    return steps
+
+
 def _make_trace_dict(
     *,
     problem_id: str = "prob_alpha",
@@ -93,20 +129,7 @@ def _make_trace_dict(
         }
     )
     steps: list[dict[str, object]] = (
-        list(tool_trace)
-        if tool_trace is not None
-        else [
-            {
-                "source": "trajectory",
-                "kind": "tool_step",
-                "step_index": 0,
-                "tool": "run_tests",
-                "input_summary": "pytest -q",
-                "output_summary": "12 passed",
-                "exit_code": 0,
-                "duration_ms": 120,
-            }
-        ]
+        list(tool_trace) if tool_trace is not None else _episode(f"pytest -q {attempt_id}")
     )
     return {
         "schema_version": schema_version,
@@ -245,7 +268,8 @@ def test_corpus_bridge_end_to_end_sft_dpo_rlvr_and_manifest(tmp_path: Path) -> N
         msgs = cast(list[dict[str, str]], row["messages"])
         assert msgs[0]["role"] == "system"
         assert msgs[1]["role"] == "user"
-        assert msgs[-1]["role"] == "assistant"
+        assert msgs[-2]["role"] == "assistant"
+        assert msgs[-1]["name"] == "finish"
         assert all(m["role"] in {"system", "user", "assistant", "tool"} for m in msgs)
         meta = cast(dict[str, object], row["metadata"])
         for key in (
@@ -402,13 +426,9 @@ def test_corpus_bridge_defensive_redaction_and_symlinks(tmp_path: Path) -> None:
             f"+GH = '{_FAKE_GH_TOKEN}'\n"
             f"+CANARY = '{_FAKE_CUSTOM_SECRET}'\n"
         ),
-        tool_trace=[
-            {
-                "tool": "shell",
-                "input_summary": f"echo {_FAKE_CUSTOM_SECRET}",
-                "output_summary": f"Authorization: Bearer {_FAKE_GH_TOKEN}",
-            }
-        ],
+        tool_trace=_episode(
+            f"echo {_FAKE_CUSTOM_SECRET}", f"Authorization: Bearer {_FAKE_GH_TOKEN}"
+        ),
     )
     harvest_path.write_text(json.dumps(rec) + "\n", encoding="utf-8")
 
@@ -542,7 +562,7 @@ def test_corpus_bridge_integration_with_trace_harvester_and_cli(
         delta_pct=12.0,
         reward=0.7,
         patch_diff="diff --git a/x.py b/x.py\n+return 88\n",
-        tool_trace=({"tool": "pytest", "input_summary": "tests", "output_summary": "ok"},),
+        tool_trace=tuple(_episode("pytest")),
         witness_meta={
             "witness_node": "n1",
             "witness_daemon_id": "d1",
@@ -1215,7 +1235,7 @@ def test_corpus_bridge_size_bounds_and_cross_problem_isolation(tmp_path: Path) -
         encoding="utf-8",
     )
 
-    cfg = BridgeConfig(val_ratio=0.0, max_file_bytes=65_536, max_line_bytes=1024)
+    cfg = BridgeConfig(val_ratio=0.0, max_file_bytes=65_536, max_line_bytes=2048)
     rep = build_corpus(in_path, tmp_path / "out_bounds", cfg)
     assert rep.skipped_invalid == 1
     assert rep.sft_train_count == 1
@@ -1674,13 +1694,14 @@ def test_r2_b5_canonical_record_id_and_complete_canary_redaction(tmp_path: Path)
                 delta_pct=30.0 - idx,
                 reward=0.85,
                 patch_diff=f"diff --git a/c.py b/c.py\n@@ -1 +1 @@\n-old\n+v={idx} # {_FAKE_CUSTOM_SECRET}\n",
-                tool_trace=[{"tool": "bash", "input_summary": _FAKE_ANTHROPIC_KEY}],
+                tool_trace=_episode(f"echo {_FAKE_ANTHROPIC_KEY}"),
             )
         )
         records.append(
             _make_trace_dict(
                 problem_id=f"prob_{id_canary}",
                 attempt_id=f"att_neg_{idx}_{id_canary}",
+                base_sha=f"sha_{id_canary}",
                 receipt_id=f"rcpt_neg_{idx}_{_FAKE_GH_TOKEN}",
                 run_id=f"run_{_FAKE_ANTHROPIC_KEY}",
                 model_id=f"oss:{model_canary}",
@@ -2214,6 +2235,15 @@ def test_r2_end_to_end_real_harvest_to_jsonl_into_corpus_bridge(tmp_path: Path) 
         (pos_aid, "+return fast_path()\n"),
         (neg_aid, "+raise ValueError('broken')\n"),
     ):
+        trajectories = run_dir / "ledger" / "trajectories"
+        trajectories.mkdir(exist_ok=True)
+        steps = _episode(aid + "x" * 4500)
+        for step in steps:
+            step["tool_name"] = step.pop("tool")
+        (trajectories / f"{aid}.jsonl").write_text(
+            json.dumps({"problem_id": problem_id, "attempt_id": aid, "steps": steps}),
+            encoding="utf-8",
+        )
         (run_dir / "ledger" / "attempts" / f"{aid}.json").write_text(
             json.dumps(
                 {
@@ -2319,6 +2349,67 @@ def test_r2_end_to_end_real_harvest_to_jsonl_into_corpus_bridge(tmp_path: Path) 
     assert task["problem_id"] == problem_id
     assert task["direction"] == "minimize"
     assert task["best_metric"] == 81.0
+    chat = json.loads((corpus_dir / "sft_train.jsonl").read_text())["messages"]
+    assert [m["role"] for m in chat] == ["system", "user", "assistant", "tool", "assistant", "tool"]
+    assert chat[1]["content"] == "Optimize this benchmark"
+    assert chat[2]["content"] == "Checking"
+    assert chat[2]["tool_calls"][0]["function"]["arguments"]["cmd"] == pos_aid + "x" * 4500
+    assert chat[3]["content"] == "12 passed"
+    assert chat[3]["tool_call_id"] == chat[2]["tool_calls"][0]["id"]
+    assert chat[4]["tool_calls"][0]["function"]["name"] == "finish"
+    pair = json.loads((corpus_dir / "dpo_train.jsonl").read_text())
+    assert pair["prompt"] == chat[:2]
+    assert pair["chosen"] == [chat[2]]
+    assert pair["rejected"][0]["tool_calls"][0]["function"]["arguments"]["cmd"].startswith(neg_aid)
+
+
+def test_incomplete_actions_and_seed_mismatch(tmp_path: Path) -> None:
+    steps = _episode("ls")
+    steps.insert(0, {"source": "journal", "tool": "llm.turn", "output_summary": "junk"})
+    records = [_make_trace_dict(tool_trace=steps)]
+    for idx, bad in enumerate(("{}", "{", "... [TRUNCATED]", "...[truncated 3 chars]...")):
+        broken = _episode("ls")
+        broken[1]["output_summary"] = bad
+        records.append(_make_trace_dict(attempt_id=f"bad{idx}", tool_trace=broken))
+    mismatch = _episode("ls")
+    mismatch[2]["tool"] = "read_file"
+    records.append(_make_trace_dict(attempt_id="unmatched", tool_trace=mismatch))
+    records.append(_make_trace_dict(attempt_id="legacy", tool_trace=[]))
+    records.append(
+        _make_trace_dict(
+            attempt_id="other",
+            split="rlvr_negative",
+            verdict="fail",
+            promoted=False,
+            metric=None,
+            delta_pct=None,
+            reward=-0.5,
+            tool_trace=_episode("cat", "Other seed"),
+        )
+    )
+    for aid in ("neg1", "neg2"):
+        records.append(
+            _make_trace_dict(
+                attempt_id=aid,
+                split="rlvr_negative",
+                verdict="fail",
+                promoted=False,
+                metric=None,
+                delta_pct=None,
+                reward=-0.5,
+                patch_diff="diff --git a/x b/x\n+broken\n",
+                tool_trace=_episode("cat"),
+            )
+        )
+    source = tmp_path / "records.jsonl"
+    source.write_text("\n".join(map(json.dumps, records)))
+    out = tmp_path / "out"
+    report = build_corpus(source, out, BridgeConfig(val_ratio=0.0))
+    assert report.sft_train_count == 1 and report.dpo_train_count == 1
+    counts = json.loads((out / "manifest.json").read_text())["counts"]
+    assert counts["invalid_or_incomplete_chats"] == 6
+    assert counts["dpo_context_mismatches"] == 1
+    assert counts["dpo_duplicate_decisions"] == 1
 
 
 # ---------------------------------------------------------------------------

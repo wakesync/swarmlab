@@ -96,7 +96,8 @@ DEFAULT_MIN_REPLICATES: Final[int] = 3
 DEFAULT_MIN_EVIDENCE_LEVEL: Final[int] = int(EvidenceLevel.LIMITED)
 DEFAULT_MAX_PATCH_BYTES: Final[int] = 262_144
 DEFAULT_MAX_TRACE_EVENTS: Final[int] = 256
-DEFAULT_MAX_TRACE_FIELD_CHARS: Final[int] = 2048
+# Retain larger JSON actions; the bridge rejects marked overflows as incomplete.
+DEFAULT_MAX_TRACE_FIELD_CHARS: Final[int] = 8192
 
 type SplitKind = Literal["sft_positive", "rlvr_positive", "rlvr_negative"]
 type DirectionKind = Literal["minimize", "maximize"]

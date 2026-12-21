@@ -3,14 +3,20 @@
 Consumes JSONL records emitted by ``swarmlab.rlvr.trace_harvester`` and emits
 deterministically split, secret-redacted, atomically written training artifacts:
 
-- ``sft_train.jsonl`` and ``sft_val.jsonl``: OpenAI/ChatML ``messages`` plus
+- ``sft_train.jsonl`` and ``sft_val.jsonl``: HF/Qwen ``messages`` plus
   structured ``metadata`` for verified ``sft_positive`` records meeting all
-  fail-closed gates and ``min_improvement_ratio``.
+  fail-closed gates and ``min_improvement_ratio``. Use assistant-only loss
+  with a tool-aware generation-mask template. ``assistant.tool_calls`` uses
+  ``{id, type: function, function: {name, arguments: object}}``; each tool
+  response has the corresponding ``tool_call_id``. Keep argument objects
+  sparse when loading (do not pad absent parameters with nulls).
 - ``dpo_train.jsonl`` and ``dpo_val.jsonl``: Preference pairs
   ``{prompt, chosen, rejected, problem_id, chosen_record_id, rejected_record_id, margin}``
   pairing verified ``sft_positive`` records against verified ``rlvr_negative``
   or strictly worse ``rlvr_positive`` records on the same ``problem_id``,
-  deterministically ordered and capped per problem.
+  deterministically ordered and capped per problem. TRL conversational
+  preferences compare one divergent assistant message per side after an
+  identical history and base, not whole rollouts with different observations.
 - ``rlvr_tasks.jsonl``: Unique verified task prompts per ``problem_id`` with
   reference baseline/best metric and direction ready for ``env_server.py`` and
   ``spot_gpu_bridge.py``.
@@ -98,7 +104,7 @@ DEFAULT_VAL_RATIO: Final[float] = 0.1
 DEFAULT_MAX_PAIRS_PER_PROBLEM: Final[int] = 64
 DEFAULT_MAX_FILE_BYTES: Final[int] = 128 * 1024 * 1024
 DEFAULT_MAX_LINE_BYTES: Final[int] = 2 * 1024 * 1024
-_DEFAULT_MAX_TRACE_FIELD_CHARS: Final[int] = 4096
+_DEFAULT_MAX_TRACE_FIELD_CHARS: Final[int] = 8192
 
 type DatasetSplit = Literal["train", "val"]
 
@@ -874,71 +880,86 @@ def _build_task_prompt(
     return "\n".join(lines)
 
 
-def _format_patch_response(patch_diff: str, *, verdict: str) -> str:
-    if patch_diff.strip():
-        return f"```diff\n{patch_diff.rstrip()}\n```"
-    return f"[EMPTY_PATCH verdict={verdict}]"
+type _Chat = list[dict[str, object]]
 
 
-def _build_sft_messages(
-    trace: _ParsedTrace,
-    *,
-    direction: DirectionKind,
-    extra_secrets: Sequence[str],
-) -> list[dict[str, str]]:
-    user_prompt = _build_task_prompt(
-        problem_id=trace.problem_id,
-        base_sha=trace.base_sha,
-        baseline_metric=trace.baseline_metric,
-        direction=direction,
-    )
-    messages: list[dict[str, str]] = [
-        {"role": "system", "content": _SYSTEM_PROMPT},
-        {"role": "user", "content": _defensive_redact(user_prompt, extra_secrets)},
-    ]
+def _complete_text(value: object) -> str:
+    if not isinstance(value, str) or "[truncated" in value.lower():
+        raise ValueError("missing or clipped field")
+    value.encode("utf-8")
+    return value
 
-    for step in trace.tool_trace:
-        tool_name = _as_nonempty_str(step.get("tool")) or _as_nonempty_str(step.get("tool_name"))
-        if tool_name is not None:
-            action_payload: dict[str, object] = {"tool": tool_name}
-            if "input_summary" in step and step["input_summary"] not in (None, ""):
-                action_payload["input"] = step["input_summary"]
-            elif "args" in step and step["args"] is not None:
-                action_payload["args"] = step["args"]
-            action_text = _defensive_redact(
-                json.dumps(action_payload, sort_keys=True, allow_nan=False),
-                extra_secrets,
+
+def _build_sft_messages(trace: _ParsedTrace, extra_secrets: Sequence[str]) -> _Chat:
+    """Replay live_agent ToolSteps as HF/Qwen chat (use assistant-only loss).
+
+    Calls have object-valued function.arguments, with positional IDs since the
+    ledger omits provider IDs. Require every result including finish; the diff
+    is verifier evidence, not an assistant response. Never splice over a gap.
+    """
+    steps = [s for s in trace.tool_trace if s.get("source") == "trajectory"]
+    if not steps or steps[0].get("tool") != "prompt":
+        raise ValueError("missing trajectory prompt")
+    prompt = _complete_text(steps[0].get("input_summary"))
+    system, sep, task = prompt.partition("\n\n")
+    if not sep:
+        system, task = "Use the available tools and call finish when done.", prompt
+    if not system.strip() or not task.strip():
+        raise ValueError("empty prompt")
+    messages: _Chat = [{"role": "system", "content": system}, {"role": "user", "content": task}]
+    i = 1
+    while i < len(steps):
+        step = steps[i]
+        if step.get("tool") != "llm.turn" or step.get("step_index") != i:
+            raise ValueError("unexpected trajectory step")
+        if not _complete_text(step.get("input_summary")).endswith("finish_reason=tool_calls"):
+            raise ValueError("incomplete generation")
+        raw = _complete_text(step.get("output_summary"))
+        # Decode before redacting again: escaped secrets must not survive JSON decoding.
+        action = _as_dict(_defensive_redact_obj(_loads_strict_json(raw), extra_secrets)) or {}
+        content = _complete_text(action.get("content"))
+        calls = _as_list(action.get("tool_calls"))
+        if not calls:
+            raise ValueError("missing calls")
+        functions: _Chat = []
+        messages.append({"role": "assistant", "content": content, "tool_calls": functions})
+        i += 1
+        for item in calls:
+            call = _as_dict(item) or {}
+            name = _complete_text(call.get("name"))
+            args = _as_dict(call.get("arguments"))
+            if (
+                args is None
+                or name not in {"bash", "read_file", "write_file", "search", "bench", "finish"}
+                or i >= len(steps)
+            ):
+                raise ValueError("invalid tool call")
+            result = steps[i]
+            if result.get("tool") != name or result.get("step_index") != i:
+                raise ValueError("unmatched result")
+            executed = _loads_strict_json(_complete_text(result.get("input_summary")))
+            if _defensive_redact_obj(executed, extra_secrets) != args:
+                raise ValueError("mismatched arguments")
+            encoded = json.dumps(args, ensure_ascii=False, allow_nan=False)
+            _complete_text(encoded)
+            call_id = f"call_{i}"
+            functions.append(
+                {"id": call_id, "type": "function", "function": {"name": name, "arguments": args}}
             )
-            messages.append({"role": "assistant", "content": action_text})
-
-            obs_parts: list[str] = []
-            if "exit_code" in step and step["exit_code"] is not None:
-                obs_parts.append(f"exit_code={step['exit_code']}")
-            output_val = step.get("output_summary", step.get("output"))
-            if isinstance(output_val, str) and output_val.strip():
-                obs_parts.append(output_val)
-            elif output_val is not None and not isinstance(output_val, str):
-                obs_parts.append(json.dumps(output_val, sort_keys=True, allow_nan=False))
-            obs_text = _defensive_redact("\n".join(obs_parts) if obs_parts else "ok", extra_secrets)
-            messages.append({"role": "tool", "content": obs_text})
-            continue
-
-        role = step.get("role")
-        content = step.get("content")
-        if role in ("assistant", "tool") and isinstance(content, str) and content.strip():
+            observation = result.get("output_summary")
+            if not isinstance(observation, str):
+                raise ValueError("missing observation")
             messages.append(
-                {
-                    "role": cast(str, role),
-                    "content": _defensive_redact(content, extra_secrets),
-                }
+                {"role": "tool", "tool_call_id": call_id, "name": name, "content": observation}
             )
-
-    final_content = _defensive_redact(
-        _format_patch_response(trace.patch_diff, verdict=trace.verdict),
-        extra_secrets,
-    )
-    messages.append({"role": "assistant", "content": final_content})
-    return messages
+            i += 1
+            if name == "finish":
+                if len(functions) != len(calls) or any(
+                    s.get("tool") not in ("witness.verify", "witness.screen") for s in steps[i:]
+                ):
+                    raise ValueError("nonterminal finish")
+                return messages
+    raise ValueError("missing finish")
 
 
 type _DpoCandidate = tuple[tuple[Fraction, int, str, str], _ParsedTrace, _ParsedTrace, float]
@@ -1417,9 +1438,25 @@ def build_corpus(
         )
         bucket[key] += 1
 
+    chats: dict[str, _Chat] = {}
+    invalid_chats: dict[str, int] = {}
+    context_mismatches = 0
+    no_decision = 0
+    duplicate_decisions = 0
+    for pool in (sft_by_problem, rejected_pool_by_problem):
+        for traces in pool.values():
+            for candidate in traces:
+                try:
+                    chats[candidate.record_id] = _build_sft_messages(candidate, cfg.extra_secrets)
+                except (ValueError, RecursionError, OverflowError):
+                    # Count only fixed labels. Parser errors can contain private input.
+                    label = candidate.split
+                    invalid_chats[label] = invalid_chats.get(label, 0) + 1
+
     for trace in qualified_sft:
-        direction = directions[trace.problem_id]
-        messages = _build_sft_messages(trace, direction=direction, extra_secrets=cfg.extra_secrets)
+        messages = chats.get(trace.record_id)
+        if not messages:
+            continue
         sft_row: dict[str, object] = {
             "messages": messages,
             "metadata": {
@@ -1467,6 +1504,8 @@ def build_corpus(
         chosen_train: list[_ParsedTrace] = []
         chosen_val: list[_ParsedTrace] = []
         for c in chosen_list:
+            if c.record_id not in chats:
+                continue
             if assign_dataset_split(c.problem_id, c.attempt_id, val_ratio=cfg.val_ratio) == "val":
                 chosen_val.append(c)
             else:
@@ -1475,23 +1514,36 @@ def build_corpus(
         rejected_train: list[_ParsedTrace] = []
         rejected_val: list[_ParsedTrace] = []
         for r in rejected_list:
+            if r.record_id not in chats:
+                continue
             if assign_dataset_split(r.problem_id, r.attempt_id, val_ratio=cfg.val_ratio) == "val":
                 rejected_val.append(r)
             else:
                 rejected_train.append(r)
 
-        train_pairs = _select_top_dpo_pairs_for_bucket(
-            chosen_train,
-            rejected_train,
-            direction=direction,
-            limit=cfg.max_pairs_per_problem,
-        )
-        val_pairs = _select_top_dpo_pairs_for_bucket(
-            chosen_val,
-            rejected_val,
-            direction=direction,
-            limit=cfg.max_pairs_per_problem,
-        )
+        # Partition before ranking so incompatible seeds cannot exhaust top-k.
+        def compatible_pairs(
+            left: list[_ParsedTrace], right: list[_ParsedTrace], resolved: DirectionKind
+        ) -> list[_DpoCandidate]:
+            nonlocal context_mismatches
+            groups: dict[tuple[str | None, str], tuple[list[_ParsedTrace], list[_ParsedTrace]]] = {}
+            for side, bucket in enumerate((left, right)):
+                for item in bucket:
+                    context = json.dumps(chats[item.record_id][:2], sort_keys=True)
+                    groups.setdefault((item.base_sha, context), ([], []))[side].append(item)
+            context_mismatches += len(left) * len(right)
+            pairs: list[_DpoCandidate] = []
+            for good, bad in groups.values():
+                context_mismatches -= len(good) * len(bad)
+                pairs.extend(
+                    _select_top_dpo_pairs_for_bucket(
+                        good, bad, direction=resolved, limit=cfg.max_pairs_per_problem
+                    )
+                )
+            return pairs
+
+        train_pairs = compatible_pairs(chosen_train, rejected_train, direction)
+        val_pairs = compatible_pairs(chosen_val, rejected_val, direction)
 
         tagged: list[
             tuple[tuple[Fraction, int, str, str], DatasetSplit, _ParsedTrace, _ParsedTrace, float]
@@ -1503,28 +1555,26 @@ def build_corpus(
         tagged.sort(key=lambda item: (item[0], item[1]))
         selected = tagged[: cfg.max_pairs_per_problem]
 
+        seen_decisions: set[str] = set()
         for _, split_name, chosen, rejected, margin in selected:
-            prompt_text = _defensive_redact(
-                _build_task_prompt(
-                    problem_id=problem_id,
-                    base_sha=chosen.base_sha,
-                    baseline_metric=chosen.baseline_metric,
-                    direction=direction,
-                ),
-                cfg.extra_secrets,
-            )
-            chosen_text = _defensive_redact(
-                _format_patch_response(chosen.patch_diff, verdict=chosen.verdict),
-                cfg.extra_secrets,
-            )
-            rejected_text = _defensive_redact(
-                _format_patch_response(rejected.patch_diff, verdict=rejected.verdict),
-                cfg.extra_secrets,
-            )
+            # TRL conversational DPO: compare the first divergent decision under
+            # identical history. Never optimize likelihood of environment output.
+            win, loss = chats[chosen.record_id], chats[rejected.record_id]
+            idx = next((i for i, (a, b) in enumerate(zip(win, loss, strict=False)) if a != b), None)
+            if idx is None or win[idx]["role"] != "assistant" or loss[idx]["role"] != "assistant":
+                no_decision += 1
+                continue
+            # Distinct rollouts can collapse to the same decision. Keep only
+            # the highest-ranked occurrence, including across splits.
+            decision = json.dumps([win[:idx], win[idx], loss[idx]], sort_keys=True)
+            if decision in seen_decisions:
+                duplicate_decisions += 1
+                continue
+            seen_decisions.add(decision)
             dpo_row: dict[str, object] = {
-                "prompt": prompt_text,
-                "chosen": chosen_text,
-                "rejected": rejected_text,
+                "prompt": win[:idx],
+                "chosen": [win[idx]],
+                "rejected": [loss[idx]],
                 "problem_id": problem_id,
                 "chosen_record_id": chosen.record_id,
                 "rejected_record_id": rejected.record_id,
@@ -1625,6 +1675,11 @@ def build_corpus(
         "counts": {
             "records_read": records_read,
             "records_valid": len(parsed_traces),
+            "invalid_or_incomplete_chats": sum(invalid_chats.values()),
+            "chat_drops_by_source_split": invalid_chats,
+            "dpo_context_mismatches": context_mismatches,
+            "dpo_no_common_decision": no_decision,
+            "dpo_duplicate_decisions": duplicate_decisions,
             "skipped_invalid": skipped_invalid,
             "duplicates_skipped": duplicates_skipped,
             "rejected_vacuous": rejected_vacuous,
