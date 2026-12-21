@@ -152,6 +152,10 @@ class HillSpec:
     stall_pause_threshold: int = 12
     active_slots: int = 0
     inference_tier: InferenceTier = "any"
+    infra_error_pause_threshold: int = 5
+    consecutive_infra_errors: int = 0
+    infra_error_count: int = 0
+    recent_stderr_tails: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _require_nonempty_str(self.hill_id, "hill_id")
@@ -164,6 +168,14 @@ class HillSpec:
             raise ValueError(f"max_slots ({max_slots}) must be >= min_slots ({min_slots})")
         _require_int(self.priority, "priority", minimum=1, maximum=100)
         _require_bool(self.paused, "paused")
+        _require_int(self.infra_error_pause_threshold, "infra_error_pause_threshold", minimum=0)
+        _require_int(self.consecutive_infra_errors, "consecutive_infra_errors", minimum=0)
+        _require_int(self.infra_error_count, "infra_error_count", minimum=0)
+        tails = tuple(
+            "".join(c if c.isprintable() else " " for c in tail[-1024:])
+            for tail in self.recent_stderr_tails[-5:]
+        )
+        object.__setattr__(self, "recent_stderr_tails", tails)
         _require_int(self.consecutive_stalls, "consecutive_stalls", minimum=0)
         _require_int(self.recent_improvements, "recent_improvements", minimum=0)
         _require_int(self.stall_pause_threshold, "stall_pause_threshold", minimum=1)
@@ -172,7 +184,21 @@ class HillSpec:
 
     @property
     def is_paused(self) -> bool:
-        return self.paused or self.consecutive_stalls >= self.stall_pause_threshold
+        return self.pause_reason is not None
+
+    @property
+    def circuit_open(self) -> bool:
+        return 0 < self.infra_error_pause_threshold <= self.consecutive_infra_errors
+
+    @property
+    def pause_reason(self) -> str | None:
+        if self.paused:
+            return "manual"
+        if self.circuit_open:
+            return "infra_circuit_open"
+        if self.consecutive_stalls >= self.stall_pause_threshold:
+            return "stall_limit"
+        return None
 
     @property
     def remaining_min_slots(self) -> int:
@@ -474,7 +500,7 @@ def allocate_portfolio(
     """Deterministically allocate new rollout slots across active hills.
 
     1. Excludes unhealthy, draining, and witness-only workers.
-    2. Auto-pauses hills with ``paused=True`` or ``consecutive_stalls >= stall_pause_threshold``.
+    2. Skips manual pauses, stalled hills and open infrastructure circuits.
     3. Accounts for each hill's already-running ``active_slots`` via remaining
        minimum need ``max(0, min_slots - active_slots)`` and ceiling
        ``max(0, max_slots - active_slots)``.

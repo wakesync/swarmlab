@@ -977,7 +977,7 @@ def test_main_runs_safely_off_main_thread_and_parser_defaults(tmp_path: Path) ->
     assert main(["--manifest", str(manifest_path), "--max-ticks", "0"]) == 2
 
 
-def test_router_probe_integration_and_nonzero_subprocess_stall() -> None:
+def test_router_probe_integration_and_nonzero_subprocess_circuit() -> None:
     class _RouterHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
             return
@@ -1002,7 +1002,11 @@ def test_router_probe_integration_and_nonzero_subprocess_stall() -> None:
         router_port = int(router_srv.server_address[1])
         registry = WorkerRegistry()
         manifest = PortfolioManifest(
-            hills=(HillConfig("h-fail", "p-fail", max_slots=2, inference_tier="frontier"),),
+            hills=(
+                HillConfig(
+                    "h-fail", "p-fail", inference_tier="frontier", infra_error_pause_threshold=1
+                ),
+            ),
             workers=(WorkerBootstrap("w1", "http://127.0.0.1:18910", max_slots=2),),
             router_url=f"http://127.0.0.1:{router_port}/status",
             safety_margin=1,
@@ -1011,10 +1015,11 @@ def test_router_probe_integration_and_nonzero_subprocess_stall() -> None:
         runner = SubprocessDispatchRunner(
             {"h-fail": manifest.hills[0]},
             lambda h, imp, w, ep, did: app_ref[0]._on_subprocess_complete(h, imp, w, ep, did),
+            on_error=lambda h, w, e, d, t: app_ref[0]._on_subprocess_error(h, w, e, d, t),
             command_template=(
                 sys.executable,
                 "-c",
-                "import sys; sys.stderr.write('boom-stderr\\n'); sys.exit(3)",
+                "import sys; sys.stderr.write('x'*2000+'\\x1bboom-stderr\\n'); sys.exit(3)",
             ),
             epoch_resolver=registry.epoch,
         )
@@ -1033,8 +1038,20 @@ def test_router_probe_integration_and_nonzero_subprocess_stall() -> None:
             assert runner.wait_all(timeout_s=5.0) is True
             hill = app.supervisor.get_hill("h-fail")
             assert hill.active_slots == 0
-            assert hill.consecutive_stalls == 1
+            assert hill.consecutive_stalls == 0
             assert hill.recent_improvements == 0
+            status = cast(list[dict[str, Any]], app.status_snapshot()["hills"])[0]
+            assert status["consecutive_infra_errors"] == status["infra_error_count"] == 1
+            assert status["circuit_open"] and status["effective_paused"]
+            assert status["pause_reason"] == "infra_circuit_open"
+            tail = status["recent_stderr_tails"][0]
+            assert len(tail) == 1024 and tail.isprintable() and tail.endswith("boom-stderr")
+            assert not app.run_tick().dispatched
+            for i in range(250):
+                runner._completion_errors.append(str(i))
+            assert len(runner.completion_errors) == 50
+            expected = list(map(str, range(200, 250)))
+            assert app.status_snapshot()["recent_completion_errors"] == expected
             assert runner.recent_stderr_tails
             assert "boom-stderr" in runner.recent_stderr_tails[-1][3]
         finally:
@@ -1133,7 +1150,7 @@ def test_structured_outcome_parsing_and_subprocess_stall_vs_improve() -> None:
     # End-to-end subprocess checks:
     # 1) rc == 0 with promoted == 0 -> improved=False (increments stall counter)
     # 2) rc == 0 with promoted == 1 -> improved=True (resets stall counter)
-    # 3) rc != 0 even with promoted == 1 -> improved=False (increments stall counter)
+    # 3) rc != 0 even with promoted == 1 -> infra failure
     registry = WorkerRegistry()
     manifest = PortfolioManifest(
         hills=(HillConfig("h1", "p1", max_slots=1),),
@@ -1156,6 +1173,7 @@ def test_structured_outcome_parsing_and_subprocess_stall_vs_improve() -> None:
     runner = SubprocessDispatchRunner(
         {"h1": manifest.hills[0]},
         lambda h, imp, w, ep, did: app_ref[0]._on_subprocess_complete(h, imp, w, ep, did),
+        on_error=lambda h, w, e, d, t: app_ref[0]._on_subprocess_error(h, w, e, d, t),
         command_builder=cmd_builder,
         epoch_resolver=registry.epoch,
     )
@@ -1180,11 +1198,12 @@ def test_structured_outcome_parsing_and_subprocess_stall_vs_improve() -> None:
         h = app.supervisor.get_hill("h1")
         assert h.active_slots == 0 and h.consecutive_stalls == 0 and h.recent_improvements == 1
 
-        # Episode 3: rc=2 with promoted=1 -> improved=False -> stall=1, recent_improvements=0.
+        # Episode 3: rc=2 overrides the promotion marker without changing progress.
         app.run_tick()
         assert runner.wait_all(timeout_s=5.0) is True
         h = app.supervisor.get_hill("h1")
-        assert h.active_slots == 0 and h.consecutive_stalls == 1 and h.recent_improvements == 0
+        assert h.active_slots == h.consecutive_stalls == 0
+        assert h.recent_improvements == h.consecutive_infra_errors == 1
     finally:
         app.close()
 

@@ -714,6 +714,8 @@ def test_reservation_rollback_and_rapid_ticks() -> None:
     supervisor.register_hill(HillSpec("a", "p", "cpu"))
     first = supervisor.tick(2, headroom=ROOM)
     assert first.dispatch_errors and supervisor.get_hill("a").active_slots == 0
+    assert supervisor.get_hill("a").consecutive_infra_errors == 1
+    assert supervisor.get_hill("a").consecutive_stalls == 0
     second = supervisor.tick(3, headroom=ROOM)
     assert second.plan.assignments["a"]["w"] == 1
     assert second.dispatched == (("a", "w", "http://w"),)
@@ -744,6 +746,41 @@ def test_base_exception_mid_batch_rolls_back_remaining_slots() -> None:
     assert supervisor.get_hill("a").active_slots == 1
     assert supervisor.release_worker("w") == 1
     assert supervisor.get_hill("a").active_slots == 0
+
+
+def test_infra_recovery_and_legacy_state(tmp_path: Path) -> None:
+    sup = PortfolioSupervisor(registry(), noop)
+    sup.register_hill(HillSpec("a", "p", "cpu", stall_pause_threshold=2))
+    sup.record_episode_outcome("a", improved=False)
+    for i in range(6):
+        sup.record_episode_outcome("a", improved=False, errored=True, stderr_tail=str(i))
+    hill = sup.get_hill("a")
+    assert hill.circuit_open and hill.consecutive_stalls == 1
+    assert hill.recent_stderr_tails == ("1", "2", "3", "4", "5")
+    path = sup.save_state(tmp_path / "portfolio-state.json")
+    restored = PortfolioSupervisor(registry(), noop)
+    restored.load_state(path)
+    assert restored.get_hill("a") == hill
+    restored.resume_hill("a")
+    resumed = restored.get_hill("a")
+    assert not resumed.is_paused and not resumed.circuit_open
+    assert resumed.consecutive_stalls == resumed.consecutive_infra_errors == 0
+    assert resumed.infra_error_count == 6
+    state = json.loads(path.read_text())
+    row = state["hills"][0]
+    for key in list(row):
+        if "infra" in key or key == "recent_stderr_tails":
+            del row[key]
+    path.write_text(json.dumps(state))
+    restored.load_state(path, replace=True)
+    assert restored.get_hill("a").infra_error_count == 0
+    restored.record_episode_outcome("a", improved=False, errored=True)
+    restored.record_episode_outcome("a", improved=False)
+    assert restored.get_hill("a").consecutive_infra_errors == 0
+    assert restored.get_hill("a").pause_reason == "stall_limit"
+    assert not HillSpec(
+        "b", "p", "cpu", infra_error_pause_threshold=0, consecutive_infra_errors=9
+    ).is_paused
 
 
 def test_stall_reallocation() -> None:
