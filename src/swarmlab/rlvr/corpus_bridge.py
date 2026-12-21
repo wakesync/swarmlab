@@ -15,37 +15,51 @@ deterministically split, secret-redacted, atomically written training artifacts:
   reference baseline/best metric and direction ready for ``env_server.py`` and
   ``spot_gpu_bridge.py``.
 - ``manifest.json``: Provenance manifest containing ``schema_version``, SHA-256
-  digests of every input and output file, exact counts per split/problem/model,
-  and sanitized configuration (never persisting ``extra_secrets``).
+  digests of every input (sanitized basename only, never raw host paths) and
+  output file, exact counts per split/problem/model, and sanitized configuration
+  (never persisting ``extra_secrets``).
 
 Security and quality invariants:
 
-- Refuses symlinks on every input file, output directory, and output file
-  (both via path checks and ``O_NOFOLLOW``).
+- Refuses symlinks and non-regular files (including FIFOs via ``O_NONBLOCK``)
+  on every input file, output directory, and output file (via path checks and
+  ``O_NOFOLLOW | O_NONBLOCK``).
+- Rejects path collisions between input files and output artifacts before any
+  write.
 - Enforces bounded file and line sizes and strict JSON parsing (rejecting
-  ``NaN``/``Infinity`` constants and duplicate object keys).
-- Re-applies ``redact_secrets`` and ``scrub_text`` defensively on every text
-  field, including optional caller-supplied ``extra_secrets``.
-- Vacuous/empty ``patch_diff`` NEVER enters SFT or DPO ``chosen``.
-- Records with ``security_acceptance is not True``,
-  ``replicates < min_replicates``, ``evidence_level < min_evidence_level``, or
-  ``verdict != "pass"`` NEVER enter SFT or DPO ``chosen``.
-- Train/val split is keyed strictly on ``sha256(f"{problem_id}\\0{attempt_id}")``
-  with no PRNG or wall-clock drift.
+  ``NaN``/``Infinity`` constants, numeric overflow, excessive nesting, and
+  duplicate object keys).
+- Validates canonical ``record_id == compute_record_id(attempt_id, receipt_id)``
+  and defensively re-applies ``redact_secrets`` and ``scrub_text`` on every text
+  field and exported identifier, including caller-supplied ``extra_secrets``.
+- Vacuous, empty, or header-only/change-free ``patch_diff`` NEVER enters SFT or
+  DPO ``chosen``.
+- Positive traces require canonical ``witness_meta["security_acceptance"] is True``,
+  a finite measured ``metric``, ``replicates >= min_replicates``,
+  ``evidence_level >= min_evidence_level``, and ``verdict == "pass"``.
+- Authoritative optimization direction is resolved strictly from gate-eligible
+  records (and optional ``BridgeConfig.direction`` / ``--direction``); conflicting
+  directions or ambiguous zero-baseline records without authoritative direction
+  fail closed.
+- Both chosen and rejected records are partitioned into train vs val strictly on
+  ``sha256(f"{problem_id}\\0{attempt_id}")`` BEFORE DPO pairing, preventing any
+  ``attempt_id`` leakage across train/val splits in SFT or DPO.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import heapq
 import json
 import math
 import os
+import re
 import stat
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Final, Literal, cast
 
@@ -58,6 +72,7 @@ from swarmlab.rlvr.trace_harvester import (
     SCHEMA_VERSION,
     DirectionKind,
     SplitKind,
+    compute_record_id,
     redact_secrets,
 )
 
@@ -99,10 +114,34 @@ _SYSTEM_PROMPT: Final[str] = (
     "that measurably improves the target benchmark metric."
 )
 _REDACTED: Final[str] = "[REDACTED]"
+_HUNK_HEADER_RE: Final[re.Pattern[str]] = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+# Catch credential tokens even when embedded after '_' inside identifiers.
+_EMBEDDED_SECRET_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
+    re.compile(
+        r"(?<![A-Za-z0-9])"
+        + r"sk"
+        + r"-(?:ant-[A-Za-z0-9_-]{8,}|(?:proj-|live-|test-)[A-Za-z0-9_-]{10,})"
+    ),
+    re.compile(
+        r"(?<![A-Za-z0-9])(?:"
+        + r"gh"
+        + r"[pousr]_[A-Za-z0-9]{10,}|"
+        + r"github"
+        + r"_pat_[A-Za-z0-9_]{12,})"
+    ),
+    re.compile(r"(?<![A-Za-z0-9])" + r"xox" + r"[abprs]-[A-Za-z0-9-]{8,}"),
+    re.compile(r"(?<![A-Za-z0-9])" + r"AI" + r"za[0-9A-Za-z_-]{16,}"),
+    re.compile(r"(?<![A-Z0-9])" + r"AK" + r"IA[0-9A-Z]{16}(?![A-Z0-9])"),
+)
 
 
 def _is_finite_number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _as_dict(value: object) -> dict[str, object] | None:
@@ -135,18 +174,25 @@ def _strict_object_pairs_hook(pairs: list[tuple[str, object]]) -> dict[str, obje
 
 
 def _loads_strict_json(raw: str) -> object:
-    return json.loads(
-        raw,
-        parse_constant=_reject_non_finite_constant,
-        object_pairs_hook=_strict_object_pairs_hook,
-    )
+    try:
+        return json.loads(
+            raw,
+            parse_constant=_reject_non_finite_constant,
+            object_pairs_hook=_strict_object_pairs_hook,
+        )
+    except RecursionError as exc:
+        raise ValueError("JSON nesting depth exceeded") from exc
 
 
 def _defensive_redact(text: str, extra_secrets: Sequence[str]) -> str:
     redacted = redact_secrets(text, extra_secrets)
+    for pattern in _EMBEDDED_SECRET_PATTERNS:
+        redacted = pattern.sub(_REDACTED, redacted)
     scrubbed, _ = scrub_text(redacted)
     if extra_secrets:
         scrubbed = redact_secrets(scrubbed, extra_secrets)
+    for pattern in _EMBEDDED_SECRET_PATTERNS:
+        scrubbed = pattern.sub(_REDACTED, scrubbed)
     return scrubbed
 
 
@@ -193,9 +239,20 @@ def _refuse_symlinks_in_path(path: Path) -> None:
             raise ValueError(f"refusing symlink path component: {part}")
 
 
+def _paths_collide(left: Path, right: Path) -> bool:
+    if left.resolve(strict=False) == right.resolve(strict=False):
+        return True
+    if left.exists() and right.exists():
+        try:
+            return os.path.samefile(left, right)
+        except OSError:
+            return False
+    return False
+
+
 def _read_bytes_nofollow(path: Path, *, max_bytes: int) -> bytes:
     _refuse_symlinks_in_path(path)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
     except OSError as exc:
@@ -279,6 +336,7 @@ class BridgeConfig:
     min_evidence_level: int = DEFAULT_MIN_EVIDENCE_LEVEL
     min_improvement_ratio: float = DEFAULT_NOISE_FLOOR_RATIO
     max_pairs_per_problem: int = DEFAULT_MAX_PAIRS_PER_PROBLEM
+    direction: DirectionKind | None = None
     strict: bool = False
     extra_secrets: tuple[str, ...] = ()
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
@@ -295,6 +353,10 @@ class BridgeConfig:
             raise ValueError("min_improvement_ratio must be finite and >= 0.0")
         if type(self.max_pairs_per_problem) is not int or self.max_pairs_per_problem < 1:
             raise ValueError("max_pairs_per_problem must be an integer >= 1")
+        if self.direction is not None and self.direction not in _VALID_DIRECTIONS:
+            raise ValueError(
+                f"direction must be None or one of {sorted(_VALID_DIRECTIONS)}, got {self.direction!r}"
+            )
         if type(self.strict) is not bool:
             raise ValueError("strict must be a bool")
         if type(self.max_file_bytes) is not int or self.max_file_bytes < 1024:
@@ -312,6 +374,7 @@ class BridgeConfig:
             "min_evidence_level": self.min_evidence_level,
             "min_improvement_ratio": self.min_improvement_ratio,
             "max_pairs_per_problem": self.max_pairs_per_problem,
+            "direction": self.direction,
             "strict": self.strict,
             "extra_secrets_count": len(self.extra_secrets),
             "max_file_bytes": self.max_file_bytes,
@@ -405,6 +468,77 @@ def assign_dataset_split(
     return "val" if bucket < val_ratio else "train"
 
 
+def _is_substantive_patch_diff(patch_diff: str) -> bool:
+    """Return True iff ``patch_diff`` contains a real code edit, binary diff, or rename.
+
+    Rejects empty/whitespace patches, header-only ``diff --git`` blocks,
+    context-only hunks with zero ``+``/``-`` lines, and no-op renames.
+    """
+    if not patch_diff.strip():
+        return False
+
+    old_rem = 0
+    new_rem = 0
+    rename_from: str | None = None
+
+    for raw_line in patch_diff.split("\n"):
+        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+
+        if line.startswith("diff --git "):
+            old_rem = 0
+            new_rem = 0
+            rename_from = None
+            continue
+
+        hunk_match = _HUNK_HEADER_RE.match(line)
+        if hunk_match is not None and old_rem == 0 and new_rem == 0:
+            old_rem = int(hunk_match.group(1)) if hunk_match.group(1) is not None else 1
+            new_rem = int(hunk_match.group(2)) if hunk_match.group(2) is not None else 1
+            continue
+
+        if old_rem > 0 or new_rem > 0:
+            if line.startswith("+"):
+                return True
+            if line.startswith("-"):
+                return True
+            if line.startswith(" "):
+                if old_rem > 0:
+                    old_rem -= 1
+                if new_rem > 0:
+                    new_rem -= 1
+                continue
+            if line.startswith("\\"):
+                continue
+            # Unexpected non-hunk line exits hunk tracking cleanly.
+            old_rem = 0
+            new_rem = 0
+
+        if line == "GIT binary patch" or (
+            line.startswith("Binary files ") and line.endswith(" differ")
+        ):
+            return True
+
+        if line.startswith("rename from "):
+            rename_from = line[len("rename from ") :].strip()
+            continue
+        if line.startswith("rename to "):
+            rename_to = line[len("rename to ") :].strip()
+            if rename_from is not None and rename_to and rename_to != rename_from:
+                return True
+            continue
+
+        if line == "---" or line == "+++" or line.startswith(("--- ", "---\t", "+++ ", "+++\t")):
+            continue
+
+        # Support compact unified diffs without @@ hunk headers (e.g., diff --git ...\n+code).
+        if (line.startswith("+") and not line.startswith("+++") and len(line) > 1) or (
+            line.startswith("-") and not line.startswith("---") and len(line) > 1
+        ):
+            return True
+
+    return False
+
+
 def _infer_direction_and_ratio(
     *,
     metric: float | None,
@@ -412,7 +546,7 @@ def _infer_direction_and_ratio(
     delta_pct: float | None,
     explicit_direction: DirectionKind | None,
 ) -> tuple[DirectionKind | None, float | None, bool]:
-    """Return ``(direction, improvement_ratio, is_consistent)``."""
+    """Return ``(direction, improvement_ratio, is_consistent)`` without silent minimize defaults."""
     if metric is not None and baseline_metric is not None and baseline_metric != 0.0:
         min_ratio = (baseline_metric - metric) / abs(baseline_metric)
         max_ratio = (metric - baseline_metric) / abs(baseline_metric)
@@ -442,14 +576,17 @@ def _infer_direction_and_ratio(
             return MetricDirection.MAXIMIZE.value, max_ratio, True
         if explicit_direction == MetricDirection.MINIMIZE.value:
             return MetricDirection.MINIMIZE.value, min_ratio, True
-        return None, min_ratio, True
+        return None, None, True
 
     if metric is not None and baseline_metric is not None and baseline_metric == 0.0:
         if explicit_direction == MetricDirection.MAXIMIZE.value:
             raw = metric - baseline_metric
             return MetricDirection.MAXIMIZE.value, raw if math.isfinite(raw) else None, True
-        raw = baseline_metric - metric
-        return explicit_direction, raw if math.isfinite(raw) else None, True
+        if explicit_direction == MetricDirection.MINIMIZE.value:
+            raw = baseline_metric - metric
+            return MetricDirection.MINIMIZE.value, raw if math.isfinite(raw) else None, True
+        # Zero baseline without authoritative direction is ambiguous: fail closed.
+        return None, None, True
 
     if delta_pct is not None:
         ratio = delta_pct / 100.0
@@ -471,20 +608,41 @@ def _parse_and_validate_record(
     if type(schema_version) is not int or schema_version != SCHEMA_VERSION:
         raise ValueError(f"unsupported or missing schema_version: {schema_version!r}")
 
-    record_id = _as_nonempty_str(obj.get("record_id"))
-    run_id = _as_nonempty_str(obj.get("run_id"))
-    problem_id = _as_nonempty_str(obj.get("problem_id"))
-    attempt_id = _as_nonempty_str(obj.get("attempt_id"))
-    if record_id is None or run_id is None or problem_id is None or attempt_id is None:
+    raw_record_id = _as_nonempty_str(obj.get("record_id"))
+    raw_run_id = _as_nonempty_str(obj.get("run_id"))
+    raw_problem_id = _as_nonempty_str(obj.get("problem_id"))
+    raw_attempt_id = _as_nonempty_str(obj.get("attempt_id"))
+    if (
+        raw_record_id is None
+        or raw_run_id is None
+        or raw_problem_id is None
+        or raw_attempt_id is None
+    ):
         raise ValueError("record_id, run_id, problem_id, and attempt_id must be non-empty strings")
 
     raw_receipt = obj.get("receipt_id")
     if raw_receipt is None:
-        receipt_id: str | None = None
+        raw_receipt_id: str | None = None
     elif isinstance(raw_receipt, str) and raw_receipt.strip():
-        receipt_id = raw_receipt
+        raw_receipt_id = raw_receipt
     else:
         raise ValueError(f"invalid receipt_id: {raw_receipt!r}")
+
+    # Enforce canonical record_id == compute_record_id(attempt_id, receipt_id).
+    expected_record_id = compute_record_id(raw_attempt_id, raw_receipt_id)
+    if raw_record_id != expected_record_id:
+        raise ValueError(
+            f"canonical record_id mismatch: expected {expected_record_id!r}, got {raw_record_id!r}"
+        )
+
+    # Defensively redact/sanitize all exported identifiers.
+    record_id = _defensive_redact(raw_record_id, extra_secrets)
+    run_id = _defensive_redact(raw_run_id, extra_secrets)
+    problem_id = _defensive_redact(raw_problem_id, extra_secrets)
+    attempt_id = _defensive_redact(raw_attempt_id, extra_secrets)
+    receipt_id = (
+        _defensive_redact(raw_receipt_id, extra_secrets) if raw_receipt_id is not None else None
+    )
 
     raw_model = obj.get("model_id")
     if raw_model is None:
@@ -567,21 +725,19 @@ def _parse_and_validate_record(
     if raw_witness_meta is None:
         raise ValueError("witness_meta must be a JSON object")
 
-    has_meta_sec = "security_acceptance" in raw_witness_meta
-    has_top_sec = "security_acceptance" in obj
-    if not has_meta_sec and not has_top_sec:
-        raise ValueError("missing required security_acceptance boolean")
+    # Enforce strict trace_harvester.py contract: canonical witness_meta['security_acceptance'].
+    if "security_acceptance" not in raw_witness_meta:
+        raise ValueError("missing required canonical witness_meta.security_acceptance boolean")
     meta_sec = raw_witness_meta.get("security_acceptance")
-    top_sec = obj.get("security_acceptance")
-    if has_meta_sec and type(meta_sec) is not bool:
+    if type(meta_sec) is not bool:
         raise ValueError(f"witness_meta.security_acceptance must be bool, got {meta_sec!r}")
-    if has_top_sec and type(top_sec) is not bool:
-        raise ValueError(f"security_acceptance must be bool, got {top_sec!r}")
-    if has_meta_sec and has_top_sec and meta_sec != top_sec:
-        raise ValueError(
-            "contradictory security_acceptance values between top-level and witness_meta"
-        )
-    security_acceptance = cast(bool, meta_sec if has_meta_sec else top_sec)
+    if "security_acceptance" in obj:
+        top_sec = obj.get("security_acceptance")
+        if type(top_sec) is not bool or top_sec != meta_sec:
+            raise ValueError(
+                "contradictory or invalid top-level security_acceptance vs witness_meta"
+            )
+    security_acceptance = meta_sec
 
     cleaned_meta_obj = _defensive_redact_obj(raw_witness_meta, extra_secrets)
     witness_meta = _as_dict(cleaned_meta_obj)
@@ -607,9 +763,9 @@ def _parse_and_validate_record(
 
     return _ParsedTrace(
         record_id=record_id,
-        run_id=_defensive_redact(run_id, extra_secrets),
-        problem_id=_defensive_redact(problem_id, extra_secrets),
-        attempt_id=_defensive_redact(attempt_id, extra_secrets),
+        run_id=run_id,
+        problem_id=problem_id,
+        attempt_id=attempt_id,
         receipt_id=receipt_id,
         model_id=model_id,
         base_sha=base_sha,
@@ -633,11 +789,13 @@ def _parse_and_validate_record(
 
 def _passes_positive_security_gate(trace: _ParsedTrace, config: BridgeConfig) -> tuple[bool, str]:
     """Return ``(ok, reason_category)`` for positive SFT / DPO-chosen eligibility."""
-    if not trace.patch_diff.strip():
+    if not _is_substantive_patch_diff(trace.patch_diff):
         return False, "vacuous"
     if trace.receipt_id is None:
         return False, "gate"
     if trace.security_acceptance is not True:
+        return False, "gate"
+    if trace.metric is None or not math.isfinite(trace.metric):
         return False, "gate"
     if trace.replicates < config.min_replicates:
         return False, "gate"
@@ -648,22 +806,42 @@ def _passes_positive_security_gate(trace: _ParsedTrace, config: BridgeConfig) ->
     return True, "ok"
 
 
-def _qualifies_for_sft(trace: _ParsedTrace, config: BridgeConfig) -> tuple[bool, str]:
-    if trace.split != "sft_positive":
-        return False, "not_sft"
-    ok, category = _passes_positive_security_gate(trace, config)
-    if not ok:
-        return False, category
+def _apply_resolved_direction(
+    trace: _ParsedTrace,
+    *,
+    direction: DirectionKind,
+) -> _ParsedTrace | None:
+    """Attach authoritative ``direction`` and recompute missing ``improvement_ratio``."""
+    if trace.improvement_ratio is not None:
+        return replace(trace, direction=direction)
+    if trace.metric is not None and trace.baseline_metric is not None:
+        if trace.baseline_metric != 0.0:
+            ratio = (
+                (trace.baseline_metric - trace.metric) / abs(trace.baseline_metric)
+                if direction == MetricDirection.MINIMIZE.value
+                else (trace.metric - trace.baseline_metric) / abs(trace.baseline_metric)
+            )
+        else:
+            ratio = (
+                trace.baseline_metric - trace.metric
+                if direction == MetricDirection.MINIMIZE.value
+                else trace.metric - trace.baseline_metric
+            )
+        if not math.isfinite(ratio):
+            return None
+        return replace(trace, direction=direction, improvement_ratio=ratio)
+    return replace(trace, direction=direction)
+
+
+def _qualifies_for_sft_threshold(trace: _ParsedTrace, config: BridgeConfig) -> bool:
     if trace.improvement_ratio is None:
-        if config.min_improvement_ratio == 0.0 and trace.promoted:
-            return True, "ok"
-        return False, "gate"
-    if (
-        not math.isfinite(trace.improvement_ratio)
-        or trace.improvement_ratio < config.min_improvement_ratio
-    ):
-        return False, "gate"
-    return True, "ok"
+        return (
+            trace.baseline_metric is None and config.min_improvement_ratio == 0.0 and trace.promoted
+        )
+    return (
+        math.isfinite(trace.improvement_ratio)
+        and trace.improvement_ratio >= config.min_improvement_ratio
+    )
 
 
 def _build_task_prompt(
@@ -755,22 +933,47 @@ def _build_sft_messages(
     return messages
 
 
-def _resolve_problem_directions(traces: Sequence[_ParsedTrace]) -> dict[str, DirectionKind]:
-    votes: dict[str, set[DirectionKind]] = {}
-    for trace in traces:
-        if trace.direction is not None:
-            votes.setdefault(trace.problem_id, set()).add(trace.direction)
-    resolved: dict[str, DirectionKind] = {}
-    for trace in traces:
-        pid = trace.problem_id
-        if pid in resolved:
-            continue
-        seen = votes.get(pid, set())
-        if len(seen) == 1:
-            resolved[pid] = next(iter(seen))
-        else:
-            resolved[pid] = MetricDirection.MINIMIZE.value
-    return resolved
+type _DpoCandidate = tuple[tuple[float, int, str, str], _ParsedTrace, _ParsedTrace, float]
+
+
+def _resolve_problem_direction(
+    problem_id: str,
+    eligible_records: Sequence[_ParsedTrace],
+    *,
+    configured_direction: DirectionKind | None,
+    strict: bool,
+) -> DirectionKind | None:
+    """Resolve authoritative direction for ``problem_id`` strictly from eligible records.
+
+    Never defaults silently to ``"minimize"``. Conflicts or unresolved ambiguity
+    raise ``ValueError`` in strict mode and return ``None`` (fail-closed) otherwise.
+    """
+    votes: set[DirectionKind] = {
+        trace.direction for trace in eligible_records if trace.direction is not None
+    }
+    if len(votes) > 1:
+        if strict:
+            raise ValueError(
+                f"conflicting optimization directions for problem {problem_id!r}: {sorted(votes)}"
+            )
+        return None
+    if configured_direction is not None:
+        if votes and configured_direction not in votes:
+            if strict:
+                raise ValueError(
+                    f"configured direction {configured_direction!r} conflicts with eligible "
+                    f"records for problem {problem_id!r}: {sorted(votes)}"
+                )
+            return None
+        return configured_direction
+    if len(votes) == 1:
+        return next(iter(votes))
+    if strict:
+        raise ValueError(
+            f"unable to resolve optimization direction for problem {problem_id!r}; "
+            "supply --direction or explicit record direction"
+        )
+    return None
 
 
 def _compute_dpo_margin(
@@ -796,7 +999,7 @@ def _compute_dpo_margin(
     if rejected.split == "rlvr_positive":
         if rejected.verdict != Verdict.PASS.value:
             return None
-        if not rejected.patch_diff.strip():
+        if not _is_substantive_patch_diff(rejected.patch_diff):
             return None
         if chosen.improvement_ratio is not None and rejected.improvement_ratio is not None:
             margin = chosen.improvement_ratio - rejected.improvement_ratio
@@ -814,6 +1017,168 @@ def _compute_dpo_margin(
         return None
 
     return None
+
+
+def _best_first_top_pairs(
+    chosen_items: Sequence[_ParsedTrace],
+    rejected_items: Sequence[_ParsedTrace],
+    *,
+    chosen_score: Callable[[_ParsedTrace], float],
+    rejected_score: Callable[[_ParsedTrace], float],
+    priority: int,
+    direction: DirectionKind,
+    limit: int,
+) -> list[_DpoCandidate]:
+    """Select top ``limit`` DPO pairs via best-first search without materializing O(C*R)."""
+    if not chosen_items or not rejected_items or limit <= 0:
+        return []
+
+    c_sorted = sorted(chosen_items, key=lambda t: (-chosen_score(t), t.record_id))
+    r_sorted = sorted(rejected_items, key=lambda t: (rejected_score(t), t.record_id))
+    c_scores = [chosen_score(t) for t in c_sorted]
+    r_scores = [rejected_score(t) for t in r_sorted]
+
+    heap: list[tuple[float, str, str, int, int]] = [
+        (-(c_scores[0] - r_scores[0]), c_sorted[0].record_id, r_sorted[0].record_id, 0, 0)
+    ]
+    visited: set[tuple[int, int]] = {(0, 0)}
+    accepted: list[_DpoCandidate] = []
+    cutoff_margin: float | None = None
+
+    while heap:
+        neg_raw, _, _, i, j = heapq.heappop(heap)
+        raw_diff = -neg_raw
+        if not math.isfinite(raw_diff) or raw_diff <= 0.0:
+            break
+        if cutoff_margin is not None and raw_diff < cutoff_margin - 1e-11:
+            break
+
+        if i + 1 < len(c_sorted) and (i + 1, j) not in visited:
+            visited.add((i + 1, j))
+            heapq.heappush(
+                heap,
+                (
+                    -(c_scores[i + 1] - r_scores[j]),
+                    c_sorted[i + 1].record_id,
+                    r_sorted[j].record_id,
+                    i + 1,
+                    j,
+                ),
+            )
+        if j + 1 < len(r_sorted) and (i, j + 1) not in visited:
+            visited.add((i, j + 1))
+            heapq.heappush(
+                heap,
+                (
+                    -(c_scores[i] - r_scores[j + 1]),
+                    c_sorted[i].record_id,
+                    r_sorted[j + 1].record_id,
+                    i,
+                    j + 1,
+                ),
+            )
+
+        margin = _compute_dpo_margin(c_sorted[i], r_sorted[j], direction=direction)
+        if margin is None:
+            continue
+        sort_key = (-margin, priority, c_sorted[i].record_id, r_sorted[j].record_id)
+        accepted.append((sort_key, c_sorted[i], r_sorted[j], margin))
+        if len(accepted) == limit:
+            accepted.sort(key=lambda item: item[0])
+            cutoff_margin = accepted[-1][3]
+
+    accepted.sort(key=lambda item: item[0])
+    return accepted[:limit]
+
+
+def _select_top_dpo_pairs_for_bucket(
+    chosen_bucket: Sequence[_ParsedTrace],
+    rejected_bucket: Sequence[_ParsedTrace],
+    *,
+    direction: DirectionKind,
+    limit: int,
+) -> list[_DpoCandidate]:
+    """Select at most ``limit`` deterministic DPO pairs within a single train/val split."""
+    if not chosen_bucket or not rejected_bucket or limit <= 0:
+        return []
+
+    neg_rejected = [r for r in rejected_bucket if r.split == "rlvr_negative"]
+    pos_rejected = [r for r in rejected_bucket if r.split == "rlvr_positive"]
+
+    candidates: list[_DpoCandidate] = []
+    if neg_rejected:
+        candidates.extend(
+            _best_first_top_pairs(
+                chosen_bucket,
+                neg_rejected,
+                chosen_score=lambda t: t.reward,
+                rejected_score=lambda t: t.reward,
+                priority=0,
+                direction=direction,
+                limit=limit,
+            )
+        )
+
+    if pos_rejected:
+        chosen_with_ratio = [c for c in chosen_bucket if c.improvement_ratio is not None]
+        chosen_without_ratio = [
+            c for c in chosen_bucket if c.improvement_ratio is None and c.metric is not None
+        ]
+        pos_with_ratio = [r for r in pos_rejected if r.improvement_ratio is not None]
+        pos_without_ratio = [
+            r for r in pos_rejected if r.improvement_ratio is None and r.metric is not None
+        ]
+
+        if chosen_with_ratio and pos_with_ratio:
+            candidates.extend(
+                _best_first_top_pairs(
+                    chosen_with_ratio,
+                    pos_with_ratio,
+                    chosen_score=lambda t: cast(float, t.improvement_ratio),
+                    rejected_score=lambda t: cast(float, t.improvement_ratio),
+                    priority=1,
+                    direction=direction,
+                    limit=limit,
+                )
+            )
+
+        def _metric_chosen_score(t: _ParsedTrace) -> float:
+            m = cast(float, t.metric)
+            return -m if direction == MetricDirection.MINIMIZE.value else m
+
+        def _metric_rejected_score(t: _ParsedTrace) -> float:
+            m = cast(float, t.metric)
+            return -m if direction == MetricDirection.MINIMIZE.value else m
+
+        if pos_without_ratio:
+            chosen_with_metric = [c for c in chosen_bucket if c.metric is not None]
+            candidates.extend(
+                _best_first_top_pairs(
+                    chosen_with_metric,
+                    pos_without_ratio,
+                    chosen_score=_metric_chosen_score,
+                    rejected_score=_metric_rejected_score,
+                    priority=1,
+                    direction=direction,
+                    limit=limit,
+                )
+            )
+        if chosen_without_ratio and pos_with_ratio:
+            pos_with_ratio_metric = [r for r in pos_with_ratio if r.metric is not None]
+            candidates.extend(
+                _best_first_top_pairs(
+                    chosen_without_ratio,
+                    pos_with_ratio_metric,
+                    chosen_score=_metric_chosen_score,
+                    rejected_score=_metric_rejected_score,
+                    priority=1,
+                    direction=direction,
+                    limit=limit,
+                )
+            )
+
+    candidates.sort(key=lambda item: item[0])
+    return candidates[:limit]
 
 
 def _serialize_jsonl(rows: Sequence[Mapping[str, object]]) -> bytes:
@@ -847,12 +1212,25 @@ def build_corpus(
         "rlvr_tasks.jsonl",
         "manifest.json",
     )
+    output_targets: list[Path] = []
     for name in output_names:
         candidate = target_dir / name
         if candidate.is_symlink():
             raise ValueError(f"refusing symlink output file: {candidate}")
         if candidate.exists() and candidate.is_dir():
             raise ValueError(f"output file path is a directory: {candidate}")
+        output_targets.append(candidate)
+
+    # Reject any path collision between input files and output directory/artifacts before reading/writing.
+    for input_path in input_paths:
+        _refuse_symlinks_in_path(input_path)
+        if _paths_collide(input_path, target_dir):
+            raise ValueError(f"input path collides with output directory: {input_path}")
+        for out_target in output_targets:
+            if _paths_collide(input_path, out_target):
+                raise ValueError(
+                    f"input path {input_path} collides with output artifact {out_target}"
+                )
 
     input_provenance: list[dict[str, object]] = []
     parsed_traces: list[_ParsedTrace] = []
@@ -864,9 +1242,10 @@ def build_corpus(
     for input_path in input_paths:
         raw_bytes = _read_bytes_nofollow(input_path, max_bytes=cfg.max_file_bytes)
         input_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        # Store sanitized basename + digest only; never persist raw host filesystem paths.
         input_provenance.append(
             {
-                "path": str(input_path),
+                "filename": _defensive_redact(input_path.name, cfg.extra_secrets),
                 "sha256": input_sha256,
                 "bytes": len(raw_bytes),
             }
@@ -879,7 +1258,7 @@ def build_corpus(
             if len(raw_line) > cfg.max_line_bytes:
                 if cfg.strict:
                     raise ValueError(
-                        f"{input_path}:{line_no}: line exceeds max_line_bytes ({cfg.max_line_bytes})"
+                        f"{input_path.name}:{line_no}: line exceeds max_line_bytes ({cfg.max_line_bytes})"
                     )
                 skipped_invalid += 1
                 continue
@@ -887,9 +1266,9 @@ def build_corpus(
                 line_text = raw_line.decode("utf-8")
                 parsed_json = _loads_strict_json(line_text)
                 trace = _parse_and_validate_record(parsed_json, extra_secrets=cfg.extra_secrets)
-            except (UnicodeDecodeError, ValueError) as exc:
+            except (UnicodeDecodeError, ValueError, OverflowError, RecursionError) as exc:
                 if cfg.strict:
-                    raise ValueError(f"{input_path}:{line_no}: {exc}") from exc
+                    raise ValueError(f"{input_path.name}:{line_no}: {exc}") from exc
                 skipped_invalid += 1
                 continue
 
@@ -901,22 +1280,20 @@ def build_corpus(
 
     # Sort deterministically so downstream order never depends on input file ordering.
     parsed_traces.sort(key=lambda t: (t.problem_id, t.attempt_id, t.record_id))
-    directions = _resolve_problem_directions(parsed_traces)
 
+    # Pass 1: apply direction-independent fail-closed gates BEFORE resolving directions
+    # so rejected/corrupt records never influence per-problem direction resolution.
     rejected_vacuous = 0
     rejected_gate = 0
-    qualified_sft: list[_ParsedTrace] = []
-    verified_positives_by_problem: dict[str, list[_ParsedTrace]] = {}
-    sft_by_problem: dict[str, list[_ParsedTrace]] = {}
-    rejected_pool_by_problem: dict[str, list[_ParsedTrace]] = {}
+    pre_sft_by_problem: dict[str, list[_ParsedTrace]] = {}
+    pre_rlvr_pos_by_problem: dict[str, list[_ParsedTrace]] = {}
+    pre_rlvr_neg_by_problem: dict[str, list[_ParsedTrace]] = {}
 
     for trace in parsed_traces:
         if trace.split == "sft_positive":
-            ok, reason = _qualifies_for_sft(trace, cfg)
+            ok, reason = _passes_positive_security_gate(trace, cfg)
             if ok:
-                qualified_sft.append(trace)
-                sft_by_problem.setdefault(trace.problem_id, []).append(trace)
-                verified_positives_by_problem.setdefault(trace.problem_id, []).append(trace)
+                pre_sft_by_problem.setdefault(trace.problem_id, []).append(trace)
             elif reason == "vacuous":
                 rejected_vacuous += 1
             else:
@@ -924,17 +1301,59 @@ def build_corpus(
         elif trace.split == "rlvr_positive":
             ok, reason = _passes_positive_security_gate(trace, cfg)
             if ok:
-                verified_positives_by_problem.setdefault(trace.problem_id, []).append(trace)
-                rejected_pool_by_problem.setdefault(trace.problem_id, []).append(trace)
+                pre_rlvr_pos_by_problem.setdefault(trace.problem_id, []).append(trace)
             elif reason == "vacuous":
                 rejected_vacuous += 1
             else:
                 rejected_gate += 1
         elif trace.split == "rlvr_negative":
             if trace.verdict not in _DISALLOWED_TRAINING_VERDICTS:
-                rejected_pool_by_problem.setdefault(trace.problem_id, []).append(trace)
+                pre_rlvr_neg_by_problem.setdefault(trace.problem_id, []).append(trace)
             else:
                 rejected_gate += 1
+
+    # Pass 2: resolve authoritative direction per problem strictly from eligible records.
+    positive_problems = sorted(set(pre_sft_by_problem) | set(pre_rlvr_pos_by_problem))
+    directions: dict[str, DirectionKind] = {}
+    qualified_sft: list[_ParsedTrace] = []
+    verified_positives_by_problem: dict[str, list[_ParsedTrace]] = {}
+    sft_by_problem: dict[str, list[_ParsedTrace]] = {}
+    rejected_pool_by_problem: dict[str, list[_ParsedTrace]] = {}
+
+    for pid in positive_problems:
+        sft_cands = pre_sft_by_problem.get(pid, [])
+        pos_cands = pre_rlvr_pos_by_problem.get(pid, [])
+        neg_cands = pre_rlvr_neg_by_problem.get(pid, [])
+        direction = _resolve_problem_direction(
+            pid,
+            [*sft_cands, *pos_cands, *neg_cands],
+            configured_direction=cfg.direction,
+            strict=cfg.strict,
+        )
+        if direction is None:
+            rejected_gate += len(sft_cands) + len(pos_cands)
+            continue
+        directions[pid] = direction
+
+        for trace in sft_cands:
+            resolved_trace = _apply_resolved_direction(trace, direction=direction)
+            if resolved_trace is None or not _qualifies_for_sft_threshold(resolved_trace, cfg):
+                rejected_gate += 1
+                continue
+            qualified_sft.append(resolved_trace)
+            sft_by_problem.setdefault(pid, []).append(resolved_trace)
+            verified_positives_by_problem.setdefault(pid, []).append(resolved_trace)
+
+        for trace in pos_cands:
+            resolved_trace = _apply_resolved_direction(trace, direction=direction)
+            if resolved_trace is None:
+                rejected_gate += 1
+                continue
+            verified_positives_by_problem.setdefault(pid, []).append(resolved_trace)
+            rejected_pool_by_problem.setdefault(pid, []).append(resolved_trace)
+
+        if neg_cands:
+            rejected_pool_by_problem.setdefault(pid, []).extend(neg_cands)
 
     sft_train_rows: list[dict[str, object]] = []
     sft_val_rows: list[dict[str, object]] = []
@@ -999,20 +1418,48 @@ def build_corpus(
             continue
         direction = directions[problem_id]
 
-        candidates: list[tuple[tuple[float, int, str, str], _ParsedTrace, _ParsedTrace, float]] = []
-        for chosen in chosen_list:
-            for rejected in rejected_list:
-                margin = _compute_dpo_margin(chosen, rejected, direction=direction)
-                if margin is None:
-                    continue
-                priority = 0 if rejected.split == "rlvr_negative" else 1
-                sort_key = (-margin, priority, chosen.record_id, rejected.record_id)
-                candidates.append((sort_key, chosen, rejected, margin))
+        # Partition BOTH chosen and rejected attempts BEFORE pairing so the same
+        # attempt_id can never leak across train and val in either SFT or DPO.
+        chosen_train: list[_ParsedTrace] = []
+        chosen_val: list[_ParsedTrace] = []
+        for c in chosen_list:
+            if assign_dataset_split(c.problem_id, c.attempt_id, val_ratio=cfg.val_ratio) == "val":
+                chosen_val.append(c)
+            else:
+                chosen_train.append(c)
 
-        candidates.sort(key=lambda item: item[0])
-        selected = candidates[: cfg.max_pairs_per_problem]
+        rejected_train: list[_ParsedTrace] = []
+        rejected_val: list[_ParsedTrace] = []
+        for r in rejected_list:
+            if assign_dataset_split(r.problem_id, r.attempt_id, val_ratio=cfg.val_ratio) == "val":
+                rejected_val.append(r)
+            else:
+                rejected_train.append(r)
 
-        for _, chosen, rejected, margin in selected:
+        train_pairs = _select_top_dpo_pairs_for_bucket(
+            chosen_train,
+            rejected_train,
+            direction=direction,
+            limit=cfg.max_pairs_per_problem,
+        )
+        val_pairs = _select_top_dpo_pairs_for_bucket(
+            chosen_val,
+            rejected_val,
+            direction=direction,
+            limit=cfg.max_pairs_per_problem,
+        )
+
+        tagged: list[
+            tuple[tuple[float, int, str, str], DatasetSplit, _ParsedTrace, _ParsedTrace, float]
+        ] = []
+        for key, c, r, margin in train_pairs:
+            tagged.append((key, "train", c, r, margin))
+        for key, c, r, margin in val_pairs:
+            tagged.append((key, "val", c, r, margin))
+        tagged.sort(key=lambda item: (item[0], item[1]))
+        selected = tagged[: cfg.max_pairs_per_problem]
+
+        for _, split_name, chosen, rejected, margin in selected:
             prompt_text = _defensive_redact(
                 _build_task_prompt(
                     problem_id=problem_id,
@@ -1039,12 +1486,6 @@ def build_corpus(
                 "rejected_record_id": rejected.record_id,
                 "margin": margin,
             }
-            # Key DPO split on the chosen attempt so SFT and DPO never leak across train/val.
-            split_name = assign_dataset_split(
-                chosen.problem_id,
-                chosen.attempt_id,
-                val_ratio=cfg.val_ratio,
-            )
             if split_name == "val":
                 dpo_val_rows.append(dpo_row)
                 _bump_problem(problem_id, "dpo_val")
@@ -1233,6 +1674,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum DPO preference pairs emitted per problem_id (default: 64).",
     )
     parser.add_argument(
+        "--direction",
+        choices=sorted(_VALID_DIRECTIONS),
+        default=None,
+        help="Authoritative optimization direction override ('minimize' or 'maximize').",
+    )
+    parser.add_argument(
         "--extra-secret",
         action="append",
         default=[],
@@ -1258,6 +1705,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             min_evidence_level=cast(int, args.min_evidence_level),
             min_improvement_ratio=cast(float, args.min_improvement_ratio),
             max_pairs_per_problem=cast(int, args.max_pairs_per_problem),
+            direction=cast(DirectionKind | None, args.direction),
             strict=bool(args.strict),
             extra_secrets=tuple(cast(list[str], args.extra_secrets)),
         )
@@ -1266,7 +1714,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             out_dir=cast(str, args.out_dir),
             config=config,
         )
-    except ValueError as exc:
+    except (ValueError, OSError, OverflowError, RecursionError) as exc:
         parser.error(str(exc))
     sys.stdout.write(json.dumps(report.to_dict(), sort_keys=True, allow_nan=False) + "\n")
     return 0

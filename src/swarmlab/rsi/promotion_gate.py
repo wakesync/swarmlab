@@ -8,22 +8,36 @@ backends config (e.g. ``oss_backends.json``).
 Fail-closed invariants:
 
 - Missing baseline or candidate arm in primary or any holdout report -> ``REJECT``.
-- Any non-finite metric (``NaN``, ``Inf``, ``-Inf``) or malformed report structure
-  -> ``REJECT``.
+- Missing, malformed, or incomplete ``policies`` / ``pools`` pack membership,
+  mismatched baseline/candidate seed grids, uneven per-pack seed grids, or
+  inconsistent summary statistics -> ``REJECT``.
+- Any non-finite or overflowing numeric metric (``NaN``, ``Inf``, ``-Inf``) or
+  malformed report structure -> ``REJECT``.
 - Candidate error rate exceeding ``max_candidate_error_rate`` -> ``REJECT``.
-- Insufficient paired observations or ``nonzero_pairs < min_nonzero_pairs`` on
-  the primary report -> ``INSUFFICIENT_DATA``.
+- Fewer than 8 paired seed observations (``MIN_PAIRED_OBSERVATIONS``, matching
+  ``bakeoff.paired_test``'s native significance floor) or
+  ``nonzero_pairs < min_nonzero_pairs`` on the primary report ->
+  ``INSUFFICIENT_DATA``.
 - One-sided paired randomization ``p_value > alpha`` or ``mean_delta <= 0`` or
-  ``mean_delta < min_relative_gain`` -> ``REJECT``.
-- Missing holdout reports when ``require_holdout=True``, or ANY holdout pack
-  regressing beyond ``max_holdout_regression_ratio`` -> ``REJECT``.
+  ``mean_delta < min_relative_gain`` or ``significant is False`` -> ``REJECT``.
+- Missing holdout reports when ``require_holdout=True``, missing per-pack
+  evidence on any holdout report, or ANY individual holdout pack regressing
+  beyond ``max_holdout_regression_ratio`` -> ``REJECT``.
+  ``max_holdout_regression_ratio`` is the maximum tolerated absolute drop in
+  relative-improvement score
+  (``candidate_relative_improvement - baseline_relative_improvement``) on any
+  individual holdout pack (e.g. ``0.03`` allows a pack ``mean_delta >= -0.03``,
+  while ``0.0`` forbids any negative pack ``mean_delta``).
 - ``apply_router_promotion`` refuses to mutate unless
-  ``decision.verdict == "PROMOTE"``, refuses symlinks, parses strict JSON (no
-  duplicate keys or non-finite constants), verifies ``candidate_backend_id`` is
-  registered under ``backends`` (exact key or ``oss:<name>`` matching ``<name>``),
-  writes a durable rollback backup snapshot before atomically updating
-  ``tiers[tier_name]`` with ``candidate_backend_id`` at index 0 while preserving
-  deduplicated existing entries as fallbacks.
+  ``decision.verdict == "PROMOTE"``, enforces an explicit arm-to-backend binding
+  between ``decision.candidate_arm`` and ``candidate_backend_id``, validates the
+  target backend schema against ``swarm_router_v2.py``'s contract (``base_url``,
+  ``upstream_model``, positive ``inflight``, optional ``rates``/``timeout_s``/
+  ``cooldown_s``), refuses symlinks and FIFOs (``O_NOFOLLOW | O_NONBLOCK``),
+  parses strict JSON (no duplicate keys or non-finite constants), writes and
+  fsyncs a durable rollback backup snapshot (file AND parent directory) before
+  atomically updating ``tiers[tier_name]`` with ``candidate_backend_id`` at
+  index 0 while preserving deduplicated existing entries as fallbacks.
 
 CLI exit codes:
 
@@ -40,6 +54,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -49,11 +64,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from statistics import fmean
 from typing import Final, Literal, cast
+from urllib.parse import urlparse
 
 from swarmlab.rsi.bakeoff import paired_test
 
 __all__ = [
     "DEFAULT_MAX_REPORT_BYTES",
+    "MIN_PAIRED_OBSERVATIONS",
     "PROMOTION_SCHEMA_VERSION",
     "PackSummary",
     "PromotionDecision",
@@ -69,13 +86,20 @@ __all__ = [
 
 PROMOTION_SCHEMA_VERSION: Final[int] = 1
 DEFAULT_MAX_REPORT_BYTES: Final[int] = 64 * 1024 * 1024
+MIN_PAIRED_OBSERVATIONS: Final[int] = 8
+_OSS_BACKEND_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 type PromotionVerdict = Literal["PROMOTE", "REJECT", "INSUFFICIENT_DATA"]
 type ReportSource = Literal["primary", "holdout"]
 
 
 def _is_finite_number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _as_dict(value: object) -> dict[str, object] | None:
@@ -104,11 +128,14 @@ def _strict_object_pairs_hook(pairs: list[tuple[str, object]]) -> dict[str, obje
 
 
 def _loads_strict_json(raw: str) -> object:
-    return json.loads(
-        raw,
-        parse_constant=_reject_non_finite_constant,
-        object_pairs_hook=_strict_object_pairs_hook,
-    )
+    try:
+        return json.loads(
+            raw,
+            parse_constant=_reject_non_finite_constant,
+            object_pairs_hook=_strict_object_pairs_hook,
+        )
+    except RecursionError as exc:
+        raise ValueError("JSON nesting depth exceeded") from exc
 
 
 def _refuse_symlinks_in_path(path: Path) -> None:
@@ -117,9 +144,20 @@ def _refuse_symlinks_in_path(path: Path) -> None:
             raise ValueError(f"refusing symlink path component: {part}")
 
 
+def _paths_collide(left: Path, right: Path) -> bool:
+    if left.resolve(strict=False) == right.resolve(strict=False):
+        return True
+    if left.exists() and right.exists():
+        try:
+            return os.path.samefile(left, right)
+        except OSError:
+            return False
+    return False
+
+
 def _read_bytes_nofollow(path: Path, *, max_bytes: int = DEFAULT_MAX_REPORT_BYTES) -> bytes:
     _refuse_symlinks_in_path(path)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
     except OSError as exc:
@@ -170,7 +208,12 @@ def load_strict_json_file(
     return obj, digest, raw_bytes
 
 
-def _atomic_write_bytes(target: Path, data: bytes) -> str:
+def _atomic_write_bytes(
+    target: Path,
+    data: bytes,
+    *,
+    require_dir_fsync: bool = False,
+) -> str:
     _refuse_symlinks_in_path(target)
     if target.exists() and target.is_dir():
         raise ValueError(f"output path is a directory: {target}")
@@ -201,15 +244,23 @@ def _atomic_write_bytes(target: Path, data: bytes) -> str:
         tmp_path.unlink(missing_ok=True)
         raise
 
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         dir_fd = os.open(target.parent, dir_flags)
     except OSError:
+        if require_dir_fsync:
+            raise
         return hashlib.sha256(data).hexdigest()
     try:
         os.fsync(dir_fd)
     except OSError:
-        pass
+        if require_dir_fsync:
+            raise
     finally:
         os.close(dir_fd)
     return hashlib.sha256(data).hexdigest()
@@ -218,7 +269,7 @@ def _atomic_write_bytes(target: Path, data: bytes) -> str:
 def _report_digest(report: Mapping[str, object]) -> str:
     try:
         canonical = json.dumps(report, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError, RecursionError):
         canonical = json.dumps(
             report, sort_keys=True, separators=(",", ":"), allow_nan=True, default=str
         )
@@ -226,24 +277,57 @@ def _report_digest(report: Mapping[str, object]) -> str:
 
 
 def _contains_non_finite(value: object) -> bool:
-    if isinstance(value, bool) or value is None or isinstance(value, str):
-        return False
-    if isinstance(value, float):
-        return not math.isfinite(value)
-    if isinstance(value, int):
-        return False
-    if isinstance(value, Mapping):
-        mapping = cast(Mapping[object, object], value)
-        return any(_contains_non_finite(v) for v in mapping.values())
-    if isinstance(value, (list, tuple)):
-        seq = cast(Sequence[object], value)
-        return any(_contains_non_finite(item) for item in seq)
+    stack: list[object] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, bool) or current is None or isinstance(current, str):
+            continue
+        if isinstance(current, float):
+            if not math.isfinite(current):
+                return True
+            continue
+        if isinstance(current, int):
+            try:
+                if not math.isfinite(current):
+                    return True
+            except OverflowError:
+                return True
+            continue
+        if isinstance(current, Mapping):
+            mapping = cast(Mapping[object, object], current)
+            stack.extend(mapping.values())
+            continue
+        if isinstance(current, (list, tuple)):
+            seq = cast(Sequence[object], current)
+            stack.extend(seq)
+            continue
     return False
 
 
 @dataclass(frozen=True)
 class PromotionPolicy:
-    """Strict policy governing automated bakeoff model promotion."""
+    """Strict policy governing automated bakeoff model promotion.
+
+    Attributes:
+        baseline_arm: Control arm name in bakeoff reports.
+        candidate_arm: Candidate arm name evaluated against ``baseline_arm``.
+        alpha: One-sided paired randomization p-value threshold in ``(0, 1)``.
+        min_nonzero_pairs: Minimum nonzero paired seed differences required on
+            the primary report (enforced alongside ``MIN_PAIRED_OBSERVATIONS``).
+        min_relative_gain: Minimum mean paired delta
+            (``candidate_relative_improvement - baseline_relative_improvement``)
+            required on the primary report.
+        max_holdout_regression_ratio: Maximum tolerated absolute drop in
+            relative-improvement score
+            (``candidate_relative_improvement - baseline_relative_improvement``)
+            on any individual holdout pack. For example, ``0.03`` allows any
+            holdout pack with ``mean_delta >= -0.03``, while ``0.0`` rejects any
+            negative holdout pack ``mean_delta``.
+        require_holdout: When ``True``, fail closed (``REJECT``) if no holdout
+            reports are supplied.
+        max_candidate_error_rate: Maximum tolerated candidate pool/infra error
+            rate in ``[0.0, 1.0]``.
+    """
 
     baseline_arm: str
     candidate_arm: str
@@ -376,6 +460,7 @@ class RouterPromotionResult:
     router_config_path: str
     backup_path: str
     tier_name: str
+    candidate_arm: str
     candidate_backend_id: str
     previous_tier: tuple[str, ...]
     updated_tier: tuple[str, ...]
@@ -389,6 +474,7 @@ class RouterPromotionResult:
             "router_config_path": self.router_config_path,
             "backup_path": self.backup_path,
             "tier_name": self.tier_name,
+            "candidate_arm": self.candidate_arm,
             "candidate_backend_id": self.candidate_backend_id,
             "previous_tier": list(self.previous_tier),
             "updated_tier": list(self.updated_tier),
@@ -405,8 +491,34 @@ class _ReportAnalysis:
     p_value: float | None
     nonzero_pairs: int
     total_pairs: int
+    significant: bool
     candidate_error_rate: float | None
     pack_summaries: tuple[PackSummary, ...]
+
+
+def _extract_expected_packs(
+    report: Mapping[str, object],
+    *,
+    source: ReportSource,
+    report_index: int,
+) -> tuple[frozenset[str] | None, str | None]:
+    """Validate and extract unique expected pack names from ``report['policies']``."""
+    raw_policies = report.get("policies")
+    policies_list = _as_list(raw_policies)
+    if policies_list is None or not policies_list:
+        return None, f"{source}[{report_index}]: report missing non-empty 'policies' pack list"
+    expected: set[str] = set()
+    for item in policies_list:
+        entry = _as_dict(item)
+        if entry is None:
+            return None, f"{source}[{report_index}]: policy entry must be a JSON object"
+        name = entry.get("name")
+        if not isinstance(name, str) or not name.strip():
+            return None, f"{source}[{report_index}]: policy entry missing non-empty 'name'"
+        if name in expected:
+            return None, f"{source}[{report_index}]: duplicate pack {name!r} in 'policies'"
+        expected.add(name)
+    return frozenset(expected), None
 
 
 def _extract_explicit_error_rate(arm_row: Mapping[str, object]) -> tuple[float | None, str | None]:
@@ -432,16 +544,70 @@ def _extract_explicit_error_rate(arm_row: Mapping[str, object]) -> tuple[float |
     return (max(rates) if rates else None), None
 
 
+def _verify_comparison_matches_recomputed(
+    *,
+    comparison: Mapping[str, object],
+    by_pack_deltas: Mapping[str, Sequence[float]],
+    mean_delta: float,
+    nonzero_pairs: int,
+    source: ReportSource,
+    report_index: int,
+) -> str | None:
+    """Verify embedded summary fields in ``comparisons[candidate_arm]`` match recomputed values."""
+    if "mean_delta" in comparison:
+        raw_m = comparison["mean_delta"]
+        if not _is_finite_number(raw_m):
+            return f"{source}[{report_index}]: comparison summary has non-finite mean_delta"
+        rep_m = float(cast(int | float, raw_m))
+        if abs(rep_m - mean_delta) > 1e-6 * max(1.0, abs(mean_delta)):
+            return (
+                f"{source}[{report_index}]: comparison mean_delta ({rep_m}) "
+                f"inconsistent with recomputed mean_delta ({mean_delta})"
+            )
+    if "nonzero" in comparison:
+        raw_nz = comparison["nonzero"]
+        if type(raw_nz) is not int or raw_nz != nonzero_pairs:
+            return (
+                f"{source}[{report_index}]: comparison nonzero ({raw_nz!r}) "
+                f"inconsistent with recomputed nonzero ({nonzero_pairs})"
+            )
+    if "pack_deltas" in comparison:
+        raw_pd = _as_dict(comparison["pack_deltas"])
+        if raw_pd is None:
+            return f"{source}[{report_index}]: malformed comparison pack_deltas"
+        if set(raw_pd.keys()) != set(by_pack_deltas.keys()):
+            return f"{source}[{report_index}]: comparison pack_deltas keys mismatch expected packs"
+        for pack, expected_ds in by_pack_deltas.items():
+            raw_list = _as_list(raw_pd[pack])
+            if raw_list is None or len(raw_list) != len(expected_ds):
+                return (
+                    f"{source}[{report_index}]: comparison pack_deltas length mismatch on {pack!r}"
+                )
+            for got, exp in zip(raw_list, expected_ds, strict=True):
+                if not _is_finite_number(got):
+                    return (
+                        f"{source}[{report_index}]: non-finite comparison pack_deltas on {pack!r}"
+                    )
+                if abs(float(cast(int | float, got)) - exp) > 1e-6 * max(1.0, abs(exp)):
+                    return f"{source}[{report_index}]: comparison pack_deltas mismatch on {pack!r}"
+    return None
+
+
 def _analyze_report_from_pools(
     *,
     pools_list: Sequence[object],
+    expected_packs: frozenset[str],
     policy: PromotionPolicy,
     source: ReportSource,
     report_index: int,
+    baseline_arm_row: Mapping[str, object],
     candidate_arm_row: Mapping[str, object],
+    embedded_comparison: Mapping[str, object] | None,
 ) -> _ReportAnalysis:
     indexed: dict[tuple[str, str, int], dict[str, object]] = {}
-    pack_seeds: dict[str, set[int]] = defaultdict(set)
+    base_pack_seeds: dict[str, set[int]] = defaultdict(set)
+    cand_pack_seeds: dict[str, set[int]] = defaultdict(set)
+    base_failed_pools = 0
     cand_total_pools = 0
     cand_failed_pools = 0
 
@@ -455,6 +621,7 @@ def _analyze_report_from_pools(
                 None,
                 0,
                 0,
+                False,
                 None,
                 (),
             )
@@ -475,11 +642,24 @@ def _analyze_report_from_pools(
                 None,
                 0,
                 0,
+                False,
                 None,
                 (),
             )
         if arm not in (policy.baseline_arm, policy.candidate_arm):
             continue
+        if pack not in expected_packs:
+            return _ReportAnalysis(
+                f"{source}[{report_index}]: unexpected pack {pack!r} not declared in 'policies'",
+                None,
+                None,
+                None,
+                0,
+                0,
+                False,
+                None,
+                (),
+            )
         key = (arm, pack, seed)
         if key in indexed:
             return _ReportAnalysis(
@@ -489,6 +669,7 @@ def _analyze_report_from_pools(
                 None,
                 0,
                 0,
+                False,
                 None,
                 (),
             )
@@ -502,68 +683,134 @@ def _analyze_report_from_pools(
                     None,
                     0,
                     0,
+                    False,
                     None,
                     (),
                 )
         indexed[key] = row
-        pack_seeds[pack].add(seed)
-        if arm == policy.candidate_arm:
+        if arm == policy.baseline_arm:
+            base_pack_seeds[pack].add(seed)
+            if not valid:
+                base_failed_pools += 1
+        else:
+            cand_pack_seeds[pack].add(seed)
             cand_total_pools += 1
             if not valid:
                 cand_failed_pools += 1
 
-    if not pack_seeds:
+    # Require exact expected pack membership across both baseline and candidate arms.
+    missing_base = sorted(expected_packs - set(base_pack_seeds))
+    missing_cand = sorted(expected_packs - set(cand_pack_seeds))
+    if missing_base or missing_cand:
         return _ReportAnalysis(
+            f"{source}[{report_index}]: incomplete pack membership "
+            f"(missing baseline={missing_base}, missing candidate={missing_cand})",
             None,
-            f"{source}[{report_index}]: no paired pools found for {policy.baseline_arm!r} vs {policy.candidate_arm!r}",
             None,
             None,
             0,
             0,
+            False,
             None,
             (),
         )
 
+    # Require exact paired seed grids within every pack and across all packs.
+    shared_seeds: frozenset[int] | None = None
+    for pack in sorted(expected_packs):
+        b_seeds = base_pack_seeds[pack]
+        c_seeds = cand_pack_seeds[pack]
+        if not b_seeds or b_seeds != c_seeds:
+            return _ReportAnalysis(
+                f"{source}[{report_index}]: mismatched paired seed grid on pack {pack!r} "
+                f"(baseline={sorted(b_seeds)}, candidate={sorted(c_seeds)})",
+                None,
+                None,
+                None,
+                0,
+                0,
+                False,
+                None,
+                (),
+            )
+        frozen_seeds = frozenset(b_seeds)
+        if shared_seeds is None:
+            shared_seeds = frozen_seeds
+        elif frozen_seeds != shared_seeds:
+            return _ReportAnalysis(
+                f"{source}[{report_index}]: uneven seed grid across packs "
+                f"(pack {pack!r} has {sorted(frozen_seeds)}, expected {sorted(shared_seeds)})",
+                None,
+                None,
+                None,
+                0,
+                0,
+                False,
+                None,
+                (),
+            )
+
+    assert shared_seeds is not None and len(shared_seeds) > 0
+    ordered_seeds = sorted(shared_seeds)
+
     explicit_rate, rate_err = _extract_explicit_error_rate(candidate_arm_row)
     if rate_err is not None:
         return _ReportAnalysis(
-            f"{source}[{report_index}]: {rate_err}", None, None, None, 0, 0, None, ()
+            f"{source}[{report_index}]: {rate_err}", None, None, None, 0, 0, False, None, ()
         )
 
+    for arm_label, arm_row, actual_failed in (
+        (policy.baseline_arm, baseline_arm_row, base_failed_pools),
+        (policy.candidate_arm, candidate_arm_row, cand_failed_pools),
+    ):
+        if "failed_pools" in arm_row and arm_row["failed_pools"] is not None:
+            rep_failed = arm_row["failed_pools"]
+            if type(rep_failed) is not int or rep_failed < 0:
+                return _ReportAnalysis(
+                    f"{source}[{report_index}]: invalid failed_pools on arm {arm_label!r}",
+                    None,
+                    None,
+                    None,
+                    0,
+                    0,
+                    False,
+                    None,
+                    (),
+                )
+            if rep_failed != actual_failed:
+                return _ReportAnalysis(
+                    f"{source}[{report_index}]: arm {arm_label!r} failed_pools ({rep_failed}) "
+                    f"inconsistent with pool rows ({actual_failed})",
+                    None,
+                    None,
+                    None,
+                    0,
+                    0,
+                    False,
+                    None,
+                    (),
+                )
+
     pool_error_rate = cand_failed_pools / cand_total_pools if cand_total_pools > 0 else 1.0
-    reported_failed = candidate_arm_row.get("failed_pools")
-    if type(reported_failed) is int and reported_failed > cand_failed_pools:
-        denom = max(cand_total_pools, reported_failed)
-        pool_error_rate = max(pool_error_rate, reported_failed / denom)
     candidate_error_rate = (
         max(pool_error_rate, explicit_rate) if explicit_rate is not None else pool_error_rate
     )
 
     by_pack_deltas: dict[str, list[float]] = {}
     pack_summaries: list[PackSummary] = []
-    all_seed_sets: list[set[int]] = []
     seed_to_deltas: dict[int, list[float]] = defaultdict(list)
-    total_pairs = 0
 
-    for pack in sorted(pack_seeds):
-        seeds = sorted(pack_seeds[pack])
-        all_seed_sets.append(set(seeds))
+    for pack in sorted(expected_packs):
         deltas: list[float] = []
         base_vals: list[float] = []
         cand_vals: list[float] = []
         valid_pairs = 0
         failed_pairs = 0
 
-        for seed in seeds:
-            total_pairs += 1
-            cand_row = indexed.get((policy.candidate_arm, pack, seed))
-            base_row = indexed.get((policy.baseline_arm, pack, seed))
-            if (
-                cand_row is not None
-                and base_row is not None
-                and cand_row["valid"] is True
-                and base_row["valid"] is True
-            ):
+        for seed in ordered_seeds:
+            cand_row = indexed[(policy.candidate_arm, pack, seed)]
+            base_row = indexed[(policy.baseline_arm, pack, seed)]
+            if cand_row["valid"] is True and base_row["valid"] is True:
                 c_rel = float(cast(int | float, cand_row["relative_improvement"]))
                 b_rel = float(cast(int | float, base_row["relative_improvement"]))
                 delta = c_rel - b_rel
@@ -574,7 +821,8 @@ def _analyze_report_from_pools(
                         None,
                         None,
                         0,
-                        total_pairs,
+                        len(ordered_seeds),
+                        False,
                         candidate_error_rate,
                         (),
                     )
@@ -585,7 +833,7 @@ def _analyze_report_from_pools(
                 failed_pairs += 1
                 base_rel_obj = (
                     base_row.get("relative_improvement", 0.0)
-                    if base_row is not None and base_row.get("valid") is True
+                    if base_row.get("valid") is True
                     else 0.0
                 )
                 base_rel = (
@@ -611,7 +859,7 @@ def _analyze_report_from_pools(
                 pack=pack,
                 source=source,
                 report_index=report_index,
-                total_pairs=len(seeds),
+                total_pairs=len(ordered_seeds),
                 valid_pairs=valid_pairs,
                 failed_pairs=failed_pairs,
                 nonzero_pairs=p_nonzero,
@@ -623,19 +871,15 @@ def _analyze_report_from_pools(
             )
         )
 
-    # Aggregate paired deltas across packs per shared seed (matching bakeoff._comparison)
-    # when all packs share the same paired seed grid; otherwise use all (pack, seed) pairs.
-    if all_seed_sets and all(s == all_seed_sets[0] for s in all_seed_sets):
-        overall_deltas = [fmean(seed_to_deltas[seed]) for seed in sorted(all_seed_sets[0])]
-    else:
-        overall_deltas = [d for pack in sorted(by_pack_deltas) for d in by_pack_deltas[pack]]
-
+    # Aggregate strictly by shared paired seed (matching bakeoff._comparison).
+    overall_deltas = [fmean(seed_to_deltas[seed]) for seed in ordered_seeds]
     overall = paired_test(
         overall_deltas, alpha=policy.alpha, min_nonzero_pairs=policy.min_nonzero_pairs
     )
     mean_delta = float(cast(float, overall["mean_delta"]))
     nonzero_pairs = int(cast(int, overall["nonzero"]))
     p_value = float(cast(float, overall["p_value"]))
+    significant = bool(overall["significant"])
 
     if not (math.isfinite(mean_delta) and math.isfinite(p_value)):
         return _ReportAnalysis(
@@ -644,10 +888,33 @@ def _analyze_report_from_pools(
             None,
             None,
             nonzero_pairs,
-            total_pairs,
+            len(overall_deltas),
+            False,
             candidate_error_rate,
             tuple(pack_summaries),
         )
+
+    if embedded_comparison is not None:
+        mismatch = _verify_comparison_matches_recomputed(
+            comparison=embedded_comparison,
+            by_pack_deltas=by_pack_deltas,
+            mean_delta=mean_delta,
+            nonzero_pairs=nonzero_pairs,
+            source=source,
+            report_index=report_index,
+        )
+        if mismatch is not None:
+            return _ReportAnalysis(
+                mismatch,
+                None,
+                mean_delta,
+                p_value,
+                nonzero_pairs,
+                len(overall_deltas),
+                False,
+                candidate_error_rate,
+                tuple(pack_summaries),
+            )
 
     return _ReportAnalysis(
         error_reason=None,
@@ -656,6 +923,7 @@ def _analyze_report_from_pools(
         p_value=p_value,
         nonzero_pairs=nonzero_pairs,
         total_pairs=len(overall_deltas),
+        significant=significant,
         candidate_error_rate=candidate_error_rate,
         pack_summaries=tuple(pack_summaries),
     )
@@ -664,6 +932,7 @@ def _analyze_report_from_pools(
 def _analyze_report_from_comparison(
     *,
     comparison: Mapping[str, object],
+    expected_packs: frozenset[str],
     policy: PromotionPolicy,
     source: ReportSource,
     report_index: int,
@@ -685,92 +954,366 @@ def _analyze_report_from_comparison(
             None,
             0,
             0,
+            False,
             None,
             (),
         )
-    mean_delta = float(cast(int | float, raw_mean_delta))
-    p_value = float(cast(int | float, raw_p_value))
-    if not (0.0 <= p_value <= 1.0):
+    reported_mean_delta = float(cast(int | float, raw_mean_delta))
+    reported_p_value = float(cast(int | float, raw_p_value))
+    if not (0.0 <= reported_p_value <= 1.0):
         return _ReportAnalysis(
-            f"{source}[{report_index}]: p_value out of [0, 1]: {p_value}",
+            f"{source}[{report_index}]: p_value out of [0, 1]: {reported_p_value}",
             None,
             None,
             None,
             raw_nonzero,
             0,
+            False,
+            None,
+            (),
+        )
+    if "significant" in comparison and type(comparison["significant"]) is not bool:
+        return _ReportAnalysis(
+            f"{source}[{report_index}]: comparison 'significant' must be a bool",
+            None,
+            None,
+            None,
+            raw_nonzero,
+            0,
+            False,
             None,
             (),
         )
 
-    pairs_raw = _as_list(comparison.get("pairs"))
-    failed_pairs_raw = _as_list(comparison.get("failed_pairs"))
-    total_pairs = len(pairs_raw) if pairs_raw is not None else raw_nonzero
-    failed_pair_count = len(failed_pairs_raw) if failed_pairs_raw is not None else 0
-
-    explicit_rate, rate_err = _extract_explicit_error_rate(candidate_arm_row)
-    if rate_err is not None:
-        return _ReportAnalysis(
-            f"{source}[{report_index}]: {rate_err}", None, None, None, 0, 0, None, ()
-        )
-    reported_failed = candidate_arm_row.get("failed_pools")
-    failed_pools = reported_failed if type(reported_failed) is int and reported_failed >= 0 else 0
-    pool_error_rate: float | None = None
-    if total_pairs > 0:
-        pool_error_rate = min(1.0, max(failed_pools, failed_pair_count) / total_pairs)
-    elif failed_pools > 0 or failed_pair_count > 0:
-        pool_error_rate = 1.0
-    elif explicit_rate is None:
-        pool_error_rate = 0.0
-    if pool_error_rate is not None and explicit_rate is not None:
-        candidate_error_rate: float | None = max(pool_error_rate, explicit_rate)
-    else:
-        candidate_error_rate = explicit_rate if explicit_rate is not None else pool_error_rate
-
-    pack_summaries: list[PackSummary] = []
+    # Require complete per-pack deltas matching expected_packs with an even seed grid.
     pack_deltas_obj = _as_dict(comparison.get("pack_deltas"))
-    if pack_deltas_obj is not None:
-        for pack in sorted(pack_deltas_obj):
-            raw_ds = _as_list(pack_deltas_obj[pack])
-            if raw_ds is None or not raw_ds or not all(_is_finite_number(x) for x in raw_ds):
+    if pack_deltas_obj is None or not pack_deltas_obj:
+        return _ReportAnalysis(
+            f"{source}[{report_index}]: comparison missing required per-pack 'pack_deltas'",
+            None,
+            None,
+            None,
+            raw_nonzero,
+            0,
+            False,
+            None,
+            (),
+        )
+    if frozenset(pack_deltas_obj.keys()) != expected_packs:
+        return _ReportAnalysis(
+            f"{source}[{report_index}]: comparison pack_deltas keys {sorted(pack_deltas_obj)} "
+            f"do not match expected policies {sorted(expected_packs)}",
+            None,
+            None,
+            None,
+            raw_nonzero,
+            0,
+            False,
+            None,
+            (),
+        )
+
+    by_pack_deltas: dict[str, list[float]] = {}
+    expected_len: int | None = None
+    for pack in sorted(expected_packs):
+        raw_ds = _as_list(pack_deltas_obj[pack])
+        if raw_ds is None or not raw_ds or not all(_is_finite_number(x) for x in raw_ds):
+            return _ReportAnalysis(
+                f"{source}[{report_index}]: invalid or non-finite pack_deltas for {pack!r}",
+                None,
+                None,
+                None,
+                raw_nonzero,
+                0,
+                False,
+                None,
+                (),
+            )
+        ds = [float(cast(int | float, x)) for x in raw_ds]
+        if expected_len is None:
+            expected_len = len(ds)
+        elif len(ds) != expected_len:
+            return _ReportAnalysis(
+                f"{source}[{report_index}]: uneven pack_deltas length across packs "
+                f"(pack {pack!r} has {len(ds)}, expected {expected_len})",
+                None,
+                None,
+                None,
+                raw_nonzero,
+                0,
+                False,
+                None,
+                (),
+            )
+        by_pack_deltas[pack] = ds
+
+    assert expected_len is not None and expected_len > 0
+
+    # Require paired observations in 'pairs' matching the exact (pack, seed) grid.
+    pairs_raw = _as_list(comparison.get("pairs"))
+    if pairs_raw is None or not pairs_raw:
+        return _ReportAnalysis(
+            f"{source}[{report_index}]: comparison missing required 'pairs' list",
+            None,
+            None,
+            None,
+            raw_nonzero,
+            0,
+            False,
+            None,
+            (),
+        )
+    pair_seeds_by_pack: dict[str, list[int]] = defaultdict(list)
+    pair_deltas_by_pack: dict[str, list[float]] = defaultdict(list)
+    seen_pair_keys: set[tuple[str, int]] = set()
+    for item in pairs_raw:
+        entry = _as_dict(item)
+        if entry is None:
+            return _ReportAnalysis(
+                f"{source}[{report_index}]: malformed pair entry in comparison",
+                None,
+                None,
+                None,
+                raw_nonzero,
+                0,
+                False,
+                None,
+                (),
+            )
+        p_pack = entry.get("pack")
+        p_seed = entry.get("seed")
+        p_delta = entry.get("delta")
+        if (
+            not isinstance(p_pack, str)
+            or p_pack not in expected_packs
+            or type(p_seed) is not int
+            or not _is_finite_number(p_delta)
+        ):
+            return _ReportAnalysis(
+                f"{source}[{report_index}]: invalid pair entry fields in comparison",
+                None,
+                None,
+                None,
+                raw_nonzero,
+                0,
+                False,
+                None,
+                (),
+            )
+        pk = (p_pack, p_seed)
+        if pk in seen_pair_keys:
+            return _ReportAnalysis(
+                f"{source}[{report_index}]: duplicate pair entry for {pk}",
+                None,
+                None,
+                None,
+                raw_nonzero,
+                0,
+                False,
+                None,
+                (),
+            )
+        seen_pair_keys.add(pk)
+        pair_seeds_by_pack[p_pack].append(p_seed)
+        pair_deltas_by_pack[p_pack].append(float(cast(int | float, p_delta)))
+
+    if frozenset(pair_seeds_by_pack.keys()) != expected_packs:
+        return _ReportAnalysis(
+            f"{source}[{report_index}]: comparison pairs missing expected packs",
+            None,
+            None,
+            None,
+            raw_nonzero,
+            0,
+            False,
+            None,
+            (),
+        )
+    first_seed_order = pair_seeds_by_pack[sorted(expected_packs)[0]]
+    for pack in sorted(expected_packs):
+        if pair_seeds_by_pack[pack] != first_seed_order:
+            return _ReportAnalysis(
+                f"{source}[{report_index}]: comparison pairs seed grid mismatch on pack {pack!r}",
+                None,
+                None,
+                None,
+                raw_nonzero,
+                0,
+                False,
+                None,
+                (),
+            )
+        if len(pair_deltas_by_pack[pack]) != len(by_pack_deltas[pack]):
+            return _ReportAnalysis(
+                f"{source}[{report_index}]: comparison pairs count mismatch on pack {pack!r}",
+                None,
+                None,
+                None,
+                raw_nonzero,
+                0,
+                False,
+                None,
+                (),
+            )
+        for pd_val, expected_val in zip(
+            pair_deltas_by_pack[pack], by_pack_deltas[pack], strict=True
+        ):
+            if abs(pd_val - expected_val) > 1e-6 * max(1.0, abs(expected_val)):
                 return _ReportAnalysis(
-                    f"{source}[{report_index}]: invalid or non-finite pack_deltas for {pack!r}",
+                    f"{source}[{report_index}]: comparison pair delta inconsistent with pack_deltas on {pack!r}",
                     None,
                     None,
                     None,
                     raw_nonzero,
-                    total_pairs,
-                    candidate_error_rate,
+                    0,
+                    False,
+                    None,
                     (),
                 )
-            ds = [float(cast(int | float, x)) for x in raw_ds]
-            pt = paired_test(ds, alpha=policy.alpha, min_nonzero_pairs=policy.min_nonzero_pairs)
-            pm = float(cast(float, pt["mean_delta"]))
-            pn = int(cast(int, pt["nonzero"]))
-            pp = float(cast(float, pt["p_value"]))
-            pack_summaries.append(
-                PackSummary(
-                    pack=pack,
-                    source=source,
-                    report_index=report_index,
-                    total_pairs=len(ds),
-                    valid_pairs=len(ds),
-                    failed_pairs=0,
-                    nonzero_pairs=pn,
-                    baseline_mean=None,
-                    candidate_mean=None,
-                    mean_delta=pm,
-                    p_value=pp,
-                    regressed=pm < -policy.max_holdout_regression_ratio,
-                )
+
+    failed_pairs_by_pack: dict[str, int] = defaultdict(int)
+    failed_pair_count = 0
+    if "failed_pairs" in comparison and comparison["failed_pairs"] is not None:
+        failed_pairs_raw = _as_list(comparison["failed_pairs"])
+        if failed_pairs_raw is None:
+            return _ReportAnalysis(
+                f"{source}[{report_index}]: malformed comparison failed_pairs",
+                None,
+                None,
+                None,
+                raw_nonzero,
+                0,
+                False,
+                None,
+                (),
             )
+        failed_pair_count = len(failed_pairs_raw)
+        for fp_item in failed_pairs_raw:
+            fp_dict = _as_dict(fp_item)
+            if fp_dict is None or not isinstance(fp_dict.get("pack"), str):
+                return _ReportAnalysis(
+                    f"{source}[{report_index}]: malformed failed_pairs entry in comparison",
+                    None,
+                    None,
+                    None,
+                    raw_nonzero,
+                    0,
+                    False,
+                    None,
+                    (),
+                )
+            failed_pairs_by_pack[cast(str, fp_dict["pack"])] += 1
+
+    explicit_rate, rate_err = _extract_explicit_error_rate(candidate_arm_row)
+    if rate_err is not None:
+        return _ReportAnalysis(
+            f"{source}[{report_index}]: {rate_err}", None, None, None, 0, 0, False, None, ()
+        )
+    reported_failed_obj = candidate_arm_row.get("failed_pools", 0)
+    if type(reported_failed_obj) is not int or reported_failed_obj < 0:
+        return _ReportAnalysis(
+            f"{source}[{report_index}]: invalid candidate failed_pools",
+            None,
+            None,
+            None,
+            0,
+            0,
+            False,
+            None,
+            (),
+        )
+    total_pack_seed_pairs = len(expected_packs) * expected_len
+    pool_error_rate = min(1.0, max(reported_failed_obj, failed_pair_count) / total_pack_seed_pairs)
+    candidate_error_rate = (
+        max(pool_error_rate, explicit_rate) if explicit_rate is not None else pool_error_rate
+    )
+
+    pack_summaries: list[PackSummary] = []
+    for pack in sorted(expected_packs):
+        ds = by_pack_deltas[pack]
+        pt = paired_test(ds, alpha=policy.alpha, min_nonzero_pairs=policy.min_nonzero_pairs)
+        pm = float(cast(float, pt["mean_delta"]))
+        pn = int(cast(int, pt["nonzero"]))
+        pp = float(cast(float, pt["p_value"]))
+        p_failed = min(len(ds), failed_pairs_by_pack.get(pack, 0))
+        pack_summaries.append(
+            PackSummary(
+                pack=pack,
+                source=source,
+                report_index=report_index,
+                total_pairs=len(ds),
+                valid_pairs=len(ds) - p_failed,
+                failed_pairs=p_failed,
+                nonzero_pairs=pn,
+                baseline_mean=None,
+                candidate_mean=None,
+                mean_delta=pm,
+                p_value=pp,
+                regressed=pm < -policy.max_holdout_regression_ratio,
+            )
+        )
+
+    # Recompute overall paired statistics from the paired per-pack deltas (shared seed unit).
+    overall_deltas = [
+        fmean(group)
+        for group in zip(*(by_pack_deltas[pack] for pack in sorted(expected_packs)), strict=True)
+    ]
+    overall = paired_test(
+        overall_deltas, alpha=policy.alpha, min_nonzero_pairs=policy.min_nonzero_pairs
+    )
+    mean_delta = float(cast(float, overall["mean_delta"]))
+    nonzero_pairs = int(cast(int, overall["nonzero"]))
+    p_value = float(cast(float, overall["p_value"]))
+    significant = bool(overall["significant"])
+
+    if abs(reported_mean_delta - mean_delta) > 1e-6 * max(1.0, abs(mean_delta)):
+        return _ReportAnalysis(
+            f"{source}[{report_index}]: comparison mean_delta ({reported_mean_delta}) "
+            f"inconsistent with recomputed mean_delta ({mean_delta})",
+            None,
+            mean_delta,
+            p_value,
+            nonzero_pairs,
+            len(overall_deltas),
+            False,
+            candidate_error_rate,
+            tuple(pack_summaries),
+        )
+    if raw_nonzero != nonzero_pairs:
+        return _ReportAnalysis(
+            f"{source}[{report_index}]: comparison nonzero ({raw_nonzero}) "
+            f"inconsistent with recomputed nonzero ({nonzero_pairs})",
+            None,
+            mean_delta,
+            p_value,
+            nonzero_pairs,
+            len(overall_deltas),
+            False,
+            candidate_error_rate,
+            tuple(pack_summaries),
+        )
+    if abs(reported_p_value - p_value) > 1e-6:
+        return _ReportAnalysis(
+            f"{source}[{report_index}]: comparison p_value ({reported_p_value}) "
+            f"inconsistent with recomputed p_value ({p_value})",
+            None,
+            mean_delta,
+            p_value,
+            nonzero_pairs,
+            len(overall_deltas),
+            False,
+            candidate_error_rate,
+            tuple(pack_summaries),
+        )
 
     return _ReportAnalysis(
         error_reason=None,
         insufficient_reason=None,
         mean_delta=mean_delta,
         p_value=p_value,
-        nonzero_pairs=raw_nonzero,
-        total_pairs=total_pairs,
+        nonzero_pairs=nonzero_pairs,
+        total_pairs=len(overall_deltas),
+        significant=significant,
         candidate_error_rate=candidate_error_rate,
         pack_summaries=tuple(pack_summaries),
     )
@@ -791,6 +1334,7 @@ def _analyze_bakeoff_report(
             None,
             0,
             0,
+            False,
             None,
             (),
         )
@@ -804,6 +1348,7 @@ def _analyze_bakeoff_report(
             None,
             0,
             0,
+            False,
             None,
             (),
         )
@@ -817,6 +1362,7 @@ def _analyze_bakeoff_report(
             None,
             0,
             0,
+            False,
             None,
             (),
         )
@@ -830,45 +1376,113 @@ def _analyze_bakeoff_report(
             None,
             0,
             0,
+            False,
             None,
             (),
         )
 
-    pools = _as_list(report.get("pools"))
+    expected_packs, policy_err = _extract_expected_packs(
+        report, source=source, report_index=report_index
+    )
+    if policy_err is not None or expected_packs is None:
+        return _ReportAnalysis(
+            policy_err or f"{source}[{report_index}]: missing expected policies",
+            None,
+            None,
+            None,
+            0,
+            0,
+            False,
+            None,
+            (),
+        )
+
+    raw_comparisons = report.get("comparisons")
+    comparisons: dict[str, object] | None = None
+    if raw_comparisons is not None:
+        comparisons = _as_dict(raw_comparisons)
+        if comparisons is None:
+            return _ReportAnalysis(
+                f"{source}[{report_index}]: malformed 'comparisons' field (expected object)",
+                None,
+                None,
+                None,
+                0,
+                0,
+                False,
+                None,
+                (),
+            )
+
+    embedded_comparison: dict[str, object] | None = None
+    control = report.get("control")
+    if (
+        control == policy.baseline_arm
+        and comparisons is not None
+        and policy.candidate_arm in comparisons
+    ):
+        embedded_comparison = _as_dict(comparisons.get(policy.candidate_arm))
+        if embedded_comparison is None:
+            return _ReportAnalysis(
+                f"{source}[{report_index}]: malformed comparison entry for {policy.candidate_arm!r}",
+                None,
+                None,
+                None,
+                0,
+                0,
+                False,
+                None,
+                (),
+            )
+
+    raw_pools = report.get("pools")
+    pools = _as_list(raw_pools)
+    if raw_pools is not None and pools is None:
+        return _ReportAnalysis(
+            f"{source}[{report_index}]: malformed 'pools' field (expected list)",
+            None,
+            None,
+            None,
+            0,
+            0,
+            False,
+            None,
+            (),
+        )
+
     if pools is not None and len(pools) > 0:
         return _analyze_report_from_pools(
             pools_list=pools,
+            expected_packs=expected_packs,
+            policy=policy,
+            source=source,
+            report_index=report_index,
+            baseline_arm_row=baseline_row,
+            candidate_arm_row=candidate_row,
+            embedded_comparison=embedded_comparison,
+        )
+
+    # Summarized bakeoff reports without per-pool rows must still supply full
+    # per-pack paired evidence and match recomputed statistics.
+    if embedded_comparison is not None:
+        return _analyze_report_from_comparison(
+            comparison=embedded_comparison,
+            expected_packs=expected_packs,
             policy=policy,
             source=source,
             report_index=report_index,
             candidate_arm_row=candidate_row,
         )
 
-    # Fallback for summarized bakeoff reports without per-pool rows.
-    control = report.get("control")
-    comparisons = _as_dict(report.get("comparisons"))
-    if (
-        control == policy.baseline_arm
-        and comparisons is not None
-        and policy.candidate_arm in comparisons
-    ):
-        comp = _as_dict(comparisons.get(policy.candidate_arm))
-        if comp is not None:
-            return _analyze_report_from_comparison(
-                comparison=comp,
-                policy=policy,
-                source=source,
-                report_index=report_index,
-                candidate_arm_row=candidate_row,
-            )
-
     return _ReportAnalysis(
+        f"{source}[{report_index}]: missing paired pool and comparison evidence for "
+        f"{policy.baseline_arm!r} vs {policy.candidate_arm!r}",
         None,
-        f"{source}[{report_index}]: no paired pool or comparison data for {policy.baseline_arm!r} vs {policy.candidate_arm!r}",
         None,
         None,
         0,
         0,
+        False,
         None,
         (),
     )
@@ -912,12 +1526,17 @@ def evaluate_promotion(
                 f"primary candidate error rate {primary.candidate_error_rate:.4f} "
                 f"exceeds max_candidate_error_rate {policy.max_candidate_error_rate:.4f}"
             )
+        if primary.total_pairs < MIN_PAIRED_OBSERVATIONS:
+            insufficient_reasons.append(
+                f"primary paired observations ({primary.total_pairs}) < "
+                f"native minimum ({MIN_PAIRED_OBSERVATIONS})"
+            )
         if primary.nonzero_pairs < policy.min_nonzero_pairs:
             insufficient_reasons.append(
                 f"primary nonzero pairs ({primary.nonzero_pairs}) < "
                 f"min_nonzero_pairs ({policy.min_nonzero_pairs})"
             )
-        else:
+        if not insufficient_reasons:
             assert primary.mean_delta is not None and primary.p_value is not None
             if primary.mean_delta <= 0.0:
                 reject_reasons.append(
@@ -931,6 +1550,10 @@ def evaluate_promotion(
             if primary.p_value > policy.alpha:
                 reject_reasons.append(
                     f"primary p_value {primary.p_value:.6f} > alpha {policy.alpha:.6f}"
+                )
+            elif not primary.significant:
+                reject_reasons.append(
+                    "primary paired_test marked result statistically insignificant"
                 )
 
     if policy.require_holdout and not holdout_reports:
@@ -955,25 +1578,17 @@ def evaluate_promotion(
                 f"holdout[{idx}] candidate error rate {h_res.candidate_error_rate:.4f} "
                 f"exceeds max_candidate_error_rate {policy.max_candidate_error_rate:.4f}"
             )
-        if h_res.pack_summaries:
-            for ps in h_res.pack_summaries:
-                if ps.valid_pairs == 0 and ps.failed_pairs > 0:
-                    reject_reasons.append(f"holdout[{idx}] pack {ps.pack!r} has zero valid pairs")
-                elif (
-                    ps.mean_delta is not None
-                    and ps.mean_delta < -policy.max_holdout_regression_ratio
-                ):
-                    reject_reasons.append(
-                        f"holdout[{idx}] pack {ps.pack!r} regressed "
-                        f"(mean_delta={ps.mean_delta:.6f} < -{policy.max_holdout_regression_ratio:.6f})"
-                    )
-        elif (
-            h_res.mean_delta is not None and h_res.mean_delta < -policy.max_holdout_regression_ratio
-        ):
-            reject_reasons.append(
-                f"holdout[{idx}] regressed "
-                f"(mean_delta={h_res.mean_delta:.6f} < -{policy.max_holdout_regression_ratio:.6f})"
-            )
+        if not h_res.pack_summaries:
+            reject_reasons.append(f"holdout[{idx}]: missing per-pack evidence")
+            continue
+        for ps in h_res.pack_summaries:
+            if ps.valid_pairs == 0:
+                reject_reasons.append(f"holdout[{idx}] pack {ps.pack!r} has zero valid pairs")
+            elif ps.mean_delta is None or ps.mean_delta < -policy.max_holdout_regression_ratio:
+                reject_reasons.append(
+                    f"holdout[{idx}] pack {ps.pack!r} regressed "
+                    f"(mean_delta={ps.mean_delta!r} < -{policy.max_holdout_regression_ratio:.6f})"
+                )
 
     if reject_reasons:
         verdict: PromotionVerdict = "REJECT"
@@ -1006,14 +1621,156 @@ def evaluate_promotion(
     )
 
 
-def _backend_is_registered(backends: Mapping[str, object], candidate_backend_id: str) -> bool:
-    if candidate_backend_id in backends:
-        return True
+def _validate_arm_backend_binding(
+    *,
+    candidate_arm: str,
+    candidate_backend_id: str,
+    arm_to_backend: Mapping[str, str] | None,
+) -> None:
+    """Enforce explicit or exact identity binding between evaluated arm and router backend."""
+    if arm_to_backend is not None:
+        arm_map_obj = cast(object, arm_to_backend)
+        if not isinstance(arm_map_obj, Mapping):
+            raise ValueError("arm_to_backend must be a mapping from arm name to backend ID")
+        raw_map = cast(Mapping[object, object], arm_map_obj)
+        for arm_key, backend_val in raw_map.items():
+            if not isinstance(arm_key, str) or not arm_key.strip():
+                raise ValueError("arm_to_backend keys must be non-empty strings")
+            if not isinstance(backend_val, str) or not backend_val.strip():
+                raise ValueError("arm_to_backend values must be non-empty strings")
+        if candidate_arm not in arm_to_backend:
+            raise ValueError(
+                f"evaluated candidate arm {candidate_arm!r} is not bound in arm_to_backend"
+            )
+        bound = arm_to_backend[candidate_arm]
+        if bound != candidate_backend_id:
+            raise ValueError(
+                f"arm-to-backend mismatch: arm {candidate_arm!r} is bound to {bound!r}, "
+                f"not {candidate_backend_id!r}"
+            )
+        return
+
+    direct_matches = {candidate_arm, f"oss:{candidate_arm}"}
+    if candidate_backend_id not in direct_matches:
+        raise ValueError(
+            f"candidate_backend_id {candidate_backend_id!r} is not bound to evaluated "
+            f"candidate arm {candidate_arm!r}; supply arm_to_backend mapping or match arm name"
+        )
+
+
+def _resolve_and_validate_backend(
+    backends: Mapping[str, object],
+    candidate_backend_id: str,
+) -> None:
+    """Validate that ``candidate_backend_id`` is registered and meets swarm_router_v2's schema."""
     if candidate_backend_id.startswith("oss:"):
-        short_name = candidate_backend_id.removeprefix("oss:")
-        if short_name and short_name in backends:
-            return True
-    return False
+        backend_key = candidate_backend_id.removeprefix("oss:")
+    else:
+        backend_key = candidate_backend_id
+
+    if not backend_key or not _OSS_BACKEND_NAME_RE.match(backend_key):
+        raise ValueError(
+            f"invalid oss backend name in candidate_backend_id: {candidate_backend_id!r}"
+        )
+    if backend_key not in backends:
+        raise ValueError(
+            f"candidate backend {candidate_backend_id!r} not found in router config 'backends'"
+        )
+
+    entry = _as_dict(backends[backend_key])
+    if entry is None:
+        raise ValueError(f"router backend {backend_key!r} config must be a JSON object")
+
+    base_url = entry.get("base_url")
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ValueError(f"router backend {backend_key!r} missing valid 'base_url'")
+    parsed = urlparse(base_url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(
+            f"router backend {backend_key!r} has invalid 'base_url' (expected http/https URL)"
+        )
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"router backend {backend_key!r} has invalid port in 'base_url'") from exc
+
+    upstream_model = entry.get("upstream_model")
+    if not isinstance(upstream_model, str) or not upstream_model.strip():
+        raise ValueError(f"router backend {backend_key!r} missing non-empty 'upstream_model'")
+
+    inflight = entry.get("inflight", 32)
+    if type(inflight) is not int or not (1 <= inflight <= 1024):
+        raise ValueError(
+            f"router backend {backend_key!r} 'inflight' must be an int in [1, 1024], got {inflight!r}"
+        )
+
+    if "timeout_s" in entry:
+        timeout_s = entry["timeout_s"]
+        if not _is_finite_number(timeout_s) or not (
+            1.0 <= float(cast(int | float, timeout_s)) <= 600.0
+        ):
+            raise ValueError(
+                f"router backend {backend_key!r} 'timeout_s' must be finite in [1, 600]"
+            )
+
+    if "cooldown_s" in entry:
+        cooldown_s = entry["cooldown_s"]
+        if not _is_finite_number(cooldown_s) or not (
+            0.0 <= float(cast(int | float, cooldown_s)) <= 600.0
+        ):
+            raise ValueError(
+                f"router backend {backend_key!r} 'cooldown_s' must be finite in [0, 600]"
+            )
+
+    if "rates" in entry and entry["rates"] is not None:
+        rates = _as_dict(entry["rates"])
+        if rates is None:
+            raise ValueError(f"router backend {backend_key!r} 'rates' must be an object")
+        for rk in ("in", "out", "cache_read"):
+            if rk in rates:
+                rv = rates[rk]
+                if not _is_finite_number(rv) or float(cast(int | float, rv)) < 0.0:
+                    raise ValueError(
+                        f"router backend {backend_key!r} rate {rk!r} must be finite and >= 0.0"
+                    )
+
+    key_file = entry.get("api_key_file")
+    key_env = entry.get("api_key_env")
+    if key_file is not None and (not isinstance(key_file, str) or not key_file.strip()):
+        raise ValueError(
+            f"router backend {backend_key!r} 'api_key_file' must be a non-empty string"
+        )
+    if key_env is not None and (not isinstance(key_env, str) or not key_env.strip()):
+        raise ValueError(f"router backend {backend_key!r} 'api_key_env' must be a non-empty string")
+    if key_file and key_env:
+        raise ValueError(
+            f"router backend {backend_key!r} cannot specify both 'api_key_file' and 'api_key_env'"
+        )
+
+
+def _plan_backup_path(
+    config_path: Path,
+    *,
+    previous_sha: str,
+    raw_bytes: bytes,
+    backup_dir: Path | str | None,
+) -> Path:
+    target_backup_dir = Path(backup_dir) if backup_dir is not None else config_path.parent
+    _refuse_symlinks_in_path(target_backup_dir)
+    if target_backup_dir.exists() and not target_backup_dir.is_dir():
+        raise ValueError(f"backup_dir exists and is not a directory: {target_backup_dir}")
+    backup_path = target_backup_dir / f"{config_path.name}.bak-{previous_sha[:16]}"
+    if backup_path.is_symlink():
+        raise ValueError(f"refusing symlink backup path: {backup_path}")
+    if backup_path.exists():
+        existing_backup = _read_bytes_nofollow(backup_path)
+        if existing_backup != raw_bytes:
+            backup_path = target_backup_dir / f"{config_path.name}.bak-{previous_sha}"
+            if backup_path.is_symlink():
+                raise ValueError(f"refusing symlink backup path: {backup_path}")
+    if _paths_collide(backup_path, config_path):
+        raise ValueError(f"backup path collides with router config path: {backup_path}")
+    return backup_path
 
 
 def apply_router_promotion(
@@ -1023,12 +1780,16 @@ def apply_router_promotion(
     candidate_backend_id: str,
     decision: PromotionDecision,
     backup_dir: Path | str | None = None,
+    arm_to_backend: Mapping[str, str] | None = None,
+    disjoint_paths: Sequence[Path | str] = (),
 ) -> RouterPromotionResult:
     """Atomically promote ``candidate_backend_id`` to index 0 of ``tiers[tier_name]``.
 
-    Refuses to mutate unless ``decision.verdict == "PROMOTE"``, refuses symlinks,
-    validates strict JSON and backend registration, and writes a durable rollback
-    backup before replacing ``router_config_path``.
+    Refuses to mutate unless ``decision.verdict == "PROMOTE"``, enforces explicit
+    arm-to-backend binding against ``decision.candidate_arm``, validates strict
+    JSON and ``swarm_router_v2.py`` backend schema, refuses symlinks and path
+    collisions, and durably writes + fsyncs a rollback backup (file AND parent
+    directory) before replacing ``router_config_path``.
     """
     decision_obj = cast(object, decision)
     if not isinstance(decision_obj, PromotionDecision) or decision_obj.verdict != "PROMOTE":
@@ -1042,10 +1803,16 @@ def apply_router_promotion(
         )
     tier_obj = cast(object, tier_name)
     cand_obj = cast(object, candidate_backend_id)
-    if not isinstance(tier_obj, str) or not tier_obj.strip():
-        raise ValueError("tier_name must be a non-empty string")
+    if not isinstance(tier_obj, str) or not tier_obj.startswith("tier:") or len(tier_obj) <= 5:
+        raise ValueError(f"tier_name must start with 'tier:' and be non-empty, got {tier_obj!r}")
     if not isinstance(cand_obj, str) or not cand_obj.strip():
         raise ValueError("candidate_backend_id must be a non-empty string")
+
+    _validate_arm_backend_binding(
+        candidate_arm=decision.candidate_arm,
+        candidate_backend_id=candidate_backend_id,
+        arm_to_backend=arm_to_backend,
+    )
 
     config_path = Path(router_config_path)
     config, previous_sha, raw_bytes = load_strict_json_file(config_path)
@@ -1053,10 +1820,7 @@ def apply_router_promotion(
     backends = _as_dict(config.get("backends"))
     if backends is None:
         raise ValueError(f"router config {config_path} missing 'backends' object")
-    if not _backend_is_registered(backends, candidate_backend_id):
-        raise ValueError(
-            f"candidate backend {candidate_backend_id!r} not found in router config 'backends'"
-        )
+    _resolve_and_validate_backend(backends, candidate_backend_id)
 
     tiers = _as_dict(config.get("tiers"))
     if tiers is None:
@@ -1075,23 +1839,23 @@ def apply_router_promotion(
         if entry != candidate_backend_id and entry not in updated_tier_list:
             updated_tier_list.append(entry)
 
-    # Write durable rollback snapshot BEFORE mutating the live router config.
-    target_backup_dir = Path(backup_dir) if backup_dir is not None else config_path.parent
-    _refuse_symlinks_in_path(target_backup_dir)
-    if target_backup_dir.exists() and not target_backup_dir.is_dir():
-        raise ValueError(f"backup_dir exists and is not a directory: {target_backup_dir}")
-    target_backup_dir.mkdir(parents=True, exist_ok=True)
-    backup_path = target_backup_dir / f"{config_path.name}.bak-{previous_sha[:16]}"
-    if backup_path.is_symlink():
-        raise ValueError(f"refusing symlink backup path: {backup_path}")
-    if backup_path.exists():
-        existing_backup = _read_bytes_nofollow(backup_path)
-        if existing_backup != raw_bytes:
-            # Extremely unlikely collision: pick a deterministic disambiguated backup name.
-            backup_path = target_backup_dir / f"{config_path.name}.bak-{previous_sha}"
-            if backup_path.is_symlink():
-                raise ValueError(f"refusing symlink backup path: {backup_path}")
-    _atomic_write_bytes(backup_path, raw_bytes)
+    backup_path = _plan_backup_path(
+        config_path,
+        previous_sha=previous_sha,
+        raw_bytes=raw_bytes,
+        backup_dir=backup_dir,
+    )
+    for other in disjoint_paths:
+        other_path = Path(other)
+        if _paths_collide(config_path, other_path):
+            raise ValueError(f"router config path collides with {other_path}")
+        if _paths_collide(backup_path, other_path):
+            raise ValueError(f"backup path {backup_path} collides with {other_path}")
+
+    # Write durable rollback snapshot (file AND parent dir fsync required) BEFORE
+    # mutating the live router config.
+    backup_path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_bytes(backup_path, raw_bytes, require_dir_fsync=True)
 
     updated_config = dict(config)
     updated_tiers = dict(tiers)
@@ -1099,12 +1863,13 @@ def apply_router_promotion(
     updated_config["tiers"] = updated_tiers
 
     updated_bytes = (json.dumps(updated_config, indent=2, allow_nan=False) + "\n").encode("utf-8")
-    updated_sha = _atomic_write_bytes(config_path, updated_bytes)
+    updated_sha = _atomic_write_bytes(config_path, updated_bytes, require_dir_fsync=True)
 
     return RouterPromotionResult(
         router_config_path=str(config_path),
         backup_path=str(backup_path),
         tier_name=tier_name,
+        candidate_arm=decision.candidate_arm,
         candidate_backend_id=candidate_backend_id,
         previous_tier=previous_tier,
         updated_tier=tuple(updated_tier_list),
@@ -1200,6 +1965,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Candidate backend ID to promote to index 0 of --tier (e.g. oss:qwen-ft-v2).",
     )
     parser.add_argument(
+        "--arm-backend",
+        action="append",
+        default=[],
+        dest="arm_backends",
+        help="Explicit ARM=BACKEND binding mapping evaluated arm names to router backend IDs (repeatable).",
+    )
+    parser.add_argument(
         "--backup-dir",
         default=None,
         help="Optional directory for durable rollback backup snapshots of --router-config.",
@@ -1212,6 +1984,69 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _parse_arm_backend_bindings(entries: Sequence[str]) -> dict[str, str] | None:
+    if not entries:
+        return None
+    mapping: dict[str, str] = {}
+    for raw in entries:
+        arm, sep, backend = raw.partition("=")
+        arm = arm.strip()
+        backend = backend.strip()
+        if not sep or not arm or not backend:
+            raise ValueError(f"invalid --arm-backend binding (expected ARM=BACKEND): {raw!r}")
+        if arm in mapping and mapping[arm] != backend:
+            raise ValueError(
+                f"conflicting --arm-backend bindings for arm {arm!r}: {mapping[arm]!r} vs {backend!r}"
+            )
+        mapping[arm] = backend
+    return mapping
+
+
+def _validate_cli_path_disjointness(
+    *,
+    report_path: Path,
+    holdout_paths: Sequence[Path],
+    out_path: Path | None,
+    router_config_path: Path | None,
+    backup_dir_path: Path | None,
+) -> None:
+    """Fail closed before any read/write if CLI output/mutation paths collide with inputs or each other."""
+    for p in (report_path, *holdout_paths):
+        _refuse_symlinks_in_path(p)
+    for opt_p in (out_path, router_config_path, backup_dir_path):
+        if opt_p is not None:
+            _refuse_symlinks_in_path(opt_p)
+
+    input_paths: list[tuple[str, Path]] = [("report", report_path)]
+    for idx, hp in enumerate(holdout_paths):
+        input_paths.append((f"holdout_report[{idx}]", hp))
+
+    if out_path is not None:
+        for label, inp in input_paths:
+            if _paths_collide(out_path, inp):
+                raise ValueError(f"--out path collides with --{label}: {out_path}")
+        if router_config_path is not None and _paths_collide(out_path, router_config_path):
+            raise ValueError(f"--out path collides with --router-config: {out_path}")
+        if backup_dir_path is not None and _paths_collide(out_path, backup_dir_path):
+            raise ValueError(f"--out path collides with --backup-dir: {out_path}")
+
+    if router_config_path is not None:
+        for label, inp in input_paths:
+            if _paths_collide(router_config_path, inp):
+                raise ValueError(
+                    f"--router-config path collides with --{label}: {router_config_path}"
+                )
+        if backup_dir_path is not None and _paths_collide(router_config_path, backup_dir_path):
+            raise ValueError(
+                f"--router-config path collides with --backup-dir: {router_config_path}"
+            )
+
+    if backup_dir_path is not None:
+        for label, inp in input_paths:
+            if _paths_collide(backup_dir_path, inp):
+                raise ValueError(f"--backup-dir path collides with --{label}: {backup_dir_path}")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for evaluating bakeoff reports and optionally promoting a router tier."""
     parser = build_parser()
@@ -1221,10 +2056,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     router_config = cast(str | None, args.router_config)
     tier_name = cast(str | None, args.tier)
     candidate_backend = cast(str | None, args.candidate_backend)
+    out_path_str = cast(str | None, args.out)
+    backup_dir_str = cast(str | None, args.backup_dir)
     if apply_on_promote and (not router_config or not tier_name or not candidate_backend):
         parser.error("--apply-on-promote requires --router-config, --tier, and --candidate-backend")
 
     try:
+        report_path = Path(cast(str, args.report))
+        holdout_paths = [Path(p) for p in cast(list[str], args.holdout_reports)]
+        out_path = Path(out_path_str) if out_path_str is not None else None
+        router_config_path = Path(router_config) if router_config is not None else None
+        backup_dir_path = Path(backup_dir_str) if backup_dir_str is not None else None
+
+        _validate_cli_path_disjointness(
+            report_path=report_path,
+            holdout_paths=holdout_paths,
+            out_path=out_path,
+            router_config_path=router_config_path,
+            backup_dir_path=backup_dir_path,
+        )
+        arm_to_backend = _parse_arm_backend_bindings(cast(list[str], args.arm_backends))
+
         policy = PromotionPolicy(
             baseline_arm=cast(str, args.baseline_arm),
             candidate_arm=cast(str, args.candidate_arm),
@@ -1235,10 +2087,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             require_holdout=bool(args.require_holdout),
             max_candidate_error_rate=cast(float, args.max_candidate_error_rate),
         )
-        primary_obj, primary_sha, _ = load_strict_json_file(cast(str, args.report))
+        primary_obj, primary_sha, _ = load_strict_json_file(report_path)
         holdout_objs: list[dict[str, object]] = []
         holdout_shas: list[str] = []
-        for h_path in cast(list[str], args.holdout_reports):
+        for h_path in holdout_paths:
             h_obj, h_sha, _ = load_strict_json_file(h_path)
             holdout_objs.append(h_obj)
             holdout_shas.append(h_sha)
@@ -1253,25 +2105,29 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         output_payload: dict[str, object] = decision.to_dict()
         if apply_on_promote and decision.verdict == "PROMOTE":
-            assert router_config is not None
+            assert router_config_path is not None
             assert tier_name is not None
             assert candidate_backend is not None
+            disjoint: list[Path] = [report_path, *holdout_paths]
+            if out_path is not None:
+                disjoint.append(out_path)
             promo_result = apply_router_promotion(
-                router_config,
+                router_config_path,
                 tier_name=tier_name,
                 candidate_backend_id=candidate_backend,
                 decision=decision,
-                backup_dir=cast(str | None, args.backup_dir),
+                backup_dir=backup_dir_path,
+                arm_to_backend=arm_to_backend,
+                disjoint_paths=disjoint,
             )
             output_payload["router_promotion"] = promo_result.to_dict()
 
-        out_path = cast(str | None, args.out)
         if out_path is not None:
             encoded = (
                 json.dumps(output_payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
             ).encode("utf-8")
-            _atomic_write_bytes(Path(out_path), encoded)
-    except ValueError as exc:
+            _atomic_write_bytes(out_path, encoded)
+    except (ValueError, OSError, OverflowError, RecursionError) as exc:
         parser.error(str(exc))
 
     sys.stdout.write(json.dumps(output_payload, sort_keys=True, allow_nan=False) + "\n")

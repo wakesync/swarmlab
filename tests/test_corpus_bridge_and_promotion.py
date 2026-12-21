@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 from pathlib import Path
 from typing import Any, cast
@@ -701,7 +702,7 @@ def _synthetic_bakeoff_report(
         },
         "pools": pools,
         "comparisons": {},
-        "policies": [],
+        "policies": [{"name": pack} for pack in pack_scores],
     }
 
 
@@ -996,13 +997,29 @@ def test_promotion_gate_native_bakeoff_integration(tmp_path: Path) -> None:
     assert decision.p_value is not None and decision.p_value <= 0.05
 
 
+def _valid_router_backend(
+    port: int,
+    *,
+    upstream_model: str = "qwen3-coder",
+    inflight: int = 16,
+) -> dict[str, object]:
+    return {
+        "base_url": f"http://127.0.0.1:{port}/v1",
+        "upstream_model": upstream_model,
+        "inflight": inflight,
+        "timeout_s": 120.0,
+        "cooldown_s": 30.0,
+        "rates": {"in": 0.1, "out": 0.4, "cache_read": 0.02},
+    }
+
+
 def test_apply_router_promotion_and_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     router_cfg_path = tmp_path / "oss_backends.json"
     original_cfg = {
         "backends": {
-            "qwen-base": {"url": "http://127.0.0.1:8001"},
-            "qwen-ft-v2": {"url": "http://127.0.0.1:8002"},
-            "oss:direct-id": {"url": "http://127.0.0.1:8003"},
+            "qwen-base": _valid_router_backend(8001, upstream_model="qwen3-base"),
+            "qwen-ft-v2": _valid_router_backend(8002, upstream_model="qwen3-ft-v2"),
+            "direct-id": _valid_router_backend(8003, upstream_model="direct-model"),
         },
         "tiers": {
             "tier:oss-fast": ["oss:qwen-base", "oss:direct-id", "oss:qwen-base"],
@@ -1037,6 +1054,7 @@ def test_apply_router_promotion_and_cli(tmp_path: Path, capsys: pytest.CaptureFi
             tier_name="tier:oss-fast",
             candidate_backend_id="oss:qwen-ft-v2",
             decision=reject_decision,
+            arm_to_backend={"cand": "oss:qwen-ft-v2"},
         )
 
     # Refuse unknown backend.
@@ -1046,6 +1064,7 @@ def test_apply_router_promotion_and_cli(tmp_path: Path, capsys: pytest.CaptureFi
             tier_name="tier:oss-fast",
             candidate_backend_id="oss:nonexistent",
             decision=promote_decision,
+            arm_to_backend={"cand": "oss:nonexistent"},
         )
 
     # Refuse symlink router config.
@@ -1057,6 +1076,7 @@ def test_apply_router_promotion_and_cli(tmp_path: Path, capsys: pytest.CaptureFi
             tier_name="tier:oss-fast",
             candidate_backend_id="oss:qwen-ft-v2",
             decision=promote_decision,
+            arm_to_backend={"cand": "oss:qwen-ft-v2"},
         )
 
     # Refuse duplicate keys in router config.
@@ -1068,6 +1088,7 @@ def test_apply_router_promotion_and_cli(tmp_path: Path, capsys: pytest.CaptureFi
             tier_name="tier:oss-fast",
             candidate_backend_id="oss:qwen-ft-v2",
             decision=promote_decision,
+            arm_to_backend={"cand": "oss:qwen-ft-v2"},
         )
 
     # Apply promotion via CLI with --apply-on-promote and verify backup + deduplicated tier order.
@@ -1092,6 +1113,8 @@ def test_apply_router_promotion_and_cli(tmp_path: Path, capsys: pytest.CaptureFi
             "tier:oss-fast",
             "--candidate-backend",
             "oss:qwen-ft-v2",
+            "--arm-backend",
+            "cand=oss:qwen-ft-v2",
             "--backup-dir",
             str(backup_dir),
             "--apply-on-promote",
@@ -1100,6 +1123,7 @@ def test_apply_router_promotion_and_cli(tmp_path: Path, capsys: pytest.CaptureFi
     assert rc == 0
     cli_out = json.loads(capsys.readouterr().out)
     assert cli_out["verdict"] == "PROMOTE"
+    assert cli_out["router_promotion"]["candidate_arm"] == "cand"
     assert cli_out["router_promotion"]["updated_tier"] == [
         "oss:qwen-ft-v2",
         "oss:qwen-base",
@@ -1136,6 +1160,8 @@ def test_apply_router_promotion_and_cli(tmp_path: Path, capsys: pytest.CaptureFi
             "tier:oss-fast",
             "--candidate-backend",
             "oss:direct-id",
+            "--arm-backend",
+            "cand=oss:direct-id",
             "--apply-on-promote",
         ]
     )
@@ -1230,6 +1256,7 @@ def test_promotion_gate_policy_validation_and_comparison_fallback(
             "cand": {"relative_improvement": 2.0, "failed_pools": 0},
         },
         "pools": [],
+        "policies": [{"name": "p1"}],
         "comparisons": {
             "cand": {
                 "mean_delta": 0.15,
@@ -1268,3 +1295,1025 @@ def test_promotion_gate_policy_validation_and_comparison_fallback(
     assert rc == 3
     payload = json.loads(capsys.readouterr().out)
     assert payload["verdict"] == "INSUFFICIENT_DATA"
+
+
+# ---------------------------------------------------------------------------
+# Part 3: Round 2 regression tests (B1-B10 + real harvest_to_jsonl -> bridge)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_b1_exact_pack_membership_and_paired_seed_grids() -> None:
+    policy = PromotionPolicy(baseline_arm="base", candidate_arm="cand")
+
+    # Missing expected pack declared in policies -> REJECT.
+    missing_pack = _synthetic_bakeoff_report(pack_scores={"pack_a": ([0.1] * 8, [0.3] * 8)})
+    missing_pack["policies"] = [{"name": "pack_a"}, {"name": "pack_b"}]
+    res_missing = evaluate_promotion(missing_pack, policy=policy)
+    assert res_missing.verdict == "REJECT"
+    assert any("incomplete pack membership" in r for r in res_missing.reasons)
+
+    # Missing or empty policies -> REJECT.
+    empty_pol = _synthetic_bakeoff_report(pack_scores={"pack_a": ([0.1] * 8, [0.3] * 8)})
+    empty_pol["policies"] = []
+    assert evaluate_promotion(empty_pol, policy=policy).verdict == "REJECT"
+
+    # Unexpected extra pack not declared in policies -> REJECT.
+    extra_pack = _synthetic_bakeoff_report(
+        pack_scores={"pack_a": ([0.1] * 8, [0.3] * 8), "pack_extra": ([0.1] * 8, [0.3] * 8)}
+    )
+    extra_pack["policies"] = [{"name": "pack_a"}]
+    res_extra = evaluate_promotion(extra_pack, policy=policy)
+    assert res_extra.verdict == "REJECT"
+    assert any("unexpected pack" in r for r in res_extra.reasons)
+
+    # Mismatched baseline vs candidate seed grid on a pack -> REJECT.
+    mismatched_arm = _synthetic_bakeoff_report(pack_scores={"pack_a": ([0.1] * 8, [0.3] * 8)})
+    pools = cast(list[dict[str, object]], mismatched_arm["pools"])
+    mismatched_arm["pools"] = [
+        row for row in pools if not (row["arm"] == "cand" and row["seed"] == 7)
+    ]
+    res_mismatch = evaluate_promotion(mismatched_arm, policy=policy)
+    assert res_mismatch.verdict == "REJECT"
+    assert any("mismatched paired seed grid" in r for r in res_mismatch.reasons)
+
+    # Uneven seed grids across packs (cannot be flattened into 12 pseudo-observations!) -> REJECT.
+    uneven = _synthetic_bakeoff_report(
+        pack_scores={
+            "pack_a": ([0.1] * 8, [0.3] * 8),
+            "pack_b": ([0.1] * 4, [0.3] * 4),
+        }
+    )
+    res_uneven = evaluate_promotion(uneven, policy=policy)
+    assert res_uneven.verdict == "REJECT"
+    assert any("uneven seed grid" in r for r in res_uneven.reasons)
+
+    # Inconsistent failed_pools vs pool rows -> REJECT.
+    bad_failed = _synthetic_bakeoff_report(pack_scores={"pack_a": ([0.1] * 8, [0.3] * 8)})
+    cast(dict[str, dict[str, object]], bad_failed["arms"])["cand"]["failed_pools"] = 2
+    res_failed = evaluate_promotion(bad_failed, policy=policy)
+    assert res_failed.verdict == "REJECT"
+    assert any("failed_pools" in r for r in res_failed.reasons)
+
+
+def test_r2_b2_native_eight_observation_significance_floor() -> None:
+    policy = PromotionPolicy(baseline_arm="base", candidate_arm="cand", min_nonzero_pairs=5)
+
+    # 5 positive deltas gives p=1/32=0.03125 <= 0.05 and nonzero=5 >= 5,
+    # YET bakeoff.paired_test marks significant=False because len(deltas) < 8!
+    five_pairs = _synthetic_bakeoff_report(pack_scores={"p1": ([0.10] * 5, [0.30] * 5)})
+    dec5 = evaluate_promotion(five_pairs, policy=policy)
+    assert dec5.verdict == "INSUFFICIENT_DATA"
+    assert any("native minimum (8)" in r for r in dec5.reasons)
+
+    # 7 observations is also below native minimum 8 -> INSUFFICIENT_DATA.
+    seven_pairs = _synthetic_bakeoff_report(pack_scores={"p1": ([0.10] * 7, [0.30] * 7)})
+    assert evaluate_promotion(seven_pairs, policy=policy).verdict == "INSUFFICIENT_DATA"
+
+    # 8 observations with 5 positive + 3 ties (n_obs=8 >= 8, nonzero=5 >= 5, p=1/32<=0.05) -> PROMOTE.
+    eight_with_five_nz = _synthetic_bakeoff_report(
+        pack_scores={
+            "p1": (
+                [0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10],
+                [0.30, 0.30, 0.30, 0.30, 0.30, 0.10, 0.10, 0.10],
+            )
+        }
+    )
+    dec8 = evaluate_promotion(eight_with_five_nz, policy=policy)
+    assert dec8.verdict == "PROMOTE"
+    assert dec8.total_pairs == 8
+    assert dec8.nonzero_pairs == 5
+
+    # 8 observations with only 4 nonzero (4 < 5) -> INSUFFICIENT_DATA.
+    eight_with_four_nz = _synthetic_bakeoff_report(
+        pack_scores={
+            "p1": (
+                [0.10] * 8,
+                [0.30, 0.30, 0.30, 0.30, 0.10, 0.10, 0.10, 0.10],
+            )
+        }
+    )
+    assert evaluate_promotion(eight_with_four_nz, policy=policy).verdict == "INSUFFICIENT_DATA"
+
+
+def test_r2_b3_reject_summary_only_holdout_and_malformed_pools() -> None:
+    primary = _synthetic_bakeoff_report(pack_scores={"p1": ([0.10] * 8, [0.30] * 8)})
+    policy = PromotionPolicy(
+        baseline_arm="base",
+        candidate_arm="cand",
+        max_holdout_regression_ratio=0.0,
+        require_holdout=True,
+    )
+
+    # 1. Summary-only holdout WITHOUT pack_deltas (aggregate positive) -> REJECT!
+    summary_only_holdout: dict[str, object] = {
+        "control": "base",
+        "arms": {
+            "base": {"relative_improvement": 0.5, "failed_pools": 0},
+            "cand": {"relative_improvement": 1.0, "failed_pools": 0},
+        },
+        "pools": [],
+        "policies": [{"name": "h1"}, {"name": "h2"}],
+        "comparisons": {
+            "cand": {
+                "mean_delta": 0.20,
+                "nonzero": 6,
+                "p_value": 0.015625,
+                "significant": False,
+                "pairs": [],
+            }
+        },
+    }
+    dec_sum = evaluate_promotion(primary, policy=policy, holdout_reports=(summary_only_holdout,))
+    assert dec_sum.verdict == "REJECT"
+    assert any("pack_deltas" in r for r in dec_sum.reasons)
+
+    # 2. Malformed 'pools' (not a list) must REJECT rather than falling through to comparisons.
+    malformed_pools_holdout: dict[str, object] = {
+        "control": "base",
+        "arms": {
+            "base": {"relative_improvement": 0.8, "failed_pools": 0},
+            "cand": {"relative_improvement": 2.0, "failed_pools": 0},
+        },
+        "pools": {"corrupt": True},
+        "policies": [{"name": "h1"}],
+        "comparisons": {
+            "cand": {
+                "mean_delta": 0.15,
+                "nonzero": 8,
+                "p_value": 0.00390625,
+                "significant": True,
+                "pairs": [{"pack": "h1", "seed": i, "delta": 0.15} for i in range(8)],
+                "pack_deltas": {"h1": [0.15] * 8},
+            }
+        },
+    }
+    dec_mal = evaluate_promotion(primary, policy=policy, holdout_reports=(malformed_pools_holdout,))
+    assert dec_mal.verdict == "REJECT"
+    assert any("malformed 'pools'" in r for r in dec_mal.reasons)
+
+    # 3. Inconsistent summary stats (tampered mean_delta / p_value) in comparisons -> REJECT.
+    tampered_holdout: dict[str, object] = {
+        "control": "base",
+        "arms": {
+            "base": {"relative_improvement": 0.8, "failed_pools": 0},
+            "cand": {"relative_improvement": 2.0, "failed_pools": 0},
+        },
+        "pools": [],
+        "policies": [{"name": "h1"}],
+        "comparisons": {
+            "cand": {
+                "mean_delta": 0.99,  # real mean of pack_deltas is 0.15
+                "nonzero": 8,
+                "p_value": 0.00390625,
+                "significant": True,
+                "pairs": [{"pack": "h1", "seed": i, "delta": 0.15} for i in range(8)],
+                "pack_deltas": {"h1": [0.15] * 8},
+            }
+        },
+    }
+    dec_tamper = evaluate_promotion(primary, policy=policy, holdout_reports=(tampered_holdout,))
+    assert dec_tamper.verdict == "REJECT"
+    assert any("inconsistent with recomputed" in r for r in dec_tamper.reasons)
+
+    # 4. Comparison-only holdout where one pack regresses while aggregate is positive -> REJECT.
+    masked_comp_holdout: dict[str, object] = {
+        "control": "base",
+        "arms": {
+            "base": {"relative_improvement": 1.0, "failed_pools": 0},
+            "cand": {"relative_improvement": 3.0, "failed_pools": 0},
+        },
+        "pools": [],
+        "policies": [{"name": "h_win"}, {"name": "h_reg"}],
+        "comparisons": {
+            "cand": {
+                "mean_delta": 0.225,
+                "nonzero": 8,
+                "p_value": 0.00390625,
+                "significant": True,
+                "pairs": [
+                    *({"pack": "h_win", "seed": i, "delta": 0.50} for i in range(8)),
+                    *({"pack": "h_reg", "seed": i, "delta": -0.05} for i in range(8)),
+                ],
+                "failed_pairs": [],
+                "pack_deltas": {"h_win": [0.50] * 8, "h_reg": [-0.05] * 8},
+            }
+        },
+    }
+    dec_masked = evaluate_promotion(primary, policy=policy, holdout_reports=(masked_comp_holdout,))
+    assert dec_masked.verdict == "REJECT"
+    assert any("h_reg" in r and "regressed" in r for r in dec_masked.reasons)
+
+
+def test_r2_b4_dpo_train_val_disjoint_across_chosen_and_rejected(tmp_path: Path) -> None:
+    rows: list[dict[str, object]] = []
+    record_to_attempt: dict[str, str] = {}
+    for idx in range(30):
+        aid = f"att_pos_{idx:03d}"
+        rid = f"rcpt_pos_{idx:03d}"
+        rec = _make_trace_dict(
+            problem_id="prob_disjoint",
+            attempt_id=aid,
+            receipt_id=rid,
+            split="sft_positive",
+            metric=70.0 + idx * 0.2,
+            baseline_metric=100.0,
+            delta_pct=30.0 - idx * 0.2,
+            reward=0.90 - idx * 0.005,
+            patch_diff=f"diff --git a/f.py b/f.py\n@@ -1 +1 @@\n-old\n+pos = {idx}\n",
+        )
+        rows.append(rec)
+        record_to_attempt[cast(str, rec["record_id"])] = aid
+
+    for idx in range(20):
+        aid = f"att_neg_{idx:03d}"
+        rid = f"rcpt_neg_{idx:03d}"
+        rec = _make_trace_dict(
+            problem_id="prob_disjoint",
+            attempt_id=aid,
+            receipt_id=rid,
+            split="rlvr_negative",
+            verdict="fail",
+            promoted=False,
+            replicates=1,
+            metric=None,
+            baseline_metric=100.0,
+            delta_pct=None,
+            reward=-0.50 - idx * 0.01,
+            patch_diff=f"diff --git a/f.py b/f.py\n@@ -1 +1 @@\n-old\n+neg = {idx}\n",
+        )
+        rows.append(rec)
+        record_to_attempt[cast(str, rec["record_id"])] = aid
+
+    for idx in range(10):
+        aid = f"att_rpos_{idx:03d}"
+        rid = f"rcpt_rpos_{idx:03d}"
+        rec = _make_trace_dict(
+            problem_id="prob_disjoint",
+            attempt_id=aid,
+            receipt_id=rid,
+            split="rlvr_positive",
+            promoted=False,
+            metric=98.0 + idx * 0.1,
+            baseline_metric=100.0,
+            delta_pct=2.0 - idx * 0.1,
+            reward=0.1,
+            patch_diff=f"diff --git a/f.py b/f.py\n@@ -1 +1 @@\n-old\n+rpos = {idx}\n",
+        )
+        rows.append(rec)
+        record_to_attempt[cast(str, rec["record_id"])] = aid
+
+    in_path = tmp_path / "disjoint.jsonl"
+    in_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    out_dir = tmp_path / "out"
+    rep = build_corpus(in_path, out_dir, BridgeConfig(val_ratio=0.35, max_pairs_per_problem=50))
+    assert rep.dpo_train_count > 0
+    assert rep.dpo_val_count > 0
+    assert rep.dpo_train_count + rep.dpo_val_count == 50
+
+    train_attempts: set[str] = set()
+    val_attempts: set[str] = set()
+    for row in _read_jsonl(out_dir / "sft_train.jsonl"):
+        meta = cast(dict[str, object], row["metadata"])
+        train_attempts.add(cast(str, meta["attempt_id"]))
+    for row in _read_jsonl(out_dir / "sft_val.jsonl"):
+        meta = cast(dict[str, object], row["metadata"])
+        val_attempts.add(cast(str, meta["attempt_id"]))
+    for row in _read_jsonl(out_dir / "dpo_train.jsonl"):
+        c_aid = record_to_attempt[cast(str, row["chosen_record_id"])]
+        r_aid = record_to_attempt[cast(str, row["rejected_record_id"])]
+        assert assign_dataset_split("prob_disjoint", c_aid, val_ratio=0.35) == "train"
+        assert assign_dataset_split("prob_disjoint", r_aid, val_ratio=0.35) == "train"
+        train_attempts.update((c_aid, r_aid))
+    for row in _read_jsonl(out_dir / "dpo_val.jsonl"):
+        c_aid = record_to_attempt[cast(str, row["chosen_record_id"])]
+        r_aid = record_to_attempt[cast(str, row["rejected_record_id"])]
+        assert assign_dataset_split("prob_disjoint", c_aid, val_ratio=0.35) == "val"
+        assert assign_dataset_split("prob_disjoint", r_aid, val_ratio=0.35) == "val"
+        val_attempts.update((c_aid, r_aid))
+
+    assert train_attempts.isdisjoint(val_attempts)
+
+    # Bounded selection smoke test: 200x200 = 40,000 potential pairs capped cleanly to 16.
+    big_rows: list[dict[str, object]] = []
+    for idx in range(200):
+        big_rows.append(
+            _make_trace_dict(
+                problem_id="prob_big",
+                attempt_id=f"c_{idx:03d}",
+                receipt_id=f"rc_{idx:03d}",
+                split="sft_positive",
+                metric=50.0 + idx * 0.1,
+                baseline_metric=100.0,
+                delta_pct=50.0 - idx * 0.1,
+                reward=0.95 - idx * 0.001,
+                patch_diff=f"diff --git a/g.py b/g.py\n@@ -1 +1 @@\n-x\n+c={idx}\n",
+            )
+        )
+        big_rows.append(
+            _make_trace_dict(
+                problem_id="prob_big",
+                attempt_id=f"n_{idx:03d}",
+                receipt_id=f"rn_{idx:03d}",
+                split="rlvr_negative",
+                verdict="fail",
+                promoted=False,
+                replicates=1,
+                metric=None,
+                baseline_metric=100.0,
+                delta_pct=None,
+                reward=-0.95 + idx * 0.001,
+                patch_diff=f"diff --git a/g.py b/g.py\n@@ -1 +1 @@\n-x\n+n={idx}\n",
+            )
+        )
+    big_in = tmp_path / "big.jsonl"
+    big_in.write_text("\n".join(json.dumps(r) for r in big_rows) + "\n", encoding="utf-8")
+    big_rep = build_corpus(
+        big_in, tmp_path / "big_out", BridgeConfig(val_ratio=0.0, max_pairs_per_problem=16)
+    )
+    assert big_rep.dpo_train_count == 16
+    top_row = _read_jsonl(tmp_path / "big_out" / "dpo_train.jsonl")[0]
+    assert abs(float(cast(float, top_row["margin"])) - 1.90) < 1e-9
+
+
+def test_r2_b5_canonical_record_id_and_complete_canary_redaction(tmp_path: Path) -> None:
+    # 1. Forged/mismatched record_id fails closed.
+    bad_rid = _make_trace_dict(attempt_id="att_x", receipt_id="rcpt_x")
+    bad_rid["record_id"] = "f" * 64
+    bad_in = tmp_path / "bad_rid.jsonl"
+    bad_in.write_text(json.dumps(bad_rid) + "\n", encoding="utf-8")
+
+    rep_ns = build_corpus(bad_in, tmp_path / "bad_rid_out", BridgeConfig(val_ratio=0.0))
+    assert rep_ns.skipped_invalid == 1
+    assert rep_ns.records_valid == 0
+    with pytest.raises(ValueError, match="canonical record_id mismatch"):
+        build_corpus(bad_in, tmp_path / "bad_rid_strict", BridgeConfig(val_ratio=0.0, strict=True))
+
+    # 2. Canary secrets across every identifier, text field, and local filesystem path.
+    dir_canary = "secret-dir-canary-88421"
+    file_canary = "secret-file-canary-77319"
+    id_canary = "secret-id-canary-66208"
+    model_canary = "secret-model-canary-55107"
+    secret_dir = tmp_path / dir_canary
+    secret_dir.mkdir()
+    canary_in = secret_dir / f"traces_{file_canary}.jsonl"
+
+    records: list[dict[str, object]] = []
+    for idx in range(12):
+        records.append(
+            _make_trace_dict(
+                problem_id=f"prob_{id_canary}",
+                attempt_id=f"att_pos_{idx}_{id_canary}",
+                receipt_id=f"rcpt_pos_{idx}_{_FAKE_GH_TOKEN}",
+                run_id=f"run_{_FAKE_ANTHROPIC_KEY}",
+                model_id=f"oss:{model_canary}",
+                base_sha=f"sha_{id_canary}",
+                split="sft_positive",
+                metric=70.0 + idx,
+                baseline_metric=100.0,
+                delta_pct=30.0 - idx,
+                reward=0.85,
+                patch_diff=f"diff --git a/c.py b/c.py\n@@ -1 +1 @@\n-old\n+v={idx} # {_FAKE_CUSTOM_SECRET}\n",
+                tool_trace=[{"tool": "bash", "input_summary": _FAKE_ANTHROPIC_KEY}],
+            )
+        )
+        records.append(
+            _make_trace_dict(
+                problem_id=f"prob_{id_canary}",
+                attempt_id=f"att_neg_{idx}_{id_canary}",
+                receipt_id=f"rcpt_neg_{idx}_{_FAKE_GH_TOKEN}",
+                run_id=f"run_{_FAKE_ANTHROPIC_KEY}",
+                model_id=f"oss:{model_canary}",
+                split="rlvr_negative",
+                verdict="fail",
+                promoted=False,
+                replicates=1,
+                metric=None,
+                baseline_metric=100.0,
+                delta_pct=None,
+                reward=-0.5,
+                patch_diff=f"diff --git a/c.py b/c.py\n@@ -1 +1 @@\n-old\n+bad={idx} # {id_canary}\n",
+            )
+        )
+    canary_in.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+    out_dir = tmp_path / "canary_out"
+    rep = build_corpus(
+        canary_in,
+        out_dir,
+        BridgeConfig(
+            val_ratio=0.4,
+            extra_secrets=(
+                _FAKE_CUSTOM_SECRET,
+                dir_canary,
+                file_canary,
+                id_canary,
+                model_canary,
+            ),
+        ),
+    )
+    assert rep.sft_train_count > 0 and rep.sft_val_count > 0
+    assert rep.dpo_train_count > 0 and rep.dpo_val_count > 0
+    assert rep.rlvr_tasks_count == 1
+
+    all_canaries = (
+        _FAKE_ANTHROPIC_KEY,
+        _FAKE_GH_TOKEN,
+        _FAKE_CUSTOM_SECRET,
+        dir_canary,
+        file_canary,
+        id_canary,
+        model_canary,
+        str(secret_dir),
+    )
+    for fname in (
+        "sft_train.jsonl",
+        "sft_val.jsonl",
+        "dpo_train.jsonl",
+        "dpo_val.jsonl",
+        "rlvr_tasks.jsonl",
+        "manifest.json",
+    ):
+        blob = (out_dir / fname).read_text(encoding="utf-8")
+        assert blob.strip(), f"expected non-empty artifact {fname}"
+        for canary in all_canaries:
+            assert canary not in blob, f"canary {canary!r} leaked into {fname}"
+
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    inp_entry = manifest["inputs"][0]
+    assert "path" not in inp_entry
+    assert "filename" in inp_entry and "[REDACTED]" in inp_entry["filename"]
+
+
+def test_r2_b6_strict_harvester_contract_and_substantive_diff(tmp_path: Path) -> None:
+    # 1. Fabricated top-level security_acceptance without witness_meta.security_acceptance -> rejected!
+    fab_sec = _make_trace_dict(attempt_id="fab_sec", receipt_id="r_fab")
+    cast(dict[str, object], fab_sec["witness_meta"]).pop("security_acceptance")
+    fab_sec["security_acceptance"] = True
+
+    # 2. Missing metric with delta_pct alone -> rejected from positive splits!
+    no_metric = _make_trace_dict(
+        attempt_id="no_metric",
+        receipt_id="r_nomet",
+        metric=None,
+        baseline_metric=100.0,
+        delta_pct=25.0,
+    )
+
+    # 3. Header-only diff -> vacuous!
+    header_only = _make_trace_dict(
+        attempt_id="header_only",
+        receipt_id="r_hdr",
+        patch_diff="diff --git a/a.py b/a.py\nindex 1111111..2222222 100644\n--- a/a.py\n+++ b/a.py\n",
+    )
+
+    # 4. Context-only hunk diff (zero +/- lines) -> vacuous!
+    ctx_only = _make_trace_dict(
+        attempt_id="ctx_only",
+        receipt_id="r_ctx",
+        patch_diff="diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,2 @@\n x = 1\n y = 2\n",
+    )
+
+    # 5. No-op rename -> vacuous!
+    noop_rename = _make_trace_dict(
+        attempt_id="noop_ren",
+        receipt_id="r_nren",
+        patch_diff="diff --git a/a.py b/a.py\nrename from a.py\nrename to a.py\n",
+    )
+
+    # 6. Real rename + real binary patch -> accepted!
+    real_rename = _make_trace_dict(
+        attempt_id="real_ren",
+        receipt_id="r_ren",
+        patch_diff="diff --git a/a.py b/b.py\nsimilarity index 100%\nrename from a.py\nrename to b.py\n",
+    )
+    real_binary = _make_trace_dict(
+        attempt_id="real_bin",
+        receipt_id="r_bin",
+        patch_diff="diff --git a/x.bin b/x.bin\nBinary files a/x.bin and b/x.bin differ\n",
+    )
+
+    in_path = tmp_path / "b6.jsonl"
+    in_path.write_text(
+        "\n".join(
+            json.dumps(r)
+            for r in (
+                fab_sec,
+                no_metric,
+                header_only,
+                ctx_only,
+                noop_rename,
+                real_rename,
+                real_binary,
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rep = build_corpus(in_path, tmp_path / "b6_out", BridgeConfig(val_ratio=0.0))
+    assert rep.skipped_invalid == 1  # fab_sec
+    assert rep.rejected_gate == 1  # no_metric
+    assert rep.rejected_vacuous == 3  # header_only, ctx_only, noop_rename
+    assert rep.sft_train_count == 2  # real_rename, real_binary
+
+
+def test_r2_b7_authoritative_direction_resolution(tmp_path: Path) -> None:
+    # 1. Ambiguous zero-baseline record without direction -> fail closed (NOT default minimize!).
+    zero_base = _make_trace_dict(
+        problem_id="prob_zero",
+        attempt_id="att_z",
+        receipt_id="rcpt_z",
+        metric=5.0,
+        baseline_metric=0.0,
+        delta_pct=None,
+    )
+    z_path = tmp_path / "zero.jsonl"
+    z_path.write_text(json.dumps(zero_base) + "\n", encoding="utf-8")
+
+    rep_ambig = build_corpus(z_path, tmp_path / "z_ambig", BridgeConfig(val_ratio=0.0))
+    assert rep_ambig.sft_train_count == 0
+    assert rep_ambig.rlvr_tasks_count == 0
+    assert rep_ambig.rejected_gate == 1
+    with pytest.raises(ValueError, match="unable to resolve optimization direction"):
+        build_corpus(z_path, tmp_path / "z_strict", BridgeConfig(val_ratio=0.0, strict=True))
+
+    # Providing explicit direction="maximize" admits the zero-baseline record cleanly.
+    rep_max = build_corpus(
+        z_path, tmp_path / "z_max", BridgeConfig(val_ratio=0.0, direction="maximize")
+    )
+    assert rep_max.sft_train_count == 1
+    assert _read_jsonl(tmp_path / "z_max" / "rlvr_tasks.jsonl")[0]["direction"] == "maximize"
+
+    # 2. Conflicting directions across eligible records for same problem -> fail closed!
+    c_min = _make_trace_dict(
+        problem_id="prob_conf",
+        attempt_id="att_c1",
+        receipt_id="rcpt_c1",
+        metric=80.0,
+        baseline_metric=100.0,
+        delta_pct=20.0,  # implies minimize
+    )
+    c_max = _make_trace_dict(
+        problem_id="prob_conf",
+        attempt_id="att_c2",
+        receipt_id="rcpt_c2",
+        metric=120.0,
+        baseline_metric=100.0,
+        delta_pct=20.0,  # implies maximize
+    )
+    conf_path = tmp_path / "conf.jsonl"
+    conf_path.write_text(json.dumps(c_min) + "\n" + json.dumps(c_max) + "\n", encoding="utf-8")
+    rep_conf = build_corpus(conf_path, tmp_path / "conf_out", BridgeConfig(val_ratio=0.0))
+    assert rep_conf.sft_train_count == 0
+    assert rep_conf.rlvr_tasks_count == 0
+    with pytest.raises(ValueError, match="conflicting optimization directions"):
+        build_corpus(conf_path, tmp_path / "conf_strict", BridgeConfig(val_ratio=0.0, strict=True))
+
+    # 3. Rejected record (security_acceptance=False) with opposite direction does NOT pollute!
+    rejected_opp = _make_trace_dict(
+        problem_id="prob_clean",
+        attempt_id="att_rej",
+        receipt_id="rcpt_rej",
+        security_acceptance=False,
+        metric=120.0,
+        baseline_metric=100.0,
+        delta_pct=20.0,  # would imply maximize if not gated out
+    )
+    good_min = _make_trace_dict(
+        problem_id="prob_clean",
+        attempt_id="att_ok",
+        receipt_id="rcpt_ok",
+        metric=80.0,
+        baseline_metric=100.0,
+        delta_pct=20.0,  # minimize
+    )
+    clean_path = tmp_path / "clean.jsonl"
+    clean_path.write_text(
+        json.dumps(rejected_opp) + "\n" + json.dumps(good_min) + "\n", encoding="utf-8"
+    )
+    rep_clean = build_corpus(clean_path, tmp_path / "clean_out", BridgeConfig(val_ratio=0.0))
+    assert rep_clean.sft_train_count == 1
+    assert rep_clean.rejected_gate == 1
+    assert _read_jsonl(tmp_path / "clean_out" / "rlvr_tasks.jsonl")[0]["direction"] == "minimize"
+
+
+def test_r2_b8_arm_backend_binding_and_router_schema_validation(tmp_path: Path) -> None:
+    primary = _synthetic_bakeoff_report(
+        baseline_arm="base",
+        candidate_arm="arm-a",
+        pack_scores={"p1": ([0.10] * 8, [0.30] * 8)},
+    )
+    dec_a = evaluate_promotion(
+        primary, policy=PromotionPolicy(baseline_arm="base", candidate_arm="arm-a")
+    )
+    assert dec_a.verdict == "PROMOTE"
+
+    cfg_path = tmp_path / "router.json"
+    cfg = {
+        "backends": {
+            "model-a": _valid_router_backend(8001, upstream_model="m-a"),
+            "model-b": _valid_router_backend(8002, upstream_model="m-b"),
+            "bad-url": {"base_url": "ftp://127.0.0.1:8003", "upstream_model": "m", "inflight": 4},
+            "no-model": {
+                "base_url": "http://127.0.0.1:8004",
+                "upstream_model": "   ",
+                "inflight": 4,
+            },
+            "zero-inflight": {
+                "base_url": "http://127.0.0.1:8005",
+                "upstream_model": "m",
+                "inflight": 0,
+            },
+            "bad-rates": {
+                "base_url": "http://127.0.0.1:8006",
+                "upstream_model": "m",
+                "inflight": 4,
+                "rates": {"in": -1.0},
+            },
+        },
+        "tiers": {"tier:oss-fast": ["oss:model-a"]},
+    }
+    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    before = cfg_path.read_bytes()
+
+    # 1. Missing binding when candidate_arm != backend_id -> ValueError!
+    with pytest.raises(ValueError, match="not bound"):
+        apply_router_promotion(
+            cfg_path,
+            tier_name="tier:oss-fast",
+            candidate_backend_id="oss:model-b",
+            decision=dec_a,
+        )
+
+    # 2. Explicit binding maps arm-a -> oss:model-a, attempting to promote oss:model-b -> ValueError!
+    with pytest.raises(ValueError, match="arm-to-backend mismatch"):
+        apply_router_promotion(
+            cfg_path,
+            tier_name="tier:oss-fast",
+            candidate_backend_id="oss:model-b",
+            decision=dec_a,
+            arm_to_backend={"arm-a": "oss:model-a", "arm-b": "oss:model-b"},
+        )
+
+    # 3. Invalid backend schemas fail BEFORE writing or creating backup!
+    for bad_id, match in (
+        ("oss:bad-url", "base_url"),
+        ("oss:no-model", "upstream_model"),
+        ("oss:zero-inflight", "inflight"),
+        ("oss:bad-rates", "rate"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            apply_router_promotion(
+                cfg_path,
+                tier_name="tier:oss-fast",
+                candidate_backend_id=bad_id,
+                decision=dec_a,
+                arm_to_backend={"arm-a": bad_id},
+            )
+    assert cfg_path.read_bytes() == before
+
+    # 4. Direct match without arm_to_backend succeeds when candidate_arm matches backend short name.
+    primary_direct = _synthetic_bakeoff_report(
+        baseline_arm="base",
+        candidate_arm="model-b",
+        pack_scores={"p1": ([0.10] * 8, [0.30] * 8)},
+    )
+    dec_direct = evaluate_promotion(
+        primary_direct, policy=PromotionPolicy(baseline_arm="base", candidate_arm="model-b")
+    )
+    res = apply_router_promotion(
+        cfg_path,
+        tier_name="tier:oss-fast",
+        candidate_backend_id="oss:model-b",
+        decision=dec_direct,
+    )
+    assert res.updated_tier == ("oss:model-b", "oss:model-a")
+
+
+def test_r2_b9_path_collisions_and_cli_clean_exit_code_2(tmp_path: Path) -> None:
+    primary = _synthetic_bakeoff_report(pack_scores={"p1": ([0.10] * 8, [0.30] * 8)})
+    report_path = tmp_path / "report.json"
+    report_path.write_text(json.dumps(primary), encoding="utf-8")
+    holdout_path = tmp_path / "holdout.json"
+    holdout_path.write_text(json.dumps(primary), encoding="utf-8")
+    router_path = tmp_path / "router.json"
+    router_cfg = {
+        "backends": {"cand": _valid_router_backend(8001)},
+        "tiers": {"tier:oss-fast": ["oss:cand"]},
+    }
+    router_path.write_text(json.dumps(router_cfg), encoding="utf-8")
+    router_sha16 = hashlib.sha256(router_path.read_bytes()).hexdigest()[:16]
+    backup_dir = tmp_path / "backups"
+
+    # Promotion CLI path collisions must exit with code 2 BEFORE any write or mutation.
+    collision_invocations = [
+        [
+            "--report",
+            str(report_path),
+            "--baseline-arm",
+            "base",
+            "--candidate-arm",
+            "cand",
+            "--out",
+            str(report_path),
+        ],
+        [
+            "--report",
+            str(report_path),
+            "--holdout-report",
+            str(holdout_path),
+            "--baseline-arm",
+            "base",
+            "--candidate-arm",
+            "cand",
+            "--out",
+            str(holdout_path),
+        ],
+        [
+            "--report",
+            str(report_path),
+            "--baseline-arm",
+            "base",
+            "--candidate-arm",
+            "cand",
+            "--router-config",
+            str(router_path),
+            "--out",
+            str(router_path),
+        ],
+        [
+            "--report",
+            str(report_path),
+            "--baseline-arm",
+            "base",
+            "--candidate-arm",
+            "cand",
+            "--router-config",
+            str(report_path),
+            "--tier",
+            "tier:oss-fast",
+            "--candidate-backend",
+            "oss:cand",
+            "--apply-on-promote",
+        ],
+        [
+            "--report",
+            str(report_path),
+            "--baseline-arm",
+            "base",
+            "--candidate-arm",
+            "cand",
+            "--router-config",
+            str(router_path),
+            "--tier",
+            "tier:oss-fast",
+            "--candidate-backend",
+            "oss:cand",
+            "--backup-dir",
+            str(backup_dir),
+            "--out",
+            str(backup_dir / f"{router_path.name}.bak-{router_sha16}"),
+            "--apply-on-promote",
+        ],
+    ]
+    for argv in collision_invocations:
+        with pytest.raises(SystemExit) as exc:
+            promotion_gate_main(argv)
+        assert exc.value.code == 2
+
+    # Corpus bridge input/output path collision must exit with code 2 BEFORE writing.
+    collide_dir = tmp_path / "bridge_dir"
+    collide_dir.mkdir()
+    collide_in = collide_dir / "sft_train.jsonl"
+    orig_line = json.dumps(_make_trace_dict(attempt_id="att_col", receipt_id="rcpt_col")) + "\n"
+    collide_in.write_text(orig_line, encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        corpus_bridge_main(["--in", str(collide_in), "--out-dir", str(collide_dir)])
+    assert exc.value.code == 2
+    assert collide_in.read_text(encoding="utf-8") == orig_line
+
+    # Deep recursion and numeric overflow exit cleanly with code 2 in both CLIs (no tracebacks).
+    deep_json = tmp_path / "deep.json"
+    deep_json.write_text("[" * 2500 + "]" * 2500, encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        promotion_gate_main(
+            ["--report", str(deep_json), "--baseline-arm", "base", "--candidate-arm", "cand"]
+        )
+    assert exc.value.code == 2
+    with pytest.raises(SystemExit) as exc:
+        corpus_bridge_main(
+            ["--in", str(deep_json), "--out-dir", str(tmp_path / "deep_out"), "--strict"]
+        )
+    assert exc.value.code == 2
+
+    overflow_json = tmp_path / "overflow.json"
+    overflow_json.write_text(
+        json.dumps(_make_trace_dict(attempt_id="ov", receipt_id="rov")).replace(
+            "85.0", "1" + "0" * 500
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit) as exc:
+        corpus_bridge_main(
+            ["--in", str(overflow_json), "--out-dir", str(tmp_path / "ov_out"), "--strict"]
+        )
+    assert exc.value.code == 2
+
+
+def test_r2_b10_fifo_nonblocking_refusal_and_durable_backup_fsync(tmp_path: Path) -> None:
+    # 1. Named FIFO must fail immediately (O_NONBLOCK) without hanging in BOTH modules.
+    fifo_path = tmp_path / "pipe.jsonl"
+    os.mkfifo(fifo_path)
+    with pytest.raises(ValueError, match="not a regular file"):
+        build_corpus(fifo_path, tmp_path / "fifo_out")
+    with pytest.raises(ValueError, match="not a regular file"):
+        load_strict_json_file(fifo_path)
+
+    # 2. Backup directory fsync failure must abort BEFORE touching live router_config.
+    router_cfg_path = tmp_path / "live_router.json"
+    router_cfg = {
+        "backends": {
+            "base": _valid_router_backend(8001),
+            "cand": _valid_router_backend(8002),
+        },
+        "tiers": {"tier:oss-fast": ["oss:base"]},
+    }
+    router_cfg_path.write_text(json.dumps(router_cfg, indent=2) + "\n", encoding="utf-8")
+    original_bytes = router_cfg_path.read_bytes()
+
+    primary = _synthetic_bakeoff_report(pack_scores={"p1": ([0.10] * 8, [0.30] * 8)})
+    dec = evaluate_promotion(
+        primary, policy=PromotionPolicy(baseline_arm="base", candidate_arm="cand")
+    )
+    assert dec.verdict == "PROMOTE"
+
+    real_fsync = os.fsync
+    fsync_calls = 0
+
+    def fail_on_backup_dir_fsync(fd: int) -> None:
+        nonlocal fsync_calls
+        fsync_calls += 1
+        # Call 1 = backup temp file fsync; Call 2 = backup parent dir fsync.
+        if fsync_calls == 2:
+            raise OSError("simulated backup directory fsync failure")
+        real_fsync(fd)
+
+    with (
+        patch("swarmlab.rsi.promotion_gate.os.fsync", side_effect=fail_on_backup_dir_fsync),
+        pytest.raises(OSError, match="simulated backup directory fsync failure"),
+    ):
+        apply_router_promotion(
+            router_cfg_path,
+            tier_name="tier:oss-fast",
+            candidate_backend_id="oss:cand",
+            decision=dec,
+            backup_dir=tmp_path / "backups",
+        )
+    # Live router config MUST remain completely untouched.
+    assert router_cfg_path.read_bytes() == original_bytes
+
+
+def test_r2_end_to_end_real_harvest_to_jsonl_into_corpus_bridge(tmp_path: Path) -> None:
+    """Exercise real trace_harvester.harvest_to_jsonl() piped directly into corpus_bridge."""
+    run_dir = tmp_path / "real_run"
+    problem_id = "prob_real_e2e"
+    base_sha = "9ceee97713fe8b4602481994976cd52176591d5b"
+    (run_dir / "ledger" / "problems").mkdir(parents=True)
+    (run_dir / "ledger" / "attempts").mkdir(parents=True)
+    (run_dir / "ledger" / "receipts").mkdir(parents=True)
+
+    (run_dir / "ledger" / "problems" / f"{problem_id}.json").write_text(
+        json.dumps(
+            {
+                "problem_id": problem_id,
+                "title": "Real E2E Problem",
+                "description": "End-to-end harvest -> corpus bridge test",
+                "repo_url": "https://example.invalid/repo",
+                "base_sha": base_sha,
+                "allowed_paths": ["src/app.py"],
+                "frozen_paths": ["tests/**"],
+                "baseline_metric": 100.0,
+                "verifier": {
+                    "command": ["python3", "verify.py"],
+                    "direction": "minimize",
+                    "metric_key": "wall_s",
+                    "parse_mode": "json_stdout",
+                    "timeout_seconds": 60,
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    pos_aid = "att_real_pos"
+    neg_aid = "att_real_neg"
+    for aid, diff_line in (
+        (pos_aid, "+return fast_path()\n"),
+        (neg_aid, "+raise ValueError('broken')\n"),
+    ):
+        (run_dir / "ledger" / "attempts" / f"{aid}.json").write_text(
+            json.dumps(
+                {
+                    "attempt_id": aid,
+                    "problem_id": problem_id,
+                    "parent_attempt_id": None,
+                    "base_sha": base_sha,
+                    "contributor_id": "worker-1",
+                    "created_at": "2026-12-20T05:00:00+00:00",
+                    "hypothesis": f"patch for {aid}",
+                    "model": {
+                        "family": "openai-compatible",
+                        "model_name": "oss:qwen3-coder",
+                        "inference_mode": "api",
+                    },
+                    "patch_diff": (
+                        f"diff --git a/src/app.py b/src/app.py\n"
+                        f"--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n-return slow()\n{diff_line}"
+                    ),
+                    "changed_paths": ["src/app.py"],
+                    "metadata": {"run_status": "submitted"},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    # Write 3 distinct passing replicate receipts for pos_aid and 1 failing receipt for neg_aid.
+    for rep_idx, metric in enumerate((82.0, 80.0, 81.0)):
+        rid = f"rcpt_real_pos_{rep_idx}"
+        (run_dir / "ledger" / "receipts" / f"{rid}.json").write_text(
+            json.dumps(
+                {
+                    "receipt_id": rid,
+                    "attempt_id": pos_aid,
+                    "problem_id": problem_id,
+                    "verdict": "pass",
+                    "metric_value": metric,
+                    "metrics": {"wall_s": metric},
+                    "evidence_level": 3,
+                    "sandbox_kind": "openswarm_firecracker",
+                    "security_acceptance": True,
+                    "allow_unsandboxed_reason": None,
+                    "stdout_sha256": "a" * 64,
+                    "stderr_sha256": "b" * 64,
+                    "duration_seconds": 1.5,
+                    "environment_digest": "c" * 64,
+                    "replayed_from_base_sha": base_sha,
+                    "verified_at": f"2026-12-20T05:0{rep_idx}:00+00:00",
+                    "failure_reason": None,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    (run_dir / "ledger" / "receipts" / "rcpt_real_neg_0.json").write_text(
+        json.dumps(
+            {
+                "receipt_id": "rcpt_real_neg_0",
+                "attempt_id": neg_aid,
+                "problem_id": problem_id,
+                "verdict": "fail",
+                "metric_value": None,
+                "metrics": {},
+                "evidence_level": 2,
+                "sandbox_kind": "openswarm_firecracker",
+                "security_acceptance": True,
+                "allow_unsandboxed_reason": None,
+                "stdout_sha256": "d" * 64,
+                "stderr_sha256": "e" * 64,
+                "duration_seconds": 1.0,
+                "environment_digest": "c" * 64,
+                "replayed_from_base_sha": base_sha,
+                "verified_at": "2026-12-20T05:10:00+00:00",
+                "failure_reason": "assertion failed",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    harvested_jsonl = tmp_path / "harvested.jsonl"
+    h_report = harvest_to_jsonl(
+        run_dirs=[run_dir],
+        out_path=harvested_jsonl,
+        config=HarvestConfig(min_replicates=3, include_negatives=True),
+    )
+    assert h_report.sft_positive == 1
+    assert h_report.rlvr_negative == 1
+
+    corpus_dir = tmp_path / "corpus_out"
+    b_report = build_corpus(
+        harvested_jsonl,
+        corpus_dir,
+        BridgeConfig(val_ratio=0.0, strict=True),
+    )
+    assert b_report.skipped_invalid == 0
+    assert b_report.sft_train_count == 1
+    assert b_report.dpo_train_count == 1
+    assert b_report.rlvr_tasks_count == 1
+    task = _read_jsonl(corpus_dir / "rlvr_tasks.jsonl")[0]
+    assert task["problem_id"] == problem_id
+    assert task["direction"] == "minimize"
+    assert task["best_metric"] == 81.0
