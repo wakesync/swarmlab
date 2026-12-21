@@ -13,6 +13,7 @@ the public bundle stay semantically aligned.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 
 from swarmlab.contracts.board import board_read_event
@@ -50,6 +51,7 @@ FLEET_EVENT_KINDS: dict[str, EventKind] = {
     "niche.selected": EventKind.METRIC_SAMPLE,
     "niche.inserted": EventKind.METRIC_SAMPLE,
     "niche.updated": EventKind.METRIC_SAMPLE,
+    "niche.error": EventKind.METRIC_SAMPLE,
     "frontier.update": EventKind.FRONTIER_UPDATE,
     "run.lifecycle": EventKind.RUN_LIFECYCLE,
     "metric.sample": EventKind.METRIC_SAMPLE,
@@ -77,6 +79,19 @@ _BOARD_TAGS = {
     "hypothesis": "HYPOTHESIS",
     "milestone": "MILESTONE",
 }
+_LEG_NICHE_META_KEYS: frozenset[str] = frozenset({"seed_niche_key", "result_niche_key"})
+_NICHE_BOUNDED_STRING_KEYS: frozenset[str] = frozenset(
+    {"niche_key", "primary_path", "seed_niche_key", "result_niche_key", "reason", "error"}
+)
+_MAX_NICHE_FIELD_CHARS = 256
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _bound_niche_str(value: str, limit: int = _MAX_NICHE_FIELD_CHARS) -> str:
+    cleaned = _CONTROL_CHARS_RE.sub(" ", value).strip()
+    if len(cleaned) > limit:
+        return cleaned[:limit]
+    return cleaned
 
 
 def episode_vm_id(rollout_id: str) -> str:
@@ -172,6 +187,22 @@ def project_fleet_payload(kind: str, payload: Mapping[str, object]) -> dict[str,
                 if type(candidate) is int:
                     out["step"] = candidate
                     break
+        for str_key in _NICHE_BOUNDED_STRING_KEYS:
+            raw_val = out.get(str_key)
+            if isinstance(raw_val, str):
+                out[str_key] = _bound_niche_str(raw_val)
+    elif kind == "niche.error":
+        out.setdefault("name", "niche_error")
+        out.setdefault("value", 1.0)
+        for str_key in _NICHE_BOUNDED_STRING_KEYS:
+            raw_val = out.get(str_key)
+            if isinstance(raw_val, str):
+                out[str_key] = _bound_niche_str(raw_val)
+    elif kind == "leg.completed":
+        for str_key in _LEG_NICHE_META_KEYS:
+            raw_val = out.get(str_key)
+            if isinstance(raw_val, str):
+                out[str_key] = _bound_niche_str(raw_val)
     return out
 
 
@@ -233,6 +264,13 @@ def leg_table(
         if niche_meta is not None and idx < len(niche_meta):
             extra = niche_meta[idx]
             if extra:
-                row.update(extra)
+                for key in sorted(_LEG_NICHE_META_KEYS):
+                    if key not in extra:
+                        continue
+                    val = extra[key]
+                    if val is None:
+                        row[key] = None
+                    elif isinstance(val, str):
+                        row[key] = _bound_niche_str(val)
         rows.append(row)
     return {"legs": rows}
