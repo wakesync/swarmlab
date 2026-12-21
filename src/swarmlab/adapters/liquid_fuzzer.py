@@ -60,6 +60,32 @@ _DUNDER_INTERNALS = frozenset(
     }
 )
 
+_ALLOWED_IMPORTS = frozenset(
+    {
+        "pytest",
+        "hypothesis",
+        "math",
+        "decimal",
+        "datetime",
+        "re",
+        "json",
+        "random",
+        "string",
+        "itertools",
+        "collections",
+        "typing",
+        "enum",
+        "dataclasses",
+        "uuid",
+        "hashlib",
+        "base64",
+        "copy",
+        "bisect",
+        "heapq",
+        "statistics",
+    }
+)
+
 _BANNED_MODULES = frozenset(
     {
         "atexit",
@@ -174,6 +200,9 @@ _BANNED_NAMES = (
             "getattr",
             "setattr",
             "delattr",
+            "attrgetter",
+            "methodcaller",
+            "itemgetter",
             "vars",
             "globals",
             "locals",
@@ -207,6 +236,9 @@ _BANNED_ATTRS = (
             "getattr",
             "setattr",
             "delattr",
+            "attrgetter",
+            "methodcaller",
+            "itemgetter",
             "vars",
             "globals",
             "locals",
@@ -1089,7 +1121,7 @@ def _iter_exec_nodes(nodes: list[ast.stmt]) -> list[ast.AST]:
         cur = stack.pop()
         if isinstance(
             cur,
-            (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, ast.GeneratorExp),
+            (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
         ):
             continue
         out.append(cur)
@@ -1122,36 +1154,62 @@ def _iter_exec_nodes(nodes: list[ast.stmt]) -> list[ast.AST]:
     return out
 
 
-def _iter_assigned_names(target: ast.AST) -> list[str]:
-    names: list[str] = []
-    stack: list[ast.AST] = [target]
-    while stack:
-        cur = stack.pop()
-        if isinstance(cur, ast.Name):
-            names.append(cur.id)
-        elif isinstance(cur, (ast.Tuple, ast.List)):
-            stack.extend(cur.elts)
-        elif isinstance(cur, ast.Starred):
-            stack.append(cur.value)
-    return names
+def _is_dunder_name(name: str | None) -> bool:
+    return isinstance(name, str) and name.startswith("__") and name.endswith("__")
 
 
 def _has_class_dunder_assignment(cls_node: ast.ClassDef) -> bool:
     stack: list[ast.AST] = list(cls_node.body)
     while stack:
         cur = stack.pop()
-        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            continue
-        targets: list[ast.AST] = []
-        if isinstance(cur, ast.Assign):
-            targets.extend(cur.targets)
-        elif isinstance(cur, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
-            targets.append(cur.target)
-        for tgt in targets:
-            if any(
-                name.startswith("__") and name.endswith("__") for name in _iter_assigned_names(tgt)
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            stack.extend(cur.decorator_list)
+            stack.extend(cur.args.defaults)
+            stack.extend(d for d in cur.args.kw_defaults if d is not None)
+            if cur.returns is not None:
+                stack.append(cur.returns)
+            for arg in (
+                *cur.args.posonlyargs,
+                *cur.args.args,
+                *cur.args.kwonlyargs,
+                *(a for a in (cur.args.vararg, cur.args.kwarg) if a is not None),
             ):
+                if arg.annotation is not None:
+                    stack.append(arg.annotation)
+            continue
+        if isinstance(cur, ast.ClassDef):
+            if _is_dunder_name(cur.name):
                 return True
+            stack.extend(cur.decorator_list)
+            stack.extend(cur.bases)
+            stack.extend(cur.keywords)
+            continue
+        if isinstance(cur, ast.Lambda):
+            stack.extend(cur.args.defaults)
+            stack.extend(d for d in cur.args.kw_defaults if d is not None)
+            continue
+        if (
+            isinstance(cur, ast.Name)
+            and isinstance(cur.ctx, (ast.Store, ast.Del))
+            and _is_dunder_name(cur.id)
+        ):
+            return True
+        if isinstance(cur, (ast.MatchAs, ast.MatchStar)) and _is_dunder_name(cur.name):
+            return True
+        if isinstance(cur, ast.MatchMapping) and _is_dunder_name(cur.rest):
+            return True
+        if isinstance(cur, ast.ExceptHandler) and _is_dunder_name(cur.name):
+            return True
+        if isinstance(cur, ast.Import):
+            for alias in cur.names:
+                local = alias.asname or alias.name.partition(".")[0]
+                if _is_dunder_name(local) or _is_dunder_name(alias.name):
+                    return True
+        if isinstance(cur, ast.ImportFrom):
+            for alias in cur.names:
+                local = alias.asname or alias.name
+                if _is_dunder_name(local) or _is_dunder_name(alias.name):
+                    return True
         stack.extend(ast.iter_child_nodes(cur))
     return False
 
@@ -1365,14 +1423,17 @@ def _analyze_function_body(
     return target_calls, helper_calls
 
 
-def _check_banned_module(mod: str, flags: set[str]) -> None:
+def _is_allowed_import(mod: str, target_packages: tuple[str, ...]) -> bool:
     parts = mod.split(".")
-    if parts[0] in _BANNED_MODULES:
-        flags.add(parts[0])
-    if mod in _BANNED_MODULES:
-        flags.add(mod)
-    if len(parts) >= 2 and f"{parts[0]}.{parts[1]}" in _BANNED_MODULES:
-        flags.add(f"{parts[0]}.{parts[1]}")
+    if not parts or not all(p.isidentifier() for p in parts):
+        return False
+    if any(p.startswith("_") or p in _BANNED_MODULES for p in parts):
+        return False
+    if _matches_target(mod, target_packages):
+        return True
+    if mod in _ALLOWED_IMPORTS:
+        return True
+    return len(parts) >= 2 and parts[0] == "hypothesis"
 
 
 def _analyze_file(
@@ -1414,7 +1475,8 @@ def _analyze_file(
         if isinstance(node, ast.Import):
             for alias in node.names:
                 mod = alias.name
-                _check_banned_module(mod, flags)
+                if not _is_allowed_import(mod, target_packages):
+                    flags.add("disallowed import")
                 local = alias.asname or mod.partition(".")[0]
                 if local in _BANNED_NAMES or local in _DUNDER_INTERNALS or local.startswith("__"):
                     flags.add(local)
@@ -1425,19 +1487,21 @@ def _analyze_file(
                 continue
             if node.module:
                 mod = node.module
-                _check_banned_module(mod, flags)
+                if not _is_allowed_import(mod, target_packages):
+                    flags.add("disallowed import")
                 for alias in node.names:
                     if alias.name == "*":
                         flags.add("wildcard import")
                         continue
                     imported = f"{mod}.{alias.name}"
-                    _check_banned_module(imported, flags)
                     if (
                         alias.name in _BANNED_NAMES
                         or alias.name in _DUNDER_INTERNALS
                         or alias.name.startswith("__")
                     ):
                         flags.add(alias.name)
+                    elif alias.name.startswith("_"):
+                        flags.add("disallowed import")
                     local = alias.asname or alias.name
                     if (
                         local in _BANNED_NAMES
@@ -1850,18 +1914,25 @@ def _parse_executed_targets(
         if not isinstance(entry, dict):
             raise ValueError("tampered_report")
         e_dict = cast(dict[object, object], entry)
-        if set(e_dict.keys()) != {"path", "func"}:
+        if set(e_dict.keys()) != {"path", "func", "qualname"}:
             raise ValueError("tampered_report")
         e_path = e_dict["path"]
         e_func = e_dict["func"]
+        e_qualname = e_dict["qualname"]
         if (
             not isinstance(e_path, str)
             or not isinstance(e_func, str)
+            or not isinstance(e_qualname, str)
             or not e_path
             or not e_func
+            or not e_qualname
             or "\x00" in e_path
+            or "\x00" in e_func
+            or "\x00" in e_qualname
             or "\\" in e_path
         ):
+            raise ValueError("tampered_report")
+        if e_qualname != e_func and not e_qualname.endswith("." + e_func):
             raise ValueError("tampered_report")
         cand = Path(e_path)
         if cand.is_absolute() or ".." in cand.parts:
@@ -1875,7 +1946,7 @@ def _parse_executed_targets(
         if mod.endswith(".__init__"):
             mod = mod[:-9]
         if _matches_target(mod, target_packages):
-            executed_target_calls.add((e_path, e_func))
+            executed_target_calls.add((e_path, e_qualname))
     return executed_target_calls
 
 
@@ -1904,13 +1975,13 @@ def _symbol_was_executed(
             sym_name = sym_parts[0]
             if sym_name in mod_defs.classes:
                 return (
-                    (target_path, sym_name) in executed_targets
-                    or (target_path, "__init__") in executed_targets
-                    or (target_path, "__new__") in executed_targets
-                    or (target_path, "__post_init__") in executed_targets
+                    (target_path, f"{sym_name}.__init__") in executed_targets
+                    or (target_path, f"{sym_name}.__new__") in executed_targets
+                    or (target_path, f"{sym_name}.__post_init__") in executed_targets
                 )
             return (target_path, sym_name) in executed_targets
-        return (target_path, sym_parts[-1]) in executed_targets
+        qualname = ".".join(sym_parts)
+        return (target_path, qualname) in executed_targets
     return False
 
 

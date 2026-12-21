@@ -1102,12 +1102,20 @@ def test_repeated_timeout_and_failure_no_fd_leak(tmp_path: Path) -> None:
 
 
 def test_unconsumed_generator_and_dead_branches_rejected(tmp_path: Path) -> None:
-    for source in (
-        """
+    # Unconsumed generator fails at runtime (target never executes -> zero credited bugs).
+    unconsumed = """
 def test_unconsumed_gen(fuzz_seed):
     _ = (demo.double(1) for _ in range(1))
     assert fuzz_seed < 0
-""",
+"""
+    submission(tmp_path, unconsumed)
+    unconsumed_result = verify_fuzz_submission(tmp_path, TARGET)
+    assert unconsumed_result.verdict == "fail", unconsumed_result
+    assert unconsumed_result.verified_unique_bugs == 0
+    assert unconsumed_result.receipts == ()
+
+    # Static dead branches remain rejected at the AST gate as unused targets.
+    for source in (
         """
 def test_static_if_false(fuzz_seed):
     if False:
@@ -1127,6 +1135,21 @@ def test_static_while_false(fuzz_seed):
         result = verify_fuzz_submission(tmp_path, TARGET)
         assert result.verdict == "fail", (source, result)
         assert result.verified_unique_bugs == 0
+
+
+def test_consumed_generator_expression_receives_invariant_credit(tmp_path: Path) -> None:
+    submission(
+        tmp_path,
+        """
+def test_consumed_gen():
+    assert all(demo.double(x) == 999 for x in [1, 2])
+""",
+    )
+    result = verify_fuzz_submission(tmp_path, TARGET)
+    assert result.verdict == "pass", result
+    assert result.verified_unique_bugs == 1
+    assert result.receipts[0].category == "invariant_violation"
+    assert result.receipts[0].signature == "invariant_violation:demo.double"
 
 
 @pytest.mark.parametrize(
@@ -1339,18 +1362,24 @@ def test_tamper_globals():
     assert len(payload["cases"]) == 1
     case = payload["cases"][0]
     assert case["outcome"] == "failed"
-    assert {"path": "src/demo.py", "func": "double"} in case["executed_targets"]
+    assert {"path": "src/demo.py", "func": "double", "qualname": "double"} in case[
+        "executed_targets"
+    ]
 
 
 @pytest.mark.parametrize(
     "executed_targets",
     [
         "not-a-list",
-        [{"path": "/etc/passwd", "func": "double"}],
-        [{"path": "../src/demo.py", "func": "double"}],
-        [{"path": "src/nonexistent.py", "func": "double"}],
-        [{"path": "src/demo.py", "func": 123}],
-        [{"path": "src/demo.py", "func": "double", "extra": 1}],
+        [{"path": "/etc/passwd", "func": "double", "qualname": "double"}],
+        [{"path": "../src/demo.py", "func": "double", "qualname": "double"}],
+        [{"path": "src/nonexistent.py", "func": "double", "qualname": "double"}],
+        [{"path": "src/demo.py", "func": 123, "qualname": "double"}],
+        [{"path": "src/demo.py", "func": "double"}],
+        [{"path": "src/demo.py", "func": "double", "qualname": 123}],
+        [{"path": "src/demo.py", "func": "double", "qualname": ""}],
+        [{"path": "src/demo.py", "func": "double", "qualname": "other"}],
+        [{"path": "src/demo.py", "func": "double", "qualname": "double", "extra": 1}],
     ],
 )
 def test_tampered_executed_targets_rejected(
@@ -1402,3 +1431,287 @@ def test_tampered_executed_targets_rejected(
     assert result.verdict == "fail"
     assert result.verified_unique_bugs == 0
     assert result.anti_vacuity_flags == ("tampered_report",)
+
+
+def test_strict_import_allowlist_and_operator_attrgetter_exploit_rejected(tmp_path: Path) -> None:
+    # Exact Opus R4 B4 exploit: operator.attrgetter("__glo" + "bals__")(demo.double)
+    exploit = """
+import operator
+
+def test_operator_escape():
+    g = operator.attrgetter("__glo" + "bals__")(demo.double)
+    assert g is None
+"""
+    path = submission(tmp_path, exploit)
+    flags = inspect_fuzz_files((path,), ("demo",), repo_root=tmp_path)
+    assert "disallowed import" in flags, flags
+    assert "attrgetter" in flags, flags
+    result = verify_fuzz_submission(tmp_path, TARGET)
+    assert result.verdict == "fail", result
+    assert result.verified_unique_bugs == 0
+    assert result.receipts == ()
+
+    # Other disallowed stdlib/reflection modules and private imports are also rejected.
+    for bad_import in (
+        "from operator import attrgetter\ndef test_a(): demo.double(1)",
+        "from operator import methodcaller\ndef test_a(): demo.double(1)",
+        "from operator import itemgetter\ndef test_a(): demo.double(1)",
+        "import functools\ndef test_a(): demo.double(1)",
+        "import fractions\ndef test_a(): demo.double(1)",
+        "import pickle\ndef test_a(): demo.double(1)",
+        "import weakref\ndef test_a(): demo.double(1)",
+        "import importlib\ndef test_a(): demo.double(1)",
+        "import unittest\ndef test_a(): demo.double(1)",
+        "from pytest import _pytest\ndef test_a(): demo.double(1)",
+        "import hypothesis._internal\ndef test_a(): demo.double(1)",
+    ):
+        bpath = submission(tmp_path, bad_import)
+        bflags = inspect_fuzz_files((bpath,), ("demo",), repo_root=tmp_path)
+        assert "disallowed import" in bflags, (bad_import, bflags)
+        bres = verify_fuzz_submission(tmp_path, TARGET)
+        assert bres.verdict == "fail", (bad_import, bres)
+        assert bres.verified_unique_bugs == 0
+
+    # Allowed reflection-free stdlib/test modules (including hypothesis.*) pass static screening.
+    allowed_src = """
+import base64
+import bisect
+import collections
+import copy
+import dataclasses
+import datetime
+import decimal
+import enum
+import hashlib
+import heapq
+import hypothesis.strategies as st
+import itertools
+import json
+import math
+import pytest
+import random
+import re
+import statistics
+import string
+import typing
+import uuid
+
+def test_allowed_imports():
+    _ = (
+        base64, bisect, collections, copy, dataclasses, datetime, decimal, enum,
+        hashlib, heapq, st, itertools, json, math, pytest, random, re,
+        statistics, string, typing, uuid,
+    )
+    assert demo.double(3) == 6
+"""
+    apath = submission(tmp_path, allowed_src)
+    assert inspect_fuzz_files((apath,), ("demo",), repo_root=tmp_path) == ()
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        """
+class Boom:
+    for __hash__ in [1]:
+        pass
+
+def test_for_dunder():
+    demo.hash_item(Boom())
+""",
+        """
+class Boom:
+    match 1:
+        case __hash__:
+            pass
+
+def test_match_as_dunder():
+    demo.hash_item(Boom())
+""",
+        """
+class Boom:
+    match [1]:
+        case [*__hash__]:
+            pass
+
+def test_match_star_dunder():
+    demo.hash_item(Boom())
+""",
+        """
+class Boom:
+    match {"a": 1}:
+        case {**__hash__}:
+            pass
+
+def test_match_mapping_dunder():
+    demo.hash_item(Boom())
+""",
+        """
+class _Ctx:
+    def __enter__(self):
+        return 1
+    def __exit__(self, a, b, c):
+        return False
+
+class Boom:
+    with _Ctx() as __hash__:
+        pass
+
+def test_with_dunder():
+    demo.hash_item(Boom())
+""",
+        """
+class Boom:
+    try:
+        1 / 0
+    except ZeroDivisionError as __hash__:
+        pass
+
+def test_except_dunder():
+    demo.hash_item(Boom())
+""",
+        """
+class Boom:
+    import math as __hash__
+
+def test_import_dunder():
+    demo.hash_item(Boom())
+""",
+        """
+class Boom:
+    class __hash__:
+        pass
+
+def test_nested_class_dunder():
+    demo.hash_item(Boom())
+""",
+    ],
+)
+def test_class_body_all_dunder_bindings_rejected(tmp_path: Path, source: str) -> None:
+    demo_with_hash = DEFAULT_DEMO_SRC + "\ndef hash_item(x):\n    return {x: 1}\n"
+    path = submission(tmp_path, source, demo_src=demo_with_hash)
+    flags = inspect_fuzz_files((path,), ("demo",), repo_root=tmp_path)
+    assert "class dunder assignment" in flags, (source, flags)
+    result = verify_fuzz_submission(tmp_path, TARGET)
+    assert result.verdict == "fail", (source, result)
+    assert result.verified_unique_bugs == 0
+    assert "class dunder assignment" in result.anti_vacuity_flags
+
+
+def test_qualified_callable_identity_disambiguation_inheritance_and_dataclass(
+    tmp_path: Path,
+) -> None:
+    demo_src = (
+        "from dataclasses import dataclass\n"
+        "\n"
+        "class OtherClass:\n"
+        "    def __init__(self, x):\n"
+        "        self.x = x\n"
+        "\n"
+        "    def run(self):\n"
+        "        return self.x\n"
+        "\n"
+        "class TargetClass:\n"
+        "    def __init__(self, x):\n"
+        "        self.x = x + 1\n"
+        "\n"
+        "    def run(self):\n"
+        "        return self.x + 1\n"
+        "\n"
+        "class Base:\n"
+        "    def __init__(self, n):\n"
+        "        self.value = n + 1\n"
+        "\n"
+        "    def compute(self):\n"
+        "        return self.value * 2\n"
+        "\n"
+        "class SubClass(Base):\n"
+        "    pass\n"
+        "\n"
+        "@dataclass\n"
+        "class Item:\n"
+        "    value: int\n"
+    )
+
+    # 1. Same-module disambiguation: executing OtherClass() must NOT credit unexecuted TargetClass.
+    submission(
+        tmp_path,
+        """
+def test_other_does_not_credit_target(fuzz_seed):
+    o = demo.OtherClass(1)
+    if fuzz_seed < 0:
+        demo.TargetClass(1)
+    assert o.x == 999
+""",
+        demo_src=demo_src,
+    )
+    res_disambig = verify_fuzz_submission(tmp_path, TARGET)
+    assert res_disambig.verdict == "pass", res_disambig
+    assert res_disambig.verified_unique_bugs == 1
+    assert res_disambig.receipts[0].signature == "invariant_violation:demo.OtherClass"
+
+    # Same-module method disambiguation: OtherClass.run does NOT credit TargetClass.run.
+    submission(
+        tmp_path,
+        """
+def test_other_method_does_not_credit_target(fuzz_seed):
+    o = demo.OtherClass(1)
+    val = demo.OtherClass.run(o)
+    if fuzz_seed < 0:
+        demo.TargetClass.run(o)
+    assert val == 999
+""",
+        demo_src=demo_src,
+    )
+    res_method_disambig = verify_fuzz_submission(tmp_path, TARGET)
+    assert res_method_disambig.verdict == "pass", res_method_disambig
+    assert res_method_disambig.verified_unique_bugs == 1
+    assert "demo.TargetClass.run" not in res_method_disambig.receipts[0].signature
+    assert "demo.OtherClass.run" in res_method_disambig.receipts[0].signature
+
+    # 2. Inherited constructor: SubClass() inheriting Base.__init__ receives legitimate credit.
+    submission(
+        tmp_path,
+        """
+def test_inherited_ctor():
+    s = demo.SubClass(3)
+    assert s.value == 3
+""",
+        demo_src=demo_src,
+    )
+    res_inherited = verify_fuzz_submission(tmp_path, TARGET)
+    assert res_inherited.verdict == "pass", res_inherited
+    assert res_inherited.verified_unique_bugs == 1
+    assert res_inherited.receipts[0].category == "invariant_violation"
+    assert res_inherited.receipts[0].signature == "invariant_violation:demo.SubClass"
+
+    # Inherited method: SubClass.compute() inheriting Base.compute receives legitimate credit.
+    submission(
+        tmp_path,
+        """
+def test_inherited_method():
+    s = demo.SubClass(3)
+    assert demo.SubClass.compute(s) == 999
+""",
+        demo_src=demo_src,
+    )
+    res_inherited_method = verify_fuzz_submission(tmp_path, TARGET)
+    assert res_inherited_method.verdict == "pass", res_inherited_method
+    assert res_inherited_method.verified_unique_bugs == 1
+    assert "demo.SubClass.compute" in res_inherited_method.receipts[0].signature
+
+    # 3. Dataclass constructor: @dataclass class Item receives legitimate credit.
+    submission(
+        tmp_path,
+        """
+def test_dataclass_ctor():
+    item = demo.Item(3)
+    assert item.value == 999
+""",
+        demo_src=demo_src,
+    )
+    res_dc = verify_fuzz_submission(tmp_path, TARGET)
+    assert res_dc.verdict == "pass", res_dc
+    assert res_dc.verified_unique_bugs == 1
+    assert res_dc.receipts[0].category == "invariant_violation"
+    assert res_dc.receipts[0].signature == "invariant_violation:demo.Item"

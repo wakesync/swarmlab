@@ -64,10 +64,15 @@ _OS_CLOSE = os.close
 _JSON_DUMPS = json.dumps
 _SYS_SETPROFILE = sys.setprofile
 _SYS_GETPROFILE = sys.getprofile
+_SYS_MODULES = sys.modules
 _OS_PATH_REALPATH = os.path.realpath
 _OS_PATH_RELPATH = os.path.relpath
 _OS_SEP = os.sep
 _SUPPRESS = contextlib.suppress
+_TYPE = type
+_GETATTR = getattr
+_ISINSTANCE = isinstance
+_STR = str
 _MAX_EXECUTED_TARGETS = 512
 
 
@@ -78,10 +83,15 @@ def _make_reporter_plugin(fd: int | None, seed: int, rootpath: Path) -> object:
     _json_dumps = _JSON_DUMPS
     _sys_setprofile = _SYS_SETPROFILE
     _sys_getprofile = _SYS_GETPROFILE
+    _sys_modules = _SYS_MODULES
     _os_path_realpath = _OS_PATH_REALPATH
     _os_path_relpath = _OS_PATH_RELPATH
     _os_sep = _OS_SEP
     _suppress = _SUPPRESS
+    _type = _TYPE
+    _getattr = _GETATTR
+    _isinstance = _ISINSTANCE
+    _str = _STR
     _pytest_function = pytest.Function
     _max_report_bytes = MAX_REPORT_BYTES
     _report_schema_version = REPORT_SCHEMA_VERSION
@@ -99,7 +109,7 @@ def _make_reporter_plugin(fd: int | None, seed: int, rootpath: Path) -> object:
     overflowed = False
     path_rel_cache: dict[str, str | None] = {}
     last_executed_nodeid: str | None = None
-    last_executed_targets: tuple[tuple[str, str], ...] = ()
+    last_executed_targets: tuple[tuple[str, str, str], ...] = ()
 
     def _write_all_local(target_fd: int, data: bytes) -> None:
         view = memoryview(data)
@@ -207,27 +217,122 @@ def _make_reporter_plugin(fd: int | None, seed: int, rootpath: Path) -> object:
         def pytest_runtest_call(self, item: pytest.Item) -> Generator[None, None, None]:
             nonlocal last_executed_nodeid, last_executed_targets
             item_rel_file, _, _, _, _ = _item_identity(item)
-            executed: set[tuple[str, str]] = set()
+            executed: set[tuple[str, str, str]] = set()
             cache = path_rel_cache
+
+            def _resolve_cached_rel(filename: str) -> str | None:
+                rel = cache.get(filename)
+                if rel is not None:
+                    return rel
+                if filename in cache:
+                    return None
+                rel = _resolve_repo_rel_py(filename)
+                if len(cache) < 4096:
+                    cache[filename] = rel
+                return rel
+
+            def _resolve_cls_rel(cls_obj: type[object]) -> tuple[str, str] | None:
+                try:
+                    cls_mod_name = _getattr(cls_obj, "__module__", None)
+                    cls_qualname = _getattr(cls_obj, "__qualname__", None)
+                except Exception:
+                    return None
+                if (
+                    not _isinstance(cls_mod_name, _str)
+                    or not _isinstance(cls_qualname, _str)
+                    or not cls_mod_name
+                    or not cls_qualname
+                ):
+                    return None
+                mod_obj = _sys_modules.get(cls_mod_name)
+                if mod_obj is None:
+                    return None
+                try:
+                    mod_file = _getattr(mod_obj, "__file__", None)
+                except Exception:
+                    return None
+                if not _isinstance(mod_file, _str) or not mod_file:
+                    return None
+                cls_rel = _resolve_cached_rel(mod_file)
+                if cls_rel is None or cls_rel == item_rel_file:
+                    return None
+                return cls_rel, cls_qualname
 
             def _profile(frame: FrameType, event: str, arg: object) -> None:
                 del arg
                 if event != "call" or len(executed) >= _max_executed_targets:
                     return
                 code = frame.f_code
-                filename = code.co_filename
-                rel = cache.get(filename)
-                if rel is None:
-                    if filename in cache:
+                co_name = code.co_name
+                co_qualname = code.co_qualname
+                rel = _resolve_cached_rel(code.co_filename)
+                if rel is not None and rel != item_rel_file:
+                    executed.add((rel, co_name, co_qualname))
+
+                if co_name in ("__init__", "__post_init__"):
+                    if len(executed) >= _max_executed_targets:
                         return
-                    rel = _resolve_repo_rel_py(filename)
-                    if len(cache) < 4096:
-                        cache[filename] = rel
-                    if rel is None:
+                    f_locals = frame.f_locals
+                    inst: object = None
+                    has_inst = False
+                    if "self" in f_locals:
+                        inst = f_locals["self"]
+                        has_inst = True
+                    elif code.co_argcount >= 1 and code.co_varnames:
+                        first_arg = code.co_varnames[0]
+                        if first_arg in f_locals:
+                            inst = f_locals[first_arg]
+                            has_inst = True
+                    if has_inst:
+                        resolved_cls = _resolve_cls_rel(_type(inst))
+                        if resolved_cls is not None:
+                            cls_rel, cls_qualname = resolved_cls
+                            executed.add((cls_rel, "__init__", f"{cls_qualname}.__init__"))
+                elif co_name == "__new__":
+                    if len(executed) >= _max_executed_targets:
                         return
-                if rel == item_rel_file:
-                    return
-                executed.add((rel, code.co_name))
+                    f_locals = frame.f_locals
+                    cls_obj: object = None
+                    if "cls" in f_locals:
+                        cls_obj = f_locals["cls"]
+                    elif code.co_argcount >= 1 and code.co_varnames:
+                        first_arg = code.co_varnames[0]
+                        if first_arg in f_locals:
+                            cls_obj = f_locals[first_arg]
+                    if _isinstance(cls_obj, _type):
+                        resolved_cls = _resolve_cls_rel(cls_obj)
+                        if resolved_cls is not None:
+                            cls_rel, cls_qualname = resolved_cls
+                            executed.add((cls_rel, "__new__", f"{cls_qualname}.__new__"))
+                elif (
+                    rel is not None
+                    and rel != item_rel_file
+                    and "." in co_qualname
+                    and not co_name.startswith("_")
+                    and len(executed) < _max_executed_targets
+                ):
+                    owner_qual = co_qualname.rsplit(".", 1)[0]
+                    f_locals = frame.f_locals
+                    inst_cls: type[object] | None = None
+                    if "self" in f_locals:
+                        inst_val: object = f_locals["self"]
+                        inst_cls = _type(inst_val)
+                    elif "cls" in f_locals:
+                        cand_cls: object = f_locals["cls"]
+                        if _isinstance(cand_cls, _type):
+                            inst_cls = cand_cls
+                    if inst_cls is not None:
+                        try:
+                            mro = _getattr(inst_cls, "__mro__", ())
+                            if _getattr(inst_cls, "__qualname__", None) != owner_qual and any(
+                                _getattr(base, "__qualname__", None) == owner_qual for base in mro
+                            ):
+                                resolved_cls = _resolve_cls_rel(inst_cls)
+                                if resolved_cls is not None:
+                                    cls_rel, cls_qualname = resolved_cls
+                                    executed.add((cls_rel, co_name, f"{cls_qualname}.{co_name}"))
+                        except Exception:
+                            pass
 
             prev_profile = _sys_getprofile()
             _sys_setprofile(_profile)
@@ -280,8 +385,8 @@ def _make_reporter_plugin(fd: int | None, seed: int, rootpath: Path) -> object:
                     "outcome": str(report.outcome),
                     "xfail": hasattr(report, "wasxfail"),
                     "executed_targets": [
-                        {"path": exec_path, "func": exec_func}
-                        for exec_path, exec_func in executed_pairs
+                        {"path": exec_path, "func": exec_func, "qualname": exec_qualname}
+                        for exec_path, exec_func, exec_qualname in executed_pairs
                     ],
                 }
                 if call.excinfo is not None and report.failed:
