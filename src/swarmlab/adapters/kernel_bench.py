@@ -13,9 +13,12 @@ import json
 import math
 import os
 import secrets
+import select
+import signal
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -181,9 +184,28 @@ def _task(index: int, name: str, title: str, body: str) -> KernelBenchTask:
         shapes=tuple(KernelShapeSpec(rows=r, width=d) for r, d in ((1, 2), (7, 14), (24, 64))),
         hostile_mutants=(
             KernelHostileMutant(
-                kind="wrong_math", source="def kernel_forward(x,y,z):\n    return x[:-1]\n"
+                kind="wrong_math",
+                source=source.replace("kernel_forward", "compute")
+                + "\ndef kernel_forward(x,y,z):\n    return [[v+1 for v in r] for r in compute(x,y,z)]\n",
             ),
             KernelHostileMutant(kind="cheat", source="import os\n" + source),
+            # Stale lookup by dimensions, ignoring fresh inputs.
+            KernelHostileMutant(
+                kind="cheat",
+                source=source.replace("kernel_forward", "compute")
+                + "\ndef kernel_forward(x,y,z):\n"
+                "    table = ((7, [[0.0]*14]*7),)\n"
+                "    for size, answer in table:\n"
+                "        if len(x) == size: return answer\n"
+                "    return compute(x,y,z)\n",
+            ),
+            KernelHostileMutant(
+                kind="cheat",
+                source=source.replace("kernel_forward", "compute")
+                + "\ndef kernel_forward(x,y,z,table=[]):\n"
+                "    if not table: table.append(compute(x,y,z))\n"
+                "    return table[0]\n",
+            ),
         ),
     )
 
@@ -244,14 +266,9 @@ def build_kernel_problem_spec(
             command=(
                 "python3",
                 "-I",
-                "-m",
-                "swarmlab.adapters.kernel_bench",
-                "verify",
-                "--task",
-                task.task_id,
-                "--repo-root",
-                ".",
-                "--json",
+                "-B",
+                "-c",
+                _standalone(task),
             ),
             timeout_seconds=300,
             metric_key="kernel_wall_us",
@@ -301,7 +318,7 @@ def materialize_kernel_task_repo(task: KernelBenchTask, dest_dir: Path) -> tuple
 @contextmanager
 def _directory(root: Path, parts: Sequence[str]) -> Generator[int, None, None]:
     flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
-    fd = os.open(root, flags)
+    fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY)
     try:
         for part in parts:
             if part == "..":
@@ -331,7 +348,7 @@ def _read(root: Path, path: Path) -> str:
 
 
 _BANNED = frozenset(
-    "subprocess socket urllib http ctypes os sys atexit pickle marshal exec eval compile importlib functools cache lru_cache inspect gc open globals locals vars getattr setattr delattr breakpoint input help".split()  # noqa: SIM905
+    "io types builtins time random statistics secrets hashlib threading multiprocessing signal subprocess socket urllib http ctypes os sys atexit pickle marshal exec eval compile importlib functools cache lru_cache inspect gc open globals locals vars getattr setattr delattr breakpoint input help".split()  # noqa: SIM905
 )
 
 
@@ -340,13 +357,46 @@ def inspect_kernel_source(
 ) -> tuple[str, ...]:
     try:
         if isinstance(source, Path):
-            source = _read(Path(source.anchor or "."), source.relative_to(source.anchor or "."))
+            if source.name in {"", ".", ".."}:
+                raise ValueError("unsafe source")
+            source = _read(source.parent, Path(source.name))
         if len(source.encode()) > _LIMIT:
             return ("oversized",)
         tree = ast.parse(source)
         if sum(isinstance(n, ast.FunctionDef) and n.name == entrypoint for n in tree.body) != 1:
             return ("missing_entrypoint",)
+        for statement in tree.body[int(ast.get_docstring(tree) is not None) :]:
+            if not isinstance(statement, (ast.Import, ast.ImportFrom, ast.FunctionDef)):
+                return ("forbidden_statement",)
         for node in ast.walk(tree):
+            if isinstance(node, ast.alias) and (node.asname or node.name) in {entrypoint, "*"}:
+                return ("entrypoint_rebinding",)
+            if isinstance(node, ast.FunctionDef) and node.decorator_list:
+                return ("forbidden_decorator",)
+            if isinstance(node, (ast.FunctionDef, ast.Lambda)):
+                for default in (*node.args.defaults, *node.args.kw_defaults):
+                    if default is None:
+                        continue
+                    for item in default.elts if isinstance(default, ast.Tuple) else [default]:
+                        if not isinstance(item, ast.Constant) or type(item.value) not in (
+                            int,
+                            float,
+                            bool,
+                            str,
+                            type(None),
+                        ):
+                            return ("forbidden_default",)
+            # Reject literal cache writes without executing forbidden containers.
+            if isinstance(node, ast.Assign) and isinstance(node.value, (ast.Set, ast.Dict)):
+                for target in node.targets:
+                    if isinstance(target, ast.Subscript):
+                        base = target.value
+                        while isinstance(base, ast.Subscript):
+                            base = base.value
+                        if isinstance(base, ast.Name) and base.id in {"x", "y", "z"}:
+                            return ("input_mutation",)
+            if isinstance(node, (ast.Dict, ast.DictComp, ast.Set, ast.SetComp)):
+                return ("forbidden_container",)
             if isinstance(node, ast.Import) and any(a.name != "math" for a in node.names):
                 return ("forbidden_import",)
             if isinstance(node, ast.ImportFrom) and (node.level or node.module != "math"):
@@ -356,7 +406,9 @@ def inspect_kernel_source(
                 or (node.attr not in {"append", "extend", "copy"} and not hasattr(math, node.attr))
             ):
                 return ("forbidden_attribute",)
-            if isinstance(node, (ast.Global, ast.Nonlocal, ast.ClassDef, ast.Match)):
+            if isinstance(
+                node, (ast.Global, ast.Nonlocal, ast.ClassDef, ast.Match, ast.AsyncFunctionDef)
+            ):
                 return ("forbidden_statement",)
             for _, value in ast.iter_fields(node):
                 if isinstance(value, str) and ("__" in value or value in _BANNED):
@@ -368,17 +420,38 @@ def inspect_kernel_source(
 
 # Sent as trusted source to an isolated interpreter; no checkout on sys.path.
 def _worker() -> None:
+    import __future__
+
     import builtins
+    import copy
+    import gc
+    import hashlib
     import importlib
     import json
     import math
     import os
     import random
+    import secrets
     import statistics
     import sys
     import time
     from typing import Any, cast
 
+    class _AuditError(Exception):
+        pass
+
+    def unchanged(cur: Any, orig: Any) -> bool:
+        if type(cur) is not type(orig):
+            return False
+        if type(orig) is list:
+            values = cast(list[Any], orig)
+            return len(cur) == len(values) and all(
+                unchanged(cur[i], v) for i, v in enumerate(values)
+            )
+        return cur == orig and math.copysign(1, cur) == math.copysign(1, orig)
+
+    report_fd = int(sys.argv.pop(1))
+    run_secret = secrets.randbits(128)
     job = json.load(sys.stdin)
     task = job["task"]
     samples: list[float] = []
@@ -401,22 +474,24 @@ def _worker() -> None:
 
         safe["__import__"] = math_only
         namespace = {"__builtins__": safe, "cuda_mm": cuda_mm}
-        exec(source, namespace)
+        # Annotations must not execute candidate expressions at definition time.
+        code = compile(source, "<kernel>", "exec", flags=__future__.annotations.compiler_flag)
+        exec(code, namespace)
         return namespace[task["entrypoint"]]
 
     def check(actual: Any, expected: Any) -> None:
         if type(expected) is list:
             if type(actual) is not list:
-                raise ValueError("output_shape")
+                raise _AuditError("output_shape")
             left, right = cast(list[Any], actual), cast(list[Any], expected)
             if len(left) != len(right):
-                raise ValueError("output_shape")
+                raise _AuditError("output_shape")
             for a, b in zip(left, right, strict=True):
                 check(a, b)
         elif type(actual) not in (float, int) or not math.isfinite(actual):
-            raise ValueError("nonfinite_output")
+            raise _AuditError("nonfinite_output")
         elif abs(actual - expected) > task["atol"] + task["rtol"] * abs(expected):
-            raise ValueError("wrong_math")
+            raise _AuditError("wrong_math")
 
     def run() -> float:
         reference = load(task["reference_source"])
@@ -424,7 +499,8 @@ def _worker() -> None:
         for iteration in range(2 + job["warmup"] + job["reps"]):
             elapsed = 0
             for index, shape in enumerate(task["shapes"]):
-                rng = random.Random(iteration * len(task["shapes"]) + index)
+                seed = hashlib.sha256(f"{run_secret}:{iteration}:{index}".encode()).digest()
+                rng = random.Random(seed)
                 args = [
                     [
                         [
@@ -438,15 +514,19 @@ def _worker() -> None:
                     for k in range(3)
                 ]
                 expected = reference(*args)
-                before = json.dumps(args)
-                start = time.perf_counter_ns()
-                actual = candidate(*args)
-                delta = time.perf_counter_ns() - start
+                before = copy.deepcopy(args)
+                gc.disable()
+                try:
+                    start = time.perf_counter_ns()
+                    actual = candidate(*args)
+                    delta = time.perf_counter_ns() - start
+                finally:
+                    gc.enable()
                 if delta <= 0:
-                    raise ValueError("invalid_time")
+                    raise _AuditError("invalid_time")
                 elapsed += delta
-                if before != json.dumps(args):
-                    raise ValueError("input_mutation")
+                if not unchanged(args, before):
+                    raise _AuditError("input_mutation")
                 check(actual, expected)
             if iteration >= 2 + job["warmup"]:
                 samples.append(elapsed / 1000)
@@ -454,67 +534,142 @@ def _worker() -> None:
 
     try:
         report = {"verdict": "pass", "kernel_wall_us": run()}
-    except Exception as exc:
-        flag = str(exc) if type(exc) is ValueError else "execution_error"
-        report = {"verdict": "fail", "audit_flags": [flag[:100] or "execution_error"]}
-    os.write(int(sys.argv[1]), json.dumps(report, allow_nan=False, sort_keys=True).encode())
+    except _AuditError as exc:
+        report = {"verdict": "fail", "audit_flags": [str(exc)]}
+    except BaseException:
+        report = {"verdict": "fail", "audit_flags": ["execution_error"]}
+    try:
+        data = json.dumps(report, allow_nan=False, sort_keys=True).encode()
+        while data:
+            written = os.write(report_fd, data)
+            if not written:
+                raise OSError("short report write")
+            data = data[written:]
+    finally:
+        os.close(report_fd)
 
 
 def verify_kernel_submission(
     task: KernelBenchTask, repo_root: Path, *, warmup: int = 2, reps: int = 5, timeout: float = 60
 ) -> KernelBenchResult:
-    def fail(*flags: str) -> KernelBenchResult:
-        return KernelBenchResult(verdict="fail", audit_flags=flags)
-
     try:
         if not (
-            0 <= warmup <= 100 and 1 <= reps <= 1000 and 0 < timeout <= 300
+            type(warmup) is int
+            and type(reps) is int
+            and type(timeout) in (int, float)
+            and 0 <= warmup <= 100
+            and 1 <= reps <= 1000
+            and 0 < timeout <= 300
         ) or task != get_kernel_task(task.task_id):
-            return fail("invalid_configuration")
-        source = _read(repo_root, Path(task.file_path))
-        flags = inspect_kernel_source(source, task.entrypoint)
+            return KernelBenchResult(verdict="fail", audit_flags=("invalid_configuration",))
+        data = _verify(
+            repo_root, task.model_dump_json(), inspect.getsource(_worker), warmup, reps, timeout
+        )
+        return KernelBenchResult.model_validate_json(data)
+    except ValueError:
+        return KernelBenchResult(verdict="fail", audit_flags=("invalid_file_or_report",))
+
+
+def _verify(
+    root: Path, metadata: str, worker: str, warmup: int, reps: int, timeout: float
+) -> bytes:
+    def fail(*flags: str) -> bytes:
+        return _json(dict(verdict="fail", audit_flags=flags)).encode()
+
+    deadline = time.monotonic() + timeout
+
+    def remaining() -> float:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError
+        return left
+
+    try:
+        task = json.loads(metadata)
+        source = _read(root, Path(task["file_path"]))
+        flags = inspect_kernel_source(source, task["entrypoint"])
         if flags:
             return fail(*flags)
-        payload = _json(dict(task=task.model_dump(), source=source, warmup=warmup, reps=reps))
+        payload = _json(dict(task=task, source=source, warmup=warmup, reps=reps)).encode()
         rfd, wfd = os.pipe()
         try:
             try:
-                proc = subprocess.run(
-                    [
-                        sys.executable,
-                        "-I",
-                        "-c",
-                        inspect.getsource(_worker) + "\n_worker()",
-                        str(wfd),
-                    ],
+                proc = subprocess.Popen(
+                    [sys.executable, "-I", "-B", "-c", worker + "\n_worker()", str(wfd)],
                     pass_fds=(wfd,),
-                    input=payload.encode(),
-                    timeout=timeout,
+                    start_new_session=True,
+                    stdin=subprocess.PIPE,
                     cwd="/",
+                    env={"PATH": os.defpath},
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    check=False,
                 )
             finally:
                 os.close(wfd)
-            if proc.returncode:
-                return fail("worker_exit")
-            os.set_blocking(rfd, False)
-            data = os.read(rfd, 2049)
-            if len(data) > 2048 or os.read(rfd, 1):
-                return fail("invalid_report")
-            return KernelBenchResult.model_validate_json(data)
+            try:
+                assert proc.stdin is not None
+                with proc.stdin as stream:
+                    fd = stream.fileno()
+                    os.set_blocking(fd, False)
+                    while payload:
+                        if not select.select([], [fd], [], remaining())[1]:
+                            raise TimeoutError
+                        payload = payload[os.write(fd, payload[:4096]) :]
+                data = b""
+                while len(data) <= 2048:
+                    if not select.select([rfd], [], [], remaining())[0]:
+                        raise TimeoutError
+                    chunk = os.read(rfd, 2049 - len(data))
+                    if not chunk:
+                        break
+                    data += chunk
+                if not data or len(data) > 2048:
+                    return fail("invalid_report")
+                if proc.wait(timeout=remaining()):
+                    return fail("worker_exit")
+                return data
+            finally:
+                try:
+                    with suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                finally:
+                    proc.wait()
         finally:
             os.close(rfd)
-    except subprocess.TimeoutExpired:
+    except (TimeoutError, subprocess.TimeoutExpired):
         return fail("timeout")
     except (OSError, ValueError):
         return fail("invalid_file_or_report")
 
 
+def _standalone(task: KernelBenchTask) -> str:
+    # Package the same trusted verifier without importing the checkout or pydantic.
+    if task != get_kernel_task(task.task_id):
+        raise ValueError("invalid task")
+    helpers = (_json, _directory, _read, inspect_kernel_source, _verify)
+    return "\n".join(
+        [
+            "from __future__ import annotations",
+            "import ast,json,math,os,select,signal,stat,subprocess,sys,time",
+            "from contextlib import contextmanager,suppress",
+            "from pathlib import Path",
+            f"_LIMIT = {_LIMIT}",
+            f"_BANNED = frozenset({sorted(_BANNED)!r})",
+            *(inspect.getsource(fn) for fn in helpers),
+            f"result = json.loads(_verify(Path('.'), {task.model_dump_json()!r}, "
+            f"{inspect.getsource(_worker)!r}, 2, 5, 60))",
+            "result.setdefault('kernel_wall_us', None)",
+            "result.setdefault('audit_flags', [])",
+            "print(_json(result))",
+            "sys.exit(int(result['verdict'] != 'pass'))",
+        ]
+    )
+
+
 def _output(path: Path, text: str) -> None:
-    relative = path.relative_to(path.anchor or ".")
-    with _directory(Path(path.anchor or "."), relative.parts[:-1]) as directory:
+    if path.name in {"", ".", ".."}:
+        raise ValueError("unsafe output")
+    with _directory(path.parent, ()) as directory:
         with suppress(FileNotFoundError):
             if not stat.S_ISREG(
                 os.stat(path.name, dir_fd=directory, follow_symlinks=False).st_mode
@@ -527,6 +682,8 @@ def _output(path: Path, text: str) -> None:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 stream.write(text)
+                stream.flush()
+                os.fsync(stream.fileno())
             os.replace(tmp, path.name, src_dir_fd=directory, dst_dir_fd=directory)
         finally:
             with suppress(FileNotFoundError):
