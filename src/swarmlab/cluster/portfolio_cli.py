@@ -55,6 +55,7 @@ from swarmlab.cluster.portfolio_daemon import (
 )
 from swarmlab.cluster.registry import WorkerRecord, WorkerRegistry
 from swarmlab.cluster.service_guard import BoundedThreadingHTTPServer, require_safe_bind
+from swarmlab.cluster.worker_daemon import resolve_build_sha
 from swarmlab.core.portfolio import HillSpec, InferenceTier, PoolHeadroom
 
 __all__ = [
@@ -1666,7 +1667,9 @@ class PortfolioDaemonApp:
 
         self.hills_by_id: dict[str, HillConfig] = {h.hill_id: h for h in manifest.hills}
         self._manifest_worker_ids: frozenset[str] = frozenset(w.worker_id for w in manifest.workers)
-        self.registry = WorkerRegistry() if registry is None else registry
+        self.registry = (
+            WorkerRegistry(expected_build_sha=resolve_build_sha()) if registry is None else registry
+        )
 
         # Load persisted worker mutations (if any) before reconciling workers so
         # HTTP register/drain/deregister mutations survive restart while keeping
@@ -2074,6 +2077,8 @@ class PortfolioDaemonApp:
                     "max_slots": s.record.max_slots,
                     "pressure_bps": s.record.pressure_bps,
                     "pressure_saturated": s.record.pressure_saturated,
+                    "build_sha": s.record.build_sha,
+                    "sha_mismatch": s.sha_mismatch,
                     "epoch": s.epoch,
                 }
                 for s in snaps

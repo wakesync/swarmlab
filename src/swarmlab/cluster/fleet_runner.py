@@ -535,6 +535,10 @@ class NodeState:
     def node_name(self) -> str | None:
         return self.health.node if self.health else None
 
+    @property
+    def build_sha(self) -> str | None:
+        return self.health.build_sha if self.health else None
+
     daemon_peers: tuple[NodeState, ...] = field(default=(), init=False, repr=False, compare=False)
 
     @property
@@ -1837,6 +1841,7 @@ class FleetRunner:
                     "inflight": n.inflight,
                     "active_sessions": n.health.active_sessions if n.health else None,
                     "max_sessions": n.health.max_sessions if n.health else None,
+                    "build_sha": n.build_sha,
                     "last_error": n.last_error,
                 }
                 for n in self._pool.nodes

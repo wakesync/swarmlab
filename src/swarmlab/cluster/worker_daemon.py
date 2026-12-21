@@ -32,7 +32,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import Future, wait
 from dataclasses import dataclass, field, replace
 from http.client import HTTPException
@@ -86,6 +86,266 @@ MAX_STAGING_FILES = 1_048_576
 _ASCII_DECIMAL_RE = re.compile(r"^[0-9]+$", re.ASCII)
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 _COPY_CHUNK_BYTES = 65536
+_BUILD_SHA_ENV = "SWARMLAB_BUILD_SHA"
+_BUILD_SHA_MAX_LEN = 128
+_GIT_HEAD_HEX_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$", re.ASCII)
+_GIT_META_MAX_BYTES = 4096
+_GIT_PACKED_REFS_MAX_BYTES = 4 * 1024 * 1024
+_GIT_MAX_SYMREF_DEPTH = 10
+
+
+def _normalize_build_sha(raw: str) -> str | None:
+    candidate = raw.strip()
+    if not candidate or len(candidate) > _BUILD_SHA_MAX_LEN:
+        return None
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in candidate):
+        return None
+    return candidate
+
+
+def _validate_build_sha(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError("build_sha must be a string")
+    if (
+        not value
+        or value != value.strip()
+        or len(value) > _BUILD_SHA_MAX_LEN
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
+    ):
+        raise ValueError(
+            "build_sha must be a non-empty string without whitespace or control characters"
+        )
+    return value
+
+
+def _read_bounded_text_status(path: Path, max_bytes: int) -> tuple[bool, str | None]:
+    """Read a regular UTF-8 file up to ``max_bytes`` without blocking on FIFOs.
+
+    Returns ``(exists, content)`` where ``exists`` is ``False`` only when the
+    path does not exist (``ENOENT``/``ENOTDIR``). Nonregular files (FIFOs,
+    devices, sockets, directories), symlinks, unreadable/oversized files, and
+    invalid UTF-8 return ``(True, None)``.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except (FileNotFoundError, NotADirectoryError):
+        return False, None
+    except (OSError, ValueError):
+        return True, None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return True, None
+        handle = os.fdopen(fd, "rb")
+        fd = -1
+        with handle:
+            raw = handle.read(max_bytes + 1)
+    except (OSError, ValueError):
+        return True, None
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    if len(raw) > max_bytes:
+        return True, None
+    try:
+        return True, raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return True, None
+
+
+def _read_bounded_text(path: Path, max_bytes: int) -> str | None:
+    return _read_bounded_text_status(path, max_bytes)[1]
+
+
+def _parse_symbolic_ref(line: str) -> str | None:
+    if not line.startswith("ref:"):
+        return None
+    ref_name = line[4:].strip()
+    if not ref_name or "\x00" in ref_name or ref_name.startswith("/"):
+        return None
+    try:
+        ref_parts = Path(ref_name).parts
+    except ValueError:
+        return None
+    if not ref_parts or any(part in ("", ".", "..") for part in ref_parts):
+        return None
+    return ref_name
+
+
+def _probe_git_dir_head(start_dir: Path) -> str | None:
+    """Pure-Python read-only fallback that resolves HEAD from .git metadata."""
+    try:
+        current = start_dir.resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+    git_dir: Path | None = None
+    for parent in (current, *current.parents):
+        dot_git = parent / ".git"
+        try:
+            st = dot_git.lstat()
+        except (OSError, ValueError):
+            continue
+        try:
+            if stat.S_ISDIR(st.st_mode):
+                git_dir = dot_git.resolve()
+            elif stat.S_ISREG(st.st_mode):
+                content = _read_bounded_text(dot_git, _GIT_META_MAX_BYTES)
+                if content is None:
+                    return None
+                lines = content.splitlines()
+                first_line = lines[0].strip() if lines else ""
+                if not first_line.startswith("gitdir:"):
+                    return None
+                raw_gitdir = first_line[len("gitdir:") :].strip()
+                if not raw_gitdir or "\x00" in raw_gitdir:
+                    return None
+                candidate = (parent / raw_gitdir).resolve()
+                if not candidate.is_dir():
+                    return None
+                git_dir = candidate
+            else:
+                return None
+        except (OSError, ValueError, RuntimeError):
+            return None
+        break
+
+    if git_dir is None:
+        return None
+
+    head_text = _read_bounded_text(git_dir / "HEAD", _GIT_META_MAX_BYTES)
+    if head_text is None:
+        return None
+    head_line = head_text.strip()
+    if _GIT_HEAD_HEX_RE.fullmatch(head_line):
+        return head_line.lower()
+
+    ref_name = _parse_symbolic_ref(head_line)
+    if ref_name is None:
+        return None
+
+    search_dirs: list[Path] = [git_dir]
+    common_exists, common_raw = _read_bounded_text_status(
+        git_dir / "commondir", _GIT_META_MAX_BYTES
+    )
+    if common_exists:
+        if common_raw is None:
+            return None
+        common_str = common_raw.strip()
+        if not common_str or "\x00" in common_str:
+            return None
+        try:
+            common_dir = (git_dir / common_str).resolve()
+            if not common_dir.is_dir():
+                return None
+            if common_dir != git_dir:
+                search_dirs.append(common_dir)
+        except (OSError, ValueError, RuntimeError):
+            return None
+
+    seen_refs: set[str] = {ref_name}
+    for _ in range(_GIT_MAX_SYMREF_DEPTH):
+        followed_symref = False
+        for base in search_dirs:
+            try:
+                candidate_path = base / ref_name
+                ref_path = candidate_path.resolve()
+                ref_path.relative_to(base)
+            except (OSError, ValueError, RuntimeError):
+                return None
+            exists, ref_text = _read_bounded_text_status(candidate_path, _GIT_META_MAX_BYTES)
+            if not exists:
+                continue
+            # Loose ref takes precedence over packed-refs; never fall back to an
+            # obsolete packed-refs entry if the loose ref is unreadable, corrupt,
+            # nonregular, or a dangling/cyclic symbolic ref.
+            if ref_text is None:
+                return None
+            ref_line = ref_text.strip()
+            if _GIT_HEAD_HEX_RE.fullmatch(ref_line):
+                return ref_line.lower()
+            next_ref = _parse_symbolic_ref(ref_line)
+            if next_ref is None or next_ref in seen_refs:
+                return None
+            seen_refs.add(next_ref)
+            ref_name = next_ref
+            followed_symref = True
+            break
+
+        if followed_symref:
+            continue
+
+        packed_base = search_dirs[-1]
+        packed_text = _read_bounded_text(packed_base / "packed-refs", _GIT_PACKED_REFS_MAX_BYTES)
+        if packed_text is not None:
+            for line in packed_text.splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith(("#", "^")):
+                    continue
+                parts = stripped.split(None, 1)
+                if (
+                    len(parts) == 2
+                    and parts[1] == ref_name
+                    and _GIT_HEAD_HEX_RE.fullmatch(parts[0])
+                ):
+                    return parts[0].lower()
+        return None
+
+    return None
+
+
+def resolve_build_sha(
+    *,
+    repo_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    timeout_s: float = 2.0,
+) -> str | None:
+    """Resolve the worker build SHA once at startup without raising or blocking.
+
+    Resolution order:
+    1. ``SWARMLAB_BUILD_SHA`` environment override (when non-empty).
+    2. Safe read-only ``git rev-parse --verify HEAD`` against the source checkout.
+    3. Pure-Python read-only ``.git`` metadata probe fallback.
+    4. ``None`` when unavailable.
+    """
+    log = logging.getLogger(__name__)
+    environ = os.environ if env is None else env
+    raw_env = environ.get(_BUILD_SHA_ENV)
+    if raw_env is not None:
+        stripped = raw_env.strip()
+        if stripped:
+            normalized = _normalize_build_sha(stripped)
+            if normalized is None:
+                log.warning("ignoring invalid %s value", _BUILD_SHA_ENV)
+                return None
+            return normalized
+
+    try:
+        probe_dir = Path(__file__).resolve().parent if repo_dir is None else repo_dir
+    except (OSError, ValueError, RuntimeError):
+        return None
+    git_env = {k: v for k, v in environ.items() if not k.startswith("GIT_")}
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(probe_dir), "rev-parse", "--verify", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout_s,
+            env=git_env,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError, ValueError) as exc:
+        log.debug("git build_sha probe failed for %s: %s", probe_dir, exc)
+    else:
+        if proc.returncode == 0:
+            candidate = _normalize_build_sha(proc.stdout)
+            if candidate is not None and _GIT_HEAD_HEX_RE.fullmatch(candidate):
+                return candidate.lower()
+
+    return _probe_git_dir_head(probe_dir)
 
 
 # swarm-guest-init hands the checkout to this guest user. ready() checks id -u
@@ -616,6 +876,7 @@ class ClusterWorkerDaemon:
         jailed_verify: bool = False,
         exclusive_verify: bool = False,
         verify_slots: int | None = None,
+        build_sha: str | None = None,
     ) -> None:
         if jailed_verify and ticket_enforcer is not None:
             raise ValueError("--jailed-verify cannot be combined with --require-ticket")
@@ -667,6 +928,9 @@ class ClusterWorkerDaemon:
         self.node = socket.gethostname()
         # Per-process identity so clients can prove two URLs are distinct daemons.
         self.daemon_id = uuid.uuid4().hex
+        self.build_sha: str | None = (
+            _validate_build_sha(build_sha) if build_sha is not None else resolve_build_sha()
+        )
         if verify_slots is not None and not (
             jailed_verify and exclusive_verify and self.pool.jailer is not None
         ):
@@ -2249,6 +2513,7 @@ class ClusterWorkerDaemon:
             "ok": True,
             "node": self.node,
             "daemon_id": self.daemon_id,
+            "build_sha": self.build_sha,
             "vcpus": os.cpu_count() or 1,
             "ram_free_mib": ram_free_mib,
             "ramdisk_free_mib": ramdisk_free_mib,
