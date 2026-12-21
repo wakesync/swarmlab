@@ -29,6 +29,7 @@ from __future__ import annotations
 import difflib
 import json
 import re
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -452,7 +453,6 @@ _PLATFORM_CFG_ATTR = re.compile(
     r"#\s*\[\s*cfg\s*\(\s*(?:" + _PLATFORM_CFG + r"|not\s*\(\s*" + _PLATFORM_CFG + r"\)\s*)\)\s*\]"
 )
 _EXT_MOD = re.compile(r"\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+[A-Za-z_]\w*\s*;")
-_RAW_IDENT = re.compile(r"(?<![A-Za-z0-9_])r#(?=[A-Za-z_])")
 _FAST_BANNED = re.compile(
     r"\b(?:println|print|eprintln|eprint|write|writeln|dbg|asm|global_asm|naked_asm|"
     r"include(?:_bytes|_str)?|env|option_env|macro_rules)\s*!"
@@ -464,25 +464,238 @@ _FAST_BANNED = re.compile(
     re.S,
 )
 
+# Rust 2024 Pattern_White_Space (excluding \t, \n, \r, ' ' which stay verbatim).
+_RUST_WS_NORMALIZE = frozenset("\x0b\x0c\u0085\u200e\u200f\u2028\u2029")
+_RUST_WS = frozenset("\t\n\r ") | _RUST_WS_NORMALIZE
+_RUST_PUNCT = frozenset(";,()[]{}@#~?:$=!<>-&|+*/^%.")
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_RUST_RAW_FORBIDDEN = frozenset(("_", "crate", "self", "super", "Self"))
+_RUST_CHAR_ESCAPES = frozenset("\\'\"nrt0")
 
-def _strip_raw_ident(code: str) -> str:
-    """Replace raw-identifier prefixes with spaces while preserving character offsets."""
-    return _RAW_IDENT.sub("  ", code)
+
+def _is_rust_id_start(ch: str) -> bool:
+    """Rust XID_Start or ``_`` (matches ``rustc_lexer::is_id_start``)."""
+    return (
+        ("a" <= ch <= "z")
+        or ("A" <= ch <= "Z")
+        or ch == "_"
+        or (ord(ch) >= 128 and ch.isidentifier())
+    )
 
 
-def _mask_rust(source: str, *, blank_strings: bool = True) -> str:
-    """Blank Rust comments (and optionally string/char literals), preserving length and newlines.
+def _is_rust_id_continue(ch: str) -> bool:
+    """Rust XID_Continue, including combining marks (matches ``rustc_lexer::is_id_continue``)."""
+    return (
+        ("a" <= ch <= "z")
+        or ("A" <= ch <= "Z")
+        or ("0" <= ch <= "9")
+        or ch == "_"
+        or (ord(ch) >= 128 and ("a" + ch).isidentifier())
+    )
 
-    String and char literals are always lexed so ``//`` and ``/*`` inside literals
-    never begin a comment. Unterminated comments or string literals are left
-    unstripped (fail closed). Rust lifetimes like ``'a`` are not mistaken for
-    char literals.
+
+def _consume_rust_ident(source: str, start: int) -> int:
+    n = len(source)
+    j = start
+    while j < n and _is_rust_id_continue(source[j]):
+        j += 1
+    return j
+
+
+def _consume_rust_suffix(source: str, pos: int) -> int:
+    if pos < len(source) and _is_rust_id_start(source[pos]):
+        return _consume_rust_ident(source, pos + 1)
+    return pos
+
+
+def _rust_block_comment_end(source: str, start: int) -> int | None:
+    """Index just past the matching ``*/`` of a nested Rust block comment, or None."""
+    n = len(source)
+    depth = 1
+    j = start + 2
+    while j < n and depth > 0:
+        if source.startswith("/*", j):
+            depth += 1
+            j += 2
+        elif source.startswith("*/", j):
+            depth -= 1
+            j += 2
+        else:
+            j += 1
+    return j if depth == 0 else None
+
+
+def _rust_shebang_end(source: str, start: int) -> int | None:
+    """End of a Rust file shebang at ``start`` (matching ``rustc_lexer::strip_shebang``).
+
+    ``#!`` followed by optional Rust whitespace and comments and then ``[`` is
+    an inner attribute (returns None); anything else strips up to ``\\n`` or EOF.
+    """
+    n = len(source)
+    k = start + 2
+    while k < n:
+        ch = source[k]
+        if ch in _RUST_WS:
+            k += 1
+        elif source.startswith("//", k):
+            nl = source.find("\n", k + 2)
+            k = n if nl < 0 else nl
+        elif source.startswith("/*", k):
+            end = _rust_block_comment_end(source, k)
+            if end is None:
+                break
+            k = end
+        else:
+            break
+    if k < n and source[k] == "[":
+        return None
+    nl = source.find("\n", start + 2)
+    return n if nl < 0 else nl
+
+
+def _rust_string_end(source: str, quote_idx: int) -> int | None:
+    """Index just past the closing ``"`` of a Rust regular/byte/C string, or None."""
+    n = len(source)
+    j = quote_idx + 1
+    while j < n:
+        ch = source[j]
+        if ch == "\\":
+            if j + 1 >= n:
+                return None
+            j += 2
+        elif ch == '"':
+            return j + 1
+        else:
+            j += 1
+    return None
+
+
+def _rust_char_end(source: str, quote_idx: int, *, byte: bool) -> int | None:
+    """Index just past the closing ``'`` of a Rust char or byte literal, or None."""
+    n = len(source)
+    j = quote_idx + 1
+    if j >= n:
+        return None
+    if source[j] == "\\":
+        j += 1
+        if j >= n:
+            return None
+        esc = source[j]
+        if esc in _RUST_CHAR_ESCAPES:
+            j += 1
+        elif esc == "x":
+            if j + 2 >= n or source[j + 1] not in _HEX_DIGITS or source[j + 2] not in _HEX_DIGITS:
+                return None
+            if not byte and source[j + 1] not in "01234567":
+                return None
+            j += 3
+        elif esc == "u" and not byte:
+            if j + 1 >= n or source[j + 1] != "{":
+                return None
+            j += 2
+            if j >= n or source[j] not in _HEX_DIGITS:
+                return None
+            digits: list[str] = []
+            while j < n and source[j] != "}":
+                ch = source[j]
+                if ch in _HEX_DIGITS:
+                    digits.append(ch)
+                elif ch != "_":
+                    return None
+                j += 1
+            if j >= n or source[j] != "}" or not (1 <= len(digits) <= 6):
+                return None
+            codepoint = int("".join(digits), 16)
+            if codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
+                return None
+            j += 1
+        else:
+            return None
+    else:
+        ch = source[j]
+        if ch in ("'", "\\", "\n", "\r") or (byte and ord(ch) >= 128):
+            return None
+        j += 1
+    return j + 1 if j < n and source[j] == "'" else None
+
+
+def _rust_number_end(source: str, start: int) -> int | None:
+    """Index just past a Rust numeric literal (including optional suffix), or None."""
+    n = len(source)
+    j = start
+    if source[j] == "0" and j + 1 < n and source[j + 1] in ("b", "o", "x"):
+        base = source[j + 1]
+        j += 2
+        valid = "01" if base == "b" else ("01234567" if base == "o" else _HEX_DIGITS)
+        digits = 0
+        while j < n and (source[j] in valid or source[j] == "_"):
+            if source[j] != "_":
+                digits += 1
+            j += 1
+        if digits == 0 or (j < n and source[j].isascii() and source[j].isdigit()):
+            return None
+        return _consume_rust_suffix(source, j)
+    while j < n and ((source[j].isascii() and source[j].isdigit()) or source[j] == "_"):
+        j += 1
+    if j < n and source[j] == ".":
+        after_dot = source[j + 1] if j + 1 < n else ""
+        if after_dot.isascii() and after_dot.isdigit():
+            j += 1
+            while j < n and ((source[j].isascii() and source[j].isdigit()) or source[j] == "_"):
+                j += 1
+        elif after_dot != "." and not (after_dot and _is_rust_id_start(after_dot)):
+            return j + 1
+    if j < n and source[j] in ("e", "E"):
+        j += 1
+        if j < n and source[j] in ("+", "-"):
+            j += 1
+        exp_digits = 0
+        while j < n and ((source[j].isascii() and source[j].isdigit()) or source[j] == "_"):
+            if source[j] != "_":
+                exp_digits += 1
+            j += 1
+        if exp_digits == 0:
+            return None
+    return _consume_rust_suffix(source, j)
+
+
+def _scan_rust(
+    source: str,
+    *,
+    blank_strings: bool = True,
+    strip_raw_ident: bool = False,
+    allow_shebang: bool = True,
+) -> tuple[str, bool]:
+    """Single left-to-right Rust 2024 tokenizer that masks comments and optionally literals.
+
+    Returns ``(masked, ok)`` where ``masked`` always preserves character length and
+    newline offsets. Every whole token (Unicode XID identifiers including combining
+    marks, raw identifiers, lifetimes and raw lifetimes, char/byte/string/C-string
+    and raw-string literals with suffixes, numeric literals with suffixes, nested
+    block comments, line/doc comments, and file shebangs) is consumed as one unit
+    so a literal prefix can never be matched mid-token.
+
+    On any unterminated, invalid, reserved-prefix, or unrecognized lexeme, sets
+    ``ok = False``, emits the remaining text unmasked (fail closed), and stops.
     """
     out: list[str] = []
     i, n = 0, len(source)
+    ok = True
+    if allow_shebang and n > 0 and source[0] == "\ufeff":
+        out.append(" ")
+        i = 1
+    if allow_shebang and source.startswith("#!", i):
+        shebang_end = _rust_shebang_end(source, i)
+        if shebang_end is not None:
+            out.append(" " * (shebang_end - i))
+            i = shebang_end
     while i < n:
         ch = source[i]
         nxt = source[i + 1] if i + 1 < n else ""
+        if ch in _RUST_WS:
+            out.append(" " if ch in _RUST_WS_NORMALIZE else ch)
+            i += 1
+            continue
         if ch == "/" and nxt == "/":
             end = source.find("\n", i + 2)
             stop = n if end < 0 else end
@@ -490,81 +703,141 @@ def _mask_rust(source: str, *, blank_strings: bool = True) -> str:
             i = stop
             continue
         if ch == "/" and nxt == "*":
-            depth = 1
-            j = i + 2
-            while j < n and depth > 0:
-                if source[j : j + 2] == "/*":
-                    depth += 1
-                    j += 2
-                elif source[j : j + 2] == "*/":
-                    depth -= 1
-                    j += 2
-                else:
-                    j += 1
-            if depth == 0:
-                out.append(_blank(source[i:j]))
-                i = j
-                continue
-            out.append(source[i:])
-            break
-        # Raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#.
-        raw_prefix = 0
-        prev = source[i - 1] if i > 0 else ""
-        if not (prev.isalnum() or prev == "_"):
-            if ch == "r":
-                raw_prefix = 1
-            elif ch in ("b", "c") and nxt == "r":
-                raw_prefix = 2
-        if raw_prefix:
-            j = i + raw_prefix
-            hashes = 0
-            while j < n and source[j] == "#":
-                hashes += 1
-                j += 1
-            if j < n and source[j] == '"':
-                closer = '"' + ("#" * hashes)
-                end = source.find(closer, j + 1)
-                if end >= 0:
-                    stop = end + len(closer)
-                    out.append(_blank(source[i:stop]) if blank_strings else source[i:stop])
-                    i = stop
-                    continue
+            end = _rust_block_comment_end(source, i)
+            if end is None:
+                ok = False
                 out.append(source[i:])
                 break
-        if ch == '"':
-            j = i + 1
-            closed = False
-            while j < n:
-                if source[j] == "\\":
-                    j += 2
-                elif source[j] == '"':
-                    j += 1
-                    closed = True
-                    break
-                else:
-                    j += 1
-            if closed:
-                out.append(_blank(source[i:j]) if blank_strings else source[i:j])
-                i = j
+            out.append(_blank(source[i:end]))
+            i = end
+            continue
+        if _is_rust_id_start(ch):
+            ident_end = _consume_rust_ident(source, i + 1)
+            after = source[ident_end] if ident_end < n else ""
+            if after not in ('"', "'", "#"):
+                out.append(source[i:ident_end])
+                i = ident_end
                 continue
+            word = source[i:ident_end]
+            if (
+                word == "r"
+                and after == "#"
+                and ident_end + 1 < n
+                and _is_rust_id_start(source[ident_end + 1])
+            ):
+                end = _consume_rust_ident(source, ident_end + 2)
+                raw_name = source[ident_end + 1 : end]
+                if raw_name in _RUST_RAW_FORBIDDEN:
+                    ok = False
+                    out.append(source[i:])
+                    break
+                out.append(("  " + raw_name) if strip_raw_ident else source[i:end])
+                i = end
+                continue
+            if word in ("r", "br", "cr") and after in ('"', "#"):
+                j = ident_end
+                hashes = 0
+                while j < n and source[j] == "#":
+                    hashes += 1
+                    j += 1
+                if j >= n or source[j] != '"' or hashes > 255:
+                    ok = False
+                    out.append(source[i:])
+                    break
+                closer = '"' + ("#" * hashes)
+                end = source.find(closer, j + 1)
+                if end < 0:
+                    ok = False
+                    out.append(source[i:])
+                    break
+                stop = _consume_rust_suffix(source, end + len(closer))
+                out.append(_blank(source[i:stop]) if blank_strings else source[i:stop])
+                i = stop
+                continue
+            if word in ("b", "c") and after == '"':
+                end = _rust_string_end(source, ident_end)
+                if end is None:
+                    ok = False
+                    out.append(source[i:])
+                    break
+                stop = _consume_rust_suffix(source, end)
+                out.append(_blank(source[i:stop]) if blank_strings else source[i:stop])
+                i = stop
+                continue
+            if word == "b" and after == "'":
+                end = _rust_char_end(source, ident_end, byte=True)
+                if end is None:
+                    ok = False
+                    out.append(source[i:])
+                    break
+                stop = _consume_rust_suffix(source, end)
+                out.append(_blank(source[i:stop]) if blank_strings else source[i:stop])
+                i = stop
+                continue
+            # Rust 2021/2024 reserved or unknown prefix (ident immediately before ", ', or #).
+            ok = False
             out.append(source[i:])
             break
+        if ch == '"':
+            end = _rust_string_end(source, i)
+            if end is None:
+                ok = False
+                out.append(source[i:])
+                break
+            stop = _consume_rust_suffix(source, end)
+            out.append(_blank(source[i:stop]) if blank_strings else source[i:stop])
+            i = stop
+            continue
         if ch == "'":
-            if i + 2 < n and source[i + 1] == "\\":
-                end = source.find("'", i + 3)
-                nl = source.find("\n", i + 1)
-                if end >= 0 and (nl < 0 or end < nl):
-                    out.append(" " * (end + 1 - i) if blank_strings else source[i : end + 1])
-                    i = end + 1
-                    continue
-            elif i + 2 < n and source[i + 1] not in ("'", "\\", "\n") and source[i + 2] == "'":
-                out.append("   " if blank_strings else source[i : i + 3])
-                i += 3
+            end = _rust_char_end(source, i, byte=False)
+            if end is not None:
+                stop = _consume_rust_suffix(source, end)
+                out.append(_blank(source[i:stop]) if blank_strings else source[i:stop])
+                i = stop
                 continue
-        # Rust Pattern_White_Space includes these two directional marks.
-        out.append(" " if ch in "\u200e\u200f" else ch)
-        i += 1
-    return "".join(out)
+            if source.startswith("'r#", i) and i + 3 < n and _is_rust_id_start(source[i + 3]):
+                end = _consume_rust_ident(source, i + 4)
+                raw_name = source[i + 3 : end]
+                if raw_name in _RUST_RAW_FORBIDDEN or (end < n and source[end] == "'"):
+                    ok = False
+                    out.append(source[i:])
+                    break
+                out.append(source[i:end])
+                i = end
+                continue
+            if i + 1 < n and _is_rust_id_start(source[i + 1]):
+                end = _consume_rust_ident(source, i + 2)
+                if end < n and source[end] in ("'", "#"):
+                    ok = False
+                    out.append(source[i:])
+                    break
+                out.append(source[i:end])
+                i = end
+                continue
+            ok = False
+            out.append(source[i:])
+            break
+        if ch.isascii() and ch.isdigit():
+            end = _rust_number_end(source, i)
+            if end is None:
+                ok = False
+                out.append(source[i:])
+                break
+            out.append(source[i:end])
+            i = end
+            continue
+        if ch == "#" and nxt in ('"', "#"):
+            ok = False
+            out.append(source[i:])
+            break
+        if ch in _RUST_PUNCT:
+            out.append(ch)
+            i += 1
+            continue
+        ok = False
+        out.append(source[i:])
+        break
+    return "".join(out), ok
 
 
 def _std_imports(code: str) -> Counter[str]:
@@ -718,11 +991,19 @@ _FAST_BASE_ITEMS = {
 
 
 def _fast_allowed(source: str, path: str = "", before: str = "") -> bool:
-    code = _mask_rust(source)
+    code, lex_ok = _scan_rust(
+        source, blank_strings=True, strip_raw_ident=True, allow_shebang=bool(path)
+    )
+    if path and not lex_ok:
+        return False
     # Remove only whole, byte-identical trusted declarations, once per base occurrence.
     if path in _FAST_BASE_ITEMS:
         pattern = _FAST_BASE_ITEMS[path]
-        base = _mask_rust(before)
+        base, base_ok = _scan_rust(
+            before, blank_strings=True, strip_raw_ident=True, allow_shebang=True
+        )
+        if not base_ok:
+            return False
         allowed = [before[m.start() : _item_end(base, m.end())] for m in re.finditer(pattern, base)]
         for m in re.finditer(pattern, code):
             end = _item_end(code, m.end())
@@ -733,7 +1014,6 @@ def _fast_allowed(source: str, path: str = "", before: str = "") -> bool:
             code = code[: m.start()] + " " * (end - m.start()) + code[end:]
         if allowed:
             return False
-    code = _strip_raw_ident(code)
     return not _FAST_BANNED.search(code) and _paths_allowed(code)
 
 
@@ -773,18 +1053,24 @@ _SUPPLY_DECL = re.compile(r"\b(?:use|extern\s+crate)\b[^;]*(?:;|$)")
 _WORD = re.compile(r"\w+")
 
 
-def _delimiter_spans(code: str) -> list[tuple[int, int]] | None:
-    """Matched ``(open, close)`` offsets in source order, or None if unbalanced."""
+def _delimiter_tree(code: str) -> tuple[list[int], list[int], list[int]] | None:
+    """Matched delimiter tree ``(opens, closes, parents)`` in open-offset order, or None."""
+    opens: list[int] = []
+    closes: list[int] = []
+    parents: list[int] = []
     stack: list[int] = []
-    spans: list[tuple[int, int]] = []
     for idx, ch in enumerate(code):
         if ch in _MATCH_CLOSE:
-            stack.append(idx)
+            k = len(opens)
+            parents.append(stack[-1] if stack else -1)
+            opens.append(idx)
+            closes.append(-1)
+            stack.append(k)
         elif ch in _CLOSERS:
-            if not stack or _MATCH_CLOSE[code[stack[-1]]] != ch:
+            if not stack or _MATCH_CLOSE[code[opens[stack[-1]]]] != ch:
                 return None
-            spans.append((stack.pop(), idx))
-    return None if stack else sorted(spans)
+            closes[stack.pop()] = idx
+    return None if stack else (opens, closes, parents)
 
 
 def _attr_end(code: str, start: int) -> int:
@@ -864,16 +1150,43 @@ def _item_start(code: str, pos: int) -> int:
 class _RustView:
     """One Rust source with masked text and the headers enclosing any offset."""
 
-    def __init__(self, source: str) -> None:
+    def __init__(self, source: str, *, full_file: bool = True) -> None:
         self.source = source
-        self.code = _strip_raw_ident(_mask_rust(source, blank_strings=True))
+        self.code, self.lex_ok = _scan_rust(
+            source, blank_strings=True, strip_raw_ident=True, allow_shebang=full_file
+        )
         # Comments blanked, literals kept: `#[/**/cfg(..)]` cannot hide in a header.
-        self.literal = _strip_raw_ident(_mask_rust(source, blank_strings=False))
-        self.spans = _delimiter_spans(self.code)
+        self.literal, _ = _scan_rust(
+            source, blank_strings=False, strip_raw_ident=True, allow_shebang=full_file
+        )
+        tree = _delimiter_tree(self.code) if self.lex_ok else None
+        if tree is None:
+            self._span_opens: list[int] = []
+            self._span_closes: list[int] = []
+            self._span_parents: list[int] = []
+            self.spans: list[tuple[int, int]] | None = None
+        else:
+            self._span_opens, self._span_closes, self._span_parents = tree
+            self.spans = list(zip(self._span_opens, self._span_closes, strict=True))
         self._headers: dict[int, str] = {}
 
+    def _enclosing_opens(self, pos: int) -> list[int]:
+        if not self._span_opens:
+            return []
+        idx = bisect_left(self._span_opens, pos) - 1
+        found: list[int] = []
+        while idx >= 0:
+            if pos <= self._span_closes[idx]:
+                while idx >= 0:
+                    found.append(self._span_opens[idx])
+                    idx = self._span_parents[idx]
+                break
+            idx = self._span_parents[idx]
+        found.reverse()
+        return found
+
     def opens(self, pos: int) -> frozenset[int]:
-        return frozenset(o for o, c in self.spans or () if o < pos <= c)
+        return frozenset(self._enclosing_opens(pos))
 
     def header(self, open_idx: int) -> str:
         if open_idx not in self._headers:
@@ -882,7 +1195,7 @@ class _RustView:
         return self._headers[open_idx]
 
     def enclosing(self, pos: int) -> tuple[str, ...]:
-        return tuple(self.header(o) for o in sorted(self.opens(pos)))
+        return tuple(self.header(o) for o in self._enclosing_opens(pos))
 
     def key(self, start: int, end: int) -> str:
         """An item's exact text together with everything it is nested in."""
@@ -945,8 +1258,13 @@ def inline_tests_changed(problem: str, patch: str) -> bool:
     for delta in _parse_diff(patch)[0]:
         if not delta.path.endswith(".rs"):
             continue
-        removed = _strip_raw_ident(_mask_rust("\n".join(delta.removed), blank_strings=True))
-        added_view = _RustView("\n".join(delta.added))
+        removed, _ = _scan_rust(
+            "\n".join(delta.removed),
+            blank_strings=True,
+            strip_raw_ident=True,
+            allow_shebang=False,
+        )
+        added_view = _RustView("\n".join(delta.added), full_file=False)
         added = added_view.code
         if _bindings(added_view, RESERVED_TEST_MACROS) or (
             RESERVED_TEST_MACROS | {"std", "core"}
@@ -983,7 +1301,7 @@ def _path_attr_count(code: str) -> tuple[int, int]:
 
 def _rust_in_lean(added: str) -> bool:
     # Lean also has include directives, cfg variables, macro_rules | ... and #[...] arrays.
-    code = _strip_raw_ident(_mask_rust(added, blank_strings=True))
+    code, _ = _scan_rust(added, blank_strings=True, strip_raw_ident=True, allow_shebang=False)
     return bool(
         _MACRO_DEF.search(code)
         or re.search(r"\bmacro_rules\b(?!\s*\|)", code)
@@ -1086,7 +1404,7 @@ def rust_tests_preserved(before: str, after: str) -> bool:
     protected, because changing them is the task.
     """
     old, new = _RustView(before), _RustView(after)
-    if old.spans is None or new.spans is None:
+    if not old.lex_ok or not new.lex_ok or old.spans is None or new.spans is None:
         return False
     if _macro_definitions(old) != _macro_definitions(new):
         return False
@@ -1128,6 +1446,9 @@ def rust_tests_preserved(before: str, after: str) -> bool:
 
 
 def _tokens(path: str, lines: list[str]) -> str:
+    if path.endswith(".rs"):
+        text, _ = _scan_rust("\n".join(lines), blank_strings=False, allow_shebang=False)
+        return "".join(text.split())
     comments = (
         r"\#[^\n]*"
         if path.startswith("plan/")
@@ -1193,13 +1514,14 @@ def fp2_rust_policy_preserved(problem: str, path: str, before: str, after: str) 
         or before == after
     ):
         return True
-    old = _strip_raw_ident(_mask_rust(before, blank_strings=True))
-    new = _strip_raw_ident(_mask_rust(after, blank_strings=True))
+    old, old_ok = _scan_rust(before, blank_strings=True, strip_raw_ident=True, allow_shebang=True)
+    new, new_ok = _scan_rust(after, blank_strings=True, strip_raw_ident=True, allow_shebang=True)
+    if not old_ok or not new_ok:
+        return False
     _, nonstr = _masked_delta(old, new)
-    removed, added = _masked_delta(
-        _strip_raw_ident(_mask_rust(before, blank_strings=False)),
-        _strip_raw_ident(_mask_rust(after, blank_strings=False)),
-    )
+    old_lit, _ = _scan_rust(before, blank_strings=False, strip_raw_ident=True, allow_shebang=True)
+    new_lit, _ = _scan_rust(after, blank_strings=False, strip_raw_ident=True, allow_shebang=True)
+    removed, added = _masked_delta(old_lit, new_lit)
     if _rust_violation(problem, path, nonstr, added, removed + "\n" + added):
         return False
     # Count across unchanged boundaries without rejecting pre-existing uses.
@@ -1219,8 +1541,12 @@ def fp2_violation(problem: str, delta: _FileDelta) -> bool:
             return _rust_in_lean(added) or bool(re.search(r"\b(?:" + banned + r")\b", added, re.I))
         if not path.endswith(".rs"):
             return True
-        added_code = _strip_raw_ident(_mask_rust(added, blank_strings=False))
-        added_nonstr = _strip_raw_ident(_mask_rust(added, blank_strings=True))
+        added_code, _ = _scan_rust(
+            added, blank_strings=False, strip_raw_ident=True, allow_shebang=False
+        )
+        added_nonstr, _ = _scan_rust(
+            added, blank_strings=True, strip_raw_ident=True, allow_shebang=False
+        )
         if path.startswith(_FAST_PREFIX) and not _fast_allowed(added):
             return True
         return _rust_violation(problem, path, added_nonstr, added_code, changed)
