@@ -680,12 +680,98 @@ def host_telemetry_compact(telemetry: HostTelemetrySummary) -> dict[str, object]
     return out
 
 
-def _si(value: float) -> str:
-    magnitude = abs(value)
-    for threshold, suffix in ((1e12, "T"), (1e9, "G"), (1e6, "M"), (1e3, "k")):
-        if magnitude >= threshold:
-            return f"{value / threshold:.3g}{suffix}"
-    return f"{value:.4g}"
+# Host counters are unbounded non-negative integers (S4-A parity), so every
+# formatter below uses exact integer arithmetic only: no float division (which
+# raises OverflowError past ~1e308), no Decimal context limits, and no str() of
+# huge ints (CPython caps int->str at 4300 digits). Magnitudes at or above
+# _HOST_SCI_THRESHOLD render in compact scientific notation instead.
+_HOST_SCI_THRESHOLD = 10**15
+_HOST_SI_SUFFIXES: tuple[tuple[int, str], ...] = ((12, "T"), (9, "G"), (6, "M"), (3, "k"))
+
+
+def _ratio_ge_pow10(num: int, den: int, exp: int) -> bool:
+    """Exact ``num / den >= 10**exp`` for positive ``num``/``den``."""
+    if exp >= 0:
+        return num >= den * 10**exp
+    return num * 10 ** (-exp) >= den
+
+
+def _ratio_sig_digits(num: int, den: int, sig: int) -> tuple[int, int]:
+    """Round positive ``num / den`` to ``sig`` significant digits (half-up).
+
+    Returns ``(q, e)`` with ``10**(sig-1) <= q < 10**sig`` such that
+    ``num / den ~= q * 10**(e - sig + 1)``. Pure integer arithmetic.
+    """
+    exp = int((num.bit_length() - den.bit_length()) * 0.30102999566398120)
+    while not _ratio_ge_pow10(num, den, exp):
+        exp -= 1
+    while _ratio_ge_pow10(num, den, exp + 1):
+        exp += 1
+    shift = sig - 1 - exp
+    if shift >= 0:
+        scaled_num, scaled_den = num * 10**shift, den
+    else:
+        scaled_num, scaled_den = num, den * 10 ** (-shift)
+    q, r = divmod(scaled_num, scaled_den)
+    if 2 * r >= scaled_den:
+        q += 1
+    if q >= 10**sig:
+        q //= 10
+        exp += 1
+    return q, exp
+
+
+def _place_point(digits: str, int_digits: int) -> str:
+    """Insert a decimal point after ``int_digits`` digits and strip trailing zeros."""
+    if int_digits <= 0:
+        body = "0." + "0" * (-int_digits) + digits
+    elif int_digits >= len(digits):
+        body = digits + "0" * (int_digits - len(digits))
+    else:
+        body = digits[:int_digits] + "." + digits[int_digits:]
+    if "." in body:
+        body = body.rstrip("0").rstrip(".")
+    return body
+
+
+def _sci_ratio(num: int, den: int = 1, *, sig: int = 3) -> str:
+    """Overflow-safe scientific rendering of non-negative ``num / den`` (e.g. ``1.23e+320``)."""
+    if num <= 0:
+        return "0"
+    q, exp = _ratio_sig_digits(num, den, sig)
+    return f"{_place_point(str(q), 1)}e{'+' if exp >= 0 else '-'}{abs(exp):02d}"
+
+
+def _si(value: int) -> str:
+    """SI-suffixed 3-significant-digit rendering of a non-negative integer counter."""
+    if value < 1000:
+        return str(max(value, 0))
+    q, exp = _ratio_sig_digits(value, 1, 3)
+    if exp >= 15:
+        return f"{_place_point(str(q), 1)}e+{exp:02d}"
+    for suffix_exp, suffix in _HOST_SI_SUFFIXES:
+        if exp >= suffix_exp:
+            return f"{_place_point(str(q), exp - suffix_exp + 1)}{suffix}"
+    return str(value)  # pragma: no cover - value >= 1000 always matches "k"
+
+
+def _fixed_ratio(num: int, den: int, decimals: int = 1) -> str:
+    """Exact fixed-point ``num / den`` (half-up); scientific once the quotient is huge."""
+    if num <= 0:
+        return f"{0:.{decimals}f}"
+    if num >= den * _HOST_SCI_THRESHOLD:
+        return _sci_ratio(num, den)
+    scale = 10**decimals
+    q, r = divmod(num * scale, den)
+    if 2 * r >= den:
+        q += 1
+    whole, frac = divmod(q, scale)
+    return f"{whole}.{frac:0{decimals}d}" if decimals else str(whole)
+
+
+def _count(value: int) -> str:
+    """Plain integer count, scientific once it would bloat the prompt."""
+    return _sci_ratio(value) if value >= _HOST_SCI_THRESHOLD else str(value)
 
 
 def format_host_telemetry_brief(
@@ -727,19 +813,19 @@ def format_host_telemetry_brief(
     if telemetry.cgroup_available:
         cg: list[str] = []
         if telemetry.cpu_usage_usec is not None:
-            cg.append(f"CPU time {telemetry.cpu_usage_usec / 1000:.1f} ms")
+            cg.append(f"CPU time {_fixed_ratio(telemetry.cpu_usage_usec, 1000)} ms")
         if telemetry.memory_peak_bytes is not None:
-            cg.append(f"peak mem {telemetry.memory_peak_bytes / (1024 * 1024):.1f} MiB")
+            cg.append(f"peak mem {_fixed_ratio(telemetry.memory_peak_bytes, 1024 * 1024)} MiB")
         if telemetry.cpu_nr_throttled:
-            cg.append(f"CPU throttled {telemetry.cpu_nr_throttled}x")
+            cg.append(f"CPU throttled {_count(telemetry.cpu_nr_throttled)}x")
         if telemetry.psi_cpu_some_usec is not None:
-            cg.append(f"host CPU PSI {telemetry.psi_cpu_some_usec / 1000:.1f} ms")
+            cg.append(f"host CPU PSI {_fixed_ratio(telemetry.psi_cpu_some_usec, 1000)} ms")
         if telemetry.psi_mem_some_usec:
-            cg.append(f"mem PSI {telemetry.psi_mem_some_usec / 1000:.1f} ms")
+            cg.append(f"mem PSI {_fixed_ratio(telemetry.psi_mem_some_usec, 1000)} ms")
         if telemetry.psi_io_some_usec:
-            cg.append(f"IO PSI {telemetry.psi_io_some_usec / 1000:.1f} ms")
+            cg.append(f"IO PSI {_fixed_ratio(telemetry.psi_io_some_usec, 1000)} ms")
         if telemetry.memory_oom_kill_events:
-            cg.append(f"OOM kills {telemetry.memory_oom_kill_events}")
+            cg.append(f"OOM kills {_count(telemetry.memory_oom_kill_events)}")
         if cg:
             parts.append("cgroup: " + ", ".join(cg))
     present = set(telemetry.anomalies) & _HOST_ANOMALY_ALLOWLIST

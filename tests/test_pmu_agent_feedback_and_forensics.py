@@ -383,6 +383,98 @@ def test_format_brief_never_echoes_unrecognized_anomaly_tags() -> None:
     assert empty.startswith("Host hardware profile: PMU: unavailable")
 
 
+@pytest.mark.parametrize(
+    "huge",
+    [10**320, 10**1000, 2**4096 - 1, 10**5000],
+    ids=["1e320", "1e1000", "2pow4096m1", "1e5000"],
+)
+def test_format_brief_survives_unbounded_s4a_counters_model_to_prompt(huge: int) -> None:
+    """Valid S4-A counters of any size must render, never OverflowError/ValueError."""
+    counters = {
+        key: huge
+        for key in (
+            "instructions",
+            "cycles",
+            "l1i_read_misses",
+            "llc_read_misses",
+            "branch_instructions",
+            "branch_misses",
+            "cpu_usage_usec",
+            "cpu_user_usec",
+            "cpu_system_usec",
+            "cpu_nr_throttled",
+            "cpu_throttled_usec",
+            "memory_peak_bytes",
+            "memory_oom_events",
+            "memory_oom_kill_events",
+            "io_read_bytes",
+            "io_write_bytes",
+            "psi_cpu_some_usec",
+            "psi_mem_some_usec",
+            "psi_io_some_usec",
+        )
+    }
+    model = HostTelemetry(
+        pmu_available=True,
+        pmu_scope="guest_only",
+        cgroup_available=True,
+        ipc=1.0,
+        **counters,  # pyright: ignore[reportArgumentType]
+    )
+    parsed = live.parse_host_telemetry(model.model_dump(mode="json"))
+    assert parsed is not None
+    assert parsed.cpu_usage_usec == huge
+    text = live.format_host_telemetry_brief(parsed)
+    assert "\n" not in text
+    assert len(text) <= 900
+    for needle in (
+        "instructions ",
+        "cycles ",
+        "CPU time ",
+        "peak mem ",
+        "CPU throttled ",
+        "host CPU PSI ",
+        "mem PSI ",
+        "IO PSI ",
+        "OOM kills ",
+    ):
+        assert needle in text, needle
+    if huge == 10**320:
+        assert "instructions 1e+320" in text
+        assert "CPU time 1e+317 ms" in text
+        assert "CPU throttled 1e+320x" in text
+        assert "peak mem 9.54e+313 MiB" in text
+    # Frontier prompt + DVR projection paths stay renderable too.
+    payload = host_telemetry_payload(parsed)
+    assert payload is not None and payload["cycles"] == huge
+
+
+def test_si_and_fixed_ratio_exact_integer_formatting() -> None:
+    si = live._si  # pyright: ignore[reportPrivateUsage]
+    fixed = live._fixed_ratio  # pyright: ignore[reportPrivateUsage]
+    assert [si(v) for v in (0, 7, 999, 1000, 1499, 1500, 999_499, 999_500)] == [
+        "0",
+        "7",
+        "999",
+        "1k",
+        "1.5k",
+        "1.5k",
+        "999k",
+        "1M",
+    ]
+    assert si(1_234_567_890) == "1.23G"
+    assert si(987_654_321) == "988M"
+    assert si(999_999_999_999_999) == "1e+15"
+    assert si(123_456_789_012_345) == "123T"
+    assert si(10**1000 * 9995) == "1e+1004"
+    assert fixed(0, 1000) == "0.0"
+    assert fixed(812_345, 1000) == "812.3"
+    assert fixed(1_500, 1000) == "1.5"
+    assert fixed(1_450, 1000) == "1.5"
+    assert fixed(512 * 1024 * 1024, 1024 * 1024) == "512.0"
+    assert fixed(10**320, 1000) == "1e+317"
+
+
 def test_task_prompt_includes_trusted_hardware_profiles(
     tmp_path: Path,
 ) -> None:
