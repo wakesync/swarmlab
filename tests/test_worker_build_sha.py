@@ -567,10 +567,13 @@ def test_resolve_build_sha_handles_filesystem_symlink_loops(
     (repo_gitdir_loop / ".git").write_text("gitdir: loop_dir\n", encoding="utf-8")
     assert resolve_build_sha(repo_dir=repo_gitdir_loop, env={}) is None
 
-    # 4. commondir pointing to a symlink loop.
+    # 4. commondir pointing to a symlink loop (even with a decoy local packed-refs).
     repo_common_loop = tmp_path / "common_loop"
     (repo_common_loop / ".git").mkdir(parents=True)
     (repo_common_loop / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (repo_common_loop / ".git" / "packed-refs").write_text(
+        f"{'b' * 40} refs/heads/main\n", encoding="utf-8"
+    )
     (repo_common_loop / ".git" / "loop_common").symlink_to(
         repo_common_loop / ".git" / "loop_common"
     )

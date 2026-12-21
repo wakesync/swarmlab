@@ -227,16 +227,23 @@ def _probe_git_dir_head(start_dir: Path) -> str | None:
         return None
 
     search_dirs: list[Path] = [git_dir]
-    common_raw = _read_bounded_text(git_dir / "commondir", _GIT_META_MAX_BYTES)
-    if common_raw is not None:
+    common_exists, common_raw = _read_bounded_text_status(
+        git_dir / "commondir", _GIT_META_MAX_BYTES
+    )
+    if common_exists:
+        if common_raw is None:
+            return None
         common_str = common_raw.strip()
-        if common_str and "\x00" not in common_str:
-            try:
-                common_dir = (git_dir / common_str).resolve()
-                if common_dir.is_dir() and common_dir != git_dir:
-                    search_dirs.append(common_dir)
-            except (OSError, ValueError, RuntimeError):
-                pass
+        if not common_str or "\x00" in common_str:
+            return None
+        try:
+            common_dir = (git_dir / common_str).resolve()
+            if not common_dir.is_dir():
+                return None
+            if common_dir != git_dir:
+                search_dirs.append(common_dir)
+        except (OSError, ValueError, RuntimeError):
+            return None
 
     seen_refs: set[str] = {ref_name}
     for _ in range(_GIT_MAX_SYMREF_DEPTH):
