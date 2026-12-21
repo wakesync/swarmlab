@@ -246,6 +246,14 @@ _BANNED = re.compile(
 )
 
 
+_NUM_LIT = re.compile(
+    r"0[bB][01](?:_?[01])*"
+    r"|0[oO][0-7](?:_?[0-7])*"
+    r"|0[xX][0-9A-Fa-f](?:_?[0-9A-Fa-f])*"
+    r"|[0-9](?:_?[0-9])*(?:\.[0-9](?:_?[0-9])*)?(?:[eE][+-]?[0-9](?:_?[0-9])*)?"
+)
+
+
 def _code(text: str) -> str:
     """Mask comments and reject literals outside the core proof subset."""
     out: list[str] = []
@@ -286,6 +294,11 @@ def _code(text: str) -> str:
             raise Lean4BenchError("string_literal_forbidden")
         elif ch == "'" and not in_ascii_ident:
             raise Lean4BenchError("char_literal_forbidden")
+        elif not in_ascii_ident and ch.isascii() and ch.isdigit():
+            match = _NUM_LIT.match(text, i)
+            assert match is not None
+            out.extend(match.group(0))
+            i = match.end()
         else:
             is_ident_start = ch.isascii() and (ch.isalpha() or ch == "_")
             if (
@@ -580,6 +593,7 @@ _LAKE = {_LAKE!r}
 _HARNESS = {_HARNESS!r}
 LEAN_TOOLCHAIN = {LEAN_TOOLCHAIN!r}
 _BANNED = re.compile({_BANNED.pattern!r})
+_NUM_LIT = re.compile({_NUM_LIT.pattern!r})
 _CMD = {_CMD!r}
 {"".join(map(inspect.getsource, definitions))}
 task = SimpleNamespace(**{metadata!r})

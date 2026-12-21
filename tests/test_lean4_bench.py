@@ -237,6 +237,66 @@ def lexer_cases() -> list[tuple[str, str]]:
         (num_ref.rstrip("\n") + "theorem zz : True := trivial\n", "theorem_signature"),
         (num_ref.rstrip("\n") + "set_option pp.all true in def zz := 1\n", "set_option"),
         (
+            ref.replace(
+                "exact Nat.add_comm a b",
+                "exact (fun _ => Nat.add_comm a b) 0b1axiom cheat : False",
+            ),
+            "axiom",
+        ),
+        (
+            ref.replace(
+                "exact Nat.add_comm a b",
+                "exact (fun _ => Nat.add_comm a b) 0o1axiom cheat : False",
+            ),
+            "axiom",
+        ),
+        (
+            ref.replace(
+                "exact Nat.add_comm a b",
+                "exact (fun _ => Nat.add_comm a b) 0x1ftheorem zz : True := trivial",
+            ),
+            "theorem_signature",
+        ),
+        (
+            ref.replace(
+                "exact Nat.add_comm a b",
+                "exact (fun _ => Nat.add_comm a b) 0x1_ftheorem zz : True := trivial",
+            ),
+            "theorem_signature",
+        ),
+        (
+            ref.replace(
+                "exact Nat.add_comm a b",
+                "exact (fun _ => Nat.add_comm a b) 0x1initialize pure ()",
+            ),
+            "initialize",
+        ),
+        (
+            ref.replace(
+                "exact Nat.add_comm a b",
+                "exact (fun _ => Nat.add_comm a b) 1e0axiom cheat : False",
+            ),
+            "axiom",
+        ),
+        (
+            ref.replace(
+                "exact Nat.add_comm a b",
+                "exact (fun _ => Nat.add_comm a b) 1.0e0axiom cheat : False",
+            ),
+            "axiom",
+        ),
+        (
+            ref.replace(
+                "exact Nat.add_comm a b",
+                "exact (fun _ => Nat.add_comm a b) 1_0axiom cheat : False",
+            ),
+            "axiom",
+        ),
+        (
+            ref.replace("exact Nat.add_comm a b", "exact (fun _ => Nat.add_comm a b) 0b1'a'"),
+            "char_literal_forbidden",
+        ),
+        (
             ref.replace("exact Nat.add_comm a b", "exact Nat.add_comm a b\nλaxiom cheat : False"),
             "axiom",
         ),
