@@ -291,7 +291,8 @@ def test_receipt_id_excludes_only_observational_metadata() -> None:
     )
     assert compute_receipt_id(replayed) == receipt.receipt_id
     hashed = set(VerificationReceipt.model_fields) - RECEIPT_ID_EXCLUDED_FIELDS
-    assert {"receipt_id", "verified_at", "duration_seconds"} == RECEIPT_ID_EXCLUDED_FIELDS
+    expected = {"receipt_id", "verified_at", "duration_seconds", "host_telemetry"}
+    assert expected == RECEIPT_ID_EXCLUDED_FIELDS
     assert {"security_acceptance", "sandbox_kind", "evidence_level", "metrics"} <= hashed
 
 

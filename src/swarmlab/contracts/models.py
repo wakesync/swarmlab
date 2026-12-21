@@ -10,7 +10,7 @@ from datetime import datetime
 from enum import IntEnum, StrEnum
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class MetricDirection(StrEnum):
@@ -117,6 +117,50 @@ class Attempt(BaseModel):
     metadata: dict[str, str] = Field(default_factory=dict)
 
 
+class HostTelemetry(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    schema_version: Literal[1] = 1
+    pmu_available: bool = Field(default=False, strict=True)
+    pmu_unavailable_reason: str | None = None
+    pmu_scope: Literal["guest_only", "all", "none"] = "none"
+    pmu_vcpu_threads: int = Field(default=0, ge=0, strict=True)
+    pmu_multiplexed: bool = Field(default=False, strict=True)
+    pmu_min_coverage: float | None = Field(default=None, ge=0, le=1, strict=True)
+    instructions: int | None = Field(default=None, ge=0, strict=True)
+    cycles: int | None = Field(default=None, ge=0, strict=True)
+    l1i_read_misses: int | None = Field(default=None, ge=0, strict=True)
+    llc_read_misses: int | None = Field(default=None, ge=0, strict=True)
+    branch_instructions: int | None = Field(default=None, ge=0, strict=True)
+    branch_misses: int | None = Field(default=None, ge=0, strict=True)
+    ipc: float | None = Field(default=None, ge=0, strict=True)
+    l1i_mpki: float | None = Field(default=None, ge=0, strict=True)
+    llc_mpki: float | None = Field(default=None, ge=0, strict=True)
+    branch_miss_rate: float | None = Field(default=None, ge=0, le=1, strict=True)
+    cgroup_available: bool = Field(default=False, strict=True)
+    cpu_usage_usec: int | None = Field(default=None, ge=0, strict=True)
+    cpu_user_usec: int | None = Field(default=None, ge=0, strict=True)
+    cpu_system_usec: int | None = Field(default=None, ge=0, strict=True)
+    cpu_nr_throttled: int | None = Field(default=None, ge=0, strict=True)
+    cpu_throttled_usec: int | None = Field(default=None, ge=0, strict=True)
+    memory_peak_bytes: int | None = Field(default=None, ge=0, strict=True)
+    memory_oom_events: int | None = Field(default=None, ge=0, strict=True)
+    memory_oom_kill_events: int | None = Field(default=None, ge=0, strict=True)
+    io_read_bytes: int | None = Field(default=None, ge=0, strict=True)
+    io_write_bytes: int | None = Field(default=None, ge=0, strict=True)
+    psi_cpu_some_usec: int | None = Field(default=None, ge=0, strict=True)
+    psi_mem_some_usec: int | None = Field(default=None, ge=0, strict=True)
+    psi_io_some_usec: int | None = Field(default=None, ge=0, strict=True)
+    anomalies: tuple[str, ...] = ()
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def _version(cls, value: object) -> int:
+        if type(value) is not int:
+            raise ValueError("expected integer version")
+        return value
+
+
 class VerificationReceipt(BaseModel):
     """Tamper-evident receipt emitted exclusively by the independent Witness."""
 
@@ -135,6 +179,7 @@ class VerificationReceipt(BaseModel):
     stdout_sha256: str = Field(min_length=64, max_length=64)
     stderr_sha256: str = Field(min_length=64, max_length=64)
     duration_seconds: float = Field(ge=0.0)
+    host_telemetry: HostTelemetry | None = None
     environment_digest: str = Field(min_length=16, max_length=128)
     replayed_from_base_sha: str = Field(min_length=7, max_length=64)
     verified_at: datetime

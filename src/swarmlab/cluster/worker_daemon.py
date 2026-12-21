@@ -1949,18 +1949,21 @@ class ClusterWorkerDaemon:
                 verify_timeout_s = req.timeout_s
                 if setup is not None:
                     verify_timeout_s = self._jailed_setup(vm, setup, req.timeout_s)
-                exec_start = time.monotonic()
-                try:
-                    result = vm.exec(
-                        self._gpu_command(gpu, f"bash -c {shlex.quote(req.verify_cmd)}"),
-                        cwd="/work/repo",
-                        timeout_s=verify_timeout_s,
-                    )
-                except GuestTimeoutError:
-                    vm_wall_ms = (time.monotonic() - exec_start) * 1000
-                    timed_out = True
-                else:
-                    vm_wall_ms = (time.monotonic() - exec_start) * 1000
+                from swarmlab.sandbox.host_telemetry import (
+                    HostTelemetryCollector,
+                    detect_telemetry_anomalies,
+                )
+
+                command = self._gpu_command(gpu, f"bash -c {shlex.quote(req.verify_cmd)}")
+                with HostTelemetryCollector(getattr(vm, "telemetry_target", None)) as collector:
+                    exec_start = time.monotonic()
+                    try:
+                        result = vm.exec(command, cwd="/work/repo", timeout_s=verify_timeout_s)
+                    except GuestTimeoutError:
+                        timed_out = True
+                    finally:
+                        vm_wall_ms = (time.monotonic() - exec_start) * 1000
+                if result is not None:
                     timed_out = _guest_timed_out(result, verify_timeout_s, vm_wall_ms)
             finally:
                 self._close_gpu_vm(vm, gpu)
@@ -1980,8 +1983,13 @@ class ClusterWorkerDaemon:
                     0,
                 )
                 vm_wall_ms = max(vm_wall_ms, result.elapsed_ms)
+            tags = detect_telemetry_anomalies(
+                collector.telemetry, vm_wall_ms=vm_wall_ms, verdict_passed=exit_code == 0
+            )
+            telemetry = collector.telemetry.model_copy(update={"anomalies": tags})
             try:
                 receipt = RunReceipt(
+                    host_telemetry=telemetry,
                     run_id=vm.vm_id,
                     node=self.node,
                     exit_code=exit_code,
@@ -2010,6 +2018,7 @@ class ClusterWorkerDaemon:
                 "patch_sha256": hashlib.sha256(req.patch.encode("utf-8")).hexdigest(),
                 "verify_cmd_sha256": hashlib.sha256(req.verify_cmd.encode("utf-8")).hexdigest(),
                 "runner_receipt": receipt.model_dump(),
+                "host_telemetry": telemetry.model_dump(),
                 "security_acceptance": bool(vm.jailed and vm.teardown_clean),
             }
         finally:

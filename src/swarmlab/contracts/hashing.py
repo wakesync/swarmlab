@@ -143,7 +143,7 @@ TRAJECTORY_ID_DOMAIN = "swarmlab:trajectory:v1"
 # zero frontier credit) instead of colliding with the earlier record.
 ATTEMPT_ID_EXCLUDED_FIELDS: frozenset[str] = frozenset({"attempt_id"})
 RECEIPT_ID_EXCLUDED_FIELDS: frozenset[str] = frozenset(
-    {"receipt_id", "verified_at", "duration_seconds"}
+    {"receipt_id", "verified_at", "duration_seconds", "host_telemetry"}
 )
 TRAJECTORY_ID_EXCLUDED_FIELDS: frozenset[str] = frozenset({"trajectory_id", "recorded_at"})
 
@@ -173,7 +173,7 @@ def compute_receipt_id(receipt: VerificationReceipt) -> str:
     ``allow_unsandboxed_reason``, output digests, ``environment_digest``,
     ``replayed_from_base_sha``, ``failure_reason``, and the attempt/problem
     binding) under the ``swarmlab:receipt:v1`` domain. Only the observational
-    metadata ``receipt_id``, ``verified_at``, and ``duration_seconds`` are
+    metadata ``receipt_id``, ``verified_at``, ``duration_seconds``, and ``host_telemetry`` are
     excluded, so replaying the same attempt yields the same identifier.
     """
     return _content_id(RECEIPT_ID_DOMAIN, receipt, RECEIPT_ID_EXCLUDED_FIELDS)
