@@ -2611,6 +2611,62 @@ def test_r4_b4_near_equal_scores_match_exhaustive_ordering(tmp_path: Path) -> No
         assert actual == expected_full[:limit]
 
 
+def test_r5_b4_tiny_positive_margins_terminate_in_constant_heap_work(tmp_path: Path) -> None:
+    # 200 chosen (0.8000000000001) x 200 rejected (0.8) = 40,000 pairs whose exact
+    # margin (~1e-13) is positive but rounds to 0.0 at 12 decimals. The heap must
+    # terminate on the first pop instead of scanning the Cartesian product.
+    rows: list[dict[str, object]] = []
+    for idx in range(200):
+        rows.append(
+            _make_trace_dict(
+                problem_id="prob_tiny_pos",
+                attempt_id=f"att_tp_c_{idx:03d}",
+                receipt_id=f"rcpt_tp_c_{idx:03d}",
+                split="sft_positive",
+                metric=80.0,
+                baseline_metric=100.0,
+                delta_pct=20.0,
+                reward=0.8000000000001,
+                patch_diff=f"diff --git a/m.py b/m.py\n@@ -1 +1 @@\n-x\n+tp_c={idx}\n",
+            )
+        )
+        rows.append(
+            _make_trace_dict(
+                problem_id="prob_tiny_pos",
+                attempt_id=f"att_tp_r_{idx:03d}",
+                receipt_id=f"rcpt_tp_r_{idx:03d}",
+                split="rlvr_negative",
+                verdict="fail",
+                promoted=False,
+                replicates=1,
+                metric=None,
+                baseline_metric=100.0,
+                delta_pct=None,
+                reward=0.8,
+                patch_diff=f"diff --git a/m.py b/m.py\n@@ -1 +1 @@\n-x\n+tp_r={idx}\n",
+            )
+        )
+
+    in_path = tmp_path / "tiny_pos.jsonl"
+    in_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    out_dir = tmp_path / "tiny_pos_out"
+
+    with (
+        patch("swarmlab.rlvr.corpus_bridge.heapq.heappop", wraps=heapq.heappop) as pop_spy,
+        patch("swarmlab.rlvr.corpus_bridge.heapq.heappush", wraps=heapq.heappush) as push_spy,
+    ):
+        rep = build_corpus(
+            in_path,
+            out_dir,
+            BridgeConfig(val_ratio=0.0, max_pairs_per_problem=1),
+        )
+
+    assert rep.dpo_train_count == 0
+    assert rep.dpo_val_count == 0
+    assert pop_spy.call_count <= 2, f"expected <= 2 heap pops, got {pop_spy.call_count}"
+    assert push_spy.call_count == 0, f"expected 0 heap pushes, got {push_spy.call_count}"
+
+
 def test_r3_b3_reject_explicit_null_pools() -> None:
     policy = PromotionPolicy(baseline_arm="base", candidate_arm="cand")
     valid_primary = _synthetic_bakeoff_report(pack_scores={"p1": ([0.10] * 8, [0.30] * 8)})

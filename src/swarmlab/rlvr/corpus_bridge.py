@@ -1087,11 +1087,20 @@ def _best_first_top_pairs(
         neg_exact_margin, _, _, ci, ri = heapq.heappop(heap)
         if neg_exact_margin >= 0:
             break
+        try:
+            margin_float = float(-neg_exact_margin)
+        except OverflowError:
+            margin_float = math.inf
+        if math.isfinite(margin_float) and round(margin_float, 12) <= 0.0:
+            # Remaining margins are monotonically <= this pop, so none can pass
+            # _compute_dpo_margin's round(diff, 12) > 0.0 eligibility gate.
+            break
 
         c_trace = c_sorted[ci][0]
         r_trace = r_sorted[ri][0]
         margin = _compute_dpo_margin(c_trace, r_trace, direction=direction)
         if margin is not None:
+            # Rank by exact rational margin while keeping rounded ``margin`` for JSON output.
             sort_key = (neg_exact_margin, priority, c_trace.record_id, r_trace.record_id)
             accepted.append((sort_key, c_trace, r_trace, margin))
             if len(accepted) >= limit:
