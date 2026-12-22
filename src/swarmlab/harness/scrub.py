@@ -7,6 +7,7 @@ through these scrubbers to prevent leaking credentials, home paths, or emails.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 
 from swarmlab.contracts import ModelInfo, ToolStep, TrajectoryRecord
 
@@ -259,6 +260,93 @@ def _scrub_emails(text: str) -> tuple[str, int]:
     return "".join(parts), count
 
 
+_CREDENTIAL_TAG = "[REDACTED:credential]"
+_HOME_PATH_TAG = "[REDACTED:home_path]"
+_URL_TOKEN_END_RE = re.compile(r"[ \t\r\n]")
+# The authority ends at a delimiter or at a JSON/string escape such as ``\n`` or ``\"``.
+_URL_AUTHORITY_RE = re.compile(
+    r"""(?<=[A-Za-z0-9])://((?:[^ \t\r\n/?#"'`<>\\]|\\(?![nrt"'/\\]|u[0-9A-Fa-f]{4}))*)"""
+)
+_URL_WEB_SCHEME_RE = re.compile(r"(?i)(?<![A-Za-z0-9])(?:https?|wss?)\Z")
+_URL_IPV6_HOST_RE = re.compile(r"\[[0-9A-Fa-f:.]{2,45}(?:%[A-Za-z0-9._-]{1,32})?\]")
+_URL_HOST_PORT_RE = re.compile(
+    r"""(?i)(?:localhost|[a-z0-9-]+(?:\.[a-z0-9-]+)+):[0-9]{1,5}(?=[/?#"'`<>\\]|\Z)"""
+)
+# What shows that userinfo came before it: an ``@``, or the tag the email rule leaves
+# after taking the end of a password together with the host.
+_URL_USERINFO_MARK_RE = re.compile(r"@|\[REDACTED:email\]")
+
+
+def url_credential_start(token: str, mark_re: re.Pattern[str], last_mark: int) -> int:
+    """Return where URL userinfo starts in a whitespace-free ``token``, or -1.
+
+    ``last_mark`` is the position of the last userinfo mark in ``token``. A mark inside
+    an authority is always a credential. A password may also hold a raw ``/``, ``?``,
+    ``#`` or quote, so ``scheme://user:`` with a mark anywhere later counts too, unless
+    ``user:`` is plainly a host and port (a web URL with a dotted host or localhost, or a
+    bracketed IPv6 host).
+    """
+    for match in _URL_AUTHORITY_RE.finditer(token):
+        start, end = match.span(1)
+        if start >= last_mark:
+            break
+        if token.startswith(_CREDENTIAL_TAG, start):
+            continue
+        scheme = token[max(0, match.start() - 8) : match.start()]
+        if token.startswith("[REDACTED]", start) and scheme.lower().endswith("file"):
+            continue
+        # ``https://@name`` has no userinfo.
+        first = start + 1 if token.startswith("@", start) else start
+        if mark_re.search(token, first, end) is not None:
+            return start
+        if _URL_IPV6_HOST_RE.match(token, start, end) is not None:
+            continue
+        # A home path tag swallowed the slash that ended the authority, and holds a colon.
+        home = token.find(_HOME_PATH_TAG, start, end)
+        if token.find(":", start, home if home >= 0 else end) >= 0 and not (
+            _URL_WEB_SCHEME_RE.search(scheme) and _URL_HOST_PORT_RE.match(token, start)
+        ):
+            return start
+    return -1
+
+
+def iter_url_credentials(
+    text: str, mark_re: re.Pattern[str] = _URL_USERINFO_MARK_RE
+) -> Iterator[tuple[int, int]]:
+    """Yield the span of URL userinfo in each whitespace-free token, in linear time.
+
+    A span runs to the last mark in the token, since nothing says which ``@`` ends an
+    unescaped password. It leaves out a closing ``@`` but includes a closing tag.
+    """
+    pos = 0
+    while (idx := text.find("://", pos)) >= 0:
+        stop = _URL_TOKEN_END_RE.search(text, idx)
+        end = stop.start() if stop is not None else len(text)
+        begin = max(pos, idx - 8)
+        pos = end
+        token = text[begin:end]
+        last: re.Match[str] | None = None
+        for mark in mark_re.finditer(token):
+            last = mark
+        if last is None:
+            continue
+        start = url_credential_start(token, mark_re, last.start())
+        if start >= 0:
+            yield begin + start, begin + (last.start() if last.group() == "@" else last.end())
+
+
+def _scrub_url_credentials(text: str) -> tuple[str, int]:
+    parts: list[str] = []
+    pos = 0
+    for start, end in iter_url_credentials(text):
+        parts.extend((text[pos:start], _CREDENTIAL_TAG))
+        pos = end
+    if not parts:
+        return text, 0
+    parts.append(text[pos:])
+    return "".join(parts), len(parts) // 2
+
+
 def scrub_pii(text: str) -> tuple[str, int]:
     """Deterministically scrub local home paths and email addresses in linear time."""
     current = text
@@ -291,6 +379,10 @@ def scrub_text(text: str) -> tuple[str, int]:
         pass_redactions = 0
         current, pem_count = _scrub_pem_blocks(current)
         pass_redactions += pem_count
+        # Before every other rule: the email rule would take the end of a password and the
+        # host, leaving the start of the password with nothing to identify it.
+        current, url_count = _scrub_url_credentials(current)
+        pass_redactions += url_count
         lowered: str | None = None
         for triggers, pattern, replacement in _SCRUB_RULES:
             if triggers == ("bearer",):

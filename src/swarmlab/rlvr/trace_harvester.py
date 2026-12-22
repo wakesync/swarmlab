@@ -2431,7 +2431,12 @@ def _harvest_single_run(
             redact_secrets(bounded_patch, effective_extras),
             config.max_patch_bytes,
         )
-        if patch_pre_clipped and not redacted_patch.endswith("... [TRUNCATED]"):
+        # A blanked patch must stay exactly `[REDACTED]` so the bridge can group it.
+        if (
+            patch_pre_clipped
+            and redacted_patch != _REDACTED
+            and not redacted_patch.endswith("... [TRUNCATED]")
+        ):
             redacted_patch = _truncate_utf8(
                 redacted_patch + "\n... [TRUNCATED]", config.max_patch_bytes
             )

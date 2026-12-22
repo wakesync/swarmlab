@@ -90,6 +90,20 @@ Email scrubbing matches address-shaped text inside punctuation, Markdown, percen
 
 The corpus export does not try to work out where a secret ends. Once a credential is detected in a text field, or the field already carries a credential tag from the scrubber, the whole field becomes `[REDACTED]`. Email and home-path tags do not trigger this. A credential in an assistant message or tool argument drops the episode. A record whose patch contains a credential fails the substantive-patch gate. Harvests made before this rule may already have lost their credential tags, so re-harvest them from the ledger.
 
+URL credentials are redacted before emails, because the email rule would otherwise take the end of a password and the host and leave the start of the password behind. A password may contain an unescaped `/`, `?`, `#` or quote, so `scheme://user:` followed by `@` or a redaction tag anywhere later in the same whitespace-free token counts as a credential. The same applies to text cut mid-URL by a truncation marker. This can blank an ordinary field, such as minified JSON holding both `redis://cache:6379/0` and an email address.
+
+### Known limits
+
+The guard recognises shapes and names, not secrets in general. It does not catch:
+
+- Secrets with no known name or prefix, such as a random string printed on its own.
+- Known prefixes split before they are recognisable, such as `"sk-" + "proj-..."`.
+- Credential names inside lists or tuples of three or more items, such as `("api_key", "<value>", "x")`, which look like field-name lists.
+- Conditional defaults, such as `key = "<value>" if debug else load()` where the name is not a credential name, or a fallback assigned in a separate branch.
+- URL passwords containing raw whitespace, fully percent-encoded URLs (`postgres%3A%2F%2F...`), and web URLs whose username looks like a host and whose password starts like a port (`https://first.last:1234/x@host`).
+
+Pass known live values with `--secrets-file` to mask them exactly. Review exports before sharing them.
+
 ## Training Targets
 
 The exports are framework-neutral JSONL. Typical uses:

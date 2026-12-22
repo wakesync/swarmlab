@@ -34,15 +34,16 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Final, Literal, cast
 
-from swarmlab.harness.scrub import scrub_pii
+from swarmlab.harness.scrub import iter_url_credentials, scrub_pii, url_credential_start
 
 REDACTED: Final[str] = "[REDACTED]"
 _REDACTED_TAG_RE: Final[re.Pattern[str]] = re.compile(r"\[REDACTED(?::[a-z_]+)?\]")
 # Any tag (even a clipped one) that may stand for a credential. The plain marker is
-# excluded because PII tags collapse to it on export. The second branch is a tag cut
-# short by live_agent's head+tail truncation marker.
+# excluded because PII tags collapse to it on export, and the harness's own prompt
+# hygiene tags never stand for a secret. Unknown names still count. The second branch is
+# a tag cut short by live_agent's head+tail truncation marker.
 _CREDENTIAL_TAG_RE: Final[re.Pattern[str]] = re.compile(
-    r"\[REDACTED(?!\]|:(?:email|home_path|private_ip)\])"
+    r"\[REDACTED(?!\]|:(?:email|home_path|private_ip|fence|prompt_delimiter|prompt_label)\])"
     r"|\[R[EDACT]{0,6}\n?\.\.\.\[truncated "
 )
 _MAX_DECODE_PASSES: Final[int] = 8
@@ -166,11 +167,23 @@ _AUTH_HEADER_RE: Final[re.Pattern[str]] = re.compile(
     r"(?im)(?:^[+-]|(?<=[\s])[+-]|(?<![A-Za-z0-9_-]))Authorization[ \t]*+:\s*+\S"
 )
 
-# URL authority scanner charsets (linear-time, no length cap, handles '@' in passwords).
-_SCHEME_CHARS: Final[frozenset[str]] = frozenset(
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+.-"
+# Signs of URL userinfo: an `@`, or a tag. An older scrubber ran its email rule first, so
+# a tag can hide the `@` and the host. Home path and private IP tags cannot.
+_URL_MARK_RE: Final[re.Pattern[str]] = re.compile(
+    r"@|\[REDACTED(?!:(?:home_path|private_ip)\])(?::[a-z_]{1,64})?\]"
 )
-_URL_AUTHORITY_STOP: Final[frozenset[str]] = frozenset(" \t\r\n/?#\"'`<>")
+# Head+tail truncation markers written by live_agent and freehand.
+_TRUNCATION_RE: Final[re.Pattern[str]] = re.compile(r"\s?(?:\.\.\.)?\[truncated(?: \d+ chars)?\]")
+# A URL cut inside its authority, and the userinfo left on the other side of the cut.
+_URL_AUTHORITY_CUT_RE: Final[re.Pattern[str]] = re.compile(r"""://[^/?#"'`<>]*\Z""")
+_CUT_USERINFO_TAIL_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:\.\.\.)?\s?[^ \t\r\n@\[]*(?:\[(?!REDACTED)[^ \t\r\n@\[]*)*(?:@|\[REDACTED)"
+)
+# Text resuming mid-word after a cut and running into a mark. The scheme and username may
+# be gone, so the end of a password looks like the end of an email address: blank both.
+_CUT_URL_TAIL_RE: Final[re.Pattern[str]] = re.compile(
+    rf"(?:\.\.\.)?+\s?+(?:(?!{_URL_MARK_RE.pattern})\S)++(?:{_URL_MARK_RE.pattern})"
+)
 
 # CLI credential flag matchers.
 _CLI_NAMED_FLAG_RE: Final[re.Pattern[str]] = re.compile(
@@ -1096,38 +1109,29 @@ def _is_safe_assignment(
 
 
 def _has_url_credential(text: str) -> bool:
-    """Linear-time URL userinfo check (unbounded length, handles '@' in passwords)."""
-    if "://" not in text or "@" not in text:
+    """Linear-time URL userinfo check, including URLs an older scrubber or a cut damaged."""
+    if next(iter_url_credentials(text, _URL_MARK_RE), None) is not None:
+        return True
+    if "[truncated" not in text:
         return False
-    pos = 0
-    n = len(text)
-    while True:
-        idx = text.find("://", pos)
-        if idx < 0:
-            break
-        s = idx - 1
-        limit = max(0, idx - 32)
-        while s >= limit and text[s] in _SCHEME_CHARS:
-            s -= 1
-        raw_start = s + 1
-        scheme_start = raw_start
-        while scheme_start < idx and text[scheme_start] in "+-.":
-            scheme_start += 1
-        valid_scheme = (
-            scheme_start < idx
-            and text[scheme_start].isascii()
-            and text[scheme_start].isalpha()
-            and (raw_start == 0 or text[raw_start - 1] not in _SCHEME_CHARS)
-        )
-        auth_start = idx + 3
-        auth_end = auth_start
-        while auth_end < n and text[auth_end] not in _URL_AUTHORITY_STOP:
-            auth_end += 1
-        if valid_scheme and auth_end > auth_start:
-            at = text.rfind("@", auth_start, auth_end)
-            if at > auth_start:
-                return True
-        pos = max(auth_end, idx + 3)
+    cuts = [match.span() for match in _TRUNCATION_RE.finditer(text)]
+    prev_end = 0
+    for idx, (start, end) in enumerate(cuts):
+        next_start = cuts[idx + 1][0] if idx + 1 < len(cuts) else len(text)
+        if _CUT_URL_TAIL_RE.match(text, end, next_start) is not None:
+            return True
+        words = text[prev_end:start].rsplit(None, 1)
+        prev_end = end
+        if not words or text[start - 1].isspace() or "://" not in words[-1]:
+            continue
+        # The cut may have removed the `@`, so treat it as one.
+        if url_credential_start(words[-1], _URL_MARK_RE, len(words[-1])) >= 0:
+            return True
+        # Or it fell inside the userinfo, leaving the `@` at the start of the rest.
+        if _URL_AUTHORITY_CUT_RE.search(words[-1]) is not None and (
+            _CUT_USERINFO_TAIL_RE.match(text, end, next_start) is not None
+        ):
+            return True
     return False
 
 
@@ -1614,8 +1618,9 @@ def detect_credential(text: str, extra_secrets: Sequence[str] = ()) -> str | Non
     if "authorization" in lower_view and _AUTH_HEADER_RE.search(view):
         return "auth_header"
 
-    # URL embedded credentials (user:pass@ or userinfo-only TOKEN@).
-    if _has_url_credential(view):
+    # URL embedded credentials (user:pass@ or userinfo-only TOKEN@). Decoding can turn a
+    # backslash in a password into a line break, so check the original text as well.
+    if _has_url_credential(view) or (view != text and _has_url_credential(text)):
         return "url_userinfo"
 
     # CLI credential flags, fish `set -x` and csh `setenv` exports.
