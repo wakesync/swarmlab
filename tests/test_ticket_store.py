@@ -385,3 +385,79 @@ def test_sigkill(tmp_path: Path) -> None:
     assert e.state == State.LEASED and e.locked and e.generation == 1 and not e.patch
     assert not store.recover(restart=True).sessions
     assert store.stop_all().sessions == ("agent",)
+
+
+def test_r3_strict_lease_and_generation_fencing(tmp_path: Path) -> None:
+    now = 1000.0
+    db = tmp_path / "run"
+
+    def clock() -> float:
+        return now
+
+    store = TicketStore(db, clock=clock)
+    prepare(store, TICKETS[:1])
+    entry = take(store)
+    assert store.intent(entry, "m1", "model", cents=1)
+
+    # (a) Expired writer calling retry(entry, "late") MUST be fenced with ValueError("stale entry").
+    now = entry.expires + 100.0
+    with pytest.raises(ValueError, match="stale entry"):
+        store.retry(entry, "late")
+    with pytest.raises(ValueError, match="stale entry"):
+        store.retry(entry, "late", infrastructure=True)
+    with pytest.raises(ValueError, match="stale entry"):
+        store.reconcile_model_cost(entry, "m1", 5)
+
+    # (b) Stale entry from earlier generation after retry/advance MUST be fenced on reconcile_model_cost.
+    now = 1000.0
+    store2 = TicketStore(tmp_path / "run2", clock=clock)
+    prepare(store2, TICKETS[:1])
+    old_entry = store2.claim(lease_seconds=TICKETS[0].budget.wall_seconds + 60)
+    assert old_entry is not None
+    assert abs(old_entry.expires - (1000.0 + TICKETS[0].budget.wall_seconds + 60.0)) < 1e-9
+    assert store2.intent(old_entry, "m1", "model", cents=1)
+    assert store2.reconcile_model_cost(old_entry, "m1", 2) is True
+
+    # After retry, old_entry is stale and MUST NOT mutate model charges.
+    store2.retry(old_entry, "first failure", infrastructure=False)
+    with pytest.raises(ValueError, match="stale entry"):
+        store2.reconcile_model_cost(old_entry, "m1", 99)
+
+    # After advance to CHECKING, the old LEASED entry is also stale.
+    entry2 = take(store2)
+    assert store2.intent(entry2, "m2", "model", cents=1)
+    store2.advance(entry2, State.CHECKING, patch=SHA)
+    with pytest.raises(ValueError, match="stale entry"):
+        store2.reconcile_model_cost(entry2, "m2", 50)
+    # Even the current CHECKING entry cannot reconcile model cost outside LEASED/REVIEW.
+    checking_entry = store2.entries()[0]
+    with pytest.raises(ValueError, match="stale entry"):
+        store2.reconcile_model_cost(checking_entry, "m2", 50)
+
+
+def test_r3_legacy_intents_table_migrates_remote_id(tmp_path: Path) -> None:
+    db = tmp_path / "legacy.sqlite"
+    with sqlite3.connect(db) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE run(stopped INTEGER, backlog INTEGER, strong INTEGER,
+                cents INTEGER, calls INTEGER, reviews INTEGER DEFAULT 10);
+            INSERT INTO run VALUES(0, 8, 100, 4000, 1000, 10);
+            CREATE TABLE tickets(id TEXT PRIMARY KEY, body TEXT, admitted REAL,
+                state TEXT DEFAULT 'draft', generation INTEGER DEFAULT 0,
+                failures INTEGER DEFAULT 0, infra INTEGER DEFAULT 0,
+                feedback TEXT DEFAULT '', expires REAL DEFAULT 0,
+                locked INTEGER DEFAULT 0, patch TEXT DEFAULT '',
+                reserve INTEGER DEFAULT 0, premium INTEGER DEFAULT 0);
+            CREATE TABLE intents(key TEXT PRIMARY KEY, id TEXT, generation INTEGER,
+                kind TEXT, branch TEXT, sha TEXT, cents INTEGER, strong INTEGER, status TEXT);
+            """
+        )
+    store = TicketStore(db)
+    prepare(store, TICKETS[:1])
+    e = take(store)
+    assert store.intent(e, "vm/T01/1/agent", "vm")
+    store.bind_remote_session(e, "vm/T01/1/agent", "vm-migrated-1")
+    assert store.remote_session_id("vm/T01/1/agent") == "vm-migrated-1"
+    store.retry(e, "retry", infrastructure=True)
+    assert store.pending_remote_sessions() == (("vm/T01/1/agent", "vm-migrated-1"),)

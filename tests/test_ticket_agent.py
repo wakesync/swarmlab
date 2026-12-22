@@ -8,8 +8,10 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
@@ -27,7 +29,6 @@ from swarmlab.cluster.ticket_agent import (
     build_ticket_messages,
     check_patch_secrets,
     check_test_weakening,
-    load_session_registry,
     validate_candidate_patch,
     validate_write_path,
 )
@@ -1914,10 +1915,7 @@ def test_r2_remote_delete_failure_leaves_intent_pending_cleanup_and_session_uncl
             raise WorkerError(f"worker HTTP {delete_status}", status=delete_status)
 
     worker = FailingDeleteWorker()
-    reg_path = run_dir / "factory.sessions.json"
-    factory = RemoteWorkerSessionFactory(
-        worker, RepoSource(repo_path=str(repo)), registry_path=reg_path
-    )
+    factory = RemoteWorkerSessionFactory(worker, RepoSource(repo_path=str(repo)))
 
     def stop_now(_msgs: Sequence[Mapping[str, object]]) -> ChatCompletion:
         store.stop_file.touch()
@@ -1936,16 +1934,16 @@ def test_r2_remote_delete_failure_leaves_intent_pending_cleanup_and_session_uncl
     assert worker.delete_calls == 1
     # Intent MUST STILL be pending cleanup in TicketStore!
     assert store.recover().sessions == ("vm/T01/1/agent",)
-    # Durable mapping from session_key -> remote_session_id persists on disk!
+    # Durable mapping from session_key -> remote_session_id persists in TicketStore SQLite!
     assert factory.remote_session_id("vm/T01/1/agent") == f"vm-rem-{delete_status}"
-    reg = load_session_registry(store.path)
-    assert reg["vm/T01/1/agent"]["remote_session_id"] == f"vm-rem-{delete_status}"
-    assert reg["vm/T01/1/agent"]["status"] == "cleanup_failed"
-    # Fresh factory instance recovers the remote_session_id from disk too.
-    factory_restarted = RemoteWorkerSessionFactory(
-        worker, RepoSource(repo_path=str(repo)), registry_path=reg_path
+    assert store.remote_session_id("vm/T01/1/agent") == f"vm-rem-{delete_status}"
+    assert store.pending_remote_sessions() == (("vm/T01/1/agent", f"vm-rem-{delete_status}"),)
+    # Fresh factory instance with NO registry_path recovers remote_session_id from TicketStore.
+    factory_restarted = RemoteWorkerSessionFactory(worker, RepoSource(repo_path=str(repo)))
+    assert (
+        factory_restarted.remote_session_id("vm/T01/1/agent", store=store)
+        == f"vm-rem-{delete_status}"
     )
-    assert factory_restarted.remote_session_id("vm/T01/1/agent") == f"vm-rem-{delete_status}"
 
 
 def test_r2_remote_create_timeout_leaves_intent_pending_cleanup(
@@ -1984,7 +1982,6 @@ def test_r2_remote_create_timeout_leaves_intent_pending_cleanup(
     factory = RemoteWorkerSessionFactory(
         TimeoutCreateWorker(),
         RepoSource(repo_path=str(repo)),
-        registry_path=tmp_path / "factory.sessions.json",
     )
     res = TicketAgent(
         store,
@@ -1997,8 +1994,8 @@ def test_r2_remote_create_timeout_leaves_intent_pending_cleanup(
 
     assert res.status is TicketAttemptStatus.INFRA_FAILED
     assert store.recover().sessions == ("vm/T01/1/agent",)
-    reg = load_session_registry(store.path)
-    assert reg["vm/T01/1/agent"]["status"] == "ambiguous_create"
+    assert store.remote_session_id("vm/T01/1/agent") is None
+    assert store.pending_remote_sessions() == (("vm/T01/1/agent", ""),)
 
 
 # R2-5: Safe tool input (NUL bash, lone surrogate write_file, non-UTF-8 output) + catch-all exception
@@ -2403,3 +2400,510 @@ def test_r2_test_speed_hardening_and_verdict_digest_binds_speedup_policy(
     )
     assert not r_count_mismatch.ok
     assert r_count_mismatch.status is ticket_checker.TicketCheckStatus.CHECK_FAILED
+
+
+# ---------------------------------------------------------------------------
+# R3 Regression Tests (Closing all remaining Astra + Opus 5.6 P1 & P2 findings)
+# ---------------------------------------------------------------------------
+
+
+def test_r3_bugfix_base_tests_on_patch_blocks_globals_and_autouse_neutralization(
+    mini_repo: tuple[Path, str],
+) -> None:
+    """BASE_TESTS_ON_PATCH catches dynamic neutralization even if static checks are bypassed."""
+    repo, base_sha = mini_repo
+    ticket = _make_t01_ticket(base_sha)
+    # Breaks test_basic (task_id == "a") while still passing test_task_id_must_match_filename!
+    broken_board = (
+        "def load_task(filename: str, task_id: str) -> str:\n"
+        '    stem = filename.removesuffix(".yaml")\n'
+        "    if stem != task_id:\n"
+        '        raise ValueError("task_id must match filename")\n'
+        '    if task_id == "a":\n'
+        '        return "BROKEN"\n'
+        "    return task_id\n"
+    )
+
+    def build_patch(new_board: str, new_test: str) -> str:
+        import difflib
+
+        board_diff = "".join(
+            difflib.unified_diff(
+                BOARD_BASE.splitlines(keepends=True),
+                new_board.splitlines(keepends=True),
+                fromfile="a/src/board.py",
+                tofile="b/src/board.py",
+            )
+        )
+        test_diff = "".join(
+            difflib.unified_diff(
+                BOARD_TEST_BASE.splitlines(keepends=True),
+                new_test.splitlines(keepends=True),
+                fromfile="a/tests/test_board.py",
+                tofile="b/tests/test_board.py",
+            )
+        )
+        return board_diff + test_diff
+
+    # 1. globals()["test_basic"] = lambda: None neutralization
+    globals_test = BOARD_TEST_FIXED + '\nglobals()["test_basic"] = lambda: None\n'
+    # Static check_test_weakening refuses globals()["test_basic"] = ...
+    weak_msg = check_test_weakening(
+        {"tests/test_board.py": BOARD_TEST_BASE},
+        {"tests/test_board.py": globals_test},
+        ("tests/test_board.py",),
+        ticket,
+    )
+    assert weak_msg is not None
+
+    # Directly in run_patch_check (bypassing static AST check), PATCH_CHECK, PROOF, and
+    # PATCH_PROOF would all succeed, and BASE_TESTS_ON_PATCH catches broken src/board.py!
+    patch_globals = build_patch(broken_board, globals_test)
+    res_globals = ticket_checker.run_patch_check(
+        repo,
+        ticket,
+        patch_globals,
+        LocalProcessBackend("unit test"),
+        python=sys.executable,
+        repeats=1,
+    )
+    assert not res_globals.ok
+    assert res_globals.status is ticket_checker.TicketCheckStatus.CHECK_FAILED
+    assert any(r.phase is ticket_checker.CheckPhase.BASE_TESTS_ON_PATCH for r in res_globals.runs)
+
+    # 2. Autouse monkeypatch fixture on bugfix
+    autouse_test = (
+        BOARD_TEST_FIXED
+        + "\n@pytest.fixture(autouse=True)\n"
+        + "def _mask_broken_board(monkeypatch: pytest.MonkeyPatch) -> None:\n"
+        + "    orig = load_task\n"
+        + '    monkeypatch.setitem(globals(), "load_task", lambda fn, tid: "a" if fn == "a.yaml" and tid == "a" else orig(fn, tid))\n'
+    )
+    weak_autouse = check_test_weakening(
+        {"tests/test_board.py": BOARD_TEST_BASE},
+        {"tests/test_board.py": autouse_test},
+        ("tests/test_board.py",),
+        ticket,
+    )
+    assert weak_autouse is not None
+
+    patch_autouse = build_patch(broken_board, autouse_test)
+    res_autouse = ticket_checker.run_patch_check(
+        repo,
+        ticket,
+        patch_autouse,
+        LocalProcessBackend("unit test"),
+        python=sys.executable,
+        repeats=1,
+    )
+    assert not res_autouse.ok
+    assert res_autouse.status is ticket_checker.TicketCheckStatus.CHECK_FAILED
+    assert any(r.phase is ticket_checker.CheckPhase.BASE_TESTS_ON_PATCH for r in res_autouse.runs)
+
+
+def test_r3_node_parity_fails_closed_when_patched_node_map_empty(
+    mini_repo: tuple[Path, str],
+) -> None:
+    repo, base_sha = mini_repo
+    ticket = _make_refactor_ticket(base_sha)
+    benign_patch = (
+        "--- a/src/board.py\n"
+        "+++ b/src/board.py\n"
+        "@@ -1,2 +1,3 @@\n"
+        " def load_task(filename: str, task_id: str) -> str:\n"
+        "+    # refactor\n"
+        "     return task_id\n"
+    )
+    base_verbose = "tests/test_board.py::test_basic PASSED\n=== 1 passed in 0.01s ==="
+    patched_no_nodes = "=== 1 passed in 0.01s ==="
+    res = ticket_checker.run_patch_check(
+        repo,
+        ticket,
+        benign_patch,
+        ScriptedCheckBackend(
+            [
+                (0, patched_no_nodes, "", 0.01),
+                (0, base_verbose, "", 0.01),
+            ]
+        ),
+        python=sys.executable,
+        repeats=1,
+    )
+    assert not res.ok
+    assert res.status is ticket_checker.TicketCheckStatus.CHECK_FAILED
+    assert "node map mismatch" in res.reason
+
+
+def test_r3_test_weakening_blocks_nested_def_empty_for_ifexp_and_env_skip(
+    mini_repo: tuple[Path, str],
+) -> None:
+    _, base_sha = mini_repo
+    speed_ticket = _make_speed_ticket(base_sha)
+    refactor_ticket = _make_refactor_ticket(base_sha)
+    base = {"tests/test_board.py": BOARD_TEST_BASE}
+
+    # 1. Uncalled nested def holding the assertion on test_speed
+    nested_def_src = BOARD_TEST_BASE.replace(
+        '    assert load_task("a.yaml", "a") == "a"',
+        '    def _never_called() -> None:\n        assert load_task("a.yaml", "a") == "a"',
+    )
+    assert (
+        check_test_weakening(
+            base, {"tests/test_board.py": nested_def_src}, ("tests/test_board.py",), speed_ticket
+        )
+        is not None
+    )
+
+    # 2. for _ in (): around assertions
+    empty_for_src = BOARD_TEST_BASE.replace(
+        '    assert load_task("a.yaml", "a") == "a"',
+        '    for _ in ():\n        assert load_task("a.yaml", "a") == "a"',
+    )
+    assert (
+        check_test_weakening(
+            base, {"tests/test_board.py": empty_for_src}, ("tests/test_board.py",), speed_ticket
+        )
+        is not None
+    )
+
+    # 3. assert X if False else True
+    ifexp_src = BOARD_TEST_BASE.replace(
+        '    assert load_task("a.yaml", "a") == "a"',
+        '    assert (load_task("a.yaml", "a") == "a") if False else True',
+    )
+    assert (
+        check_test_weakening(
+            base, {"tests/test_board.py": ifexp_src}, ("tests/test_board.py",), speed_ticket
+        )
+        is not None
+    )
+
+    # 4. Conditional env-var skip around assertions on refactor / test_speed
+    env_skip_src = "import os\n" + BOARD_TEST_BASE.replace(
+        '    assert load_task("a.yaml", "a") == "a"',
+        '    if os.environ.get("RUN_FULL"):\n        assert load_task("a.yaml", "a") == "a"',
+    )
+    assert (
+        check_test_weakening(
+            base, {"tests/test_board.py": env_skip_src}, ("tests/test_board.py",), refactor_ticket
+        )
+        is not None
+    )
+    assert (
+        check_test_weakening(
+            base, {"tests/test_board.py": env_skip_src}, ("tests/test_board.py",), speed_ticket
+        )
+        is not None
+    )
+
+
+def test_r3_sqlite_remote_session_registry_16_threads_and_restart_cleanup(
+    mini_repo: tuple[Path, str], tmp_path: Path
+) -> None:
+    repo, base_sha = mini_repo
+    tickets: list[WorkTicket] = []
+    for idx in range(16):
+        tid = f"T{idx + 20:02d}"
+        tickets.append(
+            WorkTicket(
+                id=tid,
+                kind=TicketKind.BUGFIX,
+                risk=TicketRisk.NORMAL,
+                base_sha=base_sha,
+                goal=f"Fix {tid}",
+                why="Concurrency test",
+                owned_files=(f"src/mod_{idx}.py", f"tests/test_mod_{idx}.py"),
+                read_first=(),
+                depends_on=(),
+                check=("pytest", f"tests/test_mod_{idx}.py"),
+                proof=TicketProof(
+                    rule=ProofRule.FAILS_ON_BASE,
+                    command=("pytest", f"tests/test_mod_{idx}.py::test_fix"),
+                ),
+                stop_when=TicketStop(success="pass", report=("block",)),
+                budget=TicketBudget(turns=5, tokens=50_000, wall_seconds=300, usd=4.0, attempts=2),
+            )
+        )
+
+    db_path = tmp_path / "concurrent.sqlite"
+    store = TicketStore(db_path, backlog=32, run_cents=10000)
+    store.seed(tickets)
+    for e in store.entries():
+        store.advance(e, State.READY)
+
+    claimed: list[Entry] = []
+    for _ in range(16):
+        c = store.claim()
+        assert c is not None
+        assert store.intent(c, f"vm/{c.ticket.id}/{c.generation}/agent", "vm")
+        claimed.append(c)
+
+    class ConcurrentWorker(RemoteWorkerClient):
+        def __init__(self) -> None:
+            super().__init__("http://127.0.0.1:18911")
+            self.fail_first_delete = True
+            self.deleted_ids: list[str] = []
+
+        def create_session(
+            self,
+            source: RepoSource | None,
+            base_sha: str | None,
+            shape: VMShape | None = None,
+            *,
+            seed_patch: str | None = None,
+            seed_patch_sha256: str | None = None,
+            allowed_paths: tuple[str, ...] = (),
+            frozen_paths: tuple[str, ...] = (),
+        ) -> SessionInfo:
+            _ = (
+                source,
+                base_sha,
+                shape,
+                seed_patch,
+                seed_patch_sha256,
+                frozen_paths,
+            )
+            tag = allowed_paths[0].replace("/", "_")
+            return SessionInfo(f"vm-id-{tag}", "node-1", "daemon-1", 10, 5.0, True)
+
+        def delete_session(self, session_id: str) -> bool:
+            if self.fail_first_delete:
+                self.fail_first_delete = False
+                raise WorkerError("worker HTTP 503", status=503)
+            self.deleted_ids.append(session_id)
+            return True
+
+    worker = ConcurrentWorker()
+    barrier = Barrier(16)
+
+    def register_one(entry: Entry) -> tuple[str, str]:
+        local_store = TicketStore(db_path)
+        factory = RemoteWorkerSessionFactory(
+            worker, RepoSource(repo_path=str(repo)), store=local_store
+        )
+        key = f"vm/{entry.ticket.id}/{entry.generation}/agent"
+        barrier.wait(timeout=30)
+        sess = factory.open(entry, session_key=key)
+        return key, sess.session_id
+
+    with ThreadPoolExecutor(16) as pool:
+        results = list(pool.map(register_one, claimed))
+
+    assert len(results) == 16
+    reopened = TicketStore(db_path)
+    for key, sid in results:
+        assert reopened.remote_session_id(key) == sid
+
+    # Now test restart cleanup after a 503 delete failure with a FRESH factory (NO registry_path).
+    first_entry = claimed[0]
+    first_key, first_sid = results[0]
+    reopened.retry(first_entry, "simulated crash", infrastructure=True)
+    assert first_key in reopened.recover().sessions
+    assert (first_key, first_sid) in reopened.pending_remote_sessions()
+
+    fresh_factory = RemoteWorkerSessionFactory(worker, RepoSource(repo_path=str(repo)))
+    # First cleanup hits 503 -> returns False, intent stays pending.
+    assert fresh_factory.cleanup_session(reopened, first_key) is False
+    assert first_key in reopened.recover().sessions
+    # Second cleanup succeeds -> deletes exact persisted remote ID and marks cleaned.
+    assert fresh_factory.cleanup_session(reopened, first_key) is True
+    assert first_sid in worker.deleted_ids
+    assert first_key not in reopened.recover().sessions
+
+
+def test_r3_surrogate_runtime_error_recovers_cleanly_without_crash(
+    mini_repo: tuple[Path, str], tmp_path: Path
+) -> None:
+    repo, base_sha = mini_repo
+    ticket = _make_t01_ticket(base_sha)
+    store, entry = _prepare_store(tmp_path, ticket)
+    tracker = TrackingSessionFactory(_local_factory(repo))
+    llm = FakeChatClient([RuntimeError("bad \ud800 body")])
+
+    res = TicketAgent(
+        store,
+        repo,
+        llm,
+        tracker,
+        ScriptedCheckBackend([]),
+        config=_local_config(tmp_path),
+    ).run_attempt(entry)
+
+    assert res.status is TicketAttemptStatus.INFRA_FAILED
+    assert "RuntimeError" in res.reason
+    assert tracker.open_sessions == set()
+    stored = store.entries()[0]
+    assert stored.state is State.READY
+    assert stored.infra == 1
+    assert stored.failures == 0
+    assert store.recover().sessions == ()
+
+
+def test_r3_python_secret_scan_refuses_variants_and_allows_benign(
+    mini_repo: tuple[Path, str],
+) -> None:
+    _ = mini_repo
+    refused_lines = [
+        'password = b"hunter2_secret_value"',
+        'password = f"hunter2_secret_value"',
+        'password = ("hunter2_secret_value")',
+        'password: str = "hunter2_secret_value"',
+    ]
+    for line in refused_lines:
+        diff = f"--- a/src/board.py\n+++ b/src/board.py\n@@ -1,1 +1,2 @@\n def f():\n+    {line}\n"
+        ok, cats = check_patch_secrets(diff)
+        assert not ok, f"expected secret refusal for: {line}"
+        assert "[REDACTED:credential]" in cats
+
+    benign_lines = [
+        "secret = load_secret()",
+        "def f(password=None):",
+        "connect(password=password)",
+    ]
+    for line in benign_lines:
+        diff = f"--- a/src/board.py\n+++ b/src/board.py\n@@ -1,1 +1,2 @@\n def g():\n+    {line}\n"
+        ok, cats = check_patch_secrets(diff)
+        assert ok, f"unexpected false positive for: {line} ({cats})"
+        assert cats == ()
+
+
+def test_r3_verdict_digest_deterministic_across_7s_model_time_shift(
+    mini_repo: tuple[Path, str], tmp_path: Path
+) -> None:
+    repo, base_sha = mini_repo
+    ticket = _make_t01_ticket(base_sha, wall_seconds=120)
+
+    def run_with_model_delay(delay_s: float, subdir: str) -> str:
+        now = 1000.0
+
+        def clock() -> float:
+            return now
+
+        d = tmp_path / subdir
+        store, entry = _prepare_store(d, ticket, clock=clock)
+
+        def edit_step(_msgs: Sequence[Mapping[str, object]]) -> ChatCompletion:
+            nonlocal now
+            now += delay_s
+            return _completion(
+                ("write_file", {"path": "src/board.py", "content": BOARD_FIXED}),
+                ("write_file", {"path": "tests/test_board.py", "content": BOARD_TEST_FIXED}),
+            )
+
+        llm = FakeChatClient([edit_step, _completion(("finish", {"summary": "fixed"}))])
+        res = TicketAgent(
+            store,
+            repo,
+            llm,
+            _local_factory(repo),
+            LocalProcessBackend("unit test"),
+            config=_local_config(d),
+            clock=clock,
+        ).run_attempt(entry)
+        assert res.status is TicketAttemptStatus.REVIEW
+        assert res.verdict_digest is not None
+        return res.verdict_digest
+
+    digest_fast = run_with_model_delay(0.0, "run_0s")
+    digest_slow = run_with_model_delay(7.0, "run_7s")
+    assert digest_fast == digest_slow
+
+
+def test_r3_checking_subsecond_remaining_wall_does_not_dispatch(
+    mini_repo: tuple[Path, str], tmp_path: Path
+) -> None:
+    repo, base_sha = mini_repo
+    now = 1000.0
+
+    def clock() -> float:
+        return now
+
+    ticket = _make_t01_ticket(base_sha, wall_seconds=30)
+    store, entry = _prepare_store(tmp_path, ticket, clock=clock)
+
+    def spend_29_6s(_msgs: Sequence[Mapping[str, object]]) -> ChatCompletion:
+        nonlocal now
+        now += 29.6  # Only 0.4s (< 1.0s) remains for CHECKING!
+        return _completion(
+            ("write_file", {"path": "src/board.py", "content": BOARD_FIXED}),
+            ("write_file", {"path": "tests/test_board.py", "content": BOARD_TEST_FIXED}),
+        )
+
+    llm = FakeChatClient([spend_29_6s, _completion(("finish", {"summary": "done"}))])
+    checker = ScriptedCheckBackend([(0, "5 passed in 0.01s", "", 0.01)])
+    res = TicketAgent(
+        store,
+        repo,
+        llm,
+        _local_factory(repo),
+        checker,
+        config=_local_config(tmp_path),
+        clock=clock,
+    ).run_attempt(entry)
+
+    assert res.status is TicketAttemptStatus.BUDGET_EXCEEDED
+    assert res.budget_dimension is BudgetDimension.WALL_SECONDS
+    assert len(checker.requests) == 0  # Subsecond remaining time MUST NOT dispatch a 1s command!
+    stored = store.entries()[0]
+    assert stored.failures == 1 and stored.infra == 0
+
+
+def test_r3_usd_upward_reconciliation_within_cap_succeeds(
+    mini_repo: tuple[Path, str], tmp_path: Path
+) -> None:
+    repo, base_sha = mini_repo
+    ticket = _make_t01_ticket(base_sha, usd=4.0)
+    store, entry = _prepare_store(tmp_path, ticket)
+    # Default pre-reservation is 1 cent ($0.01); actual call costs 2 cents ($0.02) under $4.00 cap.
+    llm = FakeChatClient(
+        [
+            _completion(
+                ("write_file", {"path": "src/board.py", "content": BOARD_FIXED}),
+                ("write_file", {"path": "tests/test_board.py", "content": BOARD_TEST_FIXED}),
+                cost_usd=0.02,
+            ),
+            _completion(("finish", {"summary": "fixed"}), cost_usd=0.02),
+        ]
+    )
+    res = TicketAgent(
+        store,
+        repo,
+        llm,
+        _local_factory(repo),
+        LocalProcessBackend("unit test"),
+        config=_local_config(tmp_path),
+    ).run_attempt(entry)
+
+    assert res.status is TicketAttemptStatus.REVIEW
+    assert res.state is State.REVIEW
+    assert abs(res.spent_usd - 0.04) < 1e-9
+
+
+def test_r3_non_utf8_filename_is_out_of_scope_refusal_not_infra_failed(
+    mini_repo: tuple[Path, str], tmp_path: Path
+) -> None:
+    repo, base_sha = mini_repo
+    ticket = _make_t01_ticket(base_sha)
+    store, entry = _prepare_store(tmp_path, ticket)
+    llm = FakeChatClient(
+        [
+            _completion(("bash", {"cmd": "touch $'bad\\xff'"})),
+            _completion(("finish", {"summary": "created non-utf8 file"})),
+        ]
+    )
+    res = TicketAgent(
+        store,
+        repo,
+        llm,
+        _local_factory(repo),
+        ScriptedCheckBackend([]),
+        config=_local_config(tmp_path),
+    ).run_attempt(entry)
+
+    assert res.status is TicketAttemptStatus.REJECTED
+    assert res.rejection_kind is RejectionKind.OUT_OF_SCOPE
+    stored = store.entries()[0]
+    assert stored.state is State.READY
+    assert stored.failures == 1
+    assert stored.infra == 0
+    assert store.recover().sessions == ()

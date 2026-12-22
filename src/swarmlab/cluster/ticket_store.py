@@ -8,6 +8,7 @@ STOP is sticky for the run once observed. PR 4 enforces budget.tokens.
 """
 
 import json
+import math
 import re
 import sqlite3
 import time
@@ -139,7 +140,8 @@ CREATE TABLE IF NOT EXISTS tickets(id TEXT PRIMARY KEY, body TEXT, admitted REAL
     locked INTEGER DEFAULT 0, patch TEXT DEFAULT '',
     reserve INTEGER DEFAULT 0, premium INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS intents(key TEXT PRIMARY KEY, id TEXT, generation INTEGER,
-    kind TEXT, branch TEXT, sha TEXT, cents INTEGER, strong INTEGER, status TEXT);
+    kind TEXT, branch TEXT, sha TEXT, cents INTEGER, strong INTEGER, status TEXT,
+    remote_id TEXT DEFAULT '');
 """
 
 
@@ -176,6 +178,10 @@ class TicketStore:
                             "UPDATE intents SET status=CASE WHEN sha='' THEN 'leased' "
                             "ELSE 'review' END WHERE kind='model' AND status='open'"
                         )
+                    if not any(
+                        r[1] == "remote_id" for r in db.execute("PRAGMA table_info(intents)")
+                    ):
+                        db.execute("ALTER TABLE intents ADD COLUMN remote_id TEXT DEFAULT ''")
                     db.execute(
                         "INSERT INTO run SELECT 0,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM run)",
                         caps,
@@ -295,44 +301,37 @@ class TicketStore:
     def retry(self, e: Entry, feedback: str, *, infrastructure: bool = False) -> None:
         if not feedback or e.state not in (*ACTIVE[:3], State.BATCHED):
             raise ValueError("not retryable")
-        stopped = False
-        with self._transaction() as db:
-            if self.stop_file.exists() or bool(db.execute("SELECT stopped FROM run").fetchone()[0]):
-                self._sweep(db)
-                stopped = True
-            else:
-                # If a live runner explicitly reports a non-infrastructure failure (e.g.
-                # wall_seconds BUDGET_EXCEEDED right at deadline) while it still holds the
-                # unswept LEASED row, record that failure before _sweep would misclassify
-                # the lease as "lease expired" (infrastructure=True).
-                if (
-                    not infrastructure
-                    and e.state == State.LEASED
-                    and e in self._entries(db)
-                    and not self._pending(db, e)
-                ):
-                    self._retry(db, e, feedback, False)
-                    self._sweep(db)
-                    return
-                if not self._sweep(db):
-                    self._current(db, e)
-                    if self._pending(db, e):
-                        raise ValueError("not retryable")
-                    self._retry(db, e, feedback, infrastructure)
-                    return
-                stopped = True
-        if stopped:
-            raise ValueError("run stopped")
+        with self._changing(e) as db:
+            if self._pending(db, e):
+                raise ValueError("reconcile push first")
+            self._retry(db, e, feedback, infrastructure)
+
+    def extend_lease(self, e: Entry, min_expires: float) -> Entry:
+        """Extend an active LEASED entry's lease expiry under strict fencing."""
+        if type(min_expires) not in (int, float) or not math.isfinite(min_expires):
+            raise ValueError("invalid lease expiry")
+        with self._changing(e) as db:
+            if e.state != State.LEASED:
+                raise ValueError("only leased entries can extend lease")
+            new_expires = max(e.expires, float(min_expires))
+            if new_expires <= self.clock():
+                raise ValueError("lease expiry must be in the future")
+            db.execute("UPDATE tickets SET expires=? WHERE id=?", (new_expires, e.ticket.id))
+            return next(x for x in self._entries(db) if x.ticket.id == e.ticket.id)
 
     def reconcile_model_cost(self, e: Entry, key: str, actual_cents: int) -> bool:
         """Reconcile actual integer-cent spend upward for a recorded model intent.
 
         Returns True when both run-level and ticket-level cent caps still hold.
         Never reduces a previously reserved charge or adds an extra turn row.
+        Enforces strict generation, state, and lease fencing via ``_current``.
         """
         if type(actual_cents) is not int or actual_cents < 0:
             raise ValueError("invalid actual cents")
         with self._transaction() as db:
+            self._current(db, e)
+            if e.state not in (State.LEASED, State.REVIEW):
+                raise ValueError("stale entry")
             row = db.execute(
                 "SELECT cents FROM intents WHERE key=? AND id=? AND generation=? AND kind='model'",
                 (key, e.ticket.id, e.generation),
@@ -393,10 +392,18 @@ class TicketStore:
             and turns < (run["reviews"] if e.state == State.REVIEW else e.ticket.budget.turns)
         )
 
-    def claim(self, first_call_cents: int = 1) -> Entry | None:
+    def claim(
+        self, first_call_cents: int = 1, *, lease_seconds: float | None = None
+    ) -> Entry | None:
         """Hold one call until converted to an intent or the lease ends."""
         if type(first_call_cents) is not int or first_call_cents <= 0:
             raise ValueError("invalid reservation")
+        if lease_seconds is not None and (
+            type(lease_seconds) not in (int, float)
+            or not math.isfinite(lease_seconds)
+            or lease_seconds <= 0
+        ):
+            raise ValueError("invalid lease_seconds")
         with self._transaction() as db:
             if self._sweep(db):
                 return None
@@ -411,11 +418,14 @@ class TicketStore:
                 if not self._affords(db, e, first_call_cents, e.strong):
                     continue
                 self._move(db, e, State.LEASED)
+                ttl = (
+                    e.ticket.budget.wall_seconds if lease_seconds is None else float(lease_seconds)
+                )
                 db.execute(
                     "UPDATE tickets SET generation=generation+1,expires=?,patch='',"
                     "reserve=?,premium=? WHERE id=?",
                     (
-                        self.clock() + e.ticket.budget.wall_seconds,
+                        self.clock() + ttl,
                         first_call_cents,
                         e.strong,
                         e.ticket.id,
@@ -454,7 +464,8 @@ class TicketStore:
             elif kind != "vm":
                 raise ValueError("unknown action")
             inserted = db.execute(
-                "INSERT INTO intents VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+                "INSERT INTO intents(key,id,generation,kind,branch,sha,cents,strong,status,"
+                "remote_id) VALUES(?,?,?,?,?,?,?,?,?,'') ON CONFLICT DO NOTHING",
                 (
                     key,
                     e.ticket.id,
@@ -485,6 +496,45 @@ class TicketStore:
                     raise ValueError("invalid remote SHA")
                 self._move(db, e, State.REVIEW if remote_sha == row["sha"] else State.HELD)
             db.execute("UPDATE intents SET status=? WHERE key=?", (remote_sha or "absent", key))
+
+    def bind_remote_session(self, e: Entry, key: str, remote_id: str) -> None:
+        """Durably bind a remote VM session ID to an existing VM intent."""
+        if not key or not remote_id or "\x00" in key or "\x00" in remote_id:
+            raise ValueError("invalid remote session binding")
+        with self._transaction() as db:
+            row = db.execute(
+                "SELECT status, remote_id FROM intents "
+                "WHERE key=? AND id=? AND generation=? AND kind='vm'",
+                (key, e.ticket.id, e.generation),
+            ).fetchone()
+            if row is None or row["status"] == "done":
+                raise ValueError("unknown or closed vm intent")
+            if row["remote_id"] and row["remote_id"] != remote_id:
+                raise ValueError("vm intent already bound to a different remote session")
+            db.execute("UPDATE intents SET remote_id=? WHERE key=?", (remote_id, key))
+
+    def remote_session_id(self, key: str) -> str | None:
+        """Return the durably bound remote VM session ID for ``key``, if any."""
+        if not key:
+            return None
+        with self._transaction() as db:
+            row = db.execute(
+                "SELECT remote_id FROM intents WHERE key=? AND kind='vm'",
+                (key,),
+            ).fetchone()
+            if row is None:
+                return None
+            val = row["remote_id"]
+            return val if isinstance(val, str) and val else None
+
+    def pending_remote_sessions(self) -> tuple[tuple[str, str], ...]:
+        """Return ``(key, remote_id)`` pairs for VM intents pending cleanup."""
+        with self._transaction() as db:
+            rows = db.execute(
+                "SELECT key, remote_id FROM intents "
+                "WHERE kind='vm' AND status='cleanup' ORDER BY key"
+            ).fetchall()
+            return tuple((str(r["key"]), str(r["remote_id"] or "")) for r in rows)
 
     def cleaned(self, key: str) -> None:
         with self._transaction() as db:

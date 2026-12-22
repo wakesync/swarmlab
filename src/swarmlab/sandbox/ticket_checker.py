@@ -236,6 +236,7 @@ class CheckPhase(StrEnum):
     MUTATION = "mutation"
     PATCH_CHECK = "patch_check"
     PATCH_PROOF = "patch_proof"
+    BASE_TESTS_ON_PATCH = "base_tests_on_patch"
     EXTRA_CHECK = "extra_check"
 
 
@@ -937,6 +938,13 @@ def _assert_node_parity(
             f"{label}: patched passed count dropped ({patched_passed} < {base_passed})",
         )
 
+    if bool(base_nodes) != bool(patched_nodes):
+        raise _Stop(
+            TicketCheckStatus.CHECK_FAILED,
+            f"{label}: pytest node map mismatch "
+            f"(base={len(base_nodes)}, patched={len(patched_nodes)})",
+        )
+
     if base_nodes and patched_nodes:
         missing = sorted(set(base_nodes) - set(patched_nodes))
         if missing:
@@ -977,6 +985,7 @@ class _PatchVerifier:
         total_timeout_seconds: int,
         verify_speedup: bool,
         cancel_check: Callable[[], bool] | None = None,
+        deadline: float | None = None,
     ) -> None:
         self.ticket = ticket
         self.patch = patch
@@ -991,7 +1000,8 @@ class _PatchVerifier:
         self.total_timeout_seconds = total_timeout_seconds
         self.verify_speedup = verify_speedup
         self.cancel_check = cancel_check
-        self.deadline = clock() + total_timeout_seconds
+        policy_deadline = clock() + total_timeout_seconds
+        self.deadline = policy_deadline if deadline is None else min(policy_deadline, deadline)
         self.runs: list[CheckRun] = []
         self.accepted = (
             backend.security_acceptance
@@ -1016,9 +1026,8 @@ class _PatchVerifier:
     ) -> _RunStats:
         self._check_cancelled()
         remaining = self.deadline - self.clock()
-        if remaining <= 0:
+        if remaining < 1.0:
             raise _Stop(TicketCheckStatus.TIMED_OUT, "total time budget exhausted")
-        run_timeout = min(self.command_timeout_seconds, max(1, math.ceil(remaining)))
         argv = command.argv(self.python, seed=index, verbose=command.tool is CheckTool.PYTEST)
         with tempfile.TemporaryDirectory(prefix="ticket-patch-check-") as temp:
             root = Path(temp) / "repo"
@@ -1037,6 +1046,10 @@ class _PatchVerifier:
                 )
                 return _RunStats(missing, {}, {}, 0.0)
             self._check_cancelled()
+            remaining = self.deadline - self.clock()
+            if remaining < 1.0:
+                raise _Stop(TicketCheckStatus.TIMED_OUT, "total time budget exhausted")
+            run_timeout = min(self.command_timeout_seconds, math.floor(remaining))
             accepted, self.accepted = self.accepted, False
             output = self.backend.run(
                 ExecutionRequest(
@@ -1123,6 +1136,7 @@ class _PatchVerifier:
         if outcome is not RunOutcome.PASSED:
             raise _Stop(TicketCheckStatus.CHECK_FAILED, f"patched check: {outcome}")
 
+        base_check: _RunStats | None = None
         if check.tool is CheckTool.PYTEST:
             if all(path in self.base_paths for path in check.paths):
                 base_check = self._run_once(CheckPhase.CHECK, 0, check, None, None)
@@ -1167,6 +1181,71 @@ class _PatchVerifier:
                     )
                 if proof.tool is CheckTool.PYTEST:
                     _assert_no_skips(pat_counts, pat_nodes, label="proof")
+                modified_base_tests = tuple(
+                    sorted(
+                        {
+                            path
+                            for path, _ in sections
+                            if path.startswith("tests/") and path in self.base_paths
+                        }
+                    )
+                )
+                if modified_base_tests:
+                    source_sections = [
+                        sec for path, sec in sections if not path.startswith("tests/")
+                    ]
+                    source_patch = "".join(source_sections) if source_sections else None
+                    base_commands: list[tuple[CheckCommand, _RunStats | None]] = []
+                    if (
+                        check.tool is CheckTool.PYTEST
+                        and all(path in self.base_paths for path in check.paths)
+                        and (
+                            base_check is None
+                            or base_check.outcome is not RunOutcome.TARGET_MISSING
+                        )
+                    ):
+                        base_commands.append((check, base_check))
+                        uncovered = tuple(
+                            path
+                            for path in modified_base_tests
+                            if is_pytest_target(path)
+                            and not any(
+                                covers_pytest_target(target, path) for target in check.targets
+                            )
+                        )
+                        if uncovered:
+                            base_commands.append((CheckCommand(CheckTool.PYTEST, uncovered), None))
+                    else:
+                        base_pytest_files = tuple(
+                            path for path in modified_base_tests if is_pytest_target(path)
+                        )
+                        if base_pytest_files:
+                            base_commands.append(
+                                (CheckCommand(CheckTool.PYTEST, base_pytest_files), None)
+                            )
+                    for base_cmd, ref_stats in base_commands:
+                        b_out, b_counts, b_nodes, _ = self._repeat(
+                            CheckPhase.BASE_TESTS_ON_PATCH, base_cmd, source_patch
+                        )
+                        if b_out is not RunOutcome.PASSED:
+                            raise _Stop(
+                                TicketCheckStatus.CHECK_FAILED,
+                                f"base tests on source-only patch: {b_out}",
+                            )
+                        if ref_stats is not None and ref_stats.outcome in (
+                            RunOutcome.PASSED,
+                            RunOutcome.FAILED,
+                        ):
+                            _assert_node_parity(
+                                ref_stats.counts,
+                                ref_stats.nodes,
+                                b_counts,
+                                b_nodes,
+                                label="base_tests_on_patch",
+                                require_exact_count=ref_stats.outcome is RunOutcome.PASSED,
+                            )
+                        else:
+                            _assert_no_skips(b_counts, b_nodes, label="base_tests_on_patch")
             case ProofRule.CATCHES_MUTATIONS:
                 assert proof is not None
                 for number in range(len(self.mutants)):
@@ -1344,6 +1423,7 @@ def run_patch_check(
     extra_checks: Sequence[Sequence[str]] = (),
     verify_speedup: bool = True,
     cancel_check: Callable[[], bool] | None = None,
+    deadline: float | None = None,
 ) -> TicketCheckResult:
     """Verify a candidate ticket patch in fresh checkouts via ``ExecutionBackend``.
 
@@ -1391,6 +1471,7 @@ def run_patch_check(
             total_timeout_seconds=total_timeout_seconds,
             verify_speedup=verify_speedup,
             cancel_check=cancel_check,
+            deadline=deadline,
         )
         verifier.execute(check, proof, parsed_extras)
     except TicketCheckError as exc:
