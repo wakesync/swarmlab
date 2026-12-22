@@ -16,11 +16,21 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 
 from swarmlab.contracts.models import SandboxKind
+from swarmlab.contracts.work_ticket import (
+    ProofRule,
+    TicketMutation,
+    WorkTicket,
+    covers_pytest_target,
+    is_frozen_name,
+    is_frozen_path,
+    is_pytest_target,
+    is_repository_path,
+)
 
 from .patch_guard import inspect_unified_diff
 from .protocol import ExecutionBackend, ExecutionOutput, ExecutionRequest
@@ -29,39 +39,21 @@ GUEST_PYTHON = "/opt/swarmlab-venv/bin/python"
 ARCH_LINT = "scripts/arch_lint.py"
 REPEATS = 3
 MAX_TARGETS = 64
-MAX_TARGET_CHARS = 512
+MAX_TARGET_CHARS = 4096
 MAX_TREE_BYTES = 256 * 1024 * 1024
 MAX_COMMAND_SECONDS = 900
 MAX_TOTAL_SECONDS = 3600
 # A test patch may add tests and a mutation may break code, never the reverse. Neither
 # may touch the configuration or gates that decide what a pass means.
 _TEST_PATHS = ("tests",)
-_MUTATION_PATHS = ("src", "scripts")
-_FROZEN_PATHS = (
-    "**/conftest.py",
-    # A nested config file would replace the repository's own settings.
-    "**/pytest.ini",
-    "**/.pytest.ini",
-    "**/pytest.toml",
-    "**/.pytest.toml",
-    "**/pyproject.toml",
-    "**/tox.ini",
-    "**/setup.cfg",
-    "**/ruff.toml",
-    "**/.ruff.toml",
-    "scripts/gate.py",
-    ARCH_LINT,
-)
+_MUTATION_PATHS = ("src/", "scripts/")
 
-_SEGMENT = r"[A-Za-z0-9_][A-Za-z0-9_.-]*"
-_SOURCE_PATH = re.compile(rf"(?:src|tests|scripts)(?:/{_SEGMENT})*")
-_PYTEST_TARGET = re.compile(
-    rf"tests/(?:{_SEGMENT}/)*test_[A-Za-z0-9_]+\.py"
-    r"(?:(?:::[A-Za-z_][A-Za-z0-9_]*)+(?:\[[A-Za-z0-9_.,:=+@/-]+\])?)?"
-)
 _MISSING_TARGET = re.compile(r"(?m)^ERROR: (?:not found|file or directory not found): ")
-_SOME_PASSED = re.compile(r"\b[1-9][0-9]* passed\b")
-_SOME_FAILED = re.compile(r"\b[1-9][0-9]* failed\b")
+# "1 failed, 2 passed in 0.12s", with " (0:01:05)" appended from one minute on.
+_COUNT = r"[0-9]{1,9} [a-z]+(?: [a-z]+)*"
+_SUMMARY = re.compile(
+    rf"(?P<counts>{_COUNT}(?:, {_COUNT})*) in [0-9]+(?:\.[0-9]+)?s(?: \([0-9a-z:, ]+\))?"
+)
 
 
 class TicketCheckError(ValueError):
@@ -96,9 +88,9 @@ class CheckCommand:
             if len(target) > MAX_TARGET_CHARS:
                 raise TicketCheckError("target too long")
             if self.tool is CheckTool.PYTEST:
-                allowed = _PYTEST_TARGET.fullmatch(target)
+                allowed = is_pytest_target(target)
             else:
-                allowed = target == "." or _SOURCE_PATH.fullmatch(target)
+                allowed = target == "." or is_repository_path(target)
             if not allowed:
                 raise TicketCheckError(f"target not allowed: {target!r}")
 
@@ -185,20 +177,35 @@ class RunOutcome(StrEnum):
     ERROR = "error"
 
 
+def _pytest_counts(stdout: str) -> dict[str, int]:
+    """Counts from pytest's summary, which is the last line it prints.
+
+    Only that line counts, because a test can write a fake summary earlier.
+    """
+    match = _SUMMARY.fullmatch(stdout.rstrip().rsplit("\n", 1)[-1])
+    if match is None:
+        return {}
+    pairs = (part.split(" ", 1) for part in match["counts"].split(", "))
+    return {name: int(count) for count, name in pairs}
+
+
 def classify(command: CheckCommand, output: ExecutionOutput) -> RunOutcome:
     """Separate a real failing check from a tool that never got to check anything."""
     if output.timed_out:
         return RunOutcome.TIMED_OUT
+    if output.is_truncated:
+        # Backends turn truncated output into exit 1, which says nothing about the check.
+        return RunOutcome.ERROR
     code = output.returncode
     if command.tool is CheckTool.PYTEST:
-        summary = output.stdout[-4096:]
+        counts = _pytest_counts(output.stdout)
         if code == 0:
-            return RunOutcome.PASSED if _SOME_PASSED.search(summary) else RunOutcome.VACUOUS
+            if any(counts.get(name) for name in ("failed", "error", "errors")):
+                return RunOutcome.ERROR
+            return RunOutcome.PASSED if counts.get("passed") else RunOutcome.VACUOUS
         if code == 4 and _MISSING_TARGET.search(output.stderr):
             return RunOutcome.TARGET_MISSING
-        # Backends also turn truncated output into exit 1, so require the summary.
-        failed = code == 1 and _SOME_FAILED.search(summary)
-        return RunOutcome.FAILED if failed else RunOutcome.ERROR
+        return RunOutcome.FAILED if code == 1 and counts.get("failed") else RunOutcome.ERROR
     if code == 0:
         return RunOutcome.PASSED
     # Findings go to stdout. A traceback or missing module also exits 1, on stderr only.
@@ -207,6 +214,8 @@ def classify(command: CheckCommand, output: ExecutionOutput) -> RunOutcome:
 
 class CheckPhase(StrEnum):
     CHECK = "check"
+    # The check again once ``test_patch`` has created its target.
+    NEW_CHECK = "new_check"
     PROOF = "proof"
     # The proof on unmutated code. It must pass or a caught mutation means nothing.
     CONTROL = "control"
@@ -238,15 +247,44 @@ class Disposition(StrEnum):
 class TicketCheckRequest:
     base_sha: str
     check: tuple[str, ...]
-    # Must fail on base, or with ``mutation_patch`` must pass on base and then fail.
+    # Must fail on base, or with ``mutations`` must pass on base and fail under each one.
     proof: tuple[str, ...] | None = None
-    # Adds the new tests for the proof runs only. The check always sees untouched base.
+    # Adds the new tests. The first check runs always see untouched base.
     test_patch: str | None = None
-    mutation_patch: str | None = None
-    # Set when the ticket creates the check's test file, so it cannot pass on base yet.
+    # Applied one at a time, so a caught mutation cannot hide a surviving one.
+    mutations: tuple[TicketMutation, ...] = ()
+    # Set when the ticket creates the check's test, so it cannot pass on base yet. The
+    # check must then run every proof target, and is run again with ``test_patch``.
     check_target_is_new: bool = False
     command_timeout_seconds: int = 180
     total_timeout_seconds: int = 1200
+
+
+def request_for_ticket(
+    ticket: WorkTicket, *, test_patch: str | None = None, check_target_is_new: bool = False
+) -> TicketCheckRequest:
+    """Build the base check for a ticket that already passed ``lint_tickets``.
+
+    Claims and speedups are not checked here. A refactor's proof tests must pass on base,
+    and the linter makes the check cover them, so the check alone is enough.
+    """
+    proof: tuple[str, ...] | None = None
+    match ticket.proof.rule:
+        case ProofRule.FAILS_ON_BASE | ProofRule.SAME_TESTS_FASTER:
+            proof = ticket.proof.command
+        case ProofRule.CATCHES_MUTATIONS:
+            # The new tests are what the check runs.
+            proof = ticket.check
+        case ProofRule.CLAIMS_MATCH_CODE | ProofRule.BEHAVIOR_UNCHANGED:
+            pass
+    return TicketCheckRequest(
+        base_sha=ticket.base_sha,
+        check=ticket.check,
+        proof=proof,
+        test_patch=test_patch,
+        mutations=ticket.proof.mutations,
+        check_target_is_new=check_target_is_new,
+    )
 
 
 @dataclass(frozen=True)
@@ -261,6 +299,8 @@ class CheckRun:
     stdout_sha256: str
     stderr_sha256: str
     environment_digest: str | None
+    # Position in ``TicketCheckRequest.mutations`` for mutation runs.
+    mutation: int | None = None
 
 
 @dataclass(frozen=True)
@@ -271,6 +311,10 @@ class TicketCheckResult:
     runs: tuple[CheckRun, ...]
     sandbox_kind: SandboxKind
     security_acceptance: bool
+    # Digest of the exact check and proof commands and ``check_target_is_new``.
+    request_sha256: str
+    test_patch_sha256: str | None
+    mutations_sha256: str | None
 
     @property
     def ok(self) -> bool:
@@ -290,7 +334,7 @@ class TicketCheckResult:
 
     @property
     def verdict_digest(self) -> str:
-        """Digest of the decision and its evidence, without timing.
+        """Digest of the inputs, the decision and its evidence, without timing.
 
         Output and environment digests are left out too: pytest prints elapsed time, and
         some backends include a per-VM ID in the environment digest.
@@ -300,11 +344,14 @@ class TicketCheckResult:
             self.status,
             self.reason,
             self.base_sha,
+            self.request_sha256,
+            self.test_patch_sha256,
+            self.mutations_sha256,
             self.sandbox_kind,
             self.security_acceptance,
-            [[r.phase, r.index, r.argv, r.outcome, r.exit_code] for r in self.runs],
+            [[r.phase, r.mutation, r.index, r.argv, r.outcome, r.exit_code] for r in self.runs],
         ]
-        return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
+        return _json_sha(payload)
 
 
 def verdicts_identical(results: Sequence[TicketCheckResult]) -> bool:
@@ -314,6 +361,20 @@ def verdicts_identical(results: Sequence[TicketCheckResult]) -> bool:
 
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _json_sha(payload: object) -> str:
+    return _sha(json.dumps(payload, separators=(",", ":")))
+
+
+def _normalized(command: tuple[str, ...] | None) -> list[str] | None:
+    """The exact argument list, so two spellings of one command have one digest."""
+    if command is None:
+        return None
+    try:
+        return list(parse_check_command(command).argv())
+    except TicketCheckError:
+        return ["refused", *command]
 
 
 def _git(cwd: Path, *args: str, data: bytes | None = None) -> bytes:
@@ -376,14 +437,30 @@ def _load_base(repo: Path, base_sha: str) -> tuple[_BaseFile, ...]:
     return tuple(files)
 
 
-def _materialize(root: Path, files: tuple[_BaseFile, ...], patches: tuple[str, ...]) -> None:
+def _mutate(files: tuple[_BaseFile, ...], mutation: TicketMutation) -> tuple[_BaseFile, ...]:
+    """Return the base tree with one mutation. ``old`` must identify exactly one place."""
+    target = next((file for file in files if file.path == mutation.path), None)
+    if target is None:
+        raise TicketCheckError(f"mutation target is not a file on base: {mutation.path!r}")
+    old = mutation.old.encode()
+    at = target.data.find(old)
+    if at < 0:
+        raise TicketCheckError(f"mutation text does not occur in {mutation.path!r}")
+    # Searching from the next byte also finds a second match that overlaps the first.
+    if target.data.find(old, at + 1) >= 0:
+        raise TicketCheckError(f"mutation text occurs more than once in {mutation.path!r}")
+    data = target.data[:at] + mutation.new.encode() + target.data[at + len(old) :]
+    return tuple(replace(file, data=data) if file is target else file for file in files)
+
+
+def _materialize(root: Path, files: tuple[_BaseFile, ...], patch: str | None) -> None:
     root.mkdir(mode=0o755)
     for file in files:
         dest = root / file.path
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(file.data)
         dest.chmod(file.mode)
-    for patch in patches:
+    if patch is not None:
         _git(root, "apply", "--whitespace=nowarn", "-", data=patch.encode())
 
 
@@ -407,15 +484,30 @@ class _Preflight:
     ) -> None:
         self.request = request
         self.files = files
+        # Built first, so an ambiguous mutation is refused before anything runs.
+        self.mutants = tuple(_mutate(files, mutation) for mutation in request.mutations)
         self.backend = backend
         self.python = python
         self.clock = clock
         self.deadline = clock() + request.total_timeout_seconds
         self.runs: list[CheckRun] = []
-        self.accepted = backend.security_acceptance
+        self.accepted = (
+            backend.security_acceptance
+            and backend.sandbox_kind is SandboxKind.OPENSWARM_FIRECRACKER
+        )
+
+    @property
+    def security_acceptance(self) -> bool:
+        """True only if the sandbox executed something and accepted every run."""
+        return self.accepted and any(run.exit_code is not None for run in self.runs)
 
     def _run(
-        self, phase: CheckPhase, index: int, command: CheckCommand, patches: tuple[str, ...]
+        self,
+        phase: CheckPhase,
+        index: int,
+        command: CheckCommand,
+        patch: str | None,
+        mutation: int | None,
     ) -> RunOutcome:
         # Never shorten a run to fit: that would turn a slow host into a flaky verdict.
         if self.deadline - self.clock() < self.request.command_timeout_seconds:
@@ -425,7 +517,8 @@ class _Preflight:
         with tempfile.TemporaryDirectory(prefix="ticket-check-") as temp:
             root = Path(temp) / "repo"
             try:
-                _materialize(root, self.files, patches)
+                files = self.files if mutation is None else self.mutants[mutation]
+                _materialize(root, files, patch)
             except subprocess.CalledProcessError as exc:
                 reason = "patch does not apply to base"
                 raise _Stop(TicketCheckStatus.INVALID_REQUEST, reason) from exc
@@ -433,7 +526,7 @@ class _Preflight:
                 missing = RunOutcome.TARGET_MISSING
                 empty = _sha("")
                 self.runs.append(
-                    CheckRun(phase, index, argv, missing, None, 0.0, empty, empty, None)
+                    CheckRun(phase, index, argv, missing, None, 0.0, empty, empty, None, mutation)
                 )
                 return missing
             output = self.backend.run(
@@ -446,6 +539,12 @@ class _Preflight:
             )
         if output.sandbox_kind is not self.backend.sandbox_kind:
             raise RuntimeError("backend reported a different sandbox")
+        # Same rule as the Witness: only a Firecracker backend may claim acceptance.
+        if output.security_acceptance and not (
+            self.backend.security_acceptance
+            and output.sandbox_kind is SandboxKind.OPENSWARM_FIRECRACKER
+        ):
+            raise RuntimeError("backend label mismatch")
         self.accepted = self.accepted and output.security_acceptance
         outcome = classify(command, output)
         self.runs.append(
@@ -459,22 +558,28 @@ class _Preflight:
                 _sha(output.stdout),
                 _sha(output.stderr),
                 output.environment_digest,
+                mutation,
             )
         )
         return outcome
 
     def _repeat(
-        self, phase: CheckPhase, command: CheckCommand, patches: tuple[str, ...] = ()
+        self,
+        phase: CheckPhase,
+        command: CheckCommand,
+        patch: str | None = None,
+        mutation: int | None = None,
     ) -> RunOutcome:
         """The outcome all repeats agree on. Disagreement means flaky."""
+        name = phase if mutation is None else f"{phase} {mutation}"
         first: RunOutcome | None = None
         for index in range(REPEATS):
-            outcome = self._run(phase, index, command, patches)
+            outcome = self._run(phase, index, command, patch, mutation)
             if first is not None and outcome is not first:
-                reason = f"{phase} runs disagree: {first}, then {outcome}"
+                reason = f"{name} runs disagree: {first}, then {outcome}"
                 raise _Stop(TicketCheckStatus.FLAKY, reason)
             if outcome is RunOutcome.TIMED_OUT:
-                raise _Stop(TicketCheckStatus.TIMED_OUT, f"{phase} timed out")
+                raise _Stop(TicketCheckStatus.TIMED_OUT, f"{name} timed out")
             if outcome is RunOutcome.TARGET_MISSING:
                 return outcome
             first = outcome
@@ -493,37 +598,69 @@ class _Preflight:
             raise _Stop(TicketCheckStatus.CHECK_FAILED, f"check on base: {outcome}")
         if proof is None:
             return
-        tests = () if request.test_patch is None else (request.test_patch,)
-        phase = CheckPhase.PROOF if request.mutation_patch is None else CheckPhase.CONTROL
+        tests = request.test_patch
+        if request.check_target_is_new and tests is None:
+            raise _Stop(TicketCheckStatus.PROOF_PENDING, "check target does not exist on base")
+        phase = CheckPhase.CONTROL if request.mutations else CheckPhase.PROOF
         outcome = self._repeat(phase, proof, tests)
         if outcome is RunOutcome.TARGET_MISSING:
-            if tests:
+            if tests is not None:
                 reason = "proof target is missing even with test_patch"
                 raise _Stop(TicketCheckStatus.PROOF_INVALID, reason)
             raise _Stop(TicketCheckStatus.PROOF_PENDING, "proof target does not exist on base")
-        survived = TicketCheckStatus.PROOF_NOT_FAILING
-        if request.mutation_patch is not None:
-            if outcome is not RunOutcome.PASSED:
-                reason = f"proof without the mutation: {outcome}"
+        if not request.mutations:
+            self._require_failure(phase, outcome, TicketCheckStatus.PROOF_NOT_FAILING)
+        elif outcome is not RunOutcome.PASSED:
+            reason = f"proof without a mutation: {outcome}"
+            raise _Stop(TicketCheckStatus.PROOF_INVALID, reason)
+        if request.check_target_is_new and check != proof:
+            # The check runs the proof too, so it must reach the same outcome.
+            found = self._repeat(CheckPhase.NEW_CHECK, check, tests)
+            if found is not outcome:
+                reason = f"check with test_patch: {found}, but proof: {outcome}"
                 raise _Stop(TicketCheckStatus.PROOF_INVALID, reason)
-            phase = CheckPhase.MUTATION
-            outcome = self._repeat(phase, proof, (*tests, request.mutation_patch))
-            survived = TicketCheckStatus.MUTATION_SURVIVED
+        for number in range(len(request.mutations)):
+            outcome = self._repeat(CheckPhase.MUTATION, proof, tests, number)
+            name = f"{CheckPhase.MUTATION} {number}"
+            self._require_failure(name, outcome, TicketCheckStatus.MUTATION_SURVIVED)
+
+    @staticmethod
+    def _require_failure(name: str, outcome: RunOutcome, passed: TicketCheckStatus) -> None:
         if outcome is RunOutcome.PASSED:
-            raise _Stop(survived, f"{phase} run passed, it must fail")
+            raise _Stop(passed, f"{name} run passed, it must fail")
         if outcome is not RunOutcome.FAILED:
             # A collection error or crash is not a test catching something.
-            raise _Stop(TicketCheckStatus.PROOF_INVALID, f"{phase} run: {outcome}")
+            raise _Stop(TicketCheckStatus.PROOF_INVALID, f"{name} run: {outcome}")
 
 
-def _guard(name: str, patch: str | None, allowed: tuple[str, ...]) -> None:
-    if patch is not None:
-        guard = inspect_unified_diff(patch, allowed, _FROZEN_PATHS)
-        if not guard.ok:
-            raise TicketCheckError(f"{name}: {guard.reason}")
+def _validate_test_patch(patch: str) -> None:
+    guard = inspect_unified_diff(patch, _TEST_PATHS, ())
+    if not guard.ok:
+        raise TicketCheckError(f"test_patch: {guard.reason}")
+    if any(map(is_frozen_path, guard.touched_paths)):
+        raise TicketCheckError("test_patch: frozen path")
 
 
-def _validate(request: TicketCheckRequest) -> tuple[CheckCommand, CheckCommand | None]:
+def _validate_mutations(mutations: tuple[TicketMutation, ...]) -> None:
+    if len(set(mutations)) != len(mutations):
+        raise TicketCheckError("mutations: listed more than once")
+    for mutation in mutations:
+        path = mutation.path
+        if not is_repository_path(path):
+            raise TicketCheckError(f"mutations: not an exact repository path: {path!r}")
+        # A ticket may not own verifier source under src/, but its tests may prove they
+        # catch a bug there: the mutated copy is thrown away. Files that configure or
+        # gate a run stay frozen, because changing them would change what a failure means.
+        if is_frozen_name(path) or (is_frozen_path(path) and not path.startswith("src/")):
+            raise TicketCheckError(f"mutations: frozen path: {path!r}")
+        if not path.startswith(_MUTATION_PATHS):
+            raise TicketCheckError(f"mutations: outside allowed paths: {path!r}")
+        if mutation.old == mutation.new:
+            raise TicketCheckError(f"mutations: changes nothing: {path!r}")
+
+
+def validate_request(request: TicketCheckRequest) -> tuple[CheckCommand, CheckCommand | None]:
+    """Parse both commands and refuse any input that is wrong without looking at base."""
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", request.base_sha):
         raise TicketCheckError("base_sha must be a full commit ID")
     if not 1 <= request.command_timeout_seconds <= MAX_COMMAND_SECONDS:
@@ -532,12 +669,19 @@ def _validate(request: TicketCheckRequest) -> tuple[CheckCommand, CheckCommand |
         raise TicketCheckError("total timeout out of range")
     check = parse_check_command(request.check)
     proof = None if request.proof is None else parse_check_command(request.proof)
-    if proof is None and (request.test_patch is not None or request.mutation_patch is not None):
+    if proof is None and (request.test_patch is not None or request.mutations):
         raise TicketCheckError("a test patch or mutation needs a proof command")
-    if proof is None and request.check_target_is_new:
-        raise TicketCheckError("a new check target needs a proof command")
-    _guard("test_patch", request.test_patch, _TEST_PATHS)
-    _guard("mutation_patch", request.mutation_patch, _MUTATION_PATHS)
+    if request.check_target_is_new:
+        if proof is None:
+            raise TicketCheckError("a new check target needs a proof command")
+        if not (check.tool is proof.tool is CheckTool.PYTEST):
+            raise TicketCheckError("a new check target needs a pytest check and proof")
+        for node in proof.targets:
+            if not any(covers_pytest_target(target, node) for target in check.targets):
+                raise TicketCheckError(f"check does not run proof target {node!r}")
+    if request.test_patch is not None:
+        _validate_test_patch(request.test_patch)
+    _validate_mutations(request.mutations)
     return check, proof
 
 
@@ -552,13 +696,13 @@ def run_base_check(
     """Decide whether a ticket's check and proof behave as declared on ``base_sha``.
 
     The check must pass ``REPEATS`` times on untouched base. The proof must then fail
-    every time, or with a mutation pass every time without it and fail every time with it.
+    every time, or with mutations pass every time on base and fail every time under each.
     Patches are untrusted input, so production callers must supply a microVM backend.
     """
     preflight: _Preflight | None = None
     status, reason = TicketCheckStatus.OK, "check and proof behave as declared"
     try:
-        check, proof = _validate(request)
+        check, proof = validate_request(request)
         if not backend.is_available():
             raise RuntimeError("sandbox backend unavailable")
         files = _load_base(repo_path.resolve(), request.base_sha)
@@ -577,5 +721,12 @@ def run_base_check(
         base_sha=request.base_sha,
         runs=tuple(preflight.runs) if preflight else (),
         sandbox_kind=backend.sandbox_kind,
-        security_acceptance=bool(preflight and preflight.runs and preflight.accepted),
+        security_acceptance=preflight is not None and preflight.security_acceptance,
+        request_sha256=_json_sha(
+            [_normalized(request.check), _normalized(request.proof), request.check_target_is_new]
+        ),
+        test_patch_sha256=None if request.test_patch is None else _sha(request.test_patch),
+        mutations_sha256=_json_sha([[m.path, m.old, m.new] for m in request.mutations])
+        if request.mutations
+        else None,
     )

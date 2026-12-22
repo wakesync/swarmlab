@@ -69,7 +69,8 @@ def base_images(dockerfile: str) -> dict[str, str]:
     """External base images by reference, each with its digest ('' when unpinned)."""
     images: dict[str, str] = {}
     stages = {"scratch"}
-    for match in re.finditer(r"(?mi)^FROM\s+(\S+)(?:\s+AS\s+(\S+))?\s*$", dockerfile):
+    pattern = r"(?mi)^\s*FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?\s*$"
+    for match in re.finditer(pattern, dockerfile):
         name, _, digest = match[1].partition("@")
         if name not in stages:
             images[name] = digest
@@ -101,7 +102,9 @@ def check_recipe(root: Path) -> list[str]:
     ]
     flat = re.sub(r"\\\n\s*", " ", dockerfile)
     for line in flat.splitlines():
-        if re.match(r"ADD\s", line) and not re.search(r"--checksum=sha256:[0-9a-f]{64}\s", line):
+        if re.match(r"^\s*add\s", line, re.IGNORECASE) and not re.search(
+            r"\s--checksum=sha256:[0-9a-f]{64}\s", line
+        ):
             problems.append("Dockerfile: ADD without a sha256 checksum")
         if re.search(r"\b(?:curl|wget)\b", line):
             problems.append("Dockerfile: unchecked download")
@@ -111,7 +114,8 @@ def check_recipe(root: Path) -> list[str]:
             problems.append("Dockerfile: uv sync without --locked")
         if re.search(r"npm (?:install|i)\b", line):
             problems.append("Dockerfile: use npm ci, not npm install")
-    for url in re.findall(r"deb \[[^\]]*\] (\S+)", flat):
+    # The bracketed options are optional in an apt source line.
+    for url in re.findall(r"\bdeb(?:-src)?\s+(?:\[[^\]]*\]\s*)?([a-z][a-z0-9+.-]*:\S+)", flat):
         if not re.search(r"//snapshot\.debian\.org/archive/[a-z-]+/\d{8}T\d{6}Z$", url):
             problems.append("Dockerfile: Debian archive is not a dated snapshot")
 
@@ -141,11 +145,18 @@ def manifest(root: Path, image: Path, packages: Path) -> dict[str, object]:
     }
 
 
+def stage_context(root: Path, context: Path) -> None:
+    """Copy the inputs with fixed modes, because COPY keeps them and umask varies by host."""
+    for name in INPUTS:
+        dest = context / Path(name).name
+        shutil.copyfile(root / name, dest)
+        dest.chmod(0o644)
+
+
 def build_image(root: Path, dest: Path, *, no_cache: bool) -> None:
     with tempfile.TemporaryDirectory(prefix="ticket-rootfs-ctx-") as temp:
         context = Path(temp)
-        for name in INPUTS:
-            shutil.copyfile(root / name, context / Path(name).name)
+        stage_context(root, context)
         subprocess.run(
             [
                 "docker",

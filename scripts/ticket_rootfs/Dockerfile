@@ -58,6 +58,9 @@ COPY --chmod=0755 swarm-guest-init /sbin/swarm-guest-init
 COPY --chmod=0755 swarm_vsock_agent.py /usr/local/bin/swarm-vsock-agent
 COPY --chmod=0755 ticket_selfcheck.py /usr/local/bin/ticket-selfcheck
 
+# Account tools stamp the build day into the third shadow field. Pin it to the epoch day.
+RUN sed -i -E "s/^([^:]*:[^:]*):[^:]*/\1:$((SOURCE_DATE_EPOCH / 86400))/" /etc/shadow
+
 # The root is mounted read-only, so bytecode must exist up front. Hash-based .pyc
 # files stay valid after the timestamps are normalized.
 RUN find /usr/local/lib/python3.12 /opt/swarmlab-venv -name __pycache__ -type d -prune -exec rm -rf {} + \

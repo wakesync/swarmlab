@@ -202,6 +202,7 @@ def test_non_json_values_rejected() -> None:
         ("src/x y.py", "invalid_path"),
         ("src/x.py\n", "invalid_path"),
         ("-x.py", "invalid_path"),
+        ("@args.txt", "invalid_path"),
         (".git/config", "invalid_path"),
     ],
 )
@@ -442,6 +443,7 @@ def test_allowed_checks(check: list[str]) -> None:
         ["pytest", f"{TEST}\n"],
         ["python3", "-m", "pytest", TEST],
         ["ruff", "check", "--fix"],
+        ["ruff", "check", "@args.txt"],
         ["ruff", "check", "../x"],
         ["ruff", "format"],
         ["pyright", "--version"],

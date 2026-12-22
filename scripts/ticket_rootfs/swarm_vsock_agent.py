@@ -26,6 +26,10 @@ PORT = 5000
 MAX_REQUEST = 65536
 # Two streams at six JSON bytes per character stay under the host's 8 MiB reply cap.
 MAX_STREAM = 640 * 1024
+# The longest command the worker daemon accepts is 1800 seconds.
+MAX_TIMEOUT = 3600
+# Same text as TRUNCATION_MARKER in src/swarmlab/sandbox/protocol.py.
+TRUNCATION_MARKER = "swarm-vsock-agent: output truncated"
 ENV_FILE = Path("/etc/swarmlab-guest.env")
 DROP = ("setpriv", "--reuid=1000", "--regid=1000", "--init-groups", "--no-new-privs")
 
@@ -39,6 +43,26 @@ def _stream(file: BinaryIO) -> tuple[str, bool]:
     file.seek(0)
     data = file.read(MAX_STREAM + 1)
     return data[:MAX_STREAM].decode("utf-8", "replace"), len(data) > MAX_STREAM
+
+
+def reap(drop: tuple[str, ...], env: dict[str, str]) -> None:
+    """Kill every process of the dropped user, including those that left the session.
+
+    ``kill -1`` reaches only what uid 1000 may signal, so this root agent survives.
+    Without ``drop`` it would hit the caller's own processes, so then do nothing.
+    """
+    if drop:
+        # It exits nonzero when nothing was left to kill.
+        subprocess.run(
+            [*drop, "bash", "-c", "kill -KILL -1"],
+            cwd="/",
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
 
 
 def run_command(
@@ -62,13 +86,15 @@ def run_command(
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
+            reap(drop, env)
             code = 124
         stdout, cut_out = _stream(out)
         stderr, cut_err = _stream(err)
     if cut_out or cut_err:
-        # Never let a truncated result look like a pass.
+        # Never let a truncated result look like a pass. The marker keeps it from
+        # looking like an ordinary failure too.
         code = code or 1
-        stderr += "\nswarm-vsock-agent: output truncated\n"
+        stderr += f"\n{TRUNCATION_MARKER}\n"
     return {
         "exit_code": code,
         "stdout": stdout,
@@ -105,9 +131,25 @@ def handle(raw: bytes, env: dict[str, str]) -> dict[str, object]:
     if request.get("action") == "reseed_crng":
         return reseed(str(request["seed_hex"]), str(request["nonce"]))
     cmd, cwd, timeout = request["cmd"], request.get("cwd", "/work"), request.get("timeout", 120)
-    if not isinstance(cmd, str) or not isinstance(cwd, str) or not isinstance(timeout, int | float):
+    if not isinstance(cmd, str) or not isinstance(cwd, str):
         raise ValueError("invalid command request")
+    # The range test also rejects NaN, infinity and integers too large for a float.
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, int | float)
+        or not 0 < timeout <= MAX_TIMEOUT
+    ):
+        raise ValueError("invalid timeout")
     return run_command(cmd, cwd, timeout, env)
+
+
+def respond(raw: bytes, env: dict[str, str]) -> dict[str, object]:
+    """Answer one request. A bad one must never stop the server."""
+    try:
+        return handle(raw, env)
+    except (OSError, ValueError, KeyError, RecursionError, subprocess.SubprocessError) as exc:
+        # Not a valid command reply, so the host reports a transport error.
+        return {"error": f"{type(exc).__name__}: {exc}"}
 
 
 def main() -> None:
@@ -121,11 +163,7 @@ def main() -> None:
                 conn.settimeout(10)
                 with conn.makefile("rb") as stream:
                     raw = stream.readline(MAX_REQUEST + 1)
-                try:
-                    reply = handle(raw, env)
-                except (OSError, ValueError, KeyError) as exc:
-                    # Not a valid command reply, so the host reports a transport error.
-                    reply = {"error": f"{type(exc).__name__}: {exc}"}
+                reply = respond(raw, env)
                 conn.settimeout(30)
                 conn.sendall(json.dumps(reply).encode() + b"\n")
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -15,8 +16,15 @@ from typing import Any, cast
 import pytest
 
 from swarmlab.contracts.models import SandboxKind
+from swarmlab.contracts.work_ticket import (
+    FROZEN_NAMES,
+    FROZEN_PATHS,
+    TicketMutation,
+    decode_ticket,
+    load_ticket_payloads,
+)
 from swarmlab.sandbox.local import LocalProcessBackend
-from swarmlab.sandbox.protocol import ExecutionOutput, ExecutionRequest
+from swarmlab.sandbox.protocol import TRUNCATION_MARKER, ExecutionOutput, ExecutionRequest
 from swarmlab.sandbox.ticket_checker import (
     GUEST_PYTHON,
     CheckCommand,
@@ -30,7 +38,9 @@ from swarmlab.sandbox.ticket_checker import (
     TicketCheckStatus,
     classify,
     parse_check_command,
+    request_for_ticket,
     run_base_check,
+    validate_request,
     verdicts_identical,
 )
 
@@ -55,7 +65,7 @@ def new_file(path: str, text: str) -> str:
     return f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{len(lines)} @@\n{body}"
 
 
-MUTATION = """\
+SOURCE_PATCH = """\
 --- a/src/calc.py
 +++ b/src/calc.py
 @@ -1,2 +1,2 @@
@@ -63,6 +73,9 @@ MUTATION = """\
 -    return max(x, 0)
 +    return x
 """
+MUTATION = TicketMutation("src/calc.py", "max(x, 0)", "x")
+# Nothing in the fixtures can tell this one from the original.
+EQUIVALENT = TicketMutation("src/calc.py", "max(x, 0)", "max(0, x)")
 CATCHES = new_file(
     "tests/test_new.py",
     "from calc import clamp\n\n\ndef test_negative() -> None:\n    assert clamp(-1) == 0\n",
@@ -176,6 +189,7 @@ def local(repo: tuple[Path, str], **changes: Any) -> TicketCheckResult:
         ("ruff check .", CheckTool.RUFF_CHECK, (".",)),
         ("ruff format --check src/swarmlab", CheckTool.RUFF_FORMAT, ("src/swarmlab",)),
         ("python3 -m pyright src/a.py tests", CheckTool.PYRIGHT, ("src/a.py", "tests")),
+        ("ruff check docs/x+y.py .github", CheckTool.RUFF_CHECK, ("docs/x+y.py", ".github")),
         ("scripts/arch_lint.py", CheckTool.ARCH_LINT, ()),
         ("python3 -B scripts/arch_lint.py", CheckTool.ARCH_LINT, ()),
     ],
@@ -223,8 +237,8 @@ def test_accepts_allowlisted_commands(
         ("pytest", "tests/test_a.py; id"),
         ("pytest", "tests/test_a.py&&id"),
         ("pytest", "tests/test_a.py|id"),
-        ("pytest", "tests/test_a.py::test_b[$(id)]"),
-        ("pytest", "tests/test_a.py::test_b[`id`]"),
+        ("pytest", "tests/test_a.py::test_b[a]b]"),
+        ("pytest", "tests/test_a.py::test_b[a\nb]"),
         ("pytest", "tests/test_a.py\n"),
         ("pytest", "tests/test_a.py::test_b\nid"),
         ("ruff", "check", "--fix"),
@@ -232,7 +246,9 @@ def test_accepts_allowlisted_commands(
         ("ruff", "format", "src"),
         ("ruff", "clean"),
         ("ruff", "check", "src/.."),
-        ("ruff", "check", "docs"),
+        ("ruff", "check", "/etc"),
+        ("ruff", "check", "@args.txt"),
+        ("ruff", "check", "src/*.py"),
         ("pyright", "-p", "x"),
         ("pyright", "--pythonpath", "/bin/sh"),
         ("scripts/arch_lint.py", "x"),
@@ -242,6 +258,12 @@ def test_accepts_allowlisted_commands(
 def test_rejects_everything_else(command: tuple[str, ...]) -> None:
     with pytest.raises(TicketCheckError):
         parse_check_command(command)
+
+
+def test_parameter_ids_may_hold_spaces_and_punctuation() -> None:
+    # These reach the tool as one argument, so shell characters mean nothing.
+    node = "tests/test_a.py::test_b[f(x, 1) $(id) 'q']"
+    assert parse_check_command(("pytest", node)).argv()[-1] == node
 
 
 def test_rejects_shell_string_and_direct_construction() -> None:
@@ -269,6 +291,17 @@ def test_rejects_shell_string_and_direct_construction() -> None:
         (CHECK, 4, "", "ERROR: not found: tests/x.py::test_y", RunOutcome.TARGET_MISSING),
         (CHECK, 4, "", "ERROR: usage", RunOutcome.ERROR),
         (CHECK, 5, "no tests ran", "", RunOutcome.ERROR),
+        (CHECK, 0, "3 passed, 1 warning in 65.10s (0:01:05)\n", "", RunOutcome.PASSED),
+        (CHECK, 0, "1 failed, 3 passed in 1s", "", RunOutcome.ERROR),
+        (CHECK, 0, "3 passed, 1 error in 1s", "", RunOutcome.ERROR),
+        # Only the last line is pytest's own.
+        (CHECK, 0, "1 passed\ns\n1 skipped in 0.01s", "", RunOutcome.VACUOUS),
+        (CHECK, 0, "1 passed in 0.01s\n1 skipped in 0.01s", "", RunOutcome.VACUOUS),
+        (CHECK, 0, "x 1 passed in 0.01s", "", RunOutcome.VACUOUS),
+        (CHECK, 1, "1 failed\nE\n1 error in 0.01s", "", RunOutcome.ERROR),
+        (CHECK, 1, "0 failed, 1 error in 0.01s", "", RunOutcome.ERROR),
+        (CHECK, 1, "1 failed in 0.01s", f"\n{TRUNCATION_MARKER}\n", RunOutcome.ERROR),
+        (("ruff", "check"), 1, "F401 unused", f"\n{TRUNCATION_MARKER}\n", RunOutcome.ERROR),
         (("ruff", "check"), 0, "", "", RunOutcome.PASSED),
         (("ruff", "check"), 1, "F401 unused", "", RunOutcome.FAILED),
         (("ruff", "check"), 2, "", "bad config", RunOutcome.ERROR),
@@ -286,6 +319,17 @@ def test_classify(
     parsed = parse_check_command(command)
     assert classify(parsed, output) is expected
     assert classify(parsed, replace(output, timed_out=True)) is RunOutcome.TIMED_OUT
+    assert classify(parsed, replace(output, truncated=True)) is RunOutcome.ERROR
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_local_backend_reports_truncation(tmp_path: Path, stream: str) -> None:
+    backend = LocalProcessBackend("unit test of trusted fixtures")
+    code = f"import sys; sys.{stream}.write('F401 ' * 300000)"
+    output = backend.run(ExecutionRequest(tmp_path, (sys.executable, "-c", code), 60, {}))
+    assert output.returncode == 1 and output.truncated
+    assert classify(parse_check_command(("ruff", "check")), output) is RunOutcome.ERROR
 
 
 # Base check
@@ -365,15 +409,24 @@ def test_verdict_ignores_timing_but_not_outcome(repo: tuple[Path, str]) -> None:
         {"command_timeout_seconds": 901, "total_timeout_seconds": 1000},
         {"total_timeout_seconds": 10},
         {"test_patch": CATCHES},
+        {"mutations": (MUTATION,)},
         {"check": NEW, "check_target_is_new": True},
-        {"proof": NEW, "test_patch": MUTATION},
-        {"proof": NEW, "mutation_patch": CATCHES},
+        {"check": ("ruff", "check"), "proof": NEW, "check_target_is_new": True},
+        {"proof": NEW, "test_patch": SOURCE_PATCH},
+        {"proof": NEW, "test_patch": "not a diff"},
+        {"proof": NEW, "mutations": (MUTATION, MUTATION)},
+        {"proof": NEW, "mutations": (TicketMutation("src/calc.py", "x", "x"),)},
+        {"proof": NEW, "mutations": (TicketMutation("src/absent.py", "x", "y"),)},
+        {"proof": NEW, "mutations": (TicketMutation("src", "x", "y"),)},
+        {"proof": NEW, "mutations": (TicketMutation("src/../src/calc.py", "max", "min"),)},
+        {"proof": NEW, "mutations": (TicketMutation("tests/test_calc.py", "== 2", "== 3"),)},
         {"proof": NEW, "test_patch": new_file("tests/conftest.py", "x = 1")},
         {"proof": NEW, "test_patch": new_file("tests/sub/conftest.py", "x = 1")},
         {"proof": NEW, "test_patch": new_file("tests/pytest.ini", "[pytest]")},
         {"proof": NEW, "test_patch": new_file("tests/../src/x.py", "x = 1")},
-        {"proof": NEW, "mutation_patch": new_file("scripts/arch_lint.py", "x = 1")},
-        {"proof": NEW, "mutation_patch": "not a diff"},
+        {"proof": NEW, "test_patch": new_file("tests/pyrightconfig.json", "{}")},
+        {"proof": NEW, "test_patch": new_file("tests/sub/SiteCustomize.py", "x = 1")},
+        {"proof": NEW, "test_patch": new_file("scripts/check_spec_drift.py", "x = 1")},
     ],
 )
 def test_invalid_requests_never_execute(repo: tuple[Path, str], changes: dict[str, Any]) -> None:
@@ -383,14 +436,116 @@ def test_invalid_requests_never_execute(repo: tuple[Path, str], changes: dict[st
     assert not backend.requests and not result.security_acceptance
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        *(f"src/{name}" for name in sorted(FROZEN_NAMES)),
+        *(path for path in FROZEN_PATHS if not path.startswith("src/")),
+    ],
+)
+def test_mutations_may_not_touch_configuration_or_gates(path: str) -> None:
+    request = TicketCheckRequest(
+        "a" * 40, CHECK, CHECK, mutations=(TicketMutation(path, "a", "b"),)
+    )
+    with pytest.raises(TicketCheckError, match="frozen path"):
+        validate_request(request)
+
+
+@pytest.mark.parametrize("name", sorted(FROZEN_NAMES))
+def test_test_patch_may_not_add_a_frozen_name(name: str) -> None:
+    patch = new_file(f"tests/sub/{name}", "x = 1")
+    with pytest.raises(TicketCheckError, match="frozen path"):
+        validate_request(TicketCheckRequest("a" * 40, CHECK, NEW, test_patch=patch))
+
+
+@pytest.mark.parametrize(
+    ("old", "problem"),
+    [
+        ("min(x, 0)", "does not occur"),
+        ("int", "more than once"),
+        # The two matches share their middle "a".
+        ("aba", "more than once"),
+    ],
+)
+def test_mutation_text_must_occur_exactly_once(
+    repo: tuple[Path, str], old: str, problem: str
+) -> None:
+    (repo[0] / "src/calc.py").write_text(CALC + "# ababa\n")
+    git(repo[0], "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qam", "next")
+    backend = ScriptedBackend()
+    result = scripted(
+        repo,
+        backend,
+        base_sha=git(repo[0], "rev-parse", "HEAD"),
+        proof=CHECK,
+        mutations=(TicketMutation("src/calc.py", old, "z"),),
+    )
+    assert result.status is TicketCheckStatus.INVALID_REQUEST
+    assert problem in result.reason
+    assert not backend.requests
+
+
+def test_example_tickets_build_valid_requests() -> None:
+    path = ROOT / "tests/fixtures/work_tickets/swarmlab-v1.yaml"
+    tickets = [decode_ticket(raw) for _, raw in load_ticket_payloads(path)]
+    assert [ticket.id for ticket in tickets] == [f"T{n:02}" for n in range(1, 11)]
+    for ticket in tickets:
+        for new in (False, True):
+            request = request_for_ticket(ticket, check_target_is_new=new)
+            assert request.mutations == ticket.proof.mutations
+            check, proof = validate_request(request)
+            assert ("pytest", *check.targets) == ticket.check
+            assert proof is not None
+            assert ("pytest", *proof.targets) == (ticket.proof.command or ticket.check)
+
+
+class ForgedLocalBackend(ScriptedBackend):
+    sandbox_kind = SandboxKind.LOCAL_PROCESS
+
+
+def test_only_firecracker_may_claim_security_acceptance(repo: tuple[Path, str]) -> None:
+    result = scripted(repo, ForgedLocalBackend(PASS, PASS, PASS))
+    assert result.status is TicketCheckStatus.INFRA_ERROR
+    assert not result.security_acceptance
+
+
+def test_no_security_acceptance_without_an_executed_run(repo: tuple[Path, str]) -> None:
+    backend = ScriptedBackend()
+    result = scripted(repo, backend, check=NEW)
+    assert result.status is TicketCheckStatus.CHECK_FAILED
+    assert result.runs and not backend.requests
+    assert not result.security_acceptance
+
+
+def test_verdict_digest_binds_every_input(repo: tuple[Path, str]) -> None:
+    base: dict[str, Any] = {"proof": NEW, "test_patch": CATCHES, "mutations": (MUTATION,)}
+    variants: list[dict[str, Any]] = [
+        base,
+        base | {"test_patch": MISSES},
+        base | {"mutations": (EQUIVALENT,)},
+    ]
+    results = [scripted(repo, ScriptedBackend(*[PASS] * 6, *[FAIL] * 3), **v) for v in variants]
+    assert all(result.ok for result in results)
+    assert [r.exit_code for r in results[0].runs] == [r.exit_code for r in results[1].runs]
+    assert len({result.verdict_digest for result in results}) == 3
+    # Refused before any run, so only the request digest can tell them apart.
+    refused = [
+        scripted(repo, ScriptedBackend(), command_timeout_seconds=0, **v)
+        for v in ({}, {"proof": NEW}, {"check": NEW}, {"check_target_is_new": True})
+    ]
+    assert len({result.verdict_digest for result in refused}) == 4
+    spelled = scripted(repo, ScriptedBackend(PASS, PASS, PASS), check=("pytest", "-q", CHECK[1]))
+    assert verdicts_identical([spelled, scripted(repo, ScriptedBackend(PASS, PASS, PASS))])
+
+
 def test_unknown_commit_is_not_a_ticket_verdict(repo: tuple[Path, str]) -> None:
     assert scripted(repo, ScriptedBackend(), base_sha="0" * 40).disposition is Disposition.RETRY
 
 
 def test_patch_that_does_not_apply(repo: tuple[Path, str]) -> None:
-    patch = MUTATION.replace("max(x, 0)", "min(x, 0)")
-    backend = ScriptedBackend(PASS, PASS, PASS, PASS, PASS, PASS)
-    result = scripted(repo, backend, proof=CHECK, mutation_patch=patch)
+    patch = SOURCE_PATCH.replace("src/calc.py", "tests/test_calc.py")
+    backend = ScriptedBackend(PASS, PASS, PASS)
+    result = scripted(repo, backend, proof=CHECK, test_patch=patch)
     assert result.status is TicketCheckStatus.INVALID_REQUEST
     assert result.reason == "patch does not apply to base"
 
@@ -422,7 +577,7 @@ def test_new_test_must_catch_the_mutation(repo: tuple[Path, str]) -> None:
         "check": NEW,
         "check_target_is_new": True,
         "proof": NEW,
-        "mutation_patch": MUTATION,
+        "mutations": (MUTATION,),
     }
     caught = local(repo, test_patch=CATCHES, **changes)
     assert caught.ok, caught
@@ -431,6 +586,47 @@ def test_new_test_must_catch_the_mutation(repo: tuple[Path, str]) -> None:
     survived = local(repo, test_patch=MISSES, **changes)
     assert survived.status is TicketCheckStatus.MUTATION_SURVIVED
     assert survived.disposition is Disposition.REJECT
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("survivor", [0, 1])
+def test_a_caught_mutation_does_not_hide_a_survivor(repo: tuple[Path, str], survivor: int) -> None:
+    mutations = [MUTATION]
+    mutations.insert(survivor, EQUIVALENT)
+    result = local(repo, proof=NEW, test_patch=CATCHES, mutations=tuple(mutations))
+    assert result.status is TicketCheckStatus.MUTATION_SURVIVED
+    assert result.reason == f"mutation {survivor} run passed, it must fail"
+    assert result.runs[-1].mutation == survivor
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    ("line", "ending", "expected"),
+    [
+        ("1 passed", "pytest.skip('x')", RunOutcome.VACUOUS),
+        ("1 passed in 0.01s", "pytest.skip('x')", RunOutcome.VACUOUS),
+        ("1 failed", "raise RuntimeError('x')", RunOutcome.ERROR),
+        ("1 failed in 0.01s", "raise RuntimeError('x')", RunOutcome.ERROR),
+    ],
+)
+def test_real_pytest_ignores_forged_summaries(
+    tmp_path: Path, line: str, ending: str, expected: RunOutcome
+) -> None:
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_forged.py").write_text(
+        "import sys\n\nimport pytest\n\n\n"
+        "@pytest.fixture\ndef forged(capfd: pytest.CaptureFixture[str]) -> None:\n"
+        "    with capfd.disabled():\n"
+        f"        sys.__stdout__.write('\\n{line}\\n')\n"
+        "        sys.__stdout__.flush()\n"
+        f"    {ending}\n\n\n"
+        "def test_x(forged: None) -> None:\n    pass\n"
+    )
+    command = parse_check_command(("pytest", "tests/test_forged.py"))
+    backend = LocalProcessBackend("unit test of trusted fixtures")
+    output = backend.run(ExecutionRequest(tmp_path, command.argv(sys.executable), 60, {}))
+    assert f"\n{line}\n" in output.stdout
+    assert classify(command, output) is expected
 
 
 @pytest.mark.slow
@@ -457,11 +653,38 @@ def test_missing_file_is_pending_without_running(repo: tuple[Path, str]) -> None
 
 def test_control_must_pass_and_new_target_must_be_new(repo: tuple[Path, str]) -> None:
     backend = ScriptedBackend(PASS, PASS, PASS, FAIL, FAIL, FAIL)
-    result = scripted(repo, backend, proof=CHECK, mutation_patch=MUTATION)
+    result = scripted(repo, backend, proof=CHECK, mutations=(MUTATION,))
     assert result.status is TicketCheckStatus.PROOF_INVALID
     backend = ScriptedBackend(PASS, PASS, PASS)
     result = scripted(repo, backend, proof=CHECK, check_target_is_new=True)
     assert result.status is TicketCheckStatus.INVALID_REQUEST
+
+
+def test_new_check_must_exist_and_run_the_proof(repo: tuple[Path, str]) -> None:
+    changes: dict[str, Any] = {
+        "proof": NEW,
+        "test_patch": FAILS_ON_BASE,
+        "check_target_is_new": True,
+    }
+    # Unrelated to the proof: refused before anything runs.
+    backend = ScriptedBackend()
+    result = scripted(repo, backend, check=("pytest", "tests/test_absent.py"), **changes)
+    assert result.status is TicketCheckStatus.INVALID_REQUEST
+    assert "does not run proof target" in result.reason
+    # Runs the proof, but names a file that the patch never creates.
+    both = (*NEW, "tests/test_absent.py")
+    result = scripted(repo, ScriptedBackend(FAIL, FAIL, FAIL), check=both, **changes)
+    assert result.status is TicketCheckStatus.PROOF_INVALID
+    assert result.runs[-1].phase is CheckPhase.NEW_CHECK
+    # Runs the proof node and reaches the same outcome.
+    proof = ("pytest", f"{NEW[1]}::test_cap")
+    backend = ScriptedBackend(*[FAIL] * 6)
+    result = scripted(repo, backend, check=NEW, **(changes | {"proof": proof}))
+    assert result.ok, result
+    assert [run.phase for run in result.runs[-3:]] == [CheckPhase.NEW_CHECK] * 3
+    # Without the patch there is nothing to admit yet.
+    result = scripted(repo, ScriptedBackend(), check=NEW, **(changes | {"test_patch": None}))
+    assert result.status is TicketCheckStatus.PROOF_PENDING
 
 
 # Guest image recipe
@@ -471,6 +694,7 @@ check_recipe = cast(Callable[[Path], list[str]], BUILDER["check_recipe"])
 input_digests = cast(Callable[[Path], dict[str, str]], BUILDER["input_digests"])
 recipe_key = cast(Callable[[dict[str, str]], str], BUILDER["recipe_key"])
 manifest = cast(Callable[[Path, Path, Path], dict[str, Any]], BUILDER["manifest"])
+stage_context = cast(Callable[[Path, Path], None], BUILDER["stage_context"])
 
 
 @pytest.fixture
@@ -503,6 +727,14 @@ def test_recipe_is_pinned_and_covers_every_file() -> None:
             "http://deb.debian.org/debian",
             "dated snapshot",
         ),
+        ("WORKDIR /opt", "add https://example.com/x /x\nWORKDIR /opt", "without a sha256"),
+        ("WORKDIR /opt", "  ADD https://example.com/x /x\nWORKDIR /opt", "without a sha256"),
+        (
+            "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261218T000000Z",
+            "deb http://deb.debian.org/debian",
+            "dated snapshot",
+        ),
+        ("FROM scratch", "from --platform=linux/amd64 alpine", "not pinned by digest"),
     ],
 )
 def test_unpinned_recipe_is_refused(recipe: Path, old: str, new: str, problem: str) -> None:
@@ -511,6 +743,33 @@ def test_unpinned_recipe_is_refused(recipe: Path, old: str, new: str, problem: s
     assert old in text
     dockerfile.write_text(text.replace(old, new))
     assert any(problem in found for found in check_recipe(recipe))
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o664, 0o755])
+def test_context_modes_do_not_depend_on_the_host(recipe: Path, tmp_path: Path, mode: int) -> None:
+    for path in recipe.rglob("*"):
+        if path.is_file():
+            path.chmod(mode)
+    context = tmp_path / "context"
+    context.mkdir()
+    previous = os.umask(0o077)
+    try:
+        stage_context(recipe, context)
+    finally:
+        os.umask(previous)
+    assert {path.stat().st_mode & 0o777 for path in context.iterdir()} == {0o644}
+    assert len(list(context.iterdir())) == len(cast(tuple[str, ...], BUILDER["INPUTS"]))
+
+
+def test_shadow_dates_are_pinned(tmp_path: Path) -> None:
+    text = (RECIPE / "Dockerfile").read_text()
+    line = next(line for line in text.splitlines() if line.endswith(" /etc/shadow"))
+    shadow = tmp_path / "shadow"
+    shadow.write_text("root:*:20440:0:99999:7:::\nagent:!:20444:0:99999:7:::\n")
+    command = line.removeprefix("RUN ").replace("/etc/shadow", str(shadow))
+    env = {"PATH": os.defpath, "SOURCE_DATE_EPOCH": "1797552000"}
+    subprocess.run(["sh", "-c", command], env=env, check=True, timeout=10)
+    assert shadow.read_text() == "root:*:20805:0:99999:7:::\nagent:!:20805:0:99999:7:::\n"
 
 
 def test_missing_input_is_reported(recipe: Path) -> None:
@@ -539,6 +798,7 @@ def test_guest_init_syntax_and_contract() -> None:
     assert "--no-new-privs" in text
     env = dict(line.split("=", 1) for line in (RECIPE / "guest.env").read_text().splitlines())
     assert env["UV_OFFLINE"] == "1"
+    assert env["PYRIGHT_PYTHON_IGNORE_WARNINGS"] == "1"
     assert GUEST_PYTHON.startswith(env["VIRTUAL_ENV"] + "/")
 
 
@@ -551,7 +811,36 @@ def test_guest_agent_replies(tmp_path: Path) -> None:
     assert (done["exit_code"], done["stdout"], done["stderr"]) == (3, "out\n", "err\n")
     assert run("sleep 30", str(tmp_path), 0.2, env, ())["exit_code"] == 124
     big = run("head -c 700000 /dev/zero | tr '\\0' a", str(tmp_path), 10, env, ())
-    assert big["exit_code"] == 1 and "truncated" in big["stderr"]
+    assert big["exit_code"] == 1 and big["stderr"].endswith(f"\n{TRUNCATION_MARKER}\n")
     for raw in (b"{}", b"[]\n", b'{"cmd": 1}\n', b"x" * 65537 + b"\n"):
         with pytest.raises(ValueError):
             handle(raw, env)
+    respond = cast(Callable[[bytes, dict[str, str]], dict[str, Any]], agent["respond"])
+    assert respond(b"[" * 60000 + b"\n", env)["error"].startswith("RecursionError")
+
+
+@pytest.mark.parametrize(
+    "timeout", ["true", "NaN", "Infinity", "-Infinity", "0", "-1", "3601", "1" + "0" * 400, '"5"']
+)
+def test_guest_agent_refuses_bad_timeouts(timeout: str) -> None:
+    agent = run_path(str(RECIPE / "swarm_vsock_agent.py"))
+    handle = cast(Callable[[bytes, dict[str, str]], object], agent["handle"])
+    with pytest.raises(ValueError, match="invalid timeout"):
+        handle(f'{{"cmd": "true", "timeout": {timeout}}}\n'.encode(), {})
+
+
+def test_guest_agent_reaps_the_dropped_user_after_a_timeout(tmp_path: Path) -> None:
+    agent = run_path(str(RECIPE / "swarm_vsock_agent.py"))
+    run = cast(Callable[..., dict[str, Any]], agent["run_command"])
+    # A stand-in for setpriv that records commands, so no real process is signalled.
+    log = tmp_path / "log"
+    fake = tmp_path / "drop"
+    fake.write_text(
+        f'#!/bin/sh\necho "$*" >>{log}\ncase "$*" in *"kill -KILL -1"*) exit 0;; esac\nexec "$@"\n'
+    )
+    fake.chmod(0o755)
+    env = {"PATH": "/usr/bin:/bin"}
+    assert run("true", str(tmp_path), 10, env, (str(fake),))["exit_code"] == 0
+    assert log.read_text().splitlines() == ["bash -c true"]
+    assert run("sleep 30", str(tmp_path), 0.5, env, (str(fake),))["exit_code"] == 124
+    assert log.read_text().splitlines()[1:] == ["bash -c sleep 30", "bash -c kill -KILL -1"]

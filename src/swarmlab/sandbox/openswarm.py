@@ -962,6 +962,7 @@ class OpenSwarmBackend:
             security_acceptance=False,
             allow_unsandboxed_reason=fallback_reason,
             environment_digest=fallback_output.environment_digest,
+            truncated=fallback_output.truncated,
         )
 
     def run(self, request: ExecutionRequest) -> ExecutionOutput:
