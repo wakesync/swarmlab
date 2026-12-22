@@ -686,8 +686,8 @@ def test_multi_turn_agent_pass_records_valid_ledger(
     assert llm_server.requests[0]["_auth"] == f"Bearer {llm_server.secret}"
     assert any(m.get("role") == "tool" for m in llm_server.requests[-1]["messages"])
 
-    assert len(list((ledger / "attempts").glob("*.json"))) == 1
-    assert len(list((ledger / "receipts").glob("*.json"))) == 1
+    assert len(LedgerStore(ledger).list_attempts()) == 1
+    assert len(LedgerStore(ledger).list_receipts()) == 1
     assert len(list((ledger / "trajectories").glob("*.jsonl"))) == 1
     transcript_path = outcome.transcript_path
     assert transcript_path is not None and transcript_path.parent.name == "transcripts"
@@ -3919,16 +3919,16 @@ def test_fleet_publication_races(
         assert summary.passed == 1
         assert len(LedgerStore(config.ledger_root).list_receipts()) == 1
     else:
+        from swarmlab.harness import live_agent
 
-        class CancelOnEntry:
-            def __enter__(self) -> None:
-                if workers[1].verifies:
-                    runner.stop("signal 2", cancel_replays=True)
+        append = live_agent.append_batch
 
-            def __exit__(self, *args: object) -> None:
-                pass
+        def cancel_inside(*args: Any, **kwargs: Any) -> None:
+            # Every row is written, only COMMIT is left.
+            append(*args, **kwargs)
+            runner.stop("signal 2", cancel_replays=True)
 
-        with patch.object(runner, "_ledger_lock", CancelOnEntry()):
+        with patch.object(live_agent, "append_batch", cancel_inside):
             summary = runner.run()
         assert summary.cost_usd > 0
         assert summary.verdicts == {"worker_error": 1}

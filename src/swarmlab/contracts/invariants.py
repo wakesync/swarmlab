@@ -40,7 +40,6 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
 
 from pydantic import BaseModel
 
@@ -148,24 +147,19 @@ class _Audit:
 
 
 def _load_all[M: BaseModel](
-    root: Path,
+    store: LedgerStore,
     directory: str,
     suffix: str,
     load: Callable[[str], M],
     kind: str,
     audit: _Audit,
 ) -> list[M]:
-    base = root / directory
-    if not base.is_dir():
-        return []
     out: list[M] = []
-    for path in sorted(base.iterdir(), key=lambda p: p.name):
-        if not path.is_file() or path.name.startswith(".") or path.suffix != suffix:
-            continue
+    for record_id in store.record_ids(directory, suffix):
         try:
-            out.append(load(path.stem))
+            out.append(load(record_id))
         except (LedgerError, ValueError) as exc:
-            audit.add("UNREADABLE_RECORD", kind, path.stem, type(exc).__name__ + ": " + str(exc))
+            audit.add("UNREADABLE_RECORD", kind, record_id, type(exc).__name__ + ": " + str(exc))
     return out
 
 
@@ -287,13 +281,12 @@ def check_ledger_invariants(
     """
     audit = _Audit()
     forensic = LedgerStore(store.root, verify_content_ids=False)
-    root = store.root
 
-    problems = _load_all(root, PROBLEMS_DIR, ".json", forensic.load_problem, "problem", audit)
-    attempts = _load_all(root, ATTEMPTS_DIR, ".json", forensic.load_attempt, "attempt", audit)
-    receipts = _load_all(root, RECEIPTS_DIR, ".json", forensic.load_receipt, "receipt", audit)
+    problems = _load_all(forensic, PROBLEMS_DIR, ".json", forensic.load_problem, "problem", audit)
+    attempts = _load_all(forensic, ATTEMPTS_DIR, ".json", forensic.load_attempt, "attempt", audit)
+    receipts = _load_all(forensic, RECEIPTS_DIR, ".json", forensic.load_receipt, "receipt", audit)
     trajectories = _load_all(
-        root, TRAJECTORIES_DIR, ".jsonl", forensic.load_trajectory, "trajectory", audit
+        forensic, TRAJECTORIES_DIR, ".jsonl", forensic.load_trajectory, "trajectory", audit
     )
 
     bad_attempts: set[str] = set()

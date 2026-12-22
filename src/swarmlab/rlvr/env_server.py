@@ -286,7 +286,6 @@ class RLVREnvServer:
         self._envs: dict[str, EnvSession] = {}
         self._lock = threading.Lock()
         self._preflights: dict[tuple[object, ...], _PreflightEntry] = {}
-        self._ledger_lock = threading.Lock()
         self._server = _Reservation()
         self._stop = threading.Event()
         self._httpd = BoundedThreadingHTTPServer(
@@ -803,22 +802,21 @@ class RLVREnvServer:
                 duration_ms=max(0, int(trace.vm_wall_ms)),
             ),
         ]
-        with self._ledger_lock:
-            recorded = record_live_attempt(
-                self._ledger_root,
-                problem,
-                attempt,
-                receipt,
-                steps,
-                env.system_prompt + "\n\n" + env.task_prompt,
-                {
-                    "env_id": env.env_id,
-                    "turns": env.transcript,
-                    "session_daemon_id": env.daemon_id,
-                    **trace.metadata(),
-                },
-                evidence_floor=self._evidence_floor,
-            )
+        recorded = record_live_attempt(
+            self._ledger_root,
+            problem,
+            attempt,
+            receipt,
+            steps,
+            env.system_prompt + "\n\n" + env.task_prompt,
+            {
+                "env_id": env.env_id,
+                "turns": env.transcript,
+                "session_daemon_id": env.daemon_id,
+                **trace.metadata(),
+            },
+            evidence_floor=self._evidence_floor,
+        )
         reward = learning_reward(problem, receipt, self._evidence_floor)
         gate_rejected = not trace.gate.ok
         vacuous = receipt.verdict is Verdict.REJECTED_VACUOUS
@@ -836,7 +834,7 @@ class RLVREnvServer:
             "reward": reward,
             # Order-dependent ledger bookkeeping. Never a training signal.
             "info": {
-                "frontier_reward": recorded.trajectory.reward_scalar,
+                "frontier_reward": recorded.reward_scalar,
                 "marginal_delta": recorded.marginal_delta,
                 "promoted": recorded.promoted,
             },
@@ -848,7 +846,7 @@ class RLVREnvServer:
             "security_acceptance": receipt.security_acceptance,
             "attempt_id": attempt.attempt_id,
             "receipt_id": receipt.receipt_id,
-            "trajectory_id": recorded.trajectory.trajectory_id,
+            "trajectory_id": recorded.trajectory.trajectory_id if recorded.trajectory else None,
             "witness_node": trace.node,
             "witness_daemon_id": trace.daemon_id,
             "witness_environment_digest": receipt.environment_digest,

@@ -56,6 +56,7 @@ from swarmlab.cluster.portfolio_daemon import (
 from swarmlab.cluster.registry import WorkerRecord, WorkerRegistry
 from swarmlab.cluster.service_guard import BoundedThreadingHTTPServer, require_safe_bind
 from swarmlab.cluster.worker_daemon import resolve_build_sha
+from swarmlab.contracts.ledger_db import SNAPSHOT_LOCK_TIMEOUT_REASON
 from swarmlab.core.portfolio import HillSpec, InferenceTier, PoolHeadroom
 
 __all__ = [
@@ -78,6 +79,7 @@ __all__ = [
     "load_manifest",
     "main",
     "parse_episode_improved",
+    "parse_episode_infra_error",
     "validate_default_fleet_argv",
 ]
 
@@ -914,6 +916,31 @@ def parse_episode_improved(returncode: int, stdout_tail: bytes) -> bool:
     return False
 
 
+class _Backpressure(str):
+    """Only a typed fleet summary, never raw subprocess stderr, can defer a slot."""
+
+
+_BACKPRESSURE_REASONS = frozenset({SNAPSHOT_LOCK_TIMEOUT_REASON, "witness_admission_timeout"})
+
+
+def parse_episode_infra_error(returncode: int, stdout_tail: bytes) -> str | None:
+    """Only trust the fleet's trailing summary, not incidental JSON in earlier logs."""
+    if returncode != 0:
+        return f"subprocess exited with rc={returncode}"
+    try:
+        summary = _loads_strict_json(stdout_tail.rstrip().rpartition(b"\n")[2].decode())
+    except (ValueError, RecursionError):
+        return None
+    if isinstance(summary, dict):
+        obj = cast(dict[str, object], summary)
+        if obj.get("infra_error") is True:
+            reason = obj.get("infra_error_reason")
+            if isinstance(reason, str) and reason in _BACKPRESSURE_REASONS:
+                return _Backpressure(reason)
+            return reason if isinstance(reason, str) and reason else "infrastructure_error"
+    return None
+
+
 def _terminate_and_reap(proc: subprocess.Popen[bytes], *, timeout_s: float = 1.0) -> None:
     if proc.poll() is None:
         with contextlib.suppress(OSError):
@@ -1145,14 +1172,15 @@ class SubprocessDispatchRunner(DispatchExecutor):
                     should_report = True
             if should_report:
                 improved = parse_episode_improved(rc, stdout_tail)
+                infra_reason = parse_episode_infra_error(rc, stdout_tail)
                 try:
-                    if rc != 0 and self._on_error is not None:
+                    if infra_reason is not None and self._on_error is not None:
                         self._on_error(
                             handle.hill_id,
                             handle.worker_id,
                             handle.worker_epoch,
                             handle.dispatch_id,
-                            stderr_tail_text or f"subprocess exited with rc={rc}",
+                            infra_reason if rc == 0 else stderr_tail_text or infra_reason,
                         )
                     else:
                         self._on_complete(
@@ -1831,6 +1859,7 @@ class PortfolioDaemonApp:
             hill_id,
             improved=improved,
             errored=stderr_tail is not None,
+            backpressure=isinstance(stderr_tail, _Backpressure),
             stderr_tail=stderr_tail if stderr_tail is not None else "",
             worker_id=worker_id,
             worker_epoch=worker_epoch,
@@ -2055,6 +2084,9 @@ class PortfolioDaemonApp:
                     "infra_error_pause_threshold": h.infra_error_pause_threshold,
                     "consecutive_infra_errors": h.consecutive_infra_errors,
                     "infra_error_count": h.infra_error_count,
+                    "backpressure_count": h.backpressure_count,
+                    "backpressure_streak": h.backpressure_streak,
+                    "backpressure_reason": h.backpressure_reason,
                     "circuit_open": h.circuit_open,
                     "pause_reason": h.pause_reason,
                     "recent_stderr_tails": list(h.recent_stderr_tails),

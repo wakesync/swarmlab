@@ -13,10 +13,13 @@ from swarmlab.core.itf import replay_itf_trace
 
 def expected(s: Fleet) -> set[Fleet]:
     verifying = s.work in {"verifying_async", "verifying_sync"}
-    pending = verifying or s.work == "queued"
+    cancellable = verifying or s.work in {"queued", "committing"}
+    pending = cancellable or s.work == "uncertain"
     ordinary = s.reason in {"signal", "budget"}
     assert s.receipts <= 1
     assert s.work != "cancelled" or (s.receipts == 0 and s.usage == 1)
+    assert s.visible == (2 if s.receipts else 0)
+    assert s.held == (s.work in {"committing", "uncertain"})
     assert not s.fatal or (s.reason == "strict_jail_error" and s.code == 2)
     assert s.reader_closed <= 1
     result: set[Fleet] = set()
@@ -35,7 +38,14 @@ def expected(s: Fleet) -> set[Fleet]:
     if s.work == "queued":
         result.add(replace(s, work="verifying_async"))
     if verifying:
-        result.add(replace(s, work="published", receipts=s.receipts + 1, grace=ordinary))
+        result.add(replace(s, work="committing", held=True))
+    if s.work == "committing":
+        landed = replace(s, visible=2, receipts=s.receipts + 1, grace=ordinary)
+        result.add(replace(landed, work="published", held=False))
+        result.add(replace(landed, work="uncertain"))
+        result.add(replace(s, work="infrastructure_error", held=False))
+    if s.work == "uncertain":
+        result.add(replace(s, work="published", held=False))
     if s.phase == "running":
         result.add(replace(s, phase="draining_normal"))
     if s.reason == "none":
@@ -54,7 +64,8 @@ def expected(s: Fleet) -> set[Fleet]:
             )
         )
     if s.phase == "draining_stop":
-        result.add(replace(s, phase="escalated", work="cancelled" if pending else s.work))
+        after = replace(s, work="cancelled", held=False) if cancellable else s
+        result.add(replace(after, phase="escalated"))
     if s.phase != "running" and not pending:
         result.add(replace(s, phase="stopped"))
     return result
@@ -80,7 +91,7 @@ def test_exhaustive() -> None:
     explore(Lifecycle())
 
 
-@pytest.mark.parametrize("fault", ["mask", "late", "double"])
+@pytest.mark.parametrize("fault", ["mask", "late", "double", "lost", "split", "duplicated"])
 def test_mutant(fault: str) -> None:
     class Broken(Lifecycle):
         def step(self, state: Fleet, action: str) -> Fleet:
@@ -88,7 +99,13 @@ def test_mutant(fault: str) -> None:
             if fault == "mask" and after.overridden:
                 return replace(after, reason=state.reason, code=0)
             if fault == "late" and after.work == "cancelled":
-                return replace(after, receipts=1)
+                return replace(after, receipts=1, visible=2)
+            if fault == "lost" and action == "committing":
+                return replace(after, held=False)
+            if fault == "split" and action == "published":
+                return replace(after, visible=1)
+            if fault == "duplicated" and action == "lookup":
+                return replace(after, receipts=after.receipts + 1)
             if fault == "double" and action == "close":
                 return replace(after, reader_closed=2)
             return after
@@ -133,6 +150,8 @@ def test_replay(tmp_path: Path) -> None:
     assert any(s.phase == "draining_normal" and s.work == "queued" for s in seen)
     assert any(s.grace for s in seen)
     assert any(s.phase == "escalated" and s.work == "cancelled" for s in seen)
+    assert any(s.work == "uncertain" for s in seen)
+    assert any(s.work == "infrastructure_error" for s in seen)
     assert any(s.overridden for s in seen)
     assert any(s.reader_owner == "cleanup" and not s.pipe_open for s in seen)
 

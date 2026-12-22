@@ -50,6 +50,8 @@ from swarmlab.contracts import (
     validate_lineage,
     verify_frontier_determinism,
 )
+from swarmlab.contracts.ledger_db import LedgerUnavailableError
+from swarmlab.contracts.ledger_import import export_ledger
 from swarmlab.harness import (
     ExternalCommandAdapter,
     ModelAdapterError,
@@ -461,6 +463,12 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_export_ledger(args: argparse.Namespace) -> int:
+    export_ledger(Path(args.ledger), Path(args.out))
+    _print_json({"ok": True, "out": args.out})
+    return 0
+
+
 def _cmd_replay(args: argparse.Namespace) -> int:
     ledger_root = Path(args.ledger)
     if not ledger_root.is_dir():
@@ -815,12 +823,16 @@ def _cmd_step_record(args: argparse.Namespace) -> int:
         ledger_dir=Path(args.ledger),
         problem_id=problem_id if isinstance(problem_id, str) else None,
     )
-    problem_path = store.save_problem(problem)
-    # Serialize the read/append decision for this problem, including retries
+    store.save_problem(problem)
+    # Serialize the read/append decision for this ledger, including retries
     # after a writer stopped between attempt, receipt, and trajectory writes.
-    with problem_path.open("rb") as lock:
+    # The directory is locked because an imported ledger has no per-problem file.
+    lock = os.open(store.root, os.O_RDONLY)
+    try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         return _record_step(args, store, problem, payload)
+    finally:
+        os.close(lock)
 
 
 def _record_step(
@@ -1243,6 +1255,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_replay.add_argument("--problem-id", required=True, help="Problem identifier.")
     p_replay.set_defaults(handler=_cmd_replay)
 
+    # export-ledger
+    p_files = sub.add_parser(
+        "export-ledger", help="Write a SQLite ledger back out as one JSON file per record."
+    )
+    p_files.add_argument("--ledger", required=True, help="Ledger root directory.")
+    p_files.add_argument("--out", required=True, help="New or empty destination directory.")
+    p_files.set_defaults(handler=_cmd_export_ledger)
+
     # board
     p_board = sub.add_parser("board", help="Interact with git-native YAML task board.")
     p_board.add_argument("--root", default=".", help="Repository root containing board/tasks/.")
@@ -1465,6 +1485,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         TelemetryLeakError,
         TelemetryScrubError,
         TelemetryStoreError,
+        LedgerUnavailableError,
         FileNotFoundError,
         ValueError,
     ) as exc:
