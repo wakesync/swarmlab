@@ -231,6 +231,38 @@ def test_exhausted_unlocks(tmp_path: Path, dollars: bool) -> None:
     assert take(store).ticket.id == "T02"
 
 
+def test_partial_budget_unlocks_overlap(tmp_path: Path) -> None:
+    store = TicketStore(tmp_path / "run", run_cents=420)
+    prepare(store, (TICKETS[0], replace(TICKETS[1], depends_on=()), TICKETS[2]))
+    assert store.claim(421) is None
+    e = store.claim(30)
+    assert e and e.ticket.id == "T01"
+    for i in range(13):
+        assert store.intent(e, str(i), "model", cents=30)
+    store.retry(e, "needs work")
+    assert store.entries()[0].locked
+    other = store.claim(30)
+    assert other and other.ticket.id == "T02"
+    held = store.entries()[0]
+    assert held.state == State.HELD and not held.locked
+    assert store.claim(30) is None and store.entries()[2].state == State.READY
+
+
+def test_downstream_ignores_terminal_dependents(tmp_path: Path) -> None:
+    store = TicketStore(tmp_path / "run")
+    prepare(
+        store,
+        (
+            *TICKETS[:3],
+            replace(TICKETS[3], depends_on=("T01",)),
+            replace(TICKETS[4], depends_on=("T03",)),
+        ),
+    )
+    store.advance(store.entries()[1], State.FAILED)
+    store.advance(store.entries()[3], State.HELD)
+    assert take(store).ticket.id == "T03"
+
+
 def test_pressure_then_exhaustion(tmp_path: Path) -> None:
     store = TicketStore(tmp_path / "run", run_calls=1)
     prepare(store, PAIR)

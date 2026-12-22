@@ -303,12 +303,11 @@ class TicketStore:
             ready = replace(e, state=target, failures=e.failures + int(not infra))
             self._hold_exhausted(db, ready)
 
-    def _hold_exhausted(self, db: sqlite3.Connection, e: Entry) -> None:
-        # A larger caller estimate may shrink; one cent is the minimum legal charge.
-        if not self._affords(db, e, 1, e.strong, reservations=False):
+    def _hold_exhausted(self, db: sqlite3.Connection, e: Entry, cents: int = 1) -> None:
+        if not self._affords(db, e, cents, e.strong, reservations=False):
             self._move(db, e, State.HELD)
             reason = "call or dollar budget exhausted"
-            if e.strong and self._affords(db, e, 1, False, reservations=False):
+            if e.strong and self._affords(db, e, cents, False, reservations=False):
                 reason = "strong call budget exhausted"
             db.execute("UPDATE tickets SET feedback=? WHERE id=?", (reason, e.ticket.id))
 
@@ -345,7 +344,10 @@ class TicketStore:
                 return None
             for ready in self._entries(db):
                 if ready.state == State.READY:
-                    self._hold_exhausted(db, ready)
+                    # Retries must afford this call to retain locks. An oversized
+                    # estimate should only skip a never-claimed ticket, not hold it.
+                    need = first_call_cents if ready.generation else 1
+                    self._hold_exhausted(db, ready, need)
             cap = db.execute("SELECT backlog FROM run").fetchone()[0]
             for e in candidates(self._entries(db), cap):
                 if not self._affords(db, e, first_call_cents, e.strong):
