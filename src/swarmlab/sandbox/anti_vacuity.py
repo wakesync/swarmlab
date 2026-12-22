@@ -27,9 +27,10 @@ never echo candidate source text, only file paths, line numbers, and rule names.
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import re
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -459,10 +460,10 @@ _FAST_BANNED = re.compile(
     r"|\b(?:io|process|env|fs|net|libc)\s*::|\b(?:abort|exit)\s*\("
     r"|\b(?:host|mmap|madvise|extern|syscall|no_mangle|export_name|link_section|link|global_allocator|no_implicit_prelude)\b"
     r"|(?:\[|,)\s*used\b(?=\s*[\](,])|(?:\[|,)\s*path\s*=(?!=)|\bmacro\s+[\w$]"
-    r"|\bsafe\s+fn\b"
-    r"|\bfn\s+[A-Za-z_]\w*\s*(?:<[^>]*>)?\s*\([^)]*\)(?:\s*->\s*(?:[^;{\[]|\[[^\]]*\])+)?\s*;",
+    r"|\bsafe\s+fn\b",
     re.S,
 )
+_FN_SIG_HEAD = re.compile(r"\bfn\s+[A-Za-z_]\w*\s*(?:<[^>]*>)?\s*\([^)]*\)")
 
 # Rust 2024 Pattern_White_Space (excluding \t, \n, \r, ' ' which stay verbatim).
 _RUST_WS_NORMALIZE = frozenset("\x0b\x0c\u0085\u200e\u200f\u2028\u2029")
@@ -1100,8 +1101,12 @@ def _item_extent(code: str, start: int) -> int | None:
             if depth < 0:
                 return None
             if depth == 0 and ch == "}":
-                if angle > 0 and code[i + 1 :].lstrip()[:1] in (">", ","):
-                    continue
+                if angle > 0:
+                    k = i + 1
+                    while k < len(code) and code[k].isspace():
+                        k += 1
+                    if k < len(code) and code[k] in (">", ","):
+                        continue
                 return i + 1
         elif depth == 0:
             if ch == ";":
@@ -1124,6 +1129,51 @@ _FAST_BASE_ITEMS = {
     "proved/fast/par.rs": r"#\[unsafe\(no_mangle\)\]\s*pub extern\s+fn help\(\)",
     "proved/fast/cpu.rs": r"\bmacro_rules! has\b",
 }
+
+
+def _has_bodyless_fn(code: str) -> bool:
+    """Linear equivalent of ``fn <id>[<...>](...)[ -> ...];`` in masked Rust code."""
+    n = len(code)
+    pos = 0
+    has_close_bracket = True
+    while match := _FN_SIG_HEAD.search(code, pos):
+        j = match.end()
+        while j < n and code[j].isspace():
+            j += 1
+        if j < n and code[j] == ";":
+            return True
+        if code.startswith("->", j):
+            j += 2
+            ret_start = j
+            retry_at: int | None = None
+            while j < n:
+                ch = code[j]
+                if ch == "[":
+                    if not has_close_bracket:
+                        if retry_at is None:
+                            retry_at = j + 1
+                        break
+                    close = code.find("]", j + 1)
+                    if close < 0:
+                        has_close_bracket = False
+                        if retry_at is None:
+                            retry_at = j + 1
+                        break
+                    if retry_at is None and "fn" in code[j + 1 : close]:
+                        retry_at = j + 1
+                    j = close + 1
+                elif ch == ";":
+                    if j > ret_start:
+                        return True
+                    break
+                elif ch == "{":
+                    break
+                else:
+                    j += 1
+            pos = retry_at if retry_at is not None else max(match.end(), j)
+        else:
+            pos = match.end()
+    return False
 
 
 def _fast_allowed(
@@ -1155,7 +1205,7 @@ def _fast_allowed(
             code = code[: m.start()] + " " * (end - m.start()) + code[end:]
         if allowed:
             return False
-    return not _FAST_BANNED.search(code) and _paths_allowed(code)
+    return not _FAST_BANNED.search(code) and not _has_bodyless_fn(code) and _paths_allowed(code)
 
 
 def fast_policy_preserved(path: str, before: str, after: str) -> bool:
@@ -1188,20 +1238,26 @@ RESERVED_TEST_MACROS = set(
 
 _MATCH_CLOSE = {"{": "}", "(": ")", "[": "]"}
 _CLOSERS = frozenset("})]")
+_CLOSER_TO_OPENER = {v: k for k, v in _MATCH_CLOSE.items()}
+_MAX_RUST_DELIMITER_DEPTH = 256
+_MAX_LEAN_SHEBANG_LINES = 4
 _RUST_ATTR = re.compile(r"#\s*!?\s*\[")
 _USE_DECL = re.compile(r"\buse\b[^;]*(?:;|$)")
 _SUPPLY_DECL = re.compile(r"\b(?:use|extern\s+crate)\b[^;]*(?:;|$)")
 _WORD = re.compile(r"\w+")
+_MACRO_USE_WORD = re.compile(r"\bmacro_use\b")
+_ATTR_HEAD = re.compile(r"[^;{]*")
 
 
 def _delimiter_tree(
-    code: str,
+    code: str, *, max_depth: int = _MAX_RUST_DELIMITER_DEPTH
 ) -> tuple[list[int], list[int], list[int], list[int], list[int]] | None:
     """Matched delimiter tree plus strictly increasing endpoint events, or None.
 
     Returns ``(opens, closes, parents, event_pos, event_span)`` where for any
     offset ``pos``, the innermost enclosing span index is ``event_span[e]`` for
     ``e = bisect_right(event_pos, pos) - 1`` (or ``-1`` when ``e < 0``).
+    Nesting deeper than ``max_depth`` fails closed and returns ``None``.
     """
     opens: list[int] = []
     closes: list[int] = []
@@ -1211,6 +1267,8 @@ def _delimiter_tree(
     stack: list[int] = []
     for idx, ch in enumerate(code):
         if ch in _MATCH_CLOSE:
+            if len(stack) >= max_depth:
+                return None
             k = len(opens)
             parents.append(stack[-1] if stack else -1)
             opens.append(idx)
@@ -1226,6 +1284,38 @@ def _delimiter_tree(
             event_pos.append(idx + 1)
             event_span.append(stack[-1] if stack else -1)
     return None if stack else (opens, closes, parents, event_pos, event_span)
+
+
+def _bracket_ends(code: str) -> dict[int, int]:
+    """Map each matched ``[`` offset to the offset just past its matching ``]``."""
+    ends: dict[int, int] = {}
+    stack: list[int] = []
+    for i, ch in enumerate(code):
+        if ch == "[":
+            stack.append(i)
+        elif ch == "]" and stack:
+            ends[stack.pop()] = i + 1
+    return ends
+
+
+def _same_attr_item(code: str, prev_pos: int, pos: int) -> bool:
+    """True when ``pos`` stays in the same outer-attribute item prefix as ``prev_pos``."""
+    depth = 0
+    for i in range(prev_pos, pos):
+        ch = code[i]
+        if ch == "=" and i + 1 < pos and code[i + 1] == ">":
+            return False
+        if ch in _MATCH_CLOSE:
+            if depth == 0 and ch == "{":
+                return False
+            depth += 1
+        elif ch in _CLOSERS:
+            depth -= 1
+            if depth < 0 or (depth == 0 and ch == "}"):
+                return False
+        elif depth == 0 and ch in ";<>":
+            return False
+    return depth == 0
 
 
 def _attr_end(code: str, start: int) -> int:
@@ -1329,12 +1419,18 @@ class _RustView:
             self._event_span = event_span
             self.spans = list(zip(opens, closes, strict=True))
         self._headers: dict[int, str] = {}
+        self._enclosing_digests: dict[int, str] = {}
+        self._span_has_cfg: dict[int, bool] = {}
+        self._bracket_end_map: dict[int, int] | None = None
+
+    def _span_at(self, pos: int) -> int:
+        if not self._event_pos:
+            return -1
+        event_idx = bisect_right(self._event_pos, pos) - 1
+        return self._event_span[event_idx] if event_idx >= 0 else -1
 
     def _enclosing_opens(self, pos: int) -> list[int]:
-        if not self._event_pos:
-            return []
-        event_idx = bisect_right(self._event_pos, pos) - 1
-        idx = self._event_span[event_idx] if event_idx >= 0 else -1
+        idx = self._span_at(pos)
         found: list[int] = []
         while idx >= 0:
             found.append(self._span_opens[idx])
@@ -1345,6 +1441,12 @@ class _RustView:
     def opens(self, pos: int) -> frozenset[int]:
         return frozenset(self._enclosing_opens(pos))
 
+    def attr_end(self, start: int) -> int:
+        if self._bracket_end_map is None:
+            self._bracket_end_map = _bracket_ends(self.code)
+        open_b = self.code.find("[", start)
+        return len(self.code) if open_b < 0 else self._bracket_end_map.get(open_b, len(self.code))
+
     def header(self, open_idx: int) -> str:
         if open_idx not in self._headers:
             start = _item_start(self.code, open_idx)
@@ -1354,52 +1456,167 @@ class _RustView:
     def enclosing(self, pos: int) -> tuple[str, ...]:
         return tuple(self.header(o) for o in self._enclosing_opens(pos))
 
+    def _enclosing_digest(self, span_idx: int) -> str:
+        if span_idx < 0:
+            return ""
+        cached = self._enclosing_digests.get(span_idx)
+        if cached is not None:
+            return cached
+        chain: list[int] = []
+        cur = span_idx
+        while cur >= 0 and cur not in self._enclosing_digests:
+            chain.append(cur)
+            cur = self._span_parents[cur]
+        digest = "" if cur < 0 else self._enclosing_digests[cur]
+        for idx in reversed(chain):
+            hdr = self.header(self._span_opens[idx]).encode("utf-8", errors="surrogatepass")
+            h = hashlib.sha256()
+            h.update(digest.encode("ascii"))
+            h.update(b"\0")
+            h.update(str(len(hdr)).encode("ascii"))
+            h.update(b":")
+            h.update(hdr)
+            digest = h.hexdigest()
+            self._enclosing_digests[idx] = digest
+        return digest
+
+    def enclosing_has_cfg(self, pos: int) -> bool:
+        span_idx = self._span_at(pos)
+        if span_idx < 0:
+            return False
+        cached = self._span_has_cfg.get(span_idx)
+        if cached is not None:
+            return cached
+        chain: list[int] = []
+        cur = span_idx
+        while cur >= 0 and cur not in self._span_has_cfg:
+            chain.append(cur)
+            cur = self._span_parents[cur]
+        has_cfg = False if cur < 0 else self._span_has_cfg[cur]
+        for idx in reversed(chain):
+            if not has_cfg:
+                has_cfg = bool(_CFG_IN_HEADER.search(self.header(self._span_opens[idx])))
+            self._span_has_cfg[idx] = has_cfg
+        return has_cfg
+
+    def enclosing_opens_union(self, positions: Sequence[int]) -> set[int]:
+        """Union of all enclosing open offsets for ``positions`` in O(distinct spans)."""
+        found: set[int] = set()
+        for pos in set(positions):
+            idx = self._span_at(pos)
+            while idx >= 0:
+                open_idx = self._span_opens[idx]
+                if open_idx in found:
+                    break
+                found.add(open_idx)
+                idx = self._span_parents[idx]
+        return found
+
+    def enclosing_visible_to(
+        self,
+        pos: int,
+        prefixes: set[str],
+        test_opens: set[int],
+        cache: dict[int, bool],
+    ) -> bool:
+        """Whether every non-``mod <prefix>`` enclosing span of ``pos`` is in ``test_opens``."""
+        span_idx = self._span_at(pos)
+        if span_idx < 0:
+            return True
+        cached = cache.get(span_idx)
+        if cached is not None:
+            return cached
+        cur = span_idx
+        while cur >= 0:
+            open_idx = self._span_opens[cur]
+            mod_name = _mod_open_name(self.literal, open_idx)
+            if mod_name is None or mod_name not in prefixes:
+                visible = open_idx in test_opens
+                cache[span_idx] = visible
+                return visible
+            cur = self._span_parents[cur]
+        cache[span_idx] = True
+        return True
+
     def key(self, start: int, end: int) -> str:
-        """An item's exact text together with everything it is nested in."""
-        return "\n".join((*self.enclosing(start), self.source[start:end]))
+        """An item's exact text together with a digest of everything it is nested in."""
+        digest = self._enclosing_digest(self._span_at(start))
+        return f"{digest}\n{self.source[start:end]}"
 
 
-def _bindings(view: _RustView, protected: set[str]) -> Counter[str]:
+def _bindings(view: _RustView, protected: set[str], *, any_only: bool = False) -> Counter[str]:
     """Count exact definitions/imports, not just names, to detect replacements."""
     source, code = view.source, view.code
     found: Counter[str] = Counter()
     for m in re.finditer(r"\b(?:macro_rules\s*!\s*|macro\s+)(\w+)", code):
         if m[1] in protected:
+            if any_only:
+                return Counter({"macro": 1})
             found[source[m.start() : _item_end(code, m.end())]] += 1
     for m in re.finditer(r"\b(?:macro_rules\s*!\s*|macro\s+)\$", code):
+        if any_only:
+            return Counter({"macro$": 1})
         found[source[m.start() : _item_end(code, m.end())]] += 1
     for m in _USE_DECL.finditer(code):
         if protected.intersection(_WORD.findall(m[0])) or re.search(r"\bas\s+(?:std|core)\b", m[0]):
+            if any_only:
+                return Counter({"use": 1})
             # Include attributes and enclosing items: a cfg on either removes the import.
             found[view.key(_item_start(code, m.start()), m.end())] += 1
+    prev_pos = -1
+    prev_is_outer = False
+    prev_key = ""
+    no_macro_use_from: int | None = None
     for m in _RUST_ATTR.finditer(code):
-        if re.search(r"\bmacro_use\b", code[m.end() : _attr_end(code, m.start())]):
+        if no_macro_use_from is not None and m.end() >= no_macro_use_from:
+            break
+        attr_end = view.attr_end(m.start())
+        if _MACRO_USE_WORD.search(code, m.end(), attr_end):
+            if any_only:
+                return Counter({"macro_use": 1})
             # The attribute imports macros, so a cfg anywhere on its item matters.
-            start = _item_start(code, m.start())
-            head = re.compile(r"[^;{]*").match(code, start)
-            found[view.key(start, head.end() if head else start)] += 1
+            if prev_is_outer and _same_attr_item(code, prev_pos, m.start()):
+                key = prev_key
+            else:
+                start = _item_start(code, m.start())
+                head = _ATTR_HEAD.match(code, start)
+                key = view.key(start, head.end() if head else start)
+                outer = _RUST_ATTR.match(code, start)
+                prev_is_outer = outer is not None and "!" not in outer[0]
+                prev_key = key
+            prev_pos = m.start()
+            found[key] += 1
+        elif attr_end == len(code):
+            no_macro_use_from = m.end()
     for m in re.finditer(
         r"(?:\[|,)\s*(?:macro_export\b|macro_use\b|no_implicit_prelude\b|path\s*=(?!=))[^\]]*(?:\]|$)",
         code,
     ):
+        if any_only:
+            return Counter({"attr": 1})
         found[source[m.start() : m.end()]] += 1
     for m in re.finditer(r"\b(?:mod\s+|extern\s+crate\s+\w+\s+as\s+)(?:std|core)\b", code):
+        if any_only:
+            return Counter({"mod": 1})
         found[source[m.start() : _item_end(code, m.end())]] += 1
     return found
 
 
-def _forbidden_test_attrs(view: _RustView) -> Counter[str]:
+def _forbidden_test_attrs(view: _RustView, *, any_only: bool = False) -> Counter[str]:
     """Attributes that could disable a test, except exact platform gates.
 
     ``_FORBIDDEN_TEST_ATTR`` is located in fully masked code, then the platform
     exemption is matched at the same offset with literals visible (masking
     preserves offsets), so text inside comments or strings cannot earn it.
     """
-    return Counter(
-        " ".join(view.literal[m.start() : _attr_end(view.code, m.start())].split())
-        for m in _FORBIDDEN_TEST_ATTR.finditer(view.code)
-        if not _PLATFORM_CFG_ATTR.match(view.literal, m.start())
-    )
+    found: Counter[str] = Counter()
+    for m in _FORBIDDEN_TEST_ATTR.finditer(view.code):
+        if _PLATFORM_CFG_ATTR.match(view.literal, m.start()):
+            continue
+        if any_only:
+            return Counter({"forbidden": 1})
+        found[" ".join(view.literal[m.start() : view.attr_end(m.start())].split())] += 1
+    return found
 
 
 def inline_tests_changed(problem: str, patch: str) -> bool:
@@ -1428,11 +1645,11 @@ def inline_tests_changed(problem: str, patch: str) -> bool:
         removed_mods = Counter(" ".join(m.group(0).split()) for m in _EXT_MOD.finditer(removed))
         for added_view in views:
             added = added_view.code
-            if _bindings(added_view, RESERVED_TEST_MACROS) or (
+            if _bindings(added_view, RESERVED_TEST_MACROS, any_only=True) or (
                 RESERVED_TEST_MACROS | {"std", "core"}
             ).intersection(re.findall(r"\bas\s+(\w+)", added)):
                 return True
-            if _TEST_MARKER.search(removed) or _forbidden_test_attrs(added_view):
+            if _TEST_MARKER.search(removed) or _forbidden_test_attrs(added_view, any_only=True):
                 return True
             added_mods = Counter(" ".join(m.group(0).split()) for m in _EXT_MOD.finditer(added))
             if removed_mods - added_mods:
@@ -1460,12 +1677,22 @@ def _path_attr_count(code: str) -> tuple[int, int]:
     return count, 0
 
 
+_LEAN_USE_RUST = re.compile(r"\b(?:cfg|cfg_attr|include(?:_str|_bytes)?)\b")
+_LEAN_SHEBANG_LINE = re.compile(r"(?m)^\ufeff?#!")
+_USE_INCLUDE = re.compile(r"\binclude(?:_str|_bytes)?\b")
+_CFG_BARE = re.compile(r"\bcfg(?:_attr)?\b(?!\s*(?:!\s*[(\[{]|\())")
+_CFG_OPEN = re.compile(r"\bcfg(?:_attr)?(?:\s*!\s*([(\[{])|\s*(\())")
+_CFG_TEST_OR_DOLLAR = re.compile(r"\btest\b|\$")
+_LEAN_COMMENT_START = re.compile(r"--|/-")
+_C_COMMENT_START = re.compile(r"//|/\*")
+
+
 def _rust_in_lean_code(code: str) -> bool:
     return bool(
         _MACRO_DEF.search(code)
         or re.search(r"\bmacro_rules\b(?!\s*\|)", code)
         or re.search(r"\b(?:cfg(?:_attr)?|include(?:_str|_bytes)?)\s*!|\bcfg(?:_attr)?\s*\(", code)
-        or re.search(r"\buse\b[^;]*\b(?:cfg|cfg_attr|include(?:_str|_bytes)?)\b", code)
+        or any(_LEAN_USE_RUST.search(m[0], 3) for m in _USE_DECL.finditer(code))
         or re.search(r"#\s*(?:!\s*\[|\[\s*(?:[A-Za-z_]\w*\s*(?=::|[=(\]\[{])|::))", code)
     )
 
@@ -1475,12 +1702,19 @@ def _rust_in_lean(added: str) -> bool:
     # Check both without shebang stripping (safe for hunks away from line 1 such as
     # `#! include!(...)`) and with shebang stripping from line 1 or any `#!` line
     # (safe for new files or line-1 hunks starting with `#!/*` or `#!"`).
+    # Real Lean files have no `#!` lines; cap the rescan count and fail closed above it
+    # so many `#!` lines cannot trigger O(N^2) suffix rescans.
+    shebang_starts: list[int] = []
+    for match in _LEAN_SHEBANG_LINE.finditer(added):
+        shebang_starts.append(match.start())
+        if len(shebang_starts) > _MAX_LEAN_SHEBANG_LINES:
+            return True
     code, _ = _scan_rust(added, blank_strings=True, strip_raw_ident=True, allow_shebang=False)
     if _rust_in_lean_code(code):
         return True
-    for match in re.finditer(r"(?m)^\ufeff?#!", added):
+    for start in shebang_starts:
         shebang_code, _ = _scan_rust(
-            added[match.start() :],
+            added[start:],
             blank_strings=True,
             strip_raw_ident=True,
             allow_shebang=True,
@@ -1492,28 +1726,34 @@ def _rust_in_lean(added: str) -> bool:
 
 def _cfg_test_count(code: str) -> tuple[int, int]:
     tests = 0
-    count = len(re.findall(r"\bcfg(?:_attr)?\b(?!\s*(?:!\s*[(\[{]|\())", code))
-    for match in re.finditer(r"\bcfg(?:_attr)?(?:\s*!\s*([(\[{])|\s*(\())", code):
-        open_d = code[match.end() - 1]
-        close_d = _MATCH_CLOSE[open_d]
-        depth = 1
-        i = match.end()
-        while i < len(code) and depth > 0:
-            if code[i] == open_d:
-                depth += 1
-            elif code[i] == close_d:
-                depth -= 1
-            i += 1
-        if depth != 0:
+    count = len(_CFG_BARE.findall(code))
+    matches = list(_CFG_OPEN.finditer(code))
+    if not matches:
+        return tests, count
+    stacks: dict[str, list[int]] = {"(": [], "[": [], "{": []}
+    close_after: dict[int, int] = {}
+    for idx, ch in enumerate(code):
+        if ch in stacks:
+            stacks[ch].append(idx)
+        elif ch in _CLOSER_TO_OPENER:
+            stack = stacks[_CLOSER_TO_OPENER[ch]]
+            if stack:
+                close_after[stack.pop()] = idx + 1
+    test_hits = [m.start() for m in _CFG_TEST_OR_DOLLAR.finditer(code)]
+    for match in matches:
+        end = close_after.get(match.end() - 1)
+        if end is None:
             count += 1
-        elif re.search(r"\btest\b|\$", code[match.end() : i]):
-            tests += 1
+        else:
+            hit_idx = bisect_left(test_hits, match.end())
+            if hit_idx < len(test_hits) and test_hits[hit_idx] < end:
+                tests += 1
     return tests, count
 
 
 _CFG_IN_HEADER = re.compile(r"#\s*\[[^\]]*\bcfg")
 _MACRO_DEF = re.compile(r"\b(?:macro_rules\s*!|macro\s+\w)")
-_MACRO_CALL = re.compile(r"((?:\b\w+\s*::\s*)*)\b(\w+)\s*!(?!=)")
+_MACRO_CALL = re.compile(r"((?:\b\w+\s*::\s*)*)\b(\w+)(?:\s*(!(?!\=)))?")
 _PATH_ROOTS = frozenset(("crate", "self", "super", "std", "core", "alloc"))
 
 
@@ -1529,13 +1769,51 @@ def _macro_definitions(view: _RustView) -> list[str]:
 
 def _test_items(view: _RustView) -> list[tuple[int, int]] | None:
     """``(start, end)`` of every test item, or None if one has no clear end."""
+    code = view.code
     items: list[tuple[int, int]] = []
-    for marker in _TEST_MARKER.finditer(view.code):
-        end = _item_extent(view.code, marker.start())
+    prev_pos = -1
+    prev_item: tuple[int, int] | None = None
+    prev_is_outer = False
+    for marker in _TEST_MARKER.finditer(code):
+        pos = marker.start()
+        if prev_is_outer and prev_item is not None and _same_attr_item(code, prev_pos, pos):
+            items.append(prev_item)
+            prev_pos = pos
+            continue
+        end = _item_extent(code, pos)
         if end is None:
             return None
-        items.append((_item_start(view.code, marker.start()), end))
+        start = _item_start(code, pos)
+        item = (start, end)
+        items.append(item)
+        outer = _RUST_ATTR.match(code, start)
+        prev_is_outer = outer is not None and "!" not in outer[0]
+        prev_item = item
+        prev_pos = pos
     return items
+
+
+def _mod_open_name(literal: str, open_idx: int) -> str | None:
+    """Return ``name`` when ``literal[:open_idx + 1]`` ends with ``mod <name> {``."""
+    if open_idx >= len(literal) or literal[open_idx] != "{":
+        return None
+    j = open_idx - 1
+    while j >= 0 and literal[j].isspace():
+        j -= 1
+    if j == open_idx - 1 or j < 0 or not (literal[j].isalnum() or literal[j] == "_"):
+        return None
+    name_end = j + 1
+    while j >= 0 and (literal[j].isalnum() or literal[j] == "_"):
+        j -= 1
+    name_start = j + 1
+    ws_before_name = j
+    while j >= 0 and literal[j].isspace():
+        j -= 1
+    if j == ws_before_name or j < 2 or literal[j - 2 : j + 1] != "mod":
+        return None
+    if j >= 3 and (literal[j - 3].isalnum() or literal[j - 3] == "_"):
+        return None
+    return literal[name_start:name_end]
 
 
 def _indirect_imports(
@@ -1549,23 +1827,23 @@ def _indirect_imports(
     """
     ungated: Counter[str] = Counter()
     gated: Counter[str] = Counter()
-    scopes = [view.opens(start) for start in test_starts]
+    if not test_starts:
+        return ungated, gated
+    all_test_opens = view.enclosing_opens_union(test_starts)
+    span_visible: dict[int, bool] = {}
+
     for m in _SUPPLY_DECL.finditer(view.code):
         if re.match(r"use\s+(?:::\s*)?(?:std|core|alloc)\b", m[0]):
             continue
         if "*" not in m[0] and not prefixes.intersection(_WORD.findall(m[0])):
             continue
         start = _item_start(view.code, m.start())
-        outside = {
-            o
-            for o in view.opens(start)
-            if not (named := re.search(r"\bmod (\w+) \{$", view.header(o)))
-            or named[1] not in prefixes
-        }
-        if not any(outside <= scope for scope in scopes):
+        if not view.enclosing_visible_to(start, prefixes, all_test_opens, span_visible):
             continue
-        headers = (*view.enclosing(start), view.literal[start : m.start()])
-        bucket = gated if any(_CFG_IN_HEADER.search(h) for h in headers) else ungated
+        is_gated = view.enclosing_has_cfg(start) or bool(
+            _CFG_IN_HEADER.search(view.literal[start : m.start()])
+        )
+        bucket = gated if is_gated else ungated
         bucket[" ".join(m[0].split())] += 1
     return ungated, gated
 
@@ -1593,8 +1871,19 @@ def rust_tests_preserved(before: str, after: str) -> bool:
     old_tests, new_tests = _test_items(old), _test_items(new)
     if old_tests is None or new_tests is None:
         return False
-    if Counter(old.key(*t) for t in old_tests) - Counter(new.key(*t) for t in new_tests):
-        return False
+
+    def test_keys(view: _RustView, items: list[tuple[int, int]]) -> Counter[str]:
+        found: Counter[str] = Counter()
+        for item, count in Counter(items).items():
+            found[view.key(*item)] += count
+        return found
+
+    old_test_keys = test_keys(old, old_tests)
+    if old_test_keys:
+        old_test_texts = {old.source[s:e] for s, e in old_tests}
+        new_matching = [(s, e) for s, e in new_tests if new.source[s:e] in old_test_texts]
+        if old_test_keys - test_keys(new, new_matching):
+            return False
 
     def modules(view: _RustView) -> Counter[str]:
         return Counter(
@@ -1602,14 +1891,17 @@ def rust_tests_preserved(before: str, after: str) -> bool:
             for m in _EXT_MOD.finditer(view.code)
         )
 
-    if modules(old) - modules(new):
+    old_mods = modules(old)
+    if old_mods and old_mods - modules(new):
         return False
     called: set[str] = set()
     prefixes: set[str] = set()
-    for start, end in old_tests:
-        for path, name in _MACRO_CALL.findall(old.code[start:end]):
-            called.add(name)
-            prefixes.update(_WORD.findall(path))
+    for start, end in set(old_tests):
+        for m in _MACRO_CALL.finditer(old.code, start, end):
+            if m[3] is None:
+                continue
+            called.add(m[2])
+            prefixes.update(_WORD.findall(m[1]))
     prefixes -= _PATH_ROOTS
     protected = RESERVED_TEST_MACROS | called
     if _bindings(new, protected) - _bindings(old, protected):
@@ -1624,22 +1916,46 @@ def rust_tests_preserved(before: str, after: str) -> bool:
     return True
 
 
+def _strip_tokens_comments(
+    text: str, start_re: re.Pattern[str], line_prefix: str, block_close: str
+) -> str:
+    out: list[str] = []
+    i = 0
+    while match := start_re.search(text, i):
+        out.append(text[i : match.start()])
+        if match[0] == line_prefix:
+            nl = text.find("\n", match.end())
+            if nl < 0:
+                return "".join(out)
+            i = nl
+        else:
+            end = text.find(block_close, match.end())
+            if end < 0:
+                out.append(match[0][:1])
+                tail = re.sub(re.escape(line_prefix) + r"[^\n]*", "", text[match.start() + 1 :])
+                out.append(tail)
+                return "".join(out)
+            i = end + len(block_close)
+    out.append(text[i:])
+    return "".join(out)
+
+
 def _tokens(path: str, lines: list[str]) -> str:
+    joined = "\n".join(lines)
     if path.endswith(".rs"):
-        text, _ = _scan_rust("\n".join(lines), blank_strings=False, allow_shebang=False)
+        text, _ = _scan_rust(joined, blank_strings=False, allow_shebang=False)
         return "".join(text.split())
-    comments = (
-        r"\#[^\n]*"
-        if path.startswith("plan/")
-        else (r"--[^\n]*|/-.*?-/" if path.endswith(".lean") else r"//[^\n]*|/\*.*?\*/")
-    )
-    text = re.sub(comments, "", "\n".join(lines), flags=re.S)
+    if path.startswith("plan/"):
+        text = re.sub(r"\#[^\n]*", "", joined)
+    elif path.endswith(".lean"):
+        text = _strip_tokens_comments(joined, _LEAN_COMMENT_START, "--", "-/")
+    else:
+        text = _strip_tokens_comments(joined, _C_COMMENT_START, "//", "*/")
     return "".join(text.split())
 
 
 _RUST_PATTERNS = (
     r"\binclude(?:_str|_bytes)?\s*!",
-    r"\buse\b[^;]*\binclude(?:_str|_bytes)?\b",
     r"\bexit\s*\(\s*0\s*\)",
     r"overflow-checks|panic\s*=",
 )
@@ -1649,6 +1965,9 @@ def _rust_counts(problem: str, path: str, code: str) -> Counter[str]:
     counts = _std_imports(code)
     for pattern in _RUST_PATTERNS:
         counts[pattern] = len(re.findall(pattern, code))
+    counts[r"\buse\b[^;]*\binclude(?:_str|_bytes)?\b"] = sum(
+        1 for m in _USE_DECL.finditer(code) if _USE_INCLUDE.search(m[0], 3)
+    )
     counts["path"], counts["unbalanced"] = _path_attr_count(code)
     counts["cfg"], counts["bare_cfg"] = _cfg_test_count(code)
     if path not in _SIMD:
