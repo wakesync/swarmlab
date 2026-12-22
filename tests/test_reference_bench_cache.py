@@ -41,6 +41,19 @@ def honest(run, cmd, cores):
 """
 
 
+def local_bench_args(
+    root: Path, sha: str, reps: int, timeout: int, *, indexer: bool = False
+) -> list[str]:
+    """The guest command, moved under ``root`` and allowed to run without uid/gid maps."""
+    args = shlex.split(bench_command(sha, reps, timeout, indexer=indexer))
+    args[-4] = (
+        args[-4]
+        .replace("/tmp/reference-", f"{root}/reference-")
+        .replace("ALLOW_UNMAPPED_IDS = False", "ALLOW_UNMAPPED_IDS = True")
+    )
+    return args
+
+
 def test_validation() -> None:
     for sha in ("a" * 39, "F" * 40, "g" * 40):
         with pytest.raises(ValueError):
@@ -75,8 +88,7 @@ chmod +x proved/out/fv
     git("-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", "base")
     sha = git("rev-parse", "HEAD")
     cache = tmp_path / f"reference-build-{sha}"
-    args = shlex.split(bench_command(sha, 2, 60))
-    args[-4] = args[-4].replace("/tmp/reference-", f"{tmp_path}/reference-")
+    args = local_bench_args(tmp_path, sha, 2, 60)
 
     def run(hit: int, expected: int) -> None:
         events = repo / "events"
@@ -141,8 +153,7 @@ chmod +x proved/out/fv
     git("add", ".")
     git("-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", "base")
     sha = git("rev-parse", "HEAD")
-    args = shlex.split(bench_command(sha, 2, 60))
-    args[-4] = args[-4].replace("/tmp/reference-", f"{tmp_path}/reference-")
+    args = local_bench_args(tmp_path, sha, 2, 60)
 
     lines = subprocess.check_output(args, cwd=repo, text=True, timeout=10).splitlines()
     assert lines[2] == "summary delta_pct nan baseline_cached 0 fixture_cached 0"
@@ -183,8 +194,7 @@ chmod +x proved/out/fv
     git("add", ".")
     git("-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", "base")
     sha = git("rev-parse", "HEAD")
-    args = shlex.split(bench_command(sha, 1, 60))
-    args[-4] = args[-4].replace("/tmp/reference-", f"{tmp_path}/reference-")
+    args = local_bench_args(tmp_path, sha, 1, 60)
 
     lines = subprocess.check_output(args, cwd=repo, text=True, timeout=10).splitlines()
     assert lines[2] == "summary delta_pct 0.0 baseline_cached 0 fixture_cached 0"

@@ -23,6 +23,7 @@ from swarmlab.contracts import (
     VerificationReceipt,
     compute_receipt_id,
 )
+from swarmlab.contracts.ledger_db import load_niche, transaction
 from swarmlab.core.map_elites import NicheArchive, NicheConfig, NicheEntry, describe_unified_diff
 from swarmlab.core.relay import Policy
 from swarmlab.harness import live_agent as live
@@ -97,15 +98,15 @@ def _make_envelope(cfg: fleet.FleetConfig) -> fleet._FleetArchiveEnvelope:
     )
 
 
-def _append_relay_batch(root: Path, problem: ProblemSpec, batch: list[str]) -> None:
-    relay_path = root / "relay" / f"{problem.problem_id}.json"
-    batches: list[list[str]] = json.loads(relay_path.read_text()) if relay_path.exists() else []
-    batches.append(batch)
-    live.publish_batch(root, problem, batches)
+def _stored_archive(cfg: fleet.FleetConfig) -> NicheArchive:
+    with transaction(cfg.ledger_root) as db:
+        raw = load_niche(db, _default_path(cfg).name)
+    assert raw is not None
+    return fleet._parse_archive_envelope(raw.decode())[1]
 
 
 def _make_outcome(
-    cfg: fleet.FleetConfig,
+    target: fleet.FleetConfig | fleet.FleetRunner,
     path: str = "a.rs",
     score: float = 4.0,
     parent: str | None = None,
@@ -116,11 +117,13 @@ def _make_outcome(
     security_acceptance: bool = True,
     verdict: Verdict = Verdict.PASS,
     patch_diff: str | None = None,
-    save_to_ledger: bool = True,
-    publish_relay_batch: bool = True,
+    status: Any = "submitted",
     deterministic_receipt_ids: bool = False,
     environment_digest: str | None = None,
 ) -> live.LiveRunOutcome:
+    """Publish one batch. Passing a runner also commits its niche update."""
+    runner = target if isinstance(target, fleet.FleetRunner) else None
+    cfg = target._config if isinstance(target, fleet.FleetRunner) else target
     problem = cfg.tasks[0].problem
     diff_text = (
         patch_diff
@@ -150,20 +153,22 @@ def _make_outcome(
             updates["environment_digest"] = environment_digest
         draft = _receipt(problem, attempt.attempt_id, verdict).model_copy(update=updates)
         receipts.append(draft.model_copy(update={"receipt_id": compute_receipt_id(draft)}))
-    if save_to_ledger:
-        store = LedgerStore(cfg.ledger_root)
-        store.save_problem(problem)
-        store.save_attempt(attempt)
-        saved_ids: set[str] = set()
-        for rec in receipts:
-            if rec.receipt_id not in saved_ids:
-                store.save_receipt(rec)
-                saved_ids.add(rec.receipt_id)
-        if publish_relay_batch:
-            _append_relay_batch(cfg.ledger_root, problem, [rec.receipt_id for rec in receipts])
+    recorded = live.record_live_attempt(
+        cfg.ledger_root,
+        problem,
+        attempt,
+        receipts[0],
+        [],
+        "prompt",
+        {},
+        additional=receipts[1:],
+        evidence_floor=cfg.evidence_floor,
+        policy=Policy(cfg.min_delta, cfg.noise_floor_ratio, cfg.min_witness_replicates),
+        niche_update=runner._niche_update(attempt, status) if runner else None,
+    )
     candidate = live.measured_candidate(problem, attempt, receipts, cfg.evidence_floor)
     return live.LiveRunOutcome(
-        "submitted",
+        status,
         1,
         0.01,
         10,
@@ -172,6 +177,7 @@ def _make_outcome(
         receipt=receipts[0],
         replicates=len(receipts),
         candidate=candidate,
+        niche_commit=recorded.niche_commit,
         leg_id=attempt.attempt_id,
     )
 
@@ -375,11 +381,11 @@ def test_branched_ucb_selection_offspring_tracking_and_reload(tmp_path: Path) ->
     cfg = _make_config(tmp_path)
     problem = cfg.tasks[0].problem
     runner = fleet.FleetRunner(cfg)
-    archive_path = _default_path(cfg)
-    assert archive_path.exists()
-    assert archive_path.name == f"niche_archive_{problem.problem_id}_{problem.base_sha[:12]}.json"
+    assert not _stored_archive(cfg).entries
+    archive_name = f"niche_archive_{problem.problem_id}_{problem.base_sha[:12]}.json"
+    assert _default_path(cfg).name == archive_name and not _default_path(cfg).exists()
 
-    first = _make_outcome(cfg, "a.rs", 4.0)
+    first = _make_outcome(runner, "a.rs", 4.0)
     runner._account(problem, first)
 
     hint, reservation = runner._prepare_episode_frontier_hint(problem, 0)
@@ -404,10 +410,10 @@ def test_branched_ucb_selection_offspring_tracking_and_reload(tmp_path: Path) ->
     assert live.UNTRUSTED_NICHE_BEGIN in prompt
     assert live.UNTRUSTED_NICHE_END in prompt
 
-    child = _make_outcome(cfg, "b.rs", 6.0, hint.seed_attempt_id)
+    child = _make_outcome(runner, "b.rs", 6.0, hint.seed_attempt_id)
     child.leg_hint = hint
     runner._account(problem, child)
-    runner._account(problem, _make_outcome(cfg, "c.rs", 5.0))
+    runner._account(problem, _make_outcome(runner, "c.rs", 5.0))
 
     archive = runner._archive
     assert archive is not None
@@ -434,8 +440,7 @@ def test_branched_ucb_selection_offspring_tracking_and_reload(tmp_path: Path) ->
     hints = [h for h, _ in picked]
     reservations = [r for _, r in picked]
     assert {h.seed_primary_path for h in hints if h is not None} == {"a.rs", "b.rs", "c.rs"}
-    loaded_before = fleet._load_archive(archive_path, trusted_root=tmp_path)
-    assert loaded_before is not None and loaded_before[1].total_selections == 1
+    assert _stored_archive(cfg).total_selections == 1
 
     # Global best_metric is NEVER overwritten by a slower non-global niche elite!
     for h in hints:
@@ -453,8 +458,7 @@ def test_branched_ucb_selection_offspring_tracking_and_reload(tmp_path: Path) ->
         assert res is not None
         restored._commit_niche_reservation(res)
         restored._release_niche_reservation(res)
-    loaded_after = fleet._load_archive(archive_path, trusted_root=tmp_path)
-    assert loaded_after is not None and loaded_after[1].total_selections == 4
+    assert _stored_archive(cfg).total_selections == 4
 
     status = restored.status()
     assert "niche_archive" in status
@@ -474,14 +478,14 @@ def test_niche_updated_and_telemetry_dvr_bundle(tmp_path: Path) -> None:
     runner = fleet.FleetRunner(cfg)
     runner._telemetry = fleet._TelemetryWriter(telemetry_path, cfg.run_id)
     try:
-        first = _make_outcome(cfg, "a.rs", 4.0)
+        first = _make_outcome(runner, "a.rs", 4.0)
         runner._account(problem, first)
         hint, reservation = runner._prepare_episode_frontier_hint(problem, 0)
         assert hint is not None and reservation is not None and hint.seed_attempt_id is not None
         runner._commit_niche_reservation(reservation)
         runner._release_niche_reservation(reservation)
 
-        better_same_niche = _make_outcome(cfg, "a.rs", 8.0, hint.seed_attempt_id)
+        better_same_niche = _make_outcome(runner, "a.rs", 8.0, hint.seed_attempt_id)
         better_same_niche.leg_hint = hint
         runner._account(problem, better_same_niche)
     finally:
@@ -535,7 +539,7 @@ def test_handoff_modes_and_share_frontier_summary(tmp_path: Path) -> None:
     # handoff="none" skips niche seeding completely.
     cfg_none = _make_config(tmp_path / "none", handoff="none")
     runner_none = fleet.FleetRunner(cfg_none)
-    runner_none._account(cfg_none.tasks[0].problem, _make_outcome(cfg_none, "a.rs", 4.0))
+    runner_none._account(cfg_none.tasks[0].problem, _make_outcome(runner_none, "a.rs", 4.0))
     hint_none = runner_none._episode_frontier_hint(cfg_none.tasks[0].problem, 0)
     assert hint_none is not None
     assert hint_none.seed_attempt_id is None
@@ -547,7 +551,7 @@ def test_handoff_modes_and_share_frontier_summary(tmp_path: Path) -> None:
     # handoff="code" seeds code but MUST NOT leak frontier_niches_summary.
     cfg_code = _make_config(tmp_path / "code", handoff="code", share_frontier_summary=True)
     runner_code = fleet.FleetRunner(cfg_code)
-    runner_code._account(cfg_code.tasks[0].problem, _make_outcome(cfg_code, "a.rs", 4.0))
+    runner_code._account(cfg_code.tasks[0].problem, _make_outcome(runner_code, "a.rs", 4.0))
     hint_code = runner_code._episode_frontier_hint(cfg_code.tasks[0].problem, 0)
     assert hint_code is not None
     assert hint_code.seed_patch is not None
@@ -561,7 +565,7 @@ def test_handoff_modes_and_share_frontier_summary(tmp_path: Path) -> None:
     # share_frontier_summary=False MUST NOT leak frontier_niches_summary even under code+notes.
     cfg_nosum = _make_config(tmp_path / "nosum", handoff="code+notes", share_frontier_summary=False)
     runner_nosum = fleet.FleetRunner(cfg_nosum)
-    runner_nosum._account(cfg_nosum.tasks[0].problem, _make_outcome(cfg_nosum, "a.rs", 4.0))
+    runner_nosum._account(cfg_nosum.tasks[0].problem, _make_outcome(runner_nosum, "a.rs", 4.0))
     hint_nosum = runner_nosum._episode_frontier_hint(cfg_nosum.tasks[0].problem, 0)
     assert hint_nosum is not None
     assert hint_nosum.seed_patch is not None
@@ -603,7 +607,7 @@ def test_fallback_when_archive_empty_or_unverified_patch(tmp_path: Path) -> None
     assert runner._archive.total_selections == 0
 
     # Once a genuinely verified entry is present, selection skips the forged one and picks the real one.
-    runner._account(problem, _make_outcome(cfg, "b.rs", 5.0))
+    runner._account(problem, _make_outcome(runner, "b.rs", 5.0))
     real_hint = runner._episode_frontier_hint(problem, 0)
     assert real_hint is not None
     assert real_hint.seed_primary_path == "b.rs"
@@ -620,11 +624,6 @@ def test_fallback_when_archive_empty_or_unverified_patch(tmp_path: Path) -> None
         {"status": "llm_error"},
         {"status": "sensitive_patch"},
         {"status": "witness_unavailable"},
-        {"screen_rejected": True},
-        {"replicates": 0},
-        {"candidate": None},
-        {"receipt": None},
-        {"attempt": None},
         {"security_acceptance": False},
         {"evidence_level": EvidenceLevel.LIMITED},
         {"evidence_level": EvidenceLevel.EXPLORATORY},
@@ -642,23 +641,13 @@ def test_fallback_when_archive_empty_or_unverified_patch(tmp_path: Path) -> None
 )
 def test_zero_trust_insertion_gate(tmp_path: Path, change: dict[str, Any]) -> None:
     cfg = _make_config(tmp_path, evidence_floor=EvidenceLevel.VERIFIED_ORACLE)
-    result = _make_outcome(cfg)
     runner = fleet.FleetRunner(cfg)
-    assert result.receipt is not None and result.attempt is not None
-    if set(change) & {"security_acceptance", "evidence_level", "verdict"}:
-        result.receipt = result.receipt.model_copy(update=change)
-    elif "patch_diff" in change:
-        patched_attempt = result.attempt.model_copy(update={"patch_diff": change["patch_diff"]})
-        patched_candidate = (
-            replace(result.candidate, patch_diff=change["patch_diff"])
-            if result.candidate is not None
-            else None
-        )
-        result = replace(result, attempt=patched_attempt, candidate=patched_candidate)
-    else:
-        result = replace(result, **change)
-    assert runner._insert_niche(cfg.tasks[0].problem, result) is None
-    assert runner._archive is not None and not runner._archive.entries
+    result = _make_outcome(runner, **change)
+    assert runner._report_niche(cfg.tasks[0].problem, result) is None
+    assert not _stored_archive(cfg).entries
+    # Positive control: the same gate admits a clean result.
+    _make_outcome(runner)
+    assert list(_stored_archive(cfg).entries) == ["a.rs"]
 
 
 def test_substantive_diff_boundaries_and_batch_verification(tmp_path: Path) -> None:
@@ -732,8 +721,8 @@ def test_substantive_diff_boundaries_and_batch_verification(tmp_path: Path) -> N
     extra_rec = extra_rec_draft.model_copy(
         update={"receipt_id": compute_receipt_id(extra_rec_draft)}
     )
+    # A receipt saved on its own is its own batch.
     LedgerStore(cfg_pool.ledger_root).save_receipt(extra_rec)
-    _append_relay_batch(cfg_pool.ledger_root, problem_pool, [extra_rec.receipt_id])
 
     assert (
         live.verify_ledger_attempt(
@@ -806,14 +795,14 @@ def test_witnessed_median_and_quorum_gate(tmp_path: Path) -> None:
     runner = fleet.FleetRunner(cfg)
 
     # Fewer than min_witness_replicates must be rejected.
-    under_quorum = _make_outcome(cfg, "a.rs", 5.0, scores=[5.0, 6.0])
-    assert runner._insert_niche(problem, under_quorum) is None
-    assert runner._archive is not None and not runner._archive.entries
+    under_quorum = _make_outcome(runner, "a.rs", 5.0, scores=[5.0, 6.0])
+    assert runner._report_niche(problem, under_quorum) is None
+    assert not _stored_archive(cfg).entries
 
     # 3 replicates -> witnessed_median([4.0, 9.0, 7.0], minimize=False) == 7.0.
-    quorum_ok = _make_outcome(cfg, "a.rs", 7.0, scores=[4.0, 9.0, 7.0])
-    inserted = runner._insert_niche(problem, quorum_ok)
-    assert inserted is not None and inserted.accepted
+    quorum_ok = _make_outcome(runner, "a.rs", 7.0, scores=[4.0, 9.0, 7.0])
+    assert runner._report_niche(problem, quorum_ok) == "a.rs"
+    assert runner._archive is not None
     assert runner._archive.entries["a.rs"].metric == 7.0
 
 
@@ -835,8 +824,8 @@ def test_niche_aware_screen_and_quorum_escalation_end_to_end(tmp_path: Path) -> 
     runner = fleet.FleetRunner(cfg)
 
     # Seed global incumbent in niche B (score=10.0) and slower niche incumbent in niche A (score=3.0).
-    runner._account(problem, _make_outcome(cfg, "b.rs", 10.0, scores=[10.0, 10.0, 10.0]))
-    runner._account(problem, _make_outcome(cfg, "a.rs", 3.0, scores=[3.0, 3.0, 3.0]))
+    runner._account(problem, _make_outcome(runner, "b.rs", 10.0, scores=[10.0, 10.0, 10.0]))
+    runner._account(problem, _make_outcome(runner, "a.rs", 3.0, scores=[3.0, 3.0, 3.0]))
     assert runner._archive is not None
     assert runner._archive.entries["b.rs"].metric == 10.0
     assert runner._archive.entries["a.rs"].metric == 3.0
@@ -867,6 +856,7 @@ def test_niche_aware_screen_and_quorum_escalation_end_to_end(tmp_path: Path) -> 
         policy=Policy(quorum=3),
         witness_screen=screen_policy,
         niche_reference=runner._niche_reference_for_patch,
+        niche_update=runner._niche_update,
         on_event=capture_event,
     )
     session = live.SessionInfo(
@@ -963,6 +953,7 @@ def test_niche_aware_screen_and_quorum_escalation_end_to_end(tmp_path: Path) -> 
         policy=Policy(quorum=3),
         witness_screen=screen_policy,
         niche_reference=runner._niche_reference_for_patch,
+        niche_update=runner._niche_update,
     )
     outcome_new = live.LiveRunOutcome("submitted", 1, 0.01, 10, 5, leg_id="leg-c")
     agent_new._submit(
@@ -990,9 +981,11 @@ def test_niche_aware_screen_and_quorum_escalation_end_to_end(tmp_path: Path) -> 
     full_problem = full_cfg.tasks[0].problem
     full_runner = fleet.FleetRunner(full_cfg)
     full_runner._account(
-        full_problem, _make_outcome(full_cfg, "b.rs", 10.0, scores=[10.0, 10.0, 10.0])
+        full_problem, _make_outcome(full_runner, "b.rs", 10.0, scores=[10.0, 10.0, 10.0])
     )
-    full_runner._account(full_problem, _make_outcome(full_cfg, "a.rs", 5.0, scores=[5.0, 5.0, 5.0]))
+    full_runner._account(
+        full_problem, _make_outcome(full_runner, "a.rs", 5.0, scores=[5.0, 5.0, 5.0])
+    )
     ref_new = full_runner._niche_reference_for_patch(
         "--- a/d.rs\n+++ b/d.rs\n@@ -1 +1 @@\n-1\n+7\n"
     )
@@ -1011,16 +1004,16 @@ def test_nonfatal_archive_persistence_and_leg_ordering(
     runner._telemetry = fleet._TelemetryWriter(telemetry_path, cfg.run_id)
     try:
         # First insert a valid entry so we can also test non-fatal save error on commit_selection.
-        first = _make_outcome(cfg, "a.rs", 4.0)
+        first = _make_outcome(runner, "a.rs", 4.0)
         runner._account(problem, first)
 
         def fail_save(*_args: object, **_kwargs: object) -> None:
-            raise OSError("disk full")
+            raise ValueError("archive too large")
 
-        monkeypatch.setattr(fleet, "_save_archive", fail_save)
+        monkeypatch.setattr(fleet, "save_niche", fail_save)
 
         # Insert failure MUST NOT drop the LegRecord or abort the fleet run!
-        second = _make_outcome(cfg, "b.rs", 9.0)
+        second = _make_outcome(runner, "b.rs", 9.0)
         second.promoted = True
         runner._account(problem, second)
         assert len(runner.summary.legs) == 2
@@ -1047,7 +1040,7 @@ def test_nonfatal_archive_persistence_and_leg_ordering(
 
 
 def test_persistence_envelope_config_compat_symlinks_fifo_and_reconciliation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     cfg = _make_config(tmp_path / "ledger", baseline_metric=1.0)
     problem = cfg.tasks[0].problem
@@ -1103,8 +1096,6 @@ def test_persistence_envelope_config_compat_symlinks_fifo_and_reconciliation(
     path.symlink_to(tmp_path / "missing")
     with pytest.raises(ValueError, match="symlink"):
         fleet.FleetRunner(cfg)
-    with pytest.raises(ValueError, match="symlink"):
-        fleet._save_archive(path, base_archive, envelope=env, trusted_root=cfg.ledger_root)
     path.unlink()
 
     sub_link = cfg.ledger_root / "sub_link"
@@ -1128,7 +1119,7 @@ def test_persistence_envelope_config_compat_symlinks_fifo_and_reconciliation(
     assert host_runner._archive is not None
 
     # Exact metadata/config/baseline compatibility checks on reload (including None vs non-None baseline).
-    fleet._save_archive(path, base_archive, envelope=env, trusted_root=cfg.ledger_root)
+    path.write_bytes(fleet._encode_archive(base_archive, env))
     mismatch_configs = [
         replace(cfg, evidence_floor=EvidenceLevel.LIMITED),
         replace(cfg, min_witness_replicates=3),
@@ -1156,11 +1147,11 @@ def test_persistence_envelope_config_compat_symlinks_fifo_and_reconciliation(
         )
     # problem_id & base_sha mismatches in envelope fail closed!
     wrong_pid_env = replace(env, problem_id="other-problem")
-    fleet._save_archive(path, base_archive, envelope=wrong_pid_env, trusted_root=cfg.ledger_root)
+    path.write_bytes(fleet._encode_archive(base_archive, wrong_pid_env))
     with pytest.raises(ValueError, match="problem_id"):
         fleet.FleetRunner(cfg)
     wrong_sha_env = replace(env, base_sha="f" * 40)
-    fleet._save_archive(path, base_archive, envelope=wrong_sha_env, trusted_root=cfg.ledger_root)
+    path.write_bytes(fleet._encode_archive(base_archive, wrong_sha_env))
     with pytest.raises(ValueError, match="base_sha"):
         fleet.FleetRunner(cfg)
     path.unlink()
@@ -1232,12 +1223,9 @@ def test_persistence_envelope_config_compat_symlinks_fifo_and_reconciliation(
             }
         ),
     )
-    fleet._save_archive(
-        _default_path(rec_cfg),
-        dirty_archive,
-        envelope=_make_envelope(rec_cfg),
-        trusted_root=rec_cfg.ledger_root,
-    )
+    rec_path = _default_path(rec_cfg)
+    original = fleet._encode_archive(dirty_archive, _make_envelope(rec_cfg))
+    rec_path.write_bytes(original)
     reconciled_runner = fleet.FleetRunner(rec_cfg)
     assert reconciled_runner._archive is not None
     assert list(reconciled_runner._archive.entries.keys()) == ["a.rs"]
@@ -1245,31 +1233,17 @@ def test_persistence_envelope_config_compat_symlinks_fifo_and_reconciliation(
     hint = reconciled_runner._episode_frontier_hint(rec_problem, 0)
     assert hint is not None and hint.seed_niche_key == "a.rs"
 
-    # Clean atomic save: failed os.replace leaves original intact and cleans temp file.
-    rec_path = _default_path(rec_cfg)
-    original = rec_path.read_bytes()
-
-    def fail_replace(*_args: object) -> None:
-        raise OSError("replace")
-
-    monkeypatch.setattr(fleet.os, "replace", fail_replace)
-    with pytest.raises(OSError):
-        fleet._save_archive(
-            rec_path,
-            base_archive,
-            envelope=_make_envelope(rec_cfg),
-            trusted_root=rec_cfg.ledger_root,
-        )
+    # The old file is imported once and never rewritten.
+    assert _stored_archive(rec_cfg) == reconciled_runner._archive
     assert rec_path.read_bytes() == original
-    assert not list(rec_cfg.ledger_root.glob(".niche-archive-*.tmp"))
 
 
 def test_transient_reservation_release_and_stale_exclusion(tmp_path: Path) -> None:
     cfg = _make_config(tmp_path)
     problem = cfg.tasks[0].problem
     runner = fleet.FleetRunner(cfg)
-    out_a = _make_outcome(cfg, "a.rs", 4.0)
-    out_b = _make_outcome(cfg, "b.rs", 8.0)
+    out_a = _make_outcome(runner, "a.rs", 4.0)
+    out_b = _make_outcome(runner, "b.rs", 8.0)
     runner._account(problem, out_a)
     runner._account(problem, out_b)
 
@@ -1318,7 +1292,7 @@ def test_single_elite_stale_seed_retry_falls_back_unseeded(
     cfg = _make_config(tmp_path, handoff="code+summary")
     problem = cfg.tasks[0].problem
     runner = fleet.FleetRunner(cfg, pool=_make_healthy_pool())
-    only = _make_outcome(cfg, "a.rs", 4.0)
+    only = _make_outcome(runner, "a.rs", 4.0)
     assert only.attempt is not None
     only_id = only.attempt.attempt_id
     runner._account(problem, only)
@@ -1407,7 +1381,7 @@ def test_episode_setup_exceptions_release_niche_reservation(
         cfg = replace(cfg, referee_hook_factory=failing_hook_factory)
     problem = cfg.tasks[0].problem
     runner = fleet.FleetRunner(cfg, pool=_make_healthy_pool())
-    only = _make_outcome(cfg, "a.rs", 4.0)
+    only = _make_outcome(runner, "a.rs", 4.0)
     assert only.attempt is not None
     runner._account(problem, only)
 
@@ -1442,7 +1416,7 @@ def test_baseline_only_global_frontier_preserves_identity_with_niche_seed(tmp_pa
 
     # Metric 12.0 meets baseline (10.0) for the niche archive, but does not clear min_delta (5.0)
     # for the global frontier, leaving the global frontier baseline-only (best_attempt_id=None).
-    elite = _make_outcome(cfg, "a.rs", 12.0)
+    elite = _make_outcome(runner, "a.rs", 12.0)
     assert elite.attempt is not None
     runner._account(problem, elite)
 

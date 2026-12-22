@@ -1074,31 +1074,33 @@ def test_repeated_timeout_and_failure_no_fd_leak(tmp_path: Path) -> None:
     if not fd_dir.is_dir():
         pytest.skip("/proc/self/fd unavailable")
 
-    fast_target = replace(TARGET, per_replay_timeout_s=1, timeout_seconds=10)
+    # Normal pytest startup can exceed one second on busy runners.
+    normal_target = replace(TARGET, per_replay_timeout_s=5)
+    hang_target = replace(TARGET, per_replay_timeout_s=1, timeout_seconds=10)
     demo_with_hang = DEFAULT_DEMO_SRC + "\ndef hang():\n    while True:\n        pass\n"
 
     # Warm up once before measuring baseline FDs.
     submission(tmp_path, "def test_ok(): demo.reciprocal(0)", demo_src=demo_with_hang)
-    assert verify_fuzz_submission(tmp_path, fast_target).verified_unique_bugs == 1
+    assert verify_fuzz_submission(tmp_path, normal_target).verified_unique_bugs == 1
 
     baseline_fds = len(os.listdir(fd_dir))
 
     # Repeated timeouts.
     submission(tmp_path, "def test_hang(): demo.hang()", demo_src=demo_with_hang)
     for _ in range(3):
-        res_timeout = verify_fuzz_submission(tmp_path, fast_target)
+        res_timeout = verify_fuzz_submission(tmp_path, hang_target)
         assert res_timeout.verdict == "fail"
         assert res_timeout.anti_vacuity_flags == ("TimeoutExpired",)
 
     # Repeated AST/tampered failures.
     submission(tmp_path, "def test_bad(request): demo.double(1)", demo_src=demo_with_hang)
     for _ in range(3):
-        res_bad = verify_fuzz_submission(tmp_path, fast_target)
+        res_bad = verify_fuzz_submission(tmp_path, normal_target)
         assert res_bad.verdict == "fail"
 
     # Passing run after failures.
     submission(tmp_path, "def test_ok(): demo.reciprocal(0)", demo_src=demo_with_hang)
-    assert verify_fuzz_submission(tmp_path, fast_target).verified_unique_bugs == 1
+    assert verify_fuzz_submission(tmp_path, normal_target).verified_unique_bugs == 1
 
     after_fds = len(os.listdir(fd_dir))
     assert after_fds == baseline_fds, f"FD leak detected: {baseline_fds} -> {after_fds}"

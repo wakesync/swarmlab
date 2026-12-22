@@ -41,11 +41,13 @@ import base64
 import contextlib
 import hashlib
 import json
+import logging
 import math
 import os
 import re
 import shlex
 import socket
+import sqlite3
 import tempfile
 import threading
 import time
@@ -56,17 +58,17 @@ import urllib.request
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import CancelledError, Future, wait
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
+from functools import lru_cache
 from http.client import HTTPMessage
 from pathlib import Path
 from typing import IO, Any, Literal, Protocol, cast
 
-from pydantic import TypeAdapter
-
 from swarmlab.contracts import (
     Attempt,
     EvidenceLevel,
+    LedgerIntegrityError,
     LedgerStore,
     ModelInfo,
     ProblemSpec,
@@ -76,10 +78,12 @@ from swarmlab.contracts import (
     TrajectoryRecord,
     Verdict,
     VerificationReceipt,
+    attempt_id_matches_content,
     compute_attempt_id,
     compute_frontier,
     compute_marginal_delta,
     compute_receipt_id,
+    receipt_id_matches_content,
     sha256_text,
 )
 from swarmlab.contracts.board import BoardError, BoardIntegrityError, board_read_event
@@ -93,13 +97,26 @@ from swarmlab.contracts.fp2 import (
     fp2_rejection_reason,
     fp2_screen_command_allowed,
 )
-from swarmlab.contracts.frontier import FrontierSnapshot, receipt_replay_key
+from swarmlab.contracts.frontier import FrontierSnapshot
 from swarmlab.contracts.invariants import max_evidence_level
+from swarmlab.contracts.ledger_db import (
+    DEFAULT_LOCK_TIMEOUT_S,
+    PUBLICATION_LOCK_TIMEOUT_S,
+    LedgerUnavailableError,
+    append_batch,
+    transaction,
+)
+from swarmlab.contracts.ledger_import import ensure_ledger
 from swarmlab.contracts.models import SCAN_FAILED, SCAN_TIMEOUT
 from swarmlab.core import relay
 from swarmlab.core.map_elites import describe_unified_diff
 from swarmlab.harness.freehand import ResourceMeter, neutralize_prompt_labels
-from swarmlab.harness.reference_bench import bench_command
+from swarmlab.harness.reference_bench import (
+    bench_command,
+    bench_guidance,
+    default_reps,
+    requests_full_bench,
+)
 from swarmlab.harness.scrub import scrub_text
 from swarmlab.harness.trajectories import build_trajectory, compute_reward_scalar
 
@@ -108,6 +125,7 @@ __all__ = [
     "DEFAULT_EVIDENCE_FLOOR",
     "DEFAULT_LOCAL_GATEWAY_URL",
     "DEFAULT_OPENROUTER_URL",
+    "HOST_TELEMETRY_ANOMALY_TAGS",
     "MAX_BOARD_READS_PER_EPISODE",
     "MAX_BOARD_READ_BYTES",
     "MAX_BOARD_READ_CHARS",
@@ -131,6 +149,7 @@ __all__ = [
     "ExecResult",
     "FrontierHint",
     "GateDecision",
+    "HostTelemetrySummary",
     "LLMClientError",
     "LLMUsage",
     "LiveMicroVMAgent",
@@ -165,10 +184,13 @@ __all__ = [
     "compute_trusted_frontier",
     "eligible_receipts",
     "find_sensitive_content",
+    "format_host_telemetry_brief",
+    "host_telemetry_compact",
     "is_eligible_receipt",
     "is_substantive_unified_diff",
     "learning_reward",
     "openai_tool_schemas",
+    "parse_host_telemetry",
     "parse_json_action",
     "parse_verify_envelope",
     "record_live_attempt",
@@ -442,6 +464,415 @@ class WorkerProtocolError(WorkerError):
     """Deterministic local validation or response failure, not a transport outage."""
 
 
+# ---------------------------------------------------------------------------
+# Host-attested hardware telemetry (S4 wire contract, measured outside the VM)
+# ---------------------------------------------------------------------------
+
+# Mirrors the S4-A ``HostTelemetry`` wire schema. Harness never imports the
+# sandbox layer, so the daemon JSON is re-validated here field by field.
+_HOST_TELEMETRY_COUNTERS: tuple[str, ...] = (
+    "instructions",
+    "cycles",
+    "l1i_read_misses",
+    "llc_read_misses",
+    "branch_instructions",
+    "branch_misses",
+    "cpu_usage_usec",
+    "cpu_user_usec",
+    "cpu_system_usec",
+    "cpu_nr_throttled",
+    "cpu_throttled_usec",
+    "memory_peak_bytes",
+    "memory_oom_events",
+    "memory_oom_kill_events",
+    "io_read_bytes",
+    "io_write_bytes",
+    "psi_cpu_some_usec",
+    "psi_mem_some_usec",
+    "psi_io_some_usec",
+)
+_HOST_TELEMETRY_RATIOS: tuple[str, ...] = ("ipc", "l1i_mpki", "llc_mpki")
+_HOST_TELEMETRY_UNIT_RATIOS: tuple[str, ...] = ("pmu_min_coverage", "branch_miss_rate")
+_HOST_TELEMETRY_FIELDS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "pmu_available",
+        "pmu_unavailable_reason",
+        "pmu_scope",
+        "pmu_vcpu_threads",
+        "pmu_multiplexed",
+        "cgroup_available",
+        "anomalies",
+        *_HOST_TELEMETRY_COUNTERS,
+        *_HOST_TELEMETRY_RATIOS,
+        *_HOST_TELEMETRY_UNIT_RATIOS,
+    }
+)
+_HOST_PMU_SCOPES: frozenset[str] = frozenset({"guest_only", "all", "none"})
+# Exact anomaly vocabulary emitted by S4-A ``detect_telemetry_anomalies``
+# (``swarmlab.sandbox.host_telemetry``). Only these labels are ever rendered
+# into agent prompts; anything else is summarized as an integer count.
+HOST_TELEMETRY_ANOMALY_TAGS: tuple[str, ...] = (
+    "zero_guest_instructions",
+    "cgroup_oom_kill",
+    "high_host_cpu_psi",
+    "pmu_low_coverage",
+)
+_HOST_ANOMALY_ALLOWLIST: frozenset[str] = frozenset(HOST_TELEMETRY_ANOMALY_TAGS)
+_HOST_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+_MAX_HOST_BRIEF_CHARS = 900
+_MAX_HOST_BRIEF_LABEL_CHARS = 96
+
+
+@dataclass(frozen=True)
+class HostTelemetrySummary:
+    """Host-attested hardware and cgroup measurements for one Witness replay.
+
+    Collected by the trusted worker daemon from outside the KVM boundary
+    (``perf_event_open`` on ``fc_vcpu`` threads plus cgroup v2), so guest code
+    cannot forge them. Field names and bounds match S4-A
+    ``swarmlab.contracts.models.HostTelemetry`` 1:1.
+    """
+
+    schema_version: int = 1
+    pmu_available: bool = False
+    pmu_unavailable_reason: str | None = None
+    pmu_scope: Literal["guest_only", "all", "none"] = "none"
+    pmu_vcpu_threads: int = 0
+    pmu_multiplexed: bool = False
+    pmu_min_coverage: float | None = None
+    instructions: int | None = None
+    cycles: int | None = None
+    l1i_read_misses: int | None = None
+    llc_read_misses: int | None = None
+    branch_instructions: int | None = None
+    branch_misses: int | None = None
+    ipc: float | None = None
+    l1i_mpki: float | None = None
+    llc_mpki: float | None = None
+    branch_miss_rate: float | None = None
+    cgroup_available: bool = False
+    cpu_usage_usec: int | None = None
+    cpu_user_usec: int | None = None
+    cpu_system_usec: int | None = None
+    cpu_nr_throttled: int | None = None
+    cpu_throttled_usec: int | None = None
+    memory_peak_bytes: int | None = None
+    memory_oom_events: int | None = None
+    memory_oom_kill_events: int | None = None
+    io_read_bytes: int | None = None
+    io_write_bytes: int | None = None
+    psi_cpu_some_usec: int | None = None
+    psi_mem_some_usec: int | None = None
+    psi_io_some_usec: int | None = None
+    anomalies: tuple[str, ...] = ()
+
+
+def _host_opt_counter(obj: Mapping[str, object], key: str) -> int | None:
+    value = obj.get(key)
+    if value is None:
+        return None
+    if type(value) is not int:
+        raise ValueError(f"host_telemetry.{key} must be an integer or null")
+    if value < 0:
+        raise ValueError(f"host_telemetry.{key} out of range")
+    return value
+
+
+def _host_opt_ratio(obj: Mapping[str, object], key: str, *, upper: float | None) -> float | None:
+    value = obj.get(key)
+    if value is None:
+        return None
+    if type(value) is not int and type(value) is not float:
+        raise ValueError(f"host_telemetry.{key} must be a number or null")
+    try:
+        result = float(value)
+    except OverflowError:
+        raise ValueError(f"host_telemetry.{key} out of range") from None
+    if not math.isfinite(result):
+        raise ValueError(f"host_telemetry.{key} must be finite")
+    if result < 0.0 or (upper is not None and result > upper):
+        raise ValueError(f"host_telemetry.{key} out of range")
+    return result
+
+
+def _host_bool(obj: Mapping[str, object], key: str) -> bool:
+    value = obj.get(key, False)
+    if type(value) is not bool:
+        raise ValueError(f"host_telemetry.{key} must be a boolean")
+    return value
+
+
+def parse_host_telemetry(raw: object) -> HostTelemetrySummary | None:
+    """Strictly validate an optional ``host_telemetry`` wire object.
+
+    ``None`` (legacy daemons omit the field) yields ``None``. Bounds mirror
+    S4-A ``HostTelemetry`` exactly, so every payload S4-A can emit (counters
+    of any non-negative size, any finite non-negative ``ipc``/MPKI) parses.
+    Anything that is not a JSON object, carries unknown keys, uses ``bool``
+    where a number is expected, holds NaN/Inf, negative numbers, unit ratios
+    outside ``[0, 1]``, an invalid scope, or control characters in strings
+    raises :class:`ValueError`.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError("host_telemetry must be a JSON object")
+    obj = cast(Mapping[object, object], raw)
+    if any(type(key) is not str for key in obj):
+        raise ValueError("host_telemetry keys must be strings")
+    fields = cast(Mapping[str, object], obj)
+    unknown = set(fields) - _HOST_TELEMETRY_FIELDS
+    if unknown:
+        raise ValueError("host_telemetry carries unknown fields")
+    version = fields.get("schema_version", 1)
+    if type(version) is not int or version != 1:
+        raise ValueError("host_telemetry.schema_version must be 1")
+    scope = fields.get("pmu_scope", "none")
+    if not isinstance(scope, str) or scope not in _HOST_PMU_SCOPES:
+        raise ValueError("host_telemetry.pmu_scope is invalid")
+    threads = fields.get("pmu_vcpu_threads", 0)
+    if type(threads) is not int or threads < 0:
+        raise ValueError("host_telemetry.pmu_vcpu_threads is invalid")
+    reason = fields.get("pmu_unavailable_reason")
+    if reason is not None:
+        if type(reason) is not str:
+            raise ValueError("host_telemetry.pmu_unavailable_reason must be a string or null")
+        if _HOST_CONTROL_RE.search(reason):
+            raise ValueError("host_telemetry.pmu_unavailable_reason is unsafe")
+    raw_anomalies = fields.get("anomalies", [])
+    if not isinstance(raw_anomalies, (list, tuple)):
+        raise ValueError("host_telemetry.anomalies must be a list")
+    anomaly_items = cast(Sequence[object], raw_anomalies)
+    anomalies: list[str] = []
+    for item in anomaly_items:
+        if type(item) is not str or _HOST_CONTROL_RE.search(item):
+            raise ValueError("host_telemetry.anomalies entries must be control-free strings")
+        anomalies.append(item)
+    counters = {key: _host_opt_counter(fields, key) for key in _HOST_TELEMETRY_COUNTERS}
+    ratios = {key: _host_opt_ratio(fields, key, upper=None) for key in _HOST_TELEMETRY_RATIOS}
+    unit = {key: _host_opt_ratio(fields, key, upper=1.0) for key in _HOST_TELEMETRY_UNIT_RATIOS}
+    return HostTelemetrySummary(
+        schema_version=1,
+        pmu_available=_host_bool(fields, "pmu_available"),
+        pmu_unavailable_reason=reason,
+        pmu_scope=cast(Literal["guest_only", "all", "none"], scope),
+        pmu_vcpu_threads=threads,
+        pmu_multiplexed=_host_bool(fields, "pmu_multiplexed"),
+        pmu_min_coverage=unit["pmu_min_coverage"],
+        instructions=counters["instructions"],
+        cycles=counters["cycles"],
+        l1i_read_misses=counters["l1i_read_misses"],
+        llc_read_misses=counters["llc_read_misses"],
+        branch_instructions=counters["branch_instructions"],
+        branch_misses=counters["branch_misses"],
+        ipc=ratios["ipc"],
+        l1i_mpki=ratios["l1i_mpki"],
+        llc_mpki=ratios["llc_mpki"],
+        branch_miss_rate=unit["branch_miss_rate"],
+        cgroup_available=_host_bool(fields, "cgroup_available"),
+        cpu_usage_usec=counters["cpu_usage_usec"],
+        cpu_user_usec=counters["cpu_user_usec"],
+        cpu_system_usec=counters["cpu_system_usec"],
+        cpu_nr_throttled=counters["cpu_nr_throttled"],
+        cpu_throttled_usec=counters["cpu_throttled_usec"],
+        memory_peak_bytes=counters["memory_peak_bytes"],
+        memory_oom_events=counters["memory_oom_events"],
+        memory_oom_kill_events=counters["memory_oom_kill_events"],
+        io_read_bytes=counters["io_read_bytes"],
+        io_write_bytes=counters["io_write_bytes"],
+        psi_cpu_some_usec=counters["psi_cpu_some_usec"],
+        psi_mem_some_usec=counters["psi_mem_some_usec"],
+        psi_io_some_usec=counters["psi_io_some_usec"],
+        anomalies=tuple(anomalies),
+    )
+
+
+def host_telemetry_compact(telemetry: HostTelemetrySummary) -> dict[str, object]:
+    """JSON-safe compact dict (non-null fields only) for telemetry events and DVR."""
+    out: dict[str, object] = {
+        "schema_version": telemetry.schema_version,
+        "pmu_available": telemetry.pmu_available,
+        "pmu_scope": telemetry.pmu_scope,
+        "cgroup_available": telemetry.cgroup_available,
+    }
+    if telemetry.pmu_vcpu_threads:
+        out["pmu_vcpu_threads"] = telemetry.pmu_vcpu_threads
+    if telemetry.pmu_multiplexed:
+        out["pmu_multiplexed"] = True
+    for key in (
+        *_HOST_TELEMETRY_UNIT_RATIOS,
+        *_HOST_TELEMETRY_COUNTERS,
+        *_HOST_TELEMETRY_RATIOS,
+    ):
+        value = getattr(telemetry, key)
+        if value is not None:
+            out[key] = value
+    if telemetry.anomalies:
+        out["anomalies"] = list(telemetry.anomalies)
+    return out
+
+
+# Host counters are unbounded non-negative integers (S4-A parity), so every
+# formatter below uses exact integer arithmetic only: no float division (which
+# raises OverflowError past ~1e308), no Decimal context limits, and no str() of
+# huge ints (CPython caps int->str at 4300 digits). Magnitudes at or above
+# _HOST_SCI_THRESHOLD render in compact scientific notation instead.
+_HOST_SCI_THRESHOLD = 10**15
+_HOST_SI_SUFFIXES: tuple[tuple[int, str], ...] = ((12, "T"), (9, "G"), (6, "M"), (3, "k"))
+
+
+def _ratio_ge_pow10(num: int, den: int, exp: int) -> bool:
+    """Exact ``num / den >= 10**exp`` for positive ``num``/``den``."""
+    if exp >= 0:
+        return num >= den * 10**exp
+    return num * 10 ** (-exp) >= den
+
+
+def _ratio_sig_digits(num: int, den: int, sig: int) -> tuple[int, int]:
+    """Round positive ``num / den`` to ``sig`` significant digits (half-up).
+
+    Returns ``(q, e)`` with ``10**(sig-1) <= q < 10**sig`` such that
+    ``num / den ~= q * 10**(e - sig + 1)``. Pure integer arithmetic.
+    """
+    exp = int((num.bit_length() - den.bit_length()) * 0.30102999566398120)
+    while not _ratio_ge_pow10(num, den, exp):
+        exp -= 1
+    while _ratio_ge_pow10(num, den, exp + 1):
+        exp += 1
+    shift = sig - 1 - exp
+    if shift >= 0:
+        scaled_num, scaled_den = num * 10**shift, den
+    else:
+        scaled_num, scaled_den = num, den * 10 ** (-shift)
+    q, r = divmod(scaled_num, scaled_den)
+    if 2 * r >= scaled_den:
+        q += 1
+    if q >= 10**sig:
+        q //= 10
+        exp += 1
+    return q, exp
+
+
+def _place_point(digits: str, int_digits: int) -> str:
+    """Insert a decimal point after ``int_digits`` digits and strip trailing zeros."""
+    if int_digits <= 0:
+        body = "0." + "0" * (-int_digits) + digits
+    elif int_digits >= len(digits):
+        body = digits + "0" * (int_digits - len(digits))
+    else:
+        body = digits[:int_digits] + "." + digits[int_digits:]
+    if "." in body:
+        body = body.rstrip("0").rstrip(".")
+    return body
+
+
+def _sci_ratio(num: int, den: int = 1, *, sig: int = 3) -> str:
+    """Overflow-safe scientific rendering of non-negative ``num / den`` (e.g. ``1.23e+320``)."""
+    if num <= 0:
+        return "0"
+    q, exp = _ratio_sig_digits(num, den, sig)
+    return f"{_place_point(str(q), 1)}e{'+' if exp >= 0 else '-'}{abs(exp):02d}"
+
+
+def _si(value: int) -> str:
+    """SI-suffixed 3-significant-digit rendering of a non-negative integer counter."""
+    if value < 1000:
+        return str(max(value, 0))
+    q, exp = _ratio_sig_digits(value, 1, 3)
+    if exp >= 15:
+        return f"{_place_point(str(q), 1)}e+{exp:02d}"
+    for suffix_exp, suffix in _HOST_SI_SUFFIXES:
+        if exp >= suffix_exp:
+            return f"{_place_point(str(q), exp - suffix_exp + 1)}{suffix}"
+    return str(value)  # pragma: no cover - value >= 1000 always matches "k"
+
+
+def _fixed_ratio(num: int, den: int, decimals: int = 1) -> str:
+    """Exact fixed-point ``num / den`` (half-up); scientific once the quotient is huge."""
+    if num <= 0:
+        return f"{0:.{decimals}f}"
+    if num >= den * _HOST_SCI_THRESHOLD:
+        return _sci_ratio(num, den)
+    scale = 10**decimals
+    q, r = divmod(num * scale, den)
+    if 2 * r >= den:
+        q += 1
+    whole, frac = divmod(q, scale)
+    return f"{whole}.{frac:0{decimals}d}" if decimals else str(whole)
+
+
+def _count(value: int) -> str:
+    """Plain integer count, scientific once it would bloat the prompt."""
+    return _sci_ratio(value) if value >= _HOST_SCI_THRESHOLD else str(value)
+
+
+def format_host_telemetry_brief(
+    telemetry: HostTelemetrySummary,
+    *,
+    label: str = "Host hardware profile (measured outside VM)",
+) -> str:
+    """Render a bounded, prompt-safe microarchitectural brief for optimization agents.
+
+    Only validated numbers and anomaly labels from the fixed S4-A vocabulary
+    (:data:`HOST_TELEMETRY_ANOMALY_TAGS`) reach the output. Unrecognized
+    anomaly tags are summarized as an integer count, and free-form host
+    strings (``pmu_unavailable_reason``) are never echoed.
+    """
+    safe_label = " ".join(_HOST_CONTROL_RE.sub(" ", label).split())[:_MAX_HOST_BRIEF_LABEL_CHARS]
+    safe_label = safe_label or "Host hardware profile"
+    parts: list[str] = []
+    if telemetry.pmu_available:
+        pmu: list[str] = []
+        if telemetry.instructions is not None:
+            pmu.append(f"instructions {_si(telemetry.instructions)}")
+        if telemetry.cycles is not None:
+            pmu.append(f"cycles {_si(telemetry.cycles)}")
+        if telemetry.ipc is not None:
+            pmu.append(f"IPC {telemetry.ipc:.3f}")
+        if telemetry.l1i_mpki is not None:
+            pmu.append(f"L1i MPKI {telemetry.l1i_mpki:.3f}")
+        if telemetry.llc_mpki is not None:
+            pmu.append(f"LLC MPKI {telemetry.llc_mpki:.3f}")
+        if telemetry.branch_miss_rate is not None:
+            pmu.append(f"branch miss {telemetry.branch_miss_rate * 100:.2f}%")
+        if telemetry.pmu_multiplexed and telemetry.pmu_min_coverage is not None:
+            pmu.append(f"PMU coverage {telemetry.pmu_min_coverage * 100:.0f}% (scaled)")
+        if pmu:
+            scope = "guest-only" if telemetry.pmu_scope == "guest_only" else telemetry.pmu_scope
+            parts.append(f"PMU ({scope}): " + ", ".join(pmu))
+    else:
+        parts.append("PMU: unavailable on this witness")
+    if telemetry.cgroup_available:
+        cg: list[str] = []
+        if telemetry.cpu_usage_usec is not None:
+            cg.append(f"CPU time {_fixed_ratio(telemetry.cpu_usage_usec, 1000)} ms")
+        if telemetry.memory_peak_bytes is not None:
+            cg.append(f"peak mem {_fixed_ratio(telemetry.memory_peak_bytes, 1024 * 1024)} MiB")
+        if telemetry.cpu_nr_throttled:
+            cg.append(f"CPU throttled {_count(telemetry.cpu_nr_throttled)}x")
+        if telemetry.psi_cpu_some_usec is not None:
+            cg.append(f"host CPU PSI {_fixed_ratio(telemetry.psi_cpu_some_usec, 1000)} ms")
+        if telemetry.psi_mem_some_usec:
+            cg.append(f"mem PSI {_fixed_ratio(telemetry.psi_mem_some_usec, 1000)} ms")
+        if telemetry.psi_io_some_usec:
+            cg.append(f"IO PSI {_fixed_ratio(telemetry.psi_io_some_usec, 1000)} ms")
+        if telemetry.memory_oom_kill_events:
+            cg.append(f"OOM kills {_count(telemetry.memory_oom_kill_events)}")
+        if cg:
+            parts.append("cgroup: " + ", ".join(cg))
+    present = set(telemetry.anomalies) & _HOST_ANOMALY_ALLOWLIST
+    known = [tag for tag in HOST_TELEMETRY_ANOMALY_TAGS if tag in present]
+    other = sum(1 for tag in telemetry.anomalies if tag not in _HOST_ANOMALY_ALLOWLIST)
+    anomaly_parts = list(known)
+    if other:
+        anomaly_parts.append(f"other_anomalies={other}")
+    if anomaly_parts:
+        parts.append("anomalies: " + ", ".join(anomaly_parts))
+    text = f"{safe_label}: " + "; ".join(parts)
+    return text[:_MAX_HOST_BRIEF_CHARS]
+
+
 @dataclass(frozen=True)
 class WorkerHealth:
     ok: bool
@@ -540,6 +971,8 @@ class RemoteVerifyResult:
     runner: RunnerReceipt
     security_acceptance: bool = False
     mirror_tree_sha256: str | None = None
+    # Host-attested hardware/cgroup counters. Legacy daemons omit it (None).
+    host_telemetry: HostTelemetrySummary | None = None
 
     @property
     def run_id(self) -> str:
@@ -669,6 +1102,15 @@ def parse_verify_envelope(obj: Mapping[str, object]) -> RemoteVerifyResult:
     if set(obj) - {"security_acceptance", "mirror_tree_sha256", "host_telemetry"} != expected:
         raise ValueError("verify envelope fields do not match the daemon contract")
     raw = _as_dict(obj.get("runner_receipt"), "runner_receipt")
+    top_telemetry = parse_host_telemetry(obj.get("host_telemetry"))
+    nested_telemetry = parse_host_telemetry(raw.get("host_telemetry"))
+    if (
+        top_telemetry is not None
+        and nested_telemetry is not None
+        and top_telemetry != nested_telemetry
+    ):
+        raise ValueError("host_telemetry differs between envelope and runner_receipt")
+    host_telemetry = top_telemetry if top_telemetry is not None else nested_telemetry
     runner = RunnerReceipt(
         run_id=_get_nonempty_str(raw, "run_id"),
         node=_get_nonempty_str(raw, "node"),
@@ -694,6 +1136,7 @@ def parse_verify_envelope(obj: Mapping[str, object]) -> RemoteVerifyResult:
         runner=runner,
         mirror_tree_sha256=_get_opt_str(obj, "mirror_tree_sha256"),
         security_acceptance=obj.get("security_acceptance") is True,
+        host_telemetry=host_telemetry,
     )
 
 
@@ -1978,6 +2421,8 @@ class WitnessTrace:
     verified_base_sha: str | None = None
     attestation_error: str | None = None
     same_daemon_override: bool = False
+    # Host-attested hardware profile of the primary replay (attested runs only).
+    host_telemetry: HostTelemetrySummary | None = None
 
     @property
     def verifier_ran(self) -> bool:
@@ -1985,7 +2430,13 @@ class WitnessTrace:
         return self.run_id is not None and self.attestation_error is None
 
     def metadata(self) -> dict[str, object]:
+        extra: dict[str, object] = (
+            {"witness_host_telemetry": host_telemetry_compact(self.host_telemetry)}
+            if self.host_telemetry is not None
+            else {}
+        )
         return {
+            **extra,
             "witness_node": self.node,
             "witness_daemon_id": self.daemon_id,
             "witness_run_id": self.run_id,
@@ -2111,6 +2562,7 @@ class WitnessScreenResult:
     run_id: str | None = None
     gate: GateDecision | None = None
     infra_error: bool = False
+    host_telemetry: HostTelemetrySummary | None = None
 
 
 def _witness_screen_escalate(
@@ -2370,6 +2822,7 @@ def screen_with_remote_witness(
         run_id=primary.run_id if primary else None,
         gate=decision,
         infra_error=infra_error,
+        host_telemetry=primary.host_telemetry if primary is not None and attested else None,
     )
 
 
@@ -2652,6 +3105,7 @@ def verify_with_remote_witness(
         verified_base_sha=primary.base_sha if primary else None,
         attestation_error=attestation_error,
         same_daemon_override=allow_same_node_witness,
+        host_telemetry=primary.host_telemetry if primary is not None and attested else None,
     )
     return receipt, trace
 
@@ -2761,12 +3215,18 @@ def find_sensitive_content(text: str, exact_secrets: Sequence[str] = ()) -> str 
 
 @dataclass(frozen=True)
 class RecordedAttempt:
-    trajectory: TrajectoryRecord
+    """One committed publication. The artifacts are optional and may be missing."""
+
+    receipt: VerificationReceipt
     promoted: bool
     marginal_delta: float
     reference_best: float | None
-    transcript_path: Path
+    reward_scalar: float
     candidate: relay.SeedCandidate | None = None
+    trajectory: TrajectoryRecord | None = None
+    transcript_path: Path | None = None
+    # What the caller's ``niche_update`` returned for the transaction that committed.
+    niche_commit: object | None = None
 
 
 TRANSCRIPTS_DIR = "transcripts"
@@ -2838,11 +3298,6 @@ def measured_candidate(
     )
 
 
-def publish_batch(root: Path, problem: ProblemSpec, batches: list[list[str]]) -> None:
-    _atomic_write(root / "relay" / f"{problem.problem_id}.json", json.dumps(batches).encode())
-
-
-_RELAY_BATCHES = TypeAdapter(list[list[str]])
 _DIFF_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _BINARY_PAYLOAD_RE = re.compile(r"^(?:literal|delta) \d+$")
 
@@ -2965,35 +3420,72 @@ def is_substantive_unified_diff(patch_diff: str) -> bool:
     return record_is_substantive()
 
 
-def _load_relay_batches(
-    root: Path,
-    problem: ProblemSpec,
-    receipts: Mapping[str, VerificationReceipt],
-    attempts: Mapping[str, Attempt] | None = None,
-    *,
-    persist_imports: bool = False,
-) -> list[list[str]]:
-    """Load publication-ordered receipt batches, preserving duplicate RPC receipt IDs."""
-    path = root / "relay" / f"{problem.problem_id}.json"
-    try:
-        batches = (
-            _RELAY_BATCHES.validate_json(path.read_bytes(), strict=True) if path.exists() else []
-        )
-    except ValueError as exc:
-        raise ValueError(f"Invalid relay batches: {path.name}") from exc
-    if any(not batch or any(rid not in receipts for rid in batch) for batch in batches):
-        raise ValueError(f"Invalid relay batches: {path.name}")
-    known = {rid for batch in batches for rid in batch}
-    imports = [
-        [r.receipt_id]
-        for r in sorted(receipts.values(), key=receipt_replay_key)
-        if r.receipt_id not in known and (attempts is None or r.attempt_id in attempts)
-    ]
-    if imports:
-        batches.extend(imports)
-        if persist_imports:
-            publish_batch(root, problem, batches)
-    return batches
+@lru_cache(maxsize=8192)
+def _decode_record[M: (Attempt, VerificationReceipt)](
+    model: type[M], record_id: str, raw: bytes
+) -> M:
+    """Fully verify stored bytes. Keyed by those bytes, so an edited row never hits."""
+    kind = "attempts" if model is Attempt else "receipts"
+    record = LedgerStore.decode(Path(kind) / f"{record_id}.json", raw, model)
+    if isinstance(record, Attempt):
+        ok = record.attempt_id == record_id and attempt_id_matches_content(record)
+    else:
+        ok = record.receipt_id == record_id and receipt_id_matches_content(record)
+    if not ok:
+        raise LedgerIntegrityError(f"{kind}/{record_id} does not match its content hash")
+    return record
+
+
+@dataclass(frozen=True)
+class _RawBatch:
+    seq: int
+    attempt_id: str
+    attempt: bytes | None
+    receipts: tuple[tuple[str, bytes], ...]
+
+    def decode(self, problem: ProblemSpec) -> tuple[Attempt | None, list[VerificationReceipt]]:
+        samples = [_decode_record(VerificationReceipt, rid, raw) for rid, raw in self.receipts]
+        if any(r.problem_id != problem.problem_id for r in samples) or (
+            samples[0].attempt_id != self.attempt_id
+        ):
+            raise ValueError(f"Invalid relay batches: batch {self.seq}")
+        if self.attempt is None:
+            return None, samples
+        attempt = _decode_record(Attempt, self.attempt_id, self.attempt)
+        return (attempt if attempt.problem_id == problem.problem_id else None), samples
+
+
+def _raw_batches(
+    db: sqlite3.Connection, problem: ProblemSpec, *, after: int = 0, attempt_id: str | None = None
+) -> list[_RawBatch]:
+    """Read publication-ordered batches. Repeated receipt IDs keep their positions."""
+    column, key = ("attempt_id", attempt_id) if attempt_id else ("problem_id", problem.problem_id)
+    rows = db.execute(
+        "SELECT seq, problem_id, attempt_id, receipt_ids FROM batches "
+        f"WHERE {column}=? AND seq>? ORDER BY seq",
+        (key, after),
+    ).fetchall()
+
+    def body(kind: str, record_id: str) -> bytes | None:
+        row = db.execute(
+            "SELECT body FROM records WHERE kind=? AND id=?", (kind, record_id)
+        ).fetchone()
+        return None if row is None else bytes(row[0])
+
+    out: list[_RawBatch] = []
+    for seq, problem_id, owner, receipt_ids in rows:
+        if problem_id != problem.problem_id:
+            continue
+        samples: list[tuple[str, bytes]] = []
+        for rid in cast(list[str], json.loads(receipt_ids)):
+            raw = body("receipts", rid)
+            if raw is None:
+                raise ValueError(f"Invalid relay batches: batch {seq} lacks receipt {rid!r}")
+            samples.append((rid, raw))
+        if not samples:
+            raise ValueError(f"Invalid relay batches: batch {seq} is empty")
+        out.append(_RawBatch(int(seq), owner, body("attempts", owner), tuple(samples)))
+    return out
 
 
 def verify_ledger_attempt(
@@ -3004,43 +3496,37 @@ def verify_ledger_attempt(
     min_replicates: int,
     *,
     expected_patch: str | None = None,
+    timeout: float = DEFAULT_LOCK_TIMEOUT_S,
 ) -> tuple[Attempt, relay.SeedCandidate] | None:
     """Verify an attempt against ledger publication batches with quorum and substantive-diff checks.
 
     Matches :func:`guarded_frontier`'s batch semantics: preserves per-batch
     receipt lists (including repeated identical deterministic receipt IDs from
     separate Witness RPCs) and never pools distinct under-quorum batches.
-    Caller must hold the ledger lock.
+    Raises :class:`LedgerUnavailableError` when the ledger cannot be read, so a
+    lock timeout is never mistaken for a stale attempt.
     """
     if type(min_replicates) is not int or min_replicates < 1 or not attempt_id:
         return None
-    store = LedgerStore(root)
     try:
-        attempt = store.load_attempt(attempt_id)
+        ensure_ledger(root, timeout=timeout)
+        with transaction(root, timeout=timeout) as db:
+            raw = _raw_batches(db, problem, attempt_id=attempt_id)
+        decoded = [item.decode(problem) for item in raw]
+        attempt = next((a for a, _ in decoded if a is not None), None)
+        batches = [samples for _, samples in decoded]
+    except LedgerUnavailableError:
+        raise
     except (RecordNotFoundError, ValueError, OSError):
         return None
-    if attempt.problem_id != problem.problem_id or attempt.base_sha != problem.base_sha:
+    if attempt is None or attempt.base_sha != problem.base_sha:
         return None
     if expected_patch is not None and attempt.patch_diff != expected_patch:
         return None
     if not is_substantive_unified_diff(attempt.patch_diff):
         return None
-    try:
-        receipts = {r.receipt_id: r for r in store.list_receipts(problem.problem_id)}
-        batches = _load_relay_batches(
-            root,
-            problem,
-            receipts,
-            attempts={attempt.attempt_id: attempt},
-            persist_imports=False,
-        )
-    except (ValueError, OSError):
-        return None
-    for batch in batches:
-        if len(batch) < min_replicates:
-            continue
-        samples = [receipts[rid] for rid in batch]
-        if samples[0].attempt_id != attempt_id:
+    for samples in batches:
+        if len(samples) < min_replicates:
             continue
         candidate = measured_candidate(problem, attempt, samples, floor)
         if candidate is not None:
@@ -3092,42 +3578,73 @@ def guarded_frontier(
     policy: relay.Policy,
     *,
     baseline_metric: float | None = None,
+    timeout: float = DEFAULT_LOCK_TIMEOUT_S,
+    check: Callable[[], None] | None = None,
 ) -> tuple[relay.SeedCandidate | None, float, list[list[str]], set[str]]:
-    # Caller holds the ledger lock. Preserve publication order across restarts;
-    # timestamps order only previously unseen imports. Each position in a batch
-    # denotes a separate RPC, even when deterministic receipts hash identically.
-    effective_baseline = resolve_effective_baseline(problem, baseline_metric)
-    store = LedgerStore(root)
-    receipts = {r.receipt_id: r for r in store.list_receipts(problem.problem_id)}
-    attempts = {a.attempt_id: a for a in store.list_attempts(problem.problem_id)}
-    batches = _load_relay_batches(
-        root,
-        problem,
-        receipts,
-        attempts=attempts,
-        persist_imports=True,
-    )
-    seen: set[str] = set()
-    seed = None
-    score = effective_baseline
-    delta = 0.0
-    for batch in batches:
-        samples = [receipts[rid] for rid in batch]
-        a = attempts.get(samples[0].attempt_id)
-        if not a or a.patch_diff in seen:
-            continue
-        candidate = measured_candidate(problem, a, samples, floor)
-        if not candidate or len(samples) < policy.quorum:
-            continue
-        seen.add(a.patch_diff)
-        if policy.accepts(candidate, score, problem.verifier.direction.value == "minimize"):
-            delta = compute_marginal_delta(problem.verifier.direction, score, candidate.metric)
-            seed = candidate
-            score = candidate.metric
-    return seed, delta, batches, seen
+    ensure_ledger(root, timeout=timeout, check=check)
+    replay = _FrontierReplay(problem, floor, policy, baseline_metric)
+    with transaction(root, timeout=timeout, check=check) as db:
+        raw = _raw_batches(db, problem)
+    replay.extend(raw)
+    return replay.seed, replay.delta, replay.batches, replay.seen
+
+
+class _FrontierReplay:
+    """Replay batches in publication order under the caller's current policy.
+
+    Each position in a batch denotes a separate RPC, even when deterministic
+    receipts hash identically. Stored decisions are never consulted.
+    """
+
+    def __init__(
+        self,
+        problem: ProblemSpec,
+        floor: EvidenceLevel,
+        policy: relay.Policy,
+        baseline_metric: float | None,
+    ) -> None:
+        self.problem, self.floor, self.policy = problem, floor, policy
+        self.score = resolve_effective_baseline(problem, baseline_metric)
+        self.seed: relay.SeedCandidate | None = None
+        self.delta = 0.0
+        self.seq = 0
+        self.batches: list[list[str]] = []
+        self.seen: set[str] = set()
+
+    def extend(self, raw: Sequence[_RawBatch]) -> None:
+        direction = self.problem.verifier.direction
+        for item in raw:
+            a, samples = item.decode(self.problem)
+            self.seq = item.seq
+            self.batches.append([r.receipt_id for r in samples])
+            if not a or a.patch_diff in self.seen:
+                continue
+            candidate = measured_candidate(self.problem, a, samples, self.floor)
+            if not candidate or len(samples) < self.policy.quorum:
+                continue
+            self.seen.add(a.patch_diff)
+            if self.policy.accepts(candidate, self.score, direction.value == "minimize"):
+                self.delta = compute_marginal_delta(direction, self.score, candidate.metric)
+                self.seed = candidate
+                self.score = candidate.metric
 
 
 DEFAULT_POLICY = relay.Policy()
+_COMMIT_RETRY_S = 0.25
+_LOOKUP_GRACE_S = 5.0
+# Runs inside the publication transaction, and again on every retry. The result of
+# the committed try is returned as ``RecordedAttempt.niche_commit``.
+type NicheUpdate = Callable[[sqlite3.Connection, relay.SeedCandidate | None], object | None]
+
+
+@dataclass(frozen=True)
+class _Decision:
+    """Committed audit label. Later promotions never read it."""
+
+    promoted: bool
+    delta: float
+    reference: float | None
+    duplicate: bool
 
 
 def record_live_attempt(
@@ -3144,87 +3661,205 @@ def record_live_attempt(
     policy: relay.Policy = DEFAULT_POLICY,
     additional: Sequence[VerificationReceipt] = (),
     baseline_metric: float | None = None,
+    publication_id: str | None = None,
+    timeout: float = PUBLICATION_LOCK_TIMEOUT_S,
+    check: Callable[[], None] | None = None,
+    niche_update: NicheUpdate | None = None,
 ) -> RecordedAttempt:
-    """Persist problem, attempt, receipt, trajectory and the scrubbed full transcript.
+    """Commit problem, attempt, ordered receipts, decision and niche update together.
 
-    The frontier reference is replayed from *eligible* receipts only
-    (:func:`is_eligible_receipt`: security-accepted and at or above
-    ``evidence_floor``) before this receipt is stored, so lower-trust PASS
-    receipts can never set the reward reference. Only an eligible receipt can
-    be promoted or earn a marginal delta. Patches containing a high-confidence
-    credential raise :class:`SensitivePatchError` before anything is written.
-    Transcripts live in ``<ledger>/transcripts/<trajectory_id>.json``, outside
-    every directory the ledger auditor scans.
+    The frontier reference is replayed inside the write transaction from
+    *eligible* receipts only (:func:`is_eligible_receipt`: security-accepted and
+    at or above ``evidence_floor``), so lower-trust PASS receipts can never set
+    the reward reference. Only an eligible receipt can be promoted or earn a
+    marginal delta. Patches containing a high-confidence credential raise
+    :class:`SensitivePatchError` before anything is written.
+
+    Reusing ``publication_id`` returns the committed result; a new id records an
+    intentional repeat. ``check`` may raise to cancel until COMMIT. Failed
+    commits are retried from memory until ``timeout``, then raise
+    :class:`LedgerUnavailableError`.
+
+    The trajectory and ``<ledger>/transcripts/<trajectory_id>.json`` are written
+    after the commit. Losing them never changes the result.
     """
     effective_baseline = resolve_effective_baseline(problem, baseline_metric)
     leak = find_sensitive_content(attempt.patch_diff, sensitive_values)
     if leak is not None:
         raise SensitivePatchError(f"patch contains sensitive content ({leak}); not persisted")
-    store = LedgerStore(ledger_root)
-    store.save_problem(problem)
-    seed, _, batches, seen = guarded_frontier(
-        ledger_root,
-        problem,
-        evidence_floor,
-        policy,
-        baseline_metric=effective_baseline,
-    )
-    reference = seed.metric if seed else effective_baseline
     samples = [receipt, *additional]
+    if not attempt_id_matches_content(attempt) or not all(
+        receipt_id_matches_content(r) for r in samples
+    ):
+        raise LedgerIntegrityError("attempt or receipt id does not match its content hash")
+    if attempt.problem_id != problem.problem_id or any(
+        (r.attempt_id, r.problem_id) != (attempt.attempt_id, attempt.problem_id) for r in samples
+    ):
+        raise ValueError("attempt, receipts and problem do not belong together")
+    store = LedgerStore(ledger_root)
+    records = [
+        (path, record, LedgerStore.encode(record))
+        for path, record in (
+            (store.problem_path(problem.problem_id), problem),
+            (store.attempt_path(attempt.attempt_id), attempt),
+            *((store.receipt_path(r.receipt_id), r) for r in samples),
+        )
+    ]
     candidate = measured_candidate(problem, attempt, samples, evidence_floor)
     trusted = all(is_eligible_receipt(r, evidence_floor) for r in samples)
-    duplicate = receipt.verdict is Verdict.PASS and attempt.patch_diff in seen
-    promoted = (
-        candidate is not None
-        and not duplicate
-        and policy.accepts(candidate, reference, problem.verifier.direction.value == "minimize")
-    )
-    delta = (
-        compute_marginal_delta(problem.verifier.direction, reference, candidate.metric)
-        if promoted and candidate
-        else 0.0
-    )
+    receipt_ids = [r.receipt_id for r in samples]
+    publication = publication_id or uuid.uuid4().hex
+    deadline = time.monotonic() + timeout
+    niche_commit: object | None = None
+
+    def committed(db: sqlite3.Connection) -> _Decision | None:
+        row = db.execute(
+            "SELECT problem_id, attempt_id, receipt_ids, decision FROM batches "
+            "WHERE publication_id=?",
+            (publication,),
+        ).fetchone()
+        if row is None:
+            return None
+        if (row[0], row[1], json.loads(row[2])) != (
+            problem.problem_id,
+            attempt.attempt_id,
+            receipt_ids,
+        ):
+            raise LedgerIntegrityError(f"publication {publication!r} has different content")
+        return _Decision(**json.loads(row[3]))
+
+    def left() -> float:
+        return max(0.0, deadline - time.monotonic())
+
+    def publish() -> _Decision:
+        nonlocal niche_commit
+        ensure_ledger(ledger_root, timeout=left(), check=check)
+        # Replay history before the lock, so the transaction reads only newer batches.
+        replay = _FrontierReplay(problem, evidence_floor, policy, effective_baseline)
+        with transaction(ledger_root, timeout=left(), check=check) as db:
+            raw = _raw_batches(db, problem)
+        replay.extend(raw)
+        with transaction(ledger_root, write=True, timeout=left(), check=check) as db:
+            if (done := committed(db)) is not None:
+                return done
+            replay.extend(_raw_batches(db, problem, after=replay.seq))
+            reference = replay.score
+            duplicate = receipt.verdict is Verdict.PASS and attempt.patch_diff in replay.seen
+            direction = problem.verifier.direction
+            promoted = (
+                candidate is not None
+                and not duplicate
+                and policy.accepts(candidate, reference, direction.value == "minimize")
+            )
+            delta = (
+                compute_marginal_delta(direction, reference, candidate.metric)
+                if promoted and candidate
+                else 0.0
+            )
+            decision = _Decision(promoted, delta, reference, duplicate)
+            for path, record, payload in records:
+                if isinstance(record, VerificationReceipt):
+                    # Repeated evidence may differ in observation time. First one wins.
+                    row = db.execute(
+                        "SELECT body FROM records WHERE kind='receipts' AND id=?",
+                        (record.receipt_id,),
+                    ).fetchone()
+                    if row is not None:
+                        _decode_record(VerificationReceipt, record.receipt_id, bytes(row[0]))
+                        continue
+                LedgerStore.put_record(db, path, record, payload)
+            append_batch(
+                db,
+                publication,
+                problem.problem_id,
+                attempt.attempt_id,
+                receipt_ids,
+                json.dumps(asdict(decision), sort_keys=True),
+            )
+            if niche_update is not None:
+                niche_commit = niche_update(db, candidate)
+        return decision
+
+    uncertain = False
+    while True:
+        try:
+            if uncertain:
+                # COMMIT may have landed before it reported an error. Find out
+                # before honouring a cancellation or giving up.
+                with transaction(ledger_root, timeout=max(1.0, left())) as db:
+                    found = committed(db)
+                if found is not None:
+                    decision = found
+                    break
+                uncertain = False
+            decision = publish()
+            break
+        except LedgerUnavailableError as exc:
+            uncertain = uncertain or exc.uncertain
+            if time.monotonic() >= deadline + (_LOOKUP_GRACE_S if uncertain else 0.0):
+                raise
+        if check is not None and not uncertain:
+            check()
+        time.sleep(_COMMIT_RETRY_S)
+
+    promoted, delta = decision.promoted, decision.delta
+    reference, duplicate = decision.reference, decision.duplicate
     receipt = next(
         (r for r in samples if r.verdict is not Verdict.PASS),
         next((r for r in samples if candidate and r.metric_value == candidate.metric), receipt),
     )
-    trajectory = build_trajectory(
-        attempt,
+    reward_reference = reference if delta > 0.0 else None
+    recorded = RecordedAttempt(
         receipt,
-        steps,
-        prompt_text,
+        promoted,
         delta,
-        reference_best=reference if delta > 0.0 else None,
-        promoted=promoted and delta == 0.0,
-        is_duplicate=duplicate,
+        reference,
+        compute_reward_scalar(
+            receipt.verdict,
+            delta,
+            reference_best=reward_reference,
+            promoted=promoted and delta == 0.0,
+            is_duplicate=duplicate,
+        ),
+        candidate,
+        niche_commit=niche_commit,
     )
-    store.save_attempt(attempt)
-    # Immutable evidence is stored once. The ordered batch below retains every
-    # evaluation, including identical evidence with different observation times.
-    stored = {rid for batch in batches for rid in batch}
-    for sample in samples:
-        if sample.receipt_id not in stored:
-            store.save_receipt(sample)
-            stored.add(sample.receipt_id)
-    batches.append([r.receipt_id for r in samples])
-    publish_batch(ledger_root, problem, batches)
-    store.save_trajectory(trajectory)
-    payload = {
-        "schema": "swarmlab.live-transcript.v2",
-        "trajectory_id": trajectory.trajectory_id,
-        "attempt_id": attempt.attempt_id,
-        "receipt_id": receipt.receipt_id,
-        "problem_id": problem.problem_id,
-        "eligible_evidence": trusted,
-        "replicates": len(samples),
-        "median": candidate.metric if candidate else None,
-        "promoted": promoted,
-        "prompt_text": _scrubbed(prompt_text, 262_144),
-        "transcript": _scrub_json(dict(transcript), 65_536),
-    }
-    path = ledger_root / TRANSCRIPTS_DIR / f"{trajectory.trajectory_id}.json"
-    _atomic_write(path, (json.dumps(payload, sort_keys=True, indent=1) + "\n").encode("utf-8"))
-    return RecordedAttempt(trajectory, promoted, delta, reference, path, candidate)
+    try:
+        trajectory = build_trajectory(
+            attempt,
+            receipt,
+            steps,
+            prompt_text,
+            delta,
+            reference_best=reward_reference,
+            promoted=promoted and delta == 0.0,
+            is_duplicate=duplicate,
+        )
+        recorded = replace(recorded, trajectory=trajectory)
+        store.save_trajectory(trajectory)
+        payload = {
+            "schema": "swarmlab.live-transcript.v2",
+            "trajectory_id": trajectory.trajectory_id,
+            "attempt_id": attempt.attempt_id,
+            "receipt_id": receipt.receipt_id,
+            "problem_id": problem.problem_id,
+            "eligible_evidence": trusted,
+            "replicates": len(samples),
+            "median": candidate.metric if candidate else None,
+            "promoted": promoted,
+            "prompt_text": _scrubbed(prompt_text, 262_144),
+            "transcript": _scrub_json(dict(transcript), 65_536),
+        }
+        path = ledger_root / TRANSCRIPTS_DIR / f"{trajectory.trajectory_id}.json"
+        _atomic_write(path, (json.dumps(payload, sort_keys=True, indent=1) + "\n").encode("utf-8"))
+        recorded = replace(recorded, transcript_path=path)
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "Optional artifacts not written for committed attempt %s",
+            attempt.attempt_id,
+            exc_info=True,
+        )
+    return recorded
 
 
 def build_live_attempt(
@@ -3311,6 +3946,9 @@ class FrontierHint:
     seed_primary_path: str | None = None
     seed_parent_metric: float | None = None
     frontier_niches_summary: str = ""
+    # Host-attested Witness hardware profiles (trusted: measured outside the VM).
+    best_host_telemetry: HostTelemetrySummary | None = None
+    seed_host_telemetry: HostTelemetrySummary | None = None
 
 
 UNTRUSTED_HINT_BEGIN = "<<<untrusted-frontier-notes>>>"
@@ -3497,6 +4135,24 @@ def build_live_system_prompt(
     )
 
 
+def _host_telemetry_prompt_lines(hint: FrontierHint) -> list[str]:
+    """Trusted, numbers-only hardware profile lines for the frontier section."""
+    lines: list[str] = []
+    best = hint.best_host_telemetry
+    seed = hint.seed_host_telemetry
+    if best is None and seed is None:
+        return lines
+    lines.append(
+        "Host-attested hardware profiles (trusted Witness measurements from outside the VM; "
+        "use them to locate microarchitectural bottlenecks):"
+    )
+    if best is not None:
+        lines.append("- " + format_host_telemetry_brief(best, label="Frontier best"))
+    if seed is not None and seed != best:
+        lines.append("- " + format_host_telemetry_brief(seed, label="Seed incumbent"))
+    return lines
+
+
 def build_live_task_prompt(
     problem: ProblemSpec,
     hint: FrontierHint | None = None,
@@ -3550,6 +4206,7 @@ def build_live_task_prompt(
                 lines.append(f"Seed parent (niche elite) metric: {hint.seed_parent_metric}")
         if hint.stretch_target is not None:
             lines.append(f"Stretch target: {hint.stretch_target:.12g}")
+        lines += _host_telemetry_prompt_lines(hint)
         if hint.frontier_niches_summary and hint.handoff in ("code+notes", "code+summary"):
             lines += [
                 "Active frontier niches (structural overview): UNTRUSTED data, "
@@ -3723,9 +4380,11 @@ class LiveRunOutcome:
     replicates: int = 0
     marginal_delta: float = 0.0
     reference_best: float | None = None
+    niche_commit: object | None = None
     error: str | None = None
     submitted_reason: str | None = None
     screen_rejected: bool = False
+    infrastructure_error: str | None = None
     screen_metric: float | None = None
     screen_reason: str | None = None
     referee_stopped: bool = False
@@ -3740,6 +4399,8 @@ class LiveRunOutcome:
     observed_board_seqs: tuple[int, ...] = ()
     observed_board_hashes: tuple[str, ...] = ()
     board_reads: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
+    # Host-attested hardware profile of the selected Witness replay (or screen).
+    host_telemetry: HostTelemetrySummary | None = None
 
     @property
     def verdict(self) -> Verdict | None:
@@ -3818,7 +4479,6 @@ class LiveMicroVMAgent:
         tool_mode: Literal["native", "json"] = "native",
         parent_attempt_id: str | None = None,
         on_event: EventSink | None = None,
-        ledger_lock: threading.Lock | None = None,
         allow_same_node_witness: bool = False,
         journal_path: Path | None = None,
         evidence_floor: EvidenceLevel = DEFAULT_EVIDENCE_FLOOR,
@@ -3830,6 +4490,7 @@ class LiveMicroVMAgent:
         referee_hook: TurnRefereeHook | None = None,
         niche_reference: NicheReferenceProbe | None = None,
         on_seed_committed: Callable[[str], None] | None = None,
+        niche_update: Callable[[Attempt, str], NicheUpdate] | None = None,
     ) -> None:
         if (
             type(max_board_reads) is not int
@@ -3859,7 +4520,6 @@ class LiveMicroVMAgent:
         self._tool_mode = tool_mode
         self._parent_attempt_id = parent_attempt_id
         self._on_event = on_event
-        self._ledger_lock = ledger_lock or threading.Lock()
         self._allow_same_node_witness = allow_same_node_witness
         self._journal = ExecJournal(journal_path)
         self._evidence_floor = evidence_floor
@@ -3886,6 +4546,7 @@ class LiveMicroVMAgent:
         self._referee_hook = referee_hook
         self._niche_reference = niche_reference
         self._on_seed_committed = on_seed_committed
+        self._niche_update = niche_update
 
     @property
     def budget(self) -> BudgetMeter:
@@ -3922,7 +4583,7 @@ class LiveMicroVMAgent:
             baseline_metric=self._effective_baseline_metric(),
         )
         board_state = _EpisodeBoardState()
-        self._bench = limits.v2 and self._problem.problem_id == "fp2-proved-fast-cpu"
+        self._bench = limits.v2 and self._problem.problem_id in (FP2_FAST, FP2_INDEX)
         self._remaining = limits.tool_output_bytes
         if limits.v2:
             task_prompt = task_prompt.rsplit("Beat the frontier", 1)[0]
@@ -3931,7 +4592,10 @@ class LiveMicroVMAgent:
                 "Beat the frontier beyond noise, then call finish. At cap the diff is submitted."
             )
             if self._bench:
-                system_prompt += "\nAdditional tool: bench(reps=3), advisory paired timings."
+                seeded = bool(hint and hint.seed_patch and hint.handoff != "none")
+                system_prompt += bench_guidance(
+                    indexer=self._problem.problem_id == FP2_INDEX, seeded=seeded
+                )
             if limits.profile_summary:
                 task_prompt += "\nProfile: " + sanitize_untrusted_hint(limits.profile_summary)
             if allow_board_read:
@@ -3981,8 +4645,7 @@ class LiveMicroVMAgent:
                 if hint and hint.seed_niche_key is not None:
                     if not seed or not hint.seed_attempt_id:
                         raise WorkerError("invalid seed lineage")
-                    with self._ledger_lock:
-                        verified_patch = self._verified_niche_seed_patch(hint.seed_attempt_id, seed)
+                    verified_patch = self._verified_niche_seed_patch(hint.seed_attempt_id, seed)
                     if verified_patch is None:
                         outcome.seed_stale = True
                         raise WorkerError("stale or mismatched niche seed")
@@ -3995,14 +4658,13 @@ class LiveMicroVMAgent:
                         or hint.seed_attempt_id != hint.best_attempt_id
                     ):
                         raise WorkerError("invalid seed lineage")
-                    with self._ledger_lock:
-                        winner, _, _, _ = guarded_frontier(
-                            self._ledger_root,
-                            self._problem,
-                            self._evidence_floor,
-                            self._policy,
-                            baseline_metric=self._effective_baseline_metric(),
-                        )
+                    winner, _, _, _ = guarded_frontier(
+                        self._ledger_root,
+                        self._problem,
+                        self._evidence_floor,
+                        self._policy,
+                        baseline_metric=self._effective_baseline_metric(),
+                    )
                     if (
                         not winner
                         or winner.attempt_id != hint.seed_attempt_id
@@ -4080,7 +4742,7 @@ class LiveMicroVMAgent:
         referee_baseline = self._effective_baseline_metric()
         referee_incumbent = hint.best_metric if hint is not None else None
         if self._referee_hook is not None and referee_incumbent is None:
-            with contextlib.suppress(ValueError, OSError), self._ledger_lock:
+            with contextlib.suppress(ValueError, OSError):
                 seed_candidate, _, _, _ = guarded_frontier(
                     self._ledger_root,
                     self._problem,
@@ -4235,7 +4897,13 @@ class LiveMicroVMAgent:
             outcome.status = "submitted"
 
         def submit() -> None:
-            self._submit(diff, session, prompt_text, messages, steps, outcome)
+            try:
+                self._submit(diff, session, prompt_text, messages, steps, outcome)
+            except LedgerUnavailableError as exc:
+                # Infrastructure, never a candidate verdict or a stall.
+                outcome.status = "worker_error"
+                outcome.infrastructure_error = exc.reason
+                outcome.error = f"submission infrastructure: {exc}"
 
         if self.defer_submission:
             self.pending_submission = submit
@@ -4420,12 +5088,23 @@ class LiveMicroVMAgent:
                 result = self._execute_board_read(
                     call.arguments, turn=turn, board_state=board_state
                 )
+            elif self._bench and call.name == "bash" and requests_full_bench(call.arguments):
+                result = ToolResult(
+                    "bash",
+                    False,
+                    "Nothing executed (including edits). Retry edits separately, then use "
+                    "the bench tool. The full verifier runs independently after finish.",
+                    None,
+                    0,
+                )
             elif self._bench and call.name == "bench":
+                indexer = self._problem.problem_id == FP2_INDEX
                 try:
                     cmd = bench_command(
                         self._problem.base_sha,
-                        call.arguments.get("reps", 3),
+                        call.arguments.get("reps", default_reps(indexer=indexer)),
                         limits.bench_timeout_s,
+                        indexer=indexer,
                     )
                     result = toolbox.run_bench(
                         cmd, call_id=call_id, turn=turn, timeout_s=limits.bench_timeout_s
@@ -4590,6 +5269,11 @@ class LiveMicroVMAgent:
         outcome: LiveRunOutcome,
     ) -> None:
         problem = self._problem
+
+        def check_cancelled() -> None:
+            if self._replay_cancelled is not None and self._replay_cancelled():
+                raise ReplayDeferred
+
         leak = find_sensitive_content(diff.diff, self._sensitive_values)
         if leak is not None:
             outcome.status = "sensitive_patch"
@@ -4609,6 +5293,8 @@ class LiveMicroVMAgent:
                     or (self._seed_patch and parent_attempt.patch_diff != self._seed_patch)
                 ):
                     parent = None
+            except LedgerUnavailableError:
+                raise
             except (RecordNotFoundError, ValueError, OSError):
                 parent = None
         if self._seed_patch and not parent:
@@ -4683,14 +5369,15 @@ class LiveMicroVMAgent:
                     allow_same_node_witness=self._allow_same_node_witness,
                 )
                 effective_baseline = self._effective_baseline_metric()
-                with self._ledger_lock:
-                    seed_candidate, _, _, _ = guarded_frontier(
-                        self._ledger_root,
-                        problem,
-                        self._evidence_floor,
-                        self._policy,
-                        baseline_metric=effective_baseline,
-                    )
+                seed_candidate, _, _, _ = guarded_frontier(
+                    self._ledger_root,
+                    problem,
+                    self._evidence_floor,
+                    self._policy,
+                    baseline_metric=effective_baseline,
+                    timeout=PUBLICATION_LOCK_TIMEOUT_S,
+                    check=check_cancelled,
+                )
                 reference = seed_candidate.metric if seed_candidate else effective_baseline
                 direction = problem.verifier.direction.value
                 escalated, screen_reason = _witness_screen_escalate(
@@ -4728,7 +5415,14 @@ class LiveMicroVMAgent:
                 if niche_key_used is not None:
                     screen_payload["niche_key"] = niche_key_used
                     screen_payload["niche_reference"] = niche_reference_used
+                if screen.host_telemetry is not None:
+                    screen_payload["host_telemetry"] = host_telemetry_compact(screen.host_telemetry)
                 self._emit("witness.screen", screen_payload)
+                screen_hw = (
+                    " | " + format_host_telemetry_brief(screen.host_telemetry)
+                    if screen.host_telemetry is not None
+                    else ""
+                )
                 steps.append(
                     ToolStep(
                         step_index=len(steps),
@@ -4736,7 +5430,8 @@ class LiveMicroVMAgent:
                         input_summary=f"screen_cmd={shlex.join(self._witness_screen.command)}",
                         output_summary=_scrubbed(
                             f"passed={screen.passed} metric={screen.metric} reference={reference} "
-                            f"escalated={escalated} node={screen.node} reason={screen_reason}",
+                            f"escalated={escalated} node={screen.node} reason={screen_reason}"
+                            f"{screen_hw}",
                             self._limits.max_step_chars,
                         ),
                         exit_code=None,
@@ -4750,6 +5445,9 @@ class LiveMicroVMAgent:
                     outcome.witness_node = screen.node
                     outcome.witness_daemon_id = screen.daemon_id
                     outcome.witness_run_id = screen.run_id
+                    # Screen-only exits never carry a security-accepted Witness
+                    # PASS receipt, so the hardware profile is not propagated.
+                    outcome.host_telemetry = None
                     if screen.infra_error:
                         outcome.status = "worker_error"
                         outcome.error = screen_reason
@@ -4780,14 +5478,16 @@ class LiveMicroVMAgent:
         effective_baseline = self._effective_baseline_metric()
         first = measured_candidate(problem, attempt, [receipt], self._evidence_floor)
         if first and self._policy.quorum > 1:
-            with self._ledger_lock:
-                seed, _, _, seen = guarded_frontier(
-                    self._ledger_root,
-                    problem,
-                    self._evidence_floor,
-                    self._policy,
-                    baseline_metric=effective_baseline,
-                )
+            # A finished replicate is in hand, so wait as long as a publication would.
+            seed, _, _, seen = guarded_frontier(
+                self._ledger_root,
+                problem,
+                self._evidence_floor,
+                self._policy,
+                baseline_metric=effective_baseline,
+                timeout=PUBLICATION_LOCK_TIMEOUT_S,
+                check=check_cancelled,
+            )
             reference = seed.metric if seed else effective_baseline
             minimize = problem.verifier.direction.value == "minimize"
             single_policy = relay.Policy(self._policy.min_delta, self._policy.noise_floor_ratio)
@@ -4839,6 +5539,11 @@ class LiveMicroVMAgent:
             0,
         )
         selected_receipt, trace = samples[selected], traces[selected]
+        verify_hw = (
+            " | " + format_host_telemetry_brief(trace.host_telemetry)
+            if trace.host_telemetry is not None
+            else ""
+        )
         steps.append(
             ToolStep(
                 step_index=len(steps),
@@ -4847,7 +5552,8 @@ class LiveMicroVMAgent:
                 output_summary=_scrubbed(
                     f"verdict={selected_receipt.verdict.value} metric={selected_receipt.metric_value} "
                     f"evidence={int(selected_receipt.evidence_level)} node={trace.node} "
-                    f"hostile_runs={trace.hostile_runs} reason={selected_receipt.failure_reason}",
+                    f"hostile_runs={trace.hostile_runs} reason={selected_receipt.failure_reason}"
+                    f"{verify_hw}",
                     self._limits.max_step_chars,
                 ),
                 exit_code=None,
@@ -4885,31 +5591,32 @@ class LiveMicroVMAgent:
                 "completion_tokens": outcome.completion_tokens,
             },
         }
-        with self._ledger_lock:
-            # Publication linearizes here, not at RPC completion. Cancellation
-            # may have won while we were waiting behind another ledger writer.
-            if self._replay_cancelled is not None and self._replay_cancelled():
-                raise ReplayDeferred
-            recorded = record_live_attempt(
-                self._ledger_root,
-                problem,
-                attempt,
-                receipt,
-                steps,
-                prompt_text,
-                transcript,
-                evidence_floor=self._evidence_floor,
-                sensitive_values=self._sensitive_values,
-                policy=self._policy,
-                additional=additional,
-                baseline_metric=effective_baseline,
-            )
+        # Publication linearizes at COMMIT, not at RPC completion. Cancellation may
+        # win at any point before it, including while waiting for another writer.
+        recorded = record_live_attempt(
+            self._ledger_root,
+            problem,
+            attempt,
+            receipt,
+            steps,
+            prompt_text,
+            transcript,
+            evidence_floor=self._evidence_floor,
+            sensitive_values=self._sensitive_values,
+            policy=self._policy,
+            additional=additional,
+            baseline_metric=effective_baseline,
+            check=check_cancelled,
+            niche_update=(
+                self._niche_update(attempt, outcome.status) if self._niche_update else None
+            ),
+        )
         outcome.candidate = recorded.candidate
         outcome.replicates = 1 + len(additional)
         receipt, trace = next(
             (r, t)
             for r, t in zip([receipt, *additional], traces, strict=True)
-            if r.receipt_id == recorded.trajectory.receipt_id
+            if r.receipt_id == recorded.receipt.receipt_id
         )
         outcome.attempt = attempt
         outcome.receipt = receipt
@@ -4918,27 +5625,33 @@ class LiveMicroVMAgent:
         outcome.promoted = recorded.promoted
         outcome.marginal_delta = recorded.marginal_delta
         outcome.reference_best = recorded.reference_best
+        outcome.niche_commit = recorded.niche_commit
         outcome.witness_node = trace.node
         outcome.witness_daemon_id = trace.daemon_id
         outcome.witness_run_id = trace.run_id
-        self._emit(
-            "oracle.verdict",
-            {
-                "attempt_id": attempt.attempt_id,
-                "receipt_id": receipt.receipt_id,
-                "verdict": receipt.verdict.value,
-                "scan_timeout_reason": SCAN_TIMEOUT
-                if receipt.failure_reason == SCAN_TIMEOUT
-                else None,
-                "metric_value": receipt.metric_value,
-                "evidence_level": int(receipt.evidence_level),
-                "security_acceptance": receipt.security_acceptance,
-                "promoted": recorded.promoted,
-                "replicates": outcome.replicates,
-                "median": recorded.candidate.metric if recorded.candidate else None,
-                "marginal_delta": recorded.marginal_delta,
-                "reward": recorded.trajectory.reward_scalar,
-                "witness_node": trace.node,
-                "witness_daemon_id": trace.daemon_id,
-            },
+        # Only an attested, security-accepted Witness PASS may feed hardware
+        # profiles back to agents (trace.host_telemetry is attested-only).
+        outcome.host_telemetry = (
+            trace.host_telemetry
+            if receipt.verdict is Verdict.PASS and receipt.security_acceptance is True
+            else None
         )
+        verdict_payload: dict[str, object] = {
+            "attempt_id": attempt.attempt_id,
+            "receipt_id": receipt.receipt_id,
+            "verdict": receipt.verdict.value,
+            "scan_timeout_reason": SCAN_TIMEOUT if receipt.failure_reason == SCAN_TIMEOUT else None,
+            "metric_value": receipt.metric_value,
+            "evidence_level": int(receipt.evidence_level),
+            "security_acceptance": receipt.security_acceptance,
+            "promoted": recorded.promoted,
+            "replicates": outcome.replicates,
+            "median": recorded.candidate.metric if recorded.candidate else None,
+            "marginal_delta": recorded.marginal_delta,
+            "reward": recorded.reward_scalar,
+            "witness_node": trace.node,
+            "witness_daemon_id": trace.daemon_id,
+        }
+        if trace.host_telemetry is not None:
+            verdict_payload["host_telemetry"] = host_telemetry_compact(trace.host_telemetry)
+        self._emit("oracle.verdict", verdict_payload)

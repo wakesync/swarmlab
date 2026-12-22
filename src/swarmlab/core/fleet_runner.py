@@ -40,14 +40,26 @@ class Fleet:
     code: int = 0
     work: str = "idle"
     usage: int = 0
+    held: bool = False
+    visible: int = 0
     receipts: int = 0
     pipe_open: bool = True
     reader_owner: str = "none"
     reader_closed: int = 0
 
     @property
+    def cancellable(self) -> bool:
+        return self.work in (
+            "queued",
+            "verifying_async",
+            "verifying_sync",
+            "waiting_admission",
+            "committing",
+        )
+
+    @property
     def pending(self) -> bool:
-        return self.work in ("queued", "verifying_async", "verifying_sync")
+        return self.cancellable or self.work == "uncertain"
 
 
 class Lifecycle:
@@ -71,10 +83,14 @@ class Lifecycle:
                 yield from ("queued", "verifying_sync")
         if state.work == "queued":
             yield "start"
-        elif state.usage and may_publish(
-            cancelled=state.work == "cancelled", published=bool(state.receipts)
-        ):
-            yield "publish"
+        elif state.work in ("verifying_async", "verifying_sync"):
+            yield from ("waiting_admission", "committing")
+        elif state.work == "waiting_admission":
+            yield from ("admit", "infrastructure_timeout")
+        elif state.work == "committing":
+            yield from ("published", "uncertain", "infrastructure_error")
+        elif state.work == "uncertain":
+            yield "lookup"
         yield from ("signal", "budget", "strict_jail_error")
         if state.phase == "draining_stop":
             yield "force"
@@ -89,21 +105,33 @@ class Lifecycle:
                 return state
             case "queued" | "verifying_sync":
                 return replace(state, work=action, usage=1)
-            case "start":
+            case "waiting_admission" | "infrastructure_timeout":
+                return replace(state, work=action)
+            case "start" | "admit":
                 return replace(state, work="verifying_async")
-            case "publish":
+            case "committing":
+                return replace(state, work=action, held=True)
+            case "published" | "uncertain":
+                # COMMIT shows the whole batch, even when it then reports an error.
                 return replace(
                     state,
-                    work="published",
+                    work=action,
+                    held=action == "uncertain",
+                    visible=2,
                     receipts=state.receipts + 1,
                     grace=state.reason in ("signal", "budget"),
                 )
+            case "infrastructure_error":
+                return replace(state, work=action, held=False)
+            case "lookup":
+                return replace(state, work="published", held=False)
             case "normal" | "force":
                 force = action == "force"
                 return replace(
                     state,
                     phase=drain(state.phase, stop=force, force=force),
-                    work="cancelled" if force and state.pending else state.work,
+                    work="cancelled" if force and state.cancellable else state.work,
+                    held=state.held and not (force and state.cancellable),
                 )
             case "dispatcher" | "cleanup":
                 return replace(state, reader_owner=claim_reader(state.reader_owner, action))

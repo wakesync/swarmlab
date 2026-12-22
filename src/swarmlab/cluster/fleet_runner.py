@@ -40,6 +40,7 @@ import re
 import secrets
 import shlex
 import signal
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -90,6 +91,14 @@ from swarmlab.cluster.service_guard import (
     bearer_ok,
     require_safe_bind,
 )
+from swarmlab.cluster.witness_admission import (
+    DEFAULT_WITNESS_ADMISSION_LIMIT,
+    DEFAULT_WITNESS_ADMISSION_TIMEOUT_S,
+    MAX_EPISODE_WAIT_S,
+    AdmissionTiming,
+    AdmittedWitnessClient,
+    WitnessAdmissionGate,
+)
 from swarmlab.contracts import (
     Attempt,
     EvidenceLevel,
@@ -98,8 +107,20 @@ from swarmlab.contracts import (
     ProblemSpec,
     RecordNotFoundError,
     Verdict,
+    sha256_text,
 )
 from swarmlab.contracts.fp2 import FP2_IDS, fp2_screen_command_allowed
+from swarmlab.contracts.ledger_db import (
+    DEFAULT_LOCK_TIMEOUT_S,
+    SNAPSHOT_LOCK_TIMEOUT_REASON,
+    STARTUP_LOCK_TIMEOUT_S,
+    LedgerUnavailableError,
+    load_niche,
+    lock_timeout,
+    save_niche,
+    transaction,
+)
+from swarmlab.contracts.ledger_import import ensure_ledger
 from swarmlab.core import fleet_runner as lifecycle
 from swarmlab.core import relay
 from swarmlab.core.map_elites import (
@@ -121,10 +142,12 @@ from swarmlab.harness.live_agent import (
     BudgetMeter,
     ChatClient,
     FrontierHint,
+    HostTelemetrySummary,
     LiveMicroVMAgent,
     LiveRunOutcome,
     ModelPricing,
     NicheReference,
+    NicheUpdate,
     OpenAICompatibleLLMClient,
     RemoteWorkerClient,
     ReplayDeferred,
@@ -138,6 +161,7 @@ from swarmlab.harness.live_agent import (
     WorkerHealth,
     WorkerProtocolError,
     guarded_frontier,
+    host_telemetry_compact,
     is_substantive_unified_diff,
     resolve_effective_baseline,
     sanitize_untrusted_hint,
@@ -164,6 +188,43 @@ __all__ = [
 ]
 
 _NODE_ID_RE = re.compile(r"[^a-z0-9._-]+")
+_MAX_HOST_TELEMETRY_ENTRIES = 1024
+
+
+def _bounded_telemetry_insert(
+    store: dict[str, HostTelemetrySummary],
+    key: str,
+    telemetry: HostTelemetrySummary,
+    *,
+    max_entries: int,
+    protected: set[str],
+    frontier_bests: set[str],
+) -> bool:
+    """Insert ``telemetry`` under a hard ``len(store) <= max(0, max_entries)`` bound.
+
+    Eviction order (insertion-ordered dict, oldest first): unprotected entries,
+    then protected entries that are not a global frontier best (niche elites),
+    then other frontier bests only when ``key`` is itself a frontier best.
+    If no victim exists the insert is skipped. Returns whether ``key`` is stored.
+    """
+    store.pop(key, None)
+    if max_entries <= 0:
+        store.clear()
+        return False
+    is_best = key in frontier_bests
+    while len(store) >= max_entries:
+        victim = next((k for k in store if k not in protected), None)
+        if victim is None:
+            victim = next((k for k in store if k not in frontier_bests), None)
+        if victim is None and is_best:
+            victim = next(iter(store), None)
+        if victim is None:
+            return False
+        del store[victim]
+    store[key] = telemetry
+    return True
+
+
 _SAFE_ARCHIVE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _HINT_DIFF_CHARS = 1500
 _NICHE_AXIS_CHOICES: tuple[NicheAxis, ...] = ("path", "path_size", "path_scope", "dir_scope")
@@ -180,6 +241,9 @@ _FLEET_ARCHIVE_KEYS: frozenset[str] = frozenset(
         "archive",
     }
 )
+BACKPRESSURE_REASONS = frozenset({SNAPSHOT_LOCK_TIMEOUT_REASON, "witness_admission_timeout"})
+_STATUS_LOCK_TIMEOUT_S = 2.0
+_STATUS_RUNS_KEPT = 32
 _JAIL_ERROR = (
     "verified_oracle requires an independent healthy Witness reporting jailed_verify=true "
     "on /v1/health; start the Witness with --jailed-verify and check --witness-host"
@@ -366,45 +430,13 @@ def _load_archive(
     return _parse_archive_envelope(raw_text)
 
 
-def _save_archive(
-    path: Path,
-    archive: NicheArchive,
-    *,
-    envelope: _FleetArchiveEnvelope,
-    trusted_root: Path | None = None,
-) -> None:
-    """Persist ``archive`` wrapped in ``envelope`` atomically via temp file + fsync + os.replace."""
-    _reject_symlink_path(path, trusted_root=trusted_root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _reject_symlink_path(path, trusted_root=trusted_root)
-    parent_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        parent_fd = os.open(path.parent, parent_flags)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise ValueError(
-                f"niche archive parent directory must not be a symlink: {path.parent}"
-            ) from None
-        raise
-    os.close(parent_fd)
+def _niche_name(path: Path, ledger_root: Path) -> str:
+    """Database key of an archive: its old path, relative to the ledger when inside it."""
+    anchored, root = _anchor_path(path), _anchor_path(ledger_root)
+    return str(anchored.relative_to(root) if anchored.is_relative_to(root) else anchored)
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        existing_fd = os.open(path, flags)
-    except FileNotFoundError:
-        existing_fd = -1
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise ValueError(f"niche archive path must not be a symlink: {path}") from None
-        raise
-    if existing_fd >= 0:
-        try:
-            st = os.fstat(existing_fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise ValueError(f"niche archive path must be a regular file: {path}")
-        finally:
-            os.close(existing_fd)
 
+def _encode_archive(archive: NicheArchive, envelope: _FleetArchiveEnvelope) -> bytes:
     payload_text = json.dumps(
         envelope.wrap(archive), sort_keys=True, allow_nan=False, separators=(",", ":")
     )
@@ -413,29 +445,33 @@ def _save_archive(
         raise ValueError(
             f"serialized niche archive exceeds maximum size of {_MAX_ARCHIVE_BYTES} bytes"
         )
-    fd, tmp = tempfile.mkstemp(prefix=".niche-archive-", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            fd = -1
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if path.is_symlink():
-            raise ValueError(f"niche archive path must not be a symlink: {path}")
-        os.replace(tmp, path)
-    finally:
-        if fd >= 0:
-            os.close(fd)
-        Path(tmp).unlink(missing_ok=True)
-    try:
-        dir_fd = os.open(path.parent, parent_flags)
-    except OSError:
-        return
-    try:
-        with contextlib.suppress(OSError):
-            os.fsync(dir_fd)
-    finally:
-        os.close(dir_fd)
+    return data
+
+
+@dataclass(frozen=True)
+class _NicheCommit:
+    """What one publication transaction did to the archive, reported after its commit."""
+
+    niche_key: str
+    result: InsertResult | None = None
+    entry: NicheEntry | None = None
+    archive: NicheArchive | None = None
+    error: Exception | None = None
+
+
+def _better(a: float | None, b: float | None, *, minimize: bool) -> float | None:
+    if a is None or b is None:
+        return b if a is None else a
+    return min(a, b) if minimize else max(a, b)
+
+
+def _prune_status(directory: Path) -> None:
+    """Keep the newest snapshots. Live runners rewrite theirs every few seconds."""
+    with contextlib.suppress(OSError):
+        files = sorted((p.stat().st_mtime, p) for p in directory.glob("*.json"))
+        for mtime, old in files[:-_STATUS_RUNS_KEPT]:
+            if time.time() - mtime > 3600:
+                old.unlink(missing_ok=True)
 
 
 def _format_frontier_niches_summary(
@@ -624,6 +660,7 @@ class NodePool:
         self._probe_timeout_s = timeout_s
         self._checking: dict[str, threading.Event] = {}
         self.witness_concurrency = 1
+        self.external_witness_admission = False
         self.witness_hosts = _normalize_hosts(witness_host, witness_hosts)
         self.witness_host = ",".join(self.witness_hosts) or None
         self._cond = threading.Condition(self._lock)
@@ -881,6 +918,10 @@ class NodePool:
             )
 
     def _busy_hosts_locked(self) -> set[str]:
+        if self.external_witness_admission:
+            # Reserve identity now; queue on real capacity per POST instead of
+            # waiting outside the fair queue for a stale busy snapshot to clear.
+            return set()
         # Daemons on the same physical host share a cap; URL aliases are
         # already folded into daemon_inflight. Keep other hosts independent.
         used: dict[str, int] = {}
@@ -915,6 +956,11 @@ class NodePool:
             (h and (h.active_sessions or not n.has_capacity(witness=True)))
             or max(n.daemon_inflight, h.active_verifies if h else 0) >= slots
         )
+
+    def _witness_node_ready(self, n: NodeState) -> bool:
+        if not self.external_witness_admission:
+            return n.has_capacity(witness=True)
+        return n.healthy and n.health is not None and n.alias_of is None
 
     def wait_for_lane(
         self,
@@ -1002,7 +1048,7 @@ class NodePool:
             n
             for n in self._nodes
             if n.url not in self._checking
-            and n.has_capacity(witness=True)
+            and self._witness_node_ready(n)
             and all(booking == n.identity for booking in n.bookings)
             and n.daemon_id is not None
             and (not require_jailed or (n.health is not None and n.health.jailed_verify is True))
@@ -1159,6 +1205,10 @@ class FleetConfig:
     witness_concurrency: int = 1
     witness_drain_s: float = 300.0
     witness_hosts: tuple[str, ...] = ()
+    witness_admission_dir: Path | None = None
+    witness_admission_limit: int = DEFAULT_WITNESS_ADMISSION_LIMIT
+    witness_admission_timeout_s: float = DEFAULT_WITNESS_ADMISSION_TIMEOUT_S
+    witness_admission_group: str | None = None
     witness_screen: WitnessScreenPolicy | None = None
     referee_hook: TurnRefereeHook | None = None
     referee_hook_factory: Callable[[], TurnRefereeHook] | None = None
@@ -1208,6 +1258,14 @@ class FleetConfig:
             raise ValueError("async witness cannot retain a board slot across episodes")
         if self.witness_concurrency < 1 or not 0 < self.witness_drain_s <= 86400:
             raise ValueError("invalid witness concurrency or drain timeout")
+        if type(self.witness_admission_limit) is not int or self.witness_admission_limit < 1:
+            raise ValueError("witness_admission_limit must be an int >= 1")
+        if (
+            isinstance(self.witness_admission_timeout_s, bool)
+            or not math.isfinite(self.witness_admission_timeout_s)
+            or not 0 < self.witness_admission_timeout_s <= 86400
+        ):
+            raise ValueError("witness_admission_timeout_s must be finite and in (0, 86400]")
         if self.async_witness and (self.witness_queue_max < 1 or not self.witness_hosts):
             raise ValueError(
                 "async witness requires a dedicated witness_host and positive queue size"
@@ -1275,9 +1333,21 @@ class FleetSummary:
         default_factory=list[dict[str, object] | None]
     )
     best: dict[str, float | None] = field(default_factory=dict[str, float | None])
+    witness_admission_enabled: bool = False
+    witness_admission_runs: int = 0
+    witness_admission_timeouts: int = 0
+    witness_queue_wait_ms: float = 0.0
+    witness_verify_wall_ms: float = 0.0
+    witness_429_retries: int = 0
+    infrastructure_error: str | None = None
+
+    def note_infrastructure(self, reason: str) -> None:
+        """Keep the first reason, but let a real failure replace backpressure."""
+        if self.infrastructure_error in (None, *BACKPRESSURE_REASONS):
+            self.infrastructure_error = reason
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        out: dict[str, object] = {
             "episodes_started": self.episodes_started,
             "episodes_finished": self.episodes_finished,
             "submitted": self.submitted,
@@ -1295,6 +1365,22 @@ class FleetSummary:
             "best": dict(sorted(self.best.items())),
             **leg_table(self.legs, niche_meta=self.leg_niches or None),
         }
+        if (
+            self.witness_admission_enabled
+            or self.witness_admission_runs
+            or self.witness_admission_timeouts
+        ):
+            out["witness_admission"] = {
+                "runs": self.witness_admission_runs,
+                "timeouts": self.witness_admission_timeouts,
+                "queue_wait_ms": round(self.witness_queue_wait_ms, 3),
+                "verify_wall_ms": round(self.witness_verify_wall_ms, 3),
+                "retries_429": self.witness_429_retries,
+            }
+        if self.infrastructure_error and not self.promoted and not self.submitted:
+            out["infra_error"] = True
+            out["infra_error_reason"] = self.infrastructure_error
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -1425,7 +1511,6 @@ class FleetRunner:
         self._stop = threading.Event()
         self._launch_done = threading.Event()
         self._lock = threading.RLock()
-        self._ledger_lock = threading.Lock()
         # Serializes ledger read, frontier snapshot, in-memory write, change check,
         # step allocation and emission so a stale snapshot can never be published
         # after (or overwrite) a newer one. Reentrant: _account holds it across
@@ -1438,6 +1523,19 @@ class FleetRunner:
         self._summary = FleetSummary()
         self._replays: ThreadPoolExecutor | None = None
         self._pool.witness_concurrency = config.witness_concurrency
+        self._board_window_s = 0.0
+        self._witness_admission: WitnessAdmissionGate | None = None
+        if config.witness_admission_dir is not None:
+            self._witness_admission = WitnessAdmissionGate(
+                config.witness_admission_dir,
+                limit=config.witness_admission_limit,
+                default_timeout_s=config.witness_admission_timeout_s,
+            )
+            self._witness_admission.preflight()
+            self._summary.witness_admission_enabled = True
+        self._pool.external_witness_admission = bool(
+            self._witness_admission and self._pool.witness_hosts
+        )
         self._pending = 0
         self._waiting = 0
         self._cancel_replay = threading.Event()
@@ -1481,10 +1579,15 @@ class FleetRunner:
         self._archive_envelope: _FleetArchiveEnvelope | None = None
         self._niche_inflight: dict[str, int] = {}
         self._niche_wave_selected: set[str] = set()
+        # Host-attested Witness hardware profiles keyed by trusted attempt id.
+        # In-memory only, bounded, and recorded for security-accepted PASS only.
+        self._host_telemetry: dict[str, HostTelemetrySummary] = {}
         if config.niche_archive:
             self._init_niche_archive()
+        else:
+            ensure_ledger(config.ledger_root, audit=True)
         for task in config.tasks:
-            self._refresh_frontier(task.problem)
+            self._refresh_frontier(task.problem, timeout=STARTUP_LOCK_TIMEOUT_S)
 
     def _init_niche_archive(self) -> None:
         config = self._config
@@ -1509,7 +1612,18 @@ class FleetRunner:
             min_delta=config.min_delta,
             exploration_c=config.niche_exploration_c,
         )
-        loaded = _load_archive(archive_path, trusted_root=config.ledger_root)
+        _reject_symlink_path(archive_path, trusted_root=config.ledger_root)
+        ensure_ledger(config.ledger_root, audit=True)
+        name = _niche_name(archive_path, config.ledger_root)
+        with transaction(config.ledger_root, timeout=STARTUP_LOCK_TIMEOUT_S) as db:
+            stored = load_niche(db, name)
+        # The old file is read once, to import it, and is never written again.
+        loaded = (
+            _parse_archive_envelope(stored.decode("utf-8"))
+            if stored is not None
+            else _load_archive(archive_path, trusted_root=config.ledger_root)
+        )
+        archive: NicheArchive
         if loaded is not None:
             loaded_env, loaded_archive = loaded
             if loaded_env.problem_id != expected_envelope.problem_id:
@@ -1559,35 +1673,35 @@ class FleetRunner:
 
             valid_entries: dict[str, NicheEntry] = {}
             dropped_ids: set[str] = set()
-            with self._ledger_lock:
-                for key, entry in sorted(loaded_archive.entries.items()):
-                    verified = verify_ledger_attempt(
-                        config.ledger_root,
-                        problem,
-                        entry.attempt_id,
-                        config.evidence_floor,
-                        config.min_witness_replicates,
-                    )
-                    if verified is None:
-                        dropped_ids.add(entry.attempt_id)
-                        continue
-                    attempt, candidate = verified
-                    recomputed = describe_unified_diff(attempt.patch_diff, axis=config.niche_axis)
-                    baseline_ok = effective_baseline is None or (
-                        candidate.metric <= effective_baseline
-                        if direction == "minimize"
-                        else candidate.metric >= effective_baseline
-                    )
-                    if (
-                        recomputed != entry.descriptor
-                        or recomputed.niche_key != entry.niche_key
-                        or candidate.metric != entry.metric
-                        or attempt.parent_attempt_id != entry.parent_attempt_id
-                        or not baseline_ok
-                    ):
-                        dropped_ids.add(entry.attempt_id)
-                        continue
-                    valid_entries[key] = entry
+            for key, entry in sorted(loaded_archive.entries.items()):
+                verified = verify_ledger_attempt(
+                    config.ledger_root,
+                    problem,
+                    entry.attempt_id,
+                    config.evidence_floor,
+                    config.min_witness_replicates,
+                    timeout=STARTUP_LOCK_TIMEOUT_S,
+                )
+                if verified is None:
+                    dropped_ids.add(entry.attempt_id)
+                    continue
+                attempt, candidate = verified
+                recomputed = describe_unified_diff(attempt.patch_diff, axis=config.niche_axis)
+                baseline_ok = effective_baseline is None or (
+                    candidate.metric <= effective_baseline
+                    if direction == "minimize"
+                    else candidate.metric >= effective_baseline
+                )
+                if (
+                    recomputed != entry.descriptor
+                    or recomputed.niche_key != entry.niche_key
+                    or candidate.metric != entry.metric
+                    or attempt.parent_attempt_id != entry.parent_attempt_id
+                    or not baseline_ok
+                ):
+                    dropped_ids.add(entry.attempt_id)
+                    continue
+                valid_entries[key] = entry
             if dropped_ids:
                 logging.getLogger(__name__).warning(
                     "Dropped %d niche archive entries failing ledger reconciliation for %s",
@@ -1601,12 +1715,6 @@ class FleetRunner:
                     entries=valid_entries,
                     seen_attempt_ids=loaded_archive.seen_attempt_ids - dropped_ids,
                 )
-                _save_archive(
-                    archive_path,
-                    archive,
-                    envelope=expected_envelope,
-                    trusted_root=config.ledger_root,
-                )
             else:
                 archive = loaded_archive
         else:
@@ -1615,12 +1723,15 @@ class FleetRunner:
                 baseline_metric=effective_baseline,
                 config=expected_cfg,
             )
-            _save_archive(
-                archive_path,
-                archive,
-                envelope=expected_envelope,
-                trusted_root=config.ledger_root,
-            )
+        encoded = _encode_archive(archive, expected_envelope)
+        if encoded != stored:
+            with transaction(config.ledger_root, write=True, timeout=STARTUP_LOCK_TIMEOUT_S) as db:
+                current = load_niche(db, name)
+                if current == stored:
+                    save_niche(db, name, encoded)
+                elif current is not None:
+                    # A sibling moved first. Seeds are re-verified before use.
+                    archive = _parse_archive_envelope(current.decode("utf-8"))[1]
         self._archive_path = archive_path
         self._archive_envelope = expected_envelope
         self._archive = archive
@@ -1688,41 +1799,83 @@ class FleetRunner:
 
     # -- frontier ---------------------------------------------------------
 
-    def _refresh_frontier(self, problem: ProblemSpec) -> _Frontier:
+    def _refresh_frontier(
+        self, problem: ProblemSpec, *, timeout: float = DEFAULT_LOCK_TIMEOUT_S
+    ) -> _Frontier:
         with self._frontier_lock:
-            return self._refresh_frontier_locked(problem)
-
-    def _refresh_frontier_locked(self, problem: ProblemSpec) -> _Frontier:
-        store = LedgerStore(self._config.ledger_root)
-        effective_baseline = resolve_effective_baseline(
-            problem, self._config.limits.baseline_metric
-        )
-        with self._ledger_lock:
             seed, delta, _, _ = guarded_frontier(
                 self._config.ledger_root,
                 problem,
                 self._config.evidence_floor,
                 self._policy,
                 baseline_metric=self._config.limits.baseline_metric,
+                timeout=timeout,
             )
-        score = seed.metric if seed else effective_baseline
+            best = None
+            if seed:
+                with contextlib.suppress(RecordNotFoundError, ValueError):
+                    best = LedgerStore(self._config.ledger_root).load_attempt(seed.attempt_id)
+            return self._set_frontier(problem, seed, delta, best)
+
+    def _refresh_after_publish(self, problem: ProblemSpec, outcome: LiveRunOutcome) -> None:
+        """Refresh, or fall back to the committed decision when the ledger is busy."""
+        with self._frontier_lock:
+            before = self.frontier_hint(problem.problem_id)
+            frontier: _Frontier | None = None
+            try:
+                frontier = self._refresh_frontier(problem)
+            except LedgerUnavailableError as exc:
+                logging.getLogger(__name__).warning(
+                    "Frontier refresh after publication skipped for %s: %s",
+                    problem.problem_id,
+                    exc,
+                )
+                seed = outcome.candidate
+                if (
+                    outcome.promoted
+                    and seed is not None
+                    and self._better_best(problem, seed.metric) == seed.metric
+                ):
+                    frontier = self._set_frontier(
+                        problem, seed, outcome.marginal_delta, outcome.attempt
+                    )
+            # Recorded after the refresh so a brand-new global best is
+            # recognized as such by the bounded cache, and before the emit
+            # so frontier.update carries its profile.
+            self._record_host_telemetry(outcome)
+            if frontier is not None and (
+                before is None or frontier.best_attempt_id != before.best_attempt_id
+            ):
+                self._emit_frontier(problem.problem_id, frontier)
+
+    def _better_best(self, problem: ProblemSpec, score: float | None) -> float | None:
+        known = self._summary.best.get(problem.problem_id)
+        return _better(known, score, minimize=problem.verifier.direction.value == "minimize")
+
+    def _set_frontier(
+        self,
+        problem: ProblemSpec,
+        seed: relay.SeedCandidate | None,
+        delta: float,
+        best: Attempt | None,
+    ) -> _Frontier:
+        score = (
+            seed.metric
+            if seed
+            else resolve_effective_baseline(problem, self._config.limits.baseline_metric)
+        )
         summary = ""
         contributor = None
-        if seed:
-            try:
-                best = store.load_attempt(seed.attempt_id)
-            except (RecordNotFoundError, ValueError):
-                best = None
-            if best is not None:
-                contributor = best.contributor_id
-                diff = best.patch_diff
-                if len(diff) > _HINT_DIFF_CHARS:
-                    diff = diff[:_HINT_DIFF_CHARS] + "\n...[diff truncated]"
-                summary = sanitize_untrusted_hint(
-                    f"best attempt {best.attempt_id[:16]} by {best.contributor_id} "
-                    f"(metric {score}): {best.hypothesis[:600]}\n"
-                    f"verified diff:\n{diff}"
-                )
+        if best is not None:
+            contributor = best.contributor_id
+            diff = best.patch_diff
+            if len(diff) > _HINT_DIFF_CHARS:
+                diff = diff[:_HINT_DIFF_CHARS] + "\n...[diff truncated]"
+            summary = sanitize_untrusted_hint(
+                f"best attempt {best.attempt_id[:16]} by {best.contributor_id} "
+                f"(metric {score}): {best.hypothesis[:600]}\n"
+                f"verified diff:\n{diff}"
+            )
         frontier = _Frontier(
             seed=seed,
             best_metric=score,
@@ -1734,7 +1887,7 @@ class FleetRunner:
         )
         with self._lock:
             self._frontiers[problem.problem_id] = frontier
-            self._summary.best[problem.problem_id] = score
+            self._summary.best[problem.problem_id] = self._better_best(problem, score)
         return frontier
 
     def frontier_hint(self, problem_id: str) -> FrontierHint | None:
@@ -1742,6 +1895,8 @@ class FleetRunner:
             frontier = self._frontiers.get(problem_id)
         if frontier is None:
             return None
+        best_hw = self.host_telemetry_for(frontier.best_attempt_id)
+        seeded = self._config.handoff != "none"
         return FrontierHint(
             frontier.best_metric,
             frontier.best_attempt_id,
@@ -1749,11 +1904,51 @@ class FleetRunner:
             if self._config.share_frontier_summary and self._config.handoff == "code+summary"
             else "",
             handoff=self._config.handoff,
-            seed_patch=frontier.seed.patch_diff
-            if frontier.seed and self._config.handoff != "none"
-            else None,
-            seed_attempt_id=frontier.best_attempt_id if self._config.handoff != "none" else None,
+            seed_patch=frontier.seed.patch_diff if frontier.seed and seeded else None,
+            seed_attempt_id=frontier.best_attempt_id if seeded else None,
+            best_host_telemetry=best_hw,
+            seed_host_telemetry=best_hw if seeded and frontier.seed else None,
         )
+
+    def host_telemetry_for(self, attempt_id: str | None) -> HostTelemetrySummary | None:
+        """Host-attested Witness hardware profile recorded for ``attempt_id``, if any."""
+        if attempt_id is None:
+            return None
+        with self._lock:
+            return self._host_telemetry.get(attempt_id)
+
+    def _record_host_telemetry(self, outcome: LiveRunOutcome) -> None:
+        telemetry = outcome.host_telemetry
+        attempt = outcome.attempt
+        receipt = outcome.receipt
+        if (
+            telemetry is None
+            or attempt is None
+            or receipt is None
+            or receipt.attempt_id != attempt.attempt_id
+            or receipt.verdict is not Verdict.PASS
+            or receipt.security_acceptance is not True
+        ):
+            return
+        with self._archive_lock:
+            archive = self._archive
+            elites = (
+                {entry.attempt_id for entry in archive.entries.values()}
+                if archive is not None
+                else set[str]()
+            )
+        with self._lock:
+            bests = {
+                f.best_attempt_id for f in self._frontiers.values() if f.best_attempt_id is not None
+            }
+            _bounded_telemetry_insert(
+                self._host_telemetry,
+                attempt.attempt_id,
+                telemetry,
+                max_entries=_MAX_HOST_TELEMETRY_ENTRIES,
+                protected=elites | bests,
+                frontier_bests=bests,
+            )
 
     # -- status -----------------------------------------------------------
 
@@ -1902,7 +2097,58 @@ class FleetRunner:
         path = self._config.status_path
         if path is None:
             return
-        data = (json.dumps(self.status(), indent=1, sort_keys=True) + "\n").encode("utf-8")
+        status = self.status()
+        status["best_scope"] = self._best_scope()
+        # Siblings share ``path``, so each generation also keeps its own snapshot.
+        own = path.parent / f"{path.name}.runs" / f"{self.generation}.json"
+        try:
+            self._replace_status(own, status)
+            _prune_status(own.parent)
+            # The ledger write lock only orders the shared snapshot. Nothing is written to it.
+            with transaction(self._config.ledger_root, write=True, timeout=_STATUS_LOCK_TIMEOUT_S):
+                self._merge_best(path, status)
+                self._replace_status(path, status)
+        except LedgerUnavailableError as exc:
+            logging.getLogger(__name__).warning("Status snapshot skipped: %s", exc)
+
+    def _best_scope(self) -> str:
+        """Bests compare only under one ledger, policy and baseline. Run ids differ per process."""
+        config = self._config
+        baselines = [
+            (
+                t.problem.problem_id,
+                resolve_effective_baseline(t.problem, config.limits.baseline_metric),
+            )
+            for t in config.tasks
+        ]
+        scope = (
+            str(config.ledger_root.resolve()),
+            int(config.evidence_floor),
+            self._policy,
+            baselines,
+        )
+        return sha256_text(repr(scope))
+
+    def _merge_best(self, path: Path, status: dict[str, object]) -> None:
+        """A sibling with an older frontier must not lower the shared summary.best."""
+        try:
+            previous = json.loads(path.read_bytes())
+            if previous["best_scope"] != status["best_scope"]:
+                return
+            known = dict(previous["summary"]["best"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        best = cast(dict[str, dict[str, float | None]], status["summary"])["best"]
+        for task in self._config.tasks:
+            pid = task.problem.problem_id
+            old = known.get(pid)
+            if isinstance(old, (int, float)) and not isinstance(old, bool) and math.isfinite(old):
+                minimize = task.problem.verifier.direction.value == "minimize"
+                best[pid] = _better(best.get(pid), float(old), minimize=minimize)
+
+    @staticmethod
+    def _replace_status(path: Path, status: dict[str, object]) -> None:
+        data = (json.dumps(status, indent=1, sort_keys=True) + "\n").encode("utf-8")
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=".status-", dir=path.parent)
         try:
@@ -2000,6 +2246,7 @@ class FleetRunner:
         failed = False
         submission: Callable[[], None] | None = None
         board_episode: BoardEpisode | None = None
+        board_started = time.monotonic()
         board_notes = ""
         board_post_seqs: tuple[int, ...] = ()
         board_post_hashes: tuple[str, ...] = ()
@@ -2015,6 +2262,8 @@ class FleetRunner:
             self._pool.release(node)
             with self._lock:
                 self._summary.episodes_started -= 1
+                if busy := lock_timeout(exc):
+                    self._summary.note_infrastructure(busy)
             reason = (
                 "board integrity failure"
                 if isinstance(exc, BoardIntegrityError)
@@ -2024,7 +2273,9 @@ class FleetRunner:
             return None
         try:
             # A stop prevents new episodes, not already accepted replays.
-            replay_stop = self._cancel_replay if self._replays else self._stop
+            replay_stop = (
+                self._cancel_replay if self._replays or self._witness_admission else self._stop
+            )
 
             cancelled = replay_stop.is_set
 
@@ -2064,18 +2315,122 @@ class FleetRunner:
             if len(self._pool.witness_hosts) > 1:
                 reservation.retry = retry_witness
 
+            completed_primary = False
+            primary_runs: list[str | None] = []
+            admission_failure: str | None = None
+            admission_message: str | None = None
+            admission_deadline = float("inf")
+            if board_episode and self._config.board:
+                admission_deadline = board_started + self._board_window_s
+            screen_cmd_text = (
+                shlex.join(self._config.witness_screen.command)
+                if self._config.witness_screen is not None
+                else None
+            )
+            verify_cmd_text = shlex.join(problem.verifier.command)
+
+            def classify_verify_stage(cmd: str) -> str:
+                if screen_cmd_text is not None and cmd == screen_cmd_text:
+                    return "screen"
+                if cmd == verify_cmd_text:
+                    return "verify"
+                return "hostile"
+
+            def on_admission_timing(timing: AdmissionTiming) -> None:
+                nonlocal admission_message, admission_failure, completed_primary
+                if timing.stage == "verify" and timing.outcome == "ok":
+                    completed_primary = True
+                    primary_runs.append(timing.run_id)
+                with self._lock:
+                    self._summary.witness_admission_runs += 1
+                    self._summary.witness_queue_wait_ms += timing.queue_wait_ms
+                    self._summary.witness_verify_wall_ms += timing.verify_wall_ms
+                    self._summary.witness_429_retries += timing.retries_429
+                    if timing.outcome == "error":
+                        admission_failure = "witness_admission_error"
+                        admission_message = f"Witness admission failure on {timing.host}"
+                    if timing.outcome == "timeout":
+                        admission_failure = "witness_admission_timeout"
+                        self._summary.witness_admission_timeouts += 1
+                        admission_message = (
+                            f"witness admission wait timed out after "
+                            f"{timing.queue_wait_ms / 1000.0:.2f}s on {timing.host} "
+                            f"(limit={timing.limit}, stage={timing.stage}); discarded "
+                            f"{len(primary_runs)} primary results; no quorum published"
+                        )
+                self._emit(
+                    "witness.admission",
+                    {
+                        "rollout_id": rollout_id,
+                        "problem_id": problem.problem_id,
+                        "witness_node_id": (
+                            witness.node_id if witness is not None else node.node_id
+                        ),
+                        **timing.to_payload(),
+                        "discarded_primary_runs": (
+                            list(primary_runs) if timing.outcome == "timeout" else []
+                        ),
+                    },
+                    node_id=node.node_id,
+                    vm_id=vm_id,
+                    agent_id=agent_id,
+                    cohort=cohort,
+                    model_id=model_name,
+                )
+
             def witness_client(end: float = float("inf")) -> RemoteWorkerClient:
+                nonlocal admission_deadline
+                if self._witness_admission and math.isinf(admission_deadline):
+                    admission_deadline = time.monotonic() + MAX_EPISODE_WAIT_S
+                try:
+                    return reserve_client(end)
+                except WorkerError as exc:
+                    if not self._witness_admission or cancelled():
+                        raise
+                    on_admission_timing(
+                        AdmissionTiming(
+                            self._pool.witness_host or node.url,
+                            self._config.witness_admission_group or problem.problem_id,
+                            self._witness_admission.limit,
+                            "lane",
+                        )
+                    )
+                    raise ReplayDeferred from exc
+
+            def reserve_client(end: float) -> RemoteWorkerClient:
                 nonlocal witness
+                lane_start = time.monotonic()
                 if witness is None and self._pool.witness_host is not None:
                     try:
                         witness = self._pool.wait_for_lane(
                             node,
                             self._config.acquire_timeout_s,
                             replay_stop.is_set,
-                            deadline_s=self._config.witness_drain_s if self._replays else None,
+                            deadline_s=(
+                                min(
+                                    self._config.witness_admission_timeout_s,
+                                    max(0.0, admission_deadline - lane_start),
+                                )
+                                if self._witness_admission
+                                else self._config.witness_drain_s
+                                if self._replays
+                                else None
+                            ),
                             require_jailed=strict,
                         )
                     except WorkerError as exc:
+                        if self._witness_admission and isinstance(exc, _LaneDeadline):
+                            on_admission_timing(
+                                AdmissionTiming(
+                                    self._pool.witness_host,
+                                    self._config.witness_admission_group or problem.problem_id,
+                                    self._witness_admission.limit,
+                                    "lane",
+                                    outcome="timeout",
+                                    queue_wait_ms=(time.monotonic() - lane_start) * 1000,
+                                )
+                            )
+                            raise ReplayDeferred from exc
                         if cancelled() or (
                             self._replays is not None and isinstance(exc, _LaneDeadline)
                         ):
@@ -2148,7 +2503,28 @@ class FleetRunner:
                 if witness is not None:
                     reservation.host = witness.reserved_host
                     reservation.daemon_id = witness.reserved_daemon
-                return witness.client if witness is not None else node.client
+                raw_client = witness.client if witness is not None else node.client
+                if self._witness_admission is not None:
+                    target = witness if witness is not None else node
+                    host_key = (
+                        (target.reserved_host if witness is not None else "")
+                        or (target.node_name or "").strip().lower()
+                        or target.url
+                    )
+                    return AdmittedWitnessClient(
+                        raw_client,
+                        episode_deadline=admission_deadline,
+                        completed_primary=completed_primary,
+                        daemon_id=reservation.daemon_id or target.daemon_id,
+                        gate=self._witness_admission,
+                        host=host_key,
+                        group=self._config.witness_admission_group or problem.problem_id,
+                        timeout_s=self._config.witness_admission_timeout_s,
+                        cancelled=cancelled,
+                        stage_classifier=classify_verify_stage,
+                        on_timing=on_admission_timing,
+                    )
+                return raw_client
 
             llm = self._episode_llm(index, lease)
             model_name = llm.model_info.model_name
@@ -2263,7 +2639,6 @@ class FleetRunner:
                     budget=self._budget,
                     tool_mode=self._config.tool_mode,
                     on_event=on_event,
-                    ledger_lock=self._ledger_lock,
                     allow_same_node_witness=self._config.allow_same_node_witness,
                     journal_path=(
                         journal_dir / f"{rollout_id}.jsonl" if journal_dir is not None else None
@@ -2282,6 +2657,7 @@ class FleetRunner:
                         self._niche_reference_for_patch if self._config.niche_archive else None
                     ),
                     on_seed_committed=(on_seed_committed if self._config.niche_archive else None),
+                    niche_update=self._niche_update if self._config.niche_archive else None,
                 )
                 try:
                     agent.witness_reservation = reservation
@@ -2327,6 +2703,7 @@ class FleetRunner:
                             seed_niche_key=None,
                             seed_primary_path=None,
                             seed_parent_metric=None,
+                            seed_host_telemetry=None,
                             frontier_niches_summary="",
                             summary="",
                             hint_tier=None,
@@ -2336,9 +2713,13 @@ class FleetRunner:
                     if self._replays is not None:
                         submission = agent.pending_submission
                         agent.pending_submission = None
-                    failed = outcome.status == "worker_error"
+                    if admission_failure and outcome.status == "worker_error":
+                        outcome.infrastructure_error = admission_failure
+                        outcome.error = admission_message
+                    failed = (
+                        outcome.status == "worker_error" and outcome.infrastructure_error is None
+                    )
                 except Exception as exc:
-                    failed = True
                     outcome = agent.partial_outcome or LiveRunOutcome(
                         status="worker_error",
                         turns=0,
@@ -2347,6 +2728,8 @@ class FleetRunner:
                         completion_tokens=0,
                     )
                     outcome.status = "worker_error"
+                    outcome.infrastructure_error = lock_timeout(exc)
+                    failed = outcome.infrastructure_error is None
                     if isinstance(exc, BoardIntegrityError):
                         outcome.error = "board integrity failure"
                         self.stop("board integrity failure")
@@ -2361,7 +2744,6 @@ class FleetRunner:
                 )
                 niche_reservation = None
         except Exception as exc:
-            failed = True
             outcome = LiveRunOutcome(
                 status="worker_error",
                 turns=0,
@@ -2369,7 +2751,9 @@ class FleetRunner:
                 prompt_tokens=0,
                 completion_tokens=0,
                 error=f"episode setup failed: {type(exc).__name__}",
+                infrastructure_error=lock_timeout(exc),
             )
+            failed = outcome.infrastructure_error is None
         finally:
             self._release_gateway_lease(lease)
             with self._lock:
@@ -2409,7 +2793,10 @@ class FleetRunner:
                         job()
                     except ReplayDeferred:
                         outcome.status = "worker_error"
-                        outcome.error = "witness replay deferred: deadline expired"
+                        outcome.infrastructure_error = admission_failure
+                        outcome.error = (
+                            admission_message or "witness replay deferred: deadline expired"
+                        )
                     except Exception as exc:
                         outcome.status = "worker_error"
                         outcome.error = f"submission failed: {type(exc).__name__}"
@@ -2420,7 +2807,8 @@ class FleetRunner:
                             problem,
                             board_episode,
                             outcome,
-                            outcome.status == "worker_error",
+                            outcome.status == "worker_error"
+                            and outcome.infrastructure_error is None,
                             queued=True,
                         )
                 except BaseException as exc:
@@ -2564,7 +2952,8 @@ class FleetRunner:
                     or verdict in (Verdict.ERROR, Verdict.TIMEOUT)
                 ):
                     summary.errors += 1
-                    self._consecutive_errors += 1
+                    if outcome.infrastructure_error not in BACKPRESSURE_REASONS:
+                        self._consecutive_errors += 1
                 else:
                     self._consecutive_errors = 0
             scan_stop = summary.consecutive_scan_timeouts >= max(
@@ -2576,11 +2965,7 @@ class FleetRunner:
         elif too_many:
             self.stop("too many consecutive errors")
         if outcome.receipt is not None:
-            with self._frontier_lock:
-                before = self.frontier_hint(problem.problem_id)
-                frontier = self._refresh_frontier(problem)
-                if before is None or frontier.best_attempt_id != before.best_attempt_id:
-                    self._emit_frontier(problem.problem_id, frontier)
+            self._refresh_after_publish(problem, outcome)
 
         hint = outcome.leg_hint
         attempt = outcome.attempt
@@ -2592,7 +2977,11 @@ class FleetRunner:
             if win:
                 summary.promoted += 1
             state = self._relay.get(problem.problem_id, relay.RelayState())
-            self._relay[problem.problem_id] = relay.record_leg_outcome(state, win)
+            if outcome.infrastructure_error:
+                self._relay[problem.problem_id] = state
+                summary.note_infrastructure(outcome.infrastructure_error)
+            else:
+                self._relay[problem.problem_id] = relay.record_leg_outcome(state, win)
             seed_score = (
                 (
                     hint.seed_parent_metric
@@ -2638,8 +3027,7 @@ class FleetRunner:
 
         result_niche_key: str | None = None
         if self._config.niche_archive:
-            insert_result = self._insert_niche(problem, outcome)
-            result_niche_key = insert_result.niche_key if insert_result is not None else None
+            result_niche_key = self._report_niche(problem, outcome)
             if leg_niche_idx is not None:
                 with self._lock:
                     meta = self._summary.leg_niches[leg_niche_idx]
@@ -2704,141 +3092,136 @@ class FleetRunner:
             allow_equal=False,
         )
 
-    def _insert_niche(self, problem: ProblemSpec, outcome: LiveRunOutcome) -> InsertResult | None:
-        """Zero-trust insertion gate for verified Tier-2 Witness PASS attempts."""
-        if not self._config.niche_archive or self._archive_path is None:
-            return None
-        if outcome.screen_rejected or outcome.status not in _NICHE_ELIGIBLE_STATUSES:
-            return None
-        attempt = outcome.attempt
-        receipt = outcome.receipt
-        candidate = outcome.candidate
-        if attempt is None or receipt is None or candidate is None:
-            return None
-        if (
-            outcome.replicates < self._config.min_witness_replicates
-            or candidate.witness_replicates < self._config.min_witness_replicates
-        ):
-            return None
-        if (
-            attempt.problem_id != problem.problem_id
-            or attempt.base_sha != problem.base_sha
-            or not is_substantive_unified_diff(attempt.patch_diff)
-        ):
-            return None
-        if (
-            receipt.attempt_id != attempt.attempt_id
-            or receipt.problem_id != problem.problem_id
-            or receipt.replayed_from_base_sha != problem.base_sha
-            or receipt.verdict is not Verdict.PASS
-            or receipt.security_acceptance is not True
-            or receipt.evidence_level < self._config.evidence_floor
-            or receipt.metric_value is None
-            or not math.isfinite(receipt.metric_value)
-        ):
-            return None
-        if (
-            candidate.attempt_id != attempt.attempt_id
-            or candidate.problem_id != problem.problem_id
-            or candidate.base_sha != problem.base_sha
-            or candidate.patch_diff != attempt.patch_diff
-            or candidate.security_accepted is not True
-            or candidate.passed is not True
-            or candidate.evidence < int(self._config.evidence_floor)
-            or not math.isfinite(candidate.metric)
-        ):
-            return None
-        descriptor = describe_unified_diff(attempt.patch_diff, axis=self._config.niche_axis)
-        if not descriptor.touched_paths:
-            return None
+    def _stored_niche(self, db: sqlite3.Connection) -> tuple[str, NicheArchive]:
+        assert self._archive_path is not None
+        name = _niche_name(self._archive_path, self._config.ledger_root)
+        raw = load_niche(db, name)
+        if raw is None:
+            raise ValueError(f"niche archive {name!r} is missing from the ledger")
+        envelope, archive = _parse_archive_envelope(raw.decode("utf-8"))
+        if envelope != self._archive_envelope:
+            raise ValueError(f"niche archive {name!r} belongs to another problem or policy")
+        return name, archive
 
-        event_kind: str | None = None
-        event_payload: dict[str, object] | None = None
-        error_payload: dict[str, object] | None = None
-        returned_result: InsertResult | None = None
-        with self._archive_lock:
-            archive = self._archive
-            envelope = self._archive_envelope
-            if archive is None or envelope is None:
+    def _niche_update(self, attempt: Attempt, status: str) -> NicheUpdate:
+        """Zero-trust insertion gate, run inside the publication transaction.
+
+        ``candidate`` was measured from the same receipts that are being committed,
+        so its verdict, security, evidence floor and base are already enforced.
+        """
+        quorum = self._config.min_witness_replicates
+        descriptor = describe_unified_diff(attempt.patch_diff, axis=self._config.niche_axis)
+        eligible = (
+            status in _NICHE_ELIGIBLE_STATUSES
+            and bool(descriptor.touched_paths)
+            and is_substantive_unified_diff(attempt.patch_diff)
+        )
+
+        def update(
+            db: sqlite3.Connection, candidate: relay.SeedCandidate | None
+        ) -> _NicheCommit | None:
+            if not eligible or candidate is None or candidate.witness_replicates < quorum:
                 return None
-            step_added = len(archive.seen_attempt_ids) + 1
-            entry = NicheEntry(
-                attempt_id=attempt.attempt_id,
-                niche_key=descriptor.niche_key,
-                metric=candidate.metric,
-                parent_attempt_id=attempt.parent_attempt_id,
-                descriptor=descriptor,
-                step_added=step_added,
+            key = descriptor.niche_key
+            try:
+                name, archive = self._stored_niche(db)
+                entry = NicheEntry(
+                    attempt_id=attempt.attempt_id,
+                    niche_key=key,
+                    metric=candidate.metric,
+                    parent_attempt_id=attempt.parent_attempt_id,
+                    descriptor=descriptor,
+                    step_added=len(archive.seen_attempt_ids) + 1,
+                )
+                parent = attempt.parent_attempt_id
+                parent_entry = archive.get_by_attempt_id(parent) if parent else None
+                archive, result = archive.insert(entry)
+                if result.accepted:
+                    if (
+                        parent is not None
+                        and parent_entry is not None
+                        and _improves_over(
+                            entry.metric,
+                            parent_entry.metric,
+                            direction=archive.direction,
+                            min_delta=archive.config.min_delta,
+                            noise_floor_ratio=archive.config.noise_floor_ratio,
+                        )
+                    ):
+                        archive = archive.record_offspring_outcome(parent, improved=True)
+                    assert self._archive_envelope is not None
+                    save_niche(db, name, _encode_archive(archive, self._archive_envelope))
+                return _NicheCommit(key, result, entry, archive)
+            except ValueError as exc:
+                # A bad archive must not cost the evidence it only indexes.
+                return _NicheCommit(key, error=exc)
+
+        return update
+
+    def _report_niche(self, problem: ProblemSpec, outcome: LiveRunOutcome) -> str | None:
+        """Report the committed niche change and refresh the in-memory copy."""
+        attempt = outcome.attempt
+        commit = outcome.niche_commit
+        if not isinstance(commit, _NicheCommit):
+            return None
+        if commit.error is not None:
+            assert attempt is not None
+            self._niche_error(
+                problem.problem_id, "insert", commit.niche_key, attempt.attempt_id, commit.error
             )
-            parent_entry = (
-                archive.get_by_attempt_id(attempt.parent_attempt_id)
-                if attempt.parent_attempt_id
-                else None
+            return None
+        result, entry, archive = commit.result, commit.entry, commit.archive
+        assert result is not None and entry is not None and archive is not None
+        if result.accepted:
+            self._reload_niche(archive)
+            event_payload: dict[str, object] = {
+                "problem_id": problem.problem_id,
+                "niche_key": result.niche_key,
+                "primary_path": entry.descriptor.primary_path,
+                "attempt_id": entry.attempt_id,
+                "parent_attempt_id": entry.parent_attempt_id,
+                "replaced_attempt_id": result.replaced_attempt_id,
+                "metric": entry.metric,
+                "is_global_best": result.is_global_best,
+                "reason": result.reason,
+                "niche_count": len(archive.entries),
+                "step": entry.step_added,
+            }
+            if outcome.host_telemetry is not None:
+                event_payload["host_telemetry"] = host_telemetry_compact(outcome.host_telemetry)
+            self._emit(
+                "niche.updated" if result.reason == "replaced_incumbent" else "niche.inserted",
+                event_payload,
             )
-            next_archive, insert_result = archive.insert(entry)
-            returned_result = insert_result
-            if insert_result.accepted:
-                if (
-                    attempt.parent_attempt_id is not None
-                    and parent_entry is not None
-                    and _improves_over(
-                        entry.metric,
-                        parent_entry.metric,
-                        direction=next_archive.direction,
-                        min_delta=next_archive.config.min_delta,
-                        noise_floor_ratio=next_archive.config.noise_floor_ratio,
-                    )
-                ):
-                    next_archive = next_archive.record_offspring_outcome(
-                        attempt.parent_attempt_id, improved=True
-                    )
-                try:
-                    _save_archive(
-                        self._archive_path,
-                        next_archive,
-                        envelope=envelope,
-                        trusted_root=self._config.ledger_root,
-                    )
-                except (OSError, ValueError) as exc:
-                    logging.getLogger(__name__).warning(
-                        "Non-fatal niche archive persistence failure on insert for %s: %s",
-                        problem.problem_id,
-                        exc,
-                    )
-                    error_payload = {
-                        "problem_id": problem.problem_id,
-                        "operation": "insert",
-                        "niche_key": insert_result.niche_key,
-                        "attempt_id": entry.attempt_id,
-                        "error_type": type(exc).__name__,
-                        "error": str(exc)[:256],
-                    }
-                    returned_result = None
-                else:
-                    self._archive = next_archive
-                    event_kind = (
-                        "niche.updated"
-                        if insert_result.reason == "replaced_incumbent"
-                        else "niche.inserted"
-                    )
-                    event_payload = {
-                        "problem_id": problem.problem_id,
-                        "niche_key": insert_result.niche_key,
-                        "primary_path": descriptor.primary_path,
-                        "attempt_id": entry.attempt_id,
-                        "parent_attempt_id": entry.parent_attempt_id,
-                        "replaced_attempt_id": insert_result.replaced_attempt_id,
-                        "metric": entry.metric,
-                        "is_global_best": insert_result.is_global_best,
-                        "reason": insert_result.reason,
-                        "niche_count": len(next_archive.entries),
-                        "step": entry.step_added,
-                    }
-        if error_payload is not None:
-            self._emit("niche.error", error_payload)
-        elif event_kind is not None and event_payload is not None:
-            self._emit(event_kind, event_payload)
-        return returned_result
+        return result.niche_key
+
+    def _reload_niche(self, committed: NicheArchive) -> None:
+        """Cache the newest archive. Threads may report their commits out of order."""
+        with self._archive_lock:
+            try:
+                with transaction(self._config.ledger_root) as db:
+                    committed = self._stored_niche(db)[1]
+            except (OSError, ValueError):
+                logging.getLogger(__name__).warning("Niche archive reload skipped", exc_info=True)
+            self._archive = committed
+
+    def _niche_error(
+        self, problem_id: str, operation: str, niche_key: str, attempt_id: str, exc: Exception
+    ) -> None:
+        logging.getLogger(__name__).warning(
+            "Non-fatal niche archive failure on %s for %s: %s", operation, problem_id, exc
+        )
+        self._emit(
+            "niche.error",
+            {
+                "problem_id": problem_id,
+                "operation": operation,
+                "niche_key": niche_key,
+                "attempt_id": attempt_id,
+                "error_type": type(exc).__name__,
+                "error": str(exc)[:256],
+            },
+        )
 
     def leg_table(self) -> dict[str, list[dict[str, object]]]:
         with self._lock:
@@ -3026,6 +3409,7 @@ class FleetRunner:
                     best_attempt_id=frontier.best_attempt_id,
                     marginal_delta=frontier.marginal_delta,
                     step=self._frontier_step,
+                    best_host_telemetry=self.host_telemetry_for(frontier.best_attempt_id),
                 ),
             )
 
@@ -3033,10 +3417,32 @@ class FleetRunner:
     def board(self) -> FleetBoard | None:
         return self._board
 
+    def _board_admission_window(self) -> float:
+        # Size once, before acquiring the unique slot. No heartbeat can resurrect
+        # an expired lease. Leave the original TTL for agent work and finalization.
+        if self._witness_admission is None:
+            return 0.0
+        cfg = self._config
+        assert cfg.board is not None
+        wait = cfg.witness_admission_timeout_s
+        extra = 0.0
+        for task in cfg.tasks:
+            posts = cfg.min_witness_replicates * (1 + len(task.gate.hostile_commands))
+            screen = int(cfg.witness_screen is not None)
+            waits = (screen + 1 + 4 * (posts - 1)) * wait
+            runtime = posts * (task.problem.verifier.timeout_seconds + 120)
+            if cfg.witness_screen is not None:
+                runtime += cfg.witness_screen.timeout_seconds + 120
+            extra = max(extra, waits + runtime)
+        return 0.75 * cfg.board.lease_ttl_s + extra
+
     def _board_start(self) -> None:
         config = self._config.board
         if config is None or self._board is not None:
             return
+        if self._witness_admission is not None:
+            self._board_window_s = self._board_admission_window()
+            config = replace(config, lease_ttl_s=self._board_window_s + 0.25 * config.lease_ttl_s)
         self._board = FleetBoard(config, self._config.run_id, sanitize_untrusted_hint)
 
     def _board_stop(self) -> None:
@@ -3174,14 +3580,13 @@ class FleetRunner:
                 if not picked:
                     return None
                 candidate_entry = picked[0]
-                with self._ledger_lock:
-                    verified = verify_ledger_attempt(
-                        cfg.ledger_root,
-                        problem,
-                        candidate_entry.attempt_id,
-                        cfg.evidence_floor,
-                        cfg.min_witness_replicates,
-                    )
+                verified = verify_ledger_attempt(
+                    cfg.ledger_root,
+                    problem,
+                    candidate_entry.attempt_id,
+                    cfg.evidence_floor,
+                    cfg.min_witness_replicates,
+                )
                 if verified is None:
                     unusable.add(candidate_entry.attempt_id)
                     continue
@@ -3217,66 +3622,46 @@ class FleetRunner:
 
     def _commit_niche_reservation(self, reservation: _NicheReservation) -> None:
         """Persist ``record_selection`` only after a verified seed has booted on a worker."""
-        event_payload: dict[str, object] | None = None
-        error_payload: dict[str, object] | None = None
         with self._archive_lock:
-            if (
-                reservation.committed
-                or reservation.released
-                or self._archive is None
-                or self._archive_path is None
-                or self._archive_envelope is None
-            ):
+            if reservation.committed or reservation.released or self._archive_envelope is None:
                 return
-            archive = self._archive
-            envelope = self._archive_envelope
-            if archive.get_by_attempt_id(reservation.attempt_id) is None:
-                reservation.committed = True
-                return
-            updated_archive = archive.record_selection(reservation.attempt_id)
-            try:
-                _save_archive(
-                    self._archive_path,
-                    updated_archive,
-                    envelope=envelope,
-                    trusted_root=self._config.ledger_root,
-                )
-            except (OSError, ValueError) as exc:
-                logging.getLogger(__name__).warning(
-                    "Non-fatal niche archive persistence failure on select for %s: %s",
-                    reservation.problem_id,
-                    exc,
-                )
-                reservation.committed = True
-                error_payload = {
+            reservation.committed = True
+        # Publications update the archive while holding the database, so never
+        # wait for the database while holding the archive lock here.
+        try:
+            with transaction(self._config.ledger_root, write=True) as db:
+                name, archive = self._stored_niche(db)
+                if archive.get_by_attempt_id(reservation.attempt_id) is None:
+                    return
+                archive = archive.record_selection(reservation.attempt_id)
+                save_niche(db, name, _encode_archive(archive, self._archive_envelope))
+        except (OSError, ValueError) as exc:
+            self._niche_error(
+                reservation.problem_id,
+                "select",
+                reservation.niche_key,
+                reservation.attempt_id,
+                exc,
+            )
+            return
+        self._reload_niche(archive)
+        entry = archive.get_by_attempt_id(reservation.attempt_id)
+        if entry is not None:
+            self._emit(
+                "niche.selected",
+                {
                     "problem_id": reservation.problem_id,
-                    "operation": "select",
-                    "niche_key": reservation.niche_key,
-                    "attempt_id": reservation.attempt_id,
-                    "error_type": type(exc).__name__,
-                    "error": str(exc)[:256],
-                }
-            else:
-                self._archive = updated_archive
-                reservation.committed = True
-                updated_entry = updated_archive.get_by_attempt_id(reservation.attempt_id)
-                if updated_entry is not None:
-                    event_payload = {
-                        "problem_id": reservation.problem_id,
-                        "niche_key": updated_entry.niche_key,
-                        "primary_path": updated_entry.descriptor.primary_path,
-                        "attempt_id": updated_entry.attempt_id,
-                        "metric": updated_entry.metric,
-                        "selections": updated_entry.selections,
-                        "total_selections": updated_archive.total_selections,
-                        "niche_count": len(updated_archive.entries),
-                        "slot": reservation.slot,
-                        "step": updated_archive.total_selections,
-                    }
-        if error_payload is not None:
-            self._emit("niche.error", error_payload)
-        elif event_payload is not None:
-            self._emit("niche.selected", event_payload)
+                    "niche_key": entry.niche_key,
+                    "primary_path": entry.descriptor.primary_path,
+                    "attempt_id": entry.attempt_id,
+                    "metric": entry.metric,
+                    "selections": entry.selections,
+                    "total_selections": archive.total_selections,
+                    "niche_count": len(archive.entries),
+                    "slot": reservation.slot,
+                    "step": archive.total_selections,
+                },
+            )
 
     def _release_niche_reservation(
         self, reservation: _NicheReservation | None, *, remove_from_wave: bool = False
@@ -3340,6 +3725,10 @@ class FleetRunner:
                     seed_primary_path=entry.descriptor.primary_path,
                     seed_parent_metric=entry.metric,
                     frontier_niches_summary=niches_summary,
+                    best_host_telemetry=(
+                        base_hint.best_host_telemetry if base_hint is not None else None
+                    ),
+                    seed_host_telemetry=self.host_telemetry_for(entry.attempt_id),
                 )
         if not hint:
             self._release_niche_reservation(reservation, remove_from_wave=True)
@@ -3365,6 +3754,7 @@ class FleetRunner:
                 seed_niche_key=None,
                 seed_primary_path=None,
                 seed_parent_metric=None,
+                seed_host_telemetry=None,
                 frontier_niches_summary="",
                 summary="",
                 hint_tier=None,
@@ -3696,6 +4086,35 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=64,
         help="Maximum running plus queued async replays before producers wait",
+    )
+    parser.add_argument(
+        "--witness-admission-dir",
+        type=Path,
+        default=None,
+        help="Optional shared coordinator directory for cross-process flock Witness admission leases.",
+    )
+    parser.add_argument(
+        "--witness-admission-limit",
+        type=int,
+        default=DEFAULT_WITNESS_ADMISSION_LIMIT,
+        help=(
+            "Global concurrent Witness verifications per verify host when "
+            f"--witness-admission-dir is set (default: {DEFAULT_WITNESS_ADMISSION_LIMIT})."
+        ),
+    )
+    parser.add_argument(
+        "--witness-admission-timeout-s",
+        type=float,
+        default=DEFAULT_WITNESS_ADMISSION_TIMEOUT_S,
+        help=(
+            "Maximum seconds to wait for a global Witness admission permit before failing "
+            f"as an infrastructure timeout (default: {DEFAULT_WITNESS_ADMISSION_TIMEOUT_S})."
+        ),
+    )
+    parser.add_argument(
+        "--witness-admission-group",
+        default=None,
+        help="Optional fairness group identifier (e.g. hill_id) for cross-hill Witness admission.",
     )
     parser.add_argument("--repo-url", default=None, help="Allowlisted remote URL override.")
     parser.add_argument("--ledger", required=True, type=Path, help="Ledger root directory.")
@@ -4325,6 +4744,14 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
         witness_queue_max=args.witness_queue_max,
         witness_concurrency=args.witness_concurrency,
         witness_drain_s=args.witness_drain_s,
+        witness_admission_dir=getattr(args, "witness_admission_dir", None),
+        witness_admission_limit=int(
+            getattr(args, "witness_admission_limit", DEFAULT_WITNESS_ADMISSION_LIMIT)
+        ),
+        witness_admission_timeout_s=float(
+            getattr(args, "witness_admission_timeout_s", DEFAULT_WITNESS_ADMISSION_TIMEOUT_S)
+        ),
+        witness_admission_group=getattr(args, "witness_admission_group", None),
         witness_shape=VMShape(
             vcpus=args.vcpus if args.witness_vcpus is None else args.witness_vcpus,
             mem_mib=args.mem_mib if args.witness_mem_mib is None else args.witness_mem_mib,
@@ -4421,6 +4848,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     except TransientPreflightError as exc:
         sys.stderr.write(f"error: {exc}; retry later\n")
         return 1
+    except LedgerUnavailableError as exc:
+        # Typed, so a supervisor never counts a busy start as a stall.
+        sys.stderr.write(f"error: {exc}; retry later\n")
+        idle = FleetSummary(stop_reason=exc.reason, infrastructure_error=exc.reason)
+        sys.stdout.write(json.dumps(idle.to_dict(), sort_keys=True) + "\n")
+        return 0
     except (OSError, ValueError) as exc:
         sys.stderr.write(f"error: {exc}\n")
         return 2
@@ -4442,6 +4875,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         with _dispatch_signals(runner):
             summary = runner.run()
+    except Exception as exc:
+        reason = lock_timeout(exc)
+        if reason is None:
+            raise
+        sys.stderr.write(f"error: {exc}; retry later\n")
+        summary = runner.summary
+        summary.note_infrastructure(reason)
+        summary.stop_reason = summary.stop_reason or reason
     finally:
         if server is not None:
             server.stop()
