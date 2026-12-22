@@ -2,6 +2,21 @@
 
 import re
 import shlex
+from collections.abc import Mapping
+
+# A nudge for common copy/pastes, not a shell parser or a security boundary.
+# Never rewrite part of a command or pretend a skipped operation succeeded.
+_FULL_BENCH = re.compile(
+    r"(?:^|[;&|\n(])[ \t]*(?:time\s+)?(?:timeout\s+\d+s?\s+)?"
+    r"(?:/usr/bin/)?python3?\s+(?:-B\s+)?(?:/work/repo/|\./)?"
+    r"scripts/bench_fp2_verifier\.py\s+--profile(?:[=\s]|$)"
+)
+
+
+def requests_full_bench(arguments: Mapping[str, object]) -> bool:
+    cmd = arguments.get("cmd", arguments.get("command"))
+    return isinstance(cmd, str) and len(cmd) <= 60_000 and _FULL_BENCH.search(cmd) is not None
+
 
 _GUEST = """
 import hashlib, json, os, pathlib, runpy, shutil, signal, statistics, subprocess, sys, tempfile, time
@@ -41,7 +56,10 @@ if not pinned(base):
 fp = runpy.run_path(str(base / 'scripts/bench_fp2_verifier.py'))
 core = min(os.sched_getaffinity(0))
 
-cache = base.with_name('reference-build-' + sha)
+# Profile-specific keys: never run an fv artifact for indexer, even on the same SHA.
+artifact = 'verifier' if index else 'fv'
+cache = base.with_name(('reference-index-v1-' if index else 'reference-build-') + sha)
+incremental = base.with_name('reference-incremental-v1-' + sha)
 
 def remaining():
     left = int(deadline - time.monotonic())
@@ -95,7 +113,7 @@ def manifest(folder):
     fixture = folder / 'fixture'
     if fixture.is_symlink() or not fixture.is_dir():
         raise ValueError('invalid fixture')
-    binary = regular(folder / 'fv')
+    binary = regular(folder / artifact)
     if not os.access(binary, os.X_OK):
         raise ValueError('invalid executable')
     regular(fixture / 'ids')
@@ -123,7 +141,7 @@ def publish(binary, fixture):
     with tempfile.TemporaryDirectory(dir=cache.parent, prefix='reference-bench-tmp-') as tmp:
         fresh = pathlib.Path(tmp) / 'build'
         fresh.mkdir(mode=0o700)
-        shutil.copy(binary, fresh / 'fv')
+        shutil.copy(binary, fresh / artifact)
         shutil.copytree(fixture, fresh / 'fixture', symlinks=True)
         (fresh / 'manifest.json').write_text(json.dumps(manifest(fresh)))
         stale = pathlib.Path(tmp) / 'stale'
@@ -135,33 +153,69 @@ def publish(binary, fixture):
             if os.path.lexists(stale):
                 make_writable(stale)
 
+def index_build(root, scratch, budget):
+    # Keep the pinned compiler, target detection and overflow checks, but use
+    # a cheaper optimization profile for BOTH samples. Only the private staged
+    # copy gets an extra script. Never feed rollout artifacts to the Witness.
+    script = (root / 'build.sh').read_text()
+    if script.count('opt-level=3') != 1 or script.count('codegen-units=1 ') != 1:
+        sys.exit('unsupported indexer build profile')
+    # Randomized source paths invalidate rustc's incremental state. Use one
+    # stable path while compiling, never overlay or trust its previous contents.
+    # Seed the candidate cache from a fresh baseline, never the reverse.
+    stable = base.with_name('reference-source-' + sha)
+    with tempfile.TemporaryDirectory(dir=base.parent) as tmp:
+        stale = pathlib.Path(tmp)
+        if os.path.lexists(stable):
+            stable.rename(stale / 'source')
+        if scratch.name == 'baseline' and os.path.lexists(incremental):
+            incremental.rename(stale / 'inc')
+        if incremental.is_symlink():
+            sys.exit('invalid incremental directory')
+        incremental.mkdir(mode=0o700, exist_ok=True)
+        # The stock script also changes rustc's -o path on every invocation.
+        script = script.replace('$out.$$', '$out.advisory')
+        script = script.replace('opt-level=3', 'opt-level=1').replace(
+            'codegen-units=1 ', 'codegen-units=16 -C incremental=' + str(incremental) + ' ')
+        (root / 'advisory.sh').write_text(script)
+        root.rename(stable)
+        try:
+            compiler = fp['Runner'](remaining(), scratch, stable)
+            compiler.run(['sh', 'advisory.sh', 'verifier'], budget=budget)
+        finally:
+            stable.rename(root)
+
 def stage(tree, scratch, compile_native):
     remaining()
     scratch.mkdir()
     root = scratch / 'source'
-    fp['frozen'](tree, False, root)
+    fp['frozen'](tree, index, root)
     runner = fp['Runner'](remaining(), scratch, root)
     if compile_native:
         budget = min(600, remaining(), max(1, int(seconds) * 2 // 5))
-        runner.run(['sh', 'proved/build.sh', 'native'], budget=budget)
+        if index:
+            index_build(root, scratch, budget)
+        else:
+            runner.run(['sh', 'proved/build.sh', 'native'], budget=budget)
     return runner.run, root
 
 def sample(run, cmd):
     total = 0.0
-    for _ in range(fp['FV_BATCH']):
+    for _ in range(fp['INDEX_BATCH' if index else 'FV_BATCH']):
         remaining()
-        total += fp['honest'](run, cmd, [core])[1]
+        args = (run, cmd, [core])
+        total += (fp['honest'](*args, index=True) if index else fp['honest'](*args))[1]
     return total
 
 samples = {'baseline': [], 'current': []}
-with tempfile.TemporaryDirectory(prefix='reference-bench-run-') as tmp:
+with tempfile.TemporaryDirectory(prefix='reference-bench-run-', dir=base.parent) as tmp:
     scratch = pathlib.Path(tmp)
     restored = restore_cache(scratch / 'cache-copy')
     hit = restored is not None
     baseline, root = stage(base, scratch / 'baseline', not hit)
     if hit:
         base_fixture = restored / 'fixture'
-        base_binary = restored / 'fv'
+        base_binary = restored / artifact
     else:
         prepared = fp['prepare'](scratch / 'baseline', root)
         base_fixture = prepared
@@ -169,7 +223,7 @@ with tempfile.TemporaryDirectory(prefix='reference-bench-run-') as tmp:
         # Verifiers without a file-backed fixture remain uncached.
         if prepared is not None:
             try:
-                publish(root / fp['FV'], prepared)
+                publish(root / fp['V' if index else 'FV'], prepared)
             except (OSError, ValueError):
                 pass
     # Keep baseline and candidate fixtures isolated in private scratch so
@@ -179,11 +233,11 @@ with tempfile.TemporaryDirectory(prefix='reference-bench-run-') as tmp:
         shutil.copytree(base_fixture, cand_fixture, symlinks=True)
     else:
         cand_fixture = None
-    cmd, _ = fp['commands'](base_fixture, root)
+    cmd = fp['commands'](base_fixture, root)[int(index)]
     if base_binary is not None:
         cmd[0] = base_binary
     current, candidate = stage(pathlib.Path.cwd(), scratch / 'current', True)
-    candidate_cmd, _ = fp['commands'](cand_fixture, candidate)
+    candidate_cmd = fp['commands'](cand_fixture, candidate)[int(index)]
     builds = {'baseline': (baseline, cmd), 'current': (current, candidate_cmd)}
     os.sched_setaffinity(0, {core})
     for i in range(int(count)):
@@ -196,10 +250,12 @@ for label, values in samples.items():
 base_med = medians['baseline']
 delta = (medians['current'] - base_med) / base_med * 100.0 if base_med > 0 else float('nan')
 print('summary delta_pct', delta, 'baseline_cached', int(hit), 'fixture_cached', int(hit))
+if index:
+    print('Advisory opt-level=1 only. Compare paired deltas, not Witness seconds or scores.')
 """
 
 
-def bench_command(sha: str, reps: object, timeout_s: int) -> str:
+def bench_command(sha: str, reps: object, timeout_s: int, *, indexer: bool = False) -> str:
     if not re.fullmatch("[0-9a-f]{40}", sha) or type(reps) is not int or not 1 <= reps <= 31:
         raise ValueError("bench requires a pinned SHA and integer reps in 1..31")
     # Runner owns separate sessions. Let its budgets expire first; TERM also
@@ -217,7 +273,7 @@ def bench_command(sha: str, reps: object, timeout_s: int) -> str:
             "python3",
             "-I",
             "-c",
-            _GUEST,
+            ("index = True\n" if indexer else "index = False\n") + _GUEST,
             str(seconds - 2),
             sha,
             str(reps),

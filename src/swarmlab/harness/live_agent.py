@@ -97,7 +97,7 @@ from swarmlab.contracts.invariants import max_evidence_level
 from swarmlab.core import relay
 from swarmlab.core.map_elites import describe_unified_diff
 from swarmlab.harness.freehand import ResourceMeter, neutralize_prompt_labels
-from swarmlab.harness.reference_bench import bench_command
+from swarmlab.harness.reference_bench import bench_command, requests_full_bench
 from swarmlab.harness.scrub import scrub_text
 from swarmlab.harness.trajectories import build_trajectory, compute_reward_scalar
 
@@ -3913,7 +3913,7 @@ class LiveMicroVMAgent:
             baseline_metric=self._effective_baseline_metric(),
         )
         board_state = _EpisodeBoardState()
-        self._bench = limits.v2 and self._problem.problem_id == "fp2-proved-fast-cpu"
+        self._bench = limits.v2 and self._problem.problem_id in (FP2_FAST, FP2_INDEX)
         self._remaining = limits.tool_output_bytes
         if limits.v2:
             task_prompt = task_prompt.rsplit("Beat the frontier", 1)[0]
@@ -3922,7 +3922,17 @@ class LiveMicroVMAgent:
                 "Beat the frontier beyond noise, then call finish. At cap the diff is submitted."
             )
             if self._bench:
-                system_prompt += "\nAdditional tool: bench(reps=3), advisory paired timings."
+                system_prompt += (
+                    "\nUse bench(reps=1) once after editing for advisory paired timings against "
+                    "the pinned base, not the seeded incumbent. Skip manual builds and tests. "
+                    "The Verifier command is for the independent Witness only; do not run "
+                    "bench_fp2_verifier.py in bash. Call finish promptly."
+                )
+                if self._problem.problem_id == FP2_INDEX:
+                    system_prompt += (
+                        " Indexer bench uses incremental opt-level=1 builds and the honest batch "
+                        "only. Compare relative deltas, not absolute seconds or frontier scores."
+                    )
             if limits.profile_summary:
                 task_prompt += "\nProfile: " + sanitize_untrusted_hint(limits.profile_summary)
             if allow_board_read:
@@ -4411,12 +4421,22 @@ class LiveMicroVMAgent:
                 result = self._execute_board_read(
                     call.arguments, turn=turn, board_state=board_state
                 )
+            elif self._bench and call.name == "bash" and requests_full_bench(call.arguments):
+                result = ToolResult(
+                    "bash",
+                    False,
+                    "Nothing executed (including edits). Retry edits separately, then use "
+                    "bench(reps=1). The full verifier runs independently after finish.",
+                    None,
+                    0,
+                )
             elif self._bench and call.name == "bench":
                 try:
                     cmd = bench_command(
                         self._problem.base_sha,
-                        call.arguments.get("reps", 3),
+                        call.arguments.get("reps", 1),
                         limits.bench_timeout_s,
+                        indexer=self._problem.problem_id == FP2_INDEX,
                     )
                     result = toolbox.run_bench(
                         cmd, call_id=call_id, turn=turn, timeout_s=limits.bench_timeout_s
