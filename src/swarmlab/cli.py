@@ -70,6 +70,7 @@ from swarmlab.sandbox import (
     verify_attempt,
     verify_receipt_integrity,
 )
+from swarmlab.sandbox.scan import ScanError, bounded
 from swarmlab.telemetry import (
     BundleVerificationError,
     DetailLevel,
@@ -708,11 +709,15 @@ def _cmd_step_guard(args: argparse.Namespace) -> int:
         problem_id=problem_id if isinstance(problem_id, str) else None,
     )
 
-    guard = inspect_unified_diff(
-        patch_diff,
-        allowed_paths=problem.allowed_paths,
-        frozen_paths=problem.frozen_paths,
-    )
+    try:
+        guard = bounded(
+            inspect_unified_diff,
+            patch_diff,
+            allowed_paths=problem.allowed_paths,
+            frozen_paths=problem.frozen_paths,
+        )
+    except ScanError as exc:
+        raise _CliError(str(exc)) from exc
     violations: list[str] = []
     if not guard.ok and guard.reason:
         violations.append(guard.reason)
@@ -720,7 +725,10 @@ def _cmd_step_guard(args: argparse.Namespace) -> int:
     anti_vacuity = _load_anti_vacuity(Path(args.anti_vacuity) if args.anti_vacuity else None)
     allowed = guard.ok
     if allowed and anti_vacuity is not None:
-        report = check_static_anti_vacuity(patch_diff, anti_vacuity)
+        try:
+            report = bounded(check_static_anti_vacuity, patch_diff, anti_vacuity)
+        except ScanError as exc:
+            raise _CliError(str(exc)) from exc
         if not report.ok:
             allowed = False
             violations.extend(report.violations)

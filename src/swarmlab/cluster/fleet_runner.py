@@ -147,6 +147,7 @@ from swarmlab.harness.live_agent import (
 )
 from swarmlab.harness.referee_adapter import make_two_gate_referee_factory
 from swarmlab.sandbox.anti_vacuity import AntiVacuityConfig
+from swarmlab.sandbox.scan import SCAN_FAILED, SCAN_TIMEOUT
 from swarmlab.telemetry.schema import RUN_ID_PATTERN, EventKind, LegRecord
 from swarmlab.telemetry.store import TelemetryStore
 
@@ -1262,6 +1263,8 @@ class FleetSummary:
     passed: int = 0
     rejected: int = 0
     errors: int = 0
+    scan_timeouts: int = 0
+    consecutive_scan_timeouts: int = 0
     promoted: int = 0
     deferred: int = 0
     cost_usd: float = 0.0
@@ -1281,6 +1284,9 @@ class FleetSummary:
             "passed": self.passed,
             "rejected": self.rejected,
             "errors": self.errors,
+            "scan_timeouts": self.scan_timeouts,
+            "consecutive_scan_timeouts": self.consecutive_scan_timeouts,
+            "scan_timeout_reason": SCAN_TIMEOUT if self.scan_timeouts else None,
             "promoted": self.promoted,
             "deferred": self.deferred,
             "cost_usd": round(self.cost_usd, 8),
@@ -2542,16 +2548,32 @@ class FleetRunner:
                 summary.passed += 1
             elif verdict in (Verdict.REJECTED_HOSTILE, Verdict.REJECTED_VACUOUS):
                 summary.rejected += 1
-            if outcome.status in ("worker_error", "llm_error") or verdict in (
-                Verdict.ERROR,
-                Verdict.TIMEOUT,
-            ):
-                summary.errors += 1
-                self._consecutive_errors += 1
+            scan_timeout = (
+                verdict is Verdict.ERROR
+                and outcome.receipt is not None
+                and outcome.receipt.failure_reason == SCAN_TIMEOUT
+            ) or outcome.screen_reason == SCAN_TIMEOUT
+            if scan_timeout:
+                summary.scan_timeouts += 1
+                summary.consecutive_scan_timeouts += 1
             else:
-                self._consecutive_errors = 0
+                summary.consecutive_scan_timeouts = 0
+                if (
+                    outcome.status in ("worker_error", "llm_error")
+                    or outcome.screen_reason == SCAN_FAILED
+                    or verdict in (Verdict.ERROR, Verdict.TIMEOUT)
+                ):
+                    summary.errors += 1
+                    self._consecutive_errors += 1
+                else:
+                    self._consecutive_errors = 0
+            scan_stop = summary.consecutive_scan_timeouts >= max(
+                2, self._config.max_consecutive_errors
+            )
             too_many = self._consecutive_errors >= self._config.max_consecutive_errors
-        if too_many:
+        if scan_stop:
+            self.stop("too many consecutive source check timeouts")
+        elif too_many:
             self.stop("too many consecutive errors")
         if outcome.receipt is not None:
             with self._frontier_lock:
