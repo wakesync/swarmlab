@@ -195,6 +195,18 @@ _ORDINARY_CODE_SAMPLES: tuple[tuple[str, str], ...] = (
         "python_control_flow_blocks",
         "if self.password:\n"
         "    connect(host)\n"
+        "if self.password:\n"
+        "    self.login(user)\n"
+        "if password:\n"
+        "    pass\n"
+        "if password:\n"
+        "    return True\n"
+        "if password:\n"
+        "    count = 1\n"
+        "if self.password:\n"
+        "    count += 1\n"
+        "if self.password:\n"
+        "    alpha, beta = 1, 2\n"
         "if not cfg.secret:\n"
         "    raise ValueError('missing')\n"
         "if a and b.token:\n"
@@ -261,8 +273,35 @@ _DOTTED_AND_CONTROL_FLOW_LEAK_CASES: tuple[tuple[str, str], ...] = (
         "login_with_password_next_line_indented",
         f"  Login with password:\n  {_FIXTURE_SECRET}",
     ),
+    ("password_blank_line_next", f"password:\n\n{_FIXTURE_SECRET}"),
+    ("password_two_blank_lines_next", f"password:\n\n\n{_FIXTURE_SECRET}"),
+    ("password_crlf_blank_line_next", f"password:\r\n\r\n{_FIXTURE_SECRET}"),
+    ("login_with_password_blank_line", f"Login with password:\n\n{_FIXTURE_SECRET}"),
+    ("login_with_password_two_blank_lines", f"Login with password:\n\n\n{_FIXTURE_SECRET}"),
+    ("login_with_password_crlf_blank_line", f"Login with password:\r\n\r\n{_FIXTURE_SECRET}"),
+    (
+        "login_with_password_crlf_two_blank_lines",
+        f"Login with password:\r\n\r\n\r\n{_FIXTURE_SECRET}",
+    ),
+    ("login_with_password_dedented_next_line", f"  Login with password:\n{_FIXTURE_SECRET}"),
+    (
+        "login_with_password_dedented_blank_line",
+        f"  Login with password:\n\n{_FIXTURE_SECRET}",
+    ),
+    (
+        "login_with_password_trailing_words",
+        f"Login with password:\n{_FIXTURE_SECRET} trailing words",
+    ),
+    (
+        "login_with_password_quoted_trailing_words",
+        f'Login with password:\n"{_FIXTURE_SECRET}" trailing words',
+    ),
     ("with_password", f"with password: {_FIXTURE_SECRET}"),
     ("with_password_next_line", f"with password:\n  {_FIXTURE_SECRET}"),
+    ("with_password_trailing_comment", f"with password:\n  {_FIXTURE_SECRET} # note"),
+    ("with_password_blank_line_comment", f"with password:\n\n  {_FIXTURE_SECRET} # note"),
+    ("with_password_quoted_trailing_comment", f'with password:\n  "{_FIXTURE_SECRET}" # note'),
+    ("with_password_trailing_slash_comment", f"with password:\n  {_FIXTURE_SECRET} // note"),
     ("for_line_password_next_line", f"for user bob password:\n  {_FIXTURE_SECRET}"),
     ("return_obj_password_next_line", f'return {{ password:\n  "{_FIXTURE_SECRET}" }}'),
 )
@@ -286,6 +325,17 @@ def test_dotted_keys_and_control_flow_lines_with_values_redact(name: str, payloa
     assert count_h >= 1, name
     assert _FIXTURE_SECRET not in scrubbed_h, f"{name}: leaked in harness {scrubbed_h!r}"
     assert scrub_text(scrubbed_h) == (scrubbed_h, 0), f"{name}: harness not idempotent"
+
+
+def test_trailing_prose_preserved_after_next_line_secret() -> None:
+    prose = f"Login with password:\n{_FIXTURE_SECRET} trailing words"
+    scrubbed_h, count_h = scrub_text(prose)
+    assert count_h == 1 and _FIXTURE_SECRET not in scrubbed_h and "trailing words" in scrubbed_h
+    assert scrub_text(scrubbed_h) == (scrubbed_h, 0)
+
+    scrubbed_t, count_t = scrub_telemetry_text(prose)
+    assert count_t == 1 and _FIXTURE_SECRET not in scrubbed_t and "trailing words" in scrubbed_t
+    assert find_leaks(scrubbed_t) == 0 and scrub_telemetry_text(scrubbed_t) == (scrubbed_t, 0)
 
 
 _PWD_SECRET_CASES: tuple[tuple[str, str], ...] = (
@@ -529,6 +579,8 @@ _SCALING_SHAPES: dict[str, tuple[str, str, str]] = {
     ),
     "single_line_repeated_password_eq": ("", "password=abcdef ", ""),
     "single_line_repeated_sk_keys": ("", f"{_KEY} ", ""),
+    "repeated_empty_password_headers": ("", "Login with password:\n\n", ""),
+    "repeated_control_flow_blocks": ("", "if self.password:\n    connect(host)\n", ""),
 }
 
 

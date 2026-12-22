@@ -108,6 +108,7 @@ _CODE_KEYWORDS: Final[frozenset[str]] = frozenset(
         "for",
         "from",
         "function",
+        "global",
         "if",
         "impl",
         "import",
@@ -121,6 +122,7 @@ _CODE_KEYWORDS: Final[frozenset[str]] = frozenset(
         "new",
         "nil",
         "none",
+        "nonlocal",
         "not",
         "null",
         "or",
@@ -1654,44 +1656,108 @@ _NEXT_LINE_CODE_PREFIXES: Final[tuple[str, ...]] = (
     "cfg.",
 )
 
+_NEXT_LINE_ASSIGN_OPS: Final[frozenset[str]] = frozenset(
+    {
+        "=",
+        "+=",
+        "-=",
+        "*=",
+        "/=",
+        "//=",
+        "%=",
+        "**=",
+        "&=",
+        "|=",
+        "^=",
+        "<<=",
+        ">>=",
+        "@=",
+        ":=",
+    }
+)
 
-def _is_lone_secret_line(content: str, kind: str, key_name: str) -> bool:
-    """Return True if ``content`` is a lone secret-like token or quoted literal."""
-    if not content or content.startswith(("#", "//", "}", "]", ")")):
-        return False
-    if _is_already_redacted_value(content):
-        return False
-    if content[0] in ('"', "'", "`"):
-        qch = content[0]
-        if qch in ('"', "'") and content.startswith(qch * 3):
-            return False
-        close_idx = _find_same_line_close(content, 1, len(content), qch)
+
+def _strip_comment_tail(tail: str) -> str:
+    """Strip a leading or whitespace-delimited ``#`` / ``//`` comment from ``tail``."""
+    stripped = tail.lstrip(" \t")
+    if not stripped or stripped.startswith(("#", "//")):
+        return ""
+    for marker in (" #", "\t#", " //", "\t//"):
+        idx = stripped.find(marker)
+        if idx >= 0:
+            stripped = stripped[:idx]
+    return stripped.rstrip(" \t")
+
+
+def _next_line_secret_end(
+    text: str,
+    c_start: int,
+    c_le: int,
+    kind: str,
+    key_name: str,
+) -> int:
+    """Return the end offset of a next-line secret token or quoted literal, or ``-1``."""
+    line_end = c_le - 1 if c_le > c_start and text[c_le - 1] == "\r" else c_le
+    raw = text[c_start:line_end].rstrip(" \t")
+    if not raw or raw.startswith(("#", "//", "}", "]", ")")):
+        return -1
+    if _is_already_redacted_value(raw):
+        return -1
+    if _INLINE_KEY_VAL_RE.match(raw) is not None:
+        return -1
+
+    if raw[0] in ('"', "'", "`"):
+        qch = raw[0]
+        if qch in ('"', "'") and raw.startswith(qch * 3):
+            return -1
+        close_idx = _find_same_line_close(raw, 1, len(raw), qch)
         if close_idx >= 0:
-            inner = content[1:close_idx]
-            tail = content[close_idx + 1 :]
-            if any(ch not in " \t,});" for ch in tail):
-                return False
-        else:
-            inner = content[1:]
-            if any(ch.isspace() for ch in inner):
-                return False
-        if not inner or _is_already_redacted_value(inner):
-            return False
+            inner = raw[1:close_idx]
+            tail = _strip_comment_tail(raw[close_idx + 1 :])
+            if tail and tail.startswith((":", "=", ".", "[", "==", "!=", "+=")):
+                return -1
+            if not inner or _is_already_redacted_value(inner):
+                return -1
+            if (kind == "token" and len(inner) < 6) or len(inner) < 4:
+                return -1
+            if _is_shell_pwd_path(key_name, inner):
+                return -1
+            return c_start + close_idx + 1
+        inner = raw[1:]
+        if not inner or any(ch.isspace() for ch in inner) or _is_already_redacted_value(inner):
+            return -1
         if (kind == "token" and len(inner) < 6) or len(inner) < 4:
-            return False
-        return not _is_shell_pwd_path(key_name, inner)
-    if _INLINE_KEY_VAL_RE.match(content) is not None:
-        return False
-    tok = content.rstrip(" \t,});")
-    if len(tok) < 4 or any(ch.isspace() for ch in tok):
-        return False
-    if "=" in tok.rstrip("="):
-        return False
-    if not any(ch.isalnum() for ch in tok):
-        return False
+            return -1
+        if _is_shell_pwd_path(key_name, inner):
+            return -1
+        return c_start + len(raw)
+
+    sp_idx = -1
+    for idx, ch in enumerate(raw):
+        if ch in " \t":
+            sp_idx = idx
+            break
+    if sp_idx < 0:
+        raw_tok = raw
+        rest = ""
+    else:
+        raw_tok = raw[:sp_idx]
+        rest = _strip_comment_tail(raw[sp_idx:])
+
+    tok = raw_tok.rstrip(",});")
+    if len(tok) < 4 or "=" in tok.rstrip("=") or not any(ch.isalnum() for ch in tok):
+        return -1
     if tok.lower().startswith(_NEXT_LINE_CODE_PREFIXES):
-        return False
-    return not (_is_non_secret_unquoted_value(tok, kind, ":") or _is_shell_pwd_path(key_name, tok))
+        return -1
+    if _is_non_secret_unquoted_value(tok, kind, ":") or _is_shell_pwd_path(key_name, tok):
+        return -1
+    if rest:
+        if raw_tok.endswith(",") and "=" in rest:
+            return -1
+        second_tok = rest.split(None, 1)[0]
+        if second_tok in _NEXT_LINE_ASSIGN_OPS:
+            return -1
+    return c_start + len(tok)
 
 
 def _consume_indented_block_value(
@@ -1716,16 +1782,13 @@ def _consume_indented_block_value(
         if base_diff and c_diff and c_diff != base_diff:
             break
         c_le = state.line_end_at(nxt)
-        content = text[c_start:c_le].rstrip("\r").strip()
         if c_indent <= base_indent:
-            if (
-                cur < 0
-                and c_indent == base_indent
-                and nxt == line_end + 1
-                and _is_lone_secret_line(content, kind, key_name)
-            ):
-                cur = c_le - 1 if c_le > c_start and text[c_le - 1] == "\r" else c_le
+            if cur < 0:
+                secret_end = _next_line_secret_end(text, c_start, c_le, kind, key_name)
+                if secret_end > c_start:
+                    cur = secret_end
             break
+        content = text[c_start:c_le].rstrip("\r").strip()
         if not content or content.startswith(("#", "//", "}", "]", ")")):
             break
         if _INLINE_KEY_VAL_RE.match(content) is not None:
@@ -1793,12 +1856,9 @@ def scrub_credential_assignments(
                     nxt = state.skip_blank_lines(le_header + 1) if le_header < n else n
                     if nxt >= n:
                         continue
-                    _, nxt_indent, nxt_start = state.line_indent(nxt)
-                    if nxt_indent < base_indent:
-                        continue
+                    _, _, nxt_start = state.line_indent(nxt)
                     nxt_le = state.line_end_at(nxt)
-                    nxt_content = text[nxt_start:nxt_le].rstrip("\r").strip()
-                    if not _is_lone_secret_line(nxt_content, kind, key_name):
+                    if _next_line_secret_end(text, nxt_start, nxt_le, kind, key_name) < 0:
                         continue
 
         typed_eq_end = -1
