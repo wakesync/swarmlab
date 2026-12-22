@@ -4716,7 +4716,7 @@ def test_reference_guest_rebuilds_stale_cache_and_pairs_samples(
 ) -> None:
     import shlex
 
-    from swarmlab.harness.reference_bench import bench_command
+    from test_reference_bench_cache import local_bench_args
 
     repo = tmp_path / "repo"
     (repo / "scripts").mkdir(parents=True)
@@ -4768,9 +4768,7 @@ def honest(run, cmd, cores):
     (repo / "statistics.py").write_text("raise AssertionError('cwd import')")
 
     def command(timeout: int) -> list[str]:
-        args = shlex.split(bench_command(sha, 3, timeout))
-        args[-4] = args[-4].replace("/tmp/reference-", f"{tmp_path}/reference-")
-        return args
+        return local_bench_args(tmp_path, sha, 3, timeout)
 
     for attempt, dirty in enumerate((None, verifier, Path("untracked"), None)):
         before = base.stat().st_ino

@@ -106,6 +106,8 @@ def move_aside(path, folder):
 # - Teardown order: a detached holder process owns the abstract socket and the
 #   PID-namespace init child, releasing the socket strictly after waitpid(init)
 #   proves the namespace is empty.
+# - Admission: a killed holder drops the socket before its namespace is drained, so
+#   the next owner also waits for that namespace's init (see earlier_init_alive).
 _LIBC = ctypes.CDLL(None, use_errno=True)
 _PR_SET_PDEATHSIG = 1
 _CLONE_NEWNS = 0x00020000
@@ -133,21 +135,67 @@ uid = os.getuid()
 gid = os.getgid()
 scope = hashlib.sha256(os.path.realpath(base.parent).encode('utf-8', 'surrogateescape')).hexdigest()[:24]
 lock_addr = bytes([0]) + f'swarmlab-ref-bench-{uid}-{scope}'.encode('ascii')
+# Process name (15 byte limit) shared by every run that contends for this lock.
+MARK = b'refb-' + hashlib.sha256(lock_addr).hexdigest()[:10].encode('ascii')
+PROC = '/proc'
+# Only tests rewrite this line, for hosts whose AppArmor policy blocks id maps.
+ALLOW_UNMAPPED_IDS = False
+
+def earlier_init_alive():
+    # Call only while holding the lock. An earlier init was forked by a lock owner,
+    # so it predates our bind, inherited MARK at fork, and never execs. The kernel
+    # makes PID 1 a zombie only after every other process in its namespace is gone.
+    # One pass is therefore enough: init is listed until then, whatever its
+    # descendants fork, and no new one can appear. Nothing here is ever signalled.
+    try:
+        # hidepid can silently omit even our own processes: refuse, not guess.
+        for mount in pathlib.Path(PROC, 'self/mounts').read_bytes().splitlines():
+            if b' /proc proc ' in mount and b'hidepid=' in mount:
+                raise OSError('/proc is mounted with hidepid')
+        for pid in ('self', *filter(str.isdigit, os.listdir(PROC))):
+            try:
+                raw = pathlib.Path(PROC, pid, 'status').read_bytes()
+            except (FileNotFoundError, ProcessLookupError):
+                if pid == 'self':
+                    raise
+                continue
+            fields = dict(line.split(b':\\t', 1) for line in raw.splitlines() if b':\\t' in line)
+            named = fields[b'Name'] == MARK
+            nspid = fields[b'NSpid'].split()
+            if pid == 'self':
+                if not named:
+                    raise OSError('process name was not applied')
+                # Exactly one level below us: a bench inside a container is deeper.
+                depth = len(nspid) + 1
+            elif (named and len(nspid) == depth and nspid[-1] == b'1'
+                  and fields[b'State'][:1] not in b'ZX'):
+                return True
+    except (OSError, KeyError) as exc:
+        sys.exit(f'bench cannot check for earlier bench processes: {exc!r}; '
+                 'this bench compiled and timed nothing')
+    return False
 
 def acquire_lock():
     waited = False
+    sock = None
     while True:
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
-        try:
-            sock.bind(lock_addr)
+        if sock is None:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+            try:
+                sock.bind(lock_addr)
+                pathlib.Path('/proc/self/comm').write_bytes(MARK)
+            except OSError as exc:
+                sock.close()
+                sock = None
+                if exc.errno != errno.EADDRINUSE:
+                    sys.exit(f'bench lock unavailable: {exc}')
+        if sock is not None and not earlier_init_alive():
             return sock
-        except OSError as exc:
-            sock.close()
-            if exc.errno != errno.EADDRINUSE:
-                sys.exit(f'bench lock unavailable: {exc}')
         if deadline - time.monotonic() < 1:
-            sys.exit('bench deadline exceeded waiting for an earlier bench to exit; '
-                     'this bench compiled and timed nothing')
+            sys.exit('bench deadline exceeded waiting for '
+                     + ('an earlier bench to exit; ' if sock is None else
+                        'leftover processes of a killed earlier bench to exit; ')
+                     + 'this bench compiled and timed nothing')
         if not waited:
             print('waiting for an earlier bench to exit', file=sys.stderr, flush=True)
             waited = True
@@ -181,8 +229,13 @@ def _enter_pid_namespace():
     try:
         _write_id_map('/proc/self/uid_map', f'{uid} {uid} 1\\n'.encode('ascii'))
         _write_id_map('/proc/self/gid_map', f'{gid} {gid} 1\\n'.encode('ascii'))
-    except OSError:
-        pass
+        problem = None if (os.getuid(), os.getgid()) == (uid, gid) else 'ids changed'
+    except OSError as exc:
+        problem = str(exc)
+    if problem and not ALLOW_UNMAPPED_IDS:
+        return False, (f'bench unavailable: could not verify the uid/gid mapping ({problem}). '
+                       'Nothing was compiled or timed. This is a limit of this machine, '
+                       'not a problem with your change.')
     return has_mount_ns, None
 
 def _exit_code(status):

@@ -27,6 +27,7 @@ from swarmlab.harness.reference_bench import (
     default_reps,
     requests_full_bench,
 )
+from test_reference_bench_cache import local_bench_args
 from test_two_stage_witness import ScriptedChatClient, StubWorker, _tool_turn
 
 _FLASHPROVE_VERIFIER = (
@@ -223,18 +224,11 @@ def _assert_flock_held_now(path: Path) -> None:
 
 
 def _children_of(parent_pid: int) -> list[int]:
-    kids: list[int] = []
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        try:
-            stat_text = Path(f"/proc/{entry}/stat").read_text()
-            ppid = int(stat_text.rpartition(")")[2].split()[1])
-        except (OSError, IndexError, ValueError):
-            continue
-        if ppid == parent_pid:
-            kids.append(int(entry))
-    return kids
+    try:
+        kids = Path(f"/proc/{parent_pid}/task/{parent_pid}/children").read_text()
+    except OSError:
+        return []
+    return [int(kid) for kid in kids.split()]
 
 
 def _find_holder_and_init(outer_pid: int, timeout: float = 5.0) -> tuple[int, int]:
@@ -288,9 +282,7 @@ chmod +x verifier/target/release/verifier
 
 
 def _args(tmp_path: Path, sha: str, reps: int, timeout: int) -> list[str]:
-    args = shlex.split(bench_command(sha, reps, timeout, indexer=True))
-    args[-4] = args[-4].replace("/tmp/reference-", f"{tmp_path}/reference-")
-    return args
+    return local_bench_args(tmp_path, sha, reps, timeout, indexer=True)
 
 
 def _wait_for(path: Path, timeout: float = 10.0) -> None:
