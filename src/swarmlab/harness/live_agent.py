@@ -95,6 +95,7 @@ from swarmlab.contracts.fp2 import (
 )
 from swarmlab.contracts.frontier import FrontierSnapshot, receipt_replay_key
 from swarmlab.contracts.invariants import max_evidence_level
+from swarmlab.contracts.models import SCAN_FAILED, SCAN_TIMEOUT
 from swarmlab.core import relay
 from swarmlab.core.map_elites import describe_unified_diff
 from swarmlab.harness.freehand import ResourceMeter, neutralize_prompt_labels
@@ -4537,6 +4538,16 @@ class LiveMicroVMAgent:
             if not diff.diff.strip() or diff.diff == self._seed_patch:
                 return result
             decision = self._gate.inspect(self._problem, diff.diff)
+            if decision.verdict == Verdict.ERROR and decision.reason in (SCAN_TIMEOUT, SCAN_FAILED):
+                outcome.finish_prechecks_failed += 1
+                detail = "timed out" if decision.reason == SCAN_TIMEOUT else "failed"
+                return ToolResult(
+                    result.name,
+                    False,
+                    f"Not submitted: the source check {detail}. Retry finish or simplify the diff.",
+                    None,
+                    result.duration_ms + max(0, int((time.monotonic() - started) * 1000)),
+                )
             if decision.ok or decision.verdict not in (
                 Verdict.REJECTED_HOSTILE,
                 Verdict.REJECTED_VACUOUS,
@@ -4916,6 +4927,9 @@ class LiveMicroVMAgent:
                 "attempt_id": attempt.attempt_id,
                 "receipt_id": receipt.receipt_id,
                 "verdict": receipt.verdict.value,
+                "scan_timeout_reason": SCAN_TIMEOUT
+                if receipt.failure_reason == SCAN_TIMEOUT
+                else None,
                 "metric_value": receipt.metric_value,
                 "evidence_level": int(receipt.evidence_level),
                 "security_acceptance": receipt.security_acceptance,

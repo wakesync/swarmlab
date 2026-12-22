@@ -1168,6 +1168,8 @@ def _item_extents(code: str, starts: Sequence[int]) -> dict[int, int | None]:
             outer.append((certain, total, negated, ends))
             certain, total, negated, ends = None, 0, [], []
         elif ch in _MATCH_CLOSE:
+            if not outer:  # Partial source, e.g. only a changed declaration header.
+                return {start: _item_extent(code, start) for start in found}
             certain, total, negated, ends = outer.pop()
         elif ch == ";":
             certain, negated, ends = i + 1, [], []
@@ -1782,7 +1784,12 @@ def _binding_keys(view: _RustView, protected: set[str]) -> Iterator[Callable[[],
     for m in re.finditer(r"\b(?:mod\s+|extern\s+crate\s+\w+\s+as\s+)(?:std|core)\b", code):
         items.append(m)
     if items:
-        ends = _item_extents(code, [m.end() for m in items])
+        starts = [m.end() for m in items]
+        ends = (
+            _item_extents(code, starts)
+            if view.spans is not None
+            else {start: _item_end(code, start) for start in starts}
+        )
         # Shared ends become shared prefixes when hashed right to left.
         reverse = _RangeDigests(source[::-1])
         for m in sorted(items, key=lambda match: -match.start()):

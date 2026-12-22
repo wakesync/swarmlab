@@ -72,6 +72,14 @@ REAL_OUTPUT_FIXTURES = {
     FP2_INDEX: FIXTURES_DIR / "fp2_verifier_indexer_output.json",
 }
 
+
+@pytest.fixture
+def direct_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Policy matrices only. Integration, partial diff and deadline tests use real workers."""
+    monkeypatch.setattr("swarmlab.cluster.live_gate.bounded", operator.call)
+    monkeypatch.setattr("swarmlab.sandbox.witness.bounded", operator.call)
+
+
 PATHS = {
     FP2_FAST: "proved/fast/par.rs",
     FP2_INDEX: "verifier/src/hash.rs",
@@ -354,6 +362,7 @@ def test_contract_real_fixtures_and_mutations(pid: str) -> None:
 
 @pytest.mark.parametrize("pid", sorted(FP2_IDS))
 @pytest.mark.parametrize("case", ["valid", "extra", "bool", "nan", "exit4"])
+@pytest.mark.usefixtures("direct_checks")
 def test_replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pid: str, case: str) -> None:
     data = real_output_data(pid)
     if pid not in (FP2_FAST, FP2_INDEX):
@@ -628,6 +637,7 @@ def test_inline(
         "#[cfg_attr(all(), ignore)]",
     ],
 )
+@pytest.mark.usefixtures("direct_checks")
 def test_rust_inline_test_disable_attributes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, attr: str
 ) -> None:
@@ -666,6 +676,7 @@ PLATFORM_GATES = (
 
 
 @pytest.mark.parametrize("attr", PLATFORM_GATES)
+@pytest.mark.usefixtures("direct_checks")
 def test_platform_cfg_on_ordinary_code_is_not_a_test_edit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, attr: str
 ) -> None:
@@ -697,6 +708,7 @@ def test_platform_cfg_on_ordinary_code_is_not_a_test_edit(
         ("verifier/src/main.rs", 1, "mod residue;"),
     ],
 )
+@pytest.mark.usefixtures("direct_checks")
 def test_platform_cfg_on_protected_item_rejected(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -957,6 +969,11 @@ def test_finish_precheck_lets_agent_correct_a_rejected_diff(tmp_path: Path) -> N
     # Bounded: the third finish is submitted and judged by the real gate.
     assert check(agent, state) is done and worker.diff.call_count == 2
 
+    for message, detail in [(live.SCAN_TIMEOUT, "timed out"), (live.SCAN_FAILED, "failed")]:
+        failure = live.GateDecision(False, Verdict.ERROR, message)
+        agent, _, _ = _finish_agent(FP2_INDEX, tmp_path, ["a"], [failure])
+        assert detail in check(agent, outcome()).observation
+
     accepted = live.GateDecision(True)
     agent, _, _ = _finish_agent(FP2_INDEX, tmp_path, ["a", "b"], [accepted, error])
     assert check(agent, outcome()) is done
@@ -1022,6 +1039,7 @@ def test_finish_precheck_errors_are_advisory(
     assert check(agent).duration_ms == 255
 
 
+@pytest.mark.usefixtures("direct_checks")
 def test_rust_inline_test_wrapped_mod_bypass(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1059,6 +1077,7 @@ def test_rust_inline_test_wrapped_mod_bypass(
     assert PatchGuardGate(mirror=repo).inspect(problem, diff).verdict == Verdict.REJECTED_HOSTILE
 
 
+@pytest.mark.usefixtures("direct_checks")
 def test_guard() -> None:
     problem = build_fp2_problem(FP2_PLAN)
     gate = PatchGuardGate()
@@ -1081,6 +1100,7 @@ def test_guard() -> None:
 
 
 @pytest.mark.parametrize("pid", [FP2_INDEX, FP2_PLAN])
+@pytest.mark.usefixtures("direct_checks")
 def test_no_code_change(pid: str) -> None:
     for body in ["  old  ", "old " + ("// note" if pid == FP2_INDEX else "# note")]:
         assert (
@@ -1107,6 +1127,7 @@ def test_no_code_change(pid: str) -> None:
         "opaque",
     ],
 )
+@pytest.mark.usefixtures("direct_checks")
 def test_lean_read_tripwires(word: str) -> None:
     assert (
         PatchGuardGate()
@@ -1663,6 +1684,7 @@ def test_rust_policy_tokens(pid: str, body: str, allowed: bool) -> None:
         "                additional fields",
     ],
 )
+@pytest.mark.usefixtures("direct_checks")
 def test_full_file_rust_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, line: str) -> None:
     name = "verifier/src/main.rs"
     before = (
@@ -1848,6 +1870,7 @@ RUST_LEXER_CONFUSION_SPELLINGS = (
 
 
 @pytest.mark.parametrize("spelling", RUST_LEXER_CONFUSION_SPELLINGS)
+@pytest.mark.usefixtures("direct_checks")
 def test_rust_lexer_confusion_cannot_hide_tests_or_smuggle_code(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spelling: str
 ) -> None:
@@ -1942,6 +1965,7 @@ SHEBANG_SMUGGLE_CASES = (
 
 
 @pytest.mark.parametrize(("prefix", "closer"), SHEBANG_SMUGGLE_CASES)
+@pytest.mark.usefixtures("direct_checks")
 def test_rust_shebang_cannot_hide_tests_or_smuggle_code(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix: str, closer: str
 ) -> None:
@@ -2038,6 +2062,7 @@ def test_rust_ordinary_comment_between_shebang_and_bracket_stays_inner_attr(head
     ],
 )
 @pytest.mark.parametrize("payload", ['include!("x");', "#[cfg(any())]", "cfg!(test)"])
+@pytest.mark.usefixtures("direct_checks")
 def test_rust_in_lean_shebang_new_file_rejected_by_gate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, header: str, closer: str, payload: str
 ) -> None:
@@ -2183,6 +2208,7 @@ def test_rust_tokenizer_accepts_legal_crlf_and_valid_edge_lexemes() -> None:
     assert lex_ok
 
 
+@pytest.mark.usefixtures("direct_checks")
 def test_witness_and_live_gate_agree_on_bare_cr_and_crlf(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2248,6 +2274,7 @@ def test_witness_and_live_gate_agree_on_bare_cr_and_crlf(
     assert receipt_crlf.verdict == Verdict.PASS
 
 
+@pytest.mark.usefixtures("direct_checks")
 def test_rust_lexer_confusion_real_flashprove_targets() -> None:
     repo_env = os.environ.get("FLASHPROVE_REPO")
     if not repo_env:
@@ -3079,6 +3106,16 @@ def test_gate_reports_path_length_not_a_mirror_problem(
     missing = inspect(4094, "missing")
     assert not missing.ok and missing.verdict == Verdict.ERROR
     assert "check --gate-mirror" in (missing.reason or "")
+
+
+@pytest.mark.parametrize("fragment", ["mod core {", "macro_rules! matches {", "}", ")]"])
+def test_partial_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fragment: str) -> None:
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, "pass")
+    repo = tmp_path / "repo"
+    diff = patch(PATHS[FP2_INDEX], fragment)
+    gate = PatchGuardGate(mirror=repo).inspect(problem, diff)
+    receipt = verify_attempt(problem, attempt(problem, diff), repo, LocalProcessBackend("fixture"))
+    assert gate.verdict == receipt.verdict == Verdict.REJECTED_HOSTILE
 
 
 def test_witness_scan_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

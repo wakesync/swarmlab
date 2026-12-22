@@ -1886,6 +1886,31 @@ def test_node_pool_aliases_and_fleet_defers_without_independent_witness(
     assert all(n.inflight == 0 for n in runner.pool.nodes)
 
 
+def test_scan_timeout_breakers(tmp_path: Path, problem: ProblemSpec) -> None:
+    from swarmlab.harness.live_agent import LiveRunOutcome
+    from swarmlab.sandbox.scan import SCAN_TIMEOUT
+
+    runner = FleetRunner(
+        FleetConfig(
+            tasks=(FleetTask(problem, RepoSource.from_problem(problem)),),
+            worker_urls=("http://127.0.0.1:1",),
+            llm_factory=lambda i: ScriptedChat(i),
+            ledger_root=tmp_path,
+            worker_token=WORKER_TOKEN,
+            max_consecutive_errors=2,
+        )
+    )
+    account = runner._account  # pyright: ignore[reportPrivateUsage]
+    timeout = LiveRunOutcome("screen_rejected", 1, 0.0, 0, 0, screen_reason=SCAN_TIMEOUT)
+    account(problem, LiveRunOutcome("worker_error", 1, 0.0, 0, 0))
+    account(problem, timeout)
+    assert runner.summary.errors == 1 and not runner.summary.stop_reason
+    assert runner._consecutive_errors == 1  # pyright: ignore[reportPrivateUsage]
+    account(problem, timeout)
+    assert runner.summary.stop_reason == "too many consecutive source check timeouts"
+    assert runner.summary.to_dict()["scan_timeouts"] == 2
+
+
 def test_fleet_config_hides_and_requires_worker_token(tmp_path: Path, problem: ProblemSpec) -> None:
     def factory(index: int) -> ScriptedChat:
         return ScriptedChat(index)
