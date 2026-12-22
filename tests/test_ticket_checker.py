@@ -509,6 +509,29 @@ def test_only_firecracker_may_claim_security_acceptance(repo: tuple[Path, str]) 
     assert not result.security_acceptance
 
 
+class DowngradingBackend(ScriptedBackend):
+    """Runs once under Firecracker, then falls back to a local process."""
+
+    def run(self, request: ExecutionRequest) -> ExecutionOutput:
+        output = super().run(request)
+        if len(self.requests) == 1:
+            return output
+        return replace(output, sandbox_kind=SandboxKind.LOCAL_PROCESS, security_acceptance=False)
+
+
+@pytest.mark.parametrize(
+    "backend", [DowngradingBackend(PASS, PASS), ScriptedBackend(PASS, "raise")]
+)
+def test_a_later_sandbox_error_withdraws_security_acceptance(
+    repo: tuple[Path, str], backend: ScriptedBackend
+) -> None:
+    result = scripted(repo, backend)
+    assert result.status is TicketCheckStatus.INFRA_ERROR
+    assert len(backend.requests) == 2
+    assert [run.exit_code for run in result.runs] == [0]
+    assert result.security_acceptance is False
+
+
 def test_no_security_acceptance_without_an_executed_run(repo: tuple[Path, str]) -> None:
     backend = ScriptedBackend()
     result = scripted(repo, backend, check=NEW)
@@ -534,6 +557,18 @@ def test_verdict_digest_binds_every_input(repo: tuple[Path, str]) -> None:
         for v in ({}, {"proof": NEW}, {"check": NEW}, {"check_target_is_new": True})
     ]
     assert len({result.verdict_digest for result in refused}) == 4
+    timeouts: list[dict[str, Any]] = [
+        {"command_timeout_seconds": 0},
+        {"command_timeout_seconds": -1},
+        {"total_timeout_seconds": 0},
+        {"total_timeout_seconds": -1},
+        {"command_timeout_seconds": 60, "total_timeout_seconds": 600},
+        {"command_timeout_seconds": 120, "total_timeout_seconds": 600},
+        {"command_timeout_seconds": 60, "total_timeout_seconds": 601},
+    ]
+    timed = [scripted(repo, ScriptedBackend(PASS, PASS, PASS), **v) for v in timeouts]
+    assert [result.ok for result in timed] == [False] * 4 + [True] * 3
+    assert len({result.verdict_digest for result in timed}) == len(timeouts)
     spelled = scripted(repo, ScriptedBackend(PASS, PASS, PASS), check=("pytest", "-q", CHECK[1]))
     assert verdicts_identical([spelled, scripted(repo, ScriptedBackend(PASS, PASS, PASS))])
 

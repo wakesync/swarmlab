@@ -263,6 +263,18 @@ def test_frozen_paths_rejected_at_any_risk(path: str, risk: str) -> None:
     assert "frozen_path" in codes(payload(owned_files=[SOURCE, TEST, path], risk=risk))
 
 
+def test_ticket_checker_and_guest_image_recipe_are_frozen() -> None:
+    for path in (
+        "src/swarmlab/sandbox/ticket_checker.py",
+        "scripts/build_swarmlab_ticket_rootfs.py",
+        "scripts/ticket_rootfs",
+        "scripts/ticket_rootfs/Dockerfile",
+    ):
+        owned = [SOURCE, TEST, path]
+        assert codes(payload(owned_files=owned, risk="sensitive")) == {"frozen_path"}
+    assert lint_payloads(load_ticket_payloads(EXAMPLES)).ok
+
+
 def test_frozen_paths_exist_in_the_repository() -> None:
     root = Path(__file__).resolve().parents[1]
     assert [path for path in FROZEN_PATHS if not (root / path).exists()] == []

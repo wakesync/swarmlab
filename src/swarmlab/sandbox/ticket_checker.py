@@ -529,6 +529,8 @@ class _Preflight:
                     CheckRun(phase, index, argv, missing, None, 0.0, empty, empty, None, mutation)
                 )
                 return missing
+            # Withdrawn until this run is accepted, so any error below leaves it False.
+            accepted, self.accepted = self.accepted, False
             output = self.backend.run(
                 ExecutionRequest(
                     root,
@@ -545,7 +547,7 @@ class _Preflight:
             and output.sandbox_kind is SandboxKind.OPENSWARM_FIRECRACKER
         ):
             raise RuntimeError("backend label mismatch")
-        self.accepted = self.accepted and output.security_acceptance
+        self.accepted = accepted and output.security_acceptance
         outcome = classify(command, output)
         self.runs.append(
             CheckRun(
@@ -721,9 +723,17 @@ def run_base_check(
         base_sha=request.base_sha,
         runs=tuple(preflight.runs) if preflight else (),
         sandbox_kind=backend.sandbox_kind,
-        security_acceptance=preflight is not None and preflight.security_acceptance,
+        security_acceptance=status is not TicketCheckStatus.INFRA_ERROR
+        and preflight is not None
+        and preflight.security_acceptance,
         request_sha256=_json_sha(
-            [_normalized(request.check), _normalized(request.proof), request.check_target_is_new]
+            [
+                _normalized(request.check),
+                _normalized(request.proof),
+                request.check_target_is_new,
+                request.command_timeout_seconds,
+                request.total_timeout_seconds,
+            ]
         ),
         test_patch_sha256=None if request.test_patch is None else _sha(request.test_patch),
         mutations_sha256=_json_sha([[m.path, m.old, m.new] for m in request.mutations])
