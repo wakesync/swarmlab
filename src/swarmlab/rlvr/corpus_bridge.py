@@ -1520,6 +1520,22 @@ def _normalize_substantive_patch(patch_diff: str) -> str | None:
     return "\n".join(canonical_sections)
 
 
+def _merge_duplicate_lineage(kept: _ParsedTrace, duplicate: _ParsedTrace) -> _ParsedTrace:
+    """Return ``kept`` carrying the lineage of both copies, independent of input order."""
+    if not duplicate.has_lineage:
+        return kept
+    parents = {p for p in (kept.parent_attempt_id, duplicate.parent_attempt_id) if p is not None}
+    roots = {r for r in (kept.root_attempt_id, duplicate.root_attempt_id) if r is not None}
+    ancestors = {*kept.lineage_attempt_ids, *duplicate.lineage_attempt_ids, *parents, *roots}
+    return replace(
+        kept,
+        parent_attempt_id=min(parents, default=None),
+        root_attempt_id=min(roots, default=None),
+        lineage_attempt_ids=tuple(sorted(ancestors)),
+        has_lineage=True,
+    )
+
+
 def _is_unionable_attempt_id(attempt_id: str | None) -> bool:
     """Return True iff ``attempt_id`` is a real non-redacted attempt identifier."""
     return attempt_id is not None and bool(attempt_id.strip()) and "[REDACTED" not in attempt_id
@@ -1528,7 +1544,7 @@ def _is_unionable_attempt_id(attempt_id: str | None) -> bool:
 def _compute_split_keys_by_attempt(
     pools: Sequence[Mapping[str, Sequence[_ParsedTrace]]],
     chats: Mapping[str, _Chat],
-    all_traces: Sequence[_ParsedTrace] = (),
+    all_traces: Sequence[_ParsedTrace],
 ) -> dict[str, str]:
     """Group related attempts into transitive, order-independent deterministic split keys.
 
@@ -1539,6 +1555,9 @@ def _compute_split_keys_by_attempt(
        dropped from chat replay).
     3. Identical built full chat messages.
     4. Identical normalized substantive ``patch_diff`` within ``(problem_id, base_sha)``.
+
+    Lineage and patches are unioned over ``all_traces`` (every parsed trace, a superset
+    of ``pools``), because a rejected trace can still connect two exported families.
 
     Every connected component is keyed by ``min(attempt_ids_in_class)`` so the
     assignment is strictly transitive and independent of input record order.
@@ -1585,15 +1604,22 @@ def _compute_split_keys_by_attempt(
                 _union(att_node, anc_node)
         return att_node
 
-    # Include lineage edges from all valid parsed traces (even unexported or
-    # chat-dropped intermediate ancestors) so parent/child families stay connected.
+    # Include lineage and patch edges from all valid parsed traces (even rejected,
+    # unexported or chat-dropped ones) so related families stay connected.
     for trace in all_traces:
-        _union_lineage(trace)
+        att_node = _union_lineage(trace)
+        norm_patch = _normalize_substantive_patch(trace.patch_diff)
+        if norm_patch is not None:
+            patch_digest = hashlib.sha256(norm_patch.encode("utf-8")).hexdigest()
+            patch_key = json.dumps([trace.problem_id, trace.base_sha, patch_digest])
+            patch_node = ("patch", patch_key)
+            parent.setdefault(patch_node, patch_node)
+            _union(att_node, patch_node)
 
     for pool in pools:
         for traces in pool.values():
             for trace in traces:
-                att_node = _union_lineage(trace)
+                att_node = _register_attempt(trace.attempt_id)
                 chat = chats.get(trace.record_id)
                 if chat is not None:
                     chat_digest = hashlib.sha256(
@@ -1602,13 +1628,6 @@ def _compute_split_keys_by_attempt(
                     chat_node = ("chat", chat_digest)
                     parent.setdefault(chat_node, chat_node)
                     _union(att_node, chat_node)
-                norm_patch = _normalize_substantive_patch(trace.patch_diff)
-                if norm_patch is not None:
-                    patch_digest = hashlib.sha256(norm_patch.encode("utf-8")).hexdigest()
-                    patch_key = json.dumps([trace.problem_id, trace.base_sha, patch_digest])
-                    patch_node = ("patch", patch_key)
-                    parent.setdefault(patch_node, patch_node)
-                    _union(att_node, patch_node)
 
     members_by_root: dict[tuple[str, str], list[str]] = {}
     for aid in attempt_nodes:
@@ -1694,7 +1713,7 @@ def build_corpus(
 
     input_provenance: list[dict[str, object]] = []
     parsed_traces: list[_ParsedTrace] = []
-    seen_record_ids: set[str] = set()
+    index_by_record_id: dict[str, int] = {}
     records_read = 0
     skipped_invalid = 0
     duplicates_skipped = 0
@@ -1734,10 +1753,15 @@ def build_corpus(
                 skipped_invalid += 1
                 continue
 
-            if trace.record_id in seen_record_ids:
+            kept_index = index_by_record_id.get(trace.record_id)
+            if kept_index is not None:
+                # An older copy may lack the lineage that a fresh harvest carries.
+                parsed_traces[kept_index] = _merge_duplicate_lineage(
+                    parsed_traces[kept_index], trace
+                )
                 duplicates_skipped += 1
                 continue
-            seen_record_ids.add(trace.record_id)
+            index_by_record_id[trace.record_id] = len(parsed_traces)
             parsed_traces.append(trace)
 
     # Sort deterministically so downstream order never depends on input file ordering.

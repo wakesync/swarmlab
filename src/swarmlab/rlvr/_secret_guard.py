@@ -170,8 +170,8 @@ _AUTH_ALREADY_REDACTED_JSON_NEXT_RE: Final[re.Pattern[str]] = re.compile(
 _AUTH_SIMPLE_SINGLE_LINE_RE: Final[re.Pattern[str]] = re.compile(
     r"""(?i)(?:Bearer|Basic|Token)[ \t]+[^\s"'`,;()\[\]{}]+"""
 )
-_AUTH_SCHEME_ONLY: Final[frozenset[str]] = frozenset(
-    {"apikey", "aws4-hmac-sha256", "basic", "bearer", "digest", "oauth", "token"}
+_AUTH_SCHEME_ONLY_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?i)(?:apikey|aws4-hmac-sha256|basic|bearer|digest|oauth|token)\s*+$"
 )
 
 # URL authority scanner charsets (linear-time, no length cap, handles '@' in passwords).
@@ -266,6 +266,15 @@ _CALL_CRED_ARG_RE: Final[re.Pattern[str]] = re.compile(
 _TUPLE_CRED_PAIR_RE: Final[re.Pattern[str]] = re.compile(
     r"""(?<![A-Za-z0-9_])([(\[])[ \t\r\n]{0,32}(["'])([A-Za-z_][A-Za-z0-9_-]{0,63})\2"""
     r"""[ \t\r\n]{0,32},[ \t\r\n]{0,32}"""
+)
+# Env lookup followed by a fallback operator: `os.getenv("API_KEY") or "<val>"`,
+# `os.environ["API_KEY"] or "<val>"`, `process.env.API_KEY || "<val>"` (also `??`).
+_ENV_FALLBACK_RE: Final[re.Pattern[str]] = re.compile(
+    r"""(?<![A-Za-z0-9_])(?:"""
+    r"""(?:getenv|environ\.get)\([ \t]{0,32}["'](?P<call>[A-Za-z_][A-Za-z0-9_]{0,63})["'][^()\r\n]{0,64}\)"""
+    r"""|environ\[["'](?P<item>[A-Za-z_][A-Za-z0-9_]{0,63})["']\]"""
+    r"""|process\.env(?:\.(?P<attr>[A-Za-z_][A-Za-z0-9_]{0,63})|\[["'](?P<key>[A-Za-z_][A-Za-z0-9_]{0,63})["']\])"""
+    r""")(?:\.strip\(\))?[ \t\r\n]{0,32}(?:or(?![A-Za-z0-9_])|\|\||\?\?)[ \t\r\n]{0,32}"""
 )
 _STR_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"(?i)(?:rb|br|rf|fr|[rbuft])(?=['\"])")
 
@@ -576,6 +585,12 @@ _ALREADY_REDACTED_EOL_RE: Final[re.Pattern[str]] = re.compile(
 _ALREADY_REDACTED_JSON_NEXT_RE: Final[re.Pattern[str]] = re.compile(
     r"""["']\[REDACTED(?::[a-z_]+)?\]["'][ \t]*,[ \t]*["'][A-Za-z0-9_-]{1,64}["'][ \t]*:"""
 )
+# Same value shape, capturing the opening and closing quotes around the marker.
+_REDACTED_VALUE_RE: Final[re.Pattern[str]] = re.compile(
+    r"""(?:(?:Bearer|Basic|Token)[ \t]+)?(["']?)\[REDACTED(?::[a-z_]+)?\](["']?)"""
+)
+# scrub_text replaces a whole `password = "..."` assignment, key included, with this tag.
+_SCRUBBED_ASSIGNMENT_TAG: Final[str] = "[REDACTED:credential]"
 _ALREADY_REDACTED_QUERY_NEXT_RE: Final[re.Pattern[str]] = re.compile(
     r"""\[REDACTED(?::[a-z_]+)?\]&[A-Za-z0-9_-]{1,64}="""
 )
@@ -612,7 +627,8 @@ _SAFE_INLINE_DEF_BODY_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:pass|\.\.\."
     r"|return[ \t]+(?:"
     r"None|True|False|[0-9]{1,2}"
-    r"|[a-z_]{1,32}(?:\.[a-z_]{1,32}){0,3}(?:\([ \t]*(?:[a-z_]{1,32}(?:\.[a-z_]{1,32})?(?:[ \t]*,[ \t]*[a-z_]{1,32}(?:\.[a-z_]{1,32})?){0,3})?[ \t]*\))?"
+    r"|[a-z_]{1,32}(?:\.[a-z_]{1,32}){0,3}(?:\([ \t]*(?:[a-z_]{1,32}(?:\.[a-z_]{1,32})?(?:[ \t]*,[ \t]*[a-z_]{1,32}(?:\.[a-z_]{1,32})?){0,3})?[ \t]*\)"
+    r"(?:\.[a-z_]{1,32}\(\)){0,3})?"
     r"))[ \t]*;?[ \t]*"
 )
 
@@ -645,7 +661,8 @@ _SAFE_AMBIGUOUS_EQ_RE: Final[re.Pattern[str]] = re.compile(
 
 # Provably single-line bounded unquoted scalar value (for inline assignment masking).
 _SIMPLE_SCALAR_VALUE_RE: Final[re.Pattern[str]] = re.compile(r"""[^\s"'`()\[\]{}<>#\\,;|&$!*]+""")
-_AFTER_QUOTED_EOL_RE: Final[re.Pattern[str]] = re.compile(r"[ \t]*[,;}\])]*[ \t]*$")
+# Possessive so a long whitespace run before other text cannot backtrack in O(N^2).
+_AFTER_QUOTED_EOL_RE: Final[re.Pattern[str]] = re.compile(r"[ \t]*+[,;}\])]*+[ \t]*+$")
 _AFTER_QUOTED_JSON_NEXT_RE: Final[re.Pattern[str]] = re.compile(
     r"""[ \t]*,[ \t]*["'][A-Za-z0-9_-]{1,64}["'][ \t]*:"""
 )
@@ -1034,45 +1051,108 @@ def _line_indent_after_diff(view: str, line_start: int, line_end: int) -> int:
     return indent
 
 
-def _next_line_more_indented(view: str, line_start: int, line_end: int) -> bool:
-    """Return True if the next non-empty line is strictly more indented (YAML continuation)."""
-    n = len(view)
-    if line_end >= n:
+class _LineLookahead:
+    """Memoized lookahead past blank and comment lines of one text.
+
+    Each scan stores the range of line starts that share its answer. Callers query
+    in increasing order, so every line is scanned O(1) times however many
+    assignments precede it.
+    """
+
+    def __init__(self, view: str) -> None:
+        self._view = view
+        self._string_range = (0, -1)
+        self._string_answer = False
+        self._indent_range = (0, -1)
+        self._indent_answer = -1
+        self._current_line = -1
+        self._current_indent = 0
+
+    def _next_line(self, pos: int, *, skip_comments: bool) -> tuple[int, int, str]:
+        """Return ``(start, end, stripped_body)`` of the next significant line."""
+        view = self._view
+        n = len(view)
+        while pos < n:
+            nl = view.find("\n", pos)
+            end = n if nl < 0 else nl
+            body = view[pos + 1 : end] if view[pos] in "+-" else view[pos:end]
+            stripped = body.strip()
+            if stripped and not (skip_comments and stripped.startswith(("#", "//"))):
+                return pos, end, stripped
+            pos = end + 1
+        return n, n, ""
+
+    def continues_string(self, line_end: int) -> bool:
+        """Return True if the next code line starts with a string or concat operator."""
+        pos = line_end + 1
+        low, high = self._string_range
+        if not low <= pos <= high:
+            start, _, body = self._next_line(pos, skip_comments=True)
+            self._string_range = (pos, start)
+            self._string_answer = _NEXT_LINE_STR_CONT_RE.match(body) is not None
+        return self._string_answer
+
+    def more_indented(self, line_start: int, line_end: int) -> bool:
+        """Return True if the next non-blank line is indented deeper (YAML continuation)."""
+        pos = line_end + 1
+        low, high = self._indent_range
+        if not low <= pos <= high:
+            start, end, body = self._next_line(pos, skip_comments=False)
+            self._indent_range = (pos, start)
+            self._indent_answer = _line_indent_after_diff(self._view, start, end) if body else -1
+        if self._current_line != line_start:
+            self._current_line = line_start
+            self._current_indent = _line_indent_after_diff(self._view, line_start, line_end)
+        return self._indent_answer > self._current_indent
+
+
+def _literal_continues(view: str, after: int, line_end: int, ahead: _LineLookahead) -> bool:
+    """Return True if a literal whose closing quote ends at ``after`` is joined to more text.
+
+    Looks only at what follows the closing quote, never at the literal itself: a
+    redaction marker always contains ``]``, which says nothing about where the value ends.
+    """
+    pos = _skip_ws(view, after)
+    if pos >= line_end or view[pos] in "\r#" or view.startswith("//", pos):
+        return ahead.continues_string(line_end)
+    return _NEXT_LINE_STR_CONT_RE.match(view, pos) is not None
+
+
+def _redacted_value_continues(
+    view: str, start: int, line_start: int, line_end: int, ahead: _LineLookahead
+) -> bool:
+    """Return True if an already-redacted value may have an unredacted tail on later lines."""
+    match = _REDACTED_VALUE_RE.match(view, start, line_end)
+    if match is None:
         return False
-    cur_indent = _line_indent_after_diff(view, line_start, line_end)
-    pos = line_end + 1
-    # Check up to 2 subsequent lines (handles blank line inside indented YAML scalar).
-    for _ in range(2):
-        if pos >= n:
-            return False
-        nl = view.find("\n", pos)
-        nxt_end = n if nl < 0 else nl
-        trimmed = view[pos:nxt_end].rstrip("\r")
-        body = trimmed[1:] if trimmed and trimmed[0] in "+-" else trimmed
-        if body.strip():
-            return _line_indent_after_diff(view, pos, nxt_end) > cur_indent
-        pos = nxt_end + 1
-    return False
+    opening, closing = match.groups()
+    if opening and closing != opening:
+        # Unterminated string: anything that follows may still be part of the value.
+        return line_end < len(view)
+    if closing:
+        return _literal_continues(view, match.end(), line_end, ahead)
+    return not view[match.end() : line_end].strip() and ahead.more_indented(line_start, line_end)
 
 
-def _next_line_continues_string(view: str, line_end: int) -> bool:
-    """Return True if the next non-blank, non-comment line starts a string or concat op."""
+def _scrubbed_assignment_continues(view: str) -> bool:
+    """Return True if a wholly scrubbed ``password = ...`` assignment has a string tail."""
+    ahead = _LineLookahead(view)
     n = len(view)
-    pos = line_end + 1
-    while pos < n:
-        nl = view.find("\n", pos)
-        nxt_end = n if nl < 0 else nl
-        trimmed = view[pos:nxt_end].rstrip("\r")
-        body = trimmed[1:] if trimmed and trimmed[0] in "+-" else trimmed
-        stripped = body.lstrip(" \t")
-        if stripped and not stripped.startswith("#") and not stripped.startswith("//"):
-            return _NEXT_LINE_STR_CONT_RE.match(stripped) is not None
-        pos = nxt_end + 1
+    line_end = -1
+    pos = view.find(_SCRUBBED_ASSIGNMENT_TAG)
+    while pos >= 0:
+        after = pos + len(_SCRUBBED_ASSIGNMENT_TAG)
+        if after > line_end:
+            nl = view.find("\n", after)
+            line_end = n if nl < 0 else nl
+        if _literal_continues(view, after, line_end, ahead):
+            return True
+        pos = view.find(_SCRUBBED_ASSIGNMENT_TAG, after)
     return False
 
 
 def _is_bounded_single_line_quoted(
-    view: str, start: int, line_end: int, key_quote: str | None
+    view: str, start: int, line_end: int, key_quote: str | None, ahead: _LineLookahead
 ) -> tuple[bool, int]:
     """Check if ``view[start:line_end]`` is a provably single-line bounded quoted string.
 
@@ -1097,8 +1177,7 @@ def _is_bounded_single_line_quoted(
     if tail_end > closing + 1 and view[tail_end - 1] == "\r":
         tail_end -= 1
     if _AFTER_QUOTED_EOL_RE.match(view, closing + 1, tail_end) is not None:
-        tail = view[closing + 1 : tail_end]
-        if not any(ch in tail for ch in ",;}])") and _next_line_continues_string(view, line_end):
+        if _literal_continues(view, closing + 1, line_end, ahead):
             return False, -1
         return True, closing
     if (
@@ -1141,6 +1220,7 @@ def _classify_assignment(
     line_start: int,
     line_end: int,
     has_truncation_marker: bool,
+    ahead: _LineLookahead,
 ) -> Literal["safe", "inline", "whole_field"]:
     key, quote, op = match.groups()
     start = match.end()
@@ -1189,11 +1269,9 @@ def _classify_assignment(
     if rem_len <= _MAX_EXEMPT_REST_LEN:
         rest_clean = view[start:line_end].rstrip("\r")
 
-        if _ALREADY_REDACTED_EOL_RE.fullmatch(rest_clean) and not (
-            rest_clean.startswith(('"', "'"))
-            and not any(ch in rest_clean for ch in ",;}])")
-            and _next_line_continues_string(view, line_end)
-        ):
+        if _ALREADY_REDACTED_EOL_RE.fullmatch(rest_clean):
+            if _redacted_value_continues(view, start, line_start, line_end, ahead):
+                return "whole_field"
             return "safe"
 
         # Read-only environment lookup without a literal secret default
@@ -1240,11 +1318,11 @@ def _classify_assignment(
     if view != text or has_truncation_marker:
         return "whole_field"
 
-    if _next_line_more_indented(view, line_start, line_end):
+    if ahead.more_indented(line_start, line_end):
         return "whole_field"
 
     # Provably bounded shape 1: single-line quoted scalar (no triple quotes/escapes/trailing expr).
-    is_quoted, _ = _is_bounded_single_line_quoted(view, start, line_end, quote)
+    is_quoted, _ = _is_bounded_single_line_quoted(view, start, line_end, quote, ahead)
     if is_quoted:
         return "inline"
 
@@ -1309,6 +1387,9 @@ def _scan_auth_headers(
         return "none", []
     spans: list[tuple[int, int]] = []
     n = len(text)
+    ahead = _LineLookahead(text)
+    line_start = 0
+    line_end = -1
     for match in _AUTH_HEADER_START_RE.finditer(text):
         val_start = _skip_ws(text, match.end())
         if val_start >= n:
@@ -1321,8 +1402,10 @@ def _scan_auth_headers(
                 return "whole_field", []
             continue
 
-        nl = text.find("\n", val_start)
-        line_end = n if nl < 0 else nl
+        if val_start > line_end:
+            line_start = max(text.rfind("\n", line_end + 1, match.end()), line_end) + 1
+            nl = text.find("\n", val_start)
+            line_end = n if nl < 0 else nl
         clean_end = (
             line_end - 1 if line_end > val_start and text[line_end - 1] == "\r" else line_end
         )
@@ -1332,11 +1415,9 @@ def _scan_auth_headers(
             continue
         if clean_end - val_start <= _MAX_EXEMPT_REST_LEN:
             val_clean = text[val_start:clean_end]
-            if _AUTH_ALREADY_REDACTED_EOL_RE.fullmatch(val_clean) and not (
-                val_clean.startswith(('"', "'"))
-                and not any(ch in val_clean for ch in ",;}])")
-                and _next_line_continues_string(text, line_end)
-            ):
+            if _AUTH_ALREADY_REDACTED_EOL_RE.fullmatch(val_clean):
+                if _redacted_value_continues(text, val_start, line_start, line_end, ahead):
+                    return "whole_field", []
                 continue
 
         # Folded continuation line (including after a col-0 diff +/- prefix),
@@ -1345,12 +1426,12 @@ def _scan_auth_headers(
         if next_line_pos < n and text[next_line_pos] in "+-":
             next_line_pos += 1
         if (next_line_pos < n and text[next_line_pos] in " \t") or (
-            text[val_start:clean_end].strip().lower() in _AUTH_SCHEME_ONLY
+            _AUTH_SCHEME_ONLY_RE.match(text, val_start, clean_end) is not None
         ):
             return "whole_field", []
 
         # Allow inline masking ONLY for a provably single-line simple token or quoted string.
-        is_quoted, closing = _is_bounded_single_line_quoted(text, val_start, line_end, '"')
+        is_quoted, closing = _is_bounded_single_line_quoted(text, val_start, line_end, '"', ahead)
         if is_quoted:
             spans.append((val_start + 1, closing))
             continue
@@ -1493,7 +1574,7 @@ def _scan_cli_flags(
             continue
         val_start = m.end()
         if val_start > cur_line_end:
-            cur_line_start = text.rfind("\n", cur_line_end + 1, m.start()) + 1
+            cur_line_start = max(text.rfind("\n", cur_line_end + 1, m.start()), cur_line_end) + 1
             nl = text.find("\n", val_start)
             cur_line_end = n if nl < 0 else nl
         # Skip boolean/next-flag pattern like `--token --help` when no '=' was used.
@@ -1703,12 +1784,14 @@ def _scan_call_and_tuple_secrets(
     """Detect literal secrets in env/dict calls and 2-element tuples/lists in O(N) time.
 
     Catches ``os.getenv("API_KEY", "<val>")``, ``os.environ.setdefault("API_KEY", "<val>")``,
-    ``dict.get("api_key", "<val>")``, ``("api_key", "<val>")``, and ``["api_key", "<val>"]``.
+    ``dict.get("api_key", "<val>")``, ``("api_key", "<val>")``, ``["api_key", "<val>"]``,
+    and env lookups with a fallback operator (``os.getenv("API_KEY") or "<val>"``).
     """
-    if "," not in text or ("'" not in text and '"' not in text):
+    if "'" not in text and '"' not in text:
         return "none", []
     n = len(text)
     spans: list[tuple[int, int]] = []
+    ahead = _LineLookahead(text)
 
     # 1. Env / dict lookup calls with literal fallback or set value.
     cur_line_end = -1
@@ -1720,7 +1803,11 @@ def _scan_call_and_tuple_secrets(
             nl = text.find("\n", val_start)
             cur_line_end = n if nl < 0 else nl
         kind, s, e, after = _scan_quoted_literal_span(text, val_start, line_end=cur_line_end)
-        if kind in ("none", "empty", "redacted"):
+        if kind == "none":
+            continue
+        if kind in ("empty", "redacted"):
+            if _literal_continues(text, after, cur_line_end, ahead):
+                return "whole_field", []
             continue
         if kind == "whole_field":
             return "whole_field", []
@@ -1733,6 +1820,7 @@ def _scan_call_and_tuple_secrets(
         spans.append((s, e))
 
     # 2. 2-element credential tuple/list literals: `("api_key", "<val>")`, `["api_key", "<val>"]`.
+    ahead = _LineLookahead(text)
     cur_line_end = -1
     for m in _TUPLE_CRED_PAIR_RE.finditer(text):
         if classify_credential_key(m.group(3)) == "none":
@@ -1743,10 +1831,12 @@ def _scan_call_and_tuple_secrets(
             nl = text.find("\n", val_start)
             cur_line_end = n if nl < 0 else nl
         kind, s, e, after = _scan_quoted_literal_span(text, val_start, line_end=cur_line_end)
-        if kind in ("none", "empty", "redacted"):
+        if kind == "none":
             continue
-        if kind == "whole_field":
+        if kind == "whole_field" or _literal_continues(text, after, cur_line_end, ahead):
             return "whole_field", []
+        if kind in ("empty", "redacted"):
+            continue
         # Confirm it is a 2-element pair (optional trailing comma before closing bracket),
         # so 3+ element field-name tuples like `("api_key", "base_url", "model")` are spared.
         probe = after
@@ -1761,10 +1851,25 @@ def _scan_call_and_tuple_secrets(
             continue
         if probe < n and text[probe] == close_br:
             spans.append((s, e))
+
+    # 3. Env lookup with a literal fallback: `os.getenv("API_KEY") or "<val>"`.
+    ahead = _LineLookahead(text)
+    cur_line_end = -1
+    for m in _ENV_FALLBACK_RE.finditer(text):
+        name = m.group("call") or m.group("item") or m.group("attr") or m.group("key")
+        if classify_credential_key(name) == "none":
             continue
-        # Reject concatenation on the 2nd element fail-closed (`("api_key", "a" + "b")`).
-        if probe < n and text[probe] in "+'\"":
+        val_start = m.end()
+        if val_start > cur_line_end:
+            nl = text.find("\n", val_start)
+            cur_line_end = n if nl < 0 else nl
+        kind, s, e, after = _scan_quoted_literal_span(text, val_start, line_end=cur_line_end)
+        if kind == "none":
+            continue
+        if kind == "whole_field" or _literal_continues(text, after, cur_line_end, ahead):
             return "whole_field", []
+        if kind == "inline":
+            spans.append((s, e))
 
     if not spans:
         return "none", []
@@ -2010,6 +2115,9 @@ def detect_credential(text: str, extra_secrets: Sequence[str] = ()) -> str | Non
     if has_trunc and _has_truncation_split_secret(view):
         return "truncation_split"
 
+    if _SCRUBBED_ASSIGNMENT_TAG in view and _scrubbed_assignment_continues(view):
+        return "key_value_leak"
+
     # PEM private key BEGIN or END markers (including PGP and partial tails).
     if "-----" in view and "private" in view.lower() and _PEM_MARKER_RE.search(view):
         return "pem_marker"
@@ -2056,13 +2164,16 @@ def detect_credential(text: str, extra_secrets: Sequence[str] = ()) -> str | Non
     # Key=value / key:value / subscript credential assignments and multi-word prose
     # pairs like `API key: <value>` (cached line bounds -> O(N)).
     if ":" in view or "=" in view:
+        ahead = _LineLookahead(view)
         cur_line_start = 0
         cur_line_end = -1
         n = len(view)
         for match in _ASSIGN_RE.finditer(view):
             start = match.end()
             if start > cur_line_end:
-                cur_line_start = view.rfind("\n", cur_line_end + 1, match.start()) + 1
+                cur_line_start = (
+                    max(view.rfind("\n", cur_line_end + 1, match.start()), cur_line_end) + 1
+                )
                 nl = view.find("\n", start)
                 cur_line_end = n if nl < 0 else nl
             key_class = _resolve_assign_key_class(view, match, cur_line_start)
@@ -2076,6 +2187,7 @@ def detect_credential(text: str, extra_secrets: Sequence[str] = ()) -> str | Non
                 line_start=cur_line_start,
                 line_end=cur_line_end,
                 has_truncation_marker=has_trunc,
+                ahead=ahead,
             )
             if verdict != "safe":
                 return "key_value_leak"
@@ -2138,6 +2250,7 @@ def _mask_assignments_inline(text: str) -> str:
         return text
 
     spans: list[tuple[int, int]] = []
+    ahead = _LineLookahead(view)
     cur_line_start = 0
     cur_line_end = -1
     n = len(view)
@@ -2148,7 +2261,9 @@ def _mask_assignments_inline(text: str) -> str:
             continue
         start = match.end()
         if start > cur_line_end:
-            cur_line_start = view.rfind("\n", cur_line_end + 1, match.start()) + 1
+            cur_line_start = (
+                max(view.rfind("\n", cur_line_end + 1, match.start()), cur_line_end) + 1
+            )
             nl = view.find("\n", start)
             cur_line_end = n if nl < 0 else nl
         key_class = _resolve_assign_key_class(view, match, cur_line_start)
@@ -2162,6 +2277,7 @@ def _mask_assignments_inline(text: str) -> str:
             line_start=cur_line_start,
             line_end=cur_line_end,
             has_truncation_marker=has_trunc,
+            ahead=ahead,
         )
         if verdict == "safe":
             continue
@@ -2170,7 +2286,9 @@ def _mask_assignments_inline(text: str) -> str:
 
         quote = match.group(2)
         if quote:
-            is_quoted, closing = _is_bounded_single_line_quoted(view, start, cur_line_end, quote)
+            is_quoted, closing = _is_bounded_single_line_quoted(
+                view, start, cur_line_end, quote, ahead
+            )
             if is_quoted:
                 spans.append((start + 1, closing))
                 continue
@@ -2214,6 +2332,9 @@ def redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
     if too_deep:
         return REDACTED
     if view != text and detect_credential(view, extras) is not None:
+        return REDACTED
+    # Must run before the loop below collapses scrub_text's tags to plain [REDACTED].
+    if _SCRUBBED_ASSIGNMENT_TAG in view and _scrubbed_assignment_continues(view):
         return REDACTED
 
     current = text

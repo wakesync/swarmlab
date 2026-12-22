@@ -139,6 +139,7 @@ _HOME_PATH_RE = re.compile(r"(?:/home|/Users)/[A-Za-z0-9._-]+(?=/|$|[\s\"'`),;:\
 _EMAIL_DOMAIN_RE = re.compile(
     r"(?:[A-Za-z0-9-]{1,63}\.){1,10}[A-Za-z]{2,24}(?![A-Za-z0-9]|\.[A-Za-z0-9])"
 )
+_EMAIL_AT_RE = re.compile(r"@|%40")
 _EMAIL_LOCAL_CHARS = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._%+-"
 )
@@ -173,8 +174,8 @@ def _scrub_emails(text: str) -> tuple[str, int]:
       markdown underscores ``_jane@example.com_``, leading ellipses
       ``...jane@example.com``, URL-encoded angle brackets/delimiters
       ``%3Cjane@example.com%3E``, trailing underscore/tag suffixes
-      ``jane@example.com_2026``, diff ``+``/``-`` prefixes, and >64-char
-      local parts).
+      ``jane@example.com_2026``, diff ``+``/``-`` prefixes, percent-encoded
+      separators ``jane%40example.com``, and >64-char local parts).
     - Preserves ordinary non-email uses of ``@``:
       * Decorators / annotations (``@dataclass``, ``@pytest.mark.parametrize``):
         no local part before ``@``.
@@ -186,11 +187,11 @@ def _scrub_emails(text: str) -> tuple[str, int]:
         usernames (``alice@example.com:org/repo``) and bare ``git@example.com``
         are still redacted.
 
-    Runs in strictly linear O(N) time by anchoring on ``@``, using disjoint
+    Runs in strictly linear O(N) time by anchoring on ``@`` or ``%40``, using disjoint
     character classes in the bounded domain regex, and advancing ``scan_floor``
     monotonically so each character is inspected O(1) times.
     """
-    if "@" not in text:
+    if "@" not in text and "%40" not in text:
         return text, 0
     parts: list[str] = []
     out_pos = 0
@@ -198,18 +199,19 @@ def _scrub_emails(text: str) -> tuple[str, int]:
     pos = 0
     count = 0
     while True:
-        at = text.find("@", pos)
-        if at < 0:
+        at_m = _EMAIL_AT_RE.search(text, pos)
+        if at_m is None:
             break
-        domain_m = _EMAIL_DOMAIN_RE.match(text, at + 1)
+        at, at_end = at_m.span()
+        domain_m = _EMAIL_DOMAIN_RE.match(text, at_end)
         if domain_m is None:
-            scan_floor = at + 1
-            pos = at + 1
+            scan_floor = at_end
+            pos = at_end
             continue
         domain = domain_m.group(0)
         if any(lbl.startswith("-") or lbl.endswith("-") for lbl in domain.split(".")):
-            scan_floor = at + 1
-            pos = at + 1
+            scan_floor = at_end
+            pos = at_end
             continue
         i = at - 1
         start = -1
@@ -246,8 +248,8 @@ def _scrub_emails(text: str) -> tuple[str, int]:
             pos = out_pos
             count += 1
         else:
-            scan_floor = at + 1
-            pos = at + 1
+            scan_floor = at_end
+            pos = at_end
     if count == 0:
         return text, 0
     parts.append(text[out_pos:])
@@ -263,7 +265,7 @@ def scrub_pii(text: str) -> tuple[str, int]:
         if "/home/" in current or "/Users/" in current:
             current, c = _HOME_PATH_RE.subn("[REDACTED:home_path]", current)
             pass_count += c
-        if "@" in current:
+        if "@" in current or "%40" in current:
             current, c = _scrub_emails(current)
             pass_count += c
         total += pass_count
