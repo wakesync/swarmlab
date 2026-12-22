@@ -47,8 +47,13 @@ from swarmlab.sandbox import (
     verify_receipt_integrity,
 )
 from swarmlab.sandbox.anti_vacuity import (
+    _CHAR_LITERAL,
     _CHEATS,
+    _blank,
     _cheat_findings,
+    _is_ident,
+    _string_end,
+    _verbatim_end,
     bound_diagnostic,
     strip_dafny_comments,
 )
@@ -218,6 +223,113 @@ def test_strip_preserves_line_numbers() -> None:
     stripped = strip_dafny_comments(text)
     assert stripped.count("\n") == text.count("\n")
     assert stripped.split() == ["a", "b", "c"]
+
+
+@pytest.mark.parametrize(
+    ("text", "want"),
+    [
+        ("/* a /* b */ c */ d", " " * 18 + "d"),
+        # Only the outer comment is unterminated; the inner one is still a comment.
+        ("/* a /* b */ c", "/* a " + " " * 7 + " c"),
+        ("/* /* /* x */ */ y", "/* " + " " * 13 + " y"),
+        # Overlapping delimiters: `/*/` does not close and `*/*` does not reopen.
+        ("/*/ x", "/*/ x"),
+        ("/*/*/ x */ y", "/*" + " " * 8 + " y"),
+        ("/**/*/ x", "    */ x"),
+        # The body of an unterminated comment is scanned as ordinary code.
+        ('/* "/*" /* x */ y', '/* "  " ' + " " * 7 + " y"),
+        ("/* // /* x\n/* y */ z", "/* " + " " * 7 + "\n" + " " * 7 + " z"),
+        # Every quote on an unterminated line stays visible; the next line starts afresh.
+        ('"\\"\\"\n"a" b', '"\\"\\"\n" " b'),
+        ('"\\" /* x */ \\"', '"\\" ' + " " * 7 + ' \\"'),
+        ('@""" @"a"', '@"    "a"'),
+        ('@""" // x', '@"""     '),
+        ("a' '\"' '/' //", "a' ' ' ' '   "),
+    ],
+)
+def test_strip_nesting_and_unterminated_literals(text: str, want: str) -> None:
+    assert strip_dafny_comments(text) == want
+
+
+def _slow_strip(text: str) -> str:
+    """Reference for ``strip_dafny_comments``: rescan after every unterminated opener."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        keep, end = 1, None
+        if text.startswith("//", i):
+            newline = text.find("\n", i)
+            end = n if newline < 0 else newline
+            out.append(" " * (end - i))
+        elif text.startswith("/*", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                step = {"/*": 1, "*/": -1}.get(text[j : j + 2], 0)
+                depth, j = depth + step, j + (2 if step else 1)
+            if not depth:
+                end = j
+                out.append(_blank(text[i:end]))
+        elif text.startswith('@"', i):
+            keep, end = 2, _verbatim_end(text, i + 2)
+            if end is not None:
+                out.append('@"' + _blank(text[i + 2 : end - 1]) + '"')
+        elif text[i] == '"':
+            end = _string_end(text, i + 1)
+            if end is not None:
+                out.append('"' + _blank(text[i + 1 : end - 1]) + '"')
+        elif text[i] == "'" and (i == 0 or not _is_ident(text[i - 1])):
+            match = _CHAR_LITERAL.match(text, i)
+            if match is not None:
+                end = match.end()
+                out.append("'" + _blank(match[0][1:-1]) + "'")
+        if end is None:
+            out.append(text[i : i + keep])
+            end = i + keep
+        i = end
+    return "".join(out)
+
+
+def test_strip_matches_rescanning_reference() -> None:
+    rng = random.Random(191)
+    alphabets = ("/*", "/* \n", '"\\\n ', '@"a', "/*\"\\@'\n a")
+    changed = 0
+    for n in range(30_000):
+        text = "".join(rng.choices(alphabets[n % len(alphabets)], k=rng.randint(0, 40)))
+        want = _slow_strip(text)
+        assert strip_dafny_comments(text) == want, repr(text)
+        assert len(want) == len(text) and want.count("\n") == text.count("\n")
+        changed += want != text
+    assert changed > 10_000
+
+
+@pytest.mark.parametrize(
+    "unit",
+    ["/*", "/* x ", "/*/", "/* /* */ ", '/* "/*" */* ', '\\"', '"\\"\n', '@""', "/* */ ", "x "],
+)
+def test_strip_scales_linearly(unit: str) -> None:
+    def cost(size: int) -> float:
+        # The leading quote makes a run of escaped quotes one unterminated string.
+        text = '"' * (unit == '\\"') + unit * (size // len(unit))
+        best = float("inf")
+        for _ in range(3):
+            t0 = time.thread_time()
+            stripped = strip_dafny_comments(text)
+            best = min(best, time.thread_time() - t0)
+            assert len(stripped) == len(text)
+        return best
+
+    # 8x the input: linear work costs about 8x and rescanning to the end about 64x.
+    assert cost(400_000) < 12 * max(cost(50_000), 0.002)
+
+
+@pytest.mark.parametrize("depth", [1, 50_000])
+def test_strip_deep_nesting_does_not_hide_code(depth: int) -> None:
+    closed = "/*" * depth + " assume false; " + "*/" * depth
+    assert not strip_dafny_comments(closed).strip()
+    # One missing close leaves only the outermost opener visible.
+    unclosed = "/*" + closed + "assume false;"
+    assert strip_dafny_comments(unclosed).split() == ["/*", "assume", "false;"]
+    assert not check_static_anti_vacuity(unclosed, AntiVacuityConfig()).ok
 
 
 def test_cheats_can_be_allowed_explicitly() -> None:
