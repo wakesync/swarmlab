@@ -1473,7 +1473,6 @@ class FleetRunner:
         self._archive_envelope: _FleetArchiveEnvelope | None = None
         self._niche_inflight: dict[str, int] = {}
         self._niche_wave_selected: set[str] = set()
-        self._niche_commits: dict[str, _NicheCommit] = {}
         if config.niche_archive:
             self._init_niche_archive()
         else:
@@ -1984,7 +1983,7 @@ class FleetRunner:
         for task in self._config.tasks:
             pid = task.problem.problem_id
             old = known.get(pid)
-            if isinstance(old, (int, float)) and math.isfinite(old):
+            if isinstance(old, (int, float)) and not isinstance(old, bool) and math.isfinite(old):
                 minimize = task.problem.verifier.direction.value == "minimize"
                 best[pid] = _better(best.get(pid), float(old), minimize=minimize)
 
@@ -2808,10 +2807,11 @@ class FleetRunner:
             and is_substantive_unified_diff(attempt.patch_diff)
         )
 
-        def update(db: sqlite3.Connection, candidate: relay.SeedCandidate | None) -> None:
-            self._niche_commits.pop(attempt.attempt_id, None)
+        def update(
+            db: sqlite3.Connection, candidate: relay.SeedCandidate | None
+        ) -> _NicheCommit | None:
             if not eligible or candidate is None or candidate.witness_replicates < quorum:
-                return
+                return None
             key = descriptor.niche_key
             try:
                 name, archive = self._stored_niche(db)
@@ -2841,19 +2841,18 @@ class FleetRunner:
                         archive = archive.record_offspring_outcome(parent, improved=True)
                     assert self._archive_envelope is not None
                     save_niche(db, name, _encode_archive(archive, self._archive_envelope))
-                commit = _NicheCommit(key, result, entry, archive)
+                return _NicheCommit(key, result, entry, archive)
             except ValueError as exc:
                 # A bad archive must not cost the evidence it only indexes.
-                commit = _NicheCommit(key, error=exc)
-            self._niche_commits[attempt.attempt_id] = commit
+                return _NicheCommit(key, error=exc)
 
         return update
 
     def _report_niche(self, problem: ProblemSpec, outcome: LiveRunOutcome) -> str | None:
         """Report the committed niche change and refresh the in-memory copy."""
         attempt = outcome.attempt
-        commit = self._niche_commits.pop(attempt.attempt_id, None) if attempt else None
-        if commit is None:
+        commit = outcome.niche_commit
+        if not isinstance(commit, _NicheCommit):
             return None
         if commit.error is not None:
             assert attempt is not None

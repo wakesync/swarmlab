@@ -153,7 +153,7 @@ def _make_outcome(
             updates["environment_digest"] = environment_digest
         draft = _receipt(problem, attempt.attempt_id, verdict).model_copy(update=updates)
         receipts.append(draft.model_copy(update={"receipt_id": compute_receipt_id(draft)}))
-    live.record_live_attempt(
+    recorded = live.record_live_attempt(
         cfg.ledger_root,
         problem,
         attempt,
@@ -177,6 +177,7 @@ def _make_outcome(
         receipt=receipts[0],
         replicates=len(receipts),
         candidate=candidate,
+        niche_commit=recorded.niche_commit,
         leg_id=attempt.attempt_id,
     )
 

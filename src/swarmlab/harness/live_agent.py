@@ -2781,6 +2781,8 @@ class RecordedAttempt:
     candidate: relay.SeedCandidate | None = None
     trajectory: TrajectoryRecord | None = None
     transcript_path: Path | None = None
+    # What the caller's ``niche_update`` returned for the transaction that committed.
+    niche_commit: object | None = None
 
 
 TRANSCRIPTS_DIR = "transcripts"
@@ -3186,8 +3188,9 @@ class _FrontierReplay:
 DEFAULT_POLICY = relay.Policy()
 _COMMIT_RETRY_S = 0.25
 _LOOKUP_GRACE_S = 5.0
-# Runs inside the publication transaction, and again on every retry.
-type NicheUpdate = Callable[[sqlite3.Connection, relay.SeedCandidate | None], None]
+# Runs inside the publication transaction, and again on every retry. The result of
+# the committed try is returned as ``RecordedAttempt.niche_commit``.
+type NicheUpdate = Callable[[sqlite3.Connection, relay.SeedCandidate | None], object | None]
 
 
 @dataclass(frozen=True)
@@ -3263,6 +3266,7 @@ def record_live_attempt(
     receipt_ids = [r.receipt_id for r in samples]
     publication = publication_id or uuid.uuid4().hex
     deadline = time.monotonic() + timeout
+    niche_commit: object | None = None
 
     def committed(db: sqlite3.Connection) -> _Decision | None:
         row = db.execute(
@@ -3284,6 +3288,7 @@ def record_live_attempt(
         return max(0.0, deadline - time.monotonic())
 
     def publish() -> _Decision:
+        nonlocal niche_commit
         ensure_ledger(ledger_root, timeout=left(), check=check)
         # Replay history before the lock, so the transaction reads only newer batches.
         replay = _FrontierReplay(problem, evidence_floor, policy, effective_baseline)
@@ -3328,7 +3333,7 @@ def record_live_attempt(
                 json.dumps(asdict(decision), sort_keys=True),
             )
             if niche_update is not None:
-                niche_update(db, candidate)
+                niche_commit = niche_update(db, candidate)
         return decision
 
     uncertain = False
@@ -3373,6 +3378,7 @@ def record_live_attempt(
             is_duplicate=duplicate,
         ),
         candidate,
+        niche_commit=niche_commit,
     )
     try:
         trajectory = build_trajectory(
@@ -3902,6 +3908,7 @@ class LiveRunOutcome:
     replicates: int = 0
     marginal_delta: float = 0.0
     reference_best: float | None = None
+    niche_commit: object | None = None
     error: str | None = None
     submitted_reason: str | None = None
     screen_rejected: bool = False
@@ -5053,6 +5060,7 @@ class LiveMicroVMAgent:
         outcome.promoted = recorded.promoted
         outcome.marginal_delta = recorded.marginal_delta
         outcome.reference_best = recorded.reference_best
+        outcome.niche_commit = recorded.niche_commit
         outcome.witness_node = trace.node
         outcome.witness_daemon_id = trace.daemon_id
         outcome.witness_run_id = trace.run_id

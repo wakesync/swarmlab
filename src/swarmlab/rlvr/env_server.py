@@ -33,7 +33,10 @@ Capacity and exposure invariants:
   transient preflight or capacity failures. verifiers_rollout_adapter re-raises
   422 and masks 503 as untrainable.
 - The first /env/score freezes the episode (done = True). Later /env/step calls
-  return episode_done even across a 502 score retry.
+  return episode_done even across a 502 or 503 score retry.
+- A finished verification is kept on its environment until the ledger commits it.
+  When the ledger stays unavailable, /env/score returns 503 and a retry publishes
+  the same evidence under the same publication ID, without another Witness replay.
 - A non-loopback bind without an auth token is refused at construction, and
   concurrent HTTP connections are bounded (excess connections get ``503``).
 
@@ -76,7 +79,15 @@ from swarmlab.cluster.service_guard import (
     bearer_ok,
     require_safe_bind,
 )
-from swarmlab.contracts import EvidenceLevel, ModelInfo, ToolStep, Verdict
+from swarmlab.contracts import (
+    Attempt,
+    EvidenceLevel,
+    ModelInfo,
+    ToolStep,
+    Verdict,
+    VerificationReceipt,
+)
+from swarmlab.contracts.ledger_db import PUBLICATION_LOCK_TIMEOUT_S, LedgerUnavailableError
 from swarmlab.core.rlvr_session import Lifecycle, Session
 from swarmlab.harness.live_agent import (
     DEFAULT_EVIDENCE_FLOOR,
@@ -88,6 +99,7 @@ from swarmlab.harness.live_agent import (
     SessionInfo,
     VMShape,
     WitnessReservation,
+    WitnessTrace,
     WorkerError,
     WorkerProtocolError,
     build_live_attempt,
@@ -116,6 +128,8 @@ _MAX_REQUEST_BYTES = 2 * 1024 * 1024
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _ENV_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _STEP_CHARS = 16_000
+# A verified score may still commit this long after a stop or close was requested.
+_STOP_PUBLISH_GRACE_S = 5.0
 
 
 class RLVREnvError(RuntimeError):
@@ -202,6 +216,17 @@ class _Reservation:
         self.state = Lifecycle().step(self.state, (op, node))
 
 
+@dataclass(frozen=True)
+class _PendingScore:
+    """Finished verification whose publication has not been confirmed yet."""
+
+    publication_id: str
+    attempt: Attempt
+    receipt: VerificationReceipt
+    trace: WitnessTrace
+    steps: tuple[ToolStep, ...]
+
+
 @dataclass
 class EnvSession:
     env_id: str
@@ -221,6 +246,7 @@ class EnvSession:
     steps: list[ToolStep] = field(default_factory=list[ToolStep])
     transcript: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
     scored: dict[str, object] | None = None
+    pending: _PendingScore | None = None
     witness: NodeState | None = None
     witness_binding: WitnessReservation = field(default_factory=WitnessReservation)
     reservation: _Reservation = field(default_factory=_Reservation)
@@ -257,6 +283,7 @@ class RLVREnvServer:
         witness_timeout_s: float = 30.0,
         witness_wait_deadline_s: float = 120.0,
         evidence_floor: EvidenceLevel = DEFAULT_EVIDENCE_FLOOR,
+        publication_timeout_s: float = PUBLICATION_LOCK_TIMEOUT_S,
     ) -> None:
         if not tasks:
             raise ValueError("at least one task is required")
@@ -278,6 +305,7 @@ class RLVREnvServer:
         # expiry the score fails closed as ERROR and the env lock is released.
         self._witness_wait_deadline_s = witness_wait_deadline_s
         self._evidence_floor = evidence_floor
+        self._publication_timeout_s = publication_timeout_s
         self._ttl = idle_ttl_s
         self._tool_mode: Literal["native", "json"] = tool_mode
         self._model = policy_model or ModelInfo(
@@ -661,27 +689,10 @@ class RLVREnvServer:
                     env.reservation.advance("score")
             env.touched = time.monotonic()
             env.done = True  # Freeze steps even if the diff needs a retry.
-            try:
-                diff = env.node.client.diff(env.session_id)
-            except WorkerError as exc:
-                if not isinstance(exc, WorkerProtocolError) and (
-                    exc.status is None or exc.status >= 500 or exc.status in (408, 409, 429)
-                ):
-                    raise RLVREnvError("session diff unavailable; retry score", 502) from None
-                scored = self._unverified_score(
-                    env, "worker_error", None, "session diff unavailable"
-                )
+            if env.pending is not None:
+                scored = self._publish_score(env, env.pending)
             else:
-                env.session_base_sha = diff.base_sha
-                try:
-                    # On retryable failure logical slots stay (1, 1); NodePool owns physical lane release.
-                    scored = self._score_diff(env, diff)
-                finally:
-                    if self._pool.witness_hosts and env.witness is not None:
-                        self._pool.release(
-                            env.witness, failed=env.witness_binding.failed, witness=True
-                        )
-                        env.witness = None
+                scored = self._verify_score(env)
             scored["learning_reward"] = scored["reward"]
             scored["trainable"] = scored["reward"] is not None
             if env.witness is not None:
@@ -690,9 +701,28 @@ class RLVREnvServer:
             with self._lock:
                 env.reservation.advance("finish")
                 env.scored = scored
+                env.pending = None
             return scored
         finally:
             self._finish_operation(env)
+
+    def _verify_score(self, env: EnvSession) -> dict[str, object]:
+        try:
+            diff = env.node.client.diff(env.session_id)
+        except WorkerError as exc:
+            if not isinstance(exc, WorkerProtocolError) and (
+                exc.status is None or exc.status >= 500 or exc.status in (408, 409, 429)
+            ):
+                raise RLVREnvError("session diff unavailable; retry score", 502) from None
+            return self._unverified_score(env, "worker_error", None, "session diff unavailable")
+        env.session_base_sha = diff.base_sha
+        try:
+            # On retryable failure logical slots stay (1, 1); NodePool owns physical lane release.
+            return self._score_diff(env, diff)
+        finally:
+            if self._pool.witness_hosts and env.witness is not None:
+                self._pool.release(env.witness, failed=env.witness_binding.failed, witness=True)
+                env.witness = None
 
     @staticmethod
     def _unverified_score(
@@ -789,7 +819,7 @@ class RLVREnvServer:
             shape=self._shape,
             allow_same_node_witness=self._allow_same_node_witness,
         )
-        steps = [
+        steps = (
             *env.steps,
             ToolStep(
                 step_index=len(env.steps),
@@ -801,22 +831,48 @@ class RLVREnvServer:
                 ),
                 duration_ms=max(0, int(trace.vm_wall_ms)),
             ),
-        ]
-        recorded = record_live_attempt(
-            self._ledger_root,
-            problem,
-            attempt,
-            receipt,
-            steps,
-            env.system_prompt + "\n\n" + env.task_prompt,
-            {
-                "env_id": env.env_id,
-                "turns": env.transcript,
-                "session_daemon_id": env.daemon_id,
-                **trace.metadata(),
-            },
-            evidence_floor=self._evidence_floor,
         )
+        # Kept before the first try, so every score retry publishes this same evidence.
+        env.pending = _PendingScore(uuid.uuid4().hex, attempt, receipt, trace, steps)
+        return self._publish_score(env, env.pending)
+
+    def _publish_score(self, env: EnvSession, pending: _PendingScore) -> dict[str, object]:
+        problem = env.task.problem
+        attempt, receipt, trace = pending.attempt, pending.receipt, pending.trace
+        cancel_at: float | None = None
+
+        def check() -> None:
+            nonlocal cancel_at
+            if not (self._stopping or env.closing):
+                return
+            now = time.monotonic()
+            if cancel_at is None:
+                cancel_at = now + _STOP_PUBLISH_GRACE_S
+            if now >= cancel_at:
+                raise RLVREnvError("environment closing; score not confirmed", 503)
+
+        try:
+            recorded = record_live_attempt(
+                self._ledger_root,
+                problem,
+                attempt,
+                receipt,
+                pending.steps,
+                env.system_prompt + "\n\n" + env.task_prompt,
+                {
+                    "env_id": env.env_id,
+                    "turns": env.transcript,
+                    "session_daemon_id": env.daemon_id,
+                    **trace.metadata(),
+                },
+                evidence_floor=self._evidence_floor,
+                publication_id=pending.publication_id,
+                timeout=self._publication_timeout_s,
+                check=check,
+            )
+        except LedgerUnavailableError as exc:
+            env.touched = time.monotonic()  # A long wait must not make the retry look idle.
+            raise RLVREnvError(f"{exc.reason}; retry score", 503) from exc
         reward = learning_reward(problem, receipt, self._evidence_floor)
         gate_rejected = not trace.gate.ok
         vacuous = receipt.verdict is Verdict.REJECTED_VACUOUS

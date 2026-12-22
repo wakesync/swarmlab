@@ -464,8 +464,10 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 
 def _cmd_export_ledger(args: argparse.Namespace) -> int:
-    export_ledger(Path(args.ledger), Path(args.out))
-    _print_json({"ok": True, "out": args.out})
+    skipped = export_ledger(
+        Path(args.ledger), Path(args.out), skip_unsafe_niches=args.skip_unsafe_niches
+    )
+    _print_json({"ok": True, "out": args.out, "skipped_niches": skipped})
     return 0
 
 
@@ -1261,6 +1263,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_files.add_argument("--ledger", required=True, help="Ledger root directory.")
     p_files.add_argument("--out", required=True, help="New or empty destination directory.")
+    p_files.add_argument(
+        "--skip-unsafe-niches",
+        action="store_true",
+        help="Leave out niche archives stored outside the ledger instead of failing.",
+    )
     p_files.set_defaults(handler=_cmd_export_ledger)
 
     # board

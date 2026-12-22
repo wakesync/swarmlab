@@ -21,6 +21,7 @@ import pytest
 
 from swarmlab.cluster import fleet_runner as fleet
 from swarmlab.cluster import portfolio_cli
+from swarmlab.cluster.live_gate import PatchGuardGate
 from swarmlab.cluster.portfolio_daemon import PortfolioSupervisor
 from swarmlab.cluster.registry import WorkerRecord, WorkerRegistry
 from swarmlab.contracts import (
@@ -29,18 +30,29 @@ from swarmlab.contracts import (
     MetricDirection,
     ProblemSpec,
     ledger_db,
+    ledger_import,
 )
 from swarmlab.contracts.ledger_db import (
     DB_NAME,
+    LedgerDatabaseError,
     LedgerUnavailableError,
     SnapshotLockTimeoutError,
+    save_niche,
     transaction,
 )
 from swarmlab.contracts.ledger_import import ensure_ledger, export_ledger, file_view
 from swarmlab.core.portfolio import HillSpec, PoolHeadroom
 from swarmlab.core.relay import Policy
 from swarmlab.harness import live_agent as live
-from test_live_agent_and_rlvr import WORKER_TOKEN, FakeWorker, ScriptedChat, _signal_cli
+from swarmlab.rlvr import RLVREnvClient, RLVREnvError, RLVREnvServer, env_server
+from test_live_agent_and_rlvr import (
+    ENV_TOKEN,
+    WORKER_TOKEN,
+    FakeWorker,
+    ScriptedChat,
+    _rlvr_server,
+    _signal_cli,
+)
 from test_live_agent_and_rlvr import problem as problem
 from test_live_agent_and_rlvr import repo as repo
 from test_live_agent_and_rlvr import workers as workers
@@ -253,6 +265,11 @@ def test_commit_that_lands_but_reports_an_error_is_not_duplicated(tmp_path: Path
     template = _make_outcome(_make_config(tmp_path / "other"))
     ensure_ledger(cfg.ledger_root)
     failed: list[str] = []
+    updates: list[str] = []
+
+    def niche_update(_db: sqlite3.Connection, _candidate: object) -> str:
+        updates.append(f"try {len(updates) + 1}")
+        return updates[-1]
 
     def hook(when: str, sql: str) -> None:
         if when == "after" and sql == "COMMIT" and not failed:
@@ -261,7 +278,8 @@ def test_commit_that_lands_but_reports_an_error_is_not_duplicated(tmp_path: Path
 
     with pytest.MonkeyPatch.context() as patch:
         hook_statements(patch, hook)
-        assert republish(cfg, template).promoted
+        recorded = republish(cfg, template, niche_update=niche_update)
+    assert recorded.promoted and recorded.niche_commit == "try 1" and updates == ["try 1"]
     assert failed and len(batches(cfg)) == 1
 
 
@@ -444,6 +462,155 @@ def test_older_runner_writing_after_import_is_refused(tmp_path: Path) -> None:
         fleet.FleetRunner(cfg)
 
 
+@pytest.mark.parametrize("kind", ["problems", "attempts", "receipts", "relay"])
+@pytest.mark.parametrize("drift", ["deleted", "edited", "added"])
+def test_any_drift_of_the_old_files_is_refused(tmp_path: Path, kind: str, drift: str) -> None:
+    _, old = _old_ledger(tmp_path)
+    ensure_ledger(old, audit=True)
+    path = next((old / kind).glob("*.json"))
+    raw = path.read_bytes()
+    if drift == "deleted":
+        path.unlink()
+    elif drift == "edited":
+        path.write_bytes(raw + b" ")
+    else:
+        path.with_name("late.json").write_bytes(raw)
+    with pytest.raises(LedgerIntegrityError, match=f"{kind}/.*was {drift}.*older runners"):
+        ensure_ledger(old, audit=True)
+    ensure_ledger(old)  # Only the startup audit compares files.
+    path.write_bytes(raw)
+    path.with_name("late.json").unlink(missing_ok=True)
+    ensure_ledger(old, audit=True)
+
+
+@pytest.mark.parametrize("audit", [True, False])
+def test_import_race_loser_also_audits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, audit: bool
+) -> None:
+    _, old = _old_ledger(tmp_path)
+    raced: list[bool] = []
+
+    def racing(root: Path, **kwargs: Any) -> Any:
+        if kwargs.get("create") and not raced:
+            raced.append(True)
+            ensure_ledger(root)  # A sibling wins, then an older runner deletes a file.
+            next((root / "relay").glob("*.json")).unlink()
+        return transaction(root, **kwargs)
+
+    monkeypatch.setattr(ledger_import, "transaction", racing)
+    if audit:
+        with pytest.raises(LedgerIntegrityError, match="was deleted"):
+            ensure_ledger(old, audit=True)
+    else:
+        ensure_ledger(old)
+    assert raced
+
+
+@pytest.mark.parametrize("edited", [True, False])
+def test_import_reads_no_file_under_the_write_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edited: bool
+) -> None:
+    source, old = _old_ledger(tmp_path)
+    path = next((old / "receipts").glob("*.json"))
+    raw, real_read = path.read_bytes(), Path.read_bytes
+    locked = False
+
+    def hook(when: str, sql: str) -> None:
+        nonlocal locked
+        if when == "after" and sql == "BEGIN IMMEDIATE":
+            locked = True
+            if edited:
+                path.write_bytes(raw + b" ")
+        elif when == "after" and sql == "COMMIT":
+            locked = False
+
+    def read_bytes(self: Path) -> bytes:
+        assert not locked, f"read {self} under the write lock"
+        return real_read(self)
+
+    with monkeypatch.context() as patch:
+        hook_statements(patch, hook)
+        patch.setattr(Path, "read_bytes", read_bytes)
+        if edited:
+            with pytest.raises(LedgerIntegrityError, match="during the import"):
+                ensure_ledger(old)
+        else:
+            ensure_ledger(old)
+    path.write_bytes(raw)  # The rolled back import starts over from the files.
+    ensure_ledger(old, audit=True)
+    assert batches(replace(source, ledger_root=old)) == batches(source)
+
+
+def test_empty_wal_database_is_rejected_without_a_schema(tmp_path: Path) -> None:
+    db = sqlite3.connect(tmp_path / DB_NAME)
+    assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    db.close()
+    with pytest.raises(LedgerDatabaseError, match="unexpected journal mode"):
+        ensure_ledger(tmp_path)
+    db = sqlite3.connect(tmp_path / DB_NAME)
+    assert db.execute("SELECT count(*) FROM sqlite_master").fetchone()[0] == 0
+    db.close()
+
+
+def _with_niches(root: Path, *names: str) -> None:
+    ensure_ledger(root)
+    with transaction(root, write=True) as db:
+        for name in names:
+            save_niche(db, name, name.encode())
+
+
+def test_export_keeps_relative_niche_paths(tmp_path: Path) -> None:
+    root, out = tmp_path / "ledger", tmp_path / "out"
+    names = ("a/shared.json", "b/shared.json", "shared.json")
+    _with_niches(root, *names)
+    assert export_ledger(root, out) == []
+    assert {name: (out / name).read_bytes() for name in names} == {n: n.encode() for n in names}
+
+
+@pytest.mark.parametrize(
+    ("names", "skipped"),
+    [
+        (("/abs/shared.json",), ["/abs/shared.json"]),
+        (("../shared.json",), ["../shared.json"]),
+        (("a/../../shared.json",), ["a/../../shared.json"]),
+        (("a/./shared.json",), ["a/./shared.json"]),
+        (("attempts/shared.json",), ["attempts/shared.json"]),
+        ((DB_NAME,), [DB_NAME]),
+        (("a", "a/shared.json"), ["a/shared.json"]),
+    ],
+)
+def test_export_refuses_unsafe_or_colliding_niches(
+    tmp_path: Path, names: tuple[str, ...], skipped: list[str]
+) -> None:
+    root, out = tmp_path / "ledger", tmp_path / "deep" / "er" / "out"
+    out.parent.mkdir(parents=True)
+    _with_niches(root, *names, "safe.json")
+    with pytest.raises(ValueError, match="cannot export niche archive"):
+        export_ledger(root, out)
+    assert not out.exists()
+    assert export_ledger(root, out, skip_unsafe_niches=True) == skipped
+    assert (out / "safe.json").read_bytes() == b"safe.json"
+    assert not list(tmp_path.rglob("shared.json"))
+    with file_view(root) as view:
+        assert (view / "safe.json").is_file()
+
+
+def test_export_never_follows_a_symlink(tmp_path: Path) -> None:
+    root, target = tmp_path / "ledger", tmp_path / "target"
+    target.mkdir()
+    _with_niches(root, "a/shared.json")
+    link = tmp_path / "link"
+    link.symlink_to(target, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink"):
+        export_ledger(root, link)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "a").symlink_to(target, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink"):
+        ledger_import._write_new(out, "a/shared.json", b"x")
+    assert not list(target.iterdir())
+
+
 @pytest.mark.parametrize("minimize", [True, False])
 def test_shared_best_never_regresses(tmp_path: Path, minimize: bool) -> None:
     base = replace(_make_config(tmp_path / "ledger"), status_path=tmp_path / "status.json")
@@ -464,6 +631,11 @@ def test_shared_best_never_regresses(tmp_path: Path, minimize: bool) -> None:
     stale.write_status()
     shown = json.loads(cfg.status_path.read_text())["summary"]["best"]
     assert shown == {problem.problem_id: better}
+    status = json.loads(cfg.status_path.read_text())
+    status["summary"]["best"] = {problem.problem_id: True}  # Not a number, although bool is an int.
+    cfg.status_path.write_text(json.dumps(status))
+    fresh.write_status()
+    assert json.loads(cfg.status_path.read_text())["summary"]["best"] == shown
 
 
 def test_busy_ledger_is_neutral_everywhere(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -590,6 +762,108 @@ def test_finished_verification_survives_a_stalled_writer(
     with transaction(tmp_path / "ledger") as db:
         rows = db.execute("SELECT receipt_ids FROM batches").fetchall()
     assert [len(json.loads(row[0])) for row in rows] == [3]
+
+
+def _verified_env(server: RLVREnvServer) -> str:
+    env_id = str(server.reset("toy")["env_id"])
+    server.step(env_id, {"tool": "write_file", "args": {"path": "value.txt", "content": "5\n"}})
+    return env_id
+
+
+@pytest.mark.parametrize("failure", ["landed", "busy"])
+def test_rlvr_score_retry_reuses_the_pending_publication(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """The retry budget ends before the outcome of COMMIT is known, or before any COMMIT."""
+    root = tmp_path / "rlvr-ledger"
+    ensure_ledger(root)
+    monkeypatch.setattr(live, "_LOOKUP_GRACE_S", 0.0)
+    published = down = False
+
+    def hook(when: str, sql: str) -> None:
+        nonlocal published, down
+        if down:
+            raise sqlite3.OperationalError("disk I/O error")
+        published = published or sql.startswith("INSERT INTO batches")
+        if published and when == "after" and sql == "COMMIT":
+            down = True
+            raise sqlite3.OperationalError("disk I/O error")
+
+    with _rlvr_server(tmp_path, problem, workers, PatchGuardGate()) as server:
+        server._publication_timeout_s = 0.3
+        client = RLVREnvClient(server.url, token=ENV_TOKEN)
+        env_id = _verified_env(server)
+        with monkeypatch.context() as patch:
+            if failure == "landed":
+                hook_statements(patch, hook)
+                with pytest.raises(RLVREnvError, match="ledger_unavailable") as caught:
+                    client.score(env_id)
+                assert down
+            else:
+                with (
+                    writer_holds(root),
+                    pytest.raises(RLVREnvError, match="snapshot_lock_timeout") as caught,
+                ):
+                    client.score(env_id)
+        assert caught.value.status == 503
+        pending = server._get(env_id).pending
+        assert pending is not None
+        verifies = sum(len(w.verifies) for w in workers)
+        server._publication_timeout_s = 30.0
+        scored = client.score(env_id)
+        assert scored["verdict"] == "pass" and scored["trainable"] is True
+        assert scored["receipt_id"] == pending.receipt.receipt_id
+        assert client.score(env_id) == scored
+        assert sum(len(w.verifies) for w in workers) == verifies
+        client.close(env_id)
+        assert all(n.inflight == 0 for n in server._pool.nodes)
+    with transaction(root) as db:
+        rows = db.execute("SELECT publication_id, attempt_id FROM batches").fetchall()
+    assert rows == [(pending.publication_id, pending.attempt.attempt_id)]
+    store = LedgerStore(root)
+    assert (len(store.list_attempts()), len(store.list_receipts())) == (1, 1)
+
+
+def test_rlvr_stop_interrupts_a_blocked_publication(
+    tmp_path: Path,
+    problem: ProblemSpec,
+    workers: list[FakeWorker],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "rlvr-ledger"
+    ensure_ledger(root)
+    monkeypatch.setattr(env_server, "_STOP_PUBLISH_GRACE_S", 0.1)
+    server = _rlvr_server(tmp_path, problem, workers, PatchGuardGate())
+    server.start()
+    env_id = _verified_env(server)
+    env = server._get(env_id)
+    errors: list[RLVREnvError] = []
+
+    def score() -> None:
+        try:
+            server.score(env_id)
+        except RLVREnvError as exc:
+            errors.append(exc)
+
+    scorer = threading.Thread(target=score, daemon=True)
+    with writer_holds(root):
+        scorer.start()
+        deadline = time.monotonic() + 30
+        while env.pending is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert env.pending is not None
+        server.stop()
+        scorer.join(timeout=10)
+        assert not scorer.is_alive()
+    assert [e.status for e in errors] == [503]
+    assert not server._envs and not server._reservations
+    assert all(not w.sessions for w in workers)
+    with transaction(root) as db:
+        assert db.execute("SELECT count(*) FROM batches").fetchone()[0] == 0
 
 
 def test_supervisor_shows_backpressure_without_stalls_or_strikes() -> None:

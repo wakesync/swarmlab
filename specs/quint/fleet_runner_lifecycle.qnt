@@ -1,5 +1,5 @@
 // covered_files: src/swarmlab/core/fleet_runner.py, src/swarmlab/cluster/fleet_runner.py, src/swarmlab/harness/live_agent.py, src/swarmlab/contracts/ledger_db.py
-// last_checked_digest: 60237ff0b0d44ee8c1ce083b3e4f16839dcbbc59d5924f42254f9ae82bc04323
+// last_checked_digest: 2b70a5fa0151c201f602be09f168f9c8b7c73f9fc801ff0fbffa851356430fda
 // One accepted episode. A deadline and a second signal share the force edge.
 // One publish is one transaction: a batch has two parts (attempt, receipts) and
 // COMMIT makes both visible. "uncertain" is a COMMIT that landed but reported an

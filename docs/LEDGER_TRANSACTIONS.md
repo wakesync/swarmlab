@@ -8,6 +8,9 @@ fleet runner has started on that ledger.
 
 One finished verification is one SQLite transaction: attempt, ordered receipts,
 relay position, promotion decision and niche update commit together or not at all.
+The niche archive only indexes the evidence. If the stored archive is invalid, or the
+updated one cannot be encoded, the niche update is skipped and reported as
+`niche.error`, and the rest of the publication still commits atomically.
 
 - Promotion is decided inside the transaction from the stored receipts and the
   caller's current policy. The stored decision is an audit label and is never read
@@ -15,6 +18,9 @@ relay position, promotion decision and niche update commit together or not at al
 - Cancellation is checked before every `COMMIT` try. After `COMMIT` the result stands.
 - A publication ID makes owner retries idempotent. A new ID records a deliberate
   repeat measurement.
+- The RLVR server keeps a finished verification and its publication ID on the
+  environment until the commit is confirmed. A repeated `/env/score` publishes that
+  same evidence and does not run the Witness again.
 - Stored bytes are checked against their content hash and canonical form on read.
 
 ## Durability
@@ -40,6 +46,10 @@ from the committed decision. Losing them never changes the result.
 | Busy budget exhausted | `infra_error_reason: snapshot_lock_timeout`. Backpressure: no stall, no candidate failure, no breaker strike |
 | Other budget exhausted | `infra_error_reason: ledger_unavailable`. Counts toward the infrastructure breaker, not as a stall |
 
+RLVR `/env/score` returns HTTP 503 with the same reason when the budget is exhausted,
+and can be retried until the environment is closed. After a stop or close request, a
+blocked publication is given 5 more seconds and is then abandoned as unconfirmed.
+
 The portfolio status shows `backpressure_count`, `backpressure_streak` and
 `backpressure_reason` per hill. A busy status write is skipped with a warning.
 The shared status file keeps the best known metric. Each runner also writes its own
@@ -52,11 +62,16 @@ refuse, because that would need a change to its files.
 
 The first new runner imports the old files in one transaction. They are only read,
 never changed or deleted. A crash leaves no schema, so the files stay the authority
-and the next start imports again. Concurrent starters wait for one import.
+and the next start imports again. Concurrent starters wait for one import. The files
+are read before the write lock is taken. If one changes before the import commits, the
+import is rolled back.
 
-At startup a runner compares old record names and relay contents with the import. It
-refuses to start if an older runner wrote afterwards. It does not detect writes made
-while it is already running, or changes to the old niche archive file.
+The import stores a manifest in the database: the relative path and SHA-256 of every
+imported file under `problems/`, `attempts/`, `receipts/` and `relay/`. At startup a
+runner compares it with the files in both directions and refuses to start if any file
+was added, edited or deleted. So keep the old files in place after the import. The
+check does not detect writes made while a runner is already running, or changes to the
+old niche archive file.
 
 ## Reading and rollback
 
@@ -65,6 +80,12 @@ while it is already running, or changes to the old niche archive file.
 ```bash
 swarmlab export-ledger --ledger <dir> --out <new-dir>
 ```
+
+Niche archives are exported at their path relative to the ledger. The export fails
+before writing anything if a path is absolute, contains `..`, or collides with another
+archive or a ledger path. An archive configured outside the ledger has an absolute path.
+Pass `--skip-unsafe-niches` to leave such archives out. The output lists them under
+`skipped_niches`.
 
 To roll back, stop all runners, export to a new directory and point the older
 version at it. The original files are the snapshot from before the import, so using

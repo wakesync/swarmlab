@@ -127,6 +127,10 @@ def transaction(
 
     db = connect(root / DB_NAME, create=create)
 
+    def check_journal() -> None:
+        if db.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
+            raise LedgerDatabaseError(f"unexpected journal mode in {root / DB_NAME}")
+
     def begin() -> None:
         if not db.in_transaction:
             # This pragma reads the schema, so it can be busy like any other read.
@@ -135,13 +139,13 @@ def transaction(
         # A deferred BEGIN takes no lock. This read does, and pins the snapshot.
         if not has_schema(db):
             if create:
+                check_journal()  # An existing empty WAL database must not get a schema.
                 return
             raise LedgerNotMigratedError(f"no ledger schema in {root / DB_NAME}")
         row = db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
         if row is None or row[0] != SCHEMA_VERSION:
             raise LedgerDatabaseError(f"unsupported ledger schema in {root / DB_NAME}")
-        if db.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
-            raise LedgerDatabaseError(f"unexpected journal mode in {root / DB_NAME}")
+        check_journal()
 
     def commit() -> None:
         try:
