@@ -316,6 +316,21 @@ def test_protected_symlink_keeps_its_own_location(root: Path) -> None:
     assert report.skipped_unsafe == 1 and job.exists()
 
 
+def test_protected_symlink_is_pinned_through_a_symlinked_ancestor(root: Path) -> None:
+    outside = make(root / "outside")
+    scratch = make(root / "swarmlab-openswarm-abcdefgh")
+    (scratch / "link").symlink_to(outside)
+    (root / "alias").symlink_to(root)
+    report = sweep_stale_artifacts(
+        root,
+        HOST_SCRATCH_RULES,
+        min_age_s=0,
+        protected=[root / "alias" / scratch.name / "link"],
+        now=time.time() + LATER,
+    )
+    assert (report.eligible, report.skipped_unsafe) == (0, 1)
+
+
 def test_hardlinked_rootfs_survives_and_is_not_counted(root: Path) -> None:
     rootfs = root / "rootfs.ext4"
     rootfs.write_bytes(b"r" * (1 << 20))

@@ -376,8 +376,13 @@ def sweep_stale_artifacts(
     """
     real_root = validate_sweep(root, min_age_s)
     cutoff = (time.time() if now is None else now) - min_age_s
-    # Keep the spelling too: a protected symlink needs its own location, not just its target.
-    pinned = [pin for path in protected for pin in (path.absolute(), path.resolve())]
+    # A protected symlink needs its own location, as spelled and as resolved through symlinked
+    # ancestors, not just its target. An empty name ("/" or ".") joins as a no-op.
+    pinned = [
+        pin
+        for path in protected
+        for pin in (path.absolute(), path.parent.resolve() / path.name, path.resolve())
+    ]
     report = SweepReport(dry_run=dry_run)
     references = _process_references()
 
