@@ -135,6 +135,8 @@ class EpisodeSnapshot:
     baseline_metric: float | None = None
     incumbent_metric: float | None = None
     problem_id: str = ""
+    stall_min_samples: int = 1
+    bench_advisory: bool = False
 
     def __post_init__(self) -> None:
         if len(self.recent_steps) > MAX_RECENT_STEPS:
@@ -162,25 +164,41 @@ class TwoGateReferee:
             bench_samples=snapshot.bench_samples,
             turns_without_edit=snapshot.turns_without_edit,
             baseline_metric=snapshot.baseline_metric,
+            stall_min_samples=snapshot.stall_min_samples,
+            bench_advisory=snapshot.bench_advisory,
         )
 
     def build_messages(self, snapshot: EpisodeSnapshot, gate1: Gate1Signal) -> list[Message]:
-        bench = [
-            {
-                "turn": s.turn,
-                "current": s.current_metric if s.usable else None,
-                "baseline": s.baseline_metric,
-                "valid": s.usable,
-            }
-            for s in snapshot.bench_samples[-MAX_RECENT_STEPS:]
-        ]
+        bench: list[dict[str, object]] = []
+        for s in snapshot.bench_samples[-MAX_RECENT_STEPS:]:
+            if snapshot.bench_advisory:
+                rel = s.relative_metric
+                usable = rel is not None
+                bench.append(
+                    {
+                        "turn": s.turn,
+                        "current": s.current_metric if usable else None,
+                        "baseline": s.baseline_metric if usable else None,
+                        "valid": usable,
+                        "relative": rel,
+                    }
+                )
+            else:
+                bench.append(
+                    {
+                        "turn": s.turn,
+                        "current": s.current_metric if s.usable else None,
+                        "baseline": s.baseline_metric,
+                        "valid": s.usable,
+                    }
+                )
         summary = {
             "problem_id": snapshot.problem_id,
             "turn": snapshot.turn,
             "max_turns": snapshot.max_turns,
             "tool_calls": snapshot.tool_calls,
             "turns_without_edit": snapshot.turns_without_edit,
-            "baseline_metric": snapshot.baseline_metric,
+            "baseline_metric": None if snapshot.bench_advisory else snapshot.baseline_metric,
             "incumbent_metric": snapshot.incumbent_metric,
             "minimize": self.config.minimize,
             "gate1_reason": gate1.reason,
@@ -189,6 +207,8 @@ class TwoGateReferee:
             "best_metric": gate1.best_metric,
             "bench_samples": bench,
         }
+        if snapshot.bench_advisory:
+            summary["best_relative"] = gate1.best_relative
         summary_text = _bounded(
             json.dumps(summary, default=str, sort_keys=True),
             self.max_excerpt_chars,
@@ -276,5 +296,6 @@ class TwoGateReferee:
                 "turns_since_improvement": g1.turns_since_improvement,
                 "consecutive_regressions": g1.consecutive_regressions,
                 "best_metric": g1.best_metric,
+                **({"best_relative": g1.best_relative} if g1.bench_advisory else {}),
             },
         }

@@ -17,6 +17,7 @@ from math import isfinite
 from typing import TypeGuard, cast
 
 from swarmlab.contracts import MetricDirection, ToolStep
+from swarmlab.contracts.fp2 import FP2_INDEX
 from swarmlab.core.referee import BenchSample, RefereeConfig, RefereeDecision
 from swarmlab.harness.live_agent import (
     BudgetMeter,
@@ -179,9 +180,11 @@ def extract_bench_samples(
     *,
     current_turn: int,
     baseline_metric: float | None = None,
+    require_paired_baseline: bool = False,
 ) -> tuple[BenchSample, ...]:
     """Extract valid advisory :class:`BenchSample` records from episode ``ToolStep``s."""
     max_turn = max(0, current_turn) if type(current_turn) is int else 0
+    fallback = None if require_paired_baseline else baseline_metric
     llm_turns_seen = 0
     samples: list[BenchSample] = []
     for step in steps:
@@ -192,7 +195,7 @@ def extract_bench_samples(
             continue
         if step.exit_code is not None and step.exit_code != 0:
             continue
-        parsed = _parse_bench_output(step.output_summary, fallback_baseline=baseline_metric)
+        parsed = _parse_bench_output(step.output_summary, fallback_baseline=fallback)
         if parsed is None:
             continue
         current_metric, sample_baseline = parsed
@@ -202,12 +205,15 @@ def extract_bench_samples(
             sample_turn = min(max(0, step.step_index + 1), max_turn)
         else:
             sample_turn = 0
+        paired_ok = (
+            sample_baseline is not None and isfinite(sample_baseline) and sample_baseline > 0.0
+        )
         samples.append(
             BenchSample(
                 turn=sample_turn,
                 current_metric=current_metric,
                 baseline_metric=sample_baseline,
-                valid=True,
+                valid=paired_ok if require_paired_baseline else True,
             )
         )
     return tuple(samples)
@@ -243,11 +249,19 @@ def snapshot_from_turn_input(turn_input: TurnRefereeInput) -> EpisodeSnapshot:
     ``reference_bench.py``), leave ``EpisodeSnapshot.baseline_metric`` unset so
     Gate 1 initializes from the paired sample scale rather than mixing a
     prompt-only verifier baseline with single-run bench timings.
+
+    Indexer benches are opt-level=1 while the incumbent is a Witness opt-level=3
+    metric, so the incumbent is never forwarded for that problem. One sample may
+    only measure the seed, so it does not start the bench stall clock. The quick
+    bench could not reliably show a known 9% win, so its samples are advisory:
+    compared relative to their own paired baselines, never a stop by themselves.
     """
+    indexer = turn_input.problem_id == FP2_INDEX
     samples = extract_bench_samples(
         turn_input.steps,
         current_turn=turn_input.turn,
-        baseline_metric=turn_input.baseline_metric,
+        baseline_metric=None if indexer else turn_input.baseline_metric,
+        require_paired_baseline=indexer,
     )
     has_paired_baseline = any(s.baseline_metric is not None for s in samples)
     return EpisodeSnapshot(
@@ -257,9 +271,11 @@ def snapshot_from_turn_input(turn_input: TurnRefereeInput) -> EpisodeSnapshot:
         recent_steps=steps_to_recent_dicts(turn_input.steps),
         bench_samples=samples,
         turns_without_edit=turn_input.turns_without_edit,
-        baseline_metric=None if has_paired_baseline else turn_input.baseline_metric,
-        incumbent_metric=turn_input.incumbent_metric,
+        baseline_metric=None if (indexer or has_paired_baseline) else turn_input.baseline_metric,
+        incumbent_metric=None if indexer else turn_input.incumbent_metric,
         problem_id=turn_input.problem_id,
+        stall_min_samples=2 if indexer else 1,
+        bench_advisory=indexer,
     )
 
 
