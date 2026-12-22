@@ -42,23 +42,35 @@ RUNNER_COMPLETED = (0, 1)
 DEFAULT_GATE_TIMEOUT_SECONDS = 600.0
 VALID_VERDICTS = ("PASSED", "FAILED", "INFRA_FAIL")
 
-# Approximate seconds per test file on a hosted runner, used only to balance
-# `test --shard i/n`. A stale or missing entry can skew the balance but can never
-# drop a file. Refresh from the junit-shard-*.xml files in the CI artifacts.
-DEFAULT_TEST_SECONDS = 4
+# Seconds per test file measured on hosted runners (2026-12-22), used only to
+# balance `test --shard i/n`. A stale or missing entry can skew the balance but can
+# never drop a file. Refresh from the junit-shard-*.xml files in the CI artifacts.
+DEFAULT_TEST_SECONDS = 3
 TEST_SECONDS: dict[str, int] = {
-    "tests/test_corpus_bridge_and_promotion.py": 100,
-    "tests/test_smithers_sidecar.py": 100,
-    "tests/test_firecracker_cluster.py": 80,
-    "tests/test_live_agent_and_rlvr.py": 80,
-    "tests/test_osint_arena.py": 60,
-    "tests/test_cyber_range.py": 50,
-    "tests/test_trace_harvester.py": 40,
-    "tests/test_fp2_packs.py": 40,
-    "tests/test_two_stage_witness.py": 30,
-    "tests/test_frontier_properties.py": 30,
-    "tests/test_telemetry.py": 30,
-    "tests/test_liquid_fuzzer.py": 30,
+    "tests/test_live_agent_and_rlvr.py": 123,
+    "tests/test_fp2_packs.py": 79,
+    "tests/test_firecracker_cluster.py": 67,
+    "tests/test_two_stage_witness.py": 62,
+    "tests/test_smithers_sidecar.py": 57,
+    "tests/test_liquid_fuzzer.py": 50,
+    "tests/test_reference_bench_admission.py": 45,
+    "tests/test_run1_staging.py": 42,
+    "tests/test_indexer_bench.py": 40,
+    "tests/test_anti_vacuity.py": 31,
+    "tests/test_witness_admission.py": 27,
+    "tests/test_arena_benchmark.py": 26,
+    "tests/test_itf_jobticket.py": 19,
+    "tests/test_swarm_experiments.py": 18,
+    "tests/test_openswarm_runner.py": 18,
+    "tests/test_ledger_transactions.py": 18,
+    "tests/test_fleet_dvr_board.py": 18,
+    "tests/test_rlvr_pilot.py": 15,
+    "tests/test_itf_network_grants.py": 15,
+    "tests/test_dashboard.py": 15,
+    "tests/test_thin_storage.py": 14,
+    "tests/test_jobticket_evidence.py": 12,
+    "tests/test_reconcile_e2e.py": 10,
+    "tests/test_flashprove_adapter.py": 10,
 }
 
 # Sanitized child environment. These constants mirror .smithers/child-env.ts
