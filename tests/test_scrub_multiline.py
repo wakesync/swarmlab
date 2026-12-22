@@ -1652,3 +1652,55 @@ def test_r11_json_integrity_no_corruption_or_dropped_elements() -> None:
                 assert len(parsed) == len(orig_s), (fn_name, payload, out)
                 assert parsed[1:] == orig_s[1:], (fn_name, payload, out)
             assert fn(out) == (out, 0), (fn_name, payload, out)
+
+
+def test_inverted_outer_quote_parity_scrubs_quoted_secrets() -> None:
+    """Inverted outer-quote parity must not skip quoted secrets when outer_limit == val_pos."""
+    sec = "Sup3rS3cretInvPar99"
+    inverted_cases: tuple[str, ...] = (
+        f'echo "line one\nline two!" ; export PASSWORD="{sec}"',
+        f"INSERT 'a\nb.', password='{sec}';",
+        f"# since the '90s password='{sec}'",
+        f'echo \\"hi\\" ; PASSWORD="{sec}"',
+        f'{{\\"u\\": 1}} password="{sec}"',
+        f'...end of msg.", "password": "{sec}", "b": 1}}',
+        f"curl -d 'password='\"{sec}\"",
+    )
+    for payload in inverted_cases:
+        har, hcount = scrub_text(payload)
+        tel, tcount = scrub_telemetry_text(payload)
+        assert hcount >= 1 and sec not in har, (payload, har, hcount)
+        assert tcount >= 1 and sec not in tel, (payload, tel, tcount)
+        assert find_leaks(tel) == 0, (payload, tel)
+        assert scrub_text(har) == (har, 0), (payload, har)
+        assert scrub_telemetry_text(tel) == (tel, 0), (payload, tel)
+
+    # Trailing JSON fragment sibling key remains intact after inverted-parity redaction.
+    json_frag = inverted_cases[5]
+    assert ', "b": 1}' in scrub_text(json_frag)[0]
+    assert ', "b": 1}' in scrub_telemetry_text(json_frag)[0]
+
+    # Indented/spaced JSON with empty password value still preserves valid JSON and all keys.
+    spaced_json_cases: tuple[str, ...] = (
+        '{"a": "password=" , "b": 1}',
+        '{"a": "password="}',
+        '["password="]',
+        json.dumps({"a": "password=", "b": "hello"}, indent=2),
+    )
+    for payload in spaced_json_cases:
+        orig_j: dict[str, Any] | list[Any] = json.loads(payload)
+        for fn_name, fn in (
+            ("scrub_text", scrub_text),
+            ("scrub_telemetry_text", scrub_telemetry_text),
+        ):
+            out, _ = fn(payload)
+            parsed: dict[str, Any] | list[Any] = json.loads(out)
+            if isinstance(orig_j, dict):
+                assert isinstance(parsed, dict), (fn_name, payload, out)
+                assert parsed.keys() == orig_j.keys(), (fn_name, payload, out)
+                if "b" in orig_j:
+                    assert parsed["b"] == orig_j["b"], (fn_name, payload, out)
+            else:
+                assert isinstance(parsed, list), (fn_name, payload, out)
+                assert len(parsed) == len(orig_j), (fn_name, payload, out)
+            assert fn(out) == (out, 0), (fn_name, payload, out)

@@ -3227,7 +3227,10 @@ def scrub_credential_assignments(
                     if close_outer >= 0:
                         outer_limit = close_outer
             if outer_limit == val_pos:
-                continue
+                if val_pos + 1 >= le or text[val_pos + 1] in _OUTER_QUOTE_AFTER:
+                    continue
+                outer_q = outer_tq
+                outer_limit = None
             if text[val_pos] == "(":
                 paren_end = _consume_parenthesized_strings(state, val_pos, limit=outer_limit)
                 if paren_end > val_pos:
