@@ -1,3 +1,7 @@
+import multiprocessing
+import os
+import signal
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -128,7 +132,8 @@ def test_expiry(tmp_path: Path) -> None:
         store = TicketStore(db, clock=clock)
         assert store.recover().sessions == (str(i),)
         store.cleaned(str(i))
-        assert not store.recover().sessions and not store.entries()[0].locked
+        assert not store.recover().sessions
+        assert store.entries()[0].locked == (i < 2)
         with pytest.raises(ValueError):
             store.advance(e, State.FAILED)
     assert store.entries()[0].state == State.HELD
@@ -194,3 +199,157 @@ def test_push(tmp_path: Path, remote: str | None) -> None:
     assert not store.recover().pushes
     expected = {None: State.CHECKING, SHA: State.REVIEW}.get(remote, State.HELD)
     assert store.entries()[0].state == expected
+
+
+PAIR = (TICKETS[0], TICKETS[2])
+
+
+def test_live_cleanup(tmp_path: Path) -> None:
+    now = 0
+    store = TicketStore(tmp_path / "run", clock=lambda: now)
+    prepare(store, PAIR)
+    assert store.intent(take(store), "agent", "vm")
+    store.advance(take(store), State.CHECKING, patch=SHA)
+    assert store.intent(store.entries()[1], "check", "vm")
+    now = 480
+    assert take(store).generation == 2
+    assert store.recover().sessions == ("agent",)
+    assert store.recover(restart=True).sessions == ("agent", "check")
+
+
+@pytest.mark.parametrize("dollars", [True, False])
+def test_exhausted_unlocks(tmp_path: Path, dollars: bool) -> None:
+    store = TicketStore(tmp_path / "run", strong_calls=0)
+    prepare(store, (TICKETS[0], replace(TICKETS[1], depends_on=())))
+    if not dollars:
+        store.retry(take(store), "first")
+    e = take(store)
+    assert store.intent(e, "call", "model", cents=400 if dollars else 1)
+    store.retry(e, "failure")
+    held = store.entries()[0]
+    assert held.state == State.HELD and not held.locked and "exhausted" in held.feedback
+    assert take(store).ticket.id == "T02"
+
+
+def test_pressure_then_exhaustion(tmp_path: Path) -> None:
+    store = TicketStore(tmp_path / "run", run_calls=1)
+    prepare(store, PAIR)
+    store.retry(take(store), "oops")
+    e = take(store)
+    assert store.claim() is None and store.entries()[1].state == State.READY
+    assert store.intent(e, "spent", "model", cents=1)
+    assert store.claim() is None and store.entries()[1].state == State.HELD
+
+
+def test_phase_limits(tmp_path: Path) -> None:
+    db = tmp_path / "run"
+    store = TicketStore(db, review_calls=1)
+    prepare(store, TICKETS[:1])
+    for attempt in range(2):
+        e = take(store)
+        for i in range(e.ticket.budget.turns):
+            assert store.intent(e, f"{attempt}/{i}", "model", cents=1)
+        assert not store.intent(e, "extra", "model", cents=1)
+        store.advance(e, State.CHECKING, patch=SHA)
+        store.advance(store.entries()[0], State.REVIEW)
+        review = store.entries()[0]
+        assert store.intent(review, f"review{attempt}", "model", cents=1)
+        assert not TicketStore(db).intent(review, "more", "model", cents=1)
+        store.retry(review, "revise")
+
+
+def test_sticky_stop(tmp_path: Path) -> None:
+    store = TicketStore(tmp_path / "run")
+    prepare(store, (*PAIR, TICKETS[3]))
+    a, b, c = take(store), take(store), take(store)
+    store.retry(c, "retry")
+    store.stop_file.touch()
+    with pytest.raises(ValueError, match="stopped"):
+        store.advance(a, State.CHECKING, patch=SHA)
+    store.stop_file.unlink()
+    with pytest.raises(ValueError, match="stopped"):
+        store.retry(b, "fail")
+    assert store.recover().stopped and store.stop_all().stopped
+    assert not any(e.locked for e in store.entries())
+
+
+def test_rework(tmp_path: Path) -> None:
+    store = TicketStore(tmp_path / "run")
+    prepare(store, TICKETS[:1])
+    sha = "b" * 64
+    store.advance(take(store), State.CHECKING, patch=sha)
+    assert store.intent(store.entries()[0], "push", "push")
+    store.reconcile("push", sha)
+    store.advance(store.entries()[0], State.MERGE_READY)
+    store.advance(store.entries()[0], State.CHECKING, patch=sha)
+    for state in (State.REVIEW, State.MERGE_READY, State.BATCHED):
+        store.advance(store.entries()[0], state)
+    store.retry(store.entries()[0], "batch")
+    store.advance(take(store), State.HELD)
+    store.requeue(store.entries()[0])
+    e = take(store)
+    assert e.generation == 3 and not e.failures
+
+
+def test_validation(tmp_path: Path) -> None:
+    assert overlap("pkg/", "PKG/file")
+    for bad in (True, -1, 1.5, float("inf"), float("nan")):
+        with pytest.raises(ValueError):
+            TicketStore(tmp_path / "run", backlog=bad)  # type: ignore[arg-type]
+    store = TicketStore(tmp_path / "run")
+    with pytest.raises(ValueError):
+        store.seed(TICKETS[:1], open_pr_files=TICKETS[0].owned_files)
+    prepare(store, TICKETS[:1])
+    e = take(store)
+    with pytest.raises(ValueError):
+        store.intent(e, "vm", "vm", strong=True)
+    with pytest.raises(ValueError):
+        store.intent(e, "vm", "vm", cents=1)
+    with pytest.raises(ValueError):
+        store.intent(e, "call", "model", cents=-1)
+
+
+def test_cold_open(tmp_path: Path) -> None:
+    ctx = multiprocessing.get_context("fork")
+    barrier = ctx.Barrier(20)
+
+    def open_db() -> None:
+        barrier.wait(timeout=30)
+        TicketStore(tmp_path / "run")
+
+    workers = [ctx.Process(target=open_db) for _ in range(20)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    assert all(worker.exitcode == 0 for worker in workers)
+    with sqlite3.connect(tmp_path / "run") as db:
+        assert db.execute("SELECT count(*) FROM run").fetchone() == (1,)
+
+
+def test_sigkill(tmp_path: Path) -> None:
+    path = tmp_path / "run"
+    prepare(TicketStore(path), TICKETS[:1])
+
+    class CrashStore(TicketStore):
+        @staticmethod
+        def _move(db: sqlite3.Connection, e: Entry, target: State, retain: bool = False) -> None:
+            TicketStore._move(db, e, target, retain)
+            if target == State.CHECKING:
+                os.kill(os.getpid(), signal.SIGKILL)
+
+    def crash() -> None:
+        store = CrashStore(path)
+        e = take(store)
+        assert store.intent(e, "agent", "vm")
+        store.advance(e, State.CHECKING, patch=SHA)
+
+    worker = multiprocessing.get_context("fork").Process(target=crash)
+    worker.start()
+    worker.join()
+    assert worker.exitcode == -signal.SIGKILL
+    store = TicketStore(path)
+    e = store.entries()[0]
+    assert e.state == State.LEASED and e.locked and e.generation == 1 and not e.patch
+    assert not store.recover(restart=True).sessions
+    assert store.stop_all().sessions == ("agent",)
