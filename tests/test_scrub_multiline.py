@@ -9,6 +9,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import re
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -581,6 +582,9 @@ _SCALING_SHAPES: dict[str, tuple[str, str, str]] = {
     "single_line_repeated_sk_keys": ("", f"{_KEY} ", ""),
     "repeated_empty_password_headers": ("", "Login with password:\n\n", ""),
     "repeated_control_flow_blocks": ("", "if self.password:\n    connect(host)\n", ""),
+    "repeated_typed_assign_commas": ("", f"password: {_FIXTURE_SECRET}, user=bob\n", ""),
+    "repeated_unmatched_closers": ("", "password=" + ")" * 32 + " ", ""),
+    "single_line_many_parens": ("", "password=Zq7(vXk29LmPw4Rt ", ""),
 }
 
 
@@ -595,3 +599,273 @@ def test_multiline_scrubbers_scale_linearly_to_one_mebibyte(shape: str) -> None:
         t_large = _cpu(fn, large)
         assert t_large < 2.5, f"{shape} {fn.__name__}: 1 MiB took {t_large:.2f}s"
         assert t_large / t_small < 96, f"{shape} {fn.__name__}: {t_small:.4f}s -> {t_large:.4f}s"
+
+
+def test_p0_1_typed_assign_does_not_eat_trailing_kv_pairs() -> None:
+    secret = _FIXTURE_SECRET
+    cases = (
+        (f"password: {secret}, user=bob", ", user=bob"),
+        (f"password: {secret} user=bob", " user=bob"),
+        (f"password: {secret}, host=db1, port=5432", ", host=db1, port=5432"),
+        (f"api_key: {secret}, region=us", ", region=us"),
+        (f"token: {secret}, user=bob", ", user=bob"),
+    )
+    for payload, keep_tail in cases:
+        scrubbed_t, count_t = scrub_telemetry_text(payload)
+        assert count_t == 1, payload
+        assert secret not in scrubbed_t, f"leaked in telemetry: {scrubbed_t!r}"
+        assert keep_tail in scrubbed_t, f"corrupted tail in telemetry: {scrubbed_t!r}"
+        assert find_leaks(scrubbed_t) == 0
+        assert scrub_telemetry_text(scrubbed_t) == (scrubbed_t, 0)
+
+        scrubbed_h, count_h = scrub_text(payload)
+        assert count_h == 1, payload
+        assert secret not in scrubbed_h, f"leaked in harness: {scrubbed_h!r}"
+        assert keep_tail in scrubbed_h, f"corrupted tail in harness: {scrubbed_h!r}"
+        assert scrub_text(scrubbed_h) == (scrubbed_h, 0)
+
+    # Genuine typed assignments still preserve the type annotation and redact the value.
+    typed_with_secret = (
+        f'password: str = "{secret}"',
+        f'password: Optional[str] = "{secret}"',
+        f'password: str | None = "{secret}"',
+        f'let password: Option<String> = "{secret}";',
+        f'const token: string | undefined = "{secret}";',
+        f'password: dict[str, str] = "{secret}"',
+    )
+    for payload in typed_with_secret:
+        scrubbed_t, count_t = scrub_telemetry_text(payload)
+        assert count_t == 1 and secret not in scrubbed_t and find_leaks(scrubbed_t) == 0
+        assert scrub_telemetry_text(scrubbed_t) == (scrubbed_t, 0)
+        scrubbed_h, count_h = scrub_text(payload)
+        assert count_h == 1 and secret not in scrubbed_h
+        assert scrub_text(scrubbed_h) == (scrubbed_h, 0)
+
+    # Genuine typed assignments with non-secret defaults stay untouched.
+    typed_clean = (
+        "password: str | None = None",
+        "let password: Option<String> = None;",
+        "const token: string | undefined = undefined;",
+        "password: dict[str, str] = {}",
+    )
+    for sample in typed_clean:
+        assert scrub_text(sample) == (sample, 0), sample
+        assert scrub_telemetry_text(sample) == (sample, 0), sample
+        assert find_leaks(sample) == 0, sample
+
+
+def test_p0_2_numeric_and_bracket_secrets_redact_while_code_constructs_stay_clean() -> None:
+    bracket_pw = "Zq7" + "(vXk29LmPw4Rt"
+    secret_cases = (
+        ("digits_eq", "password=84629175", "84629175"),
+        ("digits_colon", "password: 84629175", "84629175"),
+        ("digits_pin4", "password=8462", "8462"),
+        ("digits_token", "token=84629175", "84629175"),
+        ("digits_apikey", "api_key: 84629175", "84629175"),
+        ("paren_open_colon", f"password: {bracket_pw}", "vXk29LmPw4Rt"),
+        ("paren_open_eq", f"password={bracket_pw}", "vXk29LmPw4Rt"),
+        ("paren_close", "password: Zq7" + ")vXk29LmPw4Rt", "vXk29LmPw4Rt"),
+        ("paren_both", "password: Zq7" + "(vXk)29LmPw4Rt", "29LmPw4Rt"),
+        ("paren_lead", "password=(" + "Zq7vXk29LmPw4Rt", "Zq7vXk29LmPw4Rt"),
+        ("bracket_open", "password: Zq7" + "[vXk29LmPw4Rt", "vXk29LmPw4Rt"),
+        ("bracket_close", "password: Zq7" + "]vXk29LmPw4Rt", "vXk29LmPw4Rt"),
+        ("brace_open", "password: Zq7" + "{vXk29LmPw4Rt", "vXk29LmPw4Rt"),
+        ("brace_close", "password: Zq7" + "}vXk29LmPw4Rt", "vXk29LmPw4Rt"),
+    )
+    for name, payload, probe in secret_cases:
+        scrubbed_t, count_t = scrub_telemetry_text(payload)
+        assert count_t >= 1 and probe not in scrubbed_t, f"{name} tel: {scrubbed_t!r}"
+        assert find_leaks(scrubbed_t) == 0, f"{name} tel find_leaks: {scrubbed_t!r}"
+        assert scrub_telemetry_text(scrubbed_t) == (scrubbed_t, 0)
+
+        scrubbed_h, count_h = scrub_text(payload)
+        assert count_h >= 1 and probe not in scrubbed_h, f"{name} harness: {scrubbed_h!r}"
+        assert scrub_text(scrubbed_h) == (scrubbed_h, 0)
+
+    clean_code = (
+        'password = os.environ.get("FOO")',
+        "password = read_secret()",
+        'password = cfg["password"]',
+        "password = env[0]",
+        "password: {}",
+        "password: []",
+        "password: ()",
+        "let token = 0;",
+        "password: Optional[str]",
+        "password: Option<String>",
+    )
+    for sample in clean_code:
+        assert scrub_text(sample) == (sample, 0), sample
+        assert scrub_telemetry_text(sample) == (sample, 0), sample
+        assert find_leaks(sample) == 0, sample
+
+
+def test_p0_3_next_line_secrets_and_code_distinctions() -> None:
+    s = _FIXTURE_SECRET
+    b64_1 = "dGVzdD" + "EyMzQ="
+    b64_2 = "dGVzdD" + "EyMzQ=="
+    mid_eq = "s9Km2Pq7" + "=ab12"
+    next_line_cases = (
+        (f'Login with password:\n"{s}".', s, "."),
+        (f"Login with password:\n'{s}'.", s, "."),
+        (f"Login with password:\n`{s}`.", s, "."),
+        (f'Login with password:\n"{s}". Next sentence.', s, ". Next sentence."),
+        (f"Login with password:\n{s}, user=bob", s, ", user=bob"),
+        (f"Login with password:\n{s}, host=db1, port=5432", s, ", host=db1, port=5432"),
+        (f"Login with password:\n{s}: use it", s, ": use it"),
+        (f"Login with password:\n{mid_eq}", "s9Km2Pq7", ""),
+        (f"Login with password:\n{b64_1}", "dGVzdD", ""),
+        (f"Login with password:\n{b64_2}", "dGVzdD", ""),
+        (f'Login with password:\n"{b64_1}"', "dGVzdD", ""),
+        (f"Login with password:\n{b64_2}.", "dGVzdD", ""),
+    )
+    for payload, probe, keep_tail in next_line_cases:
+        scrubbed_t, count_t = scrub_telemetry_text(payload)
+        assert count_t >= 1 and probe not in scrubbed_t, f"tel: {payload!r} -> {scrubbed_t!r}"
+        if keep_tail:
+            assert keep_tail in scrubbed_t, f"tel tail lost: {scrubbed_t!r}"
+        assert find_leaks(scrubbed_t) == 0
+        assert scrub_telemetry_text(scrubbed_t) == (scrubbed_t, 0)
+
+        scrubbed_h, count_h = scrub_text(payload)
+        assert count_h >= 1 and probe not in scrubbed_h, f"harness: {payload!r} -> {scrubbed_h!r}"
+        if keep_tail:
+            assert keep_tail in scrubbed_h, f"harness tail lost: {scrubbed_h!r}"
+        assert scrub_text(scrubbed_h) == (scrubbed_h, 0)
+
+    # Attribute access after quoted literal and genuine Python tuple unpacking stay untouched.
+    clean_next_line = (
+        'if self.password:\n    "hello".format(x)\n',
+        'if self.password:\n    "hello".strip()\n',
+        'if self.password:\n    "hello".env\n',
+        "if self.password:\n    alpha, beta = 1, 2\n",
+    )
+    for sample in clean_next_line:
+        assert scrub_text(sample) == (sample, 0), sample
+        assert scrub_telemetry_text(sample) == (sample, 0), sample
+        assert find_leaks(sample) == 0, sample
+
+
+def test_differential_matrix_against_legacy_f49de46_telemetry_and_harness_regexes() -> None:
+    """Zero regressions against f49de46 telemetry & harness regexes across header x shape matrix."""
+    legacy_cred_name = (
+        r"(?:api[_-]?key|access[_-]?key|secret(?:[_-]?key)?|client[_-]?secret|auth[_-]?token|"
+        r"access[_-]?token|refresh[_-]?token|token|passwd|password|pwd)"
+    )
+    legacy_telemetry_re = re.compile(
+        r"(?i)\b(" + legacy_cred_name + r"""["']?\s*[:=]\s*)["']?(?!\[REDACTED)[^\s"',;&]{4,}"""
+    )
+    legacy_harness_re = re.compile(
+        r"""(?i)\b(?:password|secret)[ \t]*=[ \t]*"""
+        r"""(?:"[^"\r\n]*"(?!")|'[^'\r\n]*'(?!')|["'][^\r\n]*|[^\s;&,]+)"""
+    )
+
+    headers = (
+        "password=",
+        "password: ",
+        "password:\n",
+        "password:\n  ",
+        "password:\n\n",
+        "password:\r\n\r\n",
+        "secret=",
+        "secret: ",
+        "api_key=",
+        "api_key: ",
+        "api_key:\n  ",
+        "token=",
+        "token: ",
+        "token:\n  ",
+        "pwd=",
+        "pwd: ",
+        '"password": ',
+        '"api_key": ',
+        "Login with password: ",
+        "Login with password:\n",
+        "Login with password:\n  ",
+        "Login with password:\n\n",
+        "Login with password:\r\n\r\n",
+        "with password:\n  ",
+        "db.password: ",
+    )
+    secret_specs = (
+        ("alnum16", _FIXTURE_SECRET, "Vx4Ln8Rz"),
+        ("digits8", "8462" + "9175", "84629175"),
+        ("digits4", "84" + "62", "8462"),
+        ("paren_open", "Zq7" + "(vXk29LmPw4Rt", "vXk29LmPw4Rt"),
+        ("paren_close", "Zq7" + ")vXk29LmPw4Rt", "vXk29LmPw4Rt"),
+        ("paren_both", "Zq7" + "(vXk)29LmPw4Rt", "29LmPw4Rt"),
+        ("paren_lead", "(" + "Zq7vXk29LmPw4Rt", "Zq7vXk29LmPw4Rt"),
+        ("paren_lead_close", ")" + "Zq7vXk29LmPw4Rt", "Zq7vXk29LmPw4Rt"),
+        ("bracket_open", "Zq7" + "[vXk29LmPw4Rt", "vXk29LmPw4Rt"),
+        ("bracket_close", "Zq7" + "]vXk29LmPw4Rt", "vXk29LmPw4Rt"),
+        ("brace_open", "Zq7" + "{vXk29LmPw4Rt", "vXk29LmPw4Rt"),
+        ("brace_close", "Zq7" + "}vXk29LmPw4Rt", "vXk29LmPw4Rt"),
+        ("b64_eq1", "dGVzdD" + "EyMzQ=", "dGVzdD"),
+        ("b64_eq2", "dGVzdD" + "EyMzQ==", "dGVzdD"),
+        ("mid_eq", "s9Km2Pq7" + "=ab12", "s9Km2Pq7"),
+        ("mid_colon", "s9Km2Pq7" + ":ab12", "s9Km2Pq7"),
+    )
+    wrappers = (
+        ("bare", "{s}"),
+        ("dquote", '"{s}"'),
+        ("squote", "'{s}'"),
+        ("bquote", "`{s}`"),
+        ("dquote_dot", '"{s}".'),
+        ("squote_dot", "'{s}'."),
+        ("bquote_dot", "`{s}`."),
+        ("comma_user", "{s}, user=bob"),
+        ("space_user", "{s} user=bob"),
+        ("comma_host_port", "{s}, host=db1, port=5432"),
+        ("colon_use_it", "{s}: use it"),
+        ("comment_hash", "{s} # note"),
+        ("comment_slash", "{s} // note"),
+    )
+
+    telemetry_checked = 0
+    harness_checked = 0
+    for header in headers:
+        for sname, secret, probe in secret_specs:
+            for wname, template in wrappers:
+                payload = header + template.format(s=secret)
+                old_tel = legacy_telemetry_re.sub(r"\1[REDACTED:password]", payload)
+                if probe not in old_tel:
+                    telemetry_checked += 1
+                    new_tel, count_tel = scrub_telemetry_text(payload)
+                    assert count_tel >= 1 and probe not in new_tel, (
+                        f"telemetry regression ({sname}/{wname}): {payload!r} -> {new_tel!r}"
+                    )
+                    assert find_leaks(new_tel) == 0, f"residual leak ({sname}/{wname}): {new_tel!r}"
+                    assert scrub_telemetry_text(new_tel) == (new_tel, 0), (
+                        f"not idempotent ({sname}/{wname}): {new_tel!r}"
+                    )
+
+                old_har = legacy_harness_re.sub("[REDACTED:credential]", payload)
+                if probe not in old_har:
+                    harness_checked += 1
+                    new_har, count_har = scrub_text(payload)
+                    assert count_har >= 1 and probe not in new_har, (
+                        f"harness regression ({sname}/{wname}): {payload!r} -> {new_har!r}"
+                    )
+                    assert scrub_text(new_har) == (new_har, 0), (
+                        f"harness not idempotent ({sname}/{wname}): {new_har!r}"
+                    )
+
+    assert telemetry_checked >= 3_500
+    assert harness_checked >= 200
+
+    # Explicit allowlist: intentional code shapes that legacy f49de46 over-redacted stay clean.
+    intentional_code_allowlist = (
+        "if password:\n    pass\n",
+        "if self.password:\n    alpha, beta = 1, 2\n",
+        'password = os.environ.get("FOO")',
+        'password = cfg["password"]',
+        "password = env[0]",
+        "PWD=/workspace/repo",
+        "password: str | None = None",
+        "let password: Option<String> = None;",
+        "let token = 0;",
+    )
+    for sample in intentional_code_allowlist:
+        assert scrub_telemetry_text(sample) == (sample, 0), sample
+        assert scrub_text(sample) == (sample, 0), sample
+        assert find_leaks(sample) == 0, sample
