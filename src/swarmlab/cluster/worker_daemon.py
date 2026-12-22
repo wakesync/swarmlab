@@ -2489,11 +2489,17 @@ class ClusterWorkerDaemon:
     def _storage_health(self) -> dict[str, object]:
         # Labels only: never publish host paths. Thin usage reuses the cached status.
         thin = self._thin_health()
+        # A failed maintenance pass keeps the last block counters, which are then stale.
+        usage = (
+            None
+            if thin.get("thin_pool_offline")
+            else thin_usage_from_blocks(
+                thin.get("thin_pool_data_blocks"), thin.get("thin_pool_metadata_blocks")
+            )
+        )
         return probe_storage(
             {"root": Path("/"), "persist": self.repo_root, "ramdisk": self.pool.ramdisk},
-            thin_pool=thin_usage_from_blocks(
-                thin.get("thin_pool_data_blocks"), thin.get("thin_pool_metadata_blocks")
-            ),
+            thin_pool=usage,
         ).to_dict()
 
     def _gc(self, req: _Gc) -> dict[str, object]:
@@ -2520,7 +2526,15 @@ class ClusterWorkerDaemon:
 
     def _health(self) -> dict[str, object]:
         _, ram_free_mib = _read_meminfo_mib()
-        _, ramdisk_free_mib = _statvfs_mib(self.pool.ramdisk)
+        # A missing or unreadable ramdisk has no usable space, but health must still answer.
+        try:
+            _, ramdisk_free_mib = _statvfs_mib(self.pool.ramdisk)
+        except OSError:
+            ramdisk_free_mib = 0
+        try:
+            snapshots_cached = self.pool.cached()
+        except OSError:
+            snapshots_cached = []
         with self.lock:
             count = len(self.sessions)
             verifies = self.active_verifies
@@ -2576,7 +2590,7 @@ class ClusterWorkerDaemon:
             "exclusive_verify": self.exclusive_verify,
             "jailed_verify": bool(self.jailed_verify),
             "max_sessions": self.max_sessions,
-            "snapshots_cached": self.pool.cached(),
+            "snapshots_cached": snapshots_cached,
             "host_pressure": host_pressure,
             "storage_health": self._storage_health(),
         }

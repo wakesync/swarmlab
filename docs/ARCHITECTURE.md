@@ -89,7 +89,7 @@ Gateway-backed fleets: set `FleetConfig.gateway` to a `cluster.gateway_lease.Gat
 
 The snapshot pool registers each staging directory and VM ID for its whole lifetime, including boot and teardown. A sweep skips anything registered, any VM with a populated cgroup or live VMM, any directory a process has open, and anything modified within `min_age_s`. It refuses symlinks, foreign owners, mounts, block devices, repositories and ledgers. It never signals a process or detaches a mount: a staging directory whose tmpfs could not be unmounted waits for the startup sweep. Snapshots and pinned artifacts keep their own eviction. Ticket-protected workers reject `/v1/gc`.
 
-On a coordinator, `swarmlab gc` sweeps only the temporary directories of the OpenSwarm backend and the static exporter. It measures worktrees and run directories passed with `--path` but never deletes them. Do not use `--root` on a worker ramdisk: use `--worker`, because only the daemon knows which VMs are live.
+On a coordinator, `swarmlab gc` sweeps only the temporary directories of the OpenSwarm backend and the static exporter. It measures worktrees and run directories passed with `--path` but never deletes them, their parents or their contents. Every `--root` and the minimum age are validated before the first sweep. Do not use `--root` on a worker ramdisk: use `--worker`, because only the daemon knows which VMs are live.
 
 ## Playbooks
 

@@ -7,9 +7,11 @@ import http.client
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -113,6 +115,20 @@ def test_probe_uses_df_denominator_and_worst_state(
     assert (volume.free_bytes, volume.used_bytes) == (5 * 4096, 90 * 4096)
     assert volume.used_pct == 94.74
     assert health.state == volume.state == "critical"
+
+
+@pytest.mark.parametrize(
+    ("free", "pct", "state"),
+    [(15004, 85.0, "warning"), (15006, 84.99, "ok"), (8004, 92.0, "critical")],
+)
+def test_probe_classifies_the_published_percentage(
+    root: Path, monkeypatch: pytest.MonkeyPatch, free: int, pct: float, state: str
+) -> None:
+    vfs = SimpleNamespace(f_blocks=100_000, f_bfree=free, f_bavail=free, f_frsize=4096)
+    monkeypatch.setattr(hygiene.os, "statvfs", Mock(return_value=vfs))
+    health = probe_storage({"disk": root})
+    assert (health.volumes[0].used_pct, health.volumes[0].state) == (pct, state)
+    assert health.state == state
 
 
 def test_probe_missing_path_is_unknown_and_thin_pool_raises_state(root: Path) -> None:
@@ -271,6 +287,35 @@ def test_mounts_block_devices_and_foreign_owners_survive(
     assert job.exists()
 
 
+def test_mounts_are_checked_before_the_walk_and_before_removal(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = make(root / "job-a")
+    mounts = Mock(return_value=[job / "tree"])
+    monkeypatch.setattr(hygiene, "_mount_points", mounts)
+    with monkeypatch.context() as patch:
+        # What walking into an unreadable same-device bind mount would raise.
+        walk = Mock(side_effect=PermissionError)
+        patch.setattr(hygiene, "_inspect_tree", walk)
+        report = sweep(root)
+        assert report.skipped_unsafe == 1 and not report.errors
+        walk.assert_not_called()
+
+    mounts.reset_mock()
+    mounts.side_effect = [[], [job / "tree"]]  # Mounted while the tree was being sized.
+    report = sweep(root)
+    assert (report.skipped_unsafe, report.removed) == (1, 0)
+    assert mounts.call_count == 2 and (job / "data").exists()
+
+
+def test_protected_symlink_keeps_its_own_location(root: Path) -> None:
+    outside = make(root / "outside")
+    job = make(root / "job-a")
+    (job / "link").symlink_to(outside)
+    report = sweep(root, protected=(job / "link",))
+    assert report.skipped_unsafe == 1 and job.exists()
+
+
 def test_hardlinked_rootfs_survives_and_is_not_counted(root: Path) -> None:
     rootfs = root / "rootfs.ext4"
     rootfs.write_bytes(b"r" * (1 << 20))
@@ -351,6 +396,57 @@ def test_health_reports_bounded_storage_summary(daemon: ClusterWorkerDaemon, roo
     assert [volume["label"] for volume in volumes] == ["root", "persist", "ramdisk"]
     assert all(cast(int, volume["free_bytes"]) >= 0 for volume in volumes)
     assert str(root) not in json.dumps(storage)
+
+
+def test_health_survives_a_missing_or_unreadable_ramdisk(
+    daemon: ClusterWorkerDaemon, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ramdisk = daemon.pool.ramdisk
+    moved = ramdisk.with_name("moved")
+    ramdisk.rename(moved)
+    try:
+        code, health = call(daemon, "GET", "/v1/health")
+    finally:
+        moved.rename(ramdisk)
+    assert code == 200, health
+    assert health["ramdisk_free_mib"] == 0 and health["snapshots_cached"] == []
+    storage = cast(dict[str, object], health["storage_health"])
+    volumes = cast(list[dict[str, object]], storage["volumes"])
+    assert [v["state"] for v in volumes if v["label"] == "ramdisk"] == ["unknown"]
+
+    monkeypatch.setattr(daemon.pool, "cached", Mock(side_effect=PermissionError))
+    code, health = call(daemon, "GET", "/v1/health")
+    assert code == 200 and health["snapshots_cached"] == []
+
+
+def test_offline_thin_pool_publishes_no_stale_usage(
+    daemon: ClusterWorkerDaemon, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    status: dict[str, object] = {
+        "thin_pool_data_blocks": "1/4",
+        "thin_pool_metadata_blocks": "1/8",
+        "thin_pool_offline": False,
+    }
+    monkeypatch.setattr(daemon, "_thin_health", lambda: status)
+    assert daemon._storage_health()["thin_pool"] == {"data_pct": 25.0, "metadata_pct": 12.5}
+    status["thin_pool_offline"] = True
+    assert daemon._storage_health()["thin_pool"] is None
+
+
+def test_gc_drops_vm_records_beyond_the_report_limit(
+    daemon: ClusterWorkerDaemon, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(hygiene, "MAX_REPORT_ITEMS", 1)
+    vms = daemon.pool
+    vms.records.mkdir(mode=0o700, exist_ok=True)
+    for index in range(3):
+        name = f"vm-{index:016x}"
+        make(vms.ramdisk / "run" / name)
+        (vms.records / f"{name}.json").write_text("{}")
+    advance_clock(monkeypatch)
+    report = vms.sweep_scratch(dry_run=False, min_age_s=AGE)
+    assert report.truncated and len(report.items) == 1 and report.removed == 3
+    assert not list(vms.records.glob("vm-*.json"))
 
 
 def test_gc_requires_token_and_strict_arguments(
@@ -505,6 +601,78 @@ def test_cli_rejects_bad_input_before_sweeping(
     assert main(["gc", "--worker", "http://127.0.0.1:1"]) == 1
     assert "SWARMLAB_WORKER_TOKEN" in capsys.readouterr().err
     assert stale.exists()
+
+
+def test_cli_never_sweeps_a_measured_path(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run = make(root / ".site.staging.abcd1234" / "run")
+    other = make(root / ".site.staging.abcd5678")
+    advance_clock(monkeypatch)
+    args = ["gc", "--root", str(root), "--path", str(run), "--min-age-s", "0"]
+    for extra in ([], ["--apply"]):
+        assert main([*args, *extra]) == 0
+        sweeps = cast(dict[str, dict[str, int]], output(capsys)["sweeps"])
+        assert sweeps[str(root)]["eligible"] == sweeps[str(root)]["skipped_unsafe"] == 1
+    assert (run / "data").exists() and not other.exists()
+
+
+def test_cli_validates_every_root_and_age_before_sweeping(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first = root / "first"
+    stale = make(first / "swarmlab-openswarm-abcd1234")
+    (root / "link").symlink_to(first)
+    (root / "file").touch()
+    advance_clock(monkeypatch)
+    base = ["gc", "--apply", "--root", str(first)]
+    for bad in ("/", f"{first}/../first", f"{root}/a\0b", str(root / "link"), str(root / "file")):
+        assert main([*base, "--min-age-s", "3600", "--root", bad]) == 1, bad
+        assert stale.exists(), bad
+    for age in ("-1", "nan", "inf"):
+        assert main([*base, f"--min-age-s={age}"]) == 1
+    assert stale.exists() and "min_age_s" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("wire", "error"),
+    [
+        (b"garbage\r\n\r\n", "BadStatusLine"),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nff\r\n{", "IncompleteRead"),
+        (b"HTTP/1.1 500 No\r\nTransfer-Encoding: chunked\r\n\r\nff\r\n{", "HTTP 500"),
+    ],
+)
+def test_cli_worker_gc_continues_past_malformed_http(
+    daemon: ClusterWorkerDaemon,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    wire: bytes,
+    error: str,
+) -> None:
+    monkeypatch.setenv("SWARMLAB_WORKER_TOKEN", TOKEN)
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        server.settimeout(10)
+
+        def misbehave() -> None:
+            conn, _ = server.accept()
+            with conn, conn.makefile("rb") as request:
+                size = 0
+                while (line := request.readline()) not in (b"\r\n", b""):
+                    name, _, value = line.partition(b":")
+                    if name.lower() == b"content-length":
+                        size = int(value)
+                request.read(size)  # Unread input would turn the close into a reset.
+                conn.sendall(wire)
+
+        thread = threading.Thread(target=misbehave, daemon=True)
+        thread.start()
+        bad = f"http://127.0.0.1:{server.getsockname()[1]}"
+        good = f"http://127.0.0.1:{daemon.port}"
+        assert main(["gc", "--worker", bad, "--worker", good]) == 1
+        thread.join(timeout=10)
+    broken, live = cast(list[dict[str, object]], output(capsys)["workers"])
+    assert broken["ok"] is False and error in cast(str, broken["error"])
+    assert live["ok"] is True
 
 
 def test_cli_worker_gc_continues_past_an_unreachable_worker(

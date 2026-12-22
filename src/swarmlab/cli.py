@@ -83,6 +83,7 @@ from swarmlab.sandbox.storage_hygiene import (
     probe_lvm_thin_pool,
     probe_storage,
     sweep_stale_artifacts,
+    validate_sweep,
 )
 from swarmlab.telemetry import (
     BundleVerificationError,
@@ -392,15 +393,21 @@ def _cmd_gc(args: argparse.Namespace) -> int:
     roots: list[Path] = [
         path.absolute() for path in args.root or [Path(tempfile.gettempdir()).resolve()]
     ]
+    min_age_s = DEFAULT_HOST_MIN_AGE_S if args.min_age_s is None else args.min_age_s
     for root in roots:
-        if root.is_symlink() or not root.is_dir():
-            raise _CliError(f"sweep root must be a real directory: {root}")
+        try:
+            validate_sweep(root, min_age_s)
+        except OSError as exc:
+            raise _CliError(f"sweep root must be a readable directory: {root}") from exc
     probed = {str(path): path for path in (Path("/"), *roots, *args.path)}
     thin = probe_lvm_thin_pool(args.thin_pool) if args.thin_pool else None
-    min_age_s = DEFAULT_HOST_MIN_AGE_S if args.min_age_s is None else args.min_age_s
     reports = {
         str(root): sweep_stale_artifacts(
-            root, HOST_SCRATCH_RULES, min_age_s=min_age_s, dry_run=dry_run
+            root,
+            HOST_SCRATCH_RULES,
+            min_age_s=min_age_s,
+            dry_run=dry_run,
+            protected=args.path,
         )
         for root in roots
     }
@@ -1286,7 +1293,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         action="append",
         default=[],
-        help="Extra path to measure, never swept (repeat).",
+        help="Extra path to measure; it, its parents and its contents are never swept (repeat).",
     )
     p_gc.add_argument("--thin-pool", help="LVM thin pool to measure, as VG/LV.")
     p_gc.add_argument("--min-age-s", type=float, help="Idle time before a directory is stale.")

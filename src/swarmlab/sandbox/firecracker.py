@@ -2775,7 +2775,13 @@ class FirecrackerSnapshotPool:
             ScratchRule(vm, "run"),
             ScratchRule(vm, f"run/{self.firecracker.name}"),
         )
-        report = sweep_stale_artifacts(
+
+        def drop_record(path: Path) -> None:
+            if vm.fullmatch(path.name):
+                with contextlib.suppress(OSError):
+                    (self.records / f"{path.name}.json").unlink()
+
+        return sweep_stale_artifacts(
             self.ramdisk,
             rules,
             min_age_s=min_age_s,
@@ -2788,13 +2794,8 @@ class FirecrackerSnapshotPool:
                 *self._artifact_files(),
                 *protected,
             ),
+            on_removed=drop_record,
         )
-        for item in report.items:
-            name = Path(item.path).name
-            if item.action == "removed" and vm.fullmatch(name):
-                with contextlib.suppress(OSError):
-                    (self.records / f"{name}.json").unlink()
-        return report
 
     def _read_vm_record(self, path: Path) -> dict[str, object] | None:
         if path.is_symlink() or not path.is_file():

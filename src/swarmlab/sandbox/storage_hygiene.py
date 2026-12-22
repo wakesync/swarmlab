@@ -94,14 +94,15 @@ def _probe_volume(label: str, path: Path, marks: Watermarks) -> VolumeHealth:
     free = st.f_bavail * st.f_frsize
     # Same denominator as df: blocks reserved for root are not usable headroom.
     usable = used + free
-    pct = 100 * used / usable if usable > 0 else None
+    # Classify the published value, so a reported 85.0 is never "ok".
+    used_pct = round(100 * used / usable, 2) if usable > 0 else None
     return VolumeHealth(
         label,
         st.f_blocks * st.f_frsize,
         used,
         free,
-        None if pct is None else round(pct, 2),
-        marks.classify(pct),
+        used_pct,
+        marks.classify(used_pct),
     )
 
 
@@ -340,22 +341,8 @@ def _inspect_tree(fd: int, *, cutoff: float, disposable_checkouts: bool) -> int:
     return total
 
 
-def sweep_stale_artifacts(
-    root: Path,
-    rules: Iterable[ScratchRule],
-    *,
-    min_age_s: float = DEFAULT_MIN_AGE_S,
-    dry_run: bool = True,
-    is_active: Callable[[Path], bool] | None = None,
-    protected: Iterable[Path] = (),
-    now: float | None = None,
-) -> SweepReport:
-    """Collect idle directories under ``root`` that match ``rules``.
-
-    ``is_active`` is consulted after a directory is listed and again just before removal,
-    so an owner that registers a name before creating it can never lose a live directory.
-    A path that is, contains or lies within a ``protected`` path is refused.
-    """
+def validate_sweep(root: Path, min_age_s: float) -> Path:
+    """Return the resolved sweep root, or raise ValueError or OSError without deleting."""
     if not math.isfinite(min_age_s) or min_age_s < 0:
         raise ValueError("min_age_s must be finite and nonnegative")
     if not root.is_absolute() or ".." in root.parts or "\0" in str(root):
@@ -365,8 +352,32 @@ def sweep_stale_artifacts(
     real_root = root.resolve(strict=True)
     if real_root == Path("/"):
         raise ValueError("refusing to sweep the filesystem root")
+    with _open_dir(real_root):
+        return real_root
+
+
+def sweep_stale_artifacts(
+    root: Path,
+    rules: Iterable[ScratchRule],
+    *,
+    min_age_s: float = DEFAULT_MIN_AGE_S,
+    dry_run: bool = True,
+    is_active: Callable[[Path], bool] | None = None,
+    protected: Iterable[Path] = (),
+    on_removed: Callable[[Path], None] | None = None,
+    now: float | None = None,
+) -> SweepReport:
+    """Collect idle directories under ``root`` that match ``rules``.
+
+    ``is_active`` is consulted after a directory is listed and again just before removal,
+    so an owner that registers a name before creating it can never lose a live directory.
+    A path that is, contains or lies within a ``protected`` path is refused.
+    ``on_removed`` sees every removed directory, unlike the bounded ``report.items``.
+    """
+    real_root = validate_sweep(root, min_age_s)
     cutoff = (time.time() if now is None else now) - min_age_s
-    pinned = [path.resolve() for path in protected]
+    # Keep the spelling too: a protected symlink needs its own location, not just its target.
+    pinned = [pin for path in protected for pin in (path.absolute(), path.resolve())]
     report = SweepReport(dry_run=dry_run)
     references = _process_references()
 
@@ -382,6 +393,10 @@ def sweep_stale_artifacts(
         ):
             raise _Skip("active", "used by a process")
 
+    def check_mounts(path: Path) -> None:
+        if any(mount.is_relative_to(path) for mount in _mount_points()):
+            raise _Skip("unsafe", "contains a mount")
+
     def visit(parent_fd: int, path: Path, rule: ScratchRule) -> SweepItem:
         shown = str(path.relative_to(real_root))
         try:
@@ -393,23 +408,26 @@ def sweep_stale_artifacts(
             if before.st_dev != os.fstat(parent_fd).st_dev:
                 raise _Skip("unsafe", "mount point")
             check_claims(path, references)
+            # Before the walk: a same-device bind mount would otherwise be entered.
+            check_mounts(path)
             with _open_dir(path.name, parent_fd) as fd:
                 if not os.path.samestat(before, os.fstat(fd)):
                     raise _Skip("active", "replaced during scan")
                 size = _inspect_tree(
                     fd, cutoff=cutoff, disposable_checkouts=rule.disposable_checkouts
                 )
-            if any(mount.is_relative_to(path) for mount in _mount_points()):
-                raise _Skip("unsafe", "contains a mount")
             if dry_run:
                 return SweepItem(shown, "eligible", size)
-            # Sizing a large tree takes time, so look for new users once more.
+            # Sizing a large tree takes time, so look for new users and mounts once more.
             check_claims(path, _process_references())
             if not os.path.samestat(
                 before, os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
             ):
                 raise _Skip("active", "replaced during scan")
+            check_mounts(path)
             shutil.rmtree(path.name, dir_fd=parent_fd)
+            if on_removed is not None:
+                on_removed(path)
             return SweepItem(shown, "removed", size)
         except _Skip as skip:
             return SweepItem(shown, skip.action, reason=skip.reason)
