@@ -48,9 +48,11 @@ def _scrub_pem_blocks(text: str) -> tuple[str, int]:
 _SCRUB_RULES: tuple[tuple[tuple[str, ...], re.Pattern[str], str], ...] = (
     # HTTP Bearer tokens (matched before individual API key prefixes so
     # "Bearer sk-..." collapses to a single deterministic placeholder).
+    # Disjoint \s and token char classes keep this strictly linear O(N) while
+    # catching tokens placed on the line after "Bearer".
     (
         ("bearer",),
-        re.compile(r"(?i)(?<![A-Za-z0-9])Bearer[ \t]+[A-Za-z0-9._~+/=-]{8,}"),
+        re.compile(r"(?i)(?<![A-Za-z0-9])Bearer\s+[A-Za-z0-9._~+/=-]{8,}"),
         "[REDACTED:bearer_token]",
     ),
     # API keys (Anthropic, OpenAI project, live, test, and legacy secret key prefixes).
@@ -80,16 +82,21 @@ _SCRUB_RULES: tuple[tuple[tuple[str, ...], re.Pattern[str], str], ...] = (
     (
         ("xox", "xapp-"),
         re.compile(
-            r"(?<![A-Za-z0-9])(?:" + r"xox" + r"[baprs]-[A-Za-z0-9-]+|xapp-\d-[A-Za-z0-9-]+)"
+            r"(?<![A-Za-z0-9])(?:"
+            + r"xox"
+            + r"[baprs]-[A-Za-z0-9-]+|"
+            + r"xox"
+            + r"e-(?:[0-9]-)?[A-Za-z0-9._-]*[A-Za-z0-9_-]|"
+            + r"xapp-\d-[A-Za-z0-9-]+)"
         ),
         "[REDACTED:slack_token]",
     ),
     (
         ("eyJ",),
         re.compile(
-            r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{4,}"
-            r"(?:\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
-            r"|\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)"
+            r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]+"
+            r"(?:\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+={0,2}"
+            r"|\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+={0,2})"
         ),
         "[REDACTED:jwt]",
     ),
@@ -120,28 +127,73 @@ _SCRUB_RULES: tuple[tuple[tuple[str, ...], re.Pattern[str], str], ...] = (
         re.compile(r"(?:/home|/Users)/[A-Za-z0-9._-]+(?=/|$|[\s\"'`),;:\]])"),
         "[REDACTED:home_path]",
     ),
-    # Email addresses. Local part is bounded to RFC 5321's 64 chars to prevent
-    # quadratic backtracking when '-' or '+' repeats without an '@'.
-    (
-        ("@",),
-        re.compile(
-            r"(?<![A-Za-z0-9._%])[A-Za-z0-9_][A-Za-z0-9._%+-]{0,63}"
-            r"@(?:[A-Za-z0-9-]{1,63}\.){1,10}[A-Za-z]{2,24}"
-            r"(?![A-Za-z0-9_%+-]|\.[A-Za-z0-9])"
-        ),
-        "[REDACTED:email]",
-    ),
 )
 
 _MAX_SCRUB_PASSES = 16
 
 
 _HOME_PATH_RE = re.compile(r"(?:/home|/Users)/[A-Za-z0-9._-]+(?=/|$|[\s\"'`),;:\]])")
-_EMAIL_RE = re.compile(
-    r"(?<![A-Za-z0-9._%])[A-Za-z0-9_][A-Za-z0-9._%+-]{0,63}"
-    r"@(?:[A-Za-z0-9-]{1,63}\.){1,10}[A-Za-z]{2,24}"
-    r"(?![A-Za-z0-9_%+-]|\.[A-Za-z0-9])"
+_EMAIL_DOMAIN_RE = re.compile(
+    r"(?:[A-Za-z0-9-]{1,63}\.){1,10}[A-Za-z]{2,24}(?![A-Za-z0-9_%+-]|\.[A-Za-z0-9])"
 )
+_EMAIL_LOCAL_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._%+-"
+)
+_EMAIL_LOCAL_START_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"
+)
+_EMAIL_PRECEDING_FORBIDDEN = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._%"
+)
+
+
+def _scrub_emails(text: str) -> tuple[str, int]:
+    """Linear-time email scrubbing supporting unbounded local parts.
+
+    Anchoring on ``@`` avoids quadratic backtracking on repeating ``-a`` runs
+    while still redacting emails whose local part exceeds 64 characters and
+    keeping leading diff ``+``/``-`` markers outside the match.
+    """
+    if "@" not in text:
+        return text, 0
+    parts: list[str] = []
+    out_pos = 0
+    scan_floor = 0
+    pos = 0
+    count = 0
+    while True:
+        at = text.find("@", pos)
+        if at < 0:
+            break
+        domain_m = _EMAIL_DOMAIN_RE.match(text, at + 1)
+        if domain_m is None:
+            scan_floor = at + 1
+            pos = at + 1
+            continue
+        i = at - 1
+        while i >= scan_floor and text[i] in _EMAIL_LOCAL_CHARS:
+            i -= 1
+        start = i + 1
+        while start < at and text[start] in "+-":
+            start += 1
+        if (
+            start < at
+            and text[start] in _EMAIL_LOCAL_START_CHARS
+            and (start == 0 or text[start - 1] not in _EMAIL_PRECEDING_FORBIDDEN)
+        ):
+            parts.append(text[out_pos:start])
+            parts.append("[REDACTED:email]")
+            out_pos = domain_m.end()
+            scan_floor = out_pos
+            pos = out_pos
+            count += 1
+        else:
+            scan_floor = at + 1
+            pos = at + 1
+    if count == 0:
+        return text, 0
+    parts.append(text[out_pos:])
+    return "".join(parts), count
 
 
 def scrub_pii(text: str) -> tuple[str, int]:
@@ -154,7 +206,7 @@ def scrub_pii(text: str) -> tuple[str, int]:
             current, c = _HOME_PATH_RE.subn("[REDACTED:home_path]", current)
             pass_count += c
         if "@" in current:
-            current, c = _EMAIL_RE.subn("[REDACTED:email]", current)
+            current, c = _scrub_emails(current)
             pass_count += c
         total += pass_count
         if pass_count == 0:
@@ -189,6 +241,8 @@ def scrub_text(text: str) -> tuple[str, int]:
             if count:
                 pass_redactions += count
                 lowered = None
+        current, email_count = _scrub_emails(current)
+        pass_redactions += email_count
         total_redactions += pass_redactions
         if pass_redactions == 0:
             return current, total_redactions

@@ -74,6 +74,7 @@ from swarmlab.rlvr._secret_guard import (
     load_secrets_from_files,
     redact_context_field,
     redact_secrets,
+    split_and_redact_prompt,
 )
 from swarmlab.rlvr._secret_guard import (
     credential_key as credential_key,
@@ -947,9 +948,9 @@ def _verify_transcript(
             or steps[0].get("tool") != "prompt"
         ):
             raise ValueError
-        prompt = _visible(
-            steps[0].get("input_summary"), str(system["content"]) + "\n\n" + str(user["content"]), 1
-        )
+        sys_text = str(system["content"])
+        user_text = str(user["content"])
+        prompt = _visible(steps[0].get("input_summary"), sys_text + "\n\n" + user_text, 1)
         seen: set[str] = set()
         outputs: list[tuple[int, str]] = []
         i, j = 1, 2
@@ -1005,7 +1006,11 @@ def _verify_transcript(
             raise ValueError
     except (IndexError, KeyError, ValueError, RecursionError):
         return "transcript_mismatch"
-    steps[0].update(input_summary=prompt, prompt_complete=True)
+    steps[0].update(
+        input_summary=prompt,
+        prompt_complete=True,
+        prompt_split_index=len(sys_text),
+    )
     for index, visible in outputs:
         steps[index].update(output_summary=visible, observation_complete=True)
     return "verified"
@@ -1806,25 +1811,29 @@ def _build_tool_trace(
         bounded[0] = {**bounded[0], "trajectory_clipped": True}
     redacted_entries: list[dict[str, object]] = []
     for entry in bounded:
-        # Preserve system/user split when redacting trajectory prompts so a
-        # credential in the user prompt does not wipe the system tool inventory.
+        # Preserve verified system/user boundary when redacting trajectory prompts so
+        # a credential in user does not wipe the system tool inventory, while a blank
+        # line inside a multiline secret/PGP block in system never leaks into user.
         if (
             entry.get("source") == "trajectory"
             and entry.get("tool") == "prompt"
             and isinstance(entry.get("input_summary"), str)
         ):
             raw_prompt = cast(str, entry["input_summary"])
-            sys_part, sep, user_part = raw_prompt.partition("\n\n")
-            if sep:
-                red_prompt = (
-                    redact_context_field(sys_part, effective_extras)
-                    + "\n\n"
-                    + redact_context_field(user_part, effective_extras)
-                )
+            raw_split_idx = entry.get("prompt_split_index")
+            split_idx = raw_split_idx if type(raw_split_idx) is int else None
+            red_sys, red_user, had_sep = split_and_redact_prompt(
+                raw_prompt, effective_extras, split_index=split_idx
+            )
+            if had_sep:
+                red_prompt = red_sys + "\n\n" + red_user
+                new_split_idx: int | None = len(red_sys)
             else:
-                red_prompt = redact_context_field(raw_prompt, effective_extras)
+                red_prompt = red_user
+                new_split_idx = None
             if len(red_prompt) > config.max_trace_field_chars:
                 red_prompt = red_prompt[: config.max_trace_field_chars - 15] + "... [TRUNCATED]"
+                new_split_idx = None
             entry = {**entry, "input_summary": ""}
             cleaned = _redact_obj(
                 entry,
@@ -1834,6 +1843,10 @@ def _build_tool_trace(
             cleaned_dict = _as_dict(cleaned)
             if cleaned_dict is not None:
                 cleaned_dict["input_summary"] = red_prompt
+                if new_split_idx is not None:
+                    cleaned_dict["prompt_split_index"] = new_split_idx
+                else:
+                    cleaned_dict.pop("prompt_split_index", None)
                 redacted_entries.append(cleaned_dict)
             continue
 

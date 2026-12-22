@@ -88,6 +88,7 @@ from swarmlab.rlvr._secret_guard import (
     load_secrets_from_files,
     redact_context_field,
     redact_secrets,
+    split_and_redact_prompt,
 )
 from swarmlab.rlvr._secret_guard import (
     refuse_symlinks_in_path as _refuse_symlinks_in_path,
@@ -647,7 +648,7 @@ def _parse_and_validate_record(
 
     schema_version = obj.get("schema_version")
     if type(schema_version) is not int or schema_version != SCHEMA_VERSION:
-        raise ValueError(f"unsupported or missing schema_version: {schema_version!r}")
+        raise ValueError("unsupported or missing schema_version")
 
     raw_record_id = _as_nonempty_str(obj.get("record_id"))
     raw_run_id = _as_nonempty_str(obj.get("run_id"))
@@ -712,22 +713,22 @@ def _parse_and_validate_record(
 
     evidence_level = obj.get("evidence_level")
     if type(evidence_level) is not int or not (0 <= evidence_level <= 4):
-        raise ValueError(f"invalid evidence_level: {evidence_level!r}")
+        raise ValueError("invalid evidence_level")
 
     replicates = obj.get("replicates")
     if type(replicates) is not int or replicates < 0:
-        raise ValueError(f"invalid replicates: {replicates!r}")
+        raise ValueError("invalid replicates")
 
     promoted = obj.get("promoted")
     if type(promoted) is not bool:
-        raise ValueError(f"invalid promoted: {promoted!r}")
+        raise ValueError("invalid promoted")
 
     def _opt_finite(field_name: str) -> float | None:
         val = obj.get(field_name)
         if val is None:
             return None
         if not _is_finite_number(val):
-            raise ValueError(f"{field_name} must be finite or null, got {val!r}")
+            raise ValueError(f"{field_name} must be finite or null")
         return float(cast(int | float, val))
 
     metric = _opt_finite("metric")
@@ -736,10 +737,10 @@ def _parse_and_validate_record(
 
     raw_reward = obj.get("reward")
     if not _is_finite_number(raw_reward):
-        raise ValueError(f"reward must be finite, got {raw_reward!r}")
+        raise ValueError("reward must be finite")
     reward = float(cast(int | float, raw_reward))
     if not (-1.0 <= reward <= 1.0):
-        raise ValueError(f"reward must be in [-1.0, 1.0], got {reward!r}")
+        raise ValueError("reward must be in [-1.0, 1.0]")
 
     raw_patch = obj.get("patch_diff")
     if not isinstance(raw_patch, str):
@@ -774,7 +775,7 @@ def _parse_and_validate_record(
         raise ValueError("missing required canonical witness_meta.security_acceptance boolean")
     meta_sec = raw_witness_meta.get("security_acceptance")
     if type(meta_sec) is not bool:
-        raise ValueError(f"witness_meta.security_acceptance must be bool, got {meta_sec!r}")
+        raise ValueError("witness_meta.security_acceptance must be bool")
     if "security_acceptance" in obj:
         top_sec = obj.get("security_acceptance")
         if type(top_sec) is not bool or top_sec != meta_sec:
@@ -1020,15 +1021,28 @@ def _build_sft_messages(
 
     prompt_verified = steps[0].get("prompt_complete") is True
     raw_prompt = _complete_text(steps[0].get("input_summary"), verified=prompt_verified)
-    raw_system, sep, raw_task = raw_prompt.partition("\n\n")
-    if not sep:
-        raw_system, raw_task = "Use the available tools and call finish when done.", raw_prompt
-    _complete_text(raw_system, verified=prompt_verified)
-    _complete_text(raw_task, verified=prompt_verified)
-    system = _complete_text(
-        redact_context_field(raw_system, extra_secrets), verified=prompt_verified
+    raw_split_idx = steps[0].get("prompt_split_index")
+    split_idx = raw_split_idx if type(raw_split_idx) is int else None
+    if (
+        split_idx is not None
+        and 0 <= split_idx <= len(raw_prompt) - 2
+        and raw_prompt[split_idx : split_idx + 2] == "\n\n"
+    ):
+        _complete_text(raw_prompt[:split_idx], verified=prompt_verified)
+        _complete_text(raw_prompt[split_idx + 2 :], verified=prompt_verified)
+    else:
+        split_idx = None
+        raw_sys_check, sep_check, raw_task_check = raw_prompt.partition("\n\n")
+        if sep_check:
+            _complete_text(raw_sys_check, verified=prompt_verified)
+            _complete_text(raw_task_check, verified=prompt_verified)
+    red_sys, red_task, had_sep = split_and_redact_prompt(
+        raw_prompt, extra_secrets, split_index=split_idx
     )
-    task = _complete_text(redact_context_field(raw_task, extra_secrets), verified=prompt_verified)
+    if not had_sep:
+        red_sys = "Use the available tools and call finish when done."
+    system = _complete_text(red_sys, verified=prompt_verified)
+    task = _complete_text(red_task, verified=prompt_verified)
     if not system.strip() or not task.strip():
         raise ValueError("empty prompt")
     tools, fallback = _tools(system, steps)
@@ -1377,6 +1391,67 @@ def _select_top_dpo_pairs_for_bucket(
     return heapq.merge(*candidates, key=lambda item: item[0])
 
 
+def _compute_split_keys_by_attempt(
+    pools: Sequence[Mapping[str, Sequence[_ParsedTrace]]],
+    chats: Mapping[str, _Chat],
+) -> dict[str, str]:
+    """Group identical chat content and shared attempt IDs into deterministic split keys.
+
+    Any two attempts that produce identical chat messages are unioned into a
+    single equivalence class keyed by ``min(attempt_ids_in_class)`` so identical
+    chats never land in both train and val, while unique chats keep their exact
+    original ``attempt_id`` split key.
+    """
+    parent: dict[tuple[str, str], tuple[str, str]] = {}
+
+    def _find(node: tuple[str, str]) -> tuple[str, str]:
+        root = node
+        while parent.get(root, root) != root:
+            root = parent[root]
+        while parent.get(node, node) != root:
+            nxt = parent[node]
+            parent[node] = root
+            node = nxt
+        return root
+
+    def _union(left: tuple[str, str], right: tuple[str, str]) -> None:
+        rl = _find(left)
+        rr = _find(right)
+        if rl != rr:
+            if rl < rr:
+                parent[rr] = rl
+            else:
+                parent[rl] = rr
+
+    attempt_nodes: set[str] = set()
+    for pool in pools:
+        for traces in pool.values():
+            for trace in traces:
+                chat = chats.get(trace.record_id)
+                if chat is None:
+                    continue
+                att_node = ("att", trace.attempt_id)
+                parent.setdefault(att_node, att_node)
+                attempt_nodes.add(trace.attempt_id)
+                chat_digest = hashlib.sha256(
+                    json.dumps(chat, sort_keys=True, allow_nan=False).encode("utf-8")
+                ).hexdigest()
+                chat_node = ("chat", chat_digest)
+                parent.setdefault(chat_node, chat_node)
+                _union(att_node, chat_node)
+
+    members_by_root: dict[tuple[str, str], list[str]] = {}
+    for aid in attempt_nodes:
+        members_by_root.setdefault(_find(("att", aid)), []).append(aid)
+
+    split_key_by_attempt: dict[str, str] = {}
+    for members in members_by_root.values():
+        canonical = min(members)
+        for aid in members:
+            split_key_by_attempt[aid] = canonical
+    return split_key_by_attempt
+
+
 def _serialize_jsonl(rows: Sequence[Mapping[str, object]]) -> bytes:
     if not rows:
         return b""
@@ -1624,6 +1699,17 @@ def build_corpus(
                     label = candidate.split
                     invalid_chats[label] = invalid_chats.get(label, 0) + 1
 
+    split_key_by_attempt = _compute_split_keys_by_attempt(
+        (sft_by_problem, rejected_pool_by_problem), chats
+    )
+
+    def _trace_split(trace: _ParsedTrace) -> DatasetSplit:
+        return assign_dataset_split(
+            trace.problem_id,
+            split_key_by_attempt.get(trace.attempt_id, trace.attempt_id),
+            val_ratio=cfg.val_ratio,
+        )
+
     for trace in qualified_sft:
         messages = chats.get(trace.record_id)
         if not messages:
@@ -1647,11 +1733,7 @@ def build_corpus(
                 "model_id": trace.model_id,
             },
         }
-        split_name = assign_dataset_split(
-            trace.problem_id,
-            trace.attempt_id,
-            val_ratio=cfg.val_ratio,
-        )
+        split_name = _trace_split(trace)
         artifact_name = "sft_val.jsonl" if split_name == "val" else "sft_train.jsonl"
         row_drop_reason = _check_serialized_row(sft_row, effective_extras)
         if row_drop_reason is not None:
@@ -1683,7 +1765,7 @@ def build_corpus(
         for c in chosen_list:
             if c.record_id not in chats:
                 continue
-            if assign_dataset_split(c.problem_id, c.attempt_id, val_ratio=cfg.val_ratio) == "val":
+            if _trace_split(c) == "val":
                 chosen_val.append(c)
             else:
                 chosen_train.append(c)
@@ -1693,7 +1775,7 @@ def build_corpus(
         for r in rejected_list:
             if r.record_id not in chats:
                 continue
-            if assign_dataset_split(r.problem_id, r.attempt_id, val_ratio=cfg.val_ratio) == "val":
+            if _trace_split(r) == "val":
                 rejected_val.append(r)
             else:
                 rejected_train.append(r)
@@ -1729,9 +1811,7 @@ def build_corpus(
         for _, chosen, rejected, margin in heapq.merge(
             train_pairs, val_pairs, key=lambda item: item[0]
         ):
-            split_name = assign_dataset_split(
-                problem_id, chosen.attempt_id, val_ratio=cfg.val_ratio
-            )
+            split_name = _trace_split(chosen)
             # TRL conversational DPO: compare the first divergent decision under
             # identical history. Never optimize likelihood of environment output.
             win, loss = chats[chosen.record_id], chats[rejected.record_id]

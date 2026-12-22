@@ -1545,3 +1545,42 @@ def test_command_returncode_fails_closed_without_exit_record() -> None:
         returncode("X0", 3)
     with pytest.raises(ModelAdapterError, match="cleanup timed out"):
         returncode("C", 0)
+
+
+def test_r6_scrub_bearer_newline_and_long_email_linear() -> None:
+    """scrub_text catches newline-split Bearer tokens and >64-char emails in linear time."""
+    import time
+
+    from swarmlab.harness.scrub import scrub_pii
+
+    canary = "CANARYabcdefgh12345"
+    for payload in (
+        f"Bearer\n{canary}",
+        f"Bearer\r\n  {canary}",
+        f"Authorization: Bearer\n  {canary}",
+        f"Authorization: Bearer\n{canary}",
+    ):
+        scrubbed, count = scrub_text(payload)
+        assert count >= 1, f"scrub_text missed {payload!r}"
+        assert canary not in scrubbed, f"scrub_text leaked {payload!r} -> {scrubbed!r}"
+        assert scrub_text(scrubbed) == (scrubbed, 0)
+
+    # Emails with local parts > 64 chars are redacted (matching cebe1f1) while keeping diff +/- intact.
+    long_local = "user_" + ("a" * 80) + ".tag"
+    long_email = f"{long_local}@example.org"
+    diff_sample = f"+{long_email}\n-{long_email}\n ok {long_email}."
+    scrubbed_e, count_e = scrub_text(diff_sample)
+    assert count_e == 3
+    assert long_local not in scrubbed_e
+    assert scrubbed_e == "+[REDACTED:email]\n-[REDACTED:email]\n ok [REDACTED:email]."
+    assert scrub_pii(diff_sample) == (scrubbed_e, 3)
+
+    # Linear-time guarantee on pathological inputs.
+    t0 = time.monotonic()
+    for text in (
+        "-a" * 50_000 + "@example.com",
+        "a@" * 50_000,
+        "Bearer" + " " * 100_000 + "x",
+    ):
+        _ = scrub_text(text)
+    assert time.monotonic() - t0 < 1.0

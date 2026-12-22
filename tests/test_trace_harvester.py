@@ -2463,3 +2463,75 @@ def test_r5_scaling_large_patch_and_adversarial_inputs(tmp_path: Path) -> None:
     report = harvest_to_jsonl([run_dir], out_file)
     assert report.sft_positive == 1
     assert time.monotonic() - t0 < 2.0
+
+
+def test_r6_secrets_file_no_path_leak_utf8_and_min_len(tmp_path: Path) -> None:
+    """--secrets-file errors never leak path/values and reject invalid UTF-8 or <4-char entries."""
+    from swarmlab.rlvr._secret_guard import load_secrets_from_files
+
+    priv_dir = tmp_path / "private_vault_9911"
+    priv_dir.mkdir()
+    real_sec = priv_dir / "real_creds.txt"
+    real_sec.write_text("CANARY_FROM_FILE_9911\n", encoding="utf-8")
+
+    # Direct symlink refusal must not echo path or dir name.
+    sym_file = priv_dir / "link_creds.txt"
+    sym_file.symlink_to(real_sec)
+    with pytest.raises(ValueError) as exc_sym:
+        load_secrets_from_files([sym_file])
+    assert "private_vault_9911" not in str(exc_sym.value)
+    assert "link_creds.txt" not in str(exc_sym.value)
+    assert "symlink" in str(exc_sym.value).lower()
+
+    # Ancestor symlink refusal must not echo path either.
+    sym_dir = tmp_path / "sym_vault_9911"
+    sym_dir.symlink_to(priv_dir)
+    with pytest.raises(ValueError) as exc_anc:
+        load_secrets_from_files([sym_dir / "real_creds.txt"])
+    assert "sym_vault_9911" not in str(exc_anc.value)
+    assert "real_creds.txt" not in str(exc_anc.value)
+
+    # Non-UTF-8 secrets file raises clean ValueError without raw codec offset/bytes.
+    bad_utf8 = priv_dir / "bad_utf8.txt"
+    bad_utf8.write_bytes(b"CANARY_SECRET\xff\xfe\n")
+    with pytest.raises(ValueError, match="valid UTF-8"):
+        load_secrets_from_files([bad_utf8])
+
+    # Overly short entries (<4 chars) rejected cleanly without echoing the entry.
+    short_sec = priv_dir / "short.txt"
+    short_sec.write_text("RED\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="minimum length") as exc_short:
+        load_secrets_from_files([short_sec])
+    assert "RED" not in str(exc_short.value)
+
+
+def test_r6_linear_scaling_repeated_assignments_and_urls() -> None:
+    """Blocker 6: repeated assignments and long URLs run in linear O(N) time without stalls."""
+    import time
+
+    from swarmlab.rlvr._secret_guard import detect_credential
+
+    # Exact R5 Blocker 6 reproducers that previously stalled ~49s at 64 KiB.
+    t0 = time.monotonic()
+    for text in (
+        "token=" * 10_922,
+        "token = a.b, " * 5_000,
+        "https://" + ("a" * 100_000) + "@10.0.0.1/repo",
+        "https://" + ("a" * 100_000),
+    ):
+        assert detect_credential(redact_secrets(text)) is None
+    elapsed_64k = time.monotonic() - t0
+    assert elapsed_64k < 0.5, f"expected linear-time guard, took {elapsed_64k:.3f}s"
+
+    # Linear ratio check: 4x input length must stay well below quadratic 16x growth.
+    small = "token = a.b, " * 2_000
+    large = "token = a.b, " * 8_000
+    t_s0 = time.monotonic()
+    _ = detect_credential(small)
+    _ = redact_secrets(small)
+    dt_small = max(time.monotonic() - t_s0, 1e-4)
+    t_l0 = time.monotonic()
+    _ = detect_credential(large)
+    _ = redact_secrets(large)
+    dt_large = time.monotonic() - t_l0
+    assert dt_large < 0.25 and (dt_large / dt_small) < 10.0
