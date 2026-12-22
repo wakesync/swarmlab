@@ -32,6 +32,7 @@ from swarmlab.contracts import (
     compute_attempt_id,
     compute_receipt_id,
 )
+from swarmlab.contracts.ledger_import import file_view
 from swarmlab.core.relay import SeedCandidate, can_promote_frontier, witnessed_median
 
 type Row = dict[str, Any]
@@ -518,7 +519,8 @@ def _observe(job: Job, p: Pack, digest: str) -> Row:
         raise InvalidPool("failed episode or mismatched coordinator attempts")
     if summary["submitted"] != len(verdicts):
         raise InvalidPool("missing oracle verdicts")
-    score = _frontier(job.directory / "ledger", p, digest, verdicts)
+    with file_view(_safe(job.directory / "ledger")) as ledger:
+        score = _frontier(ledger, p, digest, verdicts)
     return dict(
         **score,
         **telemetry,

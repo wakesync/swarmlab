@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from collections.abc import Generator, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -72,7 +73,18 @@ class TelemetryStore:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         # Autocommit mode: transactions are opened explicitly with BEGIN IMMEDIATE.
         self._conn = sqlite3.connect(str(self._path), isolation_level=None, timeout=30.0)
-        self._conn.execute("PRAGMA journal_mode=WAL")
+        # Simultaneous first opens can return SQLITE_BUSY during the WAL switch
+        # without invoking SQLite's normal busy handler.
+        deadline = time.monotonic() + 30.0
+        while True:
+            try:
+                self._conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                break
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                    self._conn.close()
+                    raise
+                time.sleep(0.02)
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         for statement in _SCHEMA:
