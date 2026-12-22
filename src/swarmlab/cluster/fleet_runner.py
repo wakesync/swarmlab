@@ -38,6 +38,7 @@ import logging
 import math
 import os
 import queue
+import random
 import re
 import secrets
 import shlex
@@ -114,7 +115,13 @@ from swarmlab.core.map_elites import (
 )
 from swarmlab.core.referee import RefereeConfig
 from swarmlab.core.witness_pool import accepts_shape, has_slot
-from swarmlab.harness.file_lock import snapshot_lock
+from swarmlab.harness.file_lock import (
+    DEFAULT_LOCK_TIMEOUT_S,
+    SNAPSHOT_LOCK_TIMEOUT_REASON,
+    STARTUP_LOCK_TIMEOUT_S,
+    SnapshotLockTimeoutError,
+    snapshot_lock,
+)
 from swarmlab.harness.live_agent import (
     DEFAULT_EVIDENCE_FLOOR,
     AgentLimits,
@@ -124,6 +131,7 @@ from swarmlab.harness.live_agent import (
     BudgetMeter,
     ChatClient,
     FrontierHint,
+    LedgerPreload,
     LiveMicroVMAgent,
     LiveRunOutcome,
     ModelPricing,
@@ -142,10 +150,12 @@ from swarmlab.harness.live_agent import (
     WorkerProtocolError,
     guarded_frontier,
     is_substantive_unified_diff,
+    preload_ledger_snapshot,
     resolve_effective_baseline,
     sanitize_untrusted_hint,
     validate_worker_token,
     verify_ledger_attempt,
+    verify_ledger_attempts,
     witness_rpc,
 )
 from swarmlab.harness.referee_adapter import make_two_gate_referee_factory
@@ -366,6 +376,37 @@ def _load_archive(
     except UnicodeDecodeError as exc:
         raise ValueError(f"niche archive is not valid UTF-8: {path}") from exc
     return _parse_archive_envelope(raw_text)
+
+
+_BACKPRESSURE_REASONS = frozenset({SNAPSHOT_LOCK_TIMEOUT_REASON, "witness_admission_timeout"})
+
+
+def _pending_niche_dir(archive_path: Path) -> Path:
+    return archive_path.parent / f".{archive_path.name}.pending"
+
+
+def _record_pending_niche_insert(archive_path: Path, problem_id: str, attempt_id: str) -> None:
+    """Record a zero-trust attempt ID marker so a skipped niche insert recovers from the ledger."""
+    pending_dir = _pending_niche_dir(archive_path)
+    try:
+        pending_dir.mkdir(parents=True, exist_ok=True)
+        marker = pending_dir / f"{attempt_id}.json"
+        if marker.exists():
+            return
+        payload = json.dumps(
+            {"attempt_id": attempt_id, "problem_id": problem_id}, sort_keys=True
+        ).encode("utf-8")
+        fd, tmp = tempfile.mkstemp(prefix=".pending-niche-", suffix=".tmp", dir=pending_dir)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, marker)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+    except OSError:
+        return
 
 
 def _clean_archive_temps(path: Path) -> str:
@@ -1285,9 +1326,10 @@ class FleetSummary:
         default_factory=list[dict[str, object] | None]
     )
     best: dict[str, float | None] = field(default_factory=dict[str, float | None])
+    infrastructure_error: str | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        out: dict[str, object] = {
             "episodes_started": self.episodes_started,
             "episodes_finished": self.episodes_finished,
             "submitted": self.submitted,
@@ -1302,6 +1344,10 @@ class FleetSummary:
             "best": dict(sorted(self.best.items())),
             **leg_table(self.legs, niche_meta=self.leg_niches or None),
         }
+        if self.infrastructure_error and not self.promoted and not self.submitted:
+            out["infra_error"] = True
+            out["infra_error_reason"] = self.infrastructure_error
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -1489,12 +1535,21 @@ class FleetRunner:
         self._archive_envelope: _FleetArchiveEnvelope | None = None
         self._niche_inflight: dict[str, int] = {}
         self._niche_wave_selected: set[str] = set()
+        preloads: dict[str, LedgerPreload] = {}
         if config.niche_archive:
-            self._init_niche_archive()
+            problem0 = config.tasks[0].problem
+            preloads[problem0.problem_id] = preload_ledger_snapshot(
+                config.ledger_root, problem0.problem_id, include_attempts=True
+            )
+            self._init_niche_archive(preloaded=preloads[problem0.problem_id])
         for task in config.tasks:
-            self._refresh_frontier(task.problem)
+            self._refresh_frontier(
+                task.problem,
+                timeout=STARTUP_LOCK_TIMEOUT_S,
+                preloaded=preloads.get(task.problem.problem_id),
+            )
 
-    def _init_niche_archive(self) -> None:
+    def _init_niche_archive(self, *, preloaded: LedgerPreload | None = None) -> None:
         config = self._config
         problem = config.tasks[0].problem
         archive_path = (
@@ -1503,11 +1558,171 @@ class FleetRunner:
             else _default_archive_path(config.ledger_root, problem)
         )
         _reject_symlink_path(archive_path, trusted_root=config.ledger_root)
-        with snapshot_lock(archive_path):
-            _clean_archive_temps(archive_path)
-            self._initialize_locked(archive_path)
+        snapshot = (
+            preloaded
+            if preloaded is not None
+            else preload_ledger_snapshot(
+                config.ledger_root, problem.problem_id, include_attempts=False
+            )
+        )
+        deadline = time.monotonic() + STARTUP_LOCK_TIMEOUT_S
+        delay = 0.02
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SnapshotLockTimeoutError(
+                    f"Timed out after {STARTUP_LOCK_TIMEOUT_S}s initializing niche archive {archive_path}"
+                )
+            with snapshot_lock(archive_path, timeout=remaining):
+                _clean_archive_temps(archive_path)
+                relay_budget = min(remaining, 2.0) if remaining > 2.5 else remaining
+                try:
+                    self._initialize_locked(
+                        archive_path,
+                        preloaded=snapshot,
+                        relay_timeout=relay_budget,
+                    )
+                    return
+                except TimeoutError:
+                    if relay_budget >= remaining:
+                        raise
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise SnapshotLockTimeoutError(
+                    f"Timed out after {STARTUP_LOCK_TIMEOUT_S}s initializing niche archive {archive_path}"
+                )
+            time.sleep(min(left, delay * random.uniform(0.5, 1.5)))
+            delay = min(0.25, delay * 1.5)
 
-    def _initialize_locked(self, archive_path: Path) -> None:
+    def _apply_pending_niche_inserts_locked(
+        self,
+        archive_path: Path,
+        problem: ProblemSpec,
+        archive: NicheArchive,
+        envelope: _FleetArchiveEnvelope,
+        *,
+        preloaded: LedgerPreload | None = None,
+        relay_timeout: float = DEFAULT_LOCK_TIMEOUT_S,
+        persist: bool = True,
+    ) -> tuple[NicheArchive, bool, list[Path]]:
+        """Recover niche inserts skipped by earlier archive timeouts from verified ledger batches."""
+        pending_dir = _pending_niche_dir(archive_path)
+        if not pending_dir.is_dir():
+            return archive, False, []
+        markers: list[tuple[str, Path]] = []
+        stale_paths: list[Path] = []
+        for path in sorted(pending_dir.glob("*.json"), key=lambda p: p.name):
+            if path.name.startswith("."):
+                continue
+            try:
+                raw = json.loads(path.read_text("utf-8"))
+            except (OSError, ValueError):
+                stale_paths.append(path)
+                continue
+            if not isinstance(raw, dict):
+                stale_paths.append(path)
+                continue
+            marker_obj = cast(dict[str, object], raw)
+            aid = marker_obj.get("attempt_id")
+            pid = marker_obj.get("problem_id")
+            if not isinstance(aid, str) or not aid or pid != problem.problem_id:
+                stale_paths.append(path)
+                continue
+            if aid in archive.seen_attempt_ids:
+                stale_paths.append(path)
+                continue
+            markers.append((aid, path))
+        for stale in stale_paths:
+            with contextlib.suppress(OSError):
+                stale.unlink(missing_ok=True)
+        if not markers:
+            return archive, False, []
+        config = self._config
+        direction = problem.verifier.direction.value
+        effective_baseline = resolve_effective_baseline(problem, config.limits.baseline_metric)
+        with self._ledger_lock:
+            verified_map = verify_ledger_attempts(
+                config.ledger_root,
+                problem,
+                [aid for aid, _ in markers],
+                config.evidence_floor,
+                config.min_witness_replicates,
+                timeout=relay_timeout,
+                preloaded=preloaded,
+            )
+        updated = archive
+        changed = False
+        resolved_paths: list[Path] = []
+        for aid, path in markers:
+            verified = verified_map.get(aid)
+            if verified is None:
+                continue
+            attempt, candidate = verified
+            descriptor = describe_unified_diff(attempt.patch_diff, axis=updated.config.axis)
+            if not descriptor.touched_paths:
+                resolved_paths.append(path)
+                continue
+            baseline_ok = effective_baseline is None or (
+                candidate.metric <= effective_baseline
+                if direction == "minimize"
+                else candidate.metric >= effective_baseline
+            )
+            if not baseline_ok:
+                resolved_paths.append(path)
+                continue
+            entry = NicheEntry(
+                attempt_id=attempt.attempt_id,
+                niche_key=descriptor.niche_key,
+                metric=candidate.metric,
+                parent_attempt_id=attempt.parent_attempt_id,
+                descriptor=descriptor,
+                step_added=len(updated.seen_attempt_ids) + 1,
+            )
+            parent_entry = (
+                updated.get_by_attempt_id(attempt.parent_attempt_id)
+                if attempt.parent_attempt_id
+                else None
+            )
+            next_archive, insert_result = updated.insert(entry)
+            if insert_result.accepted:
+                if (
+                    attempt.parent_attempt_id is not None
+                    and parent_entry is not None
+                    and _improves_over(
+                        entry.metric,
+                        parent_entry.metric,
+                        direction=next_archive.direction,
+                        min_delta=next_archive.config.min_delta,
+                        noise_floor_ratio=next_archive.config.noise_floor_ratio,
+                    )
+                ):
+                    next_archive = next_archive.record_offspring_outcome(
+                        attempt.parent_attempt_id, improved=True
+                    )
+                updated = next_archive
+                changed = True
+            resolved_paths.append(path)
+        if persist:
+            if changed:
+                _save_archive(
+                    archive_path,
+                    updated,
+                    envelope=envelope,
+                    trusted_root=config.ledger_root,
+                )
+            for path in resolved_paths:
+                with contextlib.suppress(OSError):
+                    path.unlink(missing_ok=True)
+            resolved_paths = []
+        return updated, changed, resolved_paths
+
+    def _initialize_locked(
+        self,
+        archive_path: Path,
+        *,
+        preloaded: LedgerPreload | None = None,
+        relay_timeout: float = DEFAULT_LOCK_TIMEOUT_S,
+    ) -> None:
         config = self._config
         problem = config.tasks[0].problem
         direction = problem.verifier.direction.value
@@ -1575,35 +1790,39 @@ class FleetRunner:
 
             valid_entries: dict[str, NicheEntry] = {}
             dropped_ids: set[str] = set()
+            sorted_entries = sorted(loaded_archive.entries.items())
             with self._ledger_lock:
-                for key, entry in sorted(loaded_archive.entries.items()):
-                    verified = verify_ledger_attempt(
-                        config.ledger_root,
-                        problem,
-                        entry.attempt_id,
-                        config.evidence_floor,
-                        config.min_witness_replicates,
-                    )
-                    if verified is None:
-                        dropped_ids.add(entry.attempt_id)
-                        continue
-                    attempt, candidate = verified
-                    recomputed = describe_unified_diff(attempt.patch_diff, axis=config.niche_axis)
-                    baseline_ok = effective_baseline is None or (
-                        candidate.metric <= effective_baseline
-                        if direction == "minimize"
-                        else candidate.metric >= effective_baseline
-                    )
-                    if (
-                        recomputed != entry.descriptor
-                        or recomputed.niche_key != entry.niche_key
-                        or candidate.metric != entry.metric
-                        or attempt.parent_attempt_id != entry.parent_attempt_id
-                        or not baseline_ok
-                    ):
-                        dropped_ids.add(entry.attempt_id)
-                        continue
-                    valid_entries[key] = entry
+                verified_map = verify_ledger_attempts(
+                    config.ledger_root,
+                    problem,
+                    [entry.attempt_id for _, entry in sorted_entries],
+                    config.evidence_floor,
+                    config.min_witness_replicates,
+                    timeout=relay_timeout,
+                    preloaded=preloaded,
+                )
+            for key, entry in sorted_entries:
+                verified = verified_map.get(entry.attempt_id)
+                if verified is None:
+                    dropped_ids.add(entry.attempt_id)
+                    continue
+                attempt, candidate = verified
+                recomputed = describe_unified_diff(attempt.patch_diff, axis=config.niche_axis)
+                baseline_ok = effective_baseline is None or (
+                    candidate.metric <= effective_baseline
+                    if direction == "minimize"
+                    else candidate.metric >= effective_baseline
+                )
+                if (
+                    recomputed != entry.descriptor
+                    or recomputed.niche_key != entry.niche_key
+                    or candidate.metric != entry.metric
+                    or attempt.parent_attempt_id != entry.parent_attempt_id
+                    or not baseline_ok
+                ):
+                    dropped_ids.add(entry.attempt_id)
+                    continue
+                valid_entries[key] = entry
             if dropped_ids:
                 logging.getLogger(__name__).warning(
                     "Dropped %d niche archive entries failing ledger reconciliation for %s",
@@ -1617,19 +1836,48 @@ class FleetRunner:
                     entries=valid_entries,
                     seen_attempt_ids=loaded_archive.seen_attempt_ids - dropped_ids,
                 )
+                archive, _, resolved_markers = self._apply_pending_niche_inserts_locked(
+                    archive_path,
+                    problem,
+                    archive,
+                    expected_envelope,
+                    preloaded=preloaded,
+                    relay_timeout=relay_timeout,
+                    persist=False,
+                )
                 _save_archive(
                     archive_path,
                     archive,
                     envelope=expected_envelope,
                     trusted_root=config.ledger_root,
                 )
+                for marker in resolved_markers:
+                    with contextlib.suppress(OSError):
+                        marker.unlink(missing_ok=True)
             else:
-                archive = loaded_archive
+                archive, _, _ = self._apply_pending_niche_inserts_locked(
+                    archive_path,
+                    problem,
+                    loaded_archive,
+                    expected_envelope,
+                    preloaded=preloaded,
+                    relay_timeout=relay_timeout,
+                    persist=True,
+                )
         else:
             archive = NicheArchive(
                 direction=direction,
                 baseline_metric=effective_baseline,
                 config=expected_cfg,
+            )
+            archive, _, resolved_markers = self._apply_pending_niche_inserts_locked(
+                archive_path,
+                problem,
+                archive,
+                expected_envelope,
+                preloaded=preloaded,
+                relay_timeout=relay_timeout,
+                persist=False,
             )
             _save_archive(
                 archive_path,
@@ -1637,12 +1885,21 @@ class FleetRunner:
                 envelope=expected_envelope,
                 trusted_root=config.ledger_root,
             )
+            for marker in resolved_markers:
+                with contextlib.suppress(OSError):
+                    marker.unlink(missing_ok=True)
         self._archive_path = archive_path
         self._archive_envelope = expected_envelope
         self._archive = archive
 
     @contextlib.contextmanager
-    def _archive_update(self, problem_id: str, operation: str) -> Generator[bool]:
+    def _archive_update(
+        self,
+        problem_id: str,
+        operation: str,
+        *,
+        on_timeout: Callable[[], None] | None = None,
+    ) -> Generator[bool]:
         """Serialize local reservations first, then rebase on the latest disk state."""
         with contextlib.ExitStack() as stack:
             stack.enter_context(self._archive_lock)
@@ -1666,6 +1923,8 @@ class FleetRunner:
                 self._archive = current
             except (OSError, ValueError) as exc:
                 stack.close()
+                if isinstance(exc, TimeoutError) and on_timeout is not None:
+                    on_timeout()
                 self._emit(
                     "niche.error",
                     {
@@ -1742,11 +2001,23 @@ class FleetRunner:
 
     # -- frontier ---------------------------------------------------------
 
-    def _refresh_frontier(self, problem: ProblemSpec) -> _Frontier:
+    def _refresh_frontier(
+        self,
+        problem: ProblemSpec,
+        *,
+        timeout: float = DEFAULT_LOCK_TIMEOUT_S,
+        preloaded: LedgerPreload | None = None,
+    ) -> _Frontier:
         with self._frontier_lock:
-            return self._refresh_frontier_locked(problem)
+            return self._refresh_frontier_locked(problem, timeout=timeout, preloaded=preloaded)
 
-    def _refresh_frontier_locked(self, problem: ProblemSpec) -> _Frontier:
+    def _refresh_frontier_locked(
+        self,
+        problem: ProblemSpec,
+        *,
+        timeout: float = DEFAULT_LOCK_TIMEOUT_S,
+        preloaded: LedgerPreload | None = None,
+    ) -> _Frontier:
         store = LedgerStore(self._config.ledger_root)
         effective_baseline = resolve_effective_baseline(
             problem, self._config.limits.baseline_metric
@@ -1758,6 +2029,8 @@ class FleetRunner:
                 self._config.evidence_floor,
                 self._policy,
                 baseline_metric=self._config.limits.baseline_metric,
+                timeout=timeout,
+                preloaded=preloaded,
             )
         score = seed.metric if seed else effective_baseline
         summary = ""
@@ -2413,7 +2686,9 @@ class FleetRunner:
                     if self._replays is not None:
                         submission = agent.pending_submission
                         agent.pending_submission = None
-                    failed = outcome.status == "worker_error"
+                    failed = (
+                        outcome.status == "worker_error" and outcome.infrastructure_error is None
+                    )
                 except Exception as exc:
                     failed = True
                     outcome = agent.partial_outcome or LiveRunOutcome(
@@ -2497,7 +2772,8 @@ class FleetRunner:
                             problem,
                             board_episode,
                             outcome,
-                            outcome.status == "worker_error",
+                            outcome.status == "worker_error"
+                            and outcome.infrastructure_error is None,
                             queued=True,
                         )
                 except BaseException as exc:
@@ -2591,7 +2867,14 @@ class FleetRunner:
             self._budget_stop_check(outcome)
             if board_failed:
                 self.stop("board finalization failed")
-        self.write_status()
+        try:
+            self.write_status()
+        except TimeoutError as exc:
+            logging.getLogger(__name__).warning(
+                "Non-fatal status snapshot lock timeout for %s: %s",
+                problem.problem_id,
+                exc,
+            )
         return outcome
 
     def _episode_llm(self, index: int, lease: GatewaySlotLease | None) -> ChatClient:
@@ -2606,6 +2889,48 @@ class FleetRunner:
     def _release_gateway_lease(self, lease: GatewaySlotLease | None) -> None:
         if lease is not None and self._gateway_slots is not None:
             self._gateway_slots.release(lease)
+
+    def _frontier_from_recorded_outcome(
+        self,
+        problem: ProblemSpec,
+        outcome: LiveRunOutcome,
+        before: FrontierHint | None,
+    ) -> _Frontier | None:
+        """Fallback frontier update from an already-published outcome if refresh times out."""
+        if not outcome.promoted or outcome.candidate is None or outcome.attempt is None:
+            with self._lock:
+                return self._frontiers.get(problem.problem_id)
+        candidate = outcome.candidate
+        attempt = outcome.attempt
+        diff = attempt.patch_diff
+        if len(diff) > _HINT_DIFF_CHARS:
+            diff = diff[:_HINT_DIFF_CHARS] + "\n...[diff truncated]"
+        summary = sanitize_untrusted_hint(
+            f"best attempt {attempt.attempt_id[:16]} by {attempt.contributor_id} "
+            f"(metric {candidate.metric}): {attempt.hypothesis[:600]}\n"
+            f"verified diff:\n{diff}"
+        )
+        frontier = _Frontier(
+            seed=candidate,
+            best_metric=candidate.metric,
+            best_attempt_id=attempt.attempt_id,
+            contributor_id=attempt.contributor_id,
+            marginal_delta=outcome.marginal_delta,
+            summary=summary,
+            updated_at=datetime.now(UTC),
+        )
+        with self._lock:
+            existing = self._frontiers.get(problem.problem_id)
+            if (
+                existing is not None
+                and existing.best_metric is not None
+                and before is not None
+                and existing.best_attempt_id != before.best_attempt_id
+            ):
+                return existing
+            self._frontiers[problem.problem_id] = frontier
+            self._summary.best[problem.problem_id] = candidate.metric
+        return frontier
 
     def _account(
         self, problem: ProblemSpec, outcome: LiveRunOutcome, *, queued: bool = False
@@ -2630,7 +2955,8 @@ class FleetRunner:
                 Verdict.TIMEOUT,
             ):
                 summary.errors += 1
-                self._consecutive_errors += 1
+                if outcome.infrastructure_error not in _BACKPRESSURE_REASONS:
+                    self._consecutive_errors += 1
             else:
                 self._consecutive_errors = 0
             too_many = self._consecutive_errors >= self._config.max_consecutive_errors
@@ -2639,8 +2965,18 @@ class FleetRunner:
         if outcome.receipt is not None:
             with self._frontier_lock:
                 before = self.frontier_hint(problem.problem_id)
-                frontier = self._refresh_frontier(problem)
-                if before is None or frontier.best_attempt_id != before.best_attempt_id:
+                try:
+                    frontier: _Frontier | None = self._refresh_frontier(problem)
+                except TimeoutError as exc:
+                    logging.getLogger(__name__).warning(
+                        "Non-fatal post-publication frontier refresh timeout for %s: %s",
+                        problem.problem_id,
+                        exc,
+                    )
+                    frontier = self._frontier_from_recorded_outcome(problem, outcome, before)
+                if frontier is not None and (
+                    before is None or frontier.best_attempt_id != before.best_attempt_id
+                ):
                     self._emit_frontier(problem.problem_id, frontier)
 
         hint = outcome.leg_hint
@@ -2653,7 +2989,15 @@ class FleetRunner:
             if win:
                 summary.promoted += 1
             state = self._relay.get(problem.problem_id, relay.RelayState())
-            self._relay[problem.problem_id] = relay.record_leg_outcome(state, win)
+            if outcome.infrastructure_error:
+                self._relay[problem.problem_id] = state
+                if (
+                    summary.infrastructure_error is None
+                    or summary.infrastructure_error in _BACKPRESSURE_REASONS
+                ):
+                    summary.infrastructure_error = outcome.infrastructure_error
+            else:
+                self._relay[problem.problem_id] = relay.record_leg_outcome(state, win)
             seed_score = (
                 (
                     hint.seed_parent_metric
@@ -2817,13 +3161,30 @@ class FleetRunner:
         event_payload: dict[str, object] | None = None
         error_payload: dict[str, object] | None = None
         returned_result: InsertResult | None = None
-        with self._archive_update(problem.problem_id, "insert") as ready:
+        archive_path = self._archive_path
+        with self._archive_update(
+            problem.problem_id,
+            "insert",
+            on_timeout=lambda: _record_pending_niche_insert(
+                archive_path, problem.problem_id, attempt.attempt_id
+            ),
+        ) as ready:
             if not ready:
                 return None
             archive = self._archive
             envelope = self._archive_envelope
             if archive is None or envelope is None:
                 return None
+            with contextlib.suppress(TimeoutError):
+                archive, recovered_changed, _ = self._apply_pending_niche_inserts_locked(
+                    archive_path,
+                    problem,
+                    archive,
+                    envelope,
+                    persist=True,
+                )
+                if recovered_changed:
+                    self._archive = archive
             step_added = len(archive.seen_attempt_ids) + 1
             entry = NicheEntry(
                 attempt_id=attempt.attempt_id,
@@ -4485,6 +4846,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     except TransientPreflightError as exc:
         sys.stderr.write(f"error: {exc}; retry later\n")
         return 1
+    except TimeoutError as exc:
+        sys.stderr.write(f"error: {exc}; retry later\n")
+        summary = FleetSummary(
+            stop_reason=SNAPSHOT_LOCK_TIMEOUT_REASON,
+            infrastructure_error=SNAPSHOT_LOCK_TIMEOUT_REASON,
+        )
+        sys.stdout.write(json.dumps(summary.to_dict(), sort_keys=True) + "\n")
+        return 0
     except (OSError, ValueError) as exc:
         sys.stderr.write(f"error: {exc}\n")
         return 2

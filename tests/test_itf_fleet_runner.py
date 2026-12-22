@@ -16,7 +16,10 @@ def expected(s: Fleet) -> set[Fleet]:
     pending = verifying or s.work in {"queued", "waiting_relay"}
     ordinary = s.reason in {"signal", "budget"}
     assert s.receipts <= 1
-    assert s.work != "cancelled" or (s.receipts == 0 and s.usage == 1)
+    assert s.work != "cancelled" or (s.receipts == 0 and s.usage == 1 and s.spool == "none")
+    assert s.work != "infrastructure_timeout" or (s.spool == "recoverable" and s.receipts == 0)
+    assert s.work != "waiting_relay" or s.spool == "owned"
+    assert s.work != "recovered" or (s.receipts == 1 and s.spool == "none")
     assert not s.fatal or (s.reason == "strict_jail_error" and s.code == 2)
     assert s.reader_closed <= 1
     result: set[Fleet] = set()
@@ -27,6 +30,12 @@ def expected(s: Fleet) -> set[Fleet]:
             result.update((s, replace(s, pipe_open=False, reader_closed=1)))
     else:
         assert s.reader_closed == 1 and s.reader_owner != "none"
+    if s.spool == "recoverable":
+        if s.work == "published":
+            result.add(replace(s, spool="none"))
+        else:
+            assert s.work == "infrastructure_timeout"
+            result.add(replace(s, work="recovered", spool="none", receipts=s.receipts + 1))
     if s.phase == "stopped":
         assert not pending
         return result | {s}
@@ -35,10 +44,21 @@ def expected(s: Fleet) -> set[Fleet]:
     if s.work == "queued":
         result.add(replace(s, work="verifying_async"))
     if verifying:
-        result.add(replace(s, work="waiting_relay"))
+        result.add(replace(s, work="waiting_relay", spool="owned"))
     if s.work == "waiting_relay":
-        result.add(replace(s, work="infrastructure_timeout"))
-        result.add(replace(s, work="published", receipts=s.receipts + 1, grace=ordinary))
+        result.add(replace(s, work="infrastructure_timeout", spool="recoverable"))
+        result.add(
+            replace(s, work="published", spool="none", receipts=s.receipts + 1, grace=ordinary)
+        )
+        result.add(
+            replace(
+                s,
+                work="published",
+                spool="recoverable",
+                receipts=s.receipts + 1,
+                grace=ordinary,
+            )
+        )
     if s.phase == "running":
         result.add(replace(s, phase="draining_normal"))
     if s.reason == "none":
@@ -57,7 +77,14 @@ def expected(s: Fleet) -> set[Fleet]:
             )
         )
     if s.phase == "draining_stop":
-        result.add(replace(s, phase="escalated", work="cancelled" if pending else s.work))
+        result.add(
+            replace(
+                s,
+                phase="escalated",
+                work="cancelled" if pending else s.work,
+                spool="none" if pending else s.spool,
+            )
+        )
     if s.phase != "running" and not pending:
         result.add(replace(s, phase="stopped"))
     return result
@@ -77,13 +104,18 @@ def explore(machine: Lifecycle) -> None:
         seen.add(state)
         todo.update(parity(machine, state) - seen)
     assert any(s.phase == "stopped" and s.grace for s in seen)
+    assert any(s.work == "infrastructure_timeout" and s.spool == "recoverable" for s in seen)
+    assert any(s.work == "recovered" and s.receipts == 1 and s.spool == "none" for s in seen)
+    assert any(s.work == "published" and s.spool == "recoverable" for s in seen)
 
 
 def test_exhaustive() -> None:
     explore(Lifecycle())
 
 
-@pytest.mark.parametrize("fault", ["mask", "late", "double"])
+@pytest.mark.parametrize(
+    "fault", ["mask", "late", "double", "timeout_drop", "cancel_recover", "dup_recover"]
+)
 def test_mutant(fault: str) -> None:
     class Broken(Lifecycle):
         def step(self, state: Fleet, action: str) -> Fleet:
@@ -94,6 +126,12 @@ def test_mutant(fault: str) -> None:
                 return replace(after, receipts=1)
             if fault == "double" and action == "close":
                 return replace(after, reader_closed=2)
+            if fault == "timeout_drop" and action == "infrastructure_timeout":
+                return replace(after, spool="none")
+            if fault == "cancel_recover" and action == "force" and state.work == "waiting_relay":
+                return replace(after, spool="recoverable")
+            if fault == "dup_recover" and action == "recover" and state.work == "published":
+                return replace(after, receipts=after.receipts + 1)
             return after
 
     with pytest.raises(AssertionError):
@@ -138,6 +176,9 @@ def test_replay(tmp_path: Path) -> None:
     assert any(s.phase == "escalated" and s.work == "cancelled" for s in seen)
     assert any(s.overridden for s in seen)
     assert any(s.reader_owner == "cleanup" and not s.pipe_open for s in seen)
+    assert any(s.work == "infrastructure_timeout" and s.spool == "recoverable" for s in seen)
+    assert any(s.work == "recovered" and s.receipts == 1 for s in seen)
+    assert any(s.work == "published" and s.spool == "recoverable" for s in seen)
 
 
 @pytest.mark.parametrize("helper", ["reason_after", "claim_reader"])

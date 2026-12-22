@@ -39,14 +39,17 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import fcntl
 import hashlib
 import json
 import logging
 import math
 import os
 import re
+import secrets
 import shlex
 import socket
+import stat
 import tempfile
 import threading
 import time
@@ -68,6 +71,7 @@ from pydantic import TypeAdapter
 from swarmlab.contracts import (
     Attempt,
     EvidenceLevel,
+    LedgerIntegrityError,
     LedgerStore,
     ModelInfo,
     ProblemSpec,
@@ -77,10 +81,12 @@ from swarmlab.contracts import (
     TrajectoryRecord,
     Verdict,
     VerificationReceipt,
+    attempt_id_matches_content,
     compute_attempt_id,
     compute_frontier,
     compute_marginal_delta,
     compute_receipt_id,
+    receipt_id_matches_content,
     sha256_text,
 )
 from swarmlab.contracts.board import BoardError, BoardIntegrityError, board_read_event
@@ -95,9 +101,16 @@ from swarmlab.contracts.fp2 import (
 )
 from swarmlab.contracts.frontier import FrontierSnapshot, receipt_replay_key
 from swarmlab.contracts.invariants import max_evidence_level
+from swarmlab.core import fleet_runner as fleet_lifecycle
 from swarmlab.core import relay
 from swarmlab.core.map_elites import describe_unified_diff
-from swarmlab.harness.file_lock import snapshot_lock
+from swarmlab.harness.file_lock import (
+    DEFAULT_LOCK_TIMEOUT_S,
+    PUBLICATION_LOCK_TIMEOUT_S,
+    SNAPSHOT_LOCK_TIMEOUT_REASON,
+    fsync_dir,
+    snapshot_lock,
+)
 from swarmlab.harness.freehand import ResourceMeter, neutralize_prompt_labels
 from swarmlab.harness.reference_bench import bench_command
 from swarmlab.harness.scrub import scrub_text
@@ -178,6 +191,7 @@ __all__ = [
     "sha256_utf8",
     "validate_worker_token",
     "verify_ledger_attempt",
+    "verify_ledger_attempts",
     "verify_with_remote_witness",
     "wire_prompt_token_upper_bound",
 ]
@@ -2839,7 +2853,9 @@ def measured_candidate(
 
 
 def publish_batch(root: Path, problem: ProblemSpec, batches: list[list[str]]) -> None:
-    _atomic_write(root / "relay" / f"{problem.problem_id}.json", json.dumps(batches).encode())
+    path = root / "relay" / f"{problem.problem_id}.json"
+    _atomic_write(path, json.dumps(batches).encode())
+    fsync_dir(path.parent)
 
 
 _RELAY_BATCHES = TypeAdapter(list[list[str]])
@@ -2965,25 +2981,679 @@ def is_substantive_unified_diff(patch_diff: str) -> bool:
     return record_is_substantive()
 
 
+PENDING_BATCHES_DIR = "pending_batches"
+_PENDING_BATCH_SCHEMA = "swarmlab.pending-batch.v1"
+_MAX_PENDING_BATCH_BYTES = 16 * 1024 * 1024
+_BATCH_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+
+
+@dataclass(frozen=True)
+class _CachedRecord[M]:
+    ino: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+    record: M
+
+
+@dataclass(frozen=True)
+class LedgerPreload:
+    """Unlocked immutable snapshot used to avoid re-parsing under the relay lock."""
+
+    receipts: dict[str, _CachedRecord[VerificationReceipt]]
+    attempts: dict[str, _CachedRecord[Attempt]] | None = None
+
+
+@dataclass(frozen=True)
+class _PendingBatch:
+    batch_id: str
+    problem_id: str
+    base_sha: str
+    attempt: Attempt
+    receipts: tuple[VerificationReceipt, ...]
+    steps: tuple[ToolStep, ...]
+    prompt_text: str
+    transcript: dict[str, object]
+    evidence_floor: EvidenceLevel
+    policy: relay.Policy
+    effective_baseline: float | None
+
+
+@dataclass(frozen=True)
+class _CommitOutcome:
+    selected_receipt: VerificationReceipt
+    candidate: relay.SeedCandidate | None
+    trusted: bool
+    duplicate: bool
+    promoted: bool
+    delta: float
+    reference: float | None
+
+
+def _pending_batches_dir(root: Path, problem_id: str) -> Path:
+    return root / PENDING_BATCHES_DIR / problem_id
+
+
+def _scan_records[M](
+    directory: Path,
+    loader: Callable[[str], M],
+    preloaded: Mapping[str, _CachedRecord[M]] | None = None,
+    *,
+    unlocked: bool = False,
+) -> dict[str, _CachedRecord[M]]:
+    if not directory.is_dir():
+        return {}
+    out: dict[str, _CachedRecord[M]] = {}
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            name = entry.name
+            if name.startswith(".") or not name.endswith(".json"):
+                continue
+            try:
+                st = entry.stat()
+            except FileNotFoundError:
+                if unlocked:
+                    continue
+                raise
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            stem = name[:-5]
+            if preloaded is not None:
+                cached = preloaded.get(stem)
+                if (
+                    cached is not None
+                    and cached.ino == st.st_ino
+                    and cached.size == st.st_size
+                    and cached.mtime_ns == st.st_mtime_ns
+                    and cached.ctime_ns == st.st_ctime_ns
+                ):
+                    out[stem] = cached
+                    continue
+            try:
+                record = loader(stem)
+            except (FileNotFoundError, RecordNotFoundError):
+                if unlocked:
+                    continue
+                raise
+            out[stem] = _CachedRecord(st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, record)
+    return out
+
+
+def preload_ledger_snapshot(
+    root: Path,
+    problem_id: str,
+    *,
+    include_attempts: bool = True,
+) -> LedgerPreload:
+    """Parse and verify immutable ledger records before acquiring the relay lock."""
+    del problem_id
+    store = LedgerStore(root)
+    receipts = _scan_records(root / "receipts", store.load_receipt, unlocked=True)
+    attempts = (
+        _scan_records(root / "attempts", store.load_attempt, unlocked=True)
+        if include_attempts
+        else None
+    )
+    return LedgerPreload(receipts=receipts, attempts=attempts)
+
+
+def _refresh_receipts_locked(
+    root: Path,
+    problem_id: str,
+    preloaded: LedgerPreload | None = None,
+) -> dict[str, VerificationReceipt]:
+    store = LedgerStore(root)
+    scanned = _scan_records(
+        root / "receipts",
+        store.load_receipt,
+        preloaded.receipts if preloaded is not None else None,
+        unlocked=False,
+    )
+    return {
+        rid: item.record for rid, item in scanned.items() if item.record.problem_id == problem_id
+    }
+
+
+def _refresh_attempts_locked(
+    root: Path,
+    problem_id: str,
+    preloaded: LedgerPreload | None = None,
+) -> dict[str, Attempt]:
+    store = LedgerStore(root)
+    scanned = _scan_records(
+        root / "attempts",
+        store.load_attempt,
+        preloaded.attempts if preloaded is not None else None,
+        unlocked=False,
+    )
+    return {
+        aid: item.record for aid, item in scanned.items() if item.record.problem_id == problem_id
+    }
+
+
+def _save_attempt_idempotent(store: LedgerStore, attempt: Attempt) -> Attempt:
+    if store.attempt_path(attempt.attempt_id).exists():
+        return store.load_attempt(attempt.attempt_id)
+    store.save_attempt(attempt)
+    return attempt
+
+
+def _save_receipt_idempotent(
+    store: LedgerStore, sample: VerificationReceipt
+) -> VerificationReceipt:
+    if store.receipt_path(sample.receipt_id).exists():
+        return store.load_receipt(sample.receipt_id)
+    store.save_receipt(sample)
+    return sample
+
+
+def _replay_frontier_batches(
+    problem: ProblemSpec,
+    batches: Sequence[Sequence[str]],
+    receipts: Mapping[str, VerificationReceipt],
+    attempts: Mapping[str, Attempt],
+    floor: EvidenceLevel,
+    policy: relay.Policy,
+    effective_baseline: float | None,
+) -> tuple[relay.SeedCandidate | None, float, set[str]]:
+    seen: set[str] = set()
+    seed = None
+    score = effective_baseline
+    delta = 0.0
+    for batch in batches:
+        samples = [receipts[rid] for rid in batch]
+        a = attempts.get(samples[0].attempt_id)
+        if not a or a.patch_diff in seen:
+            continue
+        candidate = measured_candidate(problem, a, samples, floor)
+        if not candidate or len(samples) < policy.quorum:
+            continue
+        seen.add(a.patch_diff)
+        if policy.accepts(candidate, score, problem.verifier.direction.value == "minimize"):
+            delta = compute_marginal_delta(problem.verifier.direction, score, candidate.metric)
+            seed = candidate
+            score = candidate.metric
+    return seed, delta, seen
+
+
+def _make_pending_batch(
+    *,
+    problem: ProblemSpec,
+    attempt: Attempt,
+    samples: Sequence[VerificationReceipt],
+    steps: Sequence[ToolStep],
+    prompt_text: str,
+    transcript: Mapping[str, object],
+    evidence_floor: EvidenceLevel,
+    policy: relay.Policy,
+    effective_baseline: float | None,
+) -> _PendingBatch:
+    if attempt.problem_id != problem.problem_id or attempt.base_sha != problem.base_sha:
+        raise ValueError("attempt does not match problem")
+    if not attempt_id_matches_content(attempt):
+        raise LedgerIntegrityError(
+            f"attempt_id {attempt.attempt_id!r} does not match its content hash"
+        )
+    if not samples:
+        raise ValueError("pending batch requires at least one receipt")
+    for sample in samples:
+        if sample.problem_id != problem.problem_id or sample.attempt_id != attempt.attempt_id:
+            raise ValueError("receipt does not match attempt/problem")
+        if not receipt_id_matches_content(sample):
+            raise LedgerIntegrityError(
+                f"receipt_id {sample.receipt_id!r} does not match its content hash"
+            )
+    scrubbed_prompt, _ = scrub_text(prompt_text)
+    scrubbed_transcript = cast(dict[str, object], _scrub_json(dict(transcript), 65_536))
+    return _PendingBatch(
+        batch_id=secrets.token_hex(16),
+        problem_id=problem.problem_id,
+        base_sha=problem.base_sha,
+        attempt=attempt,
+        receipts=tuple(samples),
+        steps=tuple(steps),
+        prompt_text=scrubbed_prompt,
+        transcript=scrubbed_transcript,
+        evidence_floor=evidence_floor,
+        policy=policy,
+        effective_baseline=effective_baseline,
+    )
+
+
+def _encode_pending_batch(batch: _PendingBatch) -> bytes:
+    payload: dict[str, object] = {
+        "schema": _PENDING_BATCH_SCHEMA,
+        "batch_id": batch.batch_id,
+        "problem_id": batch.problem_id,
+        "base_sha": batch.base_sha,
+        "attempt": batch.attempt.model_dump(mode="json"),
+        "receipts": [r.model_dump(mode="json") for r in batch.receipts],
+        "steps": [s.model_dump(mode="json") for s in batch.steps],
+        "prompt_text": batch.prompt_text,
+        "transcript": batch.transcript,
+        "evidence_floor": int(batch.evidence_floor),
+        "policy": {
+            "min_delta": batch.policy.min_delta,
+            "noise_floor_ratio": batch.policy.noise_floor_ratio,
+            "quorum": batch.policy.quorum,
+        },
+        "effective_baseline": batch.effective_baseline,
+    }
+    return (
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
+    ).encode("utf-8")
+
+
+def _parse_pending_batch(
+    raw: bytes,
+    *,
+    expected_batch_id: str,
+    problem: ProblemSpec,
+) -> _PendingBatch:
+    if not _BATCH_ID_RE.fullmatch(expected_batch_id):
+        raise ValueError("invalid pending batch filename")
+    if not raw or len(raw) > _MAX_PENDING_BATCH_BYTES:
+        raise ValueError("pending batch size out of bounds")
+
+    def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate JSON key in pending batch")
+        return result
+
+    parsed: object = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    if not isinstance(parsed, dict):
+        raise ValueError("pending batch must be a JSON object")
+    obj = cast(dict[str, object], parsed)
+    if obj.get("schema") != _PENDING_BATCH_SCHEMA:
+        raise ValueError("unsupported pending batch schema")
+    if obj.get("batch_id") != expected_batch_id:
+        raise ValueError("pending batch_id mismatch")
+    if obj.get("problem_id") != problem.problem_id or obj.get("base_sha") != problem.base_sha:
+        raise ValueError("pending batch problem mismatch")
+    attempt = Attempt.model_validate(obj.get("attempt"))
+    if attempt.problem_id != problem.problem_id or attempt.base_sha != problem.base_sha:
+        raise ValueError("pending attempt problem mismatch")
+    if not attempt_id_matches_content(attempt):
+        raise ValueError("pending attempt content hash mismatch")
+    raw_receipts = obj.get("receipts")
+    if not isinstance(raw_receipts, list) or not raw_receipts:
+        raise ValueError("pending batch receipts must be a non-empty list")
+    receipts: list[VerificationReceipt] = []
+    for item in cast(list[object], raw_receipts):
+        r = VerificationReceipt.model_validate(item)
+        if r.problem_id != problem.problem_id or r.attempt_id != attempt.attempt_id:
+            raise ValueError("pending receipt binding mismatch")
+        if not receipt_id_matches_content(r):
+            raise ValueError("pending receipt content hash mismatch")
+        receipts.append(r)
+    raw_steps = obj.get("steps")
+    if not isinstance(raw_steps, list):
+        raise ValueError("pending batch steps must be a list")
+    steps = tuple(ToolStep.model_validate(item) for item in cast(list[object], raw_steps))
+    prompt_text = obj.get("prompt_text")
+    if not isinstance(prompt_text, str):
+        raise ValueError("pending batch prompt_text must be a string")
+    raw_transcript = obj.get("transcript")
+    if not isinstance(raw_transcript, dict):
+        raise ValueError("pending batch transcript must be a dict")
+    raw_floor = obj.get("evidence_floor")
+    if type(raw_floor) is not int:
+        raise ValueError("pending batch evidence_floor must be an int")
+    evidence_floor = EvidenceLevel(raw_floor)
+    raw_policy = obj.get("policy")
+    if not isinstance(raw_policy, dict):
+        raise ValueError("pending batch policy must be a dict")
+    policy_obj = cast(dict[str, object], raw_policy)
+    min_delta = policy_obj.get("min_delta")
+    noise_floor_ratio = policy_obj.get("noise_floor_ratio")
+    quorum = policy_obj.get("quorum")
+    if (
+        isinstance(min_delta, bool)
+        or not isinstance(min_delta, (int, float))
+        or isinstance(noise_floor_ratio, bool)
+        or not isinstance(noise_floor_ratio, (int, float))
+        or type(quorum) is not int
+    ):
+        raise ValueError("invalid pending batch policy fields")
+    policy = relay.Policy(float(min_delta), float(noise_floor_ratio), quorum)
+    effective_baseline = _validate_baseline_metric(obj.get("effective_baseline"))
+    return _PendingBatch(
+        batch_id=expected_batch_id,
+        problem_id=problem.problem_id,
+        base_sha=problem.base_sha,
+        attempt=attempt,
+        receipts=tuple(receipts),
+        steps=steps,
+        prompt_text=prompt_text,
+        transcript=cast(dict[str, object], raw_transcript),
+        evidence_floor=evidence_floor,
+        policy=policy,
+        effective_baseline=effective_baseline,
+    )
+
+
+def _stage_pending_batch(
+    ledger_root: Path,
+    problem: ProblemSpec,
+    batch: _PendingBatch,
+    *,
+    cancelled: Callable[[], bool] | None = None,
+) -> tuple[Path, int]:
+    """Durably save one pending batch outside receipts/ while holding LOCK_EX on its inode."""
+    pending_dir = _pending_batches_dir(ledger_root, problem.problem_id)
+    pending_dir.mkdir(parents=True, exist_ok=True)
+    pending_path = pending_dir / f"{batch.batch_id}.json"
+    tmp_path = pending_dir / f".tmp-{batch.batch_id}-{secrets.token_hex(4)}.part"
+    payload = _encode_pending_batch(batch)
+    fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    published_pending = False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        written = 0
+        view = memoryview(payload)
+        while written < len(payload):
+            written += os.write(fd, view[written:])
+        os.fsync(fd)
+        _check_publication(cancelled)
+        os.replace(tmp_path, pending_path)
+        published_pending = True
+        fsync_dir(pending_dir)
+        return pending_path, fd
+    except BaseException:
+        if published_pending:
+            with contextlib.suppress(OSError):
+                os.ftruncate(fd, 0)
+            with contextlib.suppress(OSError):
+                pending_path.unlink(missing_ok=True)
+        else:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+        os.close(fd)
+        raise
+
+
+def _discard_owned_pending(pending_path: Path, owned_fd: int) -> None:
+    """Discard an owned pending batch while holding LOCK_EX so no sibling can recover it."""
+    try:
+        with contextlib.suppress(OSError):
+            os.ftruncate(owned_fd, 0)
+        with contextlib.suppress(OSError):
+            pending_path.unlink(missing_ok=True)
+        fsync_dir(pending_path.parent)
+    finally:
+        os.close(owned_fd)
+
+
+def _finalize_batch_artifacts(
+    ledger_root: Path,
+    problem: ProblemSpec,
+    batch: _PendingBatch,
+    outcome_data: _CommitOutcome,
+) -> RecordedAttempt:
+    store = LedgerStore(ledger_root)
+    trajectory = build_trajectory(
+        batch.attempt,
+        outcome_data.selected_receipt,
+        batch.steps,
+        batch.prompt_text,
+        outcome_data.delta,
+        reference_best=outcome_data.reference if outcome_data.delta > 0.0 else None,
+        promoted=outcome_data.promoted and outcome_data.delta == 0.0,
+        is_duplicate=outcome_data.duplicate,
+    )
+    if store.trajectory_path(trajectory.trajectory_id).exists():
+        trajectory = store.load_trajectory(trajectory.trajectory_id)
+    else:
+        store.save_trajectory(trajectory)
+    payload = {
+        "schema": "swarmlab.live-transcript.v2",
+        "trajectory_id": trajectory.trajectory_id,
+        "attempt_id": batch.attempt.attempt_id,
+        "receipt_id": outcome_data.selected_receipt.receipt_id,
+        "problem_id": problem.problem_id,
+        "eligible_evidence": outcome_data.trusted,
+        "replicates": len(batch.receipts),
+        "median": outcome_data.candidate.metric if outcome_data.candidate else None,
+        "promoted": outcome_data.promoted,
+        "prompt_text": _scrubbed(batch.prompt_text, 262_144),
+        "transcript": _scrub_json(dict(batch.transcript), 65_536),
+    }
+    path = ledger_root / TRANSCRIPTS_DIR / f"{trajectory.trajectory_id}.json"
+    _atomic_write(path, (json.dumps(payload, sort_keys=True, indent=1) + "\n").encode("utf-8"))
+    return RecordedAttempt(
+        trajectory,
+        outcome_data.promoted,
+        outcome_data.delta,
+        outcome_data.reference,
+        path,
+        outcome_data.candidate,
+    )
+
+
+def _apply_pending_batch_locked(
+    ledger_root: Path,
+    problem: ProblemSpec,
+    batch: _PendingBatch,
+    batches: list[list[str]],
+    receipts: dict[str, VerificationReceipt],
+    attempts: dict[str, Attempt],
+    *,
+    is_recovery: bool,
+) -> _CommitOutcome:
+    store = LedgerStore(ledger_root)
+    samples = batch.receipts
+    batch_rids = [r.receipt_id for r in samples]
+    existing_idx = (
+        next((i for i, existing in enumerate(batches) if existing == batch_rids), None)
+        if is_recovery
+        else None
+    )
+    prior_batches = batches[:existing_idx] if existing_idx is not None else batches
+    seed, _, seen = _replay_frontier_batches(
+        problem,
+        prior_batches,
+        receipts,
+        attempts,
+        batch.evidence_floor,
+        batch.policy,
+        batch.effective_baseline,
+    )
+    reference = seed.metric if seed else batch.effective_baseline
+    candidate = measured_candidate(problem, batch.attempt, samples, batch.evidence_floor)
+    trusted = all(is_eligible_receipt(r, batch.evidence_floor) for r in samples)
+    duplicate = samples[0].verdict is Verdict.PASS and batch.attempt.patch_diff in seen
+    promoted = (
+        candidate is not None
+        and not duplicate
+        and batch.policy.accepts(
+            candidate, reference, problem.verifier.direction.value == "minimize"
+        )
+    )
+    delta = (
+        compute_marginal_delta(problem.verifier.direction, reference, candidate.metric)
+        if promoted and candidate
+        else 0.0
+    )
+    selected_receipt = next(
+        (r for r in samples if r.verdict is not Verdict.PASS),
+        next((r for r in samples if candidate and r.metric_value == candidate.metric), samples[0]),
+    )
+    store.save_problem(problem)
+    saved_attempt = _save_attempt_idempotent(store, batch.attempt)
+    attempts[saved_attempt.attempt_id] = saved_attempt
+    for sample in samples:
+        saved_receipt = _save_receipt_idempotent(store, sample)
+        receipts.setdefault(saved_receipt.receipt_id, saved_receipt)
+    if existing_idx is None:
+        batches.append(batch_rids)
+        publish_batch(ledger_root, problem, batches)
+    return _CommitOutcome(
+        selected_receipt=selected_receipt,
+        candidate=candidate,
+        trusted=trusted,
+        duplicate=duplicate,
+        promoted=promoted,
+        delta=delta,
+        reference=reference,
+    )
+
+
+def _read_locked_fd(fd: int, limit: int) -> bytes:
+    os.lseek(fd, 0, os.SEEK_SET)
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = os.read(fd, min(65_536, limit + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > limit:
+            break
+    return b"".join(chunks)
+
+
+def _recover_pending_batches_locked(
+    root: Path,
+    problem: ProblemSpec,
+    batches: list[list[str]],
+    receipts: dict[str, VerificationReceipt],
+    attempts: dict[str, Attempt] | None,
+) -> dict[str, Attempt] | None:
+    """Recover unowned pending batches under the relay lock before orphan import.
+
+    A live writer holds kernel LOCK_EX on its pending file's inode and unlinks
+    it under LOCK_EX on cancellation, so only dead or uncancelled timed-out
+    writers leave a linked, unlocked pending batch for siblings to recover.
+    """
+    pending_dir = _pending_batches_dir(root, problem.problem_id)
+    if not pending_dir.is_dir():
+        return attempts
+    candidates: list[tuple[int, str, Path]] = []
+    stale_temps: list[Path] = []
+    with os.scandir(pending_dir) as entries:
+        for entry in entries:
+            name = entry.name
+            if name.startswith(".tmp-") and name.endswith(".part"):
+                stale_temps.append(Path(entry.path))
+                continue
+            if name.startswith(".") or not name.endswith(".json"):
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                candidates.append((st.st_mtime_ns, name, Path(entry.path)))
+    for tmp in stale_temps:
+        try:
+            tfd = os.open(tmp, os.O_RDWR | os.O_NOFOLLOW)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(tfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+        except BlockingIOError:
+            pass
+        finally:
+            os.close(tfd)
+    if not candidates:
+        return attempts
+    candidates.sort()
+    loaded_attempts = attempts
+    for _, _, path in candidates:
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+        except OSError:
+            continue
+        owned = False
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                owned = True
+            except BlockingIOError:
+                continue
+            try:
+                fst = os.fstat(fd)
+                pst = os.lstat(path)
+                linked = (
+                    fst.st_nlink > 0
+                    and stat.S_ISREG(fst.st_mode)
+                    and fst.st_ino == pst.st_ino
+                    and fst.st_dev == pst.st_dev
+                )
+            except FileNotFoundError:
+                linked = False
+            if not fleet_lifecycle.can_recover_batch(owned_by_live_writer=not owned, linked=linked):
+                continue
+            raw = _read_locked_fd(fd, _MAX_PENDING_BATCH_BYTES)
+            try:
+                pending = _parse_pending_batch(raw, expected_batch_id=path.stem, problem=problem)
+            except (UnicodeDecodeError, ValueError, LedgerIntegrityError) as exc:
+                logging.getLogger(__name__).warning(
+                    "Quarantining invalid pending batch %s for %s: %s",
+                    path.name,
+                    problem.problem_id,
+                    exc,
+                )
+                with contextlib.suppress(OSError):
+                    os.replace(path, path.with_name(f".corrupt-{path.name}"))
+                continue
+            if loaded_attempts is None:
+                loaded_attempts = _refresh_attempts_locked(root, problem.problem_id)
+            outcome_data = _apply_pending_batch_locked(
+                root,
+                problem,
+                pending,
+                batches,
+                receipts,
+                loaded_attempts,
+                is_recovery=True,
+            )
+            _finalize_batch_artifacts(root, problem, pending, outcome_data)
+            with contextlib.suppress(OSError):
+                os.ftruncate(fd, 0)
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+            fsync_dir(pending_dir)
+        finally:
+            os.close(fd)
+    return loaded_attempts
+
+
+def _load_relay_batches_raw(root: Path, problem: ProblemSpec) -> list[list[str]]:
+    path = root / "relay" / f"{problem.problem_id}.json"
+    try:
+        return _RELAY_BATCHES.validate_json(path.read_bytes(), strict=True) if path.exists() else []
+    except ValueError as exc:
+        raise ValueError(f"Invalid relay batches: {path.name}") from exc
+
+
 def _load_relay_batches(
     root: Path,
     problem: ProblemSpec,
-    receipts: Mapping[str, VerificationReceipt],
-    attempts: Mapping[str, Attempt] | None = None,
+    receipts: dict[str, VerificationReceipt],
+    attempts: dict[str, Attempt] | None = None,
     *,
     persist_imports: bool = False,
+    attempts_complete: bool = True,
 ) -> list[list[str]]:
-    """Load publication-ordered receipt batches, preserving duplicate RPC receipt IDs."""
+    """Load publication-ordered receipt batches, recovering pending batches first."""
+    batches = _load_relay_batches_raw(root, problem)
+    # Recover unowned pending batches BEFORE importing orphan receipts so a crash
+    # mid-publish never splits a multi-replicate batch into singleton orphans.
+    recovery_attempts = attempts if attempts_complete else None
+    recovered_attempts = _recover_pending_batches_locked(
+        root, problem, batches, receipts, recovery_attempts
+    )
+    if attempts_complete and recovered_attempts is not None:
+        attempts = recovered_attempts
     path = root / "relay" / f"{problem.problem_id}.json"
-    try:
-        batches = (
-            _RELAY_BATCHES.validate_json(path.read_bytes(), strict=True) if path.exists() else []
-        )
-    except ValueError as exc:
-        raise ValueError(f"Invalid relay batches: {path.name}") from exc
     if any(not batch or any(rid not in receipts for rid in batch) for batch in batches):
         raise ValueError(f"Invalid relay batches: {path.name}")
-    # A kill after receipt creation but before relay replacement loses grouping.
+    # A kill after receipt creation without a pending batch loses grouping.
     # Orphans import as singletons: an eligible PASS can count at quorum one,
     # never at higher quorum. Do not infer replicate membership from attempt IDs.
     known = {rid for batch in batches for rid in batch}
@@ -2999,6 +3669,80 @@ def _load_relay_batches(
     return batches
 
 
+def verify_ledger_attempts(
+    root: Path,
+    problem: ProblemSpec,
+    attempt_ids: Sequence[str],
+    floor: EvidenceLevel,
+    min_replicates: int,
+    *,
+    expected_patches: Mapping[str, str] | None = None,
+    timeout: float = DEFAULT_LOCK_TIMEOUT_S,
+    preloaded: LedgerPreload | None = None,
+) -> dict[str, tuple[Attempt, relay.SeedCandidate]]:
+    """Verify multiple attempts in one relay-lock acquisition and one receipt scan.
+
+    Matches :func:`guarded_frontier`'s batch semantics: preserves per-batch
+    receipt lists (including repeated identical deterministic receipt IDs from
+    separate Witness RPCs) and never pools distinct under-quorum batches.
+    """
+    if type(min_replicates) is not int or min_replicates < 1 or not attempt_ids:
+        return {}
+    store = LedgerStore(root)
+    loaded_attempts: dict[str, Attempt] = {}
+    for attempt_id in attempt_ids:
+        if not attempt_id or attempt_id in loaded_attempts:
+            continue
+        try:
+            attempt = store.load_attempt(attempt_id)
+        except (RecordNotFoundError, ValueError, OSError):
+            continue
+        if attempt.problem_id != problem.problem_id or attempt.base_sha != problem.base_sha:
+            continue
+        expected_patch = expected_patches.get(attempt_id) if expected_patches is not None else None
+        if expected_patch is not None and attempt.patch_diff != expected_patch:
+            continue
+        if not is_substantive_unified_diff(attempt.patch_diff):
+            continue
+        loaded_attempts[attempt_id] = attempt
+    if not loaded_attempts:
+        return {}
+    snapshot = (
+        preloaded
+        if preloaded is not None
+        else preload_ledger_snapshot(root, problem.problem_id, include_attempts=False)
+    )
+    # Archive callers take archive first. Lock errors must not look like invalid evidence.
+    with snapshot_lock(root / "relay" / f"{problem.problem_id}.json", timeout=timeout):
+        try:
+            receipts = _refresh_receipts_locked(root, problem.problem_id, snapshot)
+            batches = _load_relay_batches(
+                root,
+                problem,
+                receipts,
+                attempts=dict(loaded_attempts),
+                persist_imports=False,
+                attempts_complete=False,
+            )
+        except ValueError:
+            return {}
+    verified: dict[str, tuple[Attempt, relay.SeedCandidate]] = {}
+    for batch in batches:
+        if len(batch) < min_replicates:
+            continue
+        samples = [receipts[rid] for rid in batch]
+        aid = samples[0].attempt_id
+        if aid in verified or aid not in loaded_attempts:
+            continue
+        attempt = loaded_attempts[aid]
+        candidate = measured_candidate(problem, attempt, samples, floor)
+        if candidate is not None:
+            verified[aid] = (attempt, candidate)
+            if len(verified) == len(loaded_attempts):
+                break
+    return verified
+
+
 def verify_ledger_attempt(
     root: Path,
     problem: ProblemSpec,
@@ -3007,6 +3751,8 @@ def verify_ledger_attempt(
     min_replicates: int,
     *,
     expected_patch: str | None = None,
+    timeout: float = DEFAULT_LOCK_TIMEOUT_S,
+    preloaded: LedgerPreload | None = None,
 ) -> tuple[Attempt, relay.SeedCandidate] | None:
     """Verify an attempt against ledger publication batches with quorum and substantive-diff checks.
 
@@ -3015,42 +3761,19 @@ def verify_ledger_attempt(
     separate Witness RPCs) and never pools distinct under-quorum batches.
     Caller must hold the ledger lock.
     """
-    if type(min_replicates) is not int or min_replicates < 1 or not attempt_id:
+    if not attempt_id:
         return None
-    store = LedgerStore(root)
-    try:
-        attempt = store.load_attempt(attempt_id)
-    except (RecordNotFoundError, ValueError, OSError):
-        return None
-    if attempt.problem_id != problem.problem_id or attempt.base_sha != problem.base_sha:
-        return None
-    if expected_patch is not None and attempt.patch_diff != expected_patch:
-        return None
-    if not is_substantive_unified_diff(attempt.patch_diff):
-        return None
-    # Archive callers take archive first. Lock errors must not look like invalid evidence.
-    with snapshot_lock(root / "relay" / f"{problem.problem_id}.json"):
-        try:
-            receipts = {r.receipt_id: r for r in store.list_receipts(problem.problem_id)}
-            batches = _load_relay_batches(
-                root,
-                problem,
-                receipts,
-                attempts={attempt.attempt_id: attempt},
-                persist_imports=False,
-            )
-        except ValueError:
-            return None
-    for batch in batches:
-        if len(batch) < min_replicates:
-            continue
-        samples = [receipts[rid] for rid in batch]
-        if samples[0].attempt_id != attempt_id:
-            continue
-        candidate = measured_candidate(problem, attempt, samples, floor)
-        if candidate is not None:
-            return attempt, candidate
-    return None
+    expected_patches = {attempt_id: expected_patch} if expected_patch is not None else None
+    return verify_ledger_attempts(
+        root,
+        problem,
+        (attempt_id,),
+        floor,
+        min_replicates,
+        expected_patches=expected_patches,
+        timeout=timeout,
+        preloaded=preloaded,
+    ).get(attempt_id)
 
 
 @dataclass(frozen=True)
@@ -3098,13 +3821,28 @@ def guarded_frontier(
     *,
     baseline_metric: float | None = None,
     cancelled: Callable[[], bool] | None = None,
+    timeout: float = DEFAULT_LOCK_TIMEOUT_S,
+    preloaded: LedgerPreload | None = None,
 ) -> tuple[relay.SeedCandidate | None, float, list[list[str]], set[str]]:
+    _check_publication(cancelled)
+    snapshot = (
+        preloaded
+        if preloaded is not None
+        else preload_ledger_snapshot(root, problem.problem_id, include_attempts=True)
+    )
     with snapshot_lock(
         root / "relay" / f"{problem.problem_id}.json",
-        timeout=1.5,
+        timeout=timeout,
         check=lambda: _check_publication(cancelled),
     ):
-        return _locked_frontier(root, problem, floor, policy, baseline_metric=baseline_metric)
+        return _locked_frontier(
+            root,
+            problem,
+            floor,
+            policy,
+            baseline_metric=baseline_metric,
+            preloaded=snapshot,
+        )
 
 
 def _locked_frontier(
@@ -3114,14 +3852,14 @@ def _locked_frontier(
     policy: relay.Policy,
     *,
     baseline_metric: float | None,
+    preloaded: LedgerPreload | None = None,
 ) -> tuple[relay.SeedCandidate | None, float, list[list[str]], set[str]]:
     # Caller holds the relay lock. Preserve publication order across restarts;
     # timestamps order only previously unseen imports. Each position in a batch
     # denotes a separate RPC, even when deterministic receipts hash identically.
     effective_baseline = resolve_effective_baseline(problem, baseline_metric)
-    store = LedgerStore(root)
-    receipts = {r.receipt_id: r for r in store.list_receipts(problem.problem_id)}
-    attempts = {a.attempt_id: a for a in store.list_attempts(problem.problem_id)}
+    receipts = _refresh_receipts_locked(root, problem.problem_id, preloaded)
+    attempts = _refresh_attempts_locked(root, problem.problem_id, preloaded)
     batches = _load_relay_batches(
         root,
         problem,
@@ -3129,23 +3867,9 @@ def _locked_frontier(
         attempts=attempts,
         persist_imports=True,
     )
-    seen: set[str] = set()
-    seed = None
-    score = effective_baseline
-    delta = 0.0
-    for batch in batches:
-        samples = [receipts[rid] for rid in batch]
-        a = attempts.get(samples[0].attempt_id)
-        if not a or a.patch_diff in seen:
-            continue
-        candidate = measured_candidate(problem, a, samples, floor)
-        if not candidate or len(samples) < policy.quorum:
-            continue
-        seen.add(a.patch_diff)
-        if policy.accepts(candidate, score, problem.verifier.direction.value == "minimize"):
-            delta = compute_marginal_delta(problem.verifier.direction, score, candidate.metric)
-            seed = candidate
-            score = candidate.metric
+    seed, delta, seen = _replay_frontier_batches(
+        problem, batches, receipts, attempts, floor, policy, effective_baseline
+    )
     return seed, delta, batches, seen
 
 
@@ -3172,120 +3896,100 @@ def record_live_attempt(
     additional: Sequence[VerificationReceipt] = (),
     baseline_metric: float | None = None,
     cancelled: Callable[[], bool] | None = None,
+    timeout: float = PUBLICATION_LOCK_TIMEOUT_S,
 ) -> RecordedAttempt:
     """Persist problem, attempt, receipt, trajectory and the scrubbed full transcript.
 
-    The frontier reference is replayed from *eligible* receipts only
-    (:func:`is_eligible_receipt`: security-accepted and at or above
-    ``evidence_floor``) before this receipt is stored, so lower-trust PASS
-    receipts can never set the reward reference. Only an eligible receipt can
-    be promoted or earn a marginal delta. Patches containing a high-confidence
-    credential raise :class:`SensitivePatchError` before anything is written.
-    Transcripts live in ``<ledger>/transcripts/<trajectory_id>.json``, outside
-    every directory the ledger auditor scans.
+    Before waiting on the relay lock, stages the attempt and ordered receipts
+    atomically and durably as one pending batch outside ``receipts/`` while
+    holding a kernel ``flock`` on the staged inode. On forced cancellation the
+    pending batch is discarded under that lock so no sibling can publish it. On
+    process crash or uncancelled lock timeout the pending batch remains linked
+    with its lock released for any later lock holder to recover idempotently.
     """
     effective_baseline = resolve_effective_baseline(problem, baseline_metric)
     leak = find_sensitive_content(attempt.patch_diff, sensitive_values)
     if leak is not None:
         raise SensitivePatchError(f"patch contains sensitive content ({leak}); not persisted")
-    # Importers must not observe receipts between their creation and batch publication.
-    with snapshot_lock(
-        ledger_root / "relay" / f"{problem.problem_id}.json",
-        check=lambda: _check_publication(cancelled),
-    ):
-        return _record_locked(
-            ledger_root,
-            problem,
-            attempt,
-            receipt,
-            steps,
-            prompt_text,
-            transcript,
-            evidence_floor,
-            policy,
-            additional,
-            effective_baseline,
+    _check_publication(cancelled)
+    samples = [receipt, *additional]
+    pending_batch = _make_pending_batch(
+        problem=problem,
+        attempt=attempt,
+        samples=samples,
+        steps=steps,
+        prompt_text=prompt_text,
+        transcript=transcript,
+        evidence_floor=evidence_floor,
+        policy=policy,
+        effective_baseline=effective_baseline,
+    )
+    pending_path, owned_fd = _stage_pending_batch(
+        ledger_root, problem, pending_batch, cancelled=cancelled
+    )
+    committed = False
+    try:
+        _check_publication(cancelled)
+        preloaded = preload_ledger_snapshot(ledger_root, problem.problem_id, include_attempts=True)
+        _check_publication(cancelled)
+        # Importers must not observe receipts between their creation and batch publication.
+        with snapshot_lock(
+            ledger_root / "relay" / f"{problem.problem_id}.json",
+            timeout=timeout,
+            check=lambda: _check_publication(cancelled),
+        ):
+            _check_publication(cancelled)
+            outcome_data = _record_locked(
+                ledger_root,
+                problem,
+                pending_batch,
+                preloaded=preloaded,
+            )
+            committed = True
+    except BaseException as exc:
+        disposition = fleet_lifecycle.pending_disposition(
+            cancelled=isinstance(exc, ReplayDeferred) or (cancelled is not None and cancelled()),
+            committed=committed,
         )
+        if disposition == "discard":
+            _discard_owned_pending(pending_path, owned_fd)
+        else:
+            os.close(owned_fd)
+        raise
+    try:
+        recorded = _finalize_batch_artifacts(ledger_root, problem, pending_batch, outcome_data)
+    except BaseException:
+        os.close(owned_fd)
+        raise
+    _discard_owned_pending(pending_path, owned_fd)
+    return recorded
 
 
 def _record_locked(
     ledger_root: Path,
     problem: ProblemSpec,
-    attempt: Attempt,
-    receipt: VerificationReceipt,
-    steps: Sequence[ToolStep],
-    prompt_text: str,
-    transcript: Mapping[str, object],
-    evidence_floor: EvidenceLevel,
-    policy: relay.Policy,
-    additional: Sequence[VerificationReceipt],
-    effective_baseline: float | None,
-) -> RecordedAttempt:
-    store = LedgerStore(ledger_root)
-    store.save_problem(problem)
-    seed, _, batches, seen = _locked_frontier(
+    pending_batch: _PendingBatch,
+    *,
+    preloaded: LedgerPreload | None = None,
+) -> _CommitOutcome:
+    receipts = _refresh_receipts_locked(ledger_root, problem.problem_id, preloaded)
+    attempts = _refresh_attempts_locked(ledger_root, problem.problem_id, preloaded)
+    batches = _load_relay_batches(
         ledger_root,
         problem,
-        evidence_floor,
-        policy,
-        baseline_metric=effective_baseline,
+        receipts,
+        attempts=attempts,
+        persist_imports=True,
     )
-    reference = seed.metric if seed else effective_baseline
-    samples = [receipt, *additional]
-    candidate = measured_candidate(problem, attempt, samples, evidence_floor)
-    trusted = all(is_eligible_receipt(r, evidence_floor) for r in samples)
-    duplicate = receipt.verdict is Verdict.PASS and attempt.patch_diff in seen
-    promoted = (
-        candidate is not None
-        and not duplicate
-        and policy.accepts(candidate, reference, problem.verifier.direction.value == "minimize")
+    return _apply_pending_batch_locked(
+        ledger_root,
+        problem,
+        pending_batch,
+        batches,
+        receipts,
+        attempts,
+        is_recovery=False,
     )
-    delta = (
-        compute_marginal_delta(problem.verifier.direction, reference, candidate.metric)
-        if promoted and candidate
-        else 0.0
-    )
-    receipt = next(
-        (r for r in samples if r.verdict is not Verdict.PASS),
-        next((r for r in samples if candidate and r.metric_value == candidate.metric), receipt),
-    )
-    trajectory = build_trajectory(
-        attempt,
-        receipt,
-        steps,
-        prompt_text,
-        delta,
-        reference_best=reference if delta > 0.0 else None,
-        promoted=promoted and delta == 0.0,
-        is_duplicate=duplicate,
-    )
-    store.save_attempt(attempt)
-    # Immutable evidence is stored once. The ordered batch below retains every
-    # evaluation, including identical evidence with different observation times.
-    stored = {rid for batch in batches for rid in batch}
-    for sample in samples:
-        if sample.receipt_id not in stored:
-            store.save_receipt(sample)
-            stored.add(sample.receipt_id)
-    batches.append([r.receipt_id for r in samples])
-    publish_batch(ledger_root, problem, batches)
-    store.save_trajectory(trajectory)
-    payload = {
-        "schema": "swarmlab.live-transcript.v2",
-        "trajectory_id": trajectory.trajectory_id,
-        "attempt_id": attempt.attempt_id,
-        "receipt_id": receipt.receipt_id,
-        "problem_id": problem.problem_id,
-        "eligible_evidence": trusted,
-        "replicates": len(samples),
-        "median": candidate.metric if candidate else None,
-        "promoted": promoted,
-        "prompt_text": _scrubbed(prompt_text, 262_144),
-        "transcript": _scrub_json(dict(transcript), 65_536),
-    }
-    path = ledger_root / TRANSCRIPTS_DIR / f"{trajectory.trajectory_id}.json"
-    _atomic_write(path, (json.dumps(payload, sort_keys=True, indent=1) + "\n").encode("utf-8"))
-    return RecordedAttempt(trajectory, promoted, delta, reference, path, candidate)
 
 
 def build_live_attempt(
@@ -3781,6 +4485,7 @@ class LiveRunOutcome:
     error: str | None = None
     submitted_reason: str | None = None
     screen_rejected: bool = False
+    infrastructure_error: str | None = None
     screen_metric: float | None = None
     screen_reason: str | None = None
     referee_stopped: bool = False
@@ -4292,12 +4997,13 @@ class LiveMicroVMAgent:
             try:
                 self._submit(diff, session, prompt_text, messages, steps, outcome)
             except TimeoutError as exc:
-                # Both sync and deferred callers account infrastructure failures,
-                # never a candidate verdict, when publication could not begin.
+                # Both sync and deferred callers account a typed infrastructure
+                # backpressure result, never a candidate verdict or stall.
                 outcome.status = "worker_error"
+                outcome.infrastructure_error = SNAPSHOT_LOCK_TIMEOUT_REASON
                 outcome.error = f"submission infrastructure: {exc}"
                 logging.getLogger(__name__).error(
-                    "Submission infrastructure timeout for %s; check ledger before retrying",
+                    "Submission infrastructure timeout for %s; pending work preserved for recovery",
                     self._problem.problem_id,
                 )
 
@@ -4696,6 +5402,7 @@ class LiveMicroVMAgent:
                         self._policy,
                         baseline_metric=effective_baseline,
                         cancelled=self._replay_cancelled,
+                        timeout=PUBLICATION_LOCK_TIMEOUT_S,
                     )
                 reference = seed_candidate.metric if seed_candidate else effective_baseline
                 direction = problem.verifier.direction.value
@@ -4794,6 +5501,7 @@ class LiveMicroVMAgent:
                     self._policy,
                     baseline_metric=effective_baseline,
                     cancelled=self._replay_cancelled,
+                    timeout=PUBLICATION_LOCK_TIMEOUT_S,
                 )
             reference = seed.metric if seed else effective_baseline
             minimize = problem.verifier.direction.value == "minimize"

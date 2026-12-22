@@ -167,6 +167,7 @@ class HillSpec:
     infra_error_pause_threshold: int = 5
     consecutive_infra_errors: int = 0
     infra_error_count: int = 0
+    backpressure_count: int = 0
     recent_stderr_tails: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -183,6 +184,7 @@ class HillSpec:
         _require_int(self.infra_error_pause_threshold, "infra_error_pause_threshold", minimum=0)
         _require_int(self.consecutive_infra_errors, "consecutive_infra_errors", minimum=0)
         _require_int(self.infra_error_count, "infra_error_count", minimum=0)
+        _require_int(self.backpressure_count, "backpressure_count", minimum=0)
         tails = _require_stderr_tails(self.recent_stderr_tails, "recent_stderr_tails")
         object.__setattr__(self, "recent_stderr_tails", tails)
         _require_int(self.consecutive_stalls, "consecutive_stalls", minimum=0)

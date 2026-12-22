@@ -30,6 +30,16 @@ def claim_reader(owner: str, claimant: str) -> str:
     return claimant if owner == "none" else owner
 
 
+def can_recover_batch(*, owned_by_live_writer: bool, linked: bool) -> bool:
+    return linked and not owned_by_live_writer
+
+
+def pending_disposition(*, cancelled: bool, committed: bool) -> str:
+    if committed:
+        return "cleanup_committed"
+    return "discard" if cancelled else "keep_recoverable"
+
+
 @dataclass(frozen=True)
 class Fleet:
     phase: str = "running"
@@ -39,6 +49,7 @@ class Fleet:
     grace: bool = False
     code: int = 0
     work: str = "idle"
+    spool: str = "none"
     usage: int = 0
     receipts: int = 0
     pipe_open: bool = True
@@ -62,6 +73,8 @@ class Lifecycle:
             yield from ("dispatcher", "cleanup")
             if state.reader_owner != "none":
                 yield "close"
+        if state.spool == "recoverable":
+            yield "recover"
         if state.phase == "stopped":
             yield "stutter"
             return
@@ -74,7 +87,7 @@ class Lifecycle:
         elif state.work in ("verifying_async", "verifying_sync"):
             yield "waiting_relay"
         elif state.work == "waiting_relay":
-            yield from ("publish", "infrastructure_timeout")
+            yield from ("publish", "publish_uncleaned", "infrastructure_timeout")
         yield from ("signal", "budget", "strict_jail_error")
         if state.phase == "draining_stop":
             yield "force"
@@ -89,16 +102,36 @@ class Lifecycle:
                 return state
             case "queued" | "verifying_sync":
                 return replace(state, work=action, usage=1)
-            case "waiting_relay" | "infrastructure_timeout":
-                return replace(state, work=action)
+            case "waiting_relay":
+                return replace(state, work="waiting_relay", spool="owned")
+            case "infrastructure_timeout":
+                return replace(state, work="infrastructure_timeout", spool="recoverable")
             case "start":
                 return replace(state, work="verifying_async")
             case "publish":
                 return replace(
                     state,
                     work="published",
+                    spool="none",
                     receipts=state.receipts + 1,
                     grace=state.reason in ("signal", "budget"),
+                )
+            case "publish_uncleaned":
+                return replace(
+                    state,
+                    work="published",
+                    spool="recoverable",
+                    receipts=state.receipts + 1,
+                    grace=state.reason in ("signal", "budget"),
+                )
+            case "recover":
+                if state.work == "published":
+                    return replace(state, spool="none")
+                return replace(
+                    state,
+                    work="recovered",
+                    spool="none",
+                    receipts=state.receipts + 1,
                 )
             case "normal" | "force":
                 force = action == "force"
@@ -106,6 +139,7 @@ class Lifecycle:
                     state,
                     phase=drain(state.phase, stop=force, force=force),
                     work="cancelled" if force and state.pending else state.work,
+                    spool="none" if force and state.pending else state.spool,
                 )
             case "dispatcher" | "cleanup":
                 return replace(state, reader_owner=claim_reader(state.reader_owner, action))

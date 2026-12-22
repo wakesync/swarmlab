@@ -78,12 +78,24 @@ FIXED = {
         (
             "inv_at_most_once_publish",
             "inv_no_publish_after_cancel",
+            "inv_timeout_preserves_work",
+            "inv_waiting_owns_spool",
+            "inv_recovered_has_receipt",
             "inv_strict_jail_precedence",
             "inv_no_double_reader_close",
             "inv_stopped_clean",
             "inv_reader_accounted",
         ),
-        ("normalDrain", "graceful", "forced", "overrideStop", "startupCleanup"),
+        (
+            "normalDrain",
+            "graceful",
+            "forced",
+            "overrideStop",
+            "startupCleanup",
+            "timedOutSurvives",
+            "recoveredBySibling",
+            "uncleanedPublished",
+        ),
     ),
     POOL: (
         (
@@ -164,7 +176,10 @@ CONTROLS = (
         )
     ),
     (FLEET, "buggyPublishStep", 35, "inv_at_most_once_publish"),
+    (FLEET, "buggyDuplicateRecoverStep", 35, "inv_at_most_once_publish"),
     (FLEET, "buggyLateStep", 35, "inv_no_publish_after_cancel"),
+    (FLEET, "buggyCancelRecoverStep", 35, "inv_no_publish_after_cancel"),
+    (FLEET, "buggyTimeoutDropStep", 35, "inv_timeout_preserves_work"),
     (FLEET, "buggyMaskStep", 35, "inv_strict_jail_precedence"),
     (FLEET, "buggyCloseStep", 35, "inv_no_double_reader_close"),
     (FLEET, "buggyLeakStep", 35, "inv_stopped_clean"),
