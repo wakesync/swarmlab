@@ -714,6 +714,8 @@ def test_reservation_rollback_and_rapid_ticks() -> None:
     supervisor.register_hill(HillSpec("a", "p", "cpu"))
     first = supervisor.tick(2, headroom=ROOM)
     assert first.dispatch_errors and supervisor.get_hill("a").active_slots == 0
+    assert supervisor.get_hill("a").consecutive_infra_errors == 1
+    assert supervisor.get_hill("a").consecutive_stalls == 0
     second = supervisor.tick(3, headroom=ROOM)
     assert second.plan.assignments["a"]["w"] == 1
     assert second.dispatched == (("a", "w", "http://w"),)
@@ -744,6 +746,122 @@ def test_base_exception_mid_batch_rolls_back_remaining_slots() -> None:
     assert supervisor.get_hill("a").active_slots == 1
     assert supervisor.release_worker("w") == 1
     assert supervisor.get_hill("a").active_slots == 0
+
+
+@pytest.mark.parametrize("bad", [-1, True, False, 1.5, "5"])
+def test_invalid_infra_threshold(bad: Any) -> None:
+    with pytest.raises(ValueError):
+        HillSpec("a", "p", "cpu", infra_error_pause_threshold=bad)
+
+
+@pytest.mark.parametrize("bad", ["boom", (123, "a", "b", "c", "d", "e")])
+def test_invalid_stderr_history(bad: Any) -> None:
+    with pytest.raises(ValueError):
+        HillSpec("a", "p", "cpu", recent_stderr_tails=bad)
+
+
+def test_trip_survives_late_completion_and_validates_before_release() -> None:
+    sup = PortfolioSupervisor(registry(3), noop)
+    sup.register_hill(HillSpec("a", "p", "cpu", max_slots=3, infra_error_pause_threshold=2))
+    first, second, late = sup.tick(2, headroom=ROOM).dispatched_slots
+    before = sup.get_hill("a")
+    with pytest.raises(ValueError, match="stderr_tail must be a str"):
+        sup.record_episode_outcome(
+            "a",
+            improved=False,
+            errored=True,
+            dispatch_id=first.dispatch_id,
+            stderr_tail=b"boom",  # type: ignore[arg-type]
+        )
+    assert sup.get_hill("a") == before
+    assert sup.record_episode_outcome(
+        "a", improved=False, errored=True, dispatch_id=first.dispatch_id, stderr_tail="\x00\x1b"
+    )
+    assert sup.get_hill("a").recent_stderr_tails == ("infra error",)
+    assert not sup.get_hill("a").circuit_open
+    assert sup.record_episode_outcome(
+        "a", improved=False, errored=True, dispatch_id=second.dispatch_id
+    )
+    assert sup.get_hill("a").circuit_open
+    assert sup.record_episode_outcome("a", improved=True, dispatch_id=late.dispatch_id)
+    assert sup.get_hill("a").pause_reason == "infra_circuit_open"
+    assert sup.get_hill("a").active_slots == 0
+
+
+def test_pause_precedence() -> None:
+    sup = PortfolioSupervisor(registry(), noop)
+    sup.register_hill(
+        HillSpec("a", "p", "cpu", stall_pause_threshold=1, infra_error_pause_threshold=1)
+    )
+    assert sup.get_hill("a").pause_reason is None
+    sup.record_episode_outcome("a", improved=False)
+    assert sup.get_hill("a").pause_reason == "stall_limit"
+    sup.record_episode_outcome("a", improved=False, errored=True)
+    assert sup.get_hill("a").pause_reason == "infra_circuit_open"
+    sup.pause_hill("a")
+    assert sup.get_hill("a").pause_reason == "manual"
+
+
+@pytest.mark.parametrize("action", ["trip", "remove", "restart"])
+def test_mid_batch_invalidation(action: str) -> None:
+    workers = registry(3, daemon_id="old")
+    calls: list[int] = []
+
+    def dispatch(h: str, w: str, url: str) -> None:
+        calls.append(sup.get_hill(h).active_slots)
+        if action == "remove":
+            sup.clear_reservations()
+            sup.remove_hill(h)
+        elif action == "restart":
+            workers.heartbeat(w, active_slots=0, daemon_id="new", now=3)
+        raise RuntimeError("launch failed")
+
+    sup = PortfolioSupervisor(workers, dispatch)
+    threshold = 1 if action == "trip" else 5
+    sup.register_hill(HillSpec("a", "p", "cpu", max_slots=3, infra_error_pause_threshold=threshold))
+    result = sup.tick(2, headroom=ROOM)
+    assert calls == [3]
+    assert len(result.dispatch_errors) == 1
+    if action != "remove":
+        hill = sup.get_hill("a")
+        assert hill.active_slots == 0 and hill.infra_error_count == 1
+        assert hill.circuit_open == (action == "trip")
+    assert sup.clear_reservations() == 0
+
+
+def test_infra_recovery_and_legacy_state(tmp_path: Path) -> None:
+    sup = PortfolioSupervisor(registry(), noop)
+    sup.register_hill(HillSpec("a", "p", "cpu", stall_pause_threshold=2))
+    sup.record_episode_outcome("a", improved=False)
+    for i in range(6):
+        sup.record_episode_outcome("a", improved=False, errored=True, stderr_tail=str(i))
+    hill = sup.get_hill("a")
+    assert hill.circuit_open and hill.consecutive_stalls == 1
+    assert hill.recent_stderr_tails == ("1", "2", "3", "4", "5")
+    path = sup.save_state(tmp_path / "portfolio-state.json")
+    restored = PortfolioSupervisor(registry(), noop)
+    restored.load_state(path)
+    assert restored.get_hill("a") == hill
+    restored.resume_hill("a")
+    resumed = restored.get_hill("a")
+    assert not resumed.is_paused and not resumed.circuit_open
+    assert resumed.consecutive_stalls == resumed.consecutive_infra_errors == 0
+    assert resumed.infra_error_count == 6
+    state = json.loads(path.read_text())
+    row = state["hills"][0]
+    for key in list(row):
+        if "infra" in key or key == "recent_stderr_tails":
+            del row[key]
+    path.write_text(json.dumps(state))
+    restored.load_state(path, replace=True)
+    assert restored.get_hill("a").infra_error_count == 0
+    restored.record_episode_outcome("a", improved=False, errored=True)
+    restored.record_episode_outcome("a", improved=False)
+    assert restored.get_hill("a").consecutive_infra_errors == 0
+    assert restored.get_hill("a").pause_reason == "stall_limit"
+    assert not HillSpec(
+        "b", "p", "cpu", infra_error_pause_threshold=0, consecutive_infra_errors=9
+    ).is_paused
 
 
 def test_stall_reallocation() -> None:

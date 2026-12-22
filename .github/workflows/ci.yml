@@ -72,7 +72,7 @@ jobs:
       - name: Enforce trusted patch-guard policy
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          TRANSITION_BASE_SHA: 3a76eb81d7724f254830a8b226b0e3b380527625
+          TRANSITION_BASE_SHA: f49de4678c5acfb6d463b8cff2c1bba30566c8c0
           BOOTSTRAP_SHADOW_STACK_REV: 6f673e12e382b69a6c6f95e2f68a72f6e48064bd
           SHADOW_STACK_FROZEN_APPROVAL: ${{ vars.SHADOW_STACK_FROZEN_APPROVAL }}
         run: |
@@ -136,7 +136,7 @@ jobs:
   gates:
     needs: [patch-guard]
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:

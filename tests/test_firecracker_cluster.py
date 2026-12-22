@@ -926,6 +926,7 @@ def test_worker_http_verify_framing_errors_and_symlink_safety(
             "ok",
             "node",
             "daemon_id",
+            "build_sha",
             "vcpus",
             "ram_free_mib",
             "ramdisk_free_mib",
