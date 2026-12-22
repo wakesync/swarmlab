@@ -13,7 +13,7 @@ from swarmlab.core.itf import replay_itf_trace
 
 def expected(s: Fleet) -> set[Fleet]:
     verifying = s.work in {"verifying_async", "verifying_sync"}
-    cancellable = verifying or s.work in {"queued", "committing"}
+    cancellable = verifying or s.work in {"queued", "waiting_admission", "committing"}
     pending = cancellable or s.work == "uncertain"
     ordinary = s.reason in {"signal", "budget"}
     assert s.receipts <= 1
@@ -37,7 +37,10 @@ def expected(s: Fleet) -> set[Fleet]:
         result.update(replace(s, work=w, usage=1) for w in ("queued", "verifying_sync"))
     if s.work == "queued":
         result.add(replace(s, work="verifying_async"))
+    if s.work == "waiting_admission":
+        result.update(replace(s, work=w) for w in ("verifying_async", "infrastructure_timeout"))
     if verifying:
+        result.add(replace(s, work="waiting_admission"))
         result.add(replace(s, work="committing", held=True))
     if s.work == "committing":
         landed = replace(s, visible=2, receipts=s.receipts + 1, grace=ordinary)
@@ -126,9 +129,9 @@ def test_replay(tmp_path: Path) -> None:
             "--backend=rust",
             "--n-threads=1",
             "--seed=35",
-            "--max-samples=100",
+            "--max-samples=300",
             "--max-steps=40",
-            "--n-traces=100",
+            "--n-traces=300",
             f"--out-itf={tmp_path}/trace_{{seq}}.json",
             "--verbosity=0",
         ],
@@ -136,7 +139,7 @@ def test_replay(tmp_path: Path) -> None:
         timeout=90,
     )
     paths = list(tmp_path.glob("*.json"))
-    assert len(paths) == 100
+    assert len(paths) == 300
     machine = Lifecycle()
     seen: list[Fleet] = []
 
@@ -146,7 +149,8 @@ def test_replay(tmp_path: Path) -> None:
 
     for path in paths:
         replay_itf_trace(machine, path.read_text(), visit=visit)
-    assert len(seen) == 4100
+    assert len(seen) == 12300
+    assert any(s.work == "waiting_admission" for s in seen)
     assert any(s.phase == "draining_normal" and s.work == "queued" for s in seen)
     assert any(s.grace for s in seen)
     assert any(s.phase == "escalated" and s.work == "cancelled" for s in seen)
