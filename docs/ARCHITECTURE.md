@@ -1,5 +1,7 @@
 # SwarmLab Architecture
 
+See [shared Witness admission](WITNESS_ADMISSION.md) for per-host scheduling and failure handling.
+
 ## First-Principles Problem
 
 Independent researchers and small labs cannot match frontier labs by buying more centralized API quota. They can compete by combining:

@@ -31,7 +31,12 @@ from swarmlab.harness.live_agent import (
 )
 
 DEFAULT_WITNESS_ADMISSION_LIMIT = 1
-DEFAULT_WITNESS_ADMISSION_TIMEOUT_S = 1800.0
+DEFAULT_WITNESS_ADMISSION_TIMEOUT_S = 7200.0
+MAX_EPISODE_WAIT_S = 28800.0
+
+
+class WitnessAdmissionError(ReplayDeferred):
+    """Infrastructure fault before publication, never candidate evidence."""
 
 
 class WitnessAdmissionTimeoutError(ReplayDeferred):
@@ -112,6 +117,8 @@ def _head(root: Path, mine: Path) -> bool:
         try:
             with ticket.open("rb") as presence:
                 if not _try_lock(presence):
+                    if time.time() - os.fstat(presence.fileno()).st_mtime > 10:
+                        continue  # bypass a frozen waiter, never a locked slot
                     return False
                 ticket.unlink(missing_ok=True)  # crashed or timed-out waiter
         except FileNotFoundError:
@@ -141,6 +148,23 @@ class WitnessAdmissionGate:
         self.default_timeout_s = default_timeout_s
         self.poll_interval_s = poll_interval_s
 
+    def preflight(self) -> None:
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Atomic immutable policy marker. Reconfiguration requires a drained directory.
+        marker = self.root / "limit"
+        try:
+            marker.symlink_to(str(self.limit))
+        except FileExistsError:
+            if os.readlink(marker) != str(self.limit):
+                raise ValueError("Witness admission limit mismatch") from None
+        probe = self.root / f"probe-{uuid.uuid4().hex}"
+        with probe.open("xb") as file:
+            try:
+                if not _try_lock(file):
+                    raise OSError("Witness admission lock test failed")
+            finally:
+                probe.unlink()
+
     def host_dir(self, host: str) -> Path:
         if not host.strip():
             raise ValueError("missing Witness hostname")
@@ -160,6 +184,7 @@ class WitnessAdmissionGate:
         if not math.isfinite(budget) or budget <= 0:
             raise ValueError("invalid Witness timeout")
         deadline = start + budget
+        self.preflight()
         root = self.host_dir(host)
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         group_key = _key(group)
@@ -179,6 +204,7 @@ class WitnessAdmissionGate:
                                 if not _try_lock(presence):
                                     raise OSError("cannot register Witness waiter")
                                 enrolled = True
+                            os.utime(ticket)
                             if _head(root, ticket):
                                 for index in range(self.limit):
                                     candidate = lease.enter_context(_open(root / f"slot-{index}"))
@@ -212,6 +238,9 @@ class AdmittedWitnessClient(RemoteWorkerClient):
         on_timing: Callable[[AdmissionTiming], None],
         cancelled: Callable[[], bool] | None = None,
         stage_classifier: Callable[[str], str] = lambda _: "verify",
+        daemon_id: str | None = None,
+        episode_deadline: float | None = None,
+        completed_primary: bool = False,
     ) -> None:
         self._client = client
         self._gate = gate
@@ -221,9 +250,53 @@ class AdmittedWitnessClient(RemoteWorkerClient):
         self._cancelled = cancelled
         self._stage_classifier = stage_classifier
         self._on_timing = on_timing
+        self._daemon_id = daemon_id
+        self.episode_deadline = (
+            time.monotonic() + MAX_EPISODE_WAIT_S if episode_deadline is None else episode_deadline
+        )
+        self.completed_primary = completed_primary
+
+    def wait_budget(self) -> float:
+        per_call = self._wait_timeout_s * (4 if self.completed_primary else 1)
+        return max(0.0, min(per_call, self.episode_deadline - time.monotonic()))
 
     def health(self) -> WorkerHealth:
-        return self._client.health()
+        start = time.monotonic()
+        budget = self.wait_budget()
+        if budget <= 0:
+            self._on_timing(
+                AdmissionTiming(
+                    self._host, self._group, self._gate.limit, "health", outcome="timeout"
+                )
+            )
+            raise WitnessAdmissionTimeoutError("episode admission deadline exceeded")
+        deadline = start + budget
+        delay = 0.05
+
+        def interrupted() -> bool:
+            _remaining(deadline, self._cancelled)
+            return False
+
+        try:
+            while True:
+                _remaining(deadline, self._cancelled)
+                try:
+                    health = witness_rpc(interrupted, self._client.health)
+                    if health.ok:
+                        if self._daemon_id is not None and health.daemon_id != self._daemon_id:
+                            raise WorkerProtocolError("Witness daemon changed")
+                        if health.node.strip().lower() != self._host:
+                            raise WorkerProtocolError("Witness host changed")
+                        return health
+                except WorkerProtocolError:
+                    raise
+                except (WorkerError, OSError):
+                    pass
+                time.sleep(min(delay, _remaining(deadline, self._cancelled)))
+                delay = min(2.0, delay * 2)
+        except (WorkerProtocolError, WitnessAdmissionTimeoutError) as exc:
+            self._on_timing(AdmissionTiming(self._host, self._group, self._gate.limit, "health"))
+            raise WitnessAdmissionError(str(exc)) from exc
 
     def verify(
         self,
@@ -241,7 +314,9 @@ class AdmittedWitnessClient(RemoteWorkerClient):
             self._host, self._group, self._gate.limit, self._stage_classifier(verify_cmd)
         )
         start = time.monotonic()
-        deadline = start + self._wait_timeout_s
+        budget = self.wait_budget()
+        deadline = start + budget
+        probing = False
         executing = None
         delay = 0.05
 
@@ -250,18 +325,33 @@ class AdmittedWitnessClient(RemoteWorkerClient):
             return False
 
         try:
+            _remaining(deadline, self._cancelled)
             with self._gate.acquire(
                 self._host,
                 group=self._group,
-                timeout_s=self._wait_timeout_s,
+                timeout_s=budget,
                 cancelled=self._cancelled,
             ) as permit:
                 timing.slot = permit.slot
+                probing = True
                 while True:
                     # A dead client's remote VM can outlive its coordinator lock.
                     # Fail closed on probe failure. Never retry an ambiguous POST.
-                    health = witness_rpc(interrupted, self.health)
-                    if not health.ok or health.node.strip().lower() != self._host:
+                    try:
+                        health = witness_rpc(interrupted, self._client.health)
+                        if not health.ok:
+                            raise WorkerError("Witness unhealthy")
+                    except WorkerProtocolError:
+                        raise
+                    except (WorkerError, OSError):
+                        probing = True
+                        time.sleep(min(delay, _remaining(deadline, self._cancelled)))
+                        delay = min(2.0, delay * 2)
+                        continue
+                    probing = False
+                    if self._daemon_id is not None and health.daemon_id != self._daemon_id:
+                        raise WorkerProtocolError("Witness daemon changed during admission")
+                    if health.node.strip().lower() != self._host:
                         raise WorkerProtocolError("Witness unavailable or host changed")
                     _remaining(deadline, self._cancelled)
                     if (
@@ -289,18 +379,23 @@ class AdmittedWitnessClient(RemoteWorkerClient):
                             timing.retries_429 += 1
                             executing = None
                         else:
+                            self.completed_primary |= timing.stage == "verify"
                             timing.outcome = "ok"
                             timing.vm_wall_ms = result.vm_wall_ms
                             timing.run_id = result.run_id
                             return result
                     time.sleep(min(delay, _remaining(deadline, self._cancelled)))
                     delay = min(2.0, delay * 2)
-        except WitnessAdmissionTimeoutError:
+        except WitnessAdmissionTimeoutError as exc:
+            if probing:
+                raise WitnessAdmissionError("Witness health unavailable") from exc
             timing.outcome = "timeout"
             raise
         except ReplayDeferred:
             timing.outcome = "cancelled"
             raise
+        except (WorkerError, OSError, ValueError) as exc:
+            raise WitnessAdmissionError(str(exc)) from exc
         finally:
             end = time.monotonic()
             timing.queue_wait_ms = ((executing or end) - start) * 1000

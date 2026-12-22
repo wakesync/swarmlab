@@ -3718,7 +3718,7 @@ class LiveRunOutcome:
     error: str | None = None
     submitted_reason: str | None = None
     screen_rejected: bool = False
-    admission_timeout: bool = False
+    infrastructure_error: str | None = None
     screen_metric: float | None = None
     screen_reason: str | None = None
     referee_stopped: bool = False

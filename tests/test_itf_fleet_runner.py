@@ -13,7 +13,7 @@ from swarmlab.core.itf import replay_itf_trace
 
 def expected(s: Fleet) -> set[Fleet]:
     verifying = s.work in {"verifying_async", "verifying_sync"}
-    pending = verifying or s.work == "queued"
+    pending = verifying or s.work in {"queued", "waiting_admission"}
     ordinary = s.reason in {"signal", "budget"}
     assert s.receipts <= 1
     assert s.work != "cancelled" or (s.receipts == 0 and s.usage == 1)
@@ -34,7 +34,10 @@ def expected(s: Fleet) -> set[Fleet]:
         result.update(replace(s, work=w, usage=1) for w in ("queued", "verifying_sync"))
     if s.work == "queued":
         result.add(replace(s, work="verifying_async"))
+    if s.work == "waiting_admission":
+        result.update(replace(s, work=w) for w in ("verifying_async", "infrastructure_timeout"))
     if verifying:
+        result.add(replace(s, work="waiting_admission"))
         result.add(replace(s, work="published", receipts=s.receipts + 1, grace=ordinary))
     if s.phase == "running":
         result.add(replace(s, phase="draining_normal"))

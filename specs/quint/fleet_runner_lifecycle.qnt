@@ -1,5 +1,5 @@
-// covered_files: src/swarmlab/core/fleet_runner.py, src/swarmlab/cluster/fleet_runner.py, src/swarmlab/harness/live_agent.py
-// last_checked_digest: 81ff8d33f19e2265221f9ac73082f06c7b186484b7e314bc4ff43d57d8c2242c
+// covered_files: src/swarmlab/core/fleet_runner.py, src/swarmlab/cluster/fleet_runner.py, src/swarmlab/harness/live_agent.py, src/swarmlab/cluster/witness_admission.py
+// last_checked_digest: ab7603ca4748cd952633e3ba594a8ddde4f65b07c331b40fb09a6edf009ac0c1
 // One accepted episode. A deadline and a second signal share the force edge.
 module fleet_runner_lifecycle {
   type Fleet = { phase: str, reason: str, grace: bool, overridden: bool, fatal: bool, code: int, work: str,
@@ -8,7 +8,8 @@ module fleet_runner_lifecycle {
   action init = s' = { phase: "running", reason: "none", grace: false, overridden: false, fatal: false, code: 0,
     work: "idle", usage: 0, receipts: 0, pipe_open: true, reader_owner: "none", reader_closed: 0 }
   val verifying = Set("verifying_sync", "verifying_async").contains(s.work)
-  val pending = verifying or s.work == "queued"
+  val waiting = s.work == "waiting_admission"
+  val pending = verifying or waiting or s.work == "queued"
   val accepting = s.phase == "running" and s.work == "idle"
   val ordinary = Set("signal", "budget").contains(s.reason)
   def reason_after(requested: str): str =
@@ -24,6 +25,9 @@ module fleet_runner_lifecycle {
     all { accepting, s' = { ...s, work: "queued", usage: 1 } },
     all { accepting, s' = { ...s, work: "verifying_sync", usage: 1 } },
     all { s.work == "queued", s' = s.with("work", "verifying_async") },
+    all { verifying, s' = s.with("work", "waiting_admission") },
+    all { waiting, s' = s.with("work", "verifying_async") },
+    all { waiting, s' = s.with("work", "infrastructure_timeout") },
     all { verifying, s' = { ...s, work: "published", grace: ordinary, receipts: s.receipts + 1 } },
     all { s.phase == "running", s' = s.with("phase", "draining_normal") },
     stop("signal"), stop("budget"), stop("strict_jail_error"),
@@ -41,7 +45,7 @@ module fleet_runner_lifecycle {
       s' = { ...s, pipe_open: false, reader_closed: s.reader_closed + 1 } }
   }
   val inv_at_most_once_publish = s.receipts <= 1
-  val inv_no_publish_after_cancel = s.work != "cancelled" or (s.receipts == 0 and s.usage == 1)
+  val inv_no_publish_after_cancel = not(Set("cancelled", "infrastructure_timeout", "waiting_admission").contains(s.work)) or (s.receipts == 0 and s.usage == 1)
   val inv_strict_jail_precedence = not(s.fatal) or (s.reason == "strict_jail_error" and s.code == 2)
   val inv_no_double_reader_close = s.reader_closed <= 1
   val inv_stopped_clean = s.phase != "stopped" or not(pending)

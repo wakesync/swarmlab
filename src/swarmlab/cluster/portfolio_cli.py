@@ -58,6 +58,7 @@ from swarmlab.cluster.service_guard import BoundedThreadingHTTPServer, require_s
 from swarmlab.cluster.witness_admission import (
     DEFAULT_WITNESS_ADMISSION_LIMIT,
     DEFAULT_WITNESS_ADMISSION_TIMEOUT_S,
+    WitnessAdmissionGate,
 )
 from swarmlab.cluster.worker_daemon import resolve_build_sha
 from swarmlab.core.portfolio import HillSpec, InferenceTier, PoolHeadroom
@@ -1000,6 +1001,10 @@ def parse_episode_improved(returncode: int, stdout_tail: bytes) -> bool:
     return False
 
 
+class _Backpressure(str):
+    """Only a typed fleet summary, never raw subprocess stderr, can defer a slot."""
+
+
 def parse_episode_infra_error(returncode: int, stdout_tail: bytes) -> str | None:
     """Only trust the fleet's trailing summary, not incidental JSON in earlier logs."""
     if returncode != 0:
@@ -1010,11 +1015,11 @@ def parse_episode_infra_error(returncode: int, stdout_tail: bytes) -> str | None
         return None
     if isinstance(summary, dict):
         obj = cast(dict[str, object], summary)
-        if (
-            obj.get("infra_error") is True
-            and obj.get("infra_error_reason") == "witness_admission_timeout"
-        ):
-            return "witness_admission_timeout"
+        if obj.get("infra_error") is True:
+            reason = obj.get("infra_error_reason")
+            if reason == "witness_admission_timeout":
+                return _Backpressure(reason)
+            return reason if isinstance(reason, str) and reason else "infrastructure_error"
     return None
 
 
@@ -1062,6 +1067,8 @@ class SubprocessDispatchRunner(DispatchExecutor):
         witness_admission_limit: int = DEFAULT_WITNESS_ADMISSION_LIMIT,
         witness_admission_timeout_s: float = DEFAULT_WITNESS_ADMISSION_TIMEOUT_S,
     ) -> None:
+        if witness_admission_dir and (command_builder is not None or command_template is not None):
+            raise ValueError("Witness admission requires default fleet dispatch")
         if command_builder is not None and command_template is not None:
             raise ValueError("specify at most one of command_builder or command_template")
         if command_template is not None:
@@ -1283,7 +1290,7 @@ class SubprocessDispatchRunner(DispatchExecutor):
                             handle.worker_id,
                             handle.worker_epoch,
                             handle.dispatch_id,
-                            stderr_tail_text or infra_reason,
+                            infra_reason if rc == 0 else stderr_tail_text or infra_reason,
                         )
                     else:
                         self._on_complete(
@@ -1799,6 +1806,15 @@ class PortfolioDaemonApp:
             else witness_admission_timeout_s,
             "witness_admission_timeout_s",
         )
+        if self.witness_admission_dir:
+            if dispatcher is not None:
+                raise ValueError("Witness admission requires default fleet dispatch")
+            try:
+                WitnessAdmissionGate(
+                    self.witness_admission_dir, limit=self.witness_admission_limit
+                ).preflight()
+            except OSError as exc:
+                raise ValueError(f"Witness admission directory unusable: {exc}") from exc
         if self.witness_admission_timeout_s > 86400.0:
             raise ValueError("witness_admission_timeout_s must be <= 86400")
         self.dry_run = _require_bool(dry_run, "dry_run")
@@ -1991,6 +2007,7 @@ class PortfolioDaemonApp:
             hill_id,
             improved=improved,
             errored=stderr_tail is not None,
+            backpressure=isinstance(stderr_tail, _Backpressure),
             stderr_tail=stderr_tail if stderr_tail is not None else "",
             worker_id=worker_id,
             worker_epoch=worker_epoch,
@@ -2221,6 +2238,7 @@ class PortfolioDaemonApp:
                     "infra_error_pause_threshold": h.infra_error_pause_threshold,
                     "consecutive_infra_errors": h.consecutive_infra_errors,
                     "infra_error_count": h.infra_error_count,
+                    "backpressure_count": h.backpressure_count,
                     "circuit_open": h.circuit_open,
                     "pause_reason": h.pause_reason,
                     "recent_stderr_tails": list(h.recent_stderr_tails),

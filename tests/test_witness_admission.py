@@ -10,6 +10,7 @@ import time
 import uuid
 from collections.abc import Generator
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -150,7 +151,9 @@ def test_eight_children_per_limit(worker: Worker, tmp_path: Path) -> None:
             worker.release.clear()
             worker.peak = 0
             batch = pool.starmap_async(
-                _call, [(tmp_path, worker.url, limit, str(i % 4)) for i in range(8)], chunksize=1
+                _call,
+                [(tmp_path / str(limit), worker.url, limit, str(i % 4)) for i in range(8)],
+                chunksize=1,
             )
             _until(lambda k=limit: worker.peak >= k)
             worker.release.set()
@@ -228,7 +231,10 @@ class HostileGate(PatchGuardGate):
         return ("hostile",)
 
 
-@pytest.mark.parametrize("mode", ["off", "normal", "screen-timeout", "verify-timeout"])
+@pytest.mark.parametrize(
+    "mode",
+    ["off", "normal", "screen-timeout", "verify-timeout", "signal", "restart", "probe", "late"],
+)
 def test_fleet(tmp_path: Path, mode: str) -> None:
     problem = _make_problem()
     work = StubWorker("work", "d1", problem.base_sha, _sample_patch())
@@ -261,6 +267,39 @@ def test_fleet(tmp_path: Path, mode: str) -> None:
         telemetry_db=telemetry,
     )
     runner = FleetRunner(cfg, pool=pool)
+    probes: list[bool] = []
+    if mode in ("signal", "restart", "probe", "late"):
+        original = witness.health
+
+        def health():
+            if mode == "late" and len(witness.verify_cmds) == 5:
+                probes.append(True)
+                if len(probes) in (2, 3):
+                    return replace(original(), active_verifies=1)
+            elif len(witness.verify_cmds) == 3 and mode != "late":
+                probes.append(True)
+                if mode == "restart" and len(probes) == 2:
+                    witness.daemon_id = "replacement"
+                if mode == "probe" and len(probes) == 2:
+                    raise OSError("transient")
+            return original()
+
+        witness.health = health  # type: ignore[method-assign]
+        if mode == "signal":
+
+            def handler(cmd: str, _: str):
+                if len(witness.verify_cmds) == 2:
+                    runner.stop("signal")
+                return int(cmd == "hostile"), '{"score":0.5}', False, True
+
+            witness.verify_handler = handler
+        if mode == "restart":
+            summary = runner.run()
+            assert len(witness.verify_cmds) == 3
+            assert not list(cfg.ledger_root.glob("receipts/**/*.json"))
+            wire = json.dumps(summary.to_dict()).encode()
+            assert parse_episode_infra_error(0, wire) == "witness_admission_error"
+            return
     if mode.endswith("timeout"):
         with WitnessAdmissionGate(root).acquire("verify", group="other"):
             summary = runner.run()
@@ -273,6 +312,8 @@ def test_fleet(tmp_path: Path, mode: str) -> None:
         _assert_no_stall(wire.decode())
         return
     summary = runner.run()
+    if mode in ("probe", "late"):
+        assert len(probes) >= 3
     assert summary.passed == summary.promoted == 1
     assert len(witness.verify_cmds) == 7
     if mode == "off":
@@ -310,10 +351,74 @@ def _assert_no_stall(summary: str) -> None:
         app.run_tick()
         assert dispatcher.wait_all(timeout_s=3)
         result = app.supervisor.get_hill("hill")
-        assert result.infra_error_count == 1
+        assert result.infra_error_count == result.consecutive_infra_errors == 0
+        assert result.backpressure_count == 1
         assert result.consecutive_stalls == result.active_slots == 0
     finally:
         app.close()
+
+
+def test_policy(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="admission"):
+        SubprocessDispatchRunner(
+            {},
+            lambda h, i, w, e, d: None,
+            command_template=("echo",),
+            witness_admission_dir=str(tmp_path),
+        )
+
+
+def test_startup(tmp_path: Path) -> None:
+    bad = tmp_path / "file"
+    bad.touch()
+    with pytest.raises(ValueError, match="admission"):
+        PortfolioDaemonApp(
+            PortfolioManifest(hills=(HillConfig("h", "p"),), witness_admission_dir=str(bad))
+        )
+
+
+def test_limit(tmp_path: Path) -> None:
+    with (
+        WitnessAdmissionGate(tmp_path).acquire("verify", group="a"),
+        pytest.raises(ValueError, match="limit"),
+        WitnessAdmissionGate(tmp_path, limit=2).acquire("verify", group="b"),
+    ):
+        pytest.fail("mixed limits")
+
+
+def test_frozen(tmp_path: Path) -> None:
+    import fcntl
+    import os
+
+    gate = WitnessAdmissionGate(tmp_path)
+    root = gate.host_dir("verify")
+    root.mkdir()
+    ticket = root / "wait-000.a"
+    with ticket.open("xb") as frozen:
+        fcntl.flock(frozen, fcntl.LOCK_EX)
+        os.utime(ticket, (1, 1))
+        with gate.acquire("verify", group="b", timeout_s=0.1):
+            assert ticket.exists()
+
+
+def test_budget(tmp_path: Path) -> None:
+    gate = WitnessAdmissionGate(tmp_path)
+    assert gate.default_timeout_s == 7200
+    client = AdmittedWitnessClient(
+        cast(RemoteWorkerClient, object()),
+        gate=gate,
+        host="verify",
+        group="a",
+        timeout_s=7200,
+        on_timing=lambda _: None,
+    )
+    assert client.wait_budget() == 7200
+    client.completed_primary = True
+    assert 7200 < client.wait_budget() <= 28800
+    client.episode_deadline = time.monotonic() + 1
+    assert 0 < client.wait_budget() <= 1
+    client.episode_deadline = time.monotonic()
+    assert client.wait_budget() == 0
 
 
 def test_manifest_propagates_one_policy(tmp_path: Path) -> None:

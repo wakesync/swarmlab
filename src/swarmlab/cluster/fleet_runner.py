@@ -93,6 +93,7 @@ from swarmlab.cluster.service_guard import (
 from swarmlab.cluster.witness_admission import (
     DEFAULT_WITNESS_ADMISSION_LIMIT,
     DEFAULT_WITNESS_ADMISSION_TIMEOUT_S,
+    MAX_EPISODE_WAIT_S,
     AdmissionTiming,
     AdmittedWitnessClient,
     WitnessAdmissionGate,
@@ -1304,6 +1305,7 @@ class FleetSummary:
     witness_admission_enabled: bool = False
     witness_admission_runs: int = 0
     witness_admission_timeouts: int = 0
+    infrastructure_error: str | None = None
     witness_queue_wait_ms: float = 0.0
     witness_verify_wall_ms: float = 0.0
     witness_429_retries: int = 0
@@ -1336,9 +1338,9 @@ class FleetSummary:
                 "verify_wall_ms": round(self.witness_verify_wall_ms, 3),
                 "retries_429": self.witness_429_retries,
             }
-            if self.witness_admission_timeouts > 0 and self.promoted == 0 and self.submitted == 0:
-                out["infra_error"] = True
-                out["infra_error_reason"] = "witness_admission_timeout"
+        if self.infrastructure_error and not self.promoted and not self.submitted:
+            out["infra_error"] = True
+            out["infra_error_reason"] = self.infrastructure_error
         return out
 
 
@@ -2056,6 +2058,7 @@ class FleetRunner:
         failed = False
         submission: Callable[[], None] | None = None
         board_episode: BoardEpisode | None = None
+        board_started = time.monotonic()
         board_notes = ""
         board_post_seqs: tuple[int, ...] = ()
         board_post_hashes: tuple[str, ...] = ()
@@ -2080,7 +2083,9 @@ class FleetRunner:
             return None
         try:
             # A stop prevents new episodes, not already accepted replays.
-            replay_stop = self._cancel_replay if self._replays else self._stop
+            replay_stop = (
+                self._cancel_replay if self._replays or self._witness_admission else self._stop
+            )
 
             cancelled = replay_stop.is_set
 
@@ -2120,7 +2125,12 @@ class FleetRunner:
             if len(self._pool.witness_hosts) > 1:
                 reservation.retry = retry_witness
 
-            admission_timeout_msg: str | None = None
+            completed_primary = False
+            admission_failure: str | None = None
+            admission_message: str | None = None
+            admission_deadline = float("inf")
+            if board_episode and self._config.board:
+                admission_deadline = board_started + 0.75 * self._config.board.lease_ttl_s
             screen_cmd_text = (
                 shlex.join(self._config.witness_screen.command)
                 if self._config.witness_screen is not None
@@ -2136,15 +2146,20 @@ class FleetRunner:
                 return "hostile"
 
             def on_admission_timing(timing: AdmissionTiming) -> None:
-                nonlocal admission_timeout_msg
+                nonlocal admission_message, admission_failure, completed_primary
+                completed_primary |= timing.stage == "verify" and timing.outcome == "ok"
                 with self._lock:
                     self._summary.witness_admission_runs += 1
                     self._summary.witness_queue_wait_ms += timing.queue_wait_ms
                     self._summary.witness_verify_wall_ms += timing.verify_wall_ms
                     self._summary.witness_429_retries += timing.retries_429
+                    if timing.outcome == "error":
+                        admission_failure = "witness_admission_error"
+                        admission_message = f"Witness admission failure on {timing.host}"
                     if timing.outcome == "timeout":
+                        admission_failure = "witness_admission_timeout"
                         self._summary.witness_admission_timeouts += 1
-                        admission_timeout_msg = (
+                        admission_message = (
                             f"witness admission wait timed out after "
                             f"{timing.queue_wait_ms / 1000.0:.2f}s on {timing.host} "
                             f"(limit={timing.limit}, stage={timing.stage})"
@@ -2167,7 +2182,27 @@ class FleetRunner:
                 )
 
             def witness_client(end: float = float("inf")) -> RemoteWorkerClient:
+                nonlocal admission_deadline
+                if self._witness_admission and math.isinf(admission_deadline):
+                    admission_deadline = time.monotonic() + MAX_EPISODE_WAIT_S
+                try:
+                    return reserve_client(end)
+                except WorkerError as exc:
+                    if not self._witness_admission or cancelled():
+                        raise
+                    on_admission_timing(
+                        AdmissionTiming(
+                            self._pool.witness_host or node.url,
+                            self._config.witness_admission_group or problem.problem_id,
+                            self._witness_admission.limit,
+                            "lane",
+                        )
+                    )
+                    raise ReplayDeferred from exc
+
+            def reserve_client(end: float) -> RemoteWorkerClient:
                 nonlocal witness
+                lane_start = time.monotonic()
                 if witness is None and self._pool.witness_host is not None:
                     try:
                         witness = self._pool.wait_for_lane(
@@ -2175,7 +2210,10 @@ class FleetRunner:
                             self._config.acquire_timeout_s,
                             replay_stop.is_set,
                             deadline_s=(
-                                self._config.witness_admission_timeout_s
+                                min(
+                                    self._config.witness_admission_timeout_s,
+                                    max(0.0, admission_deadline - lane_start),
+                                )
                                 if self._witness_admission
                                 else self._config.witness_drain_s
                                 if self._replays
@@ -2192,7 +2230,7 @@ class FleetRunner:
                                     self._witness_admission.limit,
                                     "lane",
                                     outcome="timeout",
-                                    queue_wait_ms=self._config.witness_admission_timeout_s * 1000,
+                                    queue_wait_ms=(time.monotonic() - lane_start) * 1000,
                                 )
                             )
                             raise ReplayDeferred from exc
@@ -2278,6 +2316,9 @@ class FleetRunner:
                     )
                     return AdmittedWitnessClient(
                         raw_client,
+                        episode_deadline=admission_deadline,
+                        completed_primary=completed_primary,
+                        daemon_id=reservation.daemon_id or target.daemon_id,
                         gate=self._witness_admission,
                         host=host_key,
                         group=self._config.witness_admission_group or problem.problem_id,
@@ -2474,10 +2515,10 @@ class FleetRunner:
                     if self._replays is not None:
                         submission = agent.pending_submission
                         agent.pending_submission = None
-                    if admission_timeout_msg is not None and outcome.status == "worker_error":
-                        outcome.admission_timeout = True
-                        outcome.error = admission_timeout_msg
-                    failed = outcome.status == "worker_error" and admission_timeout_msg is None
+                    if admission_failure and outcome.status == "worker_error":
+                        outcome.infrastructure_error = admission_failure
+                        outcome.error = admission_message
+                    failed = outcome.status == "worker_error" and admission_failure is None
                 except Exception as exc:
                     failed = True
                     outcome = agent.partial_outcome or LiveRunOutcome(
@@ -2550,11 +2591,9 @@ class FleetRunner:
                         job()
                     except ReplayDeferred:
                         outcome.status = "worker_error"
-                        outcome.admission_timeout = admission_timeout_msg is not None
+                        outcome.infrastructure_error = admission_failure
                         outcome.error = (
-                            admission_timeout_msg
-                            if admission_timeout_msg is not None
-                            else "witness replay deferred: deadline expired"
+                            admission_message or "witness replay deferred: deadline expired"
                         )
                     except Exception as exc:
                         outcome.status = "worker_error"
@@ -2699,7 +2738,8 @@ class FleetRunner:
                 Verdict.TIMEOUT,
             ):
                 summary.errors += 1
-                self._consecutive_errors += 1
+                if outcome.infrastructure_error != "witness_admission_timeout":
+                    self._consecutive_errors += 1
             else:
                 self._consecutive_errors = 0
             too_many = self._consecutive_errors >= self._config.max_consecutive_errors
@@ -2722,9 +2762,12 @@ class FleetRunner:
             if win:
                 summary.promoted += 1
             state = self._relay.get(problem.problem_id, relay.RelayState())
-            self._relay[problem.problem_id] = (
-                state if outcome.admission_timeout else relay.record_leg_outcome(state, win)
-            )
+            if outcome.infrastructure_error:
+                self._relay[problem.problem_id] = state
+                if summary.infrastructure_error in (None, "witness_admission_timeout"):
+                    summary.infrastructure_error = outcome.infrastructure_error
+            else:
+                self._relay[problem.problem_id] = relay.record_leg_outcome(state, win)
             seed_score = (
                 (
                     hint.seed_parent_metric
