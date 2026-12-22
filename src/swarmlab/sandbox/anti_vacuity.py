@@ -33,7 +33,7 @@ import re
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import cast
 
@@ -1247,6 +1247,11 @@ _SUPPLY_DECL = re.compile(r"\b(?:use|extern\s+crate)\b[^;]*(?:;|$)")
 _WORD = re.compile(r"\w+")
 _MACRO_USE_WORD = re.compile(r"\bmacro_use\b")
 _ATTR_HEAD = re.compile(r"[^;{]*")
+_NONSPACE = re.compile(r"\S")
+_SPACES = re.compile(r"\s+")
+_ITEM_EDGE = re.compile(r"[;}]|#\s*(?:!\s*)?\[")
+_OUTER_ATTR = re.compile(r"#\s*\[")
+_CFG_WORD = re.compile(r"\bcfg")
 
 
 def _delimiter_tree(
@@ -1318,78 +1323,60 @@ def _same_attr_item(code: str, prev_pos: int, pos: int) -> bool:
     return depth == 0
 
 
-def _attr_end(code: str, start: int) -> int:
-    """Offset just past the ``]`` closing the attribute at ``start``."""
-    depth = 0
-    for i in range(start, len(code)):
-        if code[i] == "[":
-            depth += 1
-        elif code[i] == "]":
-            depth -= 1
-            if depth == 0:
-                return i + 1
-    return len(code)
+def _next_nonspace(code: str, pos: int) -> int:
+    found = _NONSPACE.search(code, pos)
+    return found.start() if found else len(code)
 
 
-def _brace_ends_item(code: str, close: int, pos: int) -> bool:
-    """Whether the ``}`` at ``close`` ends an item, rather than sitting inside a header.
+def _brace_ends_item(code: str, after: int) -> bool | None:
+    """Whether a ``}`` followed by the token at ``after`` ends an item.
 
     Headers can hold braces (``Foo<{ N }>``, ``if let P { a } = x``, ``} else {``).
     Only a token that can start a new item counts as a boundary. Anything else
-    extends the header, which can only make the comparison stricter.
+    extends the header, which can only make the comparison stricter. None means
+    ``if``: a match guard when ``=>`` follows, otherwise a new statement.
     """
-    i = close + 1
-    while i < len(code) and code[i].isspace():
-        i += 1
-    if word := _WORD.match(code, i):
-        if word[0] == "if":  # a match guard, not a new `if` statement
-            return "=>" not in code[i:pos]
-        return word[0] not in ("else", "as", "in")
-    return i == len(code) or code[i] in "#;}'$" or code.startswith("::", i)
+    if word := _WORD.match(code, after):
+        return None if word[0] == "if" else word[0] not in ("else", "as", "in")
+    return after == len(code) or code[after] in "#;}'$" or code.startswith("::", after)
 
 
-def _item_start(code: str, pos: int) -> int:
-    """Start of the item or statement whose header contains ``pos``, attributes included.
+@dataclass
+class _Siblings:
+    """Ascending offsets of the item edges directly inside one delimiter span."""
 
-    This never looks for item keywords: a signature may contain ``fn``, ``impl``,
-    ``extern`` or ``const`` anywhere. It takes everything back to the previous item
-    or the enclosing delimiter. Text before the first outer attribute belongs to a
-    sibling, and inner attributes belong to the parent, so both are dropped.
+    starts: list[int] = field(default_factory=list[int])
+    guard_starts: list[int] = field(default_factory=list[int])
+    guard_ifs: list[int] = field(default_factory=list[int])
+    outer_attrs: list[int] = field(default_factory=list[int])
+    inner_attrs: list[int] = field(default_factory=list[int])
+
+
+class _RangeDigests:
+    """SHA-256 of ``text[start:end]``, reusing the longest prefix already hashed.
+
+    Every header in an ``else`` chain starts at the same offset, so hashing (or
+    even copying) each one from scratch is quadratic in the chain length.
     """
-    depth = 0
-    start = 0
-    for j in range(pos - 1, -1, -1):
-        ch = code[j]
-        if ch in _CLOSERS:
-            if depth == 0 and ch == "}" and _brace_ends_item(code, j, pos):
-                start = j + 1
-                break
-            depth += 1
-        elif ch in _MATCH_CLOSE:
-            if depth == 0:
-                start = j + 1
-                break
-            depth -= 1
-        elif ch == ";" and depth == 0:
-            start = j + 1
-            break
-    i = start
-    depth = 0
-    while i <= pos < len(code):
-        ch = code[i]
-        if depth == 0 and (attr := _RUST_ATTR.match(code, i)):
-            if "!" not in attr[0] or i == pos:
-                return i
-            start = i = min(_attr_end(code, i), pos)
-            continue
-        if ch in _MATCH_CLOSE:
-            depth += 1
-        elif ch in _CLOSERS:
-            depth -= 1
-        i += 1
-    while start < pos and code[start].isspace():
-        start += 1
-    return start
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+        self._marks: dict[
+            int,
+            tuple[list[int], list[hashlib._Hash]],  # pyright: ignore[reportPrivateUsage]
+        ] = {}
+
+    def digest(self, start: int, end: int) -> str:
+        ends, states = self._marks.setdefault(start, ([], []))
+        k = bisect_right(ends, end)
+        if k and ends[k - 1] == end:
+            return states[k - 1].hexdigest()
+        state = states[k - 1].copy() if k else hashlib.sha256()
+        chunk = self._text[ends[k - 1] if k else start : end]
+        state.update(chunk.encode("utf-8", errors="surrogatepass"))
+        ends.insert(k, end)
+        states.insert(k, state)
+        return state.hexdigest()
 
 
 class _RustView:
@@ -1418,7 +1405,14 @@ class _RustView:
             self._event_pos = event_pos
             self._event_span = event_span
             self.spans = list(zip(opens, closes, strict=True))
-        self._headers: dict[int, str] = {}
+        self._sibling_map: dict[int, _Siblings] | None = None
+        self._arrows: list[int] = []
+        self._first_code: dict[int, int] = {}
+        self._cfg_attr_index: tuple[list[int], list[int]] | None = None
+        self._source_digests = _RangeDigests(source)
+        self._header_digests: _RangeDigests | None = None
+        self._space_ends: list[int] = []
+        self._space_cuts: list[int] = []
         self._enclosing_digests: dict[int, str] = {}
         self._span_has_cfg: dict[int, bool] = {}
         self._bracket_end_map: dict[int, int] | None = None
@@ -1447,14 +1441,101 @@ class _RustView:
         open_b = self.code.find("[", start)
         return len(self.code) if open_b < 0 else self._bracket_end_map.get(open_b, len(self.code))
 
-    def header(self, open_idx: int) -> str:
-        if open_idx not in self._headers:
-            start = _item_start(self.code, open_idx)
-            self._headers[open_idx] = " ".join(self.literal[start : open_idx + 1].split())
-        return self._headers[open_idx]
+    def _siblings(self) -> dict[int, _Siblings]:
+        """Item edges grouped by the span that directly contains them."""
+        if self._sibling_map is not None:
+            return self._sibling_map
+        code = self.code
+        levels: dict[int, _Siblings] = {}
+        for m in _ITEM_EDGE.finditer(code):
+            pos = m.start()
+            closes = m[0] == "}"
+            # A closing brace is an edge of the span around it, not of its own.
+            level = levels.setdefault(self._span_at(pos + 1 if closes else pos), _Siblings())
+            if m[0] == ";":
+                level.starts.append(pos + 1)
+            elif closes:
+                after = _next_nonspace(code, pos + 1)
+                ends_item = _brace_ends_item(code, after)
+                if ends_item is None:
+                    level.guard_starts.append(pos + 1)
+                    level.guard_ifs.append(after)
+                elif ends_item:
+                    level.starts.append(pos + 1)
+            else:
+                (level.inner_attrs if "!" in m[0] else level.outer_attrs).append(pos)
+        self._arrows = [m.start() for m in re.finditer("=>", code)]
+        self._sibling_map = levels
+        return levels
 
-    def enclosing(self, pos: int) -> tuple[str, ...]:
-        return tuple(self.header(o) for o in self._enclosing_opens(pos))
+    def item_start(self, pos: int) -> int:
+        """Start of the item or statement whose header contains ``pos``, attributes included.
+
+        This never looks for item keywords: a signature may contain ``fn``, ``impl``,
+        ``extern`` or ``const`` anywhere. It takes everything back to the previous item
+        or the enclosing delimiter. Text before the first outer attribute belongs to a
+        sibling, and inner attributes belong to the parent, so both are dropped.
+        Needs balanced code (``spans`` is not None).
+        """
+        levels = self._siblings()
+        span = self._span_at(pos)
+        start = self._span_opens[span] + 1 if span >= 0 else 0
+        if (level := levels.get(span)) is not None:
+            if k := bisect_right(level.starts, pos):
+                start = max(start, level.starts[k - 1])
+            if k := bisect_right(level.guard_starts, pos):
+                # An `=>` between the last `} if` and pos also follows every earlier one,
+                # so if the last is a match guard, none of them is a boundary.
+                arrow = bisect_right(self._arrows, pos - 2)
+                if not arrow or self._arrows[arrow - 1] < level.guard_ifs[k - 1]:
+                    start = max(start, level.guard_starts[k - 1])
+            k = bisect_left(level.outer_attrs, start)
+            if k < len(level.outer_attrs) and level.outer_attrs[k] <= pos:
+                return level.outer_attrs[k]
+            k = bisect_right(level.inner_attrs, pos)
+            if k and level.inner_attrs[k - 1] >= start:
+                attr = level.inner_attrs[k - 1]
+                start = pos if attr == pos else self.attr_end(attr)
+        if start not in self._first_code:
+            self._first_code[start] = _next_nonspace(self.code, start)
+        return min(self._first_code[start], pos)
+
+    def header_digest(self, open_idx: int) -> str:
+        """Digest of the item header ending at ``open_idx``, whitespace runs squashed."""
+        if self._header_digests is None:
+            cut = 0
+            for m in _SPACES.finditer(self.literal):
+                cut += m.end() - m.start() - 1
+                self._space_ends.append(m.end())
+                self._space_cuts.append(cut)
+            self._header_digests = _RangeDigests(_SPACES.sub(" ", self.literal))
+        # Both ends are code characters, never inside a whitespace run.
+        return self._header_digests.digest(
+            self._squashed(self.item_start(open_idx)), self._squashed(open_idx) + 1
+        )
+
+    def _squashed(self, pos: int) -> int:
+        k = bisect_right(self._space_ends, pos)
+        return pos - self._space_cuts[k - 1] if k else pos
+
+    def has_cfg_attr(self, start: int, end: int) -> bool:
+        """Whether ``literal[start:end]`` contains ``#[``, then ``cfg`` before any ``]``."""
+        if self._cfg_attr_index is None:
+            cfgs = [m.start() for m in _CFG_WORD.finditer(self.literal)]
+            closes = [m.start() for m in re.finditer(r"\]", self.literal)]
+            attrs: list[int] = []
+            cfg_ends: list[int] = []
+            for m in _OUTER_ATTR.finditer(self.literal):
+                c = bisect_left(cfgs, m.end())
+                b = bisect_left(closes, m.end())
+                if c < len(cfgs) and (b == len(closes) or cfgs[c] < closes[b]):
+                    attrs.append(m.start())
+                    cfg_ends.append(cfgs[c] + len("cfg"))
+            self._cfg_attr_index = attrs, cfg_ends
+        attrs, cfg_ends = self._cfg_attr_index
+        # cfg_ends ascends with attrs, so the first attribute in range ends earliest.
+        k = bisect_left(attrs, start)
+        return k < len(attrs) and cfg_ends[k] <= end
 
     def _enclosing_digest(self, span_idx: int) -> str:
         if span_idx < 0:
@@ -1469,14 +1550,8 @@ class _RustView:
             cur = self._span_parents[cur]
         digest = "" if cur < 0 else self._enclosing_digests[cur]
         for idx in reversed(chain):
-            hdr = self.header(self._span_opens[idx]).encode("utf-8", errors="surrogatepass")
-            h = hashlib.sha256()
-            h.update(digest.encode("ascii"))
-            h.update(b"\0")
-            h.update(str(len(hdr)).encode("ascii"))
-            h.update(b":")
-            h.update(hdr)
-            digest = h.hexdigest()
+            header = self.header_digest(self._span_opens[idx])
+            digest = hashlib.sha256(f"{digest}\0{header}".encode("ascii")).hexdigest()
             self._enclosing_digests[idx] = digest
         return digest
 
@@ -1495,7 +1570,8 @@ class _RustView:
         has_cfg = False if cur < 0 else self._span_has_cfg[cur]
         for idx in reversed(chain):
             if not has_cfg:
-                has_cfg = bool(_CFG_IN_HEADER.search(self.header(self._span_opens[idx])))
+                open_idx = self._span_opens[idx]
+                has_cfg = self.has_cfg_attr(self.item_start(open_idx), open_idx + 1)
             self._span_has_cfg[idx] = has_cfg
         return has_cfg
 
@@ -1539,9 +1615,9 @@ class _RustView:
         return True
 
     def key(self, start: int, end: int) -> str:
-        """An item's exact text together with a digest of everything it is nested in."""
+        """Digests of everything an item is nested in and of its exact text."""
         digest = self._enclosing_digest(self._span_at(start))
-        return f"{digest}\n{self.source[start:end]}"
+        return f"{digest}\n{self._source_digests.digest(start, end)}"
 
 
 def _bindings(view: _RustView, protected: set[str], *, any_only: bool = False) -> Counter[str]:
@@ -1562,7 +1638,7 @@ def _bindings(view: _RustView, protected: set[str], *, any_only: bool = False) -
             if any_only:
                 return Counter({"use": 1})
             # Include attributes and enclosing items: a cfg on either removes the import.
-            found[view.key(_item_start(code, m.start()), m.end())] += 1
+            found[view.key(view.item_start(m.start()), m.end())] += 1
     prev_pos = -1
     prev_is_outer = False
     prev_key = ""
@@ -1578,7 +1654,7 @@ def _bindings(view: _RustView, protected: set[str], *, any_only: bool = False) -
             if prev_is_outer and _same_attr_item(code, prev_pos, m.start()):
                 key = prev_key
             else:
-                start = _item_start(code, m.start())
+                start = view.item_start(m.start())
                 head = _ATTR_HEAD.match(code, start)
                 key = view.key(start, head.end() if head else start)
                 outer = _RUST_ATTR.match(code, start)
@@ -1751,7 +1827,6 @@ def _cfg_test_count(code: str) -> tuple[int, int]:
     return tests, count
 
 
-_CFG_IN_HEADER = re.compile(r"#\s*\[[^\]]*\bcfg")
 _MACRO_DEF = re.compile(r"\b(?:macro_rules\s*!|macro\s+\w)")
 _MACRO_CALL = re.compile(r"((?:\b\w+\s*::\s*)*)\b(\w+)(?:\s*(!(?!\=)))?")
 _PATH_ROOTS = frozenset(("crate", "self", "super", "std", "core", "alloc"))
@@ -1762,7 +1837,7 @@ def _macro_definitions(view: _RustView) -> list[str]:
     # using masked offsets but retain literal and comment bytes in the body.
     # Attributes and enclosing headers count: a cfg or wrapper can remove the macro.
     return [
-        view.key(_item_start(view.code, m.start()), _item_end(view.code, m.end()))
+        view.key(view.item_start(m.start()), _item_end(view.code, m.end()))
         for m in _MACRO_DEF.finditer(view.code)
     ]
 
@@ -1783,7 +1858,7 @@ def _test_items(view: _RustView) -> list[tuple[int, int]] | None:
         end = _item_extent(code, pos)
         if end is None:
             return None
-        start = _item_start(code, pos)
+        start = view.item_start(pos)
         item = (start, end)
         items.append(item)
         outer = _RUST_ATTR.match(code, start)
@@ -1837,12 +1912,10 @@ def _indirect_imports(
             continue
         if "*" not in m[0] and not prefixes.intersection(_WORD.findall(m[0])):
             continue
-        start = _item_start(view.code, m.start())
+        start = view.item_start(m.start())
         if not view.enclosing_visible_to(start, prefixes, all_test_opens, span_visible):
             continue
-        is_gated = view.enclosing_has_cfg(start) or bool(
-            _CFG_IN_HEADER.search(view.literal[start : m.start()])
-        )
+        is_gated = view.enclosing_has_cfg(start) or view.has_cfg_attr(start, m.start())
         bucket = gated if is_gated else ungated
         bucket[" ".join(m[0].split())] += 1
     return ungated, gated
@@ -1881,14 +1954,19 @@ def rust_tests_preserved(before: str, after: str) -> bool:
     old_test_keys = test_keys(old, old_tests)
     if old_test_keys:
         old_test_texts = {old.source[s:e] for s, e in old_tests}
-        new_matching = [(s, e) for s, e in new_tests if new.source[s:e] in old_test_texts]
+        # Items in one `else` chain share a start, so slicing every one is quadratic.
+        old_lengths = {len(text) for text in old_test_texts}
+        new_matching = [
+            (s, e)
+            for s, e in new_tests
+            if e - s in old_lengths and new.source[s:e] in old_test_texts
+        ]
         if old_test_keys - test_keys(new, new_matching):
             return False
 
     def modules(view: _RustView) -> Counter[str]:
         return Counter(
-            view.key(_item_start(view.code, m.start()), m.end())
-            for m in _EXT_MOD.finditer(view.code)
+            view.key(view.item_start(m.start()), m.end()) for m in _EXT_MOD.finditer(view.code)
         )
 
     old_mods = modules(old)

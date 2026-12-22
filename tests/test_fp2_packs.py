@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import random
 import re
 import shlex
 import shutil
@@ -29,7 +30,7 @@ from swarmlab.adapters.flashprove_mirror import (
     fp2_budget,
     verify_narrow_mirror,
 )
-from swarmlab.cluster.live_gate import PatchGuardGate
+from swarmlab.cluster.live_gate import GateDecision, PatchGuardGate
 from swarmlab.contracts import fp2
 from swarmlab.contracts.fp2 import (
     FP2_CORE,
@@ -2841,6 +2842,156 @@ def test_repeated_macro_use_gate_and_scaling(
     dt_l = time.perf_counter() - t2
     assert dt_l < max(dt_s * 12.0, 0.25)
     assert dt_l < 1.0
+
+
+def _slow_item_start(code: str, pos: int) -> int:
+    """Reference for ``_RustView.item_start``: the direct backward scan it replaced."""
+
+    def ends_item(close: int) -> bool:
+        rest = code[close + 1 :].lstrip()
+        if word := re.match(r"\w+", rest):
+            if word[0] == "if":
+                return "=>" not in code[len(code) - len(rest) : pos]
+            return word[0] not in ("else", "as", "in")
+        return not rest or rest[0] in "#;}'$" or rest.startswith("::")
+
+    depth = start = 0
+    for j in range(pos - 1, -1, -1):
+        ch = code[j]
+        if depth == 0 and (ch in "{([;" or (ch == "}" and ends_item(j))):
+            start = j + 1
+            break
+        depth += (ch in "})]") - (ch in "{([")
+    i, depth = start, 0
+    while i <= pos < len(code):
+        if depth == 0 and (attr := re.compile(r"#\s*!?\s*\[").match(code, i)):
+            if "!" not in attr[0] or i == pos:
+                return i
+            end, nested = attr.end(), 1
+            while end < len(code) and nested:
+                nested += (code[end] == "[") - (code[end] == "]")
+                end += 1
+            start = i = min(end, pos)
+            continue
+        depth += (code[i] in "{([") - (code[i] in "})]")
+        i += 1
+    while start < pos and code[start].isspace():
+        start += 1
+    return start
+
+
+def test_item_start_matches_direct_scan_on_random_sources() -> None:
+    rng = random.Random(183)
+    # fmt: off
+    leaves = [
+        "; ", "=>", " => ", "if", " if x ", " else ", " as ", " in ", "::", "#[test]",
+        "#[cfg(unix)] ", "#![allow(x)]", "# ! [a]", "#", "!", "\n", "  ", "x", "fn f", "mod m",
+        "use a::*;", "match x ", "if let P ", "<", ">", "->", ",", "$", "ifx", "elsewhere", "cfg",
+        "#[a(cfg)]", '"} if"', "/* } else { */", "#[test]\nfn t() { my!(); }",
+    ]
+    # fmt: on
+
+    def source(depth: int) -> str:
+        parts: list[str] = []
+        for _ in range(rng.randint(0, 7)):
+            if depth < 4 and rng.random() < 0.4:
+                opener, closer = rng.choice(["{}", "{}", "{}", "()", "[]"])
+                parts.append(opener + source(depth + 1) + closer)
+                parts.append(rng.choice(["", " else ", " if x ", " if y => ", " as ", "\n"]))
+            else:
+                parts.append(rng.choice(leaves))
+        return "".join(parts)
+
+    checked = 0
+    for _ in range(1500):
+        text = source(0)
+        view = _RustView(text)
+        if not view.lex_ok or view.spans is None:
+            continue
+        headers: set[tuple[str, str]] = set()
+        for pos in rng.sample(range(len(text)), len(text)):
+            start = _slow_item_start(view.code, pos)
+            assert view.item_start(pos) == start, (text, pos)
+            header = view.literal[start : pos + 1]
+            gated = re.search(r"#\s*\[[^\]]*\bcfg", header) is not None
+            assert view.has_cfg_attr(start, pos + 1) == gated, (text, pos)
+            checked += 1
+        for open_idx, _ in view.spans:
+            start = _slow_item_start(view.code, open_idx)
+            header = " ".join(view.literal[start : open_idx + 1].split())
+            headers.add((header, view.header_digest(open_idx)))
+        # Digests are equal exactly when the headers are.
+        assert len({h for h, _ in headers}) == len({d for _, d in headers}) == len(headers), text
+    assert checked > 20_000
+
+
+HASH_TEST_COPY = ["#[test]", "fn test_it() {", "assert!(true);", "}"]
+
+
+@pytest.mark.parametrize(
+    ("head", "joint", "tail"),
+    [
+        (["fn w() {"], ["if x {", *HASH_TEST_COPY, "} else"], ["{}", "}"]),
+        (["fn w() {"], ["{", *HASH_TEST_COPY, "} as"], ["u8;", "}"]),
+        (["fn w() {", "f("], ["{", *HASH_TEST_COPY, "},"], [");", "}"]),
+        (
+            ["fn w() {", "match y {"],
+            ["P {} if x => {", *HASH_TEST_COPY, "}"],
+            ["}", "}"],
+        ),
+    ],
+    ids=["else", "as", "comma", "guard"],
+)
+def test_repeated_test_copies_in_brace_chain_scale_linearly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    head: list[str],
+    joint: list[str],
+    tail: list[str],
+) -> None:
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, "pass")
+    gate = PatchGuardGate(mirror=tmp_path / "repo")
+
+    def timed(n: int) -> float:
+        lines = [*head, *(joint * n), *tail]
+        diff = (
+            f"--- a/verifier/src/hash.rs\n+++ b/verifier/src/hash.rs\n@@ -1,2 +1,{len(lines) + 1} @@\n"
+            "-old\n" + "".join(f"+{line}\n" for line in lines) + " #[cfg(test)]\n"
+        )
+        t0 = time.perf_counter()
+        dec = gate.inspect(problem, diff)
+        elapsed = time.perf_counter() - t0
+        assert dec.ok, dec.reason
+        return elapsed
+
+    # 8x more branches: quadratic work would be about 64x (over 100s for 4000 `else`s).
+    small = timed(500)
+    assert timed(4000) < max(small * 24.0, 2.0)
+
+
+@pytest.mark.parametrize("branches", [0, 1, 2, 400])
+def test_gate_on_else_chain_reaches_test_in_last_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, branches: int
+) -> None:
+    chain = "if x {\n} else " * branches + "if y {\n} else {\n#[test]\nfn t() {}\n}\n"
+    main = "fn w() {\nlet a = 1;\n" + chain + "}\n"
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, "pass", main=main)
+    gate = PatchGuardGate(mirror=tmp_path / "repo")
+
+    def inspect(added: str) -> GateDecision:
+        return gate.inspect(
+            problem,
+            "--- a/verifier/src/main.rs\n+++ b/verifier/src/main.rs\n@@ -1,3 +1,4 @@\n"
+            f" fn w() {{\n let a = 1;\n+{added}\n {main.splitlines()[2]}\n",
+        )
+
+    assert inspect("let b = 2;").ok
+    # An unrelated gated statement before the chain does not gate the test.
+    assert inspect(WINDOWS_GATE + " let b = 2;").ok
+    for header in (WINDOWS_GATE, "if z {} else"):
+        dec = inspect(header)
+        assert not dec.ok and dec.verdict == Verdict.REJECTED_HOSTILE, (header, dec)
+        assert dec.reason == "cannot preserve pinned inline tests"
 
 
 def test_other_superlinear_gate_paths_scale_linearly(
