@@ -168,7 +168,7 @@ def _patched_index_files(
         originals: dict[str, str] = {}
         if protected:
             originals = {
-                name: git("show", ":" + name).decode()
+                name: git("show", ":" + name).decode("utf-8")
                 for name in protected
                 if name.endswith(".rs") and git("ls-files", "--", name)
             }
@@ -184,7 +184,9 @@ def _patched_index_files(
             for name in protected:
                 if not name.endswith(".rs"):
                     continue
-                after = git("show", ":" + name).decode() if git("ls-files", "--", name) else ""
+                after = (
+                    git("show", ":" + name).decode("utf-8") if git("ls-files", "--", name) else ""
+                )
                 before = originals.get(name, "")
                 policy_ok = fp2_rust_policy_preserved(rust_problem, name, before, after)
                 if rust_problem == FP2_FAST:

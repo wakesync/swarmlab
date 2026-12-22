@@ -263,7 +263,7 @@ def verify_attempt(
                         dest.write_bytes(_git(repo_path, "cat-file", "blob", oid.decode("ascii")))
                         dest.chmod(int(mode, 8) & 0o777)
                 originals = {
-                    name: (root / name).read_text()
+                    name: (root / name).read_bytes().decode("utf-8")
                     for name in guard.touched_paths
                     if problem.problem_id in (FP2_INDEX, FP2_CORE, FP2_FAST)
                     and name.endswith(".rs")
@@ -277,7 +277,11 @@ def verify_attempt(
                         if not name.endswith(".rs"):
                             continue
                         before = originals.get(name, "")
-                        after = (root / name).read_text() if (root / name).exists() else ""
+                        after = (
+                            (root / name).read_bytes().decode("utf-8")
+                            if (root / name).exists()
+                            else ""
+                        )
                         policy_ok = fp2_rust_policy_preserved(
                             problem.problem_id, name, before, after
                         )

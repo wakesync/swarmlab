@@ -46,6 +46,7 @@ from swarmlab.harness import live_agent as live
 from swarmlab.sandbox import LocalProcessBackend, verify_attempt
 from swarmlab.sandbox.anti_vacuity import (
     AntiVacuityConfig,
+    _rust_in_lean,
     _RustView,
     _scan_rust,
     check_static_anti_vacuity,
@@ -1898,24 +1899,67 @@ def test_rust_lexer_confusion_cannot_hide_tests_or_smuggle_code(
     assert not PatchGuardGate(mirror=repo_fast).inspect(problem_fast, fast_diff).ok
 
 
-@pytest.mark.parametrize(
-    ("prefix", "closer"),
-    [
-        ("#!/*\n", "\n// */\n"),
-        ('#!"\n', '\n// "\n'),
-        ("\ufeff#!/*\n", "\n// */\n"),
-    ],
+SHEBANG_SMUGGLE_CASES = (
+    ("#!/*\n", "\n// */\n"),
+    ('#!"\n', '\n// "\n'),
+    ("\ufeff#!/*\n", "\n// */\n"),
+    ("#! /**x*/ [] /*\n", "\n// */\n"),
+    ('#!/** */ [ "\n', '\n// "\n'),
+    ('#!/*!*/ [ "\n', '\n// "\n'),
+    ('#!/**a*/ [ "\n', '\n// "\n'),
+    ('#!/** /* */ */ [ "\n', '\n// "\n'),
+    ('#! /* ok */ /** */ [ "\n', '\n// "\n'),
+    ('\ufeff#!/** */ [ "\n', '\n// "\n'),
+    ('\ufeff#!/*!*/ [ "\n', '\n// "\n'),
+    ('\ufeff#!/**a*/ [ "\n', '\n// "\n'),
+    ('\ufeff#!/** /* */ */ [ "\n', '\n// "\n'),
+    ('\ufeff#! /* ok */ /** */ [ "\n', '\n// "\n'),
+    ("#!/** */ [ /*\n", "\n// */\n"),
+    ("#!/*!*/ [ /*\n", "\n// */\n"),
+    ("#!/**a*/ [ /*\n", "\n// */\n"),
+    ("#!/** /* */ */ [ /*\n", "\n// */\n"),
+    ("#! /* ok */ /** */ [ /*\n", "\n// */\n"),
+    ("\ufeff#!/** */ [ /*\n", "\n// */\n"),
+    ("\ufeff#!/*!*/ [ /*\n", "\n// */\n"),
+    ("\ufeff#!/**a*/ [ /*\n", "\n// */\n"),
+    ("\ufeff#!/** /* */ */ [ /*\n", "\n// */\n"),
+    ("\ufeff#! /* ok */ /** */ [ /*\n", "\n// */\n"),
+    ("#! /// doc\n", "\n"),
+    ("#! //! doc\n", "\n"),
 )
+
+
+@pytest.mark.parametrize(("prefix", "closer"), SHEBANG_SMUGGLE_CASES)
 def test_rust_shebang_cannot_hide_tests_or_smuggle_code(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix: str, closer: str
 ) -> None:
     before = "old\n#[cfg(test)]\nmod tests {\n#[test]\nfn test_it() {\nassert!(true);\n}\n}\n"
-    after = prefix + "#[cfg(any())]\n" + before + closer
-    assert not rust_tests_preserved(before, after)
-    problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, "pass")
-    repo = tmp_path / "repo"
-    smuggle = prefix + "fn sneaky() { unsafe { std::process::exit(0); } }" + closer + DEFAULT_MAIN
-    diff = "".join(
+    after_outer = prefix + "#[cfg(any())]\n" + before + closer
+    after_inner = prefix + "#![cfg(any())]\n" + before + closer
+    assert not rust_tests_preserved(before, after_outer)
+    assert not rust_tests_preserved(before, after_inner)
+
+    idx_dir = tmp_path / "idx"
+    idx_dir.mkdir()
+    problem_idx = pinned_fixture(idx_dir, monkeypatch, FP2_INDEX, "pass")
+    repo_idx = idx_dir / "repo"
+
+    disable_diff = "".join(
+        difflib.unified_diff(
+            before.splitlines(keepends=True),
+            after_inner.splitlines(keepends=True),
+            f"a/{PATHS[FP2_INDEX]}",
+            f"b/{PATHS[FP2_INDEX]}",
+        )
+    )
+    assert inline_tests_changed(FP2_INDEX, disable_diff)
+    assert PatchGuardGate(mirror=repo_idx).inspect(problem_idx, disable_diff).verdict in (
+        Verdict.REJECTED_HOSTILE,
+        Verdict.REJECTED_VACUOUS,
+    )
+
+    smuggle = prefix + "pub fn live() { std::process::exit(0); }" + closer + DEFAULT_MAIN
+    diff_idx = "".join(
         difflib.unified_diff(
             DEFAULT_MAIN.splitlines(keepends=True),
             smuggle.splitlines(keepends=True),
@@ -1923,8 +1967,98 @@ def test_rust_shebang_cannot_hide_tests_or_smuggle_code(
             "b/verifier/src/main.rs",
         )
     )
+    assert not check_static_anti_vacuity(
+        diff_idx, AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=FP2_INDEX)
+    ).ok
     assert not fp2_rust_policy_preserved(FP2_INDEX, "verifier/src/main.rs", DEFAULT_MAIN, smuggle)
-    assert not PatchGuardGate(mirror=repo).inspect(problem, diff).ok
+    assert not PatchGuardGate(mirror=repo_idx).inspect(problem_idx, diff_idx).ok
+
+    fast_dir = tmp_path / "fast"
+    fast_dir.mkdir()
+    problem_fast = pinned_fixture(fast_dir, monkeypatch, FP2_FAST, "pass")
+    repo_fast = fast_dir / "repo"
+    before_fast = "old\n"
+    smuggle_fast = prefix + "pub fn live() { std::process::exit(0); }" + closer + before_fast
+    diff_fast = "".join(
+        difflib.unified_diff(
+            before_fast.splitlines(keepends=True),
+            smuggle_fast.splitlines(keepends=True),
+            f"a/{PATHS[FP2_FAST]}",
+            f"b/{PATHS[FP2_FAST]}",
+        )
+    )
+    assert not check_static_anti_vacuity(
+        diff_fast, AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=FP2_FAST)
+    ).ok
+    assert not fast_policy_preserved(PATHS[FP2_FAST], before_fast, smuggle_fast)
+    assert not fp2_rust_policy_preserved(FP2_FAST, PATHS[FP2_FAST], before_fast, smuggle_fast)
+    assert not PatchGuardGate(mirror=repo_fast).inspect(problem_fast, diff_fast).ok
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "#!/**/[cfg(any())]\n",
+        "#!/***/[cfg(any())]\n",
+        "#! /* ok */ [cfg(any())]\n",
+        "#! // ok\n[cfg(any())]\n",
+        "#! //// ok\n[cfg(any())]\n",
+        "\ufeff#!/***/[cfg(any())]\n",
+    ],
+)
+def test_rust_ordinary_comment_between_shebang_and_bracket_stays_inner_attr(header: str) -> None:
+    before = "#[test]\nfn t() { assert!(true); }\n"
+    after = header + before
+    masked, lex_ok = _scan_rust(after, blank_strings=True, strip_raw_ident=True)
+    assert lex_ok
+    assert "cfg(any())" in masked
+    assert not rust_tests_preserved(before, after)
+
+
+@pytest.mark.parametrize(
+    ("header", "closer"),
+    [
+        ("#!/*\n", "\n// */\n"),
+        ('#!"\n', '\n// "\n'),
+        ("\ufeff#!/*\n", "\n// */\n"),
+        ('#!/** */ [ "\n', '\n// "\n'),
+        ("#! /**x*/ [] /*\n", "\n// */\n"),
+    ],
+)
+@pytest.mark.parametrize("payload", ['include!("x");', "#[cfg(any())]", "cfg!(test)"])
+def test_rust_in_lean_shebang_new_file_rejected_by_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, header: str, closer: str, payload: str
+) -> None:
+    content = header + payload + closer
+    assert _rust_in_lean(content)
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_CORE, "pass")
+    repo = tmp_path / "repo"
+    lines = content.splitlines()
+    diff = (
+        "--- /dev/null\n"
+        "+++ b/proved/FV/Proof/helper.lean\n"
+        f"@@ -0,0 +1,{len(lines)} @@\n" + "".join(f"+{line}\n" for line in lines)
+    )
+    decision = PatchGuardGate(mirror=repo).inspect(problem, diff)
+    assert not decision.ok and decision.verdict == Verdict.REJECTED_VACUOUS
+
+
+@pytest.mark.parametrize("payload", ['#! include!("x");', "#! #[cfg(any())]", "#! cfg!(test)"])
+def test_rust_in_lean_shebang_away_from_line_one_rejected_by_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, payload: str
+) -> None:
+    assert _rust_in_lean(payload)
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_CORE, "pass")
+    repo = tmp_path / "repo"
+    diff = (
+        "--- a/proved/FV/Proof/x.lean\n"
+        "+++ b/proved/FV/Proof/x.lean\n"
+        "@@ -1 +1,2 @@\n"
+        " old\n"
+        f"+{payload}\n"
+    )
+    decision = PatchGuardGate(mirror=repo).inspect(problem, diff)
+    assert not decision.ok and decision.verdict == Verdict.REJECTED_VACUOUS
 
 
 @pytest.mark.parametrize(
@@ -1937,9 +2071,46 @@ def test_rust_shebang_cannot_hide_tests_or_smuggle_code(
         "/* outer /* inner */ still open",
         "let _ = '';",
         "let _ = 'ab';",
+        "let _ = '\t';",
+        "let _ = b'\t';",
         "let _ = b'é';",
         "let _ = '\\x80';",
         "let _ = '\\u{}';",
+        'let _ = "x"_;',
+        'let _ = r"x"_;',
+        'let _ = b"x"_;',
+        'let _ = c"x"_;',
+        'let _ = br"x"_;',
+        'let _ = cr"x"_;',
+        "let _ = 'a'_;",
+        "let _ = b'a'_;",
+        'let _ = "\\q";',
+        'let _ = "\\x80";',
+        'let _ = b"é";',
+        'let _ = b"\\u{61}";',
+        'let _ = c"\\x00";',
+        'let _ = c"\\0";',
+        'let _ = c"\\u{0}";',
+        'let _ = c"\x00";',
+        'let _ = "a\rb";',
+        'let _ = b"a\rb";',
+        'let _ = c"a\rb";',
+        'let _ = "a\\\rb";',
+        'let _ = br"é";',
+        'let _ = cr"\x00";',
+        'let _ = r"a\rb";',
+        'let _ = br"a\rb";',
+        'let _ = cr"a\rb";',
+        "let _ = 0x1.0;",
+        "let _ = 0x1.;",
+        "let _ = 0b1e2;",
+        "let _ = 0b1.0;",
+        "let _ = 0o7.;",
+        "let _ = 0o7e2;",
+        "/// a\rb\nfn f() {}",
+        "//! a\rb\nfn f() {}",
+        "/** a\rb */\nfn f() {}",
+        "/*! a\rb */\nfn f() {}",
         'let _ = foo"a";',
         "let _ = foo'a';",
         "let _ = foo#a;",
@@ -1949,6 +2120,7 @@ def test_rust_shebang_cannot_hide_tests_or_smuggle_code(
         "let _ = r#_;",
         "let _ = r#crate;",
         "let _ = 'r#crate;",
+        "let _ = 'r#static;",
         "let _ = 0x_;",
         "let _ = 1e+;",
         'let _ = a\u0301r"\\"";',
@@ -1962,6 +2134,106 @@ def test_rust_tokenizer_fails_closed_on_invalid_or_ambiguous_lexemes(invalid: st
     assert not rust_tests_preserved(base, invalid + "\n" + base)
     assert not fp2_rust_policy_preserved(FP2_INDEX, "verifier/src/main.rs", "fn a() {}\n", invalid)
     assert not fast_policy_preserved("proved/fast/simd.rs", "fn a() {}\n", invalid)
+
+
+def test_rust_tokenizer_fails_closed_on_bare_cr_at_eof_in_doc_comment() -> None:
+    base = "#[test] fn keep() { assert!(true); }\n"
+    eof_bare_cr = base + "/// a\r"
+    _, lex_ok = _scan_rust("/// a\r", blank_strings=True, strip_raw_ident=True)
+    assert not lex_ok
+    assert not rust_tests_preserved(base, eof_bare_cr)
+    assert not fp2_rust_policy_preserved(
+        FP2_INDEX, "verifier/src/main.rs", "fn a() {}\n", "fn a() {}\n/// a\r"
+    )
+    assert not fast_policy_preserved("proved/fast/simd.rs", "fn a() {}\n", "fn a() {}\n/// a\r")
+
+
+def test_rust_tokenizer_accepts_legal_crlf_and_valid_edge_lexemes() -> None:
+    src = (
+        "/// outer doc\r\n"
+        "//! inner doc\r\n"
+        "/** block\r\n doc */\r\n"
+        "/*! inner\r\n doc */\r\n"
+        "// plain \r ok\n"
+        "//// plain \r ok\n"
+        "/* plain \r ok */\n"
+        "/*** plain \r ok */\n"
+        'const A: &str = "a\r\nb\\\r\n  c\t";\r\n'
+        'const B: &str = r"a\r\nb";\r\n'
+        'const C: &[u8] = b"\\x80\\0\\\r\n  x";\r\n'
+        'const D: &core::ffi::CStr = c"\\x80\\u{61}\\\r\n  x";\r\n'
+        'const E: &str = "x"__;\r\n'
+        'const F: &str = "x"_a;\r\n'
+        "const G: i32 = 1_ + 0x1e2;\r\n"
+        "fn r#static() { let _ = (0x1..2, 0o7.abs(), 1.); }\r\n"
+    )
+    _, lex_ok = _scan_rust(src, blank_strings=True, strip_raw_ident=True)
+    assert lex_ok
+
+
+def test_witness_and_live_gate_agree_on_bare_cr_and_crlf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = LocalProcessBackend(allow_unsandboxed_reason="unit test")
+
+    # Base .rs file with bare CR on an untouched line: patch_guard accepts the
+    # LF-only diff, so both live_gate and witness read the post-patch .rs file.
+    # Path.read_text() in witness used to normalize bare CR to LF and diverge
+    # from live_gate's raw UTF-8 decode; both must now reject it identically.
+    ok_script = f"print({json.dumps(real_output_data(FP2_INDEX))!r})"
+    bare_dir = tmp_path / "bare"
+    bare_dir.mkdir()
+    problem_bare = pinned_fixture(
+        bare_dir,
+        monkeypatch,
+        FP2_INDEX,
+        ok_script,
+        main="/// doc\r x\nmod residue;\nmod hash;\n",
+    )
+    repo_bare = bare_dir / "repo"
+    bare_diff = (
+        "--- a/verifier/src/main.rs\n"
+        "+++ b/verifier/src/main.rs\n"
+        "@@ -2,2 +2,2 @@\n"
+        " mod residue;\n"
+        "-mod hash;\n"
+        "+mod hash; fn ok() {}\n"
+    )
+    gate_bare = PatchGuardGate(mirror=repo_bare).inspect(problem_bare, bare_diff)
+    receipt_bare = verify_attempt(
+        problem_bare, attempt(problem_bare, bare_diff), repo_bare, backend=backend
+    )
+    assert not gate_bare.ok
+    assert gate_bare.verdict == Verdict.REJECTED_VACUOUS
+    assert receipt_bare.verdict == Verdict.REJECTED_VACUOUS
+    assert "FP2 Rust policy violation" in (receipt_bare.failure_reason or "")
+
+    # Base .rs file with legal CRLF in doc comments and strings must be accepted
+    # identically by both live_gate and witness.
+    crlf_dir = tmp_path / "crlf"
+    crlf_dir.mkdir()
+    problem_crlf = pinned_fixture(
+        crlf_dir,
+        monkeypatch,
+        FP2_INDEX,
+        ok_script,
+        main='//! inner\r\n/// doc\r\nconst S: &str = "a\r\nb";\r\nmod residue;\nmod hash;\n',
+    )
+    repo_crlf = crlf_dir / "repo"
+    crlf_diff = (
+        "--- a/verifier/src/main.rs\n"
+        "+++ b/verifier/src/main.rs\n"
+        "@@ -4,2 +4,2 @@\n"
+        " mod residue;\n"
+        "-mod hash;\n"
+        "+mod hash; fn ok() {}\n"
+    )
+    gate_crlf = PatchGuardGate(mirror=repo_crlf).inspect(problem_crlf, crlf_diff)
+    assert gate_crlf.ok
+    receipt_crlf = verify_attempt(
+        problem_crlf, attempt(problem_crlf, crlf_diff), repo_crlf, backend=backend
+    )
+    assert receipt_crlf.verdict == Verdict.PASS
 
 
 def test_rust_lexer_confusion_real_flashprove_targets() -> None:
@@ -2027,15 +2299,18 @@ def test_rust_lexer_confusion_real_flashprove_targets() -> None:
 
 
 def test_rust_view_opens_matches_bruteforce_and_scales() -> None:
-    nested = (
-        "mod a { fn f() { let x = (1, [2, { 3 }]); } mod b { fn g() {} } }\n"
-        "mod c { #[test] fn t() { assert!(true); } }\n"
-    )
-    view = _RustView(nested)
-    assert view.spans is not None
-    for pos in range(len(nested) + 1):
-        expected = frozenset(o for o, c in view.spans if o < pos <= c)
-        assert view.opens(pos) == expected, pos
+    for sample in (
+        (
+            "mod a { fn f() { let x = (1, [2, { 3 }]); } mod b { fn g() {} } }\n"
+            "mod c { #[test] fn t() { assert!(true); } }\n"
+        ),
+        "{{{}}}()[]{{}()}{a{b}c}tail",
+    ):
+        view = _RustView(sample)
+        assert view.spans is not None
+        for pos in range(len(sample) + 1):
+            expected = frozenset(o for o, c in view.spans if o < pos <= c)
+            assert view.opens(pos) == expected, (sample, pos)
 
     wide = "\n".join(f"mod m{i} {{ fn f{i}() {{ let x = {i}; }} }}" for i in range(4000))
     wide += "\n#[test] fn t() { assert!(true); }\n"
@@ -2045,6 +2320,13 @@ def test_rust_view_opens_matches_bruteforce_and_scales() -> None:
     for o, _ in big.spans:
         _ = big.opens(o)
     assert time.monotonic() - t0 < 1.5
+
+    # Deep closed tower followed by many `use` queries must skip closed subtrees.
+    base_test = "#[test]\nfn t() { my_mac!(); }\n"
+    tower = "{" * 50_000 + "}" * 50_000 + "\n" + ("use a::*;\n" * 2000) + base_test
+    t1 = time.monotonic()
+    assert rust_tests_preserved(base_test, tower)
+    assert time.monotonic() - t1 < 2.0
 
 
 def test_rust_substantive_token_change_inside_string_with_slashes() -> None:
@@ -2159,6 +2441,126 @@ def test_rust_tokenizer_differential_against_pinned_rustc(tmp_path: Path) -> Non
     rustc_ran = {int(m) for m in re.findall(r"test m(\d+)::t \.\.\. FAILED", run_res.stdout)}
     assert rustc_ran == scanner_hid
 
+    # File-start differential check: compare shebang vs inner-attribute masking and
+    # live-code visibility against pinned rustc across doc and ordinary comments.
+    file_start_cases = (
+        ("#! /**x*/ [] /*\n", "pub fn live() {}\n// */\n", True),
+        ('#!/** */ [ "\n', 'pub fn live() {}\n// "\n', True),
+        ('#!/*!*/ [ "\n', 'pub fn live() {}\n// "\n', True),
+        ('#!/**a*/ [ "\n', 'pub fn live() {}\n// "\n', True),
+        ('#!/** /* */ */ [ "\n', 'pub fn live() {}\n// "\n', True),
+        ('#! /* ok */ /** */ [ "\n', 'pub fn live() {}\n// "\n', True),
+        ('\ufeff#!/** */ [ "\n', 'pub fn live() {}\n// "\n', True),
+        ("#!/** */ [ /*\n", "pub fn live() {}\n// */\n", True),
+        ("#!/*!*/ [ /*\n", "pub fn live() {}\n// */\n", True),
+        ("#!/**a*/ [ /*\n", "pub fn live() {}\n// */\n", True),
+        ("#!/** /* */ */ [ /*\n", "pub fn live() {}\n// */\n", True),
+        ("#! /* ok */ /** */ [ /*\n", "pub fn live() {}\n// */\n", True),
+        ("\ufeff#!/** */ [ /*\n", "pub fn live() {}\n// */\n", True),
+        ("#! /// doc\n", "pub fn live() {}\n", True),
+        ("#! //! doc\n", "pub fn live() {}\n", True),
+        ("#!/**/[allow(dead_code)]\n", "pub fn live() {}\n", False),
+        ("#!/***/[allow(dead_code)]\n", "pub fn live() {}\n", False),
+        ("#!/* ok */[allow(dead_code)]\n", "pub fn live() {}\n", False),
+        ("#! // ok\n[allow(dead_code)]\n", "pub fn live() {}\n", False),
+        ("#! //// ok\n[allow(dead_code)]\n", "pub fn live() {}\n", False),
+        ("\ufeff#!/***/[allow(dead_code)]\n", "pub fn live() {}\n", False),
+    )
+    for i, (head, body, expect_shebang) in enumerate(file_start_cases):
+        src = head + body
+        masked, lex_ok = _scan_rust(src, blank_strings=True, strip_raw_ident=True)
+        assert lex_ok, head
+        assert "live" in masked, head
+        assert ("allow" not in masked) == expect_shebang, head
+        f_start = tmp_path / f"fstart_{i}.rs"
+        f_out = tmp_path / f"fstart_{i}.rmeta"
+        f_start.write_bytes((src + "pub fn _call() { live(); }\n").encode("utf-8"))
+        res = subprocess.run(
+            (
+                *rustc,
+                "--edition",
+                "2024",
+                "--crate-type",
+                "lib",
+                "--emit=metadata",
+                "-o",
+                str(f_out),
+                str(f_start),
+            ),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert res.returncode == 0, f"rustc rejected {head!r}: {res.stderr}"
+
+        # Also compare whether `#! ... [cfg(any())]` disables a live test in rustc
+        # versus remaining visible in masked scanner output.
+        cfg_head = (
+            head.replace("[] /*", "[cfg(any())]")
+            .replace('[ "', "[cfg(any())]")
+            .replace("[ /*", "[cfg(any())]")
+            .replace("[allow(dead_code)]", "[cfg(any())]")
+        )
+        if "[cfg(any())]" in cfg_head:
+            cfg_src = cfg_head + 'compile_error!("LIVE_BODY");\n'
+            cfg_masked, cfg_ok = _scan_rust(cfg_src, blank_strings=True, strip_raw_ident=True)
+            assert cfg_ok, cfg_head
+            scanner_stripped = "cfg(any())" not in cfg_masked
+            cfg_file = tmp_path / f"fcfg_{i}.rs"
+            cfg_out = tmp_path / f"fcfg_{i}.rmeta"
+            cfg_file.write_bytes(cfg_src.encode("utf-8"))
+            cfg_res = subprocess.run(
+                (
+                    *rustc,
+                    "--edition",
+                    "2024",
+                    "--crate-type",
+                    "lib",
+                    "--emit=metadata",
+                    "-o",
+                    str(cfg_out),
+                    str(cfg_file),
+                ),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            rustc_stripped = "LIVE_BODY" in cfg_res.stderr
+            assert scanner_stripped == rustc_stripped == expect_shebang, cfg_head
+
+    # Legal CRLF in strings, raw strings, line continuations, and doc comments must
+    # both lex cleanly and compile in rustc.
+    crlf_src = (
+        "//! inner\r\n"
+        "/*! inner\r\n */\r\n"
+        "/// doc\r\n"
+        "/** block\r\n */\r\n"
+        'pub const A: &str = "a\r\nb\\\r\n  c";\r\n'
+        'pub const B: &str = r"a\r\nb";\r\n'
+    )
+    _, crlf_ok = _scan_rust(crlf_src, blank_strings=True, strip_raw_ident=True)
+    assert crlf_ok
+    crlf_file = tmp_path / "crlf_ok.rs"
+    crlf_out = tmp_path / "crlf_ok.rmeta"
+    crlf_file.write_bytes(crlf_src.encode("utf-8"))
+    crlf_res = subprocess.run(
+        (
+            *rustc,
+            "--edition",
+            "2024",
+            "--crate-type",
+            "lib",
+            "--emit=metadata",
+            "-o",
+            str(crlf_out),
+            str(crlf_file),
+        ),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert crlf_res.returncode == 0, crlf_res.stderr
+
     # Invalid/ambiguous sequences rejected by our tokenizer must also fail rustc.
     invalid_seqs = (
         'a\u0301r"\\""',
@@ -2167,6 +2569,27 @@ def test_rust_tokenizer_differential_against_pinned_rustc(tmp_path: Path) -> Non
         "foo#bar",
         "'a#bar",
         "'ab'",
+        "'\t'",
+        "b'\t'",
+        '"x"_',
+        'r"x"_',
+        "'a'_",
+        '"\\q"',
+        '"\\x80"',
+        'b"é"',
+        'b"\\u{61}"',
+        'c"\\x00"',
+        'c"\\0"',
+        'c"\\u{0}"',
+        'c"\x00"',
+        '"a\rb"',
+        '"a\\\rb"',
+        'r"a\rb"',
+        'br"é"',
+        'cr"\x00"',
+        "0x1.0",
+        "0b1e2",
+        "0o7.",
         "##",
         '#"a"#',
         'r#_"\\""',
@@ -2188,7 +2611,7 @@ def test_rust_tokenizer_differential_against_pinned_rustc(tmp_path: Path) -> Non
         assert not lex_ok, seq
         bad_file = tmp_path / f"bad_{i}.rs"
         bad_out = tmp_path / f"bad_{i}.rlib"
-        bad_file.write_text(snippet, encoding="utf-8")
+        bad_file.write_bytes(snippet.encode("utf-8"))
         res = subprocess.run(
             (*rustc, "--edition", "2024", "--crate-type", "lib", str(bad_file), "-o", str(bad_out)),
             capture_output=True,
@@ -2196,3 +2619,24 @@ def test_rust_tokenizer_differential_against_pinned_rustc(tmp_path: Path) -> Non
             timeout=15,
         )
         assert res.returncode != 0, f"rustc accepted {seq!r} that tokenizer rejected"
+
+    for i, bad_doc in enumerate(
+        (
+            "/// a\rb\npub fn f() {}\n",
+            "//! a\rb\npub fn f() {}\n",
+            "/** a\rb */\npub fn f() {}\n",
+            "/*! a\rb */\npub fn f() {}\n",
+        )
+    ):
+        _, lex_ok = _scan_rust(bad_doc, blank_strings=True, strip_raw_ident=True)
+        assert not lex_ok, bad_doc
+        bad_file = tmp_path / f"bad_doc_{i}.rs"
+        bad_out = tmp_path / f"bad_doc_{i}.rlib"
+        bad_file.write_bytes(bad_doc.encode("utf-8"))
+        res = subprocess.run(
+            (*rustc, "--edition", "2024", "--crate-type", "lib", str(bad_file), "-o", str(bad_out)),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert res.returncode != 0, f"rustc accepted {bad_doc!r} that tokenizer rejected"

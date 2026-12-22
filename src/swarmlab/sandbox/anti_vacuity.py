@@ -29,7 +29,7 @@ from __future__ import annotations
 import difflib
 import json
 import re
-from bisect import bisect_left
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -470,11 +470,21 @@ _RUST_WS = frozenset("\t\n\r ") | _RUST_WS_NORMALIZE
 _RUST_PUNCT = frozenset(";,()[]{}@#~?:$=!<>-&|+*/^%.")
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 _RUST_RAW_FORBIDDEN = frozenset(("_", "crate", "self", "super", "Self"))
+_RUST_RAW_LIFETIME_FORBIDDEN = _RUST_RAW_FORBIDDEN | frozenset(("static",))
 _RUST_CHAR_ESCAPES = frozenset("\\'\"nrt0")
 
 
+def _has_bare_cr(text: str) -> bool:
+    """True when ``text`` contains a ``\\r`` not immediately followed by ``\\n``."""
+    return "\r" in text and "\r" in text.replace("\r\n", "")
+
+
 def _is_rust_id_start(ch: str) -> bool:
-    """Rust XID_Start or ``_`` (matches ``rustc_lexer::is_id_start``)."""
+    """Rust XID_Start or ``_`` (matches ``rustc_lexer::is_id_start``).
+
+    Uses Python's Unicode table via ``str.isidentifier()``; newer Unicode code
+    points absent from Python's table (e.g. U+1C89) fail closed.
+    """
     return (
         ("a" <= ch <= "z")
         or ("A" <= ch <= "Z")
@@ -502,10 +512,48 @@ def _consume_rust_ident(source: str, start: int) -> int:
     return j
 
 
-def _consume_rust_suffix(source: str, pos: int) -> int:
+def _consume_rust_suffix(source: str, pos: int) -> int | None:
     if pos < len(source) and _is_rust_id_start(source[pos]):
-        return _consume_rust_ident(source, pos + 1)
+        end = _consume_rust_ident(source, pos + 1)
+        if source[pos:end] == "_":
+            return None
+        return end
     return pos
+
+
+def _is_rust_line_doc_comment(source: str, start: int) -> bool:
+    """Whether ``//...`` at ``start`` is a Rust line doc comment (``///`` or ``//!``).
+
+    Matches ``rustc_lexer``: ``//!`` is always an inner doc comment; ``///`` is an
+    outer doc comment unless followed by a fourth ``/`` (``////`` is ordinary).
+    """
+    n = len(source)
+    if start + 2 >= n:
+        return False
+    third = source[start + 2]
+    if third == "!":
+        return True
+    if third == "/":
+        return start + 3 >= n or source[start + 3] != "/"
+    return False
+
+
+def _is_rust_block_doc_comment(source: str, start: int) -> bool:
+    """Whether ``/*...`` at ``start`` is a Rust block doc comment (``/**`` or ``/*!``).
+
+    Matches ``rustc_lexer``: ``/*!`` (including ``/*!*/``) is always an inner doc
+    comment; ``/**`` is an outer doc comment unless followed by ``*`` or ``/``
+    (so ``/**/`` and ``/***/`` are ordinary comments).
+    """
+    n = len(source)
+    if start + 2 >= n:
+        return False
+    third = source[start + 2]
+    if third == "!":
+        return True
+    if third == "*":
+        return start + 3 >= n or source[start + 3] not in ("*", "/")
+    return False
 
 
 def _rust_block_comment_end(source: str, start: int) -> int | None:
@@ -528,8 +576,10 @@ def _rust_block_comment_end(source: str, start: int) -> int | None:
 def _rust_shebang_end(source: str, start: int) -> int | None:
     """End of a Rust file shebang at ``start`` (matching ``rustc_lexer::strip_shebang``).
 
-    ``#!`` followed by optional Rust whitespace and comments and then ``[`` is
-    an inner attribute (returns None); anything else strips up to ``\\n`` or EOF.
+    ``#!`` followed by optional Rust whitespace and ordinary (non-doc) comments
+    and then ``[`` is an inner attribute (returns None); anything else —
+    including any doc comment (``///``, ``//!``, ``/** ... */``, ``/*! ... */``)
+    before ``[`` — strips up to ``\\n`` or EOF.
     """
     n = len(source)
     k = start + 2
@@ -538,9 +588,13 @@ def _rust_shebang_end(source: str, start: int) -> int | None:
         if ch in _RUST_WS:
             k += 1
         elif source.startswith("//", k):
+            if _is_rust_line_doc_comment(source, k):
+                break
             nl = source.find("\n", k + 2)
             k = n if nl < 0 else nl
         elif source.startswith("/*", k):
+            if _is_rust_block_doc_comment(source, k):
+                break
             end = _rust_block_comment_end(source, k)
             if end is None:
                 break
@@ -553,18 +607,82 @@ def _rust_shebang_end(source: str, start: int) -> int | None:
     return n if nl < 0 else nl
 
 
-def _rust_string_end(source: str, quote_idx: int) -> int | None:
-    """Index just past the closing ``"`` of a Rust regular/byte/C string, or None."""
+def _rust_unicode_escape_end(source: str, u_idx: int) -> tuple[int, int] | None:
+    """Parse ``u{...}`` starting at ``u``; return ``(end_idx, codepoint)`` or None."""
+    n = len(source)
+    if u_idx + 1 >= n or source[u_idx + 1] != "{":
+        return None
+    j = u_idx + 2
+    if j >= n or source[j] not in _HEX_DIGITS:
+        return None
+    digits: list[str] = []
+    while j < n and source[j] != "}":
+        ch = source[j]
+        if ch in _HEX_DIGITS:
+            digits.append(ch)
+        elif ch != "_":
+            return None
+        j += 1
+    if j >= n or source[j] != "}" or not (1 <= len(digits) <= 6):
+        return None
+    codepoint = int("".join(digits), 16)
+    if codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
+        return None
+    return j + 1, codepoint
+
+
+def _rust_string_end(source: str, quote_idx: int, *, kind: str = "str") -> int | None:
+    """Index just past the closing ``"`` of a Rust cooked string/byte/C string, or None."""
     n = len(source)
     j = quote_idx + 1
     while j < n:
         ch = source[j]
-        if ch == "\\":
-            if j + 1 >= n:
-                return None
-            j += 2
-        elif ch == '"':
+        if ch == '"':
             return j + 1
+        if ch == "\\":
+            j += 1
+            if j >= n:
+                return None
+            esc = source[j]
+            if esc == "\n":
+                j += 1
+            elif esc == "\r":
+                if j + 1 < n and source[j + 1] == "\n":
+                    j += 2
+                else:
+                    return None
+            elif esc in _RUST_CHAR_ESCAPES:
+                if kind == "cstr" and esc == "0":
+                    return None
+                j += 1
+            elif esc == "x":
+                if (
+                    j + 2 >= n
+                    or source[j + 1] not in _HEX_DIGITS
+                    or source[j + 2] not in _HEX_DIGITS
+                ):
+                    return None
+                if kind == "str" and source[j + 1] not in "01234567":
+                    return None
+                if kind == "cstr" and source[j + 1] == "0" and source[j + 2] == "0":
+                    return None
+                j += 3
+            elif esc == "u" and kind != "byte":
+                parsed = _rust_unicode_escape_end(source, j)
+                if parsed is None:
+                    return None
+                j, codepoint = parsed
+                if kind == "cstr" and codepoint == 0:
+                    return None
+            else:
+                return None
+        elif ch == "\r":
+            if j + 1 < n and source[j + 1] == "\n":
+                j += 2
+            else:
+                return None
+        elif (ch == "\x00" and kind == "cstr") or (kind == "byte" and ord(ch) >= 128):
+            return None
         else:
             j += 1
     return None
@@ -590,30 +708,15 @@ def _rust_char_end(source: str, quote_idx: int, *, byte: bool) -> int | None:
                 return None
             j += 3
         elif esc == "u" and not byte:
-            if j + 1 >= n or source[j + 1] != "{":
+            parsed = _rust_unicode_escape_end(source, j)
+            if parsed is None:
                 return None
-            j += 2
-            if j >= n or source[j] not in _HEX_DIGITS:
-                return None
-            digits: list[str] = []
-            while j < n and source[j] != "}":
-                ch = source[j]
-                if ch in _HEX_DIGITS:
-                    digits.append(ch)
-                elif ch != "_":
-                    return None
-                j += 1
-            if j >= n or source[j] != "}" or not (1 <= len(digits) <= 6):
-                return None
-            codepoint = int("".join(digits), 16)
-            if codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
-                return None
-            j += 1
+            j, _ = parsed
         else:
             return None
     else:
         ch = source[j]
-        if ch in ("'", "\\", "\n", "\r") or (byte and ord(ch) >= 128):
+        if ch in ("'", "\\", "\n", "\r", "\t") or (byte and ord(ch) >= 128):
             return None
         j += 1
     return j + 1 if j < n and source[j] == "'" else None
@@ -633,6 +736,12 @@ def _rust_number_end(source: str, start: int) -> int | None:
                 digits += 1
             j += 1
         if digits == 0 or (j < n and source[j].isascii() and source[j].isdigit()):
+            return None
+        if j < n and source[j] == ".":
+            after_dot = source[j + 1] if j + 1 < n else ""
+            if after_dot != "." and not (after_dot and _is_rust_id_start(after_dot)):
+                return None
+        if base != "x" and j < n and source[j] in ("e", "E"):
             return None
         return _consume_rust_suffix(source, j)
     while j < n and ((source[j].isascii() and source[j].isdigit()) or source[j] == "_"):
@@ -699,12 +808,22 @@ def _scan_rust(
         if ch == "/" and nxt == "/":
             end = source.find("\n", i + 2)
             stop = n if end < 0 else end
+            if _is_rust_line_doc_comment(source, i):
+                body_end = (
+                    stop - 1 if end >= 0 and stop > i + 2 and source[stop - 1] == "\r" else stop
+                )
+                if "\r" in source[i:body_end]:
+                    ok = False
+                    out.append(source[i:])
+                    break
             out.append(" " * (stop - i))
             i = stop
             continue
         if ch == "/" and nxt == "*":
             end = _rust_block_comment_end(source, i)
-            if end is None:
+            if end is None or (
+                _is_rust_block_doc_comment(source, i) and _has_bare_cr(source[i:end])
+            ):
                 ok = False
                 out.append(source[i:])
                 break
@@ -750,27 +869,40 @@ def _scan_rust(
                     ok = False
                     out.append(source[i:])
                     break
+                body = source[j + 1 : end]
+                if (
+                    _has_bare_cr(body)
+                    or (word == "br" and not body.isascii())
+                    or (word == "cr" and "\x00" in body)
+                ):
+                    ok = False
+                    out.append(source[i:])
+                    break
                 stop = _consume_rust_suffix(source, end + len(closer))
+                if stop is None:
+                    ok = False
+                    out.append(source[i:])
+                    break
                 out.append(_blank(source[i:stop]) if blank_strings else source[i:stop])
                 i = stop
                 continue
             if word in ("b", "c") and after == '"':
-                end = _rust_string_end(source, ident_end)
-                if end is None:
+                end = _rust_string_end(source, ident_end, kind="byte" if word == "b" else "cstr")
+                stop = None if end is None else _consume_rust_suffix(source, end)
+                if stop is None:
                     ok = False
                     out.append(source[i:])
                     break
-                stop = _consume_rust_suffix(source, end)
                 out.append(_blank(source[i:stop]) if blank_strings else source[i:stop])
                 i = stop
                 continue
             if word == "b" and after == "'":
                 end = _rust_char_end(source, ident_end, byte=True)
-                if end is None:
+                stop = None if end is None else _consume_rust_suffix(source, end)
+                if stop is None:
                     ok = False
                     out.append(source[i:])
                     break
-                stop = _consume_rust_suffix(source, end)
                 out.append(_blank(source[i:stop]) if blank_strings else source[i:stop])
                 i = stop
                 continue
@@ -779,12 +911,12 @@ def _scan_rust(
             out.append(source[i:])
             break
         if ch == '"':
-            end = _rust_string_end(source, i)
-            if end is None:
+            end = _rust_string_end(source, i, kind="str")
+            stop = None if end is None else _consume_rust_suffix(source, end)
+            if stop is None:
                 ok = False
                 out.append(source[i:])
                 break
-            stop = _consume_rust_suffix(source, end)
             out.append(_blank(source[i:stop]) if blank_strings else source[i:stop])
             i = stop
             continue
@@ -792,13 +924,17 @@ def _scan_rust(
             end = _rust_char_end(source, i, byte=False)
             if end is not None:
                 stop = _consume_rust_suffix(source, end)
+                if stop is None:
+                    ok = False
+                    out.append(source[i:])
+                    break
                 out.append(_blank(source[i:stop]) if blank_strings else source[i:stop])
                 i = stop
                 continue
             if source.startswith("'r#", i) and i + 3 < n and _is_rust_id_start(source[i + 3]):
                 end = _consume_rust_ident(source, i + 4)
                 raw_name = source[i + 3 : end]
-                if raw_name in _RUST_RAW_FORBIDDEN or (end < n and source[end] == "'"):
+                if raw_name in _RUST_RAW_LIFETIME_FORBIDDEN or (end < n and source[end] == "'"):
                     ok = False
                     out.append(source[i:])
                     break
@@ -990,9 +1126,14 @@ _FAST_BASE_ITEMS = {
 }
 
 
-def _fast_allowed(source: str, path: str = "", before: str = "") -> bool:
+def _fast_allowed(
+    source: str, path: str = "", before: str = "", *, allow_shebang: bool | None = None
+) -> bool:
     code, lex_ok = _scan_rust(
-        source, blank_strings=True, strip_raw_ident=True, allow_shebang=bool(path)
+        source,
+        blank_strings=True,
+        strip_raw_ident=True,
+        allow_shebang=bool(path) if allow_shebang is None else allow_shebang,
     )
     if path and not lex_ok:
         return False
@@ -1053,11 +1194,20 @@ _SUPPLY_DECL = re.compile(r"\b(?:use|extern\s+crate)\b[^;]*(?:;|$)")
 _WORD = re.compile(r"\w+")
 
 
-def _delimiter_tree(code: str) -> tuple[list[int], list[int], list[int]] | None:
-    """Matched delimiter tree ``(opens, closes, parents)`` in open-offset order, or None."""
+def _delimiter_tree(
+    code: str,
+) -> tuple[list[int], list[int], list[int], list[int], list[int]] | None:
+    """Matched delimiter tree plus strictly increasing endpoint events, or None.
+
+    Returns ``(opens, closes, parents, event_pos, event_span)`` where for any
+    offset ``pos``, the innermost enclosing span index is ``event_span[e]`` for
+    ``e = bisect_right(event_pos, pos) - 1`` (or ``-1`` when ``e < 0``).
+    """
     opens: list[int] = []
     closes: list[int] = []
     parents: list[int] = []
+    event_pos: list[int] = []
+    event_span: list[int] = []
     stack: list[int] = []
     for idx, ch in enumerate(code):
         if ch in _MATCH_CLOSE:
@@ -1066,11 +1216,16 @@ def _delimiter_tree(code: str) -> tuple[list[int], list[int], list[int]] | None:
             opens.append(idx)
             closes.append(-1)
             stack.append(k)
+            event_pos.append(idx + 1)
+            event_span.append(k)
         elif ch in _CLOSERS:
             if not stack or _MATCH_CLOSE[code[opens[stack[-1]]]] != ch:
                 return None
-            closes[stack.pop()] = idx
-    return None if stack else (opens, closes, parents)
+            k = stack.pop()
+            closes[k] = idx
+            event_pos.append(idx + 1)
+            event_span.append(stack[-1] if stack else -1)
+    return None if stack else (opens, closes, parents, event_pos, event_span)
 
 
 def _attr_end(code: str, start: int) -> int:
@@ -1162,25 +1317,27 @@ class _RustView:
         tree = _delimiter_tree(self.code) if self.lex_ok else None
         if tree is None:
             self._span_opens: list[int] = []
-            self._span_closes: list[int] = []
             self._span_parents: list[int] = []
+            self._event_pos: list[int] = []
+            self._event_span: list[int] = []
             self.spans: list[tuple[int, int]] | None = None
         else:
-            self._span_opens, self._span_closes, self._span_parents = tree
-            self.spans = list(zip(self._span_opens, self._span_closes, strict=True))
+            opens, closes, parents, event_pos, event_span = tree
+            self._span_opens = opens
+            self._span_parents = parents
+            self._event_pos = event_pos
+            self._event_span = event_span
+            self.spans = list(zip(opens, closes, strict=True))
         self._headers: dict[int, str] = {}
 
     def _enclosing_opens(self, pos: int) -> list[int]:
-        if not self._span_opens:
+        if not self._event_pos:
             return []
-        idx = bisect_left(self._span_opens, pos) - 1
+        event_idx = bisect_right(self._event_pos, pos) - 1
+        idx = self._event_span[event_idx] if event_idx >= 0 else -1
         found: list[int] = []
         while idx >= 0:
-            if pos <= self._span_closes[idx]:
-                while idx >= 0:
-                    found.append(self._span_opens[idx])
-                    idx = self._span_parents[idx]
-                break
+            found.append(self._span_opens[idx])
             idx = self._span_parents[idx]
         found.reverse()
         return found
@@ -1264,18 +1421,22 @@ def inline_tests_changed(problem: str, patch: str) -> bool:
             strip_raw_ident=True,
             allow_shebang=False,
         )
-        added_view = _RustView("\n".join(delta.added), full_file=False)
-        added = added_view.code
-        if _bindings(added_view, RESERVED_TEST_MACROS) or (
-            RESERVED_TEST_MACROS | {"std", "core"}
-        ).intersection(re.findall(r"\bas\s+(\w+)", added)):
-            return True
-        if _TEST_MARKER.search(removed) or _forbidden_test_attrs(added_view):
-            return True
+        added_text = "\n".join(delta.added)
+        views = [_RustView(added_text, full_file=False)]
+        if added_text.startswith("#!") or added_text.startswith("\ufeff#!"):
+            views.append(_RustView(added_text, full_file=True))
         removed_mods = Counter(" ".join(m.group(0).split()) for m in _EXT_MOD.finditer(removed))
-        added_mods = Counter(" ".join(m.group(0).split()) for m in _EXT_MOD.finditer(added))
-        if removed_mods - added_mods:
-            return True
+        for added_view in views:
+            added = added_view.code
+            if _bindings(added_view, RESERVED_TEST_MACROS) or (
+                RESERVED_TEST_MACROS | {"std", "core"}
+            ).intersection(re.findall(r"\bas\s+(\w+)", added)):
+                return True
+            if _TEST_MARKER.search(removed) or _forbidden_test_attrs(added_view):
+                return True
+            added_mods = Counter(" ".join(m.group(0).split()) for m in _EXT_MOD.finditer(added))
+            if removed_mods - added_mods:
+                return True
     return False
 
 
@@ -1299,9 +1460,7 @@ def _path_attr_count(code: str) -> tuple[int, int]:
     return count, 0
 
 
-def _rust_in_lean(added: str) -> bool:
-    # Lean also has include directives, cfg variables, macro_rules | ... and #[...] arrays.
-    code, _ = _scan_rust(added, blank_strings=True, strip_raw_ident=True, allow_shebang=False)
+def _rust_in_lean_code(code: str) -> bool:
     return bool(
         _MACRO_DEF.search(code)
         or re.search(r"\bmacro_rules\b(?!\s*\|)", code)
@@ -1309,6 +1468,26 @@ def _rust_in_lean(added: str) -> bool:
         or re.search(r"\buse\b[^;]*\b(?:cfg|cfg_attr|include(?:_str|_bytes)?)\b", code)
         or re.search(r"#\s*(?:!\s*\[|\[\s*(?:[A-Za-z_]\w*\s*(?=::|[=(\]\[{])|::))", code)
     )
+
+
+def _rust_in_lean(added: str) -> bool:
+    # Lean also has include directives, cfg variables, macro_rules | ... and #[...] arrays.
+    # Check both without shebang stripping (safe for hunks away from line 1 such as
+    # `#! include!(...)`) and with shebang stripping from line 1 or any `#!` line
+    # (safe for new files or line-1 hunks starting with `#!/*` or `#!"`).
+    code, _ = _scan_rust(added, blank_strings=True, strip_raw_ident=True, allow_shebang=False)
+    if _rust_in_lean_code(code):
+        return True
+    for match in re.finditer(r"(?m)^\ufeff?#!", added):
+        shebang_code, _ = _scan_rust(
+            added[match.start() :],
+            blank_strings=True,
+            strip_raw_ident=True,
+            allow_shebang=True,
+        )
+        if _rust_in_lean_code(shebang_code):
+            return True
+    return False
 
 
 def _cfg_test_count(code: str) -> tuple[int, int]:
@@ -1541,15 +1720,23 @@ def fp2_violation(problem: str, delta: _FileDelta) -> bool:
             return _rust_in_lean(added) or bool(re.search(r"\b(?:" + banned + r")\b", added, re.I))
         if not path.endswith(".rs"):
             return True
-        added_code, _ = _scan_rust(
-            added, blank_strings=False, strip_raw_ident=True, allow_shebang=False
+        shebang_modes = (
+            (False, True) if (added.startswith("#!") or added.startswith("\ufeff#!")) else (False,)
         )
-        added_nonstr, _ = _scan_rust(
-            added, blank_strings=True, strip_raw_ident=True, allow_shebang=False
-        )
-        if path.startswith(_FAST_PREFIX) and not _fast_allowed(added):
-            return True
-        return _rust_violation(problem, path, added_nonstr, added_code, changed)
+        for allow_shebang in shebang_modes:
+            added_code, _ = _scan_rust(
+                added, blank_strings=False, strip_raw_ident=True, allow_shebang=allow_shebang
+            )
+            added_nonstr, _ = _scan_rust(
+                added, blank_strings=True, strip_raw_ident=True, allow_shebang=allow_shebang
+            )
+            if path.startswith(_FAST_PREFIX) and not _fast_allowed(
+                added, allow_shebang=allow_shebang
+            ):
+                return True
+            if _rust_violation(problem, path, added_nonstr, added_code, changed):
+                return True
+        return False
     if problem == FP2_PLAN:
         return bool(re.search(r"BITS_(?:ROUND|TOTAL)|\bskip\s*\(", changed))
     if problem == FP2_GPU:
