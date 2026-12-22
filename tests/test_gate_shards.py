@@ -52,7 +52,12 @@ def _capture_commands(
 
 @pytest.mark.parametrize("total", [1, 2, 3, 4])
 def test_shards_cover_every_test_file_exactly_once(total: int) -> None:
-    expected = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "tests").rglob("test_*.py"))
+    tests_dir = ROOT / "tests"
+    expected = sorted(
+        p.relative_to(ROOT).as_posix()
+        for p in {*tests_dir.rglob("test_*.py"), *tests_dir.rglob("*_test.py")}
+        if p.is_file()
+    )
     files = gate._discover_test_files()
     assert files == expected
     assert "tests/test_gate_shards.py" in files
