@@ -3,7 +3,6 @@
 import fnmatch
 import re
 from dataclasses import dataclass
-from pathlib import PurePosixPath
 
 
 class PatchGuardViolation(ValueError):
@@ -51,10 +50,12 @@ def inspect_unified_diff(
             raise PatchGuardViolation("unsafe path")
 
         def matches(patterns: tuple[str, ...]) -> bool:
+            # The path, any parent directory or "." may match. Adding "/" and "/*" tests
+            # every parent at once; one by one is quadratic in the path's depth.
+            whole = p.casefold() + "/"
             return any(
-                fnmatch.fnmatchcase(str(parent).casefold(), pat)
+                fnmatch.fnmatchcase(whole, pat + "/*") or fnmatch.fnmatchcase(".", pat)
                 for pat in patterns
-                for parent in (PurePosixPath(p), *PurePosixPath(p).parents)
             )
 
         if matches(frozen_paths) or p.casefold() in targets:

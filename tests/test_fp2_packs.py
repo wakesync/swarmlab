@@ -9,6 +9,7 @@ import shlex
 import shutil
 import subprocess
 import time
+from collections.abc import Callable
 from concurrent.futures import CancelledError
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -49,6 +50,11 @@ from swarmlab.sandbox.anti_vacuity import (
     _MAX_LEAN_SHEBANG_LINES,
     _MAX_RUST_DELIMITER_DEPTH,
     AntiVacuityConfig,
+    _external_mods,
+    _has_bodyless_fn,
+    _item_extent,
+    _item_extents,
+    _masked_delta,
     _rust_in_lean,
     _RustView,
     _scan_rust,
@@ -2888,8 +2894,13 @@ def test_item_start_matches_direct_scan_on_random_sources() -> None:
         "#[cfg(unix)] ", "#![allow(x)]", "# ! [a]", "#", "!", "\n", "  ", "x", "fn f", "mod m",
         "use a::*;", "match x ", "if let P ", "<", ">", "->", ",", "$", "ifx", "elsewhere", "cfg",
         "#[a(cfg)]", '"} if"', "/* } else { */", "#[test]\nfn t() { my!(); }",
+        "fn g(a)", "fn g<T>() -> [u8; 3]", "pub(crate) mod m;", "pub mod m;", "pub(", ">,",
     ]
     # fmt: on
+    bodyless = re.compile(
+        r"\bfn\s+[A-Za-z_]\w*\s*(?:<[^>]*>)?\s*\([^)]*\)(?:\s*->\s*(?:[^;{\[]|\[[^\]]*\])+)?\s*;"
+    )
+    ext_mod = re.compile(r"\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+[A-Za-z_]\w*\s*;")
 
     def source(depth: int) -> str:
         parts: list[str] = []
@@ -2906,8 +2917,12 @@ def test_item_start_matches_direct_scan_on_random_sources() -> None:
     for _ in range(1500):
         text = source(0)
         view = _RustView(text)
+        assert _has_bodyless_fn(view.code) == bool(bodyless.search(view.code)), text
+        assert _external_mods(view.code) == [m.span() for m in ext_mod.finditer(view.code)], text
         if not view.lex_ok or view.spans is None:
             continue
+        extents = {i: _item_extent(view.code, i) for i in range(len(text))}
+        assert _item_extents(view.code, range(len(text))) == extents, text
         headers: set[tuple[str, str]] = set()
         for pos in rng.sample(range(len(text)), len(text)):
             start = _slow_item_start(view.code, pos)
@@ -2925,48 +2940,118 @@ def test_item_start_matches_direct_scan_on_random_sources() -> None:
     assert checked > 20_000
 
 
-HASH_TEST_COPY = ["#[test]", "fn test_it() {", "assert!(true);", "}"]
+def test_masked_delta_matches_difflib() -> None:
+    rng = random.Random(184)
+    for size, alphabet in [(12, 4), (40, 12), (300, 60), (300, 200)] * 40:
+        old = [str(rng.randrange(alphabet)) for _ in range(rng.randint(0, size))]
+        new = old[:]
+        for _ in range(rng.randint(1, 12)):
+            at = rng.randint(0, len(new))
+            new[at : at + rng.randint(0, 5)] = rng.choices("0123456789", k=rng.randint(0, 5))
+        for a, b in ((old, new), (new, old)):
+            codes = difflib.SequenceMatcher(None, a, b).get_opcodes()
+            removed = [x for tag, i, j, _, _ in codes if tag != "equal" for x in a[i:j]]
+            added = [x for tag, _, _, i, j in codes if tag != "equal" for x in b[i:j]]
+            want = "\n".join(removed), "\n".join(added)
+            assert _masked_delta("\n".join(a), "\n".join(b)) == want, (a, b)
+
+
+SCALING_TEST = "#[test]\nfn t() { a!(); }\n"
+SCALING_FAMILIES: dict[str, tuple[str, str, str]] = {
+    "else": ("fn w() {\n", "if x {\n" + SCALING_TEST + "} else ", "{} }"),
+    "as": ("fn w() {\n", "{\n" + SCALING_TEST + "} as ", "u8; }"),
+    "comma": ("fn w() { f(\n", "{\n" + SCALING_TEST + "},\n", "); }"),
+    "guard": ("fn w() { match y {\n", "P {} if x => {\n" + SCALING_TEST + "}\n", "} }"),
+    "test <": ("", "#[test] <\n", "fn f() {}"),
+    "test =>": ("", "#[test] =>\n", "fn f() {}"),
+    "test <{ }>,": ("", "#[test] <{ }>,\n", "fn f() {}"),
+    "attribute blanks": ("#", " " * 32, "x"),
+    "attribute path blanks": ("#[::", " " * 32, "x]"),
+    "fn blanks": ("fn a", " " * 32, "x"),
+}
+
+
+@pytest.mark.parametrize("family", SCALING_FAMILIES)
+def test_gate_scans_scale_linearly(family: str) -> None:
+    head, joint, tail = SCALING_FAMILIES[family]
+    policy = AntiVacuityConfig(forbid_dafny_cheats=False, fp2_problem=FP2_INDEX)
+
+    def cost(n: int) -> float:
+        after = head + joint * n + tail + "\n" + SCALING_TEST
+        diff = _new_file_diff("verifier/src/a.rs", after.split("\n"))
+        best = float("inf")
+        for _ in range(2):
+            t0 = time.thread_time()
+            inline_tests_changed(FP2_INDEX, diff)
+            check_static_anti_vacuity(diff, policy)
+            fp2_rust_policy_preserved(FP2_INDEX, "verifier/src/a.rs", SCALING_TEST, after)
+            rust_tests_preserved(SCALING_TEST, after)
+            fast_policy_preserved("proved/fast/a.rs", "", after)
+            best = min(best, time.thread_time() - t0)
+        return best
+
+    # 8x the input: linear work costs about 8x and quadratic work about 64x.
+    assert cost(1600) < 24 * max(cost(200), 0.002)
 
 
 @pytest.mark.parametrize(
-    ("head", "joint", "tail"),
+    ("scan", "joint", "filler"),
     [
-        (["fn w() {"], ["if x {", *HASH_TEST_COPY, "} else"], ["{}", "}"]),
-        (["fn w() {"], ["{", *HASH_TEST_COPY, "} as"], ["u8;", "}"]),
-        (["fn w() {", "f("], ["{", *HASH_TEST_COPY, "},"], [");", "}"]),
-        (
-            ["fn w() {", "match y {"],
-            ["P {} if x => {", *HASH_TEST_COPY, "}"],
-            ["}", "}"],
-        ),
+        (_external_mods, "pub(\n", ""),
+        (_has_bodyless_fn, "fn a<\n", ""),
+        (_has_bodyless_fn, "fn a(\n", ""),
+        (_has_bodyless_fn, "fn a()->[\n", "x" * 8),
     ],
-    ids=["else", "as", "comma", "guard"],
+    ids=["pub(", "fn <", "fn (", "fn return ["],
 )
-def test_repeated_test_copies_in_brace_chain_scale_linearly(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    head: list[str],
-    joint: list[str],
-    tail: list[str],
+def test_shared_closer_scans_scale_linearly(
+    scan: Callable[[str], object], joint: str, filler: str
+) -> None:
+    # The regexes these replaced are fast per character, so only a direct call shows growth.
+    def cost(n: int) -> float:
+        code = joint * n + "]" + filler * n
+        best = float("inf")
+        for _ in range(3):
+            t0 = time.thread_time()
+            scan(code)
+            best = min(best, time.thread_time() - t0)
+        return best
+
+    assert cost(32_000) < 24 * max(cost(4000), 0.002)
+
+
+def test_forbidden_attr_path_does_not_backtrack_exponentially() -> None:
+    # 24 repeats took about 2**24 steps.
+    assert not inline_tests_changed(
+        FP2_INDEX, _new_file_diff("verifier/src/a.rs", ["#[" + ":: " * 2000 + "x]"])
+    )
+
+
+def test_gate_git_calls_do_not_grow_with_files_or_path_depth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, "pass")
     gate = PatchGuardGate(mirror=tmp_path / "repo")
+    calls: list[object] = []
+    run = cast(Callable[..., object], subprocess.run)
 
-    def timed(n: int) -> float:
-        lines = [*head, *(joint * n), *tail]
-        diff = (
-            f"--- a/verifier/src/hash.rs\n+++ b/verifier/src/hash.rs\n@@ -1,2 +1,{len(lines) + 1} @@\n"
-            "-old\n" + "".join(f"+{line}\n" for line in lines) + " #[cfg(test)]\n"
-        )
-        t0 = time.perf_counter()
-        dec = gate.inspect(problem, diff)
-        elapsed = time.perf_counter() - t0
-        assert dec.ok, dec.reason
-        return elapsed
+    def counted(*args: object, **kwargs: object) -> object:
+        calls.append(args)
+        return run(*args, **kwargs)
 
-    # 8x more branches: quadratic work would be about 64x (over 100s for 4000 `else`s).
-    small = timed(500)
-    assert timed(4000) < max(small * 24.0, 2.0)
+    monkeypatch.setattr("swarmlab.cluster.live_gate.subprocess.run", counted)
+
+    def inspect(paths: list[str]) -> tuple[GateDecision, int]:
+        calls.clear()
+        diff = "".join(_new_file_diff(path, ["fn f() {}"]) for path in paths)
+        return gate.inspect(problem, diff), len(calls)
+
+    one, one_calls = inspect(["verifier/src/f.rs"])
+    many, many_calls = inspect([f"verifier/src/f{i}.rs" for i in range(50)])
+    assert one.ok and many.ok and one_calls == many_calls
+    # No checkout can hold this path, so it stops before `git apply` walks every parent.
+    deep, deep_calls = inspect(["verifier/src/" + "a/" * 3000 + "f.rs"])
+    assert not deep.ok and deep.verdict == Verdict.ERROR and deep_calls == 0
 
 
 @pytest.mark.parametrize("branches", [0, 1, 2, 400])

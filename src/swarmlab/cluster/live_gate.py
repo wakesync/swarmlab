@@ -25,6 +25,7 @@ import shlex
 import stat
 import subprocess
 import tempfile
+from bisect import bisect_left
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -74,6 +75,8 @@ class _MirrorError(ValueError):
 
 
 FP2_RUST_MIRROR_IDS = (FP2_INDEX, FP2_CORE, FP2_FAST)
+# Git cannot look up a longer path (PATH_MAX), and no checkout can hold one.
+_MAX_GIT_PATH = 4094
 
 
 def _patched_index_files(
@@ -98,6 +101,9 @@ def _patched_index_files(
         raise _MirrorError("missing pinned mirror") from None
     if not stat.S_ISDIR(mode) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base_sha):
         raise _MirrorError("missing pinned mirror")
+    # Checked before `git apply`, whose time is quadratic in the depth of a path.
+    if any(len(name) > _MAX_GIT_PATH for name in protected):
+        raise ValueError("path too long for a checkout")
     with tempfile.TemporaryDirectory() as tmp:
         env = {
             "PATH": os.defpath,
@@ -165,13 +171,36 @@ def _patched_index_files(
         ):
             raise _MirrorError("not a pinned commit")
         git("read-tree", base_sha)
-        originals: dict[str, str] = {}
-        if protected:
-            originals = {
-                name: git("show", ":" + name).decode("utf-8")
-                for name in protected
-                if name.endswith(".rs") and git("ls-files", "--", name)
-            }
+        rust_names = [name for name in protected if name.endswith(".rs")]
+
+        def rust_sources() -> dict[str, str]:
+            """Indexed text of each protected Rust file, with a fixed number of Git calls.
+
+            One lookup per file would reread the whole index for every file in the patch.
+            """
+            oids: dict[str, bytes] = {}
+            for entry in git("ls-files", "--stage", "-z").split(b"\0")[:-1]:
+                header, name = entry.split(b"\t", 1)
+                oids[os.fsdecode(name)] = header.split()[1]
+            indexed = sorted(oids)
+            for name in rust_names:
+                k = bisect_left(indexed, name + "/")
+                if k < len(indexed) and indexed[k].startswith(name + "/"):
+                    raise ValueError("protected path is a directory")
+            present = [name for name in rust_names if name in oids]
+            blobs = git("cat-file", "--batch", data=b"".join(oids[n] + b"\n" for n in present))
+            sources: dict[str, str] = {}
+            pos = 0
+            for name in present:
+                start = blobs.index(b"\n", pos) + 1
+                _, kind, size = blobs[pos : start - 1].split()
+                if kind != b"blob":
+                    raise ValueError("protected path is not a file")
+                pos = start + int(size) + 1
+                sources[name] = blobs[start : pos - 1].decode("utf-8")
+            return sources
+
+        originals = rust_sources() if rust_names else {}
         if patch is not None:
             try:
                 git("apply", "--cached", "--whitespace=nowarn", "-", data=patch.encode())
@@ -181,13 +210,9 @@ def _patched_index_files(
                     raise
                 raise _PatchApplyViolation from exc
         if protected:
-            for name in protected:
-                if not name.endswith(".rs"):
-                    continue
-                after = (
-                    git("show", ":" + name).decode("utf-8") if git("ls-files", "--", name) else ""
-                )
-                before = originals.get(name, "")
+            patched = rust_sources() if rust_names else {}
+            for name in rust_names:
+                before, after = originals.get(name, ""), patched.get(name, "")
                 policy_ok = fp2_rust_policy_preserved(rust_problem, name, before, after)
                 if rust_problem == FP2_FAST:
                     if not fast_policy_preserved(name, before, after):
