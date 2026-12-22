@@ -1,0 +1,1799 @@
+"""Shared linear-time multiline secret scrubbing primitives.
+
+Lives in Layer 0 (``swarmlab.contracts``) with stdlib-only dependencies so both
+``swarmlab.harness.scrub`` and ``swarmlab.telemetry.scrubber`` share one
+single-pass O(N) multiline redaction engine without widening layer imports.
+
+Every scanner maintains monotone scan cursors and bounded/cached lookahead so
+pathological ~1 MiB inputs (repeated comments, unclosed quotes, repeated PEM
+headers, repeated URL schemes) scale strictly linearly.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterator, Sequence
+from typing import Final
+
+CREDENTIAL_TAG: Final[str] = "[REDACTED:credential]"
+HOME_PATH_TAG: Final[str] = "[REDACTED:home_path]"
+PRIVATE_KEY_TAG: Final[str] = "[REDACTED:private_key]"
+
+_MAX_SINGLE_QUOTE_SPAN_LINES: Final[int] = 64
+
+# ------------------------------------------------------------------ PEM blocks
+
+_PEM_BEGIN_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?i)-----" + r"BEGIN[ \t]+[A-Za-z0-9 -]{0,80}PRIVATE[ \t]+KEY(?:[ \t]+BLOCK)?-----"
+)
+_PEM_END_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?i)-----" + r"END[ \t]+[A-Za-z0-9 -]{0,80}PRIVATE[ \t]+KEY(?:[ \t]+BLOCK)?-----"
+)
+_PEM_ARMOR_HEADER_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset|MessageID):[ \t]*\S",
+    re.IGNORECASE,
+)
+_PEM_BASE64_LINE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:=[A-Za-z0-9+/]{4}|[A-Za-z0-9+/=_-]{4,})[ \t\\'\"]*$"
+)
+_CONTROL_FLOW_KEYWORDS: Final[frozenset[str]] = frozenset(
+    {
+        "and",
+        "as",
+        "assert",
+        "case",
+        "class",
+        "def",
+        "del",
+        "elif",
+        "enum",
+        "except",
+        "fn",
+        "for",
+        "from",
+        "if",
+        "impl",
+        "import",
+        "in",
+        "is",
+        "match",
+        "not",
+        "or",
+        "raise",
+        "return",
+        "struct",
+        "trait",
+        "while",
+        "with",
+        "yield",
+    }
+)
+_CODE_KEYWORDS: Final[frozenset[str]] = frozenset(
+    {
+        "and",
+        "as",
+        "assert",
+        "async",
+        "await",
+        "break",
+        "case",
+        "catch",
+        "class",
+        "const",
+        "continue",
+        "def",
+        "default",
+        "del",
+        "do",
+        "elif",
+        "else",
+        "end",
+        "enum",
+        "except",
+        "export",
+        "false",
+        "finally",
+        "fn",
+        "for",
+        "from",
+        "function",
+        "if",
+        "impl",
+        "import",
+        "in",
+        "is",
+        "let",
+        "loop",
+        "match",
+        "mod",
+        "mut",
+        "new",
+        "nil",
+        "none",
+        "not",
+        "null",
+        "or",
+        "pass",
+        "pub",
+        "raise",
+        "return",
+        "self",
+        "static",
+        "struct",
+        "super",
+        "switch",
+        "this",
+        "throw",
+        "trait",
+        "true",
+        "try",
+        "type",
+        "undefined",
+        "use",
+        "var",
+        "void",
+        "where",
+        "while",
+        "with",
+        "yield",
+    }
+)
+
+
+def _strip_diff_and_ws(line: str) -> str:
+    s = line
+    if s and s[0] in "+-" and not s.startswith(("+++", "---")):
+        s = s[1:]
+    return s.strip()
+
+
+def _is_pem_body_line(line: str) -> bool:
+    stripped = _strip_diff_and_ws(line)
+    if not stripped:
+        return False
+    if _PEM_ARMOR_HEADER_RE.match(stripped) is not None:
+        return True
+    if stripped.lower() in _CODE_KEYWORDS:
+        return False
+    return _PEM_BASE64_LINE_RE.match(stripped) is not None
+
+
+def _consume_unclosed_pem_body(text: str, start: int) -> int:
+    """Consume contiguous PEM armor/base64 lines after an unclosed BEGIN header."""
+    n = len(text)
+    nl = text.find("\n", start)
+    same_end = n if nl < 0 else nl
+    rest = text[start:same_end]
+    next_begin = _PEM_BEGIN_RE.search(rest)
+    if next_begin is not None:
+        end = start + next_begin.start()
+        while end > start and text[end - 1] in " \t":
+            end -= 1
+        return end
+    cur = same_end
+    if cur > start and text[cur - 1] == "\r":
+        cur -= 1
+    if nl < 0:
+        return cur
+    pos = nl + 1
+    while pos < n:
+        probe = pos
+        blanks = 0
+        while probe < n and blanks < 2:
+            p_nl = text.find("\n", probe)
+            p_end = n if p_nl < 0 else p_nl
+            if _strip_diff_and_ws(text[probe:p_end]):
+                break
+            blanks += 1
+            probe = n if p_nl < 0 else p_nl + 1
+        if probe >= n:
+            break
+        p_nl = text.find("\n", probe)
+        p_end = n if p_nl < 0 else p_nl
+        line = text[probe:p_end]
+        if _PEM_BEGIN_RE.search(line) is not None:
+            break
+        if not _is_pem_body_line(line):
+            break
+        cur = p_end - 1 if p_end > probe and text[p_end - 1] == "\r" else p_end
+        if p_nl < 0:
+            break
+        pos = p_nl + 1
+    return cur
+
+
+def _scrub_orphan_pem_ends(text: str) -> tuple[str, int]:
+    """Redact orphan PEM END markers and immediately preceding base64 lines in O(N)."""
+    if "-----END " not in text and "-----end " not in text and "PRIVATE KEY" not in text:
+        return text, 0
+    parts: list[str] = []
+    out_pos = 0
+    pos = 0
+    count = 0
+    while True:
+        end_m = _PEM_END_RE.search(text, pos)
+        if end_m is None:
+            break
+        block_start = end_m.start()
+        line_start = text.rfind("\n", out_pos, block_start)
+        line_start = out_pos if line_start < 0 else line_start + 1
+        if not _strip_diff_and_ws(text[line_start:block_start]):
+            scan_end = line_start
+            while scan_end > out_pos:
+                prev_nl = scan_end - 1
+                prev_start = text.rfind("\n", out_pos, prev_nl)
+                prev_start = out_pos if prev_start < 0 else prev_start + 1
+                prev_line = text[prev_start:prev_nl]
+                if not _is_pem_body_line(prev_line):
+                    break
+                block_start = prev_start
+                scan_end = prev_start
+        parts.append(text[out_pos:block_start])
+        parts.append(PRIVATE_KEY_TAG)
+        out_pos = end_m.end()
+        pos = out_pos
+        count += 1
+    if count == 0:
+        return text, 0
+    parts.append(text[out_pos:])
+    return "".join(parts), count
+
+
+def scrub_pem_blocks(text: str) -> tuple[str, int]:
+    """Linear-time PEM/PGP private key redaction (closed, unclosed, and orphan-END)."""
+    if "PRIVATE KEY" not in text and "private key" not in text:
+        return text, 0
+    parts: list[str] = []
+    pos = 0
+    count = 0
+    has_end = True
+    while True:
+        begin = _PEM_BEGIN_RE.search(text, pos)
+        if begin is None:
+            break
+        end: re.Match[str] | None = None
+        if has_end:
+            end = _PEM_END_RE.search(text, begin.end())
+            if end is None:
+                has_end = False
+        parts.append(text[pos : begin.start()])
+        parts.append(PRIVATE_KEY_TAG)
+        pos = end.end() if end is not None else _consume_unclosed_pem_body(text, begin.end())
+        count += 1
+    if count:
+        parts.append(text[pos:])
+        current = "".join(parts)
+    else:
+        current = text
+    current, orphan_count = _scrub_orphan_pem_ends(current)
+    return current, count + orphan_count
+
+
+# ------------------------------------------------------------------ URL creds
+
+_URL_TOKEN_END_RE: Final[re.Pattern[str]] = re.compile(r"[ \t\r\n]")
+# The authority ends at a delimiter or at a JSON/string escape such as ``\n`` or ``\"``.
+_URL_AUTHORITY_RE: Final[re.Pattern[str]] = re.compile(
+    r"""(?<=[A-Za-z0-9])://((?:[^ \t\r\n/?#"'`<>\\]|\\(?![nrt"'/\\]|u[0-9A-Fa-f]{4}))*)"""
+)
+_URL_WEB_SCHEME_RE: Final[re.Pattern[str]] = re.compile(r"(?i)(?<![A-Za-z0-9])(?:https?|wss?)\Z")
+_URL_IPV6_HOST_RE: Final[re.Pattern[str]] = re.compile(
+    r"\[[0-9A-Fa-f:.]{2,45}(?:%[A-Za-z0-9._-]{1,32})?\]"
+)
+_URL_HOST_PORT_RE: Final[re.Pattern[str]] = re.compile(
+    r"""(?i)(?:localhost|[a-z0-9-]+(?:\.[a-z0-9-]+)+):[0-9]{1,5}(?=[/?#"'`<>\\]|\Z)"""
+)
+_URL_USERINFO_MARK_RE: Final[re.Pattern[str]] = re.compile(r"@|\[REDACTED:email\]")
+
+
+def url_credential_start(token: str, mark_re: re.Pattern[str], last_mark: int) -> int:
+    """Return where URL userinfo starts in a whitespace-free ``token``, or -1.
+
+    ``last_mark`` is the position of the last userinfo mark in ``token``. A mark inside
+    an authority is always a credential. A password may also hold a raw ``/``, ``?``,
+    ``#`` or quote, so ``scheme://user:`` with a mark anywhere later counts too, unless
+    ``user:`` is plainly a host and port (a web URL with a dotted host or localhost, or a
+    bracketed IPv6 host).
+    """
+    for match in _URL_AUTHORITY_RE.finditer(token):
+        start, end = match.span(1)
+        if start >= last_mark:
+            break
+        if token.startswith(CREDENTIAL_TAG, start):
+            continue
+        scheme = token[max(0, match.start() - 8) : match.start()]
+        if token.startswith("[REDACTED]", start) and scheme.lower().endswith("file"):
+            continue
+        first = start + 1 if token.startswith("@", start) else start
+        if mark_re.search(token, first, end) is not None:
+            return start
+        if _URL_IPV6_HOST_RE.match(token, start, end) is not None:
+            continue
+        home = token.find(HOME_PATH_TAG, start, end)
+        if token.find(":", start, home if home >= 0 else end) >= 0 and not (
+            _URL_WEB_SCHEME_RE.search(scheme) and _URL_HOST_PORT_RE.match(token, start)
+        ):
+            return start
+    return -1
+
+
+def _url_multiline_auth_start(token: str) -> int:
+    """Return authority start if ``token`` has ``scheme://user:`` without web host:port."""
+    for match in _URL_AUTHORITY_RE.finditer(token):
+        start, end = match.span(1)
+        if token.startswith(CREDENTIAL_TAG, start):
+            continue
+        if _URL_IPV6_HOST_RE.match(token, start, end) is not None:
+            continue
+        scheme = token[max(0, match.start() - 8) : match.start()]
+        home = token.find(HOME_PATH_TAG, start, end)
+        if token.find(":", start, home if home >= 0 else end) >= 0 and not (
+            _URL_WEB_SCHEME_RE.search(scheme) and _URL_HOST_PORT_RE.match(token, start)
+        ):
+            return start
+    return -1
+
+
+def _scan_multiline_url_mark(
+    text: str,
+    token_end: int,
+    token: str,
+    begin: int,
+    mark_re: re.Pattern[str],
+    state: _ScanState,
+) -> tuple[int, int] | None:
+    """Check whether a ``scheme://user:`` token continues onto later lines into a mark.
+
+    Stops at the next ``://`` or non-continuation line so every char is visited O(1) times.
+    """
+    n = len(text)
+    has_backslash = token.endswith("\\") and (token_end < n and text[token_end] in ("\r", "\n"))
+    lstart = state.line_start_at(begin)
+    enclosing_quote = _open_quote_before(text, lstart, begin)
+    if enclosing_quote is None:
+        scheme_pos = token.find("://")
+        if scheme_pos > 0:
+            enclosing_quote = _open_quote_before(text, begin, begin + scheme_pos)
+    if not has_backslash and enclosing_quote is None:
+        return None
+
+    next_scheme = state.next_delim("://", token_end)
+    scan_limit = min(n, next_scheme)
+
+    if has_backslash:
+        cur = token_end
+        while cur < scan_limit:
+            if text[cur] == "\r" and cur + 1 < scan_limit and text[cur + 1] == "\n":
+                cur += 2
+            elif text[cur] == "\n":
+                cur += 1
+            else:
+                break
+            if cur < scan_limit and text[cur] in "+-" and not text.startswith(("+++", "---"), cur):
+                cur += 1
+            while cur < scan_limit and text[cur] in " \t":
+                cur += 1
+            stop = _URL_TOKEN_END_RE.search(text, cur, scan_limit)
+            part_end = stop.start() if stop is not None else scan_limit
+            cur = part_end
+            if not (cur > 0 and text[cur - 1] == "\\" and cur < scan_limit and text[cur] in "\r\n"):
+                break
+        region_end = cur
+    else:
+        assert enclosing_quote is not None
+        qlen = len(enclosing_quote)
+        close_in_token = token.rfind(enclosing_quote)
+        scheme_pos = token.find("://")
+        if close_in_token > scheme_pos:
+            quote_end = begin + close_in_token + qlen
+            region_end = state.extend_quoted_concat(
+                quote_end,
+                enclosing_quote,
+                keep_closing_quote=False,
+                limit=scan_limit,
+            )
+            if region_end == quote_end:
+                return None
+        else:
+            le = min(state.line_end_at(token_end), scan_limit)
+            close_pos = state.find_closing_quote(enclosing_quote, le, limit=scan_limit)
+            if close_pos < 0:
+                return None
+            region_end = close_pos + qlen
+
+    if region_end <= token_end:
+        return None
+    last: re.Match[str] | None = None
+    for m in mark_re.finditer(text, token_end, region_end):
+        last = m
+    if last is None:
+        return None
+    mark_end = last.start() if last.group() == "@" else last.end()
+    return mark_end, region_end
+
+
+def iter_url_credentials(
+    text: str, mark_re: re.Pattern[str] = _URL_USERINFO_MARK_RE
+) -> Iterator[tuple[int, int]]:
+    """Yield the span of URL userinfo in single-line and multiline URLs in O(N) time.
+
+    A span runs to the last mark in the token, since nothing says which ``@`` ends an
+    unescaped password. It leaves out a closing ``@`` but includes a closing tag.
+    """
+    if "://" not in text:
+        return
+    pos = 0
+    state: _ScanState | None = None
+    has_multiline_mark: bool | None = None
+    while (idx := text.find("://", pos)) >= 0:
+        stop = _URL_TOKEN_END_RE.search(text, idx)
+        end = stop.start() if stop is not None else len(text)
+        begin = max(pos, idx - 8)
+        pos = end
+        token = text[begin:end]
+        last: re.Match[str] | None = None
+        for mark in mark_re.finditer(token):
+            last = mark
+        if last is not None:
+            start = url_credential_start(token, mark_re, last.start())
+            if start >= 0:
+                yield begin + start, begin + (last.start() if last.group() == "@" else last.end())
+            continue
+        if has_multiline_mark is None:
+            has_multiline_mark = mark_re.search(text, end) is not None
+        if not has_multiline_mark:
+            continue
+        auth_start = _url_multiline_auth_start(token)
+        if auth_start < 0:
+            continue
+        if state is None:
+            state = _ScanState(text)
+        found = _scan_multiline_url_mark(text, end, token, begin, mark_re, state)
+        if found is not None:
+            mark_end, region_end = found
+            yield begin + auth_start, mark_end
+            pos = max(pos, region_end)
+
+
+def scrub_url_credentials(text: str) -> tuple[str, int]:
+    """Redact single-line and multiline URL userinfo credentials in O(N) time."""
+    if "://" not in text:
+        return text, 0
+    parts: list[str] = []
+    pos = 0
+    for start, end in iter_url_credentials(text):
+        parts.extend((text[pos:start], CREDENTIAL_TAG))
+        pos = end
+    if not parts:
+        return text, 0
+    parts.append(text[pos:])
+    return "".join(parts), len(parts) // 2
+
+
+# ------------------------------------------------------------------ Scan state
+
+_STR_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"(?i)(?:rb|br|rf|fr|[rbuft])(?=['\"])")
+_INLINE_KEY_VAL_RE: Final[re.Pattern[str]] = re.compile(
+    r"""^[ \t]*(?:["']?[A-Za-z_][A-Za-z0-9_.-]{0,63}["']?[ \t]*(?::(?!=|:)|=(?!=)|:=))"""
+)
+_DENSE_SECRET_TAIL_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._~+/-]{8,}={0,2}$")
+_UNCLOSED_ASSIGN_LINE_RE: Final[re.Pattern[str]] = re.compile(
+    r"""[A-Za-z_][A-Za-z0-9_-]{0,63}["']?[ \t]*(?::(?!=|:)|=(?!=)|:=)[ \t]*(?:rb|br|rf|fr|[rbuft])?["']""",
+    re.IGNORECASE,
+)
+
+
+def _count_unescaped_quote(line: str, quote: str) -> tuple[int, int]:
+    """Return ``(count, first_pos)`` of unescaped single-char ``quote`` in ``line``."""
+    count = 0
+    first = -1
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == quote:
+            if first < 0:
+                first = i
+            count += 1
+        i += 1
+    return count, first
+
+
+def _open_quote_before(text: str, start: int, end: int) -> str | None:
+    """Return the active unclosed quote delimiter in ``text[start:end]``, or None."""
+    i = start
+    active: str | None = None
+    while i < end:
+        ch = text[i]
+        if active is not None:
+            if ch == "\\":
+                i += 2
+                continue
+            if len(active) == 3:
+                if text.startswith(active, i):
+                    active = None
+                    i += 3
+                    continue
+            elif ch == active:
+                active = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            if i + 2 < end and text[i + 1] == ch and text[i + 2] == ch:
+                active = ch * 3
+                i += 3
+                continue
+            active = ch
+        elif ch == "`":
+            active = "`"
+        i += 1
+    return active
+
+
+def _find_same_line_close(text: str, start: int, line_end: int, quote: str) -> int:
+    """Return index of closing ``quote`` in ``text[start:line_end]``, or -1."""
+    qlen = len(quote)
+    i = start
+    while i < line_end:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if qlen == 3:
+            if i + 3 <= line_end and text.startswith(quote, i):
+                return i
+        elif ch == quote:
+            return i
+        i += 1
+    return -1
+
+
+def _is_line_key_value_or_header(text: str, lstart: int, match_start: int) -> bool:
+    """Return True if ``text[lstart:match_start]`` looks like ``key: ``, ``key = ``, or ``Bearer``."""
+    prefix = text[lstart:match_start]
+    if prefix and prefix[0] in "+-" and not prefix.startswith(("+++", "---")):
+        prefix = prefix[1:]
+    stripped = prefix.lstrip(" \t")
+    if not stripped:
+        return True
+    if _INLINE_KEY_VAL_RE.match(stripped) is not None:
+        return True
+    return stripped.lower().startswith(("authorization:", "bearer"))
+
+
+class _ScanState:
+    """Monotone-cached scanner for strictly O(N) multiline continuation lookahead."""
+
+    __slots__ = ("_blank_run", "_comment_run", "_delim_cache", "_line_floor", "n", "text")
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.n = len(text)
+        self._line_floor = 0
+        self._delim_cache: dict[str, tuple[int, int]] = {}
+        self._blank_run: tuple[int, int] = (0, 0)
+        self._comment_run: tuple[int, int] = (0, 0)
+
+    def next_delim(self, delim: str, pos: int) -> int:
+        c_from, c_pos = self._delim_cache.get(delim, (self.n + 1, -1))
+        if c_from <= pos <= c_pos:
+            return c_pos
+        found = self.text.find(delim, pos)
+        res = found if found >= 0 else self.n
+        self._delim_cache[delim] = (pos, res)
+        return res
+
+    def line_start_at(self, pos: int) -> int:
+        if pos < self._line_floor:
+            nl = self.text.rfind("\n", 0, pos)
+            return 0 if nl < 0 else nl + 1
+        nl = self.text.rfind("\n", self._line_floor, pos)
+        lstart = self._line_floor if nl < 0 else nl + 1
+        self._line_floor = lstart
+        return lstart
+
+    def line_end_at(self, pos: int) -> int:
+        return self.next_delim("\n", pos)
+
+    def line_indent(self, lstart: int) -> tuple[str, int, int]:
+        text = self.text
+        n = self.n
+        pos = lstart
+        diff = ""
+        if pos < n and text[pos] in "+-" and not text.startswith(("+++", "---"), pos):
+            diff = text[pos]
+            pos += 1
+        indent = 0
+        while pos < n and text[pos] in " \t":
+            indent += 4 if text[pos] == "\t" else 1
+            pos += 1
+        return diff, indent, pos
+
+    def skip_blank_lines(self, pos: int) -> int:
+        r_start, r_end = self._blank_run
+        if r_start <= pos < r_end:
+            return r_end
+        cur = pos
+        text = self.text
+        n = self.n
+        while cur < n:
+            le = self.line_end_at(cur)
+            if _strip_diff_and_ws(text[cur:le]):
+                break
+            cur = n if le >= n else le + 1
+        if cur > pos:
+            self._blank_run = (pos, cur)
+        return cur
+
+    def skip_blank_and_comment_lines(self, pos: int) -> int:
+        r_start, r_end = self._comment_run
+        if r_start <= pos < r_end:
+            return r_end
+        cur = pos
+        text = self.text
+        n = self.n
+        while cur < n:
+            le = self.line_end_at(cur)
+            stripped = _strip_diff_and_ws(text[cur:le])
+            if not stripped or stripped.startswith(("#", "//")):
+                cur = n if le >= n else le + 1
+                continue
+            break
+        if cur > pos:
+            self._comment_run = (pos, cur)
+        return cur
+
+    def find_closing_quote(self, quote: str, line_end: int, *, limit: int | None = None) -> int:
+        """Find closing ``quote`` on a later line in strictly O(N) amortized time."""
+        n = self.n if limit is None else min(self.n, limit)
+        if line_end >= n:
+            return -1
+        pos = line_end + 1 if self.text[line_end] == "\n" else line_end
+        if len(quote) == 3:
+            while pos < n:
+                qpos = self.next_delim(quote, pos)
+                if qpos >= n:
+                    return -1
+                bs = 0
+                k = qpos - 1
+                while k >= pos and self.text[k] == "\\":
+                    bs += 1
+                    k -= 1
+                if bs % 2 == 0:
+                    return qpos
+                pos = qpos + 1
+            return -1
+
+        qpos = self.next_delim(quote, pos)
+        if qpos >= n:
+            return -1
+        if self.text.count("\n", pos, qpos) > _MAX_SINGLE_QUOTE_SPAN_LINES:
+            return -1
+        q_lstart = self.text.rfind("\n", pos, qpos)
+        q_lstart = pos if q_lstart < 0 else q_lstart + 1
+        q_lend = min(self.line_end_at(qpos), n)
+        line = self.text[q_lstart:q_lend]
+        q_count, first_rel = _count_unescaped_quote(line, quote)
+        if q_count % 2 == 0 or first_rel < 0:
+            return -1
+        if q_count == 1:
+            before = line[:first_rel]
+            after = line[first_rel + 1 :].strip()
+            if after and _UNCLOSED_ASSIGN_LINE_RE.search(line[: first_rel + 1]) is not None:
+                return -1
+            if before.rstrip().endswith(("=", ":", "(")) and after and after[0] not in ",)]};#":
+                return -1
+        return q_lstart + first_rel
+
+    def extend_quoted_concat(
+        self,
+        after_close: int,
+        quote: str,
+        *,
+        keep_closing_quote: bool,
+        limit: int | None = None,
+    ) -> int:
+        """Extend past backslash/implicit/explicit multiline quoted string continuations."""
+        text = self.text
+        n = self.n if limit is None else min(self.n, limit)
+        cur = after_close - len(quote) if keep_closing_quote else after_close
+        pos = after_close
+
+        while pos < n:
+            p = pos
+            saw_explicit_join = False
+            saw_backslash = False
+            saw_newline = False
+
+            while p < n and text[p] in " \t":
+                p += 1
+            if p < n and text[p] in "+.":
+                saw_explicit_join = True
+                p += 1
+                while p < n and text[p] in " \t":
+                    p += 1
+            if p < n and text[p] == "\\":
+                b = p + 1
+                while b < n and text[b] in " \t":
+                    b += 1
+                if b < n and text[b] == "\r":
+                    b += 1
+                if b < n and text[b] == "\n":
+                    saw_backslash = True
+                    saw_explicit_join = True
+                    saw_newline = True
+                    p = b + 1
+            elif p < n and (text[p] == "#" or text.startswith("//", p)):
+                le = min(self.line_end_at(p), n)
+                if le < n and text[le] == "\n":
+                    saw_newline = True
+                    p = le + 1
+            elif p < n and text[p] == "\r" and p + 1 < n and text[p + 1] == "\n":
+                saw_newline = True
+                p += 2
+            elif p < n and text[p] == "\n":
+                saw_newline = True
+                p += 1
+
+            if saw_newline:
+                p = min(self.skip_blank_and_comment_lines(p), n)
+                if p >= n:
+                    break
+                if text[p] in "+-" and not text.startswith(("+++", "---"), p):
+                    p += 1
+                while p < n and text[p] in " \t":
+                    p += 1
+                if p < n and text[p] in "+.":
+                    saw_explicit_join = True
+                    p += 1
+                    while p < n and text[p] in " \t":
+                        p += 1
+                    if p < n and text[p] == "\\":
+                        b = p + 1
+                        while b < n and text[b] in " \t":
+                            b += 1
+                        if b < n and text[b] == "\r":
+                            b += 1
+                        if b < n and text[b] == "\n":
+                            saw_backslash = True
+                            p = min(self.skip_blank_and_comment_lines(b + 1), n)
+                            if p < n and text[p] in "+-" and not text.startswith(("+++", "---"), p):
+                                p += 1
+                            while p < n and text[p] in " \t":
+                                p += 1
+
+            if p >= n:
+                break
+
+            str_p = p
+            pref_m = _STR_PREFIX_RE.match(text, str_p)
+            if pref_m is not None:
+                str_p = pref_m.end()
+
+            if str_p < n and text[str_p] in ('"', "'", "`"):
+                qch = text[str_p]
+                next_q = qch * 3 if qch in ('"', "'") and text.startswith(qch * 3, str_p) else qch
+                val_start = str_p + len(next_q)
+                le = min(self.line_end_at(val_start), n)
+                close_pos = _find_same_line_close(text, val_start, le, next_q)
+                if close_pos < 0:
+                    close_pos = self.find_closing_quote(next_q, le, limit=n)
+                if close_pos >= 0:
+                    after_next = close_pos + len(next_q)
+                    if not saw_explicit_join:
+                        k = after_next
+                        while k < n and text[k] in " \t":
+                            k += 1
+                        if k < n and text[k] == ":":
+                            break
+                    cur = close_pos if keep_closing_quote else after_next
+                    pos = after_next
+                    quote = next_q
+                    continue
+                end_line = le - 1 if le > val_start and text[le - 1] == "\r" else le
+                cur = end_line
+                pos = end_line
+                break
+
+            if saw_backslash and p < n and text[p] not in "\r\n,);]}":
+                le = min(self.line_end_at(p), n)
+                tok_end = p
+                while tok_end < le and text[tok_end] not in " \t\r\n,;&)]}":
+                    tok_end += 1
+                if tok_end > p:
+                    cur = tok_end
+                    pos = tok_end
+                    if text[tok_end - 1] == "\\":
+                        pos = tok_end - 1
+                        continue
+                    break
+            break
+
+        return cur
+
+    def extend_unquoted_continuations(
+        self,
+        match_end: int,
+        base_diff: str,
+        base_indent: int,
+        *,
+        allow_indented: bool,
+        allow_dense_tail: bool = False,
+    ) -> int:
+        """Extend past backslash continuations and (optionally) indented/folded lines."""
+        text = self.text
+        n = self.n
+        cur = match_end
+
+        while cur < n:
+            bs_pos = -1
+            if cur > 0 and text[cur - 1] == "\\":
+                bs_pos = cur - 1
+            else:
+                p = cur
+                while p < n and text[p] in " \t":
+                    p += 1
+                if p < n and text[p] == "\\":
+                    bs_pos = p
+            if bs_pos < 0:
+                break
+            b = bs_pos + 1
+            while b < n and text[b] in " \t":
+                b += 1
+            if b < n and text[b] == "\r":
+                b += 1
+            if b >= n or text[b] != "\n":
+                break
+            nxt = b + 1
+            if nxt >= n:
+                break
+            if text[nxt] in "+-" and not text.startswith(("+++", "---"), nxt):
+                nxt += 1
+            while nxt < n and text[nxt] in " \t":
+                nxt += 1
+            if nxt >= n or text[nxt] in "\r\n":
+                break
+            str_p = nxt
+            pref_m = _STR_PREFIX_RE.match(text, str_p)
+            if pref_m is not None:
+                str_p = pref_m.end()
+            if str_p < n and text[str_p] in ('"', "'", "`"):
+                qch = text[str_p]
+                q = qch * 3 if qch in ('"', "'") and text.startswith(qch * 3, str_p) else qch
+                val_start = str_p + len(q)
+                le = self.line_end_at(val_start)
+                close_pos = _find_same_line_close(text, val_start, le, q)
+                if close_pos < 0:
+                    close_pos = self.find_closing_quote(q, le)
+                if close_pos >= 0:
+                    cur = self.extend_quoted_concat(close_pos + len(q), q, keep_closing_quote=False)
+                    break
+                cur = le - 1 if le > val_start and text[le - 1] == "\r" else le
+                break
+            le = self.line_end_at(nxt)
+            tok_end = nxt
+            while tok_end < le and text[tok_end] not in " \t\r\n,;&)]}":
+                tok_end += 1
+            if tok_end == nxt:
+                break
+            cur = tok_end
+
+        if allow_indented:
+            le = self.line_end_at(cur)
+            trailing = text[cur:le].rstrip("\r")
+            if not trailing.strip():
+                while le < n:
+                    nxt = self.skip_blank_lines(le + 1)
+                    if nxt >= n:
+                        break
+                    c_diff, c_indent, c_start = self.line_indent(nxt)
+                    if c_indent <= base_indent:
+                        break
+                    if base_diff and c_diff and c_diff != base_diff:
+                        break
+                    c_le = self.line_end_at(nxt)
+                    content = text[c_start:c_le].rstrip("\r").strip()
+                    if not content or content.startswith(("#", "//", "}", "]", ")")):
+                        break
+                    if _INLINE_KEY_VAL_RE.match(content) is not None:
+                        break
+                    first_word = content.split(None, 1)[0].rstrip(":(").lower()
+                    if first_word in _CODE_KEYWORDS:
+                        break
+                    cur = c_le - 1 if c_le > c_start and text[c_le - 1] == "\r" else c_le
+                    le = c_le
+
+        if allow_dense_tail:
+            le = self.line_end_at(cur)
+            while le < n:
+                nxt = le + 1
+                if nxt >= n:
+                    break
+                c_le = self.line_end_at(nxt)
+                content = _strip_diff_and_ws(text[nxt:c_le])
+                if not content or content.lower() in _CODE_KEYWORDS:
+                    break
+                if _DENSE_SECRET_TAIL_RE.match(content) is None:
+                    break
+                cur = c_le - 1 if c_le > nxt and text[c_le - 1] == "\r" else c_le
+                le = c_le
+
+        return cur
+
+
+# ------------------------------------------------------------------ Provider & auth tokens
+
+_BEARER_RULE: Final[tuple[re.Pattern[str], str]] = (
+    re.compile(
+        r"""(?i)(?<![A-Za-z0-9])Bearer(?:\s|\\\r?\n)+"""
+        r"""(?:"(?!\[REDACTED)[A-Za-z0-9._~+/=-]{8,}"|'(?!\[REDACTED)[A-Za-z0-9._~+/=-]{8,}'"""
+        r"""|(?!\[REDACTED)[A-Za-z0-9._~+/=-]{8,})"""
+    ),
+    "[REDACTED:bearer_token]",
+)
+
+_AUTH_SCHEME_RE: Final[re.Pattern[str]] = re.compile(
+    r"""(?i)(?<![A-Za-z0-9_-])(Authorization["']?[ \t]*:[ \t]*)(?:(?:\r?\n[ \t]+)?(?:Basic|Token|ApiKey|Api-Key|Digest|OAuth|AWS4-HMAC-SHA256|Negotiate|NTLM)|\r?\n[ \t]+Bearer)[ \t]+"""
+    r"""(?:"(?!\[REDACTED)[^"\r\n]{4,}"|'(?!\[REDACTED)[^'\r\n]{4,}'|(?!\[REDACTED)[^\s"',;&]{4,})"""
+)
+
+# Literal prefixes are assembled by concatenation so scripts/arch_lint.py never
+# sees a secret-shaped literal in source.
+_PROVIDER_RULES: Final[tuple[tuple[tuple[str, ...], re.Pattern[str], str], ...]] = (
+    (
+        ("sk" + "-",),
+        re.compile(
+            r"(?<![A-Za-z0-9])"
+            + r"sk"
+            + r"-(?:ant-[A-Za-z0-9_-]{8,}|(?:proj-|live-|test-)?[A-Za-z0-9_-]{10,})"
+        ),
+        "[REDACTED:api_key]",
+    ),
+    (
+        ("sk" + "_live_", "rk" + "_live_"),
+        re.compile(r"(?<![A-Za-z0-9])(?:sk|rk)" + r"_live_[A-Za-z0-9]{16,}"),
+        "[REDACTED:api_key]",
+    ),
+    (
+        ("gh" + "p_", "gh" + "o_", "gh" + "u_", "gh" + "s_", "gh" + "r_", "github" + "_pat_"),
+        re.compile(
+            r"(?<![A-Za-z0-9])(?:"
+            + r"gh"
+            + r"[pousr]_[A-Za-z0-9]{10,}|"
+            + r"github"
+            + r"_pat_[A-Za-z0-9_]{12,})"
+        ),
+        "[REDACTED:github_token]",
+    ),
+    (
+        ("xox", "xapp-", "hooks.slack.com/services/"),
+        re.compile(
+            r"(?<![A-Za-z0-9])(?:"
+            + r"xox"
+            + r"[baprs]-[A-Za-z0-9-]+|"
+            + r"xox"
+            + r"e-(?:[0-9]-)?[A-Za-z0-9._-]*[A-Za-z0-9_-]|"
+            + r"xapp-\d-[A-Za-z0-9-]+|"
+            + r"hooks\.slack\.com/services/T[A-Z0-9]{6,}/B[A-Z0-9]{6,}/[A-Za-z0-9]{16,})"
+        ),
+        "[REDACTED:slack_token]",
+    ),
+    (
+        ("eyJ",),
+        re.compile(
+            r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]+"
+            r"(?:\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+={0,2}"
+            r"|\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+={0,2})"
+        ),
+        "[REDACTED:jwt]",
+    ),
+    (
+        ("AI" + "za",),
+        re.compile(r"(?<![A-Za-z0-9])" + r"AI" + r"za[0-9A-Za-z_-]{16,}"),
+        "[REDACTED:google_api_key]",
+    ),
+    (
+        ("AK" + "IA", "AS" + "IA"),
+        re.compile(r"(?<![A-Z0-9])(?:" + r"AK" + r"IA|" + r"AS" + r"IA)[0-9A-Z]{16}(?![A-Z0-9])"),
+        "[REDACTED:aws_access_key]",
+    ),
+    (
+        ("hf_",),
+        re.compile(r"(?<![A-Za-z0-9])hf_[A-Za-z0-9]{16,}"),
+        "[REDACTED:api_key]",
+    ),
+    (
+        ("npm_",),
+        re.compile(r"(?<![A-Za-z0-9])npm_[A-Za-z0-9]{16,}"),
+        "[REDACTED:api_key]",
+    ),
+    (
+        ("pypi-",),
+        re.compile(r"(?<![A-Za-z0-9])pypi-[A-Za-z0-9_-]{16,}"),
+        "[REDACTED:api_key]",
+    ),
+    (
+        ("SG.",),
+        re.compile(r"(?<![A-Za-z0-9])SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}"),
+        "[REDACTED:api_key]",
+    ),
+)
+
+
+def _apply_pattern_with_multiline(
+    text: str,
+    pattern: re.Pattern[str],
+    replacement: str,
+    *,
+    keep_group1: bool = False,
+) -> tuple[str, int]:
+    """Replace ``pattern`` matches and consume any multiline continuations in O(N)."""
+    state = _ScanState(text)
+    parts: list[str] = []
+    out_pos = 0
+    pos = 0
+    count = 0
+    n = len(text)
+    while pos < n:
+        m = pattern.search(text, pos)
+        if m is None:
+            break
+        m_start = m.end(1) if keep_group1 else m.start()
+        m_end = m.end()
+        lstart = state.line_start_at(m.start())
+        base_diff, base_indent, _ = state.line_indent(lstart)
+
+        matched_text = text[m_start:m_end]
+        if (
+            len(matched_text) >= 2
+            and matched_text[-1] in ('"', "'")
+            and matched_text[-1] in matched_text[:-1]
+        ):
+            quote_delim: str | None = matched_text[-1]
+            ext_end = state.extend_quoted_concat(m_end, quote_delim, keep_closing_quote=False)
+        else:
+            scan_from = max(lstart, out_pos)
+            quote_delim = _open_quote_before(text, scan_from, m_start)
+            if quote_delim is not None:
+                qlen = len(quote_delim)
+                if text.startswith(quote_delim, m_end):
+                    ext_end = state.extend_quoted_concat(
+                        m_end + qlen, quote_delim, keep_closing_quote=True
+                    )
+                else:
+                    le = state.line_end_at(m_end)
+                    close_same = _find_same_line_close(text, m_end, le, quote_delim)
+                    if close_same >= 0:
+                        ext_end = m_end
+                        concat_end = state.extend_quoted_concat(
+                            close_same + qlen, quote_delim, keep_closing_quote=True
+                        )
+                        if concat_end > close_same:
+                            ext_end = concat_end
+                    else:
+                        close_later = state.find_closing_quote(quote_delim, le)
+                        if close_later >= 0:
+                            ext_end = state.extend_quoted_concat(
+                                close_later + qlen, quote_delim, keep_closing_quote=True
+                            )
+                        else:
+                            end_line = le - 1 if le > m_end and text[le - 1] == "\r" else le
+                            ext_end = state.extend_unquoted_continuations(
+                                end_line,
+                                base_diff,
+                                base_indent,
+                                allow_indented=True,
+                                allow_dense_tail=True,
+                            )
+            else:
+                allow_indented = _is_line_key_value_or_header(text, lstart, m.start())
+                ext_end = state.extend_unquoted_continuations(
+                    m_end,
+                    base_diff,
+                    base_indent,
+                    allow_indented=allow_indented,
+                )
+
+        parts.append(text[out_pos:m_start])
+        parts.append(replacement)
+        out_pos = ext_end
+        pos = ext_end
+        count += 1
+    if count == 0:
+        return text, 0
+    parts.append(text[out_pos:])
+    return "".join(parts), count
+
+
+def scrub_provider_and_auth_tokens(text: str) -> tuple[str, int]:
+    """Redact Bearer tokens, Authorization headers, and provider keys (with multiline tails)."""
+    current = text
+    total = 0
+    lowered: str | None = None
+
+    if "authorization" in (lowered := current.lower()):
+        current, count = _apply_pattern_with_multiline(
+            current, _AUTH_SCHEME_RE, CREDENTIAL_TAG, keep_group1=True
+        )
+        if count:
+            total += count
+            lowered = None
+
+    if lowered is None:
+        lowered = current.lower()
+    if "bearer" in lowered:
+        current, count = _apply_pattern_with_multiline(current, _BEARER_RULE[0], _BEARER_RULE[1])
+        if count:
+            total += count
+
+    for triggers, pattern, replacement in _PROVIDER_RULES:
+        if not any(t in current for t in triggers):
+            continue
+        current, count = _apply_pattern_with_multiline(current, pattern, replacement)
+        total += count
+
+    return current, total
+
+
+def scrub_extra_secrets(
+    text: str,
+    secrets: Sequence[str],
+    replacement: str = "[REDACTED:donor_secret]",
+) -> tuple[str, int]:
+    """Redact caller-supplied secret prefixes plus any multiline continuations in O(N)."""
+    if not secrets:
+        return text, 0
+    current = text
+    total = 0
+    for secret in secrets:
+        if secret not in current:
+            continue
+        pattern = re.compile(re.escape(secret) + r"[A-Za-z0-9._~+/=-]*")
+        current, count = _apply_pattern_with_multiline(current, pattern, replacement)
+        total += count
+    return current, total
+
+
+# ------------------------------------------------------------------ Credential assignments
+
+_NON_CREDENTIAL_SUFFIXES: Final[frozenset[str]] = frozenset(
+    {
+        "budget",
+        "cap",
+        "check",
+        "cost",
+        "count",
+        "counts",
+        "dir",
+        "embed",
+        "embedding",
+        "enabled",
+        "err",
+        "error",
+        "exists",
+        "expires",
+        "expiry",
+        "file",
+        "flag",
+        "format",
+        "gap",
+        "header",
+        "headers",
+        "id",
+        "ids",
+        "idx",
+        "index",
+        "kind",
+        "len",
+        "length",
+        "limit",
+        "list",
+        "logit",
+        "logits",
+        "map",
+        "mask",
+        "max",
+        "metrics",
+        "min",
+        "mode",
+        "name",
+        "names",
+        "ok",
+        "path",
+        "pool",
+        "pos",
+        "prefix",
+        "present",
+        "prob",
+        "probs",
+        "rate",
+        "required",
+        "set",
+        "size",
+        "slot",
+        "span",
+        "spent",
+        "stats",
+        "suffix",
+        "table",
+        "timeout",
+        "total",
+        "ttl",
+        "type",
+        "usage",
+        "used",
+        "valid",
+        "window",
+    }
+)
+
+_STRONG_CRED_STEMS: Final[frozenset[str]] = frozenset(
+    {
+        "access_key",
+        "accesskey",
+        "access_token",
+        "accesstoken",
+        "api_key",
+        "apikey",
+        "api_secret",
+        "apisecret",
+        "api_token",
+        "apitoken",
+        "app_secret",
+        "auth_token",
+        "authtoken",
+        "bearer_token",
+        "board_seed",
+        "bot_token",
+        "client_secret",
+        "clientsecret",
+        "control_token",
+        "db_password",
+        "db_secret",
+        "encryption_key",
+        "github_token",
+        "jwt_secret",
+        "oauth_token",
+        "passphrase",
+        "passwd",
+        "password",
+        "private_key",
+        "privatekey",
+        "refresh_token",
+        "refreshtoken",
+        "secret",
+        "secret_key",
+        "secretkey",
+        "session_token",
+        "signing_key",
+        "signing_secret",
+        "slack_token",
+        "webhook_secret",
+        "worker_token",
+    }
+)
+
+_STRONG_SUFFIX_WORDS: Final[tuple[str, ...]] = (
+    "password",
+    "passwd",
+    "passphrase",
+    "secret",
+    "apikey",
+    "api_key",
+    "access_key",
+    "secret_key",
+    "private_key",
+    "signing_key",
+    "encryption_key",
+    "auth_token",
+    "access_token",
+    "refresh_token",
+    "api_token",
+    "bearer_token",
+    "session_token",
+    "oauth_token",
+    "bot_token",
+    "worker_token",
+    "control_token",
+    "github_token",
+    "slack_token",
+    "board_seed",
+)
+
+_CAMEL_1_RE: Final[re.Pattern[str]] = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL_2_RE: Final[re.Pattern[str]] = re.compile(r"([A-Z]+)([A-Z][a-z])")
+
+_ASSIGN_HEADER_RE: Final[re.Pattern[str]] = re.compile(
+    r"""(?m)(?<![A-Za-z0-9_$-])((["']?)([A-Za-z_][A-Za-z0-9_-]{1,63})\2[ \t]*(:=|(?<!:):(?!=|:)|=(?!=))[ \t]*)"""
+)
+_PRECEDING_KEYWORD_RE: Final[re.Pattern[str]] = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)[ \t]*\Z")
+_YAML_BLOCK_SCALAR_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[|>][+-]?[1-9]?[+-]?(?:[ \t]+#[^\r\n]*)?[ \t]*\r?$"
+)
+_TYPE_OR_LITERAL_NON_SECRETS: Final[frozenset[str]] = frozenset(
+    {
+        "any",
+        "bool",
+        "boolean",
+        "bytes",
+        "dict",
+        "empty",
+        "eof",
+        "error",
+        "false",
+        "float",
+        "int",
+        "integer",
+        "invalid",
+        "list",
+        "mapping",
+        "nil",
+        "none",
+        "null",
+        "number",
+        "object",
+        "optional",
+        "password",
+        "secret",
+        "sequence",
+        "set",
+        "str",
+        "string",
+        "token",
+        "true",
+        "tuple",
+        "undefined",
+        "union",
+        "unknown",
+        "usize",
+        "i32",
+        "i64",
+        "u32",
+        "u64",
+        "f32",
+        "f64",
+        "vec",
+    }
+)
+_CODE_EXPR_PREFIXES: Final[tuple[str, ...]] = (
+    "self.",
+    "this.",
+    "os.",
+    "env.",
+    "process.",
+    "req.",
+    "request.",
+    "config.",
+    "settings.",
+    "args.",
+    "kwargs.",
+    "ctx.",
+    "params.",
+    "state.",
+    "secrets.",
+)
+_ENV_DEFAULT_RE: Final[re.Pattern[str]] = re.compile(
+    r"""(?<![A-Za-z0-9_])(?:os\.getenv|os\.environ\.get|getenv)[ \t]*\([ \t]*["']([A-Za-z_][A-Za-z0-9_-]{1,63})["'][ \t]*,[ \t]*"""
+    r"""(?:default[ \t]*=[ \t]*)?(?:rb|br|rf|fr|[rbuft])?(["'])""",
+    re.IGNORECASE,
+)
+
+
+_TYPED_ASSIGN_EQ_RE: Final[re.Pattern[str]] = re.compile(
+    r"""^(?:&(?:'[a-z]+\s+)?|mut\s+)?[A-Za-z_][A-Za-z0-9_.\[\]<>|,\s]{0,64}?=[ \t]*(?!=)"""
+)
+
+
+def _classify_cred_name(name: str) -> str | None:
+    """Return ``'exact_pw_secret'``, ``'strong'``, ``'token'``, or ``None``."""
+    lower = name.lower()
+    if lower in ("password", "secret"):
+        return "exact_pw_secret"
+    if lower == "token":
+        return "token"
+    if lower in _STRONG_CRED_STEMS:
+        return "strong"
+    norm = _CAMEL_1_RE.sub(r"\1_\2", _CAMEL_2_RE.sub(r"\1_\2", name)).replace("-", "_").lower()
+    if norm in _STRONG_CRED_STEMS:
+        return "strong"
+    parts = [p for p in norm.split("_") if p]
+    if not parts:
+        return None
+    if parts[-1] in _NON_CREDENTIAL_SUFFIXES:
+        return None
+    for suffix in _STRONG_SUFFIX_WORDS:
+        if norm == suffix or norm.endswith("_" + suffix):
+            return "strong"
+    if len(parts) >= 2 and parts[-1] in (
+        "v1",
+        "v2",
+        "v3",
+        "prod",
+        "dev",
+        "staging",
+        "primary",
+        "hex",
+        "val",
+        "value",
+    ):
+        stem = "_".join(parts[:-1])
+        if stem in _STRONG_CRED_STEMS or any(stem.endswith("_" + s) for s in _STRONG_SUFFIX_WORDS):
+            return "strong"
+    return None
+
+
+def _is_already_redacted_value(raw: str) -> bool:
+    stripped = raw.lstrip(" \t")
+    if stripped.startswith(('\\"', "\\'")):
+        stripped = stripped[2:]
+    elif stripped.startswith(('"""', "'''")):
+        stripped = stripped[3:]
+    elif stripped.startswith(('"', "'", "`")):
+        stripped = stripped[1:]
+    return stripped.startswith("[REDACTED")
+
+
+def _is_non_secret_unquoted_value(val: str, kind: str, op: str) -> bool:
+    """Return True if an unquoted RHS value is ordinary code, a type annotation, or a non-secret."""
+    if not val:
+        return True
+    if _is_already_redacted_value(val):
+        return True
+    if val[0] in "$%{[(&*<":
+        return True
+    lower = val.lower()
+    if op == ":" and (
+        lower in _TYPE_OR_LITERAL_NON_SECRETS
+        or val.startswith(
+            (
+                "Option<",
+                "Result<",
+                "Vec<",
+                "Optional[",
+                "Union[",
+                "Sequence[",
+                "Mapping[",
+                "Box<",
+                "Arc<",
+            )
+        )
+    ):
+        return True
+    if lower in ("true", "false", "none", "null", "nil", "undefined"):
+        return True
+    if any(ch in val for ch in ("(", ")", "[", "]", "{", "}", "::", "->", "=>")):
+        return True
+    if lower.startswith(_CODE_EXPR_PREFIXES):
+        return True
+    if val.isdigit():
+        return True
+    if kind == "token":
+        if len(val) < 6 or lower in _TYPE_OR_LITERAL_NON_SECRETS or lower in _CODE_KEYWORDS:
+            return True
+    elif kind == "strong" and (len(val) < 4 or lower in _TYPE_OR_LITERAL_NON_SECRETS):
+        return True
+    return False
+
+
+def _consume_parenthesized_strings(state: _ScanState, open_paren: int) -> int:
+    """If ``text[open_paren] == '('`` holds only string literals (+ comments/concat), return end."""
+    text = state.text
+    n = state.n
+    p = open_paren + 1
+    saw_string = False
+    while p < n:
+        while p < n and text[p] in " \t\r\n+\\":
+            if text[p] == "\n":
+                p = state.skip_blank_and_comment_lines(p + 1)
+                if p < n and text[p] in "+-" and not text.startswith(("+++", "---"), p):
+                    p += 1
+                continue
+            p += 1
+        if p < n and text[p] == "#":
+            le = state.line_end_at(p)
+            p = n if le >= n else le + 1
+            continue
+        if p >= n:
+            return -1
+        if text[p] == ")":
+            return p + 1 if saw_string else -1
+        str_p = p
+        pref_m = _STR_PREFIX_RE.match(text, str_p)
+        if pref_m is not None:
+            str_p = pref_m.end()
+        if str_p >= n or text[str_p] not in ('"', "'", "`"):
+            return -1
+        qch = text[str_p]
+        q = qch * 3 if qch in ('"', "'") and text.startswith(qch * 3, str_p) else qch
+        val_start = str_p + len(q)
+        le = state.line_end_at(val_start)
+        close_pos = _find_same_line_close(text, val_start, le, q)
+        if close_pos < 0:
+            close_pos = state.find_closing_quote(q, le)
+        if close_pos < 0:
+            return -1
+        saw_string = True
+        p = close_pos + len(q)
+    return -1
+
+
+def _consume_yaml_block_scalar(
+    state: _ScanState, line_end: int, base_diff: str, base_indent: int
+) -> int:
+    """Consume all lines belonging to a YAML ``|`` or ``>`` block scalar."""
+    text = state.text
+    n = state.n
+    cur = line_end - 1 if line_end > 0 and text[line_end - 1] == "\r" else line_end
+    le = line_end
+    while le < n:
+        nxt = state.skip_blank_lines(le + 1)
+        if nxt >= n:
+            break
+        c_diff, c_indent, _ = state.line_indent(nxt)
+        if c_indent <= base_indent:
+            break
+        if base_diff and c_diff and c_diff != base_diff:
+            break
+        c_le = state.line_end_at(nxt)
+        cur = c_le - 1 if c_le > nxt and text[c_le - 1] == "\r" else c_le
+        le = c_le
+    return cur
+
+
+def _consume_indented_block_value(
+    state: _ScanState, line_end: int, base_diff: str, base_indent: int
+) -> int:
+    """Consume a YAML/INI value that starts on the next indented line (``password:\\n  val``)."""
+    text = state.text
+    n = state.n
+    le = line_end
+    cur = -1
+    while le < n:
+        nxt = state.skip_blank_lines(le + 1)
+        if nxt >= n:
+            break
+        c_diff, c_indent, c_start = state.line_indent(nxt)
+        if c_indent <= base_indent:
+            break
+        if base_diff and c_diff and c_diff != base_diff:
+            break
+        c_le = state.line_end_at(nxt)
+        content = text[c_start:c_le].rstrip("\r").strip()
+        if not content or content.startswith(("#", "//", "}", "]", ")")):
+            break
+        if _INLINE_KEY_VAL_RE.match(content) is not None:
+            break
+        first_word = content.split(None, 1)[0].rstrip(":(").lower()
+        if first_word in _CODE_KEYWORDS:
+            break
+        if _is_already_redacted_value(content):
+            break
+        cur = c_le - 1 if c_le > c_start and text[c_le - 1] == "\r" else c_le
+        le = c_le
+    return cur
+
+
+def scrub_credential_assignments(
+    text: str,
+    *,
+    preserve_unquoted_eq_key: bool = False,
+    replacement: str = CREDENTIAL_TAG,
+) -> tuple[str, int]:
+    """Redact single-line and multiline credential assignments in strictly O(N) time."""
+    if "=" not in text and ":" not in text:
+        return text, 0
+    state = _ScanState(text)
+    parts: list[str] = []
+    out_pos = 0
+    pos = 0
+    count = 0
+    n = len(text)
+
+    while pos < n:
+        m = _ASSIGN_HEADER_RE.search(text, pos)
+        if m is None:
+            break
+        pos = m.end()
+        key_quote = m.group(2)
+        key_name = m.group(3)
+        op = m.group(4)
+        kind = _classify_cred_name(key_name)
+        if kind is None:
+            continue
+
+        lstart = state.line_start_at(m.start())
+        before_key = text[lstart : m.start()]
+        kw_m = _PRECEDING_KEYWORD_RE.search(before_key)
+        if kw_m is not None and op == ":" and kw_m.group(1).lower() in _CONTROL_FLOW_KEYWORDS:
+            continue
+
+        base_diff, base_indent, _ = state.line_indent(lstart)
+        val_pos = m.end()
+        if val_pos >= n:
+            continue
+
+        typed_eq_end = -1
+        if op == ":":
+            le_probe = state.line_end_at(val_pos)
+            typed_m = _TYPED_ASSIGN_EQ_RE.match(text[val_pos:le_probe])
+            if typed_m is not None:
+                val_pos = val_pos + typed_m.end()
+                typed_eq_end = val_pos
+                op = "="
+                if val_pos >= n:
+                    continue
+
+        if _is_already_redacted_value(text[val_pos : min(n, val_pos + 24)]):
+            continue
+
+        if text[val_pos] == "\\":
+            b = val_pos + 1
+            while b < n and text[b] in " \t":
+                b += 1
+            if b < n and text[b] == "\r":
+                b += 1
+            if b < n and text[b] == "\n":
+                nxt = b + 1
+                if nxt < n and text[nxt] in "+-" and not text.startswith(("+++", "---"), nxt):
+                    nxt += 1
+                while nxt < n and text[nxt] in " \t":
+                    nxt += 1
+                val_pos = nxt
+                if val_pos >= n or _is_already_redacted_value(text[val_pos : min(n, val_pos + 24)]):
+                    continue
+
+        le = state.line_end_at(val_pos)
+        rest_of_line = text[val_pos:le].rstrip("\r")
+        val_end = -1
+        value_was_quoted = False
+
+        if not rest_of_line.strip():
+            block_end = _consume_indented_block_value(state, le, base_diff, base_indent)
+            if block_end > val_pos:
+                val_end = block_end
+        elif op == ":" and _YAML_BLOCK_SCALAR_RE.match(rest_of_line) is not None:
+            block_end = _consume_yaml_block_scalar(state, le, base_diff, base_indent)
+            if block_end > le:
+                val_end = block_end
+        elif text[val_pos] == "(":
+            paren_end = _consume_parenthesized_strings(state, val_pos)
+            if paren_end > val_pos:
+                val_end = paren_end
+        else:
+            str_p = val_pos
+            pref_m = _STR_PREFIX_RE.match(text, str_p)
+            if pref_m is not None:
+                str_p = pref_m.end()
+            if str_p < le and text[str_p] in ('"', "'", "`"):
+                qch = text[str_p]
+                q = qch * 3 if qch in ('"', "'") and text.startswith(qch * 3, str_p) else qch
+                q_body_start = str_p + len(q)
+                close_same = _find_same_line_close(text, q_body_start, le, q)
+                if close_same >= 0:
+                    inner = text[q_body_start:close_same]
+                    after_q = close_same + len(q)
+                    ext = state.extend_quoted_concat(after_q, q, keep_closing_quote=False)
+                    has_multiline = ext > after_q
+                    if not inner and not has_multiline:
+                        if not (kind == "exact_pw_secret" and op == "=" and typed_eq_end < 0):
+                            continue
+                    elif (kind == "token" and not has_multiline and len(inner) < 6) or (
+                        _is_already_redacted_value(inner) and not has_multiline
+                    ):
+                        continue
+                    val_end = ext
+                    value_was_quoted = True
+                else:
+                    close_later = state.find_closing_quote(q, le)
+                    if close_later >= 0:
+                        val_end = state.extend_quoted_concat(
+                            close_later + len(q), q, keep_closing_quote=False
+                        )
+                        value_was_quoted = True
+                    else:
+                        end_line = le - 1 if le > val_pos and text[le - 1] == "\r" else le
+                        val_end = state.extend_unquoted_continuations(
+                            end_line,
+                            base_diff,
+                            base_indent,
+                            allow_indented=True,
+                            allow_dense_tail=True,
+                        )
+            else:
+                tok_end = val_pos
+                while tok_end < le and text[tok_end] not in " \t\r\n,;&)]}":
+                    tok_end += 1
+                raw_val = text[val_pos:tok_end]
+                if _is_non_secret_unquoted_value(raw_val, kind, op):
+                    continue
+                val_end = state.extend_unquoted_continuations(
+                    tok_end,
+                    base_diff,
+                    base_indent,
+                    allow_indented=True,
+                )
+
+        if val_end <= val_pos:
+            continue
+
+        if key_quote and op == ":":
+            rep_start = m.end()
+            rep = f'"{replacement}"' if value_was_quoted else replacement
+        elif typed_eq_end >= 0:
+            rep_start = typed_eq_end
+            rep = f'"{replacement}"' if value_was_quoted else replacement
+        elif op == ":" or preserve_unquoted_eq_key:
+            rep_start = m.end()
+            rep = replacement
+        else:
+            rep_start = m.start()
+            rep = replacement
+
+        parts.append(text[out_pos:rep_start])
+        parts.append(rep)
+        out_pos = val_end
+        pos = val_end
+        count += 1
+
+    if count:
+        parts.append(text[out_pos:])
+        current = "".join(parts)
+    else:
+        current = text
+
+    if "getenv(" in current or "environ.get(" in current:
+        current, env_count = _scrub_env_defaults(current, replacement)
+        count += env_count
+
+    return current, count
+
+
+def _scrub_env_defaults(text: str, replacement: str) -> tuple[str, int]:
+    state = _ScanState(text)
+    parts: list[str] = []
+    out_pos = 0
+    pos = 0
+    count = 0
+    n = len(text)
+    while pos < n:
+        m = _ENV_DEFAULT_RE.search(text, pos)
+        if m is None:
+            break
+        pos = m.end()
+        if _classify_cred_name(m.group(1)) is None:
+            continue
+        qch = m.group(2)
+        q_start = m.start(2)
+        q = qch * 3 if text.startswith(qch * 3, q_start) else qch
+        body_start = q_start + len(q)
+        le = state.line_end_at(body_start)
+        close_same = _find_same_line_close(text, body_start, le, q)
+        if close_same >= 0:
+            inner = text[body_start:close_same]
+            after_q = close_same + len(q)
+            ext = state.extend_quoted_concat(after_q, q, keep_closing_quote=True)
+            has_multiline = ext > close_same
+            if _is_already_redacted_value(inner) and not has_multiline:
+                continue
+            if not has_multiline and len(inner) < 6:
+                continue
+            rep_end = ext
+            next_pos = ext + len(q)
+        else:
+            close_later = state.find_closing_quote(q, le)
+            if close_later < 0:
+                continue
+            rep_end = state.extend_quoted_concat(close_later + len(q), q, keep_closing_quote=True)
+            next_pos = rep_end + len(q)
+        parts.append(text[out_pos:body_start])
+        parts.append(replacement)
+        out_pos = rep_end
+        pos = next_pos
+        count += 1
+    if count == 0:
+        return text, 0
+    parts.append(text[out_pos:])
+    return "".join(parts), count

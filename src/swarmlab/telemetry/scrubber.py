@@ -28,6 +28,13 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, cast
 
+from swarmlab.contracts._scrub_multiline import (
+    scrub_credential_assignments,
+    scrub_extra_secrets,
+    scrub_pem_blocks,
+    scrub_provider_and_auth_tokens,
+    scrub_url_credentials,
+)
 from swarmlab.telemetry.schema import (
     PRIVATE_JOURNAL_NODE,
     DetailLevel,
@@ -88,53 +95,7 @@ _CREDENTIAL_NAME = (
 )
 _CREDENTIAL_KEY = re.compile(r"(?i)^[A-Za-z0-9_-]*" + _CREDENTIAL_NAME + r"$")
 
-_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
-    (
-        re.compile(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
-        ),
-        "[REDACTED:private_key]",
-    ),
-    # A truncated PEM block (no END marker) is still a private key leak.
-    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*"), "[REDACTED:private_key]"),
-    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"), "[REDACTED:bearer_token]"),
-    # JSON Web Tokens: three base64url segments with a JSON header prefix.
-    (
-        re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}"),
-        "[REDACTED:jwt]",
-    ),
-    (
-        re.compile(
-            r"(?<![A-Za-z0-9_])sk-(?:ant-[A-Za-z0-9_-]{8,}|(?:proj-|live-|test-)?[A-Za-z0-9_-]{10,})"
-        ),
-        "[REDACTED:api_key]",
-    ),
-    (
-        re.compile(
-            r"(?<![A-Za-z0-9_])(?:"
-            + r"gh"
-            + r"[pousr]_[A-Za-z0-9]{10,}|"
-            + r"github"
-            + r"_pat_[A-Za-z0-9_]{12,})"
-        ),
-        "[REDACTED:github_token]",
-    ),
-    (
-        re.compile(r"(?<![A-Za-z0-9_])" + r"xox" + r"[abprs]-[A-Za-z0-9-]{8,}"),
-        "[REDACTED:slack_token]",
-    ),
-    (re.compile(r"(?<![A-Za-z0-9_])AIza[0-9A-Za-z_-]{16,}"), "[REDACTED:google_api_key]"),
-    (re.compile(r"(?<![A-Z0-9])AKIA[0-9A-Z]{16}(?![A-Z0-9])"), "[REDACTED:aws_access_key]"),
-    # key=value / key: value assignments of credential-named fields.
-    (
-        re.compile(
-            r"(?i)\b(" + _CREDENTIAL_NAME + r"[\"']?\s*[:=]\s*)[\"']?(?!\[REDACTED)[^\s\"',;&]{4,}"
-        ),
-        r"\1[REDACTED:password]",
-    ),
-    # Credentials embedded in URLs (scheme://user:pass@host). The placeholder has
-    # no colon so it can never re-match.
-    (re.compile(r"(?<=://)[^/\s:@]+:[^/\s@]+@"), "[REDACTED-url-credentials]@"),
+_PII_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(_HOME_ROOTS + r"/[A-Za-z0-9._-]+" + _PATH_END), "[REDACTED:home_path]"),
     (re.compile(r"(?<![\w.])" + _HOME_ROOTS + _PATH_END), "[REDACTED:home_path]"),
     (re.compile(_PRIVATE_IPV4), "[REDACTED:private_ip]"),
@@ -290,20 +251,30 @@ def scrub_telemetry_text(text: str, extra_secrets: Iterable[str] = ()) -> tuple[
     """Redact secrets, private addresses, home paths, and emails from ``text``.
 
     Each entry in ``extra_secrets`` is treated as a secret prefix: any occurrence
-    of it plus trailing token characters is redacted. Returns
-    ``(scrubbed_text, redaction_count)`` and converges to a fixed point, so the
-    function is idempotent.
+    of it plus trailing token characters (and multiline continuations) is redacted.
+    Returns ``(scrubbed_text, redaction_count)`` and converges to a fixed point,
+    so the function is idempotent.
     """
     secrets = _normalize_extra_secrets(extra_secrets)
-    secret_rules = tuple(
-        (re.compile(re.escape(secret) + r"[A-Za-z0-9._~+/=-]*"), "[REDACTED:donor_secret]")
-        for secret in secrets
-    )
     current = text
     total = 0
     for _ in range(_MAX_SCRUB_PASSES):
         pass_count = 0
-        for pattern, replacement in (*secret_rules, *_RULES):
+        current, extra_count = scrub_extra_secrets(current, secrets)
+        pass_count += extra_count
+        current, pem_count = scrub_pem_blocks(current)
+        pass_count += pem_count
+        current, url_count = scrub_url_credentials(current)
+        pass_count += url_count
+        current, provider_count = scrub_provider_and_auth_tokens(current)
+        pass_count += provider_count
+        current, assign_count = scrub_credential_assignments(
+            current,
+            preserve_unquoted_eq_key=True,
+            replacement=_CREDENTIAL_PLACEHOLDER,
+        )
+        pass_count += assign_count
+        for pattern, replacement in _PII_RULES:
             current, count = pattern.subn(replacement, current)
             pass_count += count
         total += pass_count
@@ -314,11 +285,7 @@ def scrub_telemetry_text(text: str, extra_secrets: Iterable[str] = ()) -> tuple[
 
 def find_leaks(text: str, extra_secrets: Iterable[str] = ()) -> int:
     """Return the number of sensitive matches remaining in ``text`` (0 when clean)."""
-    secrets = _normalize_extra_secrets(extra_secrets)
-    hits = sum(text.count(secret) for secret in secrets)
-    for pattern, _ in _RULES:
-        hits += sum(1 for _ in pattern.finditer(text))
-    return hits
+    return scrub_telemetry_text(text, extra_secrets)[1]
 
 
 def _iter_strings(value: object, _depth: int = 0) -> Iterable[str]:

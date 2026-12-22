@@ -1,0 +1,403 @@
+"""Focused regressions for multiline secret scrubbing across harness, telemetry, and trace publish.
+
+Every credential in this file is synthetic and assembled at runtime so static
+hygiene checks never see secret-shaped literals.
+"""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+
+from swarmlab.cli import _datasets, main
+from swarmlab.contracts import (
+    LedgerStore,
+    ToolStep,
+    Verdict,
+    canonical_json_bytes,
+    canonical_sha256,
+    compute_receipt_id,
+    compute_trajectory_id,
+)
+from swarmlab.harness.scrub import scrub_text, scrub_trajectory
+from swarmlab.harness.trajectories import build_trajectory, prompt_sha256
+from swarmlab.telemetry import (
+    DetailLevel,
+    EventKind,
+    TelemetryStore,
+    build_event,
+    event_leak_count,
+    find_leaks,
+    project_event_for_export,
+    scrub_telemetry_text,
+)
+from swarmlab.telemetry.trace_bundle import INDEX, build_trace, verify_trace
+from test_contracts_ledger import _attempt, _problem, _receipt, _trajectory
+from test_telemetry import _config, _RecordingTransport
+
+_KEY = "sk" + "-proj-SYNTHETIC0123456789"
+_GH = "gh" + "p_SYNTHETIC0123456789"
+_HEAD = "SYNTHETIC_HEAD_777"
+_TAIL = "SYNTHETIC_TAIL_SECRET_LEAK_999"
+_PEM_BEGIN = "-----BEGIN " + "RSA PRIVATE KEY-----"
+_PEM_END = "-----END " + "RSA PRIVATE KEY-----"
+_PGP_BEGIN = "-----BEGIN " + "PGP PRIVATE KEY BLOCK-----"
+
+
+_MULTILINE_CASES: tuple[tuple[str, str], ...] = (
+    # Backslash line continuations.
+    ("bs_password_quoted", f'password = "{_HEAD}" \\\n"{_TAIL}"'),
+    ("bs_password_indented", f'password = "{_HEAD}" \\\n    "{_TAIL}"'),
+    ("bs_password_bare", f"PASSWORD={_HEAD}\\\n{_TAIL}"),
+    ("bs_after_equals", f'password = \\\n    "{_TAIL}"'),
+    ("bs_export_env", f'export API_KEY="{_HEAD}" \\\n"{_TAIL}"'),
+    ("bs_rust_const", f'const API_KEY: &str = "{_HEAD}" \\\n"{_TAIL}";'),
+    ("bs_python_typed", f'password: str = "{_HEAD}" \\\n"{_TAIL}"'),
+    ("bs_provider_bare", f"{_KEY}\\\n{_TAIL}"),
+    ("bs_bearer_split", f"Authorization: Bearer \\\n  {_HEAD} \\\n  {_TAIL}"),
+    ("bs_bearer_tail", f"Bearer {_HEAD}\\\n{_TAIL}"),
+    ("bs_url_cred", f"postgres://admin:{_HEAD}\\\n{_TAIL}@db.example.com/prod"),
+    # YAML / JSON / INI / HTTP-header indented & block values.
+    ("yaml_pipe_block", f"password: |\n  {_HEAD}\n  {_TAIL}\nmodel: qwen-32b"),
+    ("yaml_folded_block", f"api_key: >-\n  {_HEAD}\n  {_TAIL}\nmodel: qwen-32b"),
+    ("yaml_next_line_value", f"password:\n  {_HEAD}\n  {_TAIL}\nmodel: qwen-32b"),
+    ("ini_next_line_value", f"secret =\n  {_HEAD}\n  {_TAIL}\nmode = fast"),
+    ("ini_indented_cont", f"password = {_HEAD}\n  {_TAIL}\nmode = fast"),
+    ("yaml_folded_provider", f"api_key: {_KEY}\n\n\n  {_TAIL}\nmodel: qwen-32b"),
+    ("yaml_token_indented", f"token: {_HEAD}\n  {_TAIL}\nmodel: qwen-32b"),
+    ("http_bearer_folded", f"Authorization: Bearer {_HEAD}\n  {_TAIL}\nHost: example.com"),
+    (
+        "http_auth_next_line_bearer",
+        f"Authorization:\n  Bearer {_HEAD}\n  {_TAIL}\nHost: example.com",
+    ),
+    ("http_basic_folded", f"Authorization: Basic {_HEAD}\n  {_TAIL}\nHost: example.com"),
+    ("python_paren_concat", f'password = (\n    "{_HEAD}"\n    "{_TAIL}"\n)'),
+    ("json_multiline_value", f'{{"password": "{_HEAD}\n{_TAIL}", "model": "qwen-32b"}}'),
+    # Unclosed / multiline quotes spanning lines.
+    ("multiline_double_quote", f'password = "{_HEAD}\n{_TAIL}"'),
+    ("multiline_single_quote", f"secret = '{_HEAD}\n{_TAIL}'"),
+    ("multiline_triple_quote", f'password = """{_HEAD}\nmiddle_secret_line\n{_TAIL}"""'),
+    ("multiline_provider_open_quote", f'client = OpenAI("{_KEY}\n{_TAIL}")'),
+    ("truly_unclosed_dense_tail", f'password = "{_HEAD}\n{_TAIL}'),
+    # Quoted string concatenation (implicit, explicit +, comments, diff prefix).
+    ("concat_implicit", f'api_key = "{_KEY}"\n"{_TAIL}"'),
+    ("concat_plus", f'api_key = "{_KEY}" +\n    "{_TAIL}"'),
+    ("concat_diff", f'+api_key = "{_KEY}"\n+"{_TAIL}"'),
+    ("concat_comments", f'api_key = "{_KEY}"\n# comment\n// comment\n"{_TAIL}"'),
+    ("concat_env_default", f'k = os.getenv("API_KEY", "{_HEAD}"\n    "{_TAIL}")'),
+    ("concat_url_cred", f'"postgres://admin:{_HEAD}"\n"{_TAIL}@db.example.com/prod"'),
+    ("unclosed_url_cred", f'"postgres://admin:{_HEAD}\n{_TAIL}@db.example.com/prod"'),
+    ("concat_github_tok", f'tok = "{_GH}"\n"{_TAIL}"'),
+    # Multiline PEM / PGP blocks (closed, truncated/unclosed, orphan END).
+    ("pem_closed", f"{_PEM_BEGIN}\nMIIEfakeBase64Head012345\n{_TAIL}\n{_PEM_END}\nkeep_me = 1"),
+    ("pem_unclosed", f"{_PEM_BEGIN}\nMIIEfakeBase64Head012345\n{_TAIL}\ndef keep_me(): pass"),
+    ("pgp_unclosed", f"{_PGP_BEGIN}\nVersion: GnuPG\n\nMIIEfakeBase64Head012345\n{_TAIL}"),
+    ("pem_orphan_end", f"keep_me = 1\nMIIEfakeBase64Head012345\n{_TAIL}\n{_PEM_END}"),
+)
+
+
+@pytest.mark.parametrize(
+    ("name", "payload"), _MULTILINE_CASES, ids=[c[0] for c in _MULTILINE_CASES]
+)
+def test_scrub_text_redacts_multiline_secret_and_is_idempotent(name: str, payload: str) -> None:
+    scrubbed, count = scrub_text(payload)
+    assert count >= 1, name
+    assert _TAIL not in scrubbed, f"{name}: tail leaked in {scrubbed!r}"
+    assert _HEAD not in scrubbed, f"{name}: head leaked in {scrubbed!r}"
+    assert _KEY not in scrubbed, f"{name}: key leaked in {scrubbed!r}"
+    assert _GH not in scrubbed, f"{name}: github token leaked in {scrubbed!r}"
+    assert scrub_text(scrubbed) == (scrubbed, 0), f"{name}: not idempotent: {scrubbed!r}"
+
+
+@pytest.mark.parametrize(
+    ("name", "payload"), _MULTILINE_CASES, ids=[c[0] for c in _MULTILINE_CASES]
+)
+def test_scrub_telemetry_text_redacts_multiline_secret_and_is_idempotent(
+    name: str, payload: str
+) -> None:
+    scrubbed, count = scrub_telemetry_text(payload)
+    assert count >= 1, name
+    assert _TAIL not in scrubbed, f"{name}: tail leaked in {scrubbed!r}"
+    assert _HEAD not in scrubbed, f"{name}: head leaked in {scrubbed!r}"
+    assert _KEY not in scrubbed, f"{name}: key leaked in {scrubbed!r}"
+    assert _GH not in scrubbed, f"{name}: github token leaked in {scrubbed!r}"
+    assert find_leaks(scrubbed) == 0, f"{name}: find_leaks non-zero on {scrubbed!r}"
+    assert scrub_telemetry_text(scrubbed) == (scrubbed, 0), f"{name}: not idempotent"
+
+
+def test_surrounding_context_preserved_after_multiline_secrets() -> None:
+    yaml_text = f"password: |\n  {_HEAD}\n  {_TAIL}\nmodel: qwen-32b\n"
+    scrubbed, count = scrub_text(yaml_text)
+    assert count == 1
+    assert "model: qwen-32b" in scrubbed and _TAIL not in scrubbed
+
+    json_text = f'{{"api_key": "{_KEY}",\n  "model": "qwen-32b"}}'
+    scrubbed_json, count_json = scrub_text(json_text)
+    assert count_json == 1
+    assert json.loads(scrubbed_json) == {"api_key": "[REDACTED:api_key]", "model": "qwen-32b"}
+
+    pem_unclosed = f"{_PEM_BEGIN}\nMIIEfakeBase64Line1\n{_TAIL}\ndef keep_me():\n    return 1\n"
+    scrubbed_pem, count_pem = scrub_text(pem_unclosed)
+    assert count_pem == 1
+    assert _TAIL not in scrubbed_pem
+    assert "def keep_me():\n    return 1" in scrubbed_pem
+
+
+_ORDINARY_CODE_SAMPLES: tuple[tuple[str, str], ...] = (
+    (
+        "rust_lexer",
+        "pub fn next_token(input: &str) -> Option<Token> {\n"
+        "    let token = Token::new(Kind::Ident, 0..input.len());\n"
+        "    let secret: bool = false;\n"
+        "    let password: Option<String> = None;\n"
+        "    Some(token)\n"
+        "}\n",
+    ),
+    (
+        "python_code",
+        "def tokenize(token: str, password: str = '') -> list[str]:\n"
+        "    api_key = os.environ['OPENAI_API_KEY']\n"
+        "    fallback = os.getenv('API_KEY', '')\n"
+        "    if secret:\n"
+        "        return token.strip().split()\n"
+        "    return [api_key, fallback]\n",
+    ),
+    (
+        "git_diff",
+        "diff --git a/src/lib.rs b/src/lib.rs\n"
+        "--- a/src/lib.rs\n"
+        "+++ b/src/lib.rs\n"
+        "@@ -1,4 +1,5 @@\n"
+        " fn parse(token: &str) -> usize {\n"
+        "+    let token = next(it);\n"
+        "+    let token_count = 4096;\n"
+        "     token_count\n"
+        " }\n",
+    ),
+    (
+        "json_metrics",
+        '{"prompt_tokens": 1200, "completion_tokens": 350, "secret": true, '
+        '"token": "EOF", "api_key": "[REDACTED:api_key]", "model": "qwen-32b"}',
+    ),
+    (
+        "yaml_config",
+        "runtime:\n  token_limit: 8192\n  secret_enabled: false\n  password_file: /etc/cfg\n",
+    ),
+    (
+        "logs_and_urls",
+        "pytest: 12 passed in 0.42s\n"
+        "Authorization:\n"
+        "https://example.com:8080/v1/@scope/pkg\n"
+        "$PWD=.\n",
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("name", "sample"), _ORDINARY_CODE_SAMPLES, ids=[c[0] for c in _ORDINARY_CODE_SAMPLES]
+)
+def test_ordinary_code_diffs_and_logs_untouched(name: str, sample: str) -> None:
+    assert scrub_text(sample) == (sample, 0), name
+    assert scrub_telemetry_text(sample) == (sample, 0), name
+    assert find_leaks(sample) == 0, name
+
+
+def test_git_ssh_remote_untouched_by_scrub_text() -> None:
+    sample = "git clone git@github.com:org/repo.git\n"
+    assert scrub_text(sample) == (sample, 0)
+
+
+def test_prompt_and_attempt_trajectory_scrubs_multiline_secrets() -> None:
+    attempt = _attempt(
+        "alice",
+        "multiline-patch",
+        patch=f'+password = "{_HEAD}" \\\n+"{_TAIL}"\n+model = "qwen-32b"\n',
+    )
+    receipt = _receipt(attempt, Verdict.PASS, 1.0, 1)
+    steps = (
+        ToolStep(
+            step_index=0,
+            tool_name="bash",
+            input_summary=f"export API_KEY={_KEY}\\\n{_TAIL}",
+            output_summary=f"password: |\n  {_HEAD}\n  {_TAIL}\nok\n",
+            exit_code=0,
+            duration_ms=10,
+        ),
+    )
+    prompt_a = f"System prompt\nAuthorization: Bearer {_HEAD}\n  {_TAIL}\nTask: optimize"
+    prompt_b = (
+        f"System prompt\nAuthorization: Bearer {_HEAD}\n  OTHER_TAIL_VALUE_888\nTask: optimize"
+    )
+    assert prompt_sha256(prompt_a) == prompt_sha256(prompt_b)
+    record = build_trajectory(
+        attempt=attempt,
+        receipt=receipt,
+        steps=steps,
+        prompt_text=prompt_a,
+        marginal_delta=0.1,
+        reference_best=1.0,
+    )
+    dumped = record.model_dump_json()
+    assert _TAIL not in dumped and _HEAD not in dumped and _KEY not in dumped
+    assert 'model = "qwen-32b"' in record.patch_diff
+    # Re-scrubbing trajectory is idempotent.
+    assert scrub_trajectory(record).model_dump_json() == dumped
+
+
+def test_trace_publish_scrubs_multiline_secrets_and_rejects_unscrubbed_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ledger = LedgerStore(tmp_path / "ledger")
+    ledger.save_problem(_problem())
+    dirty_patch = f'+api_key = "{_KEY}"\n+"{_TAIL}"\n+mode = "fast"\n'
+    dirty_reason = f'password = "{_HEAD}" \\\n"{_TAIL}"'
+    dirty_note = f"password: |\n  {_HEAD}\n  {_TAIL}\nstatus: ok"
+    for verdict in (Verdict.PASS, Verdict.FAIL):
+        a = _attempt("alice", verdict.value, patch=dirty_patch)
+        ledger.save_attempt(a)
+        r = _receipt(a, verdict, 1.0, 1).model_copy(
+            update={"allow_unsandboxed_reason": dirty_reason}
+        )
+        r = r.model_copy(update={"receipt_id": compute_receipt_id(r)})
+        ledger.save_receipt(r)
+        step = ToolStep(
+            step_index=0,
+            tool_name="bash",
+            input_summary=f"postgres://admin:{_HEAD}\\\n{_TAIL}@db.example.com/prod",
+            output_summary=f"{_PEM_BEGIN}\nMIIEfakeBase64Head012345\n{_TAIL}",
+            exit_code=0,
+            duration_ms=5,
+        )
+        t = _trajectory(a, verdict).model_copy(
+            update={"receipt_id": r.receipt_id, "reward_scalar": 1.2, "steps": (step,)}
+        )
+        ledger.save_trajectory(t.model_copy(update={"trajectory_id": compute_trajectory_id(t)}))
+    with TelemetryStore(tmp_path / "db") as store:
+        for kind in (EventKind.BOARD_POST, EventKind.FRONTIER_UPDATE):
+            store.append("run-1", kind=kind, tick=1, ts_ms=1, payload={"note": dirty_note})
+
+    bundle_dir = tmp_path / "bundle"
+    build_trace(
+        tmp_path / "ledger",
+        bundle_dir,
+        "run-1",
+        DetailLevel.FULL,
+        tmp_path / "db",
+        None,
+        (),
+        scrub_text,
+        _datasets,
+        all_problems=True,
+    )
+    verify_trace(bundle_dir, scrub_text)
+
+    # Publish without --dry-run via recording transport and inspect every uploaded byte.
+    transport = _RecordingTransport()
+    monkeypatch.setattr("swarmlab.telemetry.r2_publisher.UrllibTransport", lambda: transport)
+    config = _config()
+    monkeypatch.setenv("SWARMLAB_R2_ACCESS_KEY_ID", config.access_key_id)
+    monkeypatch.setenv("SWARMLAB_R2_SECRET_ACCESS_KEY", config.secret_access_key)
+    rc = main(
+        [
+            "traces",
+            "publish",
+            "--bundle",
+            str(bundle_dir),
+            "--endpoint",
+            config.endpoint,
+            "--bucket",
+            config.bucket,
+            "--prefix",
+            "demo",
+        ]
+    )
+    assert rc == 0
+    _ = capsys.readouterr()
+    assert len(transport.calls) >= 5
+    for _, url, _, body in transport.calls:
+        text = gzip.decompress(body).decode() if url.endswith(".gz") else body.decode()
+        assert _TAIL not in text and _HEAD not in text and _KEY not in text, url
+
+    # Telemetry event projection also strips multiline secrets with 0 remaining leaks.
+    ev = build_event(
+        run_id="run-1",
+        seq=1,
+        tick=1,
+        ts_ms=1,
+        kind=EventKind.BOARD_POST,
+        payload={"body": dirty_note},
+    )
+    projected = project_event_for_export(ev, DetailLevel.FULL)
+    assert event_leak_count(projected) == 0
+    assert _TAIL not in json.dumps(projected.model_dump(mode="json"))
+
+    # Tampering a bundle with an unredacted multiline secret fails verify and blocks publish.
+    transport.calls.clear()
+    readme = bundle_dir / "README.md"
+    leaked_readme = f'password = "{_HEAD}" \\\n"{_TAIL}"\n'.encode()
+    readme.write_bytes(leaked_readme)
+    index = bundle_dir / INDEX
+    manifest = json.loads(index.read_bytes())
+    manifest["files"]["README.md"] = {
+        "bytes": len(leaked_readme),
+        "sha256": hashlib.sha256(leaked_readme).hexdigest(),
+    }
+    manifest.pop("manifest_sha256")
+    manifest["manifest_sha256"] = canonical_sha256(manifest)
+    index.write_bytes(canonical_json_bytes(manifest))
+    assert (
+        main(
+            [
+                "traces",
+                "publish",
+                "--bundle",
+                str(bundle_dir),
+                "--endpoint",
+                config.endpoint,
+                "--bucket",
+                config.bucket,
+                "--prefix",
+                "demo",
+            ]
+        )
+        != 0
+    )
+    assert not transport.calls
+
+
+def _cpu(fn: Callable[[str], object], text: str) -> float:
+    best = float("inf")
+    for _ in range(2):
+        t0 = time.process_time()
+        fn(text)
+        best = min(best, time.process_time() - t0)
+    return max(best, 0.002)
+
+
+_SCALING_UNITS: dict[str, str] = {
+    "comment_assigns": '# api_key = "x"\n',
+    "unclosed_quotes": 'password = "x\n',
+    "unclosed_pems": f"{_PEM_BEGIN} ",
+    "bearer_spaces": "Bearer" + " " * 64 + "x\n",
+    "backslash_urls": "postgres://user:pass\\\n",
+    "clean_code": "let token = Token::new(kind, span);\n",
+}
+
+
+@pytest.mark.parametrize("shape", _SCALING_UNITS)
+def test_multiline_scrubbers_scale_linearly_to_one_mebibyte(shape: str) -> None:
+    unit = _SCALING_UNITS[shape]
+    for fn in (scrub_text, scrub_telemetry_text):
+        small = unit * (32_768 // len(unit))
+        large = unit * (1_048_576 // len(unit))
+        # 32x input: linear is ~32x, quadratic is ~1024x.
+        t_small = _cpu(fn, small)
+        t_large = _cpu(fn, large)
+        assert t_large < 2.5, f"{shape} {fn.__name__}: 1 MiB took {t_large:.2f}s"
+        assert t_large / t_small < 96, f"{shape} {fn.__name__}: {t_small:.4f}s -> {t_large:.4f}s"
