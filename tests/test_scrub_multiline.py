@@ -1377,3 +1377,148 @@ def test_r9_p1_mixed_colon_equals_alternation_scales_linearly() -> None:
                 f"{fn_name}({label}) non-linear: k=2000={d_2k * 1000:.1f}ms "
                 f"k=8000={d_8k * 1000:.1f}ms"
             )
+
+
+def test_r10_p0_same_type_nested_quotes_in_param_expansion_and_fstrings() -> None:
+    """Same-type nested quotes in `${...}` and PEP 701 f-strings redact cleanly without leaking."""
+    sec = "Tr0ub4dor" + "3xQ9z"
+    secret_cases: tuple[tuple[str, str, str, bool], ...] = (
+        (
+            f'export C="password=${{DB_PASS:-"correct horse {sec}"}}"',
+            'export C="[REDACTED:credential]"',
+            'export C="password=[REDACTED:password]"',
+            False,
+        ),
+        (
+            f'psql "password=${{DB_PASS:-"ab,{sec}"}}"',
+            'psql "[REDACTED:credential]"',
+            'psql "password=[REDACTED:password]"',
+            False,
+        ),
+        (
+            f'x = f"password={{os.getenv("DB_PASS", "{sec}")}}"',
+            'x = f"[REDACTED:credential]"',
+            'x = f"password=[REDACTED:password]"',
+            True,
+        ),
+        (
+            f'x = f"password={{cfg.get("DB_PASS", "{sec}")}}"',
+            'x = f"[REDACTED:credential]"',
+            'x = f"password=[REDACTED:password]"',
+            True,
+        ),
+        (
+            f"x = f'password={{get('DB_PASS', '{sec}')}}'",
+            "x = f'[REDACTED:credential]'",
+            "x = f'password=[REDACTED:password]'",
+            True,
+        ),
+        (
+            f"x = f'password={{get(\\'DB_PASS\\', \\'{sec}\\')}}'",
+            "x = f'[REDACTED:credential]'",
+            "x = f'password=[REDACTED:password]'",
+            False,
+        ),
+        (
+            f'x = f"password={{cfg.get("DB_PASS", default="{sec}")}}"',
+            'x = f"[REDACTED:credential]"',
+            'x = f"password=[REDACTED:password]"',
+            True,
+        ),
+        (
+            'x = f"password={cfg.get("DB_PASS", "mydefaultpass")}"',
+            'x = f"[REDACTED:credential]"',
+            'x = f"password=[REDACTED:password]"',
+            True,
+        ),
+    )
+    for payload, exp_har, exp_tel, check_compile in secret_cases:
+        har, hcount = scrub_text(payload)
+        tel, tcount = scrub_telemetry_text(payload)
+        assert har == exp_har and hcount == 1, (payload, har, hcount)
+        assert tel == exp_tel and tcount == 1, (payload, tel, tcount)
+        assert sec not in har and sec not in tel, (payload, har, tel)
+        assert find_leaks(tel) == 0, (payload, tel)
+        assert scrub_text(har) == (har, 0), (payload, har)
+        assert scrub_telemetry_text(tel) == (tel, 0), (payload, tel)
+        if check_compile:
+            compile(har, "<scrub_text>", "exec")
+            compile(tel, "<scrub_telemetry_text>", "exec")
+
+    # Benign same-type nested-quote f-strings stay balanced and untouched.
+    benign_cases = (
+        'f"password={cfg["password"]}"',
+        'f"password={cfg["password"]!r}"',
+        'f"password={outer(cfg["password"])}"',
+        'print(f"password={cfg["password"]}")',
+    )
+    for sample in benign_cases:
+        assert scrub_text(sample) == (sample, 0), sample
+        assert scrub_telemetry_text(sample) == (sample, 0), sample
+        assert find_leaks(sample) == 0, sample
+
+    # Adjacent benign and secret nested-quote f-strings on one line keep quote parity.
+    pair = (
+        f'a = f"password={{cfg["password"]}}"; b = f"secret={{os.getenv("API_SECRET", "{sec}")}}"'
+    )
+    har_p, hc_p = scrub_text(pair)
+    tel_p, tc_p = scrub_telemetry_text(pair)
+    assert har_p == 'a = f"password={cfg["password"]}"; b = f"[REDACTED:credential]"' and hc_p == 1
+    assert (
+        tel_p == 'a = f"password={cfg["password"]}"; b = f"secret=[REDACTED:password]"'
+        and tc_p == 1
+    )
+    assert find_leaks(tel_p) == 0
+    compile(har_p, "<scrub_text>", "exec")
+    compile(tel_p, "<scrub_telemetry_text>", "exec")
+
+    # Blocker 3 JSON overrun protection stays intact even when a later JSON string contains `}` / `)`.
+    json_guard_cases = (
+        json.dumps({"t": f'password=${{DB_PASS:-"{sec}"}}', "b": 1}),
+        json.dumps({"t": f'password=get("DB_PASS", "{sec}")'}),
+        json.dumps({"t": f'password=os.getenv("DB_PASS", "{sec}")'}),
+        json.dumps({"a": f"password=${{DB_PASS:-{sec}", "b": "y}", "c": 1}),
+        json.dumps({"a": f"password=get({sec}", "b": "y)", "c": 1}),
+        json.dumps({"a": f"password={{{sec}", "b": "y}", "c": 1}),
+    )
+    for payload in json_guard_cases:
+        har_j, hc_j = scrub_text(payload)
+        tel_j, tc_j = scrub_telemetry_text(payload)
+        assert hc_j >= 1 and sec not in har_j, (payload, har_j)
+        assert tc_j >= 1 and sec not in tel_j, (payload, tel_j)
+        assert find_leaks(tel_j) == 0, (payload, tel_j)
+        parsed_har = json.loads(har_j)
+        parsed_tel = json.loads(tel_j)
+        if '"b":' in payload:
+            assert "b" in parsed_har and "b" in parsed_tel, (payload, har_j, tel_j)
+        if '"c": 1' in payload:
+            assert parsed_har["c"] == 1 and parsed_tel["c"] == 1, (payload, har_j, tel_j)
+            assert parsed_har["b"] == parsed_tel["b"], (payload, har_j, tel_j)
+
+
+def test_r10_p0_repeated_nested_quote_triggers_scale_linearly() -> None:
+    """Repeated same-type nested-quote bracket retries on one line remain strictly O(N)."""
+    builders: tuple[tuple[str, Callable[[int], str]], ...] = (
+        ("nested_unclosed_brace", lambda k: 'x="' + 'password={"a' * k + '}"'),
+        ("nested_unbalanced_close", lambda k: 'x="' + 'password={a"}"' * k),
+        ("nested_param_repeated", lambda k: 'x="' + 'password=${A:-"a"}"' * k),
+        ("nested_fstr_benign", lambda k: 'a=f"password={cfg["password"]}" ' * k),
+    )
+    for label, build in builders:
+        s_2k = build(2_000)
+        s_8k = build(8_000)
+        for fn_name, fn in (
+            ("scrub_text", scrub_text),
+            ("scrub_telemetry_text", scrub_telemetry_text),
+        ):
+            t0 = time.perf_counter()
+            fn(s_2k)
+            d_2k = time.perf_counter() - t0
+            t1 = time.perf_counter()
+            fn(s_8k)
+            d_8k = time.perf_counter() - t1
+            assert d_8k < 0.8, f"{fn_name}({label}, k=8000) took {d_8k * 1000:.1f}ms"
+            assert d_8k < max(0.25, d_2k * 7.0), (
+                f"{fn_name}({label}) non-linear: k=2000={d_2k * 1000:.1f}ms "
+                f"k=8000={d_8k * 1000:.1f}ms"
+            )
