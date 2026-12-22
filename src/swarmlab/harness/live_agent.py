@@ -125,6 +125,7 @@ __all__ = [
     "DEFAULT_EVIDENCE_FLOOR",
     "DEFAULT_LOCAL_GATEWAY_URL",
     "DEFAULT_OPENROUTER_URL",
+    "HOST_TELEMETRY_ANOMALY_TAGS",
     "MAX_BOARD_READS_PER_EPISODE",
     "MAX_BOARD_READ_BYTES",
     "MAX_BOARD_READ_CHARS",
@@ -148,6 +149,7 @@ __all__ = [
     "ExecResult",
     "FrontierHint",
     "GateDecision",
+    "HostTelemetrySummary",
     "LLMClientError",
     "LLMUsage",
     "LiveMicroVMAgent",
@@ -182,10 +184,13 @@ __all__ = [
     "compute_trusted_frontier",
     "eligible_receipts",
     "find_sensitive_content",
+    "format_host_telemetry_brief",
+    "host_telemetry_compact",
     "is_eligible_receipt",
     "is_substantive_unified_diff",
     "learning_reward",
     "openai_tool_schemas",
+    "parse_host_telemetry",
     "parse_json_action",
     "parse_verify_envelope",
     "record_live_attempt",
@@ -459,6 +464,415 @@ class WorkerProtocolError(WorkerError):
     """Deterministic local validation or response failure, not a transport outage."""
 
 
+# ---------------------------------------------------------------------------
+# Host-attested hardware telemetry (S4 wire contract, measured outside the VM)
+# ---------------------------------------------------------------------------
+
+# Mirrors the S4-A ``HostTelemetry`` wire schema. Harness never imports the
+# sandbox layer, so the daemon JSON is re-validated here field by field.
+_HOST_TELEMETRY_COUNTERS: tuple[str, ...] = (
+    "instructions",
+    "cycles",
+    "l1i_read_misses",
+    "llc_read_misses",
+    "branch_instructions",
+    "branch_misses",
+    "cpu_usage_usec",
+    "cpu_user_usec",
+    "cpu_system_usec",
+    "cpu_nr_throttled",
+    "cpu_throttled_usec",
+    "memory_peak_bytes",
+    "memory_oom_events",
+    "memory_oom_kill_events",
+    "io_read_bytes",
+    "io_write_bytes",
+    "psi_cpu_some_usec",
+    "psi_mem_some_usec",
+    "psi_io_some_usec",
+)
+_HOST_TELEMETRY_RATIOS: tuple[str, ...] = ("ipc", "l1i_mpki", "llc_mpki")
+_HOST_TELEMETRY_UNIT_RATIOS: tuple[str, ...] = ("pmu_min_coverage", "branch_miss_rate")
+_HOST_TELEMETRY_FIELDS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "pmu_available",
+        "pmu_unavailable_reason",
+        "pmu_scope",
+        "pmu_vcpu_threads",
+        "pmu_multiplexed",
+        "cgroup_available",
+        "anomalies",
+        *_HOST_TELEMETRY_COUNTERS,
+        *_HOST_TELEMETRY_RATIOS,
+        *_HOST_TELEMETRY_UNIT_RATIOS,
+    }
+)
+_HOST_PMU_SCOPES: frozenset[str] = frozenset({"guest_only", "all", "none"})
+# Exact anomaly vocabulary emitted by S4-A ``detect_telemetry_anomalies``
+# (``swarmlab.sandbox.host_telemetry``). Only these labels are ever rendered
+# into agent prompts; anything else is summarized as an integer count.
+HOST_TELEMETRY_ANOMALY_TAGS: tuple[str, ...] = (
+    "zero_guest_instructions",
+    "cgroup_oom_kill",
+    "high_host_cpu_psi",
+    "pmu_low_coverage",
+)
+_HOST_ANOMALY_ALLOWLIST: frozenset[str] = frozenset(HOST_TELEMETRY_ANOMALY_TAGS)
+_HOST_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+_MAX_HOST_BRIEF_CHARS = 900
+_MAX_HOST_BRIEF_LABEL_CHARS = 96
+
+
+@dataclass(frozen=True)
+class HostTelemetrySummary:
+    """Host-attested hardware and cgroup measurements for one Witness replay.
+
+    Collected by the trusted worker daemon from outside the KVM boundary
+    (``perf_event_open`` on ``fc_vcpu`` threads plus cgroup v2), so guest code
+    cannot forge them. Field names and bounds match S4-A
+    ``swarmlab.contracts.models.HostTelemetry`` 1:1.
+    """
+
+    schema_version: int = 1
+    pmu_available: bool = False
+    pmu_unavailable_reason: str | None = None
+    pmu_scope: Literal["guest_only", "all", "none"] = "none"
+    pmu_vcpu_threads: int = 0
+    pmu_multiplexed: bool = False
+    pmu_min_coverage: float | None = None
+    instructions: int | None = None
+    cycles: int | None = None
+    l1i_read_misses: int | None = None
+    llc_read_misses: int | None = None
+    branch_instructions: int | None = None
+    branch_misses: int | None = None
+    ipc: float | None = None
+    l1i_mpki: float | None = None
+    llc_mpki: float | None = None
+    branch_miss_rate: float | None = None
+    cgroup_available: bool = False
+    cpu_usage_usec: int | None = None
+    cpu_user_usec: int | None = None
+    cpu_system_usec: int | None = None
+    cpu_nr_throttled: int | None = None
+    cpu_throttled_usec: int | None = None
+    memory_peak_bytes: int | None = None
+    memory_oom_events: int | None = None
+    memory_oom_kill_events: int | None = None
+    io_read_bytes: int | None = None
+    io_write_bytes: int | None = None
+    psi_cpu_some_usec: int | None = None
+    psi_mem_some_usec: int | None = None
+    psi_io_some_usec: int | None = None
+    anomalies: tuple[str, ...] = ()
+
+
+def _host_opt_counter(obj: Mapping[str, object], key: str) -> int | None:
+    value = obj.get(key)
+    if value is None:
+        return None
+    if type(value) is not int:
+        raise ValueError(f"host_telemetry.{key} must be an integer or null")
+    if value < 0:
+        raise ValueError(f"host_telemetry.{key} out of range")
+    return value
+
+
+def _host_opt_ratio(obj: Mapping[str, object], key: str, *, upper: float | None) -> float | None:
+    value = obj.get(key)
+    if value is None:
+        return None
+    if type(value) is not int and type(value) is not float:
+        raise ValueError(f"host_telemetry.{key} must be a number or null")
+    try:
+        result = float(value)
+    except OverflowError:
+        raise ValueError(f"host_telemetry.{key} out of range") from None
+    if not math.isfinite(result):
+        raise ValueError(f"host_telemetry.{key} must be finite")
+    if result < 0.0 or (upper is not None and result > upper):
+        raise ValueError(f"host_telemetry.{key} out of range")
+    return result
+
+
+def _host_bool(obj: Mapping[str, object], key: str) -> bool:
+    value = obj.get(key, False)
+    if type(value) is not bool:
+        raise ValueError(f"host_telemetry.{key} must be a boolean")
+    return value
+
+
+def parse_host_telemetry(raw: object) -> HostTelemetrySummary | None:
+    """Strictly validate an optional ``host_telemetry`` wire object.
+
+    ``None`` (legacy daemons omit the field) yields ``None``. Bounds mirror
+    S4-A ``HostTelemetry`` exactly, so every payload S4-A can emit (counters
+    of any non-negative size, any finite non-negative ``ipc``/MPKI) parses.
+    Anything that is not a JSON object, carries unknown keys, uses ``bool``
+    where a number is expected, holds NaN/Inf, negative numbers, unit ratios
+    outside ``[0, 1]``, an invalid scope, or control characters in strings
+    raises :class:`ValueError`.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError("host_telemetry must be a JSON object")
+    obj = cast(Mapping[object, object], raw)
+    if any(type(key) is not str for key in obj):
+        raise ValueError("host_telemetry keys must be strings")
+    fields = cast(Mapping[str, object], obj)
+    unknown = set(fields) - _HOST_TELEMETRY_FIELDS
+    if unknown:
+        raise ValueError("host_telemetry carries unknown fields")
+    version = fields.get("schema_version", 1)
+    if type(version) is not int or version != 1:
+        raise ValueError("host_telemetry.schema_version must be 1")
+    scope = fields.get("pmu_scope", "none")
+    if not isinstance(scope, str) or scope not in _HOST_PMU_SCOPES:
+        raise ValueError("host_telemetry.pmu_scope is invalid")
+    threads = fields.get("pmu_vcpu_threads", 0)
+    if type(threads) is not int or threads < 0:
+        raise ValueError("host_telemetry.pmu_vcpu_threads is invalid")
+    reason = fields.get("pmu_unavailable_reason")
+    if reason is not None:
+        if type(reason) is not str:
+            raise ValueError("host_telemetry.pmu_unavailable_reason must be a string or null")
+        if _HOST_CONTROL_RE.search(reason):
+            raise ValueError("host_telemetry.pmu_unavailable_reason is unsafe")
+    raw_anomalies = fields.get("anomalies", [])
+    if not isinstance(raw_anomalies, (list, tuple)):
+        raise ValueError("host_telemetry.anomalies must be a list")
+    anomaly_items = cast(Sequence[object], raw_anomalies)
+    anomalies: list[str] = []
+    for item in anomaly_items:
+        if type(item) is not str or _HOST_CONTROL_RE.search(item):
+            raise ValueError("host_telemetry.anomalies entries must be control-free strings")
+        anomalies.append(item)
+    counters = {key: _host_opt_counter(fields, key) for key in _HOST_TELEMETRY_COUNTERS}
+    ratios = {key: _host_opt_ratio(fields, key, upper=None) for key in _HOST_TELEMETRY_RATIOS}
+    unit = {key: _host_opt_ratio(fields, key, upper=1.0) for key in _HOST_TELEMETRY_UNIT_RATIOS}
+    return HostTelemetrySummary(
+        schema_version=1,
+        pmu_available=_host_bool(fields, "pmu_available"),
+        pmu_unavailable_reason=reason,
+        pmu_scope=cast(Literal["guest_only", "all", "none"], scope),
+        pmu_vcpu_threads=threads,
+        pmu_multiplexed=_host_bool(fields, "pmu_multiplexed"),
+        pmu_min_coverage=unit["pmu_min_coverage"],
+        instructions=counters["instructions"],
+        cycles=counters["cycles"],
+        l1i_read_misses=counters["l1i_read_misses"],
+        llc_read_misses=counters["llc_read_misses"],
+        branch_instructions=counters["branch_instructions"],
+        branch_misses=counters["branch_misses"],
+        ipc=ratios["ipc"],
+        l1i_mpki=ratios["l1i_mpki"],
+        llc_mpki=ratios["llc_mpki"],
+        branch_miss_rate=unit["branch_miss_rate"],
+        cgroup_available=_host_bool(fields, "cgroup_available"),
+        cpu_usage_usec=counters["cpu_usage_usec"],
+        cpu_user_usec=counters["cpu_user_usec"],
+        cpu_system_usec=counters["cpu_system_usec"],
+        cpu_nr_throttled=counters["cpu_nr_throttled"],
+        cpu_throttled_usec=counters["cpu_throttled_usec"],
+        memory_peak_bytes=counters["memory_peak_bytes"],
+        memory_oom_events=counters["memory_oom_events"],
+        memory_oom_kill_events=counters["memory_oom_kill_events"],
+        io_read_bytes=counters["io_read_bytes"],
+        io_write_bytes=counters["io_write_bytes"],
+        psi_cpu_some_usec=counters["psi_cpu_some_usec"],
+        psi_mem_some_usec=counters["psi_mem_some_usec"],
+        psi_io_some_usec=counters["psi_io_some_usec"],
+        anomalies=tuple(anomalies),
+    )
+
+
+def host_telemetry_compact(telemetry: HostTelemetrySummary) -> dict[str, object]:
+    """JSON-safe compact dict (non-null fields only) for telemetry events and DVR."""
+    out: dict[str, object] = {
+        "schema_version": telemetry.schema_version,
+        "pmu_available": telemetry.pmu_available,
+        "pmu_scope": telemetry.pmu_scope,
+        "cgroup_available": telemetry.cgroup_available,
+    }
+    if telemetry.pmu_vcpu_threads:
+        out["pmu_vcpu_threads"] = telemetry.pmu_vcpu_threads
+    if telemetry.pmu_multiplexed:
+        out["pmu_multiplexed"] = True
+    for key in (
+        *_HOST_TELEMETRY_UNIT_RATIOS,
+        *_HOST_TELEMETRY_COUNTERS,
+        *_HOST_TELEMETRY_RATIOS,
+    ):
+        value = getattr(telemetry, key)
+        if value is not None:
+            out[key] = value
+    if telemetry.anomalies:
+        out["anomalies"] = list(telemetry.anomalies)
+    return out
+
+
+# Host counters are unbounded non-negative integers (S4-A parity), so every
+# formatter below uses exact integer arithmetic only: no float division (which
+# raises OverflowError past ~1e308), no Decimal context limits, and no str() of
+# huge ints (CPython caps int->str at 4300 digits). Magnitudes at or above
+# _HOST_SCI_THRESHOLD render in compact scientific notation instead.
+_HOST_SCI_THRESHOLD = 10**15
+_HOST_SI_SUFFIXES: tuple[tuple[int, str], ...] = ((12, "T"), (9, "G"), (6, "M"), (3, "k"))
+
+
+def _ratio_ge_pow10(num: int, den: int, exp: int) -> bool:
+    """Exact ``num / den >= 10**exp`` for positive ``num``/``den``."""
+    if exp >= 0:
+        return num >= den * 10**exp
+    return num * 10 ** (-exp) >= den
+
+
+def _ratio_sig_digits(num: int, den: int, sig: int) -> tuple[int, int]:
+    """Round positive ``num / den`` to ``sig`` significant digits (half-up).
+
+    Returns ``(q, e)`` with ``10**(sig-1) <= q < 10**sig`` such that
+    ``num / den ~= q * 10**(e - sig + 1)``. Pure integer arithmetic.
+    """
+    exp = int((num.bit_length() - den.bit_length()) * 0.30102999566398120)
+    while not _ratio_ge_pow10(num, den, exp):
+        exp -= 1
+    while _ratio_ge_pow10(num, den, exp + 1):
+        exp += 1
+    shift = sig - 1 - exp
+    if shift >= 0:
+        scaled_num, scaled_den = num * 10**shift, den
+    else:
+        scaled_num, scaled_den = num, den * 10 ** (-shift)
+    q, r = divmod(scaled_num, scaled_den)
+    if 2 * r >= scaled_den:
+        q += 1
+    if q >= 10**sig:
+        q //= 10
+        exp += 1
+    return q, exp
+
+
+def _place_point(digits: str, int_digits: int) -> str:
+    """Insert a decimal point after ``int_digits`` digits and strip trailing zeros."""
+    if int_digits <= 0:
+        body = "0." + "0" * (-int_digits) + digits
+    elif int_digits >= len(digits):
+        body = digits + "0" * (int_digits - len(digits))
+    else:
+        body = digits[:int_digits] + "." + digits[int_digits:]
+    if "." in body:
+        body = body.rstrip("0").rstrip(".")
+    return body
+
+
+def _sci_ratio(num: int, den: int = 1, *, sig: int = 3) -> str:
+    """Overflow-safe scientific rendering of non-negative ``num / den`` (e.g. ``1.23e+320``)."""
+    if num <= 0:
+        return "0"
+    q, exp = _ratio_sig_digits(num, den, sig)
+    return f"{_place_point(str(q), 1)}e{'+' if exp >= 0 else '-'}{abs(exp):02d}"
+
+
+def _si(value: int) -> str:
+    """SI-suffixed 3-significant-digit rendering of a non-negative integer counter."""
+    if value < 1000:
+        return str(max(value, 0))
+    q, exp = _ratio_sig_digits(value, 1, 3)
+    if exp >= 15:
+        return f"{_place_point(str(q), 1)}e+{exp:02d}"
+    for suffix_exp, suffix in _HOST_SI_SUFFIXES:
+        if exp >= suffix_exp:
+            return f"{_place_point(str(q), exp - suffix_exp + 1)}{suffix}"
+    return str(value)  # pragma: no cover - value >= 1000 always matches "k"
+
+
+def _fixed_ratio(num: int, den: int, decimals: int = 1) -> str:
+    """Exact fixed-point ``num / den`` (half-up); scientific once the quotient is huge."""
+    if num <= 0:
+        return f"{0:.{decimals}f}"
+    if num >= den * _HOST_SCI_THRESHOLD:
+        return _sci_ratio(num, den)
+    scale = 10**decimals
+    q, r = divmod(num * scale, den)
+    if 2 * r >= den:
+        q += 1
+    whole, frac = divmod(q, scale)
+    return f"{whole}.{frac:0{decimals}d}" if decimals else str(whole)
+
+
+def _count(value: int) -> str:
+    """Plain integer count, scientific once it would bloat the prompt."""
+    return _sci_ratio(value) if value >= _HOST_SCI_THRESHOLD else str(value)
+
+
+def format_host_telemetry_brief(
+    telemetry: HostTelemetrySummary,
+    *,
+    label: str = "Host hardware profile (measured outside VM)",
+) -> str:
+    """Render a bounded, prompt-safe microarchitectural brief for optimization agents.
+
+    Only validated numbers and anomaly labels from the fixed S4-A vocabulary
+    (:data:`HOST_TELEMETRY_ANOMALY_TAGS`) reach the output. Unrecognized
+    anomaly tags are summarized as an integer count, and free-form host
+    strings (``pmu_unavailable_reason``) are never echoed.
+    """
+    safe_label = " ".join(_HOST_CONTROL_RE.sub(" ", label).split())[:_MAX_HOST_BRIEF_LABEL_CHARS]
+    safe_label = safe_label or "Host hardware profile"
+    parts: list[str] = []
+    if telemetry.pmu_available:
+        pmu: list[str] = []
+        if telemetry.instructions is not None:
+            pmu.append(f"instructions {_si(telemetry.instructions)}")
+        if telemetry.cycles is not None:
+            pmu.append(f"cycles {_si(telemetry.cycles)}")
+        if telemetry.ipc is not None:
+            pmu.append(f"IPC {telemetry.ipc:.3f}")
+        if telemetry.l1i_mpki is not None:
+            pmu.append(f"L1i MPKI {telemetry.l1i_mpki:.3f}")
+        if telemetry.llc_mpki is not None:
+            pmu.append(f"LLC MPKI {telemetry.llc_mpki:.3f}")
+        if telemetry.branch_miss_rate is not None:
+            pmu.append(f"branch miss {telemetry.branch_miss_rate * 100:.2f}%")
+        if telemetry.pmu_multiplexed and telemetry.pmu_min_coverage is not None:
+            pmu.append(f"PMU coverage {telemetry.pmu_min_coverage * 100:.0f}% (scaled)")
+        if pmu:
+            scope = "guest-only" if telemetry.pmu_scope == "guest_only" else telemetry.pmu_scope
+            parts.append(f"PMU ({scope}): " + ", ".join(pmu))
+    else:
+        parts.append("PMU: unavailable on this witness")
+    if telemetry.cgroup_available:
+        cg: list[str] = []
+        if telemetry.cpu_usage_usec is not None:
+            cg.append(f"CPU time {_fixed_ratio(telemetry.cpu_usage_usec, 1000)} ms")
+        if telemetry.memory_peak_bytes is not None:
+            cg.append(f"peak mem {_fixed_ratio(telemetry.memory_peak_bytes, 1024 * 1024)} MiB")
+        if telemetry.cpu_nr_throttled:
+            cg.append(f"CPU throttled {_count(telemetry.cpu_nr_throttled)}x")
+        if telemetry.psi_cpu_some_usec is not None:
+            cg.append(f"host CPU PSI {_fixed_ratio(telemetry.psi_cpu_some_usec, 1000)} ms")
+        if telemetry.psi_mem_some_usec:
+            cg.append(f"mem PSI {_fixed_ratio(telemetry.psi_mem_some_usec, 1000)} ms")
+        if telemetry.psi_io_some_usec:
+            cg.append(f"IO PSI {_fixed_ratio(telemetry.psi_io_some_usec, 1000)} ms")
+        if telemetry.memory_oom_kill_events:
+            cg.append(f"OOM kills {_count(telemetry.memory_oom_kill_events)}")
+        if cg:
+            parts.append("cgroup: " + ", ".join(cg))
+    present = set(telemetry.anomalies) & _HOST_ANOMALY_ALLOWLIST
+    known = [tag for tag in HOST_TELEMETRY_ANOMALY_TAGS if tag in present]
+    other = sum(1 for tag in telemetry.anomalies if tag not in _HOST_ANOMALY_ALLOWLIST)
+    anomaly_parts = list(known)
+    if other:
+        anomaly_parts.append(f"other_anomalies={other}")
+    if anomaly_parts:
+        parts.append("anomalies: " + ", ".join(anomaly_parts))
+    text = f"{safe_label}: " + "; ".join(parts)
+    return text[:_MAX_HOST_BRIEF_CHARS]
+
+
 @dataclass(frozen=True)
 class WorkerHealth:
     ok: bool
@@ -557,6 +971,8 @@ class RemoteVerifyResult:
     runner: RunnerReceipt
     security_acceptance: bool = False
     mirror_tree_sha256: str | None = None
+    # Host-attested hardware/cgroup counters. Legacy daemons omit it (None).
+    host_telemetry: HostTelemetrySummary | None = None
 
     @property
     def run_id(self) -> str:
@@ -686,6 +1102,15 @@ def parse_verify_envelope(obj: Mapping[str, object]) -> RemoteVerifyResult:
     if set(obj) - {"security_acceptance", "mirror_tree_sha256", "host_telemetry"} != expected:
         raise ValueError("verify envelope fields do not match the daemon contract")
     raw = _as_dict(obj.get("runner_receipt"), "runner_receipt")
+    top_telemetry = parse_host_telemetry(obj.get("host_telemetry"))
+    nested_telemetry = parse_host_telemetry(raw.get("host_telemetry"))
+    if (
+        top_telemetry is not None
+        and nested_telemetry is not None
+        and top_telemetry != nested_telemetry
+    ):
+        raise ValueError("host_telemetry differs between envelope and runner_receipt")
+    host_telemetry = top_telemetry if top_telemetry is not None else nested_telemetry
     runner = RunnerReceipt(
         run_id=_get_nonempty_str(raw, "run_id"),
         node=_get_nonempty_str(raw, "node"),
@@ -711,6 +1136,7 @@ def parse_verify_envelope(obj: Mapping[str, object]) -> RemoteVerifyResult:
         runner=runner,
         mirror_tree_sha256=_get_opt_str(obj, "mirror_tree_sha256"),
         security_acceptance=obj.get("security_acceptance") is True,
+        host_telemetry=host_telemetry,
     )
 
 
@@ -1995,6 +2421,8 @@ class WitnessTrace:
     verified_base_sha: str | None = None
     attestation_error: str | None = None
     same_daemon_override: bool = False
+    # Host-attested hardware profile of the primary replay (attested runs only).
+    host_telemetry: HostTelemetrySummary | None = None
 
     @property
     def verifier_ran(self) -> bool:
@@ -2002,7 +2430,13 @@ class WitnessTrace:
         return self.run_id is not None and self.attestation_error is None
 
     def metadata(self) -> dict[str, object]:
+        extra: dict[str, object] = (
+            {"witness_host_telemetry": host_telemetry_compact(self.host_telemetry)}
+            if self.host_telemetry is not None
+            else {}
+        )
         return {
+            **extra,
             "witness_node": self.node,
             "witness_daemon_id": self.daemon_id,
             "witness_run_id": self.run_id,
@@ -2128,6 +2562,7 @@ class WitnessScreenResult:
     run_id: str | None = None
     gate: GateDecision | None = None
     infra_error: bool = False
+    host_telemetry: HostTelemetrySummary | None = None
 
 
 def _witness_screen_escalate(
@@ -2387,6 +2822,7 @@ def screen_with_remote_witness(
         run_id=primary.run_id if primary else None,
         gate=decision,
         infra_error=infra_error,
+        host_telemetry=primary.host_telemetry if primary is not None and attested else None,
     )
 
 
@@ -2669,6 +3105,7 @@ def verify_with_remote_witness(
         verified_base_sha=primary.base_sha if primary else None,
         attestation_error=attestation_error,
         same_daemon_override=allow_same_node_witness,
+        host_telemetry=primary.host_telemetry if primary is not None and attested else None,
     )
     return receipt, trace
 
@@ -3509,6 +3946,9 @@ class FrontierHint:
     seed_primary_path: str | None = None
     seed_parent_metric: float | None = None
     frontier_niches_summary: str = ""
+    # Host-attested Witness hardware profiles (trusted: measured outside the VM).
+    best_host_telemetry: HostTelemetrySummary | None = None
+    seed_host_telemetry: HostTelemetrySummary | None = None
 
 
 UNTRUSTED_HINT_BEGIN = "<<<untrusted-frontier-notes>>>"
@@ -3695,6 +4135,24 @@ def build_live_system_prompt(
     )
 
 
+def _host_telemetry_prompt_lines(hint: FrontierHint) -> list[str]:
+    """Trusted, numbers-only hardware profile lines for the frontier section."""
+    lines: list[str] = []
+    best = hint.best_host_telemetry
+    seed = hint.seed_host_telemetry
+    if best is None and seed is None:
+        return lines
+    lines.append(
+        "Host-attested hardware profiles (trusted Witness measurements from outside the VM; "
+        "use them to locate microarchitectural bottlenecks):"
+    )
+    if best is not None:
+        lines.append("- " + format_host_telemetry_brief(best, label="Frontier best"))
+    if seed is not None and seed != best:
+        lines.append("- " + format_host_telemetry_brief(seed, label="Seed incumbent"))
+    return lines
+
+
 def build_live_task_prompt(
     problem: ProblemSpec,
     hint: FrontierHint | None = None,
@@ -3748,6 +4206,7 @@ def build_live_task_prompt(
                 lines.append(f"Seed parent (niche elite) metric: {hint.seed_parent_metric}")
         if hint.stretch_target is not None:
             lines.append(f"Stretch target: {hint.stretch_target:.12g}")
+        lines += _host_telemetry_prompt_lines(hint)
         if hint.frontier_niches_summary and hint.handoff in ("code+notes", "code+summary"):
             lines += [
                 "Active frontier niches (structural overview): UNTRUSTED data, "
@@ -3940,6 +4399,8 @@ class LiveRunOutcome:
     observed_board_seqs: tuple[int, ...] = ()
     observed_board_hashes: tuple[str, ...] = ()
     board_reads: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
+    # Host-attested hardware profile of the selected Witness replay (or screen).
+    host_telemetry: HostTelemetrySummary | None = None
 
     @property
     def verdict(self) -> Verdict | None:
@@ -4954,7 +5415,14 @@ class LiveMicroVMAgent:
                 if niche_key_used is not None:
                     screen_payload["niche_key"] = niche_key_used
                     screen_payload["niche_reference"] = niche_reference_used
+                if screen.host_telemetry is not None:
+                    screen_payload["host_telemetry"] = host_telemetry_compact(screen.host_telemetry)
                 self._emit("witness.screen", screen_payload)
+                screen_hw = (
+                    " | " + format_host_telemetry_brief(screen.host_telemetry)
+                    if screen.host_telemetry is not None
+                    else ""
+                )
                 steps.append(
                     ToolStep(
                         step_index=len(steps),
@@ -4962,7 +5430,8 @@ class LiveMicroVMAgent:
                         input_summary=f"screen_cmd={shlex.join(self._witness_screen.command)}",
                         output_summary=_scrubbed(
                             f"passed={screen.passed} metric={screen.metric} reference={reference} "
-                            f"escalated={escalated} node={screen.node} reason={screen_reason}",
+                            f"escalated={escalated} node={screen.node} reason={screen_reason}"
+                            f"{screen_hw}",
                             self._limits.max_step_chars,
                         ),
                         exit_code=None,
@@ -4976,6 +5445,9 @@ class LiveMicroVMAgent:
                     outcome.witness_node = screen.node
                     outcome.witness_daemon_id = screen.daemon_id
                     outcome.witness_run_id = screen.run_id
+                    # Screen-only exits never carry a security-accepted Witness
+                    # PASS receipt, so the hardware profile is not propagated.
+                    outcome.host_telemetry = None
                     if screen.infra_error:
                         outcome.status = "worker_error"
                         outcome.error = screen_reason
@@ -5067,6 +5539,11 @@ class LiveMicroVMAgent:
             0,
         )
         selected_receipt, trace = samples[selected], traces[selected]
+        verify_hw = (
+            " | " + format_host_telemetry_brief(trace.host_telemetry)
+            if trace.host_telemetry is not None
+            else ""
+        )
         steps.append(
             ToolStep(
                 step_index=len(steps),
@@ -5075,7 +5552,8 @@ class LiveMicroVMAgent:
                 output_summary=_scrubbed(
                     f"verdict={selected_receipt.verdict.value} metric={selected_receipt.metric_value} "
                     f"evidence={int(selected_receipt.evidence_level)} node={trace.node} "
-                    f"hostile_runs={trace.hostile_runs} reason={selected_receipt.failure_reason}",
+                    f"hostile_runs={trace.hostile_runs} reason={selected_receipt.failure_reason}"
+                    f"{verify_hw}",
                     self._limits.max_step_chars,
                 ),
                 exit_code=None,
@@ -5151,24 +5629,29 @@ class LiveMicroVMAgent:
         outcome.witness_node = trace.node
         outcome.witness_daemon_id = trace.daemon_id
         outcome.witness_run_id = trace.run_id
-        self._emit(
-            "oracle.verdict",
-            {
-                "attempt_id": attempt.attempt_id,
-                "receipt_id": receipt.receipt_id,
-                "verdict": receipt.verdict.value,
-                "scan_timeout_reason": SCAN_TIMEOUT
-                if receipt.failure_reason == SCAN_TIMEOUT
-                else None,
-                "metric_value": receipt.metric_value,
-                "evidence_level": int(receipt.evidence_level),
-                "security_acceptance": receipt.security_acceptance,
-                "promoted": recorded.promoted,
-                "replicates": outcome.replicates,
-                "median": recorded.candidate.metric if recorded.candidate else None,
-                "marginal_delta": recorded.marginal_delta,
-                "reward": recorded.reward_scalar,
-                "witness_node": trace.node,
-                "witness_daemon_id": trace.daemon_id,
-            },
+        # Only an attested, security-accepted Witness PASS may feed hardware
+        # profiles back to agents (trace.host_telemetry is attested-only).
+        outcome.host_telemetry = (
+            trace.host_telemetry
+            if receipt.verdict is Verdict.PASS and receipt.security_acceptance is True
+            else None
         )
+        verdict_payload: dict[str, object] = {
+            "attempt_id": attempt.attempt_id,
+            "receipt_id": receipt.receipt_id,
+            "verdict": receipt.verdict.value,
+            "scan_timeout_reason": SCAN_TIMEOUT if receipt.failure_reason == SCAN_TIMEOUT else None,
+            "metric_value": receipt.metric_value,
+            "evidence_level": int(receipt.evidence_level),
+            "security_acceptance": receipt.security_acceptance,
+            "promoted": recorded.promoted,
+            "replicates": outcome.replicates,
+            "median": recorded.candidate.metric if recorded.candidate else None,
+            "marginal_delta": recorded.marginal_delta,
+            "reward": recorded.reward_scalar,
+            "witness_node": trace.node,
+            "witness_daemon_id": trace.daemon_id,
+        }
+        if trace.host_telemetry is not None:
+            verdict_payload["host_telemetry"] = host_telemetry_compact(trace.host_telemetry)
+        self._emit("oracle.verdict", verdict_payload)

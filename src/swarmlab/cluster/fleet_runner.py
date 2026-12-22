@@ -142,6 +142,7 @@ from swarmlab.harness.live_agent import (
     BudgetMeter,
     ChatClient,
     FrontierHint,
+    HostTelemetrySummary,
     LiveMicroVMAgent,
     LiveRunOutcome,
     ModelPricing,
@@ -160,6 +161,7 @@ from swarmlab.harness.live_agent import (
     WorkerHealth,
     WorkerProtocolError,
     guarded_frontier,
+    host_telemetry_compact,
     is_substantive_unified_diff,
     resolve_effective_baseline,
     sanitize_untrusted_hint,
@@ -186,6 +188,43 @@ __all__ = [
 ]
 
 _NODE_ID_RE = re.compile(r"[^a-z0-9._-]+")
+_MAX_HOST_TELEMETRY_ENTRIES = 1024
+
+
+def _bounded_telemetry_insert(
+    store: dict[str, HostTelemetrySummary],
+    key: str,
+    telemetry: HostTelemetrySummary,
+    *,
+    max_entries: int,
+    protected: set[str],
+    frontier_bests: set[str],
+) -> bool:
+    """Insert ``telemetry`` under a hard ``len(store) <= max(0, max_entries)`` bound.
+
+    Eviction order (insertion-ordered dict, oldest first): unprotected entries,
+    then protected entries that are not a global frontier best (niche elites),
+    then other frontier bests only when ``key`` is itself a frontier best.
+    If no victim exists the insert is skipped. Returns whether ``key`` is stored.
+    """
+    store.pop(key, None)
+    if max_entries <= 0:
+        store.clear()
+        return False
+    is_best = key in frontier_bests
+    while len(store) >= max_entries:
+        victim = next((k for k in store if k not in protected), None)
+        if victim is None:
+            victim = next((k for k in store if k not in frontier_bests), None)
+        if victim is None and is_best:
+            victim = next(iter(store), None)
+        if victim is None:
+            return False
+        del store[victim]
+    store[key] = telemetry
+    return True
+
+
 _SAFE_ARCHIVE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _HINT_DIFF_CHARS = 1500
 _NICHE_AXIS_CHOICES: tuple[NicheAxis, ...] = ("path", "path_size", "path_scope", "dir_scope")
@@ -1540,6 +1579,9 @@ class FleetRunner:
         self._archive_envelope: _FleetArchiveEnvelope | None = None
         self._niche_inflight: dict[str, int] = {}
         self._niche_wave_selected: set[str] = set()
+        # Host-attested Witness hardware profiles keyed by trusted attempt id.
+        # In-memory only, bounded, and recorded for security-accepted PASS only.
+        self._host_telemetry: dict[str, HostTelemetrySummary] = {}
         if config.niche_archive:
             self._init_niche_archive()
         else:
@@ -1779,6 +1821,7 @@ class FleetRunner:
         """Refresh, or fall back to the committed decision when the ledger is busy."""
         with self._frontier_lock:
             before = self.frontier_hint(problem.problem_id)
+            frontier: _Frontier | None = None
             try:
                 frontier = self._refresh_frontier(problem)
             except LedgerUnavailableError as exc:
@@ -1788,14 +1831,21 @@ class FleetRunner:
                     exc,
                 )
                 seed = outcome.candidate
-                if not outcome.promoted or seed is None:
-                    return
-                if self._better_best(problem, seed.metric) != seed.metric:
-                    return
-                frontier = self._set_frontier(
-                    problem, seed, outcome.marginal_delta, outcome.attempt
-                )
-            if before is None or frontier.best_attempt_id != before.best_attempt_id:
+                if (
+                    outcome.promoted
+                    and seed is not None
+                    and self._better_best(problem, seed.metric) == seed.metric
+                ):
+                    frontier = self._set_frontier(
+                        problem, seed, outcome.marginal_delta, outcome.attempt
+                    )
+            # Recorded after the refresh so a brand-new global best is
+            # recognized as such by the bounded cache, and before the emit
+            # so frontier.update carries its profile.
+            self._record_host_telemetry(outcome)
+            if frontier is not None and (
+                before is None or frontier.best_attempt_id != before.best_attempt_id
+            ):
                 self._emit_frontier(problem.problem_id, frontier)
 
     def _better_best(self, problem: ProblemSpec, score: float | None) -> float | None:
@@ -1845,6 +1895,8 @@ class FleetRunner:
             frontier = self._frontiers.get(problem_id)
         if frontier is None:
             return None
+        best_hw = self.host_telemetry_for(frontier.best_attempt_id)
+        seeded = self._config.handoff != "none"
         return FrontierHint(
             frontier.best_metric,
             frontier.best_attempt_id,
@@ -1852,11 +1904,51 @@ class FleetRunner:
             if self._config.share_frontier_summary and self._config.handoff == "code+summary"
             else "",
             handoff=self._config.handoff,
-            seed_patch=frontier.seed.patch_diff
-            if frontier.seed and self._config.handoff != "none"
-            else None,
-            seed_attempt_id=frontier.best_attempt_id if self._config.handoff != "none" else None,
+            seed_patch=frontier.seed.patch_diff if frontier.seed and seeded else None,
+            seed_attempt_id=frontier.best_attempt_id if seeded else None,
+            best_host_telemetry=best_hw,
+            seed_host_telemetry=best_hw if seeded and frontier.seed else None,
         )
+
+    def host_telemetry_for(self, attempt_id: str | None) -> HostTelemetrySummary | None:
+        """Host-attested Witness hardware profile recorded for ``attempt_id``, if any."""
+        if attempt_id is None:
+            return None
+        with self._lock:
+            return self._host_telemetry.get(attempt_id)
+
+    def _record_host_telemetry(self, outcome: LiveRunOutcome) -> None:
+        telemetry = outcome.host_telemetry
+        attempt = outcome.attempt
+        receipt = outcome.receipt
+        if (
+            telemetry is None
+            or attempt is None
+            or receipt is None
+            or receipt.attempt_id != attempt.attempt_id
+            or receipt.verdict is not Verdict.PASS
+            or receipt.security_acceptance is not True
+        ):
+            return
+        with self._archive_lock:
+            archive = self._archive
+            elites = (
+                {entry.attempt_id for entry in archive.entries.values()}
+                if archive is not None
+                else set[str]()
+            )
+        with self._lock:
+            bests = {
+                f.best_attempt_id for f in self._frontiers.values() if f.best_attempt_id is not None
+            }
+            _bounded_telemetry_insert(
+                self._host_telemetry,
+                attempt.attempt_id,
+                telemetry,
+                max_entries=_MAX_HOST_TELEMETRY_ENTRIES,
+                protected=elites | bests,
+                frontier_bests=bests,
+            )
 
     # -- status -----------------------------------------------------------
 
@@ -2611,6 +2703,7 @@ class FleetRunner:
                             seed_niche_key=None,
                             seed_primary_path=None,
                             seed_parent_metric=None,
+                            seed_host_telemetry=None,
                             frontier_niches_summary="",
                             summary="",
                             hint_tier=None,
@@ -3081,21 +3174,24 @@ class FleetRunner:
         assert result is not None and entry is not None and archive is not None
         if result.accepted:
             self._reload_niche(archive)
+            event_payload: dict[str, object] = {
+                "problem_id": problem.problem_id,
+                "niche_key": result.niche_key,
+                "primary_path": entry.descriptor.primary_path,
+                "attempt_id": entry.attempt_id,
+                "parent_attempt_id": entry.parent_attempt_id,
+                "replaced_attempt_id": result.replaced_attempt_id,
+                "metric": entry.metric,
+                "is_global_best": result.is_global_best,
+                "reason": result.reason,
+                "niche_count": len(archive.entries),
+                "step": entry.step_added,
+            }
+            if outcome.host_telemetry is not None:
+                event_payload["host_telemetry"] = host_telemetry_compact(outcome.host_telemetry)
             self._emit(
                 "niche.updated" if result.reason == "replaced_incumbent" else "niche.inserted",
-                {
-                    "problem_id": problem.problem_id,
-                    "niche_key": result.niche_key,
-                    "primary_path": entry.descriptor.primary_path,
-                    "attempt_id": entry.attempt_id,
-                    "parent_attempt_id": entry.parent_attempt_id,
-                    "replaced_attempt_id": result.replaced_attempt_id,
-                    "metric": entry.metric,
-                    "is_global_best": result.is_global_best,
-                    "reason": result.reason,
-                    "niche_count": len(archive.entries),
-                    "step": entry.step_added,
-                },
+                event_payload,
             )
         return result.niche_key
 
@@ -3313,6 +3409,7 @@ class FleetRunner:
                     best_attempt_id=frontier.best_attempt_id,
                     marginal_delta=frontier.marginal_delta,
                     step=self._frontier_step,
+                    best_host_telemetry=self.host_telemetry_for(frontier.best_attempt_id),
                 ),
             )
 
@@ -3628,6 +3725,10 @@ class FleetRunner:
                     seed_primary_path=entry.descriptor.primary_path,
                     seed_parent_metric=entry.metric,
                     frontier_niches_summary=niches_summary,
+                    best_host_telemetry=(
+                        base_hint.best_host_telemetry if base_hint is not None else None
+                    ),
+                    seed_host_telemetry=self.host_telemetry_for(entry.attempt_id),
                 )
         if not hint:
             self._release_niche_reservation(reservation, remove_from_wave=True)
@@ -3653,6 +3754,7 @@ class FleetRunner:
                 seed_niche_key=None,
                 seed_primary_path=None,
                 seed_parent_metric=None,
+                seed_host_telemetry=None,
                 frontier_niches_summary="",
                 summary="",
                 hint_tier=None,
