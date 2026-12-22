@@ -14,6 +14,10 @@ atomically if the target already exists. Writing an identical record twice is
 an idempotent no-op; writing a different payload under an existing identifier
 raises :class:`LedgerIntegrityError`.
 
+Once ``ledger.sqlite3`` holds a committed schema it is the authority for
+problems, attempts and receipts, with the same canonical bytes and the same
+checks. Trajectories are optional artifacts and always stay files.
+
 This module performs local filesystem I/O only: no subprocesses, no network.
 """
 
@@ -21,6 +25,7 @@ from __future__ import annotations
 
 import os
 import re
+import sqlite3
 import tempfile
 from collections.abc import Iterator, Sequence
 from pathlib import Path
@@ -32,6 +37,12 @@ from swarmlab.contracts.hashing import (
     compute_attempt_id,
     compute_receipt_id,
     compute_trajectory_id,
+)
+from swarmlab.contracts.ledger_db import (
+    DB_NAME,
+    LedgerNotMigratedError,
+    append_batch,
+    transaction,
 )
 from swarmlab.contracts.models import (
     Attempt,
@@ -60,6 +71,7 @@ PROBLEMS_DIR = "problems"
 ATTEMPTS_DIR = "attempts"
 RECEIPTS_DIR = "receipts"
 TRAJECTORIES_DIR = "trajectories"
+DB_KINDS = (PROBLEMS_DIR, ATTEMPTS_DIR, RECEIPTS_DIR)
 
 
 class LedgerError(Exception):
@@ -238,11 +250,61 @@ class LedgerStore:
         data = record.model_dump(mode="python", exclude=omit)
         return (canonical_json(data) + "\n").encode("utf-8")
 
+    def _in_db(self, kind: str) -> bool:
+        return kind in DB_KINDS and (self._root / DB_NAME).exists()
+
+    def _rows(self, kind: str, record_id: str | None = None) -> list[tuple[str, bytes]] | None:
+        """Stored rows, or None while the file layout is still the authority."""
+        if not self._in_db(kind):
+            return None
+        sql = "SELECT id, body FROM records WHERE kind=?"
+        params: tuple[str, ...] = (kind,)
+        if record_id is not None:
+            sql, params = sql + " AND id=?", (kind, record_id)
+        try:
+            with transaction(self._root) as db:
+                rows = db.execute(sql + " ORDER BY id", params).fetchall()
+        except LedgerNotMigratedError:
+            return None
+        return [(str(row[0]), bytes(row[1])) for row in rows]
+
+    @staticmethod
+    def encode(record: BaseModel) -> bytes:
+        """Canonical stored bytes, computed before any lock is taken."""
+        return LedgerStore._encode(record)
+
+    @staticmethod
+    def put_record(db: sqlite3.Connection, path: Path, record: BaseModel, payload: bytes) -> bool:
+        """Insert into an open write transaction. False if identical content exists."""
+        key = (path.parent.name, path.stem)
+        row = db.execute("SELECT body FROM records WHERE kind=? AND id=?", key).fetchone()
+        if row is None:
+            db.execute("INSERT INTO records VALUES (?, ?, ?)", (*key, payload))
+            return True
+        LedgerStore._check_existing(path, bytes(row[0]), payload, type(record))
+        return False
+
     def _write_once(self, path: Path, record: BaseModel) -> Path:
         payload = self._encode(record)
+        if self._in_db(path.parent.name):
+            try:
+                with transaction(self._root, write=True) as db:
+                    inserted = self.put_record(db, path, record, payload)
+                    if inserted and isinstance(record, VerificationReceipt):
+                        # A receipt saved on its own is a one-sample publication.
+                        append_batch(
+                            db,
+                            f"receipt:{record.receipt_id}",
+                            record.problem_id,
+                            record.attempt_id,
+                            [record.receipt_id],
+                        )
+                return path
+            except LedgerNotMigratedError:
+                pass
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():
-            self._check_existing(path, payload, type(record))
+            self._check_existing(path, path.read_bytes(), payload, type(record))
             return path
         fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".part", dir=path.parent)
         tmp_path = Path(tmp_name)
@@ -254,25 +316,29 @@ class LedgerStore:
             try:
                 os.link(tmp_path, path)
             except FileExistsError:
-                self._check_existing(path, payload, type(record))
+                self._check_existing(path, path.read_bytes(), payload, type(record))
         finally:
             tmp_path.unlink(missing_ok=True)
         return path
 
     @staticmethod
-    def _check_existing(path: Path, payload: bytes, model: type[BaseModel]) -> None:
+    def _check_existing(path: Path, raw: bytes, payload: bytes, model: type[BaseModel]) -> None:
         # Validate historical bytes before comparing full current payloads, not just IDs.
-        existing = LedgerStore._read(path, model)
+        existing = LedgerStore.decode(path, raw, model)
         if LedgerStore._encode(existing) != payload:
             raise LedgerIntegrityError(
                 f"refusing to overwrite {path.parent.name}/{path.name} with a different payload"
             )
 
-    @staticmethod
-    def _read[M: BaseModel](path: Path, model: type[M]) -> M:
-        if not path.is_file():
+    def _read[M: BaseModel](self, path: Path, model: type[M]) -> M:
+        rows = self._rows(path.parent.name, path.stem)
+        if rows == [] or (rows is None and not path.is_file()):
             raise RecordNotFoundError(f"{path.parent.name}/{path.name}")
-        raw = path.read_bytes()
+        return self.decode(path, rows[0][1] if rows else path.read_bytes(), model)
+
+    @staticmethod
+    def decode[M: BaseModel](path: Path, raw: bytes, model: type[M]) -> M:
+        """Validate stored bytes for the record named by ``path``."""
         try:
             record = model.model_validate_json(raw)
         except ValidationError as exc:
@@ -293,13 +359,31 @@ class LedgerStore:
     def _iter_dir[M: BaseModel](
         self, kind: str, suffix: str, model: type[M]
     ) -> Iterator[tuple[Path, M]]:
+        rows = self._rows(kind)
+        if rows is not None:
+            for record_id, raw in rows:
+                path = self._path(kind, record_id, suffix)
+                yield path, self.decode(path, raw, model)
+            return
+        for path in self._files(kind, suffix):
+            yield path, self.decode(path, path.read_bytes(), model)
+
+    def _files(self, kind: str, suffix: str) -> list[Path]:
         directory = self._dir(kind)
         if not directory.is_dir():
-            return
-        for path in sorted(directory.iterdir(), key=lambda p: p.name):
-            if not path.is_file() or path.name.startswith(".") or path.suffix != suffix:
-                continue
-            yield path, self._read(path, model)
+            return []
+        return [
+            path
+            for path in sorted(directory.iterdir(), key=lambda p: p.name)
+            if path.is_file() and not path.name.startswith(".") and path.suffix == suffix
+        ]
+
+    def record_ids(self, kind: str, suffix: str) -> list[str]:
+        """Stored identifiers of one kind, without decoding the records."""
+        rows = self._rows(kind)
+        if rows is not None:
+            return [record_id for record_id, _ in rows]
+        return [path.stem for path in self._files(kind, suffix)]
 
     @staticmethod
     def _check_name(path: Path, record_id: str) -> None:

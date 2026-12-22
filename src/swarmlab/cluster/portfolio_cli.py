@@ -1017,7 +1017,7 @@ def parse_episode_infra_error(returncode: int, stdout_tail: bytes) -> str | None
         obj = cast(dict[str, object], summary)
         if obj.get("infra_error") is True:
             reason = obj.get("infra_error_reason")
-            if reason == "witness_admission_timeout":
+            if isinstance(reason, str) and reason in fleet_runner.BACKPRESSURE_REASONS:
                 return _Backpressure(reason)
             return reason if isinstance(reason, str) and reason else "infrastructure_error"
     return None
@@ -2239,6 +2239,8 @@ class PortfolioDaemonApp:
                     "consecutive_infra_errors": h.consecutive_infra_errors,
                     "infra_error_count": h.infra_error_count,
                     "backpressure_count": h.backpressure_count,
+                    "backpressure_streak": h.backpressure_streak,
+                    "backpressure_reason": h.backpressure_reason,
                     "circuit_open": h.circuit_open,
                     "pause_reason": h.pause_reason,
                     "recent_stderr_tails": list(h.recent_stderr_tails),

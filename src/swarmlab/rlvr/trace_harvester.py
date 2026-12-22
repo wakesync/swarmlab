@@ -34,8 +34,8 @@ Security and quality invariants:
   persisted in ``ledger/attempts/`` alongside a consistent non-escalated screen
   signal and zero full-verification receipts.
 - All text fields (``patch_diff``, ``tool_trace``, ``model_id``,
-  ``witness_meta``) pass through deterministic, idempotent secret redaction
-  plus ``swarmlab.harness.scrub.scrub_text``.
+  ``witness_meta``) pass through deterministic, idempotent secret redaction. A
+  credential, or a credential tag left by ``scrub_text``, blanks its whole field.
 - Output files refuse symlinks and write atomically via temp file + fsync +
   ``os.replace`` with cross-run incremental deduplication keyed on
   ``(attempt_id, receipt_id)``.
@@ -55,6 +55,7 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import sys
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
@@ -64,8 +65,24 @@ from pathlib import Path
 from typing import Final, Literal, cast
 
 from swarmlab.contracts import EvidenceLevel, MetricDirection, Verdict
+from swarmlab.contracts.ledger_import import file_view
 from swarmlab.core.relay import witnessed_median
-from swarmlab.harness.scrub import scrub_text
+from swarmlab.rlvr._secret_guard import (
+    REDACTED as _REDACTED,
+)
+from swarmlab.rlvr._secret_guard import (
+    classify_credential_key,
+    load_secrets_from_files,
+    redact_context_field,
+    redact_secrets,
+    split_and_redact_prompt,
+)
+from swarmlab.rlvr._secret_guard import (
+    credential_key as credential_key,
+)
+from swarmlab.rlvr._secret_guard import (
+    refuse_symlinks_in_path as _refuse_symlinks_in_path,
+)
 
 __all__ = [
     "DEFAULT_MAX_PATCH_BYTES",
@@ -96,7 +113,8 @@ DEFAULT_MIN_REPLICATES: Final[int] = 3
 DEFAULT_MIN_EVIDENCE_LEVEL: Final[int] = int(EvidenceLevel.LIMITED)
 DEFAULT_MAX_PATCH_BYTES: Final[int] = 262_144
 DEFAULT_MAX_TRACE_EVENTS: Final[int] = 256
-DEFAULT_MAX_TRACE_FIELD_CHARS: Final[int] = 2048
+# Retain larger JSON actions; the bridge rejects marked overflows as incomplete.
+DEFAULT_MAX_TRACE_FIELD_CHARS: Final[int] = 65_536
 
 type SplitKind = Literal["sft_positive", "rlvr_positive", "rlvr_negative"]
 type DirectionKind = Literal["minimize", "maximize"]
@@ -135,169 +153,9 @@ _NEGATIVE_REWARDS: Final[dict[str, float]] = {
     Verdict.FAIL.value: -0.5,
     "screen_rejected": -0.25,
 }
-_REDACTED: Final[str] = "[REDACTED]"
-_REDACTED_TAG_RE: Final[re.Pattern[str]] = re.compile(r"\[REDACTED(?::[a-z_]+)?\]")
 _RECORD_ID_RE: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{64}")
-_MAX_REDACT_PASSES: Final[int] = 8
 _MAX_READ_FILE_BYTES: Final[int] = 64 * 1024 * 1024
-
-# Assemble secret-shaped regex literals via concatenation so static hygiene
-# scanners (scripts/arch_lint.py) never see a raw credential prefix in source.
-_REDACT_RULES: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
-    # Private key PEM blocks first.
-    (
-        re.compile(
-            r"-----BEGIN "
-            + r"(?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?"
-            + r"-----END "
-            + r"(?:[A-Z0-9]+ )*PRIVATE KEY-----"
-        ),
-        _REDACTED,
-    ),
-    # URL embedded credentials (scheme://user:password@host).
-    (
-        re.compile(
-            r"([A-Za-z][A-Za-z0-9+.-]*://)"
-            r"(?!\[REDACTED(?::[a-z_]+)?\]@)[^\s/:@\"'`]*:[^\s/@\"'`]+(?=@)"
-        ),
-        r"\1" + _REDACTED,
-    ),
-    # Authorization header values (Bearer, Basic, Token, or bare credential).
-    (
-        re.compile(
-            r"(?i)(Authorization[ \t]*:[ \t]*)(?!\[REDACTED(?::[a-z_]+)?\])"
-            r"(?:(?:Bearer|Basic|Token)[ \t]+)?[^\s\r\n,;\"'`]+"
-        ),
-        r"\1" + _REDACTED,
-    ),
-    # Auth / API-key HTTP headers (either ':' or '=' separator).
-    (
-        re.compile(
-            r"(?i)((?:X-Swarmlab-(?:Worker|Control)-Token|X-Api-Key|Api-Key)"
-            r"[ \t]*[:=][ \t]*)(?!(?:[\"']?\[REDACTED(?::[a-z_]+)?\]))"
-            r"(?:\"[^\"\r\n]+\"|'[^'\r\n]+'|[^\s\r\n,;\"'`]+)"
-        ),
-        r"\1" + _REDACTED,
-    ),
-    # Standalone Bearer tokens outside an Authorization header.
-    (
-        re.compile(r"(?i)\bBearer[ \t]+(?!\[REDACTED(?::[a-z_]+)?\])[A-Za-z0-9._~+/=-]{8,}"),
-        _REDACTED,
-    ),
-    # Anthropic / OpenAI API keys.
-    (
-        re.compile(
-            r"(?<![A-Za-z0-9_])"
-            + r"sk"
-            + r"-(?:ant-[A-Za-z0-9_-]{8,}|(?:proj-|live-|test-)?[A-Za-z0-9_-]{10,})"
-        ),
-        _REDACTED,
-    ),
-    # GitHub personal access and OAuth tokens.
-    (
-        re.compile(
-            r"(?<![A-Za-z0-9_])(?:"
-            + r"gh"
-            + r"[pousr]_[A-Za-z0-9]{10,}|"
-            + r"github"
-            + r"_pat_[A-Za-z0-9_]{12,})"
-        ),
-        _REDACTED,
-    ),
-    # Slack tokens.
-    (
-        re.compile(r"\b" + r"xox" + r"[abprs]-[A-Za-z0-9-]+"),
-        _REDACTED,
-    ),
-    # Google API keys.
-    (
-        re.compile(r"(?<![A-Za-z0-9_])" + r"AI" + r"za[0-9A-Za-z_-]{16,}"),
-        _REDACTED,
-    ),
-    # AWS access key IDs.
-    (
-        re.compile(r"(?<![A-Z0-9])" + r"AK" + r"IA[0-9A-Z]{16}(?![A-Z0-9])"),
-        _REDACTED,
-    ),
-    # JWTs.
-    (
-        re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),
-        _REDACTED,
-    ),
-    # JSON double-quoted credential key-value pairs.
-    (
-        re.compile(
-            r'(?i)("(?:[A-Za-z0-9_-]*(?:password|secret|api[_-]?key|apikey|token))"'
-            r'[ \t]*:[ \t]*")(?!\[REDACTED(?::[a-z_]+)?\])[^"\r\n]+(")'
-        ),
-        r"\1" + _REDACTED + r"\2",
-    ),
-    # Single-quoted dict credential key-value pairs.
-    (
-        re.compile(
-            r"(?i)('(?:[A-Za-z0-9_-]*(?:password|secret|api[_-]?key|apikey|token))'"
-            r"[ \t]*:[ \t]*')(?!\[REDACTED(?::[a-z_]+)?\])[^'\r\n]+(')"
-        ),
-        r"\1" + _REDACTED + r"\2",
-    ),
-    # Env-var and key=value credential assignments, including underscore-prefixed
-    # names such as OPENAI_API_KEY=, SWARMLAB_WORKER_TOKEN=, ANTHROPIC_API_KEY=,
-    # *_TOKEN=, *_SECRET=, *_PASSWORD=, and *_API_KEY=.
-    (
-        re.compile(
-            r"""(?i)(\b(?:[A-Za-z0-9_]+_(?:api_key|apikey|token|secret|password)|"""
-            r"""api_key|apikey|access_token|auth_token|worker_token|control_token|"""
-            r"""secret|password)[ \t]*=[ \t]*)(?!(?:["']?\[REDACTED(?::[a-z_]+)?\]))"""
-            r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s;&,'"`]+)"""
-        ),
-        r"\1" + _REDACTED,
-    ),
-    # Hex or high-entropy values assigned to bare token=.
-    (
-        re.compile(
-            r"""(?i)(\btoken[ \t]*=[ \t]*)(?!(?:["']?\[REDACTED(?::[a-z_]+)?\]))"""
-            r"""(?:"[A-Za-z0-9._~+/=-]{8,}"|'[A-Za-z0-9._~+/=-]{8,}'|"""
-            r"""[0-9a-fA-F]{8,}\b|[A-Za-z0-9._~+/=-]{16,})"""
-        ),
-        r"\1" + _REDACTED,
-    ),
-)
-
-
-def redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
-    """Deterministically redact credentials, tokens, and caller secrets from text.
-
-    Replaces matched secrets with ``[REDACTED]`` and also applies
-    ``swarmlab.harness.scrub.scrub_text``. Caller ``extra_secrets`` are matched
-    in a single non-re-entrant pass that preserves already-emitted ``[REDACTED]``
-    markers, guaranteeing strict idempotency even for substrings of ``[REDACTED]``.
-    """
-    if not text:
-        return text
-
-    cleaned_extras = sorted(
-        {secret for secret in extra_secrets if secret and secret.strip()},
-        key=len,
-        reverse=True,
-    )
-    extra_pattern: re.Pattern[str] | None = None
-    if cleaned_extras:
-        extra_pattern = re.compile(
-            r"\[REDACTED(?::[a-z_]+)?\]|" + "|".join(re.escape(secret) for secret in cleaned_extras)
-        )
-
-    current = text
-    for _ in range(_MAX_REDACT_PASSES):
-        previous = current
-        for pattern, replacement in _REDACT_RULES:
-            current = pattern.sub(replacement, current)
-        scrubbed, _ = scrub_text(current)
-        current = _REDACTED_TAG_RE.sub(_REDACTED, scrubbed)
-        if extra_pattern is not None:
-            current = extra_pattern.sub(_REDACTED, current)
-        if current == previous:
-            return current
-    return current
+_PATCH_REDACT_MARGIN_BYTES: Final[int] = 4096
 
 
 def _redact_obj(
@@ -322,10 +180,24 @@ def _redact_obj(
         out: dict[str, object] = {}
         for k, v in mapping.items():
             key_str = redact_secrets(str(k), extra_secrets)
-            out[key_str] = _redact_obj(v, extra_secrets, max_str_chars=max_str_chars)
+            key_class = classify_credential_key(str(k))
+            if key_class == "strong" or (
+                key_class == "ambiguous" and isinstance(v, (str, Mapping, list, tuple))
+            ):
+                out[key_str] = _REDACTED
+            else:
+                out[key_str] = _redact_obj(v, extra_secrets, max_str_chars=max_str_chars)
         return out
     if isinstance(value, (list, tuple)):
         seq = cast(Sequence[object], value)
+        if (
+            len(seq) == 2
+            and isinstance(seq[0], str)
+            and isinstance(seq[1], str)
+            and seq[1]
+            and credential_key(seq[0])
+        ):
+            return [redact_secrets(seq[0], extra_secrets), _REDACTED]
         return [_redact_obj(item, extra_secrets, max_str_chars=max_str_chars) for item in seq]
     redacted = redact_secrets(str(value), extra_secrets)
     if len(redacted) > max_str_chars:
@@ -421,6 +293,7 @@ class HarvestConfig:
     include_non_improving: bool = True
     include_negatives: bool = False
     extra_secrets: tuple[str, ...] = ()
+    extra_secrets_files: tuple[str | Path, ...] = ()
     max_patch_bytes: int = DEFAULT_MAX_PATCH_BYTES
     max_trace_events: int = DEFAULT_MAX_TRACE_EVENTS
     max_trace_field_chars: int = DEFAULT_MAX_TRACE_FIELD_CHARS
@@ -472,12 +345,21 @@ class HarvestedTrace:
     tool_trace: tuple[dict[str, object], ...]
     witness_meta: dict[str, object]
     schema_version: int = SCHEMA_VERSION
+    parent_attempt_id: str | None = None
+    root_attempt_id: str | None = None
+    lineage_attempt_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.schema_version != SCHEMA_VERSION:
             raise ValueError(f"unsupported schema_version: {self.schema_version!r}")
         if not self.record_id or not self.run_id or not self.problem_id or not self.attempt_id:
             raise ValueError("record_id, run_id, problem_id, and attempt_id must be non-empty")
+        if self.parent_attempt_id is not None and not _as_nonempty_str(self.parent_attempt_id):
+            raise ValueError("invalid parent_attempt_id")
+        if self.root_attempt_id is not None and not _as_nonempty_str(self.root_attempt_id):
+            raise ValueError("invalid root_attempt_id")
+        if any(not _as_nonempty_str(aid) for aid in self.lineage_attempt_ids):
+            raise ValueError("lineage_attempt_ids must contain only non-empty strings")
         if self.split not in _VALID_SPLITS:
             raise ValueError(f"invalid split: {self.split!r}")
         if not self.verdict:
@@ -514,6 +396,9 @@ class HarvestedTrace:
             "run_id": self.run_id,
             "problem_id": self.problem_id,
             "attempt_id": self.attempt_id,
+            "parent_attempt_id": self.parent_attempt_id,
+            "root_attempt_id": self.root_attempt_id,
+            "lineage_attempt_ids": list(self.lineage_attempt_ids),
             "receipt_id": self.receipt_id,
             "model_id": self.model_id,
             "base_sha": self.base_sha,
@@ -548,6 +433,7 @@ class HarvestReport:
     rejected_vacuous: int = 0
     rejected_unverified: int = 0
     skipped_corrupt: int = 0
+    unverified_transcripts: int = 0
     schema_version: int = SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, object]:
@@ -562,6 +448,7 @@ class HarvestReport:
             "rejected_vacuous": self.rejected_vacuous,
             "rejected_unverified": self.rejected_unverified,
             "skipped_corrupt": self.skipped_corrupt,
+            "unverified_transcripts": self.unverified_transcripts,
         }
 
 
@@ -576,6 +463,7 @@ class _MutableCounters:
     rejected_vacuous: int = 0
     rejected_unverified: int = 0
     skipped_corrupt: int = 0
+    unverified_transcripts: int = 0
 
     def freeze(self) -> HarvestReport:
         return HarvestReport(
@@ -588,6 +476,7 @@ class _MutableCounters:
             rejected_vacuous=self.rejected_vacuous,
             rejected_unverified=self.rejected_unverified,
             skipped_corrupt=self.skipped_corrupt,
+            unverified_transcripts=self.unverified_transcripts,
         )
 
 
@@ -634,6 +523,7 @@ class _ParsedAttempt:
     model_id: str | None
     patch_diff: str
     metadata: dict[str, str]
+    parent_attempt_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -690,9 +580,12 @@ class _TelemetryIndex:
 def _read_text_nofollow(path: Path, *, max_bytes: int = _MAX_READ_FILE_BYTES) -> str:
     if path.is_symlink():
         raise ValueError(f"refusing symlink path: {path}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(path, flags)
     try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"path is not a regular file: {path}")
         chunks: list[bytes] = []
         total = 0
         while True:
@@ -834,6 +727,14 @@ def _load_attempts(ledger_dir: Path, counters: _MutableCounters) -> dict[str, _P
         if attempt_id is None or problem_id is None or patch_diff is None:
             counters.skipped_corrupt += 1
             continue
+        raw_parent = obj.get("parent_attempt_id")
+        if raw_parent is None:
+            parent_attempt_id: str | None = None
+        elif isinstance(raw_parent, str):
+            parent_attempt_id = raw_parent.strip() or None
+        else:
+            counters.skipped_corrupt += 1
+            continue
         base_sha = _as_nonempty_str(obj.get("base_sha"))
         model_obj = _as_dict(obj.get("model"))
         model_id = _as_nonempty_str(model_obj.get("model_name")) if model_obj else None
@@ -851,8 +752,40 @@ def _load_attempts(ledger_dir: Path, counters: _MutableCounters) -> dict[str, _P
             model_id=model_id,
             patch_diff=patch_diff,
             metadata=metadata,
+            parent_attempt_id=parent_attempt_id,
         )
     return attempts
+
+
+def _resolve_attempt_lineage(
+    attempt_id: str,
+    attempts: Mapping[str, _ParsedAttempt],
+) -> tuple[str | None, str, tuple[str, ...]]:
+    """Resolve ``(parent_attempt_id, root_attempt_id, lineage_attempt_ids)`` for an attempt.
+
+    Walks ``parent_attempt_id`` across the full ledger (including ancestors that
+    are not exported). ``lineage_attempt_ids`` lists discovered ancestors from
+    direct parent to root (excluding ``attempt_id``). Cycles terminate
+    deterministically using ``min(visited)`` as the canonical root.
+    """
+    current = attempts.get(attempt_id)
+    direct_parent = current.parent_attempt_id if current is not None else None
+    visited: set[str] = {attempt_id}
+    ancestors: list[str] = []
+    root = attempt_id
+    next_parent = direct_parent
+    while next_parent is not None:
+        if next_parent in visited:
+            root = min(visited)
+            break
+        visited.add(next_parent)
+        ancestors.append(next_parent)
+        root = next_parent
+        parent_obj = attempts.get(next_parent)
+        if parent_obj is None:
+            break
+        next_parent = parent_obj.parent_attempt_id
+    return direct_parent, root, tuple(ancestors)
 
 
 def _load_receipts(ledger_dir: Path, counters: _MutableCounters) -> _ReceiptIndex:
@@ -1008,6 +941,143 @@ def _load_relay_batches(
     return batches_by_problem, corrupt_problems
 
 
+# live_agent appends this budget reminder to the previous message AFTER
+# recording its ToolStep. Preserve it in replay, including on the user turn.
+_METER = re.compile(
+    r"\nTurn ([0-9]{1,9})/([0-9]{1,9})\. (?:75% warning: prepare to finish\.|90% warning: finish now\.)? "
+    r"Tokens used: [0-9]+; spent: [0-9]+ microdollars; tool output cap per call: [0-9]+ bytes\."
+)
+
+
+def _visible(summary: object, content: object, turn: int) -> str:
+    # Both ledger surfaces are already scrubbed. Compare before the harvester's
+    # additional lossy redaction. Never accept either storage boundary.
+    if not isinstance(summary, str) or not isinstance(content, str):
+        raise ValueError
+    if (
+        summary.endswith("... [TRUNCATED]")
+        or len(summary) >= 16000
+        or len(content) >= 65536
+        or not content.startswith(summary)
+    ):
+        raise ValueError
+    if content != summary:
+        meter = _METER.fullmatch(content[len(summary) :])
+        if not turn or not meter or int(meter[1]) != turn or int(meter[2]) < turn:
+            raise ValueError
+    return content
+
+
+def _verify_transcript(
+    ledger: Path, trajectory: dict[str, object], steps: list[dict[str, object]]
+) -> str:
+    tid = _as_str(trajectory.get("trajectory_id")) or ""
+    directory = ledger / "transcripts"
+    if not re.fullmatch("[a-f0-9]{64}", tid) or directory.is_symlink():
+        return "missing_transcript"
+    path = directory / f"{tid}.json"
+    try:
+        if not path.is_file():
+            return "missing_transcript"
+        raw = _read_text_nofollow(path)
+        if "\ufffd" in raw:
+            raise ValueError
+        doc = _as_dict(json.loads(raw, object_pairs_hook=_unique_fields)) or {}
+        messages = _as_list((_as_dict(doc.get("transcript")) or {}).get("messages"))
+        if not messages or len(messages) < 3:
+            raise ValueError
+    except (ValueError, OSError, RecursionError):
+        return "invalid_transcript"
+    if any(
+        doc.get(key) != trajectory.get(key) for key in ("trajectory_id", "attempt_id", "problem_id")
+    ):
+        return "transcript_mismatch"
+    traj_rid = trajectory.get("receipt_id")
+    doc_rid = doc.get("receipt_id")
+    if (traj_rid is not None and not isinstance(traj_rid, str)) or (
+        doc_rid is not None and not isinstance(doc_rid, str)
+    ):
+        return "transcript_mismatch"
+    if traj_rid != doc_rid:
+        return "transcript_mismatch"
+    try:
+        system, user = (_as_dict(x) or {} for x in messages[:2])
+        if (
+            system.get("role") != "system"
+            or user.get("role") != "user"
+            or not isinstance(system.get("content"), str)
+            or not isinstance(user.get("content"), str)
+            or steps[0].get("tool") != "prompt"
+        ):
+            raise ValueError
+        sys_text = str(system["content"])
+        user_text = str(user["content"])
+        prompt = _visible(steps[0].get("input_summary"), sys_text + "\n\n" + user_text, 1)
+        seen: set[str] = set()
+        outputs: list[tuple[int, str]] = []
+        i, j = 1, 2
+        number = 1
+        while j < len(messages):
+            number += 1
+            turn = _as_dict(messages[j]) or {}
+            calls = _as_list(turn.get("tool_calls"))
+            if turn.get("role") != "assistant" or not calls or steps[i]["tool"] != "llm.turn":
+                raise ValueError
+            action = (
+                _as_dict(
+                    json.loads(str(steps[i]["output_summary"]), object_pairs_hook=_unique_fields)
+                )
+                or {}
+            )
+            # Native tool-only turns serialize absent assistant text as null or "".
+            expected, actual = action.get("content"), turn.get("content")
+            if expected != actual and not (expected in (None, "") and actual in (None, "")):
+                raise ValueError
+            i += 1
+            j += 1
+            for item in calls:
+                call = _as_dict(item) or {}
+                fn = _as_dict(call.get("function")) or {}
+                cid = _as_nonempty_str(call.get("id"))
+                result = _as_dict(messages[j]) or {}
+                if (
+                    not cid
+                    or cid in seen
+                    or result.get("role") != "tool"
+                    or result.get("tool_call_id") != cid
+                    or fn.get("name") != steps[i]["tool"]
+                ):
+                    raise ValueError
+                seen.add(cid)
+                args = [
+                    json.dumps(
+                        json.loads(_as_str(value) or "", object_pairs_hook=_unique_fields),
+                        sort_keys=True,
+                        allow_nan=False,
+                    )
+                    for value in (fn["arguments"], steps[i]["input_summary"])
+                ]
+                if args[0] != args[1]:
+                    raise ValueError
+                position = number if item is calls[-1] and j + 1 < len(messages) else 0
+                visible = _visible(steps[i]["output_summary"], result.get("content"), position)
+                outputs.append((i, visible))
+                i += 1
+                j += 1
+        if any(s["tool"] not in ("witness.verify", "witness.screen") for s in steps[i:]):
+            raise ValueError
+    except (IndexError, KeyError, ValueError, RecursionError):
+        return "transcript_mismatch"
+    steps[0].update(
+        input_summary=prompt,
+        prompt_complete=True,
+        prompt_split_index=len(sys_text),
+    )
+    for index, visible in outputs:
+        steps[index].update(output_summary=visible, observation_complete=True)
+    return "verified"
+
+
 def _load_trajectory_steps(
     ledger_dir: Path, counters: _MutableCounters
 ) -> dict[tuple[str, str], list[dict[str, object]]]:
@@ -1028,8 +1098,8 @@ def _load_trajectory_steps(
             if not line:
                 continue
             try:
-                parsed: object = json.loads(line)
-            except ValueError:
+                parsed: object = json.loads(line, object_pairs_hook=_unique_fields)
+            except (ValueError, RecursionError):
                 counters.skipped_corrupt += 1
                 continue
             obj = _as_dict(parsed)
@@ -1042,6 +1112,7 @@ def _load_trajectory_steps(
             if attempt_id is None or problem_id is None or steps_raw is None:
                 continue
             bucket = steps_by_key.setdefault((attempt_id, problem_id), [])
+            start = len(bucket)
             for item in steps_raw:
                 step = _as_dict(item)
                 if step is None:
@@ -1055,11 +1126,28 @@ def _load_trajectory_steps(
                     "step_index": _as_int(step.get("step_index")),
                     "tool": tool_name,
                     "input_summary": _as_str(step.get("input_summary")) or "",
-                    "output_summary": _as_str(step.get("output_summary")) or "",
+                    "output_summary": _as_str(step.get("output_summary")),
                     "exit_code": _as_int(step.get("exit_code")),
                     "duration_ms": _as_int(step.get("duration_ms")),
                 }
                 bucket.append(normalized)
+            segment = bucket[start:]
+            raw_traj_rid = obj.get("receipt_id")
+            traj_rid_valid = raw_traj_rid is None or (
+                isinstance(raw_traj_rid, str) and bool(raw_traj_rid.strip())
+            )
+            reason = (
+                _verify_transcript(ledger_dir, obj, segment)
+                if len(segment) == len(steps_raw) and traj_rid_valid
+                else "transcript_mismatch"
+            )
+            if isinstance(raw_traj_rid, str) and raw_traj_rid.strip():
+                for record in segment:
+                    record["_trajectory_receipt_id"] = raw_traj_rid
+            if reason != "verified":
+                counters.unverified_transcripts += 1
+                for record in segment:
+                    record.update(observation_complete=False, observation_error=reason)
     return steps_by_key
 
 
@@ -1373,15 +1461,34 @@ def _load_telemetry(
         attempt_id = _as_nonempty_str(payload.get("attempt_id"))
         model_id = _as_nonempty_str(event_obj.get("model_id"))
 
+        # MAP-Elites niche.selected events reference earlier archive attempts as
+        # seeds for later runs; they do not assert run/rollout ownership.
+        event_name = _as_str(payload.get("event")) or ""
+        metric_name = _as_str(payload.get("name")) or ""
+        is_niche_reference = (
+            kind_raw == "niche.selected"
+            or event_name == "niche.selected"
+            or metric_name == "niche_selected"
+            or (
+                (
+                    kind_raw == "niche.error"
+                    or event_name == "niche.error"
+                    or metric_name == "niche_error"
+                )
+                and _as_str(payload.get("operation")) == "select"
+            )
+        )
+
         # Track ownership mappings across ALL rows first so cross-run / cross-attempt
         # collisions are always caught even when expected_run_id is specified.
-        if rollout_id is not None and event_run_id is not None:
-            rollout_run_ids.setdefault(rollout_id, set()).add(event_run_id)
-        if attempt_id is not None and event_run_id is not None:
-            attempt_run_ids.setdefault(attempt_id, set()).add(event_run_id)
-        if attempt_id is not None and rollout_id is not None:
-            rollout_to_attempts.setdefault(rollout_id, set()).add(attempt_id)
-            attempt_to_rollouts.setdefault(attempt_id, set()).add(rollout_id)
+        if not is_niche_reference:
+            if rollout_id is not None and event_run_id is not None:
+                rollout_run_ids.setdefault(rollout_id, set()).add(event_run_id)
+            if attempt_id is not None and event_run_id is not None:
+                attempt_run_ids.setdefault(attempt_id, set()).add(event_run_id)
+            if attempt_id is not None and rollout_id is not None:
+                rollout_to_attempts.setdefault(rollout_id, set()).add(attempt_id)
+                attempt_to_rollouts.setdefault(attempt_id, set()).add(rollout_id)
 
         # Do not ingest foreign-run events into payloads/traces when expected_run_id is known.
         if (
@@ -1663,6 +1770,13 @@ def _ownership_matches(
     )
 
 
+def _unique_fields(items: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError("duplicate field")
+    return result
+
+
 def _build_tool_trace(
     *,
     run_id: str,
@@ -1676,7 +1790,12 @@ def _build_tool_trace(
     trajectory_steps: Mapping[tuple[str, str], list[dict[str, object]]],
     config: HarvestConfig,
     counters: _MutableCounters,
+    verified_receipt_ids: frozenset[str] = frozenset(),
+    extra_secrets: Sequence[str] | None = None,
 ) -> tuple[dict[str, object], ...]:
+    effective_extras: Sequence[str] = (
+        config.extra_secrets if extra_secrets is None else extra_secrets
+    )
     raw_entries: list[dict[str, object]] = []
     rollout_allowed = (
         rollout_id is not None and not is_ambiguous_attempt and rollout_id not in ambiguous_rollouts
@@ -1734,19 +1853,111 @@ def _build_tool_trace(
                 raw_entries.append(tentry.entry)
 
     traj_key = (attempt_id, problem_id)
-    if traj_key in trajectory_steps:
-        raw_entries.extend(trajectory_steps[traj_key])
+    steps = [dict(step) for step in trajectory_steps.get(traj_key, [])]
+    # Verify any receipt_id recorded on the trajectory/transcript against the
+    # attempt's verified receipts; forged or unverified receipt_ids fail closed.
+    traj_receipt_mismatch = False
+    for step in steps:
+        traj_rid = step.pop("_trajectory_receipt_id", None)
+        if isinstance(traj_rid, str) and traj_rid not in verified_receipt_ids:
+            traj_receipt_mismatch = True
+    if traj_receipt_mismatch:
+        if any(step.get("observation_complete") is True for step in steps):
+            counters.unverified_transcripts += 1
+        for step in steps:
+            step["observation_complete"] = False
+            step["observation_error"] = "transcript_mismatch"
 
-    bounded = raw_entries[: config.max_trace_events]
+    bounded = (steps + raw_entries)[: config.max_trace_events]
+    if len(steps) > config.max_trace_events:
+        bounded[0] = {**bounded[0], "trajectory_clipped": True}
     redacted_entries: list[dict[str, object]] = []
     for entry in bounded:
+        # Preserve verified system/user boundary when redacting trajectory prompts so
+        # a credential in user does not wipe the system tool inventory, while a blank
+        # line inside a multiline secret/PGP block in system never leaks into user.
+        if (
+            entry.get("source") == "trajectory"
+            and entry.get("tool") == "prompt"
+            and isinstance(entry.get("input_summary"), str)
+        ):
+            raw_prompt = cast(str, entry["input_summary"])
+            prompt_verified = entry.get("prompt_complete") is True
+            raw_split_idx = entry.get("prompt_split_index")
+            split_idx = raw_split_idx if (prompt_verified and type(raw_split_idx) is int) else None
+            red_sys, red_user, had_sep = split_and_redact_prompt(
+                raw_prompt, effective_extras, split_index=split_idx
+            )
+            if had_sep:
+                red_prompt = red_sys + "\n\n" + red_user
+                new_split_idx: int | None = len(red_sys) if prompt_verified else None
+            else:
+                red_prompt = red_user
+                new_split_idx = None
+            if len(red_prompt) > config.max_trace_field_chars:
+                red_prompt = red_prompt[: config.max_trace_field_chars - 15] + "... [TRUNCATED]"
+                new_split_idx = None
+            entry = {**entry, "input_summary": ""}
+            cleaned = _redact_obj(
+                entry,
+                effective_extras,
+                max_str_chars=config.max_trace_field_chars,
+            )
+            cleaned_dict = _as_dict(cleaned)
+            if cleaned_dict is not None:
+                cleaned_dict["input_summary"] = red_prompt
+                if new_split_idx is not None:
+                    cleaned_dict["prompt_split_index"] = new_split_idx
+                else:
+                    cleaned_dict.pop("prompt_split_index", None)
+                redacted_entries.append(cleaned_dict)
+            continue
+
+        # Decode the JSON envelope before applying regexes to its string leaves.
+        field = "output_summary" if entry.get("tool") == "llm.turn" else "input_summary"
+        raw = entry.get(field)
+        encoded: str | None = None
+        if (
+            entry.get("source") == "trajectory"
+            and entry.get("tool") != "prompt"
+            and isinstance(raw, str)
+            and raw.lstrip().startswith("{")
+        ):
+            try:
+                decoded: object = json.loads(raw, object_pairs_hook=_unique_fields)
+                safe = _redact_obj(
+                    decoded, effective_extras, max_str_chars=config.max_trace_field_chars
+                )
+                encoded = json.dumps(safe, ensure_ascii=False) if safe != decoded else raw
+                encoded.encode("utf-8")
+                if len(encoded) > config.max_trace_field_chars:
+                    encoded = "... [TRUNCATED]"
+            except (ValueError, RecursionError):
+                encoded = "... [TRUNCATED]"
+            entry = {**entry, field: ""}
+        # For non-llm.turn trajectory steps, output_summary is tool context:
+        # a literal extra secret blanks the whole field too, not just a detected credential.
+        ctx_output: str | None = None
+        if (
+            entry.get("source") == "trajectory"
+            and entry.get("tool") not in ("prompt", "llm.turn")
+            and isinstance(entry.get("output_summary"), str)
+        ):
+            ctx_output = redact_context_field(cast(str, entry["output_summary"]), effective_extras)
+            if len(ctx_output) > config.max_trace_field_chars:
+                ctx_output = ctx_output[: config.max_trace_field_chars - 15] + "... [TRUNCATED]"
+            entry = {**entry, "output_summary": ""}
         cleaned = _redact_obj(
             entry,
-            config.extra_secrets,
+            effective_extras,
             max_str_chars=config.max_trace_field_chars,
         )
         cleaned_dict = _as_dict(cleaned)
         if cleaned_dict is not None:
+            if encoded is not None:
+                cleaned_dict[field] = encoded
+            if ctx_output is not None:
+                cleaned_dict["output_summary"] = ctx_output
             redacted_entries.append(cleaned_dict)
     return tuple(redacted_entries)
 
@@ -1983,6 +2194,7 @@ def _harvest_single_run(
     config: HarvestConfig,
     seen_record_ids: set[str],
     counters: _MutableCounters,
+    effective_extras: Sequence[str] = (),
 ) -> list[HarvestedTrace]:
     if run_dir.is_symlink() or not run_dir.is_dir():
         raise ValueError(f"run_dir must be an existing non-symlink directory: {run_dir}")
@@ -1993,12 +2205,15 @@ def _harvest_single_run(
     telemetry = _load_telemetry(run_dir, counters, expected_run_id=status.run_id)
     journals = _load_journals(run_dir, counters)
 
-    ledger_dir = run_dir / "ledger"
-    problems, corrupt_problems = _load_problems(ledger_dir, counters)
-    attempts = _load_attempts(ledger_dir, counters)
-    receipt_index = _load_receipts(ledger_dir, counters)
-    relay_batches, corrupt_relay_problems = _load_relay_batches(run_dir, ledger_dir, counters)
-    trajectory_steps = _load_trajectory_steps(ledger_dir, counters)
+    ledger_root = run_dir / "ledger"
+    if ledger_root.is_symlink():
+        raise ValueError("symlinked ledger")
+    with file_view(ledger_root) as ledger_dir:
+        problems, corrupt_problems = _load_problems(ledger_dir, counters)
+        attempts = _load_attempts(ledger_dir, counters)
+        receipt_index = _load_receipts(ledger_dir, counters)
+        relay_batches, corrupt_relay_problems = _load_relay_batches(run_dir, ledger_dir, counters)
+        trajectory_steps = _load_trajectory_steps(ledger_dir, counters)
 
     run_id = status.run_id or telemetry.run_id or run_dir.name
     resolved_rollouts, ambiguous_rollouts, ambiguous_attempts = _resolve_attempt_rollouts(
@@ -2202,13 +2417,31 @@ def _harvest_single_run(
             counters.rejected_unverified += 1
             continue
 
-        # Build redacted patch_diff (check vacuity before truncation).
+        # Build redacted patch_diff (check vacuity before truncation; bound huge
+        # patches with a margin before redaction so O(N) work stays bounded).
         raw_patch = attempt.patch_diff
         patch_is_vacuous = raw_patch.strip() == ""
+        raw_patch_bytes = raw_patch.encode("utf-8")
+        patch_limit = config.max_patch_bytes + _PATCH_REDACT_MARGIN_BYTES
+        patch_pre_clipped = len(raw_patch_bytes) > patch_limit
+        bounded_patch = (
+            raw_patch_bytes[:patch_limit].decode("utf-8", errors="ignore")
+            if patch_pre_clipped
+            else raw_patch
+        )
         redacted_patch = _truncate_utf8(
-            redact_secrets(raw_patch, config.extra_secrets),
+            redact_secrets(bounded_patch, effective_extras),
             config.max_patch_bytes,
         )
+        # A blanked patch must stay exactly `[REDACTED]` so the bridge can group it.
+        if (
+            patch_pre_clipped
+            and redacted_patch != _REDACTED
+            and not redacted_patch.endswith("... [TRUNCATED]")
+        ):
+            redacted_patch = _truncate_utf8(
+                redacted_patch + "\n... [TRUNCATED]", config.max_patch_bytes
+            )
 
         raw_model_id = attempt.model_id or (
             telemetry.model_by_rollout.get(rollout_id)
@@ -2216,7 +2449,7 @@ def _harvest_single_run(
             else None
         )
         model_id = (
-            redact_secrets(raw_model_id, config.extra_secrets) if raw_model_id is not None else None
+            redact_secrets(raw_model_id, effective_extras) if raw_model_id is not None else None
         )
         base_sha = attempt.base_sha or (problem_meta.base_sha if problem_meta is not None else None)
 
@@ -2423,11 +2656,27 @@ def _harvest_single_run(
                 continue
 
         assert split is not None
-        record_id = compute_record_id(attempt_id, final_receipt_id)
+        safe_run_id = redact_secrets(run_id, effective_extras)
+        safe_problem_id = redact_secrets(attempt.problem_id, effective_extras)
+        safe_attempt_id = redact_secrets(attempt_id, effective_extras)
+        raw_parent_id, raw_root_id, raw_lineage_ids = _resolve_attempt_lineage(attempt_id, attempts)
+        safe_parent_id = (
+            redact_secrets(raw_parent_id, effective_extras) if raw_parent_id is not None else None
+        )
+        safe_root_id = redact_secrets(raw_root_id, effective_extras)
+        safe_lineage_ids = tuple(redact_secrets(anc, effective_extras) for anc in raw_lineage_ids)
+        safe_receipt_id = (
+            redact_secrets(final_receipt_id, effective_extras)
+            if final_receipt_id is not None
+            else None
+        )
+        safe_base_sha = redact_secrets(base_sha, effective_extras) if base_sha is not None else None
+        record_id = compute_record_id(safe_attempt_id, safe_receipt_id)
         if record_id in seen_record_ids:
             counters.duplicates_skipped += 1
             continue
 
+        verified_receipt_ids = frozenset(r.receipt_id for r in samples)
         tool_trace = _build_tool_trace(
             run_id=run_id,
             attempt_id=attempt_id,
@@ -2438,6 +2687,8 @@ def _harvest_single_run(
             journals=journals,
             telemetry=telemetry,
             trajectory_steps=trajectory_steps,
+            verified_receipt_ids=verified_receipt_ids,
+            extra_secrets=effective_extras,
             config=config,
             counters=counters,
         )
@@ -2446,17 +2697,17 @@ def _harvest_single_run(
             oracle_payload=oracle_payload,
             screen_payload=screen_payload,
             security_acceptance=final_security_acceptance,
-            extra_secrets=config.extra_secrets,
+            extra_secrets=effective_extras,
         )
 
         trace = HarvestedTrace(
             record_id=record_id,
-            run_id=run_id,
-            problem_id=attempt.problem_id,
-            attempt_id=attempt_id,
-            receipt_id=final_receipt_id,
+            run_id=safe_run_id,
+            problem_id=safe_problem_id,
+            attempt_id=safe_attempt_id,
+            receipt_id=safe_receipt_id,
             model_id=model_id,
-            base_sha=base_sha,
+            base_sha=safe_base_sha,
             split=split,
             verdict=final_verdict,
             evidence_level=final_evidence_level,
@@ -2469,6 +2720,9 @@ def _harvest_single_run(
             patch_diff=redacted_patch,
             tool_trace=tool_trace,
             witness_meta=witness_meta,
+            parent_attempt_id=safe_parent_id,
+            root_attempt_id=safe_root_id,
+            lineage_attempt_ids=safe_lineage_ids,
         )
 
         seen_record_ids.add(record_id)
@@ -2484,6 +2738,12 @@ def _harvest_single_run(
     return traces
 
 
+def _resolve_effective_extras(config: HarvestConfig) -> tuple[str, ...]:
+    if not config.extra_secrets_files:
+        return config.extra_secrets
+    return (*config.extra_secrets, *load_secrets_from_files(config.extra_secrets_files))
+
+
 def harvest_run(
     run_dir: Path | str,
     config: HarvestConfig | None = None,
@@ -2492,9 +2752,12 @@ def harvest_run(
 ) -> tuple[list[HarvestedTrace], HarvestReport]:
     """Harvest verified traces from a single completed SwarmLab run directory."""
     cfg = config or HarvestConfig()
+    effective_extras = _resolve_effective_extras(cfg)
     seen: set[str] = seen_record_ids if seen_record_ids is not None else set()
     counters = _MutableCounters()
-    traces = _harvest_single_run(Path(run_dir), cfg, seen, counters)
+    traces = _harvest_single_run(
+        Path(run_dir), cfg, seen, counters, effective_extras=effective_extras
+    )
     return traces, counters.freeze()
 
 
@@ -2506,11 +2769,14 @@ def harvest_runs(
 ) -> tuple[list[HarvestedTrace], HarvestReport]:
     """Harvest verified traces across multiple run directories with deduplication."""
     cfg = config or HarvestConfig()
+    effective_extras = _resolve_effective_extras(cfg)
     seen: set[str] = {rid for rid in existing_record_ids if rid}
     counters = _MutableCounters()
     all_traces: list[HarvestedTrace] = []
     for raw_dir in run_dirs:
-        traces = _harvest_single_run(Path(raw_dir), cfg, seen, counters)
+        traces = _harvest_single_run(
+            Path(raw_dir), cfg, seen, counters, effective_extras=effective_extras
+        )
         all_traces.extend(traces)
     return all_traces, counters.freeze()
 
@@ -2518,8 +2784,7 @@ def harvest_runs(
 def _load_record_index_file(
     path: Path, *, require_valid_jsonl: bool
 ) -> tuple[set[str], list[str], int]:
-    if path.is_symlink():
-        raise ValueError(f"refusing symlink index path: {path}")
+    _refuse_symlinks_in_path(path)
     if not path.exists():
         return set(), [], 0
     if not path.is_file():
@@ -2583,14 +2848,12 @@ def load_existing_record_ids(path: Path | str) -> tuple[set[str], list[str], int
 
 
 def _atomic_write_text(target: Path, payload: str) -> None:
-    if target.is_symlink():
-        raise ValueError(f"refusing to write to symlink output path: {target}")
+    _refuse_symlinks_in_path(target)
     if target.exists() and target.is_dir():
         raise ValueError(f"output path is a directory: {target}")
-    if target.parent.is_symlink():
-        raise ValueError(f"refusing symlink parent directory: {target.parent}")
 
     target.parent.mkdir(parents=True, exist_ok=True)
+    _refuse_symlinks_in_path(target.parent)
     data = payload.encode("utf-8")
 
     with tempfile.NamedTemporaryFile(
@@ -2642,15 +2905,13 @@ def harvest_to_jsonl(
 ) -> HarvestReport:
     """Harvest verified traces across ``run_dirs`` and write atomically to JSONL."""
     target = Path(out_path)
-    if target.is_symlink():
-        raise ValueError(f"refusing to write to symlink output path: {target}")
+    _refuse_symlinks_in_path(target)
     if target.exists() and target.is_dir():
         raise ValueError(f"output path is a directory: {target}")
 
     report_target = Path(report_json) if report_json is not None else None
     if report_target is not None:
-        if report_target.is_symlink():
-            raise ValueError(f"refusing to write to symlink report path: {report_target}")
+        _refuse_symlinks_in_path(report_target)
         if report_target.exists() and report_target.is_dir():
             raise ValueError(f"report path is a directory: {report_target}")
 
@@ -2672,6 +2933,7 @@ def harvest_to_jsonl(
     traces, raw_report = harvest_runs(run_dirs, config=config, existing_record_ids=seen_ids)
     report = HarvestReport(
         runs_scanned=raw_report.runs_scanned,
+        unverified_transcripts=raw_report.unverified_transcripts,
         records_written=raw_report.records_written,
         sft_positive=raw_report.sft_positive,
         rlvr_positive=raw_report.rlvr_positive,
@@ -2683,6 +2945,8 @@ def harvest_to_jsonl(
     )
 
     output_lines = [*preserved_lines, *(trace.to_json() for trace in traces)]
+    if any(len(line.encode()) > 2 * 1024 * 1024 for line in output_lines):
+        raise ValueError("harvest record exceeds line limit")
     serialized = ("\n".join(output_lines) + "\n") if output_lines else ""
     _atomic_write_text(target, serialized)
 
@@ -2771,6 +3035,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Additional literal secret string to redact (repeatable).",
     )
     parser.add_argument(
+        "--secrets-file",
+        action="append",
+        default=[],
+        dest="extra_secrets_files",
+        help="Path to a file of exact-match secrets (one per line) to redact (repeatable).",
+    )
+    parser.add_argument(
         "--max-patch-bytes",
         type=int,
         default=DEFAULT_MAX_PATCH_BYTES,
@@ -2810,6 +3081,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             include_non_improving=not bool(args.exclude_non_improving),
             include_negatives=bool(args.include_negatives),
             extra_secrets=tuple(cast(list[str], args.extra_secrets)),
+            extra_secrets_files=tuple(cast(list[str], args.extra_secrets_files)),
             max_patch_bytes=cast(int, args.max_patch_bytes),
             max_trace_events=cast(int, args.max_trace_events),
             max_trace_field_chars=cast(int, args.max_trace_field_chars),

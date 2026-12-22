@@ -28,6 +28,11 @@ class SandboxKind(StrEnum):
     LOCAL_PROCESS = "local_process"
 
 
+# Stable failure_reason values shared by the Witness and remote agent.
+SCAN_TIMEOUT = "source check deadline exceeded"
+SCAN_FAILED = "source check worker failed"
+
+
 class Verdict(StrEnum):
     """Deterministic outcome emitted by the independent Witness."""
 

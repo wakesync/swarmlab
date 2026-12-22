@@ -659,6 +659,8 @@ class PortfolioSupervisor:
                         consecutive_infra_errors=prev.consecutive_infra_errors,
                         infra_error_count=prev.infra_error_count,
                         backpressure_count=prev.backpressure_count,
+                        backpressure_streak=prev.backpressure_streak,
+                        backpressure_reason=prev.backpressure_reason,
                         recent_stderr_tails=prev.recent_stderr_tails,
                         recent_improvements=prev.recent_improvements,
                         paused=prev.paused,
@@ -845,6 +847,7 @@ class PortfolioSupervisor:
         """
         _flag(improved)
         _flag(errored)
+        _flag(backpressure)
         if not isinstance(stderr_tail, str):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ValueError("stderr_tail must be a str")
         stderr_tail = stderr_tail.strip()
@@ -878,9 +881,16 @@ class PortfolioSupervisor:
                         return False
                 self._consume_reservation_locked(matched_id)
             hill = self._hills[hill_id]
+            if not backpressure and hill.backpressure_streak:
+                hill = _replace(hill, backpressure_streak=0)
+                self._hills[hill_id] = hill
             if backpressure:
+                # Neutral: neither a stall nor a breaker strike, but visible to operators.
                 self._hills[hill_id] = _replace(
-                    hill, backpressure_count=hill.backpressure_count + 1
+                    hill,
+                    backpressure_count=hill.backpressure_count + 1,
+                    backpressure_streak=hill.backpressure_streak + 1,
+                    backpressure_reason=stderr_tail,
                 )
             elif errored:
                 self._record_infra_error_locked(hill_id, stderr_tail)

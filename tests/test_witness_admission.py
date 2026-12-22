@@ -40,7 +40,9 @@ from swarmlab.cluster.witness_admission import (
     WitnessAdmissionGate,
     WitnessAdmissionTimeoutError,
 )
+from swarmlab.contracts import LedgerStore, ProblemSpec
 from swarmlab.harness.live_agent import (
+    GateDecision,
     RemoteWorkerClient,
     RepoSource,
     WitnessScreenPolicy,
@@ -226,6 +228,10 @@ def test_busy_retry_and_deadline(worker: Worker, tmp_path: Path) -> None:
 
 
 class HostileGate(PatchGuardGate):
+    def inspect(self, problem: ProblemSpec, patch_diff: str) -> GateDecision:
+        # The isolated scan interpreter can import production gates, not test classes.
+        return PatchGuardGate().inspect(problem, patch_diff)
+
     @property
     def hostile_commands(self) -> tuple[str, ...]:
         return ("hostile",)
@@ -318,7 +324,7 @@ def test_fleet(tmp_path: Path, mode: str) -> None:
         if mode == "restart":
             summary = runner.run()
             assert len(witness.verify_cmds) == 3
-            assert not list(cfg.ledger_root.glob("receipts/**/*.json"))
+            assert not LedgerStore(cfg.ledger_root).list_receipts()
             wire = json.dumps(summary.to_dict()).encode()
             assert parse_episode_infra_error(0, wire) == "witness_admission_error"
             return
@@ -327,7 +333,7 @@ def test_fleet(tmp_path: Path, mode: str) -> None:
             summary = runner.run()
         assert summary.errors == summary.witness_admission_timeouts == 1
         assert not summary.submitted and not summary.rejected and not witness.verify_cmds
-        assert not list(cfg.ledger_root.glob("receipts/**/*.json"))
+        assert not LedgerStore(cfg.ledger_root).list_receipts()
         assert not runner._relay[problem.problem_id].stalls
         wire = json.dumps(summary.to_dict()).encode()
         assert parse_episode_infra_error(0, wire) == "witness_admission_timeout"

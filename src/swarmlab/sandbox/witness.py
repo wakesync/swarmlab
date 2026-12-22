@@ -31,6 +31,7 @@ from swarmlab.contracts.models import (
 
 from .anti_vacuity import (
     AntiVacuityConfig,
+    AntiVacuityReport,
     bound_diagnostic,
     check_static_anti_vacuity,
     check_workspace_anti_vacuity,
@@ -43,8 +44,9 @@ from .anti_vacuity import (
 )
 from .flashprove_mirror import build_narrow_mirror, fp2_budget
 from .openswarm import scrub_credentials
-from .patch_guard import inspect_unified_diff
+from .patch_guard import OVERSIZED_PATCH, PatchGuardResult, inspect_unified_diff
 from .protocol import ExecutionBackend, ExecutionOutput, ExecutionRequest
+from .scan import ScanError, ScanRejection, bounded
 
 _SANDBOX_TRUST_RANK: dict[SandboxKind, int] = {
     SandboxKind.LOCAL_PROCESS: 0,
@@ -100,11 +102,11 @@ def _git(cwd: Path, *args: str, data: bytes | None = None) -> bytes:
     ).stdout
 
 
-class _Hostile(Exception):
+class _Hostile(ScanRejection):
     pass
 
 
-class _Vacuous(Exception):
+class _Vacuous(ScanRejection):
     """Internal signal: an anti-vacuity gate rejected the candidate."""
 
 
@@ -166,6 +168,49 @@ def _run_hostile_mutants(
     return None
 
 
+def _static_checks(
+    problem: ProblemSpec, patch: str, config: AntiVacuityConfig | None, paths: tuple[str, ...]
+) -> tuple[PatchGuardResult, AntiVacuityReport | None, bool]:
+    guard = inspect_unified_diff(
+        patch, problem.allowed_paths, problem.frozen_paths, verifier_targets=paths
+    )
+    if guard.reason == OVERSIZED_PATCH:
+        return guard, None, False
+    static = check_static_anti_vacuity(patch, config) if config else None
+    return guard, static, inline_tests_changed(problem.problem_id, patch)
+
+
+def _apply_checks(
+    root: Path,
+    patch: bytes,
+    problem_id: str,
+    paths: tuple[str, ...],
+    originals: dict[str, str],
+    config: AntiVacuityConfig | None,
+) -> None:
+    _git(root, "apply", "--check", "-", data=patch)
+    _git(root, "apply", "--whitespace=nowarn", "-", data=patch)
+    if problem_id in (FP2_INDEX, FP2_CORE, FP2_FAST):
+        for name in paths:
+            if not name.endswith(".rs"):
+                continue
+            before = originals.get(name, "")
+            path = root / name
+            after = path.read_bytes().decode("utf-8") if path.exists() else ""
+            policy_ok = fp2_rust_policy_preserved(problem_id, name, before, after)
+            if problem_id == FP2_FAST:
+                if not fast_policy_preserved(name, before, after):
+                    raise _Vacuous("FP2 fast policy violation in post-patch source")
+            elif not rust_tests_preserved(before, after) and policy_ok:
+                raise _Hostile
+            if not policy_ok:
+                raise _Vacuous("FP2 Rust policy violation in post-patch source")
+    if config is not None:
+        workspace = check_workspace_anti_vacuity(_read_dafny_files(root), config)
+        if not workspace.ok:
+            raise _Vacuous(workspace.diagnostics)
+
+
 def verify_attempt(
     problem: ProblemSpec,
     attempt: Attempt,
@@ -195,18 +240,20 @@ def verify_attempt(
     command_paths = tuple(
         os.path.normpath(arg.split("=", 1)[-1]) for arg in problem.verifier.command
     )
-    guard = inspect_unified_diff(
-        attempt.patch_diff,
-        problem.allowed_paths,
-        problem.frozen_paths,
-        verifier_targets=command_paths,
-    )
     output: ExecutionOutput | None = None
     metric = None
     metrics: dict[str, float] = {}
     failure = None
-    static = check_static_anti_vacuity(attempt.patch_diff, anti_vacuity) if anti_vacuity else None
-    if inline_tests_changed(problem.problem_id, attempt.patch_diff):
+    try:
+        guard, static, changed = bounded(
+            _static_checks, problem, attempt.patch_diff, anti_vacuity, command_paths
+        )
+    except ScanError as exc:
+        failure = str(exc)
+        guard, static, changed = PatchGuardResult(False, ()), None, False
+    if failure:
+        verdict = Verdict.ERROR
+    elif changed:
         verdict = Verdict.REJECTED_HOSTILE
         failure = "protected inline tests"
     elif not guard.ok:
@@ -263,36 +310,22 @@ def verify_attempt(
                         dest.write_bytes(_git(repo_path, "cat-file", "blob", oid.decode("ascii")))
                         dest.chmod(int(mode, 8) & 0o777)
                 originals = {
-                    name: (root / name).read_text()
+                    name: (root / name).read_bytes().decode("utf-8")
                     for name in guard.touched_paths
                     if problem.problem_id in (FP2_INDEX, FP2_CORE, FP2_FAST)
                     and name.endswith(".rs")
                     and (root / name).is_file()
                 }
-                patch = attempt.patch_diff.encode()
-                _git(root, "apply", "--check", "-", data=patch)
-                _git(root, "apply", "--whitespace=nowarn", "-", data=patch)
-                if problem.problem_id in (FP2_INDEX, FP2_CORE, FP2_FAST):
-                    for name in guard.touched_paths:
-                        if not name.endswith(".rs"):
-                            continue
-                        before = originals.get(name, "")
-                        after = (root / name).read_text() if (root / name).exists() else ""
-                        policy_ok = fp2_rust_policy_preserved(
-                            problem.problem_id, name, before, after
-                        )
-                        if problem.problem_id == FP2_FAST:
-                            if not fast_policy_preserved(name, before, after):
-                                raise _Vacuous("FP2 fast policy violation in post-patch source")
-                        elif not rust_tests_preserved(before, after) and policy_ok:
-                            raise _Hostile
-                        if not policy_ok:
-                            raise _Vacuous("FP2 Rust policy violation in post-patch source")
+                bounded(
+                    _apply_checks,
+                    root,
+                    attempt.patch_diff.encode(),
+                    problem.problem_id,
+                    guard.touched_paths,
+                    originals,
+                    anti_vacuity,
+                )
                 spec = problem.verifier
-                if anti_vacuity is not None:
-                    workspace = check_workspace_anti_vacuity(_read_dafny_files(root), anti_vacuity)
-                    if not workspace.ok:
-                        raise _Vacuous(workspace.diagnostics)
                 output = backend.run(ExecutionRequest(root, spec.command, spec.timeout_seconds, {}))
                 _check_label(output, backend)
                 if (
@@ -335,6 +368,9 @@ def verify_attempt(
                 if hostile_reason is not None:
                     raise _Vacuous(hostile_reason)
                 verdict = Verdict.PASS
+        except ScanError as exc:
+            verdict = Verdict.ERROR
+            failure = str(exc)
         except _Hostile:
             verdict = Verdict.REJECTED_HOSTILE
             failure = "protected inline tests"
