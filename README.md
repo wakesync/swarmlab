@@ -153,6 +153,7 @@ uv run swarmlab doctor
 - `swarmlab verify --problem <json> --attempt <json> --repo <dir> (--backend docker --docker-image <tag> | --allow-unsandboxed-reason <reason>)`: execute independent Witness replay (default `local` backend requires `--allow-unsandboxed-reason`).
 - `swarmlab replay --ledger <dir> --problem-id <id>`: audit Layer 0 invariants, lineage, receipt integrity, and frontier determinism.
 - `swarmlab board {list,claim,complete,release}`: manage git-native YAML tasks under `board/tasks/`.
+- `swarmlab tickets lint <file|dir> [--open-pr-files <file>] [--frozen-path <path>]`: check a set of work tickets (`src/swarmlab/contracts/work_ticket.py`); exits 1 on any violation. [Example set](tests/fixtures/work_tickets/swarmlab-v1.yaml).
 - `swarmlab export-trajectories --ledger <dir> --format {grpo,rlvr,dpo,sft} --out <jsonl>`: export scrubbed training datasets.
 - `swarmlab import-flashprove --results-yaml <yaml> --base-sha <sha>`: import a FlashProve baseline into a `ProblemSpec` / ledger.
 - `swarmlab step {propose,guard,witness,record}`: JSON stdio verbs invoked by `.smithers/workflows/research-loop.ts`.
