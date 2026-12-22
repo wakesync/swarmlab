@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import re
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -14,7 +15,12 @@ from urllib.parse import quote
 
 import pytest
 
-from swarmlab.harness.freehand import neutralize_prompt_labels
+from swarmlab.harness.freehand import neutralize_prompt_labels, truncate_tool_output
+from swarmlab.harness.live_agent import (
+    _bounded,  # pyright: ignore[reportPrivateUsage]
+    sanitize_untrusted_hint,
+    truncate_head_tail,
+)
 from swarmlab.harness.scrub import (
     _scrub_emails,  # pyright: ignore[reportPrivateUsage]
     scrub_text,
@@ -108,7 +114,14 @@ def test_generated_urls_are_scrubbed_and_detected() -> None:
 
 
 def test_backslash_username_and_home_tag_before_mark() -> None:
+    # Names such as root and nina start like an escape, so the backslash ends the authority.
+    logins = [
+        f"https://CORP{slashes}{name}:{_HEAD}!x@db.example.com/p"
+        for slashes in ("\\", "\\\\", "\\\\\\\\")
+        for name in ("bob", "root", "nina", "tom", "udead1", "svc$")
+    ]
     for url in (
+        *logins,
         f"https://CORP\\user:{_HEAD}!x@db.example.com/p",
         f"https://CORP\\\\user:{_HEAD}!x@db.example.com/p",
         f"pg://u:{_HEAD}[REDACTED:home_path]@db/p",
@@ -116,6 +129,12 @@ def test_backslash_username_and_home_tag_before_mark() -> None:
     ):
         for text in (url, scrub_text(url)[0], _old_scrub(url)):
             assert redact_secrets(text) == "[REDACTED]", text
+    for text in (
+        r'{"cmd":"curl http://localhost\n@dataclass"}',
+        r'{"cmd":"curl https://example.com\nnote:see@me"}',
+        r'{"cmd":"curl http://localhost\nnote: see @me"}',
+    ):
+        assert detect_credential(text) is None, text
     text = "file://[REDACTED:home_path]/node_modules/@types/node"
     assert scrub_text(text) == (text, 0)
     assert detect_credential(text) is None
@@ -127,9 +146,21 @@ def test_generated_urls_through_export(tmp_path: Path) -> None:
     assert _export(tmp_path, texts) == len(texts)
 
 
-@pytest.mark.parametrize(
-    "marker", ["\n...[truncated 92 chars]...\n", "\n[truncated]\n"], ids=["live", "freehand"]
-)
+_MARKERS = {
+    "live": "\n...[truncated 92 chars]...\n",
+    "live_v2": "\n[truncated: 9000 bytes total]\n",
+    "freehand": "\n[truncated]\n",
+    "loop": "...[truncated]",
+    "dashboard": " [truncated]",
+    "hint_diff": "\n...[diff truncated]",
+    "export": "... [TRUNCATED]",
+    "export_patch": "\n... [TRUNCATED]",
+    # Board notes collapse whitespace after sanitizing.
+    "collapsed": " ...[truncated 92 chars]... ",
+}
+
+
+@pytest.mark.parametrize("marker", _MARKERS.values(), ids=_MARKERS.keys())
 def test_truncated_url_is_detected(marker: str) -> None:
     for host in ("db.example.com/prod", "cache:6379/0"):
         url = f"postgres://admin:{_HEAD}!{_TAIL}@{host}"
@@ -145,6 +176,81 @@ def test_truncated_url_is_detected(marker: str) -> None:
                 assert detect_credential(seen) is not None, seen
     assert detect_credential(f"log{marker}@dataclass\nclass A: pass") is None
     assert detect_credential(f"get https://example.com/a{marker}b c") is None
+
+
+_CUT_HOSTS = ("db.example.com/prod", "cache:6379/0")
+
+
+def _v2_cuts(limit: int = 256) -> list[str]:
+    """Real v2 cuts through a URL password, on the head side and then on the tail side."""
+    out: list[str] = []
+    for host in _CUT_HOSTS:
+        url = f"postgres://admin:{_HEAD}!{_TAIL}@{host}"
+        start = url.index(_HEAD)
+        for kept in (4, len(_HEAD), len(_HEAD) + 4):
+            # Total size is fixed, so the marker and both kept halves are too.
+            probe = truncate_head_tail("x" * 2000, limit)
+            head_len = probe.index("\n")
+            tail_len = len(probe) - probe.rindex("\n") - 1
+            lead = "x" * (head_len - start - kept - 1) + " "
+            head_cut = (lead + url + " ").ljust(2000, "y")
+            rest = url[start + kept :]
+            tail_cut = (" " + url + " " + "y" * (tail_len - len(rest) - 1)).rjust(2000, "x")
+            for raw, piece in ((head_cut, url[: start + kept]), (tail_cut, rest)):
+                seen = truncate_head_tail(raw, limit)
+                assert "\n[truncated: 2000 bytes total]\n" in seen
+                assert piece in seen and url not in seen
+                out.append(seen)
+    return out
+
+
+def test_v2_tool_output_cut_never_reaches_export(tmp_path: Path) -> None:
+    texts = [scrub_text(seen)[0] for seen in _v2_cuts()]
+    # The scrubber alone cannot recognise these, so the export guard has to.
+    assert any(_HEAD in text for text in texts)
+    blanked = 0
+    for text in texts:
+        clean = redact_context_field(text)
+        assert clean == redact_secrets(text)
+        blanked += clean == "[REDACTED]"
+        # The email rule may already have taken everything left of a tail cut.
+        assert clean == "[REDACTED]" or not re.search("FAKE|PASS|TAIL", text), text
+    assert blanked >= len(texts) - 1
+    assert _export(tmp_path, texts) == len(texts)
+
+
+def test_v2_cut_through_an_earlier_marker_is_detected() -> None:
+    """The toolbox cuts by characters first, then v2 cuts by bytes, maybe mid-marker."""
+    first = _bounded("x" * 900, 600)
+    marker = first.strip("x")
+    assert marker == "\n...[truncated 300 chars]...\n"
+    v2 = "\n[truncated: 9000 bytes total]\n"
+    for host in _CUT_HOSTS:
+        url = f"postgres://admin:{_HEAD}!{_TAIL}@{host}"
+        head, rest = url[: url.index("!")], url[url.index(_HEAD) + 4 :]
+        for cut in range(len(marker) + 1):
+            for seen in (f"log {head}{marker[:cut]}{v2}end", f"log{v2}{marker[cut:]}{rest} end"):
+                assert detect_credential(scrub_text(seen)[0]) is not None, seen
+
+
+def test_freehand_and_hint_diff_cuts_are_detected() -> None:
+    url = f"postgres://admin:{_HEAD}!{_TAIL}@cache:6379/0"
+    keep = url.index("!")
+    raw = "x" * (993 - keep) + " " + url + " " + "y" * 3000
+    seen, stats = truncate_tool_output(raw)
+    assert stats.truncated and "://admin:FAKE" in seen and url not in seen
+    assert redact_secrets(scrub_text(seen)[0]) == "[REDACTED]"
+    # fleet_runner slices the frontier diff before sanitizing it into the next prompt.
+    hint = sanitize_untrusted_hint(f"verified diff:\n+dsn = {url[:keep]}\n...[diff truncated]")
+    assert _HEAD in hint
+    assert redact_secrets(hint) == "[REDACTED]"
+
+
+@pytest.mark.parametrize("marker", _MARKERS.values(), ids=_MARKERS.keys())
+def test_tag_cut_by_marker_is_detected(marker: str) -> None:
+    for size in range(2, len("[REDACTED:credential") + 1):
+        assert detect_credential(f"a {'[REDACTED:credential'[:size]}{marker}b") is not None
+    assert detect_credential(f"12 passed{marker}done") is None
 
 
 _ORDINARY = (
@@ -231,6 +337,10 @@ _SCALING = {
     "home": "a://b[REDACTED:home_path]",
     "cuts": "[truncated]//a:",
     "url_cuts": "a://b[truncated]",
+    "v2_cuts": "a://b\n...[trunc\n[truncated: 9 bytes total]\nated 9 chars]...\n",
+    "v2_open": "\n...[truncated: 9 bytes ",
+    "logins": "://a\\\\root:",
+    "login_body": "a\\root:",
     "dots": "a.",
 }
 

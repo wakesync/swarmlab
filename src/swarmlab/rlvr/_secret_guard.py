@@ -41,10 +41,10 @@ _REDACTED_TAG_RE: Final[re.Pattern[str]] = re.compile(r"\[REDACTED(?::[a-z_]+)?\
 # Any tag (even a clipped one) that may stand for a credential. The plain marker is
 # excluded because PII tags collapse to it on export, and the harness's own prompt
 # hygiene tags never stand for a secret. Unknown names still count. The second branch is
-# a tag cut short by live_agent's head+tail truncation marker.
+# a tag cut short by any truncation marker (see _TRUNCATION_RE).
 _CREDENTIAL_TAG_RE: Final[re.Pattern[str]] = re.compile(
     r"\[REDACTED(?!\]|:(?:email|home_path|private_ip|fence|prompt_delimiter|prompt_label)\])"
-    r"|\[R[EDACT]{0,6}\n?\.\.\.\[truncated "
+    r"|\[R[EDACT]{0,6}\s?(?:\.\.\.)?\s?\[(?:diff )?(?i:truncated)[\]: ]"
 )
 _MAX_DECODE_PASSES: Final[int] = 8
 _MAX_SECRET_FILE_BYTES: Final[int] = 1024 * 1024
@@ -172,8 +172,23 @@ _AUTH_HEADER_RE: Final[re.Pattern[str]] = re.compile(
 _URL_MARK_RE: Final[re.Pattern[str]] = re.compile(
     r"@|\[REDACTED(?!:(?:home_path|private_ip)\])(?::[a-z_]{1,64})?\]"
 )
-# Head+tail truncation markers written by live_agent and freehand.
-_TRUNCATION_RE: Final[re.Pattern[str]] = re.compile(r"\s?(?:\.\.\.)?\[truncated(?: \d+ chars)?\]")
+# Every bracketed truncation marker written under src/swarmlab: "[truncated]",
+# "...[truncated N chars]...", "...[diff truncated]", "... [TRUNCATED]" and
+# "[truncated: N bytes total]". The last one (live_agent.truncate_head_tail) runs on text
+# that _bounded may already have cut, so it can also clip a "...[truncated N chars]..."
+# marker and leave a piece of it on either side.
+_TRUNCATION_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?i)\s?(?:\.\.\.)?\s?\[(?:diff )?truncated(?: \d+ chars)?\]"
+    r"|(?:\s\.{0,3}(?:\[[a-z0-9 ]{0,30}\]?\.{0,3})?)?\s?\[truncated: \d+ bytes total\]"
+    r"(?:\s(?:[a-z0-9 .\[]{0,30}\](?=\.\.\.\s)|\.{0,3}(?=\s)))?"
+)
+# A ``DOMAIN\user:`` login whose backslash reads as an escape (``\root``, ``\nina``), which
+# ends the authority early. The domain may not hold a dot, so a URL followed by an escaped
+# newline is not mistaken for one. Stopping at the next ``://`` keeps the scan linear.
+_BACKSLASH_LOGIN_RE: Final[re.Pattern[str]] = re.compile(
+    r"://[A-Za-z0-9_-]{1,64}\\{1,8}[nrtu][A-Za-z0-9._$-]{0,64}:"
+    rf"(?:(?!://|{_URL_MARK_RE.pattern})\S)*+(?:{_URL_MARK_RE.pattern})"
+)
 # A URL cut inside its authority, and the userinfo left on the other side of the cut.
 _URL_AUTHORITY_CUT_RE: Final[re.Pattern[str]] = re.compile(r"""://[^/?#"'`<>]*\Z""")
 _CUT_USERINFO_TAIL_RE: Final[re.Pattern[str]] = re.compile(
@@ -1112,7 +1127,9 @@ def _has_url_credential(text: str) -> bool:
     """Linear-time URL userinfo check, including URLs an older scrubber or a cut damaged."""
     if next(iter_url_credentials(text, _URL_MARK_RE), None) is not None:
         return True
-    if "[truncated" not in text:
+    if "\\" in text and _BACKSLASH_LOGIN_RE.search(text) is not None:
+        return True
+    if "truncated" not in text.lower():
         return False
     cuts = [match.span() for match in _TRUNCATION_RE.finditer(text)]
     prev_end = 0
