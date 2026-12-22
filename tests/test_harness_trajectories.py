@@ -1621,3 +1621,71 @@ def test_r7_scrub_emails_valid_start_within_run_and_linear() -> None:
     assert "jane@example.com" not in s_out and "jane@example.com" not in l_out
     assert scrub_text(l_out) == (l_out, 0)
     assert dt_large < 1.0 and (dt_large / dt_small) < 10.0
+
+
+def test_r8_scrub_emails_class_wrappers_non_emails_and_1mib_linear() -> None:
+    """R8 Blocker 2: class-level email scrubbing, non-email @ preservation, and 1 MiB O(N)."""
+    import time
+
+    from swarmlab.harness.scrub import scrub_pii
+
+    # All reported survivors plus broader wrapper/suffix class must be scrubbed.
+    email_cases = (
+        ("_jane@example.com_", "_[REDACTED:email]_"),
+        ("...jane@example.com", "...[REDACTED:email]"),
+        ("%3Cjane@example.com%3E", "%3C[REDACTED:email]%3E"),
+        ("jane@example.com_2026", "[REDACTED:email]_2026"),
+        ("__jane@example.com__", "__[REDACTED:email]__"),
+        (".jane@example.com.", ".[REDACTED:email]."),
+        ("foo..jane@example.com", "foo..[REDACTED:email]"),
+        ("%22jane@example.com%22", "%22[REDACTED:email]%22"),
+        ("mailto%3Ajane@example.com", "mailto%3A[REDACTED:email]"),
+        ("jane%2Btag@example.com", "[REDACTED:email]"),
+        ("jane@example.com_backup", "[REDACTED:email]_backup"),
+        ("jane@example.com+meta", "[REDACTED:email]+meta"),
+        ("jane@example.com-note", "[REDACTED:email]-note"),
+        ("jane@example.com/profile", "[REDACTED:email]/profile"),
+        # Non-git username with `:owner/repo` and bare `git@example.com` still redact.
+        ("alice@example.com:org/repo", "[REDACTED:email]:org/repo"),
+        ("git@example.com", "[REDACTED:email]"),
+    )
+    for raw, expected in email_cases:
+        out_t, cnt_t = scrub_text(raw)
+        out_p, cnt_p = scrub_pii(raw)
+        assert cnt_t == 1 and cnt_p == 1, f"missed {raw!r}: {out_t!r}"
+        assert out_t == expected and out_p == expected, f"{raw!r} -> {out_t!r} != {expected!r}"
+        assert "jane@example.com" not in out_t and "alice@example.com" not in out_t
+        assert scrub_text(out_t) == (out_t, 0)
+        assert scrub_pii(out_p) == (out_p, 0)
+
+    # Ordinary non-email uses of `@` stay intact.
+    non_emails = (
+        "@dataclass\ndef f(): pass",
+        "@pytest.mark.parametrize('x', [1, 2])",
+        "@app.route('/v1/health')",
+        "import type { Foo } from '@types/node';",
+        "npm install @scope/pkg.js @babel/core",
+        "lodash@4.17.21 react@18.2.0 pkg@1.0.0-alpha.1 actions/checkout@v4 tool@latest",
+        "git clone git@example.com:org/repo.git",
+        "remote = git@example.com:group/sub/project.git",
+    )
+    for raw in non_emails:
+        assert scrub_text(raw) == (raw, 0), f"false positive on {raw!r}"
+        assert scrub_pii(raw) == (raw, 0), f"scrub_pii false positive on {raw!r}"
+
+    # Linear-time scaling on 1 MiB adversarial inputs.
+    adversarial_1mib = (
+        ("dots_1mib", "." * 1_048_576 + "jane@example.com", 1),
+        ("pct_1mib", "%3C" * 349_525 + "jane@example.com%3E", 1),
+        ("uscore_1mib", "_" * 1_048_576 + "jane@example.com_2026", 1),
+        ("at_1mib", "a@" * 524_288, 0),
+    )
+    t_total = time.monotonic()
+    for label, payload, expected_cnt in adversarial_1mib:
+        t0 = time.monotonic()
+        cleaned, cnt = scrub_text(payload)
+        dt = time.monotonic() - t0
+        assert cnt == expected_cnt, f"{label}: expected {expected_cnt}, got {cnt}"
+        assert "jane@example.com" not in cleaned
+        assert dt < 2.0, f"{label}: too slow ({dt:.2f}s)"
+    assert time.monotonic() - t_total < 4.0

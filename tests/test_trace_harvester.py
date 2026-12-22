@@ -119,6 +119,7 @@ def _make_attempt(
     run_dir: Path,
     *,
     attempt_id: str,
+    parent_attempt_id: str | None = None,
     problem_id: str = "fp2-proved-fast-cpu",
     patch_diff: str = "diff --git a/src/fast.rs b/src/fast.rs\n--- a/src/fast.rs\n+++ b/src/fast.rs\n@@ -1 +1 @@\n-old\n+new\n",
     model_name: str = "auto-gpt-6.3-astra",
@@ -130,7 +131,7 @@ def _make_attempt(
         {
             "attempt_id": attempt_id,
             "problem_id": problem_id,
-            "parent_attempt_id": None,
+            "parent_attempt_id": parent_attempt_id,
             "base_sha": base_sha,
             "contributor_id": "fleet-test",
             "created_at": "2026-12-20T05:05:00+00:00",
@@ -2592,3 +2593,74 @@ def test_r7_linear_scaling_cli_flags() -> None:
         )
 
     assert time.monotonic() - t_all < 3.0
+
+
+def test_r8_harvester_carries_lineage_including_unexported_ancestors(tmp_path: Path) -> None:
+    """R8 Blocker 1a: harvested records carry parent/root/lineage even across unexported ancestors."""
+    run_dir = tmp_path / "run-lineage"
+    _make_problem(run_dir, direction="minimize", baseline_metric=1.0)
+
+    # Root attempt is unverified (no receipts) so it will NOT be exported,
+    # yet its descendants must still resolve root_attempt_id and lineage_attempt_ids to it.
+    unexported_root = "1" * 32
+    parent_id = "2" * 32
+    child_id = "3" * 32
+    standalone_root = "4" * 32
+    ext_ancestor = "9" * 32
+    ext_child = "5" * 32
+
+    _make_attempt(run_dir, attempt_id=unexported_root, parent_attempt_id=None)
+    _make_attempt(run_dir, attempt_id=parent_id, parent_attempt_id=unexported_root)
+    _make_attempt(run_dir, attempt_id=child_id, parent_attempt_id=parent_id)
+    _make_attempt(run_dir, attempt_id=standalone_root, parent_attempt_id=None)
+    _make_attempt(run_dir, attempt_id=ext_child, parent_attempt_id=ext_ancestor)
+
+    # Malformed non-string parent_attempt_id fails closed as skipped_corrupt.
+    _write_json(
+        run_dir / "ledger" / "attempts" / ("6" * 32 + ".json"),
+        {
+            "attempt_id": "6" * 32,
+            "problem_id": "fp2-proved-fast-cpu",
+            "parent_attempt_id": 12345,
+            "base_sha": "9ceee97713fe8b4602481994976cd52176591d5b",
+            "patch_diff": "diff --git a/x b/x\n+1\n",
+            "metadata": {"run_status": "submitted"},
+        },
+    )
+
+    for prefix, aid in (
+        ("p", parent_id),
+        ("c", child_id),
+        ("s", standalone_root),
+        ("e", ext_child),
+    ):
+        for idx in range(3):
+            _make_receipt(
+                run_dir,
+                receipt_id=f"{prefix}{idx}" + "0" * 30,
+                attempt_id=aid,
+                metric_value=0.90,
+            )
+
+    traces, report = harvest_run(run_dir)
+    assert report.sft_positive == 4
+    assert report.rejected_unverified == 1  # unexported_root
+    assert report.skipped_corrupt == 1  # malformed parent_attempt_id
+
+    by_aid = {t.attempt_id: t for t in traces}
+    assert unexported_root not in by_aid
+    assert by_aid[parent_id].parent_attempt_id == unexported_root
+    assert by_aid[parent_id].root_attempt_id == unexported_root
+    assert by_aid[parent_id].lineage_attempt_ids == (unexported_root,)
+
+    assert by_aid[child_id].parent_attempt_id == parent_id
+    assert by_aid[child_id].root_attempt_id == unexported_root
+    assert by_aid[child_id].lineage_attempt_ids == (parent_id, unexported_root)
+
+    assert by_aid[standalone_root].parent_attempt_id is None
+    assert by_aid[standalone_root].root_attempt_id == standalone_root
+    assert by_aid[standalone_root].lineage_attempt_ids == ()
+
+    assert by_aid[ext_child].parent_attempt_id == ext_ancestor
+    assert by_aid[ext_child].root_attempt_id == ext_ancestor
+    assert by_aid[ext_child].lineage_attempt_ids == (ext_ancestor,)

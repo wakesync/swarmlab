@@ -133,26 +133,62 @@ _MAX_SCRUB_PASSES = 16
 
 
 _HOME_PATH_RE = re.compile(r"(?:/home|/Users)/[A-Za-z0-9._-]+(?=/|$|[\s\"'`),;:\]])")
+# Domain ends at any non-alphanumeric boundary (unless continued by `.label`), so
+# wrappers/suffixes like `_jane@example.com_`, `%3Cjane@example.com%3E`, and
+# `jane@example.com_2026` are caught as a class rather than via per-char lists.
 _EMAIL_DOMAIN_RE = re.compile(
-    r"(?:[A-Za-z0-9-]{1,63}\.){1,10}[A-Za-z]{2,24}(?![A-Za-z0-9_%+-]|\.[A-Za-z0-9])"
+    r"(?:[A-Za-z0-9-]{1,63}\.){1,10}[A-Za-z]{2,24}(?![A-Za-z0-9]|\.[A-Za-z0-9])"
 )
 _EMAIL_LOCAL_CHARS = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._%+-"
 )
 _EMAIL_LOCAL_START_CHARS = frozenset(
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 )
-_EMAIL_PRECEDING_FORBIDDEN = frozenset(
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._%"
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+# Decoded ASCII bytes allowed inside an email local part when percent-encoded
+# (e.g. %2B for '+', %2E for '.'); any other %XX (such as %3C '<', %20 ' ',
+# %3A ':', %22 '"') acts as a hard left delimiter.
+_EMAIL_PERCENT_LOCAL_BYTES = frozenset(
+    ord(ch) for ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._+-"
 )
+_GIT_SSH_REMOTE_PATH_RE = re.compile(r"[A-Za-z0-9._~-]{1,128}/[A-Za-z0-9._~/-]{1,256}")
+
+
+def _is_git_ssh_remote(text: str, start: int, at: int, domain_end: int) -> bool:
+    """Return True for SCP-style git SSH remotes like ``git@github.com:org/repo.git``."""
+    return (
+        text[start:at] == "git"
+        and domain_end < len(text)
+        and text[domain_end] == ":"
+        and _GIT_SSH_REMOTE_PATH_RE.match(text, domain_end + 1) is not None
+    )
 
 
 def _scrub_emails(text: str) -> tuple[str, int]:
     """Linear-time email scrubbing supporting unbounded local parts.
 
-    Anchoring on ``@`` avoids quadratic backtracking on repeating ``-a`` runs
-    while still redacting emails whose local part exceeds 64 characters and
-    keeping leading diff ``+``/``-`` markers outside the match.
+    Intended behaviour for ``@`` in code and text:
+    - Redacts standard and wrapped/delimited email addresses (including
+      markdown underscores ``_jane@example.com_``, leading ellipses
+      ``...jane@example.com``, URL-encoded angle brackets/delimiters
+      ``%3Cjane@example.com%3E``, trailing underscore/tag suffixes
+      ``jane@example.com_2026``, diff ``+``/``-`` prefixes, and >64-char
+      local parts).
+    - Preserves ordinary non-email uses of ``@``:
+      * Decorators / annotations (``@dataclass``, ``@pytest.mark.parametrize``):
+        no local part before ``@``.
+      * npm scopes (``@types/node``, ``@scope/pkg``): no local part before ``@``.
+      * ``package@version`` specs (``lodash@4.17.21``, ``actions/checkout@v4``,
+        ``pkg@1.0.0-alpha.1``): version suffix has no alphabetic ``.TLD``.
+      * SCP-style git SSH remotes (``git@github.com:org/repo.git``): explicit
+        narrow carve-out for ``git@<domain>:<owner>/<repo>`` only; personal
+        usernames (``alice@example.com:org/repo``) and bare ``git@example.com``
+        are still redacted.
+
+    Runs in strictly linear O(N) time by anchoring on ``@``, using disjoint
+    character classes in the bounded domain regex, and advancing ``scan_floor``
+    monotonically so each character is inspected O(1) times.
     """
     if "@" not in text:
         return text, 0
@@ -170,16 +206,39 @@ def _scrub_emails(text: str) -> tuple[str, int]:
             scan_floor = at + 1
             pos = at + 1
             continue
+        domain = domain_m.group(0)
+        if any(lbl.startswith("-") or lbl.endswith("-") for lbl in domain.split(".")):
+            scan_floor = at + 1
+            pos = at + 1
+            continue
         i = at - 1
+        start = -1
         while i >= scan_floor and text[i] in _EMAIL_LOCAL_CHARS:
+            ch = text[i]
+            # Stop on consecutive dots (`..`), which cannot appear inside a
+            # dot-atom local part (handles `...jane@example.com`, `a..b@x.com`).
+            if ch == "." and i > scan_floor and text[i - 1] == ".":
+                start = i + 1
+                break
+            # Stop on URL percent-encoded delimiters (%3C '<', %20 ' ', %3A ':',
+            # %22 '"', etc.) while keeping encoded local chars (%2B '+', %2E '.').
+            if ch == "%" and i + 2 < at and text[i + 1] in _HEX_CHARS and text[i + 2] in _HEX_CHARS:
+                decoded = int(text[i + 1 : i + 3], 16)
+                if decoded not in _EMAIL_PERCENT_LOCAL_BYTES:
+                    start = i + 3
+                    break
             i -= 1
-        start = i + 1
-        while start < at and not (
-            text[start] in _EMAIL_LOCAL_START_CHARS
-            and (start == 0 or text[start - 1] not in _EMAIL_PRECEDING_FORBIDDEN)
-        ):
+        if start < 0:
+            start = i + 1
+        # Trim leading wrapper/punctuation characters (_, ., +, -, %) until the
+        # first alphanumeric local-part start character.
+        while start < at and text[start] not in _EMAIL_LOCAL_START_CHARS:
             start += 1
         if start < at:
+            if _is_git_ssh_remote(text, start, at, domain_m.end()):
+                scan_floor = domain_m.end()
+                pos = domain_m.end()
+                continue
             parts.append(text[out_pos:start])
             parts.append("[REDACTED:email]")
             out_pos = domain_m.end()

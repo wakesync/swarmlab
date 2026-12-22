@@ -189,6 +189,14 @@ def _redact_obj(
         return out
     if isinstance(value, (list, tuple)):
         seq = cast(Sequence[object], value)
+        if (
+            len(seq) == 2
+            and isinstance(seq[0], str)
+            and isinstance(seq[1], str)
+            and seq[1]
+            and credential_key(seq[0])
+        ):
+            return [redact_secrets(seq[0], extra_secrets), _REDACTED]
         return [_redact_obj(item, extra_secrets, max_str_chars=max_str_chars) for item in seq]
     redacted = redact_secrets(str(value), extra_secrets)
     if len(redacted) > max_str_chars:
@@ -336,12 +344,21 @@ class HarvestedTrace:
     tool_trace: tuple[dict[str, object], ...]
     witness_meta: dict[str, object]
     schema_version: int = SCHEMA_VERSION
+    parent_attempt_id: str | None = None
+    root_attempt_id: str | None = None
+    lineage_attempt_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.schema_version != SCHEMA_VERSION:
             raise ValueError(f"unsupported schema_version: {self.schema_version!r}")
         if not self.record_id or not self.run_id or not self.problem_id or not self.attempt_id:
             raise ValueError("record_id, run_id, problem_id, and attempt_id must be non-empty")
+        if self.parent_attempt_id is not None and not _as_nonempty_str(self.parent_attempt_id):
+            raise ValueError("invalid parent_attempt_id")
+        if self.root_attempt_id is not None and not _as_nonempty_str(self.root_attempt_id):
+            raise ValueError("invalid root_attempt_id")
+        if any(not _as_nonempty_str(aid) for aid in self.lineage_attempt_ids):
+            raise ValueError("lineage_attempt_ids must contain only non-empty strings")
         if self.split not in _VALID_SPLITS:
             raise ValueError(f"invalid split: {self.split!r}")
         if not self.verdict:
@@ -378,6 +395,9 @@ class HarvestedTrace:
             "run_id": self.run_id,
             "problem_id": self.problem_id,
             "attempt_id": self.attempt_id,
+            "parent_attempt_id": self.parent_attempt_id,
+            "root_attempt_id": self.root_attempt_id,
+            "lineage_attempt_ids": list(self.lineage_attempt_ids),
             "receipt_id": self.receipt_id,
             "model_id": self.model_id,
             "base_sha": self.base_sha,
@@ -502,6 +522,7 @@ class _ParsedAttempt:
     model_id: str | None
     patch_diff: str
     metadata: dict[str, str]
+    parent_attempt_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -705,6 +726,14 @@ def _load_attempts(ledger_dir: Path, counters: _MutableCounters) -> dict[str, _P
         if attempt_id is None or problem_id is None or patch_diff is None:
             counters.skipped_corrupt += 1
             continue
+        raw_parent = obj.get("parent_attempt_id")
+        if raw_parent is None:
+            parent_attempt_id: str | None = None
+        elif isinstance(raw_parent, str):
+            parent_attempt_id = raw_parent.strip() or None
+        else:
+            counters.skipped_corrupt += 1
+            continue
         base_sha = _as_nonempty_str(obj.get("base_sha"))
         model_obj = _as_dict(obj.get("model"))
         model_id = _as_nonempty_str(model_obj.get("model_name")) if model_obj else None
@@ -722,8 +751,40 @@ def _load_attempts(ledger_dir: Path, counters: _MutableCounters) -> dict[str, _P
             model_id=model_id,
             patch_diff=patch_diff,
             metadata=metadata,
+            parent_attempt_id=parent_attempt_id,
         )
     return attempts
+
+
+def _resolve_attempt_lineage(
+    attempt_id: str,
+    attempts: Mapping[str, _ParsedAttempt],
+) -> tuple[str | None, str, tuple[str, ...]]:
+    """Resolve ``(parent_attempt_id, root_attempt_id, lineage_attempt_ids)`` for an attempt.
+
+    Walks ``parent_attempt_id`` across the full ledger (including ancestors that
+    are not exported). ``lineage_attempt_ids`` lists discovered ancestors from
+    direct parent to root (excluding ``attempt_id``). Cycles terminate
+    deterministically using ``min(visited)`` as the canonical root.
+    """
+    current = attempts.get(attempt_id)
+    direct_parent = current.parent_attempt_id if current is not None else None
+    visited: set[str] = {attempt_id}
+    ancestors: list[str] = []
+    root = attempt_id
+    next_parent = direct_parent
+    while next_parent is not None:
+        if next_parent in visited:
+            root = min(visited)
+            break
+        visited.add(next_parent)
+        ancestors.append(next_parent)
+        root = next_parent
+        parent_obj = attempts.get(next_parent)
+        if parent_obj is None:
+            break
+        next_parent = parent_obj.parent_attempt_id
+    return direct_parent, root, tuple(ancestors)
 
 
 def _load_receipts(ledger_dir: Path, counters: _MutableCounters) -> _ReceiptIndex:
@@ -2591,6 +2652,12 @@ def _harvest_single_run(
         safe_run_id = redact_secrets(run_id, effective_extras)
         safe_problem_id = redact_secrets(attempt.problem_id, effective_extras)
         safe_attempt_id = redact_secrets(attempt_id, effective_extras)
+        raw_parent_id, raw_root_id, raw_lineage_ids = _resolve_attempt_lineage(attempt_id, attempts)
+        safe_parent_id = (
+            redact_secrets(raw_parent_id, effective_extras) if raw_parent_id is not None else None
+        )
+        safe_root_id = redact_secrets(raw_root_id, effective_extras)
+        safe_lineage_ids = tuple(redact_secrets(anc, effective_extras) for anc in raw_lineage_ids)
         safe_receipt_id = (
             redact_secrets(final_receipt_id, effective_extras)
             if final_receipt_id is not None
@@ -2646,6 +2713,9 @@ def _harvest_single_run(
             patch_diff=redacted_patch,
             tool_trace=tool_trace,
             witness_meta=witness_meta,
+            parent_attempt_id=safe_parent_id,
+            root_attempt_id=safe_root_id,
+            lineage_attempt_ids=safe_lineage_ids,
         )
 
         seen_record_ids.add(record_id)

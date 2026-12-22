@@ -78,6 +78,16 @@ All exports are deterministic: the same ledger contents produce byte-identical f
 - **DPO.** Pairs only within the same `(problem_id, base_sha, prompt_sha256)` where the chosen side has a strictly higher reward. Trajectories for the same problem and base with different prompts MUST NOT be paired, so differing prompts are never silently collapsed under a single `prompt_sha256`. Each line carries `prompt_sha256`, `chosen_patch`, `rejected_patch`, `reward_margin`, `problem_id`, `base_sha`, `chosen_trajectory_id`, and `rejected_trajectory_id`.
 - **SFT.** Verdict `pass` trajectories, optionally filtered to `marginal_delta > 0` for frontier-only fine-tuning.
 
+## Verified corpus bridge
+
+For `swarmlab.rlvr.trace_harvester`, use the measured baseline for each problem. The default positive gate requires three replicates and at least limited evidence. Use `--include-negatives` to retain negative candidates. Preference export is separately opt-in via `swarmlab.rlvr.corpus_bridge --include-dpo`. Even then, only comparable decisions under the same history, tool inventory and base qualify.
+
+Fresh harvests include `parent_attempt_id`, `root_attempt_id` and `lineage_attempt_ids` (nearest parent first). The walk includes ledger attempts that failed export gates and stops at the first absent parent, retaining its ID. The bridge unions shared attempt IDs, known ancestors, identical replayed chats and matching substantive patches within a problem and base. Patch comparison ignores line endings, git index hashes, header timestamps, hunk headings and file order. Each connected family hashes its smallest attempt ID, including known ancestors, once for all splits. Build train and validation together from the same snapshot; adding relatives can change a family's smallest ID.
+
+Older records still group by the available IDs, chat and patch. `records_without_lineage` counts records lacking ancestry information. Re-harvest from the ledger into a fresh file for lineage guarantees; append-dedup does not upgrade old records. SFT metadata carries `split_key`. DPO partitions both sides before pairing. For each problem `rlvr_tasks.jsonl` uses only train positives if available, otherwise marks the task `split: val`. **Train only on `split: train` tasks.** The manifest's `validation_split` and the CLI report `no_validation_split` and a reason when no SFT or DPO validation rows survive. Never split a family to manufacture a holdout.
+
+Email scrubbing matches address-shaped text inside punctuation, Markdown, percent-encoded delimiters and identifier suffixes. Decorators, npm scopes, numeric package versions and SCP-style `git@example.com:owner/repo.git` remotes are not addresses. Bare `git@example.com` and personal usernames on similar remotes are scrubbed. The credential guard favors redaction for ambiguous literal defaults, two-string credential pairs and complex expressions. A redacted assistant target is not a usable training example.
+
 ## Training Targets
 
 The exports are framework-neutral JSONL. Typical uses:

@@ -52,9 +52,19 @@ Security and quality invariants:
   directions or ambiguous zero-baseline records without authoritative direction
   fail closed.
 - Both chosen and rejected records are partitioned into train vs val strictly on
-  global ``sha256(attempt_id)`` BEFORE DPO pairing, preventing any
-  ``attempt_id`` leakage across train/val splits in SFT or DPO even if an
-  ``attempt_id`` appears under multiple problems.
+  transitive equivalence-class split keys BEFORE DPO pairing and RLVR task
+  reference selection. Equivalence classes union:
+  1. shared ``attempt_id``,
+  2. attempt lineage (``parent_attempt_id``, ``root_attempt_id``, and
+     ``lineage_attempt_ids``, including ancestors that were not exported),
+  3. identical built full chat content, and
+  4. identical normalized substantive ``patch_diff`` within ``(problem_id, base_sha)``.
+  Grouping is transitive and independent of input order. Families are NEVER
+  broken to fill ``val``; when ``val`` is empty, the manifest and CLI report an
+  explicit ``no_validation_split`` status with the reason. Older harvested
+  records without lineage fields are accepted without error, counted in
+  ``records_without_lineage``, and still grouped by ``attempt_id``, identical
+  chat, and normalized substantive patch.
 """
 
 from __future__ import annotations
@@ -237,6 +247,14 @@ def _defensive_redact_obj(
         return out
     if isinstance(value, (list, tuple)):
         seq = cast(Sequence[object], value)
+        if (
+            len(seq) == 2
+            and isinstance(seq[0], str)
+            and isinstance(seq[1], str)
+            and seq[1] != ""
+            and classify_credential_key(seq[0]) != "none"
+        ):
+            return [_defensive_redact(seq[0], extra_secrets), _REDACTED]
         return [
             _defensive_redact_obj(item, extra_secrets, max_str_chars=max_str_chars) for item in seq
         ]
@@ -427,6 +445,11 @@ class BridgeReport:
     dpo_missing_base: int
     dropped_unsafe_rows: int = 0
     unsafe_row_drops_by_reason: dict[str, int] = field(default_factory=_empty_reason_counts)
+    validation_split_status: Literal["ok", "no_validation_split"] = "ok"
+    validation_split_reason: str | None = None
+    split_families_train: int = 0
+    split_families_val: int = 0
+    records_without_lineage: int = 0
     schema_version: int = BRIDGE_SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, object]:
@@ -459,6 +482,11 @@ class BridgeReport:
             "dpo_missing_base": self.dpo_missing_base,
             "dropped_unsafe_rows": self.dropped_unsafe_rows,
             "unsafe_row_drops_by_reason": dict(sorted(self.unsafe_row_drops_by_reason.items())),
+            "validation_split_status": self.validation_split_status,
+            "validation_split_reason": self.validation_split_reason,
+            "split_families_train": self.split_families_train,
+            "split_families_val": self.split_families_val,
+            "records_without_lineage": self.records_without_lineage,
         }
 
 
@@ -486,6 +514,10 @@ class _ParsedTrace:
     patch_diff: str
     tool_trace: tuple[dict[str, object], ...]
     witness_meta: dict[str, object]
+    parent_attempt_id: str | None = None
+    root_attempt_id: str | None = None
+    lineage_attempt_ids: tuple[str, ...] = ()
+    has_lineage: bool = False
 
 
 def assign_dataset_split(
@@ -685,6 +717,42 @@ def _parse_and_validate_record(
         _defensive_redact(raw_receipt_id, extra_secrets) if raw_receipt_id is not None else None
     )
 
+    raw_parent = obj.get("parent_attempt_id")
+    if raw_parent is None:
+        parent_attempt_id: str | None = None
+    elif isinstance(raw_parent, str) and raw_parent.strip():
+        parent_attempt_id = _defensive_redact(raw_parent.strip(), extra_secrets)
+    else:
+        raise ValueError("invalid parent_attempt_id")
+
+    raw_root = obj.get("root_attempt_id")
+    if raw_root is None:
+        root_attempt_id: str | None = None
+    elif isinstance(raw_root, str) and raw_root.strip():
+        root_attempt_id = _defensive_redact(raw_root.strip(), extra_secrets)
+    else:
+        raise ValueError("invalid root_attempt_id")
+
+    raw_lineage = obj.get("lineage_attempt_ids")
+    lineage_list: list[str] = []
+    if raw_lineage is None:
+        pass
+    elif isinstance(raw_lineage, list):
+        seen_anc: set[str] = set()
+        for item in cast(list[object], raw_lineage):
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("invalid lineage_attempt_ids entry")
+            cleaned_anc = _defensive_redact(item.strip(), extra_secrets)
+            if cleaned_anc not in seen_anc:
+                seen_anc.add(cleaned_anc)
+                lineage_list.append(cleaned_anc)
+    else:
+        raise ValueError("invalid lineage_attempt_ids")
+    lineage_attempt_ids = tuple(lineage_list)
+    has_lineage = (
+        root_attempt_id is not None or parent_attempt_id is not None or bool(lineage_attempt_ids)
+    )
+
     raw_model = obj.get("model_id")
     if raw_model is None:
         model_id: str | None = None
@@ -842,6 +910,10 @@ def _parse_and_validate_record(
         patch_diff=patch_diff,
         tool_trace=tuple(tool_trace_list),
         witness_meta=witness_meta,
+        parent_attempt_id=parent_attempt_id,
+        root_attempt_id=root_attempt_id,
+        lineage_attempt_ids=lineage_attempt_ids,
+        has_lineage=has_lineage,
     )
 
 
@@ -1404,16 +1476,74 @@ def _select_top_dpo_pairs_for_bucket(
     return heapq.merge(*candidates, key=lambda item: item[0])
 
 
+def _normalize_substantive_patch(patch_diff: str) -> str | None:
+    """Return a canonical normalized form for a substantive unified diff, else ``None``.
+
+    Drops volatile git ``index`` blob-hash lines, normalizes line endings,
+    strips tab-delimited header timestamps and trailing hunk context headings,
+    trims outer blank lines per file section, and sorts file sections so two
+    attempts that emit the same substantive code change under the same
+    ``(problem_id, base_sha)`` map to the same equivalence key even when tool
+    output or diff metadata varies.
+    """
+    if not _is_substantive_patch_diff(patch_diff):
+        return None
+    normalized = patch_diff.replace("\r\n", "\n").replace("\r", "\n")
+    sections: list[list[str]] = []
+    current: list[str] = []
+    for line in normalized.split("\n"):
+        if line.startswith("diff --git "):
+            if current:
+                sections.append(current)
+            current = [line.rstrip()]
+            continue
+        if line.startswith("index ") and ".." in line:
+            continue
+        if (line.startswith("--- ") or line.startswith("+++ ")) and "\t" in line:
+            line = line.split("\t", 1)[0].rstrip()
+        elif line.startswith("@@ "):
+            close = line.find(" @@", 3)
+            if close >= 0:
+                line = line[: close + 3]
+        current.append(line)
+    if current:
+        sections.append(current)
+
+    canonical_sections: list[str] = []
+    for sec in sections:
+        body = "\n".join(sec).strip("\n")
+        if body.strip():
+            canonical_sections.append(body)
+    if not canonical_sections:
+        return None
+    canonical_sections.sort()
+    return "\n".join(canonical_sections)
+
+
+def _is_unionable_attempt_id(attempt_id: str | None) -> bool:
+    """Return True iff ``attempt_id`` is a real non-redacted attempt identifier."""
+    return attempt_id is not None and bool(attempt_id.strip()) and "[REDACTED" not in attempt_id
+
+
 def _compute_split_keys_by_attempt(
     pools: Sequence[Mapping[str, Sequence[_ParsedTrace]]],
     chats: Mapping[str, _Chat],
+    all_traces: Sequence[_ParsedTrace] = (),
 ) -> dict[str, str]:
-    """Group identical chat content and shared attempt IDs into deterministic split keys.
+    """Group related attempts into transitive, order-independent deterministic split keys.
 
-    Any two attempts that produce identical chat messages are unioned into a
-    single equivalence class keyed by ``min(attempt_ids_in_class)`` so identical
-    chats never land in both train and val, while unique chats keep their exact
-    original ``attempt_id`` split key.
+    Equivalence classes union all four leak surfaces across SFT, DPO, and RLVR:
+    1. Shared ``attempt_id``.
+    2. Attempt lineage (``parent_attempt_id``, ``root_attempt_id``, and
+       ``lineage_attempt_ids``, including ancestors that were not exported or
+       dropped from chat replay).
+    3. Identical built full chat messages.
+    4. Identical normalized substantive ``patch_diff`` within ``(problem_id, base_sha)``.
+
+    Every connected component is keyed by ``min(attempt_ids_in_class)`` so the
+    assignment is strictly transitive and independent of input record order.
+    Singleton attempts without parents/ancestors, duplicate chats, or duplicate
+    patches keep their exact original ``attempt_id`` split key.
     """
     parent: dict[tuple[str, str], tuple[str, str]] = {}
 
@@ -1437,21 +1567,48 @@ def _compute_split_keys_by_attempt(
                 parent[rl] = rr
 
     attempt_nodes: set[str] = set()
+
+    def _register_attempt(aid: str) -> tuple[str, str]:
+        node = ("att", aid)
+        parent.setdefault(node, node)
+        attempt_nodes.add(aid)
+        return node
+
+    def _union_lineage(trace: _ParsedTrace) -> tuple[str, str]:
+        att_node = _register_attempt(trace.attempt_id)
+        if not _is_unionable_attempt_id(trace.attempt_id):
+            return att_node
+        for anc in (trace.parent_attempt_id, trace.root_attempt_id, *trace.lineage_attempt_ids):
+            if _is_unionable_attempt_id(anc):
+                assert anc is not None
+                anc_node = _register_attempt(anc)
+                _union(att_node, anc_node)
+        return att_node
+
+    # Include lineage edges from all valid parsed traces (even unexported or
+    # chat-dropped intermediate ancestors) so parent/child families stay connected.
+    for trace in all_traces:
+        _union_lineage(trace)
+
     for pool in pools:
         for traces in pool.values():
             for trace in traces:
+                att_node = _union_lineage(trace)
                 chat = chats.get(trace.record_id)
-                if chat is None:
-                    continue
-                att_node = ("att", trace.attempt_id)
-                parent.setdefault(att_node, att_node)
-                attempt_nodes.add(trace.attempt_id)
-                chat_digest = hashlib.sha256(
-                    json.dumps(chat, sort_keys=True, allow_nan=False).encode("utf-8")
-                ).hexdigest()
-                chat_node = ("chat", chat_digest)
-                parent.setdefault(chat_node, chat_node)
-                _union(att_node, chat_node)
+                if chat is not None:
+                    chat_digest = hashlib.sha256(
+                        json.dumps(chat, sort_keys=True, allow_nan=False).encode("utf-8")
+                    ).hexdigest()
+                    chat_node = ("chat", chat_digest)
+                    parent.setdefault(chat_node, chat_node)
+                    _union(att_node, chat_node)
+                norm_patch = _normalize_substantive_patch(trace.patch_diff)
+                if norm_patch is not None:
+                    patch_digest = hashlib.sha256(norm_patch.encode("utf-8")).hexdigest()
+                    patch_key = json.dumps([trace.problem_id, trace.base_sha, patch_digest])
+                    patch_node = ("patch", patch_key)
+                    parent.setdefault(patch_node, patch_node)
+                    _union(att_node, patch_node)
 
     members_by_root: dict[tuple[str, str], list[str]] = {}
     for aid in attempt_nodes:
@@ -1715,8 +1872,11 @@ def build_corpus(
                     invalid_chats[label] = invalid_chats.get(label, 0) + 1
 
     split_key_by_attempt = _compute_split_keys_by_attempt(
-        (sft_by_problem, rejected_pool_by_problem), chats
+        (sft_by_problem, rejected_pool_by_problem),
+        chats,
+        all_traces=parsed_traces,
     )
+    records_without_lineage = sum(1 for t in parsed_traces if not t.has_lineage)
 
     def _trace_split(trace: _ParsedTrace) -> DatasetSplit:
         return assign_dataset_split(
@@ -1725,10 +1885,14 @@ def build_corpus(
             val_ratio=cfg.val_ratio,
         )
 
+    exported_train_families: set[str] = set()
+    exported_val_families: set[str] = set()
+
     for trace in qualified_sft:
         messages = chats.get(trace.record_id)
         if not messages:
             continue
+        split_key = split_key_by_attempt.get(trace.attempt_id, trace.attempt_id)
         sft_row: dict[str, object] = {
             "messages": messages,
             "tools": inventories[trace.record_id],
@@ -1736,6 +1900,9 @@ def build_corpus(
                 "record_id": trace.record_id,
                 "problem_id": trace.problem_id,
                 "attempt_id": trace.attempt_id,
+                "parent_attempt_id": trace.parent_attempt_id,
+                "root_attempt_id": trace.root_attempt_id,
+                "split_key": split_key,
                 "receipt_id": trace.receipt_id,
                 "run_id": trace.run_id,
                 "base_sha": trace.base_sha,
@@ -1756,9 +1923,11 @@ def build_corpus(
             continue
         if split_name == "val":
             sft_val_rows.append(sft_row)
+            exported_val_families.add(split_key)
             _bump_problem(trace.problem_id, "sft_val")
         else:
             sft_train_rows.append(sft_row)
+            exported_train_families.add(split_key)
             _bump_problem(trace.problem_id, "sft_train")
         model_key = trace.model_id or "unknown"
         counts_by_model[model_key] = counts_by_model.get(model_key, 0) + 1
@@ -1857,18 +2026,29 @@ def build_corpus(
                 )
                 continue
             seen_decisions.add(decision)
+            chosen_key = split_key_by_attempt.get(chosen.attempt_id, chosen.attempt_id)
+            rejected_key = split_key_by_attempt.get(rejected.attempt_id, rejected.attempt_id)
             if split_name == "val":
                 dpo_val_rows.append(dpo_row)
+                exported_val_families.update((chosen_key, rejected_key))
                 _bump_problem(problem_id, "dpo_val")
             else:
                 dpo_train_rows.append(dpo_row)
+                exported_train_families.update((chosen_key, rejected_key))
                 _bump_problem(problem_id, "dpo_train")
             if len(seen_decisions) >= cfg.max_pairs_per_problem:
                 break
 
     rlvr_task_rows: list[dict[str, object]] = []
     for problem_id in sorted(verified_positives_by_problem):
-        positives = verified_positives_by_problem[problem_id]
+        all_positives = verified_positives_by_problem[problem_id]
+        train_positives = [t for t in all_positives if _trace_split(t) == "train"]
+        if train_positives:
+            positives = train_positives
+            rlvr_split: DatasetSplit = "train"
+        else:
+            positives = all_positives
+            rlvr_split = "val"
         direction = directions[problem_id]
         with_metric = [t for t in positives if t.metric is not None]
         best_trace: _ParsedTrace
@@ -1909,10 +2089,12 @@ def build_corpus(
             ),
             effective_extras,
         )
+        best_split_key = split_key_by_attempt.get(best_trace.attempt_id, best_trace.attempt_id)
         rlvr_row: dict[str, object] = {
             "schema_version": BRIDGE_SCHEMA_VERSION,
             "task_id": problem_id,
             "problem_id": problem_id,
+            "split": rlvr_split,
             "system_prompt": _SYSTEM_PROMPT,
             "prompt": task_prompt,
             "base_sha": base_sha,
@@ -1921,6 +2103,7 @@ def build_corpus(
             "best_metric": best_trace.metric,
             "best_improvement_ratio": best_trace.improvement_ratio,
             "best_record_id": best_trace.record_id,
+            "best_split_key": best_split_key,
             "verified_positive_count": len(positives),
         }
         rlvr_drop_reason = _check_serialized_row(rlvr_row, effective_extras)
@@ -1929,6 +2112,33 @@ def build_corpus(
             continue
         rlvr_task_rows.append(rlvr_row)
         _bump_problem(problem_id, "rlvr_tasks")
+
+    validation_split_status: Literal["ok", "no_validation_split"]
+    validation_split_reason: str | None
+    if len(sft_val_rows) > 0 or len(dpo_val_rows) > 0:
+        validation_split_status = "ok"
+        validation_split_reason = None
+    else:
+        validation_split_status = "no_validation_split"
+        if cfg.val_ratio == 0.0:
+            validation_split_reason = (
+                "no validation split: val_ratio is 0.0 (validation split disabled)"
+            )
+        elif len(sft_train_rows) == 0 and len(dpo_train_rows) == 0:
+            validation_split_reason = (
+                "no validation split: no eligible SFT or DPO rows were exported"
+            )
+        elif len(exported_train_families) == 1:
+            validation_split_reason = (
+                f"no validation split: all {len(sft_train_rows)} exported SFT rows belong to 1 "
+                "equivalence family (lineage/patch/chat); families are never broken to fill val"
+            )
+        else:
+            validation_split_reason = (
+                f"no validation split: all {len(exported_train_families)} equivalence families "
+                f"(lineage/patch/chat) hashed to train under val_ratio={cfg.val_ratio}; "
+                "families are never broken to fill val"
+            )
 
     target_dir.mkdir(parents=True, exist_ok=True)
     _refuse_symlinks_in_path(target_dir)
@@ -1955,9 +2165,18 @@ def build_corpus(
         "inputs": input_provenance,
         "outputs": output_provenance,
         "dropped_unsafe_rows": dropped_unsafe_rows,
+        "validation_split": {
+            "status": validation_split_status,
+            "reason": validation_split_reason,
+            "val_ratio": cfg.val_ratio,
+            "train_families": len(exported_train_families),
+            "val_families": len(exported_val_families),
+            "records_without_lineage": records_without_lineage,
+        },
         "counts": {
             "records_read": records_read,
             "records_valid": len(parsed_traces),
+            "records_without_lineage": records_without_lineage,
             "invalid_or_incomplete_chats": sum(invalid_chats.values()),
             "chat_drops_by_source_split": invalid_chats,
             "chat_drops_by_reason": reasons,
@@ -2031,6 +2250,11 @@ def build_corpus(
         dpo_duplicate_decisions=duplicate_decisions,
         dropped_unsafe_rows=len(dropped_unsafe_rows),
         unsafe_row_drops_by_reason=dict(sorted(unsafe_row_drops_by_reason.items())),
+        validation_split_status=validation_split_status,
+        validation_split_reason=validation_split_reason,
+        split_families_train=len(exported_train_families),
+        split_families_val=len(exported_val_families),
+        records_without_lineage=records_without_lineage,
     )
 
 
@@ -2142,6 +2366,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     except (ValueError, OSError, OverflowError, RecursionError) as exc:
         parser.error(str(exc))
+    if (
+        config.val_ratio > 0.0
+        and report.validation_split_status == "no_validation_split"
+        and report.validation_split_reason
+    ):
+        sys.stderr.write(f"corpus_bridge: {report.validation_split_reason}\n")
     sys.stdout.write(json.dumps(report.to_dict(), sort_keys=True, allow_nan=False) + "\n")
     return 0
 

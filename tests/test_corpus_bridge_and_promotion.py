@@ -4795,3 +4795,506 @@ def test_r7_prompt_split_index_trust_and_strict_validation(
     legit_rep = build_corpus(legit_src, legit_out, BridgeConfig(val_ratio=0.0, strict=True))
     assert legit_rep.sft_train_count == 2
     assert legit_rep.skipped_invalid == 0
+
+
+def test_r8_lineage_leakage_repro_unexported_ancestors_and_rlvr_split(tmp_path: Path) -> None:
+    """R8 Blocker 1a: lineage union prevents parent/child train/val leaks across SFT, DPO, RLVR."""
+    # Repro of real case: parent (train) -> child (val) -> grandchild (train).
+    train_aids = [
+        f"att_lin_{i}"
+        for i in range(60)
+        if assign_dataset_split("p_lin", f"att_lin_{i}", val_ratio=0.5) == "train"
+    ]
+    val_aids = [
+        f"att_lin_{i}"
+        for i in range(60)
+        if assign_dataset_split("p_lin", f"att_lin_{i}", val_ratio=0.5) == "val"
+    ]
+    parent_aid, grandchild_aid = train_aids[0], train_aids[1]
+    child_aid = val_aids[0]
+
+    # Separate family sharing an UNEXPORTED ancestor (`unexported_root` is not in JSONL).
+    unexported_root = "att_unexported_root_000"
+    sib_train_aid = train_aids[2]
+    sib_val_aid = val_aids[1]
+
+    # Distinct negative for DPO inside the parent family.
+    neg_aid = val_aids[2]
+
+    rows: list[dict[str, object]] = [
+        {
+            **_make_trace_dict(
+                problem_id="p_lin",
+                attempt_id=parent_aid,
+                receipt_id="r_p",
+                metric=80.0,
+                delta_pct=20.0,
+                patch_diff="diff --git a/a.py b/a.py\n@@ -1 +1 @@\n-0\n+1\n",
+                tool_trace=_episode("pytest -q p1"),
+            ),
+            "parent_attempt_id": None,
+            "root_attempt_id": parent_aid,
+            "lineage_attempt_ids": [],
+        },
+        {
+            **_make_trace_dict(
+                problem_id="p_lin",
+                attempt_id=child_aid,
+                receipt_id="r_c",
+                metric=70.0,
+                delta_pct=30.0,
+                patch_diff="diff --git a/a.py b/a.py\n@@ -1 +1 @@\n-0\n+2\n",
+                tool_trace=_episode("pytest -q p2"),
+            ),
+            "parent_attempt_id": parent_aid,
+            "root_attempt_id": parent_aid,
+            "lineage_attempt_ids": [parent_aid],
+        },
+        {
+            **_make_trace_dict(
+                problem_id="p_lin",
+                attempt_id=grandchild_aid,
+                receipt_id="r_gc",
+                metric=65.0,
+                delta_pct=35.0,
+                patch_diff="diff --git a/a.py b/a.py\n@@ -1 +1 @@\n-0\n+3\n",
+                tool_trace=_episode("pytest -q p3"),
+            ),
+            "parent_attempt_id": child_aid,
+            "root_attempt_id": parent_aid,
+            "lineage_attempt_ids": [child_aid, parent_aid],
+        },
+        {
+            **_make_trace_dict(
+                problem_id="p_lin",
+                attempt_id=neg_aid,
+                receipt_id="r_neg",
+                split="rlvr_negative",
+                verdict="fail",
+                promoted=False,
+                replicates=1,
+                metric=None,
+                delta_pct=None,
+                reward=-0.5,
+                patch_diff="diff --git a/a.py b/a.py\n@@ -1 +1 @@\n-0\n+bad\n",
+                tool_trace=_episode("pytest -q neg_branch"),
+            ),
+            "parent_attempt_id": parent_aid,
+            "root_attempt_id": parent_aid,
+            "lineage_attempt_ids": [parent_aid],
+        },
+        {
+            **_make_trace_dict(
+                problem_id="p_sib",
+                attempt_id=sib_train_aid,
+                receipt_id="r_st",
+                metric=75.0,
+                delta_pct=25.0,
+                patch_diff="diff --git a/s.py b/s.py\n@@ -1 +1 @@\n-0\n+10\n",
+                tool_trace=_episode("pytest -q sib_a"),
+            ),
+            "parent_attempt_id": unexported_root,
+            "root_attempt_id": unexported_root,
+            "lineage_attempt_ids": [unexported_root],
+        },
+        {
+            **_make_trace_dict(
+                problem_id="p_sib",
+                attempt_id=sib_val_aid,
+                receipt_id="r_sv",
+                metric=74.0,
+                delta_pct=26.0,
+                patch_diff="diff --git a/s.py b/s.py\n@@ -1 +1 @@\n-0\n+11\n",
+                tool_trace=_episode("pytest -q sib_b"),
+            ),
+            "parent_attempt_id": unexported_root,
+            "root_attempt_id": unexported_root,
+            "lineage_attempt_ids": [unexported_root],
+        },
+    ]
+
+    # Add a third problem with BOTH a train family (metric 85) and a better val family (metric 50)
+    # to confirm rlvr_tasks.jsonl picks best_record_id strictly from train (never leaking val).
+    rlvr_train_aid = train_aids[3]
+    rlvr_val_aid = val_aids[3]
+    rows.extend(
+        [
+            {
+                **_make_trace_dict(
+                    problem_id="p_rlvr_iso",
+                    attempt_id=rlvr_train_aid,
+                    receipt_id="r_rt",
+                    metric=85.0,
+                    delta_pct=15.0,
+                    patch_diff="diff --git a/r.py b/r.py\n@@ -1 +1 @@\n-0\n+train\n",
+                    tool_trace=_episode("pytest -q rt"),
+                ),
+                "parent_attempt_id": None,
+                "root_attempt_id": rlvr_train_aid,
+                "lineage_attempt_ids": [],
+            },
+            {
+                **_make_trace_dict(
+                    problem_id="p_rlvr_iso",
+                    attempt_id=rlvr_val_aid,
+                    receipt_id="r_rv",
+                    metric=50.0,
+                    delta_pct=50.0,
+                    patch_diff="diff --git a/r.py b/r.py\n@@ -1 +1 @@\n-0\n+val\n",
+                    tool_trace=_episode("pytest -q rv"),
+                ),
+                "parent_attempt_id": None,
+                "root_attempt_id": rlvr_val_aid,
+                "lineage_attempt_ids": [],
+            },
+        ]
+    )
+
+    src = tmp_path / "lineage.jsonl"
+    src.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    out_dir = tmp_path / "lineage_out"
+    rep = build_corpus(src, out_dir, BridgeConfig(val_ratio=0.5, include_dpo=True))
+    assert rep.records_without_lineage == 0
+
+    sft_train = _read_jsonl(out_dir / "sft_train.jsonl")
+    sft_val = _read_jsonl(out_dir / "sft_val.jsonl")
+    train_aids_out = {
+        cast(str, cast(dict[str, object], r["metadata"])["attempt_id"]) for r in sft_train
+    }
+    val_aids_out = {
+        cast(str, cast(dict[str, object], r["metadata"])["attempt_id"]) for r in sft_val
+    }
+
+    # Family 1 (parent, child, grandchild) must be 100% in ONE split.
+    fam1 = {parent_aid, child_aid, grandchild_aid}
+    assert fam1 <= train_aids_out or fam1 <= val_aids_out
+
+    # Family 2 (siblings sharing unexported_root) must be 100% in ONE split.
+    fam2 = {sib_train_aid, sib_val_aid}
+    assert fam2 <= train_aids_out or fam2 <= val_aids_out
+
+    # DPO pairs in fam1 stay inside the exact same split as SFT fam1.
+    dpo_train = _read_jsonl(out_dir / "dpo_train.jsonl")
+    dpo_val = _read_jsonl(out_dir / "dpo_val.jsonl")
+    if fam1 <= train_aids_out:
+        assert len(dpo_train) >= 1 and len(dpo_val) == 0
+    else:
+        assert len(dpo_val) >= 1 and len(dpo_train) == 0
+
+    # RLVR task for p_rlvr_iso must select best_record_id from train (metric 85.0), NOT val (50.0).
+    rlvr_by_prob = {
+        cast(str, r["problem_id"]): r for r in _read_jsonl(out_dir / "rlvr_tasks.jsonl")
+    }
+    assert rlvr_by_prob["p_rlvr_iso"]["split"] == "train"
+    assert rlvr_by_prob["p_rlvr_iso"]["best_metric"] == 85.0
+    assert rlvr_by_prob["p_rlvr_iso"]["best_record_id"] == compute_record_id(rlvr_train_aid, "r_rt")
+
+
+def test_r8_same_patch_different_tool_output_transitivity_order_and_legacy(tmp_path: Path) -> None:
+    """R8 Blocker 1b: same normalized patch groups across differing tool output, transitive & order-independent."""
+    train_aids = [
+        f"att_p_{i}"
+        for i in range(60)
+        if assign_dataset_split("p_patch", f"att_p_{i}", val_ratio=0.5) == "train"
+    ]
+    val_aids = [
+        f"att_p_{i}"
+        for i in range(60)
+        if assign_dataset_split("p_patch", f"att_p_{i}", val_ratio=0.5) == "val"
+    ]
+    # Transitive chain across all 3 mechanisms:
+    # A (train) --lineage--> B (val) --same patch (diff elapsed/index/CRLF)--> C (train) --same chat--> D (val)
+    aid_a, aid_c = train_aids[0], train_aids[1]
+    aid_b, aid_d = val_aids[0], val_aids[1]
+
+    patch_lf = (
+        "diff --git a/src/mod.py b/src/mod.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/src/mod.py\n"
+        "+++ b/src/mod.py\n"
+        "@@ -1,2 +1,2 @@ def f():\n"
+        "-return 1\n"
+        "+return 2\n"
+    )
+    patch_crlf_diff_meta = (
+        "diff --git a/src/mod.py b/src/mod.py\r\n"
+        "index 9999999..aaaaaaa 100644\r\n"
+        "--- a/src/mod.py\t2026-12-21 00:00:00Z\r\n"
+        "+++ b/src/mod.py\t2026-12-21 00:00:03Z\r\n"
+        "@@ -1,2 +1,2 @@\r\n"
+        "-return 1\r\n"
+        "+return 2\r\n\r\n"
+    )
+
+    steps_elapsed_0 = _episode("pytest -q run_b")
+    steps_elapsed_0[2]["output_summary"] = "ok elapsed 0s"
+    steps_elapsed_3 = _episode("pytest -q run_b")
+    steps_elapsed_3[2]["output_summary"] = "ok elapsed 3s"
+
+    # Notice: C and D omit lineage fields to also verify legacy records without lineage!
+    rec_a: dict[str, object] = {
+        **_make_trace_dict(
+            problem_id="p_patch",
+            attempt_id=aid_a,
+            receipt_id="ra",
+            patch_diff="diff --git a/src/a.py b/src/a.py\n@@ -1 +1 @@\n-0\n+a\n",
+            tool_trace=_episode("pytest -q run_a"),
+        ),
+        "parent_attempt_id": None,
+        "root_attempt_id": aid_a,
+        "lineage_attempt_ids": [],
+    }
+    rec_b: dict[str, object] = {
+        **_make_trace_dict(
+            problem_id="p_patch",
+            attempt_id=aid_b,
+            receipt_id="rb",
+            patch_diff=patch_lf,
+            tool_trace=steps_elapsed_0,
+        ),
+        "parent_attempt_id": aid_a,
+        "root_attempt_id": aid_a,
+        "lineage_attempt_ids": [aid_a],
+    }
+    rec_c = _make_trace_dict(
+        problem_id="p_patch",
+        attempt_id=aid_c,
+        receipt_id="rc",
+        patch_diff=patch_crlf_diff_meta,
+        tool_trace=steps_elapsed_3,
+    )
+    rec_d = _make_trace_dict(
+        problem_id="p_patch",
+        attempt_id=aid_d,
+        receipt_id="rd",
+        patch_diff="diff --git a/src/d.py b/src/d.py\n@@ -1 +1 @@\n-0\n+d\n",
+        tool_trace=steps_elapsed_3,
+    )
+
+    orders = (
+        ("fwd", [rec_a, rec_b, rec_c, rec_d]),
+        ("rev", [rec_d, rec_c, rec_b, rec_a]),
+        ("mix", [rec_c, rec_a, rec_d, rec_b]),
+    )
+    baselines: dict[str, bytes] = {}
+    for label, ordered in orders:
+        src = tmp_path / f"order_{label}.jsonl"
+        src.write_text("\n".join(json.dumps(r) for r in ordered) + "\n", encoding="utf-8")
+        out_dir = tmp_path / f"out_{label}"
+        rep = build_corpus(src, out_dir, BridgeConfig(val_ratio=0.5, strict=True))
+        assert rep.records_without_lineage == 2  # legacy rec_c and rec_d
+        assert rep.sft_train_count + rep.sft_val_count == 4
+        # All 4 transitive members must land in the EXACT same split (either 4/0 or 0/4).
+        assert (rep.sft_train_count, rep.sft_val_count) in ((4, 0), (0, 4))
+        for fname in ("sft_train.jsonl", "sft_val.jsonl", "rlvr_tasks.jsonl"):
+            blob = (out_dir / fname).read_bytes()
+            if label == "fwd":
+                baselines[fname] = blob
+            else:
+                assert blob == baselines[fname], f"order dependence detected in {fname} ({label})"
+
+
+def test_r8_empty_val_reports_no_validation_split_in_manifest_and_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R8 Blocker 1: never break a single family to fill val; report explicit no_validation_split."""
+    # Find a root attempt_id that hashes to train under val_ratio=0.1.
+    root_aid = next(
+        f"att_fam_root_{i:02d}"
+        for i in range(40)
+        if assign_dataset_split("p_single", f"att_fam_root_{i:02d}", val_ratio=0.1) == "train"
+    )
+    # Give children lexicographically larger IDs so canonical split key == root_aid (hashes to train).
+    rows: list[dict[str, object]] = [
+        {
+            **_make_trace_dict(
+                problem_id="p_single",
+                attempt_id=root_aid,
+                receipt_id="r_0",
+                metric=90.0,
+                delta_pct=10.0,
+                patch_diff="diff --git a/f.py b/f.py\n@@ -1 +1 @@\n-0\n+0\n",
+                tool_trace=_episode("pytest -q fam_0"),
+            ),
+            "parent_attempt_id": None,
+            "root_attempt_id": root_aid,
+            "lineage_attempt_ids": [],
+        }
+    ]
+    for idx in range(1, 5):
+        aid = f"zzz_child_{idx:02d}"
+        rows.append(
+            {
+                **_make_trace_dict(
+                    problem_id="p_single",
+                    attempt_id=aid,
+                    receipt_id=f"r_{idx}",
+                    metric=85.0 - idx,
+                    delta_pct=15.0 + idx,
+                    patch_diff=f"diff --git a/f.py b/f.py\n@@ -1 +1 @@\n-0\n+{idx}\n",
+                    tool_trace=_episode(f"pytest -q fam_{idx}"),
+                ),
+                "parent_attempt_id": root_aid,
+                "root_attempt_id": root_aid,
+                "lineage_attempt_ids": [root_aid],
+            }
+        )
+
+    src = tmp_path / "single_family.jsonl"
+    src.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    out_dir = tmp_path / "single_family_out"
+
+    rc = corpus_bridge_main(["--in", str(src), "--out-dir", str(out_dir), "--val-ratio", "0.1"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    cli_obj = cast(dict[str, object], json.loads(captured.out))
+    assert cli_obj["sft_train_count"] == 5
+    assert cli_obj["sft_val_count"] == 0
+    assert cli_obj["validation_split_status"] == "no_validation_split"
+    assert "no validation split" in cast(str, cli_obj["validation_split_reason"])
+    assert cli_obj["split_families_train"] == 1
+    assert cli_obj["split_families_val"] == 0
+    assert "no validation split" in captured.err
+
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    vs = manifest["validation_split"]
+    assert vs["status"] == "no_validation_split"
+    assert "no validation split" in vs["reason"]
+    assert vs["train_families"] == 1 and vs["val_families"] == 0
+    assert (out_dir / "sft_val.jsonl").read_bytes() == b""
+
+
+def test_r8_secret_forms_caught_and_harmless_code_preserved(tmp_path: Path) -> None:
+    """R8 Items 3 & 4: catch new secret forms without over-redacting harmless code."""
+    from swarmlab.rlvr._secret_guard import detect_credential, detect_in_object, redact_secrets
+
+    canary = "SYNTH_CANARY_88421"
+
+    # Item 3: all 7 newly covered secret forms must be detected and redacted idempotently.
+    secret_cases = (
+        ("curl_su", f"curl -su alice:{canary} https://api.example.com/v1"),
+        ("curl_fssl_u", f"curl -fsSLu alice:{canary} https://api.example.com/v1"),
+        ("curl_su_nospace", f"curl -suuser:{canary} https://api.example.com/v1"),
+        ("curl_proxy_u", f"curl -sU proxy:{canary} https://api.example.com/v1"),
+        ("os_getenv_default", f'k = os.getenv("API_KEY", "{canary}")'),
+        ("os_getenv_kw", f'k = os.getenv("API_KEY", default="{canary}")'),
+        ("os_environ_setdefault", f'os.environ.setdefault("API_KEY", "{canary}")'),
+        ("dict_setdefault", f'cfg.setdefault("secret_token", "{canary}")'),
+        ("tuple_pair", f'headers.append(("api_key", "{canary}"))'),
+        ("list_pair", f'pair = ["api_key", "{canary}"]'),
+        ("netrc_single", f"machine api.example.com login alice password {canary}"),
+        ("netrc_multi", f"machine api.example.com\n  login alice\n  password {canary}"),
+        ("fish_set_x", f"set -x API_KEY {canary}"),
+        ("fish_set_gx", f'set -gx OPENAI_API_KEY "{canary}"'),
+        ("fish_set_export", f"set --export DB_PASSWORD '{canary}'"),
+        ("xml_tag", f"<api_key>{canary}</api_key>"),
+        ("xml_ns_tag", f"<auth:password>{canary}</auth:password>"),
+        ("xml_multiline", f"<password>\n  {canary}\n</password>"),
+        ("prose_api_key", f"API key: {canary}"),
+        ("prose_client_secret", f"Use this client secret: {canary}"),
+        ("prose_md_bold", f"**API key**: {canary}"),
+        # Literal secrets adjacent to Item 4 harmless shapes must STILL be caught!
+        ("def_literal", f'def tokenize(token: str): return "{canary}"'),
+        ("ctor_literal", f'let token = Token::new("{canary}");'),
+        ("next_literal", f'token = next(it, "{canary}")'),
+        ("env_or_literal", f'api_key = os.environ["OPENAI_API_KEY"] or "{canary}"'),
+        ("env_assign_literal", f'os.environ["OPENAI_API_KEY"] = "{canary}"'),
+        ("pwd_dot_canary", f"$PWD=.{canary}"),
+        ("secret_true_canary", f"secret: true,{canary}"),
+        ("secret_str_literal", f'{{"secret":"{canary}"}}'),
+    )
+    for label, payload in secret_cases:
+        det = detect_credential(payload)
+        assert det is not None, f"{label}: detect_credential missed {payload!r}"
+        red = redact_secrets(payload)
+        assert canary not in red, f"{label}: redact_secrets leaked canary -> {red!r}"
+        assert detect_credential(red) is None, f"{label}: redacted text still triggers: {red!r}"
+        assert redact_secrets(red) == red, f"{label}: redact_secrets not idempotent"
+
+    assert detect_in_object({"pairs": [["api_key", canary]]}) == "mapping_key_leak"
+
+    # Item 4: harmless code must survive intact (neither detected nor mutated).
+    harmless_cases = (
+        "def tokenize(token: str): return token.strip()",
+        "def tokenize(token: str) -> str: return token.strip()",
+        "let token = Token::new(kind, span);",
+        "let token = Token::new(...)",
+        "api_key = os.environ[...]",
+        "let token = Token::new(TokenKind::Ident, 0);",
+        "token = next(it)",
+        "token = next(it, None)",
+        'api_key = os.environ["OPENAI_API_KEY"]',
+        "api_key = os.environ[env_name]",
+        'api_key = os.getenv("OPENAI_API_KEY")',
+        'api_key = os.getenv("OPENAI_API_KEY", "")',
+        'api_key = os.environ.get("OPENAI_API_KEY", None)',
+        "$PWD=.",
+        'RUSTFLAGS="--remap-path-prefix=$PWD=." cargo test',
+        "cargo test --remap-path-prefix $PWD=. --release",
+        '"secret":true',
+        '{"secret":true}',
+        '[{"secret":true},{"a":1}]',
+        '{"secret":true,"payload":"' + "a" * 300 + '"}',
+        # Non-credential lookalikes for Item 3 scanners.
+        "let x: Option<Token> = None;",
+        "curl -oout.txt -XPUT https://example.com/item",
+        'REQUIRED = ("api_key", "base_url", "model")',
+        "set -euo pipefail",
+        "primary key: user_id",
+    )
+    for snippet in harmless_cases:
+        assert detect_credential(snippet) is None, f"over-redacted detect: {snippet[:80]!r}"
+        assert redact_secrets(snippet) == snippet, f"over-redacted redact: {snippet[:80]!r}"
+
+    # End-to-end check: harmless code survives intact in exported SFT, while Item 3 secret is redacted.
+    safe_steps = _episode("pytest -q harmless")
+    safe_steps[2]["output_summary"] = (
+        "_jane@example.com_ ...jane@example.com %3Cjane@example.com%3E jane@example.com_2026\n"
+        "def tokenize(token: str): return token.strip()\n"
+        "let token = Token::new(kind, span);\n"
+        "token = next(it)\n"
+        'api_key = os.environ["OPENAI_API_KEY"]\n'
+        'RUSTFLAGS="--remap-path-prefix=$PWD=." cargo test\n'
+        '[{"secret":true},{"a":1}]'
+    )
+    secret_steps = _episode("pytest -q with_secret")
+    secret_steps[2]["output_summary"] = (
+        f"curl -su alice:{canary} https://api.example.com\nAPI key: {canary}"
+    )
+    src = tmp_path / "r8_guard_e2e.jsonl"
+    src.write_text(
+        "\n".join(
+            json.dumps(r)
+            for r in (
+                _make_trace_dict(
+                    attempt_id="att_r8_safe",
+                    receipt_id="rcpt_r8_safe",
+                    patch_diff="diff --git a/s.py b/s.py\n@@ -1 +1 @@\n-0\n+safe\n",
+                    tool_trace=safe_steps,
+                ),
+                _make_trace_dict(
+                    attempt_id="att_r8_sec",
+                    receipt_id="rcpt_r8_sec",
+                    patch_diff="diff --git a/s.py b/s.py\n@@ -1 +1 @@\n-0\n+sec\n",
+                    tool_trace=secret_steps,
+                ),
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "r8_guard_e2e_out"
+    rep = build_corpus(src, out_dir, BridgeConfig(val_ratio=0.0))
+    assert rep.sft_train_count == 2
+    assert rep.dropped_unsafe_rows == 0
+    sft_rows = _read_jsonl(out_dir / "sft_train.jsonl")
+    by_aid = {cast(str, cast(dict[str, object], r["metadata"])["attempt_id"]): r for r in sft_rows}
+    safe_obs = cast(
+        str, cast(list[dict[str, object]], by_aid["att_r8_safe"]["messages"])[3]["content"]
+    )
+    assert "jane" not in safe_obs and "@example.com" not in safe_obs
+    assert "def tokenize(token: str): return token.strip()" in safe_obs
+    assert 'api_key = os.environ["OPENAI_API_KEY"]' in safe_obs
+    assert '[{"secret":true},{"a":1}]' in safe_obs
+    sec_blob = (out_dir / "sft_train.jsonl").read_text(encoding="utf-8")
+    assert canary not in sec_blob

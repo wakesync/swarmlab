@@ -185,8 +185,11 @@ _CLI_NAMED_FLAG_RE: Final[re.Pattern[str]] = re.compile(
     r"""(?m)(?:^[+-](?=--)|(?<![A-Za-z0-9_-]))(-{1,2}([A-Za-z_][A-Za-z0-9_-]{1,63})(?:=[ \t]*|[ \t]+))"""
 )
 _CLI_CURL_CMD_RE: Final[re.Pattern[str]] = re.compile(r"(?im)(?:^[+-]|(?<![A-Za-z0-9_.-]))curl\b")
+# Match --user / --proxy-user, -u / -U, and clustered boolean short flags ending
+# in u/U (e.g. `curl -su user:pass`, `curl -fsSLu user:pass`). Excludes arg-taking
+# short flags like -o/-X/-T so `curl -oout.txt` or `curl -XPUT` never false-match.
 _CLI_CURL_USER_FLAG_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?<![A-Za-z0-9_-])(?:--user(?:=[ \t]*|[ \t]+)|-u[ \t]*)"
+    r"(?<![A-Za-z0-9_-])(?:--(?:proxy-)?user(?:=[ \t]*|[ \t]+)|-[sSfLkiIvgNOJ46qGnlBa0123]{0,12}[uU][ \t]*)"
 )
 _CLI_USER_FLAG_RE: Final[re.Pattern[str]] = re.compile(
     r"(?<![A-Za-z0-9_-])(?:--user(?:=[ \t]*|[ \t]+)|-u[ \t]+)"
@@ -242,11 +245,52 @@ _NON_AUTH_DASH_U_COMMANDS: Final[frozenset[str]] = frozenset(
 # - Allows column-0 diff +/- prefixes (e.g. `-api_key: secret`).
 # - Bounded identifier length prevents O(N^2) on long identifier runs.
 # - Allows optional closing quote + optional ']' for subscript assignments like
-#   `os.environ["OPENAI_API_KEY"] = ...` and `headers["Authorization"] = ...`.
+#   `os.environ["OPENAI_API_KEY"] = ...` and `headers["Authorization"] = ...`,
+#   plus optional markdown bold/backtick wrappers like `**API key**: ...`.
 # - Excludes `::` (Rust/C++ path separator) via `(?<!:):(?!=|:)`.
 _ASSIGN_RE: Final[re.Pattern[str]] = re.compile(
-    r"""(?m)(?:^[+-]|(?<=[\s])[+-]|(?<![A-Za-z0-9_-]))([A-Za-z_][A-Za-z0-9_-]{0,63})(?:(["'])(?:\])?)?[ \t]*"""
+    r"""(?m)(?:^[+-]|(?<=[\s])[+-]|(?<![A-Za-z0-9_-]))([A-Za-z_][A-Za-z0-9_-]{0,63})(?:(["'])(?:\])?|\*\*|`)?[ \t]*"""
     r"""(:=|===|==|(?<!:):(?!=|:)|=(?!=))[ \t]*"""
+)
+
+# Multi-word prose pairs (e.g. "API key: <value>", "Client secret: <value>") share
+# _STRONG_TOKEN_PAIRS; second words that can trigger a single-word lookback.
+_PROSE_PAIR_SECOND_WORDS: Final[frozenset[str]] = frozenset({"key", "token", "secret", "seed"})
+
+# Env/dict lookup defaults and 2-element credential tuples/lists.
+_CALL_CRED_ARG_RE: Final[re.Pattern[str]] = re.compile(
+    r"""(?<![A-Za-z0-9_])(?:getenv|putenv|setenv|setdefault|get)[ \t]*\("""
+    r"""[ \t\r\n]{0,32}(["'])([A-Za-z_][A-Za-z0-9_-]{0,63})\1"""
+    r"""[ \t\r\n]{0,32},[ \t\r\n]{0,32}(?:default[ \t]*=[ \t]*)?"""
+)
+_TUPLE_CRED_PAIR_RE: Final[re.Pattern[str]] = re.compile(
+    r"""(?<![A-Za-z0-9_])([(\[])[ \t\r\n]{0,32}(["'])([A-Za-z_][A-Za-z0-9_-]{0,63})\2"""
+    r"""[ \t\r\n]{0,32},[ \t\r\n]{0,32}"""
+)
+_STR_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"(?i)(?:rb|br|rf|fr|[rbuft])(?=['\"])")
+
+# .netrc single-line and multiline credential entries.
+_NETRC_INLINE_CTX_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?i)(?:^|[ \t])(?:machine[ \t]+\S+|login[ \t]+\S+|account[ \t]+\S+|default\b)"
+)
+_NETRC_PASSWORD_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])password[ \t]+(?![=:])"
+)
+
+# Fish `set -x` / `set -gx` / `set --export` and csh/tcsh `setenv` exports.
+_FISH_SET_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?m)(?:^[+-]|(?<=[\s;|&`])[+-]?|(?<![A-Za-z0-9_-]))"
+    r"set[ \t]+((?:(?:--(?:export|global|universal|local|function|unexport|path|prepend|append|erase|query|show)|-[A-Za-z]{1,6})[ \t]+){1,6})"
+    r"([A-Za-z_][A-Za-z0-9_]{0,63})[ \t]+"
+)
+_SETENV_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?m)(?:^[+-]|(?<=[\s;|&`])[+-]?|(?<![A-Za-z0-9_-]))setenv[ \t]+([A-Za-z_][A-Za-z0-9_]{0,63})[ \t]+"
+)
+
+# XML credential elements (`<api_key>...</api_key>`, `<ns:password>...</ns:password>`).
+_XML_CLOSE_TAG_RE: Final[re.Pattern[str]] = re.compile(r"</([A-Za-z_][A-Za-z0-9_.:-]{0,96})[ \t]*>")
+_XML_OPEN_TAG_RE: Final[re.Pattern[str]] = re.compile(
+    r"<([A-Za-z_][A-Za-z0-9_.:-]{0,96})(?:[ \t][^<>]{0,256})?>"
 )
 
 _CAMEL_BOUNDARY_2_RE: Final[re.Pattern[str]] = re.compile(r"([A-Z]+)([A-Z][a-z])")
@@ -540,23 +584,58 @@ _SAFE_CONST_EOL_RE: Final[re.Pattern[str]] = re.compile(
 )
 _SAFE_CONST_STRUCT_NEXT_RE: Final[re.Pattern[str]] = re.compile(
     r"""(?:[0-9]{1,2}|None|null|True|False|true|false|bool|input\.secret)"""
-    r"""(?:[ \t]*[\}\]]*[ \t]*,[ \t]*["']?[A-Za-z_][A-Za-z0-9_-]{0,40}["']?[ \t]*:|"""
-    r"""[ \t]*\}[ \t]*\][ \t]*\)[ \t]*\*[ \t]*[0-9]+[ \t]*$)"""
+    r"""(?:"""
+    r"""[ \t]*[\}\]]+[ \t]*(?:,[ \t]*(?:[\{\[]|["'][A-Za-z0-9_.-]{1,64}["'][ \t]*:)|$|\r|\n|[\}\]]|[ \t]*\)[ \t]*\*[ \t]*[0-9]+[ \t]*$)"""
+    r"""|[ \t]*,[ \t]*["']?[A-Za-z_][A-Za-z0-9_.-]{0,63}["']?[ \t]*:"""
+    r""")"""
 )
 _FLASHPROVE_TENSOR_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r'"s":\[[0-9,]+\],"$')
 _FLASHPROVE_INPUT_OR_RE: Final[re.Pattern[str]] = re.compile(
     r'input\.or\("secret",[ \t]*[A-Za-z_][A-Za-z0-9_.]*\)[ \t]*[,;)\]}]*[ \t]*'
 )
-_PWD_DOT_RE: Final[re.Pattern[str]] = re.compile(r"\.[ \t,;)\]}]*")
+
+# Read-only environment variable lookups with no literal secret fallback
+# (e.g. `api_key = os.environ["OPENAI_API_KEY"]`, `api_key = os.getenv("API_KEY")`).
+_SAFE_ENV_LOOKUP_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:"
+    r"""os\.environ\[(?:\.\.\.|["'][A-Za-z_][A-Za-z0-9_]{0,63}["']|[a-z_][a-z0-9_]{0,31})\](?:\.strip\(\))?"""
+    r"""|(?:os\.environ\.get|os\.getenv)\([ \t]*(?:["'][A-Za-z_][A-Za-z0-9_]{0,63}["']|[a-z_][a-z0-9_]{0,31})(?:[ \t]*,[ \t]*(?:None|""|''|["']\[REDACTED\]["']))?[ \t]*\)(?:\.strip\(\))?"""
+    r"""|(?:std::)?env::var\([ \t]*(?:["'][A-Za-z_][A-Za-z0-9_]{0,63}["']|[a-z_][a-z0-9_]{0,31})[ \t]*\)(?:\.(?:ok|unwrap)\(\))?\??"""
+    r"""|process\.env(?:\.[A-Za-z_][A-Za-z0-9_]{0,63}|\[["'][A-Za-z_][A-Za-z0-9_]{0,63}["']\])"""
+    r")[ \t]*[,;)\]}]*[ \t]*"
+)
+
+# Safe single-line Python `def` body after a typed parameter list `...):`
+# (e.g. `def tokenize(token: str): return token.strip()`). Forbids quotes,
+# uppercase identifiers, and digits in identifiers so literal secrets never pass.
+_SAFE_INLINE_DEF_BODY_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:pass|\.\.\."
+    r"|return[ \t]+(?:"
+    r"None|True|False|[0-9]{1,2}"
+    r"|[a-z_]{1,32}(?:\.[a-z_]{1,32}){0,3}(?:\([ \t]*(?:[a-z_]{1,32}(?:\.[a-z_]{1,32})?(?:[ \t]*,[ \t]*[a-z_]{1,32}(?:\.[a-z_]{1,32})?){0,3})?[ \t]*\))?"
+    r"))[ \t]*;?[ \t]*"
+)
+
+# Safe argument atom for ambiguous bare `token` / `secret` / `pwd` constructor/call expressions.
+_SAFE_CODE_ATOM: Final[str] = (
+    r"(?:(?:&(?:mut[ \t]+)?|\*)?[a-z_]{1,32}(?:\.[a-z_]{1,32}){0,2}(?:\(\))?"
+    r"|[A-Z][a-zA-Z]{1,31}::[A-Za-z]{1,31}(?:\(\))?"
+    r"|None|null|True|False|true|false|[0-9]{1,2})"
+)
+_SAFE_CODE_ARGS: Final[str] = (
+    rf"(?:[ \t]*{_SAFE_CODE_ATOM}(?:[ \t]*,[ \t]*{_SAFE_CODE_ATOM}){{0,5}}[ \t]*,?[ \t]*)?"
+)
 
 # Strict full-line allowlist for ambiguous bare `token` / `secret` / `pwd` code.
-# Zero digits inside identifiers, zero comments, zero quotes, zero arbitrary args.
+# Zero digits inside identifiers, zero comments, zero quotes, zero literal secrets.
 _SAFE_AMBIGUOUS_CODE_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:"
     r"self\.[a-z_]{1,32}(?:[ \t]*,[ \t]*self\.[a-z_]{1,32}){0,6}"
+    rf"|Token::new\((?:\.\.\.|{_SAFE_CODE_ARGS})\)"
+    rf"|next\({_SAFE_CODE_ARGS}\)"
+    r"|[a-z_]{1,32}\(\)"
     r"|[a-z_]{1,32}\.(?:[a-z_]{1,32}|[A-Z][a-z]{1,31})\(\)"
     r"|[a-z_]{1,32}\.[a-z_]{1,32}"
-    r"|[a-z_]{1,32}\(\)"
     r"|[a-z_]{1,32}\[(?:[a-z_]{1,32}|[0-9]{1,2})\]"
     r")[ \t]*[,;)\]}]*[ \t]*"
 )
@@ -884,17 +963,24 @@ def _is_safe_type_annotation(rest: str) -> bool:
                 return False
             pos = _skip_ws(rest, default_end)
 
-        # Check clean EOL (optionally closing paren + `-> ReturnType` + punctuation).
+        # Check clean EOL (optionally closing paren + `-> ReturnType` + punctuation,
+        # or a strictly allowlisted single-line Python `def` body after `):`).
         end_pos = pos
+        saw_close_paren = False
         if end_pos < n and rest[end_pos] == ")":
+            saw_close_paren = True
             end_pos = _skip_ws(rest, end_pos + 1)
         if rest.startswith("->", end_pos):
             ret_end = _parse_type_expr(rest, end_pos + 2)
             if ret_end is None:
                 return False
-            end_pos = ret_end
+            end_pos = _skip_ws(rest, ret_end)
         if _TYPE_END_PUNCT_RE.match(rest, end_pos) is not None:
             return True
+        if saw_close_paren and end_pos < n and rest[end_pos] == ":":
+            inline_body = rest[end_pos + 1 :].strip()
+            if _SAFE_INLINE_DEF_BODY_RE.fullmatch(inline_body) is not None:
+                return True
 
         # Otherwise only another typed parameter, strictly lowercase `let x = y`,
         # or literal `$PWD=.` is allowed.
@@ -1069,6 +1155,7 @@ def _classify_assignment(
 
     rem_len = line_end - start
     probe_end = min(line_end, start + 160)
+    key_start = match.start(1)
 
     # Already-redacted value in JSON or URL query (O(1) bounded window, no slicing).
     if (quote and _ALREADY_REDACTED_JSON_NEXT_RE.match(view, start, probe_end)) or (
@@ -1076,28 +1163,42 @@ def _classify_assignment(
     ):
         return "safe"
 
+    # $PWD=. anywhere on a line (including mid-command like
+    # `RUSTFLAGS="--remap-path-prefix=$PWD=." cargo test`, regardless of line length).
+    if (
+        key == "PWD"
+        and op == "="
+        and key_start > 0
+        and view[key_start - 1] == "$"
+        and view[start] == "."
+        and (start + 1 >= line_end or view[start + 1] in " \t\r\"',;)]}\\")
+    ):
+        return "safe"
+
+    # Exact safe scalar constant on ambiguous keys inside structured JSON/code
+    # regardless of total line length (e.g. `{"secret":true,"x":1}` or
+    # `[{"secret":true},{"a":1}]` on a >256-char line; still rejects `secret: true,CANARY`).
+    if (
+        key_class == "ambiguous"
+        and op == ":"
+        and _SAFE_CONST_STRUCT_NEXT_RE.match(view, start, probe_end) is not None
+    ):
+        return "safe"
+
     # Short full-line exemptions (strictly O(1) bounded to <= _MAX_EXEMPT_REST_LEN).
-    key_start = match.start(1)
     if rem_len <= _MAX_EXEMPT_REST_LEN:
         rest_clean = view[start:line_end].rstrip("\r")
-
-        # $PWD=. (exact single dot at EOL or exact quoted "$PWD=." flag arg).
-        if key == "PWD" and op == "=" and key_start > 0 and view[key_start - 1] == "$":
-            if _PWD_DOT_RE.fullmatch(rest_clean):
-                return "safe"
-            if (
-                key_start >= 2
-                and view[key_start - 2 : key_start] == '"$'
-                and rest_clean.startswith('."')
-                and (len(rest_clean) == 2 or rest_clean[2] in " \t,;)\\")
-            ):
-                return "safe"
 
         if _ALREADY_REDACTED_EOL_RE.fullmatch(rest_clean) and not (
             rest_clean.startswith(('"', "'"))
             and not any(ch in rest_clean for ch in ",;}])")
             and _next_line_continues_string(view, line_end)
         ):
+            return "safe"
+
+        # Read-only environment lookup without a literal secret default
+        # (e.g. `api_key = os.environ["OPENAI_API_KEY"]`).
+        if op in ("=", ":=", ":") and _SAFE_ENV_LOOKUP_RE.fullmatch(rest_clean) is not None:
             return "safe"
 
         # FlashProve clipped tensor metadata (`"s":[1,2],"secret":f\n`).
@@ -1120,14 +1221,11 @@ def _classify_assignment(
         ):
             return "safe"
 
-        # Exact safe constant on ambiguous keys (e.g., `let token = 5;`, `secret: true,`).
-        if key_class == "ambiguous" and (
-            _SAFE_CONST_EOL_RE.fullmatch(rest_clean)
-            or (op == ":" and _SAFE_CONST_STRUCT_NEXT_RE.match(rest_clean))
-        ):
+        # Exact safe constant on ambiguous keys (e.g., `let token = 5;`, `"secret":true`).
+        if key_class == "ambiguous" and _SAFE_CONST_EOL_RE.fullmatch(rest_clean):
             return "safe"
 
-        # Strict full-line type annotation (`secret: [u8; 32],`, `OnceLock<String> = OnceLock::new();`).
+        # Strict full-line type annotation (`secret: [u8; 32],`, `def tokenize(token: str): return token.strip()`).
         if not quote and op == ":" and _is_safe_type_annotation(rest_clean):
             return "safe"
 
@@ -1422,7 +1520,7 @@ def _scan_cli_flags(
         spans.append((s, e))
 
     lower_text = text.lower()
-    want_curl = "curl" in lower_text and ("-u" in text or "--user" in text)
+    want_curl = "curl" in lower_text and "-" in text
     want_user = ("--user" in text or "-u" in text) and ":" in text
     want_short_pass = any(
         t in lower_text for t in ("mysql", "mariadb", "sshpass", "redis-cli")
@@ -1523,6 +1621,325 @@ def _scan_cli_flags(
     return "inline", merged
 
 
+def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    spans.sort()
+    merged: list[tuple[int, int]] = []
+    for s, e in spans:
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _resolve_assign_key_class(view: str, match: re.Match[str], line_start: int) -> KeyClass:
+    """Classify an assignment key, including space-separated prose pairs like ``API key:``."""
+    key = match.group(1)
+    kc = classify_credential_key(key)
+    if kc != "none":
+        return kc
+    norm_key = _PLURAL_TO_SINGULAR.get(key.lower(), key.lower())
+    if norm_key not in _PROSE_PAIR_SECOND_WORDS:
+        return "none"
+    pos = match.start(1)
+    if pos <= line_start:
+        return "none"
+    ws_end = pos
+    while pos > line_start and view[pos - 1] in " \t":
+        pos -= 1
+    if pos == ws_end or pos <= line_start:
+        return "none"
+    word_end = pos
+    limit = max(line_start, word_end - 32)
+    while pos > limit and (view[pos - 1].isalnum() or view[pos - 1] in "_-"):
+        pos -= 1
+    if pos == word_end:
+        return "none"
+    prev_word = view[pos:word_end].lower()
+    prev_norm = _PLURAL_TO_SINGULAR.get(prev_word, prev_word)
+    if (prev_norm, norm_key) in _STRONG_TOKEN_PAIRS:
+        return "strong"
+    return "none"
+
+
+def _scan_quoted_literal_span(
+    text: str, val_start: int, *, line_end: int
+) -> tuple[Literal["none", "empty", "redacted", "inline", "whole_field"], int, int, int]:
+    """Inspect a quoted string literal starting at ``val_start`` (with optional Python prefix).
+
+    Returns ``(kind, inner_start, inner_end, after_closing_quote)``.
+    """
+    n = len(text)
+    if val_start >= n:
+        return "none", val_start, val_start, val_start
+    q_pos = val_start
+    prefix = ""
+    if text[q_pos] not in ("'", '"'):
+        pm = _STR_PREFIX_RE.match(text, q_pos)
+        if pm is None:
+            return "none", val_start, val_start, val_start
+        prefix = pm.group(0).lower()
+        q_pos = pm.end()
+    q = text[q_pos]
+    if text.startswith(q * 3, q_pos):
+        return "whole_field", q_pos, line_end, line_end
+    limit = min(line_end, q_pos + _MAX_INLINE_QUOTED_LEN)
+    closing = text.find(q, q_pos + 1, limit)
+    if closing < 0:
+        return "whole_field", q_pos, line_end, line_end
+    inner = text[q_pos + 1 : closing]
+    if "\\" in inner or ("f" in prefix and "{" in inner):
+        return "whole_field", q_pos, closing, closing + 1
+    if not inner:
+        return "empty", q_pos + 1, closing, closing + 1
+    if _REDACTED_TAG_RE.fullmatch(inner):
+        return "redacted", q_pos + 1, closing, closing + 1
+    return "inline", q_pos + 1, closing, closing + 1
+
+
+def _scan_call_and_tuple_secrets(
+    text: str,
+) -> tuple[Literal["none", "inline", "whole_field"], list[tuple[int, int]]]:
+    """Detect literal secrets in env/dict calls and 2-element tuples/lists in O(N) time.
+
+    Catches ``os.getenv("API_KEY", "<val>")``, ``os.environ.setdefault("API_KEY", "<val>")``,
+    ``dict.get("api_key", "<val>")``, ``("api_key", "<val>")``, and ``["api_key", "<val>"]``.
+    """
+    if "," not in text or ("'" not in text and '"' not in text):
+        return "none", []
+    n = len(text)
+    spans: list[tuple[int, int]] = []
+
+    # 1. Env / dict lookup calls with literal fallback or set value.
+    cur_line_end = -1
+    for m in _CALL_CRED_ARG_RE.finditer(text):
+        if classify_credential_key(m.group(2)) == "none":
+            continue
+        val_start = m.end()
+        if val_start > cur_line_end:
+            nl = text.find("\n", val_start)
+            cur_line_end = n if nl < 0 else nl
+        kind, s, e, after = _scan_quoted_literal_span(text, val_start, line_end=cur_line_end)
+        if kind in ("none", "empty", "redacted"):
+            continue
+        if kind == "whole_field":
+            return "whole_field", []
+        # Ensure the literal ends cleanly at `)` or `,` (not string concat `+` / implicit concat).
+        probe = after
+        while probe < n and text[probe] in " \t\r\n" and probe - after < 32:
+            probe += 1
+        if probe >= n or text[probe] not in "),":
+            return "whole_field", []
+        spans.append((s, e))
+
+    # 2. 2-element credential tuple/list literals: `("api_key", "<val>")`, `["api_key", "<val>"]`.
+    cur_line_end = -1
+    for m in _TUPLE_CRED_PAIR_RE.finditer(text):
+        if classify_credential_key(m.group(3)) == "none":
+            continue
+        close_br = ")" if m.group(1) == "(" else "]"
+        val_start = m.end()
+        if val_start > cur_line_end:
+            nl = text.find("\n", val_start)
+            cur_line_end = n if nl < 0 else nl
+        kind, s, e, after = _scan_quoted_literal_span(text, val_start, line_end=cur_line_end)
+        if kind in ("none", "empty", "redacted"):
+            continue
+        if kind == "whole_field":
+            return "whole_field", []
+        # Confirm it is a 2-element pair (optional trailing comma before closing bracket),
+        # so 3+ element field-name tuples like `("api_key", "base_url", "model")` are spared.
+        probe = after
+        while probe < n and text[probe] in " \t\r\n" and probe - after < 32:
+            probe += 1
+        if probe < n and text[probe] == ",":
+            probe += 1
+            while probe < n and text[probe] in " \t\r\n" and probe - after < 48:
+                probe += 1
+            if probe < n and text[probe] == close_br:
+                spans.append((s, e))
+            continue
+        if probe < n and text[probe] == close_br:
+            spans.append((s, e))
+            continue
+        # Reject concatenation on the 2nd element fail-closed (`("api_key", "a" + "b")`).
+        if probe < n and text[probe] in "+'\"":
+            return "whole_field", []
+
+    if not spans:
+        return "none", []
+    return "inline", _merge_spans(spans)
+
+
+def _scan_netrc_secrets(
+    text: str,
+) -> tuple[Literal["none", "inline", "whole_field"], list[tuple[int, int]]]:
+    """Detect single-line and multiline ``.netrc`` password entries in linear O(N) time."""
+    lower = text.lower()
+    if "password" not in lower or not (
+        "machine" in lower or "login" in lower or "default" in lower
+    ):
+        return "none", []
+    n = len(text)
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    in_entry = False
+    while pos < n:
+        nl = text.find("\n", pos)
+        line_end = n if nl < 0 else nl
+        raw_line = text[pos:line_end].rstrip("\r")
+        offset = pos
+        if raw_line and raw_line[0] in "+-":
+            raw_line = raw_line[1:]
+            offset += 1
+        stripped = raw_line.lstrip(" \t")
+        lead_ws = len(raw_line) - len(stripped)
+        content_start = offset + lead_ws
+        # Find the first context marker just once, not once per password on the line.
+        marker = _NETRC_INLINE_CTX_RE.search(stripped)
+        if marker is not None:
+            in_entry = True
+        if in_entry:
+            for pm in _NETRC_PASSWORD_RE.finditer(text, content_start, line_end):
+                if pm.start() != content_start and marker is None:
+                    continue
+                kind, s, e = _extract_cli_value_span(text, pm.end(), line_end)
+                if kind in ("empty", "redacted"):
+                    continue
+                if kind == "whole_field":
+                    return "whole_field", []
+                spans.append((s, e))
+        pos = line_end + 1
+    if not spans:
+        return "none", []
+    return "inline", _merge_spans(spans)
+
+
+def _fish_set_has_assign_flags(flags_str: str) -> bool:
+    """Return True if fish ``set`` flags export/assign rather than erase/query/show."""
+    has_assign_scope = False
+    for tok in flags_str.split():
+        if tok in ("--erase", "--query", "--show"):
+            return False
+        if tok in ("--export", "--global", "--universal", "--local", "--function"):
+            has_assign_scope = True
+            continue
+        if tok.startswith("-") and not tok.startswith("--"):
+            letters = tok[1:]
+            if any(ch in letters for ch in "eqS"):
+                return False
+            if any(ch in letters for ch in "xgUlf"):
+                has_assign_scope = True
+    return has_assign_scope
+
+
+def _scan_shell_export_secrets(
+    text: str,
+) -> tuple[Literal["none", "inline", "whole_field"], list[tuple[int, int]]]:
+    """Detect fish ``set -x VAR VAL`` and csh ``setenv VAR VAL`` secrets in O(N) time."""
+    lower = text.lower()
+    if "set" not in lower:
+        return "none", []
+    n = len(text)
+    spans: list[tuple[int, int]] = []
+
+    def _collect(pattern: re.Pattern[str], *, check_fish_flags: bool) -> bool:
+        cur_line_end = -1
+        for m in pattern.finditer(text):
+            if check_fish_flags:
+                if not _fish_set_has_assign_flags(m.group(1)):
+                    continue
+                var_name = m.group(2)
+            else:
+                var_name = m.group(1)
+            key_class = classify_credential_key(var_name)
+            if key_class == "none":
+                continue
+            val_start = m.end()
+            if val_start > cur_line_end:
+                nl = text.find("\n", val_start)
+                cur_line_end = n if nl < 0 else nl
+            kind, s, e = _extract_cli_value_span(text, val_start, cur_line_end)
+            if kind in ("empty", "redacted"):
+                continue
+            if kind == "whole_field":
+                return False
+            if key_class == "ambiguous" and _SAFE_CONST_EOL_RE.fullmatch(text[s:e]):
+                continue
+            # Fail closed if additional non-comment list tokens follow on the same line.
+            after = _skip_ws(text, e)
+            if after < cur_line_end and text[after] not in ";|&#\r":
+                return False
+            spans.append((s, e))
+        return True
+
+    if not _collect(_FISH_SET_RE, check_fish_flags=True):
+        return "whole_field", []
+    if "setenv" in lower and not _collect(_SETENV_RE, check_fish_flags=False):
+        return "whole_field", []
+
+    if not spans:
+        return "none", []
+    return "inline", _merge_spans(spans)
+
+
+def _scan_xml_secrets(
+    text: str,
+) -> tuple[Literal["none", "inline", "whole_field"], list[tuple[int, int]]]:
+    """Detect secrets inside matching XML credential elements in strictly O(N) time.
+
+    Requires a matching closing tag ``</tag>`` so Rust/C++/TS generics like
+    ``Option<Token>`` or ``Arc<Secret>`` are never false-matched.
+    """
+    if "</" not in text:
+        return "none", []
+    closes_by_tag: dict[str, list[int]] = {}
+    for cm in _XML_CLOSE_TAG_RE.finditer(text):
+        full_tag = cm.group(1)
+        local_name = full_tag.rsplit(":", 1)[-1]
+        if classify_credential_key(local_name) == "none":
+            continue
+        closes_by_tag.setdefault(full_tag.lower(), []).append(cm.start())
+    if not closes_by_tag:
+        return "none", []
+
+    cursors: dict[str, int] = {k: 0 for k in closes_by_tag}
+    spans: list[tuple[int, int]] = []
+    for om in _XML_OPEN_TAG_RE.finditer(text):
+        if om.group(0).endswith("/>"):
+            continue
+        tag_key = om.group(1).lower()
+        close_list = closes_by_tag.get(tag_key)
+        if close_list is None:
+            continue
+        cur = cursors[tag_key]
+        val_start = om.end()
+        while cur < len(close_list) and close_list[cur] < val_start:
+            cur += 1
+        cursors[tag_key] = cur
+        if cur >= len(close_list):
+            continue
+        close_start = close_list[cur]
+        if close_start - val_start > _MAX_INLINE_QUOTED_LEN:
+            return "whole_field", []
+        inner = text[val_start:close_start]
+        inner_stripped = inner.strip()
+        if not inner_stripped or _REDACTED_TAG_RE.fullmatch(inner_stripped):
+            continue
+        local_name = om.group(1).rsplit(":", 1)[-1]
+        if classify_credential_key(local_name) == "ambiguous" and _SAFE_CONST_EOL_RE.fullmatch(
+            inner_stripped
+        ):
+            continue
+        if "\n" in inner or "\r" in inner or "<" in inner:
+            return "whole_field", []
+        spans.append((val_start, close_start))
+
+    if not spans:
+        return "none", []
+    return "inline", _merge_spans(spans)
+
+
 def _replace_spans(text: str, spans: Sequence[tuple[int, int]]) -> str:
     if not spans:
         return text
@@ -1620,20 +2037,37 @@ def detect_credential(text: str, extra_secrets: Sequence[str] = ()) -> str | Non
     if cli_kind != "none":
         return "cli_flag"
 
-    # Key=value / key:value / subscript credential assignments (cached line bounds -> O(N)).
+    # Env/dict lookup defaults and 2-element credential tuples/lists.
+    call_kind, _ = _scan_call_and_tuple_secrets(view)
+    if call_kind != "none":
+        return "key_value_leak"
+
+    # .netrc entries, fish `set -x` / `setenv` exports, and XML credential elements.
+    netrc_kind, _ = _scan_netrc_secrets(view)
+    if netrc_kind != "none":
+        return "key_value_leak"
+    shell_kind, _ = _scan_shell_export_secrets(view)
+    if shell_kind != "none":
+        return "cli_flag"
+    xml_kind, _ = _scan_xml_secrets(view)
+    if xml_kind != "none":
+        return "key_value_leak"
+
+    # Key=value / key:value / subscript credential assignments and multi-word prose
+    # pairs like `API key: <value>` (cached line bounds -> O(N)).
     if ":" in view or "=" in view:
         cur_line_start = 0
         cur_line_end = -1
         n = len(view)
         for match in _ASSIGN_RE.finditer(view):
-            key_class = classify_credential_key(match.group(1))
-            if key_class == "none":
-                continue
             start = match.end()
             if start > cur_line_end:
                 cur_line_start = view.rfind("\n", cur_line_end + 1, match.start()) + 1
                 nl = view.find("\n", start)
                 cur_line_end = n if nl < 0 else nl
+            key_class = _resolve_assign_key_class(view, match, cur_line_start)
+            if key_class == "none":
+                continue
             verdict = _classify_assignment(
                 text,
                 view,
@@ -1674,7 +2108,17 @@ def detect_in_object(value: object, extra_secrets: Sequence[str] = ()) -> str | 
                 return child_reason
         return None
     if isinstance(value, (list, tuple)):
-        for item in cast(Sequence[object], value):
+        seq = cast(Sequence[object], value)
+        if (
+            len(seq) == 2
+            and isinstance(seq[0], str)
+            and isinstance(seq[1], str)
+            and seq[1] != ""
+            and seq[1] != REDACTED
+            and credential_key(seq[0])
+        ):
+            return "mapping_key_leak"
+        for item in seq:
             reason = detect_in_object(item, extra_secrets)
             if reason is not None:
                 return reason
@@ -1702,14 +2146,14 @@ def _mask_assignments_inline(text: str) -> str:
         # so repeated keys on one line stay strictly O(N).
         if spans and match.start() < spans[-1][1]:
             continue
-        key_class = classify_credential_key(match.group(1))
-        if key_class == "none":
-            continue
         start = match.end()
         if start > cur_line_end:
             cur_line_start = view.rfind("\n", cur_line_end + 1, match.start()) + 1
             nl = view.find("\n", start)
             cur_line_end = n if nl < 0 else nl
+        key_class = _resolve_assign_key_class(view, match, cur_line_start)
+        if key_class == "none":
+            continue
         verdict = _classify_assignment(
             text,
             view,
@@ -1804,6 +2248,30 @@ def redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
             return REDACTED
         if cli_kind == "inline":
             current = _replace_spans(current, cli_spans)
+
+        call_kind, call_spans = _scan_call_and_tuple_secrets(current)
+        if call_kind == "whole_field":
+            return REDACTED
+        if call_kind == "inline":
+            current = _replace_spans(current, call_spans)
+
+        netrc_kind, netrc_spans = _scan_netrc_secrets(current)
+        if netrc_kind == "whole_field":
+            return REDACTED
+        if netrc_kind == "inline":
+            current = _replace_spans(current, netrc_spans)
+
+        shell_kind, shell_spans = _scan_shell_export_secrets(current)
+        if shell_kind == "whole_field":
+            return REDACTED
+        if shell_kind == "inline":
+            current = _replace_spans(current, shell_spans)
+
+        xml_kind, xml_spans = _scan_xml_secrets(current)
+        if xml_kind == "whole_field":
+            return REDACTED
+        if xml_kind == "inline":
+            current = _replace_spans(current, xml_spans)
 
         for triggers, pattern in _PROVIDER_RULES:
             if any(t in current for t in triggers):
