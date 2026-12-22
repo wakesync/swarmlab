@@ -652,7 +652,11 @@ class _ScanState:
             return c_word
         _, _, content_start = self.line_indent(lstart)
         m = _FIRST_WORD_RE.match(self.text, content_start, min(self.n, content_start + 32))
-        word = m.group(0).lower() if m is not None else ""
+        word = (
+            m.group(0).lower()
+            if m is not None and (m.end() >= self.n or self.text[m.end()] != ".")
+            else ""
+        )
         self._first_word_cache = (lstart, word)
         return word
 
@@ -1553,6 +1557,7 @@ def _is_non_secret_unquoted_value(val: str, kind: str, op: str) -> bool:
     lower = val.lower()
     if op == ":" and (
         lower in _TYPE_OR_LITERAL_NON_SECRETS
+        or lower in _CODE_KEYWORDS
         or val.startswith(
             (
                 "Option<",
@@ -1711,25 +1716,28 @@ def scrub_credential_assignments(
             continue
 
         lstart = state.line_start_at(m.start())
-        if not key_quote and op == ":":
-            if m.start() > lstart and text[m.start() - 1] == ".":
-                continue
-            if state.line_first_word(lstart) in _LINE_CONTROL_FLOW_KEYWORDS:
-                continue
-            before_key = text[max(lstart, m.start() - 80) : m.start()]
-            kw_m = _PRECEDING_KEYWORD_RE.search(before_key)
-            if kw_m is not None and kw_m.group(1).lower() in _CONTROL_FLOW_KEYWORDS:
-                continue
-
-        base_diff, base_indent, _ = state.line_indent(lstart)
         val_pos = m.end()
         if val_pos >= n:
             continue
 
+        le_header = state.line_end_at(val_pos)
+        if not key_quote and op == ":":
+            p_after = val_pos
+            while p_after < le_header and text[p_after] in " \t\r":
+                p_after += 1
+            if p_after >= le_header or text[p_after] == "#" or text.startswith("//", p_after):
+                if state.line_first_word(lstart) in _LINE_CONTROL_FLOW_KEYWORDS:
+                    continue
+                before_key = text[max(lstart, m.start() - 80) : m.start()]
+                kw_m = _PRECEDING_KEYWORD_RE.search(before_key)
+                if kw_m is not None and kw_m.group(1).lower() in _CONTROL_FLOW_KEYWORDS:
+                    continue
+
+        base_diff, base_indent, _ = state.line_indent(lstart)
+
         typed_eq_end = -1
         if op == ":" and not key_quote:
-            le_probe = state.line_end_at(val_pos)
-            typed_m = _TYPED_ASSIGN_EQ_RE.match(text, val_pos, min(le_probe, val_pos + 128))
+            typed_m = _TYPED_ASSIGN_EQ_RE.match(text, val_pos, min(le_header, val_pos + 128))
             if typed_m is not None:
                 val_pos = typed_m.end()
                 typed_eq_end = val_pos

@@ -46,6 +46,7 @@ _KEY = "sk" + "-proj-SYNTHETIC0123456789"
 _GH = "gh" + "p_SYNTHETIC0123456789"
 _HEAD = "SYNTHETIC_HEAD_777"
 _TAIL = "SYNTHETIC_TAIL_SECRET_LEAK_999"
+_FIXTURE_SECRET = "s9Km2Pq7" + "Vx4Ln8Rz"
 _PEM_BEGIN = "-----BEGIN " + "RSA PRIVATE KEY-----"
 _PEM_END = "-----END " + "RSA PRIVATE KEY-----"
 _PGP_BEGIN = "-----BEGIN " + "PGP PRIVATE KEY BLOCK-----"
@@ -205,7 +206,11 @@ _ORDINARY_CODE_SAMPLES: tuple[tuple[str, str], ...] = (
         "if a and password:\n"
         "    audit_log('ok')\n"
         "elif cfg.api_key:\n"
-        "    use_key()\n",
+        "    use_key()\n"
+        "if self.token: return x\n"
+        "if self.password: return x\n"
+        "if self.password:  # guard\n"
+        "    connect(host)\n",
     ),
     (
         "logs_and_urls",
@@ -234,6 +239,45 @@ def test_indented_yaml_password_still_redacts_while_control_flow_stays_untouched
     scrubbed_t, count_t = scrub_telemetry_text(yaml_sample)
     assert count_t == 1 and _TAIL not in scrubbed_t and "model: qwen-32b" in scrubbed_t
     assert find_leaks(scrubbed_t) == 0
+
+
+_DOTTED_AND_CONTROL_FLOW_LEAK_CASES: tuple[tuple[str, str], ...] = (
+    ("dotted_db_password_inline", f"db.password: {_FIXTURE_SECRET}"),
+    ("dotted_db_password_multiline", f"db.password:\n  {_FIXTURE_SECRET}\nmodel: qwen-32b"),
+    ("dotted_ab_password_multiline", f"a.b.password:\n  {_FIXTURE_SECRET}\nmodel: qwen-32b"),
+    ("spring_password_unquoted", f"spring.datasource.password: {_FIXTURE_SECRET}"),
+    ("spring_password_quoted", f'spring.datasource.password: "{_FIXTURE_SECRET}"'),
+    ("return_obj_password", f'return {{ password: "{_FIXTURE_SECRET}" }};'),
+    ("return_obj_apikey", f'return {{ apiKey: "{_FIXTURE_SECRET}", host }};'),
+    ("if_connect_obj_password", f'if (x) connect({{ password: "{_FIXTURE_SECRET}" }});'),
+    ("for_line_password", f"for user bob password: {_FIXTURE_SECRET}"),
+    ("match_line_password", f"match found, password: {_FIXTURE_SECRET}"),
+    ("raise_value_error_password", f'raise ValueError("password: {_FIXTURE_SECRET}")'),
+    ("def_default_typed_password", f'def connect(password: str = "{_FIXTURE_SECRET}"):'),
+    ("class_inline_typed_password", f'class C: password: str = "{_FIXTURE_SECRET}"'),
+    ("login_with_password", f"Login with password: {_FIXTURE_SECRET}"),
+    ("with_password", f"with password: {_FIXTURE_SECRET}"),
+)
+
+
+@pytest.mark.parametrize(
+    ("name", "payload"),
+    _DOTTED_AND_CONTROL_FLOW_LEAK_CASES,
+    ids=[c[0] for c in _DOTTED_AND_CONTROL_FLOW_LEAK_CASES],
+)
+def test_dotted_keys_and_control_flow_lines_with_values_redact(name: str, payload: str) -> None:
+    assert len(_FIXTURE_SECRET) == 16
+    assert find_leaks(payload) >= 1, name
+    scrubbed_t, count_t = scrub_telemetry_text(payload)
+    assert count_t >= 1, name
+    assert _FIXTURE_SECRET not in scrubbed_t, f"{name}: leaked in telemetry {scrubbed_t!r}"
+    assert find_leaks(scrubbed_t) == 0, f"{name}: residual leak in {scrubbed_t!r}"
+    assert scrub_telemetry_text(scrubbed_t) == (scrubbed_t, 0), f"{name}: telemetry not idempotent"
+
+    scrubbed_h, count_h = scrub_text(payload)
+    assert count_h >= 1, name
+    assert _FIXTURE_SECRET not in scrubbed_h, f"{name}: leaked in harness {scrubbed_h!r}"
+    assert scrub_text(scrubbed_h) == (scrubbed_h, 0), f"{name}: harness not idempotent"
 
 
 _PWD_SECRET_CASES: tuple[tuple[str, str], ...] = (
