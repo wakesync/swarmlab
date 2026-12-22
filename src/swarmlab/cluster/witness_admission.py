@@ -33,6 +33,7 @@ from swarmlab.harness.live_agent import (
 DEFAULT_WITNESS_ADMISSION_LIMIT = 1
 DEFAULT_WITNESS_ADMISSION_TIMEOUT_S = 7200.0
 MAX_EPISODE_WAIT_S = 28800.0
+PROBE_GRACE_S = 60.0
 
 
 class WitnessAdmissionError(ReplayDeferred):
@@ -155,8 +156,12 @@ class WitnessAdmissionGate:
         try:
             marker.symlink_to(str(self.limit))
         except FileExistsError:
-            if os.readlink(marker) != str(self.limit):
-                raise ValueError("Witness admission limit mismatch") from None
+            pinned = os.readlink(marker)
+            if pinned != str(self.limit):
+                raise ValueError(
+                    f"Witness admission limit mismatch in {self.root}: "
+                    f"pinned={pinned}, requested={self.limit}"
+                ) from None
         probe = self.root / f"probe-{uuid.uuid4().hex}"
         with probe.open("xb") as file:
             try:
@@ -270,7 +275,7 @@ class AdmittedWitnessClient(RemoteWorkerClient):
                 )
             )
             raise WitnessAdmissionTimeoutError("episode admission deadline exceeded")
-        deadline = start + budget
+        deadline = start + min(budget, PROBE_GRACE_S)
         delay = 0.05
 
         def interrupted() -> bool:
@@ -316,12 +321,15 @@ class AdmittedWitnessClient(RemoteWorkerClient):
         start = time.monotonic()
         budget = self.wait_budget()
         deadline = start + budget
-        probing = False
+        probe_deadline = float("inf")
+        probe_failed = False
         executing = None
         delay = 0.05
 
         def interrupted() -> bool:
             _remaining(deadline, self._cancelled)
+            if time.monotonic() >= probe_deadline:
+                raise WitnessAdmissionError("Witness health unavailable")
             return False
 
         try:
@@ -333,8 +341,9 @@ class AdmittedWitnessClient(RemoteWorkerClient):
                 cancelled=self._cancelled,
             ) as permit:
                 timing.slot = permit.slot
-                probing = True
                 while True:
+                    if not probe_failed:
+                        probe_deadline = time.monotonic() + PROBE_GRACE_S
                     # A dead client's remote VM can outlive its coordinator lock.
                     # Fail closed on probe failure. Never retry an ambiguous POST.
                     try:
@@ -344,11 +353,12 @@ class AdmittedWitnessClient(RemoteWorkerClient):
                     except WorkerProtocolError:
                         raise
                     except (WorkerError, OSError):
-                        probing = True
-                        time.sleep(min(delay, _remaining(deadline, self._cancelled)))
+                        probe_failed = True
+                        left = _remaining(min(deadline, probe_deadline), self._cancelled)
+                        time.sleep(min(delay, left))
                         delay = min(2.0, delay * 2)
                         continue
-                    probing = False
+                    probe_failed = False
                     if self._daemon_id is not None and health.daemon_id != self._daemon_id:
                         raise WorkerProtocolError("Witness daemon changed during admission")
                     if health.node.strip().lower() != self._host:
@@ -387,9 +397,11 @@ class AdmittedWitnessClient(RemoteWorkerClient):
                     time.sleep(min(delay, _remaining(deadline, self._cancelled)))
                     delay = min(2.0, delay * 2)
         except WitnessAdmissionTimeoutError as exc:
-            if probing:
+            if probe_failed:
                 raise WitnessAdmissionError("Witness health unavailable") from exc
             timing.outcome = "timeout"
+            raise
+        except WitnessAdmissionError:
             raise
         except ReplayDeferred:
             timing.outcome = "cancelled"

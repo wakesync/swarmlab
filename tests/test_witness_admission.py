@@ -233,7 +233,17 @@ class HostileGate(PatchGuardGate):
 
 @pytest.mark.parametrize(
     "mode",
-    ["off", "normal", "screen-timeout", "verify-timeout", "signal", "restart", "probe", "late"],
+    [
+        "off",
+        "normal",
+        "screen-timeout",
+        "verify-timeout",
+        "signal",
+        "restart",
+        "probe",
+        "late",
+        "bad-dir",
+    ],
 )
 def test_fleet(tmp_path: Path, mode: str) -> None:
     problem = _make_problem()
@@ -266,6 +276,18 @@ def test_fleet(tmp_path: Path, mode: str) -> None:
         witness_admission_timeout_s=0.1,
         telemetry_db=telemetry,
     )
+    if mode == "late":
+        from swarmlab.cluster.fleet_board import FleetBoardConfig
+        from test_fleet_dvr_board import RUN_KEY
+
+        # Third replicate waits 150ms, beyond both ordinary wait and old board cap.
+        board = FleetBoardConfig(db_path=tmp_path / "board.db", keypair=RUN_KEY, lease_ttl_s=0.2)
+        cfg = replace(cfg, board=board)
+    if mode == "bad-dir":
+        root.touch()
+        with pytest.raises(OSError):
+            FleetRunner(cfg, pool=pool)
+        return
     runner = FleetRunner(cfg, pool=pool)
     probes: list[bool] = []
     if mode in ("signal", "restart", "probe", "late"):
@@ -380,7 +402,7 @@ def test_startup(tmp_path: Path) -> None:
 def test_limit(tmp_path: Path) -> None:
     with (
         WitnessAdmissionGate(tmp_path).acquire("verify", group="a"),
-        pytest.raises(ValueError, match="limit"),
+        pytest.raises(ValueError, match=rf"limit.*{tmp_path}.*1.*2"),
         WitnessAdmissionGate(tmp_path, limit=2).acquire("verify", group="b"),
     ):
         pytest.fail("mixed limits")
@@ -399,6 +421,39 @@ def test_frozen(tmp_path: Path) -> None:
         os.utime(ticket, (1, 1))
         with gate.acquire("verify", group="b", timeout_s=0.1):
             assert ticket.exists()
+
+
+def test_probe_bounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import swarmlab.cluster.witness_admission as admission
+
+    monkeypatch.setattr(admission, "PROBE_GRACE_S", 0.03, raising=False)
+    worker = StubWorker("verify", "d2", _make_problem().base_sha)
+    events: list[AdmissionTiming] = []
+    client = AdmittedWitnessClient(
+        cast(RemoteWorkerClient, worker),
+        gate=WitnessAdmissionGate(tmp_path),
+        host="verify",
+        group="a",
+        timeout_s=0.5,
+        on_timing=events.append,
+    )
+
+    def dead():
+        raise OSError("offline")
+
+    monkeypatch.setattr(worker, "health", dead)
+    with pytest.raises(admission.WitnessAdmissionError):
+        client.verify(None, None, "", "verify", timeout_s=1)
+    assert events[-1].queue_wait_ms < 300
+    assert events[-1].outcome == "error"
+
+    # A pending first probe is not a failed probe when the call budget expires.
+    monkeypatch.setattr(admission, "PROBE_GRACE_S", 60)
+    monkeypatch.setattr(worker, "health", lambda: time.sleep(0.06))
+    client.episode_deadline = time.monotonic() + 0.02
+    with pytest.raises(WitnessAdmissionTimeoutError):
+        client.verify(None, None, "", "verify", timeout_s=1)
+    assert events[-1].outcome == "timeout"
 
 
 def test_budget(tmp_path: Path) -> None:

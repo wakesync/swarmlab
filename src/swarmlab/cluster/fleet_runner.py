@@ -1485,6 +1485,7 @@ class FleetRunner:
         self._summary = FleetSummary()
         self._replays: ThreadPoolExecutor | None = None
         self._pool.witness_concurrency = config.witness_concurrency
+        self._board_window_s = 0.0
         self._witness_admission: WitnessAdmissionGate | None = None
         if config.witness_admission_dir is not None:
             self._witness_admission = WitnessAdmissionGate(
@@ -1492,6 +1493,7 @@ class FleetRunner:
                 limit=config.witness_admission_limit,
                 default_timeout_s=config.witness_admission_timeout_s,
             )
+            self._witness_admission.preflight()
             self._summary.witness_admission_enabled = True
         self._pool.external_witness_admission = bool(
             self._witness_admission and self._pool.witness_hosts
@@ -2126,11 +2128,12 @@ class FleetRunner:
                 reservation.retry = retry_witness
 
             completed_primary = False
+            primary_runs: list[str | None] = []
             admission_failure: str | None = None
             admission_message: str | None = None
             admission_deadline = float("inf")
             if board_episode and self._config.board:
-                admission_deadline = board_started + 0.75 * self._config.board.lease_ttl_s
+                admission_deadline = board_started + self._board_window_s
             screen_cmd_text = (
                 shlex.join(self._config.witness_screen.command)
                 if self._config.witness_screen is not None
@@ -2147,7 +2150,9 @@ class FleetRunner:
 
             def on_admission_timing(timing: AdmissionTiming) -> None:
                 nonlocal admission_message, admission_failure, completed_primary
-                completed_primary |= timing.stage == "verify" and timing.outcome == "ok"
+                if timing.stage == "verify" and timing.outcome == "ok":
+                    completed_primary = True
+                    primary_runs.append(timing.run_id)
                 with self._lock:
                     self._summary.witness_admission_runs += 1
                     self._summary.witness_queue_wait_ms += timing.queue_wait_ms
@@ -2162,7 +2167,8 @@ class FleetRunner:
                         admission_message = (
                             f"witness admission wait timed out after "
                             f"{timing.queue_wait_ms / 1000.0:.2f}s on {timing.host} "
-                            f"(limit={timing.limit}, stage={timing.stage})"
+                            f"(limit={timing.limit}, stage={timing.stage}); discarded "
+                            f"{len(primary_runs)} primary results; no quorum published"
                         )
                 self._emit(
                     "witness.admission",
@@ -2173,6 +2179,9 @@ class FleetRunner:
                             witness.node_id if witness is not None else node.node_id
                         ),
                         **timing.to_payload(),
+                        "discarded_primary_runs": (
+                            list(primary_runs) if timing.outcome == "timeout" else []
+                        ),
                     },
                     node_id=node.node_id,
                     vm_id=vm_id,
@@ -3208,10 +3217,32 @@ class FleetRunner:
     def board(self) -> FleetBoard | None:
         return self._board
 
+    def _board_admission_window(self) -> float:
+        # Size once, before acquiring the unique slot. No heartbeat can resurrect
+        # an expired lease. Leave the original TTL for agent work and finalization.
+        if self._witness_admission is None:
+            return 0.0
+        cfg = self._config
+        assert cfg.board is not None
+        wait = cfg.witness_admission_timeout_s
+        extra = 0.0
+        for task in cfg.tasks:
+            posts = cfg.min_witness_replicates * (1 + len(task.gate.hostile_commands))
+            screen = int(cfg.witness_screen is not None)
+            waits = (screen + 1 + 4 * (posts - 1)) * wait
+            runtime = posts * (task.problem.verifier.timeout_seconds + 120)
+            if cfg.witness_screen is not None:
+                runtime += cfg.witness_screen.timeout_seconds + 120
+            extra = max(extra, waits + runtime)
+        return 0.75 * cfg.board.lease_ttl_s + extra
+
     def _board_start(self) -> None:
         config = self._config.board
         if config is None or self._board is not None:
             return
+        if self._witness_admission is not None:
+            self._board_window_s = self._board_admission_window()
+            config = replace(config, lease_ttl_s=self._board_window_s + 0.25 * config.lease_ttl_s)
         self._board = FleetBoard(config, self._config.run_id, sanitize_untrusted_hint)
 
     def _board_stop(self) -> None:
