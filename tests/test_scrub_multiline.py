@@ -1135,10 +1135,10 @@ def test_r8_p1_closing_quotes_preserved_across_triple_quotes_and_operators() -> 
     compile(tel_sq, "<scrub_telemetry_text>", "exec")
     assert find_leaks(tel_sq) == 0
 
-    # Trailing triple quote even without an earlier opener preserves the delimiter.
+    # Without an active matching triple-quote opener, triple quotes in unquoted tokens are redacted.
     orphan_tq = f'password={sec}"""\ny = 1\n'
-    assert scrub_text(orphan_tq) == ('[REDACTED:credential]"""\ny = 1\n', 1)
-    assert scrub_telemetry_text(orphan_tq) == ('password=[REDACTED:password]"""\ny = 1\n', 1)
+    assert scrub_text(orphan_tq) == ("[REDACTED:credential]\ny = 1\n", 1)
+    assert scrub_telemetry_text(orphan_tq) == ("password=[REDACTED:password]\ny = 1\n", 1)
 
     # Single-line closing quotes followed by `[ % + / | > < \` preserve closing quote + suffix.
     operator_cases = (
@@ -1257,3 +1257,123 @@ def test_r8_p1_repeated_non_secret_headers_in_unbroken_token_scale_linearly() ->
         assert find_leaks(tel) == 0, (payload, tel)
         assert scrub_text(har) == (har, 0)
         assert scrub_telemetry_text(tel) == (tel, 0)
+
+
+def test_r9_p0_triple_quotes_inside_unquoted_secrets_never_leak_tail() -> None:
+    """Triple quotes inside unquoted secrets are only closing delimiters when outer_q matches."""
+    sec = "Tr0ub4dor" + "3xQ9z"
+    leak_cases = (
+        f"password=ab'''/{sec}",
+        f'password=ab"""/{sec}',
+        f"password=ab'''.{sec}",
+        f"password: ab'''/{sec}",
+        f'x = """\npassword=ab\'\'\'/{sec}\n"""',
+        f"x = '''\npassword=ab\"\"\"/{sec}\n'''",
+        f'x = """\npassword=ab\\"""/{sec}\n"""',
+    )
+    for payload in leak_cases:
+        har, hcount = scrub_text(payload)
+        tel, tcount = scrub_telemetry_text(payload)
+        assert hcount == 1 and sec not in har, (payload, har)
+        assert tcount == 1 and sec not in tel, (payload, tel)
+        assert find_leaks(tel) == 0, (payload, tel)
+        assert scrub_text(har) == (har, 0)
+        assert scrub_telemetry_text(tel) == (tel, 0)
+
+
+def test_r9_p0_json_escaped_call_defaults_and_param_expansion_preserve_valid_json() -> None:
+    """JSON-escaped call defaults redact fully and ${...} never overruns an outer JSON quote."""
+    sec = "Tr0ub4dor" + "3xQ9z"
+    json_secret_cases = (
+        json.dumps({"t": f'password=get("DB_PASS", "{sec}")'}),
+        json.dumps({"t": f'password=os.getenv("DB_PASS", "{sec}")'}),
+        json.dumps({"t": f'password=os.getenv("DB_PASS", default="{sec}")', "b": 1}),
+        json.dumps({"t": f'password=get("DB_PASS", "a)b{sec}")', "b": 1}),
+        json.dumps({"t": f'password=os.getenv("DB_PASS", "a\\"b{sec}")', "b": 1}),
+        json.dumps({"t": f'password=${{DB_PASS:-"{sec}"}}', "b": 1}),
+        json.dumps({"t": f'password=${{DB_PASS:-"a}}b{sec}"}}', "b": 1}),
+        json.dumps({"t": f'password=${{DB_PASS:-"{sec}}}', "b": 1}),
+        json.dumps({"t": f"password=${{DB_PASS:-{sec}", "b": 1}),
+        json.dumps({"t": f"password=${{DB_PASS:-{sec}\\", "b": 1}),
+    )
+    for payload in json_secret_cases:
+        har, hcount = scrub_text(payload)
+        tel, tcount = scrub_telemetry_text(payload)
+        assert hcount >= 1 and sec not in har, (payload, har)
+        assert tcount >= 1 and sec not in tel, (payload, tel)
+        assert find_leaks(tel) == 0, (payload, tel)
+        assert scrub_text(har) == (har, 0)
+        assert scrub_telemetry_text(tel) == (tel, 0)
+        parsed_har = json.loads(har)
+        parsed_tel = json.loads(tel)
+        if '"b": 1' in payload:
+            assert parsed_har["b"] == 1, (payload, har)
+            assert parsed_tel["b"] == 1, (payload, tel)
+
+    # Clean JSON-escaped lookups without fallback literals stay untouched.
+    json_clean_cases = (
+        json.dumps({"t": 'password=os.environ.get("DB_PASSWORD")'}),
+        json.dumps({"t": 'password=cfg["password"]'}),
+        json.dumps({"t": "password=${DB_PASS}", "b": 1}),
+    )
+    for sample in json_clean_cases:
+        assert scrub_text(sample) == (sample, 0), sample
+        assert scrub_telemetry_text(sample) == (sample, 0), sample
+        assert find_leaks(sample) == 0, sample
+
+
+def test_r9_p1_unmatched_triple_quote_does_not_corrupt_later_json_lines() -> None:
+    """Stray unmatched triple quotes never poison quote state on subsequent lines."""
+    sec = "Tr0ub4dor" + "3xQ9z"
+    for stray in ('"""', "'''"):
+        payload = f'odd {stray} here\n{{"cmd": "x password={sec}", "b": 1}}'
+        har, hcount = scrub_text(payload)
+        tel, tcount = scrub_telemetry_text(payload)
+        assert hcount == 1 and sec not in har, (payload, har)
+        assert tcount == 1 and sec not in tel, (payload, tel)
+        assert find_leaks(tel) == 0, (payload, tel)
+        assert json.loads(har.splitlines()[1]) == {"cmd": "x [REDACTED:credential]", "b": 1}
+        assert json.loads(tel.splitlines()[1]) == {
+            "cmd": "x password=[REDACTED:password]",
+            "b": 1,
+        }
+        assert scrub_text(har) == (har, 0)
+        assert scrub_telemetry_text(tel) == (tel, 0)
+
+    # Genuine multiline triple-quoted string still preserves closing delimiter and compiles.
+    genuine = f'x = """\npassword={sec}"""\ny = 1'
+    har_g, hc_g = scrub_text(genuine)
+    tel_g, tc_g = scrub_telemetry_text(genuine)
+    assert hc_g == 1 and har_g == 'x = """\n[REDACTED:credential]"""\ny = 1'
+    assert tc_g == 1 and tel_g == 'x = """\npassword=[REDACTED:password]"""\ny = 1'
+    compile(har_g, "<scrub_text>", "exec")
+    compile(tel_g, "<scrub_telemetry_text>", "exec")
+    assert find_leaks(tel_g) == 0
+
+
+def test_r9_p1_mixed_colon_equals_alternation_scales_linearly() -> None:
+    """Alternating `:` and `=` headers in unbroken tokens scale linearly without cache thrash."""
+    builders: tuple[tuple[str, Callable[[int], str]], ...] = (
+        ("self_pipe_amp", lambda k: "password:self.x|password=self.x)&" * k + "end)"),
+        ("colon_amp_single_close", lambda k: "password:a::&password=None)&" * k + ")"),
+        ("colon_amp_many_closes", lambda k: "password:a::&password=None)&" * k + ")" * k),
+        ("quoted_colon_amp_mix", lambda k: 'x="' + 'password:a::"z&password=None&' * k),
+    )
+    for label, build in builders:
+        s_2k = build(2_000)
+        s_8k = build(8_000)
+        for fn_name, fn in (
+            ("scrub_text", scrub_text),
+            ("scrub_telemetry_text", scrub_telemetry_text),
+        ):
+            t0 = time.perf_counter()
+            fn(s_2k)
+            d_2k = time.perf_counter() - t0
+            t1 = time.perf_counter()
+            fn(s_8k)
+            d_8k = time.perf_counter() - t1
+            assert d_8k < 0.8, f"{fn_name}({label}, k=8000) took {d_8k * 1000:.1f}ms"
+            assert d_8k < max(0.25, d_2k * 7.0), (
+                f"{fn_name}({label}) non-linear: k=2000={d_2k * 1000:.1f}ms "
+                f"k=8000={d_8k * 1000:.1f}ms"
+            )

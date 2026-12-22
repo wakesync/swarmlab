@@ -1829,7 +1829,7 @@ def _is_inline_kv_header(raw: str) -> bool:
     return not _looks_like_secret_lhs(lhs)
 
 
-def _find_matching_bracket(s: str, open_idx: int) -> int:
+def _find_matching_bracket(s: str, open_idx: int, *, outer_q: str | None = None) -> int:
     """Find matching closer for ``s[open_idx]`` within a bounded O(1) prefix, or ``-1``."""
     if open_idx >= len(s):
         return -1
@@ -1842,16 +1842,61 @@ def _find_matching_bracket(s: str, open_idx: int) -> int:
     stack: list[str] = [closer]
     i = open_idx + 1
     in_quote: str | None = None
+    outer_single = outer_q if outer_q is not None and len(outer_q) == 1 else None
+    outer_triple = outer_q if outer_q is not None and len(outer_q) == 3 else None
     while i < limit:
         ch = s[i]
+        # Never cross an unescaped outer string closing delimiter.
+        if outer_triple is not None and s.startswith(outer_triple, i):
+            return -1
+        if outer_single is not None and ch == outer_single:
+            return -1
         if in_quote is not None:
+            if len(in_quote) == 2:
+                # Escaped inner quote pair (e.g. `\"...\"` inside JSON strings).
+                qch = in_quote[1]
+                if ch == "\\":
+                    if i + 1 >= limit:
+                        return -1
+                    nxt = s[i + 1]
+                    if nxt == qch:
+                        in_quote = None
+                        i += 2
+                        continue
+                    if nxt == "\\":
+                        if i + 3 < limit and s[i + 2] == "\\" and s[i + 3] in (qch, "\\"):
+                            i += 4
+                            continue
+                        if i + 2 < limit and s[i + 2] != outer_single:
+                            i += 3
+                            continue
+                    i += 2
+                    continue
+                i += 1
+                continue
             if ch == "\\":
+                if outer_single is not None and i + 1 < limit and s[i + 1] == "\\":
+                    if i + 3 < limit and s[i + 2] == "\\" and s[i + 3] == "\\":
+                        i += 4
+                        continue
+                    if i + 2 < limit and s[i + 2] == in_quote:
+                        i += 3
+                        continue
                 i += 2
                 continue
             if ch == in_quote:
                 in_quote = None
             i += 1
             continue
+        if ch == "\\" and i + 1 < limit:
+            nxt = s[i + 1]
+            if nxt == "\\":
+                i += 2
+                continue
+            if nxt in ('"', "'"):
+                in_quote = "\\" + nxt
+                i += 2
+                continue
         if ch in ('"', "'"):
             in_quote = ch
         elif ch in ("(", "[", "{"):
@@ -1918,6 +1963,19 @@ def _is_escaped_at(text: str, start: int, pos: int) -> bool:
     return (bs & 1) == 1
 
 
+def _find_last_unescaped_tq(text: str, q3: str) -> int:
+    """Return the index of the last unescaped ``q3`` in ``text``, or ``-1``."""
+    pos = len(text)
+    while pos >= 3:
+        idx = text.rfind(q3, 0, pos)
+        if idx < 0:
+            return -1
+        if not _is_escaped_at(text, 0, idx):
+            return idx
+        pos = idx
+    return -1
+
+
 def _advance_outer_quote(
     text: str,
     q_pos: int,
@@ -1925,12 +1983,14 @@ def _advance_outer_quote(
     target: int,
     *,
     cur_lstart: int,
+    last_tq: dict[str, int] | None = None,
+    ignore_triple: bool = False,
 ) -> tuple[int, str | None]:
     """Monotonically advance quote state from ``q_pos`` to ``target`` in O(delta).
 
     Single quotes (``"`` / ``'``) reset at newlines; triple quotes (``\"\"\"`` /
-    ``'''``) persist across newlines so multiline string blocks keep their
-    closing delimiters intact.
+    ``'''``) persist across newlines only when a matching closing triple quote
+    exists ahead, so a stray unmatched ``\"\"\"`` never poisons later lines.
     """
     while q_pos < target:
         if q_open is not None:
@@ -1958,6 +2018,8 @@ def _advance_outer_quote(
                 if nl < 0:
                     return target, None
                 q_pos = nl + 1
+            continue
+        if len(tok) == 3 and (ignore_triple or last_tq is None or last_tq.get(tok, -1) < q_pos):
             continue
         if start >= cur_lstart:
             line_start = cur_lstart
@@ -2001,6 +2063,25 @@ def _split_top_level_args(inner: str) -> list[str]:
     while i < n:
         ch = inner[i]
         if in_quote is not None:
+            if len(in_quote) == 2:
+                qch = in_quote[1]
+                if ch == "\\" and i + 1 < n:
+                    nxt = inner[i + 1]
+                    if nxt == qch:
+                        in_quote = None
+                        i += 2
+                        continue
+                    if nxt == "\\":
+                        if i + 3 < n and inner[i + 2] == "\\" and inner[i + 3] in (qch, "\\"):
+                            i += 4
+                            continue
+                        if i + 2 < n:
+                            i += 3
+                            continue
+                    i += 2
+                    continue
+                i += 1
+                continue
             if ch == "\\":
                 i += 2
                 continue
@@ -2008,6 +2089,15 @@ def _split_top_level_args(inner: str) -> list[str]:
                 in_quote = None
             i += 1
             continue
+        if ch == "\\" and i + 1 < n:
+            nxt = inner[i + 1]
+            if nxt == "\\":
+                i += 2
+                continue
+            if nxt in ('"', "'"):
+                in_quote = "\\" + nxt
+                i += 2
+                continue
         if ch in ('"', "'", "`"):
             in_quote = ch
         elif ch in ("(", "[", "{"):
@@ -2041,10 +2131,42 @@ def _is_benign_lookup_key_literal(lit: str) -> bool:
 def _extract_quoted_literal_value(expr: str) -> str | None:
     """If ``expr`` is a single quoted string literal, return its inner text; else ``None``."""
     m = _QUOTED_LIT_SCAN_RE.fullmatch(expr)
-    if m is None:
-        return None
-    quoted = m.group(1)
-    return quoted[1:-1]
+    if m is not None:
+        quoted = m.group(1)
+        return quoted[1:-1]
+    if len(expr) >= 4 and (
+        (expr.startswith('\\"') and expr.endswith('\\"'))
+        or (expr.startswith("\\'") and expr.endswith("\\'"))
+    ):
+        qch = expr[1]
+        i = 2
+        end = len(expr) - 2
+        while i < end:
+            if expr[i] == "\\":
+                if i + 1 < end and expr[i + 1] == qch:
+                    return None
+                if i + 3 < end and expr[i + 1 : i + 3] == "\\\\" and expr[i + 3] in (qch, "\\"):
+                    i += 4
+                    continue
+                i += 2
+                continue
+            i += 1
+        return expr[2:end]
+    return None
+
+
+def _is_expr_tail_valid(tail: str, outer_q: str | None) -> bool:
+    """Return True if ``tail`` after a balanced expr starts with a valid delimiter or outer quote."""
+    if not tail or tail[0] in _CODE_POSTFIX_STARTS:
+        return True
+    if outer_q is not None:
+        if len(outer_q) == 1 and tail[0] == outer_q:
+            return True
+        if len(outer_q) == 3 and tail.startswith(outer_q):
+            return True
+        if outer_q == '"' and tail.startswith(("\\n", "\\r", "\\t")):
+            return True
+    return False
 
 
 def _has_call_or_subscript_head(line_rest: str) -> bool:
@@ -2073,21 +2195,16 @@ def _rejected_expr_span_end(line_rest: str, outer_q: str | None) -> int:
                 open_idx = idx
     if open_idx < 0:
         return -1
-    close_idx = _find_matching_bracket(line_rest, open_idx)
+    close_idx = _find_matching_bracket(line_rest, open_idx, outer_q=outer_q)
     if close_idx < 0:
         return -1
     tail = line_rest[close_idx + 1 :]
-    if (
-        tail
-        and tail[0] not in _CODE_POSTFIX_STARTS
-        and not (outer_q is not None and len(outer_q) == 1 and tail[0] == outer_q)
-        and not (outer_q is not None and len(outer_q) == 3 and tail.startswith(outer_q))
-    ):
+    if not _is_expr_tail_valid(tail, outer_q):
         return -1
     return close_idx + 1
 
 
-def _is_code_bracket_expr(line_rest: str, *, _depth: int = 0) -> bool:
+def _is_code_bracket_expr(line_rest: str, *, _depth: int = 0, outer_q: str | None = None) -> bool:
     """Return True if ``line_rest`` starts with a recognizable code construct using ``()[]{}``."""
     if not line_rest or _depth > 3:
         return False
@@ -2096,11 +2213,11 @@ def _is_code_bracket_expr(line_rest: str, *, _depth: int = 0) -> bool:
         after_first = line_rest[1:].lstrip(" \t\r")
         if not after_first or after_first.startswith(("#", "//")):
             return True
-        close_idx = _find_matching_bracket(line_rest, 0)
+        close_idx = _find_matching_bracket(line_rest, 0, outer_q=outer_q)
         if close_idx < 0:
             return False
         tail = line_rest[close_idx + 1 :]
-        if tail and tail[0] not in _CODE_POSTFIX_STARTS:
+        if not _is_expr_tail_valid(tail, outer_q):
             return False
         inner = line_rest[1:close_idx].strip()
         if inner and not inner.startswith(("{", "[", "(")) and _looks_like_secret_lhs(inner):
@@ -2119,11 +2236,11 @@ def _is_code_bracket_expr(line_rest: str, *, _depth: int = 0) -> bool:
     after_open = line_rest[open_idx + 1 :].lstrip(" \t\r")
     if not after_open or after_open.startswith(("#", "//")):
         return True
-    close_idx = _find_matching_bracket(line_rest, open_idx)
+    close_idx = _find_matching_bracket(line_rest, open_idx, outer_q=outer_q)
     if close_idx < 0:
         return False
     tail = line_rest[close_idx + 1 :]
-    if tail and tail[0] not in _CODE_POSTFIX_STARTS:
+    if not _is_expr_tail_valid(tail, outer_q):
         return False
     inner = line_rest[open_idx + 1 : close_idx].strip()
     bare_inner = bool(inner) and not any(c in inner for c in " \t,\"'().")
@@ -2164,7 +2281,7 @@ def _is_code_bracket_expr(line_rest: str, *, _depth: int = 0) -> bool:
                 if not _is_benign_lookup_key_literal(lit):
                     return False
             elif _has_call_or_subscript_head(val_expr):
-                if not _is_code_bracket_expr(val_expr, _depth=_depth + 1):
+                if not _is_code_bracket_expr(val_expr, _depth=_depth + 1, outer_q=outer_q):
                     return False
             else:
                 for qm in _QUOTED_LIT_SCAN_RE.finditer(val_expr):
@@ -2190,15 +2307,15 @@ def _is_bare_shell_var_ref(expr: str) -> bool:
     return m is not None and not _looks_like_secret_lhs(m.group(1))
 
 
-def _is_leading_symbol_non_secret(val: str, line_rest: str) -> bool:
+def _is_leading_symbol_non_secret(val: str, line_rest: str, *, outer_q: str | None = None) -> bool:
     """Return True if a token starting with ``$%&*<`` is a real placeholder/code expression."""
     first = val[0]
     if first == "$":
         if line_rest.startswith("${"):
-            close_idx = _find_matching_bracket(line_rest, 1)
+            close_idx = _find_matching_bracket(line_rest, 1, outer_q=outer_q)
             if close_idx >= 0:
                 tail = line_rest[close_idx + 1 :]
-                if tail and tail[0] not in _CODE_POSTFIX_STARTS:
+                if not _is_expr_tail_valid(tail, outer_q):
                     return False
                 inner = line_rest[2:close_idx]
                 name_m = _SHELL_BRACE_NAME_RE.match(inner)
@@ -2214,10 +2331,10 @@ def _is_leading_symbol_non_secret(val: str, line_rest: str) -> bool:
                 return not operand or _is_bare_shell_var_ref(operand)
             return False
         if line_rest.startswith("$("):
-            close_idx = _find_matching_bracket(line_rest, 1)
+            close_idx = _find_matching_bracket(line_rest, 1, outer_q=outer_q)
             if close_idx >= 0:
                 tail = line_rest[close_idx + 1 :]
-                return not tail or tail[0] in _CODE_POSTFIX_STARTS
+                return _is_expr_tail_valid(tail, outer_q)
             return False
         return _SHELL_VAR_RE.match(val) is not None and not _looks_like_secret_lhs(val[1:])
     if first == "%":
@@ -2232,11 +2349,11 @@ def _is_leading_symbol_non_secret(val: str, line_rest: str) -> bool:
     if first == "*":
         return all(ch == "*" for ch in val) or _SIMPLE_DEREF_RE.match(val) is not None
     if first == "<":
-        close_idx = _find_matching_bracket(line_rest, 0)
+        close_idx = _find_matching_bracket(line_rest, 0, outer_q=outer_q)
         if close_idx < 0:
             return False
         tail = line_rest[close_idx + 1 :]
-        return not tail or tail[0] in _CODE_POSTFIX_STARTS
+        return _is_expr_tail_valid(tail, outer_q)
     return False
 
 
@@ -2387,6 +2504,8 @@ def _is_non_secret_unquoted_span(
     kind: str,
     op: str,
     line_rest: str,
+    *,
+    outer_q: str | None = None,
 ) -> bool:
     """O(1)-amortized span version of ``_is_non_secret_unquoted_value`` (no O(L) slicing)."""
     val_len = trimmed_end - val_pos
@@ -2400,17 +2519,17 @@ def _is_non_secret_unquoted_span(
     first = text[val_pos]
     if first in "$%&*<":
         if first == "$" and rest.startswith("${"):
-            return _is_leading_symbol_non_secret(head, rest)
+            return _is_leading_symbol_non_secret(head, rest, outer_q=outer_q)
         if (first == "$" and rest.startswith("$(")) or first == "<":
-            if _is_leading_symbol_non_secret(head, rest):
+            if _is_leading_symbol_non_secret(head, rest, outer_q=outer_q):
                 return True
         elif first == "%":
-            if val_len <= 64 and _is_leading_symbol_non_secret(head, rest):
+            if val_len <= 64 and _is_leading_symbol_non_secret(head, rest, outer_q=outer_q):
                 return True
-        elif val_len <= 256 and _is_leading_symbol_non_secret(head, rest):
+        elif val_len <= 256 and _is_leading_symbol_non_secret(head, rest, outer_q=outer_q):
             return True
     elif first in "{[(":
-        return _is_code_bracket_expr(rest)
+        return _is_code_bracket_expr(rest, outer_q=outer_q)
     head_lower = head[:16].lower()
     if val_len <= 16:
         if op == ":" and (
@@ -2436,7 +2555,7 @@ def _is_non_secret_unquoted_span(
         if t_end > 0 and (t_end >= len(rest) or rest[t_end] in " \t\r\n,;)]}:"):
             return True
     if _has_call_or_subscript_head(rest):
-        if _is_code_bracket_expr(rest):
+        if _is_code_bracket_expr(rest, outer_q=outer_q):
             return True
     else:
         if (
@@ -2705,45 +2824,80 @@ def _consume_indented_block_value(
     return cur
 
 
+class _TokEndState:
+    """Monotone trailing-run and bracket-balance state for one active ``tok_end``."""
+
+    __slots__ = (
+        "b_brace",
+        "b_brack",
+        "b_paren",
+        "bal_pos",
+        "run_pos_brace",
+        "run_pos_brack",
+        "run_pos_paren",
+        "run_start",
+        "tok_end",
+    )
+
+    def __init__(self, text: str, val_pos: int, tok_end: int) -> None:
+        self.tok_end = tok_end
+        self.run_pos_paren: list[int] = []
+        self.run_pos_brack: list[int] = []
+        self.run_pos_brace: list[int] = []
+        ri = tok_end - 1
+        while ri >= val_pos and text[ri] in _CLOSER_OR_PUNCT:
+            rch = text[ri]
+            if rch == ")":
+                self.run_pos_paren.append(ri)
+            elif rch == "]":
+                self.run_pos_brack.append(ri)
+            elif rch == "}":
+                self.run_pos_brace.append(ri)
+            ri -= 1
+        self.run_start = ri + 1
+        self.bal_pos = -1
+        self.b_paren = 0
+        self.b_brack = 0
+        self.b_brace = 0
+
+
 class _UnquotedTokenCache:
     """Monotone O(N)-total cache for unquoted token bounds and trailing-closer trimming."""
 
     __slots__ = (
-        "_b_brace",
-        "_b_brack",
-        "_b_paren",
-        "_bal_pos",
-        "_bal_tok_end",
-        "_has_triple_quote",
-        "_run_pos_brace",
-        "_run_pos_brack",
-        "_run_pos_paren",
-        "_run_start",
-        "_run_tok_end",
-        "_sq_stop_cache",
+        "_quote_close_cache",
         "_state",
         "_stop_colon_cache",
         "_stop_eq_cache",
-        "_tq_stop_cache",
+        "_tok_end_cache",
     )
 
-    def __init__(self, state: _ScanState, *, has_triple_quote: bool) -> None:
+    def __init__(self, state: _ScanState) -> None:
         self._state = state
-        self._has_triple_quote = has_triple_quote
         self._stop_eq_cache: tuple[int, int] = (0, -1)
         self._stop_colon_cache: tuple[int, int] = (0, -1)
-        self._tq_stop_cache: tuple[int, str | None, int, int] = (-1, None, 0, -1)
-        self._sq_stop_cache: tuple[int, str, int, int] = (-1, "", 0, -1)
-        self._run_tok_end = -1
-        self._run_start = 0
-        self._run_pos_paren: list[int] = []
-        self._run_pos_brack: list[int] = []
-        self._run_pos_brace: list[int] = []
-        self._bal_tok_end = -1
-        self._bal_pos = 0
-        self._b_paren = 0
-        self._b_brack = 0
-        self._b_brace = 0
+        self._quote_close_cache: dict[str, tuple[int, int, int]] = {}
+        self._tok_end_cache: dict[int, _TokEndState] = {}
+
+    def _next_valid_quote_close(self, quote: str, val_pos: int, lstart: int, le: int) -> int:
+        cached = self._quote_close_cache.get(quote)
+        if cached is not None:
+            c_le, c_from, c_stop = cached
+            if c_le == le and c_from <= val_pos <= c_stop:
+                return c_stop
+        text = self._state.text
+        qlen = len(quote)
+        qpos = text.find(quote, val_pos, le)
+        best = le
+        while qpos >= 0:
+            if not _is_escaped_at(text, lstart, qpos) and (
+                qlen == 3 or qpos + 1 >= le or text[qpos + 1] in _OUTER_QUOTE_AFTER
+            ):
+                best = qpos
+                break
+            qpos = text.find(quote, qpos + 1, le)
+        self._quote_close_cache[quote] = (le, val_pos, best)
+        return best
 
     def trimmed_token_end(
         self,
@@ -2752,6 +2906,7 @@ class _UnquotedTokenCache:
         le: int,
         op: str,
         outer_q: str | None,
+        outer_tq: str | None = None,
     ) -> int:
         text = self._state.text
         if op != ":":
@@ -2772,98 +2927,55 @@ class _UnquotedTokenCache:
                 self._stop_colon_cache = (val_pos, base_end)
 
         tok_end = base_end
-        if self._has_triple_quote:
-            tc_be, tc_oq, tc_from, tc_stop = self._tq_stop_cache
-            if tc_be == base_end and tc_oq == outer_q and tc_from <= val_pos <= tc_stop:
-                if tc_stop < tok_end:
-                    tok_end = tc_stop
-            else:
-                best_tq = base_end
-                for q3 in ('"""', "'''"):
-                    qpos = self._state.next_delim(q3, val_pos)
-                    while qpos < best_tq:
-                        if not _is_escaped_at(text, val_pos, qpos) and (
-                            outer_q == q3 or qpos + 3 >= le or text[qpos + 3] in _OUTER_QUOTE_AFTER
-                        ):
-                            best_tq = qpos
-                            break
-                        qpos = text.find(q3, qpos + 1, best_tq)
-                        if qpos < 0:
-                            break
-                self._tq_stop_cache = (base_end, outer_q, val_pos, best_tq)
-                if best_tq < tok_end:
-                    tok_end = best_tq
-
-        if outer_q is not None and len(outer_q) == 1:
-            sc_be, sc_q, sc_from, sc_stop = self._sq_stop_cache
-            if sc_be == base_end and sc_q == outer_q and sc_from <= val_pos <= sc_stop:
-                if sc_stop < tok_end:
-                    tok_end = sc_stop
-            else:
-                qpos = self._state.next_delim(outer_q, val_pos)
-                best_sq = base_end
-                while qpos < best_sq:
-                    if not _is_escaped_at(text, val_pos, qpos) and (
-                        qpos + 1 >= le or text[qpos + 1] in _OUTER_QUOTE_AFTER
-                    ):
-                        best_sq = qpos
-                        break
-                    qpos = text.find(outer_q, qpos + 1, best_sq)
-                    if qpos < 0:
-                        break
-                self._sq_stop_cache = (base_end, outer_q, val_pos, best_sq)
-                if best_sq < tok_end:
-                    tok_end = best_sq
+        if outer_tq is not None:
+            tq_stop = self._next_valid_quote_close(outer_tq, val_pos, lstart, le)
+            if tq_stop < tok_end:
+                tok_end = tq_stop
+        if outer_q is not None and outer_q != outer_tq:
+            q_stop = self._next_valid_quote_close(outer_q, val_pos, lstart, le)
+            if q_stop < tok_end:
+                tok_end = q_stop
 
         if tok_end <= val_pos or text[tok_end - 1] not in _CLOSER_OR_PUNCT:
             return tok_end
-        if tok_end != self._run_tok_end:
-            self._run_tok_end = tok_end
-            self._run_pos_paren = []
-            self._run_pos_brack = []
-            self._run_pos_brace = []
-            ri = tok_end - 1
-            while ri >= lstart and text[ri] in _CLOSER_OR_PUNCT:
-                rch = text[ri]
-                if rch == ")":
-                    self._run_pos_paren.append(ri)
-                elif rch == "]":
-                    self._run_pos_brack.append(ri)
-                elif rch == "}":
-                    self._run_pos_brace.append(ri)
-                ri -= 1
-            self._run_start = ri + 1
-        if not self._run_pos_paren and not self._run_pos_brack and not self._run_pos_brace:
-            return val_pos if val_pos > self._run_start else self._run_start
-        if val_pos > self._run_start:
+
+        entry = self._tok_end_cache.get(tok_end)
+        if entry is None:
+            if len(self._tok_end_cache) >= 8:
+                stale = [k for k in self._tok_end_cache if k < val_pos]
+                for k in stale:
+                    del self._tok_end_cache[k]
+            entry = _TokEndState(text, val_pos, tok_end)
+            self._tok_end_cache[tok_end] = entry
+        if not entry.run_pos_paren and not entry.run_pos_brack and not entry.run_pos_brace:
+            return val_pos if val_pos > entry.run_start else entry.run_start
+        if val_pos > entry.run_start:
             return val_pos
-        if tok_end != self._bal_tok_end or val_pos < self._bal_pos:
-            seg = text[val_pos:tok_end]
-            self._b_paren = seg.count(")") - seg.count("(")
-            self._b_brack = seg.count("]") - seg.count("[")
-            self._b_brace = seg.count("}") - seg.count("{")
-            self._bal_tok_end = tok_end
-            self._bal_pos = val_pos
-        elif val_pos > self._bal_pos:
-            delta = text[self._bal_pos : val_pos]
-            self._b_paren -= delta.count(")") - delta.count("(")
-            self._b_brack -= delta.count("]") - delta.count("[")
-            self._b_brace -= delta.count("}") - delta.count("{")
-            self._bal_pos = val_pos
-        stop = self._run_start
-        kp = self._b_paren if self._b_paren > 0 else 0
-        if len(self._run_pos_paren) > kp:
-            cand = self._run_pos_paren[kp] + 1
+        if entry.bal_pos < 0 or val_pos < entry.bal_pos:
+            entry.b_paren = text.count(")", val_pos, tok_end) - text.count("(", val_pos, tok_end)
+            entry.b_brack = text.count("]", val_pos, tok_end) - text.count("[", val_pos, tok_end)
+            entry.b_brace = text.count("}", val_pos, tok_end) - text.count("{", val_pos, tok_end)
+            entry.bal_pos = val_pos
+        elif val_pos > entry.bal_pos:
+            bp = entry.bal_pos
+            entry.b_paren -= text.count(")", bp, val_pos) - text.count("(", bp, val_pos)
+            entry.b_brack -= text.count("]", bp, val_pos) - text.count("[", bp, val_pos)
+            entry.b_brace -= text.count("}", bp, val_pos) - text.count("{", bp, val_pos)
+            entry.bal_pos = val_pos
+        stop = entry.run_start
+        kp = entry.b_paren if entry.b_paren > 0 else 0
+        if len(entry.run_pos_paren) > kp:
+            cand = entry.run_pos_paren[kp] + 1
             if cand > stop:
                 stop = cand
-        kb = self._b_brack if self._b_brack > 0 else 0
-        if len(self._run_pos_brack) > kb:
-            cand = self._run_pos_brack[kb] + 1
+        kb = entry.b_brack if entry.b_brack > 0 else 0
+        if len(entry.run_pos_brack) > kb:
+            cand = entry.run_pos_brack[kb] + 1
             if cand > stop:
                 stop = cand
-        kc = self._b_brace if self._b_brace > 0 else 0
-        if len(self._run_pos_brace) > kc:
-            cand = self._run_pos_brace[kc] + 1
+        kc = entry.b_brace if entry.b_brace > 0 else 0
+        if len(entry.run_pos_brace) > kc:
+            cand = entry.run_pos_brace[kc] + 1
             if cand > stop:
                 stop = cand
         return stop
@@ -2884,11 +2996,23 @@ def scrub_credential_assignments(
     pos = 0
     count = 0
     n = len(text)
-    has_triple_quote = '"""' in text or "'''" in text
-    tok_cache = _UnquotedTokenCache(state, has_triple_quote=has_triple_quote)
+    has_dq3 = '"""' in text
+    has_sq3 = "'''" in text
+    has_triple_quote = has_dq3 or has_sq3
+    last_tq: dict[str, int] | None = None
+    if has_triple_quote:
+        last_tq = {}
+        if has_dq3:
+            last_tq['"""'] = _find_last_unescaped_tq(text, '"""')
+        if has_sq3:
+            last_tq["'''"] = _find_last_unescaped_tq(text, "'''")
+    tok_cache = _UnquotedTokenCache(state)
     quote_line = -1
     quote_pos = 0
     quote_open: str | None = None
+    sq_line = -1
+    sq_pos = 0
+    sq_open: str | None = None
 
     while pos < n:
         m = _ASSIGN_HEADER_RE.search(text, pos)
@@ -3036,6 +3160,7 @@ def scrub_credential_assignments(
                             )
                 else:
                     outer_q: str | None = None
+                    outer_tq: str | None = None
                     if val_pos < le_header:
                         if not has_triple_quote and lstart != quote_line:
                             quote_line = lstart
@@ -3044,15 +3169,38 @@ def scrub_credential_assignments(
                         elif lstart != quote_line:
                             quote_line = lstart
                         quote_pos, quote_open = _advance_outer_quote(
-                            text, quote_pos, quote_open, m.start(), cur_lstart=lstart
+                            text,
+                            quote_pos,
+                            quote_open,
+                            m.start(),
+                            cur_lstart=lstart,
+                            last_tq=last_tq,
                         )
-                        outer_q = quote_open
+                        if quote_open is not None and len(quote_open) == 3:
+                            outer_tq = quote_open
+                            if lstart != sq_line:
+                                sq_line = lstart
+                                sq_pos = lstart
+                                sq_open = None
+                            sq_pos, sq_open = _advance_outer_quote(
+                                text,
+                                sq_pos,
+                                sq_open,
+                                m.start(),
+                                cur_lstart=lstart,
+                                ignore_triple=True,
+                            )
+                            outer_q = sq_open if sq_open is not None else outer_tq
+                        else:
+                            outer_q = quote_open
                         scanned_outer_quote = True
 
-                    trimmed_end = tok_cache.trimmed_token_end(val_pos, lstart, le, op, outer_q)
+                    trimmed_end = tok_cache.trimmed_token_end(
+                        val_pos, lstart, le, op, outer_q, outer_tq
+                    )
                     line_rest = text[val_pos : min(le, val_pos + 256)]
                     if _is_non_secret_unquoted_span(
-                        state, val_pos, trimmed_end, kind, op, line_rest
+                        state, val_pos, trimmed_end, kind, op, line_rest, outer_q=outer_q
                     ) or (
                         key_name.lower() == "pwd"
                         and trimmed_end - val_pos <= 512
@@ -3089,8 +3237,11 @@ def scrub_credential_assignments(
         parts.append(rep)
         out_pos = val_end
         pos = val_end
-        if scanned_outer_quote and val_end <= le_header and val_end > quote_pos:
-            quote_pos = val_end
+        if scanned_outer_quote and val_end <= le_header:
+            if val_end > quote_pos:
+                quote_pos = val_end
+            if sq_line == lstart and val_end > sq_pos:
+                sq_pos = val_end
         count += 1
 
     if count:
