@@ -61,7 +61,7 @@ from concurrent.futures import CancelledError, Future, wait
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from functools import lru_cache
-from http.client import HTTPMessage
+from http.client import HTTPException, HTTPMessage, IncompleteRead
 from pathlib import Path
 from typing import IO, Any, Literal, Protocol, cast
 
@@ -427,7 +427,7 @@ def _read_bounded(response: IO[bytes], limit: int) -> bytes:
 def _error_body_message(exc: urllib.error.HTTPError) -> str:
     try:
         raw = exc.read(_MAX_ERROR_BODY_BYTES)
-    except OSError:
+    except (OSError, HTTPException):
         return ""
     finally:
         exc.close()
@@ -1202,8 +1202,11 @@ class RemoteWorkerClient:
                 + (f": {detail}" if detail else ""),
                 status=exc.code,
             ) from None
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, TimeoutError, OSError, IncompleteRead) as exc:
+            # A reply cut short is a transport outage, like a reset connection.
             raise WorkerError(f"worker unreachable: {type(exc).__name__}") from None
+        except HTTPException as exc:
+            raise WorkerProtocolError(f"worker sent invalid HTTP: {type(exc).__name__}") from None
         except ValueError as exc:
             raise WorkerProtocolError(
                 f"worker response rejected: {_diagnostic(str(exc))}"

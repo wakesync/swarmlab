@@ -1195,7 +1195,7 @@ def test_pack_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cleanup_erro
     from swarmlab.cluster import worker_daemon as w
 
     daemon = object.__new__(w.ClusterWorkerDaemon)
-    daemon.pool = Mock(ramdisk=tmp_path)
+    daemon.pool = w.FirecrackerSnapshotPool(tmp_path)
     daemon._base_lock = threading.Lock()
     daemon.enforce_staging_mount = True
     daemon.max_staging_mib = 32
@@ -1254,6 +1254,7 @@ def test_pack_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cleanup_erro
     )
     release.assert_called_once_with(0, 96)
     assert not mounted and bool(list(tmp_path.iterdir())) == cleanup_error
+    assert not daemon.pool._staging
 
 
 def test_import_does_not_block_cache(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1322,7 +1323,7 @@ def test_pack_staging_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
     from swarmlab.cluster import worker_daemon as w
 
     daemon = object.__new__(w.ClusterWorkerDaemon)
-    daemon.pool = Mock(ramdisk=tmp_path)
+    daemon.pool = w.FirecrackerSnapshotPool(tmp_path)
     daemon.enforce_staging_mount = True
     daemon.max_staging_mib = 32
     daemon.max_staging_files = 2048
@@ -1380,6 +1381,7 @@ def test_pack_staging_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
             daemon._build_base(pool, req, (source, sha, 32))
         assert calls == ["mount", "umount"]
     pool.import_base.assert_not_called()
+    assert not daemon.pool._staging
 
 
 def test_warm_snapshot_burst(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:

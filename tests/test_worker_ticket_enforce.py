@@ -164,6 +164,14 @@ def test_default_legacy_route(monkeypatch: pytest.MonkeyPatch):
         daemon.close()
 
 
+def test_protected_worker_rejects_gc(rig: Any, monkeypatch: pytest.MonkeyPatch):
+    *_, post = rig
+    gc = MagicMock(return_value={"ok": True})
+    monkeypatch.setattr(ClusterWorkerDaemon, "_gc", gc)
+    assert post({}, "/v1/gc") == post({"dry_run": False}, "/v1/gc") == 403
+    gc.assert_not_called()
+
+
 def test_protected(rig: Any):
     p, _, sup, post = rig
     assert post({}, "/v1/sessions") == post({}, "/v1/sessions/x/exec") == 403
