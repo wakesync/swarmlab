@@ -55,6 +55,10 @@ from swarmlab.cluster.portfolio_daemon import (
 )
 from swarmlab.cluster.registry import WorkerRecord, WorkerRegistry
 from swarmlab.cluster.service_guard import BoundedThreadingHTTPServer, require_safe_bind
+from swarmlab.cluster.witness_admission import (
+    DEFAULT_WITNESS_ADMISSION_LIMIT,
+    DEFAULT_WITNESS_ADMISSION_TIMEOUT_S,
+)
 from swarmlab.cluster.worker_daemon import resolve_build_sha
 from swarmlab.core.portfolio import HillSpec, InferenceTier, PoolHeadroom
 
@@ -78,6 +82,7 @@ __all__ = [
     "load_manifest",
     "main",
     "parse_episode_improved",
+    "parse_episode_infra_error",
     "validate_default_fleet_argv",
 ]
 
@@ -102,6 +107,9 @@ _MANIFEST_KEYS = frozenset(
         "poll_interval_s",
         "tick_interval_s",
         "safety_margin",
+        "witness_admission_dir",
+        "witness_admission_limit",
+        "witness_admission_timeout_s",
     }
 )
 _HILL_KEYS = frozenset(
@@ -458,6 +466,9 @@ class PortfolioManifest:
     poll_interval_s: float = 15.0
     tick_interval_s: float = 5.0
     safety_margin: int = 0
+    witness_admission_dir: str | None = None
+    witness_admission_limit: int = DEFAULT_WITNESS_ADMISSION_LIMIT
+    witness_admission_timeout_s: float = DEFAULT_WITNESS_ADMISSION_TIMEOUT_S
 
     def __post_init__(self) -> None:
         hills = _validate_tuple_of(self.hills, HillConfig, "hills")
@@ -490,6 +501,18 @@ class PortfolioManifest:
             _require_positive_float(self.tick_interval_s, "tick_interval_s"),
         )
         _require_int(self.safety_margin, "safety_margin", minimum=0)
+        object.__setattr__(
+            self,
+            "witness_admission_dir",
+            _require_optional_path_str(self.witness_admission_dir, "witness_admission_dir"),
+        )
+        _require_int(self.witness_admission_limit, "witness_admission_limit", minimum=1)
+        timeout_val = _require_positive_float(
+            self.witness_admission_timeout_s, "witness_admission_timeout_s"
+        )
+        if timeout_val > 86400.0:
+            raise ValueError("witness_admission_timeout_s must be <= 86400")
+        object.__setattr__(self, "witness_admission_timeout_s", timeout_val)
 
 
 def _read_bounded_regular_file(path: Path | str, *, max_bytes: int, label: str) -> bytes:
@@ -634,6 +657,18 @@ def load_manifest(path: Path | str) -> PortfolioManifest:
         safety_margin=_require_int(
             root.get("safety_margin", 0), "manifest.safety_margin", minimum=0
         ),
+        witness_admission_dir=_require_optional_path_str(
+            root.get("witness_admission_dir"), "manifest.witness_admission_dir"
+        ),
+        witness_admission_limit=_require_int(
+            root.get("witness_admission_limit", DEFAULT_WITNESS_ADMISSION_LIMIT),
+            "manifest.witness_admission_limit",
+            minimum=1,
+        ),
+        witness_admission_timeout_s=_require_positive_float(
+            root.get("witness_admission_timeout_s", DEFAULT_WITNESS_ADMISSION_TIMEOUT_S),
+            "manifest.witness_admission_timeout_s",
+        ),
     )
 
 
@@ -747,7 +782,23 @@ class _TrackedSubprocess:
     reaper: threading.Thread | None = None
 
 
-def _default_fleet_argv(hill: HillConfig, worker_id: str, worker_url: str) -> list[str]:
+_WITNESS_ADMISSION_FLAGS = (
+    "--witness-admission-dir",
+    "--witness-admission-limit",
+    "--witness-admission-timeout-s",
+    "--witness-admission-group",
+)
+
+
+def _default_fleet_argv(
+    hill: HillConfig,
+    worker_id: str,
+    worker_url: str,
+    *,
+    witness_admission_dir: str | None = None,
+    witness_admission_limit: int = DEFAULT_WITNESS_ADMISSION_LIMIT,
+    witness_admission_timeout_s: float = DEFAULT_WITNESS_ADMISSION_TIMEOUT_S,
+) -> list[str]:
     del worker_id
     argv = [
         sys.executable,
@@ -771,11 +822,39 @@ def _default_fleet_argv(hill: HillConfig, worker_id: str, worker_url: str) -> li
     if hill.max_budget_usd is not None:
         argv.extend(["--max-budget-usd", str(hill.max_budget_usd)])
     if hill.extra_args:
+        if witness_admission_dir is not None:
+            for arg in hill.extra_args:
+                if any(
+                    arg == flag or arg.startswith(f"{flag}=") for flag in _WITNESS_ADMISSION_FLAGS
+                ):
+                    raise ValueError(
+                        f"hill {hill.hill_id!r} extra_args cannot set {arg!r} when "
+                        "portfolio witness_admission_dir is enabled"
+                    )
         argv.extend(hill.extra_args)
+    if witness_admission_dir is not None:
+        argv.extend(
+            [
+                "--witness-admission-dir",
+                witness_admission_dir,
+                "--witness-admission-limit",
+                str(witness_admission_limit),
+                "--witness-admission-timeout-s",
+                str(witness_admission_timeout_s),
+                "--witness-admission-group",
+                hill.hill_id,
+            ]
+        )
     return argv
 
 
-def validate_default_fleet_argv(hill: HillConfig) -> list[str]:
+def validate_default_fleet_argv(
+    hill: HillConfig,
+    *,
+    witness_admission_dir: str | None = None,
+    witness_admission_limit: int = DEFAULT_WITNESS_ADMISSION_LIMIT,
+    witness_admission_timeout_s: float = DEFAULT_WITNESS_ADMISSION_TIMEOUT_S,
+) -> list[str]:
     """Validate that a hill's default ``fleet_runner`` argv satisfies its CLI parser.
 
     Requires ``problem_path`` and ``ledger_dir`` on ``hill`` and parses the
@@ -792,7 +871,14 @@ def validate_default_fleet_argv(hill: HillConfig) -> list[str]:
         raise ValueError(
             f"hill {hill.hill_id!r} requires 'ledger_dir' for default fleet_runner dispatch"
         )
-    argv = _default_fleet_argv(hill, "startup-check", "http://127.0.0.1:18910")
+    argv = _default_fleet_argv(
+        hill,
+        "startup-check",
+        "http://127.0.0.1:18910",
+        witness_admission_dir=witness_admission_dir,
+        witness_admission_limit=witness_admission_limit,
+        witness_admission_timeout_s=witness_admission_timeout_s,
+    )
     flags = argv[3:]
     parser = fleet_runner.build_parser()
     out_buf = io.StringIO()
@@ -914,6 +1000,24 @@ def parse_episode_improved(returncode: int, stdout_tail: bytes) -> bool:
     return False
 
 
+def parse_episode_infra_error(returncode: int, stdout_tail: bytes) -> str | None:
+    """Only trust the fleet's trailing summary, not incidental JSON in earlier logs."""
+    if returncode != 0:
+        return f"subprocess exited with rc={returncode}"
+    try:
+        summary = _loads_strict_json(stdout_tail.rstrip().rpartition(b"\n")[2].decode())
+    except (ValueError, RecursionError):
+        return None
+    if isinstance(summary, dict):
+        obj = cast(dict[str, object], summary)
+        if (
+            obj.get("infra_error") is True
+            and obj.get("infra_error_reason") == "witness_admission_timeout"
+        ):
+            return "witness_admission_timeout"
+    return None
+
+
 def _terminate_and_reap(proc: subprocess.Popen[bytes], *, timeout_s: float = 1.0) -> None:
     if proc.poll() is None:
         with contextlib.suppress(OSError):
@@ -954,6 +1058,9 @@ class SubprocessDispatchRunner(DispatchExecutor):
         command_template: Sequence[str] | None = None,
         epoch_resolver: Callable[[str], int | None] | None = None,
         env: Mapping[str, str] | None = None,
+        witness_admission_dir: str | None = None,
+        witness_admission_limit: int = DEFAULT_WITNESS_ADMISSION_LIMIT,
+        witness_admission_timeout_s: float = DEFAULT_WITNESS_ADMISSION_TIMEOUT_S,
     ) -> None:
         if command_builder is not None and command_template is not None:
             raise ValueError("specify at most one of command_builder or command_template")
@@ -962,10 +1069,26 @@ class SubprocessDispatchRunner(DispatchExecutor):
                 raise ValueError("command_template must be non-empty")
             for token in command_template:
                 _require_str_no_nul(token, "command_template item")
+        self._witness_admission_dir = _require_optional_path_str(
+            witness_admission_dir, "witness_admission_dir"
+        )
+        self._witness_admission_limit = _require_int(
+            witness_admission_limit, "witness_admission_limit", minimum=1
+        )
+        self._witness_admission_timeout_s = _require_positive_float(
+            witness_admission_timeout_s, "witness_admission_timeout_s"
+        )
+        if self._witness_admission_timeout_s > 86400.0:
+            raise ValueError("witness_admission_timeout_s must be <= 86400")
         self._hills: dict[str, HillConfig] = dict(hills)
         if command_builder is None and command_template is None:
             for hill in self._hills.values():
-                validate_default_fleet_argv(hill)
+                validate_default_fleet_argv(
+                    hill,
+                    witness_admission_dir=self._witness_admission_dir,
+                    witness_admission_limit=self._witness_admission_limit,
+                    witness_admission_timeout_s=self._witness_admission_timeout_s,
+                )
         self._on_complete = on_complete
         self._on_error = on_error
         self._command_builder = command_builder
@@ -998,7 +1121,14 @@ class SubprocessDispatchRunner(DispatchExecutor):
         elif self._command_template is not None:
             raw_argv = _render_command_template(self._command_template, hill, worker_id, url)
         else:
-            raw_argv = _default_fleet_argv(hill, worker_id, url)
+            raw_argv = _default_fleet_argv(
+                hill,
+                worker_id,
+                url,
+                witness_admission_dir=self._witness_admission_dir,
+                witness_admission_limit=self._witness_admission_limit,
+                witness_admission_timeout_s=self._witness_admission_timeout_s,
+            )
         if not raw_argv:
             raise ValueError("dispatch command argv must be non-empty")
         return [_require_str_no_nul(arg, "argv item") for arg in raw_argv]
@@ -1145,14 +1275,15 @@ class SubprocessDispatchRunner(DispatchExecutor):
                     should_report = True
             if should_report:
                 improved = parse_episode_improved(rc, stdout_tail)
+                infra_reason = parse_episode_infra_error(rc, stdout_tail)
                 try:
-                    if rc != 0 and self._on_error is not None:
+                    if infra_reason is not None and self._on_error is not None:
                         self._on_error(
                             handle.hill_id,
                             handle.worker_id,
                             handle.worker_epoch,
                             handle.dispatch_id,
-                            stderr_tail_text or f"subprocess exited with rc={rc}",
+                            stderr_tail_text or infra_reason,
                         )
                     else:
                         self._on_complete(
@@ -1606,6 +1737,9 @@ class PortfolioDaemonApp:
         worker_ttl_s: float | None = None,
         drain_timeout_s: float = DEFAULT_DRAIN_TIMEOUT_S,
         router_url: str | None = None,
+        witness_admission_dir: str | Path | None = None,
+        witness_admission_limit: int | None = None,
+        witness_admission_timeout_s: float | None = None,
         worker_token: str | None = None,
         router_token: str | None = None,
         control_token: str | None = None,
@@ -1644,6 +1778,29 @@ class PortfolioDaemonApp:
             if effective_router_url is None
             else _validate_http_url(effective_router_url, "router_url")
         )
+        raw_adm_dir = (
+            manifest.witness_admission_dir
+            if witness_admission_dir is None
+            else str(witness_admission_dir)
+        )
+        self.witness_admission_dir = _require_optional_path_str(
+            raw_adm_dir, "witness_admission_dir"
+        )
+        self.witness_admission_limit = _require_int(
+            manifest.witness_admission_limit
+            if witness_admission_limit is None
+            else witness_admission_limit,
+            "witness_admission_limit",
+            minimum=1,
+        )
+        self.witness_admission_timeout_s = _require_positive_float(
+            manifest.witness_admission_timeout_s
+            if witness_admission_timeout_s is None
+            else witness_admission_timeout_s,
+            "witness_admission_timeout_s",
+        )
+        if self.witness_admission_timeout_s > 86400.0:
+            raise ValueError("witness_admission_timeout_s must be <= 86400")
         self.dry_run = _require_bool(dry_run, "dry_run")
         self._clock = time.time if clock is None else clock
         self._monotonic = time.monotonic if monotonic_clock is None else monotonic_clock
@@ -1720,6 +1877,9 @@ class PortfolioDaemonApp:
                 self._on_subprocess_complete,
                 on_error=self._on_subprocess_error,
                 epoch_resolver=self.registry.epoch,
+                witness_admission_dir=self.witness_admission_dir,
+                witness_admission_limit=self.witness_admission_limit,
+                witness_admission_timeout_s=self.witness_admission_timeout_s,
             )
 
         effective_probe: Callable[[], PoolHeadroom]
@@ -2035,6 +2195,12 @@ class PortfolioDaemonApp:
         return {
             "ok": True,
             "ticks": self.ticks,
+            "witness_admission": {
+                "enabled": self.witness_admission_dir is not None,
+                "dir": self.witness_admission_dir,
+                "limit": self.witness_admission_limit,
+                "timeout_s": self.witness_admission_timeout_s,
+            },
             "recent_completion_errors": (
                 list(self.dispatcher.completion_errors)
                 if isinstance(self.dispatcher, SubprocessDispatchRunner)
@@ -2291,6 +2457,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override manifest router /status URL for inference headroom probing.",
     )
     parser.add_argument(
+        "--witness-admission-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Override manifest shared directory for cross-process flock Witness admission "
+            "leases across all hills."
+        ),
+    )
+    parser.add_argument(
+        "--witness-admission-limit",
+        type=int,
+        default=None,
+        help=(
+            "Override global concurrent Witness verification cap per verify host "
+            f"(default: {DEFAULT_WITNESS_ADMISSION_LIMIT})."
+        ),
+    )
+    parser.add_argument(
+        "--witness-admission-timeout-s",
+        type=float,
+        default=None,
+        help=(
+            "Override maximum Witness admission wait timeout in seconds "
+            f"(default: {DEFAULT_WITNESS_ADMISSION_TIMEOUT_S})."
+        ),
+    )
+    parser.add_argument(
         "--worker-token-env",
         default=DEFAULT_WORKER_TOKEN_ENV,
         help=f"Env var holding worker health auth token (default: {DEFAULT_WORKER_TOKEN_ENV}).",
@@ -2361,6 +2554,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     poll_s = cast(float | None, args.poll_s)
     worker_ttl_s = cast(float | None, args.worker_ttl_s)
     router_url = cast(str | None, args.router_url)
+    witness_admission_dir = cast(Path | None, args.witness_admission_dir)
+    witness_admission_limit = cast(int | None, args.witness_admission_limit)
+    witness_admission_timeout_s = cast(float | None, args.witness_admission_timeout_s)
     worker_token_env = cast(str | None, args.worker_token_env)
     control_token_env = cast(str | None, args.control_token_env)
     bind_host = cast(str, args.bind_host)
@@ -2385,6 +2581,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             worker_ttl_s=worker_ttl_s,
             drain_timeout_s=drain_timeout_s,
             router_url=router_url,
+            witness_admission_dir=witness_admission_dir,
+            witness_admission_limit=witness_admission_limit,
+            witness_admission_timeout_s=witness_admission_timeout_s,
             worker_token=_env_token(worker_token_env),
             router_token=_env_token(DEFAULT_ROUTER_TOKEN_ENV),
             control_token=_env_token(control_token_env),

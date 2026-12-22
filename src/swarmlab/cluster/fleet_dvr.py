@@ -41,9 +41,10 @@ FLEET_EVENT_KINDS: dict[str, EventKind] = {
     # so DVR consumers never read a start as an outcome.
     "oracle.started": EventKind.METRIC_SAMPLE,
     "oracle.verdict": EventKind.ORACLE_VERDICT,
-    # Tier 1 Witness screening and plateau referee events are operational signals,
-    # never Witness oracle verdicts.
+    # Tier 1 Witness screening, global admission timing, and plateau referee events
+    # are operational signals, never Witness oracle verdicts.
     "witness.screen": EventKind.METRIC_SAMPLE,
+    "witness.admission": EventKind.METRIC_SAMPLE,
     "referee.verdict": EventKind.METRIC_SAMPLE,
     "referee.error": EventKind.METRIC_SAMPLE,
     # MAP-Elites branched frontier telemetry (operational archive signals,
@@ -154,6 +155,15 @@ def project_fleet_payload(kind: str, payload: Mapping[str, object]) -> dict[str,
         if "value" not in out:
             metric = _finite_float(out.get("metric"))
             out["value"] = metric if metric is not None else (1.0 if escalated is True else 0.0)
+    elif kind == "witness.admission":
+        outcome = out.get("outcome")
+        if "name" not in out:
+            out["name"] = (
+                "witness_admission_timeout" if outcome == "timeout" else "witness_admission"
+            )
+        if "value" not in out:
+            wait_ms = _finite_float(out.get("queue_wait_ms"))
+            out["value"] = wait_ms if wait_ms is not None else 0.0
     elif kind == "referee.verdict":
         action = out.get("action")
         if "name" not in out:

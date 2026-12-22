@@ -90,6 +90,13 @@ from swarmlab.cluster.service_guard import (
     bearer_ok,
     require_safe_bind,
 )
+from swarmlab.cluster.witness_admission import (
+    DEFAULT_WITNESS_ADMISSION_LIMIT,
+    DEFAULT_WITNESS_ADMISSION_TIMEOUT_S,
+    AdmissionTiming,
+    AdmittedWitnessClient,
+    WitnessAdmissionGate,
+)
 from swarmlab.contracts import (
     Attempt,
     EvidenceLevel,
@@ -623,6 +630,7 @@ class NodePool:
         self._probe_timeout_s = timeout_s
         self._checking: dict[str, threading.Event] = {}
         self.witness_concurrency = 1
+        self.external_witness_admission = False
         self.witness_hosts = _normalize_hosts(witness_host, witness_hosts)
         self.witness_host = ",".join(self.witness_hosts) or None
         self._cond = threading.Condition(self._lock)
@@ -880,6 +888,10 @@ class NodePool:
             )
 
     def _busy_hosts_locked(self) -> set[str]:
+        if self.external_witness_admission:
+            # Reserve identity now; queue on real capacity per POST instead of
+            # waiting outside the fair queue for a stale busy snapshot to clear.
+            return set()
         # Daemons on the same physical host share a cap; URL aliases are
         # already folded into daemon_inflight. Keep other hosts independent.
         used: dict[str, int] = {}
@@ -914,6 +926,11 @@ class NodePool:
             (h and (h.active_sessions or not n.has_capacity(witness=True)))
             or max(n.daemon_inflight, h.active_verifies if h else 0) >= slots
         )
+
+    def _witness_node_ready(self, n: NodeState) -> bool:
+        if not self.external_witness_admission:
+            return n.has_capacity(witness=True)
+        return n.healthy and n.health is not None and n.alias_of is None
 
     def wait_for_lane(
         self,
@@ -1001,7 +1018,7 @@ class NodePool:
             n
             for n in self._nodes
             if n.url not in self._checking
-            and n.has_capacity(witness=True)
+            and self._witness_node_ready(n)
             and all(booking == n.identity for booking in n.bookings)
             and n.daemon_id is not None
             and (not require_jailed or (n.health is not None and n.health.jailed_verify is True))
@@ -1158,6 +1175,10 @@ class FleetConfig:
     witness_concurrency: int = 1
     witness_drain_s: float = 300.0
     witness_hosts: tuple[str, ...] = ()
+    witness_admission_dir: Path | None = None
+    witness_admission_limit: int = DEFAULT_WITNESS_ADMISSION_LIMIT
+    witness_admission_timeout_s: float = DEFAULT_WITNESS_ADMISSION_TIMEOUT_S
+    witness_admission_group: str | None = None
     witness_screen: WitnessScreenPolicy | None = None
     referee_hook: TurnRefereeHook | None = None
     referee_hook_factory: Callable[[], TurnRefereeHook] | None = None
@@ -1207,6 +1228,14 @@ class FleetConfig:
             raise ValueError("async witness cannot retain a board slot across episodes")
         if self.witness_concurrency < 1 or not 0 < self.witness_drain_s <= 86400:
             raise ValueError("invalid witness concurrency or drain timeout")
+        if type(self.witness_admission_limit) is not int or self.witness_admission_limit < 1:
+            raise ValueError("witness_admission_limit must be an int >= 1")
+        if (
+            isinstance(self.witness_admission_timeout_s, bool)
+            or not math.isfinite(self.witness_admission_timeout_s)
+            or not 0 < self.witness_admission_timeout_s <= 86400
+        ):
+            raise ValueError("witness_admission_timeout_s must be finite and in (0, 86400]")
         if self.async_witness and (self.witness_queue_max < 1 or not self.witness_hosts):
             raise ValueError(
                 "async witness requires a dedicated witness_host and positive queue size"
@@ -1272,9 +1301,15 @@ class FleetSummary:
         default_factory=list[dict[str, object] | None]
     )
     best: dict[str, float | None] = field(default_factory=dict[str, float | None])
+    witness_admission_enabled: bool = False
+    witness_admission_runs: int = 0
+    witness_admission_timeouts: int = 0
+    witness_queue_wait_ms: float = 0.0
+    witness_verify_wall_ms: float = 0.0
+    witness_429_retries: int = 0
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        out: dict[str, object] = {
             "episodes_started": self.episodes_started,
             "episodes_finished": self.episodes_finished,
             "submitted": self.submitted,
@@ -1289,6 +1324,22 @@ class FleetSummary:
             "best": dict(sorted(self.best.items())),
             **leg_table(self.legs, niche_meta=self.leg_niches or None),
         }
+        if (
+            self.witness_admission_enabled
+            or self.witness_admission_runs
+            or self.witness_admission_timeouts
+        ):
+            out["witness_admission"] = {
+                "runs": self.witness_admission_runs,
+                "timeouts": self.witness_admission_timeouts,
+                "queue_wait_ms": round(self.witness_queue_wait_ms, 3),
+                "verify_wall_ms": round(self.witness_verify_wall_ms, 3),
+                "retries_429": self.witness_429_retries,
+            }
+            if self.witness_admission_timeouts > 0 and self.promoted == 0 and self.submitted == 0:
+                out["infra_error"] = True
+                out["infra_error_reason"] = "witness_admission_timeout"
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -1432,6 +1483,17 @@ class FleetRunner:
         self._summary = FleetSummary()
         self._replays: ThreadPoolExecutor | None = None
         self._pool.witness_concurrency = config.witness_concurrency
+        self._witness_admission: WitnessAdmissionGate | None = None
+        if config.witness_admission_dir is not None:
+            self._witness_admission = WitnessAdmissionGate(
+                config.witness_admission_dir,
+                limit=config.witness_admission_limit,
+                default_timeout_s=config.witness_admission_timeout_s,
+            )
+            self._summary.witness_admission_enabled = True
+        self._pool.external_witness_admission = bool(
+            self._witness_admission and self._pool.witness_hosts
+        )
         self._pending = 0
         self._waiting = 0
         self._cancel_replay = threading.Event()
@@ -2058,6 +2120,52 @@ class FleetRunner:
             if len(self._pool.witness_hosts) > 1:
                 reservation.retry = retry_witness
 
+            admission_timeout_msg: str | None = None
+            screen_cmd_text = (
+                shlex.join(self._config.witness_screen.command)
+                if self._config.witness_screen is not None
+                else None
+            )
+            verify_cmd_text = shlex.join(problem.verifier.command)
+
+            def classify_verify_stage(cmd: str) -> str:
+                if screen_cmd_text is not None and cmd == screen_cmd_text:
+                    return "screen"
+                if cmd == verify_cmd_text:
+                    return "verify"
+                return "hostile"
+
+            def on_admission_timing(timing: AdmissionTiming) -> None:
+                nonlocal admission_timeout_msg
+                with self._lock:
+                    self._summary.witness_admission_runs += 1
+                    self._summary.witness_queue_wait_ms += timing.queue_wait_ms
+                    self._summary.witness_verify_wall_ms += timing.verify_wall_ms
+                    self._summary.witness_429_retries += timing.retries_429
+                    if timing.outcome == "timeout":
+                        self._summary.witness_admission_timeouts += 1
+                        admission_timeout_msg = (
+                            f"witness admission wait timed out after "
+                            f"{timing.queue_wait_ms / 1000.0:.2f}s on {timing.host} "
+                            f"(limit={timing.limit}, stage={timing.stage})"
+                        )
+                self._emit(
+                    "witness.admission",
+                    {
+                        "rollout_id": rollout_id,
+                        "problem_id": problem.problem_id,
+                        "witness_node_id": (
+                            witness.node_id if witness is not None else node.node_id
+                        ),
+                        **timing.to_payload(),
+                    },
+                    node_id=node.node_id,
+                    vm_id=vm_id,
+                    agent_id=agent_id,
+                    cohort=cohort,
+                    model_id=model_name,
+                )
+
             def witness_client(end: float = float("inf")) -> RemoteWorkerClient:
                 nonlocal witness
                 if witness is None and self._pool.witness_host is not None:
@@ -2066,10 +2174,28 @@ class FleetRunner:
                             node,
                             self._config.acquire_timeout_s,
                             replay_stop.is_set,
-                            deadline_s=self._config.witness_drain_s if self._replays else None,
+                            deadline_s=(
+                                self._config.witness_admission_timeout_s
+                                if self._witness_admission
+                                else self._config.witness_drain_s
+                                if self._replays
+                                else None
+                            ),
                             require_jailed=strict,
                         )
                     except WorkerError as exc:
+                        if self._witness_admission and isinstance(exc, _LaneDeadline):
+                            on_admission_timing(
+                                AdmissionTiming(
+                                    self._pool.witness_host,
+                                    self._config.witness_admission_group or problem.problem_id,
+                                    self._witness_admission.limit,
+                                    "lane",
+                                    outcome="timeout",
+                                    queue_wait_ms=self._config.witness_admission_timeout_s * 1000,
+                                )
+                            )
+                            raise ReplayDeferred from exc
                         if cancelled() or (
                             self._replays is not None and isinstance(exc, _LaneDeadline)
                         ):
@@ -2142,7 +2268,25 @@ class FleetRunner:
                 if witness is not None:
                     reservation.host = witness.reserved_host
                     reservation.daemon_id = witness.reserved_daemon
-                return witness.client if witness is not None else node.client
+                raw_client = witness.client if witness is not None else node.client
+                if self._witness_admission is not None:
+                    target = witness if witness is not None else node
+                    host_key = (
+                        (target.reserved_host if witness is not None else "")
+                        or (target.node_name or "").strip().lower()
+                        or target.url
+                    )
+                    return AdmittedWitnessClient(
+                        raw_client,
+                        gate=self._witness_admission,
+                        host=host_key,
+                        group=self._config.witness_admission_group or problem.problem_id,
+                        timeout_s=self._config.witness_admission_timeout_s,
+                        cancelled=cancelled,
+                        stage_classifier=classify_verify_stage,
+                        on_timing=on_admission_timing,
+                    )
+                return raw_client
 
             llm = self._episode_llm(index, lease)
             model_name = llm.model_info.model_name
@@ -2330,7 +2474,10 @@ class FleetRunner:
                     if self._replays is not None:
                         submission = agent.pending_submission
                         agent.pending_submission = None
-                    failed = outcome.status == "worker_error"
+                    if admission_timeout_msg is not None and outcome.status == "worker_error":
+                        outcome.admission_timeout = True
+                        outcome.error = admission_timeout_msg
+                    failed = outcome.status == "worker_error" and admission_timeout_msg is None
                 except Exception as exc:
                     failed = True
                     outcome = agent.partial_outcome or LiveRunOutcome(
@@ -2403,7 +2550,12 @@ class FleetRunner:
                         job()
                     except ReplayDeferred:
                         outcome.status = "worker_error"
-                        outcome.error = "witness replay deferred: deadline expired"
+                        outcome.admission_timeout = admission_timeout_msg is not None
+                        outcome.error = (
+                            admission_timeout_msg
+                            if admission_timeout_msg is not None
+                            else "witness replay deferred: deadline expired"
+                        )
                     except Exception as exc:
                         outcome.status = "worker_error"
                         outcome.error = f"submission failed: {type(exc).__name__}"
@@ -2570,7 +2722,9 @@ class FleetRunner:
             if win:
                 summary.promoted += 1
             state = self._relay.get(problem.problem_id, relay.RelayState())
-            self._relay[problem.problem_id] = relay.record_leg_outcome(state, win)
+            self._relay[problem.problem_id] = (
+                state if outcome.admission_timeout else relay.record_leg_outcome(state, win)
+            )
             seed_score = (
                 (
                     hint.seed_parent_metric
@@ -3675,6 +3829,35 @@ def build_parser() -> argparse.ArgumentParser:
         default=64,
         help="Maximum running plus queued async replays before producers wait",
     )
+    parser.add_argument(
+        "--witness-admission-dir",
+        type=Path,
+        default=None,
+        help="Optional shared coordinator directory for cross-process flock Witness admission leases.",
+    )
+    parser.add_argument(
+        "--witness-admission-limit",
+        type=int,
+        default=DEFAULT_WITNESS_ADMISSION_LIMIT,
+        help=(
+            "Global concurrent Witness verifications per verify host when "
+            f"--witness-admission-dir is set (default: {DEFAULT_WITNESS_ADMISSION_LIMIT})."
+        ),
+    )
+    parser.add_argument(
+        "--witness-admission-timeout-s",
+        type=float,
+        default=DEFAULT_WITNESS_ADMISSION_TIMEOUT_S,
+        help=(
+            "Maximum seconds to wait for a global Witness admission permit before failing "
+            f"as an infrastructure timeout (default: {DEFAULT_WITNESS_ADMISSION_TIMEOUT_S})."
+        ),
+    )
+    parser.add_argument(
+        "--witness-admission-group",
+        default=None,
+        help="Optional fairness group identifier (e.g. hill_id) for cross-hill Witness admission.",
+    )
     parser.add_argument("--repo-url", default=None, help="Allowlisted remote URL override.")
     parser.add_argument("--ledger", required=True, type=Path, help="Ledger root directory.")
     parser.add_argument("--llm-url", default="https://openrouter.ai/api/v1/chat/completions")
@@ -4303,6 +4486,14 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
         witness_queue_max=args.witness_queue_max,
         witness_concurrency=args.witness_concurrency,
         witness_drain_s=args.witness_drain_s,
+        witness_admission_dir=getattr(args, "witness_admission_dir", None),
+        witness_admission_limit=int(
+            getattr(args, "witness_admission_limit", DEFAULT_WITNESS_ADMISSION_LIMIT)
+        ),
+        witness_admission_timeout_s=float(
+            getattr(args, "witness_admission_timeout_s", DEFAULT_WITNESS_ADMISSION_TIMEOUT_S)
+        ),
+        witness_admission_group=getattr(args, "witness_admission_group", None),
         witness_shape=VMShape(
             vcpus=args.vcpus if args.witness_vcpus is None else args.witness_vcpus,
             mem_mib=args.mem_mib if args.witness_mem_mib is None else args.witness_mem_mib,
