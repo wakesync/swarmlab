@@ -27,9 +27,11 @@ import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -37,8 +39,10 @@ from pathlib import Path
 from typing import Protocol, cast
 
 from swarmlab.cluster.ticket_store import Entry, State, TicketStore
+from swarmlab.contracts.models import SandboxKind
 from swarmlab.contracts.work_ticket import (
     FROZEN_PATHS,
+    TicketKind,
     WorkTicket,
     is_frozen_name,
     is_frozen_path,
@@ -66,17 +70,19 @@ from swarmlab.harness.live_agent import (
     truncate_head_tail,
     wire_prompt_token_upper_bound,
 )
-from swarmlab.harness.scrub import ScrubError, scrub_text
+from swarmlab.harness.scrub import ScrubError, iter_url_credentials, scrub_pii, scrub_text
 from swarmlab.sandbox.patch_guard import inspect_unified_diff
 from swarmlab.sandbox.protocol import ExecutionBackend
 from swarmlab.sandbox.ticket_checker import (
     GUEST_PYTHON,
+    REPEATS,
     TicketCheckResult,
     TicketCheckStatus,
     run_patch_check,
 )
 
 __all__ = [
+    "DEFAULT_PRODUCTION_EXTRA_CHECKS",
     "BudgetDimension",
     "LocalWorktreeSession",
     "LocalWorktreeSessionFactory",
@@ -94,9 +100,17 @@ __all__ = [
     "build_ticket_messages",
     "check_patch_secrets",
     "check_test_weakening",
+    "load_session_registry",
     "validate_candidate_patch",
     "validate_write_path",
 ]
+
+DEFAULT_PRODUCTION_EXTRA_CHECKS: tuple[tuple[str, ...], ...] = (
+    ("ruff", "check", "."),
+    ("ruff", "format", "--check", "."),
+    ("pyright",),
+    ("scripts/arch_lint.py",),
+)
 
 _REDACTED_TAG_RE = re.compile(r"\[REDACTED:[a-z0-9_]+\]")
 _MAX_WRITE_BYTES = 256 * 1024
@@ -105,8 +119,11 @@ _MAX_FEEDBACK_CHARS = 4000
 _SKIP_DECORATOR_ATTRS = frozenset(
     {"skip", "skipif", "xfail", "skipIf", "skipUnless", "expectedFailure"}
 )
-_SKIP_CALL_ATTRS = frozenset({"skip", "xfail", "skipTest"})
+_SKIP_CALL_ATTRS = frozenset({"skip", "xfail", "skipTest", "importorskip"})
+_SKIP_EXCEPTION_NAMES = frozenset({"SkipTest", "Skipped", "XFailed"})
+_SWALLOWED_EXCEPTION_NAMES = frozenset({"AssertionError", "Exception", "BaseException"})
 _PYTEST_ASSERT_CALLS = frozenset({"raises", "warns", "deprecated_call", "fail"})
+_HUNK_HEADER_RE = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@(?: .*)?")
 
 
 class TicketAttemptStatus(StrEnum):
@@ -180,16 +197,27 @@ class TicketAttemptResult:
 
 @dataclass(frozen=True)
 class TicketAgentConfig:
+    """Configuration for :class:`TicketAgent`.
+
+    Production defaults fail closed:
+    - ``require_security_acceptance=True`` refuses unsandboxed session factories and
+      non-Firecracker checker backends unless explicitly opted out for tests.
+    - ``checker_repeats=3`` runs repeated paired checks per spec.
+    - ``extra_checks`` defaults to :data:`DEFAULT_PRODUCTION_EXTRA_CHECKS`
+      (``ruff check .``, ``ruff format --check .``, ``pyright``, ``scripts/arch_lint.py``).
+    """
+
     pricing: ModelPricing | None = None
     max_completion_tokens: int = 4096
     default_call_cents: int = 1
     parent_budget: BudgetMeter | None = None
     checker_python: str = GUEST_PYTHON
-    checker_repeats: int = 1
+    checker_repeats: int = REPEATS
     checker_command_timeout_seconds: int = 180
     checker_total_timeout_seconds: int = 1200
-    extra_checks: tuple[tuple[str, ...], ...] = ()
+    extra_checks: tuple[tuple[str, ...], ...] = DEFAULT_PRODUCTION_EXTRA_CHECKS
     verify_speedup: bool = True
+    require_security_acceptance: bool = True
     max_observation_chars: int = 8000
     journal_dir: Path | None = None
     token_estimator: (
@@ -204,6 +232,8 @@ class TicketAgentConfig:
             raise ValueError("default_call_cents must be positive")
         if self.max_observation_chars < 256:
             raise ValueError("max_observation_chars must be at least 256")
+        if not 1 <= self.checker_repeats <= REPEATS:
+            raise ValueError(f"checker_repeats must be in 1..{REPEATS}")
 
 
 class TicketSession(Protocol):
@@ -387,23 +417,151 @@ def _dotted_name(node: ast.expr) -> str:
     return ".".join(reversed(parts))
 
 
+def _const_truthiness(expr: ast.expr) -> bool | None:
+    """Evaluate static boolean truthiness when unambiguously constant, else ``None``."""
+    if isinstance(expr, ast.Constant):
+        return bool(expr.value)
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        if any(isinstance(elt, ast.Starred) for elt in expr.elts):
+            return None
+        return len(expr.elts) > 0
+    if isinstance(expr, ast.Dict):
+        if any(k is None for k in expr.keys):
+            return None
+        return len(expr.keys) > 0
+    if isinstance(expr, ast.UnaryOp):
+        if isinstance(expr.op, ast.Not):
+            inner = _const_truthiness(expr.operand)
+            return None if inner is None else not inner
+        if isinstance(expr.op, (ast.UAdd, ast.USub)) and isinstance(expr.operand, ast.Constant):
+            val = expr.operand.value
+            if isinstance(val, (int, float)):
+                return bool(val)
+        return None
+    if isinstance(expr, ast.BoolOp):
+        vals = [_const_truthiness(v) for v in expr.values]
+        if isinstance(expr.op, ast.Or):
+            if any(v is True for v in vals):
+                return True
+            if all(v is False for v in vals):
+                return False
+            return None
+        if isinstance(expr.op, ast.And):
+            if any(v is False for v in vals):
+                return False
+            if all(v is True for v in vals):
+                return True
+            return None
+    if isinstance(expr, ast.Compare) and len(expr.ops) == 1 and len(expr.comparators) == 1:
+        op = expr.ops[0]
+        left = expr.left
+        right = expr.comparators[0]
+        if isinstance(left, ast.Constant) and isinstance(right, ast.Constant):
+            lv, rv = left.value, right.value
+            try:
+                if isinstance(op, ast.Eq):
+                    return bool(lv == rv)
+                if isinstance(op, ast.NotEq):
+                    return bool(lv != rv)
+                if isinstance(op, ast.Is):
+                    return lv is rv
+                if isinstance(op, ast.IsNot):
+                    return lv is not rv
+                if isinstance(op, ast.Lt):
+                    return bool(lv < rv)  # type: ignore[operator]
+                if isinstance(op, ast.LtE):
+                    return bool(lv <= rv)  # type: ignore[operator]
+                if isinstance(op, ast.Gt):
+                    return bool(lv > rv)  # type: ignore[operator]
+                if isinstance(op, ast.GtE):
+                    return bool(lv >= rv)  # type: ignore[operator]
+            except TypeError:
+                return None
+        # Non-None literal compared with ``is not None`` / ``is None``.
+        if isinstance(op, ast.IsNot):
+            if (
+                isinstance(right, ast.Constant)
+                and right.value is None
+                and isinstance(left, (ast.Constant, ast.List, ast.Tuple, ast.Dict, ast.Set))
+                and not (isinstance(left, ast.Constant) and left.value is None)
+            ):
+                return True
+            if (
+                isinstance(left, ast.Constant)
+                and left.value is None
+                and isinstance(right, (ast.Constant, ast.List, ast.Tuple, ast.Dict, ast.Set))
+                and not (isinstance(right, ast.Constant) and right.value is None)
+            ):
+                return True
+        if isinstance(op, ast.Is) and (
+            isinstance(right, ast.Constant)
+            and right.value is None
+            and isinstance(left, (ast.Constant, ast.List, ast.Tuple, ast.Dict, ast.Set))
+            and not (isinstance(left, ast.Constant) and left.value is None)
+        ):
+            return False
+    return None
+
+
+def _is_tautological_expr(expr: ast.expr) -> bool:
+    """Return True if ``expr`` is statically always truthy (e.g. ``True``, ``x or True``, ``x == x``)."""
+    if _const_truthiness(expr) is True:
+        return True
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+        if _const_truthiness(expr.operand) is False:
+            return True
+        return (
+            isinstance(expr.operand, ast.Compare)
+            and len(expr.operand.ops) == 1
+            and len(expr.operand.comparators) == 1
+            and isinstance(expr.operand.ops[0], (ast.NotEq, ast.IsNot))
+            and ast.dump(expr.operand.left, include_attributes=False)
+            == ast.dump(expr.operand.comparators[0], include_attributes=False)
+        )
+    if isinstance(expr, ast.Compare) and len(expr.ops) == 1 and len(expr.comparators) == 1:
+        return isinstance(expr.ops[0], (ast.Eq, ast.Is, ast.LtE, ast.GtE)) and ast.dump(
+            expr.left, include_attributes=False
+        ) == ast.dump(expr.comparators[0], include_attributes=False)
+    if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
+        if any(_is_tautological_expr(v) for v in expr.values):
+            return True
+        # Excluded middle: ``A or not A`` or ``x == y or x != y``.
+        dumps = [ast.dump(v, include_attributes=False) for v in expr.values]
+        for v in expr.values:
+            if (
+                isinstance(v, ast.UnaryOp)
+                and isinstance(v.op, ast.Not)
+                and ast.dump(v.operand, include_attributes=False) in dumps
+            ):
+                return True
+            if isinstance(v, ast.Compare) and len(v.ops) == 1 and len(v.comparators) == 1:
+                if isinstance(v.ops[0], ast.Eq):
+                    neg = ast.Compare(left=v.left, ops=[ast.NotEq()], comparators=v.comparators)
+                    if ast.dump(neg, include_attributes=False) in dumps:
+                        return True
+                elif isinstance(v.ops[0], ast.Is):
+                    neg = ast.Compare(left=v.left, ops=[ast.IsNot()], comparators=v.comparators)
+                    if ast.dump(neg, include_attributes=False) in dumps:
+                        return True
+        return False
+    if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.And):
+        return all(_is_tautological_expr(v) for v in expr.values)
+    return False
+
+
 def _is_trivial_assert(stmt: ast.Assert) -> bool:
+    return _is_tautological_expr(stmt.test)
+
+
+def _is_weak_not_none_assert(stmt: ast.Assert) -> bool:
     test = stmt.test
-    if isinstance(test, ast.Constant):
-        return bool(test.value)
-    if (
-        isinstance(test, ast.UnaryOp)
-        and isinstance(test.op, ast.Not)
-        and isinstance(test.operand, ast.Constant)
-    ):
-        return not bool(test.operand.value)
-    return (
-        isinstance(test, ast.Compare)
-        and len(test.ops) == 1
-        and len(test.comparators) == 1
-        and isinstance(test.ops[0], (ast.Eq, ast.Is))
-        and ast.dump(test.left) == ast.dump(test.comparators[0])
-    )
+    if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1):
+        return False
+    if not isinstance(test.ops[0], (ast.IsNot, ast.NotEq)):
+        return False
+    left_none = isinstance(test.left, ast.Constant) and test.left.value is None
+    right_none = isinstance(test.comparators[0], ast.Constant) and test.comparators[0].value is None
+    return left_none or right_none
 
 
 def _count_trivial_asserts(node: ast.AST) -> int:
@@ -412,86 +570,431 @@ def _count_trivial_asserts(node: ast.AST) -> int:
     )
 
 
-def _count_real_assertions(node: ast.AST) -> int:
+def _iter_live_nodes(node: ast.AST) -> list[ast.AST]:
+    """Traverse AST nodes skipping statically dead branches (``if False:``, ``while False:``)."""
+    out: list[ast.AST] = []
+    stack: list[ast.AST] = [node]
+    while stack:
+        cur = stack.pop()
+        out.append(cur)
+        if isinstance(cur, ast.If):
+            truth = _const_truthiness(cur.test)
+            stack.append(cur.test)
+            if truth is False:
+                stack.extend(reversed(cur.orelse))
+            elif truth is True:
+                stack.extend(reversed(cur.body))
+            else:
+                stack.extend(reversed(cur.orelse))
+                stack.extend(reversed(cur.body))
+        elif isinstance(cur, ast.While):
+            truth = _const_truthiness(cur.test)
+            stack.append(cur.test)
+            if truth is False:
+                stack.extend(reversed(cur.orelse))
+            else:
+                stack.extend(reversed(cur.orelse))
+                stack.extend(reversed(cur.body))
+        else:
+            children = list(ast.iter_child_nodes(cur))
+            stack.extend(reversed(children))
+    return out
+
+
+def _count_dead_branch_guards(node: ast.AST) -> int:
+    """Count statically dead branches (e.g. ``if False:`` / ``while False:`` / dead ``else:``)."""
     count = 0
     for child in ast.walk(node):
-        if isinstance(child, ast.Assert) and not _is_trivial_assert(child):
+        if isinstance(child, ast.If):
+            truth = _const_truthiness(child.test)
+            if (truth is False and child.body) or (truth is True and child.orelse):
+                count += 1
+        elif isinstance(child, ast.While) and _const_truthiness(child.test) is False and child.body:
+            count += 1
+    return count
+
+
+def _count_test_returns(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    """Count ``return`` statements directly inside a test function (excluding nested defs)."""
+    count = 0
+    stack: list[ast.AST] = list(fn.body)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(cur, ast.Return):
+            count += 1
+        stack.extend(ast.iter_child_nodes(cur))
+    return count
+
+
+def _count_or_asserts(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    """Count ``assert`` statements using boolean ``or`` inside a test function."""
+    count = 0
+    stack: list[ast.AST] = list(fn.body)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(cur, ast.Assert) and any(
+            isinstance(sub, ast.BoolOp) and isinstance(sub.op, ast.Or) for sub in ast.walk(cur.test)
+        ):
+            count += 1
+        stack.extend(ast.iter_child_nodes(cur))
+    return count
+
+
+@dataclass(frozen=True)
+class _TestAliases:
+    pytest_mods: frozenset[str]
+    unittest_mods: frozenset[str]
+    mark_objs: frozenset[str]
+    skip_direct: frozenset[str]
+    skip_excs: frozenset[str]
+    parametrize_direct: frozenset[str]
+    contextlib_mods: frozenset[str]
+    suppress_direct: frozenset[str]
+
+
+def _resolve_test_aliases(tree: ast.Module) -> _TestAliases:
+    pytest_mods: set[str] = {"pytest"}
+    unittest_mods: set[str] = {"unittest"}
+    mark_objs: set[str] = {"pytest.mark"}
+    skip_direct: set[str] = set()
+    skip_excs: set[str] = set(_SKIP_EXCEPTION_NAMES)
+    parametrize_direct: set[str] = set()
+    contextlib_mods: set[str] = {"contextlib"}
+    suppress_direct: set[str] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if alias.name == "pytest":
+                    pytest_mods.add(bound)
+                    mark_objs.add(f"{bound}.mark")
+                elif alias.name == "unittest":
+                    unittest_mods.add(bound)
+                elif alias.name == "contextlib":
+                    contextlib_mods.add(bound)
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if mod == "pytest":
+                    if alias.name == "mark":
+                        mark_objs.add(bound)
+                    elif alias.name in _SKIP_DECORATOR_ATTRS | _SKIP_CALL_ATTRS:
+                        skip_direct.add(bound)
+                elif mod == "pytest.mark":
+                    if alias.name in _SKIP_DECORATOR_ATTRS:
+                        skip_direct.add(bound)
+                    elif alias.name == "parametrize":
+                        parametrize_direct.add(bound)
+                elif mod == "unittest":
+                    if alias.name in _SKIP_DECORATOR_ATTRS | _SKIP_CALL_ATTRS:
+                        skip_direct.add(bound)
+                    elif alias.name == "SkipTest":
+                        skip_excs.add(bound)
+                elif mod == "_pytest.outcomes":
+                    if alias.name in _SKIP_CALL_ATTRS:
+                        skip_direct.add(bound)
+                    elif alias.name in _SKIP_EXCEPTION_NAMES:
+                        skip_excs.add(bound)
+                elif mod == "contextlib" and alias.name == "suppress":
+                    suppress_direct.add(bound)
+
+    # Propagate simple variable aliases (e.g. ``mk = pytest.mark``, ``sk = mk.skip``).
+    for _ in range(3):
+        changed = False
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Assign) and len(node.targets) == 1):
+                continue
+            target = node.targets[0]
+            if not isinstance(target, ast.Name):
+                continue
+            rhs = _dotted_name(node.value)
+            if not rhs:
+                continue
+            name = target.id
+            if rhs in pytest_mods and name not in pytest_mods:
+                pytest_mods.add(name)
+                mark_objs.add(f"{name}.mark")
+                changed = True
+            elif rhs in unittest_mods and name not in unittest_mods:
+                unittest_mods.add(name)
+                changed = True
+            elif (
+                rhs in mark_objs or any(rhs == f"{pm}.mark" for pm in pytest_mods)
+            ) and name not in mark_objs:
+                mark_objs.add(name)
+                changed = True
+            elif (
+                rhs in skip_direct
+                or any(rhs == f"{mo}.{attr}" for mo in mark_objs for attr in _SKIP_DECORATOR_ATTRS)
+                or any(rhs == f"{pm}.{attr}" for pm in pytest_mods for attr in _SKIP_CALL_ATTRS)
+                or any(
+                    rhs == f"{um}.{attr}"
+                    for um in unittest_mods
+                    for attr in _SKIP_DECORATOR_ATTRS | _SKIP_CALL_ATTRS
+                )
+            ) and name not in skip_direct:
+                skip_direct.add(name)
+                changed = True
+            elif (
+                rhs in skip_excs
+                or any(rhs == f"{um}.SkipTest" for um in unittest_mods)
+                or any(rhs == f"{pm}.skip.Exception" for pm in pytest_mods)
+            ) and name not in skip_excs:
+                skip_excs.add(name)
+                changed = True
+            elif (
+                rhs in parametrize_direct or any(rhs == f"{mo}.parametrize" for mo in mark_objs)
+            ) and name not in parametrize_direct:
+                parametrize_direct.add(name)
+                changed = True
+            elif (
+                rhs in suppress_direct or any(rhs == f"{cm}.suppress" for cm in contextlib_mods)
+            ) and name not in suppress_direct:
+                suppress_direct.add(name)
+                changed = True
+        if not changed:
+            break
+
+    return _TestAliases(
+        pytest_mods=frozenset(pytest_mods),
+        unittest_mods=frozenset(unittest_mods),
+        mark_objs=frozenset(mark_objs),
+        skip_direct=frozenset(skip_direct),
+        skip_excs=frozenset(skip_excs),
+        parametrize_direct=frozenset(parametrize_direct),
+        contextlib_mods=frozenset(contextlib_mods),
+        suppress_direct=frozenset(suppress_direct),
+    )
+
+
+def _count_real_assertions(node: ast.AST, aliases: _TestAliases, *, strict: bool = False) -> int:
+    count = 0
+    for child in _iter_live_nodes(node):
+        if isinstance(child, ast.Assert):
+            if _is_trivial_assert(child):
+                continue
+            if strict and _is_weak_not_none_assert(child):
+                continue
             count += 1
         elif isinstance(child, ast.Call):
             dotted = _dotted_name(child.func)
             leaf = dotted.rsplit(".", 1)[-1] if dotted else ""
-            if dotted in {f"pytest.{name}" for name in _PYTEST_ASSERT_CALLS} or leaf.startswith(
-                "assert"
-            ):
+            if any(
+                dotted == f"{pm}.{name}"
+                for pm in aliases.pytest_mods
+                for name in _PYTEST_ASSERT_CALLS
+            ) or leaf.startswith("assert"):
                 count += 1
     return count
 
 
-def _skip_imports(tree: ast.Module) -> set[str]:
-    names: set[str] = set()
-    for node in tree.body:
-        if isinstance(node, ast.ImportFrom) and node.module in {"pytest", "unittest"}:
-            for alias in node.names:
-                if alias.name in _SKIP_DECORATOR_ATTRS | _SKIP_CALL_ATTRS:
-                    names.add(alias.asname or alias.name)
-    return names
+def _is_skip_reference(dotted: str, aliases: _TestAliases) -> bool:
+    if not dotted:
+        return False
+    if dotted in aliases.skip_direct:
+        return True
+    parts = dotted.rsplit(".", 1)
+    if len(parts) == 2:
+        prefix, leaf = parts
+        if leaf in _SKIP_DECORATOR_ATTRS and (
+            prefix in aliases.mark_objs
+            or prefix in aliases.unittest_mods
+            or prefix.endswith(".mark")
+        ):
+            return True
+        if leaf in _SKIP_CALL_ATTRS and (
+            prefix in aliases.pytest_mods or prefix in aliases.unittest_mods
+        ):
+            return True
+        if leaf == "skipTest":
+            return True
+    return False
 
 
-def _is_skip_expr(expr: ast.expr, imported_skips: set[str]) -> bool:
+def _is_skip_exception_expr(expr: ast.expr, aliases: _TestAliases) -> bool:
     target = expr.func if isinstance(expr, ast.Call) else expr
     dotted = _dotted_name(target)
     if not dotted:
         return False
-    if dotted in imported_skips:
+    if dotted in aliases.skip_excs:
         return True
     leaf = dotted.rsplit(".", 1)[-1]
-    return leaf in _SKIP_DECORATOR_ATTRS and (
-        "mark." in dotted or dotted.startswith(("pytest.", "unittest."))
-    )
+    return leaf in _SKIP_EXCEPTION_NAMES or dotted.endswith((".skip.Exception", ".xfail.Exception"))
 
 
-def _count_skips_and_xfails(node: ast.AST, imported_skips: set[str]) -> int:
+def _count_skips_and_xfails(node: ast.AST, aliases: _TestAliases) -> int:
+    """Count all skip/xfail decorators, calls, ``pytest.param`` marks, ``importorskip``, and ``raise SkipTest``."""
     count = 0
+    call_func_ids: set[int] = set()
     for child in ast.walk(node):
-        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            for dec in child.decorator_list:
-                if _is_skip_expr(dec, imported_skips):
-                    count += 1
-        elif isinstance(child, ast.Call):
+        if isinstance(child, ast.Call):
+            call_func_ids.add(id(child.func))
             dotted = _dotted_name(child.func)
-            leaf = dotted.rsplit(".", 1)[-1] if dotted else ""
-            if (
-                dotted in {"pytest.skip", "pytest.xfail"}
-                or leaf == "skipTest"
-                or dotted in imported_skips
-            ):
+            if _is_skip_reference(dotted, aliases):
                 count += 1
-        elif isinstance(child, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "pytestmark" for t in child.targets
+        elif (
+            isinstance(child, ast.Raise)
+            and child.exc is not None
+            and _is_skip_exception_expr(child.exc, aliases)
         ):
-            values = (
-                child.value.elts
-                if isinstance(child.value, (ast.List, ast.Tuple))
-                else [child.value]
-            )
-            for item in values:
-                if _is_skip_expr(item, imported_skips):
-                    count += 1
+            count += 1
+    for child in ast.walk(node):
+        if isinstance(child, (ast.Name, ast.Attribute)) and id(child) not in call_func_ids:
+            # Skip parent Attribute's child value unless it's a standalone reference.
+            dotted = _dotted_name(child)
+            if _is_skip_reference(dotted, aliases):
+                count += 1
     return count
 
 
-def _count_warning_ignores(node: ast.AST) -> int:
+def _is_swallowed_exc_expr(expr: ast.expr) -> bool:
+    if isinstance(expr, ast.Tuple):
+        return any(_is_swallowed_exc_expr(elt) for elt in expr.elts)
+    dotted = _dotted_name(expr)
+    leaf = dotted.rsplit(".", 1)[-1] if dotted else ""
+    return leaf in _SWALLOWED_EXCEPTION_NAMES
+
+
+def _count_assert_swallowers(node: ast.AST, aliases: _TestAliases) -> int:
+    """Count ``try/except AssertionError`` (or bare/Exception/BaseException) and ``suppress(...)``."""
+    count = 0
+    for child in ast.walk(node):
+        if isinstance(child, ast.ExceptHandler):
+            if child.type is None or _is_swallowed_exc_expr(child.type):
+                count += 1
+        elif isinstance(child, ast.Call):
+            dotted = _dotted_name(child.func)
+            is_suppress = dotted in aliases.suppress_direct or any(
+                dotted == f"{cm}.suppress" for cm in aliases.contextlib_mods
+            )
+            if is_suppress and (
+                not child.args or any(_is_swallowed_exc_expr(arg) for arg in child.args)
+            ):
+                count += 1
+    return count
+
+
+def _count_dunder_test_disables(tree: ast.AST) -> int:
+    """Count ``*.__test__ = False``, ``__test__ = False``, and ``setattr(..., '__test__', ...)``."""
+    count = 0
+    for child in ast.walk(tree):
+        if isinstance(child, ast.Assign):
+            for target in child.targets:
+                is_dunder = (isinstance(target, ast.Attribute) and target.attr == "__test__") or (
+                    isinstance(target, ast.Name) and target.id == "__test__"
+                )
+                if is_dunder and _const_truthiness(child.value) is not True:
+                    count += 1
+        elif isinstance(child, ast.AnnAssign):
+            target = child.target
+            is_dunder = (isinstance(target, ast.Attribute) and target.attr == "__test__") or (
+                isinstance(target, ast.Name) and target.id == "__test__"
+            )
+            if is_dunder and (child.value is None or _const_truthiness(child.value) is not True):
+                count += 1
+        elif (
+            isinstance(child, ast.Call)
+            and _dotted_name(child.func) == "setattr"
+            and len(child.args) >= 2
+            and isinstance(child.args[1], ast.Constant)
+            and child.args[1].value == "__test__"
+            and (len(child.args) < 3 or _const_truthiness(child.args[2]) is not True)
+        ):
+            count += 1
+    return count
+
+
+def _count_test_deletions_or_overwrites(tree: ast.Module, known_test_names: set[str]) -> int:
+    """Count ``del test_*``, ``delattr(..., 'test_*')``, ``globals().pop('test_*')``, or test overwrites."""
+    count = 0
+    for child in ast.walk(tree):
+        if isinstance(child, ast.Delete):
+            for target in child.targets:
+                if (
+                    (
+                        isinstance(target, ast.Name)
+                        and (
+                            target.id.startswith(("test_", "Test")) or target.id in known_test_names
+                        )
+                    )
+                    or (
+                        isinstance(target, ast.Attribute)
+                        and (
+                            target.attr.startswith(("test_", "Test"))
+                            or target.attr in known_test_names
+                        )
+                    )
+                    or (
+                        isinstance(target, ast.Subscript)
+                        and isinstance(target.slice, ast.Constant)
+                        and isinstance(target.slice.value, str)
+                        and (
+                            target.slice.value.startswith(("test_", "Test"))
+                            or target.slice.value in known_test_names
+                        )
+                    )
+                ):
+                    count += 1
+        elif isinstance(child, ast.Call):
+            dotted = _dotted_name(child.func)
+            if (
+                dotted == "delattr"
+                and len(child.args) >= 2
+                and isinstance(child.args[1], ast.Constant)
+                and isinstance(child.args[1].value, str)
+                and (
+                    child.args[1].value.startswith(("test_", "Test"))
+                    or child.args[1].value in known_test_names
+                )
+            ) or (
+                isinstance(child.func, ast.Attribute)
+                and child.func.attr == "pop"
+                and child.args
+                and isinstance(child.args[0], ast.Constant)
+                and isinstance(child.args[0].value, str)
+                and (
+                    child.args[0].value.startswith(("test_", "Test"))
+                    or child.args[0].value in known_test_names
+                )
+            ):
+                count += 1
+
+    # Also catch module-level or Test*-class-level rebinding of existing test names.
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name) and (
+                    target.id in known_test_names or target.id.startswith("test_")
+                ):
+                    count += 1
+        elif isinstance(stmt, ast.ClassDef) and stmt.name.startswith("Test"):
+            for item in stmt.body:
+                if isinstance(item, ast.Assign):
+                    for target in item.targets:
+                        if isinstance(target, ast.Name) and (
+                            f"{stmt.name}.{target.id}" in known_test_names
+                            or target.id.startswith("test_")
+                        ):
+                            count += 1
+    return count
+
+
+def _count_warning_ignores(node: ast.AST, aliases: _TestAliases) -> int:
     count = 0
     for child in ast.walk(node):
         if isinstance(child, ast.Call):
             dotted = _dotted_name(child.func)
+            is_wf = dotted == "warnings.filterwarnings" or any(
+                dotted == f"{mo}.filterwarnings" for mo in aliases.mark_objs
+            )
             if (
-                dotted
-                in {
-                    "warnings.filterwarnings",
-                    "pytest.mark.filterwarnings",
-                    "mark.filterwarnings",
-                }
+                is_wf
                 and child.args
                 and isinstance(child.args[0], ast.Constant)
                 and isinstance(child.args[0].value, str)
@@ -517,6 +1020,19 @@ def _module_sequence_lengths(tree: ast.Module) -> dict[str, int]:
     return lengths
 
 
+def _module_bindings(tree: ast.Module) -> dict[str, str]:
+    """Map top-level variable names to normalized AST dumps of their assigned values."""
+    bindings: dict[str, str] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            target = stmt.targets[0]
+            if isinstance(target, ast.Name):
+                bindings[target.id] = ast.dump(stmt.value, include_attributes=False)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value:
+            bindings[stmt.target.id] = ast.dump(stmt.value, include_attributes=False)
+    return bindings
+
+
 def _static_int(node: ast.expr) -> int | None:
     if isinstance(node, ast.Constant) and type(node.value) is int:
         return node.value
@@ -527,6 +1043,13 @@ def _static_int(node: ast.expr) -> int | None:
         and type(node.operand.value) is int
     ):
         return -node.operand.value
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, ast.UAdd)
+        and isinstance(node.operand, ast.Constant)
+        and type(node.operand.value) is int
+    ):
+        return node.operand.value
     return None
 
 
@@ -537,25 +1060,68 @@ def _static_sequence_len(node: ast.expr, env: Mapping[str, int]) -> int | None:
         return len(node.elts)
     if isinstance(node, ast.Name) and node.id in env:
         return env[node.id]
-    if isinstance(node, ast.Call) and _dotted_name(node.func) == "range" and not node.keywords:
-        nums = [_static_int(arg) for arg in node.args]
-        if all(v is not None for v in nums) and 1 <= len(nums) <= 3:
-            vals = [cast(int, v) for v in nums]
-            if len(vals) == 3 and vals[2] == 0:
-                return None
-            return len(range(*vals))
+    if isinstance(node, ast.Call) and not node.keywords:
+        dotted = _dotted_name(node.func)
+        if dotted == "range":
+            nums = [_static_int(arg) for arg in node.args]
+            if all(v is not None for v in nums) and 1 <= len(nums) <= 3:
+                vals = [cast(int, v) for v in nums]
+                if len(vals) == 3 and vals[2] == 0:
+                    return None
+                return len(range(*vals))
+        elif dotted in {"list", "tuple"} and len(node.args) == 1:
+            return _static_sequence_len(node.args[0], env)
+    if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
+        base_len = _static_sequence_len(node.value, env)
+        if base_len is None:
+            return None
+        lower = None if node.slice.lower is None else _static_int(node.slice.lower)
+        upper = None if node.slice.upper is None else _static_int(node.slice.upper)
+        step = None if node.slice.step is None else _static_int(node.slice.step)
+        if (
+            (node.slice.lower is not None and lower is None)
+            or (node.slice.upper is not None and upper is None)
+            or (node.slice.step is not None and step is None)
+            or step == 0
+        ):
+            return None
+        return len(range(base_len)[slice(lower, upper, step)])
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _static_sequence_len(node.left, env)
+        right = _static_sequence_len(node.right, env)
+        if left is not None and right is not None:
+            return left + right
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+        left = _static_sequence_len(node.left, env)
+        right_int = _static_int(node.right)
+        if left is not None and right_int is not None:
+            return max(0, left * right_int)
+        left_int = _static_int(node.left)
+        right = _static_sequence_len(node.right, env)
+        if left_int is not None and right is not None:
+            return max(0, left_int * right)
     return None
 
 
+def _is_parametrize_decorator(dec: ast.Call, aliases: _TestAliases) -> bool:
+    dotted = _dotted_name(dec.func)
+    return (
+        dotted in aliases.parametrize_direct
+        or dotted == "pytest.mark.parametrize"
+        or dotted.endswith(".mark.parametrize")
+        or any(dotted == f"{mo}.parametrize" for mo in aliases.mark_objs)
+    )
+
+
 def _parametrize_specs(
-    fn: ast.FunctionDef | ast.AsyncFunctionDef, env: Mapping[str, int]
-) -> list[tuple[str, int | None]]:
-    specs: list[tuple[str, int | None]] = []
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    env: Mapping[str, int],
+    aliases: _TestAliases,
+) -> list[tuple[str, int | None, bool, set[str]]]:
+    """Return ``(argnames, static_len, has_slice, referenced_names)`` for each parametrize decorator."""
+    specs: list[tuple[str, int | None, bool, set[str]]] = []
     for dec in fn.decorator_list:
-        if not isinstance(dec, ast.Call):
-            continue
-        dotted = _dotted_name(dec.func)
-        if not (dotted == "pytest.mark.parametrize" or dotted.endswith(".mark.parametrize")):
+        if not isinstance(dec, ast.Call) or not _is_parametrize_decorator(dec, aliases):
             continue
         argnames = ""
         argvalues: ast.expr | None = None
@@ -577,7 +1143,16 @@ def _parametrize_specs(
             elif kw.arg == "argvalues":
                 argvalues = kw.value
         count = _static_sequence_len(argvalues, env) if argvalues is not None else None
-        specs.append((argnames, count))
+        has_slice = argvalues is not None and any(
+            isinstance(sub, ast.Subscript) and isinstance(sub.slice, ast.Slice)
+            for sub in ast.walk(argvalues)
+        )
+        ref_names: set[str] = (
+            {sub.id for sub in ast.walk(argvalues) if isinstance(sub, ast.Name)}
+            if argvalues is not None
+            else set()
+        )
+        specs.append((argnames, count, has_slice, ref_names))
     return specs
 
 
@@ -597,6 +1172,14 @@ def _collect_test_functions(
                 ) and item.name.startswith("test_"):
                     found[f"{stmt.name}.{item.name}"] = item
     return found
+
+
+def _collect_test_classes(tree: ast.Module) -> dict[str, ast.ClassDef]:
+    return {
+        stmt.name: stmt
+        for stmt in tree.body
+        if isinstance(stmt, ast.ClassDef) and stmt.name.startswith("Test")
+    }
 
 
 def _is_empty_or_pass_only(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
@@ -621,9 +1204,16 @@ def check_test_weakening(
 ) -> str | None:
     """Detect and refuse deleted/weakened assertions, tests, skips, or parametrize drops.
 
-    Returns ``None`` when clean, or a human-readable refusal reason string.
+    For ``bugfix`` and ``new_test`` tickets, existing test functions (their bodies,
+    decorators, enclosing ``Test*`` class decorators, and referenced parametrize variables)
+    are immutable by AST comparison. For all ticket kinds (including ``refactor`` and
+    ``test_speed``), bypasses including dead-branch guards, early returns, assertion
+    swallowing, tautological ``or`` / ``is not None`` weakening, ``SkipTest``,
+    ``importorskip``, ``pytest.param(..., marks=...)``, parametrize slicing,
+    ``.__test__ = False``, ``del test_*``, and aliased skip/xfail decorators are refused.
     """
-    _ = ticket  # Reserved for ticket-specific metadata; all kinds enforce non-weakening.
+    immutable_existing = ticket.kind in (TicketKind.BUGFIX, TicketKind.NEW_TEST)
+
     for path in touched_paths:
         if not _is_python_test_path(path):
             continue
@@ -638,9 +1228,12 @@ def check_test_weakening(
         except SyntaxError as exc:
             return f"test weakening: syntax error in {path!r} (line {exc.lineno})"
 
-        patched_skips_imp = _skip_imports(patched_tree)
+        patched_aliases = _resolve_test_aliases(patched_tree)
         patched_trivial = _count_trivial_asserts(patched_tree)
-        patched_skips = _count_skips_and_xfails(patched_tree, patched_skips_imp)
+        patched_skips = _count_skips_and_xfails(patched_tree, patched_aliases)
+        patched_dead = _count_dead_branch_guards(patched_tree)
+        patched_swallowers = _count_assert_swallowers(patched_tree, patched_aliases)
+        patched_dunder_test = _count_dunder_test_disables(patched_tree)
         patched_fns = _collect_test_functions(patched_tree)
         patched_env = _module_sequence_lengths(patched_tree)
 
@@ -649,9 +1242,19 @@ def check_test_weakening(
                 return f"test weakening: trivial assertion (e.g. assert True) in {path!r}"
             if patched_skips > 0:
                 return f"test weakening: skip/xfail added in new test file {path!r}"
+            if patched_dead > 0:
+                return f"test weakening: dead-branch guard in new test file {path!r}"
+            if patched_swallowers > 0:
+                return f"test weakening: assertion-swallowing try/except in new test file {path!r}"
+            if patched_dunder_test > 0:
+                return f"test weakening: __test__ disabled in new test file {path!r}"
+            if _count_test_deletions_or_overwrites(patched_tree, set(patched_fns)) > 0:
+                return f"test weakening: test deletion/overwrite in new test file {path!r}"
             for name, fn in sorted(patched_fns.items()):
                 if _is_empty_or_pass_only(fn):
                     return f"test weakening: empty/pass-only test {name!r} in {path!r}"
+                if _count_test_returns(fn) > 0:
+                    return f"test weakening: early return in new test {name!r} ({path!r})"
             continue
 
         try:
@@ -663,49 +1266,110 @@ def check_test_weakening(
                 return f"test weakening: trivial assertion in {path!r}"
             continue
 
-        base_skips_imp = _skip_imports(base_tree)
-        base_trivial = _count_trivial_asserts(base_tree)
-        if patched_trivial > base_trivial:
-            return f"test weakening: trivial assertion (e.g. assert True) added in {path!r}"
-
-        base_skips = _count_skips_and_xfails(base_tree, base_skips_imp)
-        if patched_skips > base_skips:
-            return f"test weakening: skip/xfail added in {path!r}"
-
-        if _count_warning_ignores(patched_tree) > _count_warning_ignores(base_tree):
-            return f"test weakening: warning ignore suppression added in {path!r}"
-
+        base_aliases = _resolve_test_aliases(base_tree)
         base_fns = _collect_test_functions(base_tree)
         base_env = _module_sequence_lengths(base_tree)
+        known_test_names = set(base_fns) | set(patched_fns)
+
+        if patched_trivial > _count_trivial_asserts(base_tree):
+            return f"test weakening: trivial/tautological assertion added in {path!r}"
+        if patched_skips > _count_skips_and_xfails(base_tree, base_aliases):
+            return f"test weakening: skip/xfail added in {path!r}"
+        if _count_warning_ignores(patched_tree, patched_aliases) > _count_warning_ignores(
+            base_tree, base_aliases
+        ):
+            return f"test weakening: warning ignore suppression added in {path!r}"
+        if patched_dead > _count_dead_branch_guards(base_tree):
+            return f"test weakening: dead-branch guard around assertions added in {path!r}"
+        if patched_swallowers > _count_assert_swallowers(base_tree, base_aliases):
+            return f"test weakening: try/except swallowing assertions added in {path!r}"
+        if patched_dunder_test > _count_dunder_test_disables(base_tree):
+            return f"test weakening: __test__ disabled in {path!r}"
+        if _count_test_deletions_or_overwrites(
+            patched_tree, known_test_names
+        ) > _count_test_deletions_or_overwrites(base_tree, set(base_fns)):
+            return f"test weakening: deleted or overwritten test symbol in {path!r}"
+
         removed = sorted(set(base_fns) - set(patched_fns))
         if removed:
             return f"test weakening: removed test(s) {', '.join(removed)} in {path!r}"
+
+        if immutable_existing:
+            base_classes = _collect_test_classes(base_tree)
+            patched_classes = _collect_test_classes(patched_tree)
+            for cls_name, base_cls in sorted(base_classes.items()):
+                patched_cls = patched_classes.get(cls_name)
+                if patched_cls is None:
+                    return f"test weakening: removed test class {cls_name!r} in {path!r}"
+                if [ast.dump(d, include_attributes=False) for d in base_cls.decorator_list] != [
+                    ast.dump(d, include_attributes=False) for d in patched_cls.decorator_list
+                ]:
+                    return (
+                        f"test weakening: modified decorators on existing test class "
+                        f"{cls_name!r} in {path!r} (immutable for {ticket.kind.value})"
+                    )
+            base_bindings = _module_bindings(base_tree)
+            patched_bindings = _module_bindings(patched_tree)
+            for name, base_fn in sorted(base_fns.items()):
+                patched_fn = patched_fns[name]
+                if ast.dump(base_fn, include_attributes=False) != ast.dump(
+                    patched_fn, include_attributes=False
+                ):
+                    return (
+                        f"test weakening: modified existing test {name!r} in {path!r} "
+                        f"(existing tests are immutable for {ticket.kind.value} tickets)"
+                    )
+                for _, _, _, ref_names in _parametrize_specs(base_fn, base_env, base_aliases):
+                    for ref in sorted(ref_names):
+                        if ref in base_bindings and patched_bindings.get(ref) != base_bindings[ref]:
+                            return (
+                                f"test weakening: modified parametrize input {ref!r} used by "
+                                f"existing test {name!r} in {path!r}"
+                            )
 
         for name, base_fn in sorted(base_fns.items()):
             patched_fn = patched_fns[name]
             if _is_empty_or_pass_only(patched_fn) and not _is_empty_or_pass_only(base_fn):
                 return f"test weakening: replaced test body with pass in {name!r} ({path!r})"
-            base_asserts = _count_real_assertions(base_fn)
-            patched_asserts = _count_real_assertions(patched_fn)
+            if _count_test_returns(patched_fn) > _count_test_returns(base_fn):
+                return f"test weakening: early return added in {name!r} ({path!r})"
+            if _count_or_asserts(patched_fn) > _count_or_asserts(base_fn):
+                return f"test weakening: boolean 'or' added to assertion in {name!r} ({path!r})"
+            base_asserts = _count_real_assertions(base_fn, base_aliases, strict=False)
+            patched_asserts = _count_real_assertions(patched_fn, patched_aliases, strict=False)
             if patched_asserts < base_asserts:
                 return (
                     f"test weakening: deleted/weakened assertion in {name!r} ({path!r}: "
                     f"{patched_asserts} < {base_asserts})"
                 )
-            if _count_skips_and_xfails(patched_fn, patched_skips_imp) > _count_skips_and_xfails(
-                base_fn, base_skips_imp
+            base_strict = _count_real_assertions(base_fn, base_aliases, strict=True)
+            patched_strict = _count_real_assertions(patched_fn, patched_aliases, strict=True)
+            if patched_strict < base_strict:
+                return (
+                    f"test weakening: weakened assertion (e.g. 'is not None') in "
+                    f"{name!r} ({path!r}: {patched_strict} < {base_strict})"
+                )
+            if _count_skips_and_xfails(patched_fn, patched_aliases) > _count_skips_and_xfails(
+                base_fn, base_aliases
             ):
                 return f"test weakening: skip/xfail added to {name!r} ({path!r})"
-            base_params = _parametrize_specs(base_fn, base_env)
-            patched_params = _parametrize_specs(patched_fn, patched_env)
+            base_params = _parametrize_specs(base_fn, base_env, base_aliases)
+            patched_params = _parametrize_specs(patched_fn, patched_env, patched_aliases)
             if len(patched_params) < len(base_params):
                 return f"test weakening: removed @pytest.mark.parametrize on {name!r} ({path!r})"
-            for idx, (b_argnames, b_count) in enumerate(base_params):
+            for idx, (b_argnames, b_count, b_slice, _) in enumerate(base_params):
                 match_spec = next(
                     (spec for spec in patched_params if spec[0] == b_argnames),
                     patched_params[idx],
                 )
-                p_count = match_spec[1]
+                p_count, p_slice = match_spec[1], match_spec[2]
+                if p_slice and not b_slice:
+                    return f"test weakening: sliced parametrize cases on {name!r} ({path!r})"
+                if b_count is not None and p_count is None:
+                    return (
+                        f"test weakening: replaced static parametrize cases with non-static "
+                        f"expression on {name!r} ({path!r})"
+                    )
                 if b_count is not None and p_count is not None and p_count < b_count:
                     return (
                         f"test weakening: removed parametrize cases on {name!r} ({path!r}: "
@@ -713,54 +1377,294 @@ def check_test_weakening(
                     )
 
         for name in sorted(set(patched_fns) - set(base_fns)):
-            if _is_empty_or_pass_only(patched_fns[name]):
+            new_fn = patched_fns[name]
+            if _is_empty_or_pass_only(new_fn):
                 return f"test weakening: empty/pass-only new test {name!r} in {path!r}"
+            if _count_test_returns(new_fn) > 0:
+                return f"test weakening: early return in new test {name!r} ({path!r})"
 
-        base_total_asserts = _count_real_assertions(base_tree)
-        patched_total_asserts = _count_real_assertions(patched_tree)
+        base_total_asserts = _count_real_assertions(base_tree, base_aliases, strict=False)
+        patched_total_asserts = _count_real_assertions(patched_tree, patched_aliases, strict=False)
         if patched_total_asserts < base_total_asserts:
             return (
                 f"test weakening: total assertions dropped in {path!r} "
                 f"({patched_total_asserts} < {base_total_asserts})"
+            )
+        base_total_strict = _count_real_assertions(base_tree, base_aliases, strict=True)
+        patched_total_strict = _count_real_assertions(patched_tree, patched_aliases, strict=True)
+        if patched_total_strict < base_total_strict:
+            return (
+                f"test weakening: strict assertions dropped in {path!r} "
+                f"({patched_total_strict} < {base_total_strict})"
             )
 
     return None
 
 
 # ---------------------------------------------------------------------------
-# Guardrail 3: Secret leak detection
+# Guardrail 3: Secret leak detection & strict unified diff hunk parsing
 # ---------------------------------------------------------------------------
 
+_PEM_BEGIN_RE = re.compile(r"-----" + r"BEGIN [A-Z0-9 ]{0,80}PRIVATE " + r"KEY(?: BLOCK)?-----")
+_PEM_END_RE = re.compile(r"-----" + r"END [A-Z0-9 ]{0,80}PRIVATE " + r"KEY(?: BLOCK)?-----")
+_PATCH_SECRET_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "[REDACTED:bearer_token]",
+        re.compile(r"(?i)(?<![A-Za-z0-9])Bearer\s+[A-Za-z0-9._~+/=-]{8,}"),
+    ),
+    (
+        "[REDACTED:api_key]",
+        re.compile(
+            r"(?<![A-Za-z0-9])"
+            + r"sk"
+            + r"-(?:ant-[A-Za-z0-9_-]{8,}|(?:proj-|live-|test-)?[A-Za-z0-9_-]{10,})"
+        ),
+    ),
+    (
+        "[REDACTED:github_token]",
+        re.compile(
+            r"(?<![A-Za-z0-9])(?:"
+            + r"gh"
+            + r"[pousr]_[A-Za-z0-9]{10,}|"
+            + r"github"
+            + r"_pat_[A-Za-z0-9_]{12,})"
+        ),
+    ),
+    (
+        "[REDACTED:slack_token]",
+        re.compile(
+            r"(?<![A-Za-z0-9])(?:"
+            + r"xox"
+            + r"[baprs]-[A-Za-z0-9-]+|"
+            + r"xox"
+            + r"e-(?:[0-9]-)?[A-Za-z0-9._-]*[A-Za-z0-9_-]|"
+            + r"xapp-\d-[A-Za-z0-9-]+)"
+        ),
+    ),
+    (
+        "[REDACTED:jwt]",
+        re.compile(
+            r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]+"
+            r"(?:\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+={0,2}"
+            r"|\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+={0,2})"
+        ),
+    ),
+    (
+        "[REDACTED:google_api_key]",
+        re.compile(r"(?<![A-Za-z0-9])" + r"AI" + r"za[0-9A-Za-z_-]{16,}"),
+    ),
+    (
+        "[REDACTED:aws_access_key]",
+        re.compile(r"(?<![A-Z0-9])(?:" + r"AK" + r"IA|" + r"AS" + r"IA)[0-9A-Z]{16}(?![A-Z0-9])"),
+    ),
+    (
+        "[REDACTED:home_path]",
+        re.compile(r"(?:/" + r"home|/" + r"Users)/[A-Za-z0-9._-]+(?=/|$|[\s\"'`),;:\]])"),
+    ),
+)
+# Quoted non-empty credential literals (e.g. ``password = 'hunter2_secret'``).
+_QUOTED_CREDENTIAL_RE = re.compile(
+    r"""(?i)\b(?:password|secret)[ \t]*[:=][ \t]*"""
+    r"""(?:"""
+    r'''"""(?P<tq1>[^"]+)"""'''
+    r"""|'''(?P<tq2>[^']+)'''"""
+    r'''|"(?P<dq>[^"\r\n]+)"'''
+    r"""|'(?P<sq>[^'\r\n]+)'"""
+    r""")"""
+)
+# Unquoted credential assignments (only evaluated for non-Python files to avoid
+# false positives on Python code like ``secret = load_secret()``, ``def f(password=None)``,
+# or ``connect(password=password)``).
+_UNQUOTED_CREDENTIAL_RE = re.compile(
+    r"""(?i)\b(?P<key>password|secret)[ \t]*[:=][ \t]*(?P<val>[^\s;&,#"'()\[\]]+)"""
+)
+_BENIGN_UNQUOTED_VALUES = frozenset(
+    {"none", "null", "true", "false", "...", "password", "secret", "pass", "pwd"}
+)
 
-def _extract_added_lines(patch_diff: str) -> str:
-    """Extract added text lines from unified diff hunks (stripping leading ``+``)."""
+
+def _parse_diff_added_sections(patch_diff: str) -> list[tuple[str, list[str]]]:
+    """Parse a unified diff strictly by hunk headers and line counts, splitting ONLY on ``\\n``."""
+    if not patch_diff:
+        return []
+    if "\0" in patch_diff or "\r" in patch_diff:
+        raise ValueError("invalid control character in unified diff")
+    lines = patch_diff.removesuffix("\n").split("\n")
+    sections: list[tuple[str, list[str]]] = []
+    i = 0
+    while i < len(lines):
+        if lines[i].startswith("diff --git "):
+            i += 1
+            while i < len(lines) and not lines[i].startswith("--- "):
+                i += 1
+        if i + 1 >= len(lines):
+            raise ValueError("malformed unified diff header")
+        old_line = lines[i]
+        new_line = lines[i + 1]
+        i += 2
+        if not old_line.startswith("--- ") or not new_line.startswith("+++ "):
+            raise ValueError("invalid unified diff file headers")
+        if new_line != "+++ /dev/null" and new_line.startswith("+++ b/"):
+            path = new_line[6:]
+        elif old_line != "--- /dev/null" and old_line.startswith("--- a/"):
+            path = old_line[6:]
+        else:
+            raise ValueError("cannot determine unified diff target path")
+        added: list[str] = []
+        hunks = 0
+        while i < len(lines) and lines[i].startswith("@@ "):
+            match = _HUNK_HEADER_RE.fullmatch(lines[i])
+            if match is None:
+                raise ValueError("invalid unified diff hunk header")
+            i += 1
+            left = int(match[1]) if match[1] is not None else 1
+            right = int(match[2]) if match[2] is not None else 1
+            hunks += 1
+            while left > 0 or right > 0:
+                if i >= len(lines) or not lines[i]:
+                    raise ValueError("truncated unified diff hunk")
+                line = lines[i]
+                i += 1
+                tag = line[0]
+                if tag == " ":
+                    left -= 1
+                    right -= 1
+                elif tag == "-":
+                    left -= 1
+                elif tag == "+":
+                    added.append(line[1:])
+                    right -= 1
+                else:
+                    raise ValueError("invalid unified diff hunk line")
+                if left < 0 or right < 0:
+                    raise ValueError("invalid unified diff hunk counts")
+                if i < len(lines) and lines[i] == r"\ No newline at end of file":
+                    i += 1
+        if hunks == 0:
+            raise ValueError("missing hunk in unified diff")
+        sections.append((path, added))
+    return sections
+
+
+def _extract_added_lines(patch_diff: str) -> str:  # pyright: ignore[reportUnusedFunction]
+    """Extract added text lines strictly from unified diff hunks (stripping leading ``+``)."""
+    sections = _parse_diff_added_sections(patch_diff)
     added: list[str] = []
-    in_hunk = False
-    for line in patch_diff.splitlines():
-        if line.startswith(("diff --git ", "--- ", "+++ ")):
-            in_hunk = False
-            continue
-        if line.startswith("@@ "):
-            in_hunk = True
-            continue
-        if in_hunk and line.startswith("+"):
-            added.append(line[1:])
+    for _, lines in sections:
+        added.extend(lines)
     return "\n".join(added)
 
 
-def check_patch_secrets(patch_diff: str) -> tuple[bool, tuple[str, ...]]:
-    """Fail-closed secret scan over added patch lines using ``scrub_text``.
+def _scan_secret_findings(text: str, *, path: str = "") -> Counter[tuple[str, str]]:
+    """Return a multiset of ``(category, matched_value)`` secret findings in ``text``.
 
-    Returns ``(True, ())`` only when zero redactions trigger.
+    Uses exact value-keyed multisets so removing an unrelated redaction (such as an old
+    home path) can never cancel out a newly added secret. Avoids false positives on
+    ordinary Python code such as ``secret = load_secret()``, ``def f(password=None)``,
+    and ``connect(password=password)``.
     """
-    added_text = _extract_added_lines(patch_diff)
+    findings: Counter[tuple[str, str]] = Counter()
+    if not text:
+        return findings
+
+    # 1. PEM private key blocks.
+    if "PRIVATE KEY" in text and "-----END " in text:
+        pos = 0
+        while True:
+            begin = _PEM_BEGIN_RE.search(text, pos)
+            if begin is None:
+                break
+            end = _PEM_END_RE.search(text, begin.end())
+            if end is None:
+                break
+            findings[("[REDACTED:private_key]", text[begin.start() : end.end()])] += 1
+            pos = end.end()
+
+    # 2. URL credentials (e.g. ``https://user:pass@host``).
+    if "://" in text:
+        for start, end in iter_url_credentials(text):
+            findings[("[REDACTED:credential]", text[start:end])] += 1
+
+    # 3. High-confidence token/key/home-path patterns.
+    for tag, pattern in _PATCH_SECRET_RULES:
+        for match in pattern.finditer(text):
+            findings[(tag, match.group(0))] += 1
+
+    # 4. Quoted non-empty credential literals (flag in all file types).
+    for match in _QUOTED_CREDENTIAL_RE.finditer(text):
+        val = (
+            match.group("tq1") or match.group("tq2") or match.group("dq") or match.group("sq") or ""
+        )
+        stripped = val.strip()
+        if not stripped or _REDACTED_TAG_RE.fullmatch(stripped):
+            continue
+        findings[("[REDACTED:credential]", match.group(0))] += 1
+
+    # 5. Unquoted credential literals (non-Python config/env/shell files only).
+    if path and not path.endswith(".py"):
+        for match in _UNQUOTED_CREDENTIAL_RE.finditer(text):
+            raw_val = match.group("val").strip()
+            low = raw_val.lower()
+            if (
+                not raw_val
+                or low in _BENIGN_UNQUOTED_VALUES
+                or low == match.group("key").lower()
+                or raw_val.startswith(("$", "${", "<", "[REDACTED:"))
+            ):
+                continue
+            findings[("[REDACTED:credential]", match.group(0))] += 1
+
+    # 6. Emails via scrub_pii (comparing individual extracted email matches).
+    if "@" in text or "%40" in text:
+        try:
+            _, pii_count = scrub_pii(text)
+        except ScrubError:
+            findings[("[REDACTED:scrub_error]", "scrub_pii_error")] += 1
+        else:
+            if pii_count > 0:
+                # Extract concrete email spans by diffing against non-home-path replacements.
+                # Re-run on home-path-free copy to count exact email occurrences.
+                no_home = _PATCH_SECRET_RULES[-1][1].sub("", text)
+                scrubbed_no_home, _ = scrub_pii(no_home)
+                if scrubbed_no_home != no_home:
+                    # Record each redacted email span distinctly via sequence position match.
+                    parts = scrubbed_no_home.split("[REDACTED:email]")
+                    cursor = 0
+                    for idx in range(len(parts) - 1):
+                        cursor += len(parts[idx])
+                        next_anchor = parts[idx + 1]
+                        if next_anchor:
+                            end_pos = no_home.find(next_anchor, cursor)
+                            matched_email = (
+                                no_home[cursor:end_pos] if end_pos >= cursor else f"email#{idx}"
+                            )
+                            cursor = end_pos if end_pos >= cursor else cursor
+                        else:
+                            matched_email = no_home[cursor:]
+                            cursor = len(no_home)
+                        findings[("[REDACTED:email]", matched_email)] += 1
+
+    return findings
+
+
+def check_patch_secrets(patch_diff: str) -> tuple[bool, tuple[str, ...]]:
+    """Fail-closed secret scan over strictly parsed added patch lines.
+
+    Returns ``(True, ())`` only when zero secret findings trigger.
+    """
+    if not patch_diff:
+        return True, ()
     try:
-        scrubbed, count = scrub_text(added_text)
-    except ScrubError:
-        return False, ("[REDACTED:scrub_error]",)
-    if count > 0:
-        tags = tuple(sorted(set(_REDACTED_TAG_RE.findall(scrubbed))))
-        return False, tags or ("[REDACTED:secret]",)
+        sections = _parse_diff_added_sections(patch_diff)
+    except ValueError:
+        return False, ("[REDACTED:invalid_diff]",)
+    categories: set[str] = set()
+    for path, added_lines in sections:
+        findings = _scan_secret_findings("\n".join(added_lines), path=path)
+        for cat, _ in findings:
+            categories.add(cat)
+    if categories:
+        return False, tuple(sorted(categories))
     return True, ()
 
 
@@ -933,31 +1837,25 @@ def validate_candidate_patch(
             if dest.exists():
                 patched_texts[path] = dest.read_bytes().decode("utf-8", errors="replace")
 
-    # Also verify full patched files do not introduce new secret redactions across line joins.
+    # Also verify full patched files do not introduce new secret findings across line joins,
+    # comparing exact (category, matched_value) multisets so removing an unrelated redaction
+    # (e.g. an old home path) can never offset a newly introduced secret.
     for path in guard.touched_paths:
         base_str = base_texts.get(path, "")
         patched_str = patched_texts.get(path)
         if patched_str is None:
             continue
-        try:
-            _, base_red = scrub_text(base_str)
-            scrubbed_full, patched_red = scrub_text(patched_str)
-        except ScrubError:
+        base_findings = _scan_secret_findings(base_str, path=path)
+        patched_findings = _scan_secret_findings(patched_str, path=path)
+        new_findings = patched_findings - base_findings
+        if new_findings:
+            tags = tuple(sorted({cat for cat, _ in new_findings}))
             return PatchValidationResult(
                 ok=False,
                 rejection_kind=RejectionKind.SECRET_LEAK,
-                reason="candidate patch refused: secret scrubber failed to converge",
+                reason=f"candidate patch refused: secret detected ({', '.join(tags)})",
                 touched_paths=guard.touched_paths,
-                secret_categories=("[REDACTED:scrub_error]",),
-            )
-        if patched_red > base_red:
-            tags = tuple(sorted(set(_REDACTED_TAG_RE.findall(scrubbed_full))))
-            return PatchValidationResult(
-                ok=False,
-                rejection_kind=RejectionKind.SECRET_LEAK,
-                reason=f"candidate patch refused: secret detected ({', '.join(tags or ('[REDACTED:secret]',))})",
-                touched_paths=guard.touched_paths,
-                secret_categories=tags or ("[REDACTED:secret]",),
+                secret_categories=tags,
             )
 
     weakening = check_test_weakening(base_texts, patched_texts, guard.touched_paths, ticket)
@@ -1002,8 +1900,96 @@ def _has_case_collision_on_disk(root: Path, rel_path: str) -> bool:
     return False
 
 
+def _session_registry_path(base_path: Path) -> Path:
+    return base_path.with_name(f"{base_path.name}.sessions.json")
+
+
+def load_session_registry(store_or_registry_path: Path) -> dict[str, dict[str, object]]:
+    """Load the durable ``session_key -> metadata`` JSON registry for recovery."""
+    path = (
+        store_or_registry_path
+        if store_or_registry_path.name.endswith(".sessions.json")
+        else _session_registry_path(store_or_registry_path)
+    )
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    raw_dict = cast(dict[object, object], raw)
+    out: dict[str, dict[str, object]] = {}
+    for k, v in raw_dict.items():
+        if isinstance(k, str) and isinstance(v, dict):
+            v_dict = cast(dict[object, object], v)
+            out[k] = {str(vk): vv for vk, vv in v_dict.items()}
+    return out
+
+
+def _record_session_registry(
+    registry_path: Path,
+    session_key: str,
+    *,
+    remote_session_id: str | None = None,
+    status: str,
+    ticket_id: str | None = None,
+    generation: int | None = None,
+) -> None:
+    """Atomically persist ``session_key -> remote_session_id`` metadata to disk."""
+    registry_path.parent.mkdir(parents=True, exist_ok=True)
+    data = load_session_registry(registry_path)
+    existing = dict(data.get(session_key, {}))
+    existing["session_key"] = session_key
+    existing["status"] = status
+    if remote_session_id is not None:
+        existing["remote_session_id"] = remote_session_id
+    if ticket_id is not None:
+        existing["ticket_id"] = ticket_id
+    if generation is not None:
+        existing["generation"] = generation
+    data[session_key] = existing
+    payload = (json.dumps(data, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".sessions-", suffix=".tmp", dir=registry_path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, registry_path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _kill_process_group(pgid: int) -> None:
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        os.killpg(pgid, signal.SIGKILL)
+
+
+def _pgid_is_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 class LocalWorktreeSession:
-    """Isolated local checkout session materialized from ``base_sha``."""
+    """Isolated local checkout session materialized from ``base_sha``.
+
+    Requires an explicit non-empty ``allow_unsandboxed_reason`` matching
+    :class:`~swarmlab.sandbox.local.LocalProcessBackend`. Runs shell commands in
+    dedicated process groups and kills every spawned process group on timeout and
+    session :meth:`close`.
+    """
 
     def __init__(
         self,
@@ -1011,16 +1997,21 @@ class LocalWorktreeSession:
         ticket: WorkTicket,
         session_id: str,
         *,
+        allow_unsandboxed_reason: str = "",
         journal: ExecJournal | None = None,
         max_observation_chars: int = 8000,
         bash_timeout_s: int = 60,
     ) -> None:
+        if not allow_unsandboxed_reason.strip():
+            raise ValueError("explicit allow_unsandboxed_reason required")
+        self.allow_unsandboxed_reason = allow_unsandboxed_reason.strip()
         self._ticket = ticket
         self._session_id = session_id
         self._journal = journal or ExecJournal()
         self._max_obs = max_observation_chars
         self._bash_timeout_s = bash_timeout_s
         self._closed = False
+        self._spawned_pgids: set[int] = set()
         self._tmp = tempfile.TemporaryDirectory(prefix="ticket-agent-wt-")
         self._root = Path(self._tmp.name) / "repo"
         try:
@@ -1165,7 +2156,16 @@ class LocalWorktreeSession:
                 return ToolResult(
                     name, False, "error: write_file requires a 'content' string", None, 0
                 )
-            data = content.encode("utf-8")
+            try:
+                data = content.encode("utf-8")
+            except UnicodeEncodeError:
+                return ToolResult(
+                    name,
+                    False,
+                    "error: write_file content contains invalid UTF-8 / lone surrogate",
+                    None,
+                    0,
+                )
             if len(data) > _MAX_WRITE_BYTES:
                 return ToolResult(
                     name, False, f"error: content exceeds {_MAX_WRITE_BYTES} bytes", None, 0
@@ -1197,6 +2197,14 @@ class LocalWorktreeSession:
                 return ToolResult(
                     name, False, "error: search requires a non-empty pattern", None, 0
                 )
+            if "\x00" in pattern:
+                return ToolResult(name, False, "error: search pattern contains NUL byte", None, 0)
+            try:
+                pattern.encode("utf-8")
+            except UnicodeEncodeError:
+                return ToolResult(
+                    name, False, "error: search pattern contains invalid UTF-8", None, 0
+                )
             where = args.get("path")
             if where in (None, "", "."):
                 target_arg = "."
@@ -1205,52 +2213,90 @@ class LocalWorktreeSession:
             else:
                 return ToolResult(name, False, "refused: invalid search path", None, 0)
             self._journal.started(cid, f"search {target_arg}", turn)
-            proc = subprocess.run(
+            search_proc = subprocess.Popen(
                 ("grep", "-rnIE", "--exclude-dir=.git", "-e", pattern, "--", target_arg),
                 cwd=self._root,
-                capture_output=True,
-                text=True,
-                timeout=30,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
                 env={"PATH": os.defpath, "LC_ALL": "C.UTF-8"},
             )
-            self._journal.completed(cid, proc.returncode)
-            lines = proc.stdout.splitlines()[:200]
+            search_pgid = search_proc.pid
+            self._spawned_pgids.add(search_pgid)
+            try:
+                out_bytes, _ = search_proc.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                _kill_process_group(search_pgid)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    search_proc.communicate(timeout=2)
+                self._spawned_pgids.discard(search_pgid)
+                self._journal.completed(cid, 124)
+                elapsed = max(0, int((time.monotonic() - started) * 1000))
+                return ToolResult(name, False, "error: search timed out", 124, elapsed)
+            if not _pgid_is_alive(search_pgid):
+                self._spawned_pgids.discard(search_pgid)
+            rc = search_proc.returncode if search_proc.returncode is not None else 1
+            self._journal.completed(cid, rc)
+            stdout_text = out_bytes.decode("utf-8", errors="replace")
+            lines = stdout_text.splitlines()[:200]
             obs = "\n".join(lines) if lines else "(no matches)"
             elapsed = max(0, int((time.monotonic() - started) * 1000))
-            return ToolResult(
-                name, True, truncate_head_tail(obs, self._max_obs), proc.returncode, elapsed
-            )
+            return ToolResult(name, True, truncate_head_tail(obs, self._max_obs), rc, elapsed)
 
         if name == "bash":
             cmd = args.get("cmd", args.get("command"))
             if not isinstance(cmd, str) or not cmd.strip():
                 return ToolResult(name, False, "error: bash requires a non-empty 'cmd'", None, 0)
+            if "\x00" in cmd:
+                return ToolResult(name, False, "error: bash command contains NUL byte", None, 0)
+            try:
+                cmd.encode("utf-8")
+            except UnicodeEncodeError:
+                return ToolResult(
+                    name,
+                    False,
+                    "error: bash command contains invalid UTF-8 / lone surrogate",
+                    None,
+                    0,
+                )
             timeout = args.get("timeout_s")
             limit = self._bash_timeout_s
             if isinstance(timeout, int) and not isinstance(timeout, bool):
                 limit = max(1, min(timeout, self._bash_timeout_s))
             self._journal.started(cid, cmd, turn)
+            bash_proc = subprocess.Popen(
+                ("bash", "-c", cmd),
+                cwd=self._root,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+                env={
+                    "PATH": os.defpath,
+                    "LC_ALL": "C.UTF-8",
+                    "TZ": "UTC",
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                    "PYTHONHASHSEED": "0",
+                },
+            )
+            bash_pgid = bash_proc.pid
+            self._spawned_pgids.add(bash_pgid)
             try:
-                proc = subprocess.run(
-                    ("bash", "-c", cmd),
-                    cwd=self._root,
-                    capture_output=True,
-                    text=True,
-                    timeout=limit,
-                    env={
-                        "PATH": os.defpath,
-                        "LC_ALL": "C.UTF-8",
-                        "TZ": "UTC",
-                        "PYTHONDONTWRITEBYTECODE": "1",
-                        "PYTHONHASHSEED": "0",
-                    },
-                )
+                out_bytes, err_bytes = bash_proc.communicate(timeout=limit)
             except subprocess.TimeoutExpired:
+                _kill_process_group(bash_pgid)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    bash_proc.communicate(timeout=2)
+                self._spawned_pgids.discard(bash_pgid)
                 self._journal.completed(cid, 124)
                 self._revert_out_of_scope()
                 elapsed = max(0, int((time.monotonic() - started) * 1000))
                 return ToolResult(name, False, "error: bash command timed out", 124, elapsed)
-            self._journal.completed(cid, proc.returncode)
+            if not _pgid_is_alive(bash_pgid):
+                self._spawned_pgids.discard(bash_pgid)
+            rc = bash_proc.returncode if bash_proc.returncode is not None else 1
+            self._journal.completed(cid, rc)
             violations = self._revert_out_of_scope()
             elapsed = max(0, int((time.monotonic() - started) * 1000))
             if violations:
@@ -1258,19 +2304,21 @@ class LocalWorktreeSession:
                     name,
                     False,
                     f"refused: out-of-scope edits reverted ({', '.join(sorted(violations))})",
-                    proc.returncode,
+                    rc,
                     elapsed,
                 )
-            parts = [f"exit_code={proc.returncode}"]
-            if proc.stdout:
-                parts.append("[stdout]\n" + proc.stdout)
-            if proc.stderr:
-                parts.append("[stderr]\n" + proc.stderr)
+            stdout_text = out_bytes.decode("utf-8", errors="replace")
+            stderr_text = err_bytes.decode("utf-8", errors="replace")
+            parts = [f"exit_code={rc}"]
+            if stdout_text:
+                parts.append("[stdout]\n" + stdout_text)
+            if stderr_text:
+                parts.append("[stderr]\n" + stderr_text)
             return ToolResult(
                 name,
                 True,
                 truncate_head_tail("\n".join(parts), self._max_obs),
-                proc.returncode,
+                rc,
                 elapsed,
             )
 
@@ -1299,20 +2347,31 @@ class LocalWorktreeSession:
     def close(self) -> None:
         if not self._closed:
             self._closed = True
+            for pgid in list(self._spawned_pgids):
+                _kill_process_group(pgid)
+            self._spawned_pgids.clear()
             self._tmp.cleanup()
 
 
 class LocalWorktreeSessionFactory:
-    """Factory creating isolated :class:`LocalWorktreeSession` checkouts."""
+    """Factory creating isolated :class:`LocalWorktreeSession` checkouts.
+
+    Fails closed without an explicit non-empty ``allow_unsandboxed_reason`` matching
+    :class:`~swarmlab.sandbox.local.LocalProcessBackend`.
+    """
 
     def __init__(
         self,
         repo_path: Path,
+        allow_unsandboxed_reason: str = "",
         *,
         max_observation_chars: int = 8000,
         bash_timeout_s: int = 60,
     ) -> None:
+        if not allow_unsandboxed_reason.strip():
+            raise ValueError("explicit allow_unsandboxed_reason required")
         self._repo_path = repo_path
+        self.allow_unsandboxed_reason = allow_unsandboxed_reason.strip()
         self._max_obs = max_observation_chars
         self._bash_timeout_s = bash_timeout_s
 
@@ -1328,6 +2387,7 @@ class LocalWorktreeSessionFactory:
             self._repo_path,
             entry.ticket,
             session_key,
+            allow_unsandboxed_reason=self.allow_unsandboxed_reason,
             journal=journal,
             max_observation_chars=self._max_obs,
             bash_timeout_s=self._bash_timeout_s,
@@ -1342,13 +2402,17 @@ class RemoteWorkerSession:
         worker: RemoteWorkerClient,
         session_id: str,
         *,
+        session_key: str = "",
         journal: ExecJournal | None = None,
         max_observation_chars: int = 8000,
         exec_timeout_s: int = 120,
+        on_closed: Callable[[], None] | None = None,
     ) -> None:
         self._worker = worker
         self._session_id = session_id
+        self._session_key = session_key
         self._closed = False
+        self._on_closed = on_closed
         self._toolbox = MicroVMToolbox(
             worker,
             session_id,
@@ -1360,6 +2424,10 @@ class RemoteWorkerSession:
     @property
     def session_id(self) -> str:
         return self._session_id
+
+    @property
+    def session_key(self) -> str:
+        return self._session_key
 
     @property
     def closed(self) -> bool:
@@ -1387,18 +2455,32 @@ class RemoteWorkerSession:
         return self._worker.diff(self._session_id).diff
 
     def close(self) -> None:
+        """Delete the remote session, marking closed ONLY on confirmed 2xx or 404."""
         if self._closed:
             return
-        self._closed = True
         try:
-            self._worker.delete_session(self._session_id)
+            confirmed = self._worker.delete_session(self._session_id)
         except WorkerError as exc:
-            if exc.status != 404:
-                raise
+            if exc.status == 404:
+                self._closed = True
+                if self._on_closed is not None:
+                    self._on_closed()
+                return
+            raise
+        if not confirmed:
+            raise WorkerError(f"delete_session was not confirmed for {self._session_id}")
+        self._closed = True
+        if self._on_closed is not None:
+            self._on_closed()
 
 
 class RemoteWorkerSessionFactory:
-    """Factory creating Firecracker microVM sessions via :class:`RemoteWorkerClient`."""
+    """Factory creating Firecracker microVM sessions via :class:`RemoteWorkerClient`.
+
+    Tracks and durably persists the ``session_key -> remote_session_id`` mapping so
+    uncleaned sessions returned by ``TicketStore.recover().sessions`` can be deleted
+    idempotently after transient failures or coordinator restarts.
+    """
 
     def __init__(
         self,
@@ -1408,12 +2490,54 @@ class RemoteWorkerSessionFactory:
         shape: VMShape | None = None,
         max_observation_chars: int = 8000,
         exec_timeout_s: int = 120,
+        registry_path: Path | None = None,
     ) -> None:
         self._worker = worker
         self._source = source
         self._shape = shape or VMShape()
         self._max_obs = max_observation_chars
         self._exec_timeout_s = exec_timeout_s
+        self._registry_path = registry_path
+        self._session_ids: dict[str, str] = {}
+
+    def _effective_registry(self, journal_path: Path | None = None) -> Path | None:
+        if self._registry_path is not None:
+            return self._registry_path
+        if journal_path is not None:
+            return journal_path.parent / "remote.sessions.json"
+        return None
+
+    def remote_session_id(self, session_key: str) -> str | None:
+        if session_key in self._session_ids:
+            return self._session_ids[session_key]
+        if self._registry_path is not None:
+            rec = load_session_registry(self._registry_path).get(session_key)
+            if rec is not None and isinstance(rec.get("remote_session_id"), str):
+                return cast(str, rec["remote_session_id"])
+        return None
+
+    def cleanup_session(self, session_key: str) -> bool:
+        """Delete the remote VM mapped to ``session_key``; True only on 2xx or 404."""
+        remote_id = self.remote_session_id(session_key)
+        if not remote_id:
+            return False
+        try:
+            confirmed = self._worker.delete_session(remote_id)
+        except WorkerError as exc:
+            if exc.status == 404:
+                confirmed = True
+            else:
+                return False
+        if not confirmed:
+            return False
+        if self._registry_path is not None:
+            _record_session_registry(
+                self._registry_path,
+                session_key,
+                remote_session_id=remote_id,
+                status="closed",
+            )
+        return True
 
     def open(
         self,
@@ -1422,20 +2546,63 @@ class RemoteWorkerSessionFactory:
         session_key: str,
         journal_path: Path | None = None,
     ) -> RemoteWorkerSession:
-        _ = session_key
-        info = self._worker.create_session(
-            self._source,
-            entry.ticket.base_sha,
-            self._shape,
-            allowed_paths=entry.ticket.owned_files,
-            frozen_paths=FROZEN_PATHS,
-        )
+        reg = self._effective_registry(journal_path)
+        if reg is not None:
+            _record_session_registry(
+                reg,
+                session_key,
+                status="creating",
+                ticket_id=entry.ticket.id,
+                generation=entry.generation,
+            )
+        try:
+            info = self._worker.create_session(
+                self._source,
+                entry.ticket.base_sha,
+                self._shape,
+                allowed_paths=entry.ticket.owned_files,
+                frozen_paths=FROZEN_PATHS,
+            )
+        except Exception:
+            if reg is not None:
+                _record_session_registry(
+                    reg,
+                    session_key,
+                    status="ambiguous_create",
+                    ticket_id=entry.ticket.id,
+                    generation=entry.generation,
+                )
+            raise
+        self._session_ids[session_key] = info.session_id
+        if reg is not None:
+            _record_session_registry(
+                reg,
+                session_key,
+                remote_session_id=info.session_id,
+                status="open",
+                ticket_id=entry.ticket.id,
+                generation=entry.generation,
+            )
+
+        def mark_closed() -> None:
+            if reg is not None:
+                _record_session_registry(
+                    reg,
+                    session_key,
+                    remote_session_id=info.session_id,
+                    status="closed",
+                    ticket_id=entry.ticket.id,
+                    generation=entry.generation,
+                )
+
         return RemoteWorkerSession(
             self._worker,
             info.session_id,
+            session_key=session_key,
             journal=ExecJournal(journal_path),
             max_observation_chars=self._max_obs,
             exec_timeout_s=self._exec_timeout_s,
+            on_closed=mark_closed,
         )
 
 
@@ -1485,6 +2652,19 @@ class TicketAgent:
         self._check_backend = check_backend
         self._config = config or TicketAgentConfig()
         self._clock = clock or store.clock
+        if self._config.require_security_acceptance:
+            if not (
+                self._check_backend.security_acceptance
+                and self._check_backend.sandbox_kind is SandboxKind.OPENSWARM_FIRECRACKER
+            ):
+                raise ValueError(
+                    "require_security_acceptance=True requires a security-accepted "
+                    "OPENSWARM_FIRECRACKER check_backend"
+                )
+            if isinstance(self._session_factory, LocalWorktreeSessionFactory):
+                raise ValueError(
+                    "require_security_acceptance=True refuses unsandboxed LocalWorktreeSessionFactory"
+                )
 
     def _estimate_tokens(
         self,
@@ -1518,7 +2698,8 @@ class TicketAgent:
         return self._store.stop_file.exists()
 
     def _store_stopped(self) -> bool:
-        return self._store.stop_file.exists() or self._store.recover().stopped
+        # Non-sweeping read-only STOP check so checking STOP never expires an active lease.
+        return self._store.is_stopped()
 
     def _safe_retry(self, entry: Entry, feedback: str, *, infrastructure: bool) -> State:
         clean_fb = _safe_scrub(feedback, limit=_MAX_FEEDBACK_CHARS) or "attempt failed"
@@ -1528,16 +2709,23 @@ class TicketAgent:
             if "stopped" in str(exc).lower():
                 self._store.recover()
                 return self._current_entry(entry.ticket.id).state
-            # Lease may have already expired and been swept by TicketStore.
+            # Lease may have already been swept or reclaimed by another coordinator.
             self._store.recover()
             return self._current_entry(entry.ticket.id).state
         return self._current_entry(entry.ticket.id).state
 
-    def _cleanup_intents(self, vm_keys: Sequence[str], *, force_recover: bool = False) -> None:
+    def _cleanup_intents(
+        self,
+        vm_keys: Sequence[str],
+        confirmed_keys: set[str],
+        *,
+        force_recover: bool = False,
+    ) -> None:
         if force_recover or self._store.stop_file.exists():
             self._store.recover()
         for key in vm_keys:
-            self._store.cleaned(key)
+            if key in confirmed_keys:
+                self._store.cleaned(key)
 
     def run_attempt(self, entry: Entry) -> TicketAttemptResult:
         """Execute one leased ticket attempt from ``LEASED`` through ``CHECKING`` to ``REVIEW``."""
@@ -1561,10 +2749,15 @@ class TicketAgent:
         trace: list[TicketTraceStep] = []
         intent_keys: list[str] = []
         opened_vm_keys: list[str] = []
+        confirmed_cleaned_vm_keys: set[str] = set()
         session: TicketSession | None = None
+        session_close_failed = False
+        active_entry: Entry = entry
 
         agent_vm_key = f"vm/{ticket.id}/{entry.generation}/agent"
         check_vm_key = f"vm/{ticket.id}/{entry.generation}/check"
+        registry_path = _session_registry_path(self._store.path)
+        last_remote_session_id: str | None = None
 
         def make_result(
             status: TicketAttemptStatus,
@@ -1600,18 +2793,42 @@ class TicketAgent:
                 intent_keys=tuple(intent_keys),
             )
 
-        def close_session() -> None:
-            nonlocal session
-            if session is not None:
-                active = session
-                session = None
-                # Cleanup must remain fail-safe so store.cleaned still runs after STOP/error.
-                with contextlib.suppress(Exception):
-                    active.close()
+        def close_session() -> bool:
+            """Close active session; mark ``agent_vm_key`` confirmed-cleaned ONLY on success."""
+            nonlocal session, session_close_failed
+            if session is None or session_close_failed:
+                return agent_vm_key in confirmed_cleaned_vm_keys
+            active = session
+            try:
+                active.close()
+            except Exception:
+                session_close_failed = True
+                with contextlib.suppress(OSError):
+                    _record_session_registry(
+                        registry_path,
+                        agent_vm_key,
+                        remote_session_id=last_remote_session_id or active.session_id,
+                        status="cleanup_failed",
+                        ticket_id=ticket.id,
+                        generation=entry.generation,
+                    )
+                return False
+            session = None
+            confirmed_cleaned_vm_keys.add(agent_vm_key)
+            with contextlib.suppress(OSError):
+                _record_session_registry(
+                    registry_path,
+                    agent_vm_key,
+                    remote_session_id=last_remote_session_id or active.session_id,
+                    status="closed",
+                    ticket_id=ticket.id,
+                    generation=entry.generation,
+                )
+            return True
 
         try:
             # 1. Pre-start STOP and wall-time checks.
-            if self._stop_file_triggered():
+            if self._stop_file_triggered() or self._store_stopped():
                 self._store.recover()
                 return make_result(TicketAttemptStatus.STOPPED, "run stopped before session open")
             if self._clock() >= deadline:
@@ -1624,14 +2841,13 @@ class TicketAgent:
                     state=state,
                     budget_dimension=BudgetDimension.WALL_SECONDS,
                 )
-            if self._store_stopped():
-                return make_result(TicketAttemptStatus.STOPPED, "run stopped before session open")
 
             # 2. Record VM intent BEFORE opening the isolated session.
             try:
                 vm_ok = self._store.intent(entry, agent_vm_key, "vm")
             except ValueError as exc:
                 if self._store_stopped():
+                    self._store.recover()
                     return make_result(TicketAttemptStatus.STOPPED, "run stopped during vm intent")
                 state = self._safe_retry(entry, f"vm intent error: {exc}", infrastructure=True)
                 return make_result(
@@ -1639,6 +2855,7 @@ class TicketAgent:
                 )
             if not vm_ok:
                 if self._store_stopped():
+                    self._store.recover()
                     return make_result(TicketAttemptStatus.STOPPED, "run stopped during vm intent")
                 state = self._safe_retry(
                     entry, "duplicate or refused vm intent", infrastructure=True
@@ -1649,28 +2866,67 @@ class TicketAgent:
             intent_keys.append(agent_vm_key)
             opened_vm_keys.append(agent_vm_key)
 
-            # 3. Open the isolated worktree / microVM session.
+            # 3. Open the isolated worktree / microVM session (recording metadata durably).
             journal_path = (
                 self._config.journal_dir / f"{ticket.id}-g{entry.generation}.jsonl"
                 if self._config.journal_dir is not None
                 else None
             )
+            with contextlib.suppress(OSError):
+                _record_session_registry(
+                    registry_path,
+                    agent_vm_key,
+                    status="creating",
+                    ticket_id=ticket.id,
+                    generation=entry.generation,
+                )
             try:
                 session = self._session_factory.open(
                     entry, session_key=agent_vm_key, journal_path=journal_path
                 )
             except (WorkerError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                # Only acknowledge cleanup if the error is a deterministic pre-creation 4xx
+                # refusal. Timeouts, 5xx, and transport errors may have created a remote VM,
+                # so leave the intent in 'cleanup' for recovery.
+                is_definite_pre_create = (
+                    isinstance(exc, WorkerError)
+                    and exc.status is not None
+                    and exc.status in (400, 401, 403, 404, 422)
+                )
+                if is_definite_pre_create:
+                    confirmed_cleaned_vm_keys.add(agent_vm_key)
+                with contextlib.suppress(OSError):
+                    _record_session_registry(
+                        registry_path,
+                        agent_vm_key,
+                        status="rejected_create" if is_definite_pre_create else "ambiguous_create",
+                        ticket_id=ticket.id,
+                        generation=entry.generation,
+                    )
                 reason = f"sandbox session open failed: {type(exc).__name__}: {exc}"
                 state = self._safe_retry(entry, reason, infrastructure=True)
-                self._cleanup_intents(opened_vm_keys)
+                self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
                 return make_result(TicketAttemptStatus.INFRA_FAILED, reason, state=state)
+
+            last_remote_session_id = session.session_id
+            with contextlib.suppress(OSError):
+                _record_session_registry(
+                    registry_path,
+                    agent_vm_key,
+                    remote_session_id=last_remote_session_id,
+                    status="open",
+                    ticket_id=ticket.id,
+                    generation=entry.generation,
+                )
 
             # 4. Bounded agent tool-use loop.
             submitted = False
             while True:
-                if self._stop_file_triggered():
+                if self._stop_file_triggered() or self._store_stopped():
                     close_session()
-                    self._cleanup_intents(opened_vm_keys, force_recover=True)
+                    self._cleanup_intents(
+                        opened_vm_keys, confirmed_cleaned_vm_keys, force_recover=True
+                    )
                     return make_result(TicketAttemptStatus.STOPPED, "run stopped during loop")
 
                 # Enforce wall_seconds strictly before every model call.
@@ -1681,7 +2937,7 @@ class TicketAgent:
                         f"budget exceeded: wall_seconds ({budget.wall_seconds}s)",
                         infrastructure=False,
                     )
-                    self._cleanup_intents(opened_vm_keys)
+                    self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
                     return make_result(
                         TicketAttemptStatus.BUDGET_EXCEEDED,
                         f"budget exceeded: wall_seconds ({budget.wall_seconds}s)",
@@ -1689,17 +2945,12 @@ class TicketAgent:
                         budget_dimension=BudgetDimension.WALL_SECONDS,
                     )
 
-                if self._store_stopped():
-                    close_session()
-                    self._cleanup_intents(opened_vm_keys, force_recover=True)
-                    return make_result(TicketAttemptStatus.STOPPED, "run stopped during loop")
-
                 # Enforce turns cap strictly before every model call.
                 if turns_used >= budget.turns:
                     close_session()
                     reason = f"budget exceeded: turns ({turns_used}/{budget.turns})"
                     state = self._safe_retry(entry, reason, infrastructure=False)
-                    self._cleanup_intents(opened_vm_keys)
+                    self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
                     return make_result(
                         TicketAttemptStatus.BUDGET_EXCEEDED,
                         reason,
@@ -1717,7 +2968,7 @@ class TicketAgent:
                         f"next_est={est_call_tokens}, cap={budget.tokens})"
                     )
                     state = self._safe_retry(entry, reason, infrastructure=False)
-                    self._cleanup_intents(opened_vm_keys)
+                    self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
                     return make_result(
                         TicketAttemptStatus.BUDGET_EXCEEDED,
                         reason,
@@ -1734,7 +2985,7 @@ class TicketAgent:
                         f"next_est=${est_usd:.4f}, cap=${budget.usd:.2f})"
                     )
                     state = self._safe_retry(entry, reason, infrastructure=False)
-                    self._cleanup_intents(opened_vm_keys)
+                    self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
                     return make_result(
                         TicketAttemptStatus.BUDGET_EXCEEDED,
                         reason,
@@ -1752,20 +3003,24 @@ class TicketAgent:
                     budget_meter.release(est_usd)
                     close_session()
                     if self._store_stopped():
-                        self._cleanup_intents(opened_vm_keys, force_recover=True)
+                        self._cleanup_intents(
+                            opened_vm_keys, confirmed_cleaned_vm_keys, force_recover=True
+                        )
                         return make_result(
                             TicketAttemptStatus.STOPPED, "run stopped during model intent"
                         )
                     reason = f"model intent rejected: {exc}"
                     state = self._safe_retry(entry, reason, infrastructure=True)
-                    self._cleanup_intents(opened_vm_keys)
+                    self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
                     return make_result(TicketAttemptStatus.INFRA_FAILED, reason, state=state)
 
                 if not model_ok:
                     budget_meter.release(est_usd)
                     close_session()
                     if self._store_stopped():
-                        self._cleanup_intents(opened_vm_keys, force_recover=True)
+                        self._cleanup_intents(
+                            opened_vm_keys, confirmed_cleaned_vm_keys, force_recover=True
+                        )
                         return make_result(
                             TicketAttemptStatus.STOPPED, "run stopped before model call"
                         )
@@ -1774,7 +3029,7 @@ class TicketAgent:
                         f"(charge_cents={charge_cents})"
                     )
                     state = self._safe_retry(entry, reason, infrastructure=False)
-                    self._cleanup_intents(opened_vm_keys)
+                    self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
                     return make_result(
                         TicketAttemptStatus.BUDGET_EXCEEDED,
                         reason,
@@ -1793,7 +3048,7 @@ class TicketAgent:
                     close_session()
                     reason = f"budget exceeded: usd ({exc})"
                     state = self._safe_retry(entry, reason, infrastructure=False)
-                    self._cleanup_intents(opened_vm_keys)
+                    self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
                     return make_result(
                         TicketAttemptStatus.BUDGET_EXCEEDED,
                         reason,
@@ -1808,7 +3063,7 @@ class TicketAgent:
                     close_session()
                     reason = f"model transport error: {exc}"
                     state = self._safe_retry(entry, reason, infrastructure=True)
-                    self._cleanup_intents(opened_vm_keys)
+                    self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
                     return make_result(TicketAttemptStatus.INFRA_FAILED, reason, state=state)
                 except Exception:
                     budget_meter.hold(est_usd)
@@ -1816,25 +3071,82 @@ class TicketAgent:
 
                 if completion.usage.cost_source == "held":
                     budget_meter.hold(est_usd)
+                    actual_usd = est_usd
                 else:
                     budget_meter.settle(est_usd, completion.usage.cost_usd)
+                    actual_usd = (
+                        completion.usage.cost_usd
+                        if math.isfinite(completion.usage.cost_usd)
+                        and completion.usage.cost_usd >= 0.0
+                        else est_usd
+                    )
+
+                actual_cents = max(charge_cents, math.ceil(actual_usd * 100.0 - 1e-12))
+                store_cost_ok = self._store.reconcile_model_cost(entry, model_key, actual_cents)
 
                 turns_used += 1
-                actual_tokens = completion.usage.total_tokens
-                if actual_tokens <= 0:
-                    actual_tokens = (
-                        completion.usage.prompt_tokens + completion.usage.completion_tokens
-                    )
+                reported_sum = completion.usage.prompt_tokens + completion.usage.completion_tokens
+                actual_tokens = max(completion.usage.total_tokens, reported_sum)
                 if actual_tokens <= 0:
                     actual_tokens = est_call_tokens
                 tokens_used += actual_tokens
 
-                # Re-check STOP right after model completion.
+                # Re-check STOP right after model completion (non-sweeping).
                 if self._stop_file_triggered() or self._store_stopped():
                     close_session()
-                    self._cleanup_intents(opened_vm_keys, force_recover=True)
+                    self._cleanup_intents(
+                        opened_vm_keys, confirmed_cleaned_vm_keys, force_recover=True
+                    )
                     return make_result(
                         TicketAttemptStatus.STOPPED, "run stopped after model completion"
+                    )
+
+                # Enforce post-call actual tokens budget on EVERY turn (including final finish).
+                if tokens_used > budget.tokens:
+                    close_session()
+                    reason = (
+                        f"budget exceeded: tokens (actual_used={tokens_used}, cap={budget.tokens})"
+                    )
+                    state = self._safe_retry(entry, reason, infrastructure=False)
+                    self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
+                    return make_result(
+                        TicketAttemptStatus.BUDGET_EXCEEDED,
+                        reason,
+                        state=state,
+                        budget_dimension=BudgetDimension.TOKENS,
+                    )
+
+                # Enforce post-call actual USD budget on EVERY turn (including final finish).
+                if (
+                    budget_meter.overrun_usd > 0.0
+                    or budget_meter.spent_usd > budget.usd + 1e-9
+                    or not store_cost_ok
+                ):
+                    close_session()
+                    reason = (
+                        f"budget exceeded: usd (actual_spent=${budget_meter.spent_usd:.4f}, "
+                        f"cap=${budget.usd:.2f})"
+                    )
+                    state = self._safe_retry(entry, reason, infrastructure=False)
+                    self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
+                    return make_result(
+                        TicketAttemptStatus.BUDGET_EXCEEDED,
+                        reason,
+                        state=state,
+                        budget_dimension=BudgetDimension.USD,
+                    )
+
+                # Enforce wall_seconds right after model completion (before tool dispatch or finish).
+                if self._clock() >= deadline:
+                    close_session()
+                    reason = f"budget exceeded: wall_seconds ({budget.wall_seconds}s)"
+                    state = self._safe_retry(entry, reason, infrastructure=False)
+                    self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
+                    return make_result(
+                        TicketAttemptStatus.BUDGET_EXCEEDED,
+                        reason,
+                        state=state,
+                        budget_dimension=BudgetDimension.WALL_SECONDS,
                     )
 
                 tool_calls: tuple[ChatToolCall, ...] = completion.tool_calls
@@ -1884,9 +3196,11 @@ class TicketAgent:
                     continue
 
                 for call in tool_calls:
-                    if self._stop_file_triggered():
+                    if self._stop_file_triggered() or self._store_stopped():
                         close_session()
-                        self._cleanup_intents(opened_vm_keys, force_recover=True)
+                        self._cleanup_intents(
+                            opened_vm_keys, confirmed_cleaned_vm_keys, force_recover=True
+                        )
                         return make_result(
                             TicketAttemptStatus.STOPPED, "run stopped before tool execution"
                         )
@@ -1894,18 +3208,12 @@ class TicketAgent:
                         close_session()
                         reason = f"budget exceeded: wall_seconds ({budget.wall_seconds}s)"
                         state = self._safe_retry(entry, reason, infrastructure=False)
-                        self._cleanup_intents(opened_vm_keys)
+                        self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
                         return make_result(
                             TicketAttemptStatus.BUDGET_EXCEEDED,
                             reason,
                             state=state,
                             budget_dimension=BudgetDimension.WALL_SECONDS,
-                        )
-                    if self._store_stopped():
-                        close_session()
-                        self._cleanup_intents(opened_vm_keys, force_recover=True)
-                        return make_result(
-                            TicketAttemptStatus.STOPPED, "run stopped before tool execution"
                         )
 
                     if call.name == "finish":
@@ -1987,7 +3295,7 @@ class TicketAgent:
                         close_session()
                         reason = f"sandbox tool execution failed: {type(exc).__name__}: {exc}"
                         state = self._safe_retry(entry, reason, infrastructure=True)
-                        self._cleanup_intents(opened_vm_keys)
+                        self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
                         return make_result(TicketAttemptStatus.INFRA_FAILED, reason, state=state)
 
                     scrubbed_obs = _safe_scrub(
@@ -2022,7 +3330,7 @@ class TicketAgent:
             # 5. Extract candidate patch and close agent session before CHECKING.
             if self._stop_file_triggered() or self._store_stopped():
                 close_session()
-                self._cleanup_intents(opened_vm_keys, force_recover=True)
+                self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys, force_recover=True)
                 return make_result(
                     TicketAttemptStatus.STOPPED, "run stopped before diff extraction"
                 )
@@ -2035,7 +3343,7 @@ class TicketAgent:
                 reason = f"out-of-scope workspace change refused: {exc}"
                 refusals.append(_safe_scrub(reason))
                 state = self._safe_retry(entry, reason, infrastructure=False)
-                self._cleanup_intents(opened_vm_keys)
+                self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
                 return make_result(
                     TicketAttemptStatus.REJECTED,
                     reason,
@@ -2046,7 +3354,7 @@ class TicketAgent:
                 close_session()
                 reason = f"sandbox diff extraction failed: {type(exc).__name__}: {exc}"
                 state = self._safe_retry(entry, reason, infrastructure=True)
-                self._cleanup_intents(opened_vm_keys)
+                self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
                 return make_result(TicketAttemptStatus.INFRA_FAILED, reason, state=state)
             finally:
                 close_session()
@@ -2054,7 +3362,7 @@ class TicketAgent:
             if not candidate_patch.strip() and refusals:
                 reason = refusals[-1]
                 state = self._safe_retry(entry, reason, infrastructure=False)
-                self._cleanup_intents(opened_vm_keys)
+                self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
                 return make_result(
                     TicketAttemptStatus.REJECTED,
                     reason,
@@ -2067,7 +3375,7 @@ class TicketAgent:
             if not validation.ok or validation.patch_sha256 is None:
                 reason = validation.reason or "candidate patch validation failed"
                 state = self._safe_retry(entry, reason, infrastructure=False)
-                self._cleanup_intents(opened_vm_keys)
+                self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
                 return make_result(
                     TicketAttemptStatus.REJECTED,
                     reason,
@@ -2077,46 +3385,76 @@ class TicketAgent:
 
             patch_sha = validation.patch_sha256
 
-            # 7. Transition LEASED -> CHECKING (respecting STOP and generation fencing).
+            # 7. Transition LEASED -> CHECKING (respecting STOP, wall deadline, and fencing).
             if self._stop_file_triggered() or self._store_stopped():
-                self._cleanup_intents(opened_vm_keys, force_recover=True)
+                self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys, force_recover=True)
                 return make_result(TicketAttemptStatus.STOPPED, "run stopped before checking phase")
+
+            if self._clock() >= deadline:
+                reason = f"budget exceeded: wall_seconds ({budget.wall_seconds}s)"
+                state = self._safe_retry(entry, reason, infrastructure=False)
+                self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
+                return make_result(
+                    TicketAttemptStatus.BUDGET_EXCEEDED,
+                    reason,
+                    state=state,
+                    budget_dimension=BudgetDimension.WALL_SECONDS,
+                )
 
             try:
                 self._store.advance(entry, State.CHECKING, patch=patch_sha)
             except ValueError as exc:
                 if self._store_stopped():
-                    self._cleanup_intents(opened_vm_keys, force_recover=True)
+                    self._cleanup_intents(
+                        opened_vm_keys, confirmed_cleaned_vm_keys, force_recover=True
+                    )
                     return make_result(
                         TicketAttemptStatus.STOPPED, "run stopped before checking transition"
                     )
                 state = self._safe_retry(
                     entry, f"checking transition error: {exc}", infrastructure=True
                 )
-                self._cleanup_intents(opened_vm_keys)
+                self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
                 return make_result(
                     TicketAttemptStatus.INFRA_FAILED,
                     f"checking transition error: {exc}",
                     state=state,
                 )
 
-            # Agent VM intent is now marked 'cleanup' by TicketStore._move; acknowledge cleanup.
-            self._store.cleaned(agent_vm_key)
-            opened_vm_keys.remove(agent_vm_key)
+            # Agent VM intent is now marked 'cleanup' by TicketStore._move; acknowledge ONLY if
+            # session deletion actually succeeded.
+            if agent_vm_key in confirmed_cleaned_vm_keys:
+                self._store.cleaned(agent_vm_key)
+                opened_vm_keys.remove(agent_vm_key)
 
             # 8. Clean-checkout verification via ticket_checker in CHECKING phase.
             checking_entry = self._current_entry(ticket.id)
+            active_entry = checking_entry
             if self._stop_file_triggered() or self._store_stopped():
-                self._cleanup_intents(opened_vm_keys, force_recover=True)
+                self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys, force_recover=True)
                 return make_result(
                     TicketAttemptStatus.STOPPED,
                     "run stopped before checker session",
                     state=checking_entry.state,
                 )
 
+            remaining_wall = deadline - self._clock()
+            if remaining_wall <= 0:
+                reason = f"budget exceeded: wall_seconds ({budget.wall_seconds}s)"
+                state = self._safe_retry(checking_entry, reason, infrastructure=False)
+                self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
+                return make_result(
+                    TicketAttemptStatus.BUDGET_EXCEEDED,
+                    reason,
+                    state=state,
+                    budget_dimension=BudgetDimension.WALL_SECONDS,
+                )
+
             if not self._store.intent(checking_entry, check_vm_key, "vm"):
                 if self._store_stopped():
-                    self._cleanup_intents(opened_vm_keys, force_recover=True)
+                    self._cleanup_intents(
+                        opened_vm_keys, confirmed_cleaned_vm_keys, force_recover=True
+                    )
                     return make_result(
                         TicketAttemptStatus.STOPPED,
                         "run stopped during checker vm intent",
@@ -2125,11 +3463,18 @@ class TicketAgent:
                 state = self._safe_retry(
                     checking_entry, "checker vm intent refused", infrastructure=True
                 )
+                self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
                 return make_result(
                     TicketAttemptStatus.INFRA_FAILED, "checker vm intent refused", state=state
                 )
             intent_keys.append(check_vm_key)
             opened_vm_keys.append(check_vm_key)
+
+            effective_total = min(
+                self._config.checker_total_timeout_seconds,
+                max(1, math.floor(remaining_wall)),
+            )
+            effective_cmd = min(self._config.checker_command_timeout_seconds, effective_total)
 
             check_result = run_patch_check(
                 self._repo_path,
@@ -2139,15 +3484,21 @@ class TicketAgent:
                 python=self._config.checker_python,
                 clock=self._clock,
                 repeats=self._config.checker_repeats,
-                command_timeout_seconds=self._config.checker_command_timeout_seconds,
-                total_timeout_seconds=self._config.checker_total_timeout_seconds,
+                command_timeout_seconds=effective_cmd,
+                total_timeout_seconds=effective_total,
                 extra_checks=self._config.extra_checks,
                 verify_speedup=self._config.verify_speedup,
+                cancel_check=lambda: self._stop_file_triggered() or self._store_stopped(),
             )
+            confirmed_cleaned_vm_keys.add(check_vm_key)
 
             # Re-check STOP before advancing CHECKING -> REVIEW.
-            if self._stop_file_triggered() or self._store_stopped():
-                self._cleanup_intents(opened_vm_keys, force_recover=True)
+            if (
+                self._stop_file_triggered()
+                or self._store_stopped()
+                or check_result.status is TicketCheckStatus.CANCELLED
+            ):
+                self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys, force_recover=True)
                 return make_result(
                     TicketAttemptStatus.STOPPED,
                     "run stopped during checking phase",
@@ -2156,12 +3507,44 @@ class TicketAgent:
                     check_result=check_result,
                 )
 
+            # Wall-clock expiry during checking is a non-infra BUDGET_EXCEEDED failure.
+            if check_result.status is TicketCheckStatus.TIMED_OUT or self._clock() >= deadline:
+                reason = f"budget exceeded: wall_seconds ({budget.wall_seconds}s)"
+                state = self._safe_retry(checking_entry, reason, infrastructure=False)
+                self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
+                return make_result(
+                    TicketAttemptStatus.BUDGET_EXCEEDED,
+                    reason,
+                    state=state,
+                    patch_sha256=patch_sha,
+                    verdict_digest=check_result.verdict_digest,
+                    check_result=check_result,
+                    budget_dimension=BudgetDimension.WALL_SECONDS,
+                )
+
             if check_result.ok:
+                if (
+                    self._config.require_security_acceptance
+                    and not check_result.security_acceptance
+                ):
+                    reason = "checker verdict lacked security_acceptance"
+                    state = self._safe_retry(checking_entry, reason, infrastructure=True)
+                    self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
+                    return make_result(
+                        TicketAttemptStatus.INFRA_FAILED,
+                        reason,
+                        state=state,
+                        patch_sha256=patch_sha,
+                        verdict_digest=check_result.verdict_digest,
+                        check_result=check_result,
+                    )
                 try:
                     self._store.advance(checking_entry, State.REVIEW)
                 except ValueError:
                     if self._store_stopped():
-                        self._cleanup_intents(opened_vm_keys, force_recover=True)
+                        self._cleanup_intents(
+                            opened_vm_keys, confirmed_cleaned_vm_keys, force_recover=True
+                        )
                         return make_result(
                             TicketAttemptStatus.STOPPED,
                             "run stopped before review transition",
@@ -2185,7 +3568,7 @@ class TicketAgent:
             is_infra = check_result.status is TicketCheckStatus.INFRA_ERROR
             feedback = f"ticket_checker {check_result.status.value}: {check_result.reason}"
             state = self._safe_retry(checking_entry, feedback, infrastructure=is_infra)
-            self._cleanup_intents(opened_vm_keys)
+            self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
             return make_result(
                 TicketAttemptStatus.INFRA_FAILED if is_infra else TicketAttemptStatus.REJECTED,
                 feedback,
@@ -2196,7 +3579,24 @@ class TicketAgent:
                 rejection_kind=None if is_infra else RejectionKind.CHECK_FAILED,
             )
 
+        except Exception as exc:
+            close_session()
+            if self._stop_file_triggered() or self._store_stopped():
+                self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys, force_recover=True)
+                return make_result(
+                    TicketAttemptStatus.STOPPED,
+                    f"run stopped after error: {type(exc).__name__}",
+                )
+            reason = f"unexpected runner error: {type(exc).__name__}: {exc}"
+            state = self._safe_retry(active_entry, reason, infrastructure=True)
+            self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
+            return make_result(TicketAttemptStatus.INFRA_FAILED, reason, state=state)
+
         finally:
             close_session()
             if opened_vm_keys:
-                self._cleanup_intents(opened_vm_keys, force_recover=self._store.stop_file.exists())
+                self._cleanup_intents(
+                    opened_vm_keys,
+                    confirmed_cleaned_vm_keys,
+                    force_recover=self._store.stop_file.exists(),
+                )

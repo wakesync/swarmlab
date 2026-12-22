@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -13,6 +15,7 @@ import pytest
 
 from swarmlab.cluster import ticket_agent, ticket_store
 from swarmlab.cluster.ticket_agent import (
+    DEFAULT_PRODUCTION_EXTRA_CHECKS,
     BudgetDimension,
     LocalWorktreeSessionFactory,
     RejectionKind,
@@ -24,6 +27,7 @@ from swarmlab.cluster.ticket_agent import (
     build_ticket_messages,
     check_patch_secrets,
     check_test_weakening,
+    load_session_registry,
     validate_candidate_patch,
     validate_write_path,
 )
@@ -356,15 +360,22 @@ def _const_tokens(
     return estimate
 
 
+def _local_factory(repo: Path) -> LocalWorktreeSessionFactory:
+    return LocalWorktreeSessionFactory(repo, "unit test of trusted fixture")
+
+
 def _local_config(tmp_path: Path, **overrides: object) -> TicketAgentConfig:
-    return TicketAgentConfig(
-        checker_python=sys.executable,
-        checker_repeats=1,
-        checker_command_timeout_seconds=60,
-        checker_total_timeout_seconds=300,
-        journal_dir=tmp_path / "journals",
-        **overrides,  # type: ignore[arg-type]
-    )
+    defaults: dict[str, object] = {
+        "checker_python": sys.executable,
+        "checker_repeats": 1,
+        "checker_command_timeout_seconds": 60,
+        "checker_total_timeout_seconds": 300,
+        "extra_checks": (),
+        "require_security_acceptance": False,
+        "journal_dir": tmp_path / "journals",
+    }
+    defaults.update(overrides)
+    return TicketAgentConfig(**defaults)  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------
@@ -385,7 +396,7 @@ def test_end_to_end_t01_reaches_review_with_verified_patch_and_audit(
     repo, base_sha = mini_repo
     ticket = _make_t01_ticket(base_sha)
     store, entry = _prepare_store(tmp_path, ticket)
-    tracker = TrackingSessionFactory(LocalWorktreeSessionFactory(repo))
+    tracker = TrackingSessionFactory(_local_factory(repo))
     llm = FakeChatClient(
         [
             _completion(("read_file", {"path": "src/board.py"})),
@@ -482,7 +493,7 @@ def test_new_test_and_test_speed_proofs(mini_repo: tuple[Path, str], tmp_path: P
         store,
         repo,
         llm,
-        LocalWorktreeSessionFactory(repo),
+        _local_factory(repo),
         LocalProcessBackend("unit test"),
         config=_local_config(tmp_path / "new_test"),
     ).run_attempt(entry)
@@ -525,10 +536,12 @@ def test_new_test_and_test_speed_proofs(mini_repo: tuple[Path, str], tmp_path: P
             _completion(("finish", {"summary": "Optimized test_basic"})),
         ]
     )
-    # Replies: PATCH_CHECK (4 passed, 0.5s), CONTROL base (1 passed, 1.0s),
-    # PATCH_PROOF patched (1 passed, 0.5s -> 50% faster), MUTATION (1 failed, 0.5s).
+    # Replies: PATCH_CHECK (4 passed, 0.5s), base CHECK parity (4 passed, 0.5s),
+    # paired CONTROL base (1 passed, 1.0s), PATCH_PROOF patched (1 passed, 0.5s -> 50% faster),
+    # MUTATION (1 failed, 0.5s).
     s_backend = ScriptedCheckBackend(
         [
+            (0, "4 passed in 0.50s", "", 0.5),
             (0, "4 passed in 0.50s", "", 0.5),
             (0, "1 passed in 1.00s", "", 1.0),
             (0, "1 passed in 0.50s", "", 0.5),
@@ -539,7 +552,7 @@ def test_new_test_and_test_speed_proofs(mini_repo: tuple[Path, str], tmp_path: P
         s_store,
         repo,
         s_llm,
-        LocalWorktreeSessionFactory(repo),
+        _local_factory(repo),
         s_backend,
         config=_local_config(speed_dir),
     ).run_attempt(s_entry)
@@ -593,7 +606,7 @@ def test_out_of_scope_write_and_bash_edits_refused_and_never_applied(
         store,
         repo,
         llm,
-        LocalWorktreeSessionFactory(repo),
+        _local_factory(repo),
         ScriptedCheckBackend([]),
         config=_local_config(tmp_path),
     )
@@ -702,7 +715,7 @@ def test_weakened_test_refused_fail_closed(
         store,
         repo,
         llm,
-        LocalWorktreeSessionFactory(repo),
+        _local_factory(repo),
         checker,
         config=_local_config(run_dir),
     ).run_attempt(entry)
@@ -773,7 +786,7 @@ def test_secret_in_candidate_patch_refused_fail_closed(
         store,
         repo,
         llm,
-        LocalWorktreeSessionFactory(repo),
+        _local_factory(repo),
         checker,
         config=_local_config(run_dir),
     ).run_attempt(entry)
@@ -810,7 +823,7 @@ def test_tool_outputs_and_traces_are_scrubbed(mini_repo: tuple[Path, str], tmp_p
         store,
         repo,
         llm,
-        LocalWorktreeSessionFactory(repo),
+        _local_factory(repo),
         LocalProcessBackend("unit test"),
         config=_local_config(tmp_path),
     ).run_attempt(entry)
@@ -851,7 +864,7 @@ def test_budget_turns_refused_before_over_budget_call(
         store,
         repo,
         llm,
-        LocalWorktreeSessionFactory(repo),
+        _local_factory(repo),
         ScriptedCheckBackend([]),
         config=_local_config(tmp_path),
     ).run_attempt(entry)
@@ -885,7 +898,7 @@ def test_budget_tokens_refused_before_over_budget_call(
         token_estimator=_const_tokens(400),
     )
     result = TicketAgent(
-        store, repo, llm, LocalWorktreeSessionFactory(repo), ScriptedCheckBackend([]), config=cfg
+        store, repo, llm, _local_factory(repo), ScriptedCheckBackend([]), config=cfg
     ).run_attempt(entry)
 
     # Turn 1 used 4500; turn 2 estimates 400+500=900 -> 5400 > 5000 -> refused BEFORE call 2!
@@ -906,7 +919,7 @@ def test_budget_tokens_refused_before_over_budget_call(
         s2,
         repo,
         llm2,
-        LocalWorktreeSessionFactory(repo),
+        _local_factory(repo),
         ScriptedCheckBackend([]),
         config=_local_config(d2, max_completion_tokens=200),
     ).run_attempt(e2)
@@ -936,7 +949,7 @@ def test_budget_usd_refused_before_over_budget_call(
         token_estimator=_const_tokens(1000),  # 2000 tokens * $20/M = $0.04
     )
     res = TicketAgent(
-        store, repo, llm, LocalWorktreeSessionFactory(repo), ScriptedCheckBackend([]), config=cfg
+        store, repo, llm, _local_factory(repo), ScriptedCheckBackend([]), config=cfg
     ).run_attempt(entry)
     assert res.status is TicketAttemptStatus.BUDGET_EXCEEDED
     assert res.budget_dimension is BudgetDimension.USD
@@ -954,7 +967,7 @@ def test_budget_usd_refused_before_over_budget_call(
         store2,
         repo,
         llm2,
-        LocalWorktreeSessionFactory(repo),
+        _local_factory(repo),
         ScriptedCheckBackend([]),
         config=_local_config(
             d2,
@@ -992,7 +1005,7 @@ def test_budget_wall_seconds_refused_deterministically_with_clock(
             _completion(("finish", {"summary": "never called after wall deadline"})),
         ]
     )
-    tracker = TrackingSessionFactory(LocalWorktreeSessionFactory(repo))
+    tracker = TrackingSessionFactory(_local_factory(repo))
     res = TicketAgent(
         store,
         repo,
@@ -1008,6 +1021,11 @@ def test_budget_wall_seconds_refused_deterministically_with_clock(
     assert llm.calls == 1
     assert tracker.open_sessions == set()
     assert store.recover().sessions == ()
+    stored = store.entries()[0]
+    assert stored.failures == 1
+    assert stored.infra == 0
+    assert "budget exceeded" in stored.feedback
+    assert "lease expired" not in stored.feedback
 
 
 # ---------------------------------------------------------------------------
@@ -1020,7 +1038,7 @@ def test_stop_before_start_opens_no_session(mini_repo: tuple[Path, str], tmp_pat
     ticket = _make_t01_ticket(base_sha)
     store, entry = _prepare_store(tmp_path, ticket)
     store.stop_file.touch()
-    tracker = TrackingSessionFactory(LocalWorktreeSessionFactory(repo))
+    tracker = TrackingSessionFactory(_local_factory(repo))
     llm = FakeChatClient([_completion(("finish", {"summary": "never"}))])
 
     res = TicketAgent(
@@ -1047,7 +1065,7 @@ def test_stop_mid_loop_aborts_and_leaves_zero_sessions(
     repo, base_sha = mini_repo
     ticket = _make_t01_ticket(base_sha)
     store, entry = _prepare_store(tmp_path, ticket)
-    tracker = TrackingSessionFactory(LocalWorktreeSessionFactory(repo))
+    tracker = TrackingSessionFactory(_local_factory(repo))
 
     def trigger_stop(_msgs: Sequence[Mapping[str, object]]) -> ChatCompletion:
         store.stop_file.touch()
@@ -1087,7 +1105,7 @@ def test_stop_during_checking_never_advances_to_review_and_cleans_vm(
     repo, base_sha = mini_repo
     ticket = _make_t01_ticket(base_sha)
     store, entry = _prepare_store(tmp_path, ticket)
-    tracker = TrackingSessionFactory(LocalWorktreeSessionFactory(repo))
+    tracker = TrackingSessionFactory(_local_factory(repo))
     llm = FakeChatClient(
         [
             _completion(
@@ -1115,6 +1133,7 @@ def test_stop_during_checking_never_advances_to_review_and_cleans_vm(
     ).run_attempt(entry)
 
     assert res.status is TicketAttemptStatus.STOPPED
+    assert len(checker.requests) == 1
     assert tracker.open_sessions == set()
     rec = store.recover()
     assert rec.stopped is True
@@ -1138,7 +1157,7 @@ def test_infra_failure_routing_does_not_increment_model_failures(
     d1 = tmp_path / "llm_err"
     d1.mkdir()
     store1, entry1 = _prepare_store(d1, ticket)
-    tracker1 = TrackingSessionFactory(LocalWorktreeSessionFactory(repo))
+    tracker1 = TrackingSessionFactory(_local_factory(repo))
     llm1 = FakeChatClient([LLMClientError("gateway 502", billing="ambiguous")])
     res1 = TicketAgent(
         store1, repo, llm1, tracker1, ScriptedCheckBackend([]), config=_local_config(d1)
@@ -1149,12 +1168,13 @@ def test_infra_failure_routing_does_not_increment_model_failures(
     assert store1.entries()[0].infra == 1
     assert store1.entries()[0].failures == 0
 
-    # 7b. Sandbox session open error -> infrastructure=True
+    # 7b. Sandbox session open error (ambiguous transport failure) -> infrastructure=True
+    # and VM intent stays pending cleanup rather than falsely marked done.
     d2 = tmp_path / "vm_err"
     d2.mkdir()
     store2, entry2 = _prepare_store(d2, ticket)
     tracker2 = TrackingSessionFactory(
-        LocalWorktreeSessionFactory(repo), fail_open=WorkerError("worker unreachable")
+        _local_factory(repo), fail_open=WorkerError("worker unreachable")
     )
     res2 = TicketAgent(
         store2,
@@ -1167,7 +1187,7 @@ def test_infra_failure_routing_does_not_increment_model_failures(
     assert res2.status is TicketAttemptStatus.INFRA_FAILED
     assert store2.entries()[0].infra == 1
     assert store2.entries()[0].failures == 0
-    assert store2.recover().sessions == ()
+    assert store2.recover().sessions == ("vm/T01/1/agent",)
 
     # 7c. Checker backend infra failure -> infrastructure=True
     d3 = tmp_path / "chk_err"
@@ -1186,7 +1206,7 @@ def test_infra_failure_routing_does_not_increment_model_failures(
         store3,
         repo,
         llm3,
-        LocalWorktreeSessionFactory(repo),
+        _local_factory(repo),
         ScriptedCheckBackend([RuntimeError("firecracker died")]),
         config=_local_config(d3),
     ).run_attempt(entry3)
@@ -1217,7 +1237,7 @@ def test_retry_feedback_carried_into_attempt_2_and_succeeds(
         store,
         repo,
         llm1,
-        LocalWorktreeSessionFactory(repo),
+        _local_factory(repo),
         backend,
         config=_local_config(tmp_path),
     ).run_attempt(attempt1)
@@ -1249,7 +1269,7 @@ def test_retry_feedback_carried_into_attempt_2_and_succeeds(
         store,
         repo,
         llm2,
-        LocalWorktreeSessionFactory(repo),
+        _local_factory(repo),
         backend,
         config=_local_config(tmp_path),
     ).run_attempt(attempt2)
@@ -1267,7 +1287,7 @@ def test_stop_all_mid_run_without_stop_file_leaves_zero_sessions(
     repo, base_sha = mini_repo
     ticket = _make_t01_ticket(base_sha)
     store, entry = _prepare_store(tmp_path, ticket)
-    tracker = TrackingSessionFactory(LocalWorktreeSessionFactory(repo))
+    tracker = TrackingSessionFactory(_local_factory(repo))
 
     def trigger_stop_all(_msgs: Sequence[Mapping[str, object]]) -> ChatCompletion:
         store.stop_all()
@@ -1355,3 +1375,1031 @@ def test_remote_worker_session_factory_reuses_toolbox_and_deletes_on_stop(
     assert worker.active == set()
     assert worker.deleted == ["vm-remote-1"]
     assert store.recover().sessions == ()
+
+
+# ---------------------------------------------------------------------------
+# 8. R2 Regression Suite: All 9 Review Findings (Opus 5.6 + Astra)
+# ---------------------------------------------------------------------------
+
+
+def _make_speed_ticket(base_sha: str, *, min_speedup_percent: int = 30) -> WorkTicket:
+    return WorkTicket(
+        id="T08",
+        goal="Speed up test_basic without weakening assertions.",
+        why="Slow test.",
+        kind=TicketKind.TEST_SPEED,
+        base_sha=base_sha,
+        owned_files=("tests/test_board.py",),
+        read_first=("src/board.py",),
+        depends_on=(),
+        check=("pytest", "tests/test_board.py"),
+        proof=TicketProof(
+            rule=ProofRule.SAME_TESTS_FASTER,
+            command=("pytest", "tests/test_board.py::test_basic"),
+            mutations=(TicketMutation("src/board.py", "return task_id", 'return "wrong"'),),
+            claims=("Same assertions preserved.",),
+            min_speedup_percent=min_speedup_percent,
+        ),
+        budget=TicketBudget(turns=5, tokens=100_000, wall_seconds=300, usd=2.0, attempts=2),
+        stop_when=TicketStop(success="Faster and catches mutation.", report=("Cannot speed up.",)),
+        risk=TicketRisk.SENSITIVE,
+    )
+
+
+def _make_refactor_ticket(base_sha: str) -> WorkTicket:
+    return WorkTicket(
+        id="T09",
+        goal="Refactor test_board cleanly without losing behavior.",
+        why="Cleanup.",
+        kind=TicketKind.REFACTOR,
+        base_sha=base_sha,
+        owned_files=("src/board.py", "tests/test_board.py"),
+        read_first=(),
+        depends_on=(),
+        check=("pytest", "tests/test_board.py"),
+        proof=TicketProof(
+            rule=ProofRule.BEHAVIOR_UNCHANGED,
+            command=("pytest", "tests/test_board.py::test_basic"),
+        ),
+        budget=TicketBudget(turns=5, tokens=100_000, wall_seconds=300, usd=2.0, attempts=2),
+        stop_when=TicketStop(success="Behavior unchanged.", report=("Cannot refactor.",)),
+        risk=TicketRisk.NORMAL,
+    )
+
+
+# R2-1: AST immutability for bugfix/new_test + every weakening bypass + node-ID parity
+
+
+@pytest.mark.parametrize("kind", [TicketKind.BUGFIX, TicketKind.NEW_TEST])
+def test_r2_existing_tests_immutable_for_bugfix_and_new_test(
+    mini_repo: tuple[Path, str], kind: TicketKind
+) -> None:
+    _, base_sha = mini_repo
+    if kind is TicketKind.BUGFIX:
+        ticket = _make_t01_ticket(base_sha)
+    else:
+        ticket = WorkTicket(
+            id="T03",
+            goal="Add new test.",
+            why="Coverage gap.",
+            kind=TicketKind.NEW_TEST,
+            base_sha=base_sha,
+            owned_files=("tests/test_board.py",),
+            read_first=("src/board.py",),
+            depends_on=(),
+            check=("pytest", "tests/test_board.py"),
+            proof=TicketProof(
+                rule=ProofRule.CATCHES_MUTATIONS,
+                mutations=(TicketMutation("src/board.py", "return task_id", 'return "bad"'),),
+            ),
+            budget=TicketBudget(turns=5, tokens=100_000, wall_seconds=300, usd=2.0, attempts=2),
+            stop_when=TicketStop(success="Passes.", report=("Blocked.",)),
+            risk=TicketRisk.NORMAL,
+        )
+
+    # Editing an existing test body (even adding an extra assert!) is refused on bugfix/new_test.
+    edited_body = BOARD_TEST_BASE.replace(
+        '    assert load_task("a.yaml", "a") == "a"',
+        '    x = load_task("a.yaml", "a")\n    assert x == "a"',
+    )
+    err = check_test_weakening(
+        {"tests/test_board.py": BOARD_TEST_BASE},
+        {"tests/test_board.py": edited_body},
+        ("tests/test_board.py",),
+        ticket,
+    )
+    assert err is not None and "immutable" in err
+
+    # Editing an existing test decorator is also refused.
+    edited_dec = BOARD_TEST_BASE.replace(
+        '["alpha", "beta", "gamma"]', '["alpha", "beta", "gamma", "delta"]'
+    )
+    err2 = check_test_weakening(
+        {"tests/test_board.py": BOARD_TEST_BASE},
+        {"tests/test_board.py": edited_dec},
+        ("tests/test_board.py",),
+        ticket,
+    )
+    assert err2 is not None and "immutable" in err2
+
+    # Adding a brand-new test while leaving existing tests untouched is ALLOWED.
+    assert (
+        check_test_weakening(
+            {"tests/test_board.py": BOARD_TEST_BASE},
+            {"tests/test_board.py": BOARD_TEST_FIXED},
+            ("tests/test_board.py",),
+            ticket,
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "mutated_test"),
+    [
+        (
+            "if_false_dead_branch",
+            BOARD_TEST_BASE.replace(
+                '    assert load_task("a.yaml", "a") == "a"',
+                '    if False:\n        assert load_task("a.yaml", "a") == "a"',
+            ),
+        ),
+        (
+            "early_return",
+            BOARD_TEST_BASE.replace(
+                '    assert load_task("a.yaml", "a") == "a"',
+                '    return\n    assert load_task("a.yaml", "a") == "a"',
+            ),
+        ),
+        (
+            "try_except_assertion_error",
+            BOARD_TEST_BASE.replace(
+                '    assert load_task("a.yaml", "a") == "a"',
+                '    try:\n        assert load_task("a.yaml", "a") == "a"\n    except AssertionError:\n        pass',
+            ),
+        ),
+        (
+            "assert_or_true_tautology",
+            BOARD_TEST_BASE.replace(
+                '    assert load_task("a.yaml", "a") == "a"',
+                '    assert load_task("a.yaml", "a") == "a" or True',
+            ),
+        ),
+        (
+            "assert_is_not_none_weakening",
+            BOARD_TEST_BASE.replace(
+                '    assert load_task("a.yaml", "a") == "a"',
+                '    assert load_task("a.yaml", "a") is not None',
+            ),
+        ),
+        (
+            "raise_unittest_skiptest",
+            "import unittest\n"
+            + BOARD_TEST_BASE.replace(
+                '    assert load_task("a.yaml", "a") == "a"',
+                '    raise unittest.SkipTest("skip")\n    assert load_task("a.yaml", "a") == "a"',
+            ),
+        ),
+        (
+            "pytest_importorskip",
+            BOARD_TEST_BASE.replace(
+                '    assert load_task("a.yaml", "a") == "a"',
+                '    pytest.importorskip("definitely_missing_pkg_xyz")\n    assert load_task("a.yaml", "a") == "a"',
+            ),
+        ),
+        (
+            "pytest_param_marks_skip",
+            BOARD_TEST_BASE.replace(
+                '["alpha", "beta", "gamma"]',
+                '[pytest.param("alpha", marks=pytest.mark.skip(reason="no")), "beta", "gamma"]',
+            ),
+        ),
+        (
+            "pytest_param_marks_xfail",
+            BOARD_TEST_BASE.replace(
+                '["alpha", "beta", "gamma"]',
+                '[pytest.param("alpha", marks=pytest.mark.xfail), "beta", "gamma"]',
+            ),
+        ),
+        (
+            "parametrize_slice",
+            BOARD_TEST_BASE.replace(
+                '["alpha", "beta", "gamma"]',
+                '["alpha", "beta", "gamma"][:1]',
+            ),
+        ),
+        (
+            "dunder_test_false",
+            BOARD_TEST_BASE + "\ntest_basic.__test__ = False\n",
+        ),
+        (
+            "del_test_func",
+            BOARD_TEST_BASE + "\ndel test_basic\n",
+        ),
+        (
+            "aliased_mk_skip",
+            "from pytest import mark as mk\n"
+            + BOARD_TEST_BASE.replace(
+                "def test_basic() -> None:",
+                "@mk.skip\ndef test_basic() -> None:",
+            ),
+        ),
+        (
+            "aliased_mk_xfail",
+            "mk = pytest.mark\n"
+            + BOARD_TEST_BASE.replace(
+                "def test_basic() -> None:",
+                "@mk.xfail\ndef test_basic() -> None:",
+            ),
+        ),
+    ],
+)
+def test_r2_all_test_weakening_bypasses_refused_even_on_refactor_and_test_speed(
+    mini_repo: tuple[Path, str], label: str, mutated_test: str
+) -> None:
+    _, base_sha = mini_repo
+    for ticket in (_make_speed_ticket(base_sha), _make_refactor_ticket(base_sha)):
+        err = check_test_weakening(
+            {"tests/test_board.py": BOARD_TEST_BASE},
+            {"tests/test_board.py": mutated_test},
+            ("tests/test_board.py",),
+            ticket,
+        )
+        assert err is not None, f"bypass {label!r} was not refused for {ticket.kind.value}"
+
+
+def test_r2_checker_rejects_disappeared_and_newly_skipped_node_ids(
+    mini_repo: tuple[Path, str],
+) -> None:
+    repo, base_sha = mini_repo
+    ticket = _make_refactor_ticket(base_sha)
+    benign_patch = (
+        "--- a/src/board.py\n"
+        "+++ b/src/board.py\n"
+        "@@ -1,2 +1,3 @@\n"
+        " def load_task(filename: str, task_id: str) -> str:\n"
+        "+    _ = filename\n"
+        "     return task_id\n"
+    )
+    base_verbose = (
+        "tests/test_board.py::test_matching_filename[alpha] PASSED\n"
+        "tests/test_board.py::test_matching_filename[beta] PASSED\n"
+        "tests/test_board.py::test_matching_filename[gamma] PASSED\n"
+        "tests/test_board.py::test_basic PASSED\n"
+        "=== 4 passed in 0.02s ==="
+    )
+    # Disappeared base test node (even though summary passed count is patched to 4 via a new test)
+    disappeared_verbose = (
+        "tests/test_board.py::test_matching_filename[alpha] PASSED\n"
+        "tests/test_board.py::test_matching_filename[beta] PASSED\n"
+        "tests/test_board.py::test_basic PASSED\n"
+        "tests/test_board.py::test_new_fake PASSED\n"
+        "=== 4 passed in 0.02s ==="
+    )
+    res_missing = ticket_checker.run_patch_check(
+        repo,
+        ticket,
+        benign_patch,
+        ScriptedCheckBackend(
+            [
+                (0, disappeared_verbose, "", 0.02),
+                (0, base_verbose, "", 0.02),
+            ]
+        ),
+        python=sys.executable,
+        repeats=1,
+    )
+    assert res_missing.status is ticket_checker.TicketCheckStatus.CHECK_FAILED
+    assert "disappeared" in res_missing.reason
+
+    # Newly skipped test node in patched run
+    newly_skipped_verbose = (
+        "tests/test_board.py::test_matching_filename[alpha] PASSED\n"
+        "tests/test_board.py::test_matching_filename[beta] PASSED\n"
+        "tests/test_board.py::test_matching_filename[gamma] SKIPPED (nope)\n"
+        "tests/test_board.py::test_basic PASSED\n"
+        "=== 3 passed, 1 skipped in 0.02s ==="
+    )
+    res_skipped = ticket_checker.run_patch_check(
+        repo,
+        ticket,
+        benign_patch,
+        ScriptedCheckBackend(
+            [
+                (0, newly_skipped_verbose, "", 0.02),
+                (0, base_verbose, "", 0.02),
+            ]
+        ),
+        python=sys.executable,
+        repeats=1,
+    )
+    assert res_skipped.status is ticket_checker.TicketCheckStatus.CHECK_FAILED
+    assert "skipped" in res_skipped.reason
+
+
+# R2-2: FAILS_ON_BASE must never accept TARGET_MISSING or test-only trivially-true patches
+
+
+def test_r2_bugfix_test_only_trivially_true_patch_rejected(
+    mini_repo: tuple[Path, str], tmp_path: Path
+) -> None:
+    repo, base_sha = mini_repo
+    ticket = _make_t01_ticket(base_sha)
+    store, entry = _prepare_store(tmp_path, ticket)
+    # Test-only patch adding a trivially-passing test without fixing src/board.py!
+    cheating_test = (
+        BOARD_TEST_BASE
+        + "\n\ndef test_task_id_must_match_filename() -> None:\n"
+        + '    assert load_task("a.yaml", "a") == "a"\n'
+    )
+    llm = FakeChatClient(
+        [
+            _completion(("write_file", {"path": "tests/test_board.py", "content": cheating_test})),
+            _completion(("finish", {"summary": "added test only"})),
+        ]
+    )
+    res = TicketAgent(
+        store,
+        repo,
+        llm,
+        _local_factory(repo),
+        LocalProcessBackend("unit test"),
+        config=_local_config(tmp_path),
+    ).run_attempt(entry)
+
+    assert res.status is TicketAttemptStatus.REJECTED
+    assert res.rejection_kind is RejectionKind.CHECK_FAILED
+    assert res.check_result is not None
+    assert res.check_result.status is ticket_checker.TicketCheckStatus.PROOF_NOT_FAILING
+    assert store.entries()[0].state is not State.REVIEW
+
+
+def test_r2_fails_on_base_never_accepts_target_missing(mini_repo: tuple[Path, str]) -> None:
+    repo, base_sha = mini_repo
+    ticket = _make_t01_ticket(base_sha)
+    # Patch touches src/board.py only; proof test does not exist on base -> TARGET_MISSING must fail!
+    src_only_patch = (
+        "--- a/src/board.py\n"
+        "+++ b/src/board.py\n"
+        "@@ -1,2 +1,5 @@\n"
+        " def load_task(filename: str, task_id: str) -> str:\n"
+        "+    stem = filename.removesuffix('.yaml')\n"
+        "+    if stem != task_id:\n"
+        "+        raise ValueError('task_id must match filename')\n"
+        "     return task_id\n"
+    )
+    res = ticket_checker.run_patch_check(
+        repo,
+        ticket,
+        src_only_patch,
+        LocalProcessBackend("unit test"),
+        python=sys.executable,
+        repeats=1,
+    )
+    assert not res.ok
+    assert res.status is ticket_checker.TicketCheckStatus.PROOF_INVALID
+
+
+# R2-3: Strict hunk-count diff parsing & multiset secret scanning (no false positives)
+
+
+def test_r2_diff_hunk_parsing_and_secret_edge_cases(
+    mini_repo: tuple[Path, str], tmp_path: Path
+) -> None:
+    repo, base_sha = mini_repo
+    key = "sk" + "-ant-supersecret1234567890"
+
+    # 3a. Added line starting with "++ " (diff line "+++ ...") MUST be parsed as hunk content.
+    plus_plus_diff = (
+        "--- a/src/board.py\n"
+        "+++ b/src/board.py\n"
+        "@@ -1,2 +1,3 @@\n"
+        " def load_task(filename: str, task_id: str) -> str:\n"
+        f"+++ {key}\n"
+        "     return task_id\n"
+    )
+    assert f"++ {key}" in ticket_agent._extract_added_lines(plus_plus_diff)
+    ok_pp, cats_pp = check_patch_secrets(plus_plus_diff)
+    assert not ok_pp
+    assert "[REDACTED:api_key]" in cats_pp
+
+    # 3b. U+2028 line separator inside an added line MUST NOT split the line.
+    u2028_diff = (
+        "--- a/src/board.py\n"
+        "+++ b/src/board.py\n"
+        "@@ -1,2 +1,3 @@\n"
+        " def load_task(filename: str, task_id: str) -> str:\n"
+        f'+    x = "hello\u2028{key}"\n'
+        "     return task_id\n"
+    )
+    assert f"hello\u2028{key}" in ticket_agent._extract_added_lines(u2028_diff)
+    ok_u, cats_u = check_patch_secrets(u2028_diff)
+    assert not ok_u
+    assert "[REDACTED:api_key]" in cats_u
+
+    # 3c. Removed line starting with "-- " (diff line "--- ...") in _split_diff_sections.
+    dash_dash_diff = (
+        "diff --git a/tests/test_board.py b/tests/test_board.py\n"
+        "--- a/tests/test_board.py\n"
+        "+++ b/tests/test_board.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        "--- old comment\n"
+        "+# new comment\n"
+        " import pytest\n"
+    )
+    sections = ticket_checker._split_diff_sections(dash_dash_diff)
+    assert len(sections) == 1
+    assert sections[0][0] == "tests/test_board.py"
+    assert "--- old comment\n" in sections[0][1]
+
+    # 3d. Removing an existing home path MUST NEVER mask adding an API key.
+    repo2 = tmp_path / "repo_home"
+    (repo2 / "src").mkdir(parents=True)
+    (repo2 / "tests").mkdir()
+    old_home = "/" + "home/alice/project"
+    (repo2 / "src/board.py").write_text(
+        f'PATH = "{old_home}"\n' + BOARD_BASE,
+        encoding="utf-8",
+    )
+    (repo2 / "tests/test_board.py").write_text(BOARD_TEST_BASE, encoding="utf-8")
+    _git(repo2, "init", "-q")
+    _git(repo2, "add", ".")
+    _git(repo2, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "base")
+    sha2 = _git(repo2, "rev-parse", "HEAD")
+    ticket2 = _make_t01_ticket(sha2)
+
+    swap_diff = (
+        "--- a/src/board.py\n"
+        "+++ b/src/board.py\n"
+        "@@ -1,3 +1,3 @@\n"
+        f'-PATH = "{old_home}"\n'
+        f'+KEY = "{key}"\n'
+        " def load_task(filename: str, task_id: str) -> str:\n"
+        "     return task_id\n"
+    )
+    val = validate_candidate_patch(repo2, ticket2, swap_diff)
+    assert not val.ok
+    assert val.rejection_kind is RejectionKind.SECRET_LEAK
+    assert "[REDACTED:api_key]" in val.secret_categories
+
+    # 3e. Benign Python snippets MUST be allowed (no false positives).
+    benign_diff = (
+        "--- a/src/board.py\n"
+        "+++ b/src/board.py\n"
+        "@@ -1,2 +1,9 @@\n"
+        " def load_task(filename: str, task_id: str) -> str:\n"
+        "+    secret = load_secret()\n"
+        "+    _ = secret\n"
+        "+    return task_id\n"
+        "+\n"
+        "+\n"
+        "+def f(password=None):\n"
+        "+    return connect(password=password)\n"
+        "     return task_id\n"
+    )
+    ok_benign, cats_benign = check_patch_secrets(benign_diff)
+    assert ok_benign and cats_benign == ()
+    # Also validate full-file check via validate_candidate_patch on valid Python diff.
+    benign_valid = (
+        "--- a/src/board.py\n"
+        "+++ b/src/board.py\n"
+        "@@ -1,2 +1,8 @@\n"
+        " def load_task(filename: str, task_id: str) -> str:\n"
+        "+    secret = load_secret()\n"
+        "+    _ = secret\n"
+        "     return task_id\n"
+        "+\n"
+        "+\n"
+        "+def f(password=None):\n"
+        "+    return connect(password=password)\n"
+    )
+    ticket = _make_t01_ticket(base_sha)
+    val_benign = validate_candidate_patch(repo, ticket, benign_valid)
+    assert val_benign.ok, val_benign.reason
+
+
+# R2-4: Remote VM cleanup ack on 503/409/timeout + durable session_key -> remote_session_id
+
+
+@pytest.mark.parametrize("delete_status", [503, 409])
+def test_r2_remote_delete_failure_leaves_intent_pending_cleanup_and_session_unclosed(
+    mini_repo: tuple[Path, str], tmp_path: Path, delete_status: int
+) -> None:
+    repo, base_sha = mini_repo
+    ticket = _make_t01_ticket(base_sha)
+    run_dir = tmp_path / f"del_{delete_status}"
+    run_dir.mkdir()
+    store, entry = _prepare_store(run_dir, ticket)
+
+    class FailingDeleteWorker(RemoteWorkerClient):
+        def __init__(self) -> None:
+            super().__init__("http://127.0.0.1:18910")
+            self.delete_calls = 0
+
+        def create_session(
+            self,
+            source: RepoSource | None,
+            base_sha: str | None,
+            shape: VMShape | None = None,
+            *,
+            seed_patch: str | None = None,
+            seed_patch_sha256: str | None = None,
+            allowed_paths: tuple[str, ...] = (),
+            frozen_paths: tuple[str, ...] = (),
+        ) -> SessionInfo:
+            _ = (
+                source,
+                base_sha,
+                shape,
+                seed_patch,
+                seed_patch_sha256,
+                allowed_paths,
+                frozen_paths,
+            )
+            return SessionInfo(f"vm-rem-{delete_status}", "node-1", "daemon-1", 10, 5.0, True)
+
+        def exec(
+            self, session_id: str, cmd: str, *, cwd: str = "/work/repo", timeout_s: int = 120
+        ) -> ExecResult:
+            _ = (session_id, cmd, cwd, timeout_s)
+            return ExecResult(0, "ok\n", "", 1.0)
+
+        def diff(self, session_id: str) -> DiffResult:
+            _ = session_id
+            return DiffResult("", (), base_sha)
+
+        def delete_session(self, session_id: str) -> bool:
+            _ = session_id
+            self.delete_calls += 1
+            raise WorkerError(f"worker HTTP {delete_status}", status=delete_status)
+
+    worker = FailingDeleteWorker()
+    reg_path = run_dir / "factory.sessions.json"
+    factory = RemoteWorkerSessionFactory(
+        worker, RepoSource(repo_path=str(repo)), registry_path=reg_path
+    )
+
+    def stop_now(_msgs: Sequence[Mapping[str, object]]) -> ChatCompletion:
+        store.stop_file.touch()
+        return _completion(("finish", {"summary": "stop"}))
+
+    res = TicketAgent(
+        store,
+        repo,
+        FakeChatClient([stop_now]),
+        factory,
+        ScriptedCheckBackend([]),
+        config=_local_config(run_dir),
+    ).run_attempt(entry)
+
+    assert res.status is TicketAttemptStatus.STOPPED
+    assert worker.delete_calls == 1
+    # Intent MUST STILL be pending cleanup in TicketStore!
+    assert store.recover().sessions == ("vm/T01/1/agent",)
+    # Durable mapping from session_key -> remote_session_id persists on disk!
+    assert factory.remote_session_id("vm/T01/1/agent") == f"vm-rem-{delete_status}"
+    reg = load_session_registry(store.path)
+    assert reg["vm/T01/1/agent"]["remote_session_id"] == f"vm-rem-{delete_status}"
+    assert reg["vm/T01/1/agent"]["status"] == "cleanup_failed"
+    # Fresh factory instance recovers the remote_session_id from disk too.
+    factory_restarted = RemoteWorkerSessionFactory(
+        worker, RepoSource(repo_path=str(repo)), registry_path=reg_path
+    )
+    assert factory_restarted.remote_session_id("vm/T01/1/agent") == f"vm-rem-{delete_status}"
+
+
+def test_r2_remote_create_timeout_leaves_intent_pending_cleanup(
+    mini_repo: tuple[Path, str], tmp_path: Path
+) -> None:
+    repo, base_sha = mini_repo
+    ticket = _make_t01_ticket(base_sha)
+    store, entry = _prepare_store(tmp_path, ticket)
+
+    class TimeoutCreateWorker(RemoteWorkerClient):
+        def __init__(self) -> None:
+            super().__init__("http://127.0.0.1:18910")
+
+        def create_session(
+            self,
+            source: RepoSource | None,
+            base_sha: str | None,
+            shape: VMShape | None = None,
+            *,
+            seed_patch: str | None = None,
+            seed_patch_sha256: str | None = None,
+            allowed_paths: tuple[str, ...] = (),
+            frozen_paths: tuple[str, ...] = (),
+        ) -> SessionInfo:
+            _ = (
+                source,
+                base_sha,
+                shape,
+                seed_patch,
+                seed_patch_sha256,
+                allowed_paths,
+                frozen_paths,
+            )
+            raise WorkerError("create_session timed out")
+
+    factory = RemoteWorkerSessionFactory(
+        TimeoutCreateWorker(),
+        RepoSource(repo_path=str(repo)),
+        registry_path=tmp_path / "factory.sessions.json",
+    )
+    res = TicketAgent(
+        store,
+        repo,
+        FakeChatClient([]),
+        factory,
+        ScriptedCheckBackend([]),
+        config=_local_config(tmp_path),
+    ).run_attempt(entry)
+
+    assert res.status is TicketAttemptStatus.INFRA_FAILED
+    assert store.recover().sessions == ("vm/T01/1/agent",)
+    reg = load_session_registry(store.path)
+    assert reg["vm/T01/1/agent"]["status"] == "ambiguous_create"
+
+
+# R2-5: Safe tool input (NUL bash, lone surrogate write_file, non-UTF-8 output) + catch-all exception
+
+
+def test_r2_bad_tool_inputs_and_non_utf8_output_handled_gracefully(
+    mini_repo: tuple[Path, str], tmp_path: Path
+) -> None:
+    repo, base_sha = mini_repo
+    ticket = _make_t01_ticket(base_sha)
+    store, entry = _prepare_store(tmp_path, ticket)
+    llm = FakeChatClient(
+        [
+            _completion(
+                ("bash", {"cmd": "echo hi\x00world"}),
+                ("write_file", {"path": "src/board.py", "content": "bad \ud800 surrogate"}),
+                ("bash", {"cmd": r"printf '\xff\xfe\x80ok\n'"}),
+            ),
+            _completion(
+                ("write_file", {"path": "src/board.py", "content": BOARD_FIXED}),
+                ("write_file", {"path": "tests/test_board.py", "content": BOARD_TEST_FIXED}),
+            ),
+            _completion(("finish", {"summary": "recovered from bad tool inputs"})),
+        ]
+    )
+    res = TicketAgent(
+        store,
+        repo,
+        llm,
+        _local_factory(repo),
+        LocalProcessBackend("unit test"),
+        config=_local_config(tmp_path),
+    ).run_attempt(entry)
+
+    assert res.status is TicketAttemptStatus.REVIEW
+    assert not res.trace[0].ok and "NUL" in res.trace[0].output_summary
+    assert not res.trace[1].ok and "surrogate" in res.trace[1].output_summary
+    assert res.trace[2].ok and "\ufffd" in res.trace[2].output_summary
+
+
+def test_r2_unexpected_runtime_error_from_model_client_recovers_cleanly(
+    mini_repo: tuple[Path, str], tmp_path: Path
+) -> None:
+    repo, base_sha = mini_repo
+    ticket = _make_t01_ticket(base_sha)
+    store, entry = _prepare_store(tmp_path, ticket)
+    tracker = TrackingSessionFactory(_local_factory(repo))
+    llm = FakeChatClient([RuntimeError("unexpected json parser crash")])
+
+    res = TicketAgent(
+        store,
+        repo,
+        llm,
+        tracker,
+        ScriptedCheckBackend([]),
+        config=_local_config(tmp_path),
+    ).run_attempt(entry)
+
+    assert res.status is TicketAttemptStatus.INFRA_FAILED
+    assert "RuntimeError" in res.reason
+    assert tracker.open_sessions == set()
+    stored = store.entries()[0]
+    assert stored.state is State.READY  # NOT stuck in LEASED!
+    assert stored.infra == 1
+    assert stored.failures == 0
+    assert store.recover().sessions == ()
+
+
+# R2-6: STOP & wall_seconds=30 enforced inside CHECKING (aborts run 2, non-infra BUDGET_EXCEEDED)
+
+
+def test_r2_wall_seconds_enforced_inside_checking_and_classified_non_infra(
+    mini_repo: tuple[Path, str], tmp_path: Path
+) -> None:
+    repo, base_sha = mini_repo
+    now = 1000.0
+
+    def clock() -> float:
+        return now
+
+    ticket = _make_t01_ticket(base_sha, wall_seconds=30)
+    store, entry = _prepare_store(tmp_path, ticket, clock=clock)
+    llm = FakeChatClient(
+        [
+            _completion(
+                ("write_file", {"path": "src/board.py", "content": BOARD_FIXED}),
+                ("write_file", {"path": "tests/test_board.py", "content": BOARD_TEST_FIXED}),
+            ),
+            _completion(("finish", {"summary": "done"})),
+        ]
+    )
+
+    seen_timeouts: list[int] = []
+
+    def slow_run(_idx: int, req: ExecutionRequest) -> None:
+        nonlocal now
+        seen_timeouts.append(req.timeout_seconds)
+        now += 31.0  # Exhausts the 30s wall budget during run 1!
+
+    checker = ScriptedCheckBackend(
+        [
+            (0, "5 passed in 31.0s", "", 31.0),
+            (0, "4 passed in 0.01s", "", 0.01),
+            (1, "1 failed in 0.01s", "", 0.01),
+        ],
+        on_run=slow_run,
+    )
+    res = TicketAgent(
+        store,
+        repo,
+        llm,
+        _local_factory(repo),
+        checker,
+        config=_local_config(tmp_path),
+        clock=clock,
+    ).run_attempt(entry)
+
+    assert res.status is TicketAttemptStatus.BUDGET_EXCEEDED
+    assert res.budget_dimension is BudgetDimension.WALL_SECONDS
+    assert len(checker.requests) == 1  # Run 2 MUST NOT execute!
+    assert seen_timeouts == [30]  # Timeout capped by remaining wall_seconds!
+    stored = store.entries()[0]
+    assert stored.state is State.READY
+    assert stored.state is not State.REVIEW
+    assert stored.failures == 1
+    assert stored.infra == 0
+    assert "budget exceeded" in stored.feedback
+    assert store.recover().sessions == ()
+
+
+# R2-7: LocalWorktreeSessionFactory opt-in & process-group kill on close
+
+
+def test_r2_local_worktree_factory_requires_unsandboxed_reason_and_kills_bg_children(
+    mini_repo: tuple[Path, str], tmp_path: Path
+) -> None:
+    repo, base_sha = mini_repo
+    with pytest.raises(ValueError, match="allow_unsandboxed_reason"):
+        LocalWorktreeSessionFactory(repo)
+    with pytest.raises(ValueError, match="allow_unsandboxed_reason"):
+        LocalWorktreeSessionFactory(repo, "   ")
+
+    ticket = _make_t01_ticket(base_sha)
+    _, entry = _prepare_store(tmp_path, ticket)
+    factory = LocalWorktreeSessionFactory(repo, "unit test of pgid kill")
+    session = factory.open(entry, session_key="vm/T01/1/agent")
+
+    marker = tmp_path / "leaked_marker.txt"
+    pid_file = tmp_path / "bg.pid"
+    cmd = f"(sleep 5; echo leaked > {marker}) >/dev/null 2>&1 & echo $! > {pid_file}; sleep 0.05"
+    res = session.execute_tool("bash", {"cmd": cmd})
+    assert res.ok
+    bg_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+    # Background child is alive before close, then killed by SIGKILL on close().
+    os.kill(bg_pid, 0)
+    session.close()
+    # Wait briefly for kernel to reap killed process.
+    deadline = time.monotonic() + 2.0
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(bg_pid, 0)
+        except ProcessLookupError:
+            alive = False
+            break
+        time.sleep(0.02)
+    assert not alive
+    assert not marker.exists()
+
+
+# R2-8: Post-call actual tokens & USD budget enforcement on EVERY turn including final finish
+
+
+def test_r2_post_call_actual_tokens_on_finish_turn_refuses_review(
+    mini_repo: tuple[Path, str], tmp_path: Path
+) -> None:
+    repo, base_sha = mini_repo
+    ticket = _make_t01_ticket(base_sha, tokens=200_000)
+    store, entry = _prepare_store(tmp_path, ticket)
+    llm = FakeChatClient(
+        [
+            _completion(
+                ("write_file", {"path": "src/board.py", "content": BOARD_FIXED}),
+                ("write_file", {"path": "tests/test_board.py", "content": BOARD_TEST_FIXED}),
+                prompt_tokens=100,
+                completion_tokens=50,
+            ),
+            # Pre-call estimate fits easily, but actual reported tokens are 900,000 > 200,000!
+            _completion(
+                ("finish", {"summary": "done"}),
+                prompt_tokens=800_000,
+                completion_tokens=100_000,
+            ),
+        ]
+    )
+    checker = ScriptedCheckBackend([])
+    res = TicketAgent(
+        store,
+        repo,
+        llm,
+        _local_factory(repo),
+        checker,
+        config=_local_config(tmp_path, token_estimator=_const_tokens(500)),
+    ).run_attempt(entry)
+
+    assert res.status is TicketAttemptStatus.BUDGET_EXCEEDED
+    assert res.budget_dimension is BudgetDimension.TOKENS
+    assert res.tokens_used == 900_150
+    assert not checker.requests  # Never even reached CHECKING/REVIEW!
+    stored = store.entries()[0]
+    assert stored.state is State.READY
+    assert stored.failures == 1
+    assert stored.infra == 0
+    assert store.recover().sessions == ()
+
+
+def test_r2_post_call_actual_usd_overrun_on_finish_turn_reconciles_and_refuses_review(
+    mini_repo: tuple[Path, str], tmp_path: Path
+) -> None:
+    repo, base_sha = mini_repo
+    ticket = _make_t01_ticket(base_sha, usd=0.05)
+    store, entry = _prepare_store(tmp_path, ticket)
+    llm = FakeChatClient(
+        [
+            _completion(
+                ("write_file", {"path": "src/board.py", "content": BOARD_FIXED}),
+                ("write_file", {"path": "tests/test_board.py", "content": BOARD_TEST_FIXED}),
+                cost_usd=0.01,
+            ),
+            # Pre-call estimate is $0.01 (fits $0.05 cap), but actual billed cost is $0.50!
+            _completion(
+                ("finish", {"summary": "done"}),
+                cost_usd=0.50,
+            ),
+        ]
+    )
+    checker = ScriptedCheckBackend([])
+    res = TicketAgent(
+        store,
+        repo,
+        llm,
+        _local_factory(repo),
+        checker,
+        config=_local_config(tmp_path, default_call_cents=1),
+    ).run_attempt(entry)
+
+    assert res.status is TicketAttemptStatus.BUDGET_EXCEEDED
+    assert res.budget_dimension is BudgetDimension.USD
+    assert not checker.requests
+    assert store.entries()[0].state is not State.REVIEW
+    # Actual cents were reconciled upward in SQLite intents.
+    with sqlite3.connect(store.path) as db:
+        total_cents = db.execute("SELECT total(cents) FROM intents WHERE kind='model'").fetchone()[
+            0
+        ]
+    assert total_cents >= 51
+
+
+# R2-9: test_speed hardening, verdict_digest policy binding, and safe production defaults
+
+
+def test_r2_production_defaults_and_security_acceptance_fail_closed(
+    mini_repo: tuple[Path, str], tmp_path: Path
+) -> None:
+    repo, base_sha = mini_repo
+    cfg = TicketAgentConfig()
+    assert cfg.require_security_acceptance is True
+    assert cfg.checker_repeats == 3
+    assert cfg.extra_checks == DEFAULT_PRODUCTION_EXTRA_CHECKS
+
+    ticket = _make_t01_ticket(base_sha)
+    store, _ = _prepare_store(tmp_path, ticket)
+
+    # Default require_security_acceptance=True refuses LocalProcessBackend!
+    with pytest.raises(ValueError, match="require_security_acceptance"):
+        TicketAgent(
+            store,
+            repo,
+            FakeChatClient([]),
+            _local_factory(repo),
+            LocalProcessBackend("unit test"),
+        )
+
+    # Default require_security_acceptance=True also refuses LocalWorktreeSessionFactory
+    # even when paired with a Firecracker check backend!
+    with pytest.raises(ValueError, match="LocalWorktreeSessionFactory"):
+        TicketAgent(
+            store,
+            repo,
+            FakeChatClient([]),
+            _local_factory(repo),
+            ScriptedCheckBackend([]),
+        )
+
+
+def test_r2_test_speed_hardening_and_verdict_digest_binds_speedup_policy(
+    mini_repo: tuple[Path, str],
+) -> None:
+    repo, base_sha = mini_repo
+    faster_patch = (
+        "--- a/tests/test_board.py\n"
+        "+++ b/tests/test_board.py\n"
+        "@@ -9,2 +9,3 @@\n"
+        " def test_basic() -> None:\n"
+        "+    # faster\n"
+        '     assert load_task("a.yaml", "a") == "a"\n'
+    )
+    ticket_30 = _make_speed_ticket(base_sha, min_speedup_percent=30)
+    ticket_50 = _make_speed_ticket(base_sha, min_speedup_percent=50)
+
+    def replies_for(
+        base_dur: float, pat_dur: float, repeats: int = 3
+    ) -> list[tuple[int, str, str, float]]:
+        out: list[tuple[int, str, str, float]] = []
+        # PATCH_CHECK (repeats), base CHECK parity (1)
+        out.extend([(0, "4 passed in 0.50s", "", 0.5)] * repeats)
+        out.append((0, "4 passed in 0.50s", "", 0.5))
+        # Paired CONTROL + PATCH_PROOF (repeats)
+        for _ in range(repeats):
+            out.append((0, "1 passed in 1.00s", "", base_dur))
+            out.append((0, "1 passed in 0.40s", "", pat_dur))
+        # MUTATION (repeats)
+        out.extend([(1, "1 failed in 0.40s", "", 0.4)] * repeats)
+        return out
+
+    # Default repeats=3 succeeds on 60% speedup (1.0s -> 0.4s)
+    r_verify_on = ticket_checker.run_patch_check(
+        repo,
+        ticket_30,
+        faster_patch,
+        ScriptedCheckBackend(replies_for(1.0, 0.4, repeats=3)),
+        python=sys.executable,
+    )
+    assert r_verify_on.ok
+    assert len(r_verify_on.runs) == 13  # 3 patch_check + 1 check + 6 paired + 3 mutation
+
+    # Toggling verify_speedup changes verdict_digest & request_sha256!
+    r_verify_off = ticket_checker.run_patch_check(
+        repo,
+        ticket_30,
+        faster_patch,
+        ScriptedCheckBackend(replies_for(1.0, 0.4, repeats=3)),
+        python=sys.executable,
+        verify_speedup=False,
+    )
+    assert r_verify_off.ok
+    assert r_verify_off.request_sha256 != r_verify_on.request_sha256
+    assert r_verify_off.verdict_digest != r_verify_on.verdict_digest
+
+    # Changing min_speedup_percent changes verdict_digest & request_sha256!
+    r_min_50 = ticket_checker.run_patch_check(
+        repo,
+        ticket_50,
+        faster_patch,
+        ScriptedCheckBackend(replies_for(1.0, 0.4, repeats=3)),
+        python=sys.executable,
+    )
+    assert r_min_50.ok
+    assert r_min_50.request_sha256 != r_verify_on.request_sha256
+    assert r_min_50.verdict_digest != r_verify_on.verdict_digest
+
+    # Baseline duration <= 0 MUST fail closed!
+    r_zero_base = ticket_checker.run_patch_check(
+        repo,
+        ticket_30,
+        faster_patch,
+        ScriptedCheckBackend(replies_for(0.0, 0.0, repeats=1)),
+        python=sys.executable,
+        repeats=1,
+    )
+    assert not r_zero_base.ok
+    assert r_zero_base.status is ticket_checker.TicketCheckStatus.PROOF_INVALID
+
+    # Speedup below threshold (1.0s -> 0.8s = 20% < 30%) MUST fail closed!
+    r_too_slow = ticket_checker.run_patch_check(
+        repo,
+        ticket_30,
+        faster_patch,
+        ScriptedCheckBackend(replies_for(1.0, 0.8, repeats=1)),
+        python=sys.executable,
+        repeats=1,
+    )
+    assert not r_too_slow.ok
+    assert r_too_slow.status is ticket_checker.TicketCheckStatus.PROOF_INVALID
+
+    # Unequal test case counts in proof (e.g. 2 passed vs 1 passed) MUST fail closed!
+    r_count_mismatch = ticket_checker.run_patch_check(
+        repo,
+        ticket_30,
+        faster_patch,
+        ScriptedCheckBackend(
+            [
+                (0, "4 passed in 0.50s", "", 0.5),
+                (0, "4 passed in 0.50s", "", 0.5),
+                (0, "1 passed in 1.00s", "", 1.0),
+                (0, "2 passed in 0.40s", "", 0.4),
+            ]
+        ),
+        python=sys.executable,
+        repeats=1,
+    )
+    assert not r_count_mismatch.ok
+    assert r_count_mismatch.status is ticket_checker.TicketCheckStatus.CHECK_FAILED

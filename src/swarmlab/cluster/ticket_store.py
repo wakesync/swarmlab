@@ -285,11 +285,69 @@ class TicketStore:
                 db.execute("UPDATE tickets SET patch=? WHERE id=?", (patch, e.ticket.id))
             self._move(db, e, target)
 
+    def is_stopped(self) -> bool:
+        """Read-only STOP check without sweeping active leases."""
+        if self.stop_file.exists():
+            return True
+        with self._transaction() as db:
+            return bool(db.execute("SELECT stopped FROM run").fetchone()[0])
+
     def retry(self, e: Entry, feedback: str, *, infrastructure: bool = False) -> None:
-        with self._changing(e) as db:
-            if not feedback or e.state not in (*ACTIVE[:3], State.BATCHED) or self._pending(db, e):
-                raise ValueError("not retryable")
-            self._retry(db, e, feedback, infrastructure)
+        if not feedback or e.state not in (*ACTIVE[:3], State.BATCHED):
+            raise ValueError("not retryable")
+        stopped = False
+        with self._transaction() as db:
+            if self.stop_file.exists() or bool(db.execute("SELECT stopped FROM run").fetchone()[0]):
+                self._sweep(db)
+                stopped = True
+            else:
+                # If a live runner explicitly reports a non-infrastructure failure (e.g.
+                # wall_seconds BUDGET_EXCEEDED right at deadline) while it still holds the
+                # unswept LEASED row, record that failure before _sweep would misclassify
+                # the lease as "lease expired" (infrastructure=True).
+                if (
+                    not infrastructure
+                    and e.state == State.LEASED
+                    and e in self._entries(db)
+                    and not self._pending(db, e)
+                ):
+                    self._retry(db, e, feedback, False)
+                    self._sweep(db)
+                    return
+                if not self._sweep(db):
+                    self._current(db, e)
+                    if self._pending(db, e):
+                        raise ValueError("not retryable")
+                    self._retry(db, e, feedback, infrastructure)
+                    return
+                stopped = True
+        if stopped:
+            raise ValueError("run stopped")
+
+    def reconcile_model_cost(self, e: Entry, key: str, actual_cents: int) -> bool:
+        """Reconcile actual integer-cent spend upward for a recorded model intent.
+
+        Returns True when both run-level and ticket-level cent caps still hold.
+        Never reduces a previously reserved charge or adds an extra turn row.
+        """
+        if type(actual_cents) is not int or actual_cents < 0:
+            raise ValueError("invalid actual cents")
+        with self._transaction() as db:
+            row = db.execute(
+                "SELECT cents FROM intents WHERE key=? AND id=? AND generation=? AND kind='model'",
+                (key, e.ticket.id, e.generation),
+            ).fetchone()
+            if row is None:
+                raise ValueError("unknown model intent")
+            if actual_cents > row["cents"]:
+                db.execute("UPDATE intents SET cents=? WHERE key=?", (actual_cents, key))
+            run = db.execute("SELECT * FROM run").fetchone()
+            spent, local = db.execute(
+                "SELECT total(cents), total(cents) FILTER (WHERE id=?) "
+                "FROM intents WHERE kind='model'",
+                (e.ticket.id,),
+            ).fetchone()
+            return bool(spent <= run["cents"] and local <= round(e.ticket.budget.usd * 100, 8))
 
     def _retry(self, db: sqlite3.Connection, e: Entry, feedback: str, infra: bool) -> None:
         target = e.retry(infra)
