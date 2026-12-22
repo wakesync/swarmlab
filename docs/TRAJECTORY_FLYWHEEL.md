@@ -88,6 +88,8 @@ Older records still group by the available IDs, chat and patch. `records_without
 
 Email scrubbing matches address-shaped text inside punctuation, Markdown, percent-encoded delimiters and identifier suffixes. Decorators, npm scopes, numeric package versions and SCP-style `git@example.com:owner/repo.git` remotes are not addresses. Bare `git@example.com` and personal usernames on similar remotes are scrubbed. The credential guard favors redaction for ambiguous literal defaults, two-string credential pairs and complex expressions. A redacted assistant target is not a usable training example.
 
+The corpus export does not try to work out where a secret ends. Once a credential is detected in a text field, or the field already carries a credential tag from the scrubber, the whole field becomes `[REDACTED]`. Email and home-path tags do not trigger this. A credential in an assistant message or tool argument drops the episode. A record whose patch contains a credential fails the substantive-patch gate. Harvests made before this rule may already have lost their credential tags, so re-harvest them from the ledger.
+
 ## Training Targets
 
 The exports are framework-neutral JSONL. Typical uses:

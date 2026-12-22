@@ -100,10 +100,13 @@ _SCRUB_RULES: tuple[tuple[tuple[str, ...], re.Pattern[str], str], ...] = (
         ),
         "[REDACTED:jwt]",
     ),
+    # An unclosed (or tripled) quote takes the rest of its line, since the value may
+    # contain spaces.
     (
         ("=",),
         re.compile(
-            r"""(?i)\b(?:password|secret)[ \t]*=[ \t]*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&,]+)"""
+            r"""(?i)\b(?:password|secret)[ \t]*=[ \t]*"""
+            r"""(?:"[^"\r\n]*"(?!")|'[^'\r\n]*'(?!')|["'][^\r\n]*|[^\s;&,]+)"""
         ),
         "[REDACTED:credential]",
     ),

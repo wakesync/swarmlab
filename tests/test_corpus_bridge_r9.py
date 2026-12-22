@@ -108,20 +108,24 @@ def test_multiline_secret_tail_absent_from_exported_jsonl(tmp_path: Path) -> Non
         assert _TAIL not in path.read_text(encoding="utf-8"), path
 
 
-def test_redacted_values_with_unrelated_next_line_are_preserved() -> None:
+def test_already_redacted_credential_blanks_field_but_pii_does_not() -> None:
+    """A masked credential proves nothing about its tail, so the field is blanked."""
     for text in (
         'api_key = "[REDACTED]"\nprint("hello")',
-        'api_key = "[REDACTED]"\n# note\nclient = make()',
-        'connect(api_key="[REDACTED]")\n"next statement"',
-        'x = {\n  "api_key": "[REDACTED]",\n  "other": 1\n}',
-        'x = {\n  "api_key": "[REDACTED]"\n}',
-        'f(\n    api_key="[REDACTED]",\n    "other",\n)',
         'Authorization: "[REDACTED]"\nAccept: text/plain',
         'k = os.getenv("API_KEY", "[REDACTED]")\n"doc"',
         'x = ("api_key", "[REDACTED]")\n"doc"',
+        "log [REDACTED:api_key]",
+        "log [REDACTED:some_future_kind]",
+        "log [REDACTED:api_\n...[truncated 92 chars]...\nrest",
+        "log [REDA\n...[truncated 92 chars]...\nrest",
     ):
-        assert detect_credential(text) is None, text
-        assert redact_secrets(text) == text
+        assert redact_secrets(text) == redact_context_field(text) == "[REDACTED]", text
+    for kind in ("email", "home_path", "private_ip"):
+        text = f'by [REDACTED:{kind}] on\n"next"\n...[truncated 92 chars]...\nend'
+        expected = text.replace(f":{kind}", "")
+        assert redact_secrets(text) == redact_context_field(text) == expected
+        assert redact_secrets(expected) == expected
 
 
 def _cpu_seconds(text: str) -> float:
@@ -144,6 +148,12 @@ _SCALING_SHAPES = (
     "auth_one_line",
     "query_long_next_line",
     "quoted_then_spaces",
+    # Nothing to detect below, so every scanner has to read the whole text.
+    "clean_assign",
+    "clean_env_default",
+    "clean_field_names",
+    "clean_auth_spaces",
+    "clean_email_tags",
 )
 
 
@@ -158,6 +168,16 @@ def _scaling_text(shape: str, size: int) -> str:
         return _repeat('Authorization: "v", "x": 1, ', size)
     if shape == "query_long_next_line":
         return _repeat("h?token=ab& ", size // 2) + "\n" + "z" * (size // 2)
+    if shape == "clean_assign":
+        return _repeat("let token = next(it);\n", size)
+    if shape == "clean_env_default":
+        return _repeat('os.getenv("API_KEY", "") # note\n', size)
+    if shape == "clean_field_names":
+        return _repeat('("api_key", "base_url", "model") ', size)
+    if shape == "clean_auth_spaces":
+        return "Authorization:" + " " * size
+    if shape == "clean_email_tags":
+        return _repeat("by [REDACTED:email] ok\n", size)
     return 'api_key = "x"' + " " * size + "z"
 
 
@@ -165,6 +185,8 @@ def _scaling_text(shape: str, size: int) -> str:
 def test_secret_guard_scales_linearly_to_one_mebibyte(shape: str) -> None:
     """Compare CPU growth ratios, not wall-clock limits, so a busy host does not matter."""
     kib = 1024
+    if shape.startswith("clean_"):
+        assert detect_credential(_scaling_text(shape, kib)) is None
     small = _cpu_seconds(_scaling_text(shape, 16 * kib))
     medium = _cpu_seconds(_scaling_text(shape, 64 * kib))
     # 4x input: linear is about 4x, quadratic about 16x. Fail before the slow 1 MiB run.

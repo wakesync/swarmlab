@@ -728,8 +728,8 @@ def test_secret_redaction_in_patch_and_tool_trace(tmp_path: Path) -> None:
         custom_secret,
     ):
         assert secret not in redacted
-    assert "[REDACTED]" in redacted
-    assert "let token = 0;" in redacted
+    assert redacted == "[REDACTED]"
+    assert redact_secrets("let token = 0;") == "let token = 0;"
     # Idempotency check.
     assert redact_secrets(redacted, extra_secrets=(custom_secret,)) == redacted
 
@@ -1888,7 +1888,7 @@ def test_trajectory_budget_and_structured_redaction() -> None:
     assert not step.get("trajectory_clipped")
     assert json.loads(str(step["output_summary"]))["arguments"] == {
         "api_key": "[REDACTED]",
-        "cmd": "export [REDACTED]",
+        "cmd": "[REDACTED]",
     }
     steps.append({"source": "trajectory", "tool": "finish"})
     assert harvest()[0]["trajectory_clipped"]
@@ -1939,7 +1939,13 @@ def test_secret_redaction_patterns_and_extra_secret_idempotency() -> None:
         "alice",
     ):
         assert leaked not in redacted
-    assert "let token = 0;" in redacted
+    # Each line is caught on its own, not just because a neighbour blanked the field.
+    for line in sample.splitlines():
+        if line.startswith(("path=", "let token")):
+            assert "alice" not in redact_secrets(line)
+        else:
+            assert redact_secrets(line) == "[REDACTED]", line
+    assert redact_secrets("let token = 0;") == "let token = 0;"
     assert redact_secrets(redacted) == redacted
 
     # True idempotency when extra_secrets are substrings of "[REDACTED]" or blank.
@@ -2539,7 +2545,7 @@ def test_r6_linear_scaling_repeated_assignments_and_urls() -> None:
 
 
 def test_r7_linear_scaling_cli_flags() -> None:
-    """R7 Blocker 2: _scan_cli_flags scales linearly on all 64 KiB adversarial CLI inputs."""
+    """R7 Blocker 2: _has_cli_credential scales linearly on all 64 KiB adversarial CLI inputs."""
     import time
     from collections.abc import Callable
 
@@ -2548,7 +2554,7 @@ def test_r7_linear_scaling_cli_flags() -> None:
     builders: tuple[tuple[str, Callable[[int], str], bool], ...] = (
         ("curl_repeat", lambda k: "curl " * k + "-u a:b", True),
         ("curl_x_repeat", lambda k: "curl x " * k + " -u : --user", True),
-        ("curl_redacted", lambda k: "curl -u [REDACTED] " * k, False),
+        ("curl_empty_user", lambda k: "curl -u ; " * k, False),
         ("mysql_repeat", lambda k: "mysql " * k + "-psecret", True),
         ("git_u_repeat", lambda k: "git " + "-u a:b " * k, False),
         ("semi_u_repeat", lambda k: ";" * (k * 8) + " -u a:b" * k, True),
@@ -2558,7 +2564,7 @@ def test_r7_linear_scaling_cli_flags() -> None:
     counts_64k = {
         "curl_repeat": 13_107,
         "curl_x_repeat": 9_360,
-        "curl_redacted": 3_400,
+        "curl_empty_user": 6_500,
         "mysql_repeat": 10_922,
         "git_u_repeat": 9_362,
         "semi_u_repeat": 1_920,

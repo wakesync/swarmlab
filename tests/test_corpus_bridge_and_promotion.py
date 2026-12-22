@@ -4509,7 +4509,7 @@ def test_r7_diff_cli_concat_keys_secrets_and_narrow_exemptions_e2e(tmp_path: Pat
         )
 
     # Verify `-api_key = "CANARY"` does not redact only `=` and leave the value.
-    assert redact_secrets(f'-api_key = "{canary}"') == "-[REDACTED]"
+    assert redact_secrets(f'-api_key = "{canary}"') == "[REDACTED]"
     # Verify object detection on bare `secrets` containers vs safe metadata.
     assert detect_in_object({"secrets": {"prod": canary}}) is not None
     assert detect_in_object({"secrets": 0}) is None
@@ -4524,7 +4524,6 @@ def test_r7_diff_cli_concat_keys_secrets_and_narrow_exemptions_e2e(tmp_path: Pat
         'added_tokens = ["x"]',
         "self.own_tokens = arr",
         'facts["token_bytes"] = named[1]',
-        '{\n  "api_key": "[REDACTED]",\n  "other": "ok"\n}',
     )
     for sample in safe_samples:
         assert detect_credential(sample) is None, f"false positive on {sample!r}"

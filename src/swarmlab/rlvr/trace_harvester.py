@@ -34,8 +34,8 @@ Security and quality invariants:
   persisted in ``ledger/attempts/`` alongside a consistent non-escalated screen
   signal and zero full-verification receipts.
 - All text fields (``patch_diff``, ``tool_trace``, ``model_id``,
-  ``witness_meta``) pass through deterministic, idempotent secret redaction
-  plus ``swarmlab.harness.scrub.scrub_text``.
+  ``witness_meta``) pass through deterministic, idempotent secret redaction. A
+  credential, or a credential tag left by ``scrub_text``, blanks its whole field.
 - Output files refuse symlinks and write atomically via temp file + fsync +
   ``os.replace`` with cross-run incremental deduplication keyed on
   ``(attempt_id, receipt_id)``.
@@ -1935,7 +1935,7 @@ def _build_tool_trace(
                 encoded = "... [TRUNCATED]"
             entry = {**entry, field: ""}
         # For non-llm.turn trajectory steps, output_summary is tool context:
-        # prefer whole-field redaction over partial masking if any credential is present.
+        # a literal extra secret blanks the whole field too, not just a detected credential.
         ctx_output: str | None = None
         if (
             entry.get("source") == "trajectory"

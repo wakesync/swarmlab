@@ -40,8 +40,9 @@ Security and quality invariants:
   ``NaN``/``Infinity`` constants, numeric overflow, excessive nesting, and
   duplicate object keys).
 - Validates canonical ``record_id == compute_record_id(attempt_id, receipt_id)``
-  and defensively re-applies ``redact_secrets`` and ``scrub_text`` on every text
-  field and exported identifier, including caller-supplied ``extra_secrets``.
+  and defensively re-applies ``redact_secrets`` on every text field and exported
+  identifier, including caller-supplied ``extra_secrets``. A credential, or a
+  credential tag left by ``scrub_text``, blanks its whole field.
 - Vacuous, empty, or header-only/change-free ``patch_diff`` NEVER enters SFT or
   DPO ``chosen``.
 - Positive traces require canonical ``witness_meta["security_acceptance"] is True``,
@@ -1608,7 +1609,12 @@ def _compute_split_keys_by_attempt(
     # unexported or chat-dropped ones) so related families stay connected.
     for trace in all_traces:
         att_node = _union_lineage(trace)
-        norm_patch = _normalize_substantive_patch(trace.patch_diff)
+        # Blanked patches cannot be told apart, so group them rather than risk a split leak.
+        norm_patch = (
+            _REDACTED
+            if trace.patch_diff == _REDACTED
+            else _normalize_substantive_patch(trace.patch_diff)
+        )
         if norm_patch is not None:
             patch_digest = hashlib.sha256(norm_patch.encode("utf-8")).hexdigest()
             patch_key = json.dumps([trace.problem_id, trace.base_sha, patch_digest])
