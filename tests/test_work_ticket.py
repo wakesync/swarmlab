@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 from collections.abc import Callable
+from itertools import permutations
 from pathlib import Path
 from typing import Any
 
@@ -227,6 +228,23 @@ def test_owned_files_must_be_present_unique_and_disjoint_from_read_first() -> No
     assert codes(payload(read_first=["src/swarmlab/harness"])) == {"owned_read_overlap"}
 
 
+@pytest.mark.parametrize("field", ["owned_files", "read_first"])
+@pytest.mark.parametrize("parent", ["tests/unit", "TESTS/Unit"])
+def test_parent_and_child_in_one_list_rejected(field: str, parent: str) -> None:
+    base = [SOURCE, TEST] if field == "owned_files" else []
+    paths = [*base, parent, "tests/unit/test_a.py"]
+    report = lint(payload() | {field: paths})
+    assert [(error.code, error.field) for error in report.errors] == [("path_overlap", field)]
+    assert lint(payload() | {field: paths[::-1]}) == report
+    # A shared name prefix is not a shared directory.
+    assert lint(payload() | {field: [*base, "tests/unit", "tests/unit_a.py"]}).ok
+
+
+def test_case_variant_report_does_not_depend_on_list_order() -> None:
+    paths = [SOURCE, TEST, SOURCE.upper()]
+    assert lint(payload(owned_files=paths)) == lint(payload(owned_files=paths[::-1]))
+
+
 @pytest.mark.parametrize(
     "path",
     [
@@ -286,10 +304,37 @@ def test_ordinary_paths_are_not_sensitive() -> None:
         assert not is_sensitive_path(path)
 
 
+def test_a_listed_sensitive_path_does_not_cover_its_tests() -> None:
+    assert is_sensitive_path("src/swarmlab/cluster/coordinator.py")
+    assert not is_sensitive_path("tests/test_coordinator_leases.py")
+
+
 @pytest.mark.parametrize("changed", [SOURCE, SOURCE.upper(), "src/swarmlab/harness"])
 def test_open_pr_overlap_rejected(changed: str) -> None:
     assert codes(payload(), open_pr_files=["README.md", changed]) == {"open_pr_overlap"}
     assert codes(payload(), open_pr_files=["README.md", SOURCE + "x"]) == set()
+
+
+INEXACT_OPEN_PATHS = [
+    f"./{TEST}",
+    f"/{TEST}",
+    "tests//test_thing.py",
+    "tests\\test_thing.py",
+    "tests/../tests/test_thing.py",
+    "tests/*.py",
+    "/",
+    "///",
+]
+
+
+@pytest.mark.parametrize("path", [*INEXACT_OPEN_PATHS, f" {TEST} ", "", " "])
+def test_inexact_open_pr_paths_raise(path: str) -> None:
+    with pytest.raises(ValueError, match="invalid open PR file"):
+        lint(payload(), open_pr_files=["README.md", path])
+
+
+def test_open_pr_directory_may_end_with_a_slash() -> None:
+    assert codes(payload(), open_pr_files=["src/swarmlab/harness/"]) == {"open_pr_overlap"}
 
 
 # Dependencies
@@ -341,6 +386,25 @@ def test_missing_and_repeated_ids_rejected() -> None:
     assert codes(payload(), payload()) == {"duplicate_id"}
     assert codes(payload(), payload(id="a")) == {"duplicate_id"}
     assert lint_tickets([]).codes == {"empty_set"}
+
+
+def test_case_colliding_ids_report_does_not_depend_on_input_order() -> None:
+    items = [payload(id=name) for name in ("A", "a", "B")]
+    report = lint(*items)
+    assert [(error.ticket, error.code) for error in report.errors] == [("A", "duplicate_id")]
+    assert "'A', 'a'" in report.errors[0].message
+    for order in permutations(items):
+        assert lint(*order) == report
+
+
+def test_duplicate_ids_do_not_hide_a_cycle() -> None:
+    own_cycle = [payload(depends_on=["A"]), payload()]
+    split_cycle = [payload(depends_on=["B"]), payload(), payload(id="B", depends_on=["A"])]
+    for items in (own_cycle, split_cycle):
+        report = lint(*items)
+        assert report.codes == {"duplicate_id", "dependency_cycle"}
+        for order in permutations(items):
+            assert lint(*order) == report
 
 
 # Checks
@@ -452,8 +516,14 @@ def test_speedup_below_thirty_percent_rejected() -> None:
     assert codes(payload("test_speed", proof=proof)) == {"proof_speedup"}
 
 
-def test_refactor_may_not_own_its_behavior_tests() -> None:
-    assert codes(payload("refactor", owned_files=[SOURCE, TEST])) == {"proof_scope"}
+@pytest.mark.parametrize("owned", [TEST, "tests", "TESTS/test_thing.py", "Tests"])
+def test_refactor_may_not_own_its_behavior_tests(owned: str) -> None:
+    assert codes(payload("refactor", owned_files=[SOURCE, owned])) == {"proof_scope"}
+
+
+@pytest.mark.parametrize("owned", ["tests", "TESTS/test_thing.py"])
+def test_bugfix_must_own_the_exact_proof_file(owned: str) -> None:
+    assert codes(payload(owned_files=[SOURCE, owned])) == {"proof_scope"}
 
 
 def test_new_test_must_own_and_run_a_test_file() -> None:
@@ -502,6 +572,12 @@ def test_report_does_not_depend_on_input_order() -> None:
         ("tickets: [&a {id: A}, *a]\n", True),
         ("id: !!python/object:os.system x\n", True),
         ("id: A\n---\nid: B\n", True),
+        ("id: !!bool maybe\n", True),
+        ("id: !!timestamp nope\n", True),
+        ("id: !!int nope\n", True),
+        ('id: !!int ""\n', True),
+        ("id: 2026-99-99\n", True),
+        ("id: 1" + ":1" * 200 + ".5\n", True),  # Base-60 float too large to convert.
         ("", True),
     ],
 )
@@ -521,6 +597,15 @@ def test_directory_loads_every_ticket_file(tmp_path: Path) -> None:
     assert lint_payloads(payloads).ok
 
 
+def test_unlistable_directory_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def deny(_: Path) -> None:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(Path, "iterdir", deny)
+    with pytest.raises(TicketFileError, match="Permission denied"):
+        load_ticket_payloads(tmp_path)
+
+
 def test_unsupported_oversized_and_non_utf8_files_rejected(tmp_path: Path) -> None:
     contents = {"a.txt": b"{}", "b.json": b" " * 1_048_577, "c.json": b"\xff"}
     for name, content in contents.items():
@@ -538,12 +623,23 @@ def test_open_pr_file_formats(tmp_path: Path) -> None:
         ('{"182": ["a"], "183": ["b"]}', ("a", "b")),
         ("a\n\nb\n", ("a", "b")),
         ("[]", ()),
+        (f" {TEST} \n  \ntests/\n", (TEST, "tests")),
+        (json.dumps([f" {TEST} ", "tests/"]), (TEST, "tests")),
     ):
         path.write_text(text)
         assert parse_open_pr_files(path) == expected
-    for text in ("", " \n", "[1]", '[""]', '{"182": "a"}', "[", '{"1": [], "1": []}'):
+    for text in ("", " \n", "[1]", '[""]', '[" "]', '{"182": "a"}', "[", '{"1": [], "1": []}'):
         path.write_text(text)
         with pytest.raises(TicketFileError):
+            parse_open_pr_files(path)
+
+
+@pytest.mark.parametrize("entry", INEXACT_OPEN_PATHS)
+def test_open_pr_file_rejects_inexact_paths_in_every_format(tmp_path: Path, entry: str) -> None:
+    path = tmp_path / "open"
+    for text in (f"README.md\n{entry}\n", json.dumps([entry]), json.dumps({"182": [entry]})):
+        path.write_text(text)
+        with pytest.raises(TicketFileError, match="invalid open PR file"):
             parse_open_pr_files(path)
 
 
@@ -592,8 +688,14 @@ def test_cli_reports_violations(run: Callable[..., tuple[int, str, str]], tmp_pa
 def test_cli_reports_unreadable_input(
     run: Callable[..., tuple[int, str, str]], tmp_path: Path
 ) -> None:
+    bad_tag = tmp_path / "bad.yaml"
+    bad_tag.write_text("id: !!bool maybe\n")
+    bad_open = tmp_path / "open.txt"
+    bad_open.write_text("./tests/test_task_board.py\n")
     for args in (
         (tmp_path / "missing.yaml",),
+        (bad_tag,),
+        (EXAMPLES, "--open-pr-files", bad_open),
         (EXAMPLES, "--open-pr-files", tmp_path / "missing"),
         (EXAMPLES, "--frozen-path", "src/*"),
     ):

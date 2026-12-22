@@ -19,6 +19,7 @@ import re
 from collections.abc import Callable, Hashable, Iterable, Sequence
 from dataclasses import dataclass as plain_dataclass
 from enum import StrEnum
+from itertools import combinations
 from pathlib import Path
 from typing import Annotated, Any, cast
 
@@ -318,6 +319,17 @@ def _path_problem(path: str) -> tuple[str, str] | None:
     return None
 
 
+def _repository_paths(paths: Iterable[str], label: str) -> tuple[str, ...]:
+    """Drop trailing slashes. Raise ``ValueError`` on a path that could never match a file."""
+    result: list[str] = []
+    for raw in paths:
+        path = raw.rstrip("/")
+        if problem := _path_problem(path):
+            raise ValueError(f"invalid {label} {raw!r}: {problem[1]}")
+        result.append(path)
+    return tuple(result)
+
+
 def _overlaps(left: str, right: str) -> bool:
     """True for the same path or when one contains the other, ignoring case."""
     a, b = left.casefold().rstrip("/") + "/", right.casefold().rstrip("/") + "/"
@@ -325,7 +337,12 @@ def _overlaps(left: str, right: str) -> bool:
 
 
 def is_sensitive_path(path: str) -> bool:
-    """True for auth, sandbox, verifier, CI and secret paths, including their tests."""
+    """True if ``path`` contains a ``_SENSITIVE_WORD`` or overlaps one of ``_SENSITIVE_PATHS``.
+
+    Tests follow the same rule and are not linked to the code they cover.
+    ``tests/test_sandbox_witness.py`` is sensitive by its words, but
+    ``tests/test_coordinator_leases.py`` is not: ``coordinator.py`` is listed only as a path.
+    """
     return _SENSITIVE_WORD.search(path.casefold()) is not None or any(
         _overlaps(path, sensitive) for sensitive in _SENSITIVE_PATHS
     )
@@ -363,13 +380,15 @@ def _check_allowed(argv: tuple[str, ...]) -> bool:
 
 
 def _lint_paths(paths: tuple[str, ...], field: str, emit: _Emit) -> None:
-    seen: set[str] = set()
     for path in paths:
         if problem := _path_problem(path):
             emit(problem[0], field, f"{path!r}: {problem[1]}")
-        if path.casefold() in seen:
-            emit("duplicate_path", field, f"{path!r} is listed more than once")
-        seen.add(path.casefold())
+    # Sorted, so the reported pair does not depend on list order.
+    for left, right in combinations(sorted(paths), 2):
+        if left.casefold() == right.casefold():
+            emit("duplicate_path", field, f"{left!r} is listed more than once")
+        elif _overlaps(left, right):
+            emit("path_overlap", field, f"{left!r} overlaps {right!r}")
 
 
 def _lint_owned(
@@ -461,10 +480,14 @@ def _lint_proof(ticket: WorkTicket, emit: _Emit) -> None:
     for node in nodes:
         if not any(_covers(selected, node) for selected in checked):
             emit("check_coverage", "check", f"check does not run proof test {node!r}")
-        owned = _node_file(node) in ticket.owned_files
-        if kind is TicketKind.REFACTOR and owned:
-            emit("proof_scope", "proof.command", f"refactor may not own its proof test {node!r}")
-        elif kind is not TicketKind.REFACTOR and not owned:
+        file = _node_file(node)
+        if kind is TicketKind.REFACTOR:
+            # Owning a parent directory or a case variant also owns the test.
+            if any(_overlaps(file, path) for path in ticket.owned_files):
+                emit(
+                    "proof_scope", "proof.command", f"refactor may not own its proof test {node!r}"
+                )
+        elif file not in ticket.owned_files:
             emit("proof_scope", "proof.command", f"file of {node!r} must be in owned_files")
         if kind is TicketKind.BUGFIX and "::" not in node:
             emit("proof_command", "proof.command", f"{node!r} must name the new test, not a file")
@@ -503,28 +526,25 @@ def lint_tickets(
     """Check a complete ticket set. Extra frozen paths add to the built-in list.
 
     Tickets may share an owned file: the scheduler's file locks keep them apart.
+    Raises ``ValueError`` if an open-PR or extra frozen path is not an exact repository path.
     """
-    extra = tuple(path.rstrip("/") for path in extra_frozen_paths)
-    for path in extra:
-        if problem := _path_problem(path):
-            raise ValueError(f"invalid frozen path {path!r}: {problem[1]}")
-    frozen = (*FROZEN_PATHS, *extra)
-    open_files = tuple(sorted(set(open_pr_files)))
+    frozen = (*FROZEN_PATHS, *_repository_paths(extra_frozen_paths, "frozen path"))
+    open_files = tuple(sorted(set(_repository_paths(open_pr_files, "open PR file"))))
     errors: set[TicketLintError] = set()
 
     if not tickets:
         errors.add(TicketLintError("", "empty_set", "tickets", "no tickets to lint"))
     ids = {ticket.id for ticket in tickets}
-    seen: set[str] = set()
+    by_name: dict[str, list[str]] = {}
+    graph: dict[str, tuple[str, ...]] = {}
     for ticket in tickets:
+        by_name.setdefault(ticket.id.casefold(), []).append(ticket.id)
+        # Tickets that share an ID pool their dependencies, so none can hide a cycle.
+        graph[ticket.id] = tuple(sorted({*graph.get(ticket.id, ()), *ticket.depends_on}))
 
         def emit(code: str, field: str, message: str, ticket_id: str = ticket.id) -> None:
             errors.add(TicketLintError(ticket_id, code, field, message))
 
-        # Branch names use the ID, so IDs that differ only by case also collide.
-        if ticket.id.casefold() in seen:
-            emit("duplicate_id", "id", "another ticket uses this ID")
-        seen.add(ticket.id.casefold())
         for dep in ticket.depends_on:
             if dep not in ids:
                 emit("missing_dependency", "depends_on", f"{dep!r} is not in the ticket set")
@@ -536,7 +556,13 @@ def lint_tickets(
         _lint_scope(ticket, emit)
         _lint_proof(ticket, emit)
 
-    for cycle in _cycles({ticket.id: ticket.depends_on for ticket in tickets}):
+    # Branch names use the ID, so IDs that differ only by case also collide.
+    for group in by_name.values():
+        if len(group) > 1:
+            names = ", ".join(map(repr, sorted(group)))
+            message = f"IDs must be unique, ignoring case: {names}"
+            errors.add(TicketLintError(min(group), "duplicate_id", "id", message))
+    for cycle in _cycles(graph):
         route = " -> ".join((*cycle, cycle[0]))
         errors.add(TicketLintError(cycle[0], "dependency_cycle", "depends_on", route))
     return TicketLintReport(tuple(sorted(ticket.id for ticket in tickets)), tuple(sorted(errors)))
@@ -627,9 +653,13 @@ def _parse(text: str, source: str, *, is_yaml: bool) -> object:
         if is_yaml:
             return cast(object, yaml.load(text, Loader=_StrictLoader))
         return cast(object, json.loads(text, object_pairs_hook=_unique_pairs))
-    except (yaml.YAMLError, ValueError, RecursionError) as exc:
-        reason = "nesting too deep" if isinstance(exc, RecursionError) else str(exc)
-        raise TicketFileError(f"{source}: cannot parse: {reason}") from exc
+    except RecursionError as exc:
+        raise TicketFileError(f"{source}: cannot parse: nesting too deep") from exc
+    except (yaml.YAMLError, ValueError) as exc:
+        raise TicketFileError(f"{source}: cannot parse: {exc}") from exc
+    except (LookupError, AttributeError, TypeError, OverflowError) as exc:
+        # PyYAML leaks these for a scalar that does not fit its tag, such as "!!bool maybe".
+        raise TicketFileError(f"{source}: cannot parse: malformed value ({exc})") from exc
 
 
 def parse_ticket_text(
@@ -667,10 +697,13 @@ def load_ticket_payloads(path: Path) -> tuple[tuple[str, object], ...]:
     """Read a .json, .yaml or .yml file, or every such file directly inside a directory."""
     suffixes = (".json", ".yaml", ".yml")
     files = [path]
-    if path.is_dir():
-        files = sorted(item for item in path.iterdir() if item.suffix in suffixes)
-        if not files:
-            raise TicketFileError(f"no ticket files in {path}")
+    try:
+        if path.is_dir():
+            files = sorted(item for item in path.iterdir() if item.suffix in suffixes)
+    except OSError as exc:
+        raise TicketFileError(f"cannot read {path}: {exc.strerror}") from exc
+    if not files:
+        raise TicketFileError(f"no ticket files in {path}")
     payloads: list[tuple[str, object]] = []
     for file in files:
         if file.suffix not in suffixes:
@@ -683,21 +716,27 @@ def parse_open_pr_files(path: Path) -> tuple[str, ...]:
     """Read open-PR files: a JSON list, a JSON object of PR to list, or one path per line.
 
     An empty file is an error, so a failed listing command cannot pass as "no open PRs".
-    Write ``[]`` when there are none.
+    Write ``[]`` when there are none. Surrounding whitespace and trailing slashes are
+    dropped, and blank lines are skipped. Any other inexact path is an error, because it
+    would silently match nothing.
     """
     text = _read(path)
     if not text.strip():
         raise TicketFileError(f"{path.name}: empty, use [] for no open PR files")
-    if text.lstrip()[0] not in "[{":
-        return tuple(line.strip() for line in text.splitlines() if line.strip())
-    data = _parse(text, path.name, is_yaml=False)
-    groups = list(cast(dict[str, object], data).values()) if isinstance(data, dict) else [data]
     files: list[str] = []
-    for group in groups:
-        if not isinstance(group, list):
-            raise TicketFileError(f"{path.name}: expected lists of file paths")
-        for item in cast(list[object], group):
-            if not isinstance(item, str) or not item.strip("/ "):
-                raise TicketFileError(f"{path.name}: file paths must be non-empty strings")
-            files.append(item)
-    return tuple(files)
+    if text.lstrip()[0] not in "[{":
+        files = [line.strip() for line in text.splitlines() if line.strip()]
+    else:
+        data = _parse(text, path.name, is_yaml=False)
+        groups = list(cast(dict[str, object], data).values()) if isinstance(data, dict) else [data]
+        for group in groups:
+            if not isinstance(group, list):
+                raise TicketFileError(f"{path.name}: expected lists of file paths")
+            for item in cast(list[object], group):
+                if not isinstance(item, str):
+                    raise TicketFileError(f"{path.name}: file paths must be strings")
+                files.append(item.strip())
+    try:
+        return _repository_paths(files, "open PR file")
+    except ValueError as exc:
+        raise TicketFileError(f"{path.name}: {exc}") from exc
