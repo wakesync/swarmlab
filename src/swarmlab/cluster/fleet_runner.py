@@ -30,6 +30,8 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
+import fcntl
+import hashlib
 import itertools
 import json
 import logging
@@ -51,7 +53,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from typing import Any, Literal, Never, cast
+from typing import Any, BinaryIO, Literal, Never, cast
 from urllib.parse import urlsplit
 
 import yaml
@@ -366,6 +368,16 @@ def _load_archive(
     return _parse_archive_envelope(raw_text)
 
 
+def _clean_archive_temps(path: Path) -> str:
+    # Caller owns this archive's lock, not other archives in the directory.
+    prefix = f".niche-archive-{hashlib.sha256(os.fsencode(path.name)).hexdigest()}-"
+    for stale in path.parent.glob(f"{prefix}*.tmp"):
+        with contextlib.suppress(OSError):
+            if stat.S_ISREG(stale.lstat().st_mode):
+                stale.unlink()
+    return prefix
+
+
 def _save_archive(
     path: Path,
     archive: NicheArchive,
@@ -413,7 +425,7 @@ def _save_archive(
         raise ValueError(
             f"serialized niche archive exceeds maximum size of {_MAX_ARCHIVE_BYTES} bytes"
         )
-    fd, tmp = tempfile.mkstemp(prefix=".niche-archive-", suffix=".tmp", dir=path.parent)
+    fd, tmp = tempfile.mkstemp(prefix=_clean_archive_temps(path), suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as handle:
             fd = -1
@@ -1429,6 +1441,7 @@ class FleetRunner:
         # Per-process generation: episode identity (rollout, agent, vm, lease) is
         # unique across restarts of the same run_id, with or without a board.
         self.generation = secrets.token_hex(4)
+        self._status_lease: BinaryIO | None = None
         self._phase = "running"
         self._summary = FleetSummary()
         self._replays: ThreadPoolExecutor | None = None
@@ -1491,6 +1504,7 @@ class FleetRunner:
         )
         _reject_symlink_path(archive_path, trusted_root=config.ledger_root)
         with snapshot_lock(archive_path):
+            _clean_archive_temps(archive_path)
             self._initialize_locked(archive_path)
 
     def _initialize_locked(self, archive_path: Path) -> None:
@@ -1628,14 +1642,16 @@ class FleetRunner:
         self._archive = archive
 
     @contextlib.contextmanager
-    def _archive_update(self) -> Generator[None]:
+    def _archive_update(self, problem_id: str, operation: str) -> Generator[bool]:
         """Serialize local reservations first, then rebase on the latest disk state."""
-        with self._archive_lock:
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(self._archive_lock)
             path = self._archive_path
             if path is None or self._archive is None:
-                yield
+                yield False
                 return
-            with snapshot_lock(path):
+            try:
+                stack.enter_context(snapshot_lock(path))
                 loaded = _load_archive(path, trusted_root=self._config.ledger_root)
                 if loaded is None:
                     raise ValueError("niche archive disappeared during run")
@@ -1648,7 +1664,20 @@ class FleetRunner:
                 ):
                     raise ValueError("niche archive configuration changed during run")
                 self._archive = current
-                yield
+            except (OSError, ValueError) as exc:
+                stack.close()
+                self._emit(
+                    "niche.error",
+                    {
+                        "problem_id": problem_id,
+                        "operation": operation,
+                        "error_type": type(exc).__name__,
+                        "error": str(exc)[:256],
+                    },
+                )
+                yield False
+                return
+            yield True
 
     @property
     def budget(self) -> BudgetMeter:
@@ -1931,8 +1960,23 @@ class FleetRunner:
         # Keep the v1 latest snapshot for existing consumers. A generation is
         # unique even when siblings reuse the same run_id.
         sibling = path.parent / f"{path.name}.runs" / f"{self.generation}.json"
-        self._publish_status(sibling, data)
-        self._publish_status(path, data)
+        with snapshot_lock(path):
+            self._publish_status(sibling, data)
+            if self._status_lease is not None:
+                self._status_lease.close()
+                self._status_lease = None
+            if self._phase != "stopped":
+                self._status_lease = sibling.open("rb")
+                fcntl.flock(self._status_lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            self._publish_status(path, data)
+            # Active generations hold their current inode until replacement or exit.
+            files = sorted(sibling.parent.glob("*.json"), key=lambda p: p.lstat().st_mtime_ns)
+            for old in files[:-32]:
+                if not stat.S_ISREG(old.lstat().st_mode):
+                    continue
+                with contextlib.suppress(OSError), old.open("rb") as handle:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    old.unlink()
 
     @staticmethod
     def _publish_status(path: Path, data: bytes) -> None:
@@ -2773,7 +2817,9 @@ class FleetRunner:
         event_payload: dict[str, object] | None = None
         error_payload: dict[str, object] | None = None
         returned_result: InsertResult | None = None
-        with self._archive_update():
+        with self._archive_update(problem.problem_id, "insert") as ready:
+            if not ready:
+                return None
             archive = self._archive
             envelope = self._archive_envelope
             if archive is None or envelope is None:
@@ -3236,9 +3282,10 @@ class FleetRunner:
         """Persist ``record_selection`` only after a verified seed has booted on a worker."""
         event_payload: dict[str, object] | None = None
         error_payload: dict[str, object] | None = None
-        with self._archive_update():
+        with self._archive_update(reservation.problem_id, "select") as ready:
             if (
-                reservation.committed
+                not ready
+                or reservation.committed
                 or reservation.released
                 or self._archive is None
                 or self._archive_path is None

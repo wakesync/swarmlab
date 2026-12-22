@@ -1,5 +1,5 @@
-// covered_files: src/swarmlab/core/fleet_runner.py, src/swarmlab/cluster/fleet_runner.py, src/swarmlab/harness/live_agent.py
-// last_checked_digest: b169d9918c373964762829880c121934c9148c2aac0c4e9d8c2186bd05f1f891
+// covered_files: src/swarmlab/core/fleet_runner.py, src/swarmlab/cluster/fleet_runner.py, src/swarmlab/harness/live_agent.py, src/swarmlab/harness/file_lock.py
+// last_checked_digest: a469db76a4bd5d7f9d2b40590ef6ea157c8e43d69f2436aaa0210c1705c2a26d
 // One accepted episode. A deadline and a second signal share the force edge.
 module fleet_runner_lifecycle {
   type Fleet = { phase: str, reason: str, grace: bool, overridden: bool, fatal: bool, code: int, work: str,
@@ -8,7 +8,8 @@ module fleet_runner_lifecycle {
   action init = s' = { phase: "running", reason: "none", grace: false, overridden: false, fatal: false, code: 0,
     work: "idle", usage: 0, receipts: 0, pipe_open: true, reader_owner: "none", reader_closed: 0 }
   val verifying = Set("verifying_sync", "verifying_async").contains(s.work)
-  val pending = verifying or s.work == "queued"
+  val waiting = s.work == "waiting_relay"
+  val pending = verifying or waiting or s.work == "queued"
   val accepting = s.phase == "running" and s.work == "idle"
   val ordinary = Set("signal", "budget").contains(s.reason)
   def reason_after(requested: str): str =
@@ -24,7 +25,9 @@ module fleet_runner_lifecycle {
     all { accepting, s' = { ...s, work: "queued", usage: 1 } },
     all { accepting, s' = { ...s, work: "verifying_sync", usage: 1 } },
     all { s.work == "queued", s' = s.with("work", "verifying_async") },
-    all { verifying, s' = { ...s, work: "published", grace: ordinary, receipts: s.receipts + 1 } },
+    all { verifying, s' = s.with("work", "waiting_relay") },
+    all { waiting, s' = s.with("work", "infrastructure_timeout") },
+    all { waiting, s' = { ...s, work: "published", grace: ordinary, receipts: s.receipts + 1 } },
     all { s.phase == "running", s' = s.with("phase", "draining_normal") },
     stop("signal"), stop("budget"), stop("strict_jail_error"),
     all { s.phase == "draining_stop", s' = { ...s, phase: "escalated",

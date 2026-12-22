@@ -47,7 +47,7 @@ class Fleet:
 
     @property
     def pending(self) -> bool:
-        return self.work in ("queued", "verifying_async", "verifying_sync")
+        return self.work in ("queued", "verifying_async", "verifying_sync", "waiting_relay")
 
 
 class Lifecycle:
@@ -71,10 +71,10 @@ class Lifecycle:
                 yield from ("queued", "verifying_sync")
         if state.work == "queued":
             yield "start"
-        elif state.usage and may_publish(
-            cancelled=state.work == "cancelled", published=bool(state.receipts)
-        ):
-            yield "publish"
+        elif state.work in ("verifying_async", "verifying_sync"):
+            yield "waiting_relay"
+        elif state.work == "waiting_relay":
+            yield from ("publish", "infrastructure_timeout")
         yield from ("signal", "budget", "strict_jail_error")
         if state.phase == "draining_stop":
             yield "force"
@@ -89,6 +89,8 @@ class Lifecycle:
                 return state
             case "queued" | "verifying_sync":
                 return replace(state, work=action, usage=1)
+            case "waiting_relay" | "infrastructure_timeout":
+                return replace(state, work=action)
             case "start":
                 return replace(state, work="verifying_async")
             case "publish":

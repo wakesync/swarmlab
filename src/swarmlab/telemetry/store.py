@@ -78,13 +78,16 @@ class TelemetryStore:
         deadline = time.monotonic() + 30.0
         while True:
             try:
+                remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+                self._conn.execute(f"PRAGMA busy_timeout={remaining_ms}")
                 self._conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                self._conn.execute("PRAGMA busy_timeout=30000")
                 break
             except sqlite3.OperationalError as exc:
                 if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
                     self._conn.close()
                     raise
-                time.sleep(0.02)
+                time.sleep(max(0.0, min(0.02, deadline - time.monotonic())))
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         for statement in _SCHEMA:

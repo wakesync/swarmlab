@@ -41,6 +41,7 @@ import base64
 import contextlib
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -2982,6 +2983,9 @@ def _load_relay_batches(
         raise ValueError(f"Invalid relay batches: {path.name}") from exc
     if any(not batch or any(rid not in receipts for rid in batch) for batch in batches):
         raise ValueError(f"Invalid relay batches: {path.name}")
+    # A kill after receipt creation but before relay replacement loses grouping.
+    # Orphans import as singletons: an eligible PASS can count at quorum one,
+    # never at higher quorum. Do not infer replicate membership from attempt IDs.
     known = {rid for batch in batches for rid in batch}
     imports = [
         [r.receipt_id]
@@ -3024,17 +3028,19 @@ def verify_ledger_attempt(
         return None
     if not is_substantive_unified_diff(attempt.patch_diff):
         return None
-    try:
-        receipts = {r.receipt_id: r for r in store.list_receipts(problem.problem_id)}
-        batches = _load_relay_batches(
-            root,
-            problem,
-            receipts,
-            attempts={attempt.attempt_id: attempt},
-            persist_imports=False,
-        )
-    except (ValueError, OSError):
-        return None
+    # Archive callers take archive first. Lock errors must not look like invalid evidence.
+    with snapshot_lock(root / "relay" / f"{problem.problem_id}.json"):
+        try:
+            receipts = {r.receipt_id: r for r in store.list_receipts(problem.problem_id)}
+            batches = _load_relay_batches(
+                root,
+                problem,
+                receipts,
+                attempts={attempt.attempt_id: attempt},
+                persist_imports=False,
+            )
+        except ValueError:
+            return None
     for batch in batches:
         if len(batch) < min_replicates:
             continue
@@ -3091,8 +3097,13 @@ def guarded_frontier(
     policy: relay.Policy,
     *,
     baseline_metric: float | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> tuple[relay.SeedCandidate | None, float, list[list[str]], set[str]]:
-    with snapshot_lock(root / "relay" / f"{problem.problem_id}.json"):
+    with snapshot_lock(
+        root / "relay" / f"{problem.problem_id}.json",
+        timeout=1.5,
+        check=lambda: _check_publication(cancelled),
+    ):
         return _locked_frontier(root, problem, floor, policy, baseline_metric=baseline_metric)
 
 
@@ -3141,6 +3152,11 @@ def _locked_frontier(
 DEFAULT_POLICY = relay.Policy()
 
 
+def _check_publication(cancelled: Callable[[], bool] | None) -> None:
+    if cancelled is not None and cancelled():
+        raise ReplayDeferred
+
+
 def record_live_attempt(
     ledger_root: Path,
     problem: ProblemSpec,
@@ -3155,6 +3171,7 @@ def record_live_attempt(
     policy: relay.Policy = DEFAULT_POLICY,
     additional: Sequence[VerificationReceipt] = (),
     baseline_metric: float | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> RecordedAttempt:
     """Persist problem, attempt, receipt, trajectory and the scrubbed full transcript.
 
@@ -3172,7 +3189,10 @@ def record_live_attempt(
     if leak is not None:
         raise SensitivePatchError(f"patch contains sensitive content ({leak}); not persisted")
     # Importers must not observe receipts between their creation and batch publication.
-    with snapshot_lock(ledger_root / "relay" / f"{problem.problem_id}.json"):
+    with snapshot_lock(
+        ledger_root / "relay" / f"{problem.problem_id}.json",
+        check=lambda: _check_publication(cancelled),
+    ):
         return _record_locked(
             ledger_root,
             problem,
@@ -4071,8 +4091,6 @@ class LiveMicroVMAgent:
             return outcome
         if hint:
             self._parent_attempt_id = hint.seed_attempt_id
-        if seed and hint and hint.seed_attempt_id and self._on_seed_committed is not None:
-            self._on_seed_committed(hint.seed_attempt_id)
         outcome.session_node = session.node
         outcome.session_daemon_id = session.daemon_id
         self._emit(
@@ -4125,6 +4143,8 @@ class LiveMicroVMAgent:
                 if seed_candidate is not None:
                     referee_incumbent = seed_candidate.metric
         try:
+            if seed and hint and hint.seed_attempt_id and self._on_seed_committed is not None:
+                self._on_seed_committed(hint.seed_attempt_id)
             meter = (
                 ResourceMeter(10**9, int(self._budget.cap_usd * 1e6), 86400) if limits.v2 else None
             )
@@ -4269,7 +4289,17 @@ class LiveMicroVMAgent:
             outcome.status = "submitted"
 
         def submit() -> None:
-            self._submit(diff, session, prompt_text, messages, steps, outcome)
+            try:
+                self._submit(diff, session, prompt_text, messages, steps, outcome)
+            except TimeoutError as exc:
+                # Both sync and deferred callers account infrastructure failures,
+                # never a candidate verdict, when publication could not begin.
+                outcome.status = "worker_error"
+                outcome.error = f"submission infrastructure: {exc}"
+                logging.getLogger(__name__).error(
+                    "Submission infrastructure timeout for %s; check ledger before retrying",
+                    self._problem.problem_id,
+                )
 
         if self.defer_submission:
             self.pending_submission = submit
@@ -4665,6 +4695,7 @@ class LiveMicroVMAgent:
                         self._evidence_floor,
                         self._policy,
                         baseline_metric=effective_baseline,
+                        cancelled=self._replay_cancelled,
                     )
                 reference = seed_candidate.metric if seed_candidate else effective_baseline
                 direction = problem.verifier.direction.value
@@ -4762,6 +4793,7 @@ class LiveMicroVMAgent:
                     self._evidence_floor,
                     self._policy,
                     baseline_metric=effective_baseline,
+                    cancelled=self._replay_cancelled,
                 )
             reference = seed.metric if seed else effective_baseline
             minimize = problem.verifier.direction.value == "minimize"
@@ -4861,8 +4893,7 @@ class LiveMicroVMAgent:
             },
         }
         with self._ledger_lock:
-            # Publication linearizes here, not at RPC completion. Cancellation
-            # may have won while we were waiting behind another ledger writer.
+            # The final cancellation check is inside the relay lock.
             if self._replay_cancelled is not None and self._replay_cancelled():
                 raise ReplayDeferred
             recorded = record_live_attempt(
@@ -4878,6 +4909,7 @@ class LiveMicroVMAgent:
                 policy=self._policy,
                 additional=additional,
                 baseline_metric=effective_baseline,
+                cancelled=self._replay_cancelled,
             )
         outcome.candidate = recorded.candidate
         outcome.replicates = 1 + len(additional)
