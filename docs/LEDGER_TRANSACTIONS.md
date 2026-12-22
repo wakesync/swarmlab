@@ -63,8 +63,9 @@ refuse, because that would need a change to its files.
 The first new runner imports the old files in one transaction. They are only read,
 never changed or deleted. A crash leaves no schema, so the files stay the authority
 and the next start imports again. Concurrent starters wait for one import. The files
-are read before the write lock is taken. If one changes before the import commits, the
-import is rolled back.
+are read before the write lock is taken. They are checked again before every `COMMIT`
+try, and if one changed the import is rolled back. A runner that imports also compares
+the files with the manifest right after `COMMIT`, and refuses to start on a mismatch.
 
 The import stores a manifest in the database: the relative path and SHA-256 of every
 imported file under `problems/`, `attempts/`, `receipts/` and `relay/`. At startup a

@@ -119,6 +119,7 @@ def _make_attempt(
     run_dir: Path,
     *,
     attempt_id: str,
+    parent_attempt_id: str | None = None,
     problem_id: str = "fp2-proved-fast-cpu",
     patch_diff: str = "diff --git a/src/fast.rs b/src/fast.rs\n--- a/src/fast.rs\n+++ b/src/fast.rs\n@@ -1 +1 @@\n-old\n+new\n",
     model_name: str = "auto-gpt-6.3-astra",
@@ -130,7 +131,7 @@ def _make_attempt(
         {
             "attempt_id": attempt_id,
             "problem_id": problem_id,
-            "parent_attempt_id": None,
+            "parent_attempt_id": parent_attempt_id,
             "base_sha": base_sha,
             "contributor_id": "fleet-test",
             "created_at": "2026-12-20T05:05:00+00:00",
@@ -727,8 +728,8 @@ def test_secret_redaction_in_patch_and_tool_trace(tmp_path: Path) -> None:
         custom_secret,
     ):
         assert secret not in redacted
-    assert "[REDACTED]" in redacted
-    assert "let token = 0;" in redacted
+    assert redacted == "[REDACTED]"
+    assert redact_secrets("let token = 0;") == "let token = 0;"
     # Idempotency check.
     assert redact_secrets(redacted, extra_secrets=(custom_secret,)) == redacted
 
@@ -1857,6 +1858,42 @@ def test_invalid_vs_absent_problem_metric_metadata(tmp_path: Path) -> None:
     assert traces[0].split == "sft_positive"
 
 
+def test_trajectory_budget_and_structured_redaction() -> None:
+    import swarmlab.rlvr.trace_harvester as h
+
+    steps: list[dict[str, object]] = [
+        {
+            "source": "trajectory",
+            "tool": "llm.turn",
+            "output_summary": r'{"arguments":{"\u0061pi_key":"private-value","cmd":"export password=x"}}',
+        }
+    ]
+
+    def harvest() -> tuple[dict[str, object], ...]:
+        return h._build_tool_trace(
+            run_id="r",
+            attempt_id="a",
+            problem_id="p",
+            rollout_id=None,
+            is_ambiguous_attempt=False,
+            ambiguous_rollouts=set(),
+            journals={"a": [h._JournalEntry("r", None, "a", {"source": "journal"})]},
+            telemetry=h._TelemetryIndex(),
+            trajectory_steps={("a", "p"): steps},
+            config=HarvestConfig(max_trace_events=1),
+            counters=h._MutableCounters(),
+        )
+
+    (step,) = harvest()
+    assert not step.get("trajectory_clipped")
+    assert json.loads(str(step["output_summary"]))["arguments"] == {
+        "api_key": "[REDACTED]",
+        "cmd": "[REDACTED]",
+    }
+    steps.append({"source": "trajectory", "tool": "finish"})
+    assert harvest()[0]["trajectory_clipped"]
+
+
 def test_secret_redaction_patterns_and_extra_secret_idempotency() -> None:
     fake_home = "/ho" + "me/alice/keys/id_rsa"
     sample = (
@@ -1902,7 +1939,13 @@ def test_secret_redaction_patterns_and_extra_secret_idempotency() -> None:
         "alice",
     ):
         assert leaked not in redacted
-    assert "let token = 0;" in redacted
+    # Each line is caught on its own, not just because a neighbour blanked the field.
+    for line in sample.splitlines():
+        if line.startswith(("path=", "let token")):
+            assert "alice" not in redact_secrets(line)
+        else:
+            assert redact_secrets(line) == "[REDACTED]", line
+    assert redact_secrets("let token = 0;") == "let token = 0;"
     assert redact_secrets(redacted) == redacted
 
     # True idempotency when extra_secrets are substrings of "[REDACTED]" or blank.
@@ -2275,3 +2318,355 @@ def test_explicit_null_direction_fails_closed(tmp_path: Path) -> None:
     assert report.records_written == 0
     assert report.skipped_corrupt >= 1
     assert report.rejected_unverified == 1
+
+
+def test_r5_niche_selected_does_not_taint_earlier_attempt(tmp_path: Path) -> None:
+    """niche.selected referencing an archived attempt in a later run is not conflicting ownership."""
+    run_dir = tmp_path / "run-niche-ref"
+    problem_id = "prob-niche"
+    attempt_id = "n" * 32
+    _make_problem(run_dir, problem_id=problem_id, direction="minimize", baseline_metric=1.0)
+    _make_attempt(
+        run_dir,
+        attempt_id=attempt_id,
+        problem_id=problem_id,
+        model_name="",
+        patch_diff="diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-x\n+y\n",
+    )
+    for idx in range(3):
+        _make_receipt(
+            run_dir,
+            receipt_id=f"d{idx}" + "0" * 30,
+            attempt_id=attempt_id,
+            problem_id=problem_id,
+            verdict="pass",
+            metric_value=0.80,
+            evidence_level=2,
+            security_acceptance=True,
+        )
+    with TelemetryStore(run_dir / "telemetry.sqlite") as tel:
+        tel.append(
+            "fleet-run-1",
+            kind=EventKind.ORACLE_VERDICT,
+            tick=1,
+            ts_ms=1000,
+            model_id="tier:frontier",
+            payload={
+                "attempt_id": attempt_id,
+                "rollout_id": "fleet-run-1-leg-0",
+                "verdict": "pass",
+                "metric_value": 0.80,
+                "replicates": 3,
+            },
+        )
+        tel.append(
+            "fleet-run-1",
+            kind=EventKind.LEG_COMPLETED,
+            tick=2,
+            ts_ms=1100,
+            model_id="tier:frontier",
+            payload={
+                "attempt_id": attempt_id,
+                "leg_id": "fleet-run-1-leg-0",
+                "stop_reason": "finish",
+                "replicates": 3,
+            },
+        )
+        # Later runs pick this attempt from the persistent MAP-Elites niche archive.
+        tel.append(
+            "fleet-run-2",
+            kind=EventKind.METRIC_SAMPLE,
+            tick=1,
+            ts_ms=2000,
+            payload={
+                "event": "niche.selected",
+                "name": "niche_selected",
+                "attempt_id": attempt_id,
+                "problem_id": problem_id,
+                "niche_key": "src/a.rs",
+            },
+        )
+        tel.append(
+            "fleet-run-3",
+            kind=EventKind.METRIC_SAMPLE,
+            tick=1,
+            ts_ms=3000,
+            payload={
+                "event": "niche.error",
+                "name": "niche_error",
+                "operation": "select",
+                "attempt_id": attempt_id,
+                "problem_id": problem_id,
+            },
+        )
+    traces, report = harvest_run(run_dir, HarvestConfig(min_replicates=3, min_evidence_level=2))
+    assert report.skipped_corrupt == 0
+    assert report.sft_positive == 1
+    assert len(traces) == 1
+    assert traces[0].model_id == "tier:frontier"
+
+
+def test_r5_ancestor_symlink_output_and_secrets_file_refusal(tmp_path: Path) -> None:
+    """harvest_to_jsonl refuses symlinked ancestor directories and symlinked secrets files."""
+    run_dir = tmp_path / "run-anc"
+    _make_problem(run_dir, direction="minimize", baseline_metric=1.0)
+    _make_attempt(run_dir, attempt_id="b" * 32)
+    for idx in range(3):
+        _make_receipt(run_dir, receipt_id=f"e{idx}" + "0" * 30, attempt_id="b" * 32)
+
+    real_dir = tmp_path / "real_out"
+    real_dir.mkdir()
+    sym_parent = tmp_path / "sym_parent"
+    sym_parent.symlink_to(real_dir)
+    with pytest.raises(ValueError, match="symlink"):
+        harvest_to_jsonl([run_dir], sym_parent / "sub" / "harvest.jsonl")
+
+    real_sec = tmp_path / "real_secrets.txt"
+    real_sec.write_text("CANARY_FROM_FILE_8821\n", encoding="utf-8")
+    sym_sec = tmp_path / "sym_secrets.txt"
+    sym_sec.symlink_to(real_sec)
+    with pytest.raises(ValueError, match="symlink"):
+        harvest_to_jsonl(
+            [run_dir],
+            tmp_path / "ok.jsonl",
+            HarvestConfig(extra_secrets_files=(sym_sec,)),
+        )
+
+
+def test_r5_scaling_large_patch_and_adversarial_inputs(tmp_path: Path) -> None:
+    """Redaction and 2 MiB patch harvesting scale linearly without quadratic stalls."""
+    import time
+
+    from swarmlab.harness.scrub import scrub_text
+    from swarmlab.rlvr._secret_guard import detect_credential
+
+    payloads = [
+        "-a" * 32_768,
+        "-a" * 1_048_576,
+        "eyJ" + "a." * 32_000,
+        "eyJ" + "a." * 500_000,
+        ("-----BEGIN " + "PRIVATE KEY----- ") * 2_000,
+        ("-----END " + "PRIVATE KEY----- ") + ("-----BEGIN " + "PRIVATE KEY----- ") * 5_000,
+    ]
+    start = time.monotonic()
+    for text in payloads:
+        _ = redact_secrets(text)
+        _ = detect_credential(text)
+        _ = scrub_text(text)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"expected linear-time redaction/scrub, took {elapsed:.2f}s"
+
+    # 2 MiB patch in harvest_to_jsonl stays fast and bounded.
+    run_dir = tmp_path / "run-2mb-patch"
+    _make_problem(run_dir, direction="minimize", baseline_metric=1.0)
+    big_patch = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n+" + (
+        "-a" * 1_048_576
+    )
+    _make_attempt(run_dir, attempt_id="f" * 32, patch_diff=big_patch)
+    for idx in range(3):
+        _make_receipt(run_dir, receipt_id=f"f{idx}" + "0" * 30, attempt_id="f" * 32)
+    t0 = time.monotonic()
+    out_file = tmp_path / "big_harvest.jsonl"
+    report = harvest_to_jsonl([run_dir], out_file)
+    assert report.sft_positive == 1
+    assert time.monotonic() - t0 < 2.0
+
+
+def test_r6_secrets_file_no_path_leak_utf8_and_min_len(tmp_path: Path) -> None:
+    """--secrets-file errors never leak path/values and reject invalid UTF-8 or <4-char entries."""
+    from swarmlab.rlvr._secret_guard import load_secrets_from_files
+
+    priv_dir = tmp_path / "private_vault_9911"
+    priv_dir.mkdir()
+    real_sec = priv_dir / "real_creds.txt"
+    real_sec.write_text("CANARY_FROM_FILE_9911\n", encoding="utf-8")
+
+    # Direct symlink refusal must not echo path or dir name.
+    sym_file = priv_dir / "link_creds.txt"
+    sym_file.symlink_to(real_sec)
+    with pytest.raises(ValueError) as exc_sym:
+        load_secrets_from_files([sym_file])
+    assert "private_vault_9911" not in str(exc_sym.value)
+    assert "link_creds.txt" not in str(exc_sym.value)
+    assert "symlink" in str(exc_sym.value).lower()
+
+    # Ancestor symlink refusal must not echo path either.
+    sym_dir = tmp_path / "sym_vault_9911"
+    sym_dir.symlink_to(priv_dir)
+    with pytest.raises(ValueError) as exc_anc:
+        load_secrets_from_files([sym_dir / "real_creds.txt"])
+    assert "sym_vault_9911" not in str(exc_anc.value)
+    assert "real_creds.txt" not in str(exc_anc.value)
+
+    # Non-UTF-8 secrets file raises clean ValueError without raw codec offset/bytes.
+    bad_utf8 = priv_dir / "bad_utf8.txt"
+    bad_utf8.write_bytes(b"CANARY_SECRET\xff\xfe\n")
+    with pytest.raises(ValueError, match="valid UTF-8"):
+        load_secrets_from_files([bad_utf8])
+
+    # Overly short entries (<4 chars) rejected cleanly without echoing the entry.
+    short_sec = priv_dir / "short.txt"
+    short_sec.write_text("RED\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="minimum length") as exc_short:
+        load_secrets_from_files([short_sec])
+    assert "RED" not in str(exc_short.value)
+
+
+def test_r6_linear_scaling_repeated_assignments_and_urls() -> None:
+    """Blocker 6: repeated assignments and long URLs run in linear O(N) time without stalls."""
+    import time
+
+    from swarmlab.rlvr._secret_guard import detect_credential
+
+    # Exact R5 Blocker 6 reproducers that previously stalled ~49s at 64 KiB.
+    t0 = time.monotonic()
+    for text in (
+        "token=" * 10_922,
+        "token = a.b, " * 5_000,
+        "https://" + ("a" * 100_000) + "@10.0.0.1/repo",
+        "https://" + ("a" * 100_000),
+    ):
+        assert detect_credential(redact_secrets(text)) is None
+    elapsed_64k = time.monotonic() - t0
+    assert elapsed_64k < 0.5, f"expected linear-time guard, took {elapsed_64k:.3f}s"
+
+    # Linear ratio check: 4x input length must stay well below quadratic 16x growth.
+    small = "token = a.b, " * 2_000
+    large = "token = a.b, " * 8_000
+    t_s0 = time.monotonic()
+    _ = detect_credential(small)
+    _ = redact_secrets(small)
+    dt_small = max(time.monotonic() - t_s0, 1e-4)
+    t_l0 = time.monotonic()
+    _ = detect_credential(large)
+    _ = redact_secrets(large)
+    dt_large = time.monotonic() - t_l0
+    assert dt_large < 0.25 and (dt_large / dt_small) < 10.0
+
+
+def test_r7_linear_scaling_cli_flags() -> None:
+    """R7 Blocker 2: _has_cli_credential scales linearly on all 64 KiB adversarial CLI inputs."""
+    import time
+    from collections.abc import Callable
+
+    from swarmlab.rlvr._secret_guard import detect_credential
+
+    builders: tuple[tuple[str, Callable[[int], str], bool], ...] = (
+        ("curl_repeat", lambda k: "curl " * k + "-u a:b", True),
+        ("curl_x_repeat", lambda k: "curl x " * k + " -u : --user", True),
+        ("curl_empty_user", lambda k: "curl -u ; " * k, False),
+        ("mysql_repeat", lambda k: "mysql " * k + "-psecret", True),
+        ("git_u_repeat", lambda k: "git " + "-u a:b " * k, False),
+        ("semi_u_repeat", lambda k: ";" * (k * 8) + " -u a:b" * k, True),
+    )
+
+    # 64 KiB reproducer counts (4x larger than the 16 KiB baseline).
+    counts_64k = {
+        "curl_repeat": 13_107,
+        "curl_x_repeat": 9_360,
+        "curl_empty_user": 6_500,
+        "mysql_repeat": 10_922,
+        "git_u_repeat": 9_362,
+        "semi_u_repeat": 1_920,
+    }
+
+    t_all = time.monotonic()
+    for name, fn, expect_detect in builders:
+        k_large = counts_64k[name]
+        k_small = k_large // 4
+        small = fn(k_small)
+        large = fn(k_large)
+
+        t_s0 = time.monotonic()
+        _ = detect_credential(small)
+        _ = redact_secrets(small)
+        dt_small = max(time.monotonic() - t_s0, 0.005)
+
+        t_l0 = time.monotonic()
+        det = detect_credential(large)
+        red = redact_secrets(large)
+        dt_large = time.monotonic() - t_l0
+
+        if expect_detect:
+            assert det == "cli_flag", f"{name}: expected cli_flag, got {det!r}"
+        else:
+            assert det is None, f"{name}: unexpected detection {det!r}"
+        assert detect_credential(red) is None, f"{name}: redaction left credential"
+        assert redact_secrets(red) == red, f"{name}: second pass not stable"
+        # Quadratic 4x input growth would yield ~16x time; 5ms floor prevents slow-CI jitter.
+        assert dt_large < 1.5 and (dt_large / dt_small) < 10.0, (
+            f"{name}: non-linear scaling dt_small={dt_small:.4f}s dt_large={dt_large:.4f}s"
+        )
+
+    assert time.monotonic() - t_all < 3.0
+
+
+def test_r8_harvester_carries_lineage_including_unexported_ancestors(tmp_path: Path) -> None:
+    """R8 Blocker 1a: harvested records carry parent/root/lineage even across unexported ancestors."""
+    run_dir = tmp_path / "run-lineage"
+    _make_problem(run_dir, direction="minimize", baseline_metric=1.0)
+
+    # Root attempt is unverified (no receipts) so it will NOT be exported,
+    # yet its descendants must still resolve root_attempt_id and lineage_attempt_ids to it.
+    unexported_root = "1" * 32
+    parent_id = "2" * 32
+    child_id = "3" * 32
+    standalone_root = "4" * 32
+    ext_ancestor = "9" * 32
+    ext_child = "5" * 32
+
+    _make_attempt(run_dir, attempt_id=unexported_root, parent_attempt_id=None)
+    _make_attempt(run_dir, attempt_id=parent_id, parent_attempt_id=unexported_root)
+    _make_attempt(run_dir, attempt_id=child_id, parent_attempt_id=parent_id)
+    _make_attempt(run_dir, attempt_id=standalone_root, parent_attempt_id=None)
+    _make_attempt(run_dir, attempt_id=ext_child, parent_attempt_id=ext_ancestor)
+
+    # Malformed non-string parent_attempt_id fails closed as skipped_corrupt.
+    _write_json(
+        run_dir / "ledger" / "attempts" / ("6" * 32 + ".json"),
+        {
+            "attempt_id": "6" * 32,
+            "problem_id": "fp2-proved-fast-cpu",
+            "parent_attempt_id": 12345,
+            "base_sha": "9ceee97713fe8b4602481994976cd52176591d5b",
+            "patch_diff": "diff --git a/x b/x\n+1\n",
+            "metadata": {"run_status": "submitted"},
+        },
+    )
+
+    for prefix, aid in (
+        ("p", parent_id),
+        ("c", child_id),
+        ("s", standalone_root),
+        ("e", ext_child),
+    ):
+        for idx in range(3):
+            _make_receipt(
+                run_dir,
+                receipt_id=f"{prefix}{idx}" + "0" * 30,
+                attempt_id=aid,
+                metric_value=0.90,
+            )
+
+    traces, report = harvest_run(run_dir)
+    assert report.sft_positive == 4
+    assert report.rejected_unverified == 1  # unexported_root
+    assert report.skipped_corrupt == 1  # malformed parent_attempt_id
+
+    by_aid = {t.attempt_id: t for t in traces}
+    assert unexported_root not in by_aid
+    assert by_aid[parent_id].parent_attempt_id == unexported_root
+    assert by_aid[parent_id].root_attempt_id == unexported_root
+    assert by_aid[parent_id].lineage_attempt_ids == (unexported_root,)
+
+    assert by_aid[child_id].parent_attempt_id == parent_id
+    assert by_aid[child_id].root_attempt_id == unexported_root
+    assert by_aid[child_id].lineage_attempt_ids == (parent_id, unexported_root)
+
+    assert by_aid[standalone_root].parent_attempt_id is None
+    assert by_aid[standalone_root].root_attempt_id == standalone_root
+    assert by_aid[standalone_root].lineage_attempt_ids == ()
+
+    assert by_aid[ext_child].parent_attempt_id == ext_ancestor
+    assert by_aid[ext_child].root_attempt_id == ext_ancestor
+    assert by_aid[ext_child].lineage_attempt_ids == (ext_ancestor,)

@@ -178,7 +178,18 @@ def ensure_ledger(
     owner = {r.receipt_id: r.attempt_id for r in receipts}
     manifest = {name: _digest(raw) for name, raw in bodies.items()}
     root.mkdir(parents=True, exist_ok=True)
-    with transaction(root, write=True, timeout=timeout, check=check, create=True) as db:
+    lost_race = False
+
+    def unchanged() -> None:
+        # A file written since the capture rolls the import back instead of being lost.
+        if not lost_race and _stamps(root) != stamps:
+            raise LedgerIntegrityError(
+                f"old ledger files changed during the import; {_OLDER_RUNNERS}"
+            )
+
+    with transaction(
+        root, write=True, timeout=timeout, check=check, create=True, before_commit=unchanged
+    ) as db:
         lost_race = has_schema(db)
         if lost_race:
             manifest = _manifest(db)
@@ -205,12 +216,8 @@ def ensure_ledger(
                         batch,
                         '{"imported":true}',
                     )
-            # A file written since the capture rolls the import back instead of being lost.
-            if _stamps(root) != stamps:
-                raise LedgerIntegrityError(
-                    f"old ledger files changed during the import; {_OLDER_RUNNERS}"
-                )
-    if lost_race and audit:
+    # Files can still change between the last check and COMMIT, so the winner audits too.
+    if audit:
         _check_old_layout(root, manifest)
 
 

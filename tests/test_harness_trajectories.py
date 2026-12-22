@@ -1545,3 +1545,147 @@ def test_command_returncode_fails_closed_without_exit_record() -> None:
         returncode("X0", 3)
     with pytest.raises(ModelAdapterError, match="cleanup timed out"):
         returncode("C", 0)
+
+
+def test_r6_scrub_bearer_newline_and_long_email_linear() -> None:
+    """scrub_text catches newline-split Bearer tokens and >64-char emails in linear time."""
+    import time
+
+    from swarmlab.harness.scrub import scrub_pii
+
+    canary = "CANARYabcdefgh12345"
+    for payload in (
+        f"Bearer\n{canary}",
+        f"Bearer\r\n  {canary}",
+        f"Authorization: Bearer\n  {canary}",
+        f"Authorization: Bearer\n{canary}",
+    ):
+        scrubbed, count = scrub_text(payload)
+        assert count >= 1, f"scrub_text missed {payload!r}"
+        assert canary not in scrubbed, f"scrub_text leaked {payload!r} -> {scrubbed!r}"
+        assert scrub_text(scrubbed) == (scrubbed, 0)
+
+    # Emails with local parts > 64 chars are redacted (matching cebe1f1) while keeping diff +/- intact.
+    long_local = "user_" + ("a" * 80) + ".tag"
+    long_email = f"{long_local}@example.org"
+    diff_sample = f"+{long_email}\n-{long_email}\n ok {long_email}."
+    scrubbed_e, count_e = scrub_text(diff_sample)
+    assert count_e == 3
+    assert long_local not in scrubbed_e
+    assert scrubbed_e == "+[REDACTED:email]\n-[REDACTED:email]\n ok [REDACTED:email]."
+    assert scrub_pii(diff_sample) == (scrubbed_e, 3)
+
+    # Linear-time guarantee on pathological inputs.
+    t0 = time.monotonic()
+    for text in (
+        "-a" * 50_000 + "@example.com",
+        "a@" * 50_000,
+        "Bearer" + " " * 100_000 + "x",
+    ):
+        _ = scrub_text(text)
+    assert time.monotonic() - t0 < 1.0
+
+
+def test_r7_scrub_emails_valid_start_within_run_and_linear() -> None:
+    """Blocker 1: _scrub_emails finds first valid start inside character runs in linear time."""
+    import time
+
+    from swarmlab.harness.scrub import scrub_pii
+
+    cases = (
+        ("...-jane@example.com", "...-[REDACTED:email]"),
+        ("%-jane@example.com", "%-[REDACTED:email]"),
+        ("%3C-jane@example.com", "%3C-[REDACTED:email]"),
+        ("++--jane@example.com", "++--[REDACTED:email]"),
+        ("foo@bar@example.com", "foo@[REDACTED:email]"),
+    )
+    for raw, expected in cases:
+        scrubbed, count = scrub_text(raw)
+        assert count == 1, f"scrub_text missed {raw!r}"
+        assert "jane@example.com" not in scrubbed and "bar@example.com" not in scrubbed
+        assert scrubbed == expected, f"unexpected scrub for {raw!r}: {scrubbed!r}"
+        assert scrub_text(scrubbed) == (scrubbed, 0)
+        assert scrub_pii(raw) == (expected, 1)
+        assert scrub_pii(expected) == (expected, 0)
+
+    # Linear scaling on long non-start prefix runs before an email.
+    small = "%3C" * 5_000 + "-jane@example.com"
+    large = "%3C" * 20_000 + "-jane@example.com"
+    t0 = time.monotonic()
+    s_out, s_cnt = scrub_text(small)
+    dt_small = max(time.monotonic() - t0, 0.005)
+    t1 = time.monotonic()
+    l_out, l_cnt = scrub_text(large)
+    dt_large = time.monotonic() - t1
+    assert s_cnt == 1 and l_cnt == 1
+    assert "jane@example.com" not in s_out and "jane@example.com" not in l_out
+    assert scrub_text(l_out) == (l_out, 0)
+    assert dt_large < 1.0 and (dt_large / dt_small) < 10.0
+
+
+def test_r8_scrub_emails_class_wrappers_non_emails_and_1mib_linear() -> None:
+    """R8 Blocker 2: class-level email scrubbing, non-email @ preservation, and 1 MiB O(N)."""
+    import time
+
+    from swarmlab.harness.scrub import scrub_pii
+
+    # All reported survivors plus broader wrapper/suffix class must be scrubbed.
+    email_cases = (
+        ("_jane@example.com_", "_[REDACTED:email]_"),
+        ("...jane@example.com", "...[REDACTED:email]"),
+        ("%3Cjane@example.com%3E", "%3C[REDACTED:email]%3E"),
+        ("jane@example.com_2026", "[REDACTED:email]_2026"),
+        ("__jane@example.com__", "__[REDACTED:email]__"),
+        (".jane@example.com.", ".[REDACTED:email]."),
+        ("foo..jane@example.com", "foo..[REDACTED:email]"),
+        ("%22jane@example.com%22", "%22[REDACTED:email]%22"),
+        ("mailto%3Ajane@example.com", "mailto%3A[REDACTED:email]"),
+        ("jane%2Btag@example.com", "[REDACTED:email]"),
+        ("jane@example.com_backup", "[REDACTED:email]_backup"),
+        ("jane@example.com+meta", "[REDACTED:email]+meta"),
+        ("jane@example.com-note", "[REDACTED:email]-note"),
+        ("jane@example.com/profile", "[REDACTED:email]/profile"),
+        # Non-git username with `:owner/repo` and bare `git@example.com` still redact.
+        ("alice@example.com:org/repo", "[REDACTED:email]:org/repo"),
+        ("git@example.com", "[REDACTED:email]"),
+    )
+    for raw, expected in email_cases:
+        out_t, cnt_t = scrub_text(raw)
+        out_p, cnt_p = scrub_pii(raw)
+        assert cnt_t == 1 and cnt_p == 1, f"missed {raw!r}: {out_t!r}"
+        assert out_t == expected and out_p == expected, f"{raw!r} -> {out_t!r} != {expected!r}"
+        assert "jane@example.com" not in out_t and "alice@example.com" not in out_t
+        assert scrub_text(out_t) == (out_t, 0)
+        assert scrub_pii(out_p) == (out_p, 0)
+
+    # Ordinary non-email uses of `@` stay intact.
+    non_emails = (
+        "@dataclass\ndef f(): pass",
+        "@pytest.mark.parametrize('x', [1, 2])",
+        "@app.route('/v1/health')",
+        "import type { Foo } from '@types/node';",
+        "npm install @scope/pkg.js @babel/core",
+        "lodash@4.17.21 react@18.2.0 pkg@1.0.0-alpha.1 actions/checkout@v4 tool@latest",
+        "git clone git@example.com:org/repo.git",
+        "remote = git@example.com:group/sub/project.git",
+    )
+    for raw in non_emails:
+        assert scrub_text(raw) == (raw, 0), f"false positive on {raw!r}"
+        assert scrub_pii(raw) == (raw, 0), f"scrub_pii false positive on {raw!r}"
+
+    # Linear-time scaling on 1 MiB adversarial inputs.
+    adversarial_1mib = (
+        ("dots_1mib", "." * 1_048_576 + "jane@example.com", 1),
+        ("pct_1mib", "%3C" * 349_525 + "jane@example.com%3E", 1),
+        ("uscore_1mib", "_" * 1_048_576 + "jane@example.com_2026", 1),
+        ("at_1mib", "a@" * 524_288, 0),
+    )
+    t_total = time.monotonic()
+    for label, payload, expected_cnt in adversarial_1mib:
+        t0 = time.monotonic()
+        cleaned, cnt = scrub_text(payload)
+        dt = time.monotonic() - t0
+        assert cnt == expected_cnt, f"{label}: expected {expected_cnt}, got {cnt}"
+        assert "jane@example.com" not in cleaned
+        assert dt < 2.0, f"{label}: too slow ({dt:.2f}s)"
+    assert time.monotonic() - t_total < 4.0

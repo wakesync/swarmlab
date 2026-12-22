@@ -99,9 +99,12 @@ def transaction(
     timeout: float = DEFAULT_LOCK_TIMEOUT_S,
     check: Callable[[], None] | None = None,
     create: bool = False,
+    before_commit: Callable[[], None] | None = None,
 ) -> Generator[sqlite3.Connection]:
     """Run one transaction. ``check`` may raise to cancel at any point before COMMIT.
 
+    ``before_commit`` runs before every COMMIT try, including busy retries, and may
+    raise to roll the transaction back.
     ``create`` permits a database without a schema, so an import can fill it.
     """
     deadline = time.monotonic() + timeout
@@ -148,6 +151,8 @@ def transaction(
         check_journal()
 
     def commit() -> None:
+        if before_commit is not None:
+            before_commit()
         try:
             db.execute("COMMIT")
         except sqlite3.Error as exc:

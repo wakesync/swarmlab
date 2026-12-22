@@ -57,7 +57,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import Future, wait
+from concurrent.futures import CancelledError, Future, wait
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from functools import lru_cache
@@ -92,6 +92,7 @@ from swarmlab.contracts.fp2 import (
     FP2_IDS,
     FP2_INDEX,
     fp2_bound,
+    fp2_inline_test_rules,
     fp2_invalid_output,
     fp2_rejection_reason,
     fp2_screen_command_allowed,
@@ -106,6 +107,7 @@ from swarmlab.contracts.ledger_db import (
     transaction,
 )
 from swarmlab.contracts.ledger_import import ensure_ledger
+from swarmlab.contracts.models import SCAN_FAILED, SCAN_TIMEOUT
 from swarmlab.core import relay
 from swarmlab.core.map_elites import describe_unified_diff
 from swarmlab.harness.freehand import ResourceMeter, neutralize_prompt_labels
@@ -3708,6 +3710,9 @@ def build_live_task_prompt(
         f"direction={problem.verifier.direction.value})",
         f"Baseline metric: {baseline_display}",
     ]
+    source_rules = fp2_inline_test_rules(problem.problem_id)
+    if source_rules is not None:
+        lines += ["", source_rules]
     if hint is not None and hint.best_metric is not None:
         lines += ["", f"Current verified frontier best: {hint.best_metric}"]
         if hint.seed_patch and hint.handoff != "none":
@@ -3771,6 +3776,9 @@ def build_live_task_prompt(
 # ---------------------------------------------------------------------------
 # Agent
 # ---------------------------------------------------------------------------
+
+
+_MAX_FINISH_PRECHECKS = 2
 
 
 @dataclass(frozen=True)
@@ -3920,6 +3928,7 @@ class LiveRunOutcome:
     tool_calls: int = 0
     unknown_calls: list[str] = field(default_factory=list[str])
     consecutive_unknown_execs: int = 0
+    finish_prechecks_failed: int = 0
     leg_id: str = ""
     leg_hint: FrontierHint | None = None
     messages: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
@@ -4624,6 +4633,8 @@ class LiveMicroVMAgent:
                     result = ToolResult("bench", False, str(exc), None, 0)
             else:
                 result = toolbox.execute(call.name, call.arguments, call_id=call_id, turn=turn)
+                if result.finished:
+                    result = self._precheck_finish(result, toolbox.session_id, outcome, turn)
             if limits.v2 and call.name != BOARD_TOOL_NAME:
                 # Per-call cap (never zero): a depleting global budget would blind the
                 # agent to compiler errors late in the episode. Board reads are exempt:
@@ -4698,6 +4709,63 @@ class LiveMicroVMAgent:
         if observations:
             messages.append({"role": "user", "content": "\n\n".join(observations)})
         return finished, edited
+
+    def _precheck_finish(
+        self, result: ToolResult, session_id: str, outcome: LiveRunOutcome, turn: int
+    ) -> ToolResult:
+        """Run the submission gate on ``finish`` so the agent can correct a rejected diff.
+
+        Advisory only: the same gate still decides at submission. It applies to packs
+        with protected inline tests, at most ``_MAX_FINISH_PRECHECKS`` times, and never
+        on the last turn or once the run is stopping. Any ordinary error here leaves
+        the finish call unchanged; cancellation still propagates.
+        """
+        rules = fp2_inline_test_rules(self._problem.problem_id)
+        if (
+            rules is None
+            or outcome.finish_prechecks_failed >= _MAX_FINISH_PRECHECKS
+            or turn + 1 >= self._limits.max_turns
+        ):
+            return result
+        started = time.monotonic()
+        try:
+            if self._replay_cancelled is not None and self._replay_cancelled():
+                return result
+            diff = self._worker.diff(session_id)
+            if diff.base_sha != self._problem.base_sha:
+                return result  # _submit reports this as a worker error
+            if not diff.diff.strip() or diff.diff == self._seed_patch:
+                return result
+            decision = self._gate.inspect(self._problem, diff.diff)
+            if decision.verdict == Verdict.ERROR and decision.reason in (SCAN_TIMEOUT, SCAN_FAILED):
+                outcome.finish_prechecks_failed += 1
+                detail = "timed out" if decision.reason == SCAN_TIMEOUT else "failed"
+                return ToolResult(
+                    result.name,
+                    False,
+                    f"Not submitted: the source check {detail}. Retry finish or simplify the diff.",
+                    None,
+                    result.duration_ms + max(0, int((time.monotonic() - started) * 1000)),
+                )
+            if decision.ok or decision.verdict not in (
+                Verdict.REJECTED_HOSTILE,
+                Verdict.REJECTED_VACUOUS,
+            ):
+                return result
+            reason = _diagnostic(decision.reason or "rejected", self._sensitive_values)
+        except (ReplayDeferred, CancelledError):
+            raise
+        except Exception:
+            return result
+        outcome.finish_prechecks_failed += 1
+        return ToolResult(
+            result.name,
+            False,
+            f"not submitted: the pre-submission check rejected your diff: {reason}\n{rules}\n"
+            "Correct the diff (git diff shows it), then call finish again.",
+            None,
+            result.duration_ms + max(0, int((time.monotonic() - started) * 1000)),
+        )
 
     def _verified_niche_seed_patch(self, attempt_id: str, expected_patch: str) -> str | None:
         """Verify that a branched niche seed exists in the ledger with eligible Tier-2 receipts."""
@@ -5070,6 +5138,9 @@ class LiveMicroVMAgent:
                 "attempt_id": attempt.attempt_id,
                 "receipt_id": receipt.receipt_id,
                 "verdict": receipt.verdict.value,
+                "scan_timeout_reason": SCAN_TIMEOUT
+                if receipt.failure_reason == SCAN_TIMEOUT
+                else None,
                 "metric_value": receipt.metric_value,
                 "evidence_level": int(receipt.evidence_level),
                 "security_acceptance": receipt.security_acceptance,

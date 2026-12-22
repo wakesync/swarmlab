@@ -506,6 +506,52 @@ def test_import_race_loser_also_audits(
     assert raced
 
 
+def test_import_rechecks_files_before_every_commit_retry(tmp_path: Path) -> None:
+    """A reader blocks the first COMMIT, and an older runner deletes a file meanwhile."""
+    _, old = _old_ledger(tmp_path)
+    receipt = next((old / "receipts").glob("*.json"))
+    raw = receipt.read_bytes()
+    reader = sqlite3.connect(old / DB_NAME, isolation_level=None)
+    reader.execute("BEGIN")
+    assert reader.execute("SELECT * FROM sqlite_master").fetchall() == []
+    commits = 0
+
+    def hook(when: str, sql: str) -> None:
+        nonlocal commits
+        commits += when == "before" and sql == "COMMIT"
+
+    def check() -> None:
+        if commits and receipt.exists():
+            receipt.unlink()
+            reader.execute("ROLLBACK")
+
+    with pytest.MonkeyPatch.context() as patch:
+        hook_statements(patch, hook)
+        with pytest.raises(LedgerIntegrityError, match="during the import"):
+            ensure_ledger(old, audit=True, check=check, timeout=10)
+    assert commits == 1 and not receipt.exists()
+    assert reader.execute("SELECT * FROM sqlite_master").fetchall() == []  # Rolled back.
+    reader.close()
+    receipt.write_bytes(raw)
+    ensure_ledger(old, audit=True)
+
+
+def test_import_winner_audits_after_commit(tmp_path: Path) -> None:
+    _, old = _old_ledger(tmp_path)
+    receipt = next((old / "receipts").glob("*.json"))
+
+    def hook(when: str, sql: str) -> None:
+        if when == "before" and sql == "COMMIT":
+            receipt.unlink()  # After the last check, so only the audit can see it.
+
+    with pytest.MonkeyPatch.context() as patch:
+        hook_statements(patch, hook)
+        with pytest.raises(LedgerIntegrityError, match="was deleted"):
+            ensure_ledger(old, audit=True)
+    with pytest.raises(LedgerIntegrityError, match="was deleted"):
+        ensure_ledger(old, audit=True)
+
+
 @pytest.mark.parametrize("edited", [True, False])
 def test_import_reads_no_file_under_the_write_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edited: bool
