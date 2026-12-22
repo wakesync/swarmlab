@@ -1894,7 +1894,7 @@ def test_fleet_refresh_and_relay_seed_validation_respect_fallback_baseline(
     assert drifted_seed is not None
     assert drifted_seed.attempt_id == out.attempt.attempt_id
 
-    # FleetRunner._refresh_frontier_locked must pass limits.baseline_metric into
+    # FleetRunner._refresh_frontier must pass limits.baseline_metric into
     # guarded_frontier and use resolve_effective_baseline for empty-frontier best_metric.
     cfg = FleetConfig(
         tasks=(FleetTask(problem=problem, source=RepoSource(repo_path=str(tmp_path))),),
@@ -1910,7 +1910,7 @@ def test_fleet_refresh_and_relay_seed_validation_respect_fallback_baseline(
         min_witness_replicates=3,
     )
     runner = FleetRunner(cfg)
-    frontier = runner._refresh_frontier_locked(problem)  # pyright: ignore[reportPrivateUsage]
+    frontier = runner._refresh_frontier(problem)  # pyright: ignore[reportPrivateUsage]
     assert frontier.seed is None
     assert frontier.best_attempt_id is None
     assert frontier.best_metric == 0.935
@@ -2061,7 +2061,7 @@ def test_spec_baseline_takes_strict_precedence_over_limits_baseline_both_directi
             limits=AgentLimits(max_turns=4, baseline_metric=0.935),
         )
     )
-    weaken_frontier = weaken_runner._refresh_frontier_locked(  # pyright: ignore[reportPrivateUsage]
+    weaken_frontier = weaken_runner._refresh_frontier(  # pyright: ignore[reportPrivateUsage]
         problem
     )
     assert weaken_frontier.seed is None

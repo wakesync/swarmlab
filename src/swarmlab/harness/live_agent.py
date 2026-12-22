@@ -41,11 +41,13 @@ import base64
 import contextlib
 import hashlib
 import json
+import logging
 import math
 import os
 import re
 import shlex
 import socket
+import sqlite3
 import tempfile
 import threading
 import time
@@ -56,17 +58,17 @@ import urllib.request
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import CancelledError, Future, wait
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
+from functools import lru_cache
 from http.client import HTTPMessage
 from pathlib import Path
 from typing import IO, Any, Literal, Protocol, cast
 
-from pydantic import TypeAdapter
-
 from swarmlab.contracts import (
     Attempt,
     EvidenceLevel,
+    LedgerIntegrityError,
     LedgerStore,
     ModelInfo,
     ProblemSpec,
@@ -76,10 +78,12 @@ from swarmlab.contracts import (
     TrajectoryRecord,
     Verdict,
     VerificationReceipt,
+    attempt_id_matches_content,
     compute_attempt_id,
     compute_frontier,
     compute_marginal_delta,
     compute_receipt_id,
+    receipt_id_matches_content,
     sha256_text,
 )
 from swarmlab.contracts.board import BoardError, BoardIntegrityError, board_read_event
@@ -93,8 +97,16 @@ from swarmlab.contracts.fp2 import (
     fp2_rejection_reason,
     fp2_screen_command_allowed,
 )
-from swarmlab.contracts.frontier import FrontierSnapshot, receipt_replay_key
+from swarmlab.contracts.frontier import FrontierSnapshot
 from swarmlab.contracts.invariants import max_evidence_level
+from swarmlab.contracts.ledger_db import (
+    DEFAULT_LOCK_TIMEOUT_S,
+    PUBLICATION_LOCK_TIMEOUT_S,
+    LedgerUnavailableError,
+    append_batch,
+    transaction,
+)
+from swarmlab.contracts.ledger_import import ensure_ledger
 from swarmlab.contracts.models import SCAN_FAILED, SCAN_TIMEOUT
 from swarmlab.core import relay
 from swarmlab.core.map_elites import describe_unified_diff
@@ -2761,12 +2773,18 @@ def find_sensitive_content(text: str, exact_secrets: Sequence[str] = ()) -> str 
 
 @dataclass(frozen=True)
 class RecordedAttempt:
-    trajectory: TrajectoryRecord
+    """One committed publication. The artifacts are optional and may be missing."""
+
+    receipt: VerificationReceipt
     promoted: bool
     marginal_delta: float
     reference_best: float | None
-    transcript_path: Path
+    reward_scalar: float
     candidate: relay.SeedCandidate | None = None
+    trajectory: TrajectoryRecord | None = None
+    transcript_path: Path | None = None
+    # What the caller's ``niche_update`` returned for the transaction that committed.
+    niche_commit: object | None = None
 
 
 TRANSCRIPTS_DIR = "transcripts"
@@ -2838,11 +2856,6 @@ def measured_candidate(
     )
 
 
-def publish_batch(root: Path, problem: ProblemSpec, batches: list[list[str]]) -> None:
-    _atomic_write(root / "relay" / f"{problem.problem_id}.json", json.dumps(batches).encode())
-
-
-_RELAY_BATCHES = TypeAdapter(list[list[str]])
 _DIFF_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _BINARY_PAYLOAD_RE = re.compile(r"^(?:literal|delta) \d+$")
 
@@ -2965,35 +2978,72 @@ def is_substantive_unified_diff(patch_diff: str) -> bool:
     return record_is_substantive()
 
 
-def _load_relay_batches(
-    root: Path,
-    problem: ProblemSpec,
-    receipts: Mapping[str, VerificationReceipt],
-    attempts: Mapping[str, Attempt] | None = None,
-    *,
-    persist_imports: bool = False,
-) -> list[list[str]]:
-    """Load publication-ordered receipt batches, preserving duplicate RPC receipt IDs."""
-    path = root / "relay" / f"{problem.problem_id}.json"
-    try:
-        batches = (
-            _RELAY_BATCHES.validate_json(path.read_bytes(), strict=True) if path.exists() else []
-        )
-    except ValueError as exc:
-        raise ValueError(f"Invalid relay batches: {path.name}") from exc
-    if any(not batch or any(rid not in receipts for rid in batch) for batch in batches):
-        raise ValueError(f"Invalid relay batches: {path.name}")
-    known = {rid for batch in batches for rid in batch}
-    imports = [
-        [r.receipt_id]
-        for r in sorted(receipts.values(), key=receipt_replay_key)
-        if r.receipt_id not in known and (attempts is None or r.attempt_id in attempts)
-    ]
-    if imports:
-        batches.extend(imports)
-        if persist_imports:
-            publish_batch(root, problem, batches)
-    return batches
+@lru_cache(maxsize=8192)
+def _decode_record[M: (Attempt, VerificationReceipt)](
+    model: type[M], record_id: str, raw: bytes
+) -> M:
+    """Fully verify stored bytes. Keyed by those bytes, so an edited row never hits."""
+    kind = "attempts" if model is Attempt else "receipts"
+    record = LedgerStore.decode(Path(kind) / f"{record_id}.json", raw, model)
+    if isinstance(record, Attempt):
+        ok = record.attempt_id == record_id and attempt_id_matches_content(record)
+    else:
+        ok = record.receipt_id == record_id and receipt_id_matches_content(record)
+    if not ok:
+        raise LedgerIntegrityError(f"{kind}/{record_id} does not match its content hash")
+    return record
+
+
+@dataclass(frozen=True)
+class _RawBatch:
+    seq: int
+    attempt_id: str
+    attempt: bytes | None
+    receipts: tuple[tuple[str, bytes], ...]
+
+    def decode(self, problem: ProblemSpec) -> tuple[Attempt | None, list[VerificationReceipt]]:
+        samples = [_decode_record(VerificationReceipt, rid, raw) for rid, raw in self.receipts]
+        if any(r.problem_id != problem.problem_id for r in samples) or (
+            samples[0].attempt_id != self.attempt_id
+        ):
+            raise ValueError(f"Invalid relay batches: batch {self.seq}")
+        if self.attempt is None:
+            return None, samples
+        attempt = _decode_record(Attempt, self.attempt_id, self.attempt)
+        return (attempt if attempt.problem_id == problem.problem_id else None), samples
+
+
+def _raw_batches(
+    db: sqlite3.Connection, problem: ProblemSpec, *, after: int = 0, attempt_id: str | None = None
+) -> list[_RawBatch]:
+    """Read publication-ordered batches. Repeated receipt IDs keep their positions."""
+    column, key = ("attempt_id", attempt_id) if attempt_id else ("problem_id", problem.problem_id)
+    rows = db.execute(
+        "SELECT seq, problem_id, attempt_id, receipt_ids FROM batches "
+        f"WHERE {column}=? AND seq>? ORDER BY seq",
+        (key, after),
+    ).fetchall()
+
+    def body(kind: str, record_id: str) -> bytes | None:
+        row = db.execute(
+            "SELECT body FROM records WHERE kind=? AND id=?", (kind, record_id)
+        ).fetchone()
+        return None if row is None else bytes(row[0])
+
+    out: list[_RawBatch] = []
+    for seq, problem_id, owner, receipt_ids in rows:
+        if problem_id != problem.problem_id:
+            continue
+        samples: list[tuple[str, bytes]] = []
+        for rid in cast(list[str], json.loads(receipt_ids)):
+            raw = body("receipts", rid)
+            if raw is None:
+                raise ValueError(f"Invalid relay batches: batch {seq} lacks receipt {rid!r}")
+            samples.append((rid, raw))
+        if not samples:
+            raise ValueError(f"Invalid relay batches: batch {seq} is empty")
+        out.append(_RawBatch(int(seq), owner, body("attempts", owner), tuple(samples)))
+    return out
 
 
 def verify_ledger_attempt(
@@ -3004,43 +3054,37 @@ def verify_ledger_attempt(
     min_replicates: int,
     *,
     expected_patch: str | None = None,
+    timeout: float = DEFAULT_LOCK_TIMEOUT_S,
 ) -> tuple[Attempt, relay.SeedCandidate] | None:
     """Verify an attempt against ledger publication batches with quorum and substantive-diff checks.
 
     Matches :func:`guarded_frontier`'s batch semantics: preserves per-batch
     receipt lists (including repeated identical deterministic receipt IDs from
     separate Witness RPCs) and never pools distinct under-quorum batches.
-    Caller must hold the ledger lock.
+    Raises :class:`LedgerUnavailableError` when the ledger cannot be read, so a
+    lock timeout is never mistaken for a stale attempt.
     """
     if type(min_replicates) is not int or min_replicates < 1 or not attempt_id:
         return None
-    store = LedgerStore(root)
     try:
-        attempt = store.load_attempt(attempt_id)
+        ensure_ledger(root, timeout=timeout)
+        with transaction(root, timeout=timeout) as db:
+            raw = _raw_batches(db, problem, attempt_id=attempt_id)
+        decoded = [item.decode(problem) for item in raw]
+        attempt = next((a for a, _ in decoded if a is not None), None)
+        batches = [samples for _, samples in decoded]
+    except LedgerUnavailableError:
+        raise
     except (RecordNotFoundError, ValueError, OSError):
         return None
-    if attempt.problem_id != problem.problem_id or attempt.base_sha != problem.base_sha:
+    if attempt is None or attempt.base_sha != problem.base_sha:
         return None
     if expected_patch is not None and attempt.patch_diff != expected_patch:
         return None
     if not is_substantive_unified_diff(attempt.patch_diff):
         return None
-    try:
-        receipts = {r.receipt_id: r for r in store.list_receipts(problem.problem_id)}
-        batches = _load_relay_batches(
-            root,
-            problem,
-            receipts,
-            attempts={attempt.attempt_id: attempt},
-            persist_imports=False,
-        )
-    except (ValueError, OSError):
-        return None
-    for batch in batches:
-        if len(batch) < min_replicates:
-            continue
-        samples = [receipts[rid] for rid in batch]
-        if samples[0].attempt_id != attempt_id:
+    for samples in batches:
+        if len(samples) < min_replicates:
             continue
         candidate = measured_candidate(problem, attempt, samples, floor)
         if candidate is not None:
@@ -3092,42 +3136,73 @@ def guarded_frontier(
     policy: relay.Policy,
     *,
     baseline_metric: float | None = None,
+    timeout: float = DEFAULT_LOCK_TIMEOUT_S,
+    check: Callable[[], None] | None = None,
 ) -> tuple[relay.SeedCandidate | None, float, list[list[str]], set[str]]:
-    # Caller holds the ledger lock. Preserve publication order across restarts;
-    # timestamps order only previously unseen imports. Each position in a batch
-    # denotes a separate RPC, even when deterministic receipts hash identically.
-    effective_baseline = resolve_effective_baseline(problem, baseline_metric)
-    store = LedgerStore(root)
-    receipts = {r.receipt_id: r for r in store.list_receipts(problem.problem_id)}
-    attempts = {a.attempt_id: a for a in store.list_attempts(problem.problem_id)}
-    batches = _load_relay_batches(
-        root,
-        problem,
-        receipts,
-        attempts=attempts,
-        persist_imports=True,
-    )
-    seen: set[str] = set()
-    seed = None
-    score = effective_baseline
-    delta = 0.0
-    for batch in batches:
-        samples = [receipts[rid] for rid in batch]
-        a = attempts.get(samples[0].attempt_id)
-        if not a or a.patch_diff in seen:
-            continue
-        candidate = measured_candidate(problem, a, samples, floor)
-        if not candidate or len(samples) < policy.quorum:
-            continue
-        seen.add(a.patch_diff)
-        if policy.accepts(candidate, score, problem.verifier.direction.value == "minimize"):
-            delta = compute_marginal_delta(problem.verifier.direction, score, candidate.metric)
-            seed = candidate
-            score = candidate.metric
-    return seed, delta, batches, seen
+    ensure_ledger(root, timeout=timeout, check=check)
+    replay = _FrontierReplay(problem, floor, policy, baseline_metric)
+    with transaction(root, timeout=timeout, check=check) as db:
+        raw = _raw_batches(db, problem)
+    replay.extend(raw)
+    return replay.seed, replay.delta, replay.batches, replay.seen
+
+
+class _FrontierReplay:
+    """Replay batches in publication order under the caller's current policy.
+
+    Each position in a batch denotes a separate RPC, even when deterministic
+    receipts hash identically. Stored decisions are never consulted.
+    """
+
+    def __init__(
+        self,
+        problem: ProblemSpec,
+        floor: EvidenceLevel,
+        policy: relay.Policy,
+        baseline_metric: float | None,
+    ) -> None:
+        self.problem, self.floor, self.policy = problem, floor, policy
+        self.score = resolve_effective_baseline(problem, baseline_metric)
+        self.seed: relay.SeedCandidate | None = None
+        self.delta = 0.0
+        self.seq = 0
+        self.batches: list[list[str]] = []
+        self.seen: set[str] = set()
+
+    def extend(self, raw: Sequence[_RawBatch]) -> None:
+        direction = self.problem.verifier.direction
+        for item in raw:
+            a, samples = item.decode(self.problem)
+            self.seq = item.seq
+            self.batches.append([r.receipt_id for r in samples])
+            if not a or a.patch_diff in self.seen:
+                continue
+            candidate = measured_candidate(self.problem, a, samples, self.floor)
+            if not candidate or len(samples) < self.policy.quorum:
+                continue
+            self.seen.add(a.patch_diff)
+            if self.policy.accepts(candidate, self.score, direction.value == "minimize"):
+                self.delta = compute_marginal_delta(direction, self.score, candidate.metric)
+                self.seed = candidate
+                self.score = candidate.metric
 
 
 DEFAULT_POLICY = relay.Policy()
+_COMMIT_RETRY_S = 0.25
+_LOOKUP_GRACE_S = 5.0
+# Runs inside the publication transaction, and again on every retry. The result of
+# the committed try is returned as ``RecordedAttempt.niche_commit``.
+type NicheUpdate = Callable[[sqlite3.Connection, relay.SeedCandidate | None], object | None]
+
+
+@dataclass(frozen=True)
+class _Decision:
+    """Committed audit label. Later promotions never read it."""
+
+    promoted: bool
+    delta: float
+    reference: float | None
+    duplicate: bool
 
 
 def record_live_attempt(
@@ -3144,87 +3219,205 @@ def record_live_attempt(
     policy: relay.Policy = DEFAULT_POLICY,
     additional: Sequence[VerificationReceipt] = (),
     baseline_metric: float | None = None,
+    publication_id: str | None = None,
+    timeout: float = PUBLICATION_LOCK_TIMEOUT_S,
+    check: Callable[[], None] | None = None,
+    niche_update: NicheUpdate | None = None,
 ) -> RecordedAttempt:
-    """Persist problem, attempt, receipt, trajectory and the scrubbed full transcript.
+    """Commit problem, attempt, ordered receipts, decision and niche update together.
 
-    The frontier reference is replayed from *eligible* receipts only
-    (:func:`is_eligible_receipt`: security-accepted and at or above
-    ``evidence_floor``) before this receipt is stored, so lower-trust PASS
-    receipts can never set the reward reference. Only an eligible receipt can
-    be promoted or earn a marginal delta. Patches containing a high-confidence
-    credential raise :class:`SensitivePatchError` before anything is written.
-    Transcripts live in ``<ledger>/transcripts/<trajectory_id>.json``, outside
-    every directory the ledger auditor scans.
+    The frontier reference is replayed inside the write transaction from
+    *eligible* receipts only (:func:`is_eligible_receipt`: security-accepted and
+    at or above ``evidence_floor``), so lower-trust PASS receipts can never set
+    the reward reference. Only an eligible receipt can be promoted or earn a
+    marginal delta. Patches containing a high-confidence credential raise
+    :class:`SensitivePatchError` before anything is written.
+
+    Reusing ``publication_id`` returns the committed result; a new id records an
+    intentional repeat. ``check`` may raise to cancel until COMMIT. Failed
+    commits are retried from memory until ``timeout``, then raise
+    :class:`LedgerUnavailableError`.
+
+    The trajectory and ``<ledger>/transcripts/<trajectory_id>.json`` are written
+    after the commit. Losing them never changes the result.
     """
     effective_baseline = resolve_effective_baseline(problem, baseline_metric)
     leak = find_sensitive_content(attempt.patch_diff, sensitive_values)
     if leak is not None:
         raise SensitivePatchError(f"patch contains sensitive content ({leak}); not persisted")
-    store = LedgerStore(ledger_root)
-    store.save_problem(problem)
-    seed, _, batches, seen = guarded_frontier(
-        ledger_root,
-        problem,
-        evidence_floor,
-        policy,
-        baseline_metric=effective_baseline,
-    )
-    reference = seed.metric if seed else effective_baseline
     samples = [receipt, *additional]
+    if not attempt_id_matches_content(attempt) or not all(
+        receipt_id_matches_content(r) for r in samples
+    ):
+        raise LedgerIntegrityError("attempt or receipt id does not match its content hash")
+    if attempt.problem_id != problem.problem_id or any(
+        (r.attempt_id, r.problem_id) != (attempt.attempt_id, attempt.problem_id) for r in samples
+    ):
+        raise ValueError("attempt, receipts and problem do not belong together")
+    store = LedgerStore(ledger_root)
+    records = [
+        (path, record, LedgerStore.encode(record))
+        for path, record in (
+            (store.problem_path(problem.problem_id), problem),
+            (store.attempt_path(attempt.attempt_id), attempt),
+            *((store.receipt_path(r.receipt_id), r) for r in samples),
+        )
+    ]
     candidate = measured_candidate(problem, attempt, samples, evidence_floor)
     trusted = all(is_eligible_receipt(r, evidence_floor) for r in samples)
-    duplicate = receipt.verdict is Verdict.PASS and attempt.patch_diff in seen
-    promoted = (
-        candidate is not None
-        and not duplicate
-        and policy.accepts(candidate, reference, problem.verifier.direction.value == "minimize")
-    )
-    delta = (
-        compute_marginal_delta(problem.verifier.direction, reference, candidate.metric)
-        if promoted and candidate
-        else 0.0
-    )
+    receipt_ids = [r.receipt_id for r in samples]
+    publication = publication_id or uuid.uuid4().hex
+    deadline = time.monotonic() + timeout
+    niche_commit: object | None = None
+
+    def committed(db: sqlite3.Connection) -> _Decision | None:
+        row = db.execute(
+            "SELECT problem_id, attempt_id, receipt_ids, decision FROM batches "
+            "WHERE publication_id=?",
+            (publication,),
+        ).fetchone()
+        if row is None:
+            return None
+        if (row[0], row[1], json.loads(row[2])) != (
+            problem.problem_id,
+            attempt.attempt_id,
+            receipt_ids,
+        ):
+            raise LedgerIntegrityError(f"publication {publication!r} has different content")
+        return _Decision(**json.loads(row[3]))
+
+    def left() -> float:
+        return max(0.0, deadline - time.monotonic())
+
+    def publish() -> _Decision:
+        nonlocal niche_commit
+        ensure_ledger(ledger_root, timeout=left(), check=check)
+        # Replay history before the lock, so the transaction reads only newer batches.
+        replay = _FrontierReplay(problem, evidence_floor, policy, effective_baseline)
+        with transaction(ledger_root, timeout=left(), check=check) as db:
+            raw = _raw_batches(db, problem)
+        replay.extend(raw)
+        with transaction(ledger_root, write=True, timeout=left(), check=check) as db:
+            if (done := committed(db)) is not None:
+                return done
+            replay.extend(_raw_batches(db, problem, after=replay.seq))
+            reference = replay.score
+            duplicate = receipt.verdict is Verdict.PASS and attempt.patch_diff in replay.seen
+            direction = problem.verifier.direction
+            promoted = (
+                candidate is not None
+                and not duplicate
+                and policy.accepts(candidate, reference, direction.value == "minimize")
+            )
+            delta = (
+                compute_marginal_delta(direction, reference, candidate.metric)
+                if promoted and candidate
+                else 0.0
+            )
+            decision = _Decision(promoted, delta, reference, duplicate)
+            for path, record, payload in records:
+                if isinstance(record, VerificationReceipt):
+                    # Repeated evidence may differ in observation time. First one wins.
+                    row = db.execute(
+                        "SELECT body FROM records WHERE kind='receipts' AND id=?",
+                        (record.receipt_id,),
+                    ).fetchone()
+                    if row is not None:
+                        _decode_record(VerificationReceipt, record.receipt_id, bytes(row[0]))
+                        continue
+                LedgerStore.put_record(db, path, record, payload)
+            append_batch(
+                db,
+                publication,
+                problem.problem_id,
+                attempt.attempt_id,
+                receipt_ids,
+                json.dumps(asdict(decision), sort_keys=True),
+            )
+            if niche_update is not None:
+                niche_commit = niche_update(db, candidate)
+        return decision
+
+    uncertain = False
+    while True:
+        try:
+            if uncertain:
+                # COMMIT may have landed before it reported an error. Find out
+                # before honouring a cancellation or giving up.
+                with transaction(ledger_root, timeout=max(1.0, left())) as db:
+                    found = committed(db)
+                if found is not None:
+                    decision = found
+                    break
+                uncertain = False
+            decision = publish()
+            break
+        except LedgerUnavailableError as exc:
+            uncertain = uncertain or exc.uncertain
+            if time.monotonic() >= deadline + (_LOOKUP_GRACE_S if uncertain else 0.0):
+                raise
+        if check is not None and not uncertain:
+            check()
+        time.sleep(_COMMIT_RETRY_S)
+
+    promoted, delta = decision.promoted, decision.delta
+    reference, duplicate = decision.reference, decision.duplicate
     receipt = next(
         (r for r in samples if r.verdict is not Verdict.PASS),
         next((r for r in samples if candidate and r.metric_value == candidate.metric), receipt),
     )
-    trajectory = build_trajectory(
-        attempt,
+    reward_reference = reference if delta > 0.0 else None
+    recorded = RecordedAttempt(
         receipt,
-        steps,
-        prompt_text,
+        promoted,
         delta,
-        reference_best=reference if delta > 0.0 else None,
-        promoted=promoted and delta == 0.0,
-        is_duplicate=duplicate,
+        reference,
+        compute_reward_scalar(
+            receipt.verdict,
+            delta,
+            reference_best=reward_reference,
+            promoted=promoted and delta == 0.0,
+            is_duplicate=duplicate,
+        ),
+        candidate,
+        niche_commit=niche_commit,
     )
-    store.save_attempt(attempt)
-    # Immutable evidence is stored once. The ordered batch below retains every
-    # evaluation, including identical evidence with different observation times.
-    stored = {rid for batch in batches for rid in batch}
-    for sample in samples:
-        if sample.receipt_id not in stored:
-            store.save_receipt(sample)
-            stored.add(sample.receipt_id)
-    batches.append([r.receipt_id for r in samples])
-    publish_batch(ledger_root, problem, batches)
-    store.save_trajectory(trajectory)
-    payload = {
-        "schema": "swarmlab.live-transcript.v2",
-        "trajectory_id": trajectory.trajectory_id,
-        "attempt_id": attempt.attempt_id,
-        "receipt_id": receipt.receipt_id,
-        "problem_id": problem.problem_id,
-        "eligible_evidence": trusted,
-        "replicates": len(samples),
-        "median": candidate.metric if candidate else None,
-        "promoted": promoted,
-        "prompt_text": _scrubbed(prompt_text, 262_144),
-        "transcript": _scrub_json(dict(transcript), 65_536),
-    }
-    path = ledger_root / TRANSCRIPTS_DIR / f"{trajectory.trajectory_id}.json"
-    _atomic_write(path, (json.dumps(payload, sort_keys=True, indent=1) + "\n").encode("utf-8"))
-    return RecordedAttempt(trajectory, promoted, delta, reference, path, candidate)
+    try:
+        trajectory = build_trajectory(
+            attempt,
+            receipt,
+            steps,
+            prompt_text,
+            delta,
+            reference_best=reward_reference,
+            promoted=promoted and delta == 0.0,
+            is_duplicate=duplicate,
+        )
+        recorded = replace(recorded, trajectory=trajectory)
+        store.save_trajectory(trajectory)
+        payload = {
+            "schema": "swarmlab.live-transcript.v2",
+            "trajectory_id": trajectory.trajectory_id,
+            "attempt_id": attempt.attempt_id,
+            "receipt_id": receipt.receipt_id,
+            "problem_id": problem.problem_id,
+            "eligible_evidence": trusted,
+            "replicates": len(samples),
+            "median": candidate.metric if candidate else None,
+            "promoted": promoted,
+            "prompt_text": _scrubbed(prompt_text, 262_144),
+            "transcript": _scrub_json(dict(transcript), 65_536),
+        }
+        path = ledger_root / TRANSCRIPTS_DIR / f"{trajectory.trajectory_id}.json"
+        _atomic_write(path, (json.dumps(payload, sort_keys=True, indent=1) + "\n").encode("utf-8"))
+        recorded = replace(recorded, transcript_path=path)
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "Optional artifacts not written for committed attempt %s",
+            attempt.attempt_id,
+            exc_info=True,
+        )
+    return recorded
 
 
 def build_live_attempt(
@@ -3723,9 +3916,11 @@ class LiveRunOutcome:
     replicates: int = 0
     marginal_delta: float = 0.0
     reference_best: float | None = None
+    niche_commit: object | None = None
     error: str | None = None
     submitted_reason: str | None = None
     screen_rejected: bool = False
+    infrastructure_error: str | None = None
     screen_metric: float | None = None
     screen_reason: str | None = None
     referee_stopped: bool = False
@@ -3818,7 +4013,6 @@ class LiveMicroVMAgent:
         tool_mode: Literal["native", "json"] = "native",
         parent_attempt_id: str | None = None,
         on_event: EventSink | None = None,
-        ledger_lock: threading.Lock | None = None,
         allow_same_node_witness: bool = False,
         journal_path: Path | None = None,
         evidence_floor: EvidenceLevel = DEFAULT_EVIDENCE_FLOOR,
@@ -3830,6 +4024,7 @@ class LiveMicroVMAgent:
         referee_hook: TurnRefereeHook | None = None,
         niche_reference: NicheReferenceProbe | None = None,
         on_seed_committed: Callable[[str], None] | None = None,
+        niche_update: Callable[[Attempt, str], NicheUpdate] | None = None,
     ) -> None:
         if (
             type(max_board_reads) is not int
@@ -3859,7 +4054,6 @@ class LiveMicroVMAgent:
         self._tool_mode = tool_mode
         self._parent_attempt_id = parent_attempt_id
         self._on_event = on_event
-        self._ledger_lock = ledger_lock or threading.Lock()
         self._allow_same_node_witness = allow_same_node_witness
         self._journal = ExecJournal(journal_path)
         self._evidence_floor = evidence_floor
@@ -3886,6 +4080,7 @@ class LiveMicroVMAgent:
         self._referee_hook = referee_hook
         self._niche_reference = niche_reference
         self._on_seed_committed = on_seed_committed
+        self._niche_update = niche_update
 
     @property
     def budget(self) -> BudgetMeter:
@@ -3981,8 +4176,7 @@ class LiveMicroVMAgent:
                 if hint and hint.seed_niche_key is not None:
                     if not seed or not hint.seed_attempt_id:
                         raise WorkerError("invalid seed lineage")
-                    with self._ledger_lock:
-                        verified_patch = self._verified_niche_seed_patch(hint.seed_attempt_id, seed)
+                    verified_patch = self._verified_niche_seed_patch(hint.seed_attempt_id, seed)
                     if verified_patch is None:
                         outcome.seed_stale = True
                         raise WorkerError("stale or mismatched niche seed")
@@ -3995,14 +4189,13 @@ class LiveMicroVMAgent:
                         or hint.seed_attempt_id != hint.best_attempt_id
                     ):
                         raise WorkerError("invalid seed lineage")
-                    with self._ledger_lock:
-                        winner, _, _, _ = guarded_frontier(
-                            self._ledger_root,
-                            self._problem,
-                            self._evidence_floor,
-                            self._policy,
-                            baseline_metric=self._effective_baseline_metric(),
-                        )
+                    winner, _, _, _ = guarded_frontier(
+                        self._ledger_root,
+                        self._problem,
+                        self._evidence_floor,
+                        self._policy,
+                        baseline_metric=self._effective_baseline_metric(),
+                    )
                     if (
                         not winner
                         or winner.attempt_id != hint.seed_attempt_id
@@ -4080,7 +4273,7 @@ class LiveMicroVMAgent:
         referee_baseline = self._effective_baseline_metric()
         referee_incumbent = hint.best_metric if hint is not None else None
         if self._referee_hook is not None and referee_incumbent is None:
-            with contextlib.suppress(ValueError, OSError), self._ledger_lock:
+            with contextlib.suppress(ValueError, OSError):
                 seed_candidate, _, _, _ = guarded_frontier(
                     self._ledger_root,
                     self._problem,
@@ -4235,7 +4428,13 @@ class LiveMicroVMAgent:
             outcome.status = "submitted"
 
         def submit() -> None:
-            self._submit(diff, session, prompt_text, messages, steps, outcome)
+            try:
+                self._submit(diff, session, prompt_text, messages, steps, outcome)
+            except LedgerUnavailableError as exc:
+                # Infrastructure, never a candidate verdict or a stall.
+                outcome.status = "worker_error"
+                outcome.infrastructure_error = exc.reason
+                outcome.error = f"submission infrastructure: {exc}"
 
         if self.defer_submission:
             self.pending_submission = submit
@@ -4590,6 +4789,11 @@ class LiveMicroVMAgent:
         outcome: LiveRunOutcome,
     ) -> None:
         problem = self._problem
+
+        def check_cancelled() -> None:
+            if self._replay_cancelled is not None and self._replay_cancelled():
+                raise ReplayDeferred
+
         leak = find_sensitive_content(diff.diff, self._sensitive_values)
         if leak is not None:
             outcome.status = "sensitive_patch"
@@ -4609,6 +4813,8 @@ class LiveMicroVMAgent:
                     or (self._seed_patch and parent_attempt.patch_diff != self._seed_patch)
                 ):
                     parent = None
+            except LedgerUnavailableError:
+                raise
             except (RecordNotFoundError, ValueError, OSError):
                 parent = None
         if self._seed_patch and not parent:
@@ -4683,14 +4889,15 @@ class LiveMicroVMAgent:
                     allow_same_node_witness=self._allow_same_node_witness,
                 )
                 effective_baseline = self._effective_baseline_metric()
-                with self._ledger_lock:
-                    seed_candidate, _, _, _ = guarded_frontier(
-                        self._ledger_root,
-                        problem,
-                        self._evidence_floor,
-                        self._policy,
-                        baseline_metric=effective_baseline,
-                    )
+                seed_candidate, _, _, _ = guarded_frontier(
+                    self._ledger_root,
+                    problem,
+                    self._evidence_floor,
+                    self._policy,
+                    baseline_metric=effective_baseline,
+                    timeout=PUBLICATION_LOCK_TIMEOUT_S,
+                    check=check_cancelled,
+                )
                 reference = seed_candidate.metric if seed_candidate else effective_baseline
                 direction = problem.verifier.direction.value
                 escalated, screen_reason = _witness_screen_escalate(
@@ -4780,14 +4987,16 @@ class LiveMicroVMAgent:
         effective_baseline = self._effective_baseline_metric()
         first = measured_candidate(problem, attempt, [receipt], self._evidence_floor)
         if first and self._policy.quorum > 1:
-            with self._ledger_lock:
-                seed, _, _, seen = guarded_frontier(
-                    self._ledger_root,
-                    problem,
-                    self._evidence_floor,
-                    self._policy,
-                    baseline_metric=effective_baseline,
-                )
+            # A finished replicate is in hand, so wait as long as a publication would.
+            seed, _, _, seen = guarded_frontier(
+                self._ledger_root,
+                problem,
+                self._evidence_floor,
+                self._policy,
+                baseline_metric=effective_baseline,
+                timeout=PUBLICATION_LOCK_TIMEOUT_S,
+                check=check_cancelled,
+            )
             reference = seed.metric if seed else effective_baseline
             minimize = problem.verifier.direction.value == "minimize"
             single_policy = relay.Policy(self._policy.min_delta, self._policy.noise_floor_ratio)
@@ -4885,31 +5094,32 @@ class LiveMicroVMAgent:
                 "completion_tokens": outcome.completion_tokens,
             },
         }
-        with self._ledger_lock:
-            # Publication linearizes here, not at RPC completion. Cancellation
-            # may have won while we were waiting behind another ledger writer.
-            if self._replay_cancelled is not None and self._replay_cancelled():
-                raise ReplayDeferred
-            recorded = record_live_attempt(
-                self._ledger_root,
-                problem,
-                attempt,
-                receipt,
-                steps,
-                prompt_text,
-                transcript,
-                evidence_floor=self._evidence_floor,
-                sensitive_values=self._sensitive_values,
-                policy=self._policy,
-                additional=additional,
-                baseline_metric=effective_baseline,
-            )
+        # Publication linearizes at COMMIT, not at RPC completion. Cancellation may
+        # win at any point before it, including while waiting for another writer.
+        recorded = record_live_attempt(
+            self._ledger_root,
+            problem,
+            attempt,
+            receipt,
+            steps,
+            prompt_text,
+            transcript,
+            evidence_floor=self._evidence_floor,
+            sensitive_values=self._sensitive_values,
+            policy=self._policy,
+            additional=additional,
+            baseline_metric=effective_baseline,
+            check=check_cancelled,
+            niche_update=(
+                self._niche_update(attempt, outcome.status) if self._niche_update else None
+            ),
+        )
         outcome.candidate = recorded.candidate
         outcome.replicates = 1 + len(additional)
         receipt, trace = next(
             (r, t)
             for r, t in zip([receipt, *additional], traces, strict=True)
-            if r.receipt_id == recorded.trajectory.receipt_id
+            if r.receipt_id == recorded.receipt.receipt_id
         )
         outcome.attempt = attempt
         outcome.receipt = receipt
@@ -4918,6 +5128,7 @@ class LiveMicroVMAgent:
         outcome.promoted = recorded.promoted
         outcome.marginal_delta = recorded.marginal_delta
         outcome.reference_best = recorded.reference_best
+        outcome.niche_commit = recorded.niche_commit
         outcome.witness_node = trace.node
         outcome.witness_daemon_id = trace.daemon_id
         outcome.witness_run_id = trace.run_id
@@ -4937,7 +5148,7 @@ class LiveMicroVMAgent:
                 "replicates": outcome.replicates,
                 "median": recorded.candidate.metric if recorded.candidate else None,
                 "marginal_delta": recorded.marginal_delta,
-                "reward": recorded.trajectory.reward_scalar,
+                "reward": recorded.reward_scalar,
                 "witness_node": trace.node,
                 "witness_daemon_id": trace.daemon_id,
             },

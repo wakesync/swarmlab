@@ -17,7 +17,7 @@ Pure reducers and in-memory trace replay have no dependency on contracts or runt
 ### Layer 0b: Contracts, Content-Addressed Ledger, Invariants, and Frontier Math (`swarmlab.contracts`)
 - Frozen Pydantic v2 models with strict validation at construction time.
 - Domain-separated content-addressed SHA-256 identifiers for attempts, receipts, and trajectories.
-- Append-only one-file-per-record layout (`ledger/attempts/`, `ledger/receipts/`, `ledger/trajectories/`) so concurrent agent PRs do not conflict.
+- Append-only one-file-per-record layout (`ledger/attempts/`, `ledger/receipts/`, `ledger/trajectories/`) so concurrent agent PRs do not conflict. Ledgers shared by live fleet processes use one SQLite transaction per publication instead: see [Ledger transactions](LEDGER_TRANSACTIONS.md).
 - Layer 0 ledger invariant auditor (`check_ledger_invariants`) checking content hashes, referential integrity, evidence ceilings, acyclic lineage, and `REPLAY_MUTANT` frontier consistency.
 - Yukon-style anti-Sybil marginal frontier-delta attribution: credit accrues strictly when a verified attempt strictly improves on the prior frontier. Duplicate, equivalent, or regressing attempts earn `0.0` credit.
 - 0-4 evidence scoring rubric adapted from `dmarzzz/swarm-dynamics-lab`.

@@ -65,6 +65,7 @@ from pathlib import Path
 from typing import Final, Literal, cast
 
 from swarmlab.contracts import EvidenceLevel, MetricDirection, Verdict
+from swarmlab.contracts.ledger_import import file_view
 from swarmlab.core.relay import witnessed_median
 from swarmlab.rlvr._secret_guard import (
     REDACTED as _REDACTED,
@@ -2204,14 +2205,15 @@ def _harvest_single_run(
     telemetry = _load_telemetry(run_dir, counters, expected_run_id=status.run_id)
     journals = _load_journals(run_dir, counters)
 
-    ledger_dir = run_dir / "ledger"
-    if ledger_dir.is_symlink():
+    ledger_root = run_dir / "ledger"
+    if ledger_root.is_symlink():
         raise ValueError("symlinked ledger")
-    problems, corrupt_problems = _load_problems(ledger_dir, counters)
-    attempts = _load_attempts(ledger_dir, counters)
-    receipt_index = _load_receipts(ledger_dir, counters)
-    relay_batches, corrupt_relay_problems = _load_relay_batches(run_dir, ledger_dir, counters)
-    trajectory_steps = _load_trajectory_steps(ledger_dir, counters)
+    with file_view(ledger_root) as ledger_dir:
+        problems, corrupt_problems = _load_problems(ledger_dir, counters)
+        attempts = _load_attempts(ledger_dir, counters)
+        receipt_index = _load_receipts(ledger_dir, counters)
+        relay_batches, corrupt_relay_problems = _load_relay_batches(run_dir, ledger_dir, counters)
+        trajectory_steps = _load_trajectory_steps(ledger_dir, counters)
 
     run_id = status.run_id or telemetry.run_id or run_dir.name
     resolved_rollouts, ambiguous_rollouts, ambiguous_attempts = _resolve_attempt_rollouts(
