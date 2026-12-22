@@ -1034,3 +1034,226 @@ def test_r7_p2_shell_vars_allow_mixed_case_and_redact_digit_and_entropy_tokens()
         assert hcount == 1 and probe not in har, (payload, har)
         assert tcount == 1 and probe not in tel, (payload, tel)
         assert find_leaks(tel) == 0, (payload, tel)
+
+
+def test_r8_p0_shell_param_expansion_defaults_and_quoted_call_args_redacted() -> None:
+    """Literal defaults in ${VAR:-secret} and secret/fallback quoted call args are redacted."""
+    sec = "s9Km2Pq7" + "xK8wd"
+    shell_secret_cases = (
+        f"password=${{DB_PASS:-{sec}}}",
+        f"docker run -e password=${{DB_PASS:={sec}}} img",
+        f"password=${{DB_PASS-{sec}}}",
+        f"password=${{DB_PASS+{sec}}}",
+        f"password=${{DB_PASS:+{sec}}}",
+        f"password=${{DB_PASS?{sec}}}",
+        f"password=${{DB_PASS:?{sec}}}",
+        f"password=${{DB_PASS={sec}}}",
+        f"token=${{API_TOKEN:-{sec}}}",
+        f"password: ${{DB_PASS:-{sec}}}",
+        f"password=${{DB_PASS:-${{OTHER:-{sec}}}}}",
+        f"password=${{DB_PASS:-a::{sec}}}",
+    )
+    for payload in shell_secret_cases:
+        har, hcount = scrub_text(payload)
+        tel, tcount = scrub_telemetry_text(payload)
+        assert hcount >= 1 and sec not in har, (payload, har)
+        assert tcount >= 1 and sec not in tel, (payload, tel)
+        assert find_leaks(tel) == 0, (payload, tel)
+        assert scrub_text(har) == (har, 0)
+        assert scrub_telemetry_text(tel) == (tel, 0)
+
+    shell_clean_cases = (
+        "password=${DB_PASS}",
+        "password=${DB_PASS:-}",
+        "password=${DB_PASS:=}",
+        "password=${DB_PASS:-$OTHER_PASS}",
+        "password=${DB_PASS:-${OTHER_PASS}}",
+        "token=${API_TOKEN}",
+        "password: ${DB_PASS}",
+    )
+    for sample in shell_clean_cases:
+        assert scrub_text(sample) == (sample, 0), sample
+        assert scrub_telemetry_text(sample) == (sample, 0), sample
+        assert find_leaks(sample) == 0, sample
+
+    call_secret_cases = (
+        (f'password=get("{sec}")', sec),
+        (f'password = func("{sec}")', sec),
+        (f'password=os.getenv("DB_PASS", "{sec}")', sec),
+        (f'password = os.getenv("DB_PASS", "{sec}")', sec),
+        (f'password = os.environ.get("DB_PASS", "{sec}")', sec),
+        (f'password = config.get("db_pass", "{sec}")', sec),
+        (f'password = os.getenv("DB_PASS", default="{sec}")', sec),
+        ('password = os.getenv("DB_PASS", "change' + 'me")', "changeme"),
+        (f'password = std::env::var("{sec}")', sec),
+        (f'password = ["{sec}"]', sec),
+    )
+    for payload, probe in call_secret_cases:
+        har, hcount = scrub_text(payload)
+        tel, tcount = scrub_telemetry_text(payload)
+        assert hcount >= 1 and probe not in har, (payload, har)
+        assert tcount >= 1 and probe not in tel, (payload, tel)
+        assert find_leaks(tel) == 0, (payload, tel)
+        assert scrub_text(har) == (har, 0)
+        assert scrub_telemetry_text(tel) == (tel, 0)
+
+    call_clean_cases = (
+        'password = os.environ.get("DB_PASSWORD")',
+        'password = getenv("API_KEY")',
+        'password = os.getenv("API_KEY", "")',
+        'password = os.getenv("API_KEY", None)',
+        'password = os.getenv("DB_PASS", os.getenv("FALLBACK_PASS"))',
+        'password = os.environ["OPENAI_API_KEY"]',
+        'password = cfg["password"]',
+        'password = config.get("db.password")',
+        'password = std::env::var("DB_PASSWORD")',
+    )
+    for sample in call_clean_cases:
+        assert scrub_text(sample) == (sample, 0), sample
+        assert scrub_telemetry_text(sample) == (sample, 0), sample
+        assert find_leaks(sample) == 0, sample
+
+
+def test_r8_p1_closing_quotes_preserved_across_triple_quotes_and_operators() -> None:
+    """Multiline triple-quote delimiters and single-line quotes before operators stay intact."""
+    sec = "s9Km2Pq7" + "xK8wd"
+    py_dq = f'x = """\npassword={sec}"""\ny = 1\n'
+    har_dq, hcount_dq = scrub_text(py_dq)
+    tel_dq, tcount_dq = scrub_telemetry_text(py_dq)
+    assert hcount_dq == 1 and har_dq == 'x = """\n[REDACTED:credential]"""\ny = 1\n'
+    assert tcount_dq == 1 and tel_dq == 'x = """\npassword=[REDACTED:password]"""\ny = 1\n'
+    compile(har_dq, "<scrub_text>", "exec")
+    compile(tel_dq, "<scrub_telemetry_text>", "exec")
+    assert find_leaks(tel_dq) == 0
+
+    py_sq = f"x = '''\npassword={sec}'''\ny = 1\n"
+    har_sq, hcount_sq = scrub_text(py_sq)
+    tel_sq, tcount_sq = scrub_telemetry_text(py_sq)
+    assert hcount_sq == 1 and har_sq == "x = '''\n[REDACTED:credential]'''\ny = 1\n"
+    assert tcount_sq == 1 and tel_sq == "x = '''\npassword=[REDACTED:password]'''\ny = 1\n"
+    compile(har_sq, "<scrub_text>", "exec")
+    compile(tel_sq, "<scrub_telemetry_text>", "exec")
+    assert find_leaks(tel_sq) == 0
+
+    # Trailing triple quote even without an earlier opener preserves the delimiter.
+    orphan_tq = f'password={sec}"""\ny = 1\n'
+    assert scrub_text(orphan_tq) == ('[REDACTED:credential]"""\ny = 1\n', 1)
+    assert scrub_telemetry_text(orphan_tq) == ('password=[REDACTED:password]"""\ny = 1\n', 1)
+
+    # Single-line closing quotes followed by `[ % + / | > < \` preserve closing quote + suffix.
+    operator_cases = (
+        (
+            f'"password={sec}"[1:]',
+            '"[REDACTED:credential]"[1:]',
+            '"password=[REDACTED:password]"[1:]',
+        ),
+        (
+            f'"password={sec}"%y',
+            '"[REDACTED:credential]"%y',
+            '"password=[REDACTED:password]"%y',
+        ),
+        (
+            f'<a href="?password={sec}">link</a>',
+            '<a href="?[REDACTED:credential]">link</a>',
+            '<a href="?password=[REDACTED:password]">link</a>',
+        ),
+        (
+            f'"password={sec}"+"x"',
+            '"[REDACTED:credential]"+"x"',
+            '"password=[REDACTED:password]"+"x"',
+        ),
+        (
+            f'"password={sec}"/x',
+            '"[REDACTED:credential]"/x',
+            '"password=[REDACTED:password]"/x',
+        ),
+        (
+            f'"password={sec}"|cat',
+            '"[REDACTED:credential]"|cat',
+            '"password=[REDACTED:password]"|cat',
+        ),
+        (
+            f'"password={sec}"<x',
+            '"[REDACTED:credential]"<x',
+            '"password=[REDACTED:password]"<x',
+        ),
+        (
+            f'"password={sec}"\\',
+            '"[REDACTED:credential]"\\',
+            '"password=[REDACTED:password]"\\',
+        ),
+    )
+    for payload, exp_har, exp_tel in operator_cases:
+        assert scrub_text(payload) == (exp_har, 1), payload
+        assert scrub_telemetry_text(payload) == (exp_tel, 1), payload
+        assert find_leaks(exp_tel) == 0, payload
+
+    # Mid-token quotes in unquoted secrets (including after a closed triple-quote) still redact fully.
+    s_sq = "Zq7" + "'vXk29LmPw4Rt"
+    s_dq = "Zq7" + '"vXk29LmPw4Rt'
+    after_tq = f'x = """\npassword={sec}"""\npassword={s_dq}\n'
+    har_a, hc_a = scrub_text(after_tq)
+    tel_a, tc_a = scrub_telemetry_text(after_tq)
+    assert hc_a == 2 and "vXk29LmPw4Rt" not in har_a and sec not in har_a
+    assert tc_a == 2 and "vXk29LmPw4Rt" not in tel_a and sec not in tel_a
+    assert find_leaks(tel_a) == 0
+    for mid in (f"password={s_sq}", f"password={s_dq}"):
+        h, hc = scrub_text(mid)
+        t, tc = scrub_telemetry_text(mid)
+        assert hc == 1 and "vXk29LmPw4Rt" not in h
+        assert tc == 1 and "vXk29LmPw4Rt" not in t
+        assert find_leaks(t) == 0
+
+
+def test_r8_p1_repeated_non_secret_headers_in_unbroken_token_scale_linearly() -> None:
+    """Repeated non-secret headers inside one unbroken token run in linear O(N) time."""
+    patterns = (
+        "password=a::",
+        "password=None,",
+        "token=foo|",
+        "password=foo&",
+        "password=f():",
+        "password=self.x|",
+        "password=${A}:",
+    )
+    for pat in patterns:
+        payload_32k = pat * (32_768 // len(pat))
+        t0 = time.perf_counter()
+        scrub_text(payload_32k)
+        t1 = time.perf_counter()
+        scrub_telemetry_text(payload_32k)
+        t2 = time.perf_counter()
+        har_ms = (t1 - t0) * 1000.0
+        tel_ms = (t2 - t1) * 1000.0
+        assert har_ms < 200.0, f"scrub_text({pat!r} x 32KB) took {har_ms:.1f}ms"
+        assert tel_ms < 200.0, f"scrub_telemetry_text({pat!r} x 32KB) took {tel_ms:.1f}ms"
+
+    # Explicit 32KB -> 128KB linearity check on the worst-case unbroken-token pattern.
+    pat = "password=a::"
+    s_32k = pat * (32_768 // len(pat))
+    s_128k = pat * (131_072 // len(pat))
+    t0 = time.perf_counter()
+    scrub_text(s_32k)
+    d_32k = time.perf_counter() - t0
+    t1 = time.perf_counter()
+    scrub_text(s_128k)
+    d_128k = time.perf_counter() - t1
+    # 4x input size must scale linearly (~4x), never quadratically (~16x).
+    assert d_128k < max(0.5, d_32k * 8.0), f"non-linear: 32KB={d_32k:.3f}s 128KB={d_128k:.3f}s"
+
+    # Nested secret assignments inside unbroken/delimited non-secret spans are still caught.
+    sec = "s9Km2Pq7" + "xK8wd"
+    nested_cases = (
+        f"foo=bar;password={sec}",
+        f"x=a:password={sec}",
+        "password=a::" * 50 + f"password={sec}",
+        "password=self.x|" * 50 + f"password={sec}",
+    )
+    for payload in nested_cases:
+        har, hcount = scrub_text(payload)
+        tel, tcount = scrub_telemetry_text(payload)
+        assert hcount >= 1 and sec not in har, (payload, har)
+        assert tcount >= 1 and sec not in tel, (payload, tel)
+        assert find_leaks(tel) == 0, (payload, tel)
+        assert scrub_text(har) == (har, 0)
+        assert scrub_telemetry_text(tel) == (tel, 0)
