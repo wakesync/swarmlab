@@ -148,6 +148,7 @@ uv run swarmlab doctor
 `swarmlab` exposes a thin Layer 3 CLI delegating to lower layers:
 
 - `swarmlab doctor`: print installed SwarmLab and Python versions.
+- `swarmlab gc [--apply] [--root DIR ...] [--path DIR ...] [--thin-pool VG/LV]`: report storage watermarks (warning at 85%, critical at 92%) and collect stale host scratch. `--worker URL ...` calls `POST /v1/gc` on worker daemons instead, with the token from `SWARMLAB_WORKER_TOKEN`. Dry run unless `--apply` is given. See [storage hygiene](docs/ARCHITECTURE.md#storage-hygiene).
 - `swarmlab-bakeoff SPEC --dry-run`: [paired fleet experiments and offline scoring](docs/playbooks/bakeoff.md).
 - `swarmlab frontier --ledger <dir> --problem-id <id>`: compute deterministic `FrontierSnapshot`.
 - `swarmlab verify --problem <json> --attempt <json> --repo <dir> (--backend docker --docker-image <tag> | --allow-unsandboxed-reason <reason>)`: execute independent Witness replay (default `local` backend requires `--allow-unsandboxed-reason`).

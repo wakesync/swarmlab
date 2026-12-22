@@ -75,6 +75,11 @@ from swarmlab.sandbox.gpu_slot_pool import (
 )
 from swarmlab.sandbox.patch_guard import inspect_unified_diff
 from swarmlab.sandbox.protocol import ExecutionRequest
+from swarmlab.sandbox.storage_hygiene import (
+    DEFAULT_MIN_AGE_S,
+    probe_storage,
+    thin_usage_from_blocks,
+)
 from swarmlab.sandbox.thin_storage import DmThinPool, ThinPoolConfig, maintenance_budget, pressure
 
 from .host_pressure import HostPressureSnapshot, sample_host_pressure
@@ -478,6 +483,13 @@ class _Exec(BaseModel):
     cmd: str = Field(min_length=1, max_length=65535)
     cwd: str = Field(default="/work/repo", min_length=1, max_length=4096)
     timeout_s: int = Field(default=120, ge=1, le=1800)
+
+
+class _Gc(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    dry_run: bool = True
+    min_age_s: float = Field(default=DEFAULT_MIN_AGE_S, ge=60, allow_inf_nan=False)
 
 
 def _guest_timed_out(result: CommandResult, timeout_s: int, host_wall_ms: float) -> bool:
@@ -968,6 +980,7 @@ class ClusterWorkerDaemon:
         self.active_verifies = 0
         self._reserved_mem_mib = 0
         self._reserved_ramdisk_mib = 0
+        self._gc_lock = threading.Lock()
         self.stop_event = threading.Event()
         self._close_started = threading.Lock()
         self._drain_thread: threading.Thread | None = None
@@ -1536,7 +1549,7 @@ class ClusterWorkerDaemon:
 
     @contextlib.contextmanager
     def _workspace(self, req: _Repo) -> Generator[tuple[Path, str | None, str | None]]:
-        tmp_path = Path(tempfile.mkdtemp(dir=self.pool.ramdisk, prefix="checkout-"))
+        tmp_path = self.pool.claim_staging("checkout-")
         mounted = False
         try:
             want_mount = self._needs_staging_tmpfs(has_repo=bool(req.repo_path or req.repo_url))
@@ -1577,7 +1590,10 @@ class ClusterWorkerDaemon:
             root.mkdir()
             yield dest.rename(root / "repo"), sha, source
         finally:
-            self._cleanup_staging(tmp_path, mounted)
+            try:
+                self._cleanup_staging(tmp_path, mounted)
+            finally:
+                self.pool.release_staging(tmp_path)
 
     @staticmethod
     def _cleanup_staging(path: Path, mounted: bool) -> None:
@@ -1707,7 +1723,7 @@ class ClusterWorkerDaemon:
         tmp: Path | None = None
         reservation = self._reserve_resources(0, size, include_snapshot_cache=False, has_repo=True)
         try:
-            tmp = Path(tempfile.mkdtemp(dir=self.pool.ramdisk, prefix="thin-pack-"))
+            tmp = self.pool.claim_staging("thin-pack-")
             image = tmp / "work.ext4"
             pinned = req.model_copy(update={"base_sha": sha})
             with self._workspace(pinned) as (repo, actual_sha, identity):
@@ -1745,6 +1761,8 @@ class ClusterWorkerDaemon:
             except OSError:
                 logging.exception("thin pack cleanup deferred to startup")
             finally:
+                if tmp is not None:
+                    self.pool.release_staging(tmp)
                 self._release_resources(*reservation)
 
     def _check_pressure(self, pool: DmThinPool) -> None:
@@ -2468,6 +2486,38 @@ class ClusterWorkerDaemon:
                 "thin_pool_quarantined": sum(d.phase in RETIRING for d in pool.state.devices),
             }
 
+    def _storage_health(self) -> dict[str, object]:
+        # Labels only: never publish host paths. Thin usage reuses the cached status.
+        thin = self._thin_health()
+        return probe_storage(
+            {"root": Path("/"), "persist": self.repo_root, "ramdisk": self.pool.ramdisk},
+            thin_pool=thin_usage_from_blocks(
+                thin.get("thin_pool_data_blocks"), thin.get("thin_pool_metadata_blocks")
+            ),
+        ).to_dict()
+
+    def _gc(self, req: _Gc) -> dict[str, object]:
+        if self.stop_event.is_set():
+            raise _HTTPError(503, "worker stopping")
+        if not self._gc_lock.acquire(blocking=False):
+            raise _HTTPError(409, "gc already running")
+        try:
+            protected = [self.repo_root]
+            if self.thin_config is not None:
+                protected.append(self.thin_config[0].journal)
+            report = self.pool.sweep_scratch(
+                dry_run=req.dry_run, min_age_s=req.min_age_s, protected=protected
+            )
+        finally:
+            self._gc_lock.release()
+        return {
+            "ok": not report.errors,
+            "node": self.node,
+            "daemon_id": self.daemon_id,
+            "report": report.to_dict(),
+            "storage_health": self._storage_health(),
+        }
+
     def _health(self) -> dict[str, object]:
         _, ram_free_mib = _read_meminfo_mib()
         _, ramdisk_free_mib = _statvfs_mib(self.pool.ramdisk)
@@ -2528,6 +2578,7 @@ class ClusterWorkerDaemon:
             "max_sessions": self.max_sessions,
             "snapshots_cached": self.pool.cached(),
             "host_pressure": host_pressure,
+            "storage_health": self._storage_health(),
         }
 
     def _route(self, method: str, path: str, raw: bytes) -> dict[str, object]:
@@ -2549,6 +2600,8 @@ class ClusterWorkerDaemon:
             return self._create(request)
         if (method, path) == ("POST", "/v1/verify"):
             return self._verify(_Verify.model_validate_json(raw))
+        if (method, path) == ("POST", "/v1/gc"):
+            return self._gc(_Gc.model_validate_json(raw or b"{}"))
         match = re.fullmatch(r"/v1/sessions/([0-9a-f]{32})(?:/(exec|diff))?", path)
         if not match:
             raise _HTTPError(404, "unknown endpoint")

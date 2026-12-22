@@ -27,7 +27,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, Self, cast
@@ -37,6 +37,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from swarmlab.contracts.models import HostTelemetry, SandboxKind
 from swarmlab.sandbox.openswarm import scrub_credentials
 from swarmlab.sandbox.protocol import ExecutionOutput, ExecutionRequest
+from swarmlab.sandbox.storage_hygiene import ScratchRule, SweepReport, sweep_stale_artifacts
 from swarmlab.sandbox.thin_storage import DmThinPool
 
 
@@ -2079,6 +2080,10 @@ class FirecrackerSnapshotPool:
         self._pinned_snapshot_gens: dict[tuple[str, str], int] = {}
         self._deferred_delete_gens: set[tuple[str, str]] = set()
         self._inflight_snapshots: dict[str, threading.Event] = {}
+        # Scratch claims, consulted by sweep_scratch while this daemon is serving.
+        self._live_vms: set[str] = set()
+        self._creating = 0
+        self._staging: set[Path] = set()
         self._namespace_lock_fd: int | None = None
         self._cgroup_lock_fd: int | None = None
         self._uid_lease_fd: int | None = None
@@ -2706,6 +2711,91 @@ class FirecrackerSnapshotPool:
             raise
         return gen_id
 
+    def claim_staging(self, prefix: str) -> Path:
+        """Create a staging directory that sweep_scratch refuses until it is released."""
+        # Creation and claim share the lock, so no sweep can see an unclaimed new directory.
+        with self.lock:
+            path = Path(tempfile.mkdtemp(dir=self.ramdisk, prefix=prefix))
+            self._staging.add(path)
+        return path
+
+    def release_staging(self, path: Path) -> None:
+        with self.lock:
+            self._staging.discard(path)
+
+    def _claim_vm(self, vm_id: str) -> None:
+        with self.lock:
+            self._live_vms.add(vm_id)
+
+    def _unclaim_vm(self, vm_id: str) -> None:
+        with self.lock:
+            self._live_vms.discard(vm_id)
+
+    def _count_creating(self, delta: int) -> None:
+        with self.lock:
+            self._creating += delta
+
+    def _scratch_claimed(self, path: Path) -> bool:
+        """True unless a scratch directory provably has no live owner."""
+        name = path.name
+        with self.lock:
+            if path in self._staging or name in self._live_vms:
+                return True
+            if name.startswith("workpack-"):
+                return self._creating > 0
+        if not name.startswith("vm-"):
+            return False
+        # An unclean teardown drops the VM from the registry while its VMM may survive.
+        if not _is_cgroup_empty(self.cgroup_root / self.parent_cgroup / name):
+            return True
+        record_path = self.records / f"{name}.json"
+        if not os.path.lexists(record_path):
+            return False
+        record = self._read_vm_record(record_path)
+        if record is None:
+            return True
+        pid, started = record.get("vmm_pid"), record.get("vmm_starttime")
+        return isinstance(pid, int) and isinstance(started, int) and _is_process_same(pid, started)
+
+    def sweep_scratch(
+        self, *, dry_run: bool = True, min_age_s: float, protected: Iterable[Path] = ()
+    ) -> SweepReport:
+        """Collect idle staging directories and dead VM jails while serving.
+
+        Unlike sweep_orphans this never signals a process or detaches a mount. Those cases,
+        snapshots and pinned artifacts keep their existing owners.
+        """
+        self.acquire_namespace_lock()
+        vm = re.compile(r"vm-[0-9a-f]{16}")
+        rules = (
+            ScratchRule(
+                re.compile(r"(?:checkout|thin-pack)-[a-z0-9_]{8}"), disposable_checkouts=True
+            ),
+            ScratchRule(re.compile(r"workpack-[a-z0-9_]{8}"), "run", disposable_checkouts=True),
+            ScratchRule(vm, "run"),
+            ScratchRule(vm, f"run/{self.firecracker.name}"),
+        )
+        report = sweep_stale_artifacts(
+            self.ramdisk,
+            rules,
+            min_age_s=min_age_s,
+            dry_run=dry_run,
+            is_active=self._scratch_claimed,
+            protected=(
+                self.artifacts_dir,
+                self.snapshots,
+                self.records,
+                *self._artifact_files(),
+                *protected,
+            ),
+        )
+        for item in report.items:
+            name = Path(item.path).name
+            if item.action == "removed" and vm.fullmatch(name):
+                with contextlib.suppress(OSError):
+                    (self.records / f"{name}.json").unlink()
+        return report
+
     def _read_vm_record(self, path: Path) -> dict[str, object] | None:
         if path.is_symlink() or not path.is_file():
             return None
@@ -2937,6 +3027,7 @@ class FirecrackerSnapshotPool:
                 art_released = True
                 self._unpin_artifacts(pinned_art.digest)
 
+        self._count_creating(1)
         try:
             snap_key: str | None = None
             if use_snapshot and (workspace is None or (checkout_identity and base_sha)):
@@ -2956,6 +3047,7 @@ class FirecrackerSnapshotPool:
                     raise RestoreMiss("snapshot absent or restore failed")
                 vm_id = f"vm-{uuid.uuid4().hex[:16]}"
                 uid, gid = self._alloc_uid_gid()
+                self._claim_vm(vm_id)
                 released = False
                 vm_ref: list[FirecrackerInteractiveSession] = []
 
@@ -2963,6 +3055,7 @@ class FirecrackerSnapshotPool:
                     clean: bool = True,
                     allocated: int = uid,
                     holder: list[FirecrackerInteractiveSession] = vm_ref,
+                    owned: str = vm_id,
                 ) -> None:
                     nonlocal released
                     if not released:
@@ -2971,6 +3064,7 @@ class FirecrackerSnapshotPool:
                         self._release_uid(
                             allocated, clean=clean, cgroup_dir=cg, pinned_cpu=pinned_cpu
                         )
+                        self._unclaim_vm(owned)
 
                 vm: FirecrackerInteractiveSession | None = None
                 snap_pin: _SnapshotPin | None = None
@@ -3159,4 +3253,5 @@ class FirecrackerSnapshotPool:
                         self._unpin_snapshot(snap_pin)
             raise RuntimeError("session boot failed")
         finally:
+            self._count_creating(-1)
             release_art()
