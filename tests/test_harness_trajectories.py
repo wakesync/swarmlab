@@ -1584,3 +1584,40 @@ def test_r6_scrub_bearer_newline_and_long_email_linear() -> None:
     ):
         _ = scrub_text(text)
     assert time.monotonic() - t0 < 1.0
+
+
+def test_r7_scrub_emails_valid_start_within_run_and_linear() -> None:
+    """Blocker 1: _scrub_emails finds first valid start inside character runs in linear time."""
+    import time
+
+    from swarmlab.harness.scrub import scrub_pii
+
+    cases = (
+        ("...-jane@example.com", "...-[REDACTED:email]"),
+        ("%-jane@example.com", "%-[REDACTED:email]"),
+        ("%3C-jane@example.com", "%3C-[REDACTED:email]"),
+        ("++--jane@example.com", "++--[REDACTED:email]"),
+        ("foo@bar@example.com", "foo@[REDACTED:email]"),
+    )
+    for raw, expected in cases:
+        scrubbed, count = scrub_text(raw)
+        assert count == 1, f"scrub_text missed {raw!r}"
+        assert "jane@example.com" not in scrubbed and "bar@example.com" not in scrubbed
+        assert scrubbed == expected, f"unexpected scrub for {raw!r}: {scrubbed!r}"
+        assert scrub_text(scrubbed) == (scrubbed, 0)
+        assert scrub_pii(raw) == (expected, 1)
+        assert scrub_pii(expected) == (expected, 0)
+
+    # Linear scaling on long non-start prefix runs before an email.
+    small = "%3C" * 5_000 + "-jane@example.com"
+    large = "%3C" * 20_000 + "-jane@example.com"
+    t0 = time.monotonic()
+    s_out, s_cnt = scrub_text(small)
+    dt_small = max(time.monotonic() - t0, 0.005)
+    t1 = time.monotonic()
+    l_out, l_cnt = scrub_text(large)
+    dt_large = time.monotonic() - t1
+    assert s_cnt == 1 and l_cnt == 1
+    assert "jane@example.com" not in s_out and "jane@example.com" not in l_out
+    assert scrub_text(l_out) == (l_out, 0)
+    assert dt_large < 1.0 and (dt_large / dt_small) < 10.0

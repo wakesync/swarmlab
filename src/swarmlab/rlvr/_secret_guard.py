@@ -26,6 +26,7 @@ import os
 import re
 import stat
 from collections.abc import Mapping, Sequence
+from functools import lru_cache
 from pathlib import Path
 from typing import Final, Literal, cast
 
@@ -155,9 +156,9 @@ _BEARER_RE: Final[re.Pattern[str]] = re.compile(
     r"(?i)(?<![A-Za-z0-9])Bearer\s+(?!\[REDACTED(?::[a-z_]+)?\])[A-Za-z0-9._~+/=-]{8,}"
 )
 
-# HTTP Authorization header start.
+# HTTP Authorization header start (including col-0 or whitespace-preceded +/- prefixes).
 _AUTH_HEADER_START_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])Authorization[ \t]*:"
+    r"(?im)(?:^[+-]|(?<=[\s])[+-]|(?<![A-Za-z0-9_-]))Authorization[ \t]*:"
 )
 _AUTH_ALREADY_REDACTED_EOL_RE: Final[re.Pattern[str]] = re.compile(
     r"""(?:(?:Bearer|Basic|Token)[ \t]+)?["']?\[REDACTED(?::[a-z_]+)?\]["']?[ \t,;)\]}]*"""
@@ -181,28 +182,29 @@ _URL_AUTHORITY_STOP: Final[frozenset[str]] = frozenset(" \t\r\n/?#\"'`<>")
 
 # CLI credential flag matchers.
 _CLI_NAMED_FLAG_RE: Final[re.Pattern[str]] = re.compile(
-    r"""(?<![A-Za-z0-9_-])(-{1,2}([A-Za-z_][A-Za-z0-9_-]{1,63})(?:=[ \t]*|[ \t]+))"""
+    r"""(?m)(?:^[+-](?=--)|(?<![A-Za-z0-9_-]))(-{1,2}([A-Za-z_][A-Za-z0-9_-]{1,63})(?:=[ \t]*|[ \t]+))"""
 )
-_CLI_CURL_CMD_RE: Final[re.Pattern[str]] = re.compile(r"(?i)(?<![A-Za-z0-9_./-])curl\b")
+_CLI_CURL_CMD_RE: Final[re.Pattern[str]] = re.compile(r"(?im)(?:^[+-]|(?<![A-Za-z0-9_.-]))curl\b")
 _CLI_CURL_USER_FLAG_RE: Final[re.Pattern[str]] = re.compile(
     r"(?<![A-Za-z0-9_-])(?:--user(?:=[ \t]*|[ \t]+)|-u[ \t]*)"
 )
 _CLI_USER_FLAG_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?<![A-Za-z0-9_-])(?:--user(?:=[ \t]*|[ \t]+)|(?<=[ \t])-u[ \t]+)"
+    r"(?<![A-Za-z0-9_-])(?:--user(?:=[ \t]*|[ \t]+)|-u[ \t]+)"
 )
 _CLI_TOOL_SHORT_PASS_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?i)(?<![A-Za-z0-9_./-])(mysql|mariadb|mysqldump|sshpass|redis-cli)\b"
+    r"(?im)(?:^[+-]|(?<![A-Za-z0-9_.-]))(mysql|mariadb|mysqldump|sshpass|redis-cli)\b"
 )
-_CLI_MYSQL_P_RE: Final[re.Pattern[str]] = re.compile(r"(?<=[ \t])-p(?![ \t]|$)")
-_CLI_SSHPASS_P_RE: Final[re.Pattern[str]] = re.compile(r"(?<=[ \t])-p[ \t]*")
-_CLI_REDIS_A_RE: Final[re.Pattern[str]] = re.compile(r"(?<=[ \t])-a[ \t]+")
-_SHELL_CMD_SEP_RE: Final[re.Pattern[str]] = re.compile(r"[;|&`\r\n]")
+_CLI_MYSQL_P_RE: Final[re.Pattern[str]] = re.compile(r"(?<![A-Za-z0-9_-])-p(?![ \t\r\n]|$)")
+_CLI_SSHPASS_P_RE: Final[re.Pattern[str]] = re.compile(r"(?<![A-Za-z0-9_-])-p[ \t]*")
+_CLI_REDIS_A_RE: Final[re.Pattern[str]] = re.compile(r"(?<![A-Za-z0-9_-])-a(?:[ \t]+|(?=[\\]))")
+_SHELL_CMD_SEP_RE: Final[re.Pattern[str]] = re.compile(r"[;|&`\n]")
 
-# Standard Unix commands where `-u` is NOT a user:password credential flag.
+# Pure non-wrapper Unix commands where `-u` is NOT a user:password credential flag.
+# Command wrappers and interpreters (bash, sh, zsh, env, python, python3, xargs,
+# find, awk, sed, grep, rg) are intentionally excluded so wrapped/nested commands
+# such as `python3 sync.py -u user:pass` or `env FOO=1 http -u user:pass` are scanned.
 _NON_AUTH_DASH_U_COMMANDS: Final[frozenset[str]] = frozenset(
     {
-        "awk",
-        "bash",
         "cat",
         "chmod",
         "chown",
@@ -211,12 +213,7 @@ _NON_AUTH_DASH_U_COMMANDS: Final[frozenset[str]] = frozenset(
         "cut",
         "date",
         "diff",
-        "egrep",
-        "env",
-        "fgrep",
-        "find",
         "git",
-        "grep",
         "head",
         "id",
         "join",
@@ -226,13 +223,8 @@ _NON_AUTH_DASH_U_COMMANDS: Final[frozenset[str]] = frozenset(
         "mv",
         "patch",
         "ps",
-        "python",
-        "python3",
-        "rg",
         "rm",
-        "sed",
         "set",
-        "sh",
         "sort",
         "tail",
         "tar",
@@ -242,19 +234,18 @@ _NON_AUTH_DASH_U_COMMANDS: Final[frozenset[str]] = frozenset(
         "uniq",
         "unzip",
         "wc",
-        "xargs",
         "zip",
-        "zsh",
     }
 )
 
 # Assignment / mapping / subscript key matcher.
+# - Allows column-0 diff +/- prefixes (e.g. `-api_key: secret`).
 # - Bounded identifier length prevents O(N^2) on long identifier runs.
 # - Allows optional closing quote + optional ']' for subscript assignments like
 #   `os.environ["OPENAI_API_KEY"] = ...` and `headers["Authorization"] = ...`.
 # - Excludes `::` (Rust/C++ path separator) via `(?<!:):(?!=|:)`.
 _ASSIGN_RE: Final[re.Pattern[str]] = re.compile(
-    r"""(?<![A-Za-z0-9_-])([A-Za-z_][A-Za-z0-9_-]{0,63})(?:(["'])(?:\])?)?[ \t]*"""
+    r"""(?m)(?:^[+-]|(?<=[\s])[+-]|(?<![A-Za-z0-9_-]))([A-Za-z_][A-Za-z0-9_-]{0,63})(?:(["'])(?:\])?)?[ \t]*"""
     r"""(:=|===|==|(?<!:):(?!=|:)|=(?!=))[ \t]*"""
 )
 
@@ -669,12 +660,29 @@ def _split_key_tokens(key: str) -> tuple[str, ...]:
     return tuple(t for t in _TOKEN_SPLIT_RE.split(expanded.lower()) if t)
 
 
+# Narrow exact-match non-credential token metric identifiers (does not exempt
+# credential names like secret_bytes, api_key_bytes, or used_api_tokens).
+_EXACT_BENIGN_KEY_TOKENS: Final[frozenset[tuple[str, ...]]] = frozenset(
+    {
+        ("used", "tokens"),
+        ("added", "tokens"),
+        ("own", "tokens"),
+        ("token", "bytes"),
+    }
+)
+
+_NEXT_LINE_STR_CONT_RE: Final[re.Pattern[str]] = re.compile(r"""(?:[rRbBuUfF]{0,2}["']|[+.])""")
+
+
+@lru_cache(maxsize=4096)
 def classify_credential_key(key: str) -> KeyClass:
     """Classify an identifier/field name as ``strong``, ``ambiguous``, or ``none``."""
     if not key or REDACTED in key or any(ch in key for ch in (" ", "\t", "\n", "\r", "=")):
         return "none"
     tokens = _split_key_tokens(key)
     if not tokens:
+        return "none"
+    if tokens in _EXACT_BENIGN_KEY_TOKENS:
         return "none"
     norm = tuple(_PLURAL_TO_SINGULAR.get(t, t) for t in tokens)
     last = tokens[-1]
@@ -693,27 +701,29 @@ def classify_credential_key(key: str) -> KeyClass:
         if compact.endswith(_STRONG_COMPACT_SUFFIXES):
             return "strong"
 
-    # Bare ambiguous identifiers: token, secret, pwd.
+    # Bare ambiguous identifiers: token, secret, secrets, pwd.
     if len(tokens) == 1:
-        if last in ("token", "secret", "pwd"):
+        if last in ("token", "secret", "secrets", "pwd"):
             return "ambiguous"
         return "none"
 
     # Multi-token names ending in token/tokens, secret/secrets, pwd, or pass.
+    # Only check the immediately preceding token (`tokens[-2]`), never `tokens[0]`,
+    # so names like TEST_DB_PASS, NEW_DISCORD_TOKEN, or OLD_STRIPE_TOKEN stay strong.
     if norm_last == "token":
-        if tokens[0] in _BENIGN_TOKEN_PREFIXES or tokens[-2] in _BENIGN_TOKEN_PREFIXES:
+        if tokens[-2] in _BENIGN_TOKEN_PREFIXES:
             return "none"
         return "strong"
     if norm_last == "secret":
-        if tokens[0] in _BENIGN_SECRET_PREFIXES or tokens[-2] in _BENIGN_SECRET_PREFIXES:
+        if tokens[-2] in _BENIGN_SECRET_PREFIXES:
             return "none"
         return "strong"
     if norm_last == "pwd":
-        if tokens[0] in _BENIGN_PWD_PREFIXES or tokens[-2] in _BENIGN_PWD_PREFIXES:
+        if tokens[-2] in _BENIGN_PWD_PREFIXES:
             return "none"
         return "strong"
     if last == "pass":
-        if tokens[0] in _BENIGN_PASS_PREFIXES or tokens[-2] in _BENIGN_PASS_PREFIXES:
+        if tokens[-2] in _BENIGN_PASS_PREFIXES:
             return "none"
         return "strong"
 
@@ -913,10 +923,11 @@ def _is_safe_ambiguous_code_expr(
     if any(ch in rest for ch in ('"', "'", "`", "@", "://", "#", "!", "\\")):
         return False
     # Exact self-assignment: self.token = token
+    key_start = match.start(1)
     if (
         not quote
-        and match.start() >= 5
-        and view[match.start() - 5 : match.start()] == "self."
+        and key_start >= 5
+        and view[key_start - 5 : key_start] == "self."
         and re.fullmatch(re.escape(key) + r"[ \t]*;?[ \t]*", rest)
     ):
         return True
@@ -958,13 +969,30 @@ def _next_line_more_indented(view: str, line_start: int, line_end: int) -> bool:
     return False
 
 
+def _next_line_continues_string(view: str, line_end: int) -> bool:
+    """Return True if the next non-blank, non-comment line starts a string or concat op."""
+    n = len(view)
+    pos = line_end + 1
+    while pos < n:
+        nl = view.find("\n", pos)
+        nxt_end = n if nl < 0 else nl
+        trimmed = view[pos:nxt_end].rstrip("\r")
+        body = trimmed[1:] if trimmed and trimmed[0] in "+-" else trimmed
+        stripped = body.lstrip(" \t")
+        if stripped and not stripped.startswith("#") and not stripped.startswith("//"):
+            return _NEXT_LINE_STR_CONT_RE.match(stripped) is not None
+        pos = nxt_end + 1
+    return False
+
+
 def _is_bounded_single_line_quoted(
     view: str, start: int, line_end: int, key_quote: str | None
 ) -> tuple[bool, int]:
     """Check if ``view[start:line_end]`` is a provably single-line bounded quoted string.
 
     Returns ``(is_bounded, closing_quote_index)``. Rejects triple quotes,
-    backslash escapes inside the string, and trailing tokens/operators.
+    backslash escapes inside the string, trailing tokens/operators, and
+    implicit Python multiline string concatenation at any indentation.
     """
     if start >= line_end or view[start] not in ("'", '"'):
         return False, -1
@@ -983,6 +1011,9 @@ def _is_bounded_single_line_quoted(
     if tail_end > closing + 1 and view[tail_end - 1] == "\r":
         tail_end -= 1
     if _AFTER_QUOTED_EOL_RE.match(view, closing + 1, tail_end) is not None:
+        tail = view[closing + 1 : tail_end]
+        if not any(ch in tail for ch in ",;}])") and _next_line_continues_string(view, line_end):
+            return False, -1
         return True, closing
     if (
         key_quote
@@ -999,7 +1030,8 @@ def _is_url_query_assignment(
     """Check if an ``=`` assignment is a bounded URL query parameter value."""
     if match.group(3) != "=" or match.group(2) is not None:
         return False, -1
-    lookback = view[max(line_start, match.start() - 120) : match.start()]
+    key_start = match.start(1)
+    lookback = view[max(line_start, key_start - 120) : key_start]
     if "?" not in lookback:
         return False, -1
     start = match.end()
@@ -1045,22 +1077,27 @@ def _classify_assignment(
         return "safe"
 
     # Short full-line exemptions (strictly O(1) bounded to <= _MAX_EXEMPT_REST_LEN).
+    key_start = match.start(1)
     if rem_len <= _MAX_EXEMPT_REST_LEN:
         rest_clean = view[start:line_end].rstrip("\r")
 
         # $PWD=. (exact single dot at EOL or exact quoted "$PWD=." flag arg).
-        if key == "PWD" and op == "=" and match.start() > 0 and view[match.start() - 1] == "$":
+        if key == "PWD" and op == "=" and key_start > 0 and view[key_start - 1] == "$":
             if _PWD_DOT_RE.fullmatch(rest_clean):
                 return "safe"
             if (
-                match.start() >= 2
-                and view[match.start() - 2 : match.start()] == '"$'
+                key_start >= 2
+                and view[key_start - 2 : key_start] == '"$'
                 and rest_clean.startswith('."')
                 and (len(rest_clean) == 2 or rest_clean[2] in " \t,;)\\")
             ):
                 return "safe"
 
-        if _ALREADY_REDACTED_EOL_RE.fullmatch(rest_clean):
+        if _ALREADY_REDACTED_EOL_RE.fullmatch(rest_clean) and not (
+            rest_clean.startswith(('"', "'"))
+            and not any(ch in rest_clean for ch in ",;}])")
+            and _next_line_continues_string(view, line_end)
+        ):
             return "safe"
 
         # FlashProve clipped tensor metadata (`"s":[1,2],"secret":f\n`).
@@ -1070,9 +1107,7 @@ def _classify_assignment(
             and op == ":"
             and rest_clean == "f"
             and line_end < len(view)
-            and _FLASHPROVE_TENSOR_PREFIX_RE.search(
-                view[max(0, match.start() - 64) : match.start()]
-            )
+            and _FLASHPROVE_TENSOR_PREFIX_RE.search(view[max(0, key_start - 64) : key_start])
         ):
             return "safe"
 
@@ -1144,12 +1179,15 @@ def _find_url_cred_spans(text: str) -> list[tuple[int, int]]:
         limit = max(0, idx - 32)
         while s >= limit and text[s] in _SCHEME_CHARS:
             s -= 1
-        scheme_start = s + 1
+        raw_start = s + 1
+        scheme_start = raw_start
+        while scheme_start < idx and text[scheme_start] in "+-.":
+            scheme_start += 1
         valid_scheme = (
             scheme_start < idx
             and text[scheme_start].isascii()
             and text[scheme_start].isalpha()
-            and (scheme_start == 0 or text[scheme_start - 1] not in _SCHEME_CHARS)
+            and (raw_start == 0 or text[raw_start - 1] not in _SCHEME_CHARS)
         )
         auth_start = idx + 3
         auth_end = auth_start
@@ -1157,7 +1195,7 @@ def _find_url_cred_spans(text: str) -> list[tuple[int, int]]:
             auth_end += 1
         if valid_scheme and auth_end > auth_start:
             at = text.rfind("@", auth_start, auth_end)
-            if at > auth_start and at + 1 < auth_end:
+            if at > auth_start:
                 userinfo = text[auth_start:at]
                 if not _REDACTED_TAG_RE.fullmatch(userinfo):
                     spans.append((auth_start, at))
@@ -1194,15 +1232,21 @@ def _scan_auth_headers(
 
         if _AUTH_ALREADY_REDACTED_JSON_NEXT_RE.match(text, val_start, probe_end):
             continue
-        if (
-            clean_end - val_start <= _MAX_EXEMPT_REST_LEN
-            and _AUTH_ALREADY_REDACTED_EOL_RE.fullmatch(text[val_start:clean_end])
-        ):
-            continue
+        if clean_end - val_start <= _MAX_EXEMPT_REST_LEN:
+            val_clean = text[val_start:clean_end]
+            if _AUTH_ALREADY_REDACTED_EOL_RE.fullmatch(val_clean) and not (
+                val_clean.startswith(('"', "'"))
+                and not any(ch in val_clean for ch in ",;}])")
+                and _next_line_continues_string(text, line_end)
+            ):
+                continue
 
-        # Folded continuation line (e.g., `Authorization: Bearer\n  <tok>`),
+        # Folded continuation line (including after a col-0 diff +/- prefix),
         # or bare scheme keyword whose token sits on the next line.
-        if (line_end + 1 < n and text[line_end + 1] in " \t") or (
+        next_line_pos = line_end + 1
+        if next_line_pos < n and text[next_line_pos] in "+-":
+            next_line_pos += 1
+        if (next_line_pos < n and text[next_line_pos] in " \t") or (
             text[val_start:clean_end].strip().lower() in _AUTH_SCHEME_ONLY
         ):
             return "whole_field", []
@@ -1229,57 +1273,111 @@ def _scan_auth_headers(
 def _extract_cli_value_span(
     text: str, val_start: int, line_end: int
 ) -> tuple[Literal["empty", "redacted", "inline", "whole_field"], int, int]:
-    """Classify and bound the value immediately following a CLI credential flag."""
+    """Consume a full shell word immediately following a CLI credential flag."""
     if val_start >= line_end:
         return "empty", val_start, val_start
     clean_end = line_end - 1 if line_end > val_start and text[line_end - 1] == "\r" else line_end
     if val_start >= clean_end:
         return "empty", val_start, val_start
 
-    ch = text[val_start]
-    if ch in ("'", '"'):
-        closing = text.find(ch, val_start + 1, min(clean_end, val_start + _MAX_INLINE_QUOTED_LEN))
-        if closing < 0 or "\\" in text[val_start + 1 : closing]:
+    first_ch = text[val_start]
+    if first_ch in "\\`":
+        return "whole_field", val_start, clean_end
+    if first_ch in " \t;|&)":
+        return "empty", val_start, val_start
+
+    limit = min(clean_end, val_start + _MAX_INLINE_QUOTED_LEN)
+    pos = val_start
+    has_quotes = False
+    while pos < limit:
+        ch = text[pos]
+        if ch in ("'", '"'):
+            has_quotes = True
+            closing = text.find(ch, pos + 1, limit)
+            if closing < 0:
+                return "whole_field", val_start, clean_end
+            inner = text[pos + 1 : closing]
+            if "\\" in inner or (ch == '"' and ("$(" in inner or "`" in inner)):
+                return "whole_field", val_start, clean_end
+            pos = closing + 1
+            continue
+        if ch in " \t;|&)":
+            break
+        if ch in "\\`" or text.startswith("$(", pos) or text.startswith("<<", pos):
             return "whole_field", val_start, clean_end
-        inner = text[val_start + 1 : closing]
-        if _REDACTED_TAG_RE.fullmatch(inner):
-            return "redacted", val_start, closing + 1
-        return "inline", val_start, closing + 1
+        pos += 1
+    else:
+        if pos < clean_end and text[pos] not in " \t;|&)":
+            return "whole_field", val_start, clean_end
 
-    # Unquoted CLI value up to whitespace or shell separator.
-    end = val_start
-    while end < clean_end and text[end] not in " \t;|&\"'`":
-        end += 1
-    if end == val_start:
-        return "whole_field", val_start, clean_end
-    token = text[val_start:end]
-    if token.endswith("\\") or "$(" in token or "<<" in token or "`" in token:
-        return "whole_field", val_start, clean_end
-    if _REDACTED_TAG_RE.fullmatch(token):
-        return "redacted", val_start, end
-    return "inline", val_start, end
+    if pos == val_start:
+        return "empty", val_start, val_start
+
+    word = text[val_start:pos]
+    unquoted = word
+    if (
+        has_quotes
+        and len(word) >= 2
+        and word[0] in ("'", '"')
+        and word[-1] == word[0]
+        and word.find(word[0], 1, len(word) - 1) < 0
+    ):
+        unquoted = word[1:-1]
+    if _REDACTED_TAG_RE.fullmatch(unquoted):
+        return "redacted", val_start, pos
+    return "inline", val_start, pos
 
 
-def _shell_command_name_before(text: str, line_start: int, pos: int) -> str:
-    """Return the lowercase basename of the shell command containing ``pos``."""
-    seg_start = line_start
-    for sep_m in _SHELL_CMD_SEP_RE.finditer(text, line_start, pos):
-        seg_start = sep_m.end()
-    segment = text[seg_start:pos].lstrip(" \t(")
-    if not segment:
+def _iter_shell_segments(text: str) -> list[tuple[int, int]]:
+    """Split ``text`` into non-empty shell command segments in a single O(N) pass.
+
+    Backslash-newline continuations (including optional trailing horizontal
+    whitespace / ``\\r`` before ``\\n``) stay in the same segment.
+    """
+    n = len(text)
+    segments: list[tuple[int, int]] = []
+    seg_start = 0
+    prev_sep_end = 0
+    for m in _SHELL_CMD_SEP_RE.finditer(text):
+        pos = m.start()
+        if text[pos] == "\n":
+            # Check backwards across optional \r / spaces / tabs since the prior separator.
+            back = pos - 1
+            while back >= prev_sep_end and text[back] in " \t\r":
+                back -= 1
+            if back >= prev_sep_end and text[back] == "\\":
+                prev_sep_end = pos + 1
+                continue
+        if pos > seg_start:
+            segments.append((seg_start, pos))
+        seg_start = m.end()
+        prev_sep_end = seg_start
+    if seg_start < n:
+        segments.append((seg_start, n))
+    return segments
+
+
+def _segment_command_name(text: str, seg_start: int, seg_end: int) -> str:
+    """Return the lowercase basename of the shell command starting a segment in O(1)."""
+    pos = seg_start
+    if pos < seg_end and text[pos] in "+-" and (pos == 0 or text[pos - 1] == "\n"):
+        pos += 1
+    head = text[pos : min(seg_end, pos + 256)].lstrip(" \t(")
+    if not head:
         return ""
-    first = segment.split(None, 1)[0].strip("\"'")
-    if "=" in first and not first.startswith("-"):
-        rest = segment.split(None, 1)
-        if len(rest) > 1:
-            first = rest[1].split(None, 1)[0].strip("\"'")
-    return first.rsplit("/", 1)[-1].lower()
+    parts = head.split(None, 8)
+    for tok in parts:
+        clean = tok.strip("\"'")
+        if "=" in clean and not clean.startswith("-"):
+            continue
+        return clean.rsplit("/", 1)[-1].lower()
+    return ""
 
 
 def _scan_cli_flags(
     text: str,
 ) -> tuple[Literal["none", "inline", "whole_field"], list[tuple[int, int]]]:
-    """Detect and locate CLI credential flag values in strictly linear time."""
+    """Detect and locate CLI credential flag values in strictly linear O(N) time."""
     if "-" not in text:
         return "none", []
     spans: list[tuple[int, int]] = []
@@ -1287,6 +1385,7 @@ def _scan_cli_flags(
 
     # 1. Named flags (-/-- with hyphens, underscores, or camelCase) classified via
     # classify_credential_key so CLI flags share exact parity with key detection.
+    cur_line_start = 0
     cur_line_end = -1
     for m in _CLI_NAMED_FLAG_RE.finditer(text):
         flag_text = m.group(1)
@@ -1296,11 +1395,22 @@ def _scan_cli_flags(
             continue
         val_start = m.end()
         if val_start > cur_line_end:
+            cur_line_start = text.rfind("\n", cur_line_end + 1, m.start()) + 1
             nl = text.find("\n", val_start)
             cur_line_end = n if nl < 0 else nl
         # Skip boolean/next-flag pattern like `--token --help` when no '=' was used.
-        if "=" not in flag_text and val_start < cur_line_end and text[val_start] == "-":
-            continue
+        if "=" not in flag_text and val_start < cur_line_end:
+            if text[val_start] == "-":
+                continue
+            # Do not treat an assignment operator (`-api_key = "secret"`) as a CLI
+            # value: let _ASSIGN_RE handle column-0 diff-removed assignments and fail
+            # closed on `--flag = value`.
+            if text[val_start] in ("=", ":") and (
+                val_start + 1 >= cur_line_end or text[val_start + 1] in " \t=:"
+            ):
+                if not flag_text.startswith("--") and m.start() == cur_line_start:
+                    continue
+                return "whole_field", []
         kind, s, e = _extract_cli_value_span(text, val_start, cur_line_end)
         if kind in ("empty", "redacted"):
             continue
@@ -1311,64 +1421,94 @@ def _scan_cli_flags(
             continue
         spans.append((s, e))
 
-    # 2. `curl ... -u / --user` across the entire command segment (no 200-char cap).
     lower_text = text.lower()
-    if "curl" in lower_text and ("-u" in text or "--user" in text):
-        for cm in _CLI_CURL_CMD_RE.finditer(text):
-            sep_m = _SHELL_CMD_SEP_RE.search(text, cm.end())
-            seg_end = n if sep_m is None else sep_m.start()
-            nl = text.find("\n", cm.end())
-            line_end = n if nl < 0 else nl
-            for um in _CLI_CURL_USER_FLAG_RE.finditer(text, cm.end(), min(seg_end, line_end)):
-                kind, s, e = _extract_cli_value_span(text, um.end(), line_end)
-                if kind in ("empty", "redacted"):
-                    continue
-                if kind == "whole_field":
-                    return "whole_field", []
-                spans.append((s, e))
+    want_curl = "curl" in lower_text and ("-u" in text or "--user" in text)
+    want_user = ("--user" in text or "-u" in text) and ":" in text
+    want_short_pass = any(
+        t in lower_text for t in ("mysql", "mariadb", "sshpass", "redis-cli")
+    ) and ("-p" in text or "-a" in text)
 
-    # 3. Standalone `--user user:pass` or non-benign `-u user:pass`.
-    if ("--user" in text or "-u" in text) and ":" in text:
-        cur_line_start = 0
-        cur_line_end = -1
-        for um in _CLI_USER_FLAG_RE.finditer(text):
-            val_start = um.end()
-            if val_start > cur_line_end:
-                cur_line_start = text.rfind("\n", cur_line_end + 1, um.start()) + 1
-                nl = text.find("\n", val_start)
-                cur_line_end = n if nl < 0 else nl
-            if not um.group(0).startswith("--user"):
-                cmd = _shell_command_name_before(text, cur_line_start, um.start())
-                if cmd in _NON_AUTH_DASH_U_COMMANDS:
-                    continue
-            kind, s, e = _extract_cli_value_span(text, val_start, cur_line_end)
-            if kind in ("empty", "redacted"):
-                continue
-            if kind == "whole_field":
-                return "whole_field", []
-            if ":" in text[s:e]:
-                spans.append((s, e))
+    if want_curl or want_user or want_short_pass:
+        segments = _iter_shell_segments(text)
 
-    # 4. Tool-specific short password flags (`mysql -pSECRET`, `sshpass -p SECRET`, `redis-cli -a SECRET`).
-    if any(t in lower_text for t in ("mysql", "mariadb", "sshpass", "redis-cli")):
-        for tm in _CLI_TOOL_SHORT_PASS_RE.finditer(text):
-            tool = tm.group(1).lower()
-            sep_m = _SHELL_CMD_SEP_RE.search(text, tm.end())
-            seg_end = n if sep_m is None else sep_m.start()
-            nl = text.find("\n", tm.end())
-            line_end = n if nl < 0 else nl
-            flag_re = (
-                _CLI_REDIS_A_RE
-                if tool == "redis-cli"
-                else (_CLI_SSHPASS_P_RE if tool == "sshpass" else _CLI_MYSQL_P_RE)
-            )
-            for fm in flag_re.finditer(text, tm.end(), min(seg_end, line_end)):
-                kind, s, e = _extract_cli_value_span(text, fm.end(), line_end)
-                if kind in ("empty", "redacted"):
+        # 2. `curl ... -u / --user` across each command segment (single O(N) scan
+        # from the first `curl` in each segment).
+        if want_curl:
+            for seg_start, seg_end in segments:
+                cm = _CLI_CURL_CMD_RE.search(text, seg_start, seg_end)
+                if cm is None:
                     continue
-                if kind == "whole_field":
-                    return "whole_field", []
-                spans.append((s, e))
+                seg_line_end = -1
+                for um in _CLI_CURL_USER_FLAG_RE.finditer(text, cm.end(), seg_end):
+                    val_start = um.end()
+                    if val_start > seg_line_end:
+                        nl = text.find("\n", val_start, seg_end)
+                        seg_line_end = seg_end if nl < 0 else nl
+                    kind, s, e = _extract_cli_value_span(text, val_start, seg_line_end)
+                    if kind in ("empty", "redacted"):
+                        continue
+                    if kind == "whole_field":
+                        return "whole_field", []
+                    spans.append((s, e))
+
+        # 3. Standalone `--user user:pass` or non-benign `-u user:pass` (command name
+        # computed at most once per segment in O(1)).
+        if want_user:
+            for seg_start, seg_end in segments:
+                seg_cmd: str | None = None
+                seg_line_end = -1
+                for um in _CLI_USER_FLAG_RE.finditer(text, seg_start, seg_end):
+                    if not um.group(0).startswith("--user"):
+                        if seg_cmd is None:
+                            seg_cmd = _segment_command_name(text, seg_start, seg_end)
+                        if seg_cmd in _NON_AUTH_DASH_U_COMMANDS:
+                            continue
+                    val_start = um.end()
+                    if val_start > seg_line_end:
+                        nl = text.find("\n", val_start, seg_end)
+                        seg_line_end = seg_end if nl < 0 else nl
+                    kind, s, e = _extract_cli_value_span(text, val_start, seg_line_end)
+                    if kind in ("empty", "redacted"):
+                        continue
+                    if kind == "whole_field":
+                        return "whole_field", []
+                    if ":" in text[s:e]:
+                        spans.append((s, e))
+
+        # 4. Tool-specific short password flags (`mysql -pSECRET`, `sshpass -p SECRET`,
+        # `redis-cli -a SECRET`). Each tool kind is scanned at most once per segment.
+        if want_short_pass:
+            for seg_start, seg_end in segments:
+                seen_kinds: set[str] = set()
+                for tm in _CLI_TOOL_SHORT_PASS_RE.finditer(text, seg_start, seg_end):
+                    tool = tm.group(1).lower()
+                    tool_kind = (
+                        "redis"
+                        if tool == "redis-cli"
+                        else ("sshpass" if tool == "sshpass" else "mysql")
+                    )
+                    if tool_kind in seen_kinds:
+                        continue
+                    seen_kinds.add(tool_kind)
+                    flag_re = (
+                        _CLI_REDIS_A_RE
+                        if tool_kind == "redis"
+                        else (_CLI_SSHPASS_P_RE if tool_kind == "sshpass" else _CLI_MYSQL_P_RE)
+                    )
+                    seg_line_end = -1
+                    for fm in flag_re.finditer(text, tm.end(), seg_end):
+                        val_start = fm.end()
+                        if val_start > seg_line_end:
+                            nl = text.find("\n", val_start, seg_end)
+                            seg_line_end = seg_end if nl < 0 else nl
+                        kind, s, e = _extract_cli_value_span(text, val_start, seg_line_end)
+                        if kind in ("empty", "redacted"):
+                            continue
+                        if kind == "whole_field":
+                            return "whole_field", []
+                        spans.append((s, e))
+                    if len(seen_kinds) == 3:
+                        break
 
     if not spans:
         return "none", []
@@ -1596,7 +1736,7 @@ def _mask_assignments_inline(text: str) -> str:
             spans.append((start, query_end))
             continue
 
-        spans.append((match.start(), cur_line_end))
+        spans.append((match.start(1), cur_line_end))
 
     return _replace_spans(text, spans)
 
@@ -1738,11 +1878,20 @@ def split_and_redact_prompt(
 
     # Fail closed if:
     # 1. A secret spans the `\n\n` boundary (detected on full prompt, missed on parts), OR
-    # 2. The boundary was guessed via partition("\n\n") and sys_part has a secret
-    #    (a blank line inside a multiline secret/PGP block in system can spill its body into user).
-    if (whole_reason is not None and sys_reason is None and user_reason is None) or (
-        not verified_split and sys_reason is not None
-    ):
+    # 2. The boundary was guessed via partition("\n\n") and sys_part has a secret, OR
+    # 3. Even with a supplied split_index, sys_part contains an unterminated/multiline
+    #    secret (whole-field redaction) or leaves a dangling secret that combines across
+    #    `\n\n` with raw_user (e.g., crafted split_index inside a PGP block or triple-quote).
+    if sys_reason is not None:
+        if not verified_split:
+            return REDACTED, REDACTED, True
+        red_sys_inline = redact_secrets(raw_system, extra_secrets)
+        if red_sys_inline == REDACTED or (
+            user_reason is None
+            and detect_credential(red_sys_inline + "\n\n" + raw_user, extra_secrets) is not None
+        ):
+            return REDACTED, REDACTED, True
+    elif whole_reason is not None and user_reason is None:
         return REDACTED, REDACTED, True
 
     return (

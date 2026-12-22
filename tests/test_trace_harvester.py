@@ -2535,3 +2535,60 @@ def test_r6_linear_scaling_repeated_assignments_and_urls() -> None:
     _ = redact_secrets(large)
     dt_large = time.monotonic() - t_l0
     assert dt_large < 0.25 and (dt_large / dt_small) < 10.0
+
+
+def test_r7_linear_scaling_cli_flags() -> None:
+    """R7 Blocker 2: _scan_cli_flags scales linearly on all 64 KiB adversarial CLI inputs."""
+    import time
+    from collections.abc import Callable
+
+    from swarmlab.rlvr._secret_guard import detect_credential
+
+    builders: tuple[tuple[str, Callable[[int], str], bool], ...] = (
+        ("curl_repeat", lambda k: "curl " * k + "-u a:b", True),
+        ("curl_x_repeat", lambda k: "curl x " * k + " -u : --user", True),
+        ("curl_redacted", lambda k: "curl -u [REDACTED] " * k, False),
+        ("mysql_repeat", lambda k: "mysql " * k + "-psecret", True),
+        ("git_u_repeat", lambda k: "git " + "-u a:b " * k, False),
+        ("semi_u_repeat", lambda k: ";" * (k * 8) + " -u a:b" * k, True),
+    )
+
+    # 64 KiB reproducer counts (4x larger than the 16 KiB baseline).
+    counts_64k = {
+        "curl_repeat": 13_107,
+        "curl_x_repeat": 9_360,
+        "curl_redacted": 3_400,
+        "mysql_repeat": 10_922,
+        "git_u_repeat": 9_362,
+        "semi_u_repeat": 1_920,
+    }
+
+    t_all = time.monotonic()
+    for name, fn, expect_detect in builders:
+        k_large = counts_64k[name]
+        k_small = k_large // 4
+        small = fn(k_small)
+        large = fn(k_large)
+
+        t_s0 = time.monotonic()
+        _ = detect_credential(small)
+        _ = redact_secrets(small)
+        dt_small = max(time.monotonic() - t_s0, 0.005)
+
+        t_l0 = time.monotonic()
+        det = detect_credential(large)
+        red = redact_secrets(large)
+        dt_large = time.monotonic() - t_l0
+
+        if expect_detect:
+            assert det == "cli_flag", f"{name}: expected cli_flag, got {det!r}"
+        else:
+            assert det is None, f"{name}: unexpected detection {det!r}"
+        assert detect_credential(red) is None, f"{name}: redaction left credential"
+        assert redact_secrets(red) == red, f"{name}: second pass not stable"
+        # Quadratic 4x input growth would yield ~16x time; 5ms floor prevents slow-CI jitter.
+        assert dt_large < 1.5 and (dt_large / dt_small) < 10.0, (
+            f"{name}: non-linear scaling dt_small={dt_small:.4f}s dt_large={dt_large:.4f}s"
+        )
+
+    assert time.monotonic() - t_all < 3.0

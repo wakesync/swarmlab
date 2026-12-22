@@ -174,13 +174,12 @@ def _scrub_emails(text: str) -> tuple[str, int]:
         while i >= scan_floor and text[i] in _EMAIL_LOCAL_CHARS:
             i -= 1
         start = i + 1
-        while start < at and text[start] in "+-":
-            start += 1
-        if (
-            start < at
-            and text[start] in _EMAIL_LOCAL_START_CHARS
+        while start < at and not (
+            text[start] in _EMAIL_LOCAL_START_CHARS
             and (start == 0 or text[start - 1] not in _EMAIL_PRECEDING_FORBIDDEN)
         ):
+            start += 1
+        if start < at:
             parts.append(text[out_pos:start])
             parts.append("[REDACTED:email]")
             out_pos = domain_m.end()

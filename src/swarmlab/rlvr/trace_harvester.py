@@ -1820,14 +1820,15 @@ def _build_tool_trace(
             and isinstance(entry.get("input_summary"), str)
         ):
             raw_prompt = cast(str, entry["input_summary"])
+            prompt_verified = entry.get("prompt_complete") is True
             raw_split_idx = entry.get("prompt_split_index")
-            split_idx = raw_split_idx if type(raw_split_idx) is int else None
+            split_idx = raw_split_idx if (prompt_verified and type(raw_split_idx) is int) else None
             red_sys, red_user, had_sep = split_and_redact_prompt(
                 raw_prompt, effective_extras, split_index=split_idx
             )
             if had_sep:
                 red_prompt = red_sys + "\n\n" + red_user
-                new_split_idx: int | None = len(red_sys)
+                new_split_idx: int | None = len(red_sys) if prompt_verified else None
             else:
                 red_prompt = red_user
                 new_split_idx = None

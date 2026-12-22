@@ -641,6 +641,7 @@ def _parse_and_validate_record(
     raw_obj: object,
     *,
     extra_secrets: Sequence[str],
+    strict: bool = False,
 ) -> _ParsedTrace:
     obj = _as_dict(raw_obj)
     if obj is None:
@@ -758,6 +759,18 @@ def _parse_and_validate_record(
         # Do not run credential regexes on serialized calls. Only replay emits
         # trajectory data, after strict decoding and target validation below.
         if entry.get("source") == "trajectory":
+            if entry.get("tool") == "prompt" and "prompt_split_index" in entry:
+                raw_idx = entry.get("prompt_split_index")
+                raw_sum = entry.get("input_summary")
+                if (
+                    type(raw_idx) is not int
+                    or not isinstance(raw_sum, str)
+                    or not (0 <= raw_idx <= len(raw_sum) - 2)
+                    or raw_sum[raw_idx : raw_idx + 2] != "\n\n"
+                ):
+                    raise ValueError("invalid prompt_split_index")
+                if strict and entry.get("prompt_complete") is not True:
+                    raise ValueError("invalid prompt_split_index")
             tool_trace_list.append(entry)
             continue
         cleaned_entry = _defensive_redact_obj(entry, extra_secrets)
@@ -1022,7 +1035,7 @@ def _build_sft_messages(
     prompt_verified = steps[0].get("prompt_complete") is True
     raw_prompt = _complete_text(steps[0].get("input_summary"), verified=prompt_verified)
     raw_split_idx = steps[0].get("prompt_split_index")
-    split_idx = raw_split_idx if type(raw_split_idx) is int else None
+    split_idx = raw_split_idx if (prompt_verified and type(raw_split_idx) is int) else None
     if (
         split_idx is not None
         and 0 <= split_idx <= len(raw_prompt) - 2
@@ -1555,7 +1568,9 @@ def build_corpus(
             try:
                 line_text = raw_line.decode("utf-8")
                 parsed_json = _loads_strict_json(line_text)
-                trace = _parse_and_validate_record(parsed_json, extra_secrets=effective_extras)
+                trace = _parse_and_validate_record(
+                    parsed_json, extra_secrets=effective_extras, strict=cfg.strict
+                )
             except (UnicodeDecodeError, ValueError, OverflowError, RecursionError) as exc:
                 if cfg.strict:
                     raise ValueError(f"{input_path.name}:{line_no}: {exc}") from exc
