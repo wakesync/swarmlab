@@ -1,5 +1,5 @@
-// covered_files: src/swarmlab/core/fleet_runner.py, src/swarmlab/cluster/fleet_runner.py, src/swarmlab/harness/live_agent.py, src/swarmlab/contracts/ledger_db.py
-// last_checked_digest: e26052b528468abd6928c0d27e3d2a187835826333af62b2128b3767bcf1bfc8
+// covered_files: src/swarmlab/core/fleet_runner.py, src/swarmlab/cluster/fleet_runner.py, src/swarmlab/harness/live_agent.py, src/swarmlab/contracts/ledger_db.py, src/swarmlab/cluster/witness_admission.py
+// last_checked_digest: e2f96dc74089d96583049324a2adbdc020907c259f06e2ae03867e307111eb87
 // One accepted episode. A deadline and a second signal share the force edge.
 // One publish is one transaction: a batch has two parts (attempt, receipts) and
 // COMMIT makes both visible. "uncertain" is a COMMIT that landed but reported an
@@ -12,7 +12,8 @@ module fleet_runner_lifecycle {
     work: "idle", usage: 0, held: false, visible: 0, receipts: 0, pipe_open: true, reader_owner: "none", reader_closed: 0 }
   val verifying = Set("verifying_sync", "verifying_async").contains(s.work)
   val publishing = Set("committing", "uncertain").contains(s.work)
-  val cancellable = verifying or Set("queued", "committing").contains(s.work)
+  val waiting = s.work == "waiting_admission"
+  val cancellable = verifying or waiting or Set("queued", "committing").contains(s.work)
   val pending = cancellable or s.work == "uncertain"
   val accepting = s.phase == "running" and s.work == "idle"
   val ordinary = Set("signal", "budget").contains(s.reason)
@@ -29,6 +30,9 @@ module fleet_runner_lifecycle {
     all { accepting, s' = { ...s, work: "queued", usage: 1 } },
     all { accepting, s' = { ...s, work: "verifying_sync", usage: 1 } },
     all { s.work == "queued", s' = s.with("work", "verifying_async") },
+    all { verifying, s' = s.with("work", "waiting_admission") },
+    all { waiting, s' = s.with("work", "verifying_async") },
+    all { waiting, s' = s.with("work", "infrastructure_timeout") },
     all { verifying, s' = { ...s, work: "committing", held: true } },
     all { s.work == "committing", s' = { ...s, work: "published", held: false, visible: 2,
       grace: ordinary, receipts: s.receipts + 1 } },
@@ -52,7 +56,7 @@ module fleet_runner_lifecycle {
       s' = { ...s, pipe_open: false, reader_closed: s.reader_closed + 1 } }
   }
   val inv_at_most_once_publish = s.receipts <= 1
-  val inv_no_publish_after_cancel = s.work != "cancelled" or (s.receipts == 0 and s.usage == 1)
+  val inv_no_publish_after_cancel = not(Set("cancelled", "infrastructure_timeout", "waiting_admission").contains(s.work)) or (s.receipts == 0 and s.usage == 1)
   val inv_batch_all_or_nothing = s.visible == (if (s.receipts == 0) 0 else 2)
   val inv_evidence_held_until_settled = s.held == publishing
   val inv_strict_jail_precedence = not(s.fatal) or (s.reason == "strict_jail_error" and s.code == 2)
