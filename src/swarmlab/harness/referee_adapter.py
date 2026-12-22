@@ -247,7 +247,9 @@ def snapshot_from_turn_input(turn_input: TurnRefereeInput) -> EpisodeSnapshot:
 
     Indexer benches are opt-level=1 while the incumbent is a Witness opt-level=3
     metric, so the incumbent is never forwarded for that problem. One sample may
-    only measure the seed, so it does not start the bench stall clock.
+    only measure the seed, so it does not start the bench stall clock. The quick
+    bench could not reliably show a known 9% win, so its samples are advisory:
+    compared relative to their own paired baselines, never a stop by themselves.
     """
     samples = extract_bench_samples(
         turn_input.steps,
@@ -267,6 +269,7 @@ def snapshot_from_turn_input(turn_input: TurnRefereeInput) -> EpisodeSnapshot:
         incumbent_metric=None if indexer else turn_input.incumbent_metric,
         problem_id=turn_input.problem_id,
         stall_min_samples=2 if indexer else 1,
+        bench_advisory=indexer,
     )
 
 

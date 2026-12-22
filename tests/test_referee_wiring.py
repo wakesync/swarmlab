@@ -35,7 +35,7 @@ from swarmlab.harness.live_agent import (
     TurnRefereeInput,
     TurnRefereeResult,
 )
-from swarmlab.harness.referee import MAX_RECENT_STEPS
+from swarmlab.harness.referee import MAX_RECENT_STEPS, TwoGateReferee
 from swarmlab.harness.referee_adapter import (
     extract_bench_samples,
     make_two_gate_referee_factory,
@@ -1252,12 +1252,69 @@ def test_one_indexer_sample_does_not_start_stall_clock_while_editing() -> None:
         assert not hook(_index_input(benches, turn=14, idle=1)).stop
         # No edits for a whole stall window is still a stall.
         assert hook(_index_input(benches, turn=14, idle=6)).action == "stop_plateau"
-    # Two samples start the clock at the later one; a real win is an improvement.
+    # Even two samples cannot stop an episode that is still editing. They can only
+    # ask a Gate 2 judge, from the later sample onwards.
     both = {2: _INDEX_SEED_BENCH, 10: _INDEX_WIN_BENCH}
     snap = snapshot_from_turn_input(_index_input(both, turn=14, idle=0))
     assert [s.turn for s in snap.bench_samples] == [2, 10]
-    assert not hook(_index_input(both, turn=15, idle=0)).stop
-    assert hook(_index_input(both, turn=16, idle=0)).action == "stop_plateau"
+    assert not hook(_index_input(both, turn=30, idle=0)).stop
+    client = _FakeChatClient(['{"action": "continue", "confidence": 50, "reason": "ok"}'])
+    judged = make_two_gate_referee_factory(RefereeConfig(), llm_client=client)()
+    judged(_index_input(both, turn=15, idle=0))
+    assert client.calls == 0
+    judged(_index_input(both, turn=16, idle=0))
+    assert client.calls == 1 and "best_relative" in str(client.messages_seen)
+
+
+def _paired(current: float, baseline: float) -> str:
+    return (
+        f"baseline core 0 n 2 median_s {baseline} spread_s 0.1\n"
+        f"current core 0 n 2 median_s {current} spread_s 0.1\n"
+    )
+
+
+def test_indexer_improving_against_paired_baselines_is_not_a_regression() -> None:
+    # 10% to 37.5% faster than its own baseline while the host slows down.
+    benches = {2: _paired(9, 10), 5: _paired(9.6, 12), 8: _paired(9.8, 14), 10: _paired(10, 16)}
+    turn_input = _index_input(benches, turn=10, idle=1)
+    result = make_two_gate_referee_factory(RefereeConfig(gate1_only=True))()(turn_input)
+    assert not result.stop and result.gate == "gate1_pass"
+    signal = TwoGateReferee(RefereeConfig(gate1_only=True)).gate1(
+        snapshot_from_turn_input(turn_input)
+    )
+    assert not signal.should_escalate and signal.consecutive_regressions == 0
+    assert signal.turns_since_improvement == 0
+    assert signal.best_metric == 10.0 and signal.best_relative == 0.625
+
+
+@pytest.mark.parametrize(
+    "currents",
+    [(10.0, 10.8, 9.3, 10.6, 10.9, 9.9), (9.0, 10.8, 11.0, 11.2, 11.4, 11.6)],
+    ids=["noisy-flat", "steady-regression"],
+)
+def test_indexer_bench_noise_or_regressions_never_stop_an_editing_agent(
+    currents: tuple[float, ...],
+) -> None:
+    benches = {2 * n: _paired(value, 10.0) for n, value in enumerate(currents, start=1)}
+    hook = make_two_gate_referee_factory(RefereeConfig(gate1_only=True))()
+    for turn in range(10, 31):
+        assert not hook(_index_input(benches, turn=turn, idle=1)).stop
+    # Still a stall, and labelled as one, once the agent stops editing.
+    stalled = hook(_index_input(benches, turn=30, idle=6))
+    assert stalled.action == "stop_plateau" and stalled.reason == "6 turns without edit"
+
+
+def test_indexer_no_edit_stall_still_stops() -> None:
+    hook = make_two_gate_referee_factory(RefereeConfig(gate1_only=True))()
+    flat = {n: _paired(10, 10) for n in (2, 5, 8, 11)}
+    for benches in ({}, flat):
+        assert not hook(_index_input(benches, turn=12, idle=5)).stop
+        stalled = hook(_index_input(benches, turn=12, idle=6))
+        assert stalled.stop and stalled.action == "stop_plateau"
+    # A fresh improvement delays the stall by one window, not forever.
+    late_win = {2: _paired(10, 10), 11: _paired(8, 10)}
+    assert not hook(_index_input(late_win, turn=12, idle=6)).stop
+    assert hook(_index_input(late_win, turn=17, idle=11)).stop
 
 
 def test_huge_int_metric_does_not_raise_overflow_in_adapter_or_dvr() -> None:

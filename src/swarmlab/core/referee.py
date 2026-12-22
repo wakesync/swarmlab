@@ -101,6 +101,14 @@ class BenchSample:
     def usable(self) -> bool:
         return self.valid and isfinite(self.current_metric)
 
+    @property
+    def relative_metric(self) -> float | None:
+        """``current / baseline``, or None without a finite positive paired baseline."""
+        paired = _finite(self.baseline_metric)
+        if not self.usable or paired is None or paired <= 0.0:
+            return None
+        return _finite(self.current_metric / paired)
+
 
 @dataclass(frozen=True)
 class Gate1Signal:
@@ -109,6 +117,8 @@ class Gate1Signal:
     turns_since_improvement: int
     consecutive_regressions: int
     best_metric: float | None
+    best_relative: float | None = None
+    bench_advisory: bool = False
 
 
 @dataclass(frozen=True)
@@ -169,6 +179,7 @@ def evaluate_gate1(
     turns_without_edit: int,
     baseline_metric: float | None = None,
     stall_min_samples: int = 1,
+    bench_advisory: bool = False,
 ) -> Gate1Signal:
     """Deterministic plateau/regression detector. Never stops anything by itself.
 
@@ -176,7 +187,16 @@ def evaluate_gate1(
     resetting the consecutive-regression streak. The bench stall clock starts no
     earlier than usable sample number ``stall_min_samples``; until then only turns
     without an edit count.
+
+    ``bench_advisory`` is for benches too noisy to stop an episode. Samples are
+    compared as ``current / paired baseline``, starting from 1.0, so host drift
+    between benches cancels out. A sample without a finite positive paired baseline
+    is ignored like an invalid one, and ``baseline_metric`` is unused because it is
+    not paired. ``best_metric`` stays the raw reading of the best relative sample.
+    Under ``gate1_only`` only turns without an edit can then escalate, and a bench
+    improvement can delay that. With a Gate 2 judge, bench signals may still ask it.
     """
+    _flag("bench_advisory", bench_advisory)
     _count("stall_min_samples", stall_min_samples, 1)
     _count("turn", turn)
     _count("tool_calls", tool_calls)
@@ -187,26 +207,31 @@ def evaluate_gate1(
         if not isinstance(sample, BenchSample):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ValueError("bench_samples must contain BenchSample values")
 
-    best = _finite(baseline_metric)
+    best = 1.0 if bench_advisory else _finite(baseline_metric)
+    best_raw: float | None = None
     usable_turns: list[int] = []
     last_improvement: int | None = None
     regressions = 0
     for sample in sorted(bench_samples, key=lambda s: s.turn):
         if not sample.usable or sample.turn > turn:
             continue
+        metric = sample.relative_metric if bench_advisory else sample.current_metric
+        if metric is None:
+            continue
         usable_turns.append(sample.turn)
-        metric = sample.current_metric
         paired = _finite(sample.baseline_metric)
         if best is None:
             best = paired
         if best is None or _beats(metric, best, config):
             best = metric
+            best_raw = sample.current_metric
             last_improvement = sample.turn
             regressions = 0
             continue
         regressions = regressions + 1 if _worsens(metric, best, config) else 0
 
-    if len(usable_turns) < stall_min_samples:
+    bench_can_stop = not (bench_advisory and config.gate1_only)
+    if not bench_can_stop or len(usable_turns) < stall_min_samples:
         since = turns_without_edit
         if last_improvement is not None:
             since = min(since, turn - last_improvement)
@@ -224,7 +249,10 @@ def evaluate_gate1(
             stall_source = "without edit"
 
     def signal(escalate: bool, reason: str) -> Gate1Signal:
-        return Gate1Signal(escalate, reason, since, regressions, best)
+        if not bench_advisory:
+            return Gate1Signal(escalate, reason, since, regressions, best)
+        relative = best if best_raw is not None else None
+        return Gate1Signal(escalate, reason, since, regressions, best_raw, relative, True)
 
     if not config.enabled:
         return signal(False, "referee disabled")
@@ -232,7 +260,7 @@ def evaluate_gate1(
         return signal(False, f"tool_calls {tool_calls} < min {config.min_tool_calls}")
     if turn < config.min_turns:
         return signal(False, f"turn {turn} < min {config.min_turns}")
-    if regressions >= config.max_consecutive_regressions:
+    if bench_can_stop and regressions >= config.max_consecutive_regressions:
         return signal(True, f"{regressions} consecutive bench regressions")
     if since >= config.stall_window:
         return signal(True, f"{since} turns {stall_source}")
@@ -240,7 +268,8 @@ def evaluate_gate1(
 
 
 def gate1_stop_action(config: RefereeConfig, gate1: Gate1Signal) -> RefereeAction:
-    if gate1.consecutive_regressions >= config.max_consecutive_regressions:
+    regressed = gate1.consecutive_regressions >= config.max_consecutive_regressions
+    if regressed and not gate1.bench_advisory:
         return RefereeAction.STOP_REGRESSED
     return RefereeAction.STOP_PLATEAU
 

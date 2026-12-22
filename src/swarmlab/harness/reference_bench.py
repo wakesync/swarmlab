@@ -96,21 +96,87 @@ def move_aside(path, folder):
         make_writable(path)
         path.rename(folder / path.name)
 
-# One bench at a time: runs share the checkout, source path and caches, and an
-# earlier bench can outlive its transport timeout. Lock the parent directory, not
-# a lock file, so no leftover can block or replace the lock. The descriptor is not
-# inherited, so the kernel releases it on any exit, including SIGTERM and SIGKILL.
+# One bench at a time: runs share the checkout, source path, caches and CPU, and
+# an earlier bench can outlive its transport timeout. Lock the parent directory,
+# not a lock file, so no leftover can block or replace the lock. Every child
+# inherits the descriptor, so the kernel releases the lock only once this process
+# AND all its descendants are gone, even if SIGKILL skips our own cleanup.
 lock = os.open(base.parent, os.O_RDONLY | os.O_DIRECTORY)
-waiting = False
+lock_path = os.path.realpath(base.parent)
+
+class LockedPopen(subprocess.Popen):
+    def __init__(self, *args, **kwargs):
+        kwargs['pass_fds'] = (lock, *kwargs.get('pass_fds', ()))
+        super().__init__(*args, **kwargs)
+
+# The pinned Runner and subprocess.run both look Popen up on the module.
+subprocess.Popen = LockedPopen
+
+def lock_owner(pid):
+    # The pid that took the lock, if this process holds its descriptor, else None.
+    for fd in os.listdir(f'/proc/{pid}/fd'):
+        try:
+            if os.readlink(f'/proc/{pid}/fd/{fd}') != lock_path:
+                continue
+            info = pathlib.Path(f'/proc/{pid}/fdinfo/{fd}').read_text()
+        except OSError:
+            continue
+        for line in info.splitlines():
+            parts = line.split()
+            if len(parts) > 5 and parts[0] == 'lock:' and parts[2] == 'FLOCK':
+                return int(parts[5])
+    return None
+
+def owner_alive(pid):
+    try:
+        stat = pathlib.Path(f'/proc/{pid}/stat').read_text()
+    except OSError:
+        return False
+    if stat.rpartition(')')[2].split()[0] in 'ZX':
+        return False
+    try:
+        return lock_owner(pid) is not None
+    except OSError:
+        return os.path.exists(f'/proc/{pid}')
+
+def kill_orphans():
+    # Only speeds up recovery: exclusion comes from the lock, not from this scan.
+    # A child got the descriptor from the owner while the owner held the lock, so
+    # an owner without it is dead or finished and nobody else will stop the child.
+    try:
+        pids = [int(name) for name in os.listdir('/proc') if name.isdigit()]
+    except OSError:
+        return
+    for pid in pids:
+        try:
+            owner = lock_owner(pid)
+            if owner is None or owner_alive(owner):
+                continue
+            handle = os.pidfd_open(pid)
+            try:
+                # The pid may have been reused before the handle pinned it.
+                if lock_owner(pid) == owner:
+                    signal.pidfd_send_signal(handle, signal.SIGKILL)
+            finally:
+                os.close(handle)
+        except OSError:
+            continue
+
+next_scan = None
 while True:
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         break
     except BlockingIOError:
-        if not waiting:
-            print('waiting for another bench to finish', file=sys.stderr, flush=True)
-            waiting = True
-        remaining()
+        now = time.monotonic()
+        if deadline - now < 1:
+            sys.exit('bench deadline exceeded waiting for an earlier bench to exit; '
+                     'this bench compiled and timed nothing')
+        if next_scan is None:
+            print('waiting for an earlier bench to exit', file=sys.stderr, flush=True)
+        if next_scan is None or now >= next_scan:
+            kill_orphans()
+            next_scan = time.monotonic() + 1
         time.sleep(0.1)
 
 # Every live run holds the lock, so any run directory visible here was abandoned.

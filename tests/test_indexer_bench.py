@@ -1,5 +1,6 @@
 """Tiny synthetic guest: no network, Rust toolchain, VM or proof corpus needed."""
 
+import contextlib
 import fcntl
 import os
 import shlex
@@ -82,7 +83,7 @@ def test_manual_bench_guidance() -> None:
 
 
 _INDEX = """
-import shutil, subprocess
+import os, shutil, signal, subprocess
 from pathlib import Path
 INDEX_BATCH = 2
 V = Path('verifier/target/release/verifier')
@@ -107,7 +108,16 @@ class Runner:
         self.root = root
     def run(self, cmd, budget):
         assert cmd == ['sh', 'advisory.sh', 'verifier'] and budget > 0
-        subprocess.run(cmd, cwd=self.root, check=True)
+        # Like the pinned Runner: own session, default close_fds, group kill.
+        p = subprocess.Popen(cmd, cwd=self.root, start_new_session=True)
+        try:
+            assert p.wait() == 0
+        finally:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.wait()
 
 def honest(run, cmd, cores, index=False):
     assert index and len(cores) == 1
@@ -131,7 +141,11 @@ out=verifier
 flags="-C opt-level=3 -C codegen-units=1 -C panic=abort"
 case "$flags" in *opt-level=1*codegen-units=16*incremental=*) ;; *) exit 1 ;; esac
 inc=${flags#*incremental=}
-if [ -f verifier/src/slow ]; then touch "${inc%% *}/../started"; sleep 2; fi
+if [ -f verifier/src/slow ]; then
+  started="${inc%% *}/../started"
+  echo $$ > "$started.tmp"; mv "$started.tmp" "$started"
+  delay=$(cat verifier/src/slow); sleep "${delay:-2}"
+fi
 echo "$(cat verifier/src/value)" >> "${inc%% *}/builds"
 mkdir -p verifier/target/release
 printf '#!/bin/sh\necho %s\n' "$(cat verifier/src/value)" > verifier/target/release/verifier
@@ -206,7 +220,7 @@ def test_lock_wait_is_bounded_and_released_on_sigterm(tmp_path: Path) -> None:
     finally:
         os.close(held)
     assert blocked.returncode == 1 and "bench deadline exceeded" in blocked.stderr
-    assert "waiting for another bench" in blocked.stderr
+    assert "waiting for an earlier bench" in blocked.stderr
     assert not (tmp_path / f"reference-{sha}").exists()
 
     (repo / "verifier/src/slow").touch()
@@ -218,6 +232,94 @@ def test_lock_wait_is_bounded_and_released_on_sigterm(tmp_path: Path) -> None:
     (repo / "verifier/src/slow").unlink()
     output = subprocess.check_output(args, cwd=repo, text=True, timeout=10)
     assert parse_reference_bench_output(output) == (8.0, 8.0)
+
+
+def _kill_guest_mid_compile(
+    tmp_path: Path, repo: Path, args: list[str], delay: str, *, reap: bool
+) -> tuple[subprocess.Popen[bytes], int]:
+    """SIGKILL the Python guest itself, leaving its compiler session running."""
+    slow = repo / "verifier/src/slow"
+    slow.write_text(delay)
+    guest = subprocess.Popen(
+        args[args.index("python3") :],
+        cwd=repo,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    _wait_for(tmp_path / "started")
+    compiler = int((tmp_path / "started").read_text())
+    guest.kill()
+    if reap:
+        guest.wait(timeout=10)
+    os.killpg(compiler, 0)  # the orphan really is still running
+    slow.unlink()
+    return guest, compiler
+
+
+def _kill_group(pgid: int) -> None:
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(pgid, signal.SIGKILL)
+
+
+@pytest.mark.parametrize(("delay", "reap"), [("2", True), ("2", False), ("120", True)])
+def test_retry_after_sigkill_stops_the_orphaned_compiler(
+    tmp_path: Path, delay: str, reap: bool
+) -> None:
+    repo, sha, args = _setup(tmp_path)
+    guest, compiler = _kill_guest_mid_compile(tmp_path, repo, args, delay, reap=reap)
+    killed_at = time.monotonic()
+    try:
+        retry = subprocess.run(args, cwd=repo, capture_output=True, text=True, timeout=40)
+        assert retry.returncode == 0, retry.stderr
+        assert parse_reference_bench_output(retry.stdout) == (8.0, 8.0)
+        builds = tmp_path / f"reference-incremental-v1-{sha}/builds"
+        finished = builds.read_text()
+        assert finished == "4\n4\n"
+        if delay == "2":  # look again once the orphan would have written its output
+            time.sleep(max(0.0, killed_at + 3 - time.monotonic()))
+        assert builds.read_text() == finished
+        deadline = time.monotonic() + 5
+        with pytest.raises(ProcessLookupError):
+            while time.monotonic() < deadline:
+                os.killpg(compiler, 0)
+                time.sleep(0.05)
+        assert "waiting for an earlier bench" in retry.stderr
+    finally:
+        _kill_group(compiler)
+        guest.wait(timeout=10)
+    assert not list(tmp_path.glob("reference-bench-run-*"))
+
+
+def test_unkillable_orphan_blocks_a_retry_only_until_its_deadline(tmp_path: Path) -> None:
+    repo, sha, args = _setup(tmp_path)
+    _, compiler = _kill_guest_mid_compile(tmp_path, repo, args, "120", reap=True)
+    builds = tmp_path / f"reference-incremental-v1-{sha}/builds"
+    before = builds.read_text()
+    # Hide /proc so the retry cannot find the orphan: the inherited lock must hold.
+    blind = [a.replace("/proc", f"{tmp_path}/no-proc") for a in _args(tmp_path, sha, 1, 8)]
+    try:
+        blocked = subprocess.run(blind, cwd=repo, capture_output=True, text=True, timeout=15)
+        os.killpg(compiler, 0)
+    finally:
+        _kill_group(compiler)
+    assert blocked.returncode == 1 and not blocked.stdout
+    assert "deadline exceeded waiting for an earlier bench" in blocked.stderr
+    assert "compiled and timed nothing" in blocked.stderr
+    assert builds.read_text() == before
+    output = subprocess.check_output(args, cwd=repo, text=True, timeout=20)
+    assert parse_reference_bench_output(output) == (8.0, 8.0)
+
+
+def test_waiting_bench_never_kills_a_live_bench(tmp_path: Path) -> None:
+    repo, _, args = _setup(tmp_path)
+    (repo / "verifier/src/slow").write_text("3")
+    first = subprocess.Popen(args, cwd=repo, stdout=subprocess.PIPE, text=True)
+    _wait_for(tmp_path / "started")
+    (repo / "verifier/src/slow").unlink()
+    second = subprocess.run(args, cwd=repo, capture_output=True, text=True, timeout=40)
+    assert "waiting for an earlier bench" in second.stderr
+    assert parse_reference_bench_output(first.communicate(timeout=20)[0]) == (8.0, 8.0)
+    assert first.returncode == second.returncode == 0
 
 
 @pytest.mark.parametrize("warm", [False, True])
