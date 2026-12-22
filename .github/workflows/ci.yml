@@ -13,9 +13,26 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  gates:
+  # Together these legs run exactly what `gate.py all` runs: every non-test gate
+  # in "static", and each test file in exactly one shard.
+  gate:
+    name: gate (${{ matrix.name }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: static
+            args: static
+          - name: test-1
+            args: test --shard 1/4
+          - name: test-2
+            args: test --shard 2/4
+          - name: test-3
+            args: test --shard 3/4
+          - name: test-4
+            args: test --shard 4/4
     steps:
       - uses: actions/checkout@v4
         with:
@@ -46,14 +63,26 @@ jobs:
       - name: Typecheck Smithers sidecar
         working-directory: .smithers
         run: pnpm run typecheck
-      - run: python3 -B scripts/gate.py all
-        env:
-          # The full test gate takes about 590-600s on hosted runners, right at the
-          # 600s default, so passing branches were being killed at random.
-          SWARMLAB_GATE_TIMEOUT_SECONDS: "1200"
+      - run: python3 -B scripts/gate.py ${{ matrix.args }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: gate-receipts
+          name: gate-receipts-${{ matrix.name }}
           path: .runs/gates/
           include-hidden-files: true
+
+  # The one required status check. always() keeps it from being skipped (which
+  # branch protection would accept) when a leg fails or is cancelled.
+  gates:
+    name: gates
+    if: always()
+    needs: [gate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every gate leg to succeed
+        env:
+          GATE_RESULT: ${{ needs.gate.result }}
+        run: |
+          echo "gate legs: $GATE_RESULT"
+          test "$GATE_RESULT" = "success"
