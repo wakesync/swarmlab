@@ -1527,6 +1527,9 @@ _PCT_FMT_CONVS: Final[str] = "diouxXeEfFgGcrsavq%"
 _TRAILING_DELIM_PUNCT: Final[str] = ",;:"
 _CLOSER_OR_PUNCT: Final[str] = ")]},;:"
 _OUTER_QUOTE_AFTER: Final[str] = " \t\r\n,;&)]}:.[%+/|><\\"
+_ALNUM_RE: Final[re.Pattern[str]] = re.compile(r"[^\W_]")
+_JSON_AFTER_CLOSE_Q: Final[str] = ",}]:"
+_JSON_BEFORE_OPEN_Q: Final[str] = "{[:,"
 _BRACKET_SCAN_RE: Final[re.Pattern[str]] = re.compile(r"""[\\"'()\[\]{}>]""")
 _BRACKET_QUOTE_SCAN_RE: Final[re.Pattern[str]] = re.compile(r"""["'\\]""")
 _UNQUOTED_STOP_EQ_RE: Final[re.Pattern[str]] = re.compile(r"[ \t\r\n,;&]")
@@ -2887,6 +2890,8 @@ class _UnquotedTokenCache:
     """Monotone O(N)-total cache for unquoted token bounds and trailing-closer trimming."""
 
     __slots__ = (
+        "_alnum_cache",
+        "_prev_non_ws_cache",
         "_quote_close_cache",
         "_raw_quote_close_cache",
         "_state",
@@ -2897,11 +2902,58 @@ class _UnquotedTokenCache:
 
     def __init__(self, state: _ScanState) -> None:
         self._state = state
+        self._alnum_cache: tuple[int, int, int] = (-1, 0, -1)
+        self._prev_non_ws_cache: tuple[int, str] = (-1, "")
         self._stop_eq_cache: tuple[int, int] = (0, -1)
         self._stop_colon_cache: tuple[int, int] = (0, -1)
         self._quote_close_cache: dict[str, tuple[int, int, int]] = {}
         self._raw_quote_close_cache: dict[str, tuple[int, int, int]] = {}
         self._tok_end_cache: dict[int, _TokEndState] = {}
+
+    def next_alnum_in_line(self, start: int, le: int) -> int:
+        """Return index of next alphanumeric char in ``[start, le)``, or ``-1``."""
+        c_le, c_from, c_found = self._alnum_cache
+        if c_le == le and c_from <= start and (c_found < 0 or start <= c_found):
+            return c_found
+        m = _ALNUM_RE.search(self._state.text, start, le)
+        found = m.start() if m is not None else -1
+        self._alnum_cache = (le, start, found)
+        return found
+
+    def last_non_ws_before(self, close_q: int) -> str:
+        """Return the last non-horizontal-whitespace char before ``close_q``."""
+        c_pos, c_ch = self._prev_non_ws_cache
+        if c_pos == close_q:
+            return c_ch
+        text = self._state.text
+        j = close_q - 1
+        while j >= 0 and text[j] in " \t\r":
+            j -= 1
+        ch = text[j] if j >= 0 else ""
+        self._prev_non_ws_cache = (close_q, ch)
+        return ch
+
+    def is_inverted_delimiter_secret_open(
+        self, quote: str, val_pos: int, lstart: int, le: int
+    ) -> bool:
+        """Return True if ``quote`` at ``val_pos`` opens a delimiter-prefixed secret on this line."""
+        text = self._state.text
+        nxt_ch = text[val_pos + 1]
+        if nxt_ch in " \t\r\n":
+            return False
+        close_q = self.next_unescaped_quote(quote, val_pos + 1, lstart, le)
+        if close_q <= val_pos + 1 or close_q >= le:
+            return False
+        if close_q + 1 < le and text[close_q + 1] not in _OUTER_QUOTE_AFTER:
+            return False
+        alnum_pos = self.next_alnum_in_line(val_pos + 1, le)
+        if alnum_pos < 0 or alnum_pos >= close_q:
+            return False
+        return not (
+            quote == '"'
+            and nxt_ch in _JSON_AFTER_CLOSE_Q
+            and self.last_non_ws_before(close_q) in _JSON_BEFORE_OPEN_Q
+        )
 
     def next_unescaped_quote(self, quote: str, val_pos: int, lstart: int, le: int) -> int:
         """Return index of next unescaped single-char ``quote`` in ``[val_pos, le)``, or ``-1``."""
@@ -3227,7 +3279,15 @@ def scrub_credential_assignments(
                     if close_outer >= 0:
                         outer_limit = close_outer
             if outer_limit == val_pos:
-                if val_pos + 1 >= le or text[val_pos + 1] in _OUTER_QUOTE_AFTER:
+                if val_pos + 1 >= le or (
+                    text[val_pos + 1] in _OUTER_QUOTE_AFTER
+                    and (
+                        outer_q is None
+                        or not tok_cache.is_inverted_delimiter_secret_open(
+                            outer_q, val_pos, lstart, le
+                        )
+                    )
+                ):
                     continue
                 outer_q = outer_tq
                 outer_limit = None

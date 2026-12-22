@@ -1704,3 +1704,76 @@ def test_inverted_outer_quote_parity_scrubs_quoted_secrets() -> None:
                 assert isinstance(parsed, list), (fn_name, payload, out)
                 assert len(parsed) == len(orig_j), (fn_name, payload, out)
             assert fn(out) == (out, 0), (fn_name, payload, out)
+
+
+def test_r14_inverted_parity_delimiter_prefixed_secrets_all_15_delims_and_7_shapes() -> None:
+    """All 15 delimiter starting chars redact cleanly across all 7 inverted-parity shapes."""
+    suffix = "Kq7Zx9Lm" + "2Wv8Rt4"
+    delims = ("+", "/", ".", "%", "&", "<", ">", "[", "]", "|", ")", ":", ";", ",", "}")
+    for delim in delims:
+        sec = delim + suffix
+        shapes: tuple[str, ...] = (
+            f'echo "line one\nline two!" ; export PASSWORD="{sec}"',
+            f"INSERT 'a\nb.', password='{sec}';",
+            f"# since the '90s password='{sec}'",
+            f'echo \\"hi\\" ; PASSWORD="{sec}"',
+            f'{{\\"u\\": 1}} password="{sec}"',
+            f'...end of msg.", "password": "{sec}", "b": 1}}',
+            f"curl -d 'password='\"{sec}\"",
+        )
+        for shape_idx, payload in enumerate(shapes, start=1):
+            har, hcount = scrub_text(payload)
+            tel, tcount = scrub_telemetry_text(payload)
+            assert hcount >= 1 and sec not in har and suffix not in har, (
+                delim,
+                shape_idx,
+                payload,
+                har,
+                hcount,
+            )
+            assert tcount >= 1 and sec not in tel and suffix not in tel, (
+                delim,
+                shape_idx,
+                payload,
+                tel,
+                tcount,
+            )
+            assert find_leaks(tel) == 0, (delim, shape_idx, payload, tel)
+            assert scrub_text(har) == (har, 0), (delim, shape_idx, payload, har)
+            assert scrub_telemetry_text(tel) == (tel, 0), (delim, shape_idx, payload, tel)
+            if shape_idx == 6:
+                assert ', "b": 1}' in har, (delim, har)
+                assert ', "b": 1}' in tel, (delim, tel)
+
+
+def test_r14_json_inter_string_separator_and_code_integrity() -> None:
+    """JSON inter-string separators and code expressions remain intact without false redaction."""
+    json_cases: tuple[str, ...] = (
+        '{"a": "password=", "b": "hello"}',
+        '{"a":"password=","b":1}',
+        '["password=", 123, ",x"]',
+        '[{"a":"password="}, 1, ",x"]',
+        '{"a": "password=" , "b": 1}',
+        '{"a": "password=(", "b": ")"}',
+    )
+    for payload in json_cases:
+        orig: dict[str, Any] | list[Any] = json.loads(payload)
+        for fn_name, fn in (
+            ("scrub_text", scrub_text),
+            ("scrub_telemetry_text", scrub_telemetry_text),
+        ):
+            out, _ = fn(payload)
+            parsed: dict[str, Any] | list[Any] = json.loads(out)
+            if isinstance(orig, dict):
+                assert isinstance(parsed, dict), (fn_name, payload, out)
+                assert parsed.keys() == orig.keys(), (fn_name, payload, out)
+                assert parsed["b"] == orig["b"], (fn_name, payload, out)
+            else:
+                assert isinstance(parsed, list), (fn_name, payload, out)
+                assert len(parsed) == len(orig), (fn_name, payload, out)
+                assert parsed[1:] == orig[1:], (fn_name, payload, out)
+            assert fn(out) == (out, 0), (fn_name, payload, out)
+
+    code_sample = 'run("password="+x, "y")'
+    assert scrub_text(code_sample) == (code_sample, 0)
+    assert scrub_telemetry_text(code_sample) == (code_sample, 0)
