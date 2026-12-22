@@ -869,3 +869,168 @@ def test_differential_matrix_against_legacy_f49de46_telemetry_and_harness_regexe
         assert scrub_telemetry_text(sample) == (sample, 0), sample
         assert scrub_text(sample) == (sample, 0), sample
         assert find_leaks(sample) == 0, sample
+
+
+def test_r7_p0_1_mid_token_quotes_in_unquoted_secrets_and_outer_wrappers() -> None:
+    """Mid-token quotes never split unquoted secrets while outer quoted wrappers stay intact."""
+    s_squote = "Zq7" + "'vXk29LmPw4Rt"
+    s_dquote = "Zq7" + '"vXk29LmPw4Rt'
+    s_dquote2 = "Ab3" + '"cDe45FgHi6Jk'
+    cases = (
+        (f"password={s_squote}", "vXk29LmPw4Rt"),
+        (f"password={s_dquote}", "vXk29LmPw4Rt"),
+        (f"token={s_squote}", "vXk29LmPw4Rt"),
+        (f"secret = {s_dquote}", "vXk29LmPw4Rt"),
+        (f"don't leak password={s_squote}", "vXk29LmPw4Rt"),
+        (f"users' password={s_squote}", "vXk29LmPw4Rt"),
+        (f"password={s_dquote} secret={s_dquote2}", "cDe45FgHi6Jk"),
+    )
+    for payload, probe in cases:
+        har, hcount = scrub_text(payload)
+        tel, tcount = scrub_telemetry_text(payload)
+        assert hcount >= 1 and probe not in har and "Zq7" not in har, (payload, har)
+        assert tcount >= 1 and probe not in tel and "Zq7" not in tel, (payload, tel)
+        assert find_leaks(tel) == 0, (payload, tel)
+        assert scrub_text(har) == (har, 0)
+        assert scrub_telemetry_text(tel) == (tel, 0)
+
+    # Outer JSON / string wrappers keep their closing delimiters intact.
+    json_payload = '{"password": "' + "abc" + '"}'
+    assert scrub_telemetry_text(json_payload) == ('{"password": "[REDACTED:password]"}', 1)
+    assert scrub_text(json_payload) == ('{"password": "[REDACTED:credential]"}', 1)
+
+    dq_wrapped = '"password=' + "abc" + '"'
+    assert scrub_telemetry_text(dq_wrapped) == ('"password=[REDACTED:password]"', 1)
+    assert scrub_text(dq_wrapped) == ('"[REDACTED:credential]"', 1)
+
+    sq_wrapped = "'password=" + "abc" + "'"
+    assert scrub_telemetry_text(sq_wrapped) == ("'password=[REDACTED:password]'", 1)
+    assert scrub_text(sq_wrapped) == ("'[REDACTED:credential]'", 1)
+
+    dq_inner_sq = f'print("password={s_squote}")'
+    assert scrub_telemetry_text(dq_inner_sq) == ('print("password=[REDACTED:password]")', 1)
+    assert scrub_text(dq_inner_sq) == ('print("[REDACTED:credential]")', 1)
+
+    json_msg = '{"msg": "password=' + "abc" + '"}'
+    assert scrub_telemetry_text(json_msg) == ('{"msg": "password=[REDACTED:password]"}', 1)
+    assert scrub_text(json_msg) == ('{"msg": "[REDACTED:credential]"}', 1)
+
+
+def test_r7_p0_2_typed_assign_rejects_secret_atoms_with_type_operators() -> None:
+    """Secrets with ?/&/|/<> before = are never misparsed as type annotations."""
+    secret_cases = (
+        ("password: " + "s9Km2Pq7" + "?=ab12", ("s9Km2Pq7", "ab12")),
+        ("password: " + "s9Km2Pq7" + "&xK8wd=ab12", ("s9Km2Pq7", "xK8wd", "ab12")),
+        ("password: " + "s9Km2Pq7" + "|xK8wd=ab12", ("s9Km2Pq7", "xK8wd", "ab12")),
+        ("password: " + "s9Km2Pq7" + "<xK>=ab12", ("s9Km2Pq7", "xK", "ab12")),
+        ("password: str|" + "xK8wd" + "=ab12", ("xK8wd", "ab12")),
+        ("password: Optional[" + "s9Km2Pq7" + "] = ab12", ("s9Km2Pq7",)),
+    )
+    for payload, probes in secret_cases:
+        har, hcount = scrub_text(payload)
+        tel, tcount = scrub_telemetry_text(payload)
+        assert hcount >= 1, (payload, har)
+        assert tcount >= 1, (payload, tel)
+        for probe in probes:
+            assert probe not in har, (payload, har)
+            assert probe not in tel, (payload, tel)
+        assert find_leaks(tel) == 0, (payload, tel)
+        assert scrub_text(har) == (har, 0)
+        assert scrub_telemetry_text(tel) == (tel, 0)
+
+    real_typed = (
+        "password: str = None",
+        "password: Optional[str] = None",
+        "password: str | None = None",
+        "password: Option<String> = None",
+        "password: string | undefined = undefined",
+        'password: &\'static str = ""',
+        "password: dict[str, str] = {}",
+    )
+    for sample in real_typed:
+        assert scrub_text(sample) == (sample, 0), sample
+        assert scrub_telemetry_text(sample) == (sample, 0), sample
+        assert find_leaks(sample) == 0, sample
+
+
+def test_r7_p0_3_python_function_signatures_preserved_and_secrets_preserve_closers() -> None:
+    """Common Python signatures stay untouched; secrets inside signatures keep trailing `):`."""
+    clean_sigs = (
+        "def f(password: str = None):",
+        "def f(password: str | None = None):",
+        "def f(token=None):",
+        "def __init__(self, passwd=None):",
+        "def f(password: str):",
+        "def f(password: Optional[str] = None):",
+    )
+    for sig in clean_sigs:
+        assert scrub_text(sig) == (sig, 0), sig
+        assert scrub_telemetry_text(sig) == (sig, 0), sig
+        assert find_leaks(sig) == 0, sig
+
+    secret_val = "real" + "Secret123"
+    quoted_sig = f'def f(password="{secret_val}"):'
+    har_q, hq_count = scrub_text(quoted_sig)
+    tel_q, tq_count = scrub_telemetry_text(quoted_sig)
+    assert hq_count == 1 and secret_val not in har_q and har_q.endswith("):"), har_q
+    assert tq_count == 1 and secret_val not in tel_q and tel_q.endswith("):"), tel_q
+    assert find_leaks(tel_q) == 0
+
+    bare_closer = f"password={secret_val}):"
+    har_b, hb_count = scrub_text(bare_closer)
+    tel_b, tb_count = scrub_telemetry_text(bare_closer)
+    assert hb_count == 1 and har_b == "[REDACTED:credential]):", har_b
+    assert tb_count == 1 and tel_b == "password=[REDACTED:password]):", tel_b
+    assert find_leaks(tel_b) == 0
+
+
+def test_r7_p1_pct_format_parser_is_linear_without_backtracking() -> None:
+    """Deterministic % format parser handles adversarial zero runs in < 10 ms."""
+    evil = "password=%" + ("0" * 2000) + "!"
+    t0 = time.perf_counter()
+    har, hcount = scrub_text(evil)
+    t1 = time.perf_counter()
+    tel, tcount = scrub_telemetry_text(evil)
+    t2 = time.perf_counter()
+
+    assert (t1 - t0) < 0.01, f"scrub_text took {(t1 - t0) * 1000:.2f}ms"
+    assert (t2 - t1) < 0.01, f"scrub_telemetry_text took {(t2 - t1) * 1000:.2f}ms"
+    assert hcount == 1 and "0000" not in har
+    assert tcount == 1 and "0000" not in tel
+    assert find_leaks(tel) == 0
+
+    for benign_fmt in (
+        "password=%s",
+        "password=%(pw)s",
+        "password=%08x",
+        "password=%-10.2Lf",
+        "password=%1$s",
+    ):
+        assert scrub_text(benign_fmt) == (benign_fmt, 0), benign_fmt
+        assert scrub_telemetry_text(benign_fmt) == (benign_fmt, 0), benign_fmt
+
+
+def test_r7_p2_shell_vars_allow_mixed_case_and_redact_digit_and_entropy_tokens() -> None:
+    """Mixed-case shell vars stay clean while $84629175 and high-entropy $ tokens are redacted."""
+    clean_vars = (
+        "password=$myPassword",
+        "password=${DB_PASS}",
+        "password=$db_pass",
+        "password=${myPassword}",
+    )
+    for sample in clean_vars:
+        assert scrub_text(sample) == (sample, 0), sample
+        assert scrub_telemetry_text(sample) == (sample, 0), sample
+        assert find_leaks(sample) == 0, sample
+
+    secret_dollar_cases = (
+        ("password=$" + "8462" + "9175", "84629175"),
+        ("password=$" + "s9Km2" + "Pq7", "s9Km2Pq7"),
+        ("password=${" + "8462" + "9175}", "84629175"),
+    )
+    for payload, probe in secret_dollar_cases:
+        har, hcount = scrub_text(payload)
+        tel, tcount = scrub_telemetry_text(payload)
+        assert hcount == 1 and probe not in har, (payload, har)
+        assert tcount == 1 and probe not in tel, (payload, tel)
+        assert find_leaks(tel) == 0, (payload, tel)

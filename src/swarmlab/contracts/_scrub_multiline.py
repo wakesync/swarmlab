@@ -1517,13 +1517,13 @@ _RUST_LIFETIME_RE: Final[re.Pattern[str]] = re.compile(r"'[a-z_][a-z0-9_]*")
 _INLINE_KV_SPLIT_RE: Final[re.Pattern[str]] = re.compile(
     r"""^[ \t]*(["']?)([A-Za-z_][A-Za-z0-9_.-]{0,63})\1([ \t]*)(:(?!=|:)|=(?!=)|:=)"""
 )
-_SHELL_VAR_RE: Final[re.Pattern[str]] = re.compile(
-    r"^\$(?:[A-Z_][A-Z0-9_]*|[a-z_][a-z0-9_]*|[0-9]+)$"
-)
-_PCT_FMT_RE: Final[re.Pattern[str]] = re.compile(
-    r"^%(?:\([A-Za-z_][A-Za-z0-9_]*\)|[0-9]+\$)?[-+#0 ]*[0-9*]*\.?[0-9*]*[hlL]?[diouxXeEfFgGcrsavq%]$"
-)
+_SHELL_VAR_RE: Final[re.Pattern[str]] = re.compile(r"^\$[A-Za-z_][A-Za-z0-9_]*$")
+_SHELL_BRACE_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)")
 _WIN_ENV_RE: Final[re.Pattern[str]] = re.compile(r"^%[A-Z_][A-Z0-9_]*%$")
+_PCT_FMT_FLAGS: Final[str] = "-+#0 "
+_PCT_FMT_CONVS: Final[str] = "diouxXeEfFgGcrsavq%"
+_TRAILING_DELIM_PUNCT: Final[str] = ",;:"
+_OUTER_QUOTE_AFTER: Final[str] = " \t\r\n,;&)]}:."
 _SIMPLE_REF_RE: Final[re.Pattern[str]] = re.compile(r"^&[a-z_][a-z0-9_.]*$")
 _SIMPLE_DEREF_RE: Final[re.Pattern[str]] = re.compile(r"^\*[a-z_][a-z0-9_.]*$")
 _CODE_CALL_HEAD_RE: Final[re.Pattern[str]] = re.compile(
@@ -1561,9 +1561,51 @@ def _skip_hws(seg: str, pos: int) -> int:
     return pos
 
 
-def _is_plausible_bare_type(ident_path: str) -> bool:
+def _is_pct_format_spec(val: str) -> bool:
+    """Deterministic O(len(val)) parser for printf / Python ``%`` format specifiers."""
+    n = len(val)
+    if n < 2 or val[0] != "%":
+        return False
+    i = 1
+    if val[i] == "(":
+        if i + 1 >= n or not (val[i + 1].isalpha() or val[i + 1] == "_"):
+            return False
+        j = i + 2
+        while j < n and (val[j].isalnum() or val[j] == "_"):
+            j += 1
+        if j >= n or val[j] != ")":
+            return False
+        i = j + 1
+    elif val[i].isdigit():
+        j = i + 1
+        while j < n and val[j].isdigit():
+            j += 1
+        if j < n and val[j] == "$":
+            i = j + 1
+    while i < n and val[i] in _PCT_FMT_FLAGS:
+        i += 1
+    if i < n and val[i] == "*":
+        i += 1
+    else:
+        while i < n and val[i].isdigit():
+            i += 1
+    if i < n and val[i] == ".":
+        i += 1
+        if i < n and val[i] == "*":
+            i += 1
+        else:
+            while i < n and val[i].isdigit():
+                i += 1
+    if i < n and val[i] in "hlL":
+        i += 1
+    return i == n - 1 and val[i] in _PCT_FMT_CONVS
+
+
+def _is_plausible_type_name(ident_path: str, *, allow_single_upper: bool = False) -> bool:
     parts = re.split(r"::|\.", ident_path)
     leaf = parts[-1]
+    if _looks_like_secret_lhs(leaf):
+        return False
     is_known = leaf.lower() in _KNOWN_TYPE_NAMES
     is_pascal = (
         len(leaf) >= 2
@@ -1571,21 +1613,23 @@ def _is_plausible_bare_type(ident_path: str) -> bool:
         and leaf.replace("_", "").isalpha()
         and any(c.islower() for c in leaf)
     )
-    all_alpha = all(part.replace("_", "").isalpha() for part in parts)
-    if "." in ident_path:
-        return all_alpha and (is_known or is_pascal)
-    if "::" in ident_path:
-        return all_alpha or is_known
-    return is_known or is_pascal
+    is_type_param = allow_single_upper and len(leaf) == 1 and leaf.isupper()
+    if not (is_known or is_pascal or is_type_param):
+        return False
+    if len(parts) == 1:
+        return True
+    return all(
+        part.replace("_", "").isalpha() and not _looks_like_secret_lhs(part) for part in parts[:-1]
+    )
 
 
-def _parse_type_atom(seg: str, pos: int, depth: int) -> tuple[int, bool, bool]:
-    """Parse one type atom from ``seg[pos:]``; return ``(end, saw_syntax, valid_bare)``."""
+def _parse_type_atom(seg: str, pos: int, depth: int) -> tuple[int, bool]:
+    """Parse one type atom from ``seg[pos:]``; return ``(end, saw_syntax)`` or ``(-1, False)``."""
     n = len(seg)
     p = pos
     saw_syntax = False
     if p >= n:
-        return -1, False, False
+        return -1, False
 
     if seg[p] == "&":
         saw_syntax = True
@@ -1601,12 +1645,13 @@ def _parse_type_atom(seg: str, pos: int, depth: int) -> tuple[int, bool, bool]:
 
     ident_m = _TYPE_IDENT_PATH_RE.match(seg, p)
     if ident_m is None:
-        return -1, False, False
+        return -1, False
     ident_path = ident_m.group(0)
+    if not _is_plausible_type_name(ident_path, allow_single_upper=depth > 0):
+        return -1, False
     p = ident_m.end()
     if "::" in ident_path:
         saw_syntax = True
-    valid_bare = _is_plausible_bare_type(ident_path)
 
     if p < n and seg[p] in ("[", "<"):
         if seg.startswith("[]", p):
@@ -1619,23 +1664,26 @@ def _parse_type_atom(seg: str, pos: int, depth: int) -> tuple[int, bool, bool]:
             while p < n and seg[p] != close_ch:
                 if arg_count > 0:
                     if seg[p] != ",":
-                        return -1, False, False
+                        return -1, False
                     p = _skip_hws(seg, p + 1)
-                lt_m = _RUST_LIFETIME_RE.match(seg, p)
-                if lt_m is not None:
-                    p = _skip_hws(seg, lt_m.end())
+                if close_ch == "]" and seg.startswith("...", p):
+                    p = _skip_hws(seg, p + 3)
                 else:
-                    sub_end, _, _ = _parse_type_expr(seg, p, depth + 1)
-                    if sub_end < 0:
-                        return -1, False, False
-                    p = _skip_hws(seg, sub_end)
+                    lt_m = _RUST_LIFETIME_RE.match(seg, p)
+                    if lt_m is not None:
+                        p = _skip_hws(seg, lt_m.end())
+                    else:
+                        sub_end, _ = _parse_type_expr(seg, p, depth + 1)
+                        if sub_end < 0:
+                            return -1, False
+                        p = _skip_hws(seg, sub_end)
                 arg_count += 1
             if p >= n or seg[p] != close_ch or arg_count == 0:
-                return -1, False, False
+                return -1, False
             p += 1
             saw_syntax = True
         else:
-            return -1, False, False
+            return -1, False
 
     while p < n:
         if seg[p] == "?":
@@ -1647,33 +1695,33 @@ def _parse_type_atom(seg: str, pos: int, depth: int) -> tuple[int, bool, bool]:
         else:
             break
 
-    return p, saw_syntax, valid_bare
+    return p, saw_syntax
 
 
-def _parse_type_expr(seg: str, pos: int, depth: int) -> tuple[int, bool, bool]:
+def _parse_type_expr(seg: str, pos: int, depth: int) -> tuple[int, bool]:
     """Parse a Python/TS/Rust type expression (unions/generics, never unbracketed commas)."""
-    p, saw_syntax, valid_bare = _parse_type_atom(seg, pos, depth)
+    p, saw_syntax = _parse_type_atom(seg, pos, depth)
     if p < 0:
-        return -1, False, False
+        return -1, False
     n = len(seg)
     while True:
         p2 = _skip_hws(seg, p)
         if p2 < n and seg[p2] in ("|", "&") and not seg.startswith(("||", "&&"), p2):
             p3 = _skip_hws(seg, p2 + 1)
-            nxt_end, _, _ = _parse_type_atom(seg, p3, depth)
+            nxt_end, _ = _parse_type_atom(seg, p3, depth)
             if nxt_end < 0:
-                return -1, False, False
+                return -1, False
             saw_syntax = True
             p = nxt_end
             continue
         break
-    return p, saw_syntax, valid_bare
+    return p, saw_syntax
 
 
 def _match_typed_assign_eq(text: str, val_pos: int, line_end: int) -> int:
     """If ``text[val_pos:line_end]`` starts with ``<Type> = ...``, return offset after ``= ``."""
     seg = text[val_pos : min(line_end, val_pos + 128)]
-    p, saw_syntax, valid_bare = _parse_type_expr(seg, 0, 0)
+    p, saw_syntax = _parse_type_expr(seg, 0, 0)
     if p <= 0:
         return -1
     p_eq = _skip_hws(seg, p)
@@ -1682,11 +1730,8 @@ def _match_typed_assign_eq(text: str, val_pos: int, line_end: int) -> int:
         return -1
     after_eq = _skip_hws(seg, p_eq + 1)
     type_str = seg[:p]
-    if not saw_syntax:
-        if not valid_bare:
-            return -1
-        if type_str.lower() not in _KNOWN_TYPE_NAMES and not had_space:
-            return -1
+    if not saw_syntax and type_str.lower() not in _KNOWN_TYPE_NAMES and not had_space:
+        return -1
     if not had_space and (after_eq >= len(seg) or seg[after_eq] in "\r\n,;)]}"):
         return -1
     return val_pos + after_eq
@@ -1799,23 +1844,96 @@ def _find_matching_bracket(s: str, open_idx: int) -> int:
 
 
 def _strip_unmatched_closers(s: str) -> str:
-    """Trim trailing unmatched ``)``, ``]``, ``}`` delimiters in O(len(s)) time."""
+    """Trim trailing punctuation (``,;:``) interleaved with unmatched ``)``, ``]``, ``}`` in O(len(s))."""
     end = len(s)
-    if end == 0 or s[end - 1] not in _CLOSER_TO_OPENER:
+    if end == 0 or (
+        s[end - 1] not in _CLOSER_TO_OPENER and s[end - 1] not in _TRAILING_DELIM_PUNCT
+    ):
         return s
     balance = {
         ")": s.count(")") - s.count("("),
         "]": s.count("]") - s.count("["),
         "}": s.count("}") - s.count("{"),
     }
-    while end > 0 and s[end - 1] in balance:
-        closer = s[end - 1]
-        if balance[closer] > 0:
-            balance[closer] -= 1
+    while end > 0:
+        ch = s[end - 1]
+        if ch in _TRAILING_DELIM_PUNCT:
+            end -= 1
+            continue
+        if ch in balance and balance[ch] > 0:
+            balance[ch] -= 1
             end -= 1
             continue
         break
     return s[:end]
+
+
+def _is_python_str_prefix(text: str, lstart: int, quote_idx: int) -> bool:
+    """Return True if ``text[:quote_idx]`` ends with a standalone Python string prefix."""
+    p = quote_idx
+    if p <= lstart:
+        return False
+    if text[p - 1].lower() in "rbuft":
+        if p - 1 == lstart or not (text[p - 2].isalnum() or text[p - 2] == "_"):
+            return True
+        if (
+            p - 2 >= lstart
+            and text[p - 2 : p].lower() in ("rb", "br", "rf", "fr")
+            and (p - 2 == lstart or not (text[p - 3].isalnum() or text[p - 3] == "_"))
+        ):
+            return True
+    return False
+
+
+def _is_escaped_at(text: str, start: int, pos: int) -> bool:
+    """Return True if ``text[pos]`` is preceded by an odd number of backslashes since ``start``."""
+    bs = 0
+    k = pos - 1
+    while k >= start and text[k] == "\\":
+        bs += 1
+        k -= 1
+    return (bs & 1) == 1
+
+
+def _advance_outer_quote(
+    text: str,
+    lstart: int,
+    q_pos: int,
+    q_open: str | None,
+    target: int,
+) -> tuple[int, str | None]:
+    """Monotonically advance quote state from ``q_pos`` to ``target`` on one line in O(delta)."""
+    while q_pos < target:
+        ch = text[q_pos]
+        if q_open is not None:
+            if ch == "\\":
+                q_pos = q_pos + 2 if q_pos + 1 < target else target
+                continue
+            if ch == q_open:
+                q_open = None
+        elif ch == '"':
+            if (
+                q_pos == lstart
+                or not (text[q_pos - 1].isalnum() or text[q_pos - 1] == "_")
+                or _is_python_str_prefix(text, lstart, q_pos)
+            ):
+                q_open = '"'
+        elif (
+            ch == "'"
+            and (
+                q_pos == lstart
+                or not (text[q_pos - 1].isalnum() or text[q_pos - 1] == "_")
+                or _is_python_str_prefix(text, lstart, q_pos)
+            )
+            and not (
+                q_pos > lstart
+                and text[q_pos - 1] in "&<,"
+                and _RUST_LIFETIME_RE.match(text, q_pos) is not None
+            )
+        ):
+            q_open = "'"
+        q_pos += 1
+    return q_pos, q_open
 
 
 def _is_closing_delim_line(raw: str) -> bool:
@@ -1863,9 +1981,15 @@ def _is_code_bracket_expr(line_rest: str) -> bool:
     tail = line_rest[close_idx + 1 :]
     if tail and tail[0] not in _CODE_POSTFIX_STARTS:
         return False
+    inner = line_rest[open_idx + 1 : close_idx].strip()
+    bare_inner = bool(inner) and not any(c in inner for c in " \t,\"'().")
+    if bare_inner and _looks_like_secret_lhs(inner):
+        return False
     callee = head_m.group(0)
-    if (
-        "." not in callee
+    return not (
+        bare_inner
+        and len(inner) >= 3
+        and "." not in callee
         and "::" not in callee
         and "_" not in callee
         and (
@@ -1877,26 +2001,32 @@ def _is_code_bracket_expr(line_rest: str) -> bool:
                 and any(c.isdigit() for c in callee)
             )
         )
-    ):
-        inner = line_rest[open_idx + 1 : close_idx]
-        if len(inner) >= 3 and not any(c in inner for c in " \t,\"'()."):
-            return False
-    return True
+    )
 
 
 def _is_leading_symbol_non_secret(val: str, line_rest: str) -> bool:
     """Return True if a token starting with ``$%&*<`` is a real placeholder/code expression."""
     first = val[0]
     if first == "$":
-        if line_rest.startswith(("${", "$(")):
+        if line_rest.startswith("${"):
+            close_idx = _find_matching_bracket(line_rest, 1)
+            if close_idx >= 0:
+                tail = line_rest[close_idx + 1 :]
+                if tail and tail[0] not in _CODE_POSTFIX_STARTS:
+                    return False
+                inner = line_rest[2:close_idx]
+                name_m = _SHELL_BRACE_NAME_RE.match(inner)
+                return name_m is not None and not _looks_like_secret_lhs(name_m.group(1))
+            return False
+        if line_rest.startswith("$("):
             close_idx = _find_matching_bracket(line_rest, 1)
             if close_idx >= 0:
                 tail = line_rest[close_idx + 1 :]
                 return not tail or tail[0] in _CODE_POSTFIX_STARTS
             return False
-        return _SHELL_VAR_RE.match(val) is not None
+        return _SHELL_VAR_RE.match(val) is not None and not _looks_like_secret_lhs(val[1:])
     if first == "%":
-        return _PCT_FMT_RE.match(val) is not None or _WIN_ENV_RE.match(val) is not None
+        return _is_pct_format_spec(val) or _WIN_ENV_RE.match(val) is not None
     if first == "&":
         after = val[1:].lower()
         if after in _KNOWN_TYPE_NAMES or after.startswith(_CODE_EXPR_PREFIXES):
@@ -2016,13 +2146,21 @@ def _is_non_secret_unquoted_value(
     lower = val.lower()
     if op == ":" and (lower in _TYPE_OR_LITERAL_NON_SECRETS or lower in _CODE_KEYWORDS):
         return True
-    if op == ":" and val.startswith(("Option<", "Result<", "Vec<", "Box<", "Arc<")):
-        open_idx = val.find("<")
-        if _find_matching_bracket(rest, open_idx) >= 0:
-            return True
-    if op == ":" and val.startswith(("Optional[", "Union[", "Sequence[", "Mapping[")):
-        open_idx = val.find("[")
-        if _find_matching_bracket(rest, open_idx) >= 0:
+    if op == ":" and val.startswith(
+        (
+            "Option<",
+            "Result<",
+            "Vec<",
+            "Box<",
+            "Arc<",
+            "Optional[",
+            "Union[",
+            "Sequence[",
+            "Mapping[",
+        )
+    ):
+        t_end, _ = _parse_type_expr(rest, 0, 0)
+        if t_end > 0 and (t_end >= len(rest) or rest[t_end] in " \t\r\n,;)]}:"):
             return True
     if lower in ("true", "false", "none", "null", "nil", "undefined"):
         return True
@@ -2213,7 +2351,7 @@ def _next_line_secret_end(
         raw_tok = raw[:sp_idx]
         rest = _strip_comment_tail(raw[sp_idx:])
 
-    tok = _strip_unmatched_closers(raw_tok.rstrip(",;:"))
+    tok = _strip_unmatched_closers(raw_tok)
     if len(tok) < 4 or not any(ch.isalnum() for ch in tok):
         return -1
     tok_no_trail_eq = tok.rstrip(".=")
@@ -2301,6 +2439,9 @@ def scrub_credential_assignments(
     pos = 0
     count = 0
     n = len(text)
+    quote_line = -1
+    quote_pos = 0
+    quote_open: str | None = None
 
     while pos < n:
         m = _ASSIGN_HEADER_RE.search(text, pos)
@@ -2446,8 +2587,33 @@ def scrub_credential_assignments(
                                 allow_dense_tail=True,
                             )
                 else:
+                    outer_q: str | None = None
+                    if val_pos < le_header:
+                        if lstart != quote_line:
+                            quote_line = lstart
+                            quote_pos = lstart
+                            quote_open = None
+                        quote_pos, quote_open = _advance_outer_quote(
+                            text, lstart, quote_pos, quote_open, m.start()
+                        )
+                        outer_q = quote_open
+                    stop_chars = " \t\r\n,;&" if op != ":" else " \t\r\n,;"
                     tok_end = val_pos
-                    while tok_end < le and text[tok_end] not in " \t\r\n,;&\"'":
+                    while tok_end < le:
+                        ch = text[tok_end]
+                        if ch in stop_chars:
+                            break
+                        if (
+                            outer_q is not None
+                            and ch == outer_q
+                            and not _is_escaped_at(text, val_pos, tok_end)
+                            and (
+                                tok_end + 1 >= le
+                                or text[tok_end + 1] in _OUTER_QUOTE_AFTER
+                                or text.startswith(outer_q * 3, tok_end)
+                            )
+                        ):
+                            break
                         tok_end += 1
                     raw_val = _strip_unmatched_closers(text[val_pos:tok_end])
                     tok_end = val_pos + len(raw_val)
@@ -2483,6 +2649,8 @@ def scrub_credential_assignments(
         parts.append(rep)
         out_pos = val_end
         pos = val_end
+        if quote_line == lstart and val_end <= le_header and val_end > quote_pos:
+            quote_pos = val_end
         count += 1
 
     if count:
