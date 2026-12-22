@@ -147,7 +147,7 @@ from swarmlab.harness.live_agent import (
 )
 from swarmlab.harness.referee_adapter import make_two_gate_referee_factory
 from swarmlab.sandbox.anti_vacuity import AntiVacuityConfig
-from swarmlab.sandbox.scan import SCAN_TIMEOUT
+from swarmlab.sandbox.scan import SCAN_FAILED, SCAN_TIMEOUT
 from swarmlab.telemetry.schema import RUN_ID_PATTERN, EventKind, LegRecord
 from swarmlab.telemetry.store import TelemetryStore
 
@@ -2558,9 +2558,10 @@ class FleetRunner:
                 summary.consecutive_scan_timeouts += 1
             else:
                 summary.consecutive_scan_timeouts = 0
-                if outcome.status in ("worker_error", "llm_error") or verdict in (
-                    Verdict.ERROR,
-                    Verdict.TIMEOUT,
+                if (
+                    outcome.status in ("worker_error", "llm_error")
+                    or outcome.screen_reason == SCAN_FAILED
+                    or verdict in (Verdict.ERROR, Verdict.TIMEOUT)
                 ):
                     summary.errors += 1
                     self._consecutive_errors += 1

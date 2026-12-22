@@ -1886,9 +1886,10 @@ def test_node_pool_aliases_and_fleet_defers_without_independent_witness(
     assert all(n.inflight == 0 for n in runner.pool.nodes)
 
 
-def test_scan_timeout_breakers(tmp_path: Path, problem: ProblemSpec) -> None:
+@pytest.mark.parametrize("failed", [False, True])
+def test_scan_timeout_breakers(tmp_path: Path, problem: ProblemSpec, failed: bool) -> None:
     from swarmlab.harness.live_agent import LiveRunOutcome
-    from swarmlab.sandbox.scan import SCAN_TIMEOUT
+    from swarmlab.sandbox.scan import SCAN_FAILED, SCAN_TIMEOUT
 
     runner = FleetRunner(
         FleetConfig(
@@ -1906,6 +1907,11 @@ def test_scan_timeout_breakers(tmp_path: Path, problem: ProblemSpec) -> None:
     account(problem, timeout)
     assert runner.summary.errors == 1 and not runner.summary.stop_reason
     assert runner._consecutive_errors == 1  # pyright: ignore[reportPrivateUsage]
+    if failed:
+        account(problem, LiveRunOutcome("screen_rejected", 1, 0.0, 0, 0, screen_reason=SCAN_FAILED))
+        assert runner.summary.errors == 2
+        assert runner.summary.stop_reason == "too many consecutive errors"
+        return
     account(problem, timeout)
     assert runner.summary.stop_reason == "too many consecutive source check timeouts"
     assert runner.summary.to_dict()["scan_timeouts"] == 2

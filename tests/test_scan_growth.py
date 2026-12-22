@@ -7,7 +7,11 @@ import pytest
 from swarmlab.cluster.live_gate import PatchGuardGate
 from swarmlab.contracts.fp2 import FP2_INDEX
 from swarmlab.contracts.models import ProblemSpec, Verdict
-from swarmlab.sandbox.anti_vacuity import fp2_rust_policy_preserved, rust_tests_preserved
+from swarmlab.sandbox.anti_vacuity import (
+    fp2_rust_policy_preserved,
+    inline_tests_changed,
+    rust_tests_preserved,
+)
 from swarmlab.sandbox.patch_guard import inspect_unified_diff
 from swarmlab.sandbox.scan import SCAN_TIMEOUT, ScanError, bounded
 
@@ -26,6 +30,28 @@ def test_shared_items(prefix: str, unit: str, suffix: str, n: int) -> None:
         source = "#[test] fn t() {}\n" + prefix + unit * count + suffix
         start = time.process_time()
         assert rust_tests_preserved(source, source)
+        return time.process_time() - start
+
+    small, large = cpu(n // 4), cpu(n)
+    assert large < 9 * small + 0.02
+
+
+@pytest.mark.parametrize(
+    ("prefix", "unit", "suffix", "n"),
+    [
+        ("{ ", "mod core ", "", 6000),
+        ("", "mod std ", "{", 4000),
+        (") ", "mod std ", "", 4000),
+        ("", "macro_rules! assert ", "{", 4000),
+        ("(" * 300, "mod core ", ")" * 300, 4000),
+    ],
+)
+def test_partial_items(prefix: str, unit: str, suffix: str, n: int) -> None:
+    def cpu(count: int) -> float:
+        source = prefix + unit * count + suffix
+        diff = f"--- a/lib.rs\n+++ b/lib.rs\n@@ -1 +1 @@\n-old\n+{source}\n"
+        start = time.process_time()
+        assert inline_tests_changed(FP2_INDEX, diff)
         return time.process_time() - start
 
     small, large = cpu(n // 4), cpu(n)

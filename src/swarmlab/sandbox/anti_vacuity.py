@@ -1136,7 +1136,7 @@ def _item_end(code: str, start: int) -> int:
 
 
 def _item_extents(code: str, starts: Sequence[int]) -> dict[int, int | None]:
-    """``_item_extent`` of every start in balanced code, in one right-to-left pass.
+    """``_item_extent`` of every start in masked code, in one right-to-left pass.
 
     Scanning forward from each start is quadratic when many items share one far end.
     Each delimiter level keeps its nearest certain end (``;`` or a ``}`` that must close
@@ -1168,9 +1168,11 @@ def _item_extents(code: str, starts: Sequence[int]) -> dict[int, int | None]:
             outer.append((certain, total, negated, ends))
             certain, total, negated, ends = None, 0, [], []
         elif ch in _MATCH_CLOSE:
-            if not outer:  # Partial source, e.g. only a changed declaration header.
-                return {start: _item_extent(code, start) for start in found}
-            certain, total, negated, ends = outer.pop()
+            if outer:
+                certain, total, negated, ends = outer.pop()
+            else:
+                # An unmatched opener hides all following ends from earlier starts.
+                certain, total, negated, ends = None, 0, [], []
         elif ch == ";":
             certain, negated, ends = i + 1, [], []
         elif ch == "<":
@@ -1784,17 +1786,20 @@ def _binding_keys(view: _RustView, protected: set[str]) -> Iterator[Callable[[],
     for m in re.finditer(r"\b(?:mod\s+|extern\s+crate\s+\w+\s+as\s+)(?:std|core)\b", code):
         items.append(m)
     if items:
-        starts = [m.end() for m in items]
-        ends = (
-            _item_extents(code, starts)
-            if view.spans is not None
-            else {start: _item_end(code, start) for start in starts}
-        )
-        # Shared ends become shared prefixes when hashed right to left.
-        reverse = _RangeDigests(source[::-1])
+        ends: dict[int, int | None] = {}
+        reverse: _RangeDigests | None = None
+
+        def item(match: re.Match[str]) -> str:
+            nonlocal ends, reverse
+            if reverse is None:  # Presence-only checks never evaluate a key.
+                ends = _item_extents(code, [m.end() for m in items])
+                # Shared ends become shared prefixes when hashed right to left.
+                reverse = _RangeDigests(source[::-1])
+            end = ends[match.end()] or len(code)
+            return reverse.digest(len(code) - end, len(code) - match.start())
+
         for m in sorted(items, key=lambda match: -match.start()):
-            end = ends[m.end()] or len(code)
-            yield partial(reverse.digest, len(code) - end, len(code) - m.start())
+            yield partial(item, m)
 
 
 def _bindings(

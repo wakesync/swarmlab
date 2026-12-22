@@ -81,8 +81,10 @@ def _worker(seconds: float) -> None:
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM, signal.SIGXCPU})
     signal.setitimer(signal.ITIMER_REAL, seconds + 0.5)
     cpu = math.ceil(seconds) + 1
-    resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
-    resource.setrlimit(resource.RLIMIT_AS, (1536 << 20, 1536 << 20))
+    for kind, cap in ((resource.RLIMIT_CPU, cpu), (resource.RLIMIT_AS, 1536 << 20)):
+        _, hard = resource.getrlimit(kind)
+        limit = cap if hard == resource.RLIM_INFINITY else min(cap, hard)
+        resource.setrlimit(kind, (limit, limit))
     function, arguments, options = pickle.load(sys.stdin.buffer)
     try:
         response = (True, function(*arguments, **options))
