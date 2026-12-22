@@ -40,7 +40,6 @@ _CONTROL_FLOW_KEYWORDS: Final[frozenset[str]] = frozenset(
     {
         "and",
         "as",
-        "assert",
         "case",
         "class",
         "def",
@@ -59,18 +58,14 @@ _CONTROL_FLOW_KEYWORDS: Final[frozenset[str]] = frozenset(
         "match",
         "not",
         "or",
-        "raise",
-        "return",
         "struct",
         "trait",
         "while",
         "with",
-        "yield",
     }
 )
 _LINE_CONTROL_FLOW_KEYWORDS: Final[frozenset[str]] = frozenset(
     {
-        "assert",
         "async",
         "case",
         "class",
@@ -80,11 +75,8 @@ _LINE_CONTROL_FLOW_KEYWORDS: Final[frozenset[str]] = frozenset(
         "for",
         "if",
         "match",
-        "raise",
-        "return",
         "while",
         "with",
-        "yield",
     }
 )
 _CODE_KEYWORDS: Final[frozenset[str]] = frozenset(
@@ -1654,8 +1646,62 @@ def _consume_yaml_block_scalar(
     return cur
 
 
+_NEXT_LINE_CODE_PREFIXES: Final[tuple[str, ...]] = (
+    "cls.",
+    "log.",
+    "logger.",
+    "logging.",
+    "cfg.",
+)
+
+
+def _is_lone_secret_line(content: str, kind: str, key_name: str) -> bool:
+    """Return True if ``content`` is a lone secret-like token or quoted literal."""
+    if not content or content.startswith(("#", "//", "}", "]", ")")):
+        return False
+    if _is_already_redacted_value(content):
+        return False
+    if content[0] in ('"', "'", "`"):
+        qch = content[0]
+        if qch in ('"', "'") and content.startswith(qch * 3):
+            return False
+        close_idx = _find_same_line_close(content, 1, len(content), qch)
+        if close_idx >= 0:
+            inner = content[1:close_idx]
+            tail = content[close_idx + 1 :]
+            if any(ch not in " \t,});" for ch in tail):
+                return False
+        else:
+            inner = content[1:]
+            if any(ch.isspace() for ch in inner):
+                return False
+        if not inner or _is_already_redacted_value(inner):
+            return False
+        if (kind == "token" and len(inner) < 6) or len(inner) < 4:
+            return False
+        return not _is_shell_pwd_path(key_name, inner)
+    if _INLINE_KEY_VAL_RE.match(content) is not None:
+        return False
+    tok = content.rstrip(" \t,});")
+    if len(tok) < 4 or any(ch.isspace() for ch in tok):
+        return False
+    if "=" in tok.rstrip("="):
+        return False
+    if not any(ch.isalnum() for ch in tok):
+        return False
+    if tok.lower().startswith(_NEXT_LINE_CODE_PREFIXES):
+        return False
+    return not (_is_non_secret_unquoted_value(tok, kind, ":") or _is_shell_pwd_path(key_name, tok))
+
+
 def _consume_indented_block_value(
-    state: _ScanState, line_end: int, base_diff: str, base_indent: int
+    state: _ScanState,
+    line_end: int,
+    base_diff: str,
+    base_indent: int,
+    *,
+    kind: str = "exact_pw_secret",
+    key_name: str = "",
 ) -> int:
     """Consume a YAML/INI value that starts on the next indented line (``password:\\n  val``)."""
     text = state.text
@@ -1667,12 +1713,19 @@ def _consume_indented_block_value(
         if nxt >= n:
             break
         c_diff, c_indent, c_start = state.line_indent(nxt)
-        if c_indent <= base_indent:
-            break
         if base_diff and c_diff and c_diff != base_diff:
             break
         c_le = state.line_end_at(nxt)
         content = text[c_start:c_le].rstrip("\r").strip()
+        if c_indent <= base_indent:
+            if (
+                cur < 0
+                and c_indent == base_indent
+                and nxt == line_end + 1
+                and _is_lone_secret_line(content, kind, key_name)
+            ):
+                cur = c_le - 1 if c_le > c_start and text[c_le - 1] == "\r" else c_le
+            break
         if not content or content.startswith(("#", "//", "}", "]", ")")):
             break
         if _INLINE_KEY_VAL_RE.match(content) is not None:
@@ -1721,19 +1774,32 @@ def scrub_credential_assignments(
             continue
 
         le_header = state.line_end_at(val_pos)
+        base_diff, base_indent, _ = state.line_indent(lstart)
         if not key_quote and op == ":":
             p_after = val_pos
             while p_after < le_header and text[p_after] in " \t\r":
                 p_after += 1
             if p_after >= le_header or text[p_after] == "#" or text.startswith("//", p_after):
-                if state.line_first_word(lstart) in _LINE_CONTROL_FLOW_KEYWORDS:
-                    continue
-                before_key = text[max(lstart, m.start() - 80) : m.start()]
-                kw_m = _PRECEDING_KEYWORD_RE.search(before_key)
-                if kw_m is not None and kw_m.group(1).lower() in _CONTROL_FLOW_KEYWORDS:
-                    continue
-
-        base_diff, base_indent, _ = state.line_indent(lstart)
+                is_cf_header = state.line_first_word(lstart) in _LINE_CONTROL_FLOW_KEYWORDS
+                if not is_cf_header:
+                    before_key = text[max(lstart, m.start() - 80) : m.start()]
+                    kw_m = _PRECEDING_KEYWORD_RE.search(before_key)
+                    is_cf_header = (
+                        kw_m is not None and kw_m.group(1).lower() in _CONTROL_FLOW_KEYWORDS
+                    )
+                if is_cf_header:
+                    if p_after < le_header:
+                        continue
+                    nxt = state.skip_blank_lines(le_header + 1) if le_header < n else n
+                    if nxt >= n:
+                        continue
+                    _, nxt_indent, nxt_start = state.line_indent(nxt)
+                    if nxt_indent < base_indent:
+                        continue
+                    nxt_le = state.line_end_at(nxt)
+                    nxt_content = text[nxt_start:nxt_le].rstrip("\r").strip()
+                    if not _is_lone_secret_line(nxt_content, kind, key_name):
+                        continue
 
         typed_eq_end = -1
         if op == ":" and not key_quote:
@@ -1772,7 +1838,9 @@ def scrub_credential_assignments(
         while p_blank < le and text[p_blank] in " \t\r":
             p_blank += 1
         if p_blank == le:
-            block_end = _consume_indented_block_value(state, le, base_diff, base_indent)
+            block_end = _consume_indented_block_value(
+                state, le, base_diff, base_indent, kind=kind, key_name=key_name
+            )
             if block_end > val_pos:
                 val_end = block_end
         elif (

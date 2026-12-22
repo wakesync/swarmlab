@@ -256,7 +256,15 @@ _DOTTED_AND_CONTROL_FLOW_LEAK_CASES: tuple[tuple[str, str], ...] = (
     ("def_default_typed_password", f'def connect(password: str = "{_FIXTURE_SECRET}"):'),
     ("class_inline_typed_password", f'class C: password: str = "{_FIXTURE_SECRET}"'),
     ("login_with_password", f"Login with password: {_FIXTURE_SECRET}"),
+    ("login_with_password_next_line", f"Login with password:\n{_FIXTURE_SECRET}"),
+    (
+        "login_with_password_next_line_indented",
+        f"  Login with password:\n  {_FIXTURE_SECRET}",
+    ),
     ("with_password", f"with password: {_FIXTURE_SECRET}"),
+    ("with_password_next_line", f"with password:\n  {_FIXTURE_SECRET}"),
+    ("for_line_password_next_line", f"for user bob password:\n  {_FIXTURE_SECRET}"),
+    ("return_obj_password_next_line", f'return {{ password:\n  "{_FIXTURE_SECRET}" }}'),
 )
 
 
