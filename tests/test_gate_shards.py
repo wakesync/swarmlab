@@ -1,0 +1,168 @@
+"""Sharded test gate: every test file runs in exactly one CI leg."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import sys
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_gate() -> Any:
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec = importlib.util.spec_from_file_location("gate_shards", ROOT / "scripts/gate.py")
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        sys.dont_write_bytecode = previous
+
+
+gate = _load_gate()
+
+
+def _capture_commands(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, argv: list[str]
+) -> dict[str, list[list[str]]]:
+    """Run gate.main with execution stubbed out and return the commands per gate."""
+    seen: dict[str, list[list[str]]] = {}
+
+    def fake_run(name: str, cmds: list[list[str]], _timeout: float) -> dict[str, object]:
+        seen[name] = cmds
+        return {"gate": name, "verdict": "PASSED", "ok": True}
+
+    files = gate._discover_test_files()
+    monkeypatch.setattr(gate, "_run_gate", fake_run)
+    monkeypatch.setattr(gate, "_discover_test_files", lambda: files)
+    commands = gate._gate_commands()
+    monkeypatch.setattr(gate, "_gate_commands", lambda: commands)
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
+    assert gate.main([*argv, "--no-smithers"]) == 0
+    return seen
+
+
+@pytest.mark.parametrize("total", [1, 2, 3, 4])
+def test_shards_cover_every_test_file_exactly_once(total: int) -> None:
+    expected = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "tests").rglob("test_*.py"))
+    files = gate._discover_test_files()
+    assert files == expected
+    assert "tests/test_gate_shards.py" in files
+
+    shards = gate._partition_tests(files, total)
+    assert len(shards) == total
+    assert all(shards)
+    # Equal as sorted lists, so nothing is dropped and nothing is repeated.
+    assert sorted(name for shard in shards for name in shard) == expected
+
+
+def test_partition_is_deterministic_and_ignores_input_order() -> None:
+    files = gate._discover_test_files()
+    assert gate._partition_tests(files, 4) == gate._partition_tests(files[::-1], 4)
+
+
+def test_four_shards_are_balanced_by_recorded_seconds() -> None:
+    loads = [
+        sum(gate.TEST_SECONDS.get(name, gate.DEFAULT_TEST_SECONDS) for name in shard)
+        for shard in gate._partition_tests(gate._discover_test_files(), 4)
+    ]
+    assert max(loads) <= 1.15 * sum(loads) / len(loads), loads
+
+
+def test_discovery_matches_pytest_patterns(tmp_path: Path) -> None:
+    for name in ("tests/test_a.py", "tests/sub/test_b.py", "tests/c_test.py", "tests/helper.py"):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    assert gate._discover_test_files(tmp_path) == [
+        "tests/c_test.py",
+        "tests/sub/test_b.py",
+        "tests/test_a.py",
+    ]
+
+
+@pytest.mark.parametrize(
+    "spec",
+    ["0/4", "5/4", "1/0", "0/0", "-1/4", "1", "", "/", "1/", "/4", "a/b", "1/4/4", " 1/4", "1/4\n"],
+)
+def test_invalid_shard_specs_are_rejected(spec: str) -> None:
+    with pytest.raises(argparse.ArgumentTypeError):
+        gate._parse_shard(spec)
+    with pytest.raises(SystemExit) as exc:
+        gate.main(["test", f"--shard={spec}"])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("target", ["all", "static", "lint"])
+def test_shard_is_only_valid_for_the_test_gate(target: str) -> None:
+    with pytest.raises(SystemExit) as exc:
+        gate.main([target, "--shard", "1/4"])
+    assert exc.value.code == 2
+
+
+def test_empty_shard_fails_instead_of_running_the_whole_suite(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(gate, "_discover_test_files", lambda: ["tests/test_only.py"])
+    with pytest.raises(SystemExit) as exc:
+        gate.main(["test", "--shard", "2/2"])
+    assert exc.value.code == 2
+
+
+def test_all_stays_unsharded(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    seen = _capture_commands(monkeypatch, tmp_path, ["all"])
+    assert list(seen) == ["lint", "types", "quint", "test", "arch", "docs", "locks"]
+    assert seen["test"] == [
+        ["uv", "run", "--locked", "pytest", f"--deselect={gate.QUINT_TEST}"],
+    ]
+
+
+def test_ci_legs_run_everything_all_runs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The matrix covers each non-test gate once and each test file once."""
+    workflow = cast(
+        dict[str, Any], yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text("utf-8"))
+    )
+    files = gate._discover_test_files()
+    gates_run: list[str] = []
+    files_run: list[str] = []
+    for leg in workflow["jobs"]["gate"]["strategy"]["matrix"]["include"]:
+        with monkeypatch.context() as patch:
+            seen = _capture_commands(patch, tmp_path, str(leg["args"]).split())
+        for name, commands in seen.items():
+            if name == "test":
+                assert f"--deselect={gate.QUINT_TEST}" in commands[0]
+                files_run += [arg for arg in commands[0] if arg.startswith("tests/")]
+            else:
+                gates_run.append(name)
+    assert sorted(gates_run) == ["arch", "docs", "lint", "locks", "quint", "types"]
+    assert sorted(files_run) == files
+
+
+def test_ci_gates_check_cannot_pass_without_every_leg() -> None:
+    workflow = cast(
+        dict[str, Any], yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text("utf-8"))
+    )
+    jobs = workflow["jobs"]
+    assert set(jobs) == {"gate", "gates"}
+    assert "if" not in jobs["gate"]
+    assert jobs["gate"]["strategy"]["fail-fast"] is False
+    for job in jobs.values():
+        assert "continue-on-error" not in job
+        assert all("continue-on-error" not in step for step in job["steps"])
+
+    aggregator = jobs["gates"]
+    assert aggregator["name"] == "gates"
+    assert aggregator["if"] == "always()"
+    assert aggregator["needs"] == ["gate"]
+    (step,) = aggregator["steps"]
+    assert "if" not in step
+    assert step["env"] == {"GATE_RESULT": "${{ needs.gate.result }}"}
+    assert step["run"].splitlines()[-1] == 'test "$GATE_RESULT" = "success"'

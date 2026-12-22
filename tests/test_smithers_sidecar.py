@@ -1179,7 +1179,7 @@ def test_ci_workflow_installs_smithers_sidecar_deps() -> None:
     """CI workflow installs Node/pnpm and .smithers deps before running gates, and CI must not skip."""
     ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
     workflow = cast(dict[str, Any], yaml.safe_load(ci_path.read_text(encoding="utf-8")))
-    steps = cast(list[dict[str, Any]], workflow["jobs"]["gates"]["steps"])
+    steps = cast(list[dict[str, Any]], workflow["jobs"]["gate"]["steps"])
 
     node_idx: int | None = None
     pnpm_install_idx: int | None = None
@@ -1192,14 +1192,14 @@ def test_ci_workflow_installs_smithers_sidecar_deps() -> None:
             node_idx = idx
         if "pnpm install --frozen-lockfile" in run_cmd and workdir == ".smithers":
             pnpm_install_idx = idx
-        if "scripts/gate.py all" in run_cmd:
+        if "scripts/gate.py ${{ matrix.args }}" in run_cmd:
             gate_idx = idx
 
     assert node_idx is not None, "CI workflow must set up Node"
     assert pnpm_install_idx is not None, (
         "CI workflow must run pnpm install --frozen-lockfile in .smithers"
     )
-    assert gate_idx is not None, "CI workflow must run scripts/gate.py all"
+    assert gate_idx is not None, "CI workflow must run scripts/gate.py for each matrix leg"
     assert node_idx < pnpm_install_idx < gate_idx
 
     if os.environ.get("CI") == "true" or os.environ.get("GITHUB_ACTIONS") == "true":

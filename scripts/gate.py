@@ -42,6 +42,25 @@ RUNNER_COMPLETED = (0, 1)
 DEFAULT_GATE_TIMEOUT_SECONDS = 600.0
 VALID_VERDICTS = ("PASSED", "FAILED", "INFRA_FAIL")
 
+# Approximate seconds per test file on a hosted runner, used only to balance
+# `test --shard i/n`. A stale or missing entry can skew the balance but can never
+# drop a file. Refresh from the junit-shard-*.xml files in the CI artifacts.
+DEFAULT_TEST_SECONDS = 4
+TEST_SECONDS: dict[str, int] = {
+    "tests/test_corpus_bridge_and_promotion.py": 100,
+    "tests/test_smithers_sidecar.py": 100,
+    "tests/test_firecracker_cluster.py": 80,
+    "tests/test_live_agent_and_rlvr.py": 80,
+    "tests/test_osint_arena.py": 60,
+    "tests/test_cyber_range.py": 50,
+    "tests/test_trace_harvester.py": 40,
+    "tests/test_fp2_packs.py": 40,
+    "tests/test_two_stage_witness.py": 30,
+    "tests/test_frontier_properties.py": 30,
+    "tests/test_telemetry.py": 30,
+    "tests/test_liquid_fuzzer.py": 30,
+}
+
 # Sanitized child environment. These constants mirror .smithers/child-env.ts
 # exactly, so the smithers sidecar and the --no-smithers python-fallback run
 # gate commands in the same environment. tests/test_smithers_sidecar.py
@@ -196,6 +215,44 @@ def _gate_commands() -> dict[str, list[list[str]]]:
             ["uv", "run", "--locked", "python3", "-B", "scripts/spec_lock.py"],
         ]
     return gates
+
+
+def _parse_shard(spec: str) -> tuple[int, int]:
+    """Parse a 1-based ``i/n`` shard spec."""
+    match = re.fullmatch(r"([0-9]+)/([0-9]+)", spec)
+    if match is None:
+        raise argparse.ArgumentTypeError(f"shard must look like 1/4, got {spec!r}")
+    index, total = int(match[1]), int(match[2])
+    if not 1 <= index <= total:
+        raise argparse.ArgumentTypeError(f"shard index must be between 1 and n, got {spec!r}")
+    return index, total
+
+
+def _discover_test_files(root: Path = ROOT) -> list[str]:
+    """Every file pytest collects from ``tests/`` (its default python_files patterns)."""
+    base = root / "tests"
+    found = {*base.rglob("test_*.py"), *base.rglob("*_test.py")}
+    return sorted(p.relative_to(root).as_posix() for p in found if p.is_file())
+
+
+def _partition_tests(files: list[str], total: int) -> list[list[str]]:
+    """Assign each file to exactly one shard, heaviest first onto the lightest shard."""
+    shards: list[list[str]] = [[] for _ in range(total)]
+    loads = [0] * total
+    for name in sorted(files, key=lambda f: (-TEST_SECONDS.get(f, DEFAULT_TEST_SECONDS), f)):
+        lightest = loads.index(min(loads))
+        shards[lightest].append(name)
+        loads[lightest] += TEST_SECONDS.get(name, DEFAULT_TEST_SECONDS)
+    return [sorted(shard) for shard in shards]
+
+
+def _shard_args(index: int, total: int) -> list[str]:
+    """Extra pytest arguments that restrict the test gate to one shard."""
+    files = _partition_tests(_discover_test_files(), total)[index - 1]
+    if not files:
+        # Without file arguments pytest would silently run the whole suite.
+        raise ValueError(f"shard {index}/{total} has no test files")
+    return [f"--junitxml=.runs/gates/junit-shard-{index}-of-{total}.xml", *files]
 
 
 def _gate_timeout_seconds() -> float:
@@ -659,8 +716,15 @@ def main(argv: list[str] | None = None) -> int:
         "target",
         nargs="?",
         default="all",
-        choices=["all", *gates.keys()],
-        help="Gate target to run (default: all).",
+        choices=["all", "static", *gates.keys()],
+        help="Gate target to run (default: all). 'static' is every gate except 'test'.",
+    )
+    parser.add_argument(
+        "--shard",
+        type=_parse_shard,
+        metavar="I/N",
+        help="With target 'test', run only shard I of N. The Quint simulation is left to "
+        "the quint gate, as in 'all'.",
     )
     parser.add_argument(
         "--no-smithers",
@@ -669,9 +733,23 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    targets = list(gates.keys()) if args.target == "all" else [args.target]
-    if "test" in targets and "quint" in targets:
+    shard = cast(tuple[int, int] | None, args.shard)
+    if shard is not None and args.target != "test":
+        parser.error("--shard requires target 'test'")
+
+    if args.target == "all":
+        targets = list(gates.keys())
+    elif args.target == "static":
+        targets = [name for name in gates if name != "test"]
+    else:
+        targets = [args.target]
+    if "test" in targets and ("quint" in targets or shard is not None):
         gates["test"][0].append(f"--deselect={QUINT_TEST}")
+    if shard is not None:
+        try:
+            gates["test"][0].extend(_shard_args(*shard))
+        except ValueError as exc:
+            parser.error(str(exc))
     timeout_seconds = _gate_timeout_seconds()
     receipt_dir = ROOT / ".runs" / "gates"
     receipt_dir.mkdir(parents=True, exist_ok=True)
