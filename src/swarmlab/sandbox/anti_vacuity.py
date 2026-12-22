@@ -238,6 +238,40 @@ def _verbatim_end(text: str, start: int) -> int | None:
     return None
 
 
+def _block_end(text: str, start: int) -> int | None:
+    """Index just past the ``*/`` closing a comment whose body starts at ``start``, or None."""
+    depth, j, n = 1, start, len(text)
+    while j < n:
+        if text.startswith("/*", j):
+            depth, j = depth + 1, j + 2
+        elif text.startswith("*/", j):
+            depth, j = depth - 1, j + 2
+            if not depth:
+                return j
+        else:
+            j += 1
+    return None
+
+
+def _block_ends(text: str, start: int) -> list[int | None]:
+    """``_block_end(text, start + k)`` at every index ``k``, in one right-to-left pass.
+
+    A nested opener resumes just past its own close, whose answer is already known.
+    Every offset is kept because ``/*/`` and ``*/*`` tokenize differently by start.
+    """
+    n = len(text)
+    ends: list[int | None] = [None] * (n - start + 1)
+    for j in range(n - 2, start - 1, -1):
+        if text.startswith("*/", j):
+            ends[j - start] = j + 2
+        elif text.startswith("/*", j):
+            inner = ends[j + 2 - start]
+            ends[j - start] = None if inner is None else ends[inner - start]
+        else:
+            ends[j - start] = ends[j + 1 - start]
+    return ends
+
+
 def _is_ident(ch: str) -> bool:
     return ch.isalnum() or ch in "_'?"
 
@@ -254,9 +288,19 @@ def strip_dafny_comments(text: str) -> str:
     An unterminated block comment or string literal is NOT stripped: the
     remaining text stays visible to the cheat scanner. That only ever adds findings (fail closed);
     stripping to the end could let a diff fragment hide real code.
+
+    Linear in ``len(text)``: a terminated token is consumed whole, and failed
+    lookaheads are never repeated. The first unterminated block comment tabulates
+    every later one. An unterminated regular string saw only escaped quotes up to
+    the end of its line, so a string opened at any of them is unterminated too. An
+    unterminated verbatim string saw only even runs of quotes, so any later ``@"``
+    closes within its own run and this can happen only once.
     """
     out: list[str] = []
     i, n = 0, len(text)
+    block_ends: list[int | None] | None = None
+    block_base = 0
+    open_until = 0  # Regular strings starting before this offset are unterminated.
     while i < n:
         ch = text[i]
         nxt = text[i + 1] if i + 1 < n else ""
@@ -266,20 +310,19 @@ def strip_dafny_comments(text: str) -> str:
             out.append(" " * (end - i))
             i = end
         elif ch == "/" and nxt == "*":
-            depth, j = 1, i + 2
-            while j < n and depth:
-                if text.startswith("/*", j):
-                    depth, j = depth + 1, j + 2
-                elif text.startswith("*/", j):
-                    depth, j = depth - 1, j + 2
-                else:
-                    j += 1
-            if depth:
+            if block_ends is None:
+                end = _block_end(text, i + 2)
+                if end is None:
+                    block_base = i + 2
+                    block_ends = _block_ends(text, block_base)
+            else:
+                end = block_ends[i + 2 - block_base]
+            if end is None:
                 out.append(ch)
                 i += 1
                 continue
-            out.append(_blank(text[i:j]))
-            i = j
+            out.append(_blank(text[i:end]))
+            i = end
         elif ch == "@" and nxt == '"':
             end = _verbatim_end(text, i + 2)
             if end is None:
@@ -289,8 +332,11 @@ def strip_dafny_comments(text: str) -> str:
             out.append('@"' + _blank(text[i + 2 : end - 1]) + '"')
             i = end
         elif ch == '"':
-            end = _string_end(text, i + 1)
+            end = None if i < open_until else _string_end(text, i + 1)
             if end is None:
+                if i >= open_until:
+                    newline = text.find("\n", i)
+                    open_until = n if newline < 0 else newline
                 out.append(ch)
                 i += 1
                 continue

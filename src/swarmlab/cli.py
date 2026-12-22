@@ -52,6 +52,11 @@ from swarmlab.contracts import (
 )
 from swarmlab.contracts.ledger_db import LedgerUnavailableError
 from swarmlab.contracts.ledger_import import export_ledger
+from swarmlab.contracts.work_ticket import (
+    lint_payloads,
+    load_ticket_payloads,
+    parse_open_pr_files,
+)
 from swarmlab.harness import (
     ExternalCommandAdapter,
     ModelAdapterError,
@@ -532,6 +537,21 @@ def _cmd_board(args: argparse.Namespace) -> int:
         _print_json(task.model_dump(mode="json"))
         return 0
     raise _CliError(f"unknown board subcommand: {action!r}")
+
+
+def _cmd_tickets_lint(args: argparse.Namespace) -> int:
+    report = lint_payloads(
+        load_ticket_payloads(args.path),
+        open_pr_files=parse_open_pr_files(args.open_pr_files) if args.open_pr_files else (),
+        extra_frozen_paths=args.frozen_path,
+    )
+    if args.format == "json":
+        _print_json(report.to_json())
+    else:
+        for error in report.errors:
+            print(f"{error.ticket}: {error.code}: {error.field}: {error.message}")
+        print(f"{len(report.tickets)} tickets, {len(report.errors)} errors")
+    return 0 if report.ok else 1
 
 
 def _cmd_export_trajectories(args: argparse.Namespace) -> int:
@@ -1302,6 +1322,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_board_release = board_sub.add_parser("release", help="Release a task back to open.")
     p_board_release.add_argument("task_id")
     p_board_release.set_defaults(handler=_cmd_board)
+
+    # tickets
+    p_tickets = sub.add_parser("tickets", help="Check planner-written work tickets.")
+    tickets_sub = p_tickets.add_subparsers(dest="tickets_command", required=True)
+    p_lint = tickets_sub.add_parser(
+        "lint", help="Lint one complete ticket set. Exits 1 on any violation."
+    )
+    p_lint.add_argument("path", type=Path, help="Ticket file (JSON or YAML) or directory.")
+    p_lint.add_argument(
+        "--open-pr-files",
+        type=Path,
+        help="Files changed by open PRs: JSON list, JSON object of PR to list, or one per line.",
+    )
+    p_lint.add_argument(
+        "--frozen-path",
+        action="append",
+        default=[],
+        help="Freeze another file or directory. Repeatable; built-in frozen paths always apply.",
+    )
+    p_lint.add_argument("--format", choices=("json", "text"), default="json")
+    p_lint.set_defaults(handler=_cmd_tickets_lint)
 
     # export-trajectories
     p_export = sub.add_parser("export-trajectories", help="Export scrubbed trajectories to JSONL.")
