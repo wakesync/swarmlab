@@ -13,6 +13,7 @@ import re
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -1379,38 +1380,55 @@ def test_r9_p1_mixed_colon_equals_alternation_scales_linearly() -> None:
             )
 
 
-def test_r10_p0_same_type_nested_quotes_in_param_expansion_and_fstrings() -> None:
-    """Same-type nested quotes in `${...}` and PEP 701 f-strings redact cleanly without leaking."""
+def test_r10_p0_different_quote_and_escaped_quote_nesting() -> None:
+    """Different-quote and escaped-quote nesting in `${...}` and f-strings redacts cleanly.
+
+    Unescaped same-type nested quotes (PEP 701 f-strings and shell `${VAR:-"..."}` inside `"..."`)
+    are deferred to follow-up issue #198 (JSON-first leaf scrubbing) so a JSON string terminator
+    `"` is never confused with a nested quote.
+    """
     sec = "Tr0ub4dor" + "3xQ9z"
     secret_cases: tuple[tuple[str, str, str, bool], ...] = (
         (
-            f'export C="password=${{DB_PASS:-"correct horse {sec}"}}"',
+            f"export C=\"password=${{DB_PASS:-'correct horse {sec}'}}\"",
             'export C="[REDACTED:credential]"',
             'export C="password=[REDACTED:password]"',
             False,
         ),
         (
-            f'psql "password=${{DB_PASS:-"ab,{sec}"}}"',
-            'psql "[REDACTED:credential]"',
-            'psql "password=[REDACTED:password]"',
+            f"export C='password=${{DB_PASS:-\"correct horse {sec}\"}}'",
+            "export C='[REDACTED:credential]'",
+            "export C='password=[REDACTED:password]'",
             False,
         ),
         (
-            f'x = f"password={{os.getenv("DB_PASS", "{sec}")}}"',
+            f"psql \"password=${{DB_PASS:-'ab,{sec}'}} host=db\"",
+            'psql "[REDACTED:credential] host=db"',
+            'psql "password=[REDACTED:password] host=db"',
+            False,
+        ),
+        (
+            f"psql 'password=${{DB_PASS:-\"correct horse {sec}\"}} host=db'",
+            "psql '[REDACTED:credential] host=db'",
+            "psql 'password=[REDACTED:password] host=db'",
+            False,
+        ),
+        (
+            f"x = f\"password={{os.getenv('DB_PASS', '{sec}')}}\"",
             'x = f"[REDACTED:credential]"',
             'x = f"password=[REDACTED:password]"',
             True,
         ),
         (
-            f'x = f"password={{cfg.get("DB_PASS", "{sec}")}}"',
-            'x = f"[REDACTED:credential]"',
-            'x = f"password=[REDACTED:password]"',
-            True,
-        ),
-        (
-            f"x = f'password={{get('DB_PASS', '{sec}')}}'",
+            f'x = f\'password={{os.getenv("DB_PASS", "{sec}")}}\'',
             "x = f'[REDACTED:credential]'",
             "x = f'password=[REDACTED:password]'",
+            True,
+        ),
+        (
+            f"x = f\"password={{cfg.get('DB_PASS', default='{sec}')}} host=db\"",
+            'x = f"[REDACTED:credential] host=db"',
+            'x = f"password=[REDACTED:password] host=db"',
             True,
         ),
         (
@@ -1420,16 +1438,10 @@ def test_r10_p0_same_type_nested_quotes_in_param_expansion_and_fstrings() -> Non
             False,
         ),
         (
-            f'x = f"password={{cfg.get("DB_PASS", default="{sec}")}}"',
-            'x = f"[REDACTED:credential]"',
-            'x = f"password=[REDACTED:password]"',
-            True,
-        ),
-        (
-            'x = f"password={cfg.get("DB_PASS", "mydefaultpass")}"',
-            'x = f"[REDACTED:credential]"',
-            'x = f"password=[REDACTED:password]"',
-            True,
+            f'x = f"password={{os.getenv(\\"DB_PASS\\", \\"{sec}\\")}} host=db"',
+            'x = f"[REDACTED:credential] host=db"',
+            'x = f"password=[REDACTED:password] host=db"',
+            False,
         ),
     )
     for payload, exp_har, exp_tel, check_compile in secret_cases:
@@ -1445,72 +1457,71 @@ def test_r10_p0_same_type_nested_quotes_in_param_expansion_and_fstrings() -> Non
             compile(har, "<scrub_text>", "exec")
             compile(tel, "<scrub_telemetry_text>", "exec")
 
-    # Benign same-type nested-quote f-strings stay balanced and untouched.
+    # Benign different-quote and escaped-quote f-strings stay balanced and untouched.
     benign_cases = (
-        'f"password={cfg["password"]}"',
-        'f"password={cfg["password"]!r}"',
-        'f"password={outer(cfg["password"])}"',
-        'print(f"password={cfg["password"]}")',
+        "f\"password={cfg['password']}\"",
+        "f\"password={cfg['password']!r} host=db\"",
+        "f\"password={outer(cfg['password'])}\"",
+        'f"password={cfg[\\"password\\"]}"',
+        "f'password={cfg[\"password\"]}'",
+        "f'password={cfg[\"password\"]!r} host=db'",
     )
     for sample in benign_cases:
         assert scrub_text(sample) == (sample, 0), sample
         assert scrub_telemetry_text(sample) == (sample, 0), sample
         assert find_leaks(sample) == 0, sample
 
-    # Adjacent benign and secret nested-quote f-strings on one line keep quote parity.
-    pair = (
-        f'a = f"password={{cfg["password"]}}"; b = f"secret={{os.getenv("API_SECRET", "{sec}")}}"'
+    # Adjacent benign and secret f-strings on one line keep outer-quote parity.
+    pair_diff = (
+        f"a = f\"password={{cfg['password']}}\"; "
+        f"b = f\"secret={{os.getenv('API_SECRET', '{sec}')}}\""
     )
-    har_p, hc_p = scrub_text(pair)
-    tel_p, tc_p = scrub_telemetry_text(pair)
-    assert har_p == 'a = f"password={cfg["password"]}"; b = f"[REDACTED:credential]"' and hc_p == 1
+    har_p, hc_p = scrub_text(pair_diff)
+    tel_p, tc_p = scrub_telemetry_text(pair_diff)
     assert (
-        tel_p == 'a = f"password={cfg["password"]}"; b = f"secret=[REDACTED:password]"'
+        har_p == 'a = f"password={cfg[\'password\']}"; b = f"[REDACTED:credential]"' and hc_p == 1
+    )
+    assert (
+        tel_p == 'a = f"password={cfg[\'password\']}"; b = f"secret=[REDACTED:password]"'
         and tc_p == 1
     )
     assert find_leaks(tel_p) == 0
     compile(har_p, "<scrub_text>", "exec")
     compile(tel_p, "<scrub_telemetry_text>", "exec")
 
-    # Blocker 3 JSON overrun protection stays intact even when a later JSON string contains `}` / `)`.
-    json_guard_cases = (
-        json.dumps({"t": f'password=${{DB_PASS:-"{sec}"}}', "b": 1}),
-        json.dumps({"t": f'password=get("DB_PASS", "{sec}")'}),
-        json.dumps({"t": f'password=os.getenv("DB_PASS", "{sec}")'}),
-        json.dumps({"a": f"password=${{DB_PASS:-{sec}", "b": "y}", "c": 1}),
-        json.dumps({"a": f"password=get({sec}", "b": "y)", "c": 1}),
-        json.dumps({"a": f"password={{{sec}", "b": "y}", "c": 1}),
+    pair_esc = (
+        f'a = f"password={{cfg[\\"password\\"]}}"; '
+        f'b = f"secret={{os.getenv(\\"API_SECRET\\", \\"{sec}\\")}}"'
     )
-    for payload in json_guard_cases:
-        har_j, hc_j = scrub_text(payload)
-        tel_j, tc_j = scrub_telemetry_text(payload)
-        assert hc_j >= 1 and sec not in har_j, (payload, har_j)
-        assert tc_j >= 1 and sec not in tel_j, (payload, tel_j)
-        assert find_leaks(tel_j) == 0, (payload, tel_j)
-        parsed_har = json.loads(har_j)
-        parsed_tel = json.loads(tel_j)
-        if '"b":' in payload:
-            assert "b" in parsed_har and "b" in parsed_tel, (payload, har_j, tel_j)
-        if '"c": 1' in payload:
-            assert parsed_har["c"] == 1 and parsed_tel["c"] == 1, (payload, har_j, tel_j)
-            assert parsed_har["b"] == parsed_tel["b"], (payload, har_j, tel_j)
+    har_e, hc_e = scrub_text(pair_esc)
+    tel_e, tc_e = scrub_telemetry_text(pair_esc)
+    assert (
+        har_e == 'a = f"password={cfg[\\"password\\"]}"; b = f"[REDACTED:credential]"' and hc_e == 1
+    )
+    assert (
+        tel_e == 'a = f"password={cfg[\\"password\\"]}"; b = f"secret=[REDACTED:password]"'
+        and tc_e == 1
+    )
+    assert find_leaks(tel_e) == 0
+
+    # Malformed quote-after-identifier brace value is not silently skipped or corrupted.
+    malformed = '"password={correct' + 'horse""}"'
+    har_m, hc_m = scrub_text(malformed)
+    tel_m, tc_m = scrub_telemetry_text(malformed)
+    assert hc_m == 1 and "correcthorse" not in har_m, (malformed, har_m, hc_m)
+    assert tc_m == 1 and "correcthorse" not in tel_m, (malformed, tel_m, tc_m)
+    assert scrub_text(har_m) == (har_m, 0)
+    assert scrub_telemetry_text(tel_m) == (tel_m, 0)
 
 
 def test_r10_p0_repeated_nested_quote_triggers_scale_linearly() -> None:
-    """Repeated same-type nested-quote bracket retries on one line remain strictly O(N)."""
+    """Repeated quote-aware bracket scans and JSON arrays on one line remain strictly O(N)."""
     builders: tuple[tuple[str, Callable[[int], str]], ...] = (
         ("nested_unclosed_brace", lambda k: 'x="' + 'password={"a' * k + '}"'),
         ("nested_unbalanced_close", lambda k: 'x="' + 'password={a"}"' * k),
-        ("nested_param_repeated", lambda k: 'x="' + 'password=${A:-"a"}"' * k),
-        ("nested_fstr_benign", lambda k: 'a=f"password={cfg["password"]}" ' * k),
-        (
-            "nested_param_trailing_text",
-            lambda k: 'psql "password=${DB_PASS:-"a"} host=db" ' * k,
-        ),
-        (
-            "nested_fstr_trailing_benign",
-            lambda k: 'a=f"password={cfg["password"]} host=db" ' * k,
-        ),
+        ("nested_param_repeated", lambda k: 'x="' + "password=${A:-'a'}" * k + '"'),
+        ("nested_fstr_benign", lambda k: "a=f\"password={cfg['password']}\" " * k),
+        ("unclosed_outer_dq", lambda k: 'x="' + "password=abc " * k),
         (
             "nested_json_objects_unbalanced",
             lambda k: (
@@ -1518,10 +1529,16 @@ def test_r10_p0_repeated_nested_quote_triggers_scale_linearly() -> None:
             ),
         ),
         (
-            "nested_json_arrays_delim_end",
+            "nested_json_arrays_exp",
             lambda k: (
-                "[" + ", ".join('{"l": ["password={abc="], "b": "y}"}' for _ in range(k)) + "]"
+                "["
+                + ", ".join('["password={Tr0ub4dor3xQ9z=", 1e-07, "y}"]' for _ in range(k))
+                + "]"
             ),
+        ),
+        (
+            "nested_json_paren_obj",
+            lambda k: "[" + ", ".join('{"a": "password=(", "b": ")"}' for _ in range(k)) + "]",
         ),
     )
     for label, build in builders:
@@ -1544,170 +1561,17 @@ def test_r10_p0_repeated_nested_quote_triggers_scale_linearly() -> None:
             )
 
 
-def test_r11_p0_nested_quote_trailing_text_inside_outer_string() -> None:
-    """Nested-quote expressions with trailing text inside outer strings redact cleanly."""
-    sec1 = "Tr0ub4dor" + "3xQ9z"
-    sec2 = "sample" + "Value123"
-    secret_cases: tuple[tuple[str, str, str, str, bool], ...] = (
-        (
-            f'psql "password=${{DB_PASS:-"correct horse {sec1}"}} host=db"',
-            'psql "[REDACTED:credential] host=db"',
-            'psql "password=[REDACTED:password] host=db"',
-            sec1,
-            False,
-        ),
-        (
-            f'export C="password=${{DB_PASS:-"correct horse {sec2}"}} user=alice"',
-            'export C="[REDACTED:credential] user=alice"',
-            'export C="password=[REDACTED:password] user=alice"',
-            sec2,
-            False,
-        ),
-        (
-            f'x = f"password={{os.getenv("DB_PASS", "{sec1}")}} host=db"',
-            'x = f"[REDACTED:credential] host=db"',
-            'x = f"password=[REDACTED:password] host=db"',
-            sec1,
-            True,
-        ),
-        (
-            f'f"password={{cfg.get("DB_PASS", "{sec2}")}} user=alice"',
-            'f"[REDACTED:credential] user=alice"',
-            'f"password=[REDACTED:password] user=alice"',
-            sec2,
-            True,
-        ),
-        (
-            f'psql "password=${{DB_PASS:-"ab,{sec1}"}} host=db"',
-            'psql "[REDACTED:credential] host=db"',
-            'psql "password=[REDACTED:password] host=db"',
-            sec1,
-            False,
-        ),
-        (
-            f'psql "host=db password=${{DB_PASS:-"correct horse {sec1}"}} user=x"',
-            'psql "host=db [REDACTED:credential] user=x"',
-            'psql "host=db password=[REDACTED:password] user=x"',
-            sec1,
-            False,
-        ),
-        (
-            f'x = f"password={{cfg.get("DB_PASS", "{sec1}")}}&u=1"',
-            'x = f"[REDACTED:credential]&u=1"',
-            'x = f"password=[REDACTED:password]&u=1"',
-            sec1,
-            True,
-        ),
-        (
-            f"x = f'password={{os.getenv(\\'DB_PASS\\', \\'{sec1}\\')}} host=db'",
-            "x = f'[REDACTED:credential] host=db'",
-            "x = f'password=[REDACTED:password] host=db'",
-            sec1,
-            False,
-        ),
-        (
-            f"x = f'password={{os.getenv('DB_PASS', '{sec1}')}} host=db'",
-            "x = f'[REDACTED:credential] host=db'",
-            "x = f'password=[REDACTED:password] host=db'",
-            sec1,
-            True,
-        ),
-        (
-            f'x = f"password={{os.getenv(r"DB_PASS", rf"{sec1}")}} host=db"',
-            'x = f"[REDACTED:credential] host=db"',
-            'x = f"password=[REDACTED:password] host=db"',
-            sec1,
-            True,
-        ),
-        (
-            f'psql "password=${{DB_PASS-"correct horse {sec1}"}} host=db"',
-            'psql "[REDACTED:credential] host=db"',
-            'psql "password=[REDACTED:password] host=db"',
-            sec1,
-            False,
-        ),
-        (
-            f'psql "password=${{DB_PASS:="correct horse {sec1}"}} host=db"',
-            'psql "[REDACTED:credential] host=db"',
-            'psql "password=[REDACTED:password] host=db"',
-            sec1,
-            False,
-        ),
-        (
-            f'psql "password=${{DB_PASS:+"correct horse {sec1}"}} host=db"',
-            'psql "[REDACTED:credential] host=db"',
-            'psql "password=[REDACTED:password] host=db"',
-            sec1,
-            False,
-        ),
-        (
-            f'psql "password=${{DB_PASS:?"correct horse {sec1}"}} host=db"',
-            'psql "[REDACTED:credential] host=db"',
-            'psql "password=[REDACTED:password] host=db"',
-            sec1,
-            False,
-        ),
-    )
-    for payload, exp_har, exp_tel, needle, check_compile in secret_cases:
-        har, hcount = scrub_text(payload)
-        tel, tcount = scrub_telemetry_text(payload)
-        assert har == exp_har and hcount == 1, (payload, har, hcount)
-        assert tel == exp_tel and tcount == 1, (payload, tel, tcount)
-        assert needle not in har and needle not in tel, (payload, har, tel)
-        assert find_leaks(tel) == 0, (payload, tel)
-        assert scrub_text(har) == (har, 0), (payload, har)
-        assert scrub_telemetry_text(tel) == (tel, 0), (payload, tel)
-        if check_compile:
-            compile(har, "<scrub_text>", "exec")
-            compile(tel, "<scrub_telemetry_text>", "exec")
-
-    # Benign same-type nested-quote f-strings with and without trailing text stay untouched.
-    benign_cases = (
-        'f"password={cfg["password"]} host=db"',
-        'f"password={cfg["password"]}"',
-        'f"password={cfg["password"]!r} host=db"',
-    )
-    for sample in benign_cases:
-        assert scrub_text(sample) == (sample, 0), sample
-        assert scrub_telemetry_text(sample) == (sample, 0), sample
-        assert find_leaks(sample) == 0, sample
-        compile(sample, "<benign>", "exec")
-
-    # Adjacent benign trailing-text f-string + secret f-string preserve outer-quote parity.
-    pair = (
-        f'a = f"password={{cfg["password"]}} host=db"; '
-        f'b = f"secret={{os.getenv("API_SECRET", "{sec1}")}} user=alice"'
-    )
-    har_p, hc_p = scrub_text(pair)
-    tel_p, tc_p = scrub_telemetry_text(pair)
-    assert (
-        har_p
-        == 'a = f"password={cfg["password"]} host=db"; b = f"[REDACTED:credential] user=alice"'
-        and hc_p == 1
-    )
-    assert (
-        tel_p
-        == 'a = f"password={cfg["password"]} host=db"; b = f"secret=[REDACTED:password] user=alice"'
-        and tc_p == 1
-    )
-    assert find_leaks(tel_p) == 0
-    compile(har_p, "<scrub_text>", "exec")
-    compile(tel_p, "<scrub_telemetry_text>", "exec")
-
-    # Malformed quote-after-identifier brace value is not silently skipped.
-    malformed = '"password={correct' + 'horse""}"'
-    har_m, hc_m = scrub_text(malformed)
-    tel_m, tc_m = scrub_telemetry_text(malformed)
-    assert hc_m == 1 and "correcthorse" not in har_m, (malformed, har_m, hc_m)
-    assert tc_m == 1 and "correcthorse" not in tel_m, (malformed, tel_m, tc_m)
-    assert scrub_text(har_m) == (har_m, 0)
-    assert scrub_telemetry_text(tel_m) == (tel_m, 0)
-
-
-def test_r11_p1_nested_json_objects_and_arrays_not_corrupted() -> None:
-    """Unbalanced `{` inside nested JSON objects/arrays never overruns into later elements."""
+def test_r11_json_integrity_no_corruption_or_dropped_elements() -> None:
+    """All R10/R11 JSON reproducers stay valid JSON with zero dropped keys or elements."""
     sec = "Tr0ub4dor" + "3xQ9z"
-    json_cases: tuple[str, ...] = (
+
+    # Secret-bearing JSON payloads: must redact `sec`, preserve exact JSON structure & siblings.
+    secret_json_cases: tuple[str, ...] = (
+        # R11 JSON reproducers
+        json.dumps([f"password={{{sec}=", 1e-07, "y}"]),
+        json.dumps([f"password=get({sec}=", ")", "z"]),
+        json.dumps({"a": f"password=get({sec},", ")": 1}),
+        # R10 nested JSON reproducers
         json.dumps({"o": {"a": f"password={{{sec}"}, "b": "y}"}),
         json.dumps({"l": [f"password={{{sec}"], "b": "y}"}),
         json.dumps({"messages": [{"content": [f"password={{{sec}"]}, {"content": "ok}"}], "c": 1}),
@@ -1722,11 +1586,18 @@ def test_r11_p1_nested_json_objects_and_arrays_not_corrupted() -> None:
         json.dumps({"o": {"a": f"password={{'{sec}"}, "b": "y'}"}),
         json.dumps([f"password={{'{sec}", "y'}", "z"]),
         json.dumps({"l": [f"password=get({sec}="], "b": "y)"}),
-        # Blocker 3 with and without trailing text
+        # Blocker 3 escaped-quote JSON payloads (with and without trailing text)
         json.dumps({"t": f'password=${{DB_PASS:-"{sec}"}}', "b": 1}),
         json.dumps({"t": f'password=${{DB_PASS:-"{sec}"}} host=db', "b": 1}),
+        json.dumps({"t": f'password=get("DB_PASS", "{sec}")'}),
+        json.dumps({"t": f'password=os.getenv("DB_PASS", "{sec}")'}),
+        # Inner single-quoted and typed-assign values inside JSON double-quoted strings
+        json.dumps({"a": f"password='{sec}'", "b": 1}),
+        json.dumps({"a": f"'password': '{sec}'", "b": 1}),
+        json.dumps({"a": f"password: str = '{sec}'", "b": 1}),
+        json.dumps({"a": f"password='{sec}", "b": "def'"}),
     )
-    for payload in json_cases:
+    for payload in secret_json_cases:
         har, hcount = scrub_text(payload)
         tel, tcount = scrub_telemetry_text(payload)
         assert hcount >= 1 and sec not in har, (payload, har, hcount)
@@ -1734,11 +1605,14 @@ def test_r11_p1_nested_json_objects_and_arrays_not_corrupted() -> None:
         assert find_leaks(tel) == 0, (payload, tel)
         assert scrub_text(har) == (har, 0), (payload, har)
         assert scrub_telemetry_text(tel) == (tel, 0), (payload, tel)
-        orig = json.loads(payload)
-        parsed_har = json.loads(har)
-        parsed_tel = json.loads(tel)
+        orig: dict[str, Any] | list[Any] = json.loads(payload)
+        parsed_har: dict[str, Any] | list[Any] = json.loads(har)
+        parsed_tel: dict[str, Any] | list[Any] = json.loads(tel)
         if isinstance(orig, dict):
-            for key in ("b", "c"):
+            assert isinstance(parsed_har, dict) and isinstance(parsed_tel, dict)
+            assert parsed_har.keys() == orig.keys(), (payload, parsed_har)
+            assert parsed_tel.keys() == orig.keys(), (payload, parsed_tel)
+            for key in ("b", "c", ")"):
                 if key in orig:
                     assert parsed_har[key] == orig[key], (payload, parsed_har)
                     assert parsed_tel[key] == orig[key], (payload, parsed_tel)
@@ -1746,7 +1620,35 @@ def test_r11_p1_nested_json_objects_and_arrays_not_corrupted() -> None:
                 assert parsed_har["messages"][1] == orig["messages"][1], (payload, parsed_har)
                 assert parsed_tel["messages"][1] == orig["messages"][1], (payload, parsed_tel)
         else:
-            assert parsed_har[1:] == orig[1:], (payload, parsed_har)
-            assert parsed_tel[1:] == orig[1:], (payload, parsed_tel)
+            assert isinstance(parsed_har, list) and isinstance(parsed_tel, list)
             assert len(parsed_har) == len(orig), (payload, parsed_har)
             assert len(parsed_tel) == len(orig), (payload, parsed_tel)
+            assert parsed_har[1:] == orig[1:], (payload, parsed_har)
+            assert parsed_tel[1:] == orig[1:], (payload, parsed_tel)
+
+    # Non-secret / structural JSON boundary payloads: zero corruption, zero dropped keys/elements.
+    structural_json_cases: tuple[str, ...] = (
+        json.dumps({"a": "password=(", "b": ")"}),
+        json.dumps(["password=(", ")"]),
+        json.dumps(["password=(", ")", "z"]),
+        json.dumps({"a": "password=", "b": "hello"}),
+        json.dumps(["password=", "hello"]),
+        json.dumps({"a": "password=b", "b": "hello"}),
+    )
+    for payload in structural_json_cases:
+        orig_s: dict[str, Any] | list[Any] = json.loads(payload)
+        for fn_name, fn in (
+            ("scrub_text", scrub_text),
+            ("scrub_telemetry_text", scrub_telemetry_text),
+        ):
+            out, _ = fn(payload)
+            parsed: dict[str, Any] | list[Any] = json.loads(out)
+            if isinstance(orig_s, dict):
+                assert isinstance(parsed, dict), (fn_name, payload, out)
+                assert parsed.keys() == orig_s.keys(), (fn_name, payload, out)
+                assert parsed["b"] == orig_s["b"], (fn_name, payload, out)
+            else:
+                assert isinstance(parsed, list), (fn_name, payload, out)
+                assert len(parsed) == len(orig_s), (fn_name, payload, out)
+                assert parsed[1:] == orig_s[1:], (fn_name, payload, out)
+            assert fn(out) == (out, 0), (fn_name, payload, out)

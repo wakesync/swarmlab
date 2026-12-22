@@ -1527,44 +1527,6 @@ _PCT_FMT_CONVS: Final[str] = "diouxXeEfFgGcrsavq%"
 _TRAILING_DELIM_PUNCT: Final[str] = ",;:"
 _CLOSER_OR_PUNCT: Final[str] = ")]},;:"
 _OUTER_QUOTE_AFTER: Final[str] = " \t\r\n,;&)]}:.[%+/|><\\"
-_NESTED_QUOTE_DELIMS: Final[str] = "([{,=: \t"
-_BASH_PARAM_OP_CHARS: Final[str] = "-+?"
-_PY_STR_PREFIX_2: Final[frozenset[str]] = frozenset({"rb", "br", "rf", "fr"})
-_SHELL_BRACE_PARAM_OP_HEAD_RE: Final[re.Pattern[str]] = re.compile(
-    r"[A-Za-z_][A-Za-z0-9_]*:?[-=+?]"
-)
-
-
-def _compile_nested_str_close_re(quote: str) -> re.Pattern[str]:
-    q = re.escape(quote)
-    return re.compile(
-        q
-        + r"[ \t]*(?:"
-        + r"[\]}]+[ \t]*(?:[,\]}\[{]|$)"
-        + r"|,[ \t]*(?:"
-        + q
-        + r"(?![ \t]*[),;]|$)(?:(?:[^"
-        + q
-        + r"\\\r\n]|\\.){0,256}"
-        + q
-        + r"[ \t]*[:,\]}]|[^"
-        + q
-        + r")\]}\r\n])|[\[{]|(?:-?\d+(?:\.\d+)?|true|false|null|True|False|None)[ \t]*[,\]}])"
-        + r"|:[ \t]*"
-        + q
-        + r"(?:[^"
-        + q
-        + r"\\\r\n]|\\.){0,256}"
-        + q
-        + r"[ \t]*[:,\]}]"
-        + r")"
-    )
-
-
-_NESTED_STR_CLOSE_RE: Final[dict[str, re.Pattern[str]]] = {
-    '"': _compile_nested_str_close_re('"'),
-    "'": _compile_nested_str_close_re("'"),
-}
 _BRACKET_SCAN_RE: Final[re.Pattern[str]] = re.compile(r"""[\\"'()\[\]{}>]""")
 _BRACKET_QUOTE_SCAN_RE: Final[re.Pattern[str]] = re.compile(r"""["'\\]""")
 _UNQUOTED_STOP_EQ_RE: Final[re.Pattern[str]] = re.compile(r"[ \t\r\n,;&]")
@@ -1869,77 +1831,40 @@ def _is_inline_kv_header(raw: str) -> bool:
     return not _looks_like_secret_lhs(lhs)
 
 
-def _is_delim_before_nested_quote(s: str, open_idx: int, pos: int) -> bool:
-    """Return True if ``s[:pos]`` ends at a valid delimiter for opening a nested quote."""
-    if pos <= open_idx:
-        return False
-    prev = s[pos - 1]
-    if prev in _NESTED_QUOTE_DELIMS:
-        return True
-    if prev in _BASH_PARAM_OP_CHARS:
-        if pos - 2 >= open_idx and s[pos - 2] in ": \t":
-            return True
-        if (
-            s[open_idx] == "{"
-            and _SHELL_BRACE_PARAM_OP_HEAD_RE.fullmatch(s, open_idx + 1, pos) is not None
-        ):
-            return True
-    return False
-
-
-def _is_valid_nested_quote_start(s: str, open_idx: int, quote_idx: int) -> bool:
-    """Return True if ``s[quote_idx]`` sits at a valid nested string-start position."""
-    if _is_delim_before_nested_quote(s, open_idx, quote_idx):
-        return True
-    if (
-        quote_idx - 1 > open_idx
-        and s[quote_idx - 1].lower() in "rfbut"
-        and _is_delim_before_nested_quote(s, open_idx, quote_idx - 1)
-    ):
-        return True
-    return (
-        quote_idx - 2 > open_idx
-        and s[quote_idx - 2 : quote_idx].lower() in _PY_STR_PREFIX_2
-        and _is_delim_before_nested_quote(s, open_idx, quote_idx - 2)
-    )
-
-
-def _find_matching_bracket_scan(
-    s: str,
-    open_idx: int,
-    closer: str,
-    limit: int,
-    *,
-    outer_single: str | None,
-    outer_triple: str | None,
-    nested_outer_q: str | None = None,
-    max_depth: int = 0,
-) -> tuple[int, bool]:
-    """Scan ``s[open_idx:limit]`` for ``closer``; return ``(close_idx, hit_outer_single)``."""
+def _find_matching_bracket(s: str, open_idx: int, *, outer_q: str | None = None) -> int:
+    """Find matching closer for ``s[open_idx]`` within a bounded O(1) prefix, or ``-1``."""
+    if open_idx >= len(s):
+        return -1
+    closer = _OPENER_TO_CLOSER.get(s[open_idx])
+    if closer is None:
+        return -1
+    limit = min(len(s), open_idx + 256)
+    if s.find(closer, open_idx + 1, limit) < 0:
+        return -1
     stack: list[str] = [closer]
     i = open_idx + 1
     in_quote: str | None = None
+    outer_single = outer_q if outer_q is not None and len(outer_q) == 1 else None
+    outer_triple = outer_q if outer_q is not None and len(outer_q) == 3 else None
     while i < limit:
         scan_re = _BRACKET_QUOTE_SCAN_RE if in_quote is not None else _BRACKET_SCAN_RE
         m = scan_re.search(s, i, limit)
         if m is None:
-            return -1, False
+            return -1
         i = m.start()
         ch = s[i]
         # Never cross an unescaped outer string closing delimiter.
         if outer_triple is not None and s.startswith(outer_triple, i):
-            return -1, False
+            return -1
         if outer_single is not None and ch == outer_single:
-            return -1, True
+            return -1
         if in_quote is not None:
-            if nested_outer_q is not None and ch == nested_outer_q and in_quote != nested_outer_q:
-                return -1, False
             if len(in_quote) == 2:
                 # Escaped inner quote pair (e.g. `\"...\"` inside JSON strings).
                 qch = in_quote[1]
                 if ch == "\\":
                     if i + 1 >= limit:
-                        return -1, False
+                        return -1
                     nxt = s[i + 1]
                     if nxt == qch:
                         in_quote = None
@@ -1980,81 +1905,17 @@ def _find_matching_bracket_scan(
                 i += 2
                 continue
         if ch in ('"', "'"):
-            if nested_outer_q is not None and ch == nested_outer_q:
-                if not _is_valid_nested_quote_start(s, open_idx, i):
-                    return -1, False
-                if (
-                    i + 1 < limit
-                    and s[i + 1] in ",]}: \t"
-                    and _NESTED_STR_CLOSE_RE[ch].match(s, i) is not None
-                ):
-                    return -1, False
             in_quote = ch
         elif ch in ("(", "[", "{"):
-            if max_depth > 0 and len(stack) >= max_depth:
-                return -1, False
             stack.append(_OPENER_TO_CLOSER[ch])
         elif ch == stack[-1]:
             stack.pop()
             if not stack:
-                return i, False
+                return i
         elif ch in (")", "]", "}"):
-            return -1, False
+            return -1
         i += 1
-    return -1, False
-
-
-def _find_matching_bracket(
-    s: str,
-    open_idx: int,
-    *,
-    outer_q: str | None = None,
-    allow_nested_outer_q: bool = False,
-) -> int:
-    """Find matching closer for ``s[open_idx]`` within a bounded O(1) prefix, or ``-1``."""
-    if open_idx >= len(s):
-        return -1
-    closer = _OPENER_TO_CLOSER.get(s[open_idx])
-    if closer is None:
-        return -1
-    limit = min(len(s), open_idx + 256)
-    if s.find(closer, open_idx + 1, limit) < 0:
-        return -1
-    outer_single = outer_q if outer_q is not None and len(outer_q) == 1 else None
-    outer_triple = outer_q if outer_q is not None and len(outer_q) == 3 else None
-    close_idx, hit_outer_single = _find_matching_bracket_scan(
-        s,
-        open_idx,
-        closer,
-        limit,
-        outer_single=outer_single,
-        outer_triple=outer_triple,
-    )
-    if close_idx >= 0 or not hit_outer_single or not allow_nested_outer_q or outer_single is None:
-        return close_idx
-    nested_close, _ = _find_matching_bracket_scan(
-        s,
-        open_idx,
-        closer,
-        limit,
-        outer_single=None,
-        outer_triple=None,
-        nested_outer_q=outer_single,
-        max_depth=6,
-    )
-    if nested_close < 0:
-        return -1
-    after = nested_close + 1
-    if not _is_expr_tail_valid(s[after:], outer_q):
-        return -1
-    if (
-        after < len(s)
-        and s[after] == outer_single
-        and after + 1 < len(s)
-        and s[after + 1] not in _OUTER_QUOTE_AFTER
-    ):
-        return -1
-    return nested_close
+    return -1
 
 
 def _strip_unmatched_closers(s: str) -> str:
@@ -2329,25 +2190,19 @@ def _rejected_expr_span_end(line_rest: str, outer_q: str | None) -> int:
     if not line_rest:
         return -1
     open_idx = -1
-    allow_nested = False
     if line_rest.startswith("${"):
         open_idx = 1
-        allow_nested = True
     elif line_rest[0] in ("(", "[", "{"):
         open_idx = 0
-        allow_nested = line_rest[0] == "{"
     else:
         head_m = _CODE_CALL_HEAD_RE.match(line_rest)
         if head_m is not None:
             idx = head_m.end()
             if idx < len(line_rest) and line_rest[idx] in ("(", "["):
                 open_idx = idx
-                allow_nested = True
     if open_idx < 0:
         return -1
-    close_idx = _find_matching_bracket(
-        line_rest, open_idx, outer_q=outer_q, allow_nested_outer_q=allow_nested
-    )
+    close_idx = _find_matching_bracket(line_rest, open_idx, outer_q=outer_q)
     if close_idx < 0:
         return -1
     tail = line_rest[close_idx + 1 :]
@@ -2365,9 +2220,7 @@ def _is_code_bracket_expr(line_rest: str, *, _depth: int = 0, outer_q: str | Non
         after_first = line_rest[1:].lstrip(" \t\r")
         if not after_first or after_first.startswith(("#", "//")):
             return True
-        close_idx = _find_matching_bracket(
-            line_rest, 0, outer_q=outer_q, allow_nested_outer_q=(first == "{")
-        )
+        close_idx = _find_matching_bracket(line_rest, 0, outer_q=outer_q)
         if close_idx < 0:
             return False
         tail = line_rest[close_idx + 1 :]
@@ -2401,9 +2254,7 @@ def _is_code_bracket_expr(line_rest: str, *, _depth: int = 0, outer_q: str | Non
     after_open = line_rest[open_idx + 1 :].lstrip(" \t\r")
     if not after_open or after_open.startswith(("#", "//")):
         return True
-    close_idx = _find_matching_bracket(
-        line_rest, open_idx, outer_q=outer_q, allow_nested_outer_q=True
-    )
+    close_idx = _find_matching_bracket(line_rest, open_idx, outer_q=outer_q)
     if close_idx < 0:
         return False
     tail = line_rest[close_idx + 1 :]
@@ -2479,9 +2330,7 @@ def _is_leading_symbol_non_secret(val: str, line_rest: str, *, outer_q: str | No
     first = val[0]
     if first == "$":
         if line_rest.startswith("${"):
-            close_idx = _find_matching_bracket(
-                line_rest, 1, outer_q=outer_q, allow_nested_outer_q=True
-            )
+            close_idx = _find_matching_bracket(line_rest, 1, outer_q=outer_q)
             if close_idx >= 0:
                 tail = line_rest[close_idx + 1 :]
                 if not _is_expr_tail_valid(tail, outer_q):
@@ -2752,22 +2601,24 @@ def _is_non_secret_unquoted_span(
     return False
 
 
-def _consume_parenthesized_strings(state: _ScanState, open_paren: int) -> int:
+def _consume_parenthesized_strings(
+    state: _ScanState, open_paren: int, *, limit: int | None = None
+) -> int:
     """If ``text[open_paren] == '('`` holds only string literals (+ comments/concat), return end."""
     text = state.text
-    n = state.n
+    n = state.n if limit is None else min(state.n, limit)
     p = open_paren + 1
     saw_string = False
     while p < n:
         while p < n and text[p] in " \t\r\n+\\":
             if text[p] == "\n":
-                p = state.skip_blank_and_comment_lines(p + 1)
+                p = min(state.skip_blank_and_comment_lines(p + 1), n)
                 if p < n and text[p] in "+-" and not text.startswith(("+++", "---"), p):
                     p += 1
                 continue
             p += 1
         if p < n and text[p] == "#":
-            le = state.line_end_at(p)
+            le = min(state.line_end_at(p), n)
             p = n if le >= n else le + 1
             continue
         if p >= n:
@@ -2783,10 +2634,12 @@ def _consume_parenthesized_strings(state: _ScanState, open_paren: int) -> int:
         qch = text[str_p]
         q = qch * 3 if qch in ('"', "'") and text.startswith(qch * 3, str_p) else qch
         val_start = str_p + len(q)
-        le = state.line_end_at(val_start)
+        if val_start > n:
+            return -1
+        le = min(state.line_end_at(val_start), n)
         close_pos = _find_same_line_close(text, val_start, le, q)
-        if close_pos < 0:
-            close_pos = state.find_closing_quote(q, le)
+        if close_pos < 0 and le < n:
+            close_pos = state.find_closing_quote(q, le, limit=n)
         if close_pos < 0:
             return -1
         saw_string = True
@@ -3035,6 +2888,7 @@ class _UnquotedTokenCache:
 
     __slots__ = (
         "_quote_close_cache",
+        "_raw_quote_close_cache",
         "_state",
         "_stop_colon_cache",
         "_stop_eq_cache",
@@ -3046,7 +2900,26 @@ class _UnquotedTokenCache:
         self._stop_eq_cache: tuple[int, int] = (0, -1)
         self._stop_colon_cache: tuple[int, int] = (0, -1)
         self._quote_close_cache: dict[str, tuple[int, int, int]] = {}
+        self._raw_quote_close_cache: dict[str, tuple[int, int, int]] = {}
         self._tok_end_cache: dict[int, _TokEndState] = {}
+
+    def next_unescaped_quote(self, quote: str, val_pos: int, lstart: int, le: int) -> int:
+        """Return index of next unescaped single-char ``quote`` in ``[val_pos, le)``, or ``-1``."""
+        cached = self._raw_quote_close_cache.get(quote)
+        if cached is not None:
+            c_le, c_from, c_stop = cached
+            if c_le == le and c_from <= val_pos and (c_stop < 0 or val_pos <= c_stop):
+                return c_stop
+        text = self._state.text
+        qpos = text.find(quote, val_pos, le)
+        found = -1
+        while qpos >= 0:
+            if not _is_escaped_at(text, lstart, qpos):
+                found = qpos
+                break
+            qpos = text.find(quote, qpos + 1, le)
+        self._raw_quote_close_cache[quote] = (le, val_pos, found)
+        return found
 
     def _next_valid_quote_close(self, quote: str, val_pos: int, lstart: int, le: int) -> int:
         cached = self._quote_close_cache.get(quote)
@@ -3324,6 +3197,10 @@ def scrub_credential_assignments(
         le = state.line_end_at(val_pos)
         val_end = -1
         value_was_quoted = False
+        val_quote = '"'
+        outer_q: str | None = None
+        outer_tq: str | None = None
+        outer_limit: int | None = None
         scanned_outer_quote = False
 
         p_blank = val_pos
@@ -3342,24 +3219,37 @@ def scrub_credential_assignments(
             if block_end > le:
                 val_end = block_end
         else:
+            if val_pos < le_header:
+                outer_q, outer_tq = quote_tracker.advance(m.start(), lstart)
+                scanned_outer_quote = True
+                if outer_q is not None and len(outer_q) == 1:
+                    close_outer = tok_cache.next_unescaped_quote(outer_q, val_pos, lstart, le)
+                    if close_outer >= 0:
+                        outer_limit = close_outer
+            if outer_limit == val_pos:
+                continue
             if text[val_pos] == "(":
-                paren_end = _consume_parenthesized_strings(state, val_pos)
+                paren_end = _consume_parenthesized_strings(state, val_pos, limit=outer_limit)
                 if paren_end > val_pos:
                     val_end = paren_end
             if val_end < 0:
+                q_bound = outer_limit if outer_limit is not None else le
                 str_p = val_pos
                 pref_m = _STR_PREFIX_RE.match(text, str_p)
                 if pref_m is not None:
                     str_p = pref_m.end()
-                if str_p < le and text[str_p] in ('"', "'", "`"):
+                if str_p < q_bound and text[str_p] in ('"', "'", "`"):
                     qch = text[str_p]
                     q = qch * 3 if qch in ('"', "'") and text.startswith(qch * 3, str_p) else qch
+                    val_quote = q
                     q_body_start = str_p + len(q)
-                    close_same = _find_same_line_close(text, q_body_start, le, q)
+                    close_same = _find_same_line_close(text, q_body_start, q_bound, q)
                     if close_same >= 0:
                         inner = text[q_body_start:close_same]
                         after_q = close_same + len(q)
-                        ext = state.extend_quoted_concat(after_q, q, keep_closing_quote=False)
+                        ext = state.extend_quoted_concat(
+                            after_q, q, keep_closing_quote=False, limit=outer_limit
+                        )
                         has_multiline = ext > after_q
                         if not inner and not has_multiline:
                             if not (kind == "exact_pw_secret" and op == "=" and typed_eq_end < 0):
@@ -3378,6 +3268,8 @@ def scrub_credential_assignments(
                             continue
                         val_end = ext
                         value_was_quoted = True
+                    elif outer_limit is not None:
+                        val_end = outer_limit
                     else:
                         close_later = state.find_closing_quote(q, le)
                         if close_later >= 0:
@@ -3395,15 +3287,11 @@ def scrub_credential_assignments(
                                 allow_dense_tail=True,
                             )
                 else:
-                    outer_q: str | None = None
-                    outer_tq: str | None = None
-                    if val_pos < le_header:
-                        outer_q, outer_tq = quote_tracker.advance(m.start(), lstart)
-                        scanned_outer_quote = True
-
                     trimmed_end = tok_cache.trimmed_token_end(
                         val_pos, lstart, le, op, outer_q, outer_tq
                     )
+                    if outer_limit is not None and trimmed_end > outer_limit:
+                        trimmed_end = outer_limit
                     line_rest = text[val_pos : min(le, val_pos + 256)]
                     if _is_non_secret_unquoted_span(
                         state, val_pos, trimmed_end, kind, op, line_rest, outer_q=outer_q
@@ -3419,23 +3307,36 @@ def scrub_credential_assignments(
                         continue
                     expr_end = _rejected_expr_span_end(line_rest, outer_q)
                     if expr_end > 0 and val_pos + expr_end > trimmed_end:
-                        trimmed_end = val_pos + expr_end
-                    val_end = state.extend_unquoted_continuations(
-                        trimmed_end,
-                        base_diff,
-                        base_indent,
-                        allow_indented=True,
-                    )
+                        cand_end = val_pos + expr_end
+                        if outer_limit is None or cand_end <= outer_limit:
+                            trimmed_end = cand_end
+                    if outer_limit is not None:
+                        val_end = trimmed_end
+                    else:
+                        val_end = state.extend_unquoted_continuations(
+                            trimmed_end,
+                            base_diff,
+                            base_indent,
+                            allow_indented=True,
+                        )
 
         if val_end <= val_pos:
             continue
 
         if key_quote and op == ":":
             rep_start = m.end()
-            rep = f'"{replacement}"' if value_was_quoted else replacement
+            if value_was_quoted:
+                rep_q = val_quote if (outer_q == '"' and '"' not in val_quote) else '"'
+                rep = f"{rep_q}{replacement}{rep_q}"
+            else:
+                rep = replacement
         elif typed_eq_end >= 0:
             rep_start = typed_eq_end
-            rep = f'"{replacement}"' if value_was_quoted else replacement
+            if value_was_quoted:
+                rep_q = val_quote if (outer_q == '"' and '"' not in val_quote) else '"'
+                rep = f"{rep_q}{replacement}{rep_q}"
+            else:
+                rep = replacement
         elif op == ":" or preserve_unquoted_eq_key:
             rep_start = m.end()
             rep = replacement
