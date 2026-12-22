@@ -10,6 +10,7 @@ import os
 import re
 import sqlite3
 import sys
+import tempfile
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -52,6 +53,11 @@ from swarmlab.contracts import (
 )
 from swarmlab.contracts.ledger_db import LedgerUnavailableError
 from swarmlab.contracts.ledger_import import export_ledger
+from swarmlab.contracts.work_ticket import (
+    lint_payloads,
+    load_ticket_payloads,
+    parse_open_pr_files,
+)
 from swarmlab.harness import (
     ExternalCommandAdapter,
     ModelAdapterError,
@@ -73,6 +79,17 @@ from swarmlab.sandbox import (
     verify_receipt_integrity,
 )
 from swarmlab.sandbox.scan import ScanError, bounded
+from swarmlab.sandbox.storage_hygiene import (
+    DEFAULT_CRITICAL_PCT,
+    DEFAULT_HOST_MIN_AGE_S,
+    DEFAULT_WARNING_PCT,
+    HOST_SCRATCH_RULES,
+    Watermarks,
+    probe_lvm_thin_pool,
+    probe_storage,
+    sweep_stale_artifacts,
+    validate_sweep,
+)
 from swarmlab.telemetry import (
     BundleVerificationError,
     DetailLevel,
@@ -360,6 +377,55 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_gc(args: argparse.Namespace) -> int:
+    dry_run = not args.apply
+    if args.worker:
+        if args.root or args.path or args.thin_pool:
+            raise _CliError("--worker cannot be combined with --root, --path or --thin-pool")
+        token = os.environ.get(args.worker_token_env, "")
+        if not token:
+            raise _CliError(f"{args.worker_token_env} must hold the worker token")
+        from swarmlab.cluster.storage_gc import collect_workers
+
+        results, ok = collect_workers(
+            args.worker, token=token, dry_run=dry_run, min_age_s=args.min_age_s
+        )
+        _print_json({"dry_run": dry_run, "workers": results})
+        return 0 if ok else 1
+
+    # Validate everything before the first sweep can delete anything.
+    marks = Watermarks(args.warning_pct, args.critical_pct)
+    roots: list[Path] = [
+        path.absolute() for path in args.root or [Path(tempfile.gettempdir()).resolve()]
+    ]
+    min_age_s = DEFAULT_HOST_MIN_AGE_S if args.min_age_s is None else args.min_age_s
+    for root in roots:
+        try:
+            validate_sweep(root, min_age_s)
+        except OSError as exc:
+            raise _CliError(f"sweep root must be a readable directory: {root}") from exc
+    probed = {str(path): path for path in (Path("/"), *roots, *args.path)}
+    thin = probe_lvm_thin_pool(args.thin_pool) if args.thin_pool else None
+    reports = {
+        str(root): sweep_stale_artifacts(
+            root,
+            HOST_SCRATCH_RULES,
+            min_age_s=min_age_s,
+            dry_run=dry_run,
+            protected=args.path,
+        )
+        for root in roots
+    }
+    _print_json(
+        {
+            "dry_run": dry_run,
+            "storage_health": probe_storage(probed, watermarks=marks, thin_pool=thin).to_dict(),
+            "sweeps": {root: report.to_dict() for root, report in reports.items()},
+        }
+    )
+    return int(any(report.errors for report in reports.values()))
+
+
 def _load_ledger_problem(store: LedgerStore, ledger_path: Path, problem_id: str) -> ProblemSpec:
     try:
         return store.load_problem(problem_id)
@@ -532,6 +598,21 @@ def _cmd_board(args: argparse.Namespace) -> int:
         _print_json(task.model_dump(mode="json"))
         return 0
     raise _CliError(f"unknown board subcommand: {action!r}")
+
+
+def _cmd_tickets_lint(args: argparse.Namespace) -> int:
+    report = lint_payloads(
+        load_ticket_payloads(args.path),
+        open_pr_files=parse_open_pr_files(args.open_pr_files) if args.open_pr_files else (),
+        extra_frozen_paths=args.frozen_path,
+    )
+    if args.format == "json":
+        _print_json(report.to_json())
+    else:
+        for error in report.errors:
+            print(f"{error.ticket}: {error.code}: {error.field}: {error.message}")
+        print(f"{len(report.tickets)} tickets, {len(report.errors)} errors")
+    return 0 if report.ok else 1
 
 
 def _cmd_export_trajectories(args: argparse.Namespace) -> int:
@@ -1215,6 +1296,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_doctor = sub.add_parser("doctor", help="Verify local environment and gate readiness.")
     p_doctor.set_defaults(handler=_cmd_doctor)
 
+    # gc
+    p_gc = sub.add_parser("gc", help="Report storage watermarks and collect stale scratch.")
+    mode = p_gc.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="Delete nothing (default).")
+    mode.add_argument("--apply", action="store_true", help="Delete eligible directories.")
+    p_gc.add_argument(
+        "--root",
+        type=Path,
+        action="append",
+        default=[],
+        help="Local scratch root to sweep (repeat; default: the system temp directory).",
+    )
+    p_gc.add_argument(
+        "--path",
+        type=Path,
+        action="append",
+        default=[],
+        help="Extra path to measure; it, its parents and its contents are never swept (repeat).",
+    )
+    p_gc.add_argument("--thin-pool", help="LVM thin pool to measure, as VG/LV.")
+    p_gc.add_argument("--min-age-s", type=float, help="Idle time before a directory is stale.")
+    p_gc.add_argument("--warning-pct", type=float, default=DEFAULT_WARNING_PCT)
+    p_gc.add_argument("--critical-pct", type=float, default=DEFAULT_CRITICAL_PCT)
+    p_gc.add_argument(
+        "--worker",
+        action="append",
+        default=[],
+        help="Collect on this worker daemon URL instead of locally (repeat).",
+    )
+    p_gc.add_argument("--worker-token-env", default="SWARMLAB_WORKER_TOKEN")
+    p_gc.set_defaults(handler=_cmd_gc)
+
     # frontier
     p_frontier = sub.add_parser("frontier", help="Compute deterministic frontier snapshot.")
     p_frontier.add_argument("--ledger", required=True, help="Ledger root directory.")
@@ -1302,6 +1415,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_board_release = board_sub.add_parser("release", help="Release a task back to open.")
     p_board_release.add_argument("task_id")
     p_board_release.set_defaults(handler=_cmd_board)
+
+    # tickets
+    p_tickets = sub.add_parser("tickets", help="Check planner-written work tickets.")
+    tickets_sub = p_tickets.add_subparsers(dest="tickets_command", required=True)
+    p_lint = tickets_sub.add_parser(
+        "lint", help="Lint one complete ticket set. Exits 1 on any violation."
+    )
+    p_lint.add_argument("path", type=Path, help="Ticket file (JSON or YAML) or directory.")
+    p_lint.add_argument(
+        "--open-pr-files",
+        type=Path,
+        help="Files changed by open PRs: JSON list, JSON object of PR to list, or one per line.",
+    )
+    p_lint.add_argument(
+        "--frozen-path",
+        action="append",
+        default=[],
+        help="Freeze another file or directory. Repeatable; built-in frozen paths always apply.",
+    )
+    p_lint.add_argument("--format", choices=("json", "text"), default="json")
+    p_lint.set_defaults(handler=_cmd_tickets_lint)
 
     # export-trajectories
     p_export = sub.add_parser("export-trajectories", help="Export scrubbed trajectories to JSONL.")

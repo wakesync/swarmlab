@@ -148,11 +148,13 @@ uv run swarmlab doctor
 `swarmlab` exposes a thin Layer 3 CLI delegating to lower layers:
 
 - `swarmlab doctor`: print installed SwarmLab and Python versions.
+- `swarmlab gc [--apply] [--root DIR ...] [--path DIR ...] [--thin-pool VG/LV]`: report storage watermarks (warning at 85%, critical at 92%) and collect stale host scratch. `--worker URL ...` calls `POST /v1/gc` on worker daemons instead, with the token from `SWARMLAB_WORKER_TOKEN`. Dry run unless `--apply` is given. See [storage hygiene](docs/ARCHITECTURE.md#storage-hygiene).
 - `swarmlab-bakeoff SPEC --dry-run`: [paired fleet experiments and offline scoring](docs/playbooks/bakeoff.md).
 - `swarmlab frontier --ledger <dir> --problem-id <id>`: compute deterministic `FrontierSnapshot`.
 - `swarmlab verify --problem <json> --attempt <json> --repo <dir> (--backend docker --docker-image <tag> | --allow-unsandboxed-reason <reason>)`: execute independent Witness replay (default `local` backend requires `--allow-unsandboxed-reason`).
 - `swarmlab replay --ledger <dir> --problem-id <id>`: audit Layer 0 invariants, lineage, receipt integrity, and frontier determinism.
 - `swarmlab board {list,claim,complete,release}`: manage git-native YAML tasks under `board/tasks/`.
+- `swarmlab tickets lint <file|dir> [--open-pr-files <file>] [--frozen-path <path>]`: check a set of work tickets (`src/swarmlab/contracts/work_ticket.py`); exits 1 on any violation. [Example set](tests/fixtures/work_tickets/swarmlab-v1.yaml).
 - `swarmlab export-trajectories --ledger <dir> --format {grpo,rlvr,dpo,sft} --out <jsonl>`: export scrubbed training datasets.
 - `swarmlab import-flashprove --results-yaml <yaml> --base-sha <sha>`: import a FlashProve baseline into a `ProblemSpec` / ledger.
 - `swarmlab step {propose,guard,witness,record}`: JSON stdio verbs invoked by `.smithers/workflows/research-loop.ts`.

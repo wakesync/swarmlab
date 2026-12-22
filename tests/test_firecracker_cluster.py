@@ -942,6 +942,7 @@ def test_worker_http_verify_framing_errors_and_symlink_safety(
             "witness_only",
             "draining",
             "host_pressure",
+            "storage_health",
         }
 
         # HTTP framing attacks: oversize CL, any Transfer-Encoding, duplicate/non-decimal CL.

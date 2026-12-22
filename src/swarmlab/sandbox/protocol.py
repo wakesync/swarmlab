@@ -4,6 +4,9 @@ from typing import Protocol
 
 from swarmlab.contracts.models import HostTelemetry, SandboxKind
 
+# Guest agents have no typed field for a cut stream, so they end stderr with this line.
+TRUNCATION_MARKER = "swarm-vsock-agent: output truncated"
+
 
 @dataclass(frozen=True)
 class ExecutionRequest:
@@ -26,6 +29,13 @@ class ExecutionOutput:
     allow_unsandboxed_reason: str | None
     environment_digest: str
     host_telemetry: HostTelemetry | None = None
+    # Set when the backend dropped part of stdout or stderr.
+    truncated: bool = False
+
+    @property
+    def is_truncated(self) -> bool:
+        """True when either the backend or the guest agent cut the output."""
+        return self.truncated or TRUNCATION_MARKER in self.stderr
 
 
 class ExecutionBackend(Protocol):

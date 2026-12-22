@@ -16,6 +16,14 @@ python3 -B scripts/gate.py arch
 python3 -B scripts/gate.py docs
 ```
 
+CI splits `gate.py all` across parallel runners: `gate (static)` runs `gate.py static` (every gate except `test`), and `gate (test-1)` to `gate (test-4)` run one shard each. The required `gates` check passes only if all of them pass. Reproduce a failing shard locally with:
+
+```bash
+python3 -B scripts/gate.py test --shard 2/4
+```
+
+New test files are assigned to a shard automatically. If one shard becomes much slower than the others, update `TEST_SECONDS` in `scripts/gate.py` from the `junit-shard-*.xml` files in the CI artifacts.
+
 Distinguish between `FAILED` (a deterministic check found a real defect) and `INFRA_FAIL` (dirty source tree, forbidden bytecode artifacts, timeout, or missing sidecar dependency).
 
 ## 2. Common Root Causes and Clean Fixes
