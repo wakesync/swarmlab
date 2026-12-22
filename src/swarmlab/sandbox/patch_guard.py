@@ -3,7 +3,9 @@
 import fnmatch
 import re
 from dataclasses import dataclass
-from pathlib import PurePosixPath
+
+PATH_TOO_LONG = "path too long for a checkout (over 4094 characters)"
+OVERSIZED_PATCH = "oversized patch"
 
 
 class PatchGuardViolation(ValueError):
@@ -45,16 +47,20 @@ def inspect_unified_diff(
         if prefix and not raw.startswith(prefix):
             raise PatchGuardViolation("invalid file prefix")
         p = raw.removeprefix(prefix)
+        if len(p) > 4094:
+            raise PatchGuardViolation(PATH_TOO_LONG)
         if not re.fullmatch(r"[A-Za-z0-9_+./@-]+", p) or any(
             s.lower() in ("", ".", "..", ".git") for s in p.split("/")
         ):
             raise PatchGuardViolation("unsafe path")
 
         def matches(patterns: tuple[str, ...]) -> bool:
+            # The path, any parent directory or "." may match. Adding "/" and "/*" tests
+            # every parent at once; one by one is quadratic in the path's depth.
+            whole = p.casefold() + "/"
             return any(
-                fnmatch.fnmatchcase(str(parent).casefold(), pat)
+                fnmatch.fnmatchcase(whole, pat + "/*") or fnmatch.fnmatchcase(".", pat)
                 for pat in patterns
-                for parent in (PurePosixPath(p), *PurePosixPath(p).parents)
             )
 
         if matches(frozen_paths) or p.casefold() in targets:
@@ -70,7 +76,7 @@ def inspect_unified_diff(
         targets = {p.casefold() for p in verifier_targets}
         sections: set[str] = set()
         if len(patch_diff.encode()) > max_bytes:
-            raise PatchGuardViolation("oversized patch")
+            raise PatchGuardViolation(OVERSIZED_PATCH)
         if "\0" in patch_diff or "\r" in patch_diff:
             raise PatchGuardViolation("invalid control character")
         lines = patch_diff.removesuffix("\n").split("\n")

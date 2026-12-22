@@ -78,12 +78,23 @@ FIXED = {
         (
             "inv_at_most_once_publish",
             "inv_no_publish_after_cancel",
+            "inv_batch_all_or_nothing",
+            "inv_evidence_held_until_settled",
             "inv_strict_jail_precedence",
             "inv_no_double_reader_close",
             "inv_stopped_clean",
             "inv_reader_accounted",
         ),
-        ("normalDrain", "graceful", "forced", "overrideStop", "startupCleanup"),
+        (
+            "normalDrain",
+            "graceful",
+            "forced",
+            "overrideStop",
+            "startupCleanup",
+            "commitUnknown",
+            "stoppedAfterCommit",
+            "infraReported",
+        ),
     ),
     POOL: (
         (
@@ -164,7 +175,10 @@ CONTROLS = (
         )
     ),
     (FLEET, "buggyPublishStep", 35, "inv_at_most_once_publish"),
+    (FLEET, "buggyRetryStep", 35, "inv_at_most_once_publish"),
     (FLEET, "buggyLateStep", 35, "inv_no_publish_after_cancel"),
+    (FLEET, "buggySplitStep", 35, "inv_batch_all_or_nothing"),
+    (FLEET, "buggyLostStep", 35, "inv_evidence_held_until_settled"),
     (FLEET, "buggyMaskStep", 35, "inv_strict_jail_precedence"),
     (FLEET, "buggyCloseStep", 35, "inv_no_double_reader_close"),
     (FLEET, "buggyLeakStep", 35, "inv_stopped_clean"),

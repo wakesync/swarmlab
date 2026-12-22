@@ -2,17 +2,20 @@
 
 import ctypes
 import errno
+import logging
 import os
 import platform
 import struct
 import sys
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack
 from functools import cache
 from pathlib import Path
 from types import TracebackType
 from typing import Self
 
 from swarmlab.contracts.models import HostTelemetry
+
+logger = logging.getLogger(__name__)
 
 Target = tuple[int, int, Path, Path, str, str]
 _EVENTS = {
@@ -70,9 +73,11 @@ def _read(directory: int, name: str) -> str:
 
 def _snapshot(directory: int) -> dict[str, int]:
     def lines(name: str) -> list[str]:
-        with suppress(OSError, ValueError):
+        try:
             return _read(directory, name).splitlines()
-        return []
+        except (OSError, ValueError) as exc:
+            logger.debug("cgroup telemetry read skipped for %s: %s", name, exc)
+            return []
 
     result: dict[str, int] = {}
     for name, keys in (
@@ -91,8 +96,11 @@ def _snapshot(directory: int) -> dict[str, int]:
         if values and values[0].isdecimal():
             result["memory_peak_bytes"] = int(values[0])
             break
-    with suppress(OSError, ValueError):
+    try:
         io = _read(directory, "io.stat")
+    except (OSError, ValueError) as exc:
+        logger.debug("cgroup telemetry read skipped for io.stat: %s", exc)
+    else:
         result["io_read_bytes"] = result["io_write_bytes"] = 0
         for line in io.splitlines():
             for item in line.split()[1:]:
@@ -206,9 +214,11 @@ class HostTelemetryCollector:
         tasks = process / "task"
         threads: list[Path] = []
         for task in tasks.iterdir():
-            with suppress(OSError):
+            try:
                 if task.name.isdecimal() and (task / "comm").read_bytes().startswith(b"fc_vcpu"):
                     threads.append(task)
+            except OSError as exc:
+                logger.debug("skipping unreadable vCPU task entry %s: %s", task, exc)
         self.fields["pmu_vcpu_threads"] = len(threads)
         if not threads:
             raise ProcessLookupError(errno.ESRCH, "no vCPU")
@@ -229,8 +239,10 @@ class HostTelemetryCollector:
         try:
             self._start()
         except BaseException:
-            with suppress(OSError):
+            try:
                 self.stack.close()
+            except OSError as close_exc:
+                logger.warning("host telemetry cleanup failed during __enter__: %s", close_exc)
             raise
         return self
 
@@ -240,6 +252,7 @@ class HostTelemetryCollector:
                 raise OSError(errno.ENODEV, "no jailed target")
             self._attach(self.target)
         except Exception as exc:
+            logger.debug("host telemetry attach failed: %s: %s", type(exc).__name__, exc)
             self._failure(exc)
         try:
             if self.directory is not None:
@@ -248,6 +261,7 @@ class HostTelemetryCollector:
                 _control(fd, _RESET)
                 _control(fd, _ENABLE)
         except Exception as exc:
+            logger.warning("host telemetry start failed: %s: %s", type(exc).__name__, exc)
             self.events.clear()
             self._failure(exc)
 
@@ -264,6 +278,11 @@ class HostTelemetryCollector:
                         _control(fd, _DISABLE)
                     self.fields.update(_metrics(self.events))
                 except Exception as exc:
+                    logger.warning(
+                        "host telemetry PMU disable/read failed: %s: %s",
+                        type(exc).__name__,
+                        exc,
+                    )
                     self._failure(exc)
             if self.directory is not None:
                 after = _snapshot(self.directory)
@@ -274,8 +293,16 @@ class HostTelemetryCollector:
                     elif key in self.before:
                         self.fields[key] = max(0, value - self.before[key])
             self.telemetry = HostTelemetry.model_validate(self.fields)
-        except Exception:
-            pass  # Observability must not replace a guest result or exception.
+        except Exception as exc:
+            # Observability must not replace a guest result or exception.
+            logger.warning(
+                "host telemetry collection failed during __exit__: %s: %s",
+                type(exc).__name__,
+                exc,
+                exc_info=True,
+            )
         finally:
-            with suppress(OSError):
+            try:
                 self.stack.close()
+            except OSError as exc:
+                logger.warning("host telemetry FD cleanup failed during __exit__: %s", exc)

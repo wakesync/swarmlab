@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import errno
 import json
+import logging
 import math
 import os
+import re
 import stat
 import tempfile
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import cast
@@ -17,9 +20,20 @@ from urllib.parse import urlsplit
 
 from swarmlab.core.portfolio import WorkerCapability
 
+logger = logging.getLogger(__name__)
+
 SNAPSHOT_SCHEMA_VERSION = 1
 MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
 DEFAULT_MAX_FUTURE_SKEW_S = 5.0
+_BUILD_SHA_MAX_LEN = 128
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$", re.ASCII)
+
+
+class _UnsetType:
+    __slots__ = ()
+
+
+_UNSET = _UnsetType()
 
 
 def _require_instance[T](value: object, expected: type[T], name: str) -> T:
@@ -96,6 +110,69 @@ def _require_metadata(value: object, name: str) -> dict[str, str]:
     return clean
 
 
+def _require_optional_build_sha(value: object, name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string or None")
+    if (
+        not value
+        or value != value.strip()
+        or len(value) > _BUILD_SHA_MAX_LEN
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
+    ):
+        raise ValueError(
+            f"{name} must be a non-empty string without whitespace or control characters "
+            f"(max {_BUILD_SHA_MAX_LEN} chars)"
+        )
+    return value
+
+
+def parse_worker_build_sha(health_payload: object) -> str | None:
+    """Parse ``build_sha`` from a worker ``/v1/health`` JSON object.
+
+    Backwards-compatible with older workers that omit ``build_sha`` (returns ``None``)
+    and workers that explicitly report ``build_sha: null`` (returns ``None``).
+    Rejects malformed non-string, empty, or control-character values.
+    """
+    if not isinstance(health_payload, Mapping):
+        raise ValueError("health_payload must be a mapping")
+    payload = cast(Mapping[object, object], health_payload)
+    if "build_sha" not in payload:
+        return None
+    return _require_optional_build_sha(payload["build_sha"], "build_sha")
+
+
+def is_build_sha_mismatch(
+    worker_sha: str | None,
+    expected_sha: str | None,
+    *,
+    treat_missing_as_mismatch: bool = False,
+) -> bool:
+    """Return True if ``worker_sha`` drifts from ``expected_sha``.
+
+    When ``expected_sha`` is ``None``, drift detection is disabled (returns ``False``).
+    When ``worker_sha`` is ``None`` (legacy worker or unavailable git metadata),
+    returns ``False`` by default unless ``treat_missing_as_mismatch=True``.
+    Hex SHAs of at least 7 characters support case-insensitive prefix matching
+    (for example ``c4cd10e`` matches ``c4cd10e...``).
+    """
+    worker_clean = _require_optional_build_sha(worker_sha, "worker_sha")
+    expected_clean = _require_optional_build_sha(expected_sha, "expected_sha")
+    _require_bool(treat_missing_as_mismatch, "treat_missing_as_mismatch")
+    if expected_clean is None:
+        return False
+    if worker_clean is None:
+        return treat_missing_as_mismatch
+    if worker_clean == expected_clean:
+        return False
+    if _HEX_SHA_RE.fullmatch(worker_clean) and _HEX_SHA_RE.fullmatch(expected_clean):
+        w = worker_clean.lower()
+        e = expected_clean.lower()
+        return not (w.startswith(e) or e.startswith(w))
+    return True
+
+
 def _validate_worker_url(url: object) -> str:
     if not isinstance(url, str) or not url:
         raise ValueError("url must be a non-empty http or https URL")
@@ -147,6 +224,7 @@ class WorkerRecord:
     metadata: dict[str, str] = field(default_factory=dict[str, str])
     pressure_bps: int = 0
     pressure_saturated: bool = False
+    build_sha: str | None = None
 
     def __post_init__(self) -> None:
         _require_nonempty_str(self.worker_id, "worker_id")
@@ -163,12 +241,26 @@ class WorkerRecord:
         meta = _require_metadata(self.metadata, "metadata")
         _require_int(self.pressure_bps, "pressure_bps", minimum=0, maximum=10000)
         _require_bool(self.pressure_saturated, "pressure_saturated")
+        _require_optional_build_sha(self.build_sha, "build_sha")
         object.__setattr__(self, "last_heartbeat_s", ts)
         object.__setattr__(self, "metadata", meta)
 
     @property
     def free_slots(self) -> int:
         return self.max_slots - self.active_slots
+
+    def has_sha_mismatch(
+        self,
+        expected_build_sha: str | None,
+        *,
+        treat_missing_as_mismatch: bool = False,
+    ) -> bool:
+        """Return True if this worker's ``build_sha`` drifts from ``expected_build_sha``."""
+        return is_build_sha_mismatch(
+            self.build_sha,
+            expected_build_sha,
+            treat_missing_as_mismatch=treat_missing_as_mismatch,
+        )
 
     def to_capability(self, *, healthy: bool) -> WorkerCapability:
         return WorkerCapability(
@@ -203,6 +295,7 @@ def _serialize_record(record: WorkerRecord) -> dict[str, object]:
         "metadata": dict(sorted(record.metadata.items())),
         "pressure_bps": record.pressure_bps,
         "pressure_saturated": record.pressure_saturated,
+        "build_sha": record.build_sha,
     }
 
 
@@ -248,6 +341,9 @@ def _deserialize_record(payload: object) -> WorkerRecord:
         if "pressure_saturated" in obj
         else False
     )
+    build_sha = (
+        _require_optional_build_sha(obj["build_sha"], "build_sha") if "build_sha" in obj else None
+    )
 
     return WorkerRecord(
         worker_id=_require_nonempty_str(obj["worker_id"], "worker_id"),
@@ -262,6 +358,7 @@ def _deserialize_record(payload: object) -> WorkerRecord:
         metadata=raw_meta,
         pressure_bps=pressure_bps,
         pressure_saturated=pressure_saturated,
+        build_sha=build_sha,
     )
 
 
@@ -272,16 +369,25 @@ class WorkerSnapshot:
     record: WorkerRecord
     capability: WorkerCapability
     epoch: int
+    sha_mismatch: bool = False
 
 
 class WorkerRegistry:
     """Thread-safe registry for heterogeneous cluster workers."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, expected_build_sha: str | None = None) -> None:
         self._lock = threading.RLock()
         self._workers: dict[str, WorkerRecord] = {}
         self._epochs: dict[str, int] = {}
         self._next_epoch = 0
+        self._expected_build_sha = _require_optional_build_sha(
+            expected_build_sha, "expected_build_sha"
+        )
+
+    @property
+    def expected_build_sha(self) -> str | None:
+        """Expected coordinator build SHA used to detect worker drift, or None."""
+        return self._expected_build_sha
 
     def _bump_epoch_locked(self, worker_id: str) -> int:
         self._next_epoch += 1
@@ -310,6 +416,19 @@ class WorkerRegistry:
                 or existing.metadata.get("daemon_id") != stored.metadata.get("daemon_id")
             ):
                 self._bump_epoch_locked(stored.worker_id)
+            prev_mismatch = existing is not None and existing.has_sha_mismatch(
+                self._expected_build_sha
+            )
+            updated_mismatch = stored.has_sha_mismatch(self._expected_build_sha)
+            if updated_mismatch and (
+                not prev_mismatch or existing is None or existing.build_sha != stored.build_sha
+            ):
+                logger.warning(
+                    "worker build_sha mismatch on register: worker_id=%s build_sha=%s expected_build_sha=%s",
+                    stored.worker_id,
+                    stored.build_sha,
+                    self._expected_build_sha,
+                )
             return _clone_record(stored)
 
     def heartbeat(
@@ -323,6 +442,7 @@ class WorkerRegistry:
         daemon_id: str | None = None,
         pressure_bps: int | None = None,
         pressure_saturated: bool | None = None,
+        build_sha: str | _UnsetType | None = _UNSET,
         expected_epoch: int | None = None,
         clamp_active: bool = False,
         now: float | None = None,
@@ -338,9 +458,12 @@ class WorkerRegistry:
         Optional ``draining``, ``witness_only``, and ``daemon_id`` updates are
         applied atomically inside the lock only if ``worker_id`` is still
         registered (and matches ``expected_epoch`` when provided). Omitting a
-        field preserves its current registry value. If ``daemon_id`` changes
-        from a previously recorded value, the worker's registration epoch
-        advances so supervisors detect process restarts.
+        field preserves its current registry value, except ``build_sha``: when
+        omitted, ``build_sha`` is preserved only if ``daemon_id`` did not change
+        (a daemon replacement clears stale predecessor ``build_sha`` to ``None``),
+        and passing ``build_sha=None`` explicitly clears any stored ``build_sha``.
+        If ``daemon_id`` changes from a previously recorded value, the worker's
+        registration epoch advances so supervisors detect process restarts.
         """
         _require_nonempty_str(worker_id, "worker_id")
         if active_slots is not None:
@@ -357,6 +480,8 @@ class WorkerRegistry:
             _require_int(pressure_bps, "pressure_bps", minimum=0, maximum=10000)
         if pressure_saturated is not None:
             _require_bool(pressure_saturated, "pressure_saturated")
+        if not isinstance(build_sha, _UnsetType):
+            _require_optional_build_sha(build_sha, "build_sha")
         if expected_epoch is not None:
             _require_int(expected_epoch, "expected_epoch", minimum=1)
         _require_bool(clamp_active, "clamp_active")
@@ -395,6 +520,11 @@ class WorkerRegistry:
                 if prev_daemon and prev_daemon != daemon_id:
                     daemon_changed = True
                 meta["daemon_id"] = daemon_id
+            prev_mismatch = existing.has_sha_mismatch(self._expected_build_sha)
+            if isinstance(build_sha, _UnsetType):
+                next_build_sha: str | None = None if daemon_changed else existing.build_sha
+            else:
+                next_build_sha = build_sha
             updated = replace(
                 existing,
                 active_slots=new_active,
@@ -409,10 +539,19 @@ class WorkerRegistry:
                     if pressure_saturated is None
                     else pressure_saturated
                 ),
+                build_sha=next_build_sha,
             )
             self._workers[worker_id] = updated
             if daemon_changed:
                 self._bump_epoch_locked(worker_id)
+            updated_mismatch = updated.has_sha_mismatch(self._expected_build_sha)
+            if updated_mismatch and (not prev_mismatch or existing.build_sha != updated.build_sha):
+                logger.warning(
+                    "worker build_sha mismatch on heartbeat: worker_id=%s build_sha=%s expected_build_sha=%s",
+                    worker_id,
+                    updated.build_sha,
+                    self._expected_build_sha,
+                )
             return True
 
     def mark_draining(self, worker_id: str, reason: str = "") -> bool:
@@ -475,9 +614,40 @@ class WorkerRegistry:
                         healthy=_is_fresh(rec.last_heartbeat_s, ts, ttl, max_future_skew_s=skew)
                     ),
                     epoch=self._epochs[wid],
+                    sha_mismatch=rec.has_sha_mismatch(self._expected_build_sha),
                 )
                 for wid in sorted(self._workers)
                 for rec in (self._workers[wid],)
+            ]
+
+    def mismatched_workers(
+        self,
+        expected_build_sha: str | None = None,
+        *,
+        include_missing: bool = False,
+    ) -> list[WorkerRecord]:
+        """Return registered workers whose ``build_sha`` drifts from the expected SHA.
+
+        Uses ``expected_build_sha`` if provided, otherwise falls back to the
+        registry's configured ``expected_build_sha``. Legacy workers with
+        ``build_sha=None`` are excluded unless ``include_missing=True``.
+        """
+        expected = (
+            _require_optional_build_sha(expected_build_sha, "expected_build_sha")
+            if expected_build_sha is not None
+            else self._expected_build_sha
+        )
+        _require_bool(include_missing, "include_missing")
+        if expected is None:
+            return []
+        with self._lock:
+            return [
+                _clone_record(rec)
+                for wid in sorted(self._workers)
+                if (rec := self._workers[wid]).has_sha_mismatch(
+                    expected,
+                    treat_missing_as_mismatch=include_missing,
+                )
             ]
 
     def active_workers(
@@ -698,15 +868,30 @@ class WorkerRegistry:
             self._epochs = {}
             for wid in sorted(loaded):
                 self._bump_epoch_locked(wid)
+                rec = loaded[wid]
+                if self._expected_build_sha is not None and rec.has_sha_mismatch(
+                    self._expected_build_sha
+                ):
+                    logger.warning(
+                        "worker build_sha mismatch on load_snapshot: worker_id=%s build_sha=%s expected_build_sha=%s",
+                        rec.worker_id,
+                        rec.build_sha,
+                        self._expected_build_sha,
+                    )
         return len(loaded)
 
     @classmethod
-    def from_snapshot(cls, path: Path | str) -> WorkerRegistry:
+    def from_snapshot(
+        cls,
+        path: Path | str,
+        *,
+        expected_build_sha: str | None = None,
+    ) -> WorkerRegistry:
         """Create a new WorkerRegistry initialized from a snapshot file.
 
         Preserves persisted ``last_heartbeat_s`` values verbatim (see
         ``load_snapshot``).
         """
-        registry = cls()
+        registry = cls(expected_build_sha=expected_build_sha)
         registry.load_snapshot(path)
         return registry

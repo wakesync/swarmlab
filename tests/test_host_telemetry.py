@@ -1,4 +1,5 @@
 import errno
+import logging
 import os
 import struct
 import sys
@@ -214,3 +215,64 @@ def test_real_perf() -> None:
         assert len(os.read(fd, 24)) == 24
     finally:
         os.close(fd)
+
+
+def test_exit_logs_warning_and_stays_nonfatal_on_collection_and_cleanup_errors(
+    target: ht.Target,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING, logger="swarmlab.sandbox.host_telemetry")
+
+    with (
+        patch.object(ht, "_open_event", side_effect=PermissionError(errno.EPERM, "perf")),
+        patch.object(ht, "_snapshot", side_effect=[{}, RuntimeError("cgroup read boom")]),
+        ht.HostTelemetryCollector(target, proc=tmp_path) as collector,
+    ):
+        pass
+
+    assert collector.telemetry.pmu_unavailable_reason == "unavailable"
+    assert any(
+        "host telemetry collection failed during __exit__" in rec.message for rec in caplog.records
+    )
+
+    caplog.clear()
+    with (
+        pytest.raises(ValueError, match="guest boom"),
+        patch.object(ht, "_open_event", side_effect=PermissionError(errno.EPERM, "perf")),
+        patch.object(ht.HostTelemetry, "model_validate", side_effect=RuntimeError("validate boom")),
+        ht.HostTelemetryCollector(target, proc=tmp_path),
+    ):
+        raise ValueError("guest boom")
+
+    assert any(
+        "host telemetry collection failed during __exit__" in rec.message for rec in caplog.records
+    )
+
+
+def test_exit_logs_warning_on_pmu_and_fd_cleanup_errors(
+    target: ht.Target,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="swarmlab.sandbox.host_telemetry")
+    fds = [os.open(os.devnull, os.O_RDONLY) for _ in ht._EVENTS]
+
+    def _fail_on_disable(_fd: int, op: int) -> None:
+        if op == ht._DISABLE:
+            raise OSError(errno.EIO, "ioctl boom")
+
+    with (
+        patch.object(ht, "_open_event", side_effect=fds),
+        patch.object(ht, "_control", side_effect=_fail_on_disable),
+        ht.HostTelemetryCollector(target, proc=tmp_path) as collector,
+    ):
+        collector.stack.callback(
+            lambda: (_ for _ in ()).throw(OSError(errno.EBADF, "bad fd on close"))
+        )
+
+    assert collector.telemetry.pmu_unavailable_reason == "EIO"
+    messages = [rec.message for rec in caplog.records]
+    assert any("host telemetry PMU disable/read failed" in msg for msg in messages)
+    assert any("host telemetry FD cleanup failed during __exit__" in msg for msg in messages)
+    assert any("cgroup telemetry read skipped" in msg for msg in messages)

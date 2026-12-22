@@ -745,7 +745,7 @@ def test_fleet_runner_tracks_best_and_seed_host_telemetry(tmp_path: Path) -> Non
         runner._account(problem, first)  # pyright: ignore[reportPrivateUsage]
         # A failing outcome with telemetry must never become a trusted profile.
         failing = _with_hw(
-            _make_outcome(cfg, "b.rs", 9.0, verdict=Verdict.FAIL, save_to_ledger=False),
+            _make_outcome(cfg, "b.rs", 9.0, verdict=Verdict.FAIL),
             _summary(ipc=0.01),
         )
         runner._account(problem, failing)  # pyright: ignore[reportPrivateUsage]
@@ -795,9 +795,9 @@ def test_niche_seed_uses_its_own_host_telemetry(tmp_path: Path) -> None:
     hw_b = _summary(ipc=2.5)
     runner._telemetry = fleet._TelemetryWriter(telemetry_path, cfg.run_id)  # pyright: ignore[reportPrivateUsage]
     try:
-        out_a = _with_hw(_make_outcome(cfg, "a.rs", 3.0), hw_a)
+        out_a = _with_hw(_make_outcome(runner, "a.rs", 3.0), hw_a)
         runner._account(problem, out_a)  # pyright: ignore[reportPrivateUsage]
-        out_b = _with_hw(_make_outcome(cfg, "b.rs", 10.0), hw_b)
+        out_b = _with_hw(_make_outcome(runner, "b.rs", 10.0), hw_b)
         runner._account(problem, out_b)  # pyright: ignore[reportPrivateUsage]
     finally:
         runner._telemetry.close()  # pyright: ignore[reportOptionalMemberAccess]
@@ -881,7 +881,7 @@ def test_fleet_cache_cap_holds_with_protected_niche_elites(
     problem = cfg.tasks[0].problem
     runner = fleet.FleetRunner(cfg)
     for path, score in (("a.rs", 3.0), ("b.rs", 10.0), ("c.rs", 4.0), ("d.rs", 12.0)):
-        outcome = _with_hw(_make_outcome(cfg, path, score), _summary(ipc=score))
+        outcome = _with_hw(_make_outcome(runner, path, score), _summary(ipc=score))
         runner._account(problem, outcome)  # pyright: ignore[reportPrivateUsage]
         assert len(runner._host_telemetry) <= 1  # pyright: ignore[reportPrivateUsage]
     hint = runner.frontier_hint(problem.problem_id)

@@ -7,6 +7,7 @@ import heapq
 import json
 import os
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
@@ -59,6 +60,63 @@ _FAKE_GH_TOKEN = "gh" + "p_abcdefghijklmnopqrstuvwxyz123456"
 _FAKE_CUSTOM_SECRET = "swarmlab-super-secret-canary-99182"
 
 
+def _episode(command: str, task: str = "Optimize this benchmark") -> list[dict[str, object]]:
+    steps: list[dict[str, object]] = [
+        {
+            "source": "trajectory",
+            "step_index": 0,
+            "tool": "prompt",
+            "input_summary": "Use tools.\n\n" + task,
+        }
+    ]
+    for name, args, result in (
+        ("bash", {"cmd": command}, "12 passed"),
+        ("finish", {"summary": "done"}, "finished"),
+    ):
+        steps.append(
+            {
+                "source": "trajectory",
+                "step_index": len(steps),
+                "tool": "llm.turn",
+                "input_summary": "model=test finish_reason=tool_calls",
+                "output_summary": json.dumps(
+                    {"content": "Checking", "tool_calls": [{"name": name, "arguments": args}]}
+                ),
+            }
+        )
+        steps.append(
+            {
+                "source": "trajectory",
+                "step_index": len(steps),
+                "tool": name,
+                "input_summary": json.dumps(args),
+                "output_summary": result,
+                "observation_complete": True,
+            }
+        )
+    return steps
+
+
+def _messages(steps: list[dict[str, object]]) -> list[dict[str, object]]:
+    messages: list[dict[str, object]] = [
+        {"role": "system", "content": "Use tools."},
+        {"role": "user", "content": "Optimize this benchmark"},
+    ]
+    for i in (2, 4):
+        fn = {"name": steps[i]["tool"], "arguments": steps[i]["input_summary"]}
+        messages.append(
+            {
+                "role": "assistant",
+                "content": "Checking",
+                "tool_calls": [{"id": str(i), "function": fn}],
+            }
+        )
+        messages.append(
+            {"role": "tool", "tool_call_id": str(i), "content": steps[i]["output_summary"]}
+        )
+    return messages
+
+
 def _make_trace_dict(
     *,
     problem_id: str = "prob_alpha",
@@ -93,20 +151,7 @@ def _make_trace_dict(
         }
     )
     steps: list[dict[str, object]] = (
-        list(tool_trace)
-        if tool_trace is not None
-        else [
-            {
-                "source": "trajectory",
-                "kind": "tool_step",
-                "step_index": 0,
-                "tool": "run_tests",
-                "input_summary": "pytest -q",
-                "output_summary": "12 passed",
-                "exit_code": 0,
-                "duration_ms": 120,
-            }
-        ]
+        list(tool_trace) if tool_trace is not None else _episode(f"pytest -q {attempt_id}")
     )
     return {
         "schema_version": schema_version,
@@ -226,7 +271,7 @@ def test_corpus_bridge_end_to_end_sft_dpo_rlvr_and_manifest(tmp_path: Path) -> N
         encoding="utf-8",
     )
 
-    cfg = BridgeConfig(val_ratio=0.0)
+    cfg = BridgeConfig(val_ratio=0.0, include_dpo=True)
     rep = build_corpus(harvest_path, out_dir, cfg)
     assert rep.schema_version == BRIDGE_SCHEMA_VERSION
     assert rep.records_read == 5
@@ -245,7 +290,8 @@ def test_corpus_bridge_end_to_end_sft_dpo_rlvr_and_manifest(tmp_path: Path) -> N
         msgs = cast(list[dict[str, str]], row["messages"])
         assert msgs[0]["role"] == "system"
         assert msgs[1]["role"] == "user"
-        assert msgs[-1]["role"] == "assistant"
+        assert msgs[-2]["role"] == "assistant"
+        assert msgs[-1]["name"] == "finish"
         assert all(m["role"] in {"system", "user", "assistant", "tool"} for m in msgs)
         meta = cast(dict[str, object], row["metadata"])
         for key in (
@@ -402,13 +448,9 @@ def test_corpus_bridge_defensive_redaction_and_symlinks(tmp_path: Path) -> None:
             f"+GH = '{_FAKE_GH_TOKEN}'\n"
             f"+CANARY = '{_FAKE_CUSTOM_SECRET}'\n"
         ),
-        tool_trace=[
-            {
-                "tool": "shell",
-                "input_summary": f"echo {_FAKE_CUSTOM_SECRET}",
-                "output_summary": f"Authorization: Bearer {_FAKE_GH_TOKEN}",
-            }
-        ],
+        tool_trace=_episode(
+            f"echo {_FAKE_CUSTOM_SECRET}", f"Authorization: Bearer {_FAKE_GH_TOKEN}"
+        ),
     )
     harvest_path.write_text(json.dumps(rec) + "\n", encoding="utf-8")
 
@@ -423,7 +465,7 @@ def test_corpus_bridge_defensive_redaction_and_symlinks(tmp_path: Path) -> None:
         assert _FAKE_ANTHROPIC_KEY not in blob
         assert _FAKE_GH_TOKEN not in blob
         assert _FAKE_CUSTOM_SECRET not in blob
-    assert "[REDACTED]" in (out_dir / "sft_train.jsonl").read_text(encoding="utf-8")
+    assert not (out_dir / "sft_train.jsonl").read_bytes()
 
     # Refuse symlink input file.
     link_in = tmp_path / "link_in.jsonl"
@@ -490,7 +532,7 @@ def test_corpus_bridge_deterministic_split_and_dpo_cap(tmp_path: Path) -> None:
     in_a.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
     in_b.write_text("\n".join(json.dumps(r) for r in reversed(rows)) + "\n", encoding="utf-8")
 
-    cfg = BridgeConfig(val_ratio=0.25, max_pairs_per_problem=12)
+    cfg = BridgeConfig(include_dpo=True, val_ratio=0.25, max_pairs_per_problem=12)
     out_a = tmp_path / "out_a"
     out_b = tmp_path / "out_b"
     rep_a = build_corpus(in_a, out_a, cfg)
@@ -542,7 +584,7 @@ def test_corpus_bridge_integration_with_trace_harvester_and_cli(
         delta_pct=12.0,
         reward=0.7,
         patch_diff="diff --git a/x.py b/x.py\n+return 88\n",
-        tool_trace=({"tool": "pytest", "input_summary": "tests", "output_summary": "ok"},),
+        tool_trace=tuple(_episode("pytest")),
         witness_meta={
             "witness_node": "n1",
             "witness_daemon_id": "d1",
@@ -1215,7 +1257,7 @@ def test_corpus_bridge_size_bounds_and_cross_problem_isolation(tmp_path: Path) -
         encoding="utf-8",
     )
 
-    cfg = BridgeConfig(val_ratio=0.0, max_file_bytes=65_536, max_line_bytes=1024)
+    cfg = BridgeConfig(val_ratio=0.0, max_file_bytes=65_536, max_line_bytes=2048)
     rep = build_corpus(in_path, tmp_path / "out_bounds", cfg)
     assert rep.skipped_invalid == 1
     assert rep.sft_train_count == 1
@@ -1566,7 +1608,9 @@ def test_r2_b4_dpo_train_val_disjoint_across_chosen_and_rejected(tmp_path: Path)
     in_path = tmp_path / "disjoint.jsonl"
     in_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
     out_dir = tmp_path / "out"
-    rep = build_corpus(in_path, out_dir, BridgeConfig(val_ratio=0.35, max_pairs_per_problem=50))
+    rep = build_corpus(
+        in_path, out_dir, BridgeConfig(include_dpo=True, val_ratio=0.35, max_pairs_per_problem=50)
+    )
     assert rep.dpo_train_count > 0
     assert rep.dpo_val_count > 0
     assert rep.dpo_train_count + rep.dpo_val_count == 50
@@ -1629,7 +1673,9 @@ def test_r2_b4_dpo_train_val_disjoint_across_chosen_and_rejected(tmp_path: Path)
     big_in = tmp_path / "big.jsonl"
     big_in.write_text("\n".join(json.dumps(r) for r in big_rows) + "\n", encoding="utf-8")
     big_rep = build_corpus(
-        big_in, tmp_path / "big_out", BridgeConfig(val_ratio=0.0, max_pairs_per_problem=16)
+        big_in,
+        tmp_path / "big_out",
+        BridgeConfig(include_dpo=True, val_ratio=0.0, max_pairs_per_problem=16),
     )
     assert big_rep.dpo_train_count == 16
     top_row = _read_jsonl(tmp_path / "big_out" / "dpo_train.jsonl")[0]
@@ -1674,13 +1720,15 @@ def test_r2_b5_canonical_record_id_and_complete_canary_redaction(tmp_path: Path)
                 delta_pct=30.0 - idx,
                 reward=0.85,
                 patch_diff=f"diff --git a/c.py b/c.py\n@@ -1 +1 @@\n-old\n+v={idx} # {_FAKE_CUSTOM_SECRET}\n",
-                tool_trace=[{"tool": "bash", "input_summary": _FAKE_ANTHROPIC_KEY}],
+                tool_trace=_episode(f"echo positive{idx}"),
             )
         )
         records.append(
             _make_trace_dict(
                 problem_id=f"prob_{id_canary}",
                 attempt_id=f"att_neg_{idx}_{id_canary}",
+                tool_trace=_episode(f"echo negative{idx}"),
+                base_sha=f"sha_{id_canary}",
                 receipt_id=f"rcpt_neg_{idx}_{_FAKE_GH_TOKEN}",
                 run_id=f"run_{_FAKE_ANTHROPIC_KEY}",
                 model_id=f"oss:{model_canary}",
@@ -1703,6 +1751,7 @@ def test_r2_b5_canonical_record_id_and_complete_canary_redaction(tmp_path: Path)
         out_dir,
         BridgeConfig(
             val_ratio=0.4,
+            include_dpo=True,
             max_pairs_per_problem=256,
             extra_secrets=(
                 _FAKE_CUSTOM_SECRET,
@@ -2214,6 +2263,22 @@ def test_r2_end_to_end_real_harvest_to_jsonl_into_corpus_bridge(tmp_path: Path) 
         (pos_aid, "+return fast_path()\n"),
         (neg_aid, "+raise ValueError('broken')\n"),
     ):
+        trajectories = run_dir / "ledger" / "trajectories"
+        trajectories.mkdir(exist_ok=True)
+        steps = _episode(aid + "x" * 4500)
+        tid = hashlib.sha256(aid.encode()).hexdigest()
+        identity = {"problem_id": problem_id, "attempt_id": aid, "trajectory_id": tid}
+        transcripts = run_dir / "ledger" / "transcripts"
+        transcripts.mkdir(exist_ok=True)
+        (transcripts / f"{tid}.json").write_text(
+            json.dumps({**identity, "transcript": {"messages": _messages(steps)}})
+        )
+        for step in steps:
+            step["tool_name"] = step.pop("tool")
+        (trajectories / f"{aid}.jsonl").write_text(
+            json.dumps({**identity, "steps": steps}),
+            encoding="utf-8",
+        )
         (run_dir / "ledger" / "attempts" / f"{aid}.json").write_text(
             json.dumps(
                 {
@@ -2309,7 +2374,7 @@ def test_r2_end_to_end_real_harvest_to_jsonl_into_corpus_bridge(tmp_path: Path) 
     b_report = build_corpus(
         harvested_jsonl,
         corpus_dir,
-        BridgeConfig(val_ratio=0.0, strict=True),
+        BridgeConfig(val_ratio=0.0, strict=True, include_dpo=True),
     )
     assert b_report.skipped_invalid == 0
     assert b_report.sft_train_count == 1
@@ -2319,6 +2384,394 @@ def test_r2_end_to_end_real_harvest_to_jsonl_into_corpus_bridge(tmp_path: Path) 
     assert task["problem_id"] == problem_id
     assert task["direction"] == "minimize"
     assert task["best_metric"] == 81.0
+    chat = json.loads((corpus_dir / "sft_train.jsonl").read_text())["messages"]
+    assert [m["role"] for m in chat] == ["system", "user", "assistant", "tool", "assistant", "tool"]
+    assert chat[1]["content"] == "Optimize this benchmark"
+    assert chat[2]["content"] == "Checking"
+    assert chat[2]["tool_calls"][0]["function"]["arguments"]["cmd"] == pos_aid + "x" * 4500
+    assert chat[3]["content"] == "12 passed"
+    assert chat[3]["tool_call_id"] == chat[2]["tool_calls"][0]["id"]
+    assert chat[4]["tool_calls"][0]["function"]["name"] == "finish"
+    pair = json.loads((corpus_dir / "dpo_train.jsonl").read_text())
+    assert pair["prompt"] == chat[:2]
+    assert pair["chosen"] == [chat[2]]
+    assert pair["rejected"][0]["tool_calls"][0]["function"]["arguments"]["cmd"].startswith(neg_aid)
+
+
+@pytest.mark.parametrize(
+    ("raw", "reason"),
+    [
+        (r'{"cmd":[{"\u0061pi_key":"private-value"}]}', "redacted_target"),
+        ('{"cmd":{"api_key":\n"private-value"}}', "redacted_target"),
+        ('{"cmd":"export password=x"}', "redacted_target"),
+        ('{"cmd":"[REDACTED]"}', "redacted_target"),
+        ('{"cmd":"__invalid_json__"}', "invalid_arguments"),
+        ('{"cmd":{"__invalid_json__":true}}', "invalid_arguments"),
+        ('{"cmd":"ls","timeout_s":true}', "invalid_arguments"),
+        ('{"cmd":"ls","timeout_s":0}', "invalid_arguments"),
+        ('{"command":"ls"}', "invalid_arguments"),
+        ("{}", "invalid_arguments"),
+    ],
+)
+def test_replay_target_guard(tmp_path: Path, raw: str, reason: str) -> None:
+    steps = _episode("ls")
+    steps[1]["output_summary"] = (
+        '{"content":null,"tool_calls":[{"name":"bash","arguments":' + raw + "}]}"
+    )
+    steps[2]["input_summary"] = raw
+    source = tmp_path / "input"
+    source.write_text(json.dumps(_make_trace_dict(tool_trace=steps)))
+    report = build_corpus(source, tmp_path / "out")
+    assert report.chat_drops_by_reason == {reason: 1}
+    assert not (tmp_path / "out/sft_train.jsonl").read_bytes()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "loop",
+        "bad_turn",
+        "bad_receipt",
+        "prompt_marker",
+        "literal",
+        "post",
+        "both",
+        "limit",
+        "mismatch",
+        "missing",
+        "corrupt",
+        "symlink",
+        "oversized",
+    ],
+)
+def test_transcript_provenance(tmp_path: Path, case: str) -> None:
+    from swarmlab.rlvr import trace_harvester as h
+
+    steps = _episode("ls")
+    marker = "\n...[truncated 92 chars]...\n"
+    text = "x" * (8000 - len(marker)) + marker if case in ("loop", "both") else "printed" + marker
+    visible = text
+    if case == "loop":
+        visible += "\nTurn 2/10.  Tokens used: 1; spent: 2 microdollars; tool output cap per call: 9000 bytes."
+    if case in ("post", "both"):
+        visible = (text if case == "both" else "").ljust(20000, "x")
+        text = visible[:10600] + marker + visible[-(5400 - len(marker)) :]
+    if case == "limit":
+        text = visible = text.ljust(65536, "x")
+    steps[2]["output_summary"] = text
+    identity = {"attempt_id": "a", "problem_id": "p", "trajectory_id": "a" * 64}
+    messages = _messages(steps)
+    messages[3]["content"] = visible
+    if case == "bad_turn":
+        messages[3]["content"] = (
+            visible
+            + "\nTurn 3/10.  Tokens used: 1; spent: 2 microdollars; tool output cap per call: 9000 bytes."
+        )
+    if case == "bad_receipt":
+        identity["receipt_id"] = "one"
+    if case == "prompt_marker":
+        steps[0]["input_summary"] = str(steps[0]["input_summary"]) + marker
+        messages[1]["content"] = str(messages[1]["content"]) + marker
+    if case == "mismatch":
+        messages[3]["tool_call_id"] = "wrong"
+    (tmp_path / "trajectories").mkdir()
+    (tmp_path / "trajectories/t.jsonl").write_text(
+        json.dumps({**identity, "steps": [dict(s, tool_name=s["tool"]) for s in steps]})
+    )
+    if case == "bad_receipt":
+        identity["receipt_id"] = "two"
+    (tmp_path / "transcripts").mkdir()
+    path = tmp_path / "transcripts" / (identity["trajectory_id"] + ".json")
+    if case == "symlink":
+        path.symlink_to(tmp_path / "trajectories/t.jsonl")
+    elif case == "oversized":
+        with path.open("wb") as stream:
+            stream.truncate(64 * 1024 * 1024 + 1)
+    elif case != "missing":
+        path.write_text(
+            "{"
+            if case == "corrupt"
+            else json.dumps({**identity, "transcript": {"messages": messages}})
+        )
+    counters = h._MutableCounters()
+    loaded = h._load_trajectory_steps(tmp_path, counters)["a", "p"]
+    accepted = case in ("loop", "literal", "prompt_marker")
+    assert loaded[2]["observation_complete"] is accepted
+    assert counters.unverified_transcripts == int(not accepted)
+    source = tmp_path / "in"
+    source.write_text(json.dumps(_make_trace_dict(tool_trace=loaded)))
+    out = tmp_path / "out"
+    assert corpus_bridge_main(["--in", str(source), "--out-dir", str(out), "--val-ratio", "0"]) == 0
+    emitted = (out / "sft_train.jsonl").read_text()
+    assert bool(emitted) is accepted
+    if accepted:
+        assert json.loads(emitted)["messages"][3]["content"] == visible
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "api_key:\ncanary",
+        r"{\"password\":\"canary\"}",
+        json.dumps(json.dumps({"password": "canary"})),
+        r'prefix {"p\u0061ssword":"canary"}',
+        r'{"password":"first\"canary"}',
+        "-----BEGIN " + "PRIVATE KEY-----\ncanary",
+        *(
+            form.format(key)
+            for key in (
+                "AWS_SECRET_ACCESS_KEY",
+                "SECRET_KEY",
+                "PRIVATE_KEY",
+                "access_key",
+                "DB_PASSWD",
+                "DB_PWD",
+                "authorization",
+                "X-Auth-Token",
+                "Cookie",
+                "api_key",
+                "db_password",
+                "client_secret",
+            )
+            for form in ("{}=canary", "{}: canary", '{{"{}":"canary"}}')
+        ),
+    ],
+)
+def test_text_credentials(payload: str) -> None:
+    from swarmlab.rlvr import corpus_bridge as b
+    from swarmlab.rlvr.trace_harvester import redact_secrets
+
+    assert b._unsafe_artifact(payload, ())
+    assert "canary" not in redact_secrets(payload)
+    for position in ("prompt", "observation", "argument", "assistant"):
+        steps = _episode(payload if position == "argument" else "ls")
+        if position == "prompt":
+            steps[0]["input_summary"] = "Use tools.\n\n" + payload
+        elif position == "observation":
+            steps[2]["output_summary"] = payload
+        elif position == "assistant":
+            action = json.loads(str(steps[1]["output_summary"]))
+            action["content"] = payload
+            steps[1]["output_summary"] = json.dumps(action)
+        trace = b._parse_and_validate_record(_make_trace_dict(tool_trace=steps), extra_secrets=())
+        if position in ("argument", "assistant"):
+            with pytest.raises(ValueError, match="redacted_target"):
+                b._build_sft_messages(trace, ())
+        else:
+            assert "canary" not in json.dumps(b._build_sft_messages(trace, ()))
+
+
+def test_publication_veto(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from swarmlab.rlvr import corpus_bridge as b
+
+    source = tmp_path / "input"
+    source.write_text(json.dumps(_make_trace_dict(tool_trace=_episode("ls"))))
+    out = tmp_path / "out"
+
+    # Simulate a missed credential introduced after all redaction.
+    def unsafe(_: object) -> bytes:
+        return b'{"text":"DB_PWD: canary"}\n'
+
+    monkeypatch.setattr(b, "_serialize_jsonl", unsafe)
+    with pytest.raises(ValueError, match=r"^unsafe serialized training artifact$"):
+        build_corpus(source, out)
+    assert not list(out.iterdir())
+
+
+def test_long_replay_and_code(tmp_path: Path) -> None:
+    import time
+
+    from swarmlab.rlvr import corpus_bridge as b
+    from swarmlab.rlvr import trace_harvester as h
+
+    code = "token: str, password: Option<String>, let key = h; secret_key: &SecretKey, $PWD=."
+    start = time.monotonic()
+    for text in (code, "a" * 200000 + ":", "x:" * 80000):
+        assert h.redact_secrets(text) == text
+        assert not b._unsafe_artifact(text, ())
+    assert time.monotonic() - start < 5
+    long = "a" * 14000
+    steps = _episode(long, long + "...[truncated 92 chars]...")
+    steps[0]["prompt_complete"] = True
+    steps[2]["output_summary"] = long
+    trace = b._parse_and_validate_record(_make_trace_dict(tool_trace=steps), extra_secrets=())
+    assert json.dumps(b._build_sft_messages(trace, ())).count(long) == 3
+    (tmp_path / "ledger").symlink_to(tmp_path)
+    with pytest.raises(ValueError, match="symlink"):
+        h.harvest_runs([tmp_path])
+
+
+def test_replay_context_and_cli_counts(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from swarmlab.rlvr.corpus_bridge import main
+
+    rows: list[dict[str, object]] = []
+    for i, obs in enumerate(
+        [
+            "x" * 2033 + "... [TRUNCATED]",
+            "a\n...[truncated 92 chars]...\nb",
+            "\ud800",
+            "[truncated: 400 bytes total]",
+            "ok",
+            "ok",
+            "ok",
+        ]
+    ):
+        steps = _episode("ls")
+        steps[0]["input_summary"] = (
+            "Tools: bash(cmd, timeout_s?), read_board(after_seq?, kind?), finish(summary).\nAdditional tool: bench(reps=3)\n\nTask"
+        )
+        steps[1]["output_summary"] = json.dumps(
+            {
+                "content": [
+                    None,
+                    None,
+                    None,
+                    None,
+                    "quoting [truncated",
+                    "export password=x",
+                    False,
+                ][i],
+                "tool_calls": [{"name": "read_board", "arguments": {}}],
+            }
+        )
+        steps[2].update(tool="read_board", input_summary="{}", output_summary=obs)
+        if i == 1:
+            steps[2].pop("observation_complete")
+        rows.append(_make_trace_dict(attempt_id=str(i), tool_trace=steps))
+    for reason in ("missing_transcript", "invalid_transcript", "transcript_mismatch"):
+        steps = _episode("ls")
+        steps[2].update(observation_complete=False, observation_error=reason)
+        rows.append(_make_trace_dict(attempt_id=reason, tool_trace=steps))
+    source = tmp_path / "in"
+    source.write_text("\n".join(map(json.dumps, rows)))
+    out = tmp_path / "out"
+    assert main(["--in", str(source), "--out-dir", str(out), "--val-ratio", "0"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert (
+        report["chat_drops_by_reason"]
+        == json.loads((out / "manifest.json").read_text())["counts"]["chat_drops_by_reason"]
+        == {
+            "clipped_observation": 1,
+            "unknown_observation_provenance": 1,
+            "missing_transcript": 1,
+            "invalid_transcript": 1,
+            "transcript_mismatch": 1,
+            "invalid_unicode": 1,
+            "redacted_target": 1,
+            "invalid_or_incomplete": 1,
+        }
+    )
+    chats = [json.loads(line) for line in (out / "sft_train.jsonl").read_text().splitlines()]
+    assert sorted(row["messages"][2]["content"] for row in chats) == ["", "quoting [truncated"]
+    assert {"bench", "read_board"} <= {t["function"]["name"] for t in chats[0]["tools"]}
+    assert report["tool_schema_fallbacks"] == 0
+
+
+def test_serialized_guard_precedes_publication(tmp_path: Path) -> None:
+    source = tmp_path / "input"
+    source.write_text(json.dumps(_make_trace_dict()))
+    out = tmp_path / "out"
+    with (
+        patch(
+            "swarmlab.rlvr.corpus_bridge._serialize_jsonl",
+            return_value=b'{"nested":[{"\\u0061pi_key":"private-value"}]}\n',
+        ),
+        pytest.raises(ValueError, match="unsafe serialized"),
+    ):
+        build_corpus(source, out)
+    assert not list(out.glob("*.jsonl"))
+
+
+def test_truncated_after_finish_is_not_complete(tmp_path: Path) -> None:
+    steps = _episode("ls")
+    steps[0]["trajectory_clipped"] = True
+    source = tmp_path / "input"
+    source.write_text(json.dumps(_make_trace_dict(tool_trace=steps)))
+    report = build_corpus(source, tmp_path / "out")
+    assert report.chat_drops_by_reason == {"clipped_trajectory": 1}
+    assert report.sft_train_count + report.sft_val_count == 0
+
+
+def test_experimental_pairs_backfill(tmp_path: Path) -> None:
+    rows = [_make_trace_dict(tool_trace=_episode("ls"))]
+    for i, cmd in enumerate(["ls", "pwd", "pwd", "cat"]):
+        rows.append(
+            _make_trace_dict(
+                attempt_id=f"n{i}",
+                split="rlvr_negative",
+                verdict="fail",
+                promoted=False,
+                metric=None,
+                delta_pct=None,
+                reward=-1 + i / 10,
+                tool_trace=_episode(cmd),
+                patch_diff="diff --git a/x b/x\n+broken\n",
+            )
+        )
+    source = tmp_path / "in"
+    source.write_text("\n".join(map(json.dumps, rows)))
+    assert not build_corpus(source, tmp_path / "off", BridgeConfig(val_ratio=0)).dpo_train_count
+    cfg = BridgeConfig(val_ratio=0, include_dpo=True, max_pairs_per_problem=2)
+    report = build_corpus(source, tmp_path / "on", cfg)
+    assert (
+        report.dpo_train_count,
+        report.dpo_duplicate_decisions,
+        report.dpo_no_common_decision,
+    ) == (2, 1, 1)
+    assert report.tool_schema_fallbacks == 5
+    for row in rows:
+        row["base_sha"] = None
+    source.write_text("\n".join(map(json.dumps, rows)))
+    assert not build_corpus(source, tmp_path / "missing", cfg).dpo_train_count
+
+
+def test_incomplete_actions_and_seed_mismatch(tmp_path: Path) -> None:
+    steps = _episode("ls")
+    steps.insert(0, {"source": "journal", "tool": "llm.turn", "output_summary": "junk"})
+    records = [_make_trace_dict(tool_trace=steps)]
+    for idx, bad in enumerate(("{}", "{", "... [TRUNCATED]", "...[truncated 3 chars]...")):
+        broken = _episode("ls")
+        broken[1]["output_summary"] = bad
+        records.append(_make_trace_dict(attempt_id=f"bad{idx}", tool_trace=broken))
+    mismatch = _episode("ls")
+    mismatch[2]["tool"] = "read_file"
+    records.append(_make_trace_dict(attempt_id="unmatched", tool_trace=mismatch))
+    records.append(_make_trace_dict(attempt_id="legacy", tool_trace=[]))
+    records.append(
+        _make_trace_dict(
+            attempt_id="other",
+            split="rlvr_negative",
+            verdict="fail",
+            promoted=False,
+            metric=None,
+            delta_pct=None,
+            reward=-0.5,
+            tool_trace=_episode("cat", "Other seed"),
+        )
+    )
+    for aid in ("neg1", "neg2"):
+        records.append(
+            _make_trace_dict(
+                attempt_id=aid,
+                split="rlvr_negative",
+                verdict="fail",
+                promoted=False,
+                metric=None,
+                delta_pct=None,
+                reward=-0.5,
+                patch_diff="diff --git a/x b/x\n+broken\n",
+                tool_trace=_episode("cat"),
+            )
+        )
+    source = tmp_path / "records.jsonl"
+    source.write_text("\n".join(map(json.dumps, records)))
+    out = tmp_path / "out"
+    report = build_corpus(source, out, BridgeConfig(val_ratio=0.0, include_dpo=True))
+    assert report.sft_train_count == 1 and report.dpo_train_count == 1
+    counts = json.loads((out / "manifest.json").read_text())["counts"]
+    assert counts["invalid_or_incomplete_chats"] == 6
+    assert counts["dpo_context_mismatches"] == 1
+    assert counts["dpo_duplicate_decisions"] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -2511,7 +2964,7 @@ def test_r3_b4_bounded_deterministic_dpo_selection_on_equal_rewards(tmp_path: Pa
         rep = build_corpus(
             in_path,
             out_dir,
-            BridgeConfig(val_ratio=0.0, max_pairs_per_problem=5),
+            BridgeConfig(include_dpo=True, val_ratio=0.0, max_pairs_per_problem=5),
         )
 
     assert rep.dpo_train_count == 5
@@ -2600,7 +3053,7 @@ def test_r4_b4_near_equal_scores_match_exhaustive_ordering(tmp_path: Path) -> No
         rep = build_corpus(
             in_path,
             out_dir,
-            BridgeConfig(val_ratio=0.0, max_pairs_per_problem=limit),
+            BridgeConfig(include_dpo=True, val_ratio=0.0, max_pairs_per_problem=limit),
         )
         assert rep.dpo_train_count == limit
         dpo_rows = _read_jsonl(out_dir / "dpo_train.jsonl")
@@ -2658,7 +3111,7 @@ def test_r5_b4_tiny_positive_margins_terminate_in_constant_heap_work(tmp_path: P
         rep = build_corpus(
             in_path,
             out_dir,
-            BridgeConfig(val_ratio=0.0, max_pairs_per_problem=1),
+            BridgeConfig(include_dpo=True, val_ratio=0.0, max_pairs_per_problem=1),
         )
 
     assert rep.dpo_train_count == 0
@@ -2756,7 +3209,9 @@ def test_r3_b4_global_attempt_id_split_disjoint_across_problems(tmp_path: Path) 
     in_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
     out_dir = tmp_path / "global_split_out"
 
-    rep = build_corpus(in_path, out_dir, BridgeConfig(val_ratio=0.4, max_pairs_per_problem=32))
+    rep = build_corpus(
+        in_path, out_dir, BridgeConfig(include_dpo=True, val_ratio=0.4, max_pairs_per_problem=32)
+    )
     assert rep.sft_train_count > 0 and rep.sft_val_count > 0
     assert rep.dpo_train_count > 0 and rep.dpo_val_count > 0
 
@@ -2854,3 +3309,1991 @@ def test_r3_nb1_failed_baseline_row_mirrors_bakeoff_comparison() -> None:
     assert dec.verdict == "REJECT"
     assert not any("inconsistent with recomputed" in r for r in dec.reasons)
     assert dec.mean_delta is not None and abs(dec.mean_delta - expected_mean) < 1e-12
+
+
+# ---------------------------------------------------------------------------
+# Part 5: Round 5 unified secret guard, completeness, and provenance regressions
+# ---------------------------------------------------------------------------
+
+_R5_CANARY = "CANARY_SECRET_77419"
+
+
+def _r5_adversarial_payloads() -> list[tuple[str, str]]:
+    """Every credential form from R5 blockers 1-5 and Opus gaps (synthetic only)."""
+    c = _R5_CANARY
+    return [
+        # Blocker 1: 11 multiline assignment forms
+        ("ml_triple_dq", 'api_key = """\n' + c + '\n"""'),
+        ("ml_triple_sq", "api_key = '''\n" + c + "\n'''"),
+        ("ml_triple_r", 'api_key = r"""\n' + c + '\n"""'),
+        ("ml_triple_f", 'api_key = f"""\n' + c + '\n"""'),
+        ("ml_triple_b", "api_key = b'''\n" + c + "\n'''"),
+        ("ml_paren", 'api_key = (\n  "' + c + '"\n)'),
+        ("ml_backtick", "const api_key = `\n" + c + "\n`;"),
+        ("ml_backslash", "export API_KEY=\\\n" + c),
+        ("ml_backslash_ws", "export API_KEY=\\ \n" + c),
+        ("ml_yaml_comment", "api_key: # prod\n  " + c),
+        ("ml_yaml_anchor", "api_key: &a\n  " + c),
+        ("ml_yaml_tag", "api_key: !!str\n  " + c),
+        # Blocker 2: JSON-escaped URLs on localhost/IP/internal hosts + userinfo-only URLs
+        ("url_esc_localhost", r'{"url": "https:\/\/admin:' + c + r'@localhost:5432\/app"}'),
+        ("url_esc_ip", r"postgres:\/\/user:" + c + r"@10.0.0.1:5432\/prod"),
+        ("url_esc_internal", r"redis:\/\/:" + c + r"@redis-primary:6379\/0"),
+        ("url_userinfo_only", "https://" + c + "@10.0.0.1/org/repo.git"),
+        # Blocker 3: redactor/veto parity (must never crash build_corpus)
+        (
+            "pgp_block",
+            "-----BEGIN "
+            + "PGP PRIVATE KEY BLOCK-----\n"
+            + c
+            + "\n-----END "
+            + "PGP PRIVATE KEY BLOCK-----",
+        ),
+        ("underscore_sk", "foo_" + "sk" + "-" + c + "abcdef"),
+        ("underscore_jwt", "jwt_eyJhbGciOiJIUzI1NiJ9." + c + ".sig123456"),
+        ("unicode_sk", r"\u0073k-ant-api03-" + c),
+        ("unicode_ghp", r"\u0067hp_" + c + "12345"),
+        ("unicode_bearer", r"\u0042earer " + c + "token"),
+        ("unicode_url", r"https://admin:" + c + r"\u0040localhost:5432/db"),
+        # Blocker 4: PEM END-only tail, truncation-split, ASIA, suffixed vars, curl -u, xapp-, 5-part JWE
+        ("pem_end_tail", c + "\n-----END " + "RSA PRIVATE KEY-----"),
+        ("pgp_end_tail", c + "\n-----END " + "PGP PRIVATE KEY BLOCK-----"),
+        ("trunc_split_assign", "API_KEY=head\n...[truncated 92 chars]...\n" + c),
+        ("trunc_split_sk", "sk" + "-ant-api03-abcd\n...[truncated 92 chars]...\n" + c),
+        ("aws_asia", "AWS_ACCESS_KEY_ID=" + "AS" + "IAIOSFODNN7EXAMPLE"),
+        ("suffix_api_key", "OPENAI_API_KEY_PROD=" + c),
+        ("suffix_auth_token", "AUTH_TOKEN_V2=" + c),
+        ("suffix_db_password", "DB_PASSWORD_PRIMARY=" + c),
+        ("suffix_private_key", "PRIVATE_KEY_HEX=" + c),
+        ("curl_short_u", "curl -u admin:" + c + " https://example.invalid/api"),
+        ("curl_long_user", "curl --user admin:" + c + " https://example.invalid/api"),
+        ("curl_long_user_eq", "curl --user=admin:" + c + " https://example.invalid/api"),
+        ("slack_xapp", "xapp" + "-1-A0123-" + c),
+        ("jwe_5part_dir", "eyJhbGciOiJkaXIifQ..iv1234." + c + ".tag9012"),
+        ("jwe_5part_rsa", "eyJhbGciOiJSU0EifQ.enckey.iv1234." + c + ".tag9012"),
+        # Blocker 5: exempt-code prefix bypasses
+        ("exempt_token_semi", "token=0;" + c),
+        ("exempt_password_semi", "password=0;" + c),
+        ("exempt_input_or", 'secret: input.or("secret", "' + c + '")'),
+        ("exempt_type_comma", "password: str," + c),
+        ("exempt_type_semi", "api_key: str;" + c),
+        ("exempt_secret_true", "secret: true," + c),
+        ("exempt_dollar_pwd", "$PWD=" + c),
+        # Opus additions
+        ("cli_token_flag", "tool --token " + c),
+        ("cli_password_flag", "tool --password " + c),
+        ("passphrase_assign", "passphrase=" + c),
+        ("credentials_yaml", "credentials: " + c),
+        ("hf_token", "hf" + "_" + "aBcDeFgHiJkLmNoP123456"),
+        ("npm_token", "npm" + "_" + "aBcDeFgHiJkLmNoP123456"),
+        ("board_seed_hex", "SWARMLAB_BOARD_SEED=0123456789abcdef0123456789abcdef"),
+    ]
+
+
+def _make_r5_e2e_run(
+    run_dir: Path,
+    *,
+    attempt_id: str,
+    steps: list[dict[str, object]],
+    messages: list[dict[str, object]],
+    run_id: str = "run_r5",
+    problem_id: str = "prob_r5",
+    receipt_id: str = "rcpt_r5_0",
+    model_id: str = "oss:qwen3-coder",
+    witness_node: str = "node-r5",
+    traj_receipt_id: str | None = "rcpt_r5_0",
+    trans_receipt_id: str | None = "rcpt_r5_0",
+    include_traj_rid: bool = True,
+    include_trans_rid: bool = True,
+) -> None:
+    base_sha = "9ceee97713fe8b4602481994976cd52176591d5b"
+    (run_dir / "ledger" / "problems").mkdir(parents=True, exist_ok=True)
+    (run_dir / "ledger" / "attempts").mkdir(parents=True, exist_ok=True)
+    (run_dir / "ledger" / "receipts").mkdir(parents=True, exist_ok=True)
+    (run_dir / "ledger" / "trajectories").mkdir(parents=True, exist_ok=True)
+    (run_dir / "ledger" / "transcripts").mkdir(parents=True, exist_ok=True)
+
+    (run_dir / "status.json").write_text(json.dumps({"run_id": run_id}), encoding="utf-8")
+    (run_dir / "ledger" / "problems" / f"{problem_id}.json").write_text(
+        json.dumps(
+            {
+                "problem_id": problem_id,
+                "base_sha": base_sha,
+                "baseline_metric": 100.0,
+                "verifier": {"direction": "minimize"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    tid = hashlib.sha256(attempt_id.encode("utf-8")).hexdigest()
+    traj_doc: dict[str, object] = {
+        "problem_id": problem_id,
+        "attempt_id": attempt_id,
+        "trajectory_id": tid,
+        "steps": [
+            {("tool_name" if k == "tool" else k): v for k, v in step.items()} for step in steps
+        ],
+    }
+    if include_traj_rid:
+        traj_doc["receipt_id"] = traj_receipt_id
+    (run_dir / "ledger" / "trajectories" / f"{attempt_id}.jsonl").write_text(
+        json.dumps(traj_doc) + "\n", encoding="utf-8"
+    )
+    trans_doc: dict[str, object] = {
+        "problem_id": problem_id,
+        "attempt_id": attempt_id,
+        "trajectory_id": tid,
+        "transcript": {"messages": messages},
+    }
+    if include_trans_rid:
+        trans_doc["receipt_id"] = trans_receipt_id
+    (run_dir / "ledger" / "transcripts" / f"{tid}.json").write_text(
+        json.dumps(trans_doc), encoding="utf-8"
+    )
+    (run_dir / "ledger" / "attempts" / f"{attempt_id}.json").write_text(
+        json.dumps(
+            {
+                "attempt_id": attempt_id,
+                "problem_id": problem_id,
+                "base_sha": base_sha,
+                "model": {"family": "openai-compatible", "model_name": model_id},
+                "patch_diff": (
+                    "diff --git a/app.py b/app.py\n"
+                    "--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-slow()\n+fast()\n"
+                ),
+                "metadata": {"run_status": "submitted", "witness_node": witness_node},
+            }
+        ),
+        encoding="utf-8",
+    )
+    for idx, metric in enumerate((80.0, 81.0, 82.0)):
+        rid = receipt_id if idx == 0 else f"{receipt_id}_{idx}"
+        (run_dir / "ledger" / "receipts" / f"{rid}.json").write_text(
+            json.dumps(
+                {
+                    "receipt_id": rid,
+                    "attempt_id": attempt_id,
+                    "problem_id": problem_id,
+                    "verdict": "pass",
+                    "metric_value": metric,
+                    "evidence_level": 2,
+                    "security_acceptance": True,
+                    "environment_digest": "c" * 64,
+                    "replayed_from_base_sha": base_sha,
+                    "verified_at": f"2026-12-21T00:0{idx}:00+00:00",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+
+@pytest.mark.parametrize(("name", "payload"), _r5_adversarial_payloads())
+def test_r5_all_credential_forms_end_to_end_all_positions(
+    tmp_path: Path, name: str, payload: str
+) -> None:
+    """Every R5 credential form is redacted in context/metadata and dropped in targets, e2e."""
+    from swarmlab.rlvr._secret_guard import detect_credential, redact_secrets
+
+    assert detect_credential(payload) is not None, f"detector missed {name}"
+    redacted = redact_secrets(payload)
+    assert detect_credential(redacted) is None, f"redactor/detector disagree on {name}"
+
+    # Determine the secret token substring that must never survive in any artifact.
+    if _R5_CANARY in payload:
+        must_not_leak = _R5_CANARY
+    elif "AS" + "IA" in payload:
+        must_not_leak = "AS" + "IAIOSFODNN7EXAMPLE"
+    elif "aBcDeFgHiJkLmNoP123456" in payload:
+        must_not_leak = "aBcDeFgHiJkLmNoP123456"
+    else:
+        must_not_leak = "0123456789abcdef0123456789abcdef"
+
+    assert must_not_leak not in redacted, f"redact_secrets leaked {name}"
+
+    for position in ("system", "user", "tool_result", "assistant", "tool_arg", "metadata"):
+        run_dir = tmp_path / f"{name}_{position}_run"
+        steps = _episode(payload if position == "tool_arg" else "ls")
+        if position == "system":
+            steps[0]["input_summary"] = payload + "\n\nOptimize benchmark"
+        elif position == "user":
+            steps[0]["input_summary"] = "Use tools.\n\n" + payload
+        elif position == "tool_result":
+            steps[2]["output_summary"] = payload
+        elif position == "assistant":
+            act = json.loads(str(steps[1]["output_summary"]))
+            act["content"] = payload
+            steps[1]["output_summary"] = json.dumps(act)
+
+        msgs = _messages(steps)
+        if position == "system":
+            msgs[0]["content"] = payload
+            msgs[1]["content"] = "Optimize benchmark"
+        elif position == "user":
+            msgs[1]["content"] = payload
+        elif position == "assistant":
+            msgs[2]["content"] = payload
+
+        meta_kwargs: dict[str, Any] = {}
+        if position == "metadata":
+            meta_kwargs["run_id"] = payload
+            meta_kwargs["model_id"] = payload
+            meta_kwargs["witness_node"] = payload
+
+        _make_r5_e2e_run(
+            run_dir,
+            attempt_id=f"att_{name}_{position}",
+            steps=steps,
+            messages=msgs,
+            **meta_kwargs,
+        )
+        harvest_out = tmp_path / f"{name}_{position}_harvest.jsonl"
+        harvest_to_jsonl([run_dir], harvest_out, HarvestConfig(min_replicates=3))
+        assert must_not_leak not in harvest_out.read_text(encoding="utf-8"), (
+            f"leaked into harvest.jsonl for {name} @ {position}"
+        )
+
+        out_dir = tmp_path / f"{name}_{position}_corpus"
+        rep = build_corpus(harvest_out, out_dir, BridgeConfig(val_ratio=0.0, min_replicates=3))
+        for fname in (
+            "sft_train.jsonl",
+            "sft_val.jsonl",
+            "dpo_train.jsonl",
+            "dpo_val.jsonl",
+            "rlvr_tasks.jsonl",
+            "manifest.json",
+        ):
+            blob = (out_dir / fname).read_text(encoding="utf-8")
+            assert must_not_leak not in blob, f"leaked into {fname} for {name} @ {position}"
+
+        if position in ("assistant", "tool_arg"):
+            assert rep.sft_train_count == 0, f"target secret should drop episode: {name}@{position}"
+            assert rep.chat_drops_by_reason.get("redacted_target", 0) == 1
+        elif position in ("system", "user", "tool_result"):
+            assert rep.sft_train_count == 1, (
+                f"context secret should redact whole field: {name}@{position}"
+            )
+            row = _read_jsonl(out_dir / "sft_train.jsonl")[0]
+            emitted_msgs = cast(list[dict[str, object]], row["messages"])
+            if position == "system":
+                assert emitted_msgs[0]["content"] == "[REDACTED]"
+            elif position == "user":
+                assert emitted_msgs[1]["content"] == "[REDACTED]"
+            elif position == "tool_result":
+                assert emitted_msgs[3]["content"] == "[REDACTED]"
+
+
+def test_r5_ordinary_word_and_code_negatives_preserved(tmp_path: Path) -> None:
+    """Ordinary words with sk-, Rust PASSWD OnceLock, and benign code never trigger false positives."""
+    from swarmlab.rlvr._secret_guard import detect_credential, redact_secrets
+
+    benign_lines = [
+        "disk-throughput-bench.py",
+        "task-decomposition",
+        "risk-adjusted-notes.md",
+        "static PASSWD: OnceLock<String> = OnceLock::new();",
+        "self.token = token",
+        "self.token = self.slot, self.span, self.pos",
+        'eos_token = "<|endoftext|>"',
+        "pad_token = tokenizer.pad_token",
+        "next_token = logits.argmax(-1)",
+        "pwd = os.getcwd()",
+        "OLD_PWD=$(pwd)",
+        "def decode(token: int = 0) -> str:",
+        "def f(token: Optional[str] = None):",
+        "is_secret = False",
+        "is_secret: bool = False",
+        "let token = iter.next();",
+        "token := lexer.Next()",
+        "const token: Token = parse();",
+        '{"eos_token": "<|im_end|>"}',
+        '{"b": "1092", "s": [896, 1], "secret": false, "pow": 1}',
+        '--remap-path-prefix "$PWD=." --remap-path-prefix "$root=/rustc"',
+    ]
+    for sample in benign_lines:
+        assert detect_credential(sample) is None, f"false positive detection on {sample!r}"
+        assert redact_secrets(sample) == sample, f"false positive redaction on {sample!r}"
+
+    # End-to-end: all benign snippets survive intact inside assistant args and tool output.
+    joined = "\n".join(benign_lines)
+    steps = _episode(joined)
+    steps[2]["output_summary"] = joined
+    run_dir = tmp_path / "benign_run"
+    _make_r5_e2e_run(run_dir, attempt_id="att_benign", steps=steps, messages=_messages(steps))
+    harvest_out = tmp_path / "benign.jsonl"
+    harvest_to_jsonl([run_dir], harvest_out)
+    out_dir = tmp_path / "benign_corpus"
+    rep = build_corpus(harvest_out, out_dir, BridgeConfig(val_ratio=0.0))
+    assert rep.sft_train_count == 1
+    row = _read_jsonl(out_dir / "sft_train.jsonl")[0]
+    msgs = cast(list[dict[str, object]], row["messages"])
+    assert msgs[3]["content"] == joined
+
+
+def test_r5_blocker7_truncated_tool_arg_leaves_and_system_rejected(tmp_path: Path) -> None:
+    """Truncated argument leaves (`... [TRUNCATED]`) and clipped system prompts never enter SFT."""
+    # Case 1: write_file argument leaf ending in "... [TRUNCATED]"
+    steps_write = _episode("ls")
+    write_args = {"path": "src/a.py", "content": "def f():\n    return 1... [TRUNCATED]"}
+    steps_write[1]["output_summary"] = json.dumps(
+        {"content": "Writing file", "tool_calls": [{"name": "write_file", "arguments": write_args}]}
+    )
+    steps_write[2].update(
+        tool="write_file", input_summary=json.dumps(write_args), output_summary="ok"
+    )
+
+    # Case 2: bash argument leaf ending in "... [TRUNCATED]"
+    steps_bash = _episode("echo hi... [TRUNCATED]")
+
+    # Case 3: system prompt ending in "... [TRUNCATED]" before "\n\n" + task
+    steps_sys = _episode("ls")
+    steps_sys[0]["input_summary"] = "Use tools... [TRUNCATED]\n\nOptimize benchmark"
+
+    rows = [
+        _make_trace_dict(attempt_id="trunc_write", tool_trace=steps_write),
+        _make_trace_dict(attempt_id="trunc_bash", tool_trace=steps_bash),
+        _make_trace_dict(attempt_id="trunc_sys", tool_trace=steps_sys),
+    ]
+    source = tmp_path / "trunc_leaves.jsonl"
+    source.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    out = tmp_path / "trunc_out"
+    rep = build_corpus(source, out, BridgeConfig(val_ratio=0.0))
+    assert rep.sft_train_count == 0
+    assert rep.chat_drops_by_reason == {"invalid_or_incomplete": 3}
+    assert not (out / "sft_train.jsonl").read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("case", "traj_rid", "trans_rid", "inc_traj", "inc_trans"),
+    [
+        ("traj_only", "rcpt_r5_0", None, True, False),
+        ("trans_forged_only", None, "rcpt_FORGED_999", False, True),
+        (
+            "both_forged_not_in_ledger",
+            "rcpt_FORGED_NOT_IN_LEDGER",
+            "rcpt_FORGED_NOT_IN_LEDGER",
+            True,
+            True,
+        ),
+    ],
+)
+def test_r5_blocker8_forged_or_mismatched_receipt_id_rejected(
+    tmp_path: Path,
+    case: str,
+    traj_rid: str | None,
+    trans_rid: str | None,
+    inc_traj: bool,
+    inc_trans: bool,
+) -> None:
+    """Forged or asymmetric receipt_id on trajectory/transcript fails closed as transcript_mismatch."""
+    run_dir = tmp_path / f"run_{case}"
+    steps = _episode("ls")
+    _make_r5_e2e_run(
+        run_dir,
+        attempt_id=f"att_{case}",
+        steps=steps,
+        messages=_messages(steps),
+        traj_receipt_id=traj_rid,
+        trans_receipt_id=trans_rid,
+        include_traj_rid=inc_traj,
+        include_trans_rid=inc_trans,
+    )
+    harvest_out = tmp_path / f"{case}.jsonl"
+    hrep = harvest_to_jsonl([run_dir], harvest_out)
+    assert hrep.unverified_transcripts == 1
+    out = tmp_path / f"out_{case}"
+    brep = build_corpus(harvest_out, out, BridgeConfig(val_ratio=0.0))
+    assert brep.sft_train_count == 0
+    assert brep.chat_drops_by_reason == {"transcript_mismatch": 1}
+
+
+def test_r5_row_level_drop_continues_build_and_records_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A suspicious serialized row is dropped with record_id+reason in manifest while clean rows publish."""
+    from swarmlab.rlvr import corpus_bridge as b
+
+    good_rec = _make_trace_dict(attempt_id="att_clean_row", receipt_id="rcpt_clean_row")
+    bad_rec = _make_trace_dict(attempt_id="att_bad_row", receipt_id="rcpt_bad_row")
+    bad_rid = str(bad_rec["record_id"])
+    source = tmp_path / "mixed.jsonl"
+    source.write_text(json.dumps(good_rec) + "\n" + json.dumps(bad_rec) + "\n", encoding="utf-8")
+
+    # Simulate an unsafe value slipping into one serialized SFT row only.
+    real_check = b._check_serialized_row
+
+    def injected_check(row: dict[str, object], extras: tuple[str, ...]) -> str | None:
+        meta = row.get("metadata")
+        if isinstance(meta, dict) and cast(dict[str, object], meta).get("record_id") == bad_rid:
+            return "key_value_leak"
+        return real_check(row, extras)
+
+    monkeypatch.setattr(b, "_check_serialized_row", injected_check)
+    out = tmp_path / "row_drop_out"
+    rep = build_corpus(source, out, BridgeConfig(val_ratio=0.0))
+    assert rep.sft_train_count == 1
+    assert rep.dropped_unsafe_rows == 1
+    assert rep.unsafe_row_drops_by_reason == {"key_value_leak": 1}
+
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["counts"]["dropped_unsafe_rows"] == 1
+    assert manifest["dropped_unsafe_rows"] == [
+        {
+            "artifact": "sft_train.jsonl",
+            "record_id": bad_rid,
+            "reason": "key_value_leak",
+        }
+    ]
+    published = _read_jsonl(out / "sft_train.jsonl")
+    assert len(published) == 1
+    assert cast(dict[str, object], published[0]["metadata"])["attempt_id"] == "att_clean_row"
+
+
+def test_r5_secrets_file_cli_and_no_logging_in_manifest(tmp_path: Path) -> None:
+    """Known live secret values passed via --secrets-file are redacted/dropped and never logged."""
+    live_secret_a = "synthetic-live-pool-key-alpha-99812"
+    live_secret_b = "synthetic-live-pool-key-beta-77451"
+    sec_file = tmp_path / "live_secrets.txt"
+    sec_file.write_text(f"{live_secret_a}\n\n{live_secret_b}\n", encoding="utf-8")
+
+    # Episode 1: secret in tool_result (context -> redacted whole field, episode kept)
+    run_ctx = tmp_path / "run_ctx"
+    steps_ctx = _episode("ls")
+    steps_ctx[2]["output_summary"] = f"loaded {live_secret_a} from env"
+    _make_r5_e2e_run(
+        run_ctx, attempt_id="att_ctx_sf", steps=steps_ctx, messages=_messages(steps_ctx)
+    )
+
+    # Episode 2: secret in assistant arg (target -> episode dropped)
+    run_tgt = tmp_path / "run_tgt"
+    steps_tgt = _episode(f"echo {live_secret_b}")
+    _make_r5_e2e_run(
+        run_tgt, attempt_id="att_tgt_sf", steps=steps_tgt, messages=_messages(steps_tgt)
+    )
+
+    harvest_out = tmp_path / "sf_harvest.jsonl"
+    from swarmlab.rlvr.trace_harvester import main as harvester_main
+
+    assert (
+        harvester_main(
+            [
+                "--run-dir",
+                str(run_ctx),
+                "--run-dir",
+                str(run_tgt),
+                "--out",
+                str(harvest_out),
+                "--secrets-file",
+                str(sec_file),
+            ]
+        )
+        == 0
+    )
+    h_blob = harvest_out.read_text(encoding="utf-8")
+    assert live_secret_a not in h_blob and live_secret_b not in h_blob
+
+    out_dir = tmp_path / "sf_corpus"
+    assert (
+        corpus_bridge_main(
+            [
+                "--in",
+                str(harvest_out),
+                "--out-dir",
+                str(out_dir),
+                "--val-ratio",
+                "0",
+                "--secrets-file",
+                str(sec_file),
+            ]
+        )
+        == 0
+    )
+    for fname in ("sft_train.jsonl", "sft_val.jsonl", "rlvr_tasks.jsonl", "manifest.json"):
+        blob = (out_dir / fname).read_text(encoding="utf-8")
+        assert live_secret_a not in blob
+        assert live_secret_b not in blob
+        assert str(sec_file) not in blob
+        assert "live_secrets.txt" not in blob
+
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["config"]["extra_secrets_files_count"] == 1
+    assert manifest["counts"]["splits"]["sft_train"] == 1
+    assert manifest["counts"]["chat_drops_by_reason"].get("redacted_target") == 1
+
+
+def test_r5_strict_errors_do_not_echo_secrets_and_manifest_veto_atomic(tmp_path: Path) -> None:
+    """Strict-mode errors never echo raw secret values, and symlinked secrets file fails closed."""
+    fake_ant = "sk" + "-ant-api03-strict-error-canary-123456"
+    bad = _make_trace_dict()
+    bad["direction"] = fake_ant
+    src = tmp_path / "strict_bad.jsonl"
+    src.write_text(json.dumps(bad) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError) as exc_info:
+        build_corpus(src, tmp_path / "strict_out", BridgeConfig(strict=True))
+    assert fake_ant not in str(exc_info.value)
+
+    # Duplicate key error also never echoes secret key name.
+    dup_src = tmp_path / "dup_bad.jsonl"
+    dup_src.write_text(f'{{"{fake_ant}": 1, "{fake_ant}": 2}}\n', encoding="utf-8")
+    with pytest.raises(ValueError) as dup_exc:
+        build_corpus(dup_src, tmp_path / "dup_out", BridgeConfig(strict=True))
+    assert fake_ant not in str(dup_exc.value)
+
+
+def _add_r6_attempt(
+    run_dir: Path,
+    *,
+    attempt_id: str,
+    steps: list[dict[str, object]],
+    messages: list[dict[str, object]],
+    problem_id: str = "prob_r6",
+    verdict: str = "pass",
+    metric: float = 80.0,
+    model_id: str = "oss:qwen3-coder",
+    witness_node: str = "node-r6",
+    patch_diff: str | None = None,
+) -> None:
+    base_sha = "9ceee97713fe8b4602481994976cd52176591d5b"
+    for sub in ("problems", "attempts", "receipts", "trajectories", "transcripts"):
+        (run_dir / "ledger" / sub).mkdir(parents=True, exist_ok=True)
+    if not (run_dir / "status.json").exists():
+        (run_dir / "status.json").write_text(json.dumps({"run_id": "run_r6"}), encoding="utf-8")
+    prob_path = run_dir / "ledger" / "problems" / f"{problem_id}.json"
+    if not prob_path.exists():
+        prob_path.write_text(
+            json.dumps(
+                {
+                    "problem_id": problem_id,
+                    "base_sha": base_sha,
+                    "baseline_metric": 100.0,
+                    "verifier": {"direction": "minimize"},
+                }
+            ),
+            encoding="utf-8",
+        )
+    tid = hashlib.sha256(attempt_id.encode("utf-8")).hexdigest()
+    receipt_id = f"rcpt_{attempt_id}_0"
+    traj_doc: dict[str, object] = {
+        "problem_id": problem_id,
+        "attempt_id": attempt_id,
+        "trajectory_id": tid,
+        "receipt_id": receipt_id,
+        "steps": [
+            {("tool_name" if k == "tool" else k): v for k, v in step.items()} for step in steps
+        ],
+    }
+    (run_dir / "ledger" / "trajectories" / f"{attempt_id}.jsonl").write_text(
+        json.dumps(traj_doc) + "\n", encoding="utf-8"
+    )
+    trans_doc: dict[str, object] = {
+        "problem_id": problem_id,
+        "attempt_id": attempt_id,
+        "trajectory_id": tid,
+        "receipt_id": receipt_id,
+        "transcript": {"messages": messages},
+    }
+    (run_dir / "ledger" / "transcripts" / f"{tid}.json").write_text(
+        json.dumps(trans_doc), encoding="utf-8"
+    )
+    diff = (
+        patch_diff
+        if patch_diff is not None
+        else (
+            "diff --git a/app.py b/app.py\n"
+            f"--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-slow_{attempt_id}()\n+fast_{attempt_id}()\n"
+        )
+    )
+    (run_dir / "ledger" / "attempts" / f"{attempt_id}.json").write_text(
+        json.dumps(
+            {
+                "attempt_id": attempt_id,
+                "problem_id": problem_id,
+                "base_sha": base_sha,
+                "model": {"family": "openai-compatible", "model_name": model_id},
+                "patch_diff": diff,
+                "metadata": {"run_status": "submitted", "witness_node": witness_node},
+            }
+        ),
+        encoding="utf-8",
+    )
+    for idx in range(3):
+        rid = receipt_id if idx == 0 else f"rcpt_{attempt_id}_{idx}"
+        (run_dir / "ledger" / "receipts" / f"{rid}.json").write_text(
+            json.dumps(
+                {
+                    "receipt_id": rid,
+                    "attempt_id": attempt_id,
+                    "problem_id": problem_id,
+                    "verdict": verdict,
+                    "metric_value": metric + idx * 0.1,
+                    "evidence_level": 2,
+                    "security_acceptance": True,
+                    "environment_digest": "c" * 64,
+                    "replayed_from_base_sha": base_sha,
+                    "verified_at": f"2026-12-21T00:0{idx}:00+00:00",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+
+def _r6_generated_variants(canary: str) -> list[tuple[str, str]]:
+    """Generate matrix of key styles, assignment syntaxes, value shapes, headers, URLs, and CLI flags."""
+    variants: list[tuple[str, str]] = []
+    # 1. Key-style x syntax x value-shape matrix (Blockers 1, 4, 5).
+    keys = (
+        "accessToken",
+        "clientSecret",
+        "refreshToken",
+        "awsAccessKeyId",
+        "apiKeyProd",
+        "dbPasswordProd",
+        "dbPass",
+        "TOKEN_PROD",
+        "TOKEN_V2",
+        "SECRET_PROD",
+        "SECRET_V2",
+        "PWD_PROD",
+        "TOKEN_VALUE",
+        "SECRET_HEX",
+        "API_KEYS",
+        "PASSWORDS",
+        "AUTH_TOKENS",
+        "CLIENT_SECRETS",
+        "PRIVATE_KEYS",
+        "DB_PASS",
+        "REDIS_PASS",
+        "SMTP_PASS",
+        "DB_PASS_PROD",
+    )
+    syntaxes: tuple[tuple[str, Callable[[str, str], str]], ...] = (
+        ("eq_quoted", lambda k, v: f'{k} = "{v}"'),
+        ("eq_bare", lambda k, v: f"{k}={v}"),
+        ("json_pair", lambda k, v: f'{{"{k}": "{v}"}}'),
+        ("subscript", lambda k, v: f'os.environ["{k}"] = "{v}"'),
+        ("list_val", lambda k, v: f'{k} = ["{v}"]'),
+        ("ml_call", lambda k, v: f'{k} = Secret(\n    "{v}"\n)'),
+        ("ml_yaml", lambda k, v: f"{k}: first_part\n  {v}"),
+        ("cli_long_eq", lambda k, v: f"tool --{k}={v}"),
+        ("cli_long_sp", lambda k, v: f"tool --{k} {v}"),
+        ("cli_single", lambda k, v: f"gotool -{k}={v}"),
+    )
+    for idx, key in enumerate(keys):
+        # Cycle across all syntaxes and also hit every syntax at least twice.
+        for s_off in (0, 3, 7):
+            s_name, builder = syntaxes[(idx + s_off) % len(syntaxes)]
+            variants.append((f"k_{key}_{s_name}", builder(key, canary)))
+
+    # 2. Blocker 2: code & type-annotation exemption bypasses.
+    variants.extend(
+        [
+            ("b2_dotted_caps", f"secret = v1.prod.{canary}"),
+            ("b2_dotted_alnum", "token = live.q7z9m2.p4w8v3"),
+            ("b2_paren_bang", f"pwd = Pass(2026)!{canary}"),
+            ("b2_bracket_bang", f"secret = MyPass[2026]!{canary}"),
+            ("b2_comment_tail", f"token = iter.next() # {canary}"),
+            ("b2_type_union", f"api_key: str | {canary}"),
+            ("b2_type_ctor", f"api_key: Secret = Secret({canary})"),
+            ("b2_type_generic", f"api_key: Option<{canary}>"),
+            ("b2_type_return", f"api_key: str -> {canary}"),
+            ("b2_type_let", f"api_key: str; let x = {canary}"),
+            ("b2_eq_canary", f"token == {canary}"),
+        ]
+    )
+
+    # 3. Blocker 4 + Opus Blocker: multiline expressions, auth headers, URL edge cases.
+    variants.extend(
+        [
+            ("b4_heredoc", f"API_KEY=$(cat <<EOF\n{canary}\nEOF\n)"),
+            ("b4_getenv_ml", f'api_key = os.getenv(\n    "K", "{canary}"\n)'),
+            ("b4_go_struct", f'api_key := KeyStruct{{\n    Val: "{canary}",\n}}'),
+            ("b4_concat_tq", f'api_key = prefix + """\n{canary}\n"""'),
+            ("b4_auth_digest", f'Authorization: Digest username="admin", response="{canary}"'),
+            (
+                "b4_auth_aws4",
+                f"Authorization: AWS4-HMAC-SHA256 SignedHeaders=host, Signature={canary}",
+            ),
+            (
+                "b4_auth_oauth",
+                f'Authorization: OAuth oauth_consumer_key="k", oauth_signature="{canary}"',
+            ),
+            ("b4_url_at_pw", f"postgres://admin:P@ss_{canary}@10.0.0.1:5432/db"),
+            ("b4_url_over256", f"https://{'a' * 260}:{canary}@10.0.0.1:5432/db"),
+            ("opus_bearer_nl", f"Bearer\n{canary}abcdefgh"),
+            ("opus_auth_bearer_nl_indent", f"Authorization: Bearer\n  {canary}abcdefgh"),
+            ("opus_auth_bearer_nl_bare", f"Authorization: Bearer\n{canary}abcdefgh"),
+        ]
+    )
+
+    # 4. Blocker 5 + Neon notes: subscript headers, CLI short flags, extra provider prefixes.
+    variants.extend(
+        [
+            ("b5_hdr_auth", f'headers["Authorization"] = "Custom {canary}"'),
+            ("b5_hdr_xapi", f'headers["X-Api-Key"] = "{canary}"'),
+            ("b5_flag_uscore", f"tool --api_key={canary}"),
+            ("b5_flag_suffix", f"tool --api-key-prod={canary}"),
+            ("b5_flag_go_sp", f"gotool -token {canary}"),
+            (
+                "b5_curl_long_flags",
+                "curl " + ("-H 'X-Pad: val' " * 20) + f"-uadmin:{canary} https://example.invalid",
+            ),
+            ("b5_redis_a", f"redis-cli -a {canary}"),
+            ("b5_mysql_p", f"mysql -u root -p{canary}"),
+            ("b5_sshpass_p", f"sshpass -p {canary} ssh host"),
+            ("prov_stripe", "sk" + "_live_1234567890abcdef" + canary.replace("_", "")),
+            ("prov_pypi", "pypi-AgEIcHlwaS5vcmc_" + canary),
+            ("prov_jwt_pad", f"eyJhbGciOiJIUzI1NiJ9.{canary}.sig123456=="),
+        ]
+    )
+    return variants
+
+
+def test_r6_generated_variants_e2e_all_positions_and_dpo(tmp_path: Path) -> None:
+    """Every R6 generated variant never leaks across system/user/tool/assistant/args/meta/patch/DPO."""
+    from swarmlab.rlvr._secret_guard import detect_credential, redact_secrets
+
+    canary = "R6_CANARY_98231"
+    variants = _r6_generated_variants(canary)
+
+    # Fast in-process unit invariant check across the full generated matrix.
+    for name, payload in variants:
+        assert detect_credential(payload) is not None, f"detector missed {name}: {payload!r}"
+        red = redact_secrets(payload)
+        assert detect_credential(red) is None, f"parity failed for {name}: {red!r}"
+        must_hide = "q7z9m2" if "q7z9m2" in payload else canary
+        assert must_hide not in red, f"redact_secrets leaked {name}: {red!r}"
+
+    # Batch ALL variants into ONE shared run_dir covering all 8 positions (fast single harvest+bridge).
+    run_dir = tmp_path / "r6_shared_run"
+    positions = ("system", "user", "tool_obs", "assistant", "tool_arg", "metadata", "patch_diff")
+    expected_sft_surviving = 0
+    expected_target_drops = 0
+
+    # Add a clean positive + weaker positive/negative for DPO pairing with shared context.
+    dpo_task = "Optimize DPO target"
+    dpo_win_steps = _episode("pytest -q dpo_clean_win", task=dpo_task)
+    dpo_win_msgs = _messages(dpo_win_steps)
+    dpo_win_msgs[1]["content"] = dpo_task
+    _add_r6_attempt(
+        run_dir,
+        attempt_id="att_r6_dpo_win",
+        problem_id="prob_r6_dpo",
+        steps=dpo_win_steps,
+        messages=dpo_win_msgs,
+        verdict="pass",
+        metric=70.0,
+    )
+    expected_sft_surviving += 1
+
+    # DPO rejected candidate carrying R6 camelCase + Authorization Bearer\n secrets in assistant/tool_arg.
+    dpo_bad_steps = _episode(f"curl -H 'Authorization: Bearer\n  {canary}'", task=dpo_task)
+    dpo_bad_steps[1]["output_summary"] = json.dumps(
+        {
+            "content": f'const accessToken = "{canary}";',
+            "tool_calls": [
+                {
+                    "name": "bash",
+                    "arguments": {"cmd": f"curl -H 'Authorization: Bearer\n  {canary}'"},
+                }
+            ],
+        }
+    )
+    dpo_bad_msgs = _messages(dpo_bad_steps)
+    dpo_bad_msgs[1]["content"] = dpo_task
+    dpo_bad_msgs[2]["content"] = f'const accessToken = "{canary}";'
+    _add_r6_attempt(
+        run_dir,
+        attempt_id="att_r6_dpo_bad_rej",
+        problem_id="prob_r6_dpo",
+        steps=dpo_bad_steps,
+        messages=dpo_bad_msgs,
+        verdict="pass",
+        metric=99.5,
+    )
+    expected_target_drops += 1
+
+    # Also test Opus's exact "Authorization: Bearer\n  <token>" in BOTH tool_obs and tool_arg explicitly.
+    opus_auth_nl = f"Authorization: Bearer\n  {canary}abcdefgh"
+    explicit_pairs: list[tuple[str, str, str]] = [
+        ("opus_auth_tool_obs", "tool_obs", opus_auth_nl),
+        ("opus_auth_tool_arg", "tool_arg", opus_auth_nl),
+        ("opus_bearer_tool_obs", "tool_obs", f"Bearer\n{canary}abcdefgh"),
+        ("opus_bearer_tool_arg", "tool_arg", f"Bearer\n{canary}abcdefgh"),
+    ]
+    for idx, (name, payload) in enumerate(variants):
+        pos = positions[idx % len(positions)]
+        explicit_pairs.append((name, pos, payload))
+
+    for idx, (_name, pos, payload) in enumerate(explicit_pairs):
+        aid = f"att_r6_{idx:03d}"
+        if pos == "system":
+            steps = _episode(f"pytest -q {aid}", task="Clean user prompt")
+            steps[0]["input_summary"] = f"Use tools.\n{payload}\n\nClean user prompt"
+            msgs = _messages(steps)
+            msgs[0]["content"] = f"Use tools.\n{payload}"
+            msgs[1]["content"] = "Clean user prompt"
+            _add_r6_attempt(run_dir, attempt_id=aid, steps=steps, messages=msgs)
+            expected_sft_surviving += 1
+        elif pos == "user":
+            steps = _episode(f"pytest -q {aid}", task=f"Fix issue:\n{payload}")
+            msgs = _messages(steps)
+            msgs[1]["content"] = f"Fix issue:\n{payload}"
+            _add_r6_attempt(run_dir, attempt_id=aid, steps=steps, messages=msgs)
+            expected_sft_surviving += 1
+        elif pos == "tool_obs":
+            steps = _episode(f"pytest -q {aid}")
+            steps[2]["output_summary"] = f"log line:\n{payload}\ndone"
+            msgs = _messages(steps)
+            _add_r6_attempt(run_dir, attempt_id=aid, steps=steps, messages=msgs)
+            expected_sft_surviving += 1
+        elif pos == "assistant":
+            steps = _episode(f"pytest -q {aid}")
+            steps[1]["output_summary"] = json.dumps(
+                {
+                    "content": f"Checked:\n{payload}",
+                    "tool_calls": [{"name": "bash", "arguments": {"cmd": f"pytest -q {aid}"}}],
+                }
+            )
+            msgs = _messages(steps)
+            msgs[2]["content"] = f"Checked:\n{payload}"
+            _add_r6_attempt(run_dir, attempt_id=aid, steps=steps, messages=msgs)
+            expected_target_drops += 1
+        elif pos == "tool_arg":
+            steps = _episode(payload)
+            msgs = _messages(steps)
+            _add_r6_attempt(run_dir, attempt_id=aid, steps=steps, messages=msgs)
+            expected_target_drops += 1
+        elif pos == "metadata":
+            steps = _episode(f"pytest -q {aid}")
+            msgs = _messages(steps)
+            _add_r6_attempt(
+                run_dir,
+                attempt_id=aid,
+                steps=steps,
+                messages=msgs,
+                witness_node=f"node-{payload}",
+                model_id=f"model-{payload}",
+            )
+            expected_sft_surviving += 1
+        elif pos == "patch_diff":
+            steps = _episode(f"pytest -q {aid}")
+            msgs = _messages(steps)
+            patch = (
+                "diff --git a/cfg.py b/cfg.py\n--- a/cfg.py\n+++ b/cfg.py\n@@ -1 +1 @@\n-x=1\n"
+                + "\n".join("+" + ln for ln in payload.splitlines())
+                + "\n"
+            )
+            _add_r6_attempt(run_dir, attempt_id=aid, steps=steps, messages=msgs, patch_diff=patch)
+            expected_sft_surviving += 1
+
+    harvest_out = tmp_path / "r6_harvest.jsonl"
+    harvest_to_jsonl([run_dir], harvest_out, HarvestConfig(include_negatives=True))
+    corpus_dir = tmp_path / "r6_corpus"
+    rep = build_corpus(harvest_out, corpus_dir, BridgeConfig(val_ratio=0.0, include_dpo=True))
+
+    # Zero leaks across harvest.jsonl, all 5 output JSONLs, and manifest.json!
+    for check_path in (
+        harvest_out,
+        corpus_dir / "sft_train.jsonl",
+        corpus_dir / "sft_val.jsonl",
+        corpus_dir / "dpo_train.jsonl",
+        corpus_dir / "dpo_val.jsonl",
+        corpus_dir / "rlvr_tasks.jsonl",
+        corpus_dir / "manifest.json",
+    ):
+        blob = check_path.read_text(encoding="utf-8")
+        assert canary not in blob, f"LEAK of {canary} in {check_path.name}"
+        assert "q7z9m2" not in blob, f"LEAK of q7z9m2 in {check_path.name}"
+
+    assert rep.dropped_unsafe_rows == 0
+    assert rep.chat_drops_by_reason.get("redacted_target") == expected_target_drops
+    assert rep.sft_train_count >= expected_sft_surviving - len(explicit_pairs) // 7
+
+
+def test_r6_blocker3_prompt_blankline_split_verified_and_unverified(tmp_path: Path) -> None:
+    """Blocker 3: blank line inside PGP/multiline secret in system never leaks body into user."""
+    canary = "PGP_BODY_CANARY_66219"
+    pgp_sys = (
+        "Tools: write_file, finish.\n"
+        "-----BEGIN "
+        + "PGP PRIVATE KEY BLOCK-----\n"
+        + "Version: GnuPG v2\n\n"
+        + f"lQOYBF_{canary}_BODY"
+    )
+    tq_sys = f'Tools: bash, finish.\napi_key = """\n\n{canary}\n"""'
+    yaml_sys = f"Tools: bash, finish.\napi_key: |\n\n  {canary}"
+    user_task = "Optimize app.py cleanly"
+
+    run_dir = tmp_path / "r6_b3_run"
+    for idx, sys_text in enumerate((pgp_sys, tq_sys, yaml_sys)):
+        steps = _episode(f"pytest -q b3_{idx}", task=user_task)
+        steps[0]["input_summary"] = sys_text + "\n\n" + user_task
+        msgs = _messages(steps)
+        msgs[0]["content"] = sys_text
+        msgs[1]["content"] = user_task
+        _add_r6_attempt(
+            run_dir,
+            attempt_id=f"att_b3_{idx}",
+            problem_id="prob_b3",
+            steps=steps,
+            messages=msgs,
+            metric=75.0 + idx,
+        )
+
+    # Add a weaker passing DPO candidate sharing the same PGP system prompt.
+    neg_steps = _episode("pytest -q b3_neg", task=user_task)
+    neg_steps[0]["input_summary"] = pgp_sys + "\n\n" + user_task
+    neg_msgs = _messages(neg_steps)
+    neg_msgs[0]["content"] = pgp_sys
+    neg_msgs[1]["content"] = user_task
+    _add_r6_attempt(
+        run_dir,
+        attempt_id="att_b3_neg",
+        problem_id="prob_b3",
+        steps=neg_steps,
+        messages=neg_msgs,
+        verdict="pass",
+        metric=99.5,
+    )
+
+    harvest_out = tmp_path / "b3_harvest.jsonl"
+    harvest_to_jsonl([run_dir], harvest_out, HarvestConfig(include_negatives=True))
+    corpus_dir = tmp_path / "b3_corpus"
+    rep = build_corpus(harvest_out, corpus_dir, BridgeConfig(val_ratio=0.0, include_dpo=True))
+    assert rep.sft_train_count == 3
+    assert rep.dpo_train_count >= 1
+
+    for check_path in (
+        harvest_out,
+        corpus_dir / "sft_train.jsonl",
+        corpus_dir / "dpo_train.jsonl",
+        corpus_dir / "rlvr_tasks.jsonl",
+        corpus_dir / "manifest.json",
+    ):
+        assert canary not in check_path.read_text(encoding="utf-8")
+
+    # Unterminated PGP and multiline secrets in system fail closed on BOTH system and user
+    # so a forged or mid-block prompt_split_index can never leak body lines into user.
+    for row in _read_jsonl(corpus_dir / "sft_train.jsonl"):
+        msgs = cast(list[dict[str, object]], row["messages"])
+        assert msgs[0] == {"role": "system", "content": "[REDACTED]"}
+        assert msgs[1] == {"role": "user", "content": "[REDACTED]"}
+
+    # Unverified legacy harvest.jsonl WITHOUT prompt_split_index fails closed on BOTH parts.
+    legacy = _make_trace_dict(attempt_id="att_b3_legacy", receipt_id="rcpt_b3_legacy")
+    legacy_steps = cast(list[dict[str, object]], legacy["tool_trace"])
+    legacy_steps[0]["input_summary"] = pgp_sys + "\n\n" + user_task
+    legacy_src = tmp_path / "legacy_b3.jsonl"
+    legacy_src.write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+    legacy_out = tmp_path / "legacy_b3_out"
+    legacy_rep = build_corpus(legacy_src, legacy_out, BridgeConfig(val_ratio=0.0))
+    assert legacy_rep.sft_train_count == 1
+    assert canary not in (legacy_out / "sft_train.jsonl").read_text(encoding="utf-8")
+    legacy_msgs = cast(
+        list[dict[str, object]], _read_jsonl(legacy_out / "sft_train.jsonl")[0]["messages"]
+    )
+    assert legacy_msgs[0]["content"] == "[REDACTED]"
+    assert legacy_msgs[1]["content"] == "[REDACTED]"
+
+
+def test_r6_blocker7_strict_errors_and_secrets_file_symlink_no_leak(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Blocker 7: strict validation errors and --secrets-file symlink errors never echo secrets/paths."""
+    canary = "STRICT_VAL_CANARY_77312"
+    bad_fields = (
+        ("schema_version", canary),
+        ("evidence_level", canary),
+        ("replicates", canary),
+        ("promoted", canary),
+        ("metric", canary),
+        ("reward", canary),
+        ("security_acceptance_meta", canary),
+    )
+    for field_name, val in bad_fields:
+        rec = _make_trace_dict()
+        if field_name == "security_acceptance_meta":
+            cast(dict[str, object], rec["witness_meta"])["security_acceptance"] = val
+        else:
+            rec[field_name] = val
+        src = tmp_path / f"strict_{field_name}.jsonl"
+        src.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+        with pytest.raises(SystemExit) as exc_sys:
+            corpus_bridge_main(
+                ["--in", str(src), "--out-dir", str(tmp_path / f"out_{field_name}"), "--strict"]
+            )
+        captured = capsys.readouterr()
+        assert exc_sys.value.code == 2
+        assert canary not in captured.err, f"strict error for {field_name} leaked canary"
+        assert canary not in captured.out
+
+    # Symlinked --secrets-file via CLI must not echo the secret directory or filename.
+    priv_dir = tmp_path / "secret_vault_dir_77312"
+    priv_dir.mkdir()
+    real_sec = priv_dir / "prod_keys.txt"
+    real_sec.write_text("CANARY_FROM_FILE_77312\n", encoding="utf-8")
+    sym_sec = priv_dir / "sym_prod_keys.txt"
+    sym_sec.symlink_to(real_sec)
+    good_src = tmp_path / "good.jsonl"
+    good_src.write_text(json.dumps(_make_trace_dict()) + "\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as exc_sym:
+        corpus_bridge_main(
+            [
+                "--in",
+                str(good_src),
+                "--out-dir",
+                str(tmp_path / "out_sym"),
+                "--secrets-file",
+                str(sym_sec),
+            ]
+        )
+    captured = capsys.readouterr()
+    assert exc_sym.value.code == 2
+    assert "secret_vault_dir_77312" not in captured.err
+    assert "sym_prod_keys.txt" not in captured.err
+
+
+def test_r6_ordinary_code_negatives_and_opus_cases(tmp_path: Path) -> None:
+    """Ordinary code snippets (including Opus's Rust/CLI cases) survive intact end-to-end."""
+    from swarmlab.rlvr._secret_guard import detect_credential, redact_secrets
+
+    benign = [
+        "token == other",
+        "let token = 5;",
+        "match token {\n    Token::Eof => break,\n}",
+        "sort -u a:b",
+        "secret: [u8; 32],",
+        "def login(username: str, password: str, timeout: int = 30) -> bool:",
+        "forward_pass = model(x)",
+        "first_pass = True",
+        "maxTokens = 1024",
+        "eosToken = 2",
+    ]
+    for snippet in benign:
+        assert detect_credential(snippet) is None, f"FP detect on {snippet!r}"
+        assert redact_secrets(snippet) == snippet, f"FP redact on {snippet!r}"
+
+    joined = "\n".join(benign)
+    run_dir = tmp_path / "r6_benign_run"
+    steps = _episode(joined)
+    steps[2]["output_summary"] = joined
+    _add_r6_attempt(run_dir, attempt_id="att_r6_benign", steps=steps, messages=_messages(steps))
+    harvest_out = tmp_path / "r6_benign.jsonl"
+    harvest_to_jsonl([run_dir], harvest_out)
+    out_dir = tmp_path / "r6_benign_corpus"
+    rep = build_corpus(harvest_out, out_dir, BridgeConfig(val_ratio=0.0))
+    assert rep.sft_train_count == 1
+    row = _read_jsonl(out_dir / "sft_train.jsonl")[0]
+    msgs = cast(list[dict[str, object]], row["messages"])
+    assert msgs[3]["content"] == joined
+
+
+def test_r6_identical_chat_content_grouped_into_same_split(tmp_path: Path) -> None:
+    """Identical chat content from different attempt_ids always lands in the same train/val split."""
+    # Find two attempt_ids that individually hash to opposite splits under val_ratio=0.5.
+    train_aid = next(
+        f"att_dup_{i}"
+        for i in range(100)
+        if assign_dataset_split("p", f"att_dup_{i}", val_ratio=0.5) == "train"
+    )
+    val_aid = next(
+        f"att_dup_{i}"
+        for i in range(100)
+        if assign_dataset_split("p", f"att_dup_{i}", val_ratio=0.5) == "val"
+    )
+    # Give both attempts the EXACT same chat messages.
+    shared_steps = _episode("pytest -q identical_chat")
+    rec_a = _make_trace_dict(attempt_id=train_aid, receipt_id="r_a", tool_trace=shared_steps)
+    rec_b = _make_trace_dict(attempt_id=val_aid, receipt_id="r_b", tool_trace=shared_steps)
+    # Also add a distinct attempt in the opposite split to confirm splits still work normally.
+    other_aid = next(
+        f"att_uniq_{i}"
+        for i in range(100)
+        if assign_dataset_split("p", f"att_uniq_{i}", val_ratio=0.5)
+        != assign_dataset_split("p", min(train_aid, val_aid), val_ratio=0.5)
+    )
+    rec_other = _make_trace_dict(
+        attempt_id=other_aid,
+        receipt_id="r_other",
+        tool_trace=_episode("pytest -q unique_chat"),
+    )
+
+    src = tmp_path / "dup_chats.jsonl"
+    src.write_text(
+        "\n".join(json.dumps(r) for r in (rec_a, rec_b, rec_other)) + "\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "dup_chats_out"
+    rep = build_corpus(src, out_dir, BridgeConfig(val_ratio=0.5))
+    assert rep.sft_train_count + rep.sft_val_count == 3
+
+    train_rows = _read_jsonl(out_dir / "sft_train.jsonl")
+    val_rows = _read_jsonl(out_dir / "sft_val.jsonl")
+    train_chats = {json.dumps(r["messages"], sort_keys=True) for r in train_rows}
+    val_chats = {json.dumps(r["messages"], sort_keys=True) for r in val_rows}
+    assert train_chats.isdisjoint(val_chats), "identical chat landed in both train and val"
+    train_aids = {cast(dict[str, object], r["metadata"])["attempt_id"] for r in train_rows}
+    val_aids = {cast(dict[str, object], r["metadata"])["attempt_id"] for r in val_rows}
+    assert (train_aid in train_aids and val_aid in train_aids) or (
+        train_aid in val_aids and val_aid in val_aids
+    )
+
+
+def test_r7_diff_cli_concat_keys_secrets_and_narrow_exemptions_e2e(tmp_path: Path) -> None:
+    """R7 Blockers 3, 4, 5, 6, 8 + narrow token metric exemptions: unit + e2e SFT/DPO."""
+    from swarmlab.rlvr._secret_guard import detect_credential, detect_in_object, redact_secrets
+
+    canary = "CANARY_ZXQ_77419"
+    long_user = "u" * 265
+
+    leaks: list[tuple[str, str]] = [
+        # Blocker 3: column-0 diff prefixes
+        ("diff_pg", f"+postgres://admin:{canary}@10.0.0.1:5432/prod"),
+        ("diff_redis", f"-redis://:{canary}@10.0.0.2:6379/0"),
+        ("diff_pg_at", f"+postgres://admin:P@ss_{canary}@10.0.0.1:5432/db"),
+        ("diff_https_long_user", f"+https://{long_user}:{canary}@10.0.0.1:5432/db"),
+        ("diff_api_key_yaml", f"-api_key: {canary}"),
+        ("diff_db_password_yaml", f"-db_password: {canary}"),
+        ("diff_auth_digest", f'-Authorization: Digest username="admin", response="{canary}"'),
+        ("diff_auth_apikey", f"-Authorization: ApiKey {canary}"),
+        ("diff_api_key_eq_quoted", f'-api_key = "{canary}"'),
+        # Blocker 4a: CLI regressions from ad57a54 + absolute paths
+        ("cli_py_sync", f"python3 sync.py -u admin:{canary}"),
+        ("cli_bash_http", f"bash -c 'http -u admin:{canary} https://api.example.com'"),
+        ("cli_env_http", f"env FOO=1 http -u admin:{canary} https://api.example.com"),
+        ("cli_abs_curl", f"/usr/bin/curl -uadmin:{canary} https://api.example.com"),
+        ("cli_abs_mysql", f"/usr/bin/mysql -u root -p{canary}"),
+        ("cli_abs_redis", f"/usr/local/bin/redis-cli -a {canary}"),
+        ("cli_abs_sshpass", f"/usr/bin/sshpass -p {canary} ssh host"),
+        # Blocker 4b: mixed quotes (consume full shell word)
+        ("cli_mq_curl_dq", f'curl -u admin:"{canary}" https://api.example.com'),
+        ("cli_mq_curl_sq", f"curl -u 'admin':'{canary}'"),
+        ("cli_mq_mycli", f'mycli --password=pre"{canary}"'),
+        ("cli_mq_mysql", f"mysql -u root -p\"pre\"'{canary}'"),
+        # Blocker 4c: backslash-newline continuations
+        ("cli_bs_curl", f"curl \\\n  -uadmin:{canary} https://api.example.com"),
+        ("cli_bs_redis", f"redis-cli \\\n  -a {canary}"),
+        ("cli_bs_sshpass", f"sshpass \\\n  -p {canary} ssh host"),
+        ("cli_bs_mysql", f"mysql -u root \\\n  -p{canary}"),
+        # Blocker 5: implicit Python string concatenation at equal indentation
+        ("py_concat_dict_api", f'{{\n    "api_key": "prefix_"\n    "{canary}",\n}}'),
+        ("py_concat_dict_auth", f'{{\n    "Authorization": "Bearer "\n    "{canary}",\n}}'),
+        ("py_concat_unquoted", f'api_key = "prefix_"\n"{canary}"'),
+        # Blocker 6: benign first-token exemptions hiding real credential names
+        ("key_test_db_pass", f"TEST_DB_PASS={canary}"),
+        ("key_main_db_pass", f"MAIN_DB_PASS={canary}"),
+        ("key_build_registry_pass", f"BUILD_REGISTRY_PASS={canary}"),
+        ("key_new_discord_token", f"NEW_DISCORD_TOKEN={canary}"),
+        ("key_old_stripe_token", f"OLD_STRIPE_TOKEN={canary}"),
+        ("key_new_cloudflare_token", f"NEW_CLOUDFLARE_TOKEN={canary}"),
+        ("key_old_db_pwd", f"OLD_DB_PWD={canary}"),
+        ("key_use_stripe_secret", f"USE_STRIPE_SECRET={canary}"),
+        # Blocker 8: bare `secrets` as container or key
+        ("secrets_yaml_block", f"secrets:\n  prod: {canary}"),
+        ("secrets_json_obj", f'{{"secrets": {{"prod": "{canary}"}}}}'),
+        ("secrets_env", f"SECRETS={canary}"),
+        # Narrow follow-up must NOT exempt real credential names
+        ("non_exempt_secret_bytes", f"secret_bytes = {canary}"),
+        ("non_exempt_api_key_bytes", f"api_key_bytes = {canary}"),
+        ("non_exempt_used_api_tokens", f"used_api_tokens = {canary}"),
+    ]
+
+    for name, payload in leaks:
+        assert detect_credential(payload) is not None, f"missed detect for {name}: {payload!r}"
+        redacted = redact_secrets(payload)
+        assert canary not in redacted, f"leaked canary for {name}: {redacted!r}"
+        assert detect_credential(redacted) is None, (
+            f"post-redact detect failed for {name}: {redacted!r}"
+        )
+        assert redact_secrets(redacted) == redacted, (
+            f"second pass unstable for {name}: {redacted!r}"
+        )
+
+    # Verify `-api_key = "CANARY"` does not redact only `=` and leave the value.
+    assert redact_secrets(f'-api_key = "{canary}"') == "[REDACTED]"
+    # Verify object detection on bare `secrets` containers vs safe metadata.
+    assert detect_in_object({"secrets": {"prod": canary}}) is not None
+    assert detect_in_object({"secrets": 0}) is None
+    assert detect_in_object({"secrets": False}) is None
+
+    # Safe metadata and narrow FlashProve token metric exemptions stay untouched.
+    safe_samples = (
+        '{"secrets": 0}',
+        '{"secrets": false}',
+        'tokens = ["a", "b"]',
+        "used_tokens = 4096",
+        'added_tokens = ["x"]',
+        "self.own_tokens = arr",
+        'facts["token_bytes"] = named[1]',
+    )
+    for sample in safe_samples:
+        assert detect_credential(sample) is None, f"false positive on {sample!r}"
+        assert redact_secrets(sample) == sample, f"false positive redaction on {sample!r}"
+
+    # End-to-end harvest + SFT + DPO across all positions in one shared run_dir.
+    run_dir = tmp_path / "r7_run"
+    positions = ("system", "user", "tool_obs", "assistant", "tool_arg", "metadata", "patch_diff")
+    expected_target_drops = 0
+
+    dpo_task = "Optimize R7 benchmark"
+    dpo_win_steps = _episode("pytest -q r7_dpo_win", task=dpo_task)
+    dpo_win_msgs = _messages(dpo_win_steps)
+    dpo_win_msgs[1]["content"] = dpo_task
+    _add_r6_attempt(
+        run_dir,
+        attempt_id="att_r7_dpo_win",
+        problem_id="prob_r7_dpo",
+        steps=dpo_win_steps,
+        messages=dpo_win_msgs,
+        metric=70.0,
+    )
+    dpo_rej_payload = f'curl -u admin:"{canary}" https://api.example.com'
+    dpo_rej_steps = _episode(dpo_rej_payload, task=dpo_task)
+    dpo_rej_msgs = _messages(dpo_rej_steps)
+    dpo_rej_msgs[1]["content"] = dpo_task
+    _add_r6_attempt(
+        run_dir,
+        attempt_id="att_r7_dpo_rej",
+        problem_id="prob_r7_dpo",
+        steps=dpo_rej_steps,
+        messages=dpo_rej_msgs,
+        metric=95.0,
+    )
+    expected_target_drops += 1
+
+    # Also add a clean weaker candidate with a secret in tool_obs so DPO pair is emitted cleanly.
+    dpo_obs_steps = _episode("pytest -q r7_dpo_obs", task=dpo_task)
+    dpo_obs_steps[2]["output_summary"] = (
+        f"-api_key: {canary}\n+postgres://admin:{canary}@10.0.0.1/db"
+    )
+    dpo_obs_msgs = _messages(dpo_obs_steps)
+    dpo_obs_msgs[1]["content"] = dpo_task
+    _add_r6_attempt(
+        run_dir,
+        attempt_id="att_r7_dpo_obs",
+        problem_id="prob_r7_dpo",
+        steps=dpo_obs_steps,
+        messages=dpo_obs_msgs,
+        metric=99.5,
+    )
+
+    for idx, (_name, payload) in enumerate(leaks):
+        pos = positions[idx % len(positions)]
+        aid = f"att_r7_{idx:03d}"
+        if pos == "system":
+            steps = _episode(f"pytest -q {aid}", task="Clean task")
+            steps[0]["input_summary"] = f"Use tools.\n{payload}\n\nClean task"
+            msgs = _messages(steps)
+            msgs[0]["content"] = f"Use tools.\n{payload}"
+            msgs[1]["content"] = "Clean task"
+            _add_r6_attempt(run_dir, attempt_id=aid, steps=steps, messages=msgs)
+        elif pos == "user":
+            steps = _episode(f"pytest -q {aid}", task=f"Task:\n{payload}")
+            msgs = _messages(steps)
+            msgs[1]["content"] = f"Task:\n{payload}"
+            _add_r6_attempt(run_dir, attempt_id=aid, steps=steps, messages=msgs)
+        elif pos == "tool_obs":
+            steps = _episode(f"pytest -q {aid}")
+            steps[2]["output_summary"] = f"out:\n{payload}\nend"
+            msgs = _messages(steps)
+            _add_r6_attempt(run_dir, attempt_id=aid, steps=steps, messages=msgs)
+        elif pos == "assistant":
+            steps = _episode(f"pytest -q {aid}")
+            steps[1]["output_summary"] = json.dumps(
+                {
+                    "content": payload,
+                    "tool_calls": [{"name": "bash", "arguments": {"cmd": f"pytest -q {aid}"}}],
+                }
+            )
+            msgs = _messages(steps)
+            msgs[2]["content"] = payload
+            _add_r6_attempt(run_dir, attempt_id=aid, steps=steps, messages=msgs)
+            expected_target_drops += 1
+        elif pos == "tool_arg":
+            steps = _episode(payload)
+            msgs = _messages(steps)
+            _add_r6_attempt(run_dir, attempt_id=aid, steps=steps, messages=msgs)
+            expected_target_drops += 1
+        elif pos == "metadata":
+            steps = _episode(f"pytest -q {aid}")
+            msgs = _messages(steps)
+            _add_r6_attempt(
+                run_dir,
+                attempt_id=aid,
+                steps=steps,
+                messages=msgs,
+                witness_node=f"node {payload}",
+                model_id=f"model {payload}",
+            )
+        elif pos == "patch_diff":
+            steps = _episode(f"pytest -q {aid}")
+            msgs = _messages(steps)
+            patch = (
+                "diff --git a/cfg.py b/cfg.py\n--- a/cfg.py\n+++ b/cfg.py\n@@ -1 +1 @@\n-x=1\n"
+                + "\n".join(
+                    ln if ln.startswith(("+", "-")) else "+" + ln for ln in payload.splitlines()
+                )
+                + "\n"
+            )
+            _add_r6_attempt(run_dir, attempt_id=aid, steps=steps, messages=msgs, patch_diff=patch)
+
+    harvest_out = tmp_path / "r7_harvest.jsonl"
+    harvest_to_jsonl([run_dir], harvest_out, HarvestConfig(include_negatives=True))
+    corpus_dir = tmp_path / "r7_corpus"
+    rep = build_corpus(harvest_out, corpus_dir, BridgeConfig(val_ratio=0.0, include_dpo=True))
+
+    for check_path in (
+        harvest_out,
+        corpus_dir / "sft_train.jsonl",
+        corpus_dir / "sft_val.jsonl",
+        corpus_dir / "dpo_train.jsonl",
+        corpus_dir / "dpo_val.jsonl",
+        corpus_dir / "rlvr_tasks.jsonl",
+        corpus_dir / "manifest.json",
+    ):
+        blob = check_path.read_text(encoding="utf-8")
+        assert canary not in blob, f"LEAK of {canary} in {check_path.name}"
+
+    assert rep.dropped_unsafe_rows == 0
+    assert rep.dpo_train_count >= 1
+    assert rep.chat_drops_by_reason.get("redacted_target") == expected_target_drops
+
+
+def test_r7_prompt_split_index_trust_and_strict_validation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R7 Blocker 7: prompt_split_index cannot leak PGP/triple-quote bodies and validates under --strict."""
+    from swarmlab.rlvr._secret_guard import split_and_redact_prompt
+
+    canary = "SPLIT_CANARY_91827"
+    pgp_prompt = (
+        "Tools: bash, finish.\n"
+        "-----BEGIN "
+        + "PGP PRIVATE KEY BLOCK-----\n"
+        + "Version: GnuPG v2\n\n"
+        + f"lQOYBF_{canary}_BODY"
+    )
+    tq_prompt = f'Tools: bash, finish.\napi_key = """\n\n{canary}\n"""'
+    dangling_prompt = f"Tools: bash, finish.\ntoken = {canary}1\napi_key:\n\n{canary}2"
+
+    # Direct split_and_redact_prompt fails closed even with an in-range split_index pointing at `\n\n`.
+    for raw in (pgp_prompt, tq_prompt, dangling_prompt):
+        mid_idx = raw.index("\n\n")
+        red_sys, red_user, had_sep = split_and_redact_prompt(raw, split_index=mid_idx)
+        assert had_sep is True
+        assert red_sys == "[REDACTED]" and red_user == "[REDACTED]"
+        assert canary not in red_sys and canary not in red_user
+
+    # Clean system + secret user preserves system tool inventory and redacts user.
+    clean_sys = "Tools: bash(cmd), finish(summary)."
+    secret_user = f"Use api_key={canary}"
+    combined_clean_sys = clean_sys + "\n\n" + secret_user
+    red_sys, red_user, had_sep = split_and_redact_prompt(
+        combined_clean_sys, split_index=len(clean_sys)
+    )
+    assert had_sep is True and red_sys == clean_sys and red_user == "[REDACTED]"
+
+    # End-to-end corpus_bridge: crafted mid-secret split_index with prompt_complete=False OR True
+    # never publishes the body in user (both SFT and DPO).
+    for complete_flag in (False, True):
+        for tag, raw in (("pgp", pgp_prompt), ("tq", tq_prompt)):
+            mid_idx = raw.index("\n\n")
+            rec_win = _make_trace_dict(
+                attempt_id=f"att_w_{tag}_{complete_flag}",
+                receipt_id=f"rcpt_w_{tag}_{complete_flag}",
+                metric=70.0,
+                baseline_metric=100.0,
+                delta_pct=30.0,
+                reward=0.9,
+            )
+            rec_win_steps = cast(list[dict[str, object]], rec_win["tool_trace"])
+            rec_win_steps[0]["input_summary"] = raw
+            rec_win_steps[0]["prompt_complete"] = complete_flag
+            rec_win_steps[0]["prompt_split_index"] = mid_idx
+
+            rec_loss = _make_trace_dict(
+                attempt_id=f"att_l_{tag}_{complete_flag}",
+                receipt_id=f"rcpt_l_{tag}_{complete_flag}",
+                split="rlvr_positive",
+                metric=95.0,
+                baseline_metric=100.0,
+                delta_pct=5.0,
+                reward=0.1,
+                patch_diff="diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-x=1\n+x=3\n",
+                tool_trace=_episode("pytest -q slower"),
+            )
+            rec_loss_steps = cast(list[dict[str, object]], rec_loss["tool_trace"])
+            rec_loss_steps[0]["input_summary"] = raw
+            rec_loss_steps[0]["prompt_complete"] = complete_flag
+            rec_loss_steps[0]["prompt_split_index"] = mid_idx
+
+            src = tmp_path / f"crafted_{tag}_{complete_flag}.jsonl"
+            src.write_text(
+                json.dumps(rec_win) + "\n" + json.dumps(rec_loss) + "\n", encoding="utf-8"
+            )
+            out_dir = tmp_path / f"out_{tag}_{complete_flag}"
+            rep = build_corpus(src, out_dir, BridgeConfig(val_ratio=0.0, include_dpo=True))
+            assert rep.sft_train_count == 1
+            assert rep.dpo_train_count == 1
+            for fname in (
+                "sft_train.jsonl",
+                "dpo_train.jsonl",
+                "rlvr_tasks.jsonl",
+                "manifest.json",
+            ):
+                assert canary not in (out_dir / fname).read_text(encoding="utf-8")
+            for row in _read_jsonl(out_dir / "sft_train.jsonl"):
+                msgs = cast(list[dict[str, object]], row["messages"])
+                assert msgs[0]["content"] == "[REDACTED]"
+                assert msgs[1]["content"] == "[REDACTED]"
+
+    # Under --strict, present-but-invalid prompt_split_index values are rejected without leaking values.
+    invalid_cases: tuple[tuple[str, object, bool], ...] = (
+        ("str_canary", f"bad_{canary}", True),
+        ("bool_true", True, True),
+        ("none_val", None, True),
+        ("negative", -1, True),
+        ("out_of_range", 99_999, True),
+        ("not_double_nl", 0, True),
+        ("in_range_but_unverified", len("Use tools."), False),
+    )
+    for case_name, bad_val, complete_flag in invalid_cases:
+        rec = _make_trace_dict(attempt_id=f"att_bad_{case_name}", receipt_id=f"rcpt_{case_name}")
+        steps = cast(list[dict[str, object]], rec["tool_trace"])
+        steps[0]["input_summary"] = "Use tools.\n\nOptimize benchmark"
+        steps[0]["prompt_complete"] = complete_flag
+        steps[0]["prompt_split_index"] = bad_val
+        src = tmp_path / f"strict_psi_{case_name}.jsonl"
+        src.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+        with pytest.raises(SystemExit) as exc_info:
+            corpus_bridge_main(
+                ["--in", str(src), "--out-dir", str(tmp_path / f"out_psi_{case_name}"), "--strict"]
+            )
+        captured = capsys.readouterr()
+        assert exc_info.value.code == 2, f"--strict did not reject {case_name}"
+        assert canary not in captured.err and canary not in captured.out
+
+    # Legitimate harvest with prompt_complete=True + valid index, AND older harvest without the field,
+    # both succeed under --strict.
+    legit_new = _make_trace_dict(attempt_id="att_legit_new", receipt_id="rcpt_legit_new")
+    legit_new_steps = cast(list[dict[str, object]], legit_new["tool_trace"])
+    legit_new_steps[0]["input_summary"] = "Use tools.\n\nOptimize new"
+    legit_new_steps[0]["prompt_complete"] = True
+    legit_new_steps[0]["prompt_split_index"] = len("Use tools.")
+
+    legit_old = _make_trace_dict(attempt_id="att_legit_old", receipt_id="rcpt_legit_old")
+    legit_old_steps = cast(list[dict[str, object]], legit_old["tool_trace"])
+    legit_old_steps[0]["input_summary"] = "Use tools.\n\nOptimize old"
+    legit_old_steps[0].pop("prompt_split_index", None)
+    legit_old_steps[0].pop("prompt_complete", None)
+
+    legit_src = tmp_path / "legit_both.jsonl"
+    legit_src.write_text(
+        json.dumps(legit_new) + "\n" + json.dumps(legit_old) + "\n", encoding="utf-8"
+    )
+    legit_out = tmp_path / "legit_both_out"
+    legit_rep = build_corpus(legit_src, legit_out, BridgeConfig(val_ratio=0.0, strict=True))
+    assert legit_rep.sft_train_count == 2
+    assert legit_rep.skipped_invalid == 0
+
+
+def test_r8_lineage_leakage_repro_unexported_ancestors_and_rlvr_split(tmp_path: Path) -> None:
+    """R8 Blocker 1a: lineage union prevents parent/child train/val leaks across SFT, DPO, RLVR."""
+    # Repro of real case: parent (train) -> child (val) -> grandchild (train).
+    train_aids = [
+        f"att_lin_{i}"
+        for i in range(60)
+        if assign_dataset_split("p_lin", f"att_lin_{i}", val_ratio=0.5) == "train"
+    ]
+    val_aids = [
+        f"att_lin_{i}"
+        for i in range(60)
+        if assign_dataset_split("p_lin", f"att_lin_{i}", val_ratio=0.5) == "val"
+    ]
+    parent_aid, grandchild_aid = train_aids[0], train_aids[1]
+    child_aid = val_aids[0]
+
+    # Separate family sharing an UNEXPORTED ancestor (`unexported_root` is not in JSONL).
+    unexported_root = "att_unexported_root_000"
+    sib_train_aid = train_aids[2]
+    sib_val_aid = val_aids[1]
+
+    # Distinct negative for DPO inside the parent family.
+    neg_aid = val_aids[2]
+
+    rows: list[dict[str, object]] = [
+        {
+            **_make_trace_dict(
+                problem_id="p_lin",
+                attempt_id=parent_aid,
+                receipt_id="r_p",
+                metric=80.0,
+                delta_pct=20.0,
+                patch_diff="diff --git a/a.py b/a.py\n@@ -1 +1 @@\n-0\n+1\n",
+                tool_trace=_episode("pytest -q p1"),
+            ),
+            "parent_attempt_id": None,
+            "root_attempt_id": parent_aid,
+            "lineage_attempt_ids": [],
+        },
+        {
+            **_make_trace_dict(
+                problem_id="p_lin",
+                attempt_id=child_aid,
+                receipt_id="r_c",
+                metric=70.0,
+                delta_pct=30.0,
+                patch_diff="diff --git a/a.py b/a.py\n@@ -1 +1 @@\n-0\n+2\n",
+                tool_trace=_episode("pytest -q p2"),
+            ),
+            "parent_attempt_id": parent_aid,
+            "root_attempt_id": parent_aid,
+            "lineage_attempt_ids": [parent_aid],
+        },
+        {
+            **_make_trace_dict(
+                problem_id="p_lin",
+                attempt_id=grandchild_aid,
+                receipt_id="r_gc",
+                metric=65.0,
+                delta_pct=35.0,
+                patch_diff="diff --git a/a.py b/a.py\n@@ -1 +1 @@\n-0\n+3\n",
+                tool_trace=_episode("pytest -q p3"),
+            ),
+            "parent_attempt_id": child_aid,
+            "root_attempt_id": parent_aid,
+            "lineage_attempt_ids": [child_aid, parent_aid],
+        },
+        {
+            **_make_trace_dict(
+                problem_id="p_lin",
+                attempt_id=neg_aid,
+                receipt_id="r_neg",
+                split="rlvr_negative",
+                verdict="fail",
+                promoted=False,
+                replicates=1,
+                metric=None,
+                delta_pct=None,
+                reward=-0.5,
+                patch_diff="diff --git a/a.py b/a.py\n@@ -1 +1 @@\n-0\n+bad\n",
+                tool_trace=_episode("pytest -q neg_branch"),
+            ),
+            "parent_attempt_id": parent_aid,
+            "root_attempt_id": parent_aid,
+            "lineage_attempt_ids": [parent_aid],
+        },
+        {
+            **_make_trace_dict(
+                problem_id="p_sib",
+                attempt_id=sib_train_aid,
+                receipt_id="r_st",
+                metric=75.0,
+                delta_pct=25.0,
+                patch_diff="diff --git a/s.py b/s.py\n@@ -1 +1 @@\n-0\n+10\n",
+                tool_trace=_episode("pytest -q sib_a"),
+            ),
+            "parent_attempt_id": unexported_root,
+            "root_attempt_id": unexported_root,
+            "lineage_attempt_ids": [unexported_root],
+        },
+        {
+            **_make_trace_dict(
+                problem_id="p_sib",
+                attempt_id=sib_val_aid,
+                receipt_id="r_sv",
+                metric=74.0,
+                delta_pct=26.0,
+                patch_diff="diff --git a/s.py b/s.py\n@@ -1 +1 @@\n-0\n+11\n",
+                tool_trace=_episode("pytest -q sib_b"),
+            ),
+            "parent_attempt_id": unexported_root,
+            "root_attempt_id": unexported_root,
+            "lineage_attempt_ids": [unexported_root],
+        },
+    ]
+
+    # Add a third problem with BOTH a train family (metric 85) and a better val family (metric 50)
+    # to confirm rlvr_tasks.jsonl picks best_record_id strictly from train (never leaking val).
+    rlvr_train_aid = train_aids[3]
+    rlvr_val_aid = val_aids[3]
+    rows.extend(
+        [
+            {
+                **_make_trace_dict(
+                    problem_id="p_rlvr_iso",
+                    attempt_id=rlvr_train_aid,
+                    receipt_id="r_rt",
+                    metric=85.0,
+                    delta_pct=15.0,
+                    patch_diff="diff --git a/r.py b/r.py\n@@ -1 +1 @@\n-0\n+train\n",
+                    tool_trace=_episode("pytest -q rt"),
+                ),
+                "parent_attempt_id": None,
+                "root_attempt_id": rlvr_train_aid,
+                "lineage_attempt_ids": [],
+            },
+            {
+                **_make_trace_dict(
+                    problem_id="p_rlvr_iso",
+                    attempt_id=rlvr_val_aid,
+                    receipt_id="r_rv",
+                    metric=50.0,
+                    delta_pct=50.0,
+                    patch_diff="diff --git a/r.py b/r.py\n@@ -1 +1 @@\n-0\n+val\n",
+                    tool_trace=_episode("pytest -q rv"),
+                ),
+                "parent_attempt_id": None,
+                "root_attempt_id": rlvr_val_aid,
+                "lineage_attempt_ids": [],
+            },
+        ]
+    )
+
+    src = tmp_path / "lineage.jsonl"
+    src.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    out_dir = tmp_path / "lineage_out"
+    rep = build_corpus(src, out_dir, BridgeConfig(val_ratio=0.5, include_dpo=True))
+    assert rep.records_without_lineage == 0
+
+    sft_train = _read_jsonl(out_dir / "sft_train.jsonl")
+    sft_val = _read_jsonl(out_dir / "sft_val.jsonl")
+    train_aids_out = {
+        cast(str, cast(dict[str, object], r["metadata"])["attempt_id"]) for r in sft_train
+    }
+    val_aids_out = {
+        cast(str, cast(dict[str, object], r["metadata"])["attempt_id"]) for r in sft_val
+    }
+
+    # Family 1 (parent, child, grandchild) must be 100% in ONE split.
+    fam1 = {parent_aid, child_aid, grandchild_aid}
+    assert fam1 <= train_aids_out or fam1 <= val_aids_out
+
+    # Family 2 (siblings sharing unexported_root) must be 100% in ONE split.
+    fam2 = {sib_train_aid, sib_val_aid}
+    assert fam2 <= train_aids_out or fam2 <= val_aids_out
+
+    # DPO pairs in fam1 stay inside the exact same split as SFT fam1.
+    dpo_train = _read_jsonl(out_dir / "dpo_train.jsonl")
+    dpo_val = _read_jsonl(out_dir / "dpo_val.jsonl")
+    if fam1 <= train_aids_out:
+        assert len(dpo_train) >= 1 and len(dpo_val) == 0
+    else:
+        assert len(dpo_val) >= 1 and len(dpo_train) == 0
+
+    # RLVR task for p_rlvr_iso must select best_record_id from train (metric 85.0), NOT val (50.0).
+    rlvr_by_prob = {
+        cast(str, r["problem_id"]): r for r in _read_jsonl(out_dir / "rlvr_tasks.jsonl")
+    }
+    assert rlvr_by_prob["p_rlvr_iso"]["split"] == "train"
+    assert rlvr_by_prob["p_rlvr_iso"]["best_metric"] == 85.0
+    assert rlvr_by_prob["p_rlvr_iso"]["best_record_id"] == compute_record_id(rlvr_train_aid, "r_rt")
+
+
+def test_r8_same_patch_different_tool_output_transitivity_order_and_legacy(tmp_path: Path) -> None:
+    """R8 Blocker 1b: same normalized patch groups across differing tool output, transitive & order-independent."""
+    train_aids = [
+        f"att_p_{i}"
+        for i in range(60)
+        if assign_dataset_split("p_patch", f"att_p_{i}", val_ratio=0.5) == "train"
+    ]
+    val_aids = [
+        f"att_p_{i}"
+        for i in range(60)
+        if assign_dataset_split("p_patch", f"att_p_{i}", val_ratio=0.5) == "val"
+    ]
+    # Transitive chain across all 3 mechanisms:
+    # A (train) --lineage--> B (val) --same patch (diff elapsed/index/CRLF)--> C (train) --same chat--> D (val)
+    aid_a, aid_c = train_aids[0], train_aids[1]
+    aid_b, aid_d = val_aids[0], val_aids[1]
+
+    patch_lf = (
+        "diff --git a/src/mod.py b/src/mod.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/src/mod.py\n"
+        "+++ b/src/mod.py\n"
+        "@@ -1,2 +1,2 @@ def f():\n"
+        "-return 1\n"
+        "+return 2\n"
+    )
+    patch_crlf_diff_meta = (
+        "diff --git a/src/mod.py b/src/mod.py\r\n"
+        "index 9999999..aaaaaaa 100644\r\n"
+        "--- a/src/mod.py\t2026-12-21 00:00:00Z\r\n"
+        "+++ b/src/mod.py\t2026-12-21 00:00:03Z\r\n"
+        "@@ -1,2 +1,2 @@\r\n"
+        "-return 1\r\n"
+        "+return 2\r\n\r\n"
+    )
+
+    steps_elapsed_0 = _episode("pytest -q run_b")
+    steps_elapsed_0[2]["output_summary"] = "ok elapsed 0s"
+    steps_elapsed_3 = _episode("pytest -q run_b")
+    steps_elapsed_3[2]["output_summary"] = "ok elapsed 3s"
+
+    # Notice: C and D omit lineage fields to also verify legacy records without lineage!
+    rec_a: dict[str, object] = {
+        **_make_trace_dict(
+            problem_id="p_patch",
+            attempt_id=aid_a,
+            receipt_id="ra",
+            patch_diff="diff --git a/src/a.py b/src/a.py\n@@ -1 +1 @@\n-0\n+a\n",
+            tool_trace=_episode("pytest -q run_a"),
+        ),
+        "parent_attempt_id": None,
+        "root_attempt_id": aid_a,
+        "lineage_attempt_ids": [],
+    }
+    rec_b: dict[str, object] = {
+        **_make_trace_dict(
+            problem_id="p_patch",
+            attempt_id=aid_b,
+            receipt_id="rb",
+            patch_diff=patch_lf,
+            tool_trace=steps_elapsed_0,
+        ),
+        "parent_attempt_id": aid_a,
+        "root_attempt_id": aid_a,
+        "lineage_attempt_ids": [aid_a],
+    }
+    rec_c = _make_trace_dict(
+        problem_id="p_patch",
+        attempt_id=aid_c,
+        receipt_id="rc",
+        patch_diff=patch_crlf_diff_meta,
+        tool_trace=steps_elapsed_3,
+    )
+    rec_d = _make_trace_dict(
+        problem_id="p_patch",
+        attempt_id=aid_d,
+        receipt_id="rd",
+        patch_diff="diff --git a/src/d.py b/src/d.py\n@@ -1 +1 @@\n-0\n+d\n",
+        tool_trace=steps_elapsed_3,
+    )
+
+    orders = (
+        ("fwd", [rec_a, rec_b, rec_c, rec_d]),
+        ("rev", [rec_d, rec_c, rec_b, rec_a]),
+        ("mix", [rec_c, rec_a, rec_d, rec_b]),
+    )
+    baselines: dict[str, bytes] = {}
+    for label, ordered in orders:
+        src = tmp_path / f"order_{label}.jsonl"
+        src.write_text("\n".join(json.dumps(r) for r in ordered) + "\n", encoding="utf-8")
+        out_dir = tmp_path / f"out_{label}"
+        rep = build_corpus(src, out_dir, BridgeConfig(val_ratio=0.5, strict=True))
+        assert rep.records_without_lineage == 2  # legacy rec_c and rec_d
+        assert rep.sft_train_count + rep.sft_val_count == 4
+        # All 4 transitive members must land in the EXACT same split (either 4/0 or 0/4).
+        assert (rep.sft_train_count, rep.sft_val_count) in ((4, 0), (0, 4))
+        for fname in ("sft_train.jsonl", "sft_val.jsonl", "rlvr_tasks.jsonl"):
+            blob = (out_dir / fname).read_bytes()
+            if label == "fwd":
+                baselines[fname] = blob
+            else:
+                assert blob == baselines[fname], f"order dependence detected in {fname} ({label})"
+
+
+def test_r8_empty_val_reports_no_validation_split_in_manifest_and_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R8 Blocker 1: never break a single family to fill val; report explicit no_validation_split."""
+    # Find a root attempt_id that hashes to train under val_ratio=0.1.
+    root_aid = next(
+        f"att_fam_root_{i:02d}"
+        for i in range(40)
+        if assign_dataset_split("p_single", f"att_fam_root_{i:02d}", val_ratio=0.1) == "train"
+    )
+    # Give children lexicographically larger IDs so canonical split key == root_aid (hashes to train).
+    rows: list[dict[str, object]] = [
+        {
+            **_make_trace_dict(
+                problem_id="p_single",
+                attempt_id=root_aid,
+                receipt_id="r_0",
+                metric=90.0,
+                delta_pct=10.0,
+                patch_diff="diff --git a/f.py b/f.py\n@@ -1 +1 @@\n-0\n+0\n",
+                tool_trace=_episode("pytest -q fam_0"),
+            ),
+            "parent_attempt_id": None,
+            "root_attempt_id": root_aid,
+            "lineage_attempt_ids": [],
+        }
+    ]
+    for idx in range(1, 5):
+        aid = f"zzz_child_{idx:02d}"
+        rows.append(
+            {
+                **_make_trace_dict(
+                    problem_id="p_single",
+                    attempt_id=aid,
+                    receipt_id=f"r_{idx}",
+                    metric=85.0 - idx,
+                    delta_pct=15.0 + idx,
+                    patch_diff=f"diff --git a/f.py b/f.py\n@@ -1 +1 @@\n-0\n+{idx}\n",
+                    tool_trace=_episode(f"pytest -q fam_{idx}"),
+                ),
+                "parent_attempt_id": root_aid,
+                "root_attempt_id": root_aid,
+                "lineage_attempt_ids": [root_aid],
+            }
+        )
+
+    src = tmp_path / "single_family.jsonl"
+    src.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    out_dir = tmp_path / "single_family_out"
+
+    rc = corpus_bridge_main(["--in", str(src), "--out-dir", str(out_dir), "--val-ratio", "0.1"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    cli_obj = cast(dict[str, object], json.loads(captured.out))
+    assert cli_obj["sft_train_count"] == 5
+    assert cli_obj["sft_val_count"] == 0
+    assert cli_obj["validation_split_status"] == "no_validation_split"
+    assert "no validation split" in cast(str, cli_obj["validation_split_reason"])
+    assert cli_obj["split_families_train"] == 1
+    assert cli_obj["split_families_val"] == 0
+    assert "no validation split" in captured.err
+
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    vs = manifest["validation_split"]
+    assert vs["status"] == "no_validation_split"
+    assert "no validation split" in vs["reason"]
+    assert vs["train_families"] == 1 and vs["val_families"] == 0
+    assert (out_dir / "sft_val.jsonl").read_bytes() == b""
+
+
+def test_r8_secret_forms_caught_and_harmless_code_preserved(tmp_path: Path) -> None:
+    """R8 Items 3 & 4: catch new secret forms without over-redacting harmless code."""
+    from swarmlab.rlvr._secret_guard import detect_credential, detect_in_object, redact_secrets
+
+    canary = "SYNTH_CANARY_88421"
+
+    # Item 3: all 7 newly covered secret forms must be detected and redacted idempotently.
+    secret_cases = (
+        ("curl_su", f"curl -su alice:{canary} https://api.example.com/v1"),
+        ("curl_fssl_u", f"curl -fsSLu alice:{canary} https://api.example.com/v1"),
+        ("curl_su_nospace", f"curl -suuser:{canary} https://api.example.com/v1"),
+        ("curl_proxy_u", f"curl -sU proxy:{canary} https://api.example.com/v1"),
+        ("os_getenv_default", f'k = os.getenv("API_KEY", "{canary}")'),
+        ("os_getenv_kw", f'k = os.getenv("API_KEY", default="{canary}")'),
+        ("os_environ_setdefault", f'os.environ.setdefault("API_KEY", "{canary}")'),
+        ("dict_setdefault", f'cfg.setdefault("secret_token", "{canary}")'),
+        ("tuple_pair", f'headers.append(("api_key", "{canary}"))'),
+        ("list_pair", f'pair = ["api_key", "{canary}"]'),
+        ("netrc_single", f"machine api.example.com login alice password {canary}"),
+        ("netrc_multi", f"machine api.example.com\n  login alice\n  password {canary}"),
+        ("fish_set_x", f"set -x API_KEY {canary}"),
+        ("fish_set_gx", f'set -gx OPENAI_API_KEY "{canary}"'),
+        ("fish_set_export", f"set --export DB_PASSWORD '{canary}'"),
+        ("xml_tag", f"<api_key>{canary}</api_key>"),
+        ("xml_ns_tag", f"<auth:password>{canary}</auth:password>"),
+        ("xml_multiline", f"<password>\n  {canary}\n</password>"),
+        ("prose_api_key", f"API key: {canary}"),
+        ("prose_client_secret", f"Use this client secret: {canary}"),
+        ("prose_md_bold", f"**API key**: {canary}"),
+        # Literal secrets adjacent to Item 4 harmless shapes must STILL be caught!
+        ("def_literal", f'def tokenize(token: str): return "{canary}"'),
+        ("ctor_literal", f'let token = Token::new("{canary}");'),
+        ("next_literal", f'token = next(it, "{canary}")'),
+        ("env_or_literal", f'api_key = os.environ["OPENAI_API_KEY"] or "{canary}"'),
+        ("env_assign_literal", f'os.environ["OPENAI_API_KEY"] = "{canary}"'),
+        ("pwd_dot_canary", f"$PWD=.{canary}"),
+        ("secret_true_canary", f"secret: true,{canary}"),
+        ("secret_str_literal", f'{{"secret":"{canary}"}}'),
+    )
+    for label, payload in secret_cases:
+        det = detect_credential(payload)
+        assert det is not None, f"{label}: detect_credential missed {payload!r}"
+        red = redact_secrets(payload)
+        assert canary not in red, f"{label}: redact_secrets leaked canary -> {red!r}"
+        assert detect_credential(red) is None, f"{label}: redacted text still triggers: {red!r}"
+        assert redact_secrets(red) == red, f"{label}: redact_secrets not idempotent"
+
+    assert detect_in_object({"pairs": [["api_key", canary]]}) == "mapping_key_leak"
+
+    # Item 4: harmless code must survive intact (neither detected nor mutated).
+    harmless_cases = (
+        "def tokenize(token: str): return token.strip()",
+        "def tokenize(token: str) -> str: return token.strip()",
+        "let token = Token::new(kind, span);",
+        "let token = Token::new(...)",
+        "api_key = os.environ[...]",
+        "let token = Token::new(TokenKind::Ident, 0);",
+        "token = next(it)",
+        "token = next(it, None)",
+        'api_key = os.environ["OPENAI_API_KEY"]',
+        "api_key = os.environ[env_name]",
+        'api_key = os.getenv("OPENAI_API_KEY")',
+        'api_key = os.getenv("OPENAI_API_KEY", "")',
+        'api_key = os.environ.get("OPENAI_API_KEY", None)',
+        "$PWD=.",
+        'RUSTFLAGS="--remap-path-prefix=$PWD=." cargo test',
+        "cargo test --remap-path-prefix $PWD=. --release",
+        '"secret":true',
+        '{"secret":true}',
+        '[{"secret":true},{"a":1}]',
+        '{"secret":true,"payload":"' + "a" * 300 + '"}',
+        # Non-credential lookalikes for Item 3 scanners.
+        "let x: Option<Token> = None;",
+        "curl -oout.txt -XPUT https://example.com/item",
+        'REQUIRED = ("api_key", "base_url", "model")',
+        "set -euo pipefail",
+        "primary key: user_id",
+    )
+    for snippet in harmless_cases:
+        assert detect_credential(snippet) is None, f"over-redacted detect: {snippet[:80]!r}"
+        assert redact_secrets(snippet) == snippet, f"over-redacted redact: {snippet[:80]!r}"
+
+    # End-to-end check: harmless code survives intact in exported SFT, while Item 3 secret is redacted.
+    safe_steps = _episode("pytest -q harmless")
+    safe_steps[2]["output_summary"] = (
+        "_jane@example.com_ ...jane@example.com %3Cjane@example.com%3E jane@example.com_2026\n"
+        "def tokenize(token: str): return token.strip()\n"
+        "let token = Token::new(kind, span);\n"
+        "token = next(it)\n"
+        'api_key = os.environ["OPENAI_API_KEY"]\n'
+        'RUSTFLAGS="--remap-path-prefix=$PWD=." cargo test\n'
+        '[{"secret":true},{"a":1}]'
+    )
+    secret_steps = _episode("pytest -q with_secret")
+    secret_steps[2]["output_summary"] = (
+        f"curl -su alice:{canary} https://api.example.com\nAPI key: {canary}"
+    )
+    src = tmp_path / "r8_guard_e2e.jsonl"
+    src.write_text(
+        "\n".join(
+            json.dumps(r)
+            for r in (
+                _make_trace_dict(
+                    attempt_id="att_r8_safe",
+                    receipt_id="rcpt_r8_safe",
+                    patch_diff="diff --git a/s.py b/s.py\n@@ -1 +1 @@\n-0\n+safe\n",
+                    tool_trace=safe_steps,
+                ),
+                _make_trace_dict(
+                    attempt_id="att_r8_sec",
+                    receipt_id="rcpt_r8_sec",
+                    patch_diff="diff --git a/s.py b/s.py\n@@ -1 +1 @@\n-0\n+sec\n",
+                    tool_trace=secret_steps,
+                ),
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "r8_guard_e2e_out"
+    rep = build_corpus(src, out_dir, BridgeConfig(val_ratio=0.0))
+    assert rep.sft_train_count == 2
+    assert rep.dropped_unsafe_rows == 0
+    sft_rows = _read_jsonl(out_dir / "sft_train.jsonl")
+    by_aid = {cast(str, cast(dict[str, object], r["metadata"])["attempt_id"]): r for r in sft_rows}
+    safe_obs = cast(
+        str, cast(list[dict[str, object]], by_aid["att_r8_safe"]["messages"])[3]["content"]
+    )
+    assert "jane" not in safe_obs and "@example.com" not in safe_obs
+    assert "def tokenize(token: str): return token.strip()" in safe_obs
+    assert 'api_key = os.environ["OPENAI_API_KEY"]' in safe_obs
+    assert '[{"secret":true},{"a":1}]' in safe_obs
+    sec_blob = (out_dir / "sft_train.jsonl").read_text(encoding="utf-8")
+    assert canary not in sec_blob

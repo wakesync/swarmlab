@@ -55,6 +55,8 @@ from swarmlab.cluster.portfolio_daemon import (
 )
 from swarmlab.cluster.registry import WorkerRecord, WorkerRegistry
 from swarmlab.cluster.service_guard import BoundedThreadingHTTPServer, require_safe_bind
+from swarmlab.cluster.worker_daemon import resolve_build_sha
+from swarmlab.contracts.ledger_db import SNAPSHOT_LOCK_TIMEOUT_REASON
 from swarmlab.core.portfolio import HillSpec, InferenceTier, PoolHeadroom
 
 __all__ = [
@@ -77,6 +79,7 @@ __all__ = [
     "load_manifest",
     "main",
     "parse_episode_improved",
+    "parse_episode_infra_error",
     "validate_default_fleet_argv",
 ]
 
@@ -115,6 +118,7 @@ _HILL_KEYS = frozenset(
         "priority",
         "paused",
         "stall_pause_threshold",
+        "infra_error_pause_threshold",
         "problem_path",
         "repo_path",
         "ledger_dir",
@@ -329,6 +333,7 @@ class HillConfig:
     model: str | None = None
     max_budget_usd: float | None = None
     extra_args: tuple[str, ...] = ()
+    infra_error_pause_threshold: int = 5
 
     def __post_init__(self) -> None:
         _require_nonempty_str(self.hill_id, "hill_id")
@@ -343,6 +348,7 @@ class HillConfig:
             raise ValueError(f"max_slots ({max_slots}) must be >= min_slots ({min_slots})")
         _require_int(self.priority, "priority", minimum=1, maximum=100)
         _require_bool(self.paused, "paused")
+        _require_int(self.infra_error_pause_threshold, "infra_error_pause_threshold", minimum=0)
         _require_int(self.stall_pause_threshold, "stall_pause_threshold", minimum=1)
         _require_optional_path_str(self.problem_path, "problem_path")
         _require_optional_path_str(self.repo_path, "repo_path")
@@ -370,6 +376,7 @@ class HillConfig:
             max_slots=self.max_slots,
             priority=self.priority,
             paused=self.paused,
+            infra_error_pause_threshold=self.infra_error_pause_threshold,
             stall_pause_threshold=self.stall_pause_threshold,
             inference_tier=self.inference_tier,
         )
@@ -539,6 +546,11 @@ def _parse_hill_config(entry: object, index: int) -> HillConfig:
             data.get("priority", 1), f"hills[{index}].priority", minimum=1, maximum=100
         ),
         paused=_require_bool(data.get("paused", False), f"hills[{index}].paused"),
+        infra_error_pause_threshold=_require_int(
+            data.get("infra_error_pause_threshold", 5),
+            f"hills[{index}].infra_error_pause_threshold",
+            minimum=0,
+        ),
         stall_pause_threshold=_require_int(
             data.get("stall_pause_threshold", 12),
             f"hills[{index}].stall_pause_threshold",
@@ -904,6 +916,31 @@ def parse_episode_improved(returncode: int, stdout_tail: bytes) -> bool:
     return False
 
 
+class _Backpressure(str):
+    """Only a typed fleet summary, never raw subprocess stderr, can defer a slot."""
+
+
+_BACKPRESSURE_REASONS = frozenset({SNAPSHOT_LOCK_TIMEOUT_REASON, "witness_admission_timeout"})
+
+
+def parse_episode_infra_error(returncode: int, stdout_tail: bytes) -> str | None:
+    """Only trust the fleet's trailing summary, not incidental JSON in earlier logs."""
+    if returncode != 0:
+        return f"subprocess exited with rc={returncode}"
+    try:
+        summary = _loads_strict_json(stdout_tail.rstrip().rpartition(b"\n")[2].decode())
+    except (ValueError, RecursionError):
+        return None
+    if isinstance(summary, dict):
+        obj = cast(dict[str, object], summary)
+        if obj.get("infra_error") is True:
+            reason = obj.get("infra_error_reason")
+            if isinstance(reason, str) and reason in _BACKPRESSURE_REASONS:
+                return _Backpressure(reason)
+            return reason if isinstance(reason, str) and reason else "infrastructure_error"
+    return None
+
+
 def _terminate_and_reap(proc: subprocess.Popen[bytes], *, timeout_s: float = 1.0) -> None:
     if proc.poll() is None:
         with contextlib.suppress(OSError):
@@ -928,8 +965,9 @@ class SubprocessDispatchRunner(DispatchExecutor):
     completion to the supervisor.
 
     Episode improvement is parsed strictly via :func:`parse_episode_improved`:
-    non-zero exit codes always report ``improved=False`` (and log the bounded
-    stderr tail), and exit code 0 requires an explicit structured JSON summary
+    non-zero exits report infrastructure errors with bounded stderr via
+    ``on_error`` when configured, otherwise they report ``improved=False``.
+    Exit code 0 requires an explicit structured JSON summary
     marker (``"improved": true`` or integer ``"promoted" > 0``).
     """
 
@@ -938,6 +976,7 @@ class SubprocessDispatchRunner(DispatchExecutor):
         hills: Mapping[str, HillConfig],
         on_complete: Callable[[str, bool, str, int | None, str | None], None],
         *,
+        on_error: Callable[[str, str, int | None, str | None, str], None] | None = None,
         command_builder: Callable[[HillConfig, str, str], Sequence[str]] | None = None,
         command_template: Sequence[str] | None = None,
         epoch_resolver: Callable[[str], int | None] | None = None,
@@ -955,6 +994,7 @@ class SubprocessDispatchRunner(DispatchExecutor):
             for hill in self._hills.values():
                 validate_default_fleet_argv(hill)
         self._on_complete = on_complete
+        self._on_error = on_error
         self._command_builder = command_builder
         self._command_template = None if command_template is None else tuple(command_template)
         self._epoch_resolver = epoch_resolver
@@ -963,7 +1003,7 @@ class SubprocessDispatchRunner(DispatchExecutor):
         self._shutting_down = False
         self._active: list[_TrackedSubprocess] = []
         self._pending_tick: list[_TrackedSubprocess] | None = None
-        self._completion_errors: list[str] = []
+        self._completion_errors: deque[str] = deque(maxlen=50)
         self._recent_stderr_tails: deque[tuple[str, str, int, str]] = deque(maxlen=64)
 
     @property
@@ -1132,18 +1172,28 @@ class SubprocessDispatchRunner(DispatchExecutor):
                     should_report = True
             if should_report:
                 improved = parse_episode_improved(rc, stdout_tail)
+                infra_reason = parse_episode_infra_error(rc, stdout_tail)
                 try:
-                    self._on_complete(
-                        handle.hill_id,
-                        improved,
-                        handle.worker_id,
-                        handle.worker_epoch,
-                        handle.dispatch_id,
-                    )
+                    if infra_reason is not None and self._on_error is not None:
+                        self._on_error(
+                            handle.hill_id,
+                            handle.worker_id,
+                            handle.worker_epoch,
+                            handle.dispatch_id,
+                            infra_reason if rc == 0 else stderr_tail_text or infra_reason,
+                        )
+                    else:
+                        self._on_complete(
+                            handle.hill_id,
+                            improved,
+                            handle.worker_id,
+                            handle.worker_epoch,
+                            handle.dispatch_id,
+                        )
                 except Exception as exc:
                     with self._lock:
                         self._completion_errors.append(
-                            f"{handle.hill_id}/{handle.worker_id}: {exc!r}"
+                            f"{handle.hill_id}/{handle.worker_id}: {exc!r}"[:1024]
                         )
                 else:
                     with self._lock:
@@ -1645,7 +1695,9 @@ class PortfolioDaemonApp:
 
         self.hills_by_id: dict[str, HillConfig] = {h.hill_id: h for h in manifest.hills}
         self._manifest_worker_ids: frozenset[str] = frozenset(w.worker_id for w in manifest.workers)
-        self.registry = WorkerRegistry() if registry is None else registry
+        self.registry = (
+            WorkerRegistry(expected_build_sha=resolve_build_sha()) if registry is None else registry
+        )
 
         # Load persisted worker mutations (if any) before reconciling workers so
         # HTTP register/drain/deregister mutations survive restart while keeping
@@ -1694,6 +1746,7 @@ class PortfolioDaemonApp:
             self.dispatcher = SubprocessDispatchRunner(
                 self.hills_by_id,
                 self._on_subprocess_complete,
+                on_error=self._on_subprocess_error,
                 epoch_resolver=self.registry.epoch,
             )
 
@@ -1780,6 +1833,18 @@ class PortfolioDaemonApp:
         with self._meta_lock:
             self._saved_version = max(self._saved_version, target_version)
 
+    def _on_subprocess_error(
+        self,
+        hill_id: str,
+        worker_id: str,
+        worker_epoch: int | None,
+        dispatch_id: str | None,
+        stderr_tail: str,
+    ) -> None:
+        self._on_subprocess_complete(
+            hill_id, False, worker_id, worker_epoch, dispatch_id, stderr_tail=stderr_tail
+        )
+
     def _on_subprocess_complete(
         self,
         hill_id: str,
@@ -1787,10 +1852,15 @@ class PortfolioDaemonApp:
         worker_id: str,
         worker_epoch: int | None,
         dispatch_id: str | None = None,
+        *,
+        stderr_tail: str | None = None,
     ) -> None:
         applied = self.supervisor.record_episode_outcome(
             hill_id,
             improved=improved,
+            errored=stderr_tail is not None,
+            backpressure=isinstance(stderr_tail, _Backpressure),
+            stderr_tail=stderr_tail if stderr_tail is not None else "",
             worker_id=worker_id,
             worker_epoch=worker_epoch,
             dispatch_id=dispatch_id,
@@ -1994,6 +2064,11 @@ class PortfolioDaemonApp:
         return {
             "ok": True,
             "ticks": self.ticks,
+            "recent_completion_errors": (
+                list(self.dispatcher.completion_errors)
+                if isinstance(self.dispatcher, SubprocessDispatchRunner)
+                else []
+            ),
             "hills": [
                 {
                     "hill_id": h.hill_id,
@@ -2006,6 +2081,15 @@ class PortfolioDaemonApp:
                     "priority": h.priority,
                     "inference_tier": h.inference_tier,
                     "consecutive_stalls": h.consecutive_stalls,
+                    "infra_error_pause_threshold": h.infra_error_pause_threshold,
+                    "consecutive_infra_errors": h.consecutive_infra_errors,
+                    "infra_error_count": h.infra_error_count,
+                    "backpressure_count": h.backpressure_count,
+                    "backpressure_streak": h.backpressure_streak,
+                    "backpressure_reason": h.backpressure_reason,
+                    "circuit_open": h.circuit_open,
+                    "pause_reason": h.pause_reason,
+                    "recent_stderr_tails": list(h.recent_stderr_tails),
                     "recent_improvements": h.recent_improvements,
                     "paused": h.paused,
                     "effective_paused": h.is_paused,
@@ -2025,6 +2109,8 @@ class PortfolioDaemonApp:
                     "max_slots": s.record.max_slots,
                     "pressure_bps": s.record.pressure_bps,
                     "pressure_saturated": s.record.pressure_saturated,
+                    "build_sha": s.record.build_sha,
+                    "sha_mismatch": s.sha_mismatch,
                     "epoch": s.epoch,
                 }
                 for s in snaps
