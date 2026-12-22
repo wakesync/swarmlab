@@ -168,12 +168,16 @@ def evaluate_gate1(
     bench_samples: Sequence[BenchSample],
     turns_without_edit: int,
     baseline_metric: float | None = None,
+    stall_min_samples: int = 1,
 ) -> Gate1Signal:
     """Deterministic plateau/regression detector. Never stops anything by itself.
 
     Invalid or future-dated samples (``sample.turn > turn``) are ignored without
-    resetting the consecutive-regression streak.
+    resetting the consecutive-regression streak. The bench stall clock starts no
+    earlier than usable sample number ``stall_min_samples``; until then only turns
+    without an edit count.
     """
+    _count("stall_min_samples", stall_min_samples, 1)
     _count("turn", turn)
     _count("tool_calls", tool_calls)
     _count("turns_without_edit", turns_without_edit)
@@ -184,14 +188,13 @@ def evaluate_gate1(
             raise ValueError("bench_samples must contain BenchSample values")
 
     best = _finite(baseline_metric)
-    first_usable_turn: int | None = None
+    usable_turns: list[int] = []
     last_improvement: int | None = None
     regressions = 0
     for sample in sorted(bench_samples, key=lambda s: s.turn):
         if not sample.usable or sample.turn > turn:
             continue
-        if first_usable_turn is None:
-            first_usable_turn = sample.turn
+        usable_turns.append(sample.turn)
         metric = sample.current_metric
         paired = _finite(sample.baseline_metric)
         if best is None:
@@ -203,20 +206,22 @@ def evaluate_gate1(
             continue
         regressions = regressions + 1 if _worsens(metric, best, config) else 0
 
-    if last_improvement is not None:
-        since = max(0, turn - last_improvement)
+    if len(usable_turns) < stall_min_samples:
+        since = turns_without_edit
+        if last_improvement is not None:
+            since = min(since, turn - last_improvement)
+        stall_source = "without edit"
+    elif last_improvement is not None:
+        since = turn - max(last_improvement, usable_turns[stall_min_samples - 1])
         stall_source = "since last bench improvement"
-    elif first_usable_turn is not None:
-        bench_since = max(0, turn - first_usable_turn)
+    else:
+        bench_since = turn - usable_turns[stall_min_samples - 1]
         if bench_since >= turns_without_edit:
             since = bench_since
             stall_source = "without bench improvement"
         else:
             since = turns_without_edit
             stall_source = "without edit"
-    else:
-        since = turns_without_edit
-        stall_source = "without edit"
 
     def signal(escalate: bool, reason: str) -> Gate1Signal:
         return Gate1Signal(escalate, reason, since, regressions, best)

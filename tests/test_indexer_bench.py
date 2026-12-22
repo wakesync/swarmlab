@@ -1,15 +1,27 @@
 """Tiny synthetic guest: no network, Rust toolchain, VM or proof corpus needed."""
 
+import fcntl
+import os
 import shlex
+import signal
 import subprocess
+import time
 from pathlib import Path
 from typing import cast
+
+import pytest
 
 from swarmlab.adapters.flashprove2 import build_fp2_problem
 from swarmlab.cluster.live_gate import PatchGuardGate
 from swarmlab.contracts.fp2 import FP2_FAST, FP2_INDEX, fp2_bound
 from swarmlab.harness.live_agent import AgentLimits, LiveMicroVMAgent, RemoteWorkerClient
-from swarmlab.harness.reference_bench import bench_command, requests_full_bench
+from swarmlab.harness.referee import parse_reference_bench_output
+from swarmlab.harness.reference_bench import (
+    bench_command,
+    bench_guidance,
+    default_reps,
+    requests_full_bench,
+)
 from test_two_stage_witness import ScriptedChatClient, StubWorker, _tool_turn
 
 
@@ -34,12 +46,29 @@ def test_v2_routes_only_advisory_to_guest(tmp_path: Path) -> None:
             limits=AgentLimits(harness_profile="v2", max_turns=2, submit_on_exhaustion=False),
         )
         outcome = agent.run()
-        assert "bench(reps=1)" in str(llm.seen_messages[0][0])
+        reps = 2 if pack == FP2_INDEX else 3
+        assert f"bench(reps={reps})" in str(llm.seen_messages[0][0])
+        assert "seeded incumbent" not in str(llm.seen_messages[0][0])
         assert "Nothing executed" in str(llm.seen_messages[1])
         assert work.exec_calls == [
-            bench_command(problem.base_sha, 1, 900, indexer=pack == FP2_INDEX)
+            bench_command(problem.base_sha, reps, 900, indexer=pack == FP2_INDEX)
         ]
         assert fp2_bound(problem) and outcome.receipt is None and not witness.verify_cmds
+
+
+def test_guidance_scopes_bench_and_explains_seeded_baseline() -> None:
+    for indexer in (True, False):
+        text = bench_guidance(indexer=indexer, seeded=False)
+        assert f"bench(reps={default_reps(indexer=indexer)})" in text
+        assert "Skip the full bench_fp2_verifier.py driver" in text
+        assert "Skip manual builds" not in text and "unit tests are fine" in text
+        for unchecked in ("unit tests", "same_simd", "compile_circuit", "altered-proof refusals"):
+            assert unchecked in text.split("not ", 1)[1]
+        assert ("single-core and advisory" in text) == indexer
+        assert "seeded" not in text
+        seeded = bench_guidance(indexer=indexer, seeded=True)
+        assert "compares with base_sha, not the seeded incumbent" in seeded
+        assert "once before editing and once after" in seeded
 
 
 def test_manual_bench_guidance() -> None:
@@ -86,35 +115,52 @@ def honest(run, cmd, cores, index=False):
 """
 
 
-def test_indexer_guest_uses_current_source_and_separate_cache(tmp_path: Path) -> None:
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+
+def _setup(tmp_path: Path, reps: int = 1, timeout: int = 60) -> tuple[Path, str, list[str]]:
     repo = tmp_path / "repo"
     (repo / "scripts").mkdir(parents=True)
     (repo / "scripts/bench_fp2_verifier.py").write_text(_INDEX)
     (repo / "verifier/src").mkdir(parents=True)
-    value = repo / "verifier/src/value"
-    value.write_text("4")
+    (repo / "verifier/src/value").write_text("4")
     script = r"""set -eu
 out=verifier
 [ "$out.$$" = verifier.advisory ]
 flags="-C opt-level=3 -C codegen-units=1 -C panic=abort"
 case "$flags" in *opt-level=1*codegen-units=16*incremental=*) ;; *) exit 1 ;; esac
 inc=${flags#*incremental=}
+if [ -f verifier/src/slow ]; then touch "${inc%% *}/../started"; sleep 2; fi
 echo "$(cat verifier/src/value)" >> "${inc%% *}/builds"
 mkdir -p verifier/target/release
 printf '#!/bin/sh\necho %s\n' "$(cat verifier/src/value)" > verifier/target/release/verifier
 chmod +x verifier/target/release/verifier
 """
     (repo / "build.sh").write_text(script)
+    _git(repo, "init", "-q")
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-qm", "base")
+    sha = _git(repo, "rev-parse", "HEAD")
+    return repo, sha, _args(tmp_path, sha, reps, timeout)
 
-    def git(*args: str) -> str:
-        return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
 
-    git("init", "-q")
-    git("add", ".")
-    git("-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", "base")
-    sha = git("rev-parse", "HEAD")
-    args = shlex.split(bench_command(sha, 1, 60, indexer=True))
+def _args(tmp_path: Path, sha: str, reps: int, timeout: int) -> list[str]:
+    args = shlex.split(bench_command(sha, reps, timeout, indexer=True))
     args[-4] = args[-4].replace("/tmp/reference-", f"{tmp_path}/reference-")
+    return args
+
+
+def _wait_for(path: Path) -> None:
+    deadline = time.monotonic() + 10
+    while not path.exists():
+        assert time.monotonic() < deadline, f"{path} never appeared"
+        time.sleep(0.02)
+
+
+def test_indexer_guest_uses_current_source_and_separate_cache(tmp_path: Path) -> None:
+    repo, sha, args = _setup(tmp_path)
+    value = repo / "verifier/src/value"
     fast = tmp_path / f"reference-build-{sha}"
     fast.mkdir()
     (fast / "fv").write_text("untouched")
@@ -128,4 +174,122 @@ chmod +x verifier/target/release/verifier
         if hit:
             (tmp_path / f"reference-index-v1-{sha}/verifier").write_text("corrupt")
     assert (fast / "fv").read_text() == "untouched"
-    assert git("status", "--porcelain") == "M verifier/src/value"
+    assert _git(repo, "status", "--porcelain") == "M verifier/src/value"
+
+
+def test_overlapping_benches_never_publish_a_candidate_as_baseline(tmp_path: Path) -> None:
+    repo, sha, args = _setup(tmp_path)
+    (repo / "verifier/src/value").write_text("3")
+    (repo / "verifier/src/slow").touch()  # only the candidate build is slow
+    procs = [
+        subprocess.Popen(args, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for _ in range(3)
+    ]
+    results = [proc.communicate(timeout=40) for proc in procs]
+    assert [proc.returncode for proc in procs] == [0, 0, 0], results
+    assert all(parse_reference_bench_output(out) == (6.0, 8.0) for out, _ in results)
+    assert sorted("baseline_cached 1" in out for out, _ in results) == [False, True, True]
+    assert "echo 4" in (tmp_path / f"reference-index-v1-{sha}/verifier").read_text()
+    builds = tmp_path / f"reference-incremental-v1-{sha}/builds"
+    assert builds.read_text().split() == ["4", "3", "3", "3"]
+    assert not list(tmp_path.glob("reference-bench-run-*"))
+
+
+def test_lock_wait_is_bounded_and_released_on_sigterm(tmp_path: Path) -> None:
+    repo, sha, args = _setup(tmp_path)
+    held = os.open(tmp_path, os.O_RDONLY)
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        blocked = subprocess.run(
+            _args(tmp_path, sha, 1, 8), cwd=repo, capture_output=True, text=True, timeout=10
+        )
+    finally:
+        os.close(held)
+    assert blocked.returncode == 1 and "bench deadline exceeded" in blocked.stderr
+    assert "waiting for another bench" in blocked.stderr
+    assert not (tmp_path / f"reference-{sha}").exists()
+
+    (repo / "verifier/src/slow").touch()
+    proc = subprocess.Popen(args, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    _wait_for(tmp_path / "started")
+    proc.send_signal(signal.SIGTERM)
+    proc.communicate(timeout=10)
+    assert proc.returncode != 0
+    (repo / "verifier/src/slow").unlink()
+    output = subprocess.check_output(args, cwd=repo, text=True, timeout=10)
+    assert parse_reference_bench_output(output) == (8.0, 8.0)
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("name", ["source", "incremental-v1"])
+@pytest.mark.parametrize("kind", ["file", "symlink", "dangling", "readonly"])
+def test_bad_leftover_state_recovers(tmp_path: Path, kind: str, name: str, warm: bool) -> None:
+    repo, sha, args = _setup(tmp_path)
+    if warm:
+        subprocess.check_output(args, cwd=repo, timeout=10)
+    path = tmp_path / f"reference-{name}-{sha}"
+    if path.exists():
+        path.rename(tmp_path / "previous")
+    outside = tmp_path / "outside"
+    (outside / "sub").mkdir(parents=True)
+    (outside / "sub/keep").write_text("keep")
+    (outside / "sub").chmod(0o500)
+    outside.chmod(0o500)
+    if kind == "file":
+        path.write_text("junk")
+    elif kind == "readonly":
+        (path / "sub").mkdir(parents=True)
+        (path / "sub/link").symlink_to(outside)
+        (path / "sub").chmod(0o500)
+        path.chmod(0o500)
+    else:
+        path.symlink_to(outside if kind == "symlink" else tmp_path / "missing")
+    try:
+        for _ in range(2):
+            output = subprocess.check_output(args, cwd=repo, text=True, timeout=10)
+            assert parse_reference_bench_output(output) == (8.0, 8.0)
+        incremental = tmp_path / f"reference-incremental-v1-{sha}"
+        assert incremental.is_dir() and not incremental.is_symlink()
+        assert not (tmp_path / "missing").exists()
+        assert [p.name for p in outside.rglob("*")] == ["sub", "keep"]
+        assert outside.stat().st_mode & 0o777 == 0o500
+        assert (outside / "sub").stat().st_mode & 0o777 == 0o500
+        assert not list(tmp_path.glob("reference-bench-run-*"))
+    finally:
+        outside.chmod(0o700)
+        (outside / "sub").chmod(0o700)
+
+
+def test_default_reps_pair_and_single_rep_spread_is_not_zero(tmp_path: Path) -> None:
+    assert default_reps(indexer=True) == 2 and default_reps(indexer=False) == 3
+    repo, sha, args = _setup(tmp_path)
+    (repo / "verifier/src/value").write_text("3")
+    single = subprocess.check_output(args, cwd=repo, text=True, timeout=10)
+    assert single.count("spread_s n/a") == 2 and "spread_s 0.0" not in single
+    paired = subprocess.check_output(_args(tmp_path, sha, 2, 60), cwd=repo, text=True, timeout=10)
+    assert paired.count("spread_s 0.0") == 2 and "n/a" not in paired
+    for output in (single, paired):
+        assert parse_reference_bench_output(output) == (6.0, 8.0)
+
+
+def test_sweep_removes_abandoned_runs_but_not_an_active_one(tmp_path: Path) -> None:
+    repo, _, args = _setup(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep").touch()
+    stale = tmp_path / "reference-bench-run-stale"
+    (stale / "logs").mkdir(parents=True)
+    (stale / "logs/link").symlink_to(outside)
+    (stale / "logs").chmod(0o500)
+    (tmp_path / "reference-bench-run-link").symlink_to(outside)
+    (repo / "verifier/src/slow").touch()
+    first = subprocess.Popen(args, cwd=repo, stdout=subprocess.PIPE, text=True)
+    _wait_for(tmp_path / "started")
+    active = set(tmp_path.glob("reference-bench-run-*"))
+    assert active and not {p.name for p in active} & {stale.name, "reference-bench-run-link"}
+    second = subprocess.Popen(args, cwd=repo, stdout=subprocess.PIPE, text=True)
+    time.sleep(0.5)
+    assert first.poll() is None and active <= set(tmp_path.glob("reference-bench-run-*"))
+    for proc in (first, second):
+        assert parse_reference_bench_output(proc.communicate(timeout=20)[0]) == (8.0, 8.0)
+    assert (outside / "keep").exists() and not list(tmp_path.glob("reference-bench-run-*"))

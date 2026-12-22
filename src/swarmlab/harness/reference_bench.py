@@ -13,13 +13,40 @@ _FULL_BENCH = re.compile(
 )
 
 
+def default_reps(*, indexer: bool) -> int:
+    """At least two, so paired samples alternate AB/BA and report a real spread."""
+    return 2 if indexer else 3
+
+
+def bench_guidance(*, indexer: bool, seeded: bool) -> str:
+    text = (
+        f"\nUse bench(reps={default_reps(indexer=indexer)}) after editing for advisory paired "
+        "timings against the pinned base_sha. Skip the full bench_fp2_verifier.py driver: the "
+        "independent Witness runs it after finish. bench checks only one honest stored case, not "
+        "unit tests, same_simd, compile_circuit or altered-proof refusals. Targeted fast unit "
+        "tests are fine for tricky edits. Call finish promptly."
+    )
+    if indexer:
+        text += (
+            " Indexer bench is single-core and advisory, with incremental opt-level=1 builds. "
+            "Compare relative deltas, not absolute seconds or frontier scores."
+        )
+    if seeded:
+        text += (
+            " This workspace is seeded, but bench compares with base_sha, not the seeded "
+            "incumbent. Bench once before editing and once after, then compare the two deltas "
+            "to see your own gain."
+        )
+    return text
+
+
 def requests_full_bench(arguments: Mapping[str, object]) -> bool:
     cmd = arguments.get("cmd", arguments.get("command"))
     return isinstance(cmd, str) and len(cmd) <= 60_000 and _FULL_BENCH.search(cmd) is not None
 
 
 _GUEST = """
-import hashlib, json, os, pathlib, runpy, shutil, signal, statistics, subprocess, sys, tempfile, time
+import fcntl, hashlib, json, os, pathlib, runpy, shutil, signal, statistics, subprocess, sys, tempfile, time
 
 def terminate(signum, frame):
     raise SystemExit(124)
@@ -28,38 +55,7 @@ signal.signal(signal.SIGTERM, terminate)
 seconds, sha, count = sys.argv[1:]
 deadline = time.monotonic() + int(seconds)
 base = pathlib.Path('/tmp/reference-' + sha)
-
-def pinned(path):
-    if path.is_symlink() or not (path / '.git').is_dir():
-        return False
-    head = subprocess.run(['git', '-C', path, 'rev-parse', 'HEAD'], capture_output=True, text=True)
-    if head.returncode or head.stdout.strip() != sha:
-        return False
-    status = subprocess.run(['git', '-C', path, 'status', '--porcelain', '--untracked-files=all'],
-                            capture_output=True)
-    return status.returncode == 0 and not status.stdout
-
-if not pinned(base):
-    with tempfile.TemporaryDirectory(dir=base.parent) as staging:
-        fresh = pathlib.Path(staging) / 'checkout'
-        subprocess.run(['git', 'clone', '--local', '--no-checkout', '.', fresh], check=True)
-        subprocess.run(['git', '-C', fresh, 'checkout', '--detach', sha], check=True)
-        if not pinned(fresh):
-            sys.exit('wrong reference HEAD')
-        if os.path.lexists(base):
-            base.rename(pathlib.Path(staging) / 'stale')
-        fresh.rename(base)
-
-# Reuse the pinned verifier's staging, fixture and honest-proof checks.
-# This advisory sample is not a replacement for the independent Witness;
-# /tmp/reference-build-<sha> is an advisory same-UID rollout cache only.
-fp = runpy.run_path(str(base / 'scripts/bench_fp2_verifier.py'))
-core = min(os.sched_getaffinity(0))
-
-# Profile-specific keys: never run an fv artifact for indexer, even on the same SHA.
-artifact = 'verifier' if index else 'fv'
-cache = base.with_name(('reference-index-v1-' if index else 'reference-build-') + sha)
-incremental = base.with_name('reference-incremental-v1-' + sha)
+RUN = 'reference-bench-run-'
 
 def remaining():
     left = int(deadline - time.monotonic())
@@ -67,19 +63,8 @@ def remaining():
         sys.exit('bench deadline exceeded')
     return left
 
-def regular(path):
-    if path.is_symlink() or not path.is_file():
-        raise ValueError('invalid cache file')
-    return path
-
-def sha256_file(path):
-    digest = hashlib.sha256()
-    with path.open('rb') as stream:
-        for chunk in iter(lambda: stream.read(65536), b''):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-def make_writable(path):
+def make_writable(path, contents=False):
+    # Directories only by default: checkouts can hard-link their git objects.
     if path.is_symlink():
         return
     if path.is_dir():
@@ -98,16 +83,86 @@ def make_writable(path):
                         pass
             for name in files:
                 entry = root_path / name
-                if not entry.is_symlink():
+                if contents and not entry.is_symlink():
                     try:
                         entry.chmod(0o600)
                     except OSError:
                         pass
-    else:
-        try:
-            path.chmod(0o600)
-        except OSError:
-            pass
+
+def move_aside(path, folder):
+    # Moving a directory to a new parent needs write permission on it. A symlink
+    # is renamed itself, its target is never touched.
+    if os.path.lexists(path):
+        make_writable(path)
+        path.rename(folder / path.name)
+
+# One bench at a time: runs share the checkout, source path and caches, and an
+# earlier bench can outlive its transport timeout. Lock the parent directory, not
+# a lock file, so no leftover can block or replace the lock. The descriptor is not
+# inherited, so the kernel releases it on any exit, including SIGTERM and SIGKILL.
+lock = os.open(base.parent, os.O_RDONLY | os.O_DIRECTORY)
+waiting = False
+while True:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if not waiting:
+            print('waiting for another bench to finish', file=sys.stderr, flush=True)
+            waiting = True
+        remaining()
+        time.sleep(0.1)
+
+# Every live run holds the lock, so any run directory visible here was abandoned.
+for left in base.parent.glob(RUN + '*'):
+    make_writable(left)
+    try:
+        left.unlink() if left.is_symlink() or not left.is_dir() else shutil.rmtree(left)
+    except OSError:
+        pass
+
+def pinned(path):
+    if path.is_symlink() or not (path / '.git').is_dir():
+        return False
+    head = subprocess.run(['git', '-C', path, 'rev-parse', 'HEAD'], capture_output=True, text=True)
+    if head.returncode or head.stdout.strip() != sha:
+        return False
+    status = subprocess.run(['git', '-C', path, 'status', '--porcelain', '--untracked-files=all'],
+                            capture_output=True)
+    return status.returncode == 0 and not status.stdout
+
+if not pinned(base):
+    with tempfile.TemporaryDirectory(dir=base.parent, prefix=RUN) as staging:
+        fresh = pathlib.Path(staging) / 'checkout'
+        subprocess.run(['git', 'clone', '--local', '--no-checkout', '.', fresh], check=True)
+        subprocess.run(['git', '-C', fresh, 'checkout', '--detach', sha], check=True)
+        if not pinned(fresh):
+            sys.exit('wrong reference HEAD')
+        move_aside(base, pathlib.Path(staging))
+        fresh.rename(base)
+
+# Reuse the pinned verifier's staging, fixture and honest-proof checks.
+# This advisory sample is not a replacement for the independent Witness;
+# /tmp/reference-build-<sha> is an advisory same-UID rollout cache only.
+fp = runpy.run_path(str(base / 'scripts/bench_fp2_verifier.py'))
+core = min(os.sched_getaffinity(0))
+
+# Profile-specific keys: never run an fv artifact for indexer, even on the same SHA.
+artifact = 'verifier' if index else 'fv'
+cache = base.with_name(('reference-index-v1-' if index else 'reference-build-') + sha)
+incremental = base.with_name('reference-incremental-v1-' + sha)
+
+def regular(path):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError('invalid cache file')
+    return path
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(65536), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 def manifest(folder):
     fixture = folder / 'fixture'
@@ -138,20 +193,14 @@ def restore_cache(dest):
         return None
 
 def publish(binary, fixture):
-    with tempfile.TemporaryDirectory(dir=cache.parent, prefix='reference-bench-tmp-') as tmp:
+    with tempfile.TemporaryDirectory(dir=cache.parent, prefix=RUN) as tmp:
         fresh = pathlib.Path(tmp) / 'build'
         fresh.mkdir(mode=0o700)
         shutil.copy(binary, fresh / artifact)
         shutil.copytree(fixture, fresh / 'fixture', symlinks=True)
         (fresh / 'manifest.json').write_text(json.dumps(manifest(fresh)))
-        stale = pathlib.Path(tmp) / 'stale'
-        try:
-            if os.path.lexists(cache):
-                cache.rename(stale)
-            fresh.rename(cache)
-        finally:
-            if os.path.lexists(stale):
-                make_writable(stale)
+        move_aside(cache, pathlib.Path(tmp))
+        fresh.rename(cache)
 
 def index_build(root, scratch, budget):
     # Keep the pinned compiler, target detection and overflow checks, but use
@@ -164,15 +213,13 @@ def index_build(root, scratch, budget):
     # stable path while compiling, never overlay or trust its previous contents.
     # Seed the candidate cache from a fresh baseline, never the reverse.
     stable = base.with_name('reference-source-' + sha)
-    with tempfile.TemporaryDirectory(dir=base.parent) as tmp:
+    with tempfile.TemporaryDirectory(dir=base.parent, prefix=RUN) as tmp:
         stale = pathlib.Path(tmp)
-        if os.path.lexists(stable):
-            stable.rename(stale / 'source')
-        if scratch.name == 'baseline' and os.path.lexists(incremental):
-            incremental.rename(stale / 'inc')
-        if incremental.is_symlink():
-            sys.exit('invalid incremental directory')
+        move_aside(stable, stale)
+        if scratch.name == 'baseline' or incremental.is_symlink() or not incremental.is_dir():
+            move_aside(incremental, stale)
         incremental.mkdir(mode=0o700, exist_ok=True)
+        make_writable(incremental, contents=True)
         # The stock script also changes rustc's -o path on every invocation.
         script = script.replace('$out.$$', '$out.advisory')
         script = script.replace('opt-level=3', 'opt-level=1').replace(
@@ -208,7 +255,7 @@ def sample(run, cmd):
     return total
 
 samples = {'baseline': [], 'current': []}
-with tempfile.TemporaryDirectory(prefix='reference-bench-run-', dir=base.parent) as tmp:
+with tempfile.TemporaryDirectory(prefix=RUN, dir=base.parent) as tmp:
     scratch = pathlib.Path(tmp)
     restored = restore_cache(scratch / 'cache-copy')
     hit = restored is not None
@@ -246,12 +293,12 @@ with tempfile.TemporaryDirectory(prefix='reference-bench-run-', dir=base.parent)
 medians = {label: statistics.median(values) for label, values in samples.items()}
 for label, values in samples.items():
     print(label, 'core', core, 'n', count, 'median_s', medians[label],
-          'spread_s', max(values) - min(values))
+          'spread_s', max(values) - min(values) if len(values) > 1 else 'n/a')
 base_med = medians['baseline']
 delta = (medians['current'] - base_med) / base_med * 100.0 if base_med > 0 else float('nan')
 print('summary delta_pct', delta, 'baseline_cached', int(hit), 'fixture_cached', int(hit))
 if index:
-    print('Advisory opt-level=1 only. Compare paired deltas, not Witness seconds or scores.')
+    print('Advisory single-core opt-level=1 only. Compare paired deltas, not Witness seconds or scores.')
 """
 
 

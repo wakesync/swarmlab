@@ -135,6 +135,7 @@ class EpisodeSnapshot:
     baseline_metric: float | None = None
     incumbent_metric: float | None = None
     problem_id: str = ""
+    stall_min_samples: int = 1
 
     def __post_init__(self) -> None:
         if len(self.recent_steps) > MAX_RECENT_STEPS:
@@ -162,6 +163,7 @@ class TwoGateReferee:
             bench_samples=snapshot.bench_samples,
             turns_without_edit=snapshot.turns_without_edit,
             baseline_metric=snapshot.baseline_metric,
+            stall_min_samples=snapshot.stall_min_samples,
         )
 
     def build_messages(self, snapshot: EpisodeSnapshot, gate1: Gate1Signal) -> list[Message]:

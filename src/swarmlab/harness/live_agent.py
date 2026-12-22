@@ -97,7 +97,12 @@ from swarmlab.contracts.invariants import max_evidence_level
 from swarmlab.core import relay
 from swarmlab.core.map_elites import describe_unified_diff
 from swarmlab.harness.freehand import ResourceMeter, neutralize_prompt_labels
-from swarmlab.harness.reference_bench import bench_command, requests_full_bench
+from swarmlab.harness.reference_bench import (
+    bench_command,
+    bench_guidance,
+    default_reps,
+    requests_full_bench,
+)
 from swarmlab.harness.scrub import scrub_text
 from swarmlab.harness.trajectories import build_trajectory, compute_reward_scalar
 
@@ -3922,17 +3927,10 @@ class LiveMicroVMAgent:
                 "Beat the frontier beyond noise, then call finish. At cap the diff is submitted."
             )
             if self._bench:
-                system_prompt += (
-                    "\nUse bench(reps=1) once after editing for advisory paired timings against "
-                    "the pinned base, not the seeded incumbent. Skip manual builds and tests. "
-                    "The Verifier command is for the independent Witness only; do not run "
-                    "bench_fp2_verifier.py in bash. Call finish promptly."
+                seeded = bool(hint and hint.seed_patch and hint.handoff != "none")
+                system_prompt += bench_guidance(
+                    indexer=self._problem.problem_id == FP2_INDEX, seeded=seeded
                 )
-                if self._problem.problem_id == FP2_INDEX:
-                    system_prompt += (
-                        " Indexer bench uses incremental opt-level=1 builds and the honest batch "
-                        "only. Compare relative deltas, not absolute seconds or frontier scores."
-                    )
             if limits.profile_summary:
                 task_prompt += "\nProfile: " + sanitize_untrusted_hint(limits.profile_summary)
             if allow_board_read:
@@ -4426,17 +4424,18 @@ class LiveMicroVMAgent:
                     "bash",
                     False,
                     "Nothing executed (including edits). Retry edits separately, then use "
-                    "bench(reps=1). The full verifier runs independently after finish.",
+                    "the bench tool. The full verifier runs independently after finish.",
                     None,
                     0,
                 )
             elif self._bench and call.name == "bench":
+                indexer = self._problem.problem_id == FP2_INDEX
                 try:
                     cmd = bench_command(
                         self._problem.base_sha,
-                        call.arguments.get("reps", 1),
+                        call.arguments.get("reps", default_reps(indexer=indexer)),
                         limits.bench_timeout_s,
-                        indexer=self._problem.problem_id == FP2_INDEX,
+                        indexer=indexer,
                     )
                     result = toolbox.run_bench(
                         cmd, call_id=call_id, turn=turn, timeout_s=limits.bench_timeout_s

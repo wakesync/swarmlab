@@ -17,6 +17,7 @@ from math import isfinite
 from typing import TypeGuard, cast
 
 from swarmlab.contracts import MetricDirection, ToolStep
+from swarmlab.contracts.fp2 import FP2_INDEX
 from swarmlab.core.referee import BenchSample, RefereeConfig, RefereeDecision
 from swarmlab.harness.live_agent import (
     BudgetMeter,
@@ -243,6 +244,10 @@ def snapshot_from_turn_input(turn_input: TurnRefereeInput) -> EpisodeSnapshot:
     ``reference_bench.py``), leave ``EpisodeSnapshot.baseline_metric`` unset so
     Gate 1 initializes from the paired sample scale rather than mixing a
     prompt-only verifier baseline with single-run bench timings.
+
+    Indexer benches are opt-level=1 while the incumbent is a Witness opt-level=3
+    metric, so the incumbent is never forwarded for that problem. One sample may
+    only measure the seed, so it does not start the bench stall clock.
     """
     samples = extract_bench_samples(
         turn_input.steps,
@@ -250,6 +255,7 @@ def snapshot_from_turn_input(turn_input: TurnRefereeInput) -> EpisodeSnapshot:
         baseline_metric=turn_input.baseline_metric,
     )
     has_paired_baseline = any(s.baseline_metric is not None for s in samples)
+    indexer = turn_input.problem_id == FP2_INDEX
     return EpisodeSnapshot(
         turn=turn_input.turn,
         max_turns=turn_input.max_turns,
@@ -258,8 +264,9 @@ def snapshot_from_turn_input(turn_input: TurnRefereeInput) -> EpisodeSnapshot:
         bench_samples=samples,
         turns_without_edit=turn_input.turns_without_edit,
         baseline_metric=None if has_paired_baseline else turn_input.baseline_metric,
-        incumbent_metric=turn_input.incumbent_metric,
+        incumbent_metric=None if indexer else turn_input.incumbent_metric,
         problem_id=turn_input.problem_id,
+        stall_min_samples=2 if indexer else 1,
     )
 
 

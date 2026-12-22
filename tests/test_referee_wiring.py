@@ -1199,6 +1199,67 @@ def test_paired_reference_bench_scale_not_overridden_by_mismatched_prompt_baseli
     assert snap.baseline_metric is None
 
 
+# Captured from real indexer benches: attempt 0239334c0a (the seed), then its child
+# fc9749631d, which the Witness scored about 9% faster at opt-level=3.
+_INDEX_SEED_BENCH = """exit_code=0
+[stdout]
+baseline core 0 n 2 median_s 10.59871256351471 spread_s 2.466794103384018
+current core 0 n 2 median_s 2.6775504741817713 spread_s 0.310605201870203
+summary delta_pct -74.73702151901881 baseline_cached 1 fixture_cached 1
+Advisory single-core opt-level=1 only. Compare paired deltas, not Witness seconds or scores.
+"""
+_INDEX_WIN_BENCH = """exit_code=0
+[stdout]
+baseline core 0 n 2 median_s 10.202840665355325 spread_s 1.2063080109655857
+current core 0 n 2 median_s 2.5578712578862906 spread_s 0.08512810990214348
+summary delta_pct -74.92981276702893 baseline_cached 1 fixture_cached 1
+Advisory single-core opt-level=1 only. Compare paired deltas, not Witness seconds or scores.
+"""
+
+
+def _index_input(benches: Mapping[int, str], *, turn: int, idle: int) -> TurnRefereeInput:
+    steps: list[ToolStep] = []
+    for n in range(1, turn + 1):
+        steps.append(_step(len(steps), "llm.turn", "", exit_code=None))
+        if n in benches:
+            steps.append(_step(len(steps), "bench", benches[n]))
+    return _turn_input(
+        problem_id="fp2-verifier-indexer-cpu",
+        turn=turn,
+        tool_calls=turn,
+        steps=tuple(steps),
+        turns_without_edit=idle,
+        baseline_metric=5.0,
+        incumbent_metric=1.4930448519997412,
+    )
+
+
+def test_indexer_never_forwards_witness_scale_incumbent() -> None:
+    for benches in ({}, {2: _INDEX_SEED_BENCH}, {2: _INDEX_SEED_BENCH, 9: _INDEX_WIN_BENCH}):
+        snap = snapshot_from_turn_input(_index_input(benches, turn=12, idle=0))
+        assert snap.incumbent_metric is None and len(snap.bench_samples) == len(benches)
+    client = _FakeChatClient(['{"action": "continue", "confidence": 50, "reason": "ok"}'])
+    hook = make_two_gate_referee_factory(RefereeConfig(), llm_client=client)()
+    hook(_index_input({2: _INDEX_SEED_BENCH, 3: _INDEX_WIN_BENCH}, turn=12, idle=0))
+    assert client.calls == 1 and "1.4930448519997412" not in str(client.messages_seen)
+    other = _turn_input(problem_id="fp2-proved-fast-cpu")
+    assert snapshot_from_turn_input(other).incumbent_metric == 0.95
+
+
+def test_one_indexer_sample_does_not_start_stall_clock_while_editing() -> None:
+    hook = make_two_gate_referee_factory(RefereeConfig(gate1_only=True))()
+    for benches in ({2: _INDEX_SEED_BENCH}, {2: _INDEX_WIN_BENCH}):
+        assert not hook(_index_input(benches, turn=14, idle=1)).stop
+        # No edits for a whole stall window is still a stall.
+        assert hook(_index_input(benches, turn=14, idle=6)).action == "stop_plateau"
+    # Two samples start the clock at the later one; a real win is an improvement.
+    both = {2: _INDEX_SEED_BENCH, 10: _INDEX_WIN_BENCH}
+    snap = snapshot_from_turn_input(_index_input(both, turn=14, idle=0))
+    assert [s.turn for s in snap.bench_samples] == [2, 10]
+    assert not hook(_index_input(both, turn=15, idle=0)).stop
+    assert hook(_index_input(both, turn=16, idle=0)).action == "stop_plateau"
+
+
 def test_huge_int_metric_does_not_raise_overflow_in_adapter_or_dvr() -> None:
     huge = 10**400
     steps = (
