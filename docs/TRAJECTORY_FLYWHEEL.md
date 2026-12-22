@@ -78,6 +78,34 @@ All exports are deterministic: the same ledger contents produce byte-identical f
 - **DPO.** Pairs only within the same `(problem_id, base_sha, prompt_sha256)` where the chosen side has a strictly higher reward. Trajectories for the same problem and base with different prompts MUST NOT be paired, so differing prompts are never silently collapsed under a single `prompt_sha256`. Each line carries `prompt_sha256`, `chosen_patch`, `rejected_patch`, `reward_margin`, `problem_id`, `base_sha`, `chosen_trajectory_id`, and `rejected_trajectory_id`.
 - **SFT.** Verdict `pass` trajectories, optionally filtered to `marginal_delta > 0` for frontier-only fine-tuning.
 
+## Verified corpus bridge
+
+For `swarmlab.rlvr.trace_harvester`, use the measured baseline for each problem. The default positive gate requires three replicates and at least limited evidence. Use `--include-negatives` to retain negative candidates. Preference export is separately opt-in via `swarmlab.rlvr.corpus_bridge --include-dpo`. Even then, only comparable decisions under the same history, tool inventory and base qualify.
+
+Fresh harvests include `parent_attempt_id`, `root_attempt_id` and `lineage_attempt_ids` (nearest parent first). The walk includes ledger attempts that failed export gates and stops at the first absent parent, retaining its ID. The bridge unions shared attempt IDs, known ancestors, identical replayed chats and matching substantive patches within a problem and base. Lineage and patch links include records that fail the export gates. Patch comparison ignores line endings, git index hashes, header timestamps, hunk headings and file order. Each connected family hashes its smallest attempt ID, including known ancestors, once for all splits. Build train and validation together from the same snapshot; adding relatives can change a family's smallest ID.
+
+Older records still group by the available IDs, chat and patch. `records_without_lineage` counts records lacking ancestry information. Re-harvest from the ledger into a fresh file for lineage guarantees; append-dedup does not upgrade old records. If the bridge reads both an old and a fresh copy of a record, it merges their lineage in either order. SFT metadata carries `split_key`. DPO partitions both sides before pairing. For each problem `rlvr_tasks.jsonl` uses only train positives if available, otherwise marks the task `split: val`. **Train only on `split: train` tasks.** The manifest's `validation_split` and the CLI report `no_validation_split` and a reason when no SFT or DPO validation rows survive. Never split a family to manufacture a holdout.
+
+Email scrubbing matches address-shaped text inside punctuation, Markdown, percent-encoded delimiters and identifier suffixes. Decorators, npm scopes, numeric package versions and SCP-style `git@example.com:owner/repo.git` remotes are not addresses. Bare `git@example.com` and personal usernames on similar remotes are scrubbed. The credential guard favors redaction for ambiguous literal defaults, two-string credential pairs and complex expressions. A redacted assistant target is not a usable training example.
+
+The corpus export does not try to work out where a secret ends. Once a credential is detected in a text field, or the field already carries a credential tag from the scrubber, the whole field becomes `[REDACTED]`. Email and home-path tags do not trigger this. A credential in an assistant message or tool argument drops the episode. A record whose patch contains a credential fails the substantive-patch gate. Harvests made before this rule may already have lost their credential tags, so re-harvest them from the ledger.
+
+URL credentials are redacted before emails, because the email rule would otherwise take the end of a password and the host and leave the start of the password behind. A password may contain an unescaped `/`, `?`, `#` or quote, so `scheme://user:` followed by `@` or a redaction tag anywhere later in the same whitespace-free token counts as a credential. The same applies to text cut mid-URL by a truncation marker. This can blank an ordinary field, such as minified JSON holding both `redis://cache:6379/0` and an email address, or a URL with a `[REDACTED:private_ip]` host and an email address in its query.
+
+### Known limits
+
+The guard recognises shapes and names, not secrets in general. It does not catch:
+
+- Secrets with no known name or prefix, such as a random string printed on its own.
+- Known prefixes split before they are recognisable, such as `"sk-" + "proj-..."`.
+- Credential names inside lists or tuples of three or more items, such as `("api_key", "<value>", "x")`, which look like field-name lists.
+- Conditional defaults, such as `key = "<value>" if debug else load()` where the name is not a credential name, or a fallback assigned in a separate branch.
+- URL passwords containing raw whitespace, fully percent-encoded URLs (`postgres%3A%2F%2F...`), and web URLs whose username looks like a host and whose password starts like a port (`https://first.last:1234/x@host`).
+- URL logins with a dotted domain and a backslash that reads as an escape, such as `https://corp.example\root:<password>@host`, because that looks like a URL followed by an escaped line break. `CORP\root` with no dot is caught, unless a truncation marker also cuts the URL.
+- URLs cut where no truncation marker is left behind, such as by `head -c` or a plain slice, when the cut removes the `@`.
+
+Pass known live values with `--secrets-file` to mask them exactly. Review exports before sharing them.
+
 ## Training Targets
 
 The exports are framework-neutral JSONL. Typical uses:
