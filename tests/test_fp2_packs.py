@@ -2,6 +2,7 @@ import difflib
 import hashlib
 import importlib.util
 import json
+import operator
 import os
 import random
 import re
@@ -1809,6 +1810,8 @@ def test_fp2_gate_mirror_preflight_and_missing_mirror_error(
     def unavailable(*args: object, **kwargs: object) -> None:
         raise subprocess.TimeoutExpired("git", 60)
 
+    # Run in-process so the injected git failure is visible.
+    monkeypatch.setattr("swarmlab.cluster.live_gate.bounded", operator.call)
     monkeypatch.setattr("swarmlab.cluster.live_gate._patched_index_files", unavailable)
     decision = good_gate.inspect(problem, honest_diff)
     assert not decision.ok and decision.verdict == Verdict.ERROR
@@ -3039,6 +3042,7 @@ def test_gate_git_calls_do_not_grow_with_files_or_path_depth(
         calls.append(args)
         return run(*args, **kwargs)
 
+    monkeypatch.setattr("swarmlab.cluster.live_gate.bounded", operator.call)
     monkeypatch.setattr("swarmlab.cluster.live_gate.subprocess.run", counted)
 
     def inspect(paths: list[str]) -> tuple[GateDecision, int]:
@@ -3070,10 +3074,25 @@ def test_gate_reports_path_length_not_a_mirror_problem(
     assert not long.ok and long.verdict == Verdict.ERROR
     assert long.reason == "FP2 gate: path too long for a checkout (over 4094 characters)"
     assert "path too long" not in (inspect(4094).reason or "")
-    # A real mirror problem keeps its own message.
-    missing = inspect(100 + len(head), "missing")
+    # Overlong paths now fail before mirror access, even when the mirror is missing.
+    assert inspect(4095, "missing").reason == long.reason
+    missing = inspect(4094, "missing")
     assert not missing.ok and missing.verdict == Verdict.ERROR
     assert "check --gate-mirror" in (missing.reason or "")
+
+
+def test_witness_scan_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, "pass")
+    monkeypatch.setenv("SWARMLAB_SCAN_SECONDS", "0.001")
+    receipt = verify_attempt(
+        problem,
+        attempt(problem, _new_file_diff("verifier/src/a.rs", ["fn f() {}"])),
+        tmp_path / "repo",
+        LocalProcessBackend(allow_unsandboxed_reason="unit test"),
+    )
+    assert receipt.verdict is Verdict.ERROR
+    assert receipt.failure_reason == "source check deadline exceeded"
+    assert not receipt.security_acceptance and receipt.metric_value is None
 
 
 def test_witness_rejects_oversized_patch_before_scanning(
@@ -3090,6 +3109,7 @@ def test_witness_rejects_oversized_patch_before_scanning(
         scans.append("inline")
         return inline_tests_changed(pid, patch)
 
+    monkeypatch.setattr("swarmlab.sandbox.witness.bounded", operator.call)
     monkeypatch.setattr("swarmlab.sandbox.witness.check_static_anti_vacuity", static)
     monkeypatch.setattr("swarmlab.sandbox.witness.inline_tests_changed", inline)
 
@@ -3238,7 +3258,9 @@ def test_other_superlinear_gate_paths_scale_linearly(
             True,
         ),
     ]
-    t0 = time.perf_counter()
+    # Measure checker CPU, not interpreter startup or git scheduling.
+    monkeypatch.setattr("swarmlab.cluster.live_gate.bounded", operator.call)
+    t0 = time.thread_time()
     for gate, prob, diff, expected in cases:
         dec = gate.inspect(prob, diff)
         if expected is True:
@@ -3246,4 +3268,4 @@ def test_other_superlinear_gate_paths_scale_linearly(
         else:
             assert not dec.ok and dec.verdict == expected, (dec, expected)
     # Previously these 13 cases together took >120s; now all 13 finish well under 3s total.
-    assert time.perf_counter() - t0 < 5.0
+    assert time.thread_time() - t0 < 5.0

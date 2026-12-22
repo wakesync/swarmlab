@@ -4,6 +4,7 @@ import fnmatch
 import re
 from dataclasses import dataclass
 
+PATH_TOO_LONG = "path too long for a checkout (over 4094 characters)"
 OVERSIZED_PATCH = "oversized patch"
 
 
@@ -46,6 +47,8 @@ def inspect_unified_diff(
         if prefix and not raw.startswith(prefix):
             raise PatchGuardViolation("invalid file prefix")
         p = raw.removeprefix(prefix)
+        if len(p) > 4094:
+            raise PatchGuardViolation(PATH_TOO_LONG)
         if not re.fullmatch(r"[A-Za-z0-9_+./@-]+", p) or any(
             s.lower() in ("", ".", "..", ".git") for s in p.split("/")
         ):

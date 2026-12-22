@@ -44,7 +44,8 @@ from swarmlab.sandbox.anti_vacuity import (
     rust_tests_preserved,
 )
 from swarmlab.sandbox.openswarm import scrub_credentials
-from swarmlab.sandbox.patch_guard import inspect_unified_diff
+from swarmlab.sandbox.patch_guard import PATH_TOO_LONG, inspect_unified_diff
+from swarmlab.sandbox.scan import ScanError, bounded
 
 __all__ = ["PatchGuardGate", "verifier_command_targets"]
 
@@ -290,6 +291,12 @@ class PatchGuardGate:
         return tuple(shlex.join(command) for command in self.anti_vacuity.hostile_commands)
 
     def inspect(self, problem: ProblemSpec, patch_diff: str) -> GateDecision:
+        try:
+            return bounded(self._inspect, problem, patch_diff)
+        except ScanError as exc:
+            return GateDecision(ok=False, verdict=Verdict.ERROR, reason=str(exc))
+
+    def _inspect(self, problem: ProblemSpec, patch_diff: str) -> GateDecision:
         guard = inspect_unified_diff(
             patch_diff,
             problem.allowed_paths,
@@ -297,6 +304,10 @@ class PatchGuardGate:
             self.max_patch_bytes,
             verifier_targets=verifier_command_targets(problem),
         )
+        if guard.reason == PATH_TOO_LONG and problem.problem_id in FP2_RUST_MIRROR_IDS:
+            return GateDecision(
+                ok=False, verdict=Verdict.ERROR, reason="FP2 gate: " + PATH_TOO_LONG
+            )
         if not guard.ok:
             return GateDecision(
                 ok=False,

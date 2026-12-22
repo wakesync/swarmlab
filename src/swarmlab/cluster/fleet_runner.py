@@ -147,6 +147,7 @@ from swarmlab.harness.live_agent import (
 )
 from swarmlab.harness.referee_adapter import make_two_gate_referee_factory
 from swarmlab.sandbox.anti_vacuity import AntiVacuityConfig
+from swarmlab.sandbox.scan import SCAN_TIMEOUT
 from swarmlab.telemetry.schema import RUN_ID_PATTERN, EventKind, LegRecord
 from swarmlab.telemetry.store import TelemetryStore
 
@@ -2542,7 +2543,15 @@ class FleetRunner:
                 summary.passed += 1
             elif verdict in (Verdict.REJECTED_HOSTILE, Verdict.REJECTED_VACUOUS):
                 summary.rejected += 1
-            if outcome.status in ("worker_error", "llm_error") or verdict in (
+            scan_timeout = (
+                verdict is Verdict.ERROR
+                and outcome.receipt is not None
+                and outcome.receipt.failure_reason == SCAN_TIMEOUT
+            )
+            if scan_timeout:
+                # Terminal input failure, not a signal about fleet health.
+                summary.errors += 1
+            elif outcome.status in ("worker_error", "llm_error") or verdict in (
                 Verdict.ERROR,
                 Verdict.TIMEOUT,
             ):

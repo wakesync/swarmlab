@@ -1297,13 +1297,29 @@ def _fast_allowed(
         )
         if not base_ok:
             return False
-        allowed = [before[m.start() : _item_end(base, m.end())] for m in re.finditer(pattern, base)]
+
+        matches = list(re.finditer(pattern, base))
+        starts = [m.end() for m in matches]
+        ends = (
+            _item_extents(base, starts)
+            if _delimiter_tree(base) is not None
+            else {start: _item_end(base, start) for start in starts}
+        )
+        reverse = _RangeDigests(before[::-1])
+        allowed = Counter(
+            reverse.digest(len(base) - (ends[m.end()] or len(base)), len(base) - m.start())
+            for m in reversed(matches)
+        )
+        # Candidate extents depend on which earlier declarations were masked.
         for m in re.finditer(pattern, code):
             end = _item_end(code, m.end())
             item = source[m.start() : end]
-            if item not in allowed:
+            key = hashlib.sha256(item[::-1].encode("utf-8", errors="surrogatepass")).hexdigest()
+            if not allowed[key]:
                 return False
-            allowed.remove(item)
+            allowed[key] -= 1
+            if not allowed[key]:
+                del allowed[key]
             code = code[: m.start()] + " " * (end - m.start()) + code[end:]
         if allowed:
             return False
@@ -1729,8 +1745,7 @@ def _binding_keys(view: _RustView, protected: set[str]) -> Iterator[Callable[[],
     source, code = view.source, view.code
     head_ends: list[int] = []
 
-    def item(m: re.Match[str]) -> str:
-        return source[m.start() : _item_end(code, m.end())]
+    items: list[re.Match[str]] = []
 
     def scoped(m: re.Match[str]) -> str:
         return view.key(view.item_start(m.start()), m.end())
@@ -1745,9 +1760,9 @@ def _binding_keys(view: _RustView, protected: set[str]) -> Iterator[Callable[[],
 
     for m in re.finditer(r"\b(?:macro_rules\s*!\s*|macro\s+)(\w+)", code):
         if m[1] in protected:
-            yield partial(item, m)
+            items.append(m)
     for m in re.finditer(r"\b(?:macro_rules\s*!\s*|macro\s+)\$", code):
-        yield partial(item, m)
+        items.append(m)
     for m in _USE_DECL.finditer(code):
         if protected.intersection(_WORD.findall(m[0])) or re.search(r"\bas\s+(?:std|core)\b", m[0]):
             # Include attributes and enclosing items: a cfg on either removes the import.
@@ -1765,7 +1780,14 @@ def _binding_keys(view: _RustView, protected: set[str]) -> Iterator[Callable[[],
     ):
         yield partial(text, m)
     for m in re.finditer(r"\b(?:mod\s+|extern\s+crate\s+\w+\s+as\s+)(?:std|core)\b", code):
-        yield partial(item, m)
+        items.append(m)
+    if items:
+        ends = _item_extents(code, [m.end() for m in items])
+        # Shared ends become shared prefixes when hashed right to left.
+        reverse = _RangeDigests(source[::-1])
+        for m in sorted(items, key=lambda match: -match.start()):
+            end = ends[m.end()] or len(code)
+            yield partial(reverse.digest, len(code) - end, len(code) - m.start())
 
 
 def _bindings(
@@ -1937,10 +1959,9 @@ def _macro_definitions(view: _RustView) -> list[str]:
     # Diff hunks can omit the header entirely. Compare complete declarations
     # using masked offsets but retain literal and comment bytes in the body.
     # Attributes and enclosing headers count: a cfg or wrapper can remove the macro.
-    return [
-        view.key(view.item_start(m.start()), _item_end(view.code, m.end()))
-        for m in _MACRO_DEF.finditer(view.code)
-    ]
+    matches = list(_MACRO_DEF.finditer(view.code))
+    ends = _item_extents(view.code, [m.end() for m in matches])
+    return [view.key(view.item_start(m.start()), ends[m.end()] or len(view.code)) for m in matches]
 
 
 def _test_items(view: _RustView) -> list[tuple[int, int]] | None:
@@ -2046,14 +2067,8 @@ def rust_tests_preserved(before: str, after: str) -> bool:
 
     old_test_keys = test_keys(old, old_tests)
     if old_test_keys:
-        old_test_texts = {old.source[s:e] for s, e in old_tests}
-        # Items in one `else` chain share a start, so slicing every one is quadratic.
-        old_lengths = {len(text) for text in old_test_texts}
-        new_matching = [
-            (s, e)
-            for s, e in new_tests
-            if e - s in old_lengths and new.source[s:e] in old_test_texts
-        ]
+        old_lengths = {e - s for s, e in old_tests}
+        new_matching = [(s, e) for s, e in new_tests if e - s in old_lengths]
         if old_test_keys - test_keys(new, new_matching):
             return False
 
@@ -2067,7 +2082,14 @@ def rust_tests_preserved(before: str, after: str) -> bool:
         return False
     called: set[str] = set()
     prefixes: set[str] = set()
-    for start, end in set(old_tests):
+    intervals: list[tuple[int, int]] = []
+    for start, end in sorted(set(old_tests)):
+        if intervals and start < intervals[-1][1]:
+            left, right = intervals[-1]
+            intervals[-1] = left, max(right, end)
+        else:
+            intervals.append((start, end))
+    for start, end in intervals:
         for m in _MACRO_CALL.finditer(old.code, start, end):
             if m[3] is None:
                 continue
