@@ -4722,7 +4722,7 @@ def test_reference_guest_rebuilds_stale_cache_and_pairs_samples(
     (repo / "scripts").mkdir(parents=True)
     verifier = Path("scripts/bench_fp2_verifier.py")
     (repo / verifier).write_text("""
-import os, signal, subprocess, sys, time
+import fcntl, os, signal, subprocess, sys, time
 from pathlib import Path
 original = os.sched_getaffinity(0)
 FV_BATCH = 1
@@ -4736,10 +4736,14 @@ class Runner:
     def run(self, cmd, budget):
         assert os.sched_getaffinity(0) == original
         if Path('slow').exists():
+            lock_fd = os.open('child.lock', os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
             child = subprocess.Popen(['sleep', '20'], start_new_session=True,
+                                     pass_fds=(lock_fd,),
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            os.close(lock_fd)
             try:
-                Path('child.pid').write_text(str(child.pid))
+                Path('child.started').touch()
                 print('building', flush=True)
                 print('waiting', file=sys.stderr, flush=True)
                 time.sleep(20)
@@ -4794,8 +4798,11 @@ def honest(run, cmd, cores):
     toolbox = MicroVMToolbox(RemoteWorkerClient(workers[0].url), sid)
     result = toolbox.run_bench(shlex.join(command(7)), call_id="slow", turn=1, timeout_s=7)
     assert not result.ok and not result.unknown and result.exit_code == 124
-    with pytest.raises(ProcessLookupError):
-        os.kill(int((repo / "child.pid").read_text()), 0)
+    import fcntl
+
+    assert (repo / "child.started").exists()
+    with (repo / "child.lock").open("rb") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     assert "bench deadline exceeded or killed (124/137, possibly OOM)" in result.observation
     assert "building" in result.observation and "waiting" in result.observation
     assert toolbox.execute("bash", {"cmd": "test -f slow"}).exit_code == 0

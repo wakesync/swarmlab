@@ -46,7 +46,7 @@ def requests_full_bench(arguments: Mapping[str, object]) -> bool:
 
 
 _GUEST = """
-import ctypes, fcntl, hashlib, json, os, pathlib, runpy, shutil, signal, stat, statistics, subprocess, sys, tempfile, time
+import ctypes, errno, hashlib, json, os, pathlib, runpy, select, shutil, signal, socket, statistics, subprocess, sys, tempfile, time
 
 def terminate(signum, frame):
     raise SystemExit(124)
@@ -97,287 +97,356 @@ def move_aside(path, folder):
         path.rename(folder / path.name)
 
 # One bench at a time: runs share the checkout, source path, caches and CPU, and
-# an earlier bench can outlive its transport timeout. Lock a dedicated bench-only
-# regular file (never the shared parent directory, never following symlinks, and
-# owned by our UID). Every child inherits the lock descriptor so exclusion holds
-# even if both supervisor and worker die. A small supervisor/worker pair tears
-# down child process groups on SIGKILL without scanning /proc or signalling any
-# process outside this bench's own children.
-uid = os.getuid()
-lock_path = base.with_name(f'reference-bench-lock-{uid}')
+# an earlier bench can outlive its transport timeout.
+# - Exclusion: bind a Linux abstract-namespace Unix socket keyed by UID and
+#   canonical cache root; it cannot be renamed or deleted from the filesystem.
+# - Containment: run the bench inside its own PID namespace so the kernel's
+#   zap_pid_ns_processes() kills every descendant (including detached setsid /
+#   close_fds=True grandchildren) when PID 1 exits.
+# - Teardown order: a detached holder process owns the abstract socket and the
+#   PID-namespace init child, releasing the socket strictly after waitpid(init)
+#   proves the namespace is empty.
+_LIBC = ctypes.CDLL(None, use_errno=True)
+_PR_SET_PDEATHSIG = 1
+_CLONE_NEWNS = 0x00020000
+_CLONE_NEWUSER = 0x10000000
+_CLONE_NEWPID = 0x20000000
+_MS_NOSUID = 2
+_MS_NODEV = 4
+_MS_NOEXEC = 8
+_MS_REC = 0x4000
+_MS_PRIVATE = 0x40000
 
-def open_lock():
-    flags = os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-    try:
-        fd = os.open(lock_path, flags, 0o600)
-    except OSError as exc:
-        sys.exit(f'unsafe bench lock file: {exc}')
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid:
-            sys.exit('unsafe bench lock file')
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd, (st.st_dev, st.st_ino)
+_prctl_fn = _LIBC.prctl
+_prctl_fn.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+_prctl_fn.restype = ctypes.c_int
+
+_unshare_fn = _LIBC.unshare
+_unshare_fn.argtypes = [ctypes.c_int]
+_unshare_fn.restype = ctypes.c_int
+
+_mount_fn = _LIBC.mount
+_mount_fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p]
+_mount_fn.restype = ctypes.c_int
+
+uid = os.getuid()
+gid = os.getgid()
+scope = hashlib.sha256(os.path.realpath(base.parent).encode('utf-8', 'surrogateescape')).hexdigest()[:24]
+lock_addr = bytes([0]) + f'swarmlab-ref-bench-{uid}-{scope}'.encode('ascii')
 
 def acquire_lock():
     waited = False
     while True:
-        fd, ident = open_lock()
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
         try:
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if deadline - time.monotonic() < 1:
-                        sys.exit('bench deadline exceeded waiting for an earlier bench to exit; '
-                                 'this bench compiled and timed nothing')
-                    if not waited:
-                        print('waiting for an earlier bench to exit', file=sys.stderr, flush=True)
-                        waited = True
-                    time.sleep(0.1)
-            try:
-                cur = os.lstat(lock_path)
-            except OSError:
-                cur = None
-            if (
-                cur is not None
-                and stat.S_ISREG(cur.st_mode)
-                and cur.st_uid == uid
-                and (cur.st_dev, cur.st_ino) == ident
-            ):
-                return fd
-        except BaseException:
-            os.close(fd)
-            raise
-        os.close(fd)
+            sock.bind(lock_addr)
+            return sock
+        except OSError as exc:
+            sock.close()
+            if exc.errno != errno.EADDRINUSE:
+                sys.exit(f'bench lock unavailable: {exc}')
         if deadline - time.monotonic() < 1:
             sys.exit('bench deadline exceeded waiting for an earlier bench to exit; '
                      'this bench compiled and timed nothing')
+        if not waited:
+            print('waiting for an earlier bench to exit', file=sys.stderr, flush=True)
+            waited = True
+        time.sleep(0.05)
 
-_PR_SET_PDEATHSIG = 1
-_PR_SET_CHILD_SUBREAPER = 36
-
-def _prctl(option, arg):
-    libc = ctypes.CDLL(None, use_errno=True)
-    fn = libc.prctl
-    fn.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
-    fn.restype = ctypes.c_int
-    return fn(option, arg, 0, 0, 0)
-
-def _kill_and_reap(pgids, worker_pid=None):
-    status = None
-    # Every pgid in pgids is an unreaped child (either of worker, or reparented to
-    # outer via PR_SET_CHILD_SUBREAPER), so its PID cannot be reused until we reap it.
-    # Send all SIGKILLs strictly BEFORE reaping any member of pgids.
-    for pgid in list(pgids):
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    if worker_pid is not None:
-        while True:
-            try:
-                _, status = os.waitpid(worker_pid, 0)
-                break
-            except InterruptedError:
-                continue
-            except ChildProcessError:
-                break
-    if pgids:
-        end = time.monotonic() + 5.0
-        for pgid in list(pgids):
-            while time.monotonic() < end:
-                try:
-                    info = os.waitid(os.P_PID, pgid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
-                except ChildProcessError:
-                    break
-                if info is not None:
-                    break
-                try:
-                    os.killpg(pgid, signal.SIGKILL)
-                except ProcessLookupError:
-                    break
-                time.sleep(0.01)
-            # Final kill while pgid is still pinned (unreaped), then reap.
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-    end = time.monotonic() + 5.0
-    while time.monotonic() < end:
-        reaped = False
-        while True:
-            try:
-                pid, _ = os.waitpid(-1, os.WNOHANG)
-            except ChildProcessError:
-                return status
-            if pid == 0:
-                break
-            reaped = True
-        if not reaped:
-            time.sleep(0.01)
-    return status
-
-lock = acquire_lock()
-outer_pid = os.getpid()
-_prctl(_PR_SET_CHILD_SUBREAPER, 1)
-pg_r, pg_w = os.pipe()
-ack_r, ack_w = os.pipe()
-term_pending = False
-worker_ready = False
-worker_pid = 0
-
-def on_outer_term(signum, frame):
-    global term_pending
-    term_pending = True
-    if worker_ready and worker_pid:
-        try:
-            os.kill(worker_pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-
-signal.signal(signal.SIGTERM, on_outer_term)
-sys.stdout.flush()
-sys.stderr.flush()
-worker_pid = os.fork()
-
-if worker_pid:
-    os.close(pg_w)
-    os.close(ack_r)
-    tracked = set()
+def _write_id_map(path, content):
+    fd = os.open(path, os.O_WRONLY)
     try:
-        while True:
-            try:
-                ready = os.read(pg_r, 1)
-                break
-            except InterruptedError:
-                continue
-        if ready:
-            worker_ready = True
-            if term_pending:
-                try:
-                    os.kill(worker_pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-        buf = b''
-        while ready:
-            try:
-                chunk = os.read(pg_r, 4096)
-            except InterruptedError:
-                continue
-            if not chunk:
-                break
-            buf += chunk
-            while b'\\n' in buf:
-                line, buf = buf.split(b'\\n', 1)
-                if len(line) > 1:
-                    op, val = line[:1], int(line[1:])
-                    if op == b'+':
-                        tracked.add(val)
-                    elif op == b'-':
-                        tracked.discard(val)
-                try:
-                    os.write(ack_w, b'1')
-                except OSError:
-                    break
+        os.write(fd, content)
     finally:
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        os.close(pg_r)
-        os.close(ack_w)
-        status = _kill_and_reap(tracked, worker_pid)
-        os.close(lock)
-    if status is None:
-        os._exit(1)
-    if os.WIFEXITED(status):
-        os._exit(os.WEXITSTATUS(status))
-    if os.WIFSIGNALED(status):
-        os._exit(128 + os.WTERMSIG(status))
-    os._exit(1)
+        os.close(fd)
 
-os.close(pg_r)
-os.close(ack_w)
-
-def worker_terminate(signum, frame):
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    raise SystemExit(124)
-
-signal.signal(signal.SIGTERM, worker_terminate)
-try:
-    os.setpgid(0, 0)
-except OSError:
-    pass
-_prctl(_PR_SET_PDEATHSIG, signal.SIGTERM)
-if os.getppid() != outer_pid:
-    os._exit(124)
-os.write(pg_w, b'R')
-
-active_pgids = set()
-
-def _notify_outer(msg):
+def _enter_pid_namespace():
+    if uid == 0:
+        if _unshare_fn(_CLONE_NEWNS | _CLONE_NEWPID) == 0:
+            return True, None
+        if _unshare_fn(_CLONE_NEWPID) == 0:
+            return False, None
+    has_mount_ns = False
+    if _unshare_fn(_CLONE_NEWUSER | _CLONE_NEWNS | _CLONE_NEWPID) == 0:
+        has_mount_ns = True
+    elif _unshare_fn(_CLONE_NEWUSER | _CLONE_NEWPID) == 0:
+        has_mount_ns = False
+    else:
+        err = ctypes.get_errno()
+        return False, f'bench requires Linux PID namespace isolation (unshare failed: {os.strerror(err)})'
     try:
-        os.write(pg_w, msg)
-        os.read(ack_r, 1)
+        _write_id_map('/proc/self/setgroups', b'deny')
+    except OSError:
+        pass
+    try:
+        _write_id_map('/proc/self/uid_map', f'{uid} {uid} 1\\n'.encode('ascii'))
+        _write_id_map('/proc/self/gid_map', f'{gid} {gid} 1\\n'.encode('ascii'))
+    except OSError:
+        pass
+    return has_mount_ns, None
+
+def _exit_code(status):
+    if status is None:
+        return 1
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    if os.WIFSIGNALED(status):
+        return 128 + os.WTERMSIG(status)
+    return 1
+
+def _wait_pid(pid):
+    while True:
+        try:
+            _, status = os.waitpid(pid, 0)
+            return status
+        except InterruptedError:
+            continue
+        except ChildProcessError:
+            return None
+
+def _send_pidfd(pidfd, sig):
+    try:
+        signal.pidfd_send_signal(pidfd, sig)
     except OSError:
         pass
 
-class LockedPopen(subprocess.Popen):
-    def __init__(self, *args, **kwargs):
-        self._pgid = None
-        kwargs['pass_fds'] = tuple(dict.fromkeys((lock, *kwargs.get('pass_fds', ()))))
-        if not kwargs.get('start_new_session') and kwargs.get('process_group') is None:
-            kwargs['start_new_session'] = True
-        own_group = bool(kwargs.get('start_new_session')) or kwargs.get('process_group') == 0
-        super().__init__(*args, **kwargs)
-        if own_group:
-            self._pgid = self.pid
-            active_pgids.add(self.pid)
-            _notify_outer(f'+{self.pid}\\n'.encode())
+def _run_in_pid_namespace(target):
+    sock = acquire_lock()
+    outer_alive_r, outer_alive_w = os.pipe()
+    term_r, term_w = os.pipe()
+    status_r, status_w = os.pipe()
+    os.set_blocking(term_w, False)
+    term_pending = False
+    term_ready = False
 
-    def _release_pgid(self):
-        pgid = self._pgid
-        if pgid is None:
-            return
-        self._pgid = None
+    def on_outer_term(signum, frame):
+        nonlocal term_pending
+        term_pending = True
+        if term_ready:
+            try:
+                os.write(term_w, b'T')
+            except OSError:
+                pass
+
+    signal.signal(signal.SIGTERM, on_outer_term)
+    if term_pending:
+        sock.close()
+        for fd in (outer_alive_r, outer_alive_w, term_r, term_w, status_r, status_w):
+            os.close(fd)
+        sys.exit(124)
+
+    sys.stdout.flush()
+    sys.stderr.flush()
+    holder_pid = os.fork()
+
+    if holder_pid:
+        sock.close()
+        os.close(outer_alive_r)
+        os.close(term_r)
+        os.close(status_w)
+        term_ready = True
+        if term_pending:
+            try:
+                os.write(term_w, b'T')
+            except OSError:
+                pass
+        chunks = []
+        while True:
+            try:
+                chunk = os.read(status_r, 4096)
+            except InterruptedError:
+                continue
+            except OSError:
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+        os.close(status_r)
+        os.close(term_w)
+        os.close(outer_alive_w)
+        h_status = _wait_pid(holder_pid)
+        msg = b''.join(chunks)
+        if msg.startswith(b'E'):
+            sys.exit(msg[1:].decode('utf-8', 'replace'))
+        if msg.startswith(b'X'):
+            os._exit(int(msg[1:].strip()))
+        os._exit(_exit_code(h_status))
+
+    # Holder process: own session so timeout/group SIGKILL of outer leaves it
+    # alive to SIGKILL init, reap init (after zap_pid_ns_processes drains the
+    # namespace), and only then close the abstract lock socket.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    os.close(outer_alive_w)
+    os.close(term_w)
+    os.close(status_r)
+    os.setsid()
+
+    if select.select([outer_alive_r], [], [], 0)[0]:
+        sock.close()
+        os._exit(0)
+
+    has_mount_ns, ns_err = _enter_pid_namespace()
+    if ns_err is not None:
+        sock.close()
         try:
-            os.killpg(pgid, signal.SIGKILL)
-        except ProcessLookupError:
+            os.write(status_w, b'E' + ns_err.encode('utf-8'))
+        except OSError:
             pass
-        active_pgids.discard(pgid)
-        _notify_outer(f'-{pgid}\\n'.encode())
+        os._exit(1)
 
-    def _peek_exited(self, flags):
+    h_alive_r, h_alive_w = os.pipe()
+    init_ready_r, init_ready_w = os.pipe()
+    try:
+        init_pid = os.fork()
+    except OSError as exc:
+        sock.close()
         try:
-            return os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT | flags) is not None
-        except ChildProcessError:
-            return True
+            os.write(status_w, b'E' + f'failed to start PID namespace init: {exc}'.encode('utf-8'))
+        except OSError:
+            pass
+        os._exit(1)
 
-    def wait(self, timeout=None):
-        if self.returncode is None and self._pgid is not None:
-            if timeout is None:
-                if self._peek_exited(0):
-                    self._release_pgid()
-            else:
-                end = time.monotonic() + timeout
-                while not self._peek_exited(os.WNOHANG):
-                    if time.monotonic() >= end:
-                        raise subprocess.TimeoutExpired(self.args, timeout)
-                    time.sleep(0.01)
-                self._release_pgid()
-        return super().wait(timeout=timeout)
+    if init_pid:
+        os.close(h_alive_r)
+        os.close(init_ready_w)
+        devnull = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(devnull, fd)
+        if devnull > 2:
+            os.close(devnull)
+        try:
+            init_pidfd = os.pidfd_open(init_pid)
+        except OSError as exc:
+            _wait_pid(init_pid)
+            sock.close()
+            try:
+                os.write(status_w, b'E' + f'pidfd_open failed: {exc}'.encode('utf-8'))
+            except OSError:
+                pass
+            os._exit(1)
 
-    def poll(self):
-        if self.returncode is None and self._pgid is not None:
-            if self._peek_exited(os.WNOHANG):
-                self._release_pgid()
-            else:
-                return None
-        return super().poll()
+        init_ready = False
+        term_queued = False
+        watch_term = True
+        watch_ready = True
+        while True:
+            watch = [outer_alive_r, init_pidfd]
+            if watch_term:
+                watch.append(term_r)
+            if watch_ready:
+                watch.append(init_ready_r)
+            try:
+                ready, _, _ = select.select(watch, [], [])
+            except InterruptedError:
+                continue
+            if outer_alive_r in ready:
+                _send_pidfd(init_pidfd, signal.SIGKILL)
+                break
+            if init_pidfd in ready:
+                break
+            if init_ready_r in ready:
+                try:
+                    data = os.read(init_ready_r, 16)
+                except OSError:
+                    data = b''
+                watch_ready = False
+                os.close(init_ready_r)
+                init_ready = bool(data)
+                if init_ready and term_queued:
+                    term_queued = False
+                    _send_pidfd(init_pidfd, signal.SIGTERM)
+            if term_r in ready:
+                try:
+                    data = os.read(term_r, 64)
+                except OSError:
+                    data = b''
+                if not data:
+                    watch_term = False
+                elif init_ready:
+                    _send_pidfd(init_pidfd, signal.SIGTERM)
+                else:
+                    term_queued = True
 
-# The pinned Runner and subprocess.run both look Popen up on the module.
-subprocess.Popen = LockedPopen
+        if watch_ready:
+            os.close(init_ready_r)
+        status = _wait_pid(init_pid)
+        os.close(init_pidfd)
+        os.close(h_alive_w)
+        os.close(outer_alive_r)
+        os.close(term_r)
+        sock.close()
+        code = _exit_code(status)
+        try:
+            os.write(status_w, f'X{code}\\n'.encode('ascii'))
+        except OSError:
+            pass
+        os.close(status_w)
+        os._exit(0)
+
+    # PID 1 of the bench PID namespace: arm PDEATHSIG=SIGKILL and verify the
+    # holder pipe is still open (exit_files precedes exit_notify in do_exit, so
+    # this closes the post-fork race window with no execve/credential changes).
+    sock.close()
+    os.close(outer_alive_r)
+    os.close(term_r)
+    os.close(status_w)
+    os.close(h_alive_w)
+    os.close(init_ready_r)
+
+    if os.getpid() != 1:
+        os._exit(1)
+    if _prctl_fn(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0:
+        os._exit(1)
+    if select.select([h_alive_r], [], [], 0)[0]:
+        os._exit(137)
+    os.close(h_alive_r)
+
+    if has_mount_ns:
+        if _mount_fn(None, b'/', None, _MS_REC | _MS_PRIVATE, None) == 0:
+            if _mount_fn(b'proc', b'/proc', b'proc', _MS_NOSUID | _MS_NOEXEC | _MS_NODEV, None) != 0:
+                _mount_fn(b'proc', b'/proc', b'proc', 0, None)
+
+    bench_pidfd = -1
+    term_in_init = False
+
+    def on_init_term(signum, frame):
+        nonlocal term_in_init
+        term_in_init = True
+        if bench_pidfd >= 0:
+            _send_pidfd(bench_pidfd, signal.SIGTERM)
+
+    signal.signal(signal.SIGTERM, on_init_term)
+    bench_pid = os.fork()
+
+    if bench_pid:
+        os.close(init_ready_w)
+        bench_pidfd = os.pidfd_open(bench_pid)
+        if term_in_init:
+            _send_pidfd(bench_pidfd, signal.SIGTERM)
+        bench_status = None
+        while True:
+            try:
+                pid, status = os.waitpid(-1, 0)
+            except InterruptedError:
+                continue
+            except ChildProcessError:
+                break
+            if pid == bench_pid:
+                bench_status = status
+                break
+        os.close(bench_pidfd)
+        os._exit(_exit_code(bench_status))
+
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, terminate)
+    os.write(init_ready_w, b'R')
+    os.close(init_ready_w)
+    target()
+    sys.exit(0)
 
 def run_bench():
     # Every live run holds the lock, so any run directory visible here was abandoned.
@@ -567,15 +636,7 @@ def run_bench():
     if index:
         print('Advisory single-core opt-level=1 only. Compare paired deltas, not Witness seconds or scores.')
 
-try:
-    run_bench()
-finally:
-    _kill_and_reap(active_pgids)
-    for fd in (pg_w, ack_r, lock):
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+_run_in_pid_namespace(run_bench)
 """
 
 
