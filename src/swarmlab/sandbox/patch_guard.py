@@ -4,6 +4,8 @@ import fnmatch
 import re
 from dataclasses import dataclass
 
+OVERSIZED_PATCH = "oversized patch"
+
 
 class PatchGuardViolation(ValueError):
     pass
@@ -71,7 +73,7 @@ def inspect_unified_diff(
         targets = {p.casefold() for p in verifier_targets}
         sections: set[str] = set()
         if len(patch_diff.encode()) > max_bytes:
-            raise PatchGuardViolation("oversized patch")
+            raise PatchGuardViolation(OVERSIZED_PATCH)
         if "\0" in patch_diff or "\r" in patch_diff:
             raise PatchGuardViolation("invalid control character")
         lines = patch_diff.removesuffix("\n").split("\n")

@@ -43,7 +43,7 @@ from .anti_vacuity import (
 )
 from .flashprove_mirror import build_narrow_mirror, fp2_budget
 from .openswarm import scrub_credentials
-from .patch_guard import inspect_unified_diff
+from .patch_guard import OVERSIZED_PATCH, inspect_unified_diff
 from .protocol import ExecutionBackend, ExecutionOutput, ExecutionRequest
 
 _SANDBOX_TRUST_RANK: dict[SandboxKind, int] = {
@@ -205,8 +205,14 @@ def verify_attempt(
     metric = None
     metrics: dict[str, float] = {}
     failure = None
-    static = check_static_anti_vacuity(attempt.patch_diff, anti_vacuity) if anti_vacuity else None
-    if inline_tests_changed(problem.problem_id, attempt.patch_diff):
+    # The size limit bounds the scans below, so an oversized patch must not reach them.
+    oversized = guard.reason == OVERSIZED_PATCH
+    static = (
+        check_static_anti_vacuity(attempt.patch_diff, anti_vacuity)
+        if anti_vacuity and not oversized
+        else None
+    )
+    if not oversized and inline_tests_changed(problem.problem_id, attempt.patch_diff):
         verdict = Verdict.REJECTED_HOSTILE
         failure = "protected inline tests"
     elif not guard.ok:

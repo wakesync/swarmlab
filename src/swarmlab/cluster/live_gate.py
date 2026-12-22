@@ -74,6 +74,10 @@ class _MirrorError(ValueError):
     pass
 
 
+class _PathTooLong(ValueError):
+    pass
+
+
 FP2_RUST_MIRROR_IDS = (FP2_INDEX, FP2_CORE, FP2_FAST)
 # Git cannot look up a longer path (PATH_MAX), and no checkout can hold one.
 _MAX_GIT_PATH = 4094
@@ -103,7 +107,7 @@ def _patched_index_files(
         raise _MirrorError("missing pinned mirror")
     # Checked before `git apply`, whose time is quadratic in the depth of a path.
     if any(len(name) > _MAX_GIT_PATH for name in protected):
-        raise ValueError("path too long for a checkout")
+        raise _PathTooLong(f"path too long for a checkout (over {_MAX_GIT_PATH} characters)")
     with tempfile.TemporaryDirectory() as tmp:
         env = {
             "PATH": os.defpath,
@@ -347,6 +351,13 @@ class PatchGuardGate:
                         ok=False,
                         verdict=Verdict.REJECTED_HOSTILE,
                         reason="cannot preserve pinned inline tests",
+                        touched_paths=guard.touched_paths,
+                    )
+                except _PathTooLong as exc:
+                    return GateDecision(
+                        ok=False,
+                        verdict=Verdict.ERROR,
+                        reason=f"FP2 gate: {exc}",
                         touched_paths=guard.touched_paths,
                     )
                 except (ValueError, OSError, subprocess.SubprocessError) as exc:

@@ -332,8 +332,11 @@ _CLAUSE_BOUNDARY = re.compile(
 def _cheat_findings(code: str, where: str, line_numbers: Sequence[int] | None) -> list[str]:
     findings: list[str] = []
     for name, pattern in _CHEATS:
+        # Matches ascend, so count only the newlines since the previous one.
+        offset_line = counted = 0
         for match in pattern.finditer(code):
-            offset_line = code.count("\n", 0, match.start())
+            offset_line += code.count("\n", counted, match.start())
+            counted = match.start()
             if line_numbers is not None and offset_line < len(line_numbers):
                 line = line_numbers[offset_line]
             else:

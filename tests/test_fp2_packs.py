@@ -3054,6 +3054,70 @@ def test_gate_git_calls_do_not_grow_with_files_or_path_depth(
     assert not deep.ok and deep.verdict == Verdict.ERROR and deep_calls == 0
 
 
+def test_gate_reports_path_length_not_a_mirror_problem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, "pass")
+    head = "verifier/src/" + ("a" * 200 + "/") * 20
+
+    def inspect(length: int, mirror: str = "repo") -> GateDecision:
+        path = head + "f" * (length - len(head) - 3) + ".rs"
+        assert len(path) == length
+        gate = PatchGuardGate(mirror=tmp_path / mirror)
+        return gate.inspect(problem, _new_file_diff(path, ["fn f() {}"]))
+
+    long = inspect(4095)
+    assert not long.ok and long.verdict == Verdict.ERROR
+    assert long.reason == "FP2 gate: path too long for a checkout (over 4094 characters)"
+    assert "path too long" not in (inspect(4094).reason or "")
+    # A real mirror problem keeps its own message.
+    missing = inspect(100 + len(head), "missing")
+    assert not missing.ok and missing.verdict == Verdict.ERROR
+    assert "check --gate-mirror" in (missing.reason or "")
+
+
+def test_witness_rejects_oversized_patch_before_scanning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    problem = pinned_fixture(tmp_path, monkeypatch, FP2_INDEX, "pass")
+    scans: list[str] = []
+
+    def static(text: str, config: AntiVacuityConfig) -> object:
+        scans.append("static")
+        return check_static_anti_vacuity(text, config)
+
+    def inline(pid: str, patch: str) -> bool:
+        scans.append("inline")
+        return inline_tests_changed(pid, patch)
+
+    monkeypatch.setattr("swarmlab.sandbox.witness.check_static_anti_vacuity", static)
+    monkeypatch.setattr("swarmlab.sandbox.witness.inline_tests_changed", inline)
+
+    def verify(diff: str) -> tuple[Verdict, str | None, list[str]]:
+        scans.clear()
+        receipt = verify_attempt(
+            problem,
+            attempt(problem, diff),
+            tmp_path / "repo",
+            LocalProcessBackend(allow_unsandboxed_reason="unit test"),
+        )
+        return receipt.verdict, receipt.failure_reason, sorted(scans)
+
+    limit = 1_048_576
+    # One long comment line, so the scans that do run stay quick.
+    empty = len(_new_file_diff("outside/a.rs", ["//"]))
+    at_limit = _new_file_diff("outside/a.rs", ["//" + "x" * (limit - empty)])
+    over_limit = _new_file_diff("outside/a.rs", ["//" + "x" * (limit - empty + 1)])
+    assert len(at_limit) == limit and len(over_limit) == limit + 1
+    hostile = Verdict.REJECTED_HOSTILE
+    both = ["inline", "static"]
+    assert verify(over_limit) == (hostile, "oversized patch", [])
+    assert verify(at_limit) == (hostile, "outside allowed paths", both)
+    # Every other guard rejection still yields to the inline-test reason.
+    ignored = _new_file_diff("outside/a.rs", ["#[ignore]", "fn f() {}"])
+    assert verify(ignored) == (hostile, "protected inline tests", both)
+
+
 @pytest.mark.parametrize("branches", [0, 1, 2, 400])
 def test_gate_on_else_chain_reaches_test_in_last_branch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, branches: int

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import random
 import subprocess
 import sys
+import time
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
@@ -43,7 +46,12 @@ from swarmlab.sandbox import (
     verify_attempt,
     verify_receipt_integrity,
 )
-from swarmlab.sandbox.anti_vacuity import bound_diagnostic, strip_dafny_comments
+from swarmlab.sandbox.anti_vacuity import (
+    _CHEATS,
+    _cheat_findings,
+    bound_diagnostic,
+    strip_dafny_comments,
+)
 from swarmlab.sandbox.local import execute
 
 ENSURES = "ensures r == x + 1"
@@ -232,6 +240,54 @@ def test_diff_line_numbers_follow_hunk_header() -> None:
     patch = "--- a/s.dfy\n+++ b/s.dfy\n@@ -10,2 +10,3 @@\n ctx\n+ok\n+assume false;\n-old\n"
     report = check_static_anti_vacuity(patch, AntiVacuityConfig())
     assert "line 12" in report.diagnostics
+
+
+def _slow_cheat_findings(code: str, where: str, line_numbers: Sequence[int] | None) -> list[str]:
+    """Reference for ``_cheat_findings``: recount every line number from the start."""
+    findings: list[str] = []
+    for name, pattern in _CHEATS:
+        for match in pattern.finditer(code):
+            at = code.count("\n", 0, match.start())
+            known = line_numbers is not None and at < len(line_numbers)
+            line = line_numbers[at] if line_numbers is not None and known else at + 1
+            findings.append(f"forbidden {name} in {where} line {line}")
+    return findings
+
+
+def test_cheat_findings_match_full_recount() -> None:
+    rng = random.Random(185)
+    # fmt: off
+    pieces = [
+        "assume false;", "assume {:axiom} false", "assume\n(\nfalse", "requires false",
+        "requires {:extern}\n{:options} false", "{:axiom}", "{\n:\naxiom}", "{:extern}",
+        "{:verify\nfalse}", "decreases *", "decreases\r\n*", "assume requires false",
+        "\n", "\r\n", "\r", "\n\n", " ", "x", "\u2028", "// c", "/* a\nb */", '"s"',
+    ]
+    # fmt: on
+    found = 0
+    for _ in range(3000):
+        code = "".join(rng.choices(pieces, k=rng.randint(0, 30)))
+        lines = code.count("\n") + 1
+        # Too few line numbers exercises the fallback to the offset in the text.
+        for numbers in (None, sorted(rng.sample(range(1, 500), rng.randint(0, lines)))):
+            want = _slow_cheat_findings(code, "f", numbers)
+            assert _cheat_findings(code, "f", numbers) == want, (code, numbers)
+            found += len(want)
+    assert found > 10_000
+
+
+def test_cheat_findings_scale_linearly() -> None:
+    def cost(n: int) -> float:
+        code = "assume false;\n" * n
+        best = float("inf")
+        for _ in range(2):
+            t0 = time.thread_time()
+            assert len(_cheat_findings(code, "f", None)) == n
+            best = min(best, time.thread_time() - t0)
+        return best
+
+    # 8x the input: linear work costs about 8x and recounting from the start about 64x.
+    assert cost(16_000) < 24 * max(cost(2000), 0.002)
 
 
 def test_malformed_diff_fails_closed() -> None:
