@@ -202,6 +202,7 @@ def test_non_json_values_rejected() -> None:
         ("src/x y.py", "invalid_path"),
         ("src/x.py\n", "invalid_path"),
         ("-x.py", "invalid_path"),
+        ("@args.txt", "invalid_path"),
         (".git/config", "invalid_path"),
     ],
 )
@@ -260,6 +261,18 @@ def test_case_variant_report_does_not_depend_on_list_order() -> None:
 @pytest.mark.parametrize("risk", list(TicketRisk))
 def test_frozen_paths_rejected_at_any_risk(path: str, risk: str) -> None:
     assert "frozen_path" in codes(payload(owned_files=[SOURCE, TEST, path], risk=risk))
+
+
+def test_ticket_checker_and_guest_image_recipe_are_frozen() -> None:
+    for path in (
+        "src/swarmlab/sandbox/ticket_checker.py",
+        "scripts/build_swarmlab_ticket_rootfs.py",
+        "scripts/ticket_rootfs",
+        "scripts/ticket_rootfs/Dockerfile",
+    ):
+        owned = [SOURCE, TEST, path]
+        assert codes(payload(owned_files=owned, risk="sensitive")) == {"frozen_path"}
+    assert lint_payloads(load_ticket_payloads(EXAMPLES)).ok
 
 
 def test_frozen_paths_exist_in_the_repository() -> None:
@@ -442,6 +455,7 @@ def test_allowed_checks(check: list[str]) -> None:
         ["pytest", f"{TEST}\n"],
         ["python3", "-m", "pytest", TEST],
         ["ruff", "check", "--fix"],
+        ["ruff", "check", "@args.txt"],
         ["ruff", "check", "../x"],
         ["ruff", "format"],
         ["pyright", "--version"],

@@ -82,6 +82,7 @@ def execute(
         False,
         reason,
         digest,
+        truncated=overflow,
     )
 
 

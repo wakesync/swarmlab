@@ -46,7 +46,12 @@ __all__ = [
     "TicketRisk",
     "TicketStop",
     "WorkTicket",
+    "covers_pytest_target",
     "decode_ticket",
+    "is_frozen_name",
+    "is_frozen_path",
+    "is_pytest_target",
+    "is_repository_path",
     "is_sensitive_path",
     "lint_payloads",
     "lint_tickets",
@@ -68,12 +73,14 @@ FROZEN_PATHS: tuple[str, ...] = (
     "problems",
     "pyproject.toml",
     "scripts/arch_lint.py",
+    "scripts/build_swarmlab_ticket_rootfs.py",
     "scripts/check_quint.py",
     "scripts/check_spec_drift.py",
     "scripts/docs_check.py",
     "scripts/gate.py",
     "scripts/interrogate.py",
     "scripts/spec_lock.py",
+    "scripts/ticket_rootfs",
     "shadow-stack.toml",
     "src/swarmlab/adapters/_flashprove_verifier.py",
     "src/swarmlab/cluster/live_gate.py",
@@ -83,6 +90,7 @@ FROZEN_PATHS: tuple[str, ...] = (
     "src/swarmlab/sandbox/dst_oracle.py",
     "src/swarmlab/sandbox/patch_guard.py",
     "src/swarmlab/sandbox/scan.py",
+    "src/swarmlab/sandbox/ticket_checker.py",
     "src/swarmlab/sandbox/witness.py",
     "uv.lock",
 )
@@ -92,11 +100,13 @@ FROZEN_NAMES: frozenset[str] = frozenset(
         ".coveragerc",
         ".gitattributes",
         ".pytest.ini",
+        ".pytest.toml",
         ".ruff.toml",
         "conftest.py",
         "pyproject.toml",
         "pyrightconfig.json",
         "pytest.ini",
+        "pytest.toml",
         "ruff.toml",
         "setup.cfg",
         "setup.py",
@@ -312,7 +322,8 @@ def _path_problem(path: str) -> tuple[str, str] | None:
     if (
         not _PATH.fullmatch(path)
         or len(path) > 4094
-        or path.startswith("-")
+        # Ruff reads "@file" as a file of extra arguments, so "@" is as unsafe as "-".
+        or path.startswith(("-", "@"))
         or any(part.casefold() in ("", ".", ".git") for part in parts)
     ):
         return "invalid_path", "not an exact repository file path"
@@ -336,6 +347,21 @@ def _overlaps(left: str, right: str) -> bool:
     return a.startswith(b) or b.startswith(a)
 
 
+def is_repository_path(path: str) -> bool:
+    """True if ``path`` is one exact repository-relative path that no tool reads as an option."""
+    return _path_problem(path) is None
+
+
+def is_frozen_name(path: str) -> bool:
+    """True if the file name of ``path`` is frozen in every directory."""
+    return path.casefold().rsplit("/", 1)[-1] in FROZEN_NAMES
+
+
+def is_frozen_path(path: str, frozen: Iterable[str] = FROZEN_PATHS) -> bool:
+    """True if ``path`` has a frozen name or overlaps one of the ``frozen`` paths."""
+    return is_frozen_name(path) or any(_overlaps(path, item) for item in frozen)
+
+
 def is_sensitive_path(path: str) -> bool:
     """True if ``path`` contains a ``_SENSITIVE_WORD`` or overlaps one of ``_SENSITIVE_PATHS``.
 
@@ -348,6 +374,11 @@ def is_sensitive_path(path: str) -> bool:
     )
 
 
+def is_pytest_target(target: str) -> bool:
+    """True if ``target`` is a ``tests/.../test_*.py`` file or a node ID inside one."""
+    return _PYTEST_NODE.fullmatch(target) is not None
+
+
 def _is_test_file(path: str) -> bool:
     match = _PYTEST_NODE.fullmatch(path)
     return match is not None and match["name"] is None
@@ -358,14 +389,15 @@ def _pytest_nodes(argv: Sequence[str]) -> tuple[str, ...]:
     if len(argv) < 2 or argv[0] != "pytest":
         return ()
     nodes = tuple(argv[1:])
-    return nodes if all(_PYTEST_NODE.fullmatch(node) for node in nodes) else ()
+    return nodes if all(map(is_pytest_target, nodes)) else ()
 
 
 def _node_file(node: str) -> str:
     return node.partition("::")[0]
 
 
-def _covers(selected: str, node: str) -> bool:
+def covers_pytest_target(selected: str, node: str) -> bool:
+    """True if running ``selected`` also runs ``node``."""
     return node == selected or node.startswith((f"{selected}::", f"{selected}["))
 
 
@@ -374,8 +406,8 @@ def _check_allowed(argv: tuple[str, ...]) -> bool:
         return True
     for prefix in (("ruff", "check"), ("ruff", "format", "--check"), ("pyright",)):
         if argv[: len(prefix)] == prefix:
-            # Path rules reject a leading "-", so no option can follow the prefix.
-            return all(_path_problem(path) is None for path in argv[len(prefix) :])
+            # Path rules reject a leading "-" or "@", so no option can follow the prefix.
+            return all(map(is_repository_path, argv[len(prefix) :]))
     return False
 
 
@@ -404,9 +436,7 @@ def _lint_owned(
         for other in ticket.read_first:
             if _overlaps(path, other):
                 emit("owned_read_overlap", "read_first", f"{other!r} overlaps owned {path!r}")
-        if path.casefold().rsplit("/", 1)[-1] in FROZEN_NAMES or any(
-            _overlaps(path, item) for item in frozen
-        ):
+        if is_frozen_path(path, frozen):
             emit("frozen_path", "owned_files", f"{path!r} is frozen")
         if ticket.risk is not TicketRisk.SENSITIVE and is_sensitive_path(path):
             emit("sensitive_path", "risk", f"{path!r} requires risk 'sensitive'")
@@ -478,7 +508,7 @@ def _lint_proof(ticket: WorkTicket, emit: _Emit) -> None:
     if not nodes:
         emit("proof_command", "proof.command", "must be pytest with named test files or nodes")
     for node in nodes:
-        if not any(_covers(selected, node) for selected in checked):
+        if not any(covers_pytest_target(selected, node) for selected in checked):
             emit("check_coverage", "check", f"check does not run proof test {node!r}")
         file = _node_file(node)
         if kind is TicketKind.REFACTOR:

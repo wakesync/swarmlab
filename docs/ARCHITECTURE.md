@@ -33,6 +33,7 @@ Pure reducers and in-memory trace replay have no dependency on contracts or runt
   - `DockerBackend`: `--network=none`, `--read-only`, `--cap-drop=ALL`, bounded tmpfs/CPU/memory/PIDs (`security_acceptance=False`).
   - `LocalProcessBackend`: hermetic temp checkout + clean env + timeout (`security_acceptance=False`, fails closed without `allow_unsandboxed_reason`).
 - `Witness`: checks out pinned `base_sha`, verifies patch boundaries, runs the frozen verifier command and hostile mutants, hashes stdout/stderr/environment, and emits a tamper-evident `VerificationReceipt`.
+- `ticket_checker`: parses an allowlisted ticket check (named pytest targets, ruff, pyright, `arch_lint`) and proves on fresh copies of `base_sha` that it passes three times and that its proof fails, or catches each supplied mutation on its own. Command, path and frozen-file rules come from `contracts.work_ticket`. Disagreeing runs are held as flaky, and truncated output is never scored. `scripts/build_swarmlab_ticket_rootfs.py` builds the matching offline guest image from pinned inputs and writes a SHA-256 manifest.
 
 ### Layer 1B: Model-Agnostic Research Harness and Trajectory Flywheel (`swarmlab.harness`)
 - `ModelAdapter` protocol: completely provider-agnostic. Supports any OpenAI-compatible endpoint (local vLLM/SGLang on multi-GPU nodes or hosted APIs), external CLI coding agents (BYO-sub mode), and scripted mock adapters for deterministic CI.
