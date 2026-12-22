@@ -6,6 +6,7 @@ import os
 import shlex
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import cast
@@ -211,7 +212,8 @@ def test_overlapping_benches_never_publish_a_candidate_as_baseline(tmp_path: Pat
 
 def test_lock_wait_is_bounded_and_released_on_sigterm(tmp_path: Path) -> None:
     repo, sha, args = _setup(tmp_path)
-    held = os.open(tmp_path, os.O_RDONLY)
+    lock_file = tmp_path / f"reference-bench-lock-{os.getuid()}"
+    held = os.open(lock_file, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         fcntl.flock(held, fcntl.LOCK_EX)
         blocked = subprocess.run(
@@ -234,10 +236,23 @@ def test_lock_wait_is_bounded_and_released_on_sigterm(tmp_path: Path) -> None:
     assert parse_reference_bench_output(output) == (8.0, 8.0)
 
 
+def _ppid(pid: int) -> int:
+    stat_text = Path(f"/proc/{pid}/stat").read_text()
+    return int(stat_text.rpartition(")")[2].split()[1])
+
+
+def _wait_pgid_gone(pgid: int, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    with pytest.raises(ProcessLookupError):
+        while time.monotonic() < deadline:
+            os.killpg(pgid, 0)
+            time.sleep(0.02)
+
+
 def _kill_guest_mid_compile(
     tmp_path: Path, repo: Path, args: list[str], delay: str, *, reap: bool
 ) -> tuple[subprocess.Popen[bytes], int]:
-    """SIGKILL the Python guest itself, leaving its compiler session running."""
+    """SIGKILL the Python guest itself mid-compile."""
     slow = repo / "verifier/src/slow"
     slow.write_text(delay)
     guest = subprocess.Popen(
@@ -248,10 +263,10 @@ def _kill_guest_mid_compile(
     )
     _wait_for(tmp_path / "started")
     compiler = int((tmp_path / "started").read_text())
+    os.killpg(compiler, 0)
     guest.kill()
     if reap:
         guest.wait(timeout=10)
-    os.killpg(compiler, 0)  # the orphan really is still running
     slow.unlink()
     return guest, compiler
 
@@ -261,7 +276,9 @@ def _kill_group(pgid: int) -> None:
         os.killpg(pgid, signal.SIGKILL)
 
 
-@pytest.mark.parametrize(("delay", "reap"), [("2", True), ("2", False), ("120", True)])
+@pytest.mark.parametrize(
+    ("delay", "reap"), [("2", True), ("2", False), ("120", True), ("120", False)]
+)
 def test_retry_after_sigkill_stops_the_orphaned_compiler(
     tmp_path: Path, delay: str, reap: bool
 ) -> None:
@@ -269,39 +286,108 @@ def test_retry_after_sigkill_stops_the_orphaned_compiler(
     guest, compiler = _kill_guest_mid_compile(tmp_path, repo, args, delay, reap=reap)
     killed_at = time.monotonic()
     try:
+        _wait_pgid_gone(compiler)
+        builds = tmp_path / f"reference-incremental-v1-{sha}/builds"
+        assert builds.read_text() == "4\n"
         retry = subprocess.run(args, cwd=repo, capture_output=True, text=True, timeout=40)
         assert retry.returncode == 0, retry.stderr
         assert parse_reference_bench_output(retry.stdout) == (8.0, 8.0)
-        builds = tmp_path / f"reference-incremental-v1-{sha}/builds"
         finished = builds.read_text()
         assert finished == "4\n4\n"
-        if delay == "2":  # look again once the orphan would have written its output
+        if delay == "2":  # look again once the killed compiler would have written its output
             time.sleep(max(0.0, killed_at + 3 - time.monotonic()))
         assert builds.read_text() == finished
-        deadline = time.monotonic() + 5
-        with pytest.raises(ProcessLookupError):
-            while time.monotonic() < deadline:
-                os.killpg(compiler, 0)
-                time.sleep(0.05)
-        assert "waiting for an earlier bench" in retry.stderr
+        _wait_pgid_gone(compiler)
     finally:
         _kill_group(compiler)
         guest.wait(timeout=10)
     assert not list(tmp_path.glob("reference-bench-run-*"))
 
 
+def test_worker_sigkill_stops_compiler_via_subreaper(tmp_path: Path) -> None:
+    repo, sha, args = _setup(tmp_path)
+    slow = repo / "verifier/src/slow"
+    slow.write_text("120")
+    guest = subprocess.Popen(
+        args[args.index("python3") :],
+        cwd=repo,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    compiler = 0
+    try:
+        _wait_for(tmp_path / "started")
+        compiler = int((tmp_path / "started").read_text())
+        worker = _ppid(compiler)
+        assert worker != guest.pid
+        # Verify compiler inherited the bench lock fd, not worker's supervisor pipes.
+        worker_pipes = {
+            target
+            for fd in os.listdir(f"/proc/{worker}/fd")
+            if (target := os.readlink(f"/proc/{worker}/fd/{fd}")).startswith("pipe:")
+        }
+        assert len(worker_pipes) == 2
+        open_targets: set[str] = set()
+        for fd in os.listdir(f"/proc/{compiler}/fd"):
+            if int(fd) > 2:
+                with contextlib.suppress(FileNotFoundError):
+                    open_targets.add(os.readlink(f"/proc/{compiler}/fd/{fd}"))
+        assert str(tmp_path / f"reference-bench-lock-{os.getuid()}") in open_targets
+        assert not (open_targets & worker_pipes)
+        os.kill(worker, signal.SIGKILL)
+        assert guest.wait(timeout=10) == 137
+        _wait_pgid_gone(compiler)
+        slow.unlink()
+        builds = tmp_path / f"reference-incremental-v1-{sha}/builds"
+        assert builds.read_text() == "4\n"
+        retry = subprocess.run(args, cwd=repo, capture_output=True, text=True, timeout=20)
+        assert retry.returncode == 0, retry.stderr
+        assert parse_reference_bench_output(retry.stdout) == (8.0, 8.0)
+        assert builds.read_text() == "4\n4\n"
+    finally:
+        if compiler:
+            _kill_group(compiler)
+        if guest.poll() is None:
+            guest.kill()
+        guest.wait(timeout=10)
+    assert not list(tmp_path.glob("reference-bench-run-*"))
+
+
 def test_unkillable_orphan_blocks_a_retry_only_until_its_deadline(tmp_path: Path) -> None:
     repo, sha, args = _setup(tmp_path)
-    _, compiler = _kill_guest_mid_compile(tmp_path, repo, args, "120", reap=True)
-    builds = tmp_path / f"reference-incremental-v1-{sha}/builds"
-    before = builds.read_text()
-    # Hide /proc so the retry cannot find the orphan: the inherited lock must hold.
-    blind = [a.replace("/proc", f"{tmp_path}/no-proc") for a in _args(tmp_path, sha, 1, 8)]
+    slow = repo / "verifier/src/slow"
+    slow.write_text("120")
+    guest = subprocess.Popen(
+        args[args.index("python3") :],
+        cwd=repo,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    compiler = 0
     try:
-        blocked = subprocess.run(blind, cwd=repo, capture_output=True, text=True, timeout=15)
+        _wait_for(tmp_path / "started")
+        compiler = int((tmp_path / "started").read_text())
+        worker = _ppid(compiler)
+        # Freeze worker then kill both supervisor and worker so the compiler survives
+        # holding only the inherited bench lock descriptor.
+        os.kill(worker, signal.SIGSTOP)
+        guest.kill()
+        os.kill(worker, signal.SIGKILL)
+        guest.wait(timeout=10)
+        slow.unlink()
+        os.killpg(compiler, 0)
+        builds = tmp_path / f"reference-incremental-v1-{sha}/builds"
+        before = builds.read_text()
+        blocked = subprocess.run(
+            _args(tmp_path, sha, 1, 8), cwd=repo, capture_output=True, text=True, timeout=15
+        )
         os.killpg(compiler, 0)
     finally:
-        _kill_group(compiler)
+        if compiler:
+            _kill_group(compiler)
+        if guest.poll() is None:
+            guest.kill()
+            guest.wait(timeout=10)
     assert blocked.returncode == 1 and not blocked.stdout
     assert "deadline exceeded waiting for an earlier bench" in blocked.stderr
     assert "compiled and timed nothing" in blocked.stderr
@@ -395,3 +481,100 @@ def test_sweep_removes_abandoned_runs_but_not_an_active_one(tmp_path: Path) -> N
     for proc in (first, second):
         assert parse_reference_bench_output(proc.communicate(timeout=20)[0]) == (8.0, 8.0)
     assert (outside / "keep").exists() and not list(tmp_path.glob("reference-bench-run-*"))
+
+
+def test_live_owner_with_unreadable_proc_stat_is_never_killed(tmp_path: Path) -> None:
+    repo, _, args = _setup(tmp_path)
+    (repo / "verifier/src/slow").write_text("2")
+    first = subprocess.Popen(
+        args[args.index("python3") :],
+        cwd=repo,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        _wait_for(tmp_path / "started")
+        compiler = int((tmp_path / "started").read_text())
+        fake_proc = tmp_path / "fake-proc"
+        fake_proc.mkdir()
+        (fake_proc / str(compiler)).symlink_to(f"/proc/{compiler}")
+        owner_dir = fake_proc / str(first.pid)
+        owner_dir.mkdir()
+        (owner_dir / "fd").symlink_to(f"/proc/{first.pid}/fd")
+        (owner_dir / "fdinfo").symlink_to(f"/proc/{first.pid}/fdinfo")
+        # A directory at stat makes Path.read_text() raise IsADirectoryError (OSError).
+        (owner_dir / "stat").mkdir()
+        (repo / "verifier/src/slow").unlink()
+        restricted = [a.replace("/proc", str(fake_proc)) for a in args]
+        second = subprocess.run(restricted, cwd=repo, capture_output=True, text=True, timeout=30)
+        first_out, first_err = first.communicate(timeout=20)
+    finally:
+        if first.poll() is None:
+            first.kill()
+            first.wait(timeout=10)
+    assert first.returncode == 0, first_err
+    assert second.returncode == 0, second.stderr
+    assert parse_reference_bench_output(first_out) == (8.0, 8.0)
+    assert parse_reference_bench_output(second.stdout) == (8.0, 8.0)
+
+
+def test_unrelated_process_holding_parent_dir_flock_is_untouched(tmp_path: Path) -> None:
+    repo, sha, _ = _setup(tmp_path)
+    holder_script = tmp_path / "hold_parent_flock.py"
+    pid_file = tmp_path / "unrelated.pid"
+    holder_script.write_text(
+        "import fcntl, os, pathlib, subprocess, sys\n"
+        "target, pid_path = sys.argv[1], pathlib.Path(sys.argv[2])\n"
+        "fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY)\n"
+        "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+        "child = subprocess.Popen(\n"
+        "    [sys.executable, '-B', '-c', 'import time; time.sleep(60)'],\n"
+        "    pass_fds=(fd,), start_new_session=True,\n"
+        ")\n"
+        "tmp = pid_path.with_suffix('.tmp')\n"
+        "tmp.write_text(str(child.pid))\n"
+        "tmp.rename(pid_path)\n"
+    )
+    subprocess.run(
+        [sys.executable, "-B", str(holder_script), str(tmp_path), str(pid_file)],
+        check=True,
+        timeout=10,
+    )
+    unrelated_pid = int(pid_file.read_text())
+    try:
+        os.kill(unrelated_pid, 0)
+        result = subprocess.run(
+            _args(tmp_path, sha, 1, 10), cwd=repo, capture_output=True, text=True, timeout=15
+        )
+        # The unrelated process holding a flock on tmp_path must still be alive.
+        os.kill(unrelated_pid, 0)
+        assert result.returncode == 0, result.stderr
+        assert parse_reference_bench_output(result.stdout) == (8.0, 8.0)
+    finally:
+        _kill_group(unrelated_pid)
+
+
+@pytest.mark.parametrize("kind", ["symlink", "dangling", "dir", "fifo"])
+def test_dedicated_lock_file_rejects_symlinks_and_non_regular_files(
+    tmp_path: Path, kind: str
+) -> None:
+    repo, _, args = _setup(tmp_path)
+    lock_file = tmp_path / f"reference-bench-lock-{os.getuid()}"
+    target = tmp_path / "outside-target"
+    if kind == "symlink":
+        target.write_text("untouched")
+        lock_file.symlink_to(target)
+    elif kind == "dangling":
+        lock_file.symlink_to(target)
+    elif kind == "fifo":
+        os.mkfifo(lock_file, 0o600)
+    else:
+        lock_file.mkdir()
+    result = subprocess.run(args, cwd=repo, capture_output=True, text=True, timeout=10)
+    assert result.returncode != 0
+    assert "unsafe bench lock" in result.stderr
+    if kind == "symlink":
+        assert target.read_text() == "untouched"
+    elif kind == "dangling":
+        assert not target.exists()

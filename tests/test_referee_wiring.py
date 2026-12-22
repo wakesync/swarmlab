@@ -1330,3 +1330,53 @@ def test_huge_int_metric_does_not_raise_overflow_in_adapter_or_dvr() -> None:
     )
     assert projected["name"] == "witness_screen_rejected"
     assert projected["value"] == 0.0
+
+
+@pytest.mark.parametrize("output", ['{"delta_pct":-20}', "summary delta_pct -20"])
+def test_indexer_delta_pct_only_never_fabricates_improvement_or_masks_stall(output: str) -> None:
+    turn_input = _index_input({10: output}, turn=10, idle=6)
+    snap = snapshot_from_turn_input(turn_input)
+    assert snap.baseline_metric is None
+    assert snap.bench_samples == ()
+
+    gate1_res = make_two_gate_referee_factory(RefereeConfig(gate1_only=True))()(turn_input)
+    assert gate1_res.stop is True and gate1_res.action == "stop_plateau"
+    assert gate1_res.reason == "6 turns without edit"
+
+    client = _FakeChatClient(['{"action": "continue", "confidence": 50, "reason": "ok"}'])
+    make_two_gate_referee_factory(RefereeConfig(), llm_client=client)()(turn_input)
+    assert client.calls == 1
+    summary = json.loads(str(client.messages_seen[0][1]["content"]).splitlines()[1])
+    assert summary["baseline_metric"] is None
+    assert summary["bench_samples"] == []
+    assert summary["best_metric"] is None
+    assert summary["best_relative"] is None
+
+
+@pytest.mark.parametrize(
+    "output",
+    ['{"current_metric": 4.0}', '{"current_metric": 4.0, "baseline": 0.0}'],
+)
+def test_indexer_current_only_sample_is_unusable_everywhere_including_judge(output: str) -> None:
+    turn_input = _index_input({10: output}, turn=10, idle=6)
+    snap = snapshot_from_turn_input(turn_input)
+    assert snap.baseline_metric is None
+    assert len(snap.bench_samples) == 1
+    assert snap.bench_samples[0].valid is False
+    assert snap.bench_samples[0].usable is False
+    assert snap.bench_samples[0].relative_metric is None
+
+    gate1_res = make_two_gate_referee_factory(RefereeConfig(gate1_only=True))()(turn_input)
+    assert gate1_res.stop is True and gate1_res.action == "stop_plateau"
+    assert gate1_res.reason == "6 turns without edit"
+
+    client = _FakeChatClient(['{"action": "continue", "confidence": 50, "reason": "ok"}'])
+    make_two_gate_referee_factory(RefereeConfig(), llm_client=client)()(turn_input)
+    assert client.calls == 1
+    summary = json.loads(str(client.messages_seen[0][1]["content"]).splitlines()[1])
+    assert summary["baseline_metric"] is None
+    assert summary["best_metric"] is None
+    assert summary["best_relative"] is None
+    assert summary["bench_samples"] == [
+        {"turn": 10, "current": None, "baseline": None, "valid": False, "relative": None}
+    ]

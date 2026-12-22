@@ -169,23 +169,36 @@ class TwoGateReferee:
         )
 
     def build_messages(self, snapshot: EpisodeSnapshot, gate1: Gate1Signal) -> list[Message]:
-        bench: list[dict[str, object]] = [
-            {
-                "turn": s.turn,
-                "current": s.current_metric if s.usable else None,
-                "baseline": s.baseline_metric,
-                "valid": s.usable,
-                **({"relative": s.relative_metric} if snapshot.bench_advisory else {}),
-            }
-            for s in snapshot.bench_samples[-MAX_RECENT_STEPS:]
-        ]
+        bench: list[dict[str, object]] = []
+        for s in snapshot.bench_samples[-MAX_RECENT_STEPS:]:
+            if snapshot.bench_advisory:
+                rel = s.relative_metric
+                usable = rel is not None
+                bench.append(
+                    {
+                        "turn": s.turn,
+                        "current": s.current_metric if usable else None,
+                        "baseline": s.baseline_metric if usable else None,
+                        "valid": usable,
+                        "relative": rel,
+                    }
+                )
+            else:
+                bench.append(
+                    {
+                        "turn": s.turn,
+                        "current": s.current_metric if s.usable else None,
+                        "baseline": s.baseline_metric,
+                        "valid": s.usable,
+                    }
+                )
         summary = {
             "problem_id": snapshot.problem_id,
             "turn": snapshot.turn,
             "max_turns": snapshot.max_turns,
             "tool_calls": snapshot.tool_calls,
             "turns_without_edit": snapshot.turns_without_edit,
-            "baseline_metric": snapshot.baseline_metric,
+            "baseline_metric": None if snapshot.bench_advisory else snapshot.baseline_metric,
             "incumbent_metric": snapshot.incumbent_metric,
             "minimize": self.config.minimize,
             "gate1_reason": gate1.reason,

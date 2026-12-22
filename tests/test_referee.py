@@ -626,6 +626,32 @@ def test_advisory_regressions_reach_a_judge_but_never_stop_alone() -> None:
     assert combine_gates(alone, raw, None).action is R
 
 
+def test_advisory_build_messages_marks_unpaired_samples_unusable_and_suppresses_baseline() -> None:
+    snap = _snap(
+        turn=12,
+        turns_without_edit=6,
+        baseline_metric=5.0,
+        bench_advisory=True,
+        bench_samples=(
+            BenchSample(10, 4.0, None, valid=True),
+            BenchSample(11, 3.0, 0.0, valid=True),
+            BenchSample(12, 8.0, 10.0, valid=True),
+        ),
+    )
+    ref = TwoGateReferee(RefereeConfig())
+    sig = ref.gate1(snap)
+    messages = ref.build_messages(snap, sig)
+    user_text = str(messages[1]["content"])
+    summary_line = user_text.splitlines()[1]
+    summary = json.loads(summary_line)
+    assert summary["baseline_metric"] is None
+    assert summary["bench_samples"] == [
+        {"turn": 10, "current": None, "baseline": None, "valid": False, "relative": None},
+        {"turn": 11, "current": None, "baseline": None, "valid": False, "relative": None},
+        {"turn": 12, "current": 8.0, "baseline": 10.0, "valid": True, "relative": 0.8},
+    ]
+
+
 # --- layering -----------------------------------------------------------------------
 
 
