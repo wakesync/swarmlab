@@ -13,7 +13,11 @@ from swarmlab.sandbox.scan import ScanError, bounded
 def _child(pid: int) -> int:
     children = Path(f"/proc/{pid}/task/{pid}/children")
     for _ in range(300):
-        if children.exists() and (ids := children.read_text().split()):
+        try:
+            ids = children.read_text().split()
+        except (FileNotFoundError, ProcessLookupError):
+            break
+        if ids:
             return int(ids[0])
         time.sleep(0.01)
     raise AssertionError(f"no child of {pid}")
@@ -22,7 +26,7 @@ def _child(pid: int) -> int:
 def _alive(pid: int) -> bool:
     try:
         return Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z"
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return False
 
 
