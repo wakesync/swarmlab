@@ -1527,7 +1527,44 @@ _PCT_FMT_CONVS: Final[str] = "diouxXeEfFgGcrsavq%"
 _TRAILING_DELIM_PUNCT: Final[str] = ",;:"
 _CLOSER_OR_PUNCT: Final[str] = ")]},;:"
 _OUTER_QUOTE_AFTER: Final[str] = " \t\r\n,;&)]}:.[%+/|><\\"
-_JSON_FIELD_SEP_RE: Final[re.Pattern[str]] = re.compile(r'"[ \t]*,[ \t]*"[^"\\\r\n]{1,64}"[ \t]*:')
+_NESTED_QUOTE_DELIMS: Final[str] = "([{,=: \t"
+_BASH_PARAM_OP_CHARS: Final[str] = "-+?"
+_PY_STR_PREFIX_2: Final[frozenset[str]] = frozenset({"rb", "br", "rf", "fr"})
+_SHELL_BRACE_PARAM_OP_HEAD_RE: Final[re.Pattern[str]] = re.compile(
+    r"[A-Za-z_][A-Za-z0-9_]*:?[-=+?]"
+)
+
+
+def _compile_nested_str_close_re(quote: str) -> re.Pattern[str]:
+    q = re.escape(quote)
+    return re.compile(
+        q
+        + r"[ \t]*(?:"
+        + r"[\]}]+[ \t]*(?:[,\]}\[{]|$)"
+        + r"|,[ \t]*(?:"
+        + q
+        + r"(?![ \t]*[),;]|$)(?:(?:[^"
+        + q
+        + r"\\\r\n]|\\.){0,256}"
+        + q
+        + r"[ \t]*[:,\]}]|[^"
+        + q
+        + r")\]}\r\n])|[\[{]|(?:-?\d+(?:\.\d+)?|true|false|null|True|False|None)[ \t]*[,\]}])"
+        + r"|:[ \t]*"
+        + q
+        + r"(?:[^"
+        + q
+        + r"\\\r\n]|\\.){0,256}"
+        + q
+        + r"[ \t]*[:,\]}]"
+        + r")"
+    )
+
+
+_NESTED_STR_CLOSE_RE: Final[dict[str, re.Pattern[str]]] = {
+    '"': _compile_nested_str_close_re('"'),
+    "'": _compile_nested_str_close_re("'"),
+}
 _BRACKET_SCAN_RE: Final[re.Pattern[str]] = re.compile(r"""[\\"'()\[\]{}>]""")
 _BRACKET_QUOTE_SCAN_RE: Final[re.Pattern[str]] = re.compile(r"""["'\\]""")
 _UNQUOTED_STOP_EQ_RE: Final[re.Pattern[str]] = re.compile(r"[ \t\r\n,;&]")
@@ -1832,6 +1869,41 @@ def _is_inline_kv_header(raw: str) -> bool:
     return not _looks_like_secret_lhs(lhs)
 
 
+def _is_delim_before_nested_quote(s: str, open_idx: int, pos: int) -> bool:
+    """Return True if ``s[:pos]`` ends at a valid delimiter for opening a nested quote."""
+    if pos <= open_idx:
+        return False
+    prev = s[pos - 1]
+    if prev in _NESTED_QUOTE_DELIMS:
+        return True
+    if prev in _BASH_PARAM_OP_CHARS:
+        if pos - 2 >= open_idx and s[pos - 2] in ": \t":
+            return True
+        if (
+            s[open_idx] == "{"
+            and _SHELL_BRACE_PARAM_OP_HEAD_RE.fullmatch(s, open_idx + 1, pos) is not None
+        ):
+            return True
+    return False
+
+
+def _is_valid_nested_quote_start(s: str, open_idx: int, quote_idx: int) -> bool:
+    """Return True if ``s[quote_idx]`` sits at a valid nested string-start position."""
+    if _is_delim_before_nested_quote(s, open_idx, quote_idx):
+        return True
+    if (
+        quote_idx - 1 > open_idx
+        and s[quote_idx - 1].lower() in "rfbut"
+        and _is_delim_before_nested_quote(s, open_idx, quote_idx - 1)
+    ):
+        return True
+    return (
+        quote_idx - 2 > open_idx
+        and s[quote_idx - 2 : quote_idx].lower() in _PY_STR_PREFIX_2
+        and _is_delim_before_nested_quote(s, open_idx, quote_idx - 2)
+    )
+
+
 def _find_matching_bracket_scan(
     s: str,
     open_idx: int,
@@ -1840,7 +1912,7 @@ def _find_matching_bracket_scan(
     *,
     outer_single: str | None,
     outer_triple: str | None,
-    reject_json_field_sep: bool = False,
+    nested_outer_q: str | None = None,
     max_depth: int = 0,
 ) -> tuple[int, bool]:
     """Scan ``s[open_idx:limit]`` for ``closer``; return ``(close_idx, hit_outer_single)``."""
@@ -1860,6 +1932,8 @@ def _find_matching_bracket_scan(
         if outer_single is not None and ch == outer_single:
             return -1, True
         if in_quote is not None:
+            if nested_outer_q is not None and ch == nested_outer_q and in_quote != nested_outer_q:
+                return -1, False
             if len(in_quote) == 2:
                 # Escaped inner quote pair (e.g. `\"...\"` inside JSON strings).
                 qch = in_quote[1]
@@ -1906,14 +1980,15 @@ def _find_matching_bracket_scan(
                 i += 2
                 continue
         if ch in ('"', "'"):
-            if (
-                reject_json_field_sep
-                and ch == '"'
-                and i + 1 < limit
-                and s[i + 1] in ", \t"
-                and _JSON_FIELD_SEP_RE.match(s, i) is not None
-            ):
-                return -1, False
+            if nested_outer_q is not None and ch == nested_outer_q:
+                if not _is_valid_nested_quote_start(s, open_idx, i):
+                    return -1, False
+                if (
+                    i + 1 < limit
+                    and s[i + 1] in ",]}: \t"
+                    and _NESTED_STR_CLOSE_RE[ch].match(s, i) is not None
+                ):
+                    return -1, False
             in_quote = ch
         elif ch in ("(", "[", "{"):
             if max_depth > 0 and len(stack) >= max_depth:
@@ -1957,8 +2032,6 @@ def _find_matching_bracket(
     )
     if close_idx >= 0 or not hit_outer_single or not allow_nested_outer_q or outer_single is None:
         return close_idx
-    if s.find(closer + outer_single, open_idx + 1, min(len(s), limit + 1)) < 0:
-        return -1
     nested_close, _ = _find_matching_bracket_scan(
         s,
         open_idx,
@@ -1966,15 +2039,20 @@ def _find_matching_bracket(
         limit,
         outer_single=None,
         outer_triple=None,
-        reject_json_field_sep=(outer_single == '"'),
+        nested_outer_q=outer_single,
         max_depth=6,
     )
     if nested_close < 0:
         return -1
     after = nested_close + 1
-    if after >= len(s) or s[after] != outer_single:
+    if not _is_expr_tail_valid(s[after:], outer_q):
         return -1
-    if after + 1 < len(s) and s[after + 1] not in _OUTER_QUOTE_AFTER:
+    if (
+        after < len(s)
+        and s[after] == outer_single
+        and after + 1 < len(s)
+        and s[after + 1] not in _OUTER_QUOTE_AFTER
+    ):
         return -1
     return nested_close
 
