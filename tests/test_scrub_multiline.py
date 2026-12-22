@@ -25,6 +25,7 @@ from swarmlab.contracts import (
     compute_receipt_id,
     compute_trajectory_id,
 )
+from swarmlab.contracts._scrub_multiline import scrub_credential_assignments
 from swarmlab.harness.scrub import scrub_text, scrub_trajectory
 from swarmlab.harness.trajectories import build_trajectory, prompt_sha256
 from swarmlab.telemetry import (
@@ -190,11 +191,29 @@ _ORDINARY_CODE_SAMPLES: tuple[tuple[str, str], ...] = (
         "runtime:\n  token_limit: 8192\n  secret_enabled: false\n  password_file: /etc/cfg\n",
     ),
     (
+        "python_control_flow_blocks",
+        "if self.password:\n"
+        "    connect(host)\n"
+        "if not cfg.secret:\n"
+        "    raise ValueError('missing')\n"
+        "if a and b.token:\n"
+        "    send_request(b.token)\n"
+        "while self.token:\n"
+        "    self.poll()\n"
+        "+        if self.token:\n"
+        "+            self.refresh()\n"
+        "if a and password:\n"
+        "    audit_log('ok')\n"
+        "elif cfg.api_key:\n"
+        "    use_key()\n",
+    ),
+    (
         "logs_and_urls",
         "pytest: 12 passed in 0.42s\n"
         "Authorization:\n"
         "https://example.com:8080/v1/@scope/pkg\n"
-        "$PWD=.\n",
+        "$PWD=.\n"
+        "PWD=/workspace/repo\n",
     ),
 )
 
@@ -206,6 +225,60 @@ def test_ordinary_code_diffs_and_logs_untouched(name: str, sample: str) -> None:
     assert scrub_text(sample) == (sample, 0), name
     assert scrub_telemetry_text(sample) == (sample, 0), name
     assert find_leaks(sample) == 0, name
+
+
+def test_indented_yaml_password_still_redacts_while_control_flow_stays_untouched() -> None:
+    yaml_sample = f"password:\n  {_TAIL}\nmodel: qwen-32b\n"
+    scrubbed_h, count_h = scrub_text(yaml_sample)
+    assert count_h == 1 and _TAIL not in scrubbed_h and "model: qwen-32b" in scrubbed_h
+    scrubbed_t, count_t = scrub_telemetry_text(yaml_sample)
+    assert count_t == 1 and _TAIL not in scrubbed_t and "model: qwen-32b" in scrubbed_t
+    assert find_leaks(scrubbed_t) == 0
+
+
+_PWD_SECRET_CASES: tuple[tuple[str, str], ...] = (
+    ("pwd_eq", f"pwd={_TAIL}"),
+    ("pwd_colon", f"pwd: {_TAIL}"),
+    ("pwd_json_text", f'{{"pwd": "{_TAIL}"}}'),
+    ("pwd_query_param", f"https://example.com/login?user=alice&pwd={_TAIL}&next=home"),
+    ("pwd_conn_string", f"Server=db;Uid=a;Pwd={_TAIL};"),
+)
+
+
+@pytest.mark.parametrize(
+    ("name", "payload"), _PWD_SECRET_CASES, ids=[c[0] for c in _PWD_SECRET_CASES]
+)
+def test_pwd_secrets_redacted_and_detected_as_leaks(name: str, payload: str) -> None:
+    assert find_leaks(payload) >= 1, name
+    scrubbed_t, count_t = scrub_telemetry_text(payload)
+    assert count_t >= 1, name
+    assert _TAIL not in scrubbed_t, f"{name}: leaked in telemetry {scrubbed_t!r}"
+    assert find_leaks(scrubbed_t) == 0, f"{name}: residual leak in {scrubbed_t!r}"
+    assert scrub_telemetry_text(scrubbed_t) == (scrubbed_t, 0), f"{name}: not idempotent"
+
+    scrubbed_h, count_h = scrub_text(payload)
+    assert count_h >= 1, name
+    assert _TAIL not in scrubbed_h, f"{name}: leaked in harness {scrubbed_h!r}"
+    assert scrub_text(scrubbed_h) == (scrubbed_h, 0), f"{name}: harness not idempotent"
+
+
+def test_pwd_shell_paths_and_dollar_pwd_untouched() -> None:
+    assert scrub_text("$PWD=.") == ("$PWD=.", 0)
+    assert scrub_telemetry_text("$PWD=.") == ("$PWD=.", 0)
+    assert find_leaks("$PWD=.") == 0
+
+    non_home = "PWD=/workspace/repo"
+    assert scrub_text(non_home) == (non_home, 0)
+    assert scrub_telemetry_text(non_home) == (non_home, 0)
+    assert find_leaks(non_home) == 0
+
+    home_pwd = "PWD=" + "/" + "home" + "/user/repo"
+    assert scrub_credential_assignments(home_pwd) == (home_pwd, 0)
+    expected_home = "PWD=[REDACTED:home_path]/repo"
+    assert scrub_text(home_pwd) == (expected_home, 1)
+    assert scrub_telemetry_text(home_pwd) == (expected_home, 1)
+    assert scrub_telemetry_text(expected_home) == (expected_home, 0)
+    assert find_leaks(expected_home) == 0
 
 
 def test_git_ssh_remote_untouched_by_scrub_text() -> None:
@@ -380,22 +453,39 @@ def _cpu(fn: Callable[[str], object], text: str) -> float:
     return max(best, 0.002)
 
 
-_SCALING_UNITS: dict[str, str] = {
-    "comment_assigns": '# api_key = "x"\n',
-    "unclosed_quotes": 'password = "x\n',
-    "unclosed_pems": f"{_PEM_BEGIN} ",
-    "bearer_spaces": "Bearer" + " " * 64 + "x\n",
-    "backslash_urls": "postgres://user:pass\\\n",
-    "clean_code": "let token = Token::new(kind, span);\n",
+_SCALING_SHAPES: dict[str, tuple[str, str, str]] = {
+    "comment_assigns": ("", '# api_key = "x"\n', ""),
+    "unclosed_quotes": ("", 'password = "x\n', ""),
+    "unclosed_pems": ("", f"{_PEM_BEGIN} ", ""),
+    "bearer_spaces": ("", "Bearer" + " " * 64 + "x\n", ""),
+    "backslash_urls": ("", "postgres://user:pass\\\n", ""),
+    "clean_code": ("", "let token = Token::new(kind, span);\n", ""),
+    "single_line_compact_json_password": (
+        "[",
+        '{"password":"fixture-value"},',
+        '{"password":"fixture-value"}]',
+    ),
+    "single_line_minified_logprob_json": (
+        "[",
+        '{"token":"normalize","logprob":-0.123},',
+        '{"token":"end","logprob":-0.01}]',
+    ),
+    "single_line_query_string_token": (
+        "https://example.com/api?a=1",
+        "&token=abcdef123456",
+        "",
+    ),
+    "single_line_repeated_password_eq": ("", "password=abcdef ", ""),
+    "single_line_repeated_sk_keys": ("", f"{_KEY} ", ""),
 }
 
 
-@pytest.mark.parametrize("shape", _SCALING_UNITS)
+@pytest.mark.parametrize("shape", _SCALING_SHAPES)
 def test_multiline_scrubbers_scale_linearly_to_one_mebibyte(shape: str) -> None:
-    unit = _SCALING_UNITS[shape]
+    prefix, unit, suffix = _SCALING_SHAPES[shape]
     for fn in (scrub_text, scrub_telemetry_text):
-        small = unit * (32_768 // len(unit))
-        large = unit * (1_048_576 // len(unit))
+        small = prefix + unit * (32_768 // len(unit)) + suffix
+        large = prefix + unit * (1_048_576 // len(unit)) + suffix
         # 32x input: linear is ~32x, quadratic is ~1024x.
         t_small = _cpu(fn, small)
         t_large = _cpu(fn, large)

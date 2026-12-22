@@ -68,6 +68,25 @@ _CONTROL_FLOW_KEYWORDS: Final[frozenset[str]] = frozenset(
         "yield",
     }
 )
+_LINE_CONTROL_FLOW_KEYWORDS: Final[frozenset[str]] = frozenset(
+    {
+        "assert",
+        "async",
+        "case",
+        "class",
+        "def",
+        "elif",
+        "except",
+        "for",
+        "if",
+        "match",
+        "raise",
+        "return",
+        "while",
+        "with",
+        "yield",
+    }
+)
 _CODE_KEYWORDS: Final[frozenset[str]] = frozenset(
     {
         "and",
@@ -476,6 +495,10 @@ _STR_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"(?i)(?:rb|br|rf|fr|[rbuft]
 _INLINE_KEY_VAL_RE: Final[re.Pattern[str]] = re.compile(
     r"""^[ \t]*(?:["']?[A-Za-z_][A-Za-z0-9_.-]{0,63}["']?[ \t]*(?::(?!=|:)|=(?!=)|:=))"""
 )
+_INLINE_KEY_VAL_AT_RE: Final[re.Pattern[str]] = re.compile(
+    r"""["']?[A-Za-z_][A-Za-z0-9_.-]{0,63}["']?[ \t]*(?::(?!=|:)|=(?!=)|:=)"""
+)
+_FIRST_WORD_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _DENSE_SECRET_TAIL_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._~+/-]{8,}={0,2}$")
 _UNCLOSED_ASSIGN_LINE_RE: Final[re.Pattern[str]] = re.compile(
     r"""[A-Za-z_][A-Za-z0-9_-]{0,63}["']?[ \t]*(?::(?!=|:)|=(?!=)|:=)[ \t]*(?:rb|br|rf|fr|[rbuft])?["']""",
@@ -551,28 +574,30 @@ def _find_same_line_close(text: str, start: int, line_end: int, quote: str) -> i
     return -1
 
 
-def _is_line_key_value_or_header(text: str, lstart: int, match_start: int) -> bool:
-    """Return True if ``text[lstart:match_start]`` looks like ``key: ``, ``key = ``, or ``Bearer``."""
-    prefix = text[lstart:match_start]
-    if prefix and prefix[0] in "+-" and not prefix.startswith(("+++", "---")):
-        prefix = prefix[1:]
-    stripped = prefix.lstrip(" \t")
-    if not stripped:
-        return True
-    if _INLINE_KEY_VAL_RE.match(stripped) is not None:
-        return True
-    return stripped.lower().startswith(("authorization:", "bearer"))
-
-
 class _ScanState:
     """Monotone-cached scanner for strictly O(N) multiline continuation lookahead."""
 
-    __slots__ = ("_blank_run", "_comment_run", "_delim_cache", "_line_floor", "n", "text")
+    __slots__ = (
+        "_blank_run",
+        "_comment_run",
+        "_cur_lend",
+        "_cur_lstart",
+        "_delim_cache",
+        "_first_word_cache",
+        "_indent_cache",
+        "_kv_header_cache",
+        "n",
+        "text",
+    )
 
     def __init__(self, text: str) -> None:
         self.text = text
         self.n = len(text)
-        self._line_floor = 0
+        self._cur_lstart = 0
+        self._cur_lend = -1
+        self._indent_cache: tuple[int, str, int, int] = (-1, "", 0, 0)
+        self._first_word_cache: tuple[int, str] = (-1, "")
+        self._kv_header_cache: tuple[int, int, int] = (-1, 0, -1)
         self._delim_cache: dict[str, tuple[int, int]] = {}
         self._blank_run: tuple[int, int] = (0, 0)
         self._comment_run: tuple[int, int] = (0, 0)
@@ -587,18 +612,26 @@ class _ScanState:
         return res
 
     def line_start_at(self, pos: int) -> int:
-        if pos < self._line_floor:
+        if self._cur_lstart <= pos <= self._cur_lend:
+            return self._cur_lstart
+        if pos > self._cur_lend:
+            search_from = 0 if self._cur_lend < 0 else self._cur_lend
+            nl = self.text.rfind("\n", search_from, pos)
+            lstart = self._cur_lstart if nl < 0 else nl + 1
+        else:
             nl = self.text.rfind("\n", 0, pos)
-            return 0 if nl < 0 else nl + 1
-        nl = self.text.rfind("\n", self._line_floor, pos)
-        lstart = self._line_floor if nl < 0 else nl + 1
-        self._line_floor = lstart
+            lstart = 0 if nl < 0 else nl + 1
+        self._cur_lstart = lstart
+        self._cur_lend = self.line_end_at(lstart)
         return lstart
 
     def line_end_at(self, pos: int) -> int:
         return self.next_delim("\n", pos)
 
     def line_indent(self, lstart: int) -> tuple[str, int, int]:
+        c_lstart, c_diff, c_indent, c_pos = self._indent_cache
+        if c_lstart == lstart:
+            return c_diff, c_indent, c_pos
         text = self.text
         n = self.n
         pos = lstart
@@ -610,7 +643,37 @@ class _ScanState:
         while pos < n and text[pos] in " \t":
             indent += 4 if text[pos] == "\t" else 1
             pos += 1
+        self._indent_cache = (lstart, diff, indent, pos)
         return diff, indent, pos
+
+    def line_first_word(self, lstart: int) -> str:
+        c_lstart, c_word = self._first_word_cache
+        if c_lstart == lstart:
+            return c_word
+        _, _, content_start = self.line_indent(lstart)
+        m = _FIRST_WORD_RE.match(self.text, content_start, min(self.n, content_start + 32))
+        word = m.group(0).lower() if m is not None else ""
+        self._first_word_cache = (lstart, word)
+        return word
+
+    def is_line_key_value_or_header(self, lstart: int, match_start: int) -> bool:
+        """Return True if ``text[lstart:match_start]`` looks like ``key:``, ``key=``, or ``Bearer``."""
+        c_lstart, c_content_start, c_kv_end = self._kv_header_cache
+        if c_lstart != lstart:
+            _, _, c_content_start = self.line_indent(lstart)
+            le = self.line_end_at(lstart)
+            head = self.text[c_content_start : min(le, c_content_start + 14)].lower()
+            if head.startswith("authorization:"):
+                c_kv_end = c_content_start + 14
+            elif head.startswith("bearer"):
+                c_kv_end = c_content_start + 6
+            else:
+                kv_m = _INLINE_KEY_VAL_AT_RE.match(self.text, c_content_start, le)
+                c_kv_end = kv_m.end() if kv_m is not None else -1
+            self._kv_header_cache = (lstart, c_content_start, c_kv_end)
+        if match_start <= c_content_start:
+            return True
+        return 0 <= c_kv_end <= match_start
 
     def skip_blank_lines(self, pos: int) -> int:
         r_start, r_end = self._blank_run
@@ -883,28 +946,31 @@ class _ScanState:
 
         if allow_indented:
             le = self.line_end_at(cur)
-            trailing = text[cur:le].rstrip("\r")
-            if not trailing.strip():
-                while le < n:
-                    nxt = self.skip_blank_lines(le + 1)
-                    if nxt >= n:
-                        break
-                    c_diff, c_indent, c_start = self.line_indent(nxt)
-                    if c_indent <= base_indent:
-                        break
-                    if base_diff and c_diff and c_diff != base_diff:
-                        break
-                    c_le = self.line_end_at(nxt)
-                    content = text[c_start:c_le].rstrip("\r").strip()
-                    if not content or content.startswith(("#", "//", "}", "]", ")")):
-                        break
-                    if _INLINE_KEY_VAL_RE.match(content) is not None:
-                        break
-                    first_word = content.split(None, 1)[0].rstrip(":(").lower()
-                    if first_word in _CODE_KEYWORDS:
-                        break
-                    cur = c_le - 1 if c_le > c_start and text[c_le - 1] == "\r" else c_le
-                    le = c_le
+            if le < n:
+                t = cur
+                while t < le and text[t] in " \t\r":
+                    t += 1
+                if t == le:
+                    while le < n:
+                        nxt = self.skip_blank_lines(le + 1)
+                        if nxt >= n:
+                            break
+                        c_diff, c_indent, c_start = self.line_indent(nxt)
+                        if c_indent <= base_indent:
+                            break
+                        if base_diff and c_diff and c_diff != base_diff:
+                            break
+                        c_le = self.line_end_at(nxt)
+                        content = text[c_start:c_le].rstrip("\r").strip()
+                        if not content or content.startswith(("#", "//", "}", "]", ")")):
+                            break
+                        if _INLINE_KEY_VAL_RE.match(content) is not None:
+                            break
+                        first_word = content.split(None, 1)[0].rstrip(":(").lower()
+                        if first_word in _CODE_KEYWORDS:
+                            break
+                        cur = c_le - 1 if c_le > c_start and text[c_le - 1] == "\r" else c_le
+                        le = c_le
 
         if allow_dense_tail:
             le = self.line_end_at(cur)
@@ -1089,7 +1155,7 @@ def _apply_pattern_with_multiline(
                                 allow_dense_tail=True,
                             )
             else:
-                allow_indented = _is_line_key_value_or_header(text, lstart, m.start())
+                allow_indented = state.is_line_key_value_or_header(lstart, m.start())
                 ext_end = state.extend_unquoted_continuations(
                     m_end,
                     base_diff,
@@ -1262,6 +1328,7 @@ _STRONG_CRED_STEMS: Final[frozenset[str]] = frozenset(
         "password",
         "private_key",
         "privatekey",
+        "pwd",
         "refresh_token",
         "refreshtoken",
         "secret",
@@ -1280,6 +1347,7 @@ _STRONG_SUFFIX_WORDS: Final[tuple[str, ...]] = (
     "password",
     "passwd",
     "passphrase",
+    "pwd",
     "secret",
     "apikey",
     "api_key",
@@ -1310,8 +1378,15 @@ _ASSIGN_HEADER_RE: Final[re.Pattern[str]] = re.compile(
     r"""(?m)(?<![A-Za-z0-9_$-])((["']?)([A-Za-z_][A-Za-z0-9_-]{1,63})\2[ \t]*(:=|(?<!:):(?!=|:)|=(?!=))[ \t]*)"""
 )
 _PRECEDING_KEYWORD_RE: Final[re.Pattern[str]] = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)[ \t]*\Z")
-_YAML_BLOCK_SCALAR_RE: Final[re.Pattern[str]] = re.compile(
-    r"^[|>][+-]?[1-9]?[+-]?(?:[ \t]+#[^\r\n]*)?[ \t]*\r?$"
+_YAML_BLOCK_SCALAR_HEAD_RE: Final[re.Pattern[str]] = re.compile(r"[|>][+-]?[1-9]?[+-]?[ \t]*")
+_BENIGN_PWD_PREFIXES: Final[frozenset[str]] = frozenset(
+    {"cur", "curr", "old", "orig", "prev", "saved", "work", "working"}
+)
+_SHELL_PATH_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:/|\.{1,2}/|~/)[A-Za-z0-9._@~+-]+(?:/[A-Za-z0-9._@~+-]*)*$"
+)
+_MULTI_SEG_PATH_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:/|\.{1,2}/|~/)[A-Za-z0-9._@~+-]+(?:/[A-Za-z0-9._@~+-]+)+/?$"
 )
 _TYPE_OR_LITERAL_NON_SECRETS: Final[frozenset[str]] = frozenset(
     {
@@ -1383,8 +1458,30 @@ _ENV_DEFAULT_RE: Final[re.Pattern[str]] = re.compile(
 
 
 _TYPED_ASSIGN_EQ_RE: Final[re.Pattern[str]] = re.compile(
-    r"""^(?:&(?:'[a-z]+\s+)?|mut\s+)?[A-Za-z_][A-Za-z0-9_.\[\]<>|,\s]{0,64}?=[ \t]*(?!=)"""
+    r"""(?:&(?:'[a-z]+\s+)?|mut\s+)?[A-Za-z_][A-Za-z0-9_.\[\]<>|,\s]{0,64}?=[ \t]*(?!=)"""
 )
+
+
+def _is_yaml_block_scalar_header(text: str, val_pos: int, line_end: int) -> bool:
+    """Return True if ``text[val_pos:line_end]`` is a YAML ``|`` or ``>`` block scalar header."""
+    m = _YAML_BLOCK_SCALAR_HEAD_RE.match(text, val_pos, min(line_end, val_pos + 64))
+    if m is None:
+        return False
+    end = m.end()
+    if end == line_end:
+        return True
+    if text[end] == "\r" and end + 1 == line_end:
+        return True
+    return text[end] == "#" and end > val_pos and text[end - 1] in " \t"
+
+
+def _is_shell_pwd_path(key_name: str, val: str) -> bool:
+    """Return True if ``key_name`` is ``pwd``/``PWD`` and ``val`` is a POSIX shell path."""
+    if key_name == "PWD":
+        return val in (".", "..", "~", "/") or _SHELL_PATH_RE.match(val) is not None
+    if key_name.lower() == "pwd":
+        return _MULTI_SEG_PATH_RE.match(val) is not None
+    return False
 
 
 def _classify_cred_name(name: str) -> str | None:
@@ -1404,6 +1501,8 @@ def _classify_cred_name(name: str) -> str | None:
         return None
     if parts[-1] in _NON_CREDENTIAL_SUFFIXES:
         return None
+    if parts[-1] == "pwd" and len(parts) >= 2 and parts[-2] in _BENIGN_PWD_PREFIXES:
+        return None
     for suffix in _STRONG_SUFFIX_WORDS:
         if norm == suffix or norm.endswith("_" + suffix):
             return "strong"
@@ -1419,7 +1518,14 @@ def _classify_cred_name(name: str) -> str | None:
         "val",
         "value",
     ):
-        stem = "_".join(parts[:-1])
+        stem_parts = parts[:-1]
+        if (
+            stem_parts[-1] == "pwd"
+            and len(stem_parts) >= 2
+            and stem_parts[-2] in _BENIGN_PWD_PREFIXES
+        ):
+            return None
+        stem = "_".join(stem_parts)
         if stem in _STRONG_CRED_STEMS or any(stem.endswith("_" + s) for s in _STRONG_SUFFIX_WORDS):
             return "strong"
     return None
@@ -1605,10 +1711,15 @@ def scrub_credential_assignments(
             continue
 
         lstart = state.line_start_at(m.start())
-        before_key = text[lstart : m.start()]
-        kw_m = _PRECEDING_KEYWORD_RE.search(before_key)
-        if kw_m is not None and op == ":" and kw_m.group(1).lower() in _CONTROL_FLOW_KEYWORDS:
-            continue
+        if not key_quote and op == ":":
+            if m.start() > lstart and text[m.start() - 1] == ".":
+                continue
+            if state.line_first_word(lstart) in _LINE_CONTROL_FLOW_KEYWORDS:
+                continue
+            before_key = text[max(lstart, m.start() - 80) : m.start()]
+            kw_m = _PRECEDING_KEYWORD_RE.search(before_key)
+            if kw_m is not None and kw_m.group(1).lower() in _CONTROL_FLOW_KEYWORDS:
+                continue
 
         base_diff, base_indent, _ = state.line_indent(lstart)
         val_pos = m.end()
@@ -1616,11 +1727,11 @@ def scrub_credential_assignments(
             continue
 
         typed_eq_end = -1
-        if op == ":":
+        if op == ":" and not key_quote:
             le_probe = state.line_end_at(val_pos)
-            typed_m = _TYPED_ASSIGN_EQ_RE.match(text[val_pos:le_probe])
+            typed_m = _TYPED_ASSIGN_EQ_RE.match(text, val_pos, min(le_probe, val_pos + 128))
             if typed_m is not None:
-                val_pos = val_pos + typed_m.end()
+                val_pos = typed_m.end()
                 typed_eq_end = val_pos
                 op = "="
                 if val_pos >= n:
@@ -1646,15 +1757,19 @@ def scrub_credential_assignments(
                     continue
 
         le = state.line_end_at(val_pos)
-        rest_of_line = text[val_pos:le].rstrip("\r")
         val_end = -1
         value_was_quoted = False
 
-        if not rest_of_line.strip():
+        p_blank = val_pos
+        while p_blank < le and text[p_blank] in " \t\r":
+            p_blank += 1
+        if p_blank == le:
             block_end = _consume_indented_block_value(state, le, base_diff, base_indent)
             if block_end > val_pos:
                 val_end = block_end
-        elif op == ":" and _YAML_BLOCK_SCALAR_RE.match(rest_of_line) is not None:
+        elif (
+            op == ":" and text[val_pos] in "|>" and _is_yaml_block_scalar_header(text, val_pos, le)
+        ):
             block_end = _consume_yaml_block_scalar(state, le, base_diff, base_indent)
             if block_end > le:
                 val_end = block_end
@@ -1680,8 +1795,10 @@ def scrub_credential_assignments(
                     if not inner and not has_multiline:
                         if not (kind == "exact_pw_secret" and op == "=" and typed_eq_end < 0):
                             continue
-                    elif (kind == "token" and not has_multiline and len(inner) < 6) or (
-                        _is_already_redacted_value(inner) and not has_multiline
+                    elif (
+                        (kind == "token" and not has_multiline and len(inner) < 6)
+                        or (_is_already_redacted_value(inner) and not has_multiline)
+                        or (not has_multiline and _is_shell_pwd_path(key_name, inner))
                     ):
                         continue
                     val_end = ext
@@ -1707,7 +1824,9 @@ def scrub_credential_assignments(
                 while tok_end < le and text[tok_end] not in " \t\r\n,;&)]}":
                     tok_end += 1
                 raw_val = text[val_pos:tok_end]
-                if _is_non_secret_unquoted_value(raw_val, kind, op):
+                if _is_non_secret_unquoted_value(raw_val, kind, op) or _is_shell_pwd_path(
+                    key_name, raw_val
+                ):
                     continue
                 val_end = state.extend_unquoted_continuations(
                     tok_end,
@@ -1778,7 +1897,7 @@ def _scrub_env_defaults(text: str, replacement: str) -> tuple[str, int]:
             has_multiline = ext > close_same
             if _is_already_redacted_value(inner) and not has_multiline:
                 continue
-            if not has_multiline and len(inner) < 6:
+            if not has_multiline and (len(inner) < 6 or _is_shell_pwd_path(m.group(1), inner)):
                 continue
             rep_end = ext
             next_pos = ext + len(q)
