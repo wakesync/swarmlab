@@ -1,0 +1,8 @@
+{
+  "name": "swarmlab-ticket-rootfs-tools",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@informalsystems/quint": "0.33.1"
+  }
+}
