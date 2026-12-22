@@ -96,6 +96,7 @@ from swarmlab.contracts.frontier import FrontierSnapshot, receipt_replay_key
 from swarmlab.contracts.invariants import max_evidence_level
 from swarmlab.core import relay
 from swarmlab.core.map_elites import describe_unified_diff
+from swarmlab.harness.file_lock import snapshot_lock
 from swarmlab.harness.freehand import ResourceMeter, neutralize_prompt_labels
 from swarmlab.harness.reference_bench import bench_command
 from swarmlab.harness.scrub import scrub_text
@@ -3091,7 +3092,19 @@ def guarded_frontier(
     *,
     baseline_metric: float | None = None,
 ) -> tuple[relay.SeedCandidate | None, float, list[list[str]], set[str]]:
-    # Caller holds the ledger lock. Preserve publication order across restarts;
+    with snapshot_lock(root / "relay" / f"{problem.problem_id}.json"):
+        return _locked_frontier(root, problem, floor, policy, baseline_metric=baseline_metric)
+
+
+def _locked_frontier(
+    root: Path,
+    problem: ProblemSpec,
+    floor: EvidenceLevel,
+    policy: relay.Policy,
+    *,
+    baseline_metric: float | None,
+) -> tuple[relay.SeedCandidate | None, float, list[list[str]], set[str]]:
+    # Caller holds the relay lock. Preserve publication order across restarts;
     # timestamps order only previously unseen imports. Each position in a batch
     # denotes a separate RPC, even when deterministic receipts hash identically.
     effective_baseline = resolve_effective_baseline(problem, baseline_metric)
@@ -3158,9 +3171,39 @@ def record_live_attempt(
     leak = find_sensitive_content(attempt.patch_diff, sensitive_values)
     if leak is not None:
         raise SensitivePatchError(f"patch contains sensitive content ({leak}); not persisted")
+    # Importers must not observe receipts between their creation and batch publication.
+    with snapshot_lock(ledger_root / "relay" / f"{problem.problem_id}.json"):
+        return _record_locked(
+            ledger_root,
+            problem,
+            attempt,
+            receipt,
+            steps,
+            prompt_text,
+            transcript,
+            evidence_floor,
+            policy,
+            additional,
+            effective_baseline,
+        )
+
+
+def _record_locked(
+    ledger_root: Path,
+    problem: ProblemSpec,
+    attempt: Attempt,
+    receipt: VerificationReceipt,
+    steps: Sequence[ToolStep],
+    prompt_text: str,
+    transcript: Mapping[str, object],
+    evidence_floor: EvidenceLevel,
+    policy: relay.Policy,
+    additional: Sequence[VerificationReceipt],
+    effective_baseline: float | None,
+) -> RecordedAttempt:
     store = LedgerStore(ledger_root)
     store.save_problem(problem)
-    seed, _, batches, seen = guarded_frontier(
+    seed, _, batches, seen = _locked_frontier(
         ledger_root,
         problem,
         evidence_floor,

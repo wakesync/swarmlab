@@ -112,6 +112,7 @@ from swarmlab.core.map_elites import (
 )
 from swarmlab.core.referee import RefereeConfig
 from swarmlab.core.witness_pool import accepts_shape, has_slot
+from swarmlab.harness.file_lock import snapshot_lock
 from swarmlab.harness.live_agent import (
     DEFAULT_EVIDENCE_FLOOR,
     AgentLimits,
@@ -1488,6 +1489,13 @@ class FleetRunner:
             if config.niche_archive_path is not None
             else _default_archive_path(config.ledger_root, problem)
         )
+        _reject_symlink_path(archive_path, trusted_root=config.ledger_root)
+        with snapshot_lock(archive_path):
+            self._initialize_locked(archive_path)
+
+    def _initialize_locked(self, archive_path: Path) -> None:
+        config = self._config
+        problem = config.tasks[0].problem
         direction = problem.verifier.direction.value
         effective_baseline = resolve_effective_baseline(problem, config.limits.baseline_metric)
         expected_envelope = _FleetArchiveEnvelope(
@@ -1618,6 +1626,29 @@ class FleetRunner:
         self._archive_path = archive_path
         self._archive_envelope = expected_envelope
         self._archive = archive
+
+    @contextlib.contextmanager
+    def _archive_update(self) -> Generator[None]:
+        """Serialize local reservations first, then rebase on the latest disk state."""
+        with self._archive_lock:
+            path = self._archive_path
+            if path is None or self._archive is None:
+                yield
+                return
+            with snapshot_lock(path):
+                loaded = _load_archive(path, trusted_root=self._config.ledger_root)
+                if loaded is None:
+                    raise ValueError("niche archive disappeared during run")
+                envelope, current = loaded
+                if (
+                    envelope != self._archive_envelope
+                    or current.config != self._archive.config
+                    or current.direction != self._archive.direction
+                    or current.baseline_metric != self._archive.baseline_metric
+                ):
+                    raise ValueError("niche archive configuration changed during run")
+                self._archive = current
+                yield
 
     @property
     def budget(self) -> BudgetMeter:
@@ -1897,6 +1928,14 @@ class FleetRunner:
         if path is None:
             return
         data = (json.dumps(self.status(), indent=1, sort_keys=True) + "\n").encode("utf-8")
+        # Keep the v1 latest snapshot for existing consumers. A generation is
+        # unique even when siblings reuse the same run_id.
+        sibling = path.parent / f"{path.name}.runs" / f"{self.generation}.json"
+        self._publish_status(sibling, data)
+        self._publish_status(path, data)
+
+    @staticmethod
+    def _publish_status(path: Path, data: bytes) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=".status-", dir=path.parent)
         try:
@@ -2734,7 +2773,7 @@ class FleetRunner:
         event_payload: dict[str, object] | None = None
         error_payload: dict[str, object] | None = None
         returned_result: InsertResult | None = None
-        with self._archive_lock:
+        with self._archive_update():
             archive = self._archive
             envelope = self._archive_envelope
             if archive is None or envelope is None:
@@ -3197,7 +3236,7 @@ class FleetRunner:
         """Persist ``record_selection`` only after a verified seed has booted on a worker."""
         event_payload: dict[str, object] | None = None
         error_payload: dict[str, object] | None = None
-        with self._archive_lock:
+        with self._archive_update():
             if (
                 reservation.committed
                 or reservation.released
