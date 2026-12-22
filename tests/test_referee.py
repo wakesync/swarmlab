@@ -594,6 +594,64 @@ def test_to_telemetry_shape() -> None:
     json.dumps(event)
 
 
+# --- advisory paired benches --------------------------------------------------------
+
+
+@pytest.mark.parametrize("baseline", [None, 0.0, -1.0, float("nan"), float("inf")])
+def test_advisory_sample_without_valid_pair_is_ignored(baseline: float | None) -> None:
+    unpaired = BenchSample(9, 0.001, baseline)
+    assert unpaired.relative_metric is None
+    worse = (BenchSample(7, 12.0, 10.0), BenchSample(8, 12.0, 10.0))
+    kw: dict[str, Any] = {"bench_advisory": True, "baseline_metric": 5.0}
+    sig = _g1(bench_samples=(*worse, unpaired), **kw)
+    # Neither an improvement nor a reset of the streak.
+    assert sig == _g1(bench_samples=worse, **kw)
+    assert sig.consecutive_regressions == 2 and sig.best_metric is None
+    # With no usable pair at all, only turns without an edit count.
+    only = _g1(bench_samples=(unpaired,), turns_without_edit=6, **kw)
+    assert only.should_escalate and only.reason == "6 turns without edit"
+
+
+def test_advisory_regressions_reach_a_judge_but_never_stop_alone() -> None:
+    worse = tuple(BenchSample(t, 12.0, 10.0) for t in (9, 10, 11))
+    alone = RefereeConfig(gate1_only=True)
+    sig = _g1(alone, bench_samples=worse, bench_advisory=True)
+    assert sig.consecutive_regressions == 3 and not sig.should_escalate
+    assert combine_gates(alone, sig, None).action is C
+    judged = _g1(bench_samples=worse, bench_advisory=True)
+    assert judged.should_escalate
+    assert combine_gates(RefereeConfig(), judged, None).action is C
+    # Other packs keep the deterministic regression stop.
+    raw = _g1(alone, bench_samples=worse)
+    assert combine_gates(alone, raw, None).action is R
+
+
+def test_advisory_build_messages_marks_unpaired_samples_unusable_and_suppresses_baseline() -> None:
+    snap = _snap(
+        turn=12,
+        turns_without_edit=6,
+        baseline_metric=5.0,
+        bench_advisory=True,
+        bench_samples=(
+            BenchSample(10, 4.0, None, valid=True),
+            BenchSample(11, 3.0, 0.0, valid=True),
+            BenchSample(12, 8.0, 10.0, valid=True),
+        ),
+    )
+    ref = TwoGateReferee(RefereeConfig())
+    sig = ref.gate1(snap)
+    messages = ref.build_messages(snap, sig)
+    user_text = str(messages[1]["content"])
+    summary_line = user_text.splitlines()[1]
+    summary = json.loads(summary_line)
+    assert summary["baseline_metric"] is None
+    assert summary["bench_samples"] == [
+        {"turn": 10, "current": None, "baseline": None, "valid": False, "relative": None},
+        {"turn": 11, "current": None, "baseline": None, "valid": False, "relative": None},
+        {"turn": 12, "current": 8.0, "baseline": 10.0, "valid": True, "relative": 0.8},
+    ]
+
+
 # --- layering -----------------------------------------------------------------------
 
 
