@@ -56,14 +56,24 @@ _MULTILINE_SECRETS: tuple[tuple[str, str], ...] = (
 )
 
 
+def _legacy_first_line_scrub(payload: str) -> str:
+    """Simulate a pre-fix ledger where only the first-line credential was redacted."""
+    return payload.replace(_KEY, "[REDACTED:api_key]").replace(
+        'password = "SYNTHETIC_HEAD"', "[REDACTED:credential]"
+    )
+
+
 @pytest.mark.parametrize(
     ("name", "payload"), _MULTILINE_SECRETS, ids=[name for name, _ in _MULTILINE_SECRETS]
 )
 def test_multiline_secret_tail_never_survives_scrubbing(name: str, payload: str) -> None:
-    """The tail is caught on raw text and after scrub_text already masked the first line."""
+    """The tail is redacted by scrub_text itself and caught on legacy half-scrubbed ledgers."""
     scrubbed, count = scrub_text(payload)
-    assert count >= 1 and _TAIL in scrubbed, name  # scrub_text alone cannot see the tail
-    for text in (payload, scrubbed):
+    assert count >= 1 and _TAIL not in scrubbed, name
+    assert scrub_text(scrubbed) == (scrubbed, 0), name
+    legacy = _legacy_first_line_scrub(payload)
+    assert _TAIL in legacy, name
+    for text in (payload, scrubbed, legacy):
         assert detect_credential(text) is not None, name
         assert _TAIL not in redact_secrets(text), name
         assert _TAIL not in redact_context_field(text), name
