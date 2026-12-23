@@ -165,6 +165,8 @@ FIXED = {
             "quarantinedDebt",
             "witnessRanWhileSleeping",
             "deleteRaced",
+            "thawFencedDeleteOrExpiry",
+            "nvmeRetryPreserved",
         ),
     ),
 }

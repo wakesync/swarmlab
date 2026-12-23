@@ -1,16 +1,18 @@
-"""S5-B hibernation state machine, pressure hysteresis, and stress/invariant tests."""
+"""Comprehensive unit, race, policy, pressure, and randomized stress tests for S5-B."""
 
 from __future__ import annotations
 
 import json
 import math
 import random
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from typing import Any, cast
 
 import pytest
 
 from swarmlab.core.hibernation import (
     EVENT_SCHEMA_VERSION,
+    MAX_ENDED_TURNS_WINDOW,
     ControllerState,
     DwellPolicyConfig,
     EligibilityDenial,
@@ -32,6 +34,7 @@ from swarmlab.core.hibernation import (
     apply_think_hint,
     begin_demote,
     begin_hibernation,
+    begin_op,
     begin_thaw,
     check_controller_invariants,
     check_hibernation_eligibility,
@@ -39,6 +42,9 @@ from swarmlab.core.hibernation import (
     commit_hibernation,
     commit_thaw,
     complete_demote,
+    debit_disk_writer_chunk,
+    dispatch_events,
+    end_op,
     ensure_base,
     evaluate_hibernation_policy,
     evict_unpinned_base,
@@ -48,6 +54,7 @@ from swarmlab.core.hibernation import (
     make_controller,
     mark_hibernation_paused,
     pressure_decision,
+    prune_terminal_attempts,
     record_completed_op,
     record_rtt_sample,
     release_disk_writer,
@@ -77,6 +84,7 @@ class FakeEngineCheckpoint:
     disk_epoch: int
     tier: SnapshotTier
     size_bytes: int
+    handle: str
 
 
 def _empty_checkpoints() -> dict[str, FakeEngineCheckpoint]:
@@ -88,35 +96,38 @@ class FakeCheckpointEngine:
     """In-memory fake CheckpointEngine paired with FakeClock for S5-B control tests."""
 
     checkpoints: dict[str, FakeEngineCheckpoint] = field(default_factory=_empty_checkpoints)
-    next_gen: int = 1
     fail_enospc: bool = False
     surviving_cgroup: bool = False
 
     def capture(
-        self, attempt_id: str, tier: SnapshotTier, size_bytes: int
-    ) -> tuple[int, int, bool]:
-        gen = self.next_gen
-        self.next_gen += 1
+        self, attempt_id: str, generation: int, tier: SnapshotTier, size_bytes: int
+    ) -> tuple[int, int, str, bool]:
+        handle = f"gen-{attempt_id}-{generation}:manifest"
         self.checkpoints[attempt_id] = FakeEngineCheckpoint(
-            mem_epoch=gen, disk_epoch=gen, tier=tier, size_bytes=size_bytes
+            mem_epoch=generation,
+            disk_epoch=generation,
+            tier=tier,
+            size_bytes=size_bytes,
+            handle=handle,
         )
-        return gen, gen, not self.surviving_cgroup
+        return generation, generation, handle, not self.surviving_cgroup
 
-    def demote(self, attempt_id: str) -> tuple[bool, int, int]:
+    def demote(self, attempt_id: str) -> tuple[bool, int, int, str]:
         if self.fail_enospc:
-            return False, 0, 0
+            return False, 0, 0, ""
         cp = self.checkpoints[attempt_id]
         self.checkpoints[attempt_id] = FakeEngineCheckpoint(
             mem_epoch=cp.mem_epoch,
             disk_epoch=cp.disk_epoch,
             tier=SnapshotTier.NVME,
             size_bytes=cp.size_bytes,
+            handle=cp.handle,
         )
-        return True, cp.mem_epoch, cp.disk_epoch
+        return True, cp.mem_epoch, cp.disk_epoch, cp.handle
 
-    def restore(self, attempt_id: str) -> tuple[int, int]:
+    def restore(self, attempt_id: str) -> tuple[int, int, str]:
         cp = self.checkpoints[attempt_id]
-        return cp.mem_epoch, cp.disk_epoch
+        return cp.mem_epoch, cp.disk_epoch, cp.handle
 
     def reap(self, attempt_id: str) -> bool:
         self.checkpoints.pop(attempt_id, None)
@@ -152,6 +163,41 @@ def _healthy_sample(
     )
 
 
+def _feed_continuous_healthy(
+    ps: PressureControllerState,
+    cfg: PressurePolicyConfig,
+    *,
+    start_ms: int,
+    duration_ms: int,
+    step_ms: int = 5_000,
+    mem_avail: float = 50.0,
+    mem_psi: float = 0.5,
+    io_some: float = 0.5,
+    io_full: float = 0.1,
+    measured_io_bw_mibs: float | None = 1_000.0,
+) -> tuple[PressureControllerState, int]:
+    """Feed strictly monotonic periodic healthy samples across ``duration_ms``."""
+    t = start_ms
+    end_ms = start_ms + duration_ms
+    while True:
+        ps, _ = update_pressure(
+            ps,
+            _healthy_sample(
+                t,
+                mem_avail=mem_avail,
+                mem_psi=mem_psi,
+                io_some=io_some,
+                io_full=io_full,
+                measured_io_bw_mibs=measured_io_bw_mibs,
+            ),
+            cfg,
+        )
+        if t >= end_ms:
+            break
+        t = min(end_ms, t + step_ms)
+    return ps, t
+
+
 def _boot_active(
     state: ControllerState,
     clock: FakeClock,
@@ -167,6 +213,8 @@ def _boot_active(
 ) -> ControllerState:
     cb = sink.append if sink is not None else None
     effective_caps = SessionCapabilities() if caps is None else caps
+    if state.pressure.last_sample_ms is None and not effective_caps.is_witness:
+        state, _ = ingest_pressure_sample(state, _healthy_sample(clock.now_ms))
     res = admit_attempt(
         state,
         attempt_id=attempt_id,
@@ -203,8 +251,76 @@ def _boot_active(
     return res.state
 
 
+def _hibernate_to_ram(
+    state: ControllerState,
+    clock: FakeClock,
+    attempt_id: str = "a1",
+    *,
+    turn_seq: int = 1,
+    req_id: str = "r1",
+    sleep_bytes: int = 128,
+    capture_generation: int | None = None,
+    generation_handle: str | None = None,
+) -> ControllerState:
+    rec = state.get_attempt(attempt_id)
+    assert rec is not None
+    if rec.state == HibernationState.ACTIVE_EXEC:
+        res = apply_think_hint(
+            state,
+            ThinkHint(
+                rec.tenant_id,
+                attempt_id,
+                ThinkPhase.START,
+                turn_seq,
+                rec.lease_epoch,
+                req_id,
+                20_000,
+                clock.now_ms,
+            ),
+        )
+        assert res.accepted, res.reason
+        state = res.state
+    rec = state.get_attempt(attempt_id)
+    assert rec is not None
+    res = begin_hibernation(
+        state,
+        attempt_id,
+        expected_epoch=rec.state_epoch,
+        target_tier=SnapshotTier.RAM_TMPFS,
+        estimated_sleep_bytes=sleep_bytes,
+        now_ms=clock.now_ms,
+        capture_generation=capture_generation,
+    )
+    assert res.accepted, res.reason
+    state = res.state
+    rec = state.get_attempt(attempt_id)
+    assert rec is not None
+    res = mark_hibernation_paused(
+        state, attempt_id, expected_epoch=rec.state_epoch, now_ms=clock.now_ms
+    )
+    assert res.accepted, res.reason
+    state = res.state
+    rec = state.get_attempt(attempt_id)
+    assert rec is not None
+    gen = rec.pending_capture_generation
+    res = commit_hibernation(
+        state,
+        attempt_id,
+        expected_epoch=rec.state_epoch,
+        mem_epoch=gen,
+        disk_epoch=gen,
+        cgroup_empty=True,
+        actual_sleep_bytes=sleep_bytes,
+        now_ms=clock.now_ms,
+        generation_handle=generation_handle,
+    )
+    assert res.accepted, res.reason
+    assert check_controller_invariants(res.state) == []
+    return res.state
+
+
 # ---------------------------------------------------------------------------
-# 1. Happy path + versioned transition event records
+# 1. Happy path + versioned transition event records + delta balance
 # ---------------------------------------------------------------------------
 
 
@@ -233,21 +349,26 @@ def test_happy_path_capture_demote_thaw_active_reap_and_dvr_events() -> None:
         projected_net_reclaim_bytes=768,
         sink=sink_events.append,
     )
-    assert res.accepted
+    assert res.accepted and res.events_dispatched and res.sink_error is None
     returned_events.extend(res.events)
     state = res.state
 
     rec = state.get_attempt("att-1")
-    assert rec is not None and rec.state == HibernationState.COLD
+    assert rec is not None
     res = stage_warm_ready(
-        state, "att-1", expected_epoch=rec.state_epoch, now_ms=clock.now_ms, sink=sink_events.append
+        state,
+        "att-1",
+        expected_epoch=rec.state_epoch,
+        now_ms=clock.now_ms,
+        sink=sink_events.append,
     )
     assert res.accepted
     returned_events.extend(res.events)
     state = res.state
+    assert state.base_pinned_refs == 1  # Base pinned from WARM_READY onward
 
     rec = state.get_attempt("att-1")
-    assert rec is not None and rec.state == HibernationState.WARM_READY
+    assert rec is not None
     res = activate_exec(
         state,
         "att-1",
@@ -314,9 +435,11 @@ def test_happy_path_capture_demote_thaw_active_reap_and_dvr_events() -> None:
     returned_events.extend(res.events)
     state = res.state
 
-    mem_ep, disk_ep, cgroup_empty = engine.capture("att-1", SnapshotTier.RAM_TMPFS, 240)
     rec = state.get_attempt("att-1")
     assert rec is not None
+    mem_ep, disk_ep, handle, cgroup_empty = engine.capture(
+        "att-1", rec.pending_capture_generation, SnapshotTier.RAM_TMPFS, 240
+    )
     res = commit_hibernation(
         state,
         "att-1",
@@ -326,6 +449,7 @@ def test_happy_path_capture_demote_thaw_active_reap_and_dvr_events() -> None:
         cgroup_empty=cgroup_empty,
         actual_sleep_bytes=240,
         now_ms=clock.now_ms,
+        generation_handle=handle,
         sink=sink_events.append,
     )
     assert res.accepted
@@ -333,6 +457,7 @@ def test_happy_path_capture_demote_thaw_active_reap_and_dvr_events() -> None:
     state = res.state
     assert state.active_tokens_free == 1
     assert state.sleep_tokens_free == 1
+    assert state.base_pinned_refs == 1
     assert check_controller_invariants(state) == []
 
     # Demote HIBERNATED_RAM -> HIBERNATED_NVME
@@ -346,8 +471,9 @@ def test_happy_path_capture_demote_thaw_active_reap_and_dvr_events() -> None:
     returned_events.extend(res.events)
     state = res.state
     assert state.sleep_tokens_free == 0  # scratch token held alongside old pin
+    assert state.pressure.active_writers == 1
 
-    ok, v_mem, v_disk = engine.demote("att-1")
+    ok, v_mem, v_disk, v_handle = engine.demote("att-1")
     assert ok
     rec = state.get_attempt("att-1")
     assert rec is not None
@@ -357,6 +483,7 @@ def test_happy_path_capture_demote_thaw_active_reap_and_dvr_events() -> None:
         expected_epoch=rec.state_epoch,
         verified_mem_epoch=v_mem,
         verified_disk_epoch=v_disk,
+        verified_generation_handle=v_handle,
         now_ms=clock.now_ms,
         sink=sink_events.append,
     )
@@ -367,11 +494,18 @@ def test_happy_path_capture_demote_thaw_active_reap_and_dvr_events() -> None:
     assert rec is not None
     assert rec.state == HibernationState.HIBERNATED_NVME
     assert state.sleep_tokens_free == 1
+    assert state.pressure.active_writers == 0
 
     # Thaw HIBERNATED_NVME -> THAWING -> ACTIVE_EXEC
     clock.advance(5_000)
     res = begin_thaw(
-        state, "att-1", expected_epoch=rec.state_epoch, now_ms=clock.now_ms, sink=sink_events.append
+        state,
+        "att-1",
+        expected_epoch=rec.state_epoch,
+        expected_generation=rec.latest_generation,
+        expected_generation_handle=v_handle,
+        now_ms=clock.now_ms,
+        sink=sink_events.append,
     )
     assert res.accepted
     returned_events.extend(res.events)
@@ -379,7 +513,7 @@ def test_happy_path_capture_demote_thaw_active_reap_and_dvr_events() -> None:
     assert state.active_tokens_free == 0
     assert state.sleep_tokens_free == 1  # sleep pin retained until ready
 
-    l_mem, l_disk = engine.restore("att-1")
+    l_mem, l_disk, l_handle = engine.restore("att-1")
     rec = state.get_attempt("att-1")
     assert rec is not None
     res = commit_thaw(
@@ -388,6 +522,7 @@ def test_happy_path_capture_demote_thaw_active_reap_and_dvr_events() -> None:
         expected_epoch=rec.state_epoch,
         loaded_mem_epoch=l_mem,
         loaded_disk_epoch=l_disk,
+        loaded_generation_handle=l_handle,
         now_ms=clock.now_ms,
         sink=sink_events.append,
     )
@@ -399,7 +534,7 @@ def test_happy_path_capture_demote_thaw_active_reap_and_dvr_events() -> None:
     assert rec.state == HibernationState.ACTIVE_EXEC
     assert rec.lease_epoch == 2
     assert state.sleep_tokens_free == 2
-    assert state.base_pinned_refs == 0
+    assert state.base_pinned_refs == 1  # Thawed active VM still maps shared base!
 
     # Reap cleanly ACTIVE_EXEC -> REAPED
     res = request_delete_or_expire(
@@ -415,15 +550,21 @@ def test_happy_path_capture_demote_thaw_active_reap_and_dvr_events() -> None:
     state = res.state
     assert state.active_tokens_free == 1
     assert state.sleep_tokens_free == 2
+    assert state.base_pinned_refs == 0
     assert check_controller_invariants(state) == []
 
-    # Verify versioned DVR event stream parity & JSON serialization
+    # Verify versioned DVR transition events and exact 0-sum resource conservation
     assert sink_events == returned_events
     assert [ev.seq for ev in sink_events] == list(range(1, len(sink_events) + 1))
     assert all(ev.schema_version == EVENT_SCHEMA_VERSION for ev in sink_events)
-    assert all(ev.attempt_pseudonym == "ps_9f3c" for ev in sink_events)
     serialized = [json.dumps(ev.to_dict()) for ev in sink_events]
     assert all("att-1" not in s for s in serialized)  # pseudonymous only
+    assert sum(ev.resource_delta.active_tokens_delta for ev in sink_events) == 0
+    assert sum(ev.resource_delta.sleep_tokens_delta for ev in sink_events) == 0
+    assert sum(ev.resource_delta.unsafe_debt_delta for ev in sink_events) == 0
+    assert sum(ev.resource_delta.resident_bytes_delta for ev in sink_events) == 0
+    assert sum(ev.resource_delta.sleep_bytes_delta for ev in sink_events) == 0
+    assert sum(ev.resource_delta.base_pins_delta for ev in sink_events) == 0
     observed_states = {ev.to_state for ev in sink_events}
     assert {
         HibernationState.COLD,
@@ -515,9 +656,9 @@ def test_think_hints_validation_dedupe_ordering_stale_and_ttl() -> None:
     assert rec.expires_at_ms == original_expiry
 
     # Absolute TTL still fires at original_expiry regardless of hints
-    res = check_ttl_expiry(state, "a1", now_ms=original_expiry - 1)
+    res = check_ttl_expiry(state, "a1", now_ms=original_expiry - 1, cgroup_empty=True)
     assert not res.accepted and res.reason == "not_expired"
-    res = check_ttl_expiry(state, "a1", now_ms=original_expiry)
+    res = check_ttl_expiry(state, "a1", now_ms=original_expiry, cgroup_empty=True)
     assert res.accepted and res.reason == "ttl_expired"
     rec = res.state.get_attempt("a1")
     assert rec is not None and rec.state == HibernationState.REAPED
@@ -575,7 +716,7 @@ def test_hint_loss_fallback_idle_requires_5s_and_explicit_barrier() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. Adaptive dwell, grace doubling, capacity plentiful vs admission backlog, wake storms
+# 3. Adaptive dwell, grace doubling, capacity plentiful vs backlog, wake storms
 # ---------------------------------------------------------------------------
 
 
@@ -612,33 +753,38 @@ def test_adaptive_dwell_profitability_backlog_and_grace_doubling() -> None:
 
     # Predicted remaining wait <= 3x p99 RTT (1200ms) -> rejected
     clock.advance(8_000)  # idle_duration = 9100ms, remaining = 900ms <= 1200ms
+    state, _ = ingest_pressure_sample(state, _healthy_sample(clock.now_ms, admission_backlog=2))
     dec = evaluate_hibernation_policy(state, "a1", now_ms=clock.now_ms)
     assert not dec.should_hibernate and dec.reason == "wait_below_3x_p99_rtt"
 
     # Early wake during pre-pause capture doubles grace: 1s -> 2s -> 4s -> 8s -> 16s -> 30s cap
     expected_graces = [2_000, 4_000, 8_000, 16_000, 30_000, 30_000]
     for idx, expected_grace in enumerate(expected_graces, start=2):
-        # Fresh turn back to THINK_IDLE
+        clock.advance(10)
         rec = state.get_attempt("a1")
         assert rec is not None
         if rec.state == HibernationState.THINK_IDLE:
             state = activate_exec(
                 state, "a1", expected_epoch=rec.state_epoch, now_ms=clock.now_ms, in_flight_ops=0
             ).state
-        state = apply_think_hint(
+        res = apply_think_hint(
             state,
             ThinkHint("t1", "a1", ThinkPhase.START, idx, 1, f"r-g-{idx}", 60_000, clock.now_ms),
-        ).state
+        )
+        assert res.accepted, res.reason
+        state = res.state
         rec = state.get_attempt("a1")
         assert rec is not None
-        state = begin_hibernation(
+        res = begin_hibernation(
             state,
             "a1",
             expected_epoch=rec.state_epoch,
             target_tier=SnapshotTier.RAM_TMPFS,
             estimated_sleep_bytes=128,
             now_ms=clock.now_ms,
-        ).state
+        )
+        assert res.accepted, res.reason
+        state = res.state
         # Wake arrives pre-pause -> cancels immediately & doubles grace!
         res = request_wake(state, "a1", now_ms=clock.now_ms)
         assert res.accepted and res.reason == "wake_cancelled_pre_pause"
@@ -648,7 +794,7 @@ def test_adaptive_dwell_profitability_backlog_and_grace_doubling() -> None:
         assert rec.state == HibernationState.ACTIVE_EXEC
         assert rec.current_grace_ms == expected_grace
         assert state.sleep_tokens_free == 2
-        assert state.base_pinned_refs == 0
+        assert state.base_pinned_refs == 1  # Live VM retains shared base pin!
 
 
 def test_min_active_dwell_and_max_one_capture_per_turn() -> None:
@@ -657,38 +803,10 @@ def test_min_active_dwell_and_max_one_capture_per_turn() -> None:
     state, _ = ingest_pressure_sample(state, _healthy_sample(clock.now_ms, admission_backlog=1))
     state = _boot_active(state, clock)
 
-    # Hibernate & thaw once
-    state = apply_think_hint(
-        state, ThinkHint("t1", "a1", ThinkPhase.START, 1, 1, "r1", 20_000, clock.now_ms)
-    ).state
-    rec = state.get_attempt("a1")
-    assert rec is not None
-    state = begin_hibernation(
-        state,
-        "a1",
-        expected_epoch=rec.state_epoch,
-        target_tier=SnapshotTier.RAM_TMPFS,
-        estimated_sleep_bytes=100,
-        now_ms=clock.now_ms,
-    ).state
-    rec = state.get_attempt("a1")
-    assert rec is not None
-    state = mark_hibernation_paused(
-        state, "a1", expected_epoch=rec.state_epoch, now_ms=clock.now_ms
-    ).state
-    rec = state.get_attempt("a1")
-    assert rec is not None
-    state = commit_hibernation(
-        state,
-        "a1",
-        expected_epoch=rec.state_epoch,
-        mem_epoch=1,
-        disk_epoch=1,
-        cgroup_empty=True,
-        actual_sleep_bytes=100,
-        now_ms=clock.now_ms,
-    ).state
+    # Hibernate & thaw turn 1
+    state = _hibernate_to_ram(state, clock, "a1", turn_seq=1, req_id="r1", sleep_bytes=100)
     clock.advance(5_000)  # productive sleep (not early wake)
+    state, _ = ingest_pressure_sample(state, _healthy_sample(clock.now_ms, admission_backlog=1))
     rec = state.get_attempt("a1")
     assert rec is not None
     state = begin_thaw(state, "a1", expected_epoch=rec.state_epoch, now_ms=clock.now_ms).state
@@ -703,33 +821,91 @@ def test_min_active_dwell_and_max_one_capture_per_turn() -> None:
         now_ms=clock.now_ms,
     ).state
 
-    # Immediately send think start (same turn capture cap already reached!)
-    clock.advance(200)
-    state = apply_think_hint(
-        state, ThinkHint("t1", "a1", ThinkPhase.START, 2, 2, "r2", 20_000, clock.now_ms)
-    ).state
-    dec = evaluate_hibernation_policy(state, "a1", now_ms=clock.now_ms)
-    assert not dec.should_hibernate and dec.reason == "max_captures_per_turn_reached"
-
-    # Next turn resets capture counter, but min_active_dwell (1000ms since thaw) still blocks at 200ms!
-    rec = state.get_attempt("a1")
-    assert rec is not None
-    state = activate_exec(
-        state, "a1", expected_epoch=rec.state_epoch, now_ms=clock.now_ms, in_flight_ops=0
-    ).state
-    state = apply_think_hint(
-        state, ThinkHint("t1", "a1", ThinkPhase.START, 3, 2, "r3", 20_000, clock.now_ms)
-    ).state
-    dec = evaluate_hibernation_policy(state, "a1", now_ms=clock.now_ms)
-    assert not dec.should_hibernate and dec.reason == "min_active_dwell_not_met"
-
-    # After 1s active dwell + 1s grace -> eligible again
+    # Same turn (turn_seq=1) cannot capture a second time even after dwell + grace!
+    clock.advance(2_000)
+    state, _ = ingest_pressure_sample(state, _healthy_sample(clock.now_ms, admission_backlog=1))
+    res = apply_think_hint(
+        state, ThinkHint("t1", "a1", ThinkPhase.START, 1, 2, "r1-second", 20_000, clock.now_ms)
+    )
+    assert res.accepted, res.reason
+    state = res.state
     clock.advance(1_100)
     dec = evaluate_hibernation_policy(state, "a1", now_ms=clock.now_ms)
-    assert dec.should_hibernate
+    assert not dec.should_hibernate and dec.reason == "max_captures_per_turn_reached"
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    assert (
+        begin_hibernation(
+            state,
+            "a1",
+            expected_epoch=rec.state_epoch,
+            target_tier=SnapshotTier.RAM_TMPFS,
+            estimated_sleep_bytes=100,
+            now_ms=clock.now_ms,
+        ).reason
+        == "max_captures_per_turn_reached"
+    )
+
+    # Wake out of turn 1 -> seals turn 1; trying START(turn=1) again is rejected!
+    state = request_wake(state, "a1", now_ms=clock.now_ms).state
+    clock.advance(10)
+    assert (
+        apply_think_hint(
+            state, ThinkHint("t1", "a1", ThinkPhase.START, 1, 2, "r1-third", 20_000, clock.now_ms)
+        ).reason
+        == "delayed_start_after_end"
+    )
+
+    # Turns 2..6 all succeed (first checking min_active_dwell immediately after a thaw)!
+    for turn in range(2, 7):
+        clock.advance(10)
+        state, _ = ingest_pressure_sample(state, _healthy_sample(clock.now_ms, admission_backlog=1))
+        rec = state.get_attempt("a1")
+        assert rec is not None
+        res = apply_think_hint(
+            state,
+            ThinkHint(
+                "t1",
+                "a1",
+                ThinkPhase.START,
+                turn,
+                rec.lease_epoch,
+                f"r-{turn}",
+                20_000,
+                clock.now_ms,
+            ),
+        )
+        assert res.accepted, res.reason
+        state = res.state
+        if turn == 3:
+            # Immediately after turn 2's thaw (10ms < 1000ms), min_active_dwell blocks first!
+            dec = evaluate_hibernation_policy(state, "a1", now_ms=clock.now_ms)
+            assert not dec.should_hibernate and dec.reason == "min_active_dwell_not_met"
+        clock.advance(1_100)
+        state, _ = ingest_pressure_sample(state, _healthy_sample(clock.now_ms, admission_backlog=1))
+        dec = evaluate_hibernation_policy(state, "a1", now_ms=clock.now_ms)
+        assert dec.should_hibernate, (turn, dec)
+        state = _hibernate_to_ram(state, clock, "a1", turn_seq=turn, req_id=f"rh-{turn}")
+        clock.advance(5_000)
+        state, _ = ingest_pressure_sample(state, _healthy_sample(clock.now_ms, admission_backlog=1))
+        rec = state.get_attempt("a1")
+        assert rec is not None
+        gen = rec.latest_generation
+        state = begin_thaw(state, "a1", expected_epoch=rec.state_epoch, now_ms=clock.now_ms).state
+        rec = state.get_attempt("a1")
+        assert rec is not None
+        state = commit_thaw(
+            state,
+            "a1",
+            expected_epoch=rec.state_epoch,
+            loaded_mem_epoch=gen,
+            loaded_disk_epoch=gen,
+            now_ms=clock.now_ms,
+        ).state
+    assert check_controller_invariants(state) == []
 
 
-def test_wake_storm_coalescing_and_precommit_safe_vs_uncertain_failure() -> None:
+def test_wake_storm_coalescing_no_grace_compounding_and_precommit_failures() -> None:
     clock = FakeClock(1_000)
     state = _boot_active(make_controller(active_capacity=1, sleep_capacity=2), clock)
 
@@ -753,21 +929,80 @@ def test_wake_storm_coalescing_and_precommit_safe_vs_uncertain_failure() -> None
         state, "a1", expected_epoch=rec.state_epoch, now_ms=clock.now_ms
     ).state
 
-    # Multiple concurrent wakes during post-pause capture coalesce behind commit
-    for _ in range(3):
+    # Multiple concurrent wakes during post-pause capture coalesce & double grace ONCE (1s -> 2s)!
+    for _ in range(4):
         res = request_wake(state, "a1", now_ms=clock.now_ms)
         assert res.accepted and res.reason == "wake_coalesced_post_pause"
         state = res.state
     rec = state.get_attempt("a1")
     assert rec is not None and rec.wake_pending
+    assert rec.current_grace_ms == 2_000  # NOT 16_000!
 
-    # Safe pre-commit failure resumes original VM and invalidates dirty baseline
-    res = fail_hibernation_precommit(
+    # Commit + immediate early thaw MUST NOT charge early-wake grace a second time!
+    state = commit_hibernation(
+        state,
+        "a1",
+        expected_epoch=rec.state_epoch,
+        mem_epoch=1,
+        disk_epoch=1,
+        cgroup_empty=True,
+        actual_sleep_bytes=128,
+        now_ms=clock.now_ms,
+    ).state
+    clock.advance(50)
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    state = begin_thaw(state, "a1", expected_epoch=rec.state_epoch, now_ms=clock.now_ms).state
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    state = commit_thaw(
+        state,
+        "a1",
+        expected_epoch=rec.state_epoch,
+        loaded_mem_epoch=1,
+        loaded_disk_epoch=1,
+        now_ms=clock.now_ms,
+    ).state
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    assert rec.current_grace_ms == 2_000  # Charged ONCE across wake storm + early thaw!
+
+    # Safe pre-commit failure: contradictory (safe_resume=True, cgroup_empty=True) rejected!
+    clock.advance(10)
+    state = apply_think_hint(
+        state,
+        ThinkHint("t1", "a1", ThinkPhase.START, 2, rec.lease_epoch, "r2", 20_000, clock.now_ms),
+    ).state
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    state = begin_hibernation(
+        state,
+        "a1",
+        expected_epoch=rec.state_epoch,
+        target_tier=SnapshotTier.RAM_TMPFS,
+        estimated_sleep_bytes=128,
+        now_ms=clock.now_ms,
+    ).state
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    bad_res = fail_hibernation_precommit(
         state,
         "a1",
         expected_epoch=rec.state_epoch,
         safe_resume=True,
         cgroup_empty=True,
+        reason="contradictory",
+        now_ms=clock.now_ms,
+    )
+    assert not bad_res.accepted and bad_res.reason == "contradictory_safe_resume_empty_cgroup"
+
+    # Valid safe pre-commit failure (cgroup_empty=False) resumes VM and invalidates dirty baseline
+    res = fail_hibernation_precommit(
+        state,
+        "a1",
+        expected_epoch=rec.state_epoch,
+        safe_resume=True,
+        cgroup_empty=False,
         reason="enospc_precommit",
         now_ms=clock.now_ms,
     )
@@ -779,11 +1014,14 @@ def test_wake_storm_coalescing_and_precommit_safe_vs_uncertain_failure() -> None
     assert not rec.dirty_baseline_valid
     assert state.active_tokens_free == 0
     assert state.sleep_tokens_free == 2
+    assert state.base_pinned_refs == 1
     assert check_controller_invariants(state) == []
 
-    # Now trigger uncertain post-pause failure with surviving cgroup -> QUARANTINED with unsafe debt
+    # Uncertain post-pause failure with surviving cgroup -> QUARANTINED with unsafe debt
+    clock.advance(10)
     state = apply_think_hint(
-        state, ThinkHint("t1", "a1", ThinkPhase.START, 2, 1, "r2", 20_000, clock.now_ms)
+        state,
+        ThinkHint("t1", "a1", ThinkPhase.START, 3, rec.lease_epoch, "r3", 20_000, clock.now_ms),
     ).state
     rec = state.get_attempt("a1")
     assert rec is not None
@@ -819,10 +1057,11 @@ def test_wake_storm_coalescing_and_precommit_safe_vs_uncertain_failure() -> None
     assert rec.unsafe_debt
     assert state.unsafe_active_debt == 1
     assert state.active_tokens_free == 0  # held by unsafe debt!
-    assert state.sleep_tokens_free == 2
+    assert state.sleep_tokens_free == 1  # retained until cgroup sweep!
+    assert state.base_pinned_refs == 1  # retained until cgroup sweep!
     assert check_controller_invariants(state) == []
 
-    # Sweeping non-empty cgroup fails; sweeping empty cgroup releases active token while keeping QUARANTINED
+    # Sweeping non-empty cgroup fails; sweeping empty cgroup releases active, sleep, and pin together
     res = sweep_quarantined_cgroup(state, "a1", cgroup_empty=False, now_ms=clock.now_ms)
     assert not res.accepted
     res = sweep_quarantined_cgroup(state, "a1", cgroup_empty=True, now_ms=clock.now_ms)
@@ -834,11 +1073,13 @@ def test_wake_storm_coalescing_and_precommit_safe_vs_uncertain_failure() -> None
     assert not rec.unsafe_debt
     assert state.unsafe_active_debt == 0
     assert state.active_tokens_free == 1
+    assert state.sleep_tokens_free == 2
+    assert state.base_pinned_refs == 0
     assert check_controller_invariants(state) == []
 
 
 # ---------------------------------------------------------------------------
-# 4. Delete/expiry races during HIBERNATING & THAWING, zero double-release, CAS/epoch checks
+# 4. Delete/expiry races during HIBERNATING & THAWING, zero double-release
 # ---------------------------------------------------------------------------
 
 
@@ -893,7 +1134,7 @@ def test_delete_races_during_hibernating_and_thawing_zero_double_release() -> No
     assert rec is not None
     assert not begin_thaw(state, "a1", expected_epoch=rec.state_epoch, now_ms=clock.now_ms).accepted
 
-    # Reap completes -> sleep token & pin released ONCE, active token NOT double-released!
+    # Reap completes (sleeping attempt has no active VM) -> sleep token & pin released ONCE
     state = request_delete_or_expire(state, "a1", now_ms=clock.now_ms).state
     assert state.active_tokens_free == 1
     assert state.sleep_tokens_free == 2
@@ -906,44 +1147,14 @@ def test_delete_races_during_hibernating_and_thawing_zero_double_release() -> No
 
     # Race B: DELETE during THAWING -> deferred -> pre-resume fail -> clean reap
     state2 = _boot_active(make_controller(active_capacity=1, sleep_capacity=2), clock)
-    state2 = apply_think_hint(
-        state2, ThinkHint("t1", "a1", ThinkPhase.START, 1, 1, "r1", 20_000, clock.now_ms)
-    ).state
-    rec2 = state2.get_attempt("a1")
-    assert rec2 is not None
-    state2 = begin_hibernation(
-        state2,
-        "a1",
-        expected_epoch=rec2.state_epoch,
-        target_tier=SnapshotTier.RAM_TMPFS,
-        estimated_sleep_bytes=100,
-        now_ms=clock.now_ms,
-    ).state
-    rec2 = state2.get_attempt("a1")
-    assert rec2 is not None
-    state2 = mark_hibernation_paused(
-        state2, "a1", expected_epoch=rec2.state_epoch, now_ms=clock.now_ms
-    ).state
-    rec2 = state2.get_attempt("a1")
-    assert rec2 is not None
-    state2 = commit_hibernation(
-        state2,
-        "a1",
-        expected_epoch=rec2.state_epoch,
-        mem_epoch=1,
-        disk_epoch=1,
-        cgroup_empty=True,
-        actual_sleep_bytes=100,
-        now_ms=clock.now_ms,
-    ).state
+    state2 = _hibernate_to_ram(state2, clock, "a1", turn_seq=1, req_id="r1", sleep_bytes=100)
     rec2 = state2.get_attempt("a1")
     assert rec2 is not None
 
-    # Stale-epoch thaw rejected
+    # Stale-epoch thaw rejected; base eviction rejected while pinned
     assert not begin_thaw(
         state2, "a1", expected_epoch=rec2.state_epoch - 1, now_ms=clock.now_ms
     ).accepted
-    # Base eviction rejected while pinned
     assert not evict_unpinned_base(state2).accepted
 
     state2 = begin_thaw(state2, "a1", expected_epoch=rec2.state_epoch, now_ms=clock.now_ms).state
@@ -970,7 +1181,7 @@ def test_delete_races_during_hibernating_and_thawing_zero_double_release() -> No
     assert state2.active_tokens_free == 1
     assert state2.sleep_tokens_free == 1
 
-    # Reap completes -> releases sleep token once
+    # Reap completes -> releases sleep token & base pin once
     state2 = request_delete_or_expire(state2, "a1", now_ms=clock.now_ms).state
     assert state2.active_tokens_free == 1
     assert state2.sleep_tokens_free == 2
@@ -1053,43 +1264,15 @@ def test_witness_never_sleeps_and_runs_while_interactive_hibernates() -> None:
     state = _boot_active(state, clock, attempt_id="interactive", tenant_id="t1")
 
     # Interactive enters HIBERNATED_RAM, freeing the single active physical token
-    state = apply_think_hint(
-        state, ThinkHint("t1", "interactive", ThinkPhase.START, 1, 1, "r1", 20_000, clock.now_ms)
-    ).state
-    rec = state.get_attempt("interactive")
-    assert rec is not None
-    state = begin_hibernation(
-        state,
-        "interactive",
-        expected_epoch=rec.state_epoch,
-        target_tier=SnapshotTier.RAM_TMPFS,
-        estimated_sleep_bytes=128,
-        now_ms=clock.now_ms,
-    ).state
-    rec = state.get_attempt("interactive")
-    assert rec is not None
-    state = mark_hibernation_paused(
-        state, "interactive", expected_epoch=rec.state_epoch, now_ms=clock.now_ms
-    ).state
-    rec = state.get_attempt("interactive")
-    assert rec is not None
-    state = commit_hibernation(
-        state,
-        "interactive",
-        expected_epoch=rec.state_epoch,
-        mem_epoch=1,
-        disk_epoch=1,
-        cgroup_empty=True,
-        actual_sleep_bytes=128,
-        now_ms=clock.now_ms,
-    ).state
+    state = _hibernate_to_ram(state, clock, "interactive", turn_seq=1, req_id="r1", sleep_bytes=128)
     assert state.active_tokens_free == 1
 
     # Witness acquires the active physical token even under HARD_FREEZE!
+    clock.advance(100)
     state, _ = ingest_pressure_sample(
         state, _healthy_sample(clock.now_ms, stale_or_missing_psi=True)
     )
-    assert pressure_decision(state.pressure).mode == PressureMode.HARD_FREEZE
+    assert pressure_decision(state.pressure, now_ms=clock.now_ms).mode == PressureMode.HARD_FREEZE
     # New interactive admission is shed under hard freeze
     shed = admit_attempt(
         state,
@@ -1127,13 +1310,15 @@ def test_witness_never_sleeps_and_runs_while_interactive_hibernates() -> None:
     ).accepted
     assert not evaluate_hibernation_policy(state, "witness-1", now_ms=clock.now_ms).should_hibernate
 
-    # Interactive wake blocked while witness holds active token; succeeds after witness reaps
+    # Interactive wake blocked while witness holds active token; succeeds after witness reaps cleanly
     i_rec = state.get_attempt("interactive")
     assert i_rec is not None
     assert not begin_thaw(
         state, "interactive", expected_epoch=i_rec.state_epoch, now_ms=clock.now_ms
     ).accepted
-    state = request_delete_or_expire(state, "witness-1", now_ms=clock.now_ms).state
+    state = request_delete_or_expire(
+        state, "witness-1", now_ms=clock.now_ms, cgroup_empty=True
+    ).state
     assert begin_thaw(
         state, "interactive", expected_epoch=i_rec.state_epoch, now_ms=clock.now_ms
     ).accepted
@@ -1170,26 +1355,23 @@ def test_pressure_memory_3_sample_trigger_and_30s_recovery_hysteresis() -> None:
     assert dec.mode == PressureMode.MEM_PRESSURE
     assert dec.reclaim_unpinned_cache and dec.reclaim_think_idle
 
-    # Healthy for 29s -> still active; brief dip resets 30s timer
-    t += 1_000
-    ps, _ = update_pressure(ps, _healthy_sample(t, mem_avail=35.0, mem_psi=0.5), cfg)
-    t += 29_000
-    ps, _ = update_pressure(ps, _healthy_sample(t, mem_avail=35.0, mem_psi=0.5), cfg)
-    assert ps.mem_pressure_active  # 29s < 30s
+    # Continuous healthy for 29s -> still active
+    ps, t = _feed_continuous_healthy(
+        ps, cfg, start_ms=t + 1_000, duration_ms=29_000, step_ms=5_000, mem_avail=35.0, mem_psi=0.5
+    )
+    assert ps.mem_pressure_active
 
     # Dip to 28% (<= 30% recovery threshold) resets recovery clock
     t += 500
     ps, _ = update_pressure(ps, _healthy_sample(t, mem_avail=28.0, mem_psi=0.5), cfg)
     assert ps.mem_pressure_active and ps.mem_recover_since_ms is None
 
-    # Continuous healthy for full 30s -> recovers to NORMAL
-    t += 1_000
-    ps, _ = update_pressure(ps, _healthy_sample(t, mem_avail=31.0, mem_psi=0.9), cfg)
-    assert ps.mem_pressure_active
-    t += 30_000
-    ps, dec = update_pressure(ps, _healthy_sample(t, mem_avail=31.0, mem_psi=0.9), cfg)
+    # Continuous healthy for full 30s with bounded sample cadence -> recovers to NORMAL
+    ps, t = _feed_continuous_healthy(
+        ps, cfg, start_ms=t + 1_000, duration_ms=30_000, step_ms=5_000, mem_avail=31.0, mem_psi=0.9
+    )
     assert not ps.mem_pressure_active
-    assert dec.mode == PressureMode.NORMAL
+    assert pressure_decision(ps, now_ms=t, config=cfg).mode == PressureMode.NORMAL
 
 
 def test_pressure_reclaim_order_and_no_tmpfs_under_mem_pressure() -> None:
@@ -1226,7 +1408,7 @@ def test_pressure_reclaim_order_and_no_tmpfs_under_mem_pressure() -> None:
             state, _healthy_sample(clock.now_ms, mem_avail=15.0, measured_io_bw_mibs=1_000.0)
         )
 
-    plan = select_reclaim_plan(state)
+    plan = select_reclaim_plan(state, now_ms=clock.now_ms)
     assert plan.reclaim_unpinned_cache
     assert plan.candidate_attempt_ids == ("a_old", "a_new")  # oldest first, excludes 0 reclaim
 
@@ -1254,8 +1436,8 @@ def test_pressure_io_throttle_freeze_write_bucket_and_unknown_bandwidth() -> Non
     ps, dec = update_pressure(ps, _healthy_sample(0, measured_io_bw_mibs=None), cfg)
     assert not dec.allow_disk_capture
     assert dec.effective_write_rate_mibs == 0.0
-    ps, ok, reason = acquire_disk_writer(ps, 10.0, cfg)
-    assert not ok and reason == "unknown_io_bw"
+    lease = acquire_disk_writer(ps, 10.0, cfg, now_ms=0)
+    assert not lease.acquired and lease.reason == "unknown_io_bw"
 
     # Known bandwidth 2000 MiB/s -> capped at min(256, 20% * 2000) = 256 MiB/s, 1s burst = 256 MiB
     ps, dec = update_pressure(ps, _healthy_sample(1_000, measured_io_bw_mibs=2_000.0), cfg)
@@ -1263,14 +1445,16 @@ def test_pressure_io_throttle_freeze_write_bucket_and_unknown_bandwidth() -> Non
     assert dec.effective_write_rate_mibs == 256.0
     assert math.isclose(ps.write_bucket_capacity_mib, 256.0)
 
-    # Single writer/host enforced + token bucket consumption
-    ps, ok, reason = acquire_disk_writer(ps, 200.0, cfg)
-    assert ok and reason == "acquired"
-    ps, ok2, reason2 = acquire_disk_writer(ps, 10.0, cfg)
-    assert not ok2 and reason2 == "writer_busy"
-    ps = release_disk_writer(ps)
-    ps, ok3, reason3 = acquire_disk_writer(ps, 100.0, cfg)
-    assert not ok3 and reason3 == "write_rate_limited"
+    # Single writer/host enforced with fenced lease token + token bucket consumption
+    lease1 = acquire_disk_writer(ps, 200.0, cfg, now_ms=1_000)
+    assert lease1.acquired and lease1.reason == "acquired" and lease1.lease_token is not None
+    ps = lease1.state
+    lease2 = acquire_disk_writer(ps, 10.0, cfg, now_ms=1_000)
+    assert not lease2.acquired and lease2.reason == "writer_busy"
+    ps, released, rel_reason = release_disk_writer(ps, lease1.lease_token)
+    assert released and rel_reason == "released"
+    lease3 = acquire_disk_writer(ps, 100.0, cfg, now_ms=1_000)
+    assert not lease3.acquired and lease3.reason == "write_rate_limited"
 
     # IO some >= 5% -> halves write rate (1000 * 0.2 * 0.5 = 100 MiB/s) and prefers compressed RAM
     ps, dec = update_pressure(
@@ -1291,17 +1475,20 @@ def test_pressure_io_throttle_freeze_write_bucket_and_unknown_bandwidth() -> Non
     assert not dec.allow_prefetch
     assert dec.effective_write_rate_mibs == 0.0
 
-    # Recovery requires <3% some AND <1% full for full 30s
-    ps, _ = update_pressure(
-        ps, _healthy_sample(4_000, io_some=2.9, io_full=0.9, measured_io_bw_mibs=1_000.0), cfg
-    )
-    assert ps.io_freeze_active
-    ps, _ = update_pressure(
-        ps, _healthy_sample(33_999, io_some=2.9, io_full=0.9, measured_io_bw_mibs=1_000.0), cfg
+    # Recovery requires continuous valid healthy samples (<3% some AND <1% full) across full 30s
+    ps, t = _feed_continuous_healthy(
+        ps,
+        cfg,
+        start_ms=4_000,
+        duration_ms=29_999,
+        step_ms=5_000,
+        io_some=2.9,
+        io_full=0.9,
+        measured_io_bw_mibs=1_000.0,
     )
     assert ps.io_freeze_active
     ps, dec = update_pressure(
-        ps, _healthy_sample(34_000, io_some=2.9, io_full=0.9, measured_io_bw_mibs=1_000.0), cfg
+        ps, _healthy_sample(t + 1, io_some=2.9, io_full=0.9, measured_io_bw_mibs=1_000.0), cfg
     )
     assert not ps.io_freeze_active and not ps.io_throttle_active
     assert dec.mode == PressureMode.NORMAL
@@ -1325,17 +1512,17 @@ def test_pressure_hard_freeze_on_stale_psi_oom_and_low_mem() -> None:
     assert dec2.mode == PressureMode.HARD_FREEZE
     assert "mem_below_10pct" in dec2.reasons
 
-    # OOM event latches hard freeze across recovery until 30s of healthy mem
+    # OOM event latches hard freeze across recovery until 30s of continuous healthy mem
     ps3, dec3 = update_pressure(
         PressureControllerState(), _healthy_sample(1_000, oom_event=True), cfg
     )
     assert dec3.mode == PressureMode.HARD_FREEZE and ps3.oom_latched
-    ps3, dec3 = update_pressure(
-        ps3, _healthy_sample(2_000, mem_avail=50.0, mem_psi=0.1, oom_event=False), cfg
+    ps3, t = _feed_continuous_healthy(
+        ps3, cfg, start_ms=2_000, duration_ms=25_000, step_ms=5_000, mem_avail=50.0, mem_psi=0.1
     )
-    assert dec3.mode == PressureMode.HARD_FREEZE  # still within 30s recovery
+    assert pressure_decision(ps3, now_ms=t, config=cfg).mode == PressureMode.HARD_FREEZE
     ps3, dec3 = update_pressure(
-        ps3, _healthy_sample(32_000, mem_avail=50.0, mem_psi=0.1, oom_event=False), cfg
+        ps3, _healthy_sample(t + 5_000, mem_avail=50.0, mem_psi=0.1, oom_event=False), cfg
     )
     assert dec3.mode == PressureMode.NORMAL and not ps3.oom_latched
 
@@ -1347,7 +1534,1230 @@ def test_pressure_hard_freeze_on_stale_psi_oom_and_low_mem() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 7. Randomized multi-attempt stress / property test checking all Quint invariants
+# 7. Dedicated R2 Regression Tests for ALL P1 (1..7) and P2 (1..6) Findings
+# ---------------------------------------------------------------------------
+
+
+def test_p1_1_delete_and_ttl_expiry_fenced_at_thaw_commit_and_all_guards() -> None:
+    clock = FakeClock(1_000)
+
+    # Case A: Late DELETE during THAWING -> commit_thaw(cgroup_empty=False) -> QUARANTINED (never ACTIVE_EXEC)
+    state = _boot_active(make_controller(active_capacity=1, sleep_capacity=2), clock, ttl_ms=50_000)
+    state = _hibernate_to_ram(state, clock, "a1")
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    state = begin_thaw(state, "a1", expected_epoch=rec.state_epoch, now_ms=clock.now_ms).state
+    res = request_delete_or_expire(state, "a1", now_ms=clock.now_ms)
+    assert res.accepted and res.reason == "delete_deferred_to_tx_owner"
+    state = res.state
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    fenced = commit_thaw(
+        state,
+        "a1",
+        expected_epoch=rec.state_epoch,
+        loaded_mem_epoch=1,
+        loaded_disk_epoch=1,
+        now_ms=clock.now_ms,
+        cgroup_empty=False,
+    )
+    assert fenced.accepted and fenced.reason == "thaw_fenced_delete_pending"
+    rec = fenced.state.get_attempt("a1")
+    assert rec is not None
+    assert rec.state == HibernationState.QUARANTINED
+    assert rec.runnable_vms == 0 and rec.unsafe_debt and rec.pin_base and rec.sleep_tokens_held == 1
+    assert check_controller_invariants(fenced.state) == []
+
+    # Case B: Late DELETE during THAWING -> commit_thaw(cgroup_empty=True) -> REAPED (never ACTIVE_EXEC)
+    state2 = _boot_active(
+        make_controller(active_capacity=1, sleep_capacity=2), clock, ttl_ms=50_000
+    )
+    state2 = _hibernate_to_ram(state2, clock, "a1")
+    rec2 = state2.get_attempt("a1")
+    assert rec2 is not None
+    state2 = begin_thaw(state2, "a1", expected_epoch=rec2.state_epoch, now_ms=clock.now_ms).state
+    state2 = request_delete_or_expire(state2, "a1", now_ms=clock.now_ms).state
+    rec2 = state2.get_attempt("a1")
+    assert rec2 is not None
+    fenced2 = commit_thaw(
+        state2,
+        "a1",
+        expected_epoch=rec2.state_epoch,
+        loaded_mem_epoch=1,
+        loaded_disk_epoch=1,
+        now_ms=clock.now_ms,
+        cgroup_empty=True,
+    )
+    assert fenced2.accepted and fenced2.reason == "thaw_fenced_delete_pending"
+    rec2 = fenced2.state.get_attempt("a1")
+    assert rec2 is not None and rec2.state == HibernationState.REAPED and rec2.runnable_vms == 0
+    assert fenced2.state.active_tokens_free == 1 and fenced2.state.sleep_tokens_free == 2
+    assert fenced2.state.base_pinned_refs == 0
+    assert check_controller_invariants(fenced2.state) == []
+
+    # Case C: TTL expiry during THAWING -> commit_thaw fences without ever resuming!
+    state3 = _boot_active(make_controller(active_capacity=1, sleep_capacity=2), clock, ttl_ms=5_000)
+    state3 = _hibernate_to_ram(state3, clock, "a1")
+    rec3 = state3.get_attempt("a1")
+    assert rec3 is not None
+    state3 = begin_thaw(state3, "a1", expected_epoch=rec3.state_epoch, now_ms=clock.now_ms).state
+    rec3 = state3.get_attempt("a1")
+    assert rec3 is not None
+    expired_commit = commit_thaw(
+        state3,
+        "a1",
+        expected_epoch=rec3.state_epoch,
+        loaded_mem_epoch=1,
+        loaded_disk_epoch=1,
+        now_ms=rec3.expires_at_ms,
+        cgroup_empty=False,
+    )
+    assert expired_commit.accepted and expired_commit.reason == "thaw_fenced_ttl_expired"
+    rec3_post = expired_commit.state.get_attempt("a1")
+    assert rec3_post is not None
+    assert rec3_post.state == HibernationState.QUARANTINED
+    assert rec3_post.runnable_vms == 0 and rec3_post.unsafe_debt
+    assert check_controller_invariants(expired_commit.state) == []
+
+    # Case D: Guard delete_pending on non-teardown transitions (fallback_idle, begin_hibernation, etc.)
+    state4 = _boot_active(
+        make_controller(active_capacity=1, sleep_capacity=2), clock, ttl_ms=50_000
+    )
+    rec4 = state4.get_attempt("a1")
+    assert rec4 is not None
+    # Synthesize delete_pending on ACTIVE_EXEC and THINK_IDLE to verify guard defense-in-depth
+    del_active = replace(state4, attempts=(("a1", replace(rec4, delete_pending=True)),))
+    assert (
+        apply_fallback_idle(
+            del_active,
+            "a1",
+            expected_epoch=rec4.state_epoch,
+            now_ms=clock.now_ms + 10_000,
+            idle_barrier_confirmed=True,
+        ).reason
+        == "delete_pending"
+    )
+    assert (
+        begin_op(del_active, "a1", expected_epoch=rec4.state_epoch, now_ms=clock.now_ms).reason
+        == "delete_pending"
+    )
+    del_idle = replace(
+        state4,
+        attempts=(("a1", replace(rec4, state=HibernationState.THINK_IDLE, delete_pending=True)),),
+    )
+    assert (
+        begin_hibernation(
+            del_idle,
+            "a1",
+            expected_epoch=rec4.state_epoch,
+            target_tier=SnapshotTier.RAM_TMPFS,
+            estimated_sleep_bytes=64,
+            now_ms=clock.now_ms,
+        ).reason
+        == "delete_pending"
+    )
+
+    # Case E: fail_hibernation_precommit(safe_resume=True) with delete_pending fences to QUARANTINED
+    state5 = _boot_active(
+        make_controller(active_capacity=1, sleep_capacity=2), clock, ttl_ms=50_000
+    )
+    state5 = apply_think_hint(
+        state5, ThinkHint("t1", "a1", ThinkPhase.START, 1, 1, "r1", 20_000, clock.now_ms)
+    ).state
+    rec5 = state5.get_attempt("a1")
+    assert rec5 is not None
+    state5 = begin_hibernation(
+        state5,
+        "a1",
+        expected_epoch=rec5.state_epoch,
+        target_tier=SnapshotTier.RAM_TMPFS,
+        estimated_sleep_bytes=64,
+        now_ms=clock.now_ms,
+    ).state
+    rec5 = state5.get_attempt("a1")
+    assert rec5 is not None
+    state5 = mark_hibernation_paused(
+        state5, "a1", expected_epoch=rec5.state_epoch, now_ms=clock.now_ms
+    ).state
+    state5 = request_delete_or_expire(state5, "a1", now_ms=clock.now_ms).state
+    rec5 = state5.get_attempt("a1")
+    assert rec5 is not None
+    res5 = fail_hibernation_precommit(
+        state5,
+        "a1",
+        expected_epoch=rec5.state_epoch,
+        safe_resume=True,
+        cgroup_empty=False,
+        reason="precommit_abort",
+        now_ms=clock.now_ms,
+    )
+    assert res5.accepted and res5.reason == "precommit_fenced_delete_pending"
+    rec5_post = res5.state.get_attempt("a1")
+    assert rec5_post is not None and rec5_post.state == HibernationState.QUARANTINED
+    assert check_controller_invariants(res5.state) == []
+
+
+def test_p1_2_monotonic_generation_freshness_handle_and_non_tautological_invariant() -> None:
+    clock = FakeClock(1_000)
+    state = _boot_active(make_controller(active_capacity=1, sleep_capacity=2), clock)
+
+    # Capture & restore generation 9 with opaque S5-A GenerationHandle
+    state = _hibernate_to_ram(
+        state,
+        clock,
+        "a1",
+        turn_seq=1,
+        req_id="r1",
+        capture_generation=9,
+        generation_handle="gen-9:abc",
+    )
+    rec = state.get_attempt("a1")
+    assert rec is not None and rec.latest_generation == 9 and rec.generation_handle == "gen-9:abc"
+
+    # Stale expected_generation or handle rejected on begin_thaw
+    assert (
+        begin_thaw(
+            state, "a1", expected_epoch=rec.state_epoch, expected_generation=1, now_ms=clock.now_ms
+        ).reason
+        == "stale_generation"
+    )
+    assert (
+        begin_thaw(
+            state,
+            "a1",
+            expected_epoch=rec.state_epoch,
+            expected_generation_handle="gen-1:old",
+            now_ms=clock.now_ms,
+        ).reason
+        == "stale_generation_handle"
+    )
+
+    state = begin_thaw(
+        state,
+        "a1",
+        expected_epoch=rec.state_epoch,
+        expected_generation=9,
+        expected_generation_handle="gen-9:abc",
+        now_ms=clock.now_ms,
+    ).state
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    state = commit_thaw(
+        state,
+        "a1",
+        expected_epoch=rec.state_epoch,
+        loaded_mem_epoch=9,
+        loaded_disk_epoch=9,
+        loaded_generation_handle="gen-9:abc",
+        now_ms=clock.now_ms,
+    ).state
+    assert check_controller_invariants(state) == []
+
+    # Attempting rollback to generation 1 or repeating generation 9 is rejected!
+    clock.advance(2_000)
+    state, _ = ingest_pressure_sample(state, _healthy_sample(clock.now_ms))
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    state = apply_think_hint(
+        state,
+        ThinkHint("t1", "a1", ThinkPhase.START, 2, rec.lease_epoch, "r2", 20_000, clock.now_ms),
+    ).state
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    assert (
+        begin_hibernation(
+            state,
+            "a1",
+            expected_epoch=rec.state_epoch,
+            target_tier=SnapshotTier.RAM_TMPFS,
+            estimated_sleep_bytes=100,
+            capture_generation=1,
+            now_ms=clock.now_ms,
+        ).reason
+        == "stale_capture_generation"
+    )
+    assert (
+        begin_hibernation(
+            state,
+            "a1",
+            expected_epoch=rec.state_epoch,
+            target_tier=SnapshotTier.RAM_TMPFS,
+            estimated_sleep_bytes=100,
+            capture_generation=9,
+            now_ms=clock.now_ms,
+        ).reason
+        == "stale_capture_generation"
+    )
+
+    # Default reserves gen 10; committing rollback (1, 1) quarantines fail-closed!
+    hib = begin_hibernation(
+        state,
+        "a1",
+        expected_epoch=rec.state_epoch,
+        target_tier=SnapshotTier.RAM_TMPFS,
+        estimated_sleep_bytes=100,
+        now_ms=clock.now_ms,
+    ).state
+    rec_h = hib.get_attempt("a1")
+    assert rec_h is not None and rec_h.pending_capture_generation == 10
+    hib = mark_hibernation_paused(
+        hib, "a1", expected_epoch=rec_h.state_epoch, now_ms=clock.now_ms
+    ).state
+    rec_h = hib.get_attempt("a1")
+    assert rec_h is not None
+    bad_commit = commit_hibernation(
+        hib,
+        "a1",
+        expected_epoch=rec_h.state_epoch,
+        mem_epoch=1,
+        disk_epoch=1,
+        cgroup_empty=True,
+        actual_sleep_bytes=100,
+        now_ms=clock.now_ms,
+    )
+    assert bad_commit.accepted and bad_commit.reason == "stale_generation_on_commit"
+    rec_q = bad_commit.state.get_attempt("a1")
+    assert rec_q is not None and rec_q.state == HibernationState.QUARANTINED
+
+    # Non-tautological inv_no_stale_thaw catches real stale-generation / mismatched-epoch state!
+    stale_active = replace(
+        state,
+        attempts=(
+            (
+                "a1",
+                replace(
+                    rec,
+                    state=HibernationState.ACTIVE_EXEC,
+                    latest_generation=10,
+                    restored_mem_epoch=9,
+                    restored_disk_epoch=9,
+                ),
+            ),
+        ),
+    )
+    assert any("inv_no_stale_thaw" in v for v in check_controller_invariants(stale_active))
+
+
+def test_p1_3_in_flight_ops_in_active_exec_and_fallback_idle_after_wake() -> None:
+    clock = FakeClock(1_000)
+    state = _boot_active(make_controller(active_capacity=1, sleep_capacity=2), clock)
+
+    # Enter THINK_IDLE via hint, advance 6s, then wake via request_wake
+    state = apply_think_hint(
+        state, ThinkHint("t1", "a1", ThinkPhase.START, 1, 1, "r1", 20_000, clock.now_ms)
+    ).state
+    clock.advance(6_000)
+    state = request_wake(state, "a1", now_ms=clock.now_ms).state
+    rec = state.get_attempt("a1")
+    assert rec is not None and rec.state == HibernationState.ACTIVE_EXEC
+
+    # Fallback idle 1ms after wake MUST be rejected (last_completed_op_at_ms refreshed!)
+    clock.advance(1)
+    assert (
+        apply_fallback_idle(
+            state,
+            "a1",
+            expected_epoch=rec.state_epoch,
+            now_ms=clock.now_ms,
+            idle_barrier_confirmed=True,
+        ).reason
+        == "fallback_threshold_not_met"
+    )
+
+    # CAS-checked begin_op in ACTIVE_EXEC prevents START, fallback_idle, and hibernation mid-exec!
+    res = begin_op(state, "a1", expected_epoch=rec.state_epoch, now_ms=clock.now_ms)
+    assert res.accepted
+    state = res.state
+    rec = state.get_attempt("a1")
+    assert rec is not None and rec.in_flight_ops == 1
+
+    clock.advance(6_000)
+    state, _ = ingest_pressure_sample(state, _healthy_sample(clock.now_ms))
+    assert (
+        apply_think_hint(
+            state, ThinkHint("t1", "a1", ThinkPhase.START, 2, 1, "r2", 20_000, clock.now_ms)
+        ).reason
+        == "unresolved_guest_requests"
+    )
+    assert (
+        apply_fallback_idle(
+            state,
+            "a1",
+            expected_epoch=rec.state_epoch,
+            now_ms=clock.now_ms,
+            idle_barrier_confirmed=True,
+        ).reason
+        == "unresolved_guest_requests"
+    )
+
+    # Defense-in-depth: begin_hibernation also rechecks in_flight_ops == 0
+    corrupted_idle = replace(
+        state, attempts=(("a1", replace(rec, state=HibernationState.THINK_IDLE)),)
+    )
+    assert (
+        begin_hibernation(
+            corrupted_idle,
+            "a1",
+            expected_epoch=rec.state_epoch,
+            target_tier=SnapshotTier.RAM_TMPFS,
+            estimated_sleep_bytes=64,
+            now_ms=clock.now_ms,
+        ).reason
+        == "unresolved_guest_requests"
+    )
+
+    # CAS-checked end_op completes the op -> now START and hibernation are allowed!
+    res = end_op(state, "a1", expected_epoch=rec.state_epoch, now_ms=clock.now_ms)
+    assert res.accepted
+    state = res.state
+    rec = state.get_attempt("a1")
+    assert rec is not None and rec.in_flight_ops == 0
+    # Underflow end_op rejected
+    assert (
+        end_op(state, "a1", expected_epoch=rec.state_epoch, now_ms=clock.now_ms).reason
+        == "no_in_flight_ops"
+    )
+    assert apply_think_hint(
+        state, ThinkHint("t1", "a1", ThinkPhase.START, 2, 1, "r2-ok", 20_000, clock.now_ms)
+    ).accepted
+
+
+def test_p1_4_base_pin_across_active_thawed_and_quarantined_states() -> None:
+    clock = FakeClock(1_000)
+
+    # 1. Fresh active VM pins base
+    state = _boot_active(make_controller(active_capacity=1, sleep_capacity=2), clock)
+    assert state.base_pinned_refs == 1
+    assert not evict_unpinned_base(state).accepted
+    assert check_controller_invariants(state) == []
+
+    # 2. Thawed runnable VM keeps base pinned
+    state = _hibernate_to_ram(state, clock, "a1", turn_seq=1, req_id="r1")
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    state = begin_thaw(state, "a1", expected_epoch=rec.state_epoch, now_ms=clock.now_ms).state
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    state = commit_thaw(
+        state,
+        "a1",
+        expected_epoch=rec.state_epoch,
+        loaded_mem_epoch=1,
+        loaded_disk_epoch=1,
+        now_ms=clock.now_ms,
+    ).state
+    assert state.base_pinned_refs == 1
+    assert not evict_unpinned_base(state).accepted
+    assert check_controller_invariants(state) == []
+
+    # 3. Quarantined thaw with unsafe_debt=True keeps base pin AND sleep token until sweep!
+    clock.advance(2_000)
+    state, _ = ingest_pressure_sample(state, _healthy_sample(clock.now_ms))
+    state = _hibernate_to_ram(state, clock, "a1", turn_seq=2, req_id="r2")
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    state = begin_thaw(state, "a1", expected_epoch=rec.state_epoch, now_ms=clock.now_ms).state
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    q_res = fail_thaw(
+        state,
+        "a1",
+        expected_epoch=rec.state_epoch,
+        pre_resume_retryable=False,
+        cgroup_empty=False,
+        reason="post_resume_ambiguous",
+        now_ms=clock.now_ms,
+    )
+    assert q_res.accepted
+    state = q_res.state
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    assert rec.state == HibernationState.QUARANTINED
+    assert rec.unsafe_debt and rec.pin_base and rec.sleep_tokens_held == 1
+    assert state.base_pinned_refs == 1
+    assert state.sleep_tokens_free == 1  # NOT released early!
+    assert not evict_unpinned_base(state).accepted
+    assert check_controller_invariants(state) == []
+
+    # Sweep releases debt, sleep token, and base pin together -> now eviction succeeds!
+    state = sweep_quarantined_cgroup(state, "a1", cgroup_empty=True, now_ms=clock.now_ms).state
+    assert state.unsafe_active_debt == 0
+    assert state.active_tokens_free == 1
+    assert state.sleep_tokens_free == 2
+    assert state.base_pinned_refs == 0
+    assert evict_unpinned_base(state).accepted
+    assert check_controller_invariants(state) == []
+
+
+def test_p1_5_delete_and_ttl_expiry_default_fail_closed_cgroup_empty_false() -> None:
+    clock = FakeClock(1_000)
+
+    # Default request_delete_or_expire without cgroup_empty fails closed on resident VM
+    state = _boot_active(make_controller(active_capacity=1, sleep_capacity=2), clock, ttl_ms=10_000)
+    res = request_delete_or_expire(state, "a1", now_ms=clock.now_ms)
+    assert res.accepted and res.reason == "delete_surviving_cgroup"
+    rec = res.state.get_attempt("a1")
+    assert rec is not None and rec.state == HibernationState.QUARANTINED and rec.unsafe_debt
+    assert res.state.active_tokens_free == 0
+    assert res.state.base_pinned_refs == 1
+    assert check_controller_invariants(res.state) == []
+
+    # Default check_ttl_expiry without cgroup_empty also fails closed on resident VM
+    state2 = _boot_active(
+        make_controller(active_capacity=1, sleep_capacity=2), clock, ttl_ms=10_000
+    )
+    res2 = check_ttl_expiry(state2, "a1", now_ms=clock.now_ms + 10_000)
+    assert res2.accepted and res2.reason == "ttl_expired_surviving_cgroup"
+    rec2 = res2.state.get_attempt("a1")
+    assert rec2 is not None and rec2.state == HibernationState.QUARANTINED and rec2.unsafe_debt
+    assert res2.state.active_tokens_free == 0
+    assert res2.state.base_pinned_refs == 1
+    assert check_controller_invariants(res2.state) == []
+
+
+def test_p1_6_pressure_fail_closed_freshness_monotonicity_and_cadence() -> None:
+    cfg = PressurePolicyConfig(max_psi_age_ms=10_000, max_recovery_sample_gap_ms=5_000)
+
+    # 1. Fresh controller starts fail-closed (HARD_FREEZE / allow_expansion=False)
+    fresh = make_controller(pressure_config=cfg)
+    dec0 = pressure_decision(fresh.pressure, now_ms=1_000, config=cfg)
+    assert dec0.mode == PressureMode.HARD_FREEZE
+    assert (
+        not dec0.allow_expansion and not dec0.allow_new_admissions and not dec0.allow_disk_capture
+    )
+    assert (
+        admit_attempt(
+            fresh,
+            attempt_id="i1",
+            attempt_pseudonym="ps1",
+            tenant_id="t1",
+            capabilities=SessionCapabilities(),
+            now_ms=1_000,
+            ttl_ms=60_000,
+        ).reason
+        == "hard_freeze_shed_admission"
+    )
+
+    # 2. Stale sample (1 hour old, even with stale_or_missing_psi=False) fails closed!
+    clock = FakeClock(1_000)
+    state = _boot_active(make_controller(pressure_config=cfg), clock, ttl_ms=10_000_000)
+    state = apply_think_hint(
+        state, ThinkHint("t1", "a1", ThinkPhase.START, 1, 1, "r1", 20_000, clock.now_ms)
+    ).state
+    clock.advance(3_600_000)  # 1 hour later without new PSI
+    stale_dec = pressure_decision(state.pressure, now_ms=clock.now_ms, config=cfg)
+    assert stale_dec.mode == PressureMode.HARD_FREEZE
+    assert "stale_psi_telemetry" in stale_dec.reasons
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    assert (
+        begin_hibernation(
+            state,
+            "a1",
+            expected_epoch=rec.state_epoch,
+            target_tier=SnapshotTier.NVME,
+            estimated_sleep_bytes=128,
+            now_ms=clock.now_ms,
+        ).reason
+        == "hard_freeze"
+    )
+
+    # 3. Out-of-order timestamps (40_000 IO freeze -> 10_000 healthy -> 40_001 healthy)
+    # MUST NOT exit IO_FREEZE in 1ms or rewind last_sample_ms!
+    ps = PressureControllerState()
+    ps, _dec = update_pressure(
+        ps, _healthy_sample(40_000, io_some=12.0, io_full=3.0, measured_io_bw_mibs=1_000.0), cfg
+    )
+    assert ps.io_freeze_active and ps.last_sample_ms == 40_000
+    ps_ooo, dec_ooo = update_pressure(
+        ps, _healthy_sample(10_000, io_some=0.1, io_full=0.0, measured_io_bw_mibs=1_000.0), cfg
+    )
+    assert ps_ooo == ps  # Completely ignored!
+    assert dec_ooo.mode == PressureMode.IO_FREEZE
+    ps_next, dec_next = update_pressure(
+        ps_ooo, _healthy_sample(40_001, io_some=0.1, io_full=0.0, measured_io_bw_mibs=1_000.0), cfg
+    )
+    assert ps_next.io_freeze_active and dec_next.mode == PressureMode.IO_FREEZE
+    assert ps_next.io_recover_since_ms == 40_001
+
+    # 4. Two healthy samples 30s apart with NO intermediate samples DO NOT recover!
+    ps_gap, dec_gap = update_pressure(
+        ps_next, _healthy_sample(70_001, io_some=0.1, io_full=0.0, measured_io_bw_mibs=1_000.0), cfg
+    )
+    assert ps_gap.io_freeze_active and dec_gap.mode == PressureMode.IO_FREEZE
+    assert ps_gap.io_recover_since_ms == 70_001  # Reset recovery window!
+
+    # Continuous healthy samples every 5s across 30s DO recover!
+    ps_ok, end_t = _feed_continuous_healthy(
+        ps_gap, cfg, start_ms=75_001, duration_ms=25_000, step_ms=5_000, io_some=0.1, io_full=0.0
+    )
+    assert not ps_ok.io_freeze_active
+    assert pressure_decision(ps_ok, now_ms=end_t, config=cfg).mode == PressureMode.NORMAL
+
+
+def test_p1_7_turn_cap_stale_end_delayed_start_and_bounded_ended_turns() -> None:
+    clock = FakeClock(1_000)
+    state = _boot_active(make_controller(active_capacity=1, sleep_capacity=2), clock)
+
+    # 1. Stale END(turn=1) MUST NOT wake START(turn=2) in THINK_IDLE or queue wake in HIBERNATED_RAM
+    state = apply_think_hint(
+        state, ThinkHint("t1", "a1", ThinkPhase.START, 2, 1, "r-s2", 20_000, clock.now_ms)
+    ).state
+    stale_end = apply_think_hint(
+        state, ThinkHint("t1", "a1", ThinkPhase.END, 1, 1, "r-e1-stale", 0, clock.now_ms + 10)
+    )
+    assert not stale_end.accepted and stale_end.reason == "stale_turn_end"
+    rec = stale_end.state.get_attempt("a1")
+    assert rec is not None and rec.state == HibernationState.THINK_IDLE
+    state = stale_end.state
+
+    state = _hibernate_to_ram(state, clock, "a1", turn_seq=2, req_id="r-s2-unused")
+    stale_end2 = apply_think_hint(
+        state, ThinkHint("t1", "a1", ThinkPhase.END, 1, 1, "r-e1-stale2", 0, clock.now_ms + 20)
+    )
+    assert not stale_end2.accepted and stale_end2.reason == "stale_turn_end"
+    rec = stale_end2.state.get_attempt("a1")
+    assert rec is not None and not rec.wake_pending
+
+    # 2. Delayed START after request_wake MUST NOT flip back to THINK_IDLE
+    state2 = _boot_active(make_controller(active_capacity=1, sleep_capacity=2), clock)
+    rec2 = state2.get_attempt("a1")
+    assert rec2 is not None
+    gen_before_wake = rec2.activity_generation
+    state2 = request_wake(state2, "a1", now_ms=clock.now_ms).state
+    # Same-timestamp delayed START rejected
+    res_same = apply_think_hint(
+        state2, ThinkHint("t1", "a1", ThinkPhase.START, 2, 1, "r-del-1", 20_000, clock.now_ms)
+    )
+    assert not res_same.accepted and res_same.reason == "delayed_start_after_wake"
+    # Stale activity_generation rejected even at future timestamp
+    res_gen = apply_think_hint(
+        state2,
+        ThinkHint(
+            "t1",
+            "a1",
+            ThinkPhase.START,
+            2,
+            1,
+            "r-del-2",
+            20_000,
+            clock.now_ms + 100,
+            activity_generation=gen_before_wake,
+        ),
+    )
+    assert not res_gen.accepted and res_gen.reason == "stale_activity_generation"
+    rec2 = state2.get_attempt("a1")
+    assert rec2 is not None and rec2.state == HibernationState.ACTIVE_EXEC
+
+    # 3. Bounded ended_turns (5,000 sequential AND sparse out-of-order turns stay <= 128)
+    state3 = _boot_active(make_controller(), clock, ttl_ms=10_000_000)
+    for t in range(1, 5_001):
+        res = apply_think_hint(
+            state3,
+            ThinkHint("t1", "a1", ThinkPhase.END, t * 2, 1, f"r-end-{t}", 0, clock.now_ms + t),
+        )
+        assert res.accepted
+        state3 = res.state
+    rec3 = state3.get_attempt("a1")
+    assert rec3 is not None
+    assert len(rec3.ended_turns) <= MAX_ENDED_TURNS_WINDOW
+    assert rec3.ended_turn_watermark > 0
+    assert rec3.is_turn_ended(2) and rec3.is_turn_ended(10_000)
+
+
+def test_p2_2_disk_writer_lease_fencing_enforcement_and_chunked_writes() -> None:
+    cfg = PressurePolicyConfig()
+    ps = PressureControllerState()
+    ps, _ = update_pressure(ps, _healthy_sample(1_000, measured_io_bw_mibs=2_000.0), cfg)
+
+    # 1. Lease fencing: replayed release of lease 1 cannot unlock active lease 2!
+    r1 = acquire_disk_writer(ps, 100.0, cfg, now_ms=1_000)
+    assert r1.acquired and r1.lease_token is not None
+    ps, ok, _ = release_disk_writer(r1.state, r1.lease_token)
+    assert ok
+    r2 = acquire_disk_writer(ps, 50.0, cfg, now_ms=1_000)
+    assert r2.acquired and r2.lease_token is not None and r2.lease_token != r1.lease_token
+    ps_after_stale, ok_stale, reason_stale = release_disk_writer(r2.state, r1.lease_token)
+    assert not ok_stale and reason_stale == "stale_or_invalid_writer_lease"
+    assert ps_after_stale.active_writers == 1 and r2.lease_token in ps_after_stale.writer_leases
+    ps, ok2, _ = release_disk_writer(ps_after_stale, r2.lease_token)
+    assert ok2 and ps.active_writers == 0
+
+    # 2. Chunked write pacing for capture > 256 MiB 1s burst (e.g. 600 MiB)
+    ps, _ = update_pressure(ps, _healthy_sample(2_000, measured_io_bw_mibs=2_000.0), cfg)
+    big = acquire_disk_writer(ps, 600.0, cfg, now_ms=2_000, allow_chunked=True)
+    assert big.acquired and big.lease_token is not None
+    assert math.isclose(big.granted_mib, 256.0)
+    assert math.isclose(big.remaining_mib, 344.0)
+    ps = big.state
+    # Next chunk immediately blocked until bucket refills
+    empty_chunk = debit_disk_writer_chunk(ps, big.lease_token, big.remaining_mib, cfg, now_ms=2_000)
+    assert not empty_chunk.acquired and empty_chunk.reason == "write_rate_limited"
+    # Refill 1s -> debit 256 MiB -> refill 1s -> debit remaining 88 MiB
+    ps, _ = update_pressure(ps, _healthy_sample(3_000, measured_io_bw_mibs=2_000.0), cfg)
+    c2 = debit_disk_writer_chunk(ps, big.lease_token, big.remaining_mib, cfg, now_ms=3_000)
+    assert (
+        c2.acquired and math.isclose(c2.granted_mib, 256.0) and math.isclose(c2.remaining_mib, 88.0)
+    )
+    ps, _ = update_pressure(c2.state, _healthy_sample(4_000, measured_io_bw_mibs=2_000.0), cfg)
+    c3 = debit_disk_writer_chunk(ps, big.lease_token, c2.remaining_mib, cfg, now_ms=4_000)
+    assert (
+        c3.acquired and math.isclose(c3.granted_mib, 88.0) and math.isclose(c3.remaining_mib, 0.0)
+    )
+    ps, ok_rel, _ = release_disk_writer(c3.state, big.lease_token)
+    assert ok_rel and ps.active_writers == 0
+
+    # 3. Enforced (not advisory) writer lease on NVMe capture/demote across two attempts
+    clock = FakeClock(10_000)
+    state = make_controller(active_capacity=2, sleep_capacity=3)
+    state, _ = ingest_pressure_sample(
+        state, _healthy_sample(clock.now_ms, measured_io_bw_mibs=2_000.0)
+    )
+    state = _boot_active(state, clock, attempt_id="a1", tenant_id="t1")
+    state = _boot_active(state, clock, attempt_id="a2", tenant_id="t2")
+    state = apply_think_hint(
+        state, ThinkHint("t1", "a1", ThinkPhase.START, 1, 1, "r1", 20_000, clock.now_ms)
+    ).state
+    state = apply_think_hint(
+        state, ThinkHint("t2", "a2", ThinkPhase.START, 1, 1, "r2", 20_000, clock.now_ms)
+    ).state
+    r_a1 = state.get_attempt("a1")
+    r_a2 = state.get_attempt("a2")
+    assert r_a1 is not None and r_a2 is not None
+    # a1 starts a 512 MiB (>256 MiB burst!) NVMe capture -> succeeds via chunked lease!
+    res1 = begin_hibernation(
+        state,
+        "a1",
+        expected_epoch=r_a1.state_epoch,
+        target_tier=SnapshotTier.NVME,
+        estimated_sleep_bytes=512 * 1024 * 1024,
+        now_ms=clock.now_ms,
+    )
+    assert res1.accepted
+    state = res1.state
+    assert state.pressure.active_writers == 1
+    # a2 attempting concurrent NVMe capture is automatically rejected writer_busy!
+    res2 = begin_hibernation(
+        state,
+        "a2",
+        expected_epoch=r_a2.state_epoch,
+        target_tier=SnapshotTier.NVME,
+        estimated_sleep_bytes=64 * 1024 * 1024,
+        now_ms=clock.now_ms,
+    )
+    assert not res2.accepted and res2.reason == "writer_busy"
+    assert check_controller_invariants(state) == []
+
+
+def test_p2_3_strict_numeric_boundary_validation() -> None:
+    clock = FakeClock(1_000)
+    state = _boot_active(make_controller(), clock)
+    rec = state.get_attempt("a1")
+    assert rec is not None
+
+    nan_val = cast(Any, float("nan"))
+    inf_val = cast(Any, float("inf"))
+    neg_val = -1
+    bool_val = cast(Any, True)
+
+    for bad in (nan_val, inf_val, neg_val, bool_val):
+        assert not apply_fallback_idle(
+            state, "a1", expected_epoch=rec.state_epoch, now_ms=bad, idle_barrier_confirmed=True
+        ).accepted
+        assert not admit_attempt(
+            state,
+            attempt_id="bad",
+            attempt_pseudonym="p",
+            tenant_id="t1",
+            capabilities=SessionCapabilities(),
+            now_ms=bad,
+            ttl_ms=10_000,
+        ).accepted
+        assert not admit_attempt(
+            state,
+            attempt_id="bad2",
+            attempt_pseudonym="p",
+            tenant_id="t1",
+            capabilities=SessionCapabilities(),
+            now_ms=1_000,
+            ttl_ms=bad,
+        ).accepted
+        assert not apply_think_hint(
+            state, ThinkHint("t1", "a1", ThinkPhase.START, 1, 1, "rb", 10_000, bad)
+        ).accepted
+        assert not evaluate_hibernation_policy(state, "a1", now_ms=bad).should_hibernate
+        assert not acquire_disk_writer(state.pressure, bad, state.pressure_config).acquired
+        # record_rtt_sample silently ignores invalid values without crashing math.ceil
+        st_rtt = record_rtt_sample(state, bad)
+        assert st_rtt.rtt_samples_ms == ()
+
+    # Invalid configs rejected at controller construction
+    with pytest.raises(ValueError):
+        make_controller(active_capacity=0)
+    with pytest.raises(ValueError):
+        make_controller(dwell_config=DwellPolicyConfig(wait_to_rtt_multiplier=float("nan")))
+    with pytest.raises(ValueError):
+        make_controller(pressure_config=PressurePolicyConfig(max_psi_age_ms=0))
+
+
+def test_p2_4_dvr_resident_byte_balance_and_eventsink_retry_semantics() -> None:
+    clock = FakeClock(1_000)
+    events: list[TransitionEvent] = []
+
+    # 1. Quarantine with unsafe debt during THAWING + cgroup-empty sweep balances ALL deltas to 0!
+    state = _boot_active(
+        make_controller(active_capacity=1, sleep_capacity=2),
+        clock,
+        resident_bytes=4096,
+        sink=events,
+    )
+    res = apply_think_hint(
+        state,
+        ThinkHint("t1", "a1", ThinkPhase.START, 1, 1, "r1", 20_000, clock.now_ms),
+        sink=events.append,
+    )
+    state = res.state
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    state = begin_hibernation(
+        state,
+        "a1",
+        expected_epoch=rec.state_epoch,
+        target_tier=SnapshotTier.RAM_TMPFS,
+        estimated_sleep_bytes=500,
+        now_ms=clock.now_ms,
+        sink=events.append,
+    ).state
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    state = mark_hibernation_paused(
+        state, "a1", expected_epoch=rec.state_epoch, now_ms=clock.now_ms, sink=events.append
+    ).state
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    state = commit_hibernation(
+        state,
+        "a1",
+        expected_epoch=rec.state_epoch,
+        mem_epoch=1,
+        disk_epoch=1,
+        cgroup_empty=True,
+        actual_sleep_bytes=420,
+        now_ms=clock.now_ms,
+        sink=events.append,
+    ).state
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    state = begin_thaw(
+        state, "a1", expected_epoch=rec.state_epoch, now_ms=clock.now_ms, sink=events.append
+    ).state
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    state = fail_thaw(
+        state,
+        "a1",
+        expected_epoch=rec.state_epoch,
+        pre_resume_retryable=False,
+        cgroup_empty=False,
+        reason="quarantine_debt_test",
+        now_ms=clock.now_ms,
+        sink=events.append,
+    ).state
+    state = sweep_quarantined_cgroup(
+        state, "a1", cgroup_empty=True, now_ms=clock.now_ms, sink=events.append
+    ).state
+    assert check_controller_invariants(state) == []
+    assert sum(ev.resource_delta.resident_bytes_delta for ev in events) == 0
+    assert sum(ev.resource_delta.sleep_bytes_delta for ev in events) == 0
+    assert sum(ev.resource_delta.active_tokens_delta for ev in events) == 0
+    assert sum(ev.resource_delta.sleep_tokens_delta for ev in events) == 0
+    assert sum(ev.resource_delta.unsafe_debt_delta for ev in events) == 0
+    assert sum(ev.resource_delta.base_pins_delta for ev in events) == 0
+
+    # 2. Flaky EventSink: committed state & events still returned, idempotent retry has zero dup seqs!
+    delivered: list[TransitionEvent] = []
+
+    def flaky_sink(_ev: TransitionEvent) -> None:
+        raise RuntimeError("transient sink outage")
+
+    s2 = make_controller()
+    s2, _ = ingest_pressure_sample(s2, _healthy_sample(clock.now_ms))
+    res_flaky = admit_attempt(
+        s2,
+        attempt_id="a-sink",
+        attempt_pseudonym="ps-sink",
+        tenant_id="t1",
+        capabilities=SessionCapabilities(),
+        now_ms=clock.now_ms,
+        ttl_ms=60_000,
+        sink=flaky_sink,
+    )
+    assert res_flaky.accepted
+    assert not res_flaky.events_dispatched
+    assert res_flaky.sink_error is not None and "RuntimeError" in res_flaky.sink_error
+    assert res_flaky.state.get_attempt("a-sink") is not None
+    assert len(res_flaky.events) == 1 and res_flaky.events[0].seq == 1
+
+    # Retry delivery idempotently -> delivers seq 1 once, second call is a no-op
+    hw = dispatch_events(res_flaky.events, delivered.append, last_dispatched_seq=0)
+    assert hw == 1 and [e.seq for e in delivered] == [1]
+    hw2 = dispatch_events(res_flaky.events, delivered.append, last_dispatched_seq=hw)
+    assert hw2 == 1 and [e.seq for e in delivered] == [1]
+
+
+def test_p2_5_cas_expected_epoch_mismatch_all_transitions_and_guards() -> None:
+    clock = FakeClock(1_000)
+    state = make_controller(active_capacity=1, sleep_capacity=2)
+    state, _ = ingest_pressure_sample(
+        state, _healthy_sample(clock.now_ms, measured_io_bw_mibs=1_000.0)
+    )
+    state = admit_attempt(
+        state,
+        attempt_id="a1",
+        attempt_pseudonym="ps1",
+        tenant_id="t1",
+        capabilities=SessionCapabilities(),
+        now_ms=clock.now_ms,
+        ttl_ms=600_000,
+    ).state
+
+    def _bad_ep(s: ControllerState) -> int:
+        r = s.get_attempt("a1")
+        assert r is not None
+        return r.state_epoch + 1
+
+    # 1. stage_warm_ready
+    bad = stage_warm_ready(state, "a1", expected_epoch=_bad_ep(state), now_ms=clock.now_ms)
+    assert not bad.accepted and bad.reason == "stale_epoch" and bad.state == state
+    state = stage_warm_ready(state, "a1", expected_epoch=0, now_ms=clock.now_ms).state
+
+    # 2. activate_exec
+    bad = activate_exec(state, "a1", expected_epoch=_bad_ep(state), now_ms=clock.now_ms)
+    assert not bad.accepted and bad.reason == "stale_epoch" and bad.state == state
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    state = activate_exec(
+        state, "a1", expected_epoch=rec.state_epoch, now_ms=clock.now_ms, in_flight_ops=0
+    ).state
+
+    # 3. begin_op
+    bad = begin_op(state, "a1", expected_epoch=_bad_ep(state), now_ms=clock.now_ms)
+    assert not bad.accepted and bad.reason == "stale_epoch" and bad.state == state
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    state = begin_op(state, "a1", expected_epoch=rec.state_epoch, now_ms=clock.now_ms).state
+
+    # 4. end_op
+    bad = end_op(state, "a1", expected_epoch=_bad_ep(state), now_ms=clock.now_ms)
+    assert not bad.accepted and bad.reason == "stale_epoch" and bad.state == state
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    state = end_op(state, "a1", expected_epoch=rec.state_epoch, now_ms=clock.now_ms).state
+
+    # 5. record_completed_op
+    bad = record_completed_op(state, "a1", expected_epoch=_bad_ep(state), now_ms=clock.now_ms)
+    assert not bad.accepted and bad.reason == "stale_epoch" and bad.state == state
+
+    # 6. apply_fallback_idle
+    clock.advance(6_000)
+    state, _ = ingest_pressure_sample(
+        state, _healthy_sample(clock.now_ms, measured_io_bw_mibs=1_000.0)
+    )
+    bad = apply_fallback_idle(
+        state,
+        "a1",
+        expected_epoch=_bad_ep(state),
+        now_ms=clock.now_ms,
+        idle_barrier_confirmed=True,
+    )
+    assert not bad.accepted and bad.reason == "stale_epoch" and bad.state == state
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    state = apply_fallback_idle(
+        state,
+        "a1",
+        expected_epoch=rec.state_epoch,
+        now_ms=clock.now_ms,
+        idle_barrier_confirmed=True,
+    ).state
+
+    # 7. begin_hibernation
+    bad = begin_hibernation(
+        state,
+        "a1",
+        expected_epoch=_bad_ep(state),
+        target_tier=SnapshotTier.RAM_TMPFS,
+        estimated_sleep_bytes=128,
+        now_ms=clock.now_ms,
+    )
+    assert not bad.accepted and bad.reason == "stale_epoch" and bad.state == state
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    state = begin_hibernation(
+        state,
+        "a1",
+        expected_epoch=rec.state_epoch,
+        target_tier=SnapshotTier.RAM_TMPFS,
+        estimated_sleep_bytes=128,
+        now_ms=clock.now_ms,
+    ).state
+
+    # 8. mark_hibernation_paused & 9. fail_hibernation_precommit
+    bad = mark_hibernation_paused(state, "a1", expected_epoch=_bad_ep(state), now_ms=clock.now_ms)
+    assert not bad.accepted and bad.reason == "stale_epoch" and bad.state == state
+    bad = fail_hibernation_precommit(
+        state,
+        "a1",
+        expected_epoch=_bad_ep(state),
+        safe_resume=True,
+        cgroup_empty=False,
+        reason="x",
+        now_ms=clock.now_ms,
+    )
+    assert not bad.accepted and bad.reason == "stale_epoch" and bad.state == state
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    state = mark_hibernation_paused(
+        state, "a1", expected_epoch=rec.state_epoch, now_ms=clock.now_ms
+    ).state
+
+    # 10. commit_hibernation
+    bad = commit_hibernation(
+        state,
+        "a1",
+        expected_epoch=_bad_ep(state),
+        mem_epoch=1,
+        disk_epoch=1,
+        cgroup_empty=True,
+        actual_sleep_bytes=128,
+        now_ms=clock.now_ms,
+    )
+    assert not bad.accepted and bad.reason == "stale_epoch" and bad.state == state
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    state = commit_hibernation(
+        state,
+        "a1",
+        expected_epoch=rec.state_epoch,
+        mem_epoch=1,
+        disk_epoch=1,
+        cgroup_empty=True,
+        actual_sleep_bytes=128,
+        now_ms=clock.now_ms,
+    ).state
+
+    # 11. begin_demote
+    bad = begin_demote(state, "a1", expected_epoch=_bad_ep(state), now_ms=clock.now_ms)
+    assert not bad.accepted and bad.reason == "stale_epoch" and bad.state == state
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    state = begin_demote(state, "a1", expected_epoch=rec.state_epoch, now_ms=clock.now_ms).state
+
+    # 12. complete_demote & 13. abort_demote
+    bad = complete_demote(
+        state,
+        "a1",
+        expected_epoch=_bad_ep(state),
+        verified_mem_epoch=1,
+        verified_disk_epoch=1,
+        now_ms=clock.now_ms,
+    )
+    assert not bad.accepted and bad.reason == "stale_epoch" and bad.state == state
+    bad = abort_demote(
+        state, "a1", expected_epoch=_bad_ep(state), reason="enospc", now_ms=clock.now_ms
+    )
+    assert not bad.accepted and bad.reason == "stale_epoch" and bad.state == state
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    state = abort_demote(
+        state, "a1", expected_epoch=rec.state_epoch, reason="enospc", now_ms=clock.now_ms
+    ).state
+
+    # 14. begin_thaw (+ TTL expiry rejection check)
+    bad = begin_thaw(state, "a1", expected_epoch=_bad_ep(state), now_ms=clock.now_ms)
+    assert not bad.accepted and bad.reason == "stale_epoch" and bad.state == state
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    expired_thaw = begin_thaw(state, "a1", expected_epoch=rec.state_epoch, now_ms=rec.expires_at_ms)
+    assert not expired_thaw.accepted and expired_thaw.reason == "expired_or_deleting"
+    state = begin_thaw(state, "a1", expected_epoch=rec.state_epoch, now_ms=clock.now_ms).state
+
+    # 15. commit_thaw & 16. fail_thaw
+    bad = commit_thaw(
+        state,
+        "a1",
+        expected_epoch=_bad_ep(state),
+        loaded_mem_epoch=1,
+        loaded_disk_epoch=1,
+        now_ms=clock.now_ms,
+    )
+    assert not bad.accepted and bad.reason == "stale_epoch" and bad.state == state
+    bad = fail_thaw(
+        state,
+        "a1",
+        expected_epoch=_bad_ep(state),
+        pre_resume_retryable=True,
+        cgroup_empty=True,
+        reason="err",
+        now_ms=clock.now_ms,
+    )
+    assert not bad.accepted and bad.reason == "stale_epoch" and bad.state == state
+
+    # Loaded-vs-checkpoint mismatch (even when loaded_mem == loaded_disk) quarantines fail-closed!
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    mismatch = commit_thaw(
+        state,
+        "a1",
+        expected_epoch=rec.state_epoch,
+        loaded_mem_epoch=99,
+        loaded_disk_epoch=99,
+        now_ms=clock.now_ms,
+    )
+    assert mismatch.accepted and mismatch.reason == "restore_epoch_mismatch"
+    rec_q = mismatch.state.get_attempt("a1")
+    assert rec_q is not None and rec_q.state == HibernationState.QUARANTINED and rec_q.unsafe_debt
+    assert check_controller_invariants(mismatch.state) == []
+
+
+def test_p2_6_policy_and_state_machine_consistency() -> None:
+    clock = FakeClock(1_000)
+
+    # 1. Ramdisk/tmpfs at 0% free: neither recommended nor accepted by begin_hibernation
+    state = make_controller(active_capacity=1, sleep_capacity=2)
+    state, _ = ingest_pressure_sample(
+        state,
+        _healthy_sample(
+            clock.now_ms, ramdisk_free=0.0, admission_backlog=1, measured_io_bw_mibs=None
+        ),
+    )
+    state = _boot_active(state, clock, attempt_id="a1")
+    state = apply_think_hint(
+        state, ThinkHint("t1", "a1", ThinkPhase.START, 1, 1, "r1", 20_000, clock.now_ms)
+    ).state
+    clock.advance(1_100)
+    dec = evaluate_hibernation_policy(state, "a1", now_ms=clock.now_ms)
+    assert not dec.should_hibernate and dec.reason == "ramdisk_space_low"
+    rec = state.get_attempt("a1")
+    assert rec is not None
+    assert (
+        begin_hibernation(
+            state,
+            "a1",
+            expected_epoch=rec.state_epoch,
+            target_tier=SnapshotTier.RAM_TMPFS,
+            estimated_sleep_bytes=128,
+            now_ms=clock.now_ms,
+        ).reason
+        == "ramdisk_space_low"
+    )
+    # With known IO BW, policy falls back to NVME instead of recommending 0%-free tmpfs
+    state, _ = ingest_pressure_sample(
+        state,
+        _healthy_sample(
+            clock.now_ms, ramdisk_free=0.0, admission_backlog=1, measured_io_bw_mibs=1_000.0
+        ),
+    )
+    dec_nvme = evaluate_hibernation_policy(state, "a1", now_ms=clock.now_ms)
+    assert dec_nvme.should_hibernate and dec_nvme.recommended_tier == SnapshotTier.NVME
+
+    # 2. Hard-freeze reclaim consistency: select_reclaim_plan reclaims cache only (no THINK_IDLE)
+    clock.advance(100)
+    hf_state, _ = ingest_pressure_sample(
+        state, _healthy_sample(clock.now_ms, mem_avail=5.0, measured_io_bw_mibs=1_000.0)
+    )
+    plan = select_reclaim_plan(hf_state, now_ms=clock.now_ms)
+    assert plan.reclaim_unpinned_cache and plan.candidate_attempt_ids == ()
+
+    # 3. Prioritize queued wakes over new interactive cold starts for the last active token
+    state_q = _boot_active(
+        make_controller(active_capacity=1, sleep_capacity=2), clock, attempt_id="a1"
+    )
+    state_q = _hibernate_to_ram(state_q, clock, "a1")
+    state_q = request_wake(state_q, "a1", now_ms=clock.now_ms).state
+    state_q = admit_attempt(
+        state_q,
+        attempt_id="a2-cold",
+        attempt_pseudonym="ps2",
+        tenant_id="t2",
+        capabilities=SessionCapabilities(),
+        now_ms=clock.now_ms,
+        ttl_ms=60_000,
+    ).state
+    assert (
+        stage_warm_ready(state_q, "a2-cold", expected_epoch=0, now_ms=clock.now_ms).reason
+        == "queued_wakes_prioritized"
+    )
+    rec_a1 = state_q.get_attempt("a1")
+    assert rec_a1 is not None
+    assert begin_thaw(
+        state_q, "a1", expected_epoch=rec_a1.state_epoch, now_ms=clock.now_ms
+    ).accepted
+
+    # 4. Failed complete_demote verification preserves the good verified RAM copy!
+    state_d = _boot_active(make_controller(active_capacity=1, sleep_capacity=2), clock)
+    state_d = _hibernate_to_ram(state_d, clock, "a1", generation_handle="gen-1:good")
+    rec_d = state_d.get_attempt("a1")
+    assert rec_d is not None
+    state_d = begin_demote(
+        state_d, "a1", expected_epoch=rec_d.state_epoch, now_ms=clock.now_ms
+    ).state
+    rec_d = state_d.get_attempt("a1")
+    assert rec_d is not None
+    bad_demote = complete_demote(
+        state_d,
+        "a1",
+        expected_epoch=rec_d.state_epoch,
+        verified_mem_epoch=1,
+        verified_disk_epoch=999,
+        now_ms=clock.now_ms,
+    )
+    assert bad_demote.accepted and bad_demote.reason == "demote_verification_failed_ram_preserved"
+    state_d = bad_demote.state
+    rec_d = state_d.get_attempt("a1")
+    assert rec_d is not None
+    assert rec_d.state == HibernationState.HIBERNATED_RAM
+    assert not rec_d.demoting and rec_d.sleep_tokens_held == 1 and state_d.sleep_tokens_free == 1
+    assert state_d.pressure.active_writers == 0
+    # Good RAM copy is still thawable!
+    state_d = begin_thaw(state_d, "a1", expected_epoch=rec_d.state_epoch, now_ms=clock.now_ms).state
+    rec_d = state_d.get_attempt("a1")
+    assert rec_d is not None
+    assert commit_thaw(
+        state_d,
+        "a1",
+        expected_epoch=rec_d.state_epoch,
+        loaded_mem_epoch=1,
+        loaded_disk_epoch=1,
+        loaded_generation_handle="gen-1:good",
+        now_ms=clock.now_ms,
+    ).accepted
+
+    # 5. Bounded pruning of terminal REAPED attempt history (never prunes live or unsafe-debt)
+    state_p = make_controller(active_capacity=2, sleep_capacity=2)
+    state_p, _ = ingest_pressure_sample(state_p, _healthy_sample(clock.now_ms))
+    for i in range(5):
+        aid = f"done-{i}"
+        state_p = _boot_active(state_p, clock, attempt_id=aid, pseudonym=f"p{i}")
+        clock.advance(10)
+        state_p = request_delete_or_expire(
+            state_p, aid, now_ms=clock.now_ms, cgroup_empty=True
+        ).state
+    # Keep one live attempt and one quarantined attempt with unsafe debt
+    state_p = _boot_active(state_p, clock, attempt_id="live-1", pseudonym="pl1")
+    state_p = _boot_active(state_p, clock, attempt_id="debt-1", pseudonym="pd1")
+    state_p = request_delete_or_expire(
+        state_p, "debt-1", now_ms=clock.now_ms
+    ).state  # default False
+    state_p, pruned = prune_terminal_attempts(state_p, max_retained_reaped=2)
+    assert pruned == ("done-0", "done-1", "done-2")
+    assert state_p.get_attempt("done-3") is not None and state_p.get_attempt("done-4") is not None
+    assert state_p.get_attempt("live-1") is not None and state_p.get_attempt("debt-1") is not None
+    assert check_controller_invariants(state_p) == []
+
+
+# ---------------------------------------------------------------------------
+# 8. Randomized multi-attempt stress / property test checking all Quint invariants
 # ---------------------------------------------------------------------------
 
 
@@ -1355,7 +2765,6 @@ def test_randomized_multi_attempt_stress_preserves_all_quint_invariants() -> Non
     rng = random.Random(20261223)
     seen_states: set[HibernationState] = set()
     req_counter = 0
-    gen_counter = 1
     total_steps = 0
 
     # Run 25 randomized multi-attempt episodes (5,000 total steps) exercising all 10 states.
@@ -1388,15 +2797,21 @@ def test_randomized_multi_attempt_stress_preserves_all_quint_invariants() -> Non
             state = res.state
             seen_states.add(HibernationState.COLD)
 
-        for _step in range(200):
+        for step in range(200):
             total_steps += 1
-            clock.advance(rng.randint(10, 400))
+            clock.advance(rng.randint(10, 350))
+            # Keep PSI fresh periodically while still injecting adverse pressure samples
+            if step % 15 == 0:
+                state, _ = ingest_pressure_sample(
+                    state,
+                    _healthy_sample(clock.now_ms, admission_backlog=1, measured_io_bw_mibs=1_000.0),
+                )
+
             aid = rng.choice(attempt_ids)
             rec = state.get_attempt(aid)
             assert rec is not None
             seen_states.add(rec.state)
 
-            # Mostly advance state-appropriate transitions with ~20% adversarial fault injection.
             if rng.random() < 0.20:
                 action = rng.choice(
                     [
@@ -1410,6 +2825,8 @@ def test_randomized_multi_attempt_stress_preserves_all_quint_invariants() -> Non
                         "think_start",
                         "think_end",
                         "wake",
+                        "begin_op",
+                        "end_op",
                     ]
                 )
             elif rec.state == HibernationState.COLD:
@@ -1417,7 +2834,11 @@ def test_randomized_multi_attempt_stress_preserves_all_quint_invariants() -> Non
             elif rec.state == HibernationState.WARM_READY:
                 action = "activate"
             elif rec.state == HibernationState.ACTIVE_EXEC:
-                action = rng.choice(["think_start", "think_start", "fallback_idle"])
+                action = (
+                    "end_op"
+                    if rec.in_flight_ops > 0
+                    else rng.choice(["think_start", "think_start", "fallback_idle", "begin_op"])
+                )
             elif rec.state == HibernationState.THINK_IDLE:
                 action = rng.choice(["begin_hib", "begin_hib", "begin_hib", "activate", "wake"])
             elif rec.state == HibernationState.HIBERNATING and not rec.paused:
@@ -1463,6 +2884,14 @@ def test_randomized_multi_attempt_stress_preserves_all_quint_invariants() -> Non
                     expected_epoch=rec.state_epoch,
                     now_ms=clock.now_ms,
                     in_flight_ops=0,
+                ).state
+            elif action == "begin_op":
+                state = begin_op(
+                    state, aid, expected_epoch=rec.state_epoch, now_ms=clock.now_ms
+                ).state
+            elif action == "end_op":
+                state = end_op(
+                    state, aid, expected_epoch=rec.state_epoch, now_ms=clock.now_ms
                 ).state
             elif action == "think_start":
                 req_counter += 1
@@ -1521,14 +2950,14 @@ def test_randomized_multi_attempt_stress_preserves_all_quint_invariants() -> Non
                     state, aid, expected_epoch=rec.state_epoch, now_ms=clock.now_ms
                 ).state
             elif action == "commit_hib":
-                gen_counter += 1
+                gen = max(1, rec.pending_capture_generation)
                 mismatch = rng.random() < 0.05
                 state = commit_hibernation(
                     state,
                     aid,
                     expected_epoch=rec.state_epoch,
-                    mem_epoch=gen_counter,
-                    disk_epoch=gen_counter - 1 if mismatch else gen_counter,
+                    mem_epoch=gen,
+                    disk_epoch=gen - 1 if mismatch else gen,
                     cgroup_empty=rng.random() > 0.1,
                     actual_sleep_bytes=120,
                     now_ms=clock.now_ms,
@@ -1539,7 +2968,7 @@ def test_randomized_multi_attempt_stress_preserves_all_quint_invariants() -> Non
                     aid,
                     expected_epoch=rec.state_epoch,
                     safe_resume=True,
-                    cgroup_empty=True,
+                    cgroup_empty=False,
                     reason="safe_precommit_fail",
                     now_ms=clock.now_ms,
                 ).state
@@ -1597,6 +3026,7 @@ def test_randomized_multi_attempt_stress_preserves_all_quint_invariants() -> Non
                     loaded_disk_epoch=(
                         rec.checkpoint_disk_epoch - 1 if mismatch else rec.checkpoint_disk_epoch
                     ),
+                    cgroup_empty=rng.random() > 0.5,
                     now_ms=clock.now_ms,
                 ).state
             elif action == "fail_thaw_retry":
@@ -1657,7 +3087,7 @@ def test_randomized_multi_attempt_stress_preserves_all_quint_invariants() -> Non
                 seen_states.add(post_rec.state)
             violations = check_controller_invariants(state)
             assert violations == [], (
-                f"Invariant violation at ep={episode} step={_step} ({action}): {violations}"
+                f"Invariant violation at ep={episode} step={step} ({action}): {violations}"
             )
 
     assert total_steps == 5_000
