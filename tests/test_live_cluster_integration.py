@@ -50,6 +50,7 @@ from swarmlab.harness.live_agent import (
     parse_verify_envelope,
 )
 from swarmlab.rlvr import RLVREnvClient, RLVREnvServer
+from swarmlab.sandbox import firecracker
 from swarmlab.sandbox.anti_vacuity import AntiVacuityConfig
 from swarmlab.sandbox.firecracker import (
     FirecrackerBackend,
@@ -229,6 +230,7 @@ def cluster(monkeypatch: pytest.MonkeyPatch) -> Iterator[Cluster]:
         bin_dir.mkdir()
         _executable(bin_dir / "mke2fs", MKE2FS)
         monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.defpath)
+        monkeypatch.setattr(firecracker, "HOST_PATH", str(bin_dir))
         argv_log = root / "runner-argv.log"
         repos = root / "repos"
         mirror = repos / "toy"

@@ -204,6 +204,8 @@ def parse_request(argv: Sequence[str]) -> VerifierRequest:
         parser.error("missing command after --")
     if "=" in command[0]:
         parser.error("env would read the program name as a variable")
+    if command[0] == "-":
+        parser.error("env would read the program name as an option, even after --")
     if any("\0" in part for part in command):
         parser.error("NUL byte in command")
     if not _VM_ID.fullmatch(args.vm_id):
@@ -211,8 +213,11 @@ def parse_request(argv: Sequence[str]) -> VerifierRequest:
     if not args.workdir.is_absolute() or not args.workdir.is_dir():
         parser.error("--workdir must be an absolute path to a directory")
     # The current directory is the untrusted checkout.
-    if not all(p.is_absolute() for p in (args.chroot_base_dir, args.kernel, args.rootfs)):
-        parser.error("--chroot-base-dir, --kernel and --rootfs must be absolute")
+    paths = (args.spec, args.env_file, args.chroot_base_dir, args.kernel, args.rootfs)
+    if not all(path.is_absolute() for path in paths):
+        parser.error(
+            "--spec, --env-file, --chroot-base-dir, --kernel and --rootfs must be absolute"
+        )
     env = _load_env(args.env_file)
     _check_spec(args.spec, args.cpus, args.memory_mib)
     _check_binding("SWARMLAB_VM_ID", args.vm_id)
@@ -340,7 +345,7 @@ def check_isolation(config: object, cpus: int, memory_mib: int) -> None:
 def _run_command(vm: FirecrackerInteractiveSession, request: VerifierRequest) -> CommandResult:
     env = [f"{key}={value}" for key, value in sorted(request.env.items())]
     # Added to the image's own environment, which holds HOME and the offline tool settings.
-    script = "exec " + shlex.join(("env", *env, *request.command))
+    script = "exec " + shlex.join(("env", "--", *env, *request.command))
     try:
         return vm.exec(script, timeout_s=request.timeout_seconds)
     except GuestTimeoutError:
@@ -419,9 +424,16 @@ def run_verifier(
         validate_socket_path(run_dir / "vsock.sock")
         vm: FirecrackerInteractiveSession | None = None
         removed = False
+        # Outside the try block: a directory that already exists is not ours to remove.
+        jail.mkdir(mode=0o700)
         try:
-            slot.record(request.vm_id, jail)
-            jail.mkdir(mode=0o700)
+            try:
+                slot.record(request.vm_id, jail)
+            except BaseException:
+                # Without a record, the cleanup below does not know this empty directory.
+                jail.rmdir()
+                slot.clear()
+                raise
             vm = FirecrackerInteractiveSession(
                 request.vm_id,
                 jail,
@@ -457,6 +469,8 @@ def run_verifier(
 def main(argv: Sequence[str] | None = None) -> int:
     # Programs that the session starts must not depend on the caller's PATH either.
     os.environ["PATH"] = HOST_PATH
+    # The runner starts this in the untrusted checkout.
+    os.chdir("/")
     previous = {signum: signal.signal(signum, _on_signal) for signum in _SIGNALS}
     try:
         attestation = run_verifier(parse_request(sys.argv[1:] if argv is None else argv))

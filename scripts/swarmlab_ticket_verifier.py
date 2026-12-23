@@ -19,10 +19,18 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main() -> int:
-    python = ROOT / ".venv" / "bin" / "python"
+    venv = ROOT / ".venv"
+    python = venv / "bin" / "python"
     # The system Python lacks the locked dependencies. A virtual environment that the caller
-    # chose is kept.
-    if sys.prefix == sys.base_prefix and python.is_file():
+    # chose is kept. In a broken one the prefixes stay equal, so also stop if this process
+    # already is that interpreter. The paths are not resolved: the python of a working
+    # environment is usually a link to the system one.
+    if (
+        sys.prefix == sys.base_prefix
+        and (venv / "pyvenv.cfg").is_file()
+        and python.is_file()
+        and sys.executable != str(python)
+    ):
         script = str(Path(__file__).resolve())
         os.execv(python, [str(python), "-IB", script, *sys.argv[1:]])
     sys.path.insert(0, str(ROOT / "src"))

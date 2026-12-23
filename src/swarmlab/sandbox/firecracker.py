@@ -35,7 +35,7 @@ from typing import Literal, Self, cast
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from swarmlab.contracts.models import HostTelemetry, SandboxKind
-from swarmlab.sandbox.openswarm import scrub_credentials
+from swarmlab.sandbox.openswarm import HOST_PATH, scrub_credentials
 from swarmlab.sandbox.protocol import ExecutionOutput, ExecutionRequest
 from swarmlab.sandbox.storage_hygiene import ScratchRule, SweepReport, sweep_stale_artifacts
 from swarmlab.sandbox.thin_storage import DmThinPool
@@ -85,6 +85,7 @@ _SNAPSHOT_GEN_RE = re.compile(r"^gen-[0-9a-f]{16}$")
 _RNDADDENTROPY = 0x40085203
 _RNDRESEEDCRNG = 0x5207
 _COPY_CHUNK_BYTES = 65536
+_MAX_TOOL_STDERR_BYTES = 4096
 
 
 class GuestTimeoutError(RuntimeError):
@@ -93,6 +94,13 @@ class GuestTimeoutError(RuntimeError):
 
 class GuestTransportError(RuntimeError):
     """Raised when the guest vsock transport returns malformed or truncated data."""
+
+
+class HostToolError(subprocess.CalledProcessError):
+    """A host tool failed. The message includes the end of its standard error."""
+
+    def __str__(self) -> str:
+        return f"{super().__str__()} {self.stderr}".rstrip()
 
 
 # Linux sun_path holds 108 bytes including the terminating NUL.
@@ -162,6 +170,23 @@ def _open_trusted_artifact(
     except BaseException:
         os.close(fd)
         raise
+
+
+def _host_tool(name: str) -> str:
+    """Find a trusted program on the fixed system path, never on the caller's PATH."""
+    found = shutil.which(name, path=HOST_PATH)
+    if found is None:
+        raise RuntimeError(f"{name}: not found in {HOST_PATH}")
+    path = Path(found).resolve(strict=True)
+    _validate_trusted_stat(path.stat(), executable=True)
+    return str(path)
+
+
+def _copy_regular_file(src: str, dst: str) -> None:
+    """``copytree`` copy function. Opening a device or FIFO could block or never end."""
+    if not stat.S_ISREG(os.lstat(src).st_mode):
+        raise ValueError(f"{src}: not a regular file, directory or symlink")
+    shutil.copy2(src, dst, follow_symlinks=False)
 
 
 def _hash_fd(fd: int) -> str:
@@ -1696,33 +1721,35 @@ class FirecrackerInteractiveSession:
         with tempfile.TemporaryDirectory(dir=self.chroot_base, prefix="workpack-") as tmp:
             repo = Path(tmp) / "repo"
             if workspace:
-                shutil.copytree(workspace, repo, symlinks=True)
+                shutil.copytree(workspace, repo, symlinks=True, copy_function=_copy_regular_file)
             else:
                 repo.mkdir()
             # -d preserves the packing tree's ownership. The golden guest init recursively
             # chowns /work/repo to 1000:1000 before starting vsockd. The jailer chown
             # below grants access to the disk file only, not to the Git index inside it.
-            tool = shutil.which("mke2fs") or "/usr/sbin/mke2fs"
-            subprocess.run(
-                [
-                    tool,
-                    "-q",
-                    "-t",
-                    "ext4",
-                    "-b",
-                    "4096",
-                    "-O",
-                    "^has_journal",
-                    "-d",
-                    tmp,
-                    str(disk),
-                    f"{self.work_mib}M",
-                ],
-                check=True,
-                timeout=120,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            argv = [
+                _host_tool("mke2fs"),
+                "-q",
+                "-t",
+                "ext4",
+                "-b",
+                "4096",
+                "-O",
+                "^has_journal",
+                "-d",
+                tmp,
+                str(disk),
+                f"{self.work_mib}M",
+            ]
+            with tempfile.TemporaryFile() as errors:
+                done = subprocess.run(
+                    argv, check=False, timeout=120, stdout=subprocess.DEVNULL, stderr=errors
+                )
+                if done.returncode:
+                    size = errors.seek(0, os.SEEK_END)
+                    errors.seek(max(0, size - _MAX_TOOL_STDERR_BYTES))
+                    tail = errors.read(_MAX_TOOL_STDERR_BYTES).decode(errors="replace").strip()
+                    raise HostToolError(done.returncode, argv, stderr=tail)
         if self.jailed:
             os.chown(disk, self.jailer_uid, self.jailer_gid)
             os.chmod(disk, 0o600)

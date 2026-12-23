@@ -3,8 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
+import os
+import shutil
+import signal
+import subprocess
 import sys
+import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
@@ -198,6 +206,103 @@ def test_invalid_jobs_are_rejected(argv: list[str]) -> None:
     with pytest.raises(SystemExit) as exc:
         gate.main(argv)
     assert exc.value.code == 2
+
+
+# Stands in for uv. It ignores SIGTERM, as a stuck test run might, and has a child.
+_STUBBORN = """#!{python} -B
+import os, signal, subprocess, sys, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+Path({started!r}, str(os.getpgrp())).touch()
+time.sleep(120)
+"""
+
+
+def _group_exists(group: int) -> bool:
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _until(condition: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 20
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+
+
+@pytest.mark.parametrize("jobs", [1, 2])
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_signal_stops_every_command(tmp_path: Path, signum: signal.Signals, jobs: int) -> None:
+    started, uv = tmp_path / "started", tmp_path / "bin/uv"
+    for directory in (started, uv.parent, tmp_path / "scripts"):
+        directory.mkdir()
+    shutil.copyfile(ROOT / "scripts/gate.py", tmp_path / "scripts/gate.py")
+    uv.write_text(_STUBBORN.format(python=sys.executable, started=str(started)))
+    uv.chmod(0o755)
+    # This tree has three static gates and the first two run uv, so one is still queued.
+    argv = ["scripts/gate.py", "static", "--no-smithers", "--jobs", str(jobs)]
+    proc = subprocess.Popen(
+        [sys.executable, "-B", *argv],
+        cwd=tmp_path,
+        env={**os.environ, "PATH": f"{uv.parent}{os.pathsep}{os.environ['PATH']}"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    groups: list[int] = []
+    try:
+        _until(lambda: len(list(started.iterdir())) == jobs)
+        groups = [int(path.name) for path in started.iterdir()]
+        assert all(map(_group_exists, groups))
+        proc.send_signal(signum)
+        # A second signal must not cut the cleanup short.
+        time.sleep(0.05)
+        proc.send_signal(signal.SIGTERM)
+        out, err = proc.communicate(timeout=15)
+        assert proc.returncode == 128 + signum, err
+        assert out == "" and f"stopped by signal {int(signum)}" in err
+        _until(lambda: not any(map(_group_exists, groups)))
+        assert len(list(started.iterdir())) == jobs
+        assert not list((tmp_path / ".runs/gates").iterdir())
+    finally:
+        proc.kill()
+        proc.communicate()
+        for group in groups:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(group, signal.SIGKILL)
+
+
+def test_main_restores_signal_handlers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    before = [signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)]
+    _capture_commands(monkeypatch, tmp_path, ["lint"])
+    assert [signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)] == before
+
+
+def test_an_exception_in_a_parallel_run_stops_the_other_commands(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    real_run = gate._run_gate
+
+    def run(name: str, *args: object) -> object:
+        if name == "broken":
+            _until(lambda: bool(gate._active))
+            raise KeyboardInterrupt
+        return real_run(name, *args)
+
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
+    monkeypatch.setattr(gate, "_cancel", threading.Event())
+    monkeypatch.setattr(gate, "_run_gate", run)
+    sleeper = [sys.executable, "-c", "import time; time.sleep(120)"]
+    before = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        gate._run_gates_parallel(
+            ["broken", "slow"], {"broken": [["x"]], "slow": [sleeper]}, 60.0, 2
+        )
+    assert time.monotonic() - before < 30 and not gate._active
 
 
 def test_ci_legs_run_everything_all_runs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

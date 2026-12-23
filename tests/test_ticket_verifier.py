@@ -8,6 +8,8 @@ import json
 import os
 import shutil
 import signal
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -237,6 +239,7 @@ def test_accepts_exactly_what_the_runner_sends(host: Host) -> None:
         (["--", "python3", "-c", "print('a b')"], []),
         (["--", "python3", "-c", "print('a b')"], ["--"]),
         (["--", "python3"], ["--", "A=b"]),
+        (["--", "python3"], ["--", "-"]),
     ],
 )
 def test_bad_arguments_are_refused(host: Host, old: list[str], new: list[str]) -> None:
@@ -248,9 +251,14 @@ def test_bad_arguments_are_refused(host: Host, old: list[str], new: list[str]) -
     assert refused.value.code == 2
 
 
-@pytest.mark.parametrize("option", ["--kernel", "--rootfs", "--chroot-base-dir", "--workdir"])
-def test_relative_paths_are_refused(host: Host, option: str) -> None:
+@pytest.mark.parametrize(
+    "option", ["--spec", "--env-file", "--kernel", "--rootfs", "--chroot-base-dir", "--workdir"]
+)
+def test_relative_paths_are_refused(
+    host: Host, option: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # They would resolve inside the untrusted checkout.
+    monkeypatch.chdir(host.root / "repo")
     argv = host.argv()
     argv[argv.index(option) + 1] = "a.txt"
     with pytest.raises(SystemExit):
@@ -427,11 +435,26 @@ def test_attestation_passes_the_runner(
     # What the guest agent does with it.
     shell = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
     assert (shell.returncode, shell.stdout) == (0, "a b\n"), shell.stderr
-    assert command.startswith("exec env ") and command.endswith(
+    assert command.startswith("exec env -- ") and command.endswith(
         " python3 -c 'print('\"'\"'a b'\"'\"')'"
     )
     assert f"PATH={GUEST_PATH}" in command
     assert not host.leftovers()
+
+
+def test_program_name_is_never_an_option_of_env(
+    host: Host, vm: FakeVM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    program = host.root / "-i"
+    program.write_text('#!/bin/sh\necho "ran $1"\n')
+    program.chmod(0o755)
+    request = replace(parse_request(host.argv()), env={}, command=("-i", "x"))
+    run_verifier(request, slot_dir=host.root / "slots", cgroup_root=host.root / "cgroup")
+    (command,) = vm.commands
+    assert command == "exec env -- -i x"
+    monkeypatch.setenv("PATH", f"{host.root}:{HOST_PATH}")
+    shell = subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=False)
+    assert (shell.returncode, shell.stdout) == (0, "ran x\n"), shell.stderr
 
 
 def test_attestation_describes_the_images_in_the_jail(host: Host, vm: FakeVM) -> None:
@@ -526,6 +549,31 @@ def test_writable_root_stops_before_untrusted_code(host: Host, vm: FakeVM) -> No
     assert not vm.commands and not host.leftovers()
 
 
+def test_an_existing_jail_is_never_removed(host: Host, vm: FakeVM) -> None:
+    foreign = host.root / "jails/tc-00000000"
+    foreign.mkdir(parents=True)
+    (foreign / "keep").write_text("keep")
+    with pytest.raises(FileExistsError):
+        host.run()
+    assert (foreign / "keep").read_text() == "keep"
+    assert not vm.calls and (host.root / "slots/0").read_bytes() == b""
+
+
+def test_a_failed_record_leaves_no_jail(
+    host: Host, vm: FakeVM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def partial(slot: JailSlot, _vm_id: str, jail: Path) -> None:
+        assert jail.is_dir()
+        os.pwrite(slot.fd, b'{"vm', 0)
+        raise OSError(errno.ENOSPC, "disk full")
+
+    monkeypatch.setattr(JailSlot, "record", partial)
+    with pytest.raises(OSError, match="disk full"):
+        host.run()
+    assert not vm.calls and not host.leftovers()
+    assert (host.root / "slots/0").read_bytes() == b""
+
+
 def test_signal_removes_the_jail(host: Host, vm: FakeVM) -> None:
     vm.reply = Stopped(signal.SIGTERM)
     with pytest.raises(Stopped):
@@ -545,6 +593,116 @@ def test_unclean_teardown_is_never_attested(
     assert VM_ID in capsys.readouterr().err
     # The record stays, so the uid is not reused until the VM is gone.
     assert VM_ID in (host.root / "slots/0").read_text()
+
+
+# --- work disk --------------------------------------------------------------
+
+
+def _mke2fs(base: Path, body: str) -> Path:
+    tool = base / "bin/mke2fs"
+    tool.write_text(f"#!/bin/sh\n{body}\n")
+    tool.chmod(0o755)
+    return tool
+
+
+@pytest.fixture
+def session(base: Path, monkeypatch: pytest.MonkeyPatch) -> FirecrackerInteractiveSession:
+    """An unjailed session whose mke2fs lists the packed tree in the disk file."""
+    for name in ("firecracker", "kernel", "rootfs"):
+        (base / name).touch()
+    (base / "bin").mkdir()
+    _mke2fs(base, 'while [ "$1" != -d ]; do shift; done; ls -l "$2/repo" > "$3"')
+    monkeypatch.setattr(firecracker, "HOST_PATH", str(base / "bin"))
+    (base / "repo").mkdir()
+    (base / "repo/a.txt").write_text("a")
+
+    def launcher(_session: FirecrackerInteractiveSession) -> subprocess.Popen[bytes]:
+        raise AssertionError("must not start")
+
+    return FirecrackerInteractiveSession(
+        VM_ID,
+        base / "jail",
+        base / "firecracker",
+        base / "kernel",
+        base / "rootfs",
+        1,
+        128,
+        None,
+        launcher=launcher,
+    )
+
+
+def test_work_disk_keeps_symlinks_and_uses_the_host_path(
+    base: Path, session: FirecrackerInteractiveSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    planted = base / "planted"
+    planted.mkdir()
+    (planted / "mke2fs").write_text("#!/bin/sh\nexit 9\n")
+    (planted / "mke2fs").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{planted}:{HOST_PATH}")
+    # Copied as a link, so its target is never opened.
+    (base / "repo/link").symlink_to("/dev/zero")
+    listing = session.prepare_work_disk(None, base / "repo").read_text()
+    assert "a.txt" in listing and "link -> /dev/zero" in listing
+
+
+@pytest.mark.parametrize("kind", ["fifo", "socket", "character", "block"])
+def test_work_disk_refuses_special_files_unopened(
+    base: Path, session: FirecrackerInteractiveSession, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    special = base / "repo/special"
+    if kind == "fifo":
+        os.mkfifo(special)
+    elif kind == "socket":
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(special))
+    else:
+        # Only root can create devices, so this file just looks like one.
+        special.touch()
+        real_lstat = os.lstat
+        device = stat.S_IFCHR if kind == "character" else stat.S_IFBLK
+
+        def lstat(path: str | Path, *, dir_fd: int | None = None) -> os.stat_result:
+            info = real_lstat(path, dir_fd=dir_fd)
+            if Path(path).name != "special":
+                return info
+            return os.stat_result((device | 0o666, *info[1:]))
+
+        monkeypatch.setattr(firecracker.os, "lstat", lstat)
+    copied: list[str] = []
+    real_copy = shutil.copy2
+
+    def copy(src: str, dst: str, *, follow_symlinks: bool) -> str:
+        copied.append(Path(src).name)
+        return real_copy(src, dst, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(firecracker.shutil, "copy2", copy)
+    with pytest.raises(ValueError, match="special: not a regular file"):
+        session.prepare_work_disk(None, base / "repo")
+    assert "special" not in copied
+    assert not (session.run_dir / "work.ext4").exists()
+
+
+def test_work_disk_failure_shows_the_end_of_stderr(
+    base: Path, session: FirecrackerInteractiveSession
+) -> None:
+    _mke2fs(base, "head -c 100000 /dev/zero | tr '\\0' x >&2; echo 'no space left' >&2; exit 3")
+    with pytest.raises(subprocess.CalledProcessError, match="no space left") as failed:
+        session.prepare_work_disk(None, base / "repo")
+    assert failed.value.returncode == 3
+    assert len(failed.value.stderr) <= firecracker._MAX_TOOL_STDERR_BYTES
+
+
+def test_work_disk_needs_a_trusted_mke2fs(
+    base: Path, session: FirecrackerInteractiveSession
+) -> None:
+    tool = base / "bin/mke2fs"
+    tool.chmod(0o777)
+    with pytest.raises(ValueError, match="writable"):
+        session.prepare_work_disk(None, base / "repo")
+    tool.unlink()
+    with pytest.raises(RuntimeError, match="mke2fs: not found"):
+        session.prepare_work_disk(None, base / "repo")
 
 
 # --- uid slots --------------------------------------------------------------
@@ -682,7 +840,9 @@ def test_main_reports_a_failure_without_an_attestation(
     monkeypatch.setattr(ticket_verifier, "KVM", host.root / "no-kvm")
     monkeypatch.setattr(ticket_verifier.os, "geteuid", lambda: 0)
     monkeypatch.setattr(ticket_verifier, "_trusted", _always)
+    monkeypatch.chdir(host.root / "repo")
     assert ticket_verifier.main(host.argv()) == 1
+    assert Path.cwd() == Path("/")
     out, err = capsys.readouterr()
     assert out == "" and "not accessible" in err
 
@@ -704,6 +864,30 @@ def test_script_ignores_code_planted_in_the_checkout(base: Path) -> None:
     )
     assert done.returncode == 0, done.stderr
     assert "--json-attestation" in done.stdout
+
+
+@pytest.mark.parametrize("config", [None, "", "home = {home}\n"])
+def test_script_enters_the_venv_at_most_once(base: Path, config: str | None) -> None:
+    system = Path(sys.executable).resolve()
+    script = base / "scripts/verifier.py"
+    script.parent.mkdir()
+    shutil.copyfile(SCRIPT, script)
+    package = base / "src/swarmlab/sandbox"
+    package.mkdir(parents=True)
+    (package / "ticket_verifier.py").write_text(
+        "import sys\ndef main():\n    print(sys.executable)\n    return 0\n"
+    )
+    python = base / ".venv/bin/python"
+    python.parent.mkdir(parents=True)
+    # As in a real environment, this resolves to the interpreter that is already running.
+    python.symlink_to(system)
+    if config is not None:
+        (base / ".venv/pyvenv.cfg").write_text(config.format(home=system.parent))
+    done = subprocess.run(
+        [str(system), "-IB", str(script)], capture_output=True, text=True, timeout=30, check=False
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == str(system if config is None else python)
 
 
 def test_verifier_is_frozen() -> None:

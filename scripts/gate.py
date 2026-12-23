@@ -26,10 +26,13 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
+from types import FrameType
 from typing import Literal, TypedDict, cast
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -44,6 +47,7 @@ DEFAULT_GATE_TIMEOUT_SECONDS = 600.0
 # From best to worst.
 VALID_VERDICTS = ("PASSED", "FAILED", "INFRA_FAIL")
 MAX_JOBS = 64
+CANCEL_POLL_SECONDS = 0.2
 
 # Seconds per test file measured on hosted runners (2026-12-22), used only to
 # balance `test --shard i/n`. A stale or missing entry can skew the balance but can
@@ -378,6 +382,52 @@ def _terminate_process_group(proc: subprocess.Popen[str]) -> tuple[str, str]:
     return stdout_text or "", stderr_text or ""
 
 
+class Cancelled(BaseException):
+    """The run was interrupted. Not an ``Exception``, so no gate can report it as a result."""
+
+
+# Set once the run must stop. Commands poll it, and none starts afterwards.
+_cancel = threading.Event()
+# Commands whose process group is not yet known to be gone.
+_active: set[subprocess.Popen[str]] = set()
+_active_lock = threading.Lock()
+
+
+@contextlib.contextmanager
+def _cancel_on_signals() -> Generator[list[int]]:
+    """Turn SIGINT and SIGTERM into ``Cancelled``. Yields a list that receives the signal.
+
+    Commands run in their own sessions, so a terminal's Ctrl-C does not reach them. The
+    handler only sets a flag: an exception raised from it could strike between starting a
+    command and recording it.
+    """
+    received: list[int] = []
+
+    def on_signal(signum: int, _frame: FrameType | None) -> None:
+        # Later signals must not interrupt the cleanup, nor re-enter Event.set().
+        if not received:
+            received.append(signum)
+            _cancel.set()
+
+    _cancel.clear()
+    previous = {
+        signum: signal.signal(signum, on_signal) for signum in (signal.SIGINT, signal.SIGTERM)
+    }
+    try:
+        yield received
+        if received:
+            raise Cancelled
+    finally:
+        # Normally empty. Every worker has ended, so nothing else uses these processes.
+        with _active_lock:
+            left = list(_active)
+            _active.clear()
+        for proc in left:
+            _terminate_process_group(proc)
+        for signum, handler in previous.items():
+            signal.signal(signum, signal.SIG_DFL if handler is None else handler)
+
+
 def _run_with_process_group_timeout(
     cmd: list[str],
     *,
@@ -386,26 +436,48 @@ def _run_with_process_group_timeout(
     timeout_seconds: float,
     stdin_input: str | None = None,
 ) -> tuple[int, str, str, bool]:
-    """Run a command in its own process group so timeouts terminate all descendants."""
-    proc = subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        env=env,
-        stdin=subprocess.PIPE if stdin_input is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=(os.name != "nt"),
-    )
-    try:
-        stdout_text, stderr_text = proc.communicate(
-            input=stdin_input,
-            timeout=max(0.001, timeout_seconds),
+    """Run a command in its own process group.
+
+    A timeout, a cancelled run and any other exception terminate all its descendants.
+    """
+    with _active_lock:
+        if _cancel.is_set():
+            raise Cancelled
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.PIPE if stdin_input is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=(os.name != "nt"),
         )
-        return proc.returncode, stdout_text, stderr_text, False
-    except subprocess.TimeoutExpired:
-        stdout_text, stderr_text = _terminate_process_group(proc)
-        return 124, stdout_text, stderr_text, True
+        _active.add(proc)
+    deadline = time.monotonic() + max(0.001, timeout_seconds)
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            try:
+                stdout_text, stderr_text = proc.communicate(
+                    input=stdin_input,
+                    timeout=max(0.001, min(remaining, CANCEL_POLL_SECONDS)),
+                )
+                return proc.returncode, stdout_text, stderr_text, False
+            except subprocess.TimeoutExpired:
+                # The next call resumes without losing output. Input may be passed only once.
+                stdin_input = None
+            if _cancel.is_set():
+                raise Cancelled
+            if time.monotonic() >= deadline:
+                stdout_text, stderr_text = _terminate_process_group(proc)
+                return 124, stdout_text, stderr_text, True
+    except BaseException:
+        _terminate_process_group(proc)
+        raise
+    finally:
+        with _active_lock:
+            _active.discard(proc)
 
 
 def _run_gate(
@@ -559,11 +631,18 @@ def _run_gates_parallel(
         total = min(2 * jobs, len(_discover_test_files())) or 1
         (command,) = gates["test"]
         units += [("test", [[*command, *_shard_args(i + 1, total)]]) for i in range(total)]
-    with ThreadPoolExecutor(jobs) as pool:
+    pool = ThreadPoolExecutor(jobs)
+    try:
         futures = [
             pool.submit(_run_gate, name, cmds, timeout_seconds, before_hash) for name, cmds in units
         ]
         results = [future.result() for future in futures]
+    except BaseException:
+        _cancel.set()
+        raise
+    finally:
+        # On success nothing is queued. Otherwise each worker first terminates its command.
+        pool.shutdown(wait=True, cancel_futures=True)
 
     for index, (name, cmds) in enumerate(units):
         if name != "test" or results[index].get("verdict") != "FAILED":
@@ -852,20 +931,26 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.monotonic()
     summary: list[GateResult] | None = None
     smithers_error = ""
-    if jobs == 1 and not args.no_smithers and _smithers_available():
-        summary, smithers_error = _run_gates_smithers(targets, gates, timeout_seconds)
-        if summary is None:
-            print(
-                f"smithers sidecar unavailable, running in Python: {smithers_error}",
-                file=sys.stderr,
-            )
     orchestrator: Orchestrator = "smithers"
-    if summary is None:
-        orchestrator = "python-fallback"
-        if jobs > 1:
-            summary = _run_gates_parallel(targets, gates, timeout_seconds, jobs)
-        else:
-            summary = [_run_gate(name, gates[name], timeout_seconds) for name in targets]
+    received: list[int] = []
+    try:
+        with _cancel_on_signals() as received:
+            if jobs == 1 and not args.no_smithers and _smithers_available():
+                summary, smithers_error = _run_gates_smithers(targets, gates, timeout_seconds)
+                if summary is None:
+                    print(
+                        f"smithers sidecar unavailable, running in Python: {smithers_error}",
+                        file=sys.stderr,
+                    )
+            if summary is None:
+                orchestrator = "python-fallback"
+                if jobs > 1:
+                    summary = _run_gates_parallel(targets, gates, timeout_seconds, jobs)
+                else:
+                    summary = [_run_gate(name, gates[name], timeout_seconds) for name in targets]
+    except Cancelled:
+        print(f"stopped by signal {received[0]}, no receipt written", file=sys.stderr)
+        return 128 + received[0]
     total_seconds = round(time.monotonic() - t0, 3)
 
     all_ok, summary = _evaluate_expected_targets(targets, summary)

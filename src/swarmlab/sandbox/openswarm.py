@@ -590,9 +590,9 @@ class OpenSwarmJailedRunner:
     def _host_kvm_ready(self) -> bool:
         if not os.access("/dev/kvm", os.R_OK | os.W_OK):
             return False
-        if not shutil.which(self.config.firecracker_bin):
+        if not shutil.which(self.config.firecracker_bin, path=HOST_PATH):
             return False
-        if not shutil.which(self.config.jailer_bin):
+        if not shutil.which(self.config.jailer_bin, path=HOST_PATH):
             return False
         if self.config.kernel_path is not None and not self.config.kernel_path.is_file():
             return False
@@ -617,7 +617,7 @@ class OpenSwarmJailedRunner:
         head_path = Path(head)
         if head_path.is_file():
             return os.access(head_path, os.X_OK)
-        return shutil.which(head) is not None
+        return shutil.which(head, path=HOST_PATH) is not None
 
     def build_firecracker_vm_config(self) -> dict[str, object]:
         """Build a no-network Firecracker microVM machine configuration dictionary."""
@@ -648,9 +648,12 @@ class OpenSwarmJailedRunner:
         """Build the direct jailer invocation wrapping Firecracker."""
         if not re.fullmatch(r"[A-Za-z0-9-]+", vm_id):
             raise ValueError("invalid vm_id for jailer")
-        firecracker_exec = shutil.which(self.config.firecracker_bin) or self.config.firecracker_bin
+        firecracker_exec, jailer_exec = (
+            shutil.which(name, path=HOST_PATH) or name
+            for name in (self.config.firecracker_bin, self.config.jailer_bin)
+        )
         return (
-            self.config.jailer_bin,
+            jailer_exec,
             "--id",
             vm_id,
             "--exec-file",
@@ -952,12 +955,13 @@ class OpenSwarmBackend:
             return False
         if isinstance(self._runner, OpenSwarmJailedRunner):
             return self._runner.is_available()
-        binary = shutil.which(self.config.openswarm_bin)
+        binary = shutil.which(self.config.openswarm_bin, path=HOST_PATH)
         if (
             not binary
             or not os.access("/dev/kvm", os.R_OK | os.W_OK)
             or not all(
-                shutil.which(name) for name in (self.config.firecracker_bin, self.config.jailer_bin)
+                shutil.which(name, path=HOST_PATH)
+                for name in (self.config.firecracker_bin, self.config.jailer_bin)
             )
         ):
             return False
