@@ -1,0 +1,472 @@
+{
+  "tickets": [
+    {
+      "id": "T01",
+      "goal": "Reject a task file whose task_id differs from its filename.",
+      "why": "Reproduced on 2a2d8aa: with a.yaml holding task_id b, TaskBoard.claim_task('a', 'agent-1') loaded and claimed task b.",
+      "kind": "bugfix",
+      "base_sha": "2a2d8aa72067e02fe87c6aadc59e841887969026",
+      "owned_files": [
+        "src/swarmlab/harness/board.py",
+        "tests/test_task_board.py"
+      ],
+      "read_first": [
+        "src/swarmlab/contracts/models.py"
+      ],
+      "depends_on": [],
+      "check": [
+        "pytest",
+        "tests/test_task_board.py"
+      ],
+      "proof": {
+        "rule": "fails_on_base",
+        "command": [
+          "pytest",
+          "tests/test_task_board.py::test_task_id_must_match_filename"
+        ]
+      },
+      "budget": {
+        "turns": 25,
+        "tokens": 400000,
+        "wall_seconds": 480,
+        "usd": 4.0,
+        "attempts": 3
+      },
+      "stop_when": {
+        "success": "The new test and all existing task-board tests pass.",
+        "report": [
+          "The mismatch is already rejected at base_sha.",
+          "A file outside owned_files must change."
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "id": "T02",
+      "goal": "Reject a new task that closes a dependency cycle.",
+      "why": "Reproduced on 2a2d8aa: both two-task (a->b->a) and three-task (a->c->b->a) dependency cycles are accepted by TaskBoard.create_task and ready_tasks() returns empty.",
+      "kind": "bugfix",
+      "base_sha": "2a2d8aa72067e02fe87c6aadc59e841887969026",
+      "owned_files": [
+        "src/swarmlab/harness/board.py",
+        "tests/test_task_board.py"
+      ],
+      "read_first": [
+        "src/swarmlab/contracts/models.py"
+      ],
+      "depends_on": [
+        "T01"
+      ],
+      "check": [
+        "pytest",
+        "tests/test_task_board.py"
+      ],
+      "proof": {
+        "rule": "fails_on_base",
+        "command": [
+          "pytest",
+          "tests/test_task_board.py::test_two_task_cycle_rejected",
+          "tests/test_task_board.py::test_three_task_cycle_rejected"
+        ]
+      },
+      "budget": {
+        "turns": 25,
+        "tokens": 400000,
+        "wall_seconds": 480,
+        "usd": 4.0,
+        "attempts": 3
+      },
+      "stop_when": {
+        "success": "Both cycle tests and all existing task-board tests pass.",
+        "report": [
+          "Rejecting a cycle needs a change to the stored task format."
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "id": "T03",
+      "goal": "Test that a blocked task cannot be completed.",
+      "why": "Verified on 2a2d8aa: the TaskStatus.BLOCKED guard in TaskBoard.complete_task has no test; mutating it to False still passes tests/test_task_board.py.",
+      "kind": "new_test",
+      "base_sha": "2a2d8aa72067e02fe87c6aadc59e841887969026",
+      "owned_files": [
+        "tests/test_task_board_blocked.py"
+      ],
+      "read_first": [
+        "src/swarmlab/harness/board.py",
+        "tests/test_task_board.py"
+      ],
+      "depends_on": [],
+      "check": [
+        "pytest",
+        "tests/test_task_board_blocked.py"
+      ],
+      "proof": {
+        "rule": "catches_mutations",
+        "mutations": [
+          {
+            "path": "src/swarmlab/harness/board.py",
+            "old": "if task.status is TaskStatus.BLOCKED:",
+            "new": "if False:"
+          }
+        ]
+      },
+      "budget": {
+        "turns": 20,
+        "tokens": 300000,
+        "wall_seconds": 480,
+        "usd": 4.0,
+        "attempts": 3
+      },
+      "stop_when": {
+        "success": "The new file passes on base and fails under the mutation.",
+        "report": [
+          "An existing test already covers the guard.",
+          "The guard does not work on base."
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "id": "T04",
+      "goal": "Test coordinator node-report rejections for bad length, short body, invalid payload and unknown node.",
+      "why": "Verified on 2a2d8aa: invalid_content_length, incomplete_request_body, and invalid_heartbeat_payload survive tests/test_cluster_runtime.py when mutated, and unknown_cluster_node has no dedicated error-body assertion.",
+      "kind": "new_test",
+      "base_sha": "2a2d8aa72067e02fe87c6aadc59e841887969026",
+      "owned_files": [
+        "tests/test_coordinator_http_errors.py"
+      ],
+      "read_first": [
+        "src/swarmlab/cluster/coordinator.py",
+        "tests/test_cluster_runtime.py"
+      ],
+      "depends_on": [],
+      "check": [
+        "pytest",
+        "tests/test_coordinator_http_errors.py"
+      ],
+      "proof": {
+        "rule": "catches_mutations",
+        "mutations": [
+          {
+            "path": "src/swarmlab/cluster/coordinator.py",
+            "old": "self._send_json(400, {\"error\": \"invalid_content_length\"})",
+            "new": "self._send_json(200, {\"error\": \"invalid_content_length\"})"
+          },
+          {
+            "path": "src/swarmlab/cluster/coordinator.py",
+            "old": "self._send_json(400, {\"error\": \"incomplete_request_body\"})",
+            "new": "self._send_json(200, {\"error\": \"incomplete_request_body\"})"
+          },
+          {
+            "path": "src/swarmlab/cluster/coordinator.py",
+            "old": "self._send_json(422, {\"error\": \"invalid_heartbeat_payload\"})",
+            "new": "self._send_json(200, {\"error\": \"invalid_heartbeat_payload\"})"
+          },
+          {
+            "path": "src/swarmlab/cluster/coordinator.py",
+            "old": "self._send_json(403, {\"error\": \"unknown_cluster_node\"})",
+            "new": "self._send_json(200, {\"error\": \"unknown_cluster_node\"})"
+          }
+        ]
+      },
+      "budget": {
+        "turns": 25,
+        "tokens": 400000,
+        "wall_seconds": 480,
+        "usd": 4.0,
+        "attempts": 3
+      },
+      "stop_when": {
+        "success": "The new file passes on base and fails under each mutation.",
+        "report": [
+          "A response differs from the source on base.",
+          "Loopback is unavailable."
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "id": "T05",
+      "goal": "Test that non-numeric, zero and negative max_events values are rejected.",
+      "why": "Verified on 2a2d8aa: invalid max_events values have no test; mutating `if parsed_max < 1:` to `if False:` still passes tests/test_cluster_runtime.py.",
+      "kind": "new_test",
+      "base_sha": "2a2d8aa72067e02fe87c6aadc59e841887969026",
+      "owned_files": [
+        "tests/test_coordinator_event_params.py"
+      ],
+      "read_first": [
+        "src/swarmlab/cluster/coordinator.py",
+        "tests/test_cluster_runtime.py"
+      ],
+      "depends_on": [],
+      "check": [
+        "pytest",
+        "tests/test_coordinator_event_params.py"
+      ],
+      "proof": {
+        "rule": "catches_mutations",
+        "mutations": [
+          {
+            "path": "src/swarmlab/cluster/coordinator.py",
+            "old": "if parsed_max < 1:",
+            "new": "if False:"
+          }
+        ]
+      },
+      "budget": {
+        "turns": 20,
+        "tokens": 300000,
+        "wall_seconds": 480,
+        "usd": 4.0,
+        "attempts": 3
+      },
+      "stop_when": {
+        "success": "The new file passes on base and fails under the mutation.",
+        "report": [
+          "An invalid value is accepted on base.",
+          "Loopback is unavailable."
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "id": "T06",
+      "goal": "Test slot lease expiry and reuse, a missing shard, and a slot outside the shard range.",
+      "why": "Verified on 2a2d8aa: CoordinatorStateStore lease expiry retirement, missing-shard, and slot-range checks have no tests; mutating the expiry UPDATE still passes tests/test_coordinator_scale.py.",
+      "kind": "new_test",
+      "base_sha": "2a2d8aa72067e02fe87c6aadc59e841887969026",
+      "owned_files": [
+        "tests/test_coordinator_leases.py"
+      ],
+      "read_first": [
+        "src/swarmlab/cluster/coordinator.py",
+        "tests/test_coordinator_scale.py"
+      ],
+      "depends_on": [],
+      "check": [
+        "pytest",
+        "tests/test_coordinator_leases.py"
+      ],
+      "proof": {
+        "rule": "catches_mutations",
+        "mutations": [
+          {
+            "path": "src/swarmlab/cluster/coordinator.py",
+            "old": "UPDATE slot_leases SET state = 'expired' ",
+            "new": "UPDATE slot_leases SET state = 'active' "
+          }
+        ]
+      },
+      "budget": {
+        "turns": 25,
+        "tokens": 400000,
+        "wall_seconds": 480,
+        "usd": 4.0,
+        "attempts": 3
+      },
+      "stop_when": {
+        "success": "The new file passes on base with the injected clock and fails under the mutation.",
+        "report": [
+          "The test needs a real sleep."
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "id": "T07",
+      "goal": "Test spend on an unknown shard and non-increasing ramp stages.",
+      "why": "Verified on 2a2d8aa: both the unknown-shard KeyError in record_shard_spend and the strictly-increasing stages check in plan_density_ramp survive tests/test_coordinator_scale.py when mutated.",
+      "kind": "new_test",
+      "base_sha": "2a2d8aa72067e02fe87c6aadc59e841887969026",
+      "owned_files": [
+        "tests/test_coordinator_scale.py"
+      ],
+      "read_first": [
+        "src/swarmlab/cluster/coordinator.py"
+      ],
+      "depends_on": [],
+      "check": [
+        "pytest",
+        "tests/test_coordinator_scale.py"
+      ],
+      "proof": {
+        "rule": "catches_mutations",
+        "mutations": [
+          {
+            "path": "src/swarmlab/cluster/coordinator.py",
+            "old": "if row is None:\n                    raise KeyError(",
+            "new": "if row is None:\n                    raise ValueError("
+          },
+          {
+            "path": "src/swarmlab/cluster/coordinator.py",
+            "old": "if type(target) is not int or target <= prev:",
+            "new": "if type(target) is not int:"
+          }
+        ]
+      },
+      "budget": {
+        "turns": 20,
+        "tokens": 300000,
+        "wall_seconds": 480,
+        "usd": 4.0,
+        "attempts": 3
+      },
+      "stop_when": {
+        "success": "The file passes on base and fails under each mutation.",
+        "report": [
+          "An existing assertion would have to change."
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "id": "T08",
+      "goal": "Make test_exhaustive_control_graph at least 30% faster without reducing what it checks.",
+      "why": "Measured on 2a2d8aa at 13.84s (127,633 control states), with 1.4 million dataclass replacements under profiling.",
+      "kind": "test_speed",
+      "base_sha": "2a2d8aa72067e02fe87c6aadc59e841887969026",
+      "owned_files": [
+        "tests/test_itf_jobticket.py"
+      ],
+      "read_first": [
+        "src/swarmlab/core/jobticket.py"
+      ],
+      "depends_on": [],
+      "check": [
+        "pytest",
+        "tests/test_itf_jobticket.py"
+      ],
+      "proof": {
+        "rule": "same_tests_faster",
+        "command": [
+          "pytest",
+          "tests/test_itf_jobticket.py::test_exhaustive_control_graph"
+        ],
+        "mutations": [
+          {
+            "path": "src/swarmlab/core/jobticket.py",
+            "old": "stale = t.execId // 10 < s.epoch",
+            "new": "stale = False"
+          }
+        ],
+        "claims": [
+          "The printed control-state count is unchanged (127633 control states).",
+          "The asserted phase set is unchanged."
+        ],
+        "min_speedup_percent": 30
+      },
+      "budget": {
+        "turns": 30,
+        "tokens": 600000,
+        "wall_seconds": 480,
+        "usd": 4.0,
+        "attempts": 3
+      },
+      "stop_when": {
+        "success": "The same states and phases are checked, the mutation is caught, and the test is 30% faster.",
+        "report": [
+          "The speedup needs fewer states or a change to src/swarmlab/core/jobticket.py."
+        ]
+      },
+      "risk": "sensitive"
+    },
+    {
+      "id": "T09",
+      "goal": "Make test_shrink at least 30% faster while keeping one real end-to-end shrink.",
+      "why": "Measured on 2a2d8aa at 4.06s, running about 60 subprocesses.",
+      "kind": "test_speed",
+      "base_sha": "2a2d8aa72067e02fe87c6aadc59e841887969026",
+      "owned_files": [
+        "tests/test_differential_oracle.py"
+      ],
+      "read_first": [
+        "src/swarmlab/adapters/differential.py",
+        "src/swarmlab/sandbox/_oracle.py"
+      ],
+      "depends_on": [],
+      "check": [
+        "pytest",
+        "tests/test_differential_oracle.py"
+      ],
+      "proof": {
+        "rule": "same_tests_faster",
+        "command": [
+          "pytest",
+          "tests/test_differential_oracle.py::test_shrink"
+        ],
+        "mutations": [
+          {
+            "path": "src/swarmlab/sandbox/_oracle.py",
+            "old": "current = trial",
+            "new": "current = current"
+          },
+          {
+            "path": "src/swarmlab/adapters/differential.py",
+            "old": "return replace(case, stdin_bytes=b\"\".join(parts))",
+            "new": "return case"
+          }
+        ],
+        "claims": [
+          "The minimal case is still DifferentialCase(\"big\", b\"BAD\\n\").",
+          "One shrink still runs real subprocesses end to end."
+        ],
+        "min_speedup_percent": 30
+      },
+      "budget": {
+        "turns": 30,
+        "tokens": 600000,
+        "wall_seconds": 480,
+        "usd": 4.0,
+        "attempts": 3
+      },
+      "stop_when": {
+        "success": "The same minimal case is found, both mutations are caught, and the test is 30% faster.",
+        "report": [
+          "The speedup needs a change to the shrinker itself."
+        ]
+      },
+      "risk": "sensitive"
+    },
+    {
+      "id": "T10",
+      "goal": "Add an opt-in setting that makes the four skipped Envoy tests fail when Envoy is missing.",
+      "why": "Verified on 2a2d8aa: test_live_19100, test_live_19101, test_live_19102, and test_live_19103 in tests/test_authz_dns_pep.py skip silently when Envoy is missing, so a gap looks green.",
+      "kind": "bugfix",
+      "base_sha": "2a2d8aa72067e02fe87c6aadc59e841887969026",
+      "owned_files": [
+        "tests/test_authz_dns_pep.py"
+      ],
+      "read_first": [
+        "src/swarmlab/sandbox/envoy_config.py"
+      ],
+      "depends_on": [],
+      "check": [
+        "pytest",
+        "tests/test_authz_dns_pep.py"
+      ],
+      "proof": {
+        "rule": "fails_on_base",
+        "command": [
+          "pytest",
+          "tests/test_authz_dns_pep.py::test_required_envoy_missing_fails"
+        ]
+      },
+      "budget": {
+        "turns": 20,
+        "tokens": 300000,
+        "wall_seconds": 480,
+        "usd": 4.0,
+        "attempts": 3
+      },
+      "stop_when": {
+        "success": "Unset still skips, and set without Envoy fails with a clear message.",
+        "report": [
+          "The setting would need a CI or conftest.py change."
+        ]
+      },
+      "risk": "sensitive"
+    }
+  ]
+}
