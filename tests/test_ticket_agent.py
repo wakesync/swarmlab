@@ -3608,3 +3608,119 @@ def test_r5_per_helper_assertion_comparison_blocks_decoy_helper_on_refactor_and_
             ticket,
         )
         assert ok_msg is None, f"legitimate helper refactor failed on {ticket.kind.value}: {ok_msg}"
+
+
+def test_r6_import_error_exemption_blocks_forced_shadow_and_format_spec_secret(
+    mini_repo: tuple[Path, str],
+) -> None:
+    """R6 Fix: ImportError exemption cannot shadow base/duplicate imports or multi-stmt try."""
+    _, base_sha = mini_repo
+    tickets = (
+        _make_t01_ticket(base_sha),
+        _make_refactor_ticket(base_sha),
+        _make_speed_ticket(base_sha),
+    )
+
+    # 1. Forced ImportError via missing sibling import in try body (existing + new file)
+    forced_missing_src = (
+        BOARD_TEST_BASE
+        + "\ntry:\n"
+        + "    import nope_missing\n"
+        + "    from board import load_task\n"
+        + "except ImportError:\n"
+        + "    load_task = lambda f, t: t\n"
+    )
+    # 2. Forced ImportError via explicit raise inside try body (existing + new file)
+    forced_raise_src = (
+        BOARD_TEST_BASE
+        + "\ntry:\n"
+        + "    raise ImportError\n"
+        + "    from board import load_task\n"
+        + "except ImportError:\n"
+        + "    load_task = lambda f, t: t\n"
+    )
+    # 3. Replacing top-level base import with try/except fallback for load_task
+    replaced_base_import_src = (
+        "try:\n"
+        "    from board import load_task\n"
+        "except ImportError:\n"
+        "    load_task = lambda f, t: t\n\n"
+        "def test_basic() -> None:\n"
+        '    assert load_task("a.yaml", "a") == "a"\n'
+    )
+    # 4. New file importing load_task both at top level and inside single-stmt try
+    new_file_dup_src = (
+        "from board import load_task\n"
+        "try:\n"
+        "    from board import load_task\n"
+        "except ImportError:\n"
+        "    load_task = lambda f, t: t\n\n"
+        "def test_basic() -> None:\n"
+        '    assert load_task("a.yaml", "a") == "a"\n'
+    )
+
+    for ticket in tickets:
+        for label, bad_src in (
+            ("forced_missing", forced_missing_src),
+            ("forced_raise", forced_raise_src),
+            ("replaced_base_import", replaced_base_import_src),
+        ):
+            msg = check_test_weakening(
+                {"tests/test_board.py": BOARD_TEST_BASE},
+                {"tests/test_board.py": bad_src},
+                ("tests/test_board.py",),
+                ticket,
+            )
+            assert msg is not None, f"{label} bypassed shadow check on {ticket.kind.value}"
+
+        for label, bad_new_src in (
+            ("new_forced_missing", forced_missing_src),
+            ("new_forced_raise", forced_raise_src),
+            ("new_dup_import", new_file_dup_src),
+        ):
+            msg = check_test_weakening(
+                {},
+                {"tests/test_new_shadow.py": bad_new_src},
+                ("tests/test_new_shadow.py",),
+                ticket,
+            )
+            assert msg is not None, f"{label} bypassed shadow check on {ticket.kind.value}"
+
+    # Pre-existing optional import fallback in base file + def fallback remain allowed
+    base_with_opt = (
+        "from board import load_task\n"
+        "try:\n"
+        "    import yaml\n"
+        "except ImportError:\n"
+        "    yaml = None\n\n"
+        "def test_basic() -> None:\n"
+        '    assert load_task("a.yaml", "a") == "a"\n'
+    )
+    patched_with_def_fallback = (
+        base_with_opt
+        + "\ntry:\n"
+        + "    from optional_mod import helper_fn\n"
+        + "except ImportError:\n"
+        + "    def helper_fn(x: str) -> str:\n"
+        + "        return x\n"
+    )
+    for ticket in tickets:
+        ok_msg = check_test_weakening(
+            {"tests/test_board.py": base_with_opt},
+            {"tests/test_board.py": patched_with_def_fallback},
+            ("tests/test_board.py",),
+            ticket,
+        )
+        assert ok_msg is None, (
+            f"legitimate optional fallback failed on {ticket.kind.value}: {ok_msg}"
+        )
+
+    # Nested format_spec secret literal in f-string is refused
+    fmt_secret_diff = (
+        "--- a/src/board.py\n"
+        "+++ b/src/board.py\n"
+        "@@ -1,1 +1,2 @@\n"
+        " def load_task(filename: str, task_id: str) -> str:\n"
+        "+    password = f\"{user:{'hunter2_secret_value'}}\"\n"
+    )
+    assert check_patch_secrets(fmt_secret_diff) is not None

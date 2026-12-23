@@ -1425,16 +1425,97 @@ def _is_import_error_handler(handler: ast.ExceptHandler) -> bool:
     return _dotted_name(handler.type) in allowed
 
 
-def _count_import_shadows(tree: ast.Module, imported: set[str]) -> int:
+def _import_counts_in_stmts(stmts: Sequence[ast.stmt]) -> Counter[str]:
+    """Count how many import bindings exist for each symbol in ``stmts``."""
+    counts: Counter[str] = Counter()
+    stack: list[ast.stmt] = list(stmts)
+    while stack:
+        stmt = stack.pop()
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                bound = alias.asname or alias.name.split(".", 1)[0]
+                if bound != "*":
+                    counts[bound] += 1
+        elif isinstance(stmt, ast.ImportFrom):
+            for alias in stmt.names:
+                bound = alias.asname or alias.name
+                if bound != "*":
+                    counts[bound] += 1
+        elif isinstance(stmt, (ast.If, ast.While, ast.For, ast.AsyncFor)):
+            stack.extend(stmt.body)
+            stack.extend(stmt.orelse)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            stack.extend(stmt.body)
+        elif isinstance(stmt, ast.Try):
+            stack.extend(stmt.body)
+            for handler in stmt.handlers:
+                stack.extend(handler.body)
+            stack.extend(stmt.orelse)
+            stack.extend(stmt.finalbody)
+        elif isinstance(stmt, ast.Match):
+            for case in stmt.cases:
+                stack.extend(case.body)
+    return counts
+
+
+def _is_optional_import_try(stmt: ast.Try) -> bool:
+    """Return True if ``stmt`` is a pure single-import ``try ... except ImportError`` block."""
+    return (
+        len(stmt.body) == 1
+        and isinstance(stmt.body[0], (ast.Import, ast.ImportFrom))
+        and any(_is_import_error_handler(handler) for handler in stmt.handlers)
+    )
+
+
+def _non_fallback_imported_names(tree: ast.Module) -> set[str]:
+    """Return top-level names imported outside a pure optional-import ``try`` block."""
+    names: set[str] = set()
+    stack: list[ast.stmt] = list(tree.body)
+    while stack:
+        stmt = stack.pop()
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                bound = alias.asname or alias.name.split(".", 1)[0]
+                if bound != "*":
+                    names.add(bound)
+        elif isinstance(stmt, ast.ImportFrom):
+            for alias in stmt.names:
+                bound = alias.asname or alias.name
+                if bound != "*":
+                    names.add(bound)
+        elif isinstance(stmt, (ast.If, ast.While, ast.For, ast.AsyncFor)):
+            stack.extend(stmt.body)
+            stack.extend(stmt.orelse)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            stack.extend(stmt.body)
+        elif isinstance(stmt, ast.Try):
+            if not _is_optional_import_try(stmt):
+                stack.extend(stmt.body)
+            for handler in stmt.handlers:
+                stack.extend(handler.body)
+            stack.extend(stmt.orelse)
+            stack.extend(stmt.finalbody)
+        elif isinstance(stmt, ast.Match):
+            for case in stmt.cases:
+                stack.extend(case.body)
+    return names
+
+
+def _count_import_shadows(
+    tree: ast.Module,
+    imported: set[str],
+    protected: set[str] | frozenset[str] = frozenset(),
+) -> int:
     """Count module-level definitions/assignments shadowing imported symbols."""
     if not imported:
         return 0
+    import_counts = _import_counts_in_stmts(tree.body)
     count = 0
     stack: list[tuple[ast.stmt, frozenset[str]]] = [(s, frozenset()) for s in tree.body]
     while stack:
         stmt, exempt = stack.pop()
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            if stmt.name in imported:
+            if stmt.name in imported and stmt.name not in exempt:
                 count += 1
         elif isinstance(stmt, ast.Assign):
             for target in stmt.targets:
@@ -1452,10 +1533,17 @@ def _count_import_shadows(tree: ast.Module, imported: set[str]) -> int:
             stack.extend((s, exempt) for s in stmt.body)
         elif isinstance(stmt, ast.Try):
             stack.extend((s, exempt) for s in stmt.body)
-            try_imported = _imported_names_in_stmts(stmt.body)
+            try_exempt: frozenset[str] = frozenset()
+            if _is_optional_import_try(stmt):
+                try_imported = _imported_names_in_stmts(stmt.body)
+                try_exempt = frozenset(
+                    name
+                    for name in try_imported
+                    if name not in protected and import_counts.get(name, 0) == 1
+                )
             for handler in stmt.handlers:
                 handler_exempt = (
-                    exempt | try_imported if _is_import_error_handler(handler) else exempt
+                    exempt | try_exempt if _is_import_error_handler(handler) else exempt
                 )
                 stack.extend((s, handler_exempt) for s in handler.body)
             stack.extend((s, exempt) for s in stmt.orelse)
@@ -1829,6 +1917,7 @@ def check_test_weakening(
         base_env = _module_sequence_lengths(base_tree)
         base_env_vars = _collect_env_tainted_names(base_tree)
         base_imports = _imported_names(base_tree)
+        base_protected_imports = _non_fallback_imported_names(base_tree)
         known_test_names = set(base_fns) | set(patched_fns)
         known_imports = base_imports | patched_imports
 
@@ -1850,9 +1939,9 @@ def check_test_weakening(
             base_tree, base_aliases
         ):
             return f"test weakening: added autouse fixture in {path!r}"
-        if _count_import_shadows(patched_tree, known_imports) > _count_import_shadows(
-            base_tree, base_imports
-        ):
+        if _count_import_shadows(
+            patched_tree, known_imports, base_protected_imports
+        ) > _count_import_shadows(base_tree, base_imports):
             return (
                 f"test weakening: module-level redefinition shadowing imported symbol in {path!r}"
             )
@@ -2214,14 +2303,19 @@ def _extract_literal_secret(expr: ast.expr) -> str | None:
             return None
         return None
     if isinstance(expr, ast.FormattedValue):
-        return _extract_literal_secret(expr.value)
+        inner = _extract_literal_secret(expr.value)
+        if inner is not None:
+            return inner
+        if expr.format_spec is not None:
+            return _extract_literal_secret(expr.format_spec)
+        return None
     if isinstance(expr, ast.JoinedStr):
         parts: list[str] = []
         for v in expr.values:
             if isinstance(v, ast.Constant) and isinstance(v.value, str):
                 parts.append(v.value)
             elif isinstance(v, ast.FormattedValue):
-                inner = _extract_literal_secret(v.value)
+                inner = _extract_literal_secret(v)
                 if inner is not None:
                     parts.append(inner)
         joined = "".join(parts)
