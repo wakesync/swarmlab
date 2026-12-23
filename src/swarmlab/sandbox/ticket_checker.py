@@ -39,6 +39,8 @@ from .patch_guard import inspect_unified_diff
 from .protocol import ExecutionBackend, ExecutionOutput, ExecutionRequest
 
 GUEST_PYTHON = "/opt/swarmlab-venv/bin/python"
+# Same value as PATH in scripts/ticket_rootfs/guest.env.
+GUEST_PATH = "/opt/swarmlab-venv/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 ARCH_LINT = "scripts/arch_lint.py"
 REPEATS = 3
 MAX_TARGETS = 64

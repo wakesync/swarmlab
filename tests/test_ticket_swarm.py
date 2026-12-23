@@ -56,6 +56,7 @@ from swarmlab.sandbox.openswarm import (
 )
 from swarmlab.sandbox.protocol import ExecutionOutput, ExecutionRequest
 from swarmlab.sandbox.ticket_checker import (
+    GUEST_PATH,
     TicketCheckRequest,
     TicketCheckResult,
     TicketCheckStatus,
@@ -681,6 +682,17 @@ def test_gate_reports_a_real_failure_without_secrets(tmp_path: Path) -> None:
     assert gate(output(0))[0].verify(tmp_path, "a" * 40, ()).ok
 
 
+def test_gate_runs_in_parallel_on_several_cpus(tmp_path: Path) -> None:
+    backend = Mock()
+    backend.run.return_value = output(0)
+    assert GuestGate(backend, 1234, 4).verify(tmp_path, "a" * 40, ()).ok
+    (request,) = backend.run.call_args.args
+    assert request.command[-3:] == ("scripts/gate.py", "--jobs", "4")
+    for cpus in (0, 17):
+        with pytest.raises(ValueError, match="gate CPUs"):
+            GuestGate(backend, 1234, cpus)
+
+
 def test_broken_gate_releases_the_batch(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     lab = Lab(tmp_path)
     lab.seed(lab.ticket(1))
@@ -910,6 +922,8 @@ def admit_args(tmp_path: Path) -> tuple[str, ...]:
         (("--run-usd", "41"), {}),
         (("--gate-timeout-seconds", "0"), {}),
         (("--gate-timeout-seconds", "3601"), {}),
+        (("--gate-cpus", "0"), {}),
+        (("--gate-cpus", "17"), {}),
         (("--repository", "nope"), {}),
         (("--writer-base-url", "ftp://x"), {}),
         ((), {"WRITER_INPUT": "0"}),
@@ -987,7 +1001,7 @@ def test_cli_run_reports_unfinished_tickets(
     assert call("admit", *admit_args(tmp_path)) == 0
     lab.store = TicketStore(tmp_path / "run/tickets.sqlite")
     built: list[TicketSwarmCoordinator] = []
-    verifiers: list[tuple[str, ...] | None] = []
+    configs: list[OpenSwarmRunnerConfig] = []
 
     def run(coordinator: TicketSwarmCoordinator) -> object:
         built.append(coordinator)
@@ -1014,15 +1028,21 @@ def test_cli_run_reports_unfinished_tickets(
         cancel: Callable[[], bool],
     ) -> None:
         original(runner, config, cancel=cancel)
-        verifiers.append(runner.config.verifier_command)
+        configs.append(runner.config)
 
     monkeypatch.setattr(OpenSwarmJailedRunner, "__init__", init)
     monkeypatch.setattr(TicketSwarmCoordinator, "run", run)
     monkeypatch.setattr(FamilyCheckedClient, "complete", complete)
     monkeypatch.setenv("SWARMLAB_TICKET_REVIEWER_BASE_URL", "http://127.0.0.1:7002/v1")
     urls = ("--writer-base-url", "http://127.0.0.1:7001/v1")
-    code = call("run", *urls, "--verifier-cmd", "python3 'my bridge.py'")
-    assert verifiers == [("python3", "my bridge.py")]
+    options = ("--jail-dir", "/short", "--gate-cpus", "6")
+    code = call("run", *urls, "--verifier-cmd", "python3 'my bridge.py'", *options)
+    checks, full_gate = configs
+    assert (checks.cpus, checks.memory_mib) == (2, 4096)
+    assert (full_gate.cpus, full_gate.memory_mib) == (6, 12288)
+    for config in configs:
+        assert config.verifier_command == ("python3", "my bridge.py")
+        assert config.chroot_base_dir == Path("/short") and config.guest_path == GUEST_PATH
     err = capsys.readouterr().err
     assert code == int(outage), err
     assert ("T1 (review)" in err) is outage

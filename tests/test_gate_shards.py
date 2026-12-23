@@ -3,8 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
+import os
+import shutil
+import signal
+import subprocess
 import sys
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
@@ -128,6 +135,210 @@ def test_all_stays_unsharded(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     assert seen["test"] == [
         ["uv", "run", "--locked", "pytest", f"--deselect={gate.QUINT_TEST}"],
     ]
+
+
+def _run_parallel(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, verdicts: dict[str, list[str]]
+) -> tuple[list[dict[str, Any]], list[tuple[str, list[list[str]]]]]:
+    """Run every gate with three jobs. ``verdicts`` lists results per gate or test file."""
+    calls: list[tuple[str, list[list[str]]]] = []
+
+    def fake_run(name: str, cmds: list[list[str]], _limit: float, _tree: str) -> dict[str, object]:
+        calls.append((name, cmds))
+        key = next((arg for arg in cmds[0] if arg in verdicts), name)
+        queue = verdicts.get(key, [])
+        verdict = queue.pop(0) if queue else "PASSED"
+        return {"gate": name, "verdict": verdict, "ok": verdict == "PASSED", "commands": []}
+
+    files = gate._discover_test_files()
+    monkeypatch.setattr(gate, "_run_gate", fake_run)
+    monkeypatch.setattr(gate, "_discover_test_files", lambda: files)
+    commands = gate._gate_commands()
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
+    return gate._run_gates_parallel(list(commands), commands, 60.0, 3), calls
+
+
+def test_parallel_run_covers_every_gate_and_test_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    results, calls = _run_parallel(monkeypatch, tmp_path, {})
+    order = ["lint", "types", "quint", "test", "arch", "docs", "locks"]
+    assert sorted(result["gate"] for result in results) == sorted(order)
+    assert all(result["ok"] for result in results)
+    assert sorted(name for name, _ in calls if name != "test") == sorted(set(order) - {"test"})
+    ran = [arg for name, cmds in calls if name == "test" for arg in cmds[0]]
+    assert sorted(a for a in ran if a.startswith("tests/")) == gate._discover_test_files()
+
+
+def test_parallel_failures_are_confirmed_alone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    file = "tests/test_gate_shards.py"
+
+    def verdict(replies: dict[str, list[str]], name: str = "test") -> str:
+        with monkeypatch.context() as patch:
+            results, _ = _run_parallel(patch, tmp_path, replies)
+        (result,) = (r for r in results if r["gate"] == name)
+        assert result.get("ok") is True or result["verdict"] != "PASSED"
+        return result["verdict"]
+
+    assert verdict({file: ["FAILED", "FAILED"]}) == "FAILED"
+    # Load broke the shard, so nothing is proven either way.
+    assert verdict({file: ["FAILED", "PASSED"]}) == "INFRA_FAIL"
+    assert verdict({file: ["INFRA_FAIL"]}) == "INFRA_FAIL"
+    assert verdict({"lint": ["FAILED"]}, "lint") == "FAILED"
+
+
+def test_parallel_run_fails_if_the_tree_changes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    trees: list[tuple[str, list[str]]] = [("a", []), ("b", [])]
+    monkeypatch.setattr(gate, "_tree_digest", lambda: trees.pop(0))
+    results, _ = _run_parallel(monkeypatch, tmp_path, {})
+    assert {result["verdict"] for result in results} == {"INFRA_FAIL"}
+
+
+@pytest.mark.parametrize(
+    "argv", [["--jobs", "0"], ["--jobs", "65"], ["test", "--shard", "1/4", "--jobs", "2"]]
+)
+def test_invalid_jobs_are_rejected(argv: list[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        gate.main(argv)
+    assert exc.value.code == 2
+
+
+# Stands in for uv. It ignores SIGTERM, as a stuck test run might, and has a child.
+_STUBBORN = """#!{python} -B
+import os, signal, subprocess, sys, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+Path({started!r}, str(os.getpgrp())).touch()
+time.sleep(120)
+"""
+
+
+def _group_exists(group: int) -> bool:
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _until(condition: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 20
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+
+
+@pytest.mark.parametrize("jobs", [1, 2])
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_signal_stops_every_command(tmp_path: Path, signum: signal.Signals, jobs: int) -> None:
+    started, uv = tmp_path / "started", tmp_path / "bin/uv"
+    for directory in (started, uv.parent, tmp_path / "scripts"):
+        directory.mkdir()
+    shutil.copyfile(ROOT / "scripts/gate.py", tmp_path / "scripts/gate.py")
+    uv.write_text(_STUBBORN.format(python=sys.executable, started=str(started)))
+    uv.chmod(0o755)
+    # This tree has three static gates and the first two run uv, so one is still queued.
+    argv = ["scripts/gate.py", "static", "--no-smithers", "--jobs", str(jobs)]
+    proc = subprocess.Popen(
+        [sys.executable, "-B", *argv],
+        cwd=tmp_path,
+        env={**os.environ, "PATH": f"{uv.parent}{os.pathsep}{os.environ['PATH']}"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    groups: list[int] = []
+    try:
+        _until(lambda: len(list(started.iterdir())) == jobs)
+        groups = [int(path.name) for path in started.iterdir()]
+        assert all(map(_group_exists, groups))
+        proc.send_signal(signum)
+        # A second signal must not cut the cleanup short.
+        time.sleep(0.05)
+        proc.send_signal(signal.SIGTERM)
+        out, err = proc.communicate(timeout=15)
+        assert proc.returncode == 128 + signum, err
+        assert out == "" and f"stopped by signal {int(signum)}" in err
+        _until(lambda: not any(map(_group_exists, groups)))
+        assert len(list(started.iterdir())) == jobs
+        assert not list((tmp_path / ".runs/gates").iterdir())
+    finally:
+        proc.kill()
+        proc.communicate()
+        for group in groups:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(group, signal.SIGKILL)
+
+
+# Leaves a child that holds no pipe, signals the gate, then exits 0 at once.
+_QUICK_LEADER = """
+import os, subprocess, sys
+from pathlib import Path
+null = subprocess.DEVNULL
+sleeper = [sys.executable, "-c", "import time; time.sleep(120)"]
+subprocess.Popen(sleeper, stdin=null, stdout=null, stderr=null)
+Path(sys.argv[1]).write_text(str(os.getpgrp()))
+os.kill(os.getppid(), int(sys.argv[2]))
+"""
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_signal_stops_the_child_of_a_command_that_just_exited(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, signum: signal.Signals
+) -> None:
+    # No poll can expire first, so communicate() returns normally after the signal.
+    monkeypatch.setattr(gate, "CANCEL_POLL_SECONDS", 60.0)
+    monkeypatch.setattr(gate, "_cancel", False)
+    group_file = tmp_path / "group"
+    cmd = [sys.executable, "-c", _QUICK_LEADER, str(group_file), str(int(signum))]
+    try:
+        with gate._cancel_on_signals() as received:
+            with pytest.raises(gate.Cancelled):
+                gate._run_with_process_group_timeout(
+                    cmd, cwd=tmp_path, env=None, timeout_seconds=60.0
+                )
+            assert received == [signum] and not gate._active
+            group = int(group_file.read_text())
+            _until(lambda: not _group_exists(group))
+            received.clear()
+    finally:
+        if group_file.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(int(group_file.read_text()), signal.SIGKILL)
+
+
+def test_main_restores_signal_handlers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    before = [signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)]
+    _capture_commands(monkeypatch, tmp_path, ["lint"])
+    assert [signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)] == before
+
+
+def test_an_exception_in_a_parallel_run_stops_the_other_commands(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    real_run = gate._run_gate
+
+    def run(name: str, *args: object) -> object:
+        if name == "broken":
+            _until(lambda: bool(gate._active))
+            raise KeyboardInterrupt
+        return real_run(name, *args)
+
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
+    monkeypatch.setattr(gate, "_cancel", False)
+    monkeypatch.setattr(gate, "_run_gate", run)
+    sleeper = [sys.executable, "-c", "import time; time.sleep(120)"]
+    before = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        gate._run_gates_parallel(
+            ["broken", "slow"], {"broken": [["x"]], "slow": [sleeper]}, 60.0, 2
+        )
+    assert time.monotonic() - before < 30 and not gate._active
 
 
 def test_ci_legs_run_everything_all_runs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

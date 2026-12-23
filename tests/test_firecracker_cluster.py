@@ -405,6 +405,7 @@ def pool(
         '#!/bin/sh\nset -eu\nfor arg; do last=${current:-}; current=$arg; done\nprintf packed > "$last"\n',
     )
     monkeypatch.setenv("PATH", str(root) + os.pathsep + os.defpath)
+    monkeypatch.setattr(firecracker, "HOST_PATH", str(root))
     return FirecrackerSnapshotPool(
         root,
         executable(root / "firecracker", VM),

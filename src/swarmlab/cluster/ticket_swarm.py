@@ -51,6 +51,7 @@ MAX_AGENTS = 8
 BASE_CHECK_TRIES = 3
 # Also the most the guest agent accepts for one command.
 MAX_GATE_TIMEOUT_SECONDS = 3600
+MAX_GATE_CPUS = 16
 _MAX_GATE_DETAIL = 4000
 _GATE_LINE = re.compile(
     r"^\[gate:[^\]\n]+\] (?P<verdict>PASSED|FAILED|INFRA_FAIL) \([0-9.]+s\)", re.MULTILINE
@@ -165,11 +166,22 @@ def requeue_ticket(
 
 
 class GuestGate:
-    """Runs the full gate in a jailed VM. Only a gate that says FAILED blames the tickets."""
+    """Runs the full gate in a jailed VM. Only a gate that says FAILED blames the tickets.
 
-    def __init__(self, backend: ExecutionBackend, timeout_seconds: int = MAX_GATE_TIMEOUT_SECONDS):
+    ``cpus`` is how many vCPUs ``backend`` gives the VM. From two up, gates run in parallel.
+    """
+
+    def __init__(
+        self,
+        backend: ExecutionBackend,
+        timeout_seconds: int = MAX_GATE_TIMEOUT_SECONDS,
+        cpus: int = 1,
+    ):
         if not 1 <= timeout_seconds <= MAX_GATE_TIMEOUT_SECONDS:
             raise ValueError(f"expected a gate timeout of 1..{MAX_GATE_TIMEOUT_SECONDS} seconds")
+        if not 1 <= cpus <= MAX_GATE_CPUS:
+            raise ValueError(f"expected 1..{MAX_GATE_CPUS} gate CPUs")
+        self.cpus = cpus
         self.backend = backend
         self.timeout_seconds = timeout_seconds
 
@@ -177,7 +189,8 @@ class GuestGate:
         # The guest's own limit per gate must not end a slow suite before this one does.
         # Runners drop unknown request variables, so the command sets it.
         limit = f"SWARMLAB_GATE_TIMEOUT_SECONDS={self.timeout_seconds}"
-        command = ("/usr/bin/env", limit, GUEST_PYTHON, "scripts/gate.py")
+        jobs = ("--jobs", str(self.cpus)) if self.cpus > 1 else ()
+        command = ("/usr/bin/env", limit, GUEST_PYTHON, "scripts/gate.py", *jobs)
         request = ExecutionRequest(checkout, command, self.timeout_seconds, {})
         try:
             out = self.backend.run(request)
@@ -226,11 +239,15 @@ class TicketSwarmCoordinator:
         max_agents: int = 5,
         max_checks: int = 2,
         gate_timeout_seconds: int = MAX_GATE_TIMEOUT_SECONDS,
+        gate_backend: ExecutionBackend | None = None,
+        gate_cpus: int = 1,
         verifier: BatchVerifier | None = None,
     ):
         """``strong_writer`` takes sensitive tickets and third attempts.
 
         Without one, those tickets are held unless ``writer`` is itself a strong model.
+        ``gate_backend`` runs the full gate, in VMs with ``gate_cpus`` vCPUs. By default the
+        gate uses ``backend``.
         """
         if not 1 <= max_agents <= MAX_AGENTS:
             raise ValueError(f"expected 1..{MAX_AGENTS} agents")
@@ -261,7 +278,11 @@ class TicketSwarmCoordinator:
             return fetch_main_head(repo)
 
         self.main = main
-        gate = verifier or GuestGate(self.backend, gate_timeout_seconds)
+        gate = verifier or GuestGate(
+            self.backend if gate_backend is None else CheckedBackend(gate_backend, store, 1),
+            gate_timeout_seconds,
+            gate_cpus,
+        )
         self.builder = BatchBuilder(store, repo, gate, main)
         self.publisher = TicketPublisher(store, repo, prs, main)
         self._recover()

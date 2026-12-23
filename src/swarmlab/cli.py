@@ -722,8 +722,15 @@ def _ticket_client(
         raise ValueError(f"{role}: {exc}") from exc
 
 
+def _ticket_jail_dir() -> Path:
+    """A short directory for check VM jails, in memory where the host has a ramdisk."""
+    ramdisk = Path("/mnt/ramdisk/tmp")
+    return ramdisk if ramdisk.is_dir() else Path("/tmp")
+
+
 def _cmd_ticket_pipeline(args: argparse.Namespace) -> int:
     import socket
+    from dataclasses import replace
 
     from swarmlab.cluster.ticket_git import fetch_main_head, run_git
     from swarmlab.cluster.ticket_metrics import render_report
@@ -738,6 +745,7 @@ def _cmd_ticket_pipeline(args: argparse.Namespace) -> int:
     from swarmlab.cluster.ticket_store import State, TicketStore
     from swarmlab.cluster.ticket_swarm import (
         MAX_AGENTS,
+        MAX_GATE_CPUS,
         MAX_GATE_TIMEOUT_SECONDS,
         TicketSwarmCoordinator,
         admit_tickets,
@@ -750,6 +758,7 @@ def _cmd_ticket_pipeline(args: argparse.Namespace) -> int:
         OpenSwarmJailedRunner,
         OpenSwarmRunnerConfig,
     )
+    from swarmlab.sandbox.ticket_checker import GUEST_PATH
 
     action = args.tickets_command
     # Validate everything first: ticket-owner.json binds the run directory for good.
@@ -769,6 +778,10 @@ def _cmd_ticket_pipeline(args: argparse.Namespace) -> int:
         verifier_command=tuple(shlex.split(args.verifier_cmd or _ticket_env("VERIFIER"))),
         slot_id="ticket",
         memory_mib=4096,
+        chroot_base_dir=args.jail_dir or _ticket_jail_dir(),
+        guest_path=GUEST_PATH,
+        host_overhead_seconds=180,
+        max_output_bytes=8 << 20,
     )
     new: tuple[WorkTicket, ...] = ()
     open_pr_files: tuple[str, ...] = ()
@@ -788,6 +801,8 @@ def _cmd_ticket_pipeline(args: argparse.Namespace) -> int:
             raise ValueError(f"--max-agents must be 1..{MAX_AGENTS}")
         if not 1 <= args.gate_timeout_seconds <= MAX_GATE_TIMEOUT_SECONDS:
             raise ValueError(f"--gate-timeout-seconds must be 1..{MAX_GATE_TIMEOUT_SECONDS}")
+        if not 1 <= args.gate_cpus <= MAX_GATE_CPUS:
+            raise ValueError(f"--gate-cpus must be 1..{MAX_GATE_CPUS}")
         _ticket_env("TOKEN")
         clients["WRITER"] = _ticket_client("WRITER", args.writer_base_url)
         clients["STRONG_WRITER"] = _ticket_client("STRONG_WRITER", args.strong_writer_base_url)
@@ -874,6 +889,12 @@ def _cmd_ticket_pipeline(args: argparse.Namespace) -> int:
             token=_ticket_env("TOKEN"),
             tags=args.worker_tag,
         )
+        # Parallel gates need memory for one pytest process per vCPU, plus pyright.
+        gate_config = replace(
+            config,
+            cpus=args.gate_cpus,
+            memory_mib=max(config.memory_mib, 2048 * args.gate_cpus),
+        )
         coordinator = TicketSwarmCoordinator(
             store,
             args.repo,
@@ -886,6 +907,10 @@ def _cmd_ticket_pipeline(args: argparse.Namespace) -> int:
             max_agents=args.max_agents,
             max_checks=args.max_checks,
             gate_timeout_seconds=args.gate_timeout_seconds,
+            gate_backend=OpenSwarmBackend(
+                OpenSwarmJailedRunner(gate_config, cancel=store.is_stopped)
+            ),
+            gate_cpus=args.gate_cpus,
         )
         print(render_report(coordinator.run()))
         if coordinator.uncleaned:
@@ -1785,7 +1810,14 @@ def build_parser() -> argparse.ArgumentParser:
         )
         pipeline.add_argument(
             "--verifier-cmd",
-            help="Jailed checker command, split like a shell does (env SWARMLAB_TICKET_VERIFIER).",
+            help="Jailed checker command, split like a shell does (env SWARMLAB_TICKET_VERIFIER). "
+            "Use the absolute path of scripts/swarmlab_ticket_verifier.py.",
+        )
+        pipeline.add_argument(
+            "--jail-dir",
+            type=Path,
+            help="Short directory for check VM jails, best on the filesystem of the guest image "
+            "(default: /mnt/ramdisk/tmp if it exists, else /tmp).",
         )
         if action == "admit":
             pipeline.add_argument(
@@ -1814,6 +1846,13 @@ def build_parser() -> argparse.ArgumentParser:
                 type=int,
                 default=3600,
                 help="Time limit for the full gate on one batch, at most 3600.",
+            )
+            pipeline.add_argument(
+                "--gate-cpus",
+                type=int,
+                default=4,
+                help="vCPUs and parallel jobs for the full gate, 1 to 16. It gets 2 GiB per "
+                "vCPU, at least 4 GiB.",
             )
             pipeline.add_argument(
                 "--repository", default="wakesync/swarmlab", help="GitHub owner/name for PRs."
