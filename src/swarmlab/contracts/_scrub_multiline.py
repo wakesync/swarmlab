@@ -1561,6 +1561,22 @@ _INTER_STRING_SEP_RE: Final[re.Pattern[str]] = re.compile(
 )
 _BRACKET_SCAN_RE: Final[re.Pattern[str]] = re.compile(r"""[\\"'()\[\]{}>]""")
 _BRACKET_QUOTE_SCAN_RE: Final[re.Pattern[str]] = re.compile(r"""["'\\]""")
+_NEAR_BRACKET_SPAN: Final[int] = 256
+_MAX_NESTED_INTERPOLATION: Final[int] = 16
+_SHELL_QUOTE_OPEN_PREV: Final[str] = " \t-=+?:([{,|;&<>/#%@^!~\"'`"
+_PY_QUOTE_OPEN_PREV: Final[str] = "([{,=+-*/%|&<>:!~^@\"'"
+_PY_KEYWORD_TAIL_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?<![A-Za-z0-9_])(?:or|if|in|is|and|not|else|await|yield|lambda)$"
+)
+_CROSSING_OP_HEAD_RE: Final[re.Pattern[str]] = re.compile(
+    r"[ \t]*(?:&&|\|\||>>|[;,+|&<>])(?:[ \t]|$)|[ \t]+(?:if|else|for|and|or)[ \t]"
+)
+_CROSSING_OP_TAIL_RE: Final[re.Pattern[str]] = re.compile(r"(?:&&|\|\||[;,+|&])[ \t]*$")
+_CROSSING_MID_WORD_STARTS: Final[tuple[str, ...]] = tuple(" \t;,+&|<>)")
+_ECHO_CMD_RE: Final[re.Pattern[str]] = re.compile(r"[ \t]*(echo|printf)(?=[ \t])")
+_SHELL_WORD_RE: Final[re.Pattern[str]] = re.compile(
+    r"""(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|[^\s"'\\|;&<>()])+"""
+)
 _UNQUOTED_STOP_EQ_RE: Final[re.Pattern[str]] = re.compile(r"[ \t\r\n,;&]")
 _UNQUOTED_STOP_COLON_RE: Final[re.Pattern[str]] = re.compile(r"[ \t\r\n,;]")
 _QUOTE_SCAN_RE: Final[re.Pattern[str]] = re.compile(r'"""|\'\'\'|["\'#\n\\]')
@@ -1588,8 +1604,9 @@ _QUOTED_LIT_SCAN_RE: Final[re.Pattern[str]] = re.compile(
 )
 _SIMPLE_REF_RE: Final[re.Pattern[str]] = re.compile(r"^&[a-z_][a-z0-9_.]*$")
 _SIMPLE_DEREF_RE: Final[re.Pattern[str]] = re.compile(r"^\*[a-z_][a-z0-9_.]*$")
+# No `^`: also matched at a non-zero offset, where `^` never matches.
 _CODE_CALL_HEAD_RE: Final[re.Pattern[str]] = re.compile(
-    r"^[A-Za-z_][A-Za-z0-9_]*(?:(?:\.|::)[A-Za-z_][A-Za-z0-9_]*)*"
+    r"[A-Za-z_][A-Za-z0-9_]*(?:(?:\.|::)[A-Za-z_][A-Za-z0-9_]*)*"
 )
 _TUPLE_LHS_TOK_RE: Final[re.Pattern[str]] = re.compile(
     r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$"
@@ -1868,59 +1885,97 @@ def _is_inline_kv_header(raw: str) -> bool:
     return not _looks_like_secret_lhs(lhs)
 
 
-def _find_matching_bracket(
+def _find_unescaped_quote(s: str, quote: str, pos: int, end: int) -> int:
+    """Return the index of the next unescaped ``quote`` in ``s[pos:end]``, or ``-1``."""
+    while pos < end:
+        m = _BRACKET_QUOTE_SCAN_RE.search(s, pos, end)
+        if m is None:
+            return -1
+        if m.group(0) == quote:
+            return m.start()
+        pos = m.start() + (2 if m.group(0) == "\\" else 1)
+    return -1
+
+
+def _is_python_quote_open_position(s: str, open_idx: int, quote_idx: int) -> bool:
+    """Return True if a string literal may start at ``quote_idx`` inside ``s[open_idx]``'s expr."""
+    k = quote_idx - 1
+    while k > open_idx and s[k] in " \t":
+        k -= 1
+    if k <= open_idx or s[k] in _PY_QUOTE_OPEN_PREV:
+        return True
+    if not (s[k].isalnum() or s[k] == "_"):
+        return False
+    if k == quote_idx - 1 and _is_python_str_prefix(s, open_idx + 1, quote_idx):
+        return True
+    return _PY_KEYWORD_TAIL_RE.search(s, max(open_idx + 1, k - 7), k + 1) is not None
+
+
+def _nested_quote_crosses_outer(s: str, open_q: int, close_q: int, *, mid_word: bool) -> bool:
+    """Return True if ``s[open_q:close_q + 1]`` is code *between* two strings, not a nested one.
+
+    An unclosed ``${``/``{`` makes the outer string's closing quote pair up with the
+    next string's opening quote, e.g. ``" && echo "`` or ``" + "``.
+    """
+    head = s[open_q + 1 : min(close_q, open_q + 65)]
+    tail = s[max(open_q + 1, close_q - 64) : close_q]
+    nxt = s[close_q + 1]
+    if _CROSSING_OP_HEAD_RE.match(head) is not None:
+        has_word = _ALNUM_RE.search(head) is not None or _ALNUM_RE.search(tail) is not None
+        if nxt in ")]}":
+            return mid_word or (has_word and _CROSSING_OP_TAIL_RE.search(tail) is not None)
+        return has_word or mid_word or nxt.isalnum() or nxt == "_"
+    return mid_word and head[:1] in _CROSSING_MID_WORD_STARTS and nxt not in ")]}"
+
+
+def _scan_matching_bracket(
     s: str,
     open_idx: int,
+    end_limit: int,
     *,
-    outer_q: str | None = None,
-    allow_same_quote: bool = False,
-    limit: int | None = None,
-) -> int:
-    """Find matching closer for ``s[open_idx]`` within a bounded O(1) prefix, or ``-1``."""
-    if open_idx >= len(s):
-        return -1
-    closer = _OPENER_TO_CLOSER.get(s[open_idx])
-    if closer is None:
-        return -1
-    end_limit = min(len(s), open_idx + 256) if limit is None else min(len(s), limit)
-    if s.find(closer, open_idx + 1, end_limit) < 0:
-        return -1
-    stack: list[str] = [closer]
+    outer_q: str | None,
+    allow_same_quote: bool,
+) -> tuple[int, int]:
+    """Return ``(close_idx, stop_idx)`` for ``s[open_idx]``.
+
+    ``close_idx`` is ``-1`` on failure; ``stop_idx == end_limit`` then means the scan ran
+    out of room, while a smaller value means the text is structurally unbalanced.
+    """
+    stack: list[str] = [_OPENER_TO_CLOSER[s[open_idx]]]
     i = open_idx + 1
     in_quote: str | None = None
     outer_single = outer_q if outer_q is not None and len(outer_q) == 1 else None
     outer_triple = outer_q if outer_q is not None and len(outer_q) == 3 else None
-    is_shell_param = open_idx > 0 and s[open_idx - 1] == "$"
+    is_shell = open_idx > 0 and s[open_idx - 1] == "$"
+    is_dq_shell_param = is_shell and allow_same_quote and outer_single == '"' and s[open_idx] == "{"
     while i < end_limit:
         scan_re = _BRACKET_QUOTE_SCAN_RE if in_quote is not None else _BRACKET_SCAN_RE
         m = scan_re.search(s, i, end_limit)
         if m is None:
-            return -1
+            return -1, end_limit
         i = m.start()
         ch = s[i]
         # Never cross an unescaped outer triple-quote closing delimiter.
         if outer_triple is not None and s.startswith(outer_triple, i):
-            return -1
+            return -1, i
         if outer_single is not None and ch == outer_single:
             if not allow_same_quote:
-                return -1
+                return -1, i
             if in_quote is not None:
-                if in_quote == outer_single:
-                    in_quote = None
-                    i += 1
-                    continue
                 # Different quote open (e.g. `'` inside `"`): treat outer_single as literal char.
                 i += 1
                 continue
-            if (
-                not is_shell_param
-                and i > open_idx + 1
-                and (s[i - 1].isalnum() or s[i - 1] == "_")
-                and not _is_python_str_prefix(s, open_idx + 1, i)
-            ):
-                return -1
-            in_quote = ch
-            i += 1
+            mid_word = False
+            if is_shell:
+                mid_word = s[i - 1] not in _SHELL_QUOTE_OPEN_PREV
+            elif not _is_python_quote_open_position(s, open_idx, i):
+                return -1, i
+            close_q = _find_unescaped_quote(s, ch, i + 1, end_limit)
+            if close_q < 0 or close_q + 1 >= end_limit:
+                return -1, end_limit
+            if _nested_quote_crosses_outer(s, i, close_q, mid_word=mid_word):
+                return -1, i
+            i = close_q + 1
             continue
         if in_quote is not None:
             if len(in_quote) == 2:
@@ -1928,7 +1983,7 @@ def _find_matching_bracket(
                 qch = in_quote[1]
                 if ch == "\\":
                     if i + 1 >= end_limit:
-                        return -1
+                        return -1, end_limit
                     nxt = s[i + 1]
                     if nxt == qch:
                         in_quote = None
@@ -1974,17 +2029,75 @@ def _find_matching_bracket(
                 i += 2
                 continue
         if ch in ('"', "'"):
-            in_quote = ch
+            # Inside `"${VAR:-don't}"` a mid-word apostrophe is a literal character.
+            if not (is_dq_shell_param and ch == "'" and s[i - 1].isalnum()):
+                in_quote = ch
         elif ch in ("(", "[", "{"):
             stack.append(_OPENER_TO_CLOSER[ch])
         elif ch == stack[-1]:
             stack.pop()
             if not stack:
-                return i
+                return i, i
         elif ch in (")", "]", "}"):
-            return -1
+            return -1, i
         i += 1
-    return -1
+    return -1, end_limit
+
+
+def _find_matching_bracket(
+    s: str,
+    open_idx: int,
+    *,
+    outer_q: str | None = None,
+    allow_same_quote: bool = False,
+) -> int:
+    """Find matching closer for ``s[open_idx]`` within a bounded O(1) prefix, or ``-1``."""
+    if open_idx >= len(s):
+        return -1
+    closer = _OPENER_TO_CLOSER.get(s[open_idx])
+    if closer is None:
+        return -1
+    end_limit = min(len(s), open_idx + _NEAR_BRACKET_SPAN)
+    if s.find(closer, open_idx + 1, end_limit) < 0:
+        return -1
+    return _scan_matching_bracket(
+        s, open_idx, end_limit, outer_q=outer_q, allow_same_quote=allow_same_quote
+    )[0]
+
+
+class _BracketMatcher:
+    """Line-bounded bracket matcher whose total long-range work is capped at O(N).
+
+    Matches within ``_NEAR_BRACKET_SPAN`` chars are free. Longer scans draw on a budget
+    linear in the text length, so repeated unclosed openers cannot go quadratic.
+    """
+
+    __slots__ = ("_state", "budget")
+
+    def __init__(self, text: str) -> None:
+        self._state = _ScanState(text)
+        self.budget = 8 * len(text) + 4096
+
+    def find(
+        self, open_idx: int, le: int, *, outer_q: str | None, allow_same_quote: bool
+    ) -> tuple[int, bool]:
+        """Return ``(close_idx, exhausted)``; ``exhausted`` means no budget was left to decide."""
+        text = self._state.text
+        if self._state.next_delim(_OPENER_TO_CLOSER[text[open_idx]], open_idx + 1) >= le:
+            return -1, False
+        near = min(le, open_idx + _NEAR_BRACKET_SPAN)
+        close, stop = _scan_matching_bracket(
+            text, open_idx, near, outer_q=outer_q, allow_same_quote=allow_same_quote
+        )
+        if close >= 0 or stop < near or near >= le:
+            return close, False
+        if self.budget <= 0:
+            return -1, True
+        close, stop = _scan_matching_bracket(
+            text, open_idx, le, outer_q=outer_q, allow_same_quote=allow_same_quote
+        )
+        self.budget -= stop - open_idx
+        return close, False
 
 
 def _strip_unmatched_closers(s: str) -> str:
@@ -2088,6 +2201,8 @@ def _advance_outer_quote(
     last_tq: dict[str, int] | None = None,
     ignore_triple: bool = False,
     line_end: int | None = None,
+    matcher: _BracketMatcher | None = None,
+    depth: int = 0,
 ) -> tuple[int, str | None, bool, tuple[int, str, bool] | None]:
     """Monotonically advance quote state from ``q_pos`` to ``target`` in O(delta).
 
@@ -2099,6 +2214,8 @@ def _advance_outer_quote(
     interpolations containing nested quotes.
     """
     le = len(text) if line_end is None else line_end
+    if matcher is None:
+        matcher = _BracketMatcher(text)
     next_q_cache: tuple[str, int, int] = ("", -1, -1)
     while q_pos < target:
         if q_open is not None:
@@ -2119,7 +2236,7 @@ def _advance_outer_quote(
                     q_pos = min(start_c + 2, target)
                     continue
                 open_idx = start_c if tok_c == "{" else start_c + 1
-                # Only probe for nested-quote brackets if `q_open` appears within 256 chars.
+                # Only probe for nested-quote brackets if `q_open` appears later on the line.
                 cq_ch, cq_from, cq_found = next_q_cache
                 if (
                     cq_ch == q_open
@@ -2130,14 +2247,12 @@ def _advance_outer_quote(
                 else:
                     next_q = text.find(q_open, open_idx + 1, le)
                     next_q_cache = (q_open, open_idx + 1, next_q)
-                if next_q >= 0 and next_q < open_idx + 256:
-                    m_end = _find_matching_bracket(
-                        text,
-                        open_idx,
-                        outer_q=q_open,
-                        allow_same_quote=True,
-                        limit=min(le, open_idx + 256),
-                    )
+                if (
+                    next_q >= 0
+                    and depth < _MAX_NESTED_INTERPOLATION
+                    and (next_q < open_idx + _NEAR_BRACKET_SPAN or matcher.budget > 0)
+                ):
+                    m_end, _ = matcher.find(open_idx, le, outer_q=q_open, allow_same_quote=True)
                     if m_end >= 0:
                         if m_end < target:
                             q_pos = m_end + 1
@@ -2154,6 +2269,8 @@ def _advance_outer_quote(
                             last_tq=last_tq,
                             ignore_triple=True,
                             line_end=m_end,
+                            matcher=matcher,
+                            depth=depth + 1,
                         )
                         return pos2, open2, f2, resume
                 q_pos = cm.end()
@@ -2388,6 +2505,8 @@ def _scan_secret_expr_token_end(
     outer_tq: str | None,
     *,
     outer_is_fstring: bool,
+    matcher: _BracketMatcher,
+    outer_limit: int | None,
 ) -> int:
     """Scan a secret value beginning with a balanced expression, including any trailing tail.
 
@@ -2396,9 +2515,18 @@ def _scan_secret_expr_token_end(
     (``@``, ``{``, ``$``, ``_``, ``'``, etc.) up to a token boundary or the
     closing outer quote, without leaking trailing fragments or eating code after
     the closing outer quote. Returns ``-1`` if no balanced expression starts at
-    ``val_pos``.
+    ``val_pos``. If the matcher's linear budget is spent, fails closed by consuming
+    through the last closer on the line rather than leaking the expression's tail.
     """
     text = state.text
+
+    def match(idx: int, allow_same_quote: bool) -> int:
+        close, exhausted = matcher.find(idx, le, outer_q=outer_q, allow_same_quote=allow_same_quote)
+        if exhausted:
+            bound = le if allow_same_quote or outer_limit is None else outer_limit
+            close = text.rfind(_OPENER_TO_CLOSER[text[idx]], idx + 1, bound)
+        return close
+
     if val_pos >= le:
         return -1
     open_idx = -1
@@ -2415,13 +2543,7 @@ def _scan_secret_expr_token_end(
             open_idx = head_m.end()
     if open_idx < 0:
         return -1
-    close_idx = _find_matching_bracket(
-        text,
-        open_idx,
-        outer_q=outer_q,
-        allow_same_quote=allow_sq,
-        limit=min(le, open_idx + 256),
-    )
+    close_idx = match(open_idx, allow_sq)
     if close_idx < 0:
         return -1
 
@@ -2445,47 +2567,20 @@ def _scan_secret_expr_token_end(
                 continue
             p += 1
             break
+        nxt_open = -1
+        nxt_allow_sq = False
         if outer_is_fstring and ch == "{" and not text.startswith("{{", p):
-            if state.next_delim("}", p + 1) < min(le, p + 256):
-                nxt_close = _find_matching_bracket(
-                    text,
-                    p,
-                    outer_q=outer_q,
-                    allow_same_quote=True,
-                    limit=min(le, p + 256),
-                )
-                if nxt_close >= 0:
-                    p = nxt_close + 1
-                    last_expr_end = p
-                    continue
+            nxt_open, nxt_allow_sq = p, True
         elif text.startswith(("${", "$("), p):
-            closer = "}" if text[p + 1] == "{" else ")"
-            if state.next_delim(closer, p + 2) < min(le, p + 257):
-                nxt_close = _find_matching_bracket(
-                    text,
-                    p + 1,
-                    outer_q=outer_q,
-                    allow_same_quote=(outer_q == '"'),
-                    limit=min(le, p + 257),
-                )
-                if nxt_close >= 0:
-                    p = nxt_close + 1
-                    last_expr_end = p
-                    continue
+            nxt_open, nxt_allow_sq = p + 1, outer_q == '"'
         elif ch in ("(", "[", "{"):
-            closer = _OPENER_TO_CLOSER[ch]
-            if state.next_delim(closer, p + 1) < min(le, p + 256):
-                nxt_close = _find_matching_bracket(
-                    text,
-                    p,
-                    outer_q=outer_q,
-                    allow_same_quote=False,
-                    limit=min(le, p + 256),
-                )
-                if nxt_close >= 0:
-                    p = nxt_close + 1
-                    last_expr_end = p
-                    continue
+            nxt_open = p
+        if nxt_open >= 0:
+            nxt_close = match(nxt_open, nxt_allow_sq)
+            if nxt_close >= 0:
+                p = nxt_close + 1
+                last_expr_end = p
+                continue
         p += 1
 
     # Trim unmatched trailing closers/punctuation only after the last matched expr.
@@ -2620,6 +2715,40 @@ def _is_bare_shell_var_ref(expr: str) -> bool:
         return not _looks_like_secret_lhs(expr[1:])
     m = _SHELL_BRACE_FULL_RE.match(expr)
     return m is not None and not _looks_like_secret_lhs(m.group(1))
+
+
+def _is_literal_echo_substitution(
+    line_rest: str, *, outer_q: str | None = None, allow_same_quote: bool = False
+) -> bool:
+    """Return True if ``line_rest`` is ``$(echo ...)``/``$(printf ...)`` printing a literal."""
+    if not line_rest.startswith("$("):
+        return False
+    cmd_m = _ECHO_CMD_RE.match(line_rest, 2)
+    if cmd_m is None:
+        return False
+    close_idx = _find_matching_bracket(
+        line_rest, 1, outer_q=outer_q, allow_same_quote=allow_same_quote
+    )
+    if close_idx < 0:
+        return False
+    pos = cmd_m.end()
+    while pos < close_idx:
+        if line_rest[pos] in " \t":
+            pos += 1
+            continue
+        word_m = _SHELL_WORD_RE.match(line_rest, pos, close_idx)
+        if word_m is None:
+            return False
+        pos = word_m.end()
+        word = word_m.group(0).replace('"', "").replace("'", "")
+        if (
+            len(word) >= 4
+            and not word.startswith("-")
+            and not any(ch in word for ch in "$`%")
+            and not _is_already_redacted_value(word)
+        ):
+            return True
+    return False
 
 
 def _is_leading_symbol_non_secret(
@@ -2776,6 +2905,8 @@ def _is_non_secret_unquoted_value(
         return True
     rest = line_rest or val
     if val[0] in "$%&*<":
+        if _is_literal_echo_substitution(rest):
+            return False
         if val[0] == "$" and rest.startswith("${"):
             return _is_leading_symbol_non_secret(val, rest)
         if _is_leading_symbol_non_secret(val, rest):
@@ -2848,6 +2979,10 @@ def _is_non_secret_unquoted_span(
             return _is_leading_symbol_non_secret(
                 head, rest, outer_q=outer_q, allow_same_quote=allow_same_quote
             )
+        if first == "$" and _is_literal_echo_substitution(
+            rest, outer_q=outer_q, allow_same_quote=allow_same_quote
+        ):
+            return False
         if (first == "$" and rest.startswith("$(")) or first == "<":
             if _is_leading_symbol_non_secret(
                 head, rest, outer_q=outer_q, allow_same_quote=allow_same_quote
@@ -3393,6 +3528,7 @@ class _OuterQuoteTracker:
         "_expr_resume",
         "_has_triple_quote",
         "_last_tq",
+        "_matcher",
         "_quote_is_fstring",
         "_quote_line",
         "_quote_open",
@@ -3406,6 +3542,7 @@ class _OuterQuoteTracker:
 
     def __init__(self, text: str) -> None:
         self._text = text
+        self._matcher = _BracketMatcher(text)
         has_dq3 = '"""' in text
         has_sq3 = "'''" in text
         self._has_triple_quote = has_dq3 or has_sq3
@@ -3456,6 +3593,7 @@ class _OuterQuoteTracker:
             q_is_fstring=self._quote_is_fstring,
             last_tq=self._last_tq,
             line_end=line_end,
+            matcher=self._matcher,
         )
         if resume is not None:
             self._expr_resume = (lstart, resume[0], resume[1], resume[2])
@@ -3475,6 +3613,7 @@ class _OuterQuoteTracker:
                 q_is_fstring=self._sq_is_fstring,
                 ignore_triple=True,
                 line_end=line_end,
+                matcher=self._matcher,
             )
             if self._sq_open is not None:
                 return self._sq_open, outer_tq, self._sq_is_fstring
@@ -3529,6 +3668,7 @@ def scrub_credential_assignments(
     n = len(text)
     tok_cache = _UnquotedTokenCache(state)
     quote_tracker = _OuterQuoteTracker(text)
+    matcher = _BracketMatcher(text)
 
     while pos < n:
         m = _ASSIGN_HEADER_RE.search(text, pos)
@@ -3760,6 +3900,8 @@ def scrub_credential_assignments(
                         outer_q,
                         outer_tq,
                         outer_is_fstring=outer_is_fstring,
+                        matcher=matcher,
+                        outer_limit=outer_limit,
                     )
                     if scanned_expr_end > trimmed_end and (
                         allow_same_q or outer_limit is None or scanned_expr_end <= outer_limit
@@ -3887,10 +4029,16 @@ def _scrub_env_defaults(text: str, replacement: str) -> tuple[str, int]:
 
 _FULL_REDACTION_TAG_RE: Final[re.Pattern[str]] = re.compile(r"^\[REDACTED(?::[A-Za-z0-9_]+)?\]$")
 _JSON_AUTH_SCHEME_VAL_RE: Final[re.Pattern[str]] = re.compile(
-    r"^(?:Basic|Token|ApiKey|Api-Key|Digest|OAuth|AWS4-HMAC-SHA256|Negotiate|NTLM|Bearer)"
-    r"[ \t]+(?!\[REDACTED)\S.{3,}$",
+    r"(?:Basic|Token|ApiKey|Api-Key|Digest|OAuth|AWS4-HMAC-SHA256|Negotiate|NTLM|Bearer)"
+    r"\s+(\S.*)",
     re.IGNORECASE | re.DOTALL,
 )
+# Legal unescaped in RFC 8259 strings, but treated as line breaks by JS and `str.splitlines`.
+_JSON_LINE_SEP_ESCAPES: Final[dict[int, str]] = {
+    0x85: "\\u0085",
+    0x2028: "\\u2028",
+    0x2029: "\\u2029",
+}
 
 
 class _JsonRawNum:
@@ -3976,7 +4124,7 @@ def _dump_json_str(value: str) -> str:
         value.encode("utf-8")
     except UnicodeEncodeError:
         return json.dumps(value, ensure_ascii=True)
-    return json.dumps(value, ensure_ascii=False)
+    return json.dumps(value, ensure_ascii=False).translate(_JSON_LINE_SEP_ESCAPES)
 
 
 def _serialize_json_node(root: _JsonNode) -> str:
@@ -4016,15 +4164,44 @@ def _serialize_json_node(root: _JsonNode) -> str:
     return "".join(out)
 
 
-def _scrub_json_kv_scalar(
-    key: str,
+type _JsonKeyCtx = tuple[str, str]
+
+
+def _json_key_context(key: str, inherited: _JsonKeyCtx | None) -> _JsonKeyCtx | None:
+    """Return the ``(key, kind)`` governing values under ``key``, or ``None`` if not sensitive.
+
+    An enclosing credential key wins, so everything nested below it stays redacted.
+    """
+    if inherited is not None and inherited[1] != "authorization":
+        return inherited
+    kind = _classify_cred_name(key)
+    if kind is not None:
+        return key, kind
+    if key.lower() == "authorization":
+        return key, "authorization"
+    return inherited
+
+
+def _scrub_json_auth_value(val: str, scrubbed: str, count: int) -> tuple[str, int]:
+    """Redact a whole ``<scheme> <credentials>`` value unless its credentials are already a tag."""
+    orig_m = _JSON_AUTH_SCHEME_VAL_RE.fullmatch(val.strip())
+    if orig_m is None or len(orig_m.group(1)) < 4:
+        return scrubbed, count
+    new_m = _JSON_AUTH_SCHEME_VAL_RE.fullmatch(scrubbed.strip())
+    if new_m is not None and _FULL_REDACTION_TAG_RE.fullmatch(new_m.group(1)) is not None:
+        return scrubbed, count
+    return CREDENTIAL_TAG, max(count, 1)
+
+
+def _scrub_json_scalar(
+    ctx: _JsonKeyCtx | None,
     val: bool | str | _JsonRawNum | None,
     scrub_leaf: Callable[[str], tuple[str, int]],
     *,
     cred_replacement: str,
     extra_secrets: Sequence[str],
 ) -> tuple[bool | str | _JsonRawNum | None, int]:
-    """Scrub a scalar JSON value with full awareness of its enclosing object key."""
+    """Scrub a scalar JSON value with full awareness of its governing object key."""
     if val is None or isinstance(val, bool):
         return val, 0
     if isinstance(val, _JsonRawNum):
@@ -4032,29 +4209,20 @@ def _scrub_json_kv_scalar(
             s_num, nc = scrub_extra_secrets(val.raw, extra_secrets)
             if nc:
                 return s_num, nc
-        kind = _classify_cred_name(key)
-        if kind is not None and val.raw.isdigit():
-            min_len = 6 if kind == "token" else 4
-            if len(val.raw) >= min_len:
-                return cred_replacement, 1
+        if ctx is None or ctx[1] == "authorization":
+            return val, 0
+        min_len = 6 if ctx[1] == "token" else 4
+        if len(val.raw) >= min_len or (ctx[1] == "exact_pw_secret" and not val.raw.isdigit()):
+            return cred_replacement, 1
         return val, 0
 
     # `val` is a `str`.
     scrubbed, vc = scrub_leaf(val)
-    stripped = scrubbed.strip()
-    if _FULL_REDACTION_TAG_RE.match(stripped) is not None:
+    if ctx is None or not val or _FULL_REDACTION_TAG_RE.match(scrubbed.strip()) is not None:
         return scrubbed, vc
-
-    if key.lower() == "authorization":
-        if _JSON_AUTH_SCHEME_VAL_RE.match(stripped) is not None:
-            return CREDENTIAL_TAG, max(vc, 1)
-        return scrubbed, vc
-
-    kind = _classify_cred_name(key)
-    if kind is None:
-        return scrubbed, vc
-    if not val:
-        return scrubbed, vc
+    key, kind = ctx
+    if kind == "authorization":
+        return _scrub_json_auth_value(val, scrubbed, vc)
     if _is_shell_pwd_path(key, val):
         return scrubbed, vc
     if (
@@ -4073,48 +4241,48 @@ def _scrub_json_tree(
     cred_replacement: str,
     extra_secrets: Sequence[str],
 ) -> tuple[_JsonNode, int]:
-    """Iteratively scrub every string leaf and credential-keyed scalar in a JSON tree."""
+    """Iteratively scrub every scalar leaf in a JSON tree, honoring enclosing credential keys."""
     if isinstance(root, str):
         return scrub_leaf(root)
     if not isinstance(root, (_JsonObj, list)):
         return root, 0
     total = 0
-    stack: list[_JsonObj | list[_JsonNode]] = [root]
+    stack: list[tuple[_JsonObj | list[_JsonNode], _JsonKeyCtx | None]] = [(root, None)]
     while stack:
-        cur = stack.pop()
+        cur, inherited = stack.pop()
         if isinstance(cur, _JsonObj):
             pairs = cur.pairs
-            for idx in range(len(pairs)):
-                key, val = pairs[idx]
+            for idx, (key, val) in enumerate(pairs):
                 s_key, kc = scrub_leaf(key)
                 total += kc
+                ctx = _json_key_context(key, inherited)
                 if isinstance(val, (_JsonObj, list)):
                     pairs[idx] = (s_key, val)
-                    stack.append(val)
-                else:
-                    s_val, vc = _scrub_json_kv_scalar(
-                        key,
-                        val,
-                        scrub_leaf,
-                        cred_replacement=cred_replacement,
-                        extra_secrets=extra_secrets,
-                    )
-                    total += vc
-                    pairs[idx] = (s_key, s_val)
+                    stack.append((val, ctx))
+                    continue
+                s_val, vc = _scrub_json_scalar(
+                    ctx,
+                    val,
+                    scrub_leaf,
+                    cred_replacement=cred_replacement,
+                    extra_secrets=extra_secrets,
+                )
+                total += vc
+                pairs[idx] = (s_key, s_val)
         else:
-            for idx in range(len(cur)):
-                item = cur[idx]
+            for idx, item in enumerate(cur):
                 if isinstance(item, (_JsonObj, list)):
-                    stack.append(item)
-                elif isinstance(item, str):
-                    s_item, ic = scrub_leaf(item)
-                    total += ic
-                    cur[idx] = s_item
-                elif isinstance(item, _JsonRawNum) and extra_secrets:
-                    s_num, nc = scrub_extra_secrets(item.raw, extra_secrets)
-                    if nc:
-                        total += nc
-                        cur[idx] = s_num
+                    stack.append((item, inherited))
+                    continue
+                s_item, ic = _scrub_json_scalar(
+                    inherited,
+                    item,
+                    scrub_leaf,
+                    cred_replacement=cred_replacement,
+                    extra_secrets=extra_secrets,
+                )
+                total += ic
+                cur[idx] = s_item
     return root, total
 
 
@@ -4156,7 +4324,9 @@ def scrub_json_text(
     # JSONL fallback: only when every non-empty line is a valid JSON object/array.
     if first not in "{[" or last not in "}]" or "\n" not in text:
         return None
-    lines = text.splitlines(keepends=True)
+    # Split on "\n" only: `str.splitlines` also breaks on U+2028 etc., legal inside strings.
+    lines = [f"{line}\n" for line in text.split("\n")]
+    lines[-1] = lines[-1][:-1]
     line_bounds: list[tuple[int, int] | None] = []
     non_empty = 0
     for line in lines:

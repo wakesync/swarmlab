@@ -28,7 +28,7 @@ from swarmlab.contracts import (
     compute_receipt_id,
     compute_trajectory_id,
 )
-from swarmlab.contracts._scrub_multiline import scrub_credential_assignments
+from swarmlab.contracts._scrub_multiline import scrub_credential_assignments, scrub_json_text
 from swarmlab.harness.scrub import scrub_text, scrub_trajectory
 from swarmlab.harness.trajectories import build_trajectory, prompt_sha256
 from swarmlab.telemetry import (
@@ -2398,3 +2398,207 @@ def test_issue198_json_roundtrip_fuzz_deterministic() -> None:
             if has_secret and marker in raw:
                 assert marker not in out and cnt >= 1, (fn_name, raw, out)
             assert fn(out) == (out, 0), (fn_name, raw, out)
+
+
+_R198_SEC = "Sup3rS3cret" + "12345"
+_R198_FNS: tuple[tuple[str, Callable[[str], tuple[str, int]], str], ...] = (
+    ("scrub_text", scrub_text, "[REDACTED:credential]"),
+    ("scrub_telemetry_text", scrub_telemetry_text, "[REDACTED:password]"),
+)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        f"Basic alice@example.com:{_R198_SEC}",
+        f"Basic 10.0.0.1:{_R198_SEC}",
+        f'OAuth oauth_token="{_R198_SEC}", oauth_signature="sig12345"',
+        f"Basic\n{_R198_SEC}",
+        f"Token\n{_R198_SEC}",
+        "Basic /" + f"home/alice/{_R198_SEC}",
+        f"Basic [REDACTED:email]:{_R198_SEC}",
+    ],
+)
+def test_issue198_review_json_authorization_fully_redacted(value: str) -> None:
+    """A partial leaf redaction or folded newline never shields the rest of the header."""
+    for name, fn, _ in _R198_FNS:
+        for doc in ({"Authorization": value}, {"authorization": [value]}):
+            out, count = fn(json.dumps(doc))
+            assert count >= 1, (name, out)
+            assert _R198_SEC not in out and "sig12345" not in out, (name, out)
+            assert "[REDACTED:credential]" in out, (name, out)
+            assert json.loads(out).keys() == doc.keys()
+            assert fn(out) == (out, 0), (name, out)
+
+
+def test_issue198_review_json_authorization_extra_secrets_and_existing_tags() -> None:
+    donor = "mydonor" + "123"
+    payload = json.dumps({"Authorization": f"Basic {donor}:{_R198_SEC}"})
+    out, count = scrub_telemetry_text(payload, extra_secrets=(donor,))
+    assert count >= 1 and json.loads(out) == {"Authorization": "[REDACTED:credential]"}
+    assert scrub_telemetry_text(out, extra_secrets=(donor,)) == (out, 0)
+
+    for name, fn, _ in _R198_FNS:
+        out, _count = fn(json.dumps({"Authorization": f"Bearer {_R198_SEC}"}))
+        assert json.loads(out) == {"Authorization": "[REDACTED:bearer_token]"}, name
+        tagged = json.dumps({"Authorization": "Basic [REDACTED:credential]"})
+        assert fn(tagged) == (tagged, 0), name
+
+
+def test_issue198_review_json_credential_keyed_containers_and_numbers() -> None:
+    """Credential keys govern every scalar nested below them, including non-digit numbers."""
+    sec = _R198_SEC
+    for name, fn, tag in _R198_FNS:
+        cases: tuple[tuple[str, Any], ...] = (
+            (f'{{"password": ["{sec}", "other"]}}', {"password": [tag, tag]}),
+            (f'{{"password": {{"raw": "{sec}"}}}}', {"password": {"raw": tag}}),
+            (f'{{"api_key": ["{sec}"]}}', {"api_key": [tag]}),
+            ('{"password": -123456}', {"password": tag}),
+            ('{"password": 12345.67}', {"password": tag}),
+            ('{"password": 10000000000.0}', {"password": tag}),
+            ('{"api_key": -123456}', {"api_key": tag}),
+            (
+                f'{{"secret": [[{{"a": [1234.5, null, true, "", "{sec}"]}}]], "n": -1.5}}',
+                {"secret": [[{"a": [tag, None, True, "", tag]}]], "n": -1.5},
+            ),
+        )
+        for payload, expected in cases:
+            out, count = fn(payload)
+            assert count >= 1 and json.loads(out) == expected, (name, payload, out)
+            assert fn(out) == (out, 0), (name, out)
+        for clean in (
+            '{"password": null}',
+            '{"password": [null, true, ""]}',
+            '{"password": {}}',
+            '{"max_tokens": 12345.67, "usage": {"total": -123456}}',
+        ):
+            assert fn(clean) == (clean, 0), (name, clean)
+
+
+@pytest.mark.parametrize("sep", ["\u0085", "\u2028", "\u2029"])
+def test_issue198_review_jsonl_unicode_line_separators(sep: str) -> None:
+    """JSONL splits on newlines only, and redacted output never emits raw line separators."""
+    clean = '{"a":"A' + sep + 'B"}\r\n{"b":2}\r\n'
+    dirty = '{"a":"A' + sep + 'B","password":"' + _R198_SEC + '"}\r\n{"b":2}\r\n'
+    for name, fn, tag in _R198_FNS:
+        assert scrub_json_text(clean, fn) == (clean, 0), name
+        assert fn(clean) == (clean, 0), name
+        out, count = fn(dirty)
+        assert count == 1 and sep not in out and out.endswith('}\r\n{"b":2}\r\n'), (name, out)
+        assert json.loads(out.split("\n")[0]) == {"a": f"A{sep}B", "password": tag}
+        assert fn(out) == (out, 0), (name, out)
+
+
+def test_issue198_review_jsonl_escaped_separator_is_idempotent() -> None:
+    payload = '{"a": "\\u2028", "password": "' + _R198_SEC + '"}\n{"m": "password=(", "n": "y)"}'
+    for name, fn, tag in _R198_FNS:
+        out, count = fn(payload)
+        assert count == 1, (name, out)
+        assert [json.loads(line) for line in out.split("\n")] == [
+            {"a": "\u2028", "password": tag},
+            {"m": "password=(", "n": "y)"},
+        ]
+        assert fn(out) == (out, 0), (name, out)
+        assert find_leaks(out) == 0, (name, out)
+
+
+@pytest.mark.parametrize(
+    ("payload", "tail"),
+    [
+        (
+            f'export C="password=${{DB_PASS:-{_R198_SEC}" && echo "keep_me}}"',
+            '" && echo "keep_me}"',
+        ),
+        (f'export C="password=${{DB_PASS:-{_R198_SEC}"&&echo "keep_me}}"', '"&&echo "keep_me}"'),
+        (f'export C="password=${{DB_PASS:-{_R198_SEC}"; echo "keep_me}}"', '"; echo "keep_me}"'),
+        (f'export C="password=${{DB_PASS:-{_R198_SEC}" | tee "keep_me}}"', '" | tee "keep_me}"'),
+        (f'psql "password=${{DB_PASS:-{_R198_SEC}" -h "keep_me}}"', '" -h "keep_me}"'),
+        ('x = f"password={cfg[0]" + "keep_me}"', '" + "keep_me}"'),
+        ('x = f"password={cfg[0]", "keep_me}"', '", "keep_me}"'),
+        ('x = f"password={cfg[0]" if y else "keep_me}"', '" if y else "keep_me}"'),
+        ('x = f"password={" + keep_me + "}"', '" + keep_me + "}"'),
+        ("x = f'password={cfg[0]' + 'keep_me}'", "' + 'keep_me}'"),
+    ],
+)
+def test_issue198_review_unclosed_interpolation_preserves_trailing_code(
+    payload: str, tail: str
+) -> None:
+    for name, fn, _ in _R198_FNS:
+        out, count = fn(payload)
+        assert count == 1 and _R198_SEC not in out, (name, out)
+        assert out.endswith("]" + tail), (name, out)
+        assert fn(out) == (out, 0), (name, out)
+
+
+@pytest.mark.parametrize(
+    ("head", "body", "tail"),
+    [
+        ("x = f'", 'password={os.getenv("DB_PASS", "@")}', " keep=1'"),
+        ('x = f"', 'password={os.getenv("DB_PASS", "@")}', ' keep=1"'),
+        ('export C="', 'password=${DB_PASS:-"@"}', ' keep=1"'),
+        ("", 'password=${DB_PASS:-"@"}', " keep=1"),
+        ("", 'password=get("@")', " keep=1"),
+    ],
+)
+def test_issue198_review_long_nested_secrets_do_not_leak(head: str, body: str, tail: str) -> None:
+    """Interpolated secrets beyond the 256-char fast path redact through the real closer."""
+    for filler in ("A" * 260, "A" * 260 + " ", "A" * 5_000 + " "):
+        payload = head + body.replace("@", filler + _R198_SEC) + tail
+        assert scrub_text(payload) == (f"{head}[REDACTED:credential]{tail}", 1)
+        assert scrub_telemetry_text(payload) == (
+            f"{head}password=[REDACTED:password]{tail}",
+            1,
+        )
+
+
+def test_issue198_review_literal_echo_substitution_redacted() -> None:
+    sec = _R198_SEC
+    for payload in (
+        f'export C="password=$(echo "{sec}")"',
+        f'PASSWORD=$(echo "{sec}")',
+        f"PASSWORD=$(printf '%s' '{sec}' | base64 -d)",
+        f"PASSWORD=$(echo -n {sec})",
+    ):
+        for name, fn, _ in _R198_FNS:
+            out, count = fn(payload)
+            assert count == 1 and sec not in out, (name, payload, out)
+            assert fn(out) == (out, 0), (name, out)
+    for clean in (
+        'PASSWORD=$(printf "%s" "$X" | base64)',
+        'PASSWORD=$(echo "$DB_PASS")',
+        'PASSWORD=$(vault read "secret/foo")',
+    ):
+        for name, fn, _ in _R198_FNS:
+            assert fn(clean) == (clean, 0), (name, clean)
+
+
+@pytest.mark.parametrize(
+    ("unit", "suffix"),
+    [
+        ('f"password={', ""),
+        ('f"password={a ', "}"),
+        ('f"password={os.getenv("DB", "x ', '"}' * 50),
+        ('${DB_PASS:-"', ""),
+        ('password=${DB_PASS:-"', "}"),
+        ('password=${DB_PASS:-" a ', '"}' * 50),
+        ('password=get("a ', ")"),
+    ],
+)
+def test_issue198_review_long_unclosed_interpolations_scale_linearly(
+    unit: str, suffix: str
+) -> None:
+    """160KB single lines of unclosed openers stay O(N) without a hard lookahead cap."""
+
+    def best(fn: Callable[[str], tuple[str, int]], size: int) -> float:
+        text = unit * (size // len(unit)) + suffix
+        samples: list[float] = []
+        for _ in range(2):
+            start = time.perf_counter()
+            fn(text)
+            samples.append(time.perf_counter() - start)
+        return min(samples)
+
+    for name, fn, _ in _R198_FNS:
+        small, large = best(fn, 40_000), best(fn, 160_000)
+        assert large < max(0.25, small * 8.0), (name, unit, small, large)
+        assert large < 3.0, (name, unit, large)
