@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import sqlite3
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
@@ -299,12 +300,44 @@ def test_family_rules() -> None:
     assert tr.eligible_families(NEON, sensitive) == {Family.OPUS, Family.ASTRA}
     assert tr.eligible_families(WRITER, sensitive) == {Family.OPUS, Family.ASTRA, Family.NEON}
     # A cheap model of a strong family still cannot be reviewed by that family.
-    assert tr.eligible_families("claude-sonnet-5-6", normal) == {Family.ASTRA}
+    assert tr.eligible_families("claude-sonnet-5-6", normal) == {Family.ASTRA, Family.NEON}
+    for writer in (OPUS, "opus56", "fable52", "pool/claude-sonnet-5-6"):
+        assert tr.required_approvals(writer, normal) == 2
+    for writer in (WRITER, ASTRA, NEON):
+        assert tr.required_approvals(writer, normal) == 1
+        assert tr.required_approvals(writer, sensitive) == 2
     for unknown in ("mystery-1", "opus-gemini"):
         with pytest.raises(ValueError):
             tr.model_family(unknown)
     with pytest.raises(ValueError, match="strong"):
         reviewer(FakeClient("claude-sonnet-5-6"))
+
+
+@pytest.mark.parametrize(
+    ("model", "family", "strong"),
+    [
+        ("opus56", Family.OPUS, True),
+        ("fable52", Family.OPUS, True),
+        ("gpt63astra", Family.ASTRA, True),
+        ("anthropic-proxy/claude-opus-5-6", Family.OPUS, True),
+        ("astra-pool/claude-opus-5-6", Family.OPUS, True),
+        ("agy/gemini-4-neon", Family.NEON, True),
+        ("sonnet56", Family.OPUS, False),
+        ("haiku55", Family.OPUS, False),
+        ("gpt62sol", Family.ASTRA, False),
+        ("claude-haiku-opus", Family.OPUS, False),
+        ("astra-pool/gpt-6.2-sol", Family.ASTRA, False),
+        ("opus-gateway/claude-haiku-4-5", Family.OPUS, False),
+        ("neon-router/gemini-3-flash", Family.NEON, False),
+        ("gpt-6.3-astra-mini", Family.ASTRA, False),
+        ("opus-gateway/qwen4-35b", Family.QWEN, False),
+    ],
+)
+def test_model_names(model: str, family: Family, strong: bool) -> None:
+    assert tr.model_family(model) is family and tr.is_strong(model) is strong
+    if not strong:
+        with pytest.raises(ValueError, match="strong"):
+            reviewer(FakeClient(model))
 
 
 def approval(candidate: Candidate, model: str, review_round: int = 1) -> ReviewApproval:
@@ -316,11 +349,12 @@ def approval(candidate: Candidate, model: str, review_round: int = 1) -> ReviewA
         tr.model_family(model).value,
         model,
         review_round,
+        candidate.generation,
     )
 
 
 def test_any_changed_hash_voids_approval() -> None:
-    candidate = Candidate("T1", "a" * 40, patch_for(1, "1"), "d" * 64, WRITER)
+    candidate = Candidate("T1", "a" * 40, patch_for(1, "1"), "d" * 64, WRITER, 1)
     good = approval(candidate, OPUS)
     tr.check_approvals(candidate, TicketRisk.NORMAL, [good], 1)
     for changed in (
@@ -328,9 +362,11 @@ def test_any_changed_hash_voids_approval() -> None:
         replace(candidate, base_sha="b" * 40),
         replace(candidate, verdict_digest="e" * 64),
         replace(candidate, ticket_id="T2"),
+        replace(candidate, generation=2),
     ):
         with pytest.raises(ApprovalError):
             tr.check_approvals(changed, TicketRisk.NORMAL, [good], 1)
+    assert good.digest != replace(good, generation=2).digest
     for forged in (
         replace(good, reviewer_family="astra"),
         replace(good, reviewer_model=NEON),
@@ -344,16 +380,78 @@ def test_any_changed_hash_voids_approval() -> None:
         tr.check_approvals(candidate, TicketRisk.NORMAL, [], 1)
 
 
-def test_sensitive_and_strong_writer_quorum() -> None:
-    candidate = Candidate("T1", "a" * 40, patch_for(1, "1"), "d" * 64, OPUS)
+@pytest.mark.parametrize("risk", list(TicketRisk))
+def test_opus_writer_needs_neon_and_astra(risk: TicketRisk) -> None:
+    candidate = Candidate("T1", "a" * 40, patch_for(1, "1"), "d" * 64, OPUS, 1)
     opus, astra, neon = (approval(candidate, m) for m in (OPUS, ASTRA, NEON))
     with pytest.raises(ApprovalError, match="may not review"):
-        tr.check_approvals(candidate, TicketRisk.NORMAL, [opus], 1)
-    tr.check_approvals(candidate, TicketRisk.NORMAL, [astra], 1)
-    for short in ([astra], [astra, astra]):
+        tr.check_approvals(candidate, risk, [opus], 1)
+    for short in ([astra], [neon], [astra, astra]):
         with pytest.raises(ApprovalError, match="1 of 2"):
-            tr.check_approvals(candidate, TicketRisk.SENSITIVE, short, 1)
-    tr.check_approvals(candidate, TicketRisk.SENSITIVE, [astra, neon], 1)
+            tr.check_approvals(candidate, risk, short, 1)
+    tr.check_approvals(candidate, risk, [astra, neon], 1)
+
+
+def test_concurrent_approval_cannot_beat_a_rejection(lab: Lab) -> None:
+    lab.seed(lab.ticket(1))
+    lab.write("T1")
+    slow, fast = FakeClient(OPUS, REJECT), FakeClient(ASTRA)
+    inner: list[tr.ReviewOutcome] = []
+    slow.on_call = lambda: inner.append(lab.review("T1", fast))
+    assert lab.review("T1", slow).status is ReviewStatus.CHANGES_REQUESTED
+    assert [o.status for o in inner] == [ReviewStatus.UNAVAILABLE] and not fast.prompts
+    assert lab.states() == {"T1": State.READY}
+    assert [r.body["verdict"] for r in lab.store.records("review")] == ["request_changes"]
+    # The ticket moved, so its next attempt can be reviewed.
+    lab.write("T1", "2")
+    assert lab.review("T1", fast).status is ReviewStatus.APPROVED
+
+
+def test_review_ownership_fences_writes(lab: Lab) -> None:
+    lab.seed(lab.ticket(1))
+    entry = lab.write("T1")
+    assert lab.store.claim_review(entry, "a") and not lab.store.claim_review(entry, "b")
+    lab.store.release_review(entry, "b")
+    assert not lab.store.claim_review(entry, "b")
+    # Only a cold restart clears the owner of a killed process.
+    lab.store.recover()
+    assert not lab.store.claim_review(entry, "b")
+    lab.store.recover(restart=True)
+    assert lab.store.claim_review(entry, "b")
+    with pytest.raises(ValueError, match="ownership"):
+        lab.store.append(entry, "review", {}, owner="a")
+    with pytest.raises(ValueError, match="ownership"):
+        lab.store.advance(entry, State.MERGE_READY, owner="a")
+    lab.store.advance(entry, State.MERGE_READY, owner="b")
+
+
+def test_approval_from_another_attempt_is_refused(lab: Lab) -> None:
+    lab.seed(lab.ticket(1))
+    lab.ready("T1")
+    first, (old,) = tr.approved_candidate(lab.store, lab.entry("T1"))
+    lab.store.advance(lab.entry("T1"), State.BATCHED)
+    lab.store.retry(lab.entry("T1"), "try again")
+    entry = lab.write("T1")
+    second = tr.current_candidate(lab.store, entry)
+    # Everything but the attempt is identical.
+    assert entry.generation == 2 and second == replace(first, generation=2)
+    replayed: dict[str, object] = {
+        "verdict": "approve",
+        "approval": asdict(old),
+        "digest": old.digest,
+    }
+    lab.store.append(entry, "review", replayed)
+    with pytest.raises(ApprovalError, match="attempt"):
+        tr.approved_candidate(lab.store, entry)
+
+
+def test_review_record_from_another_attempt_is_refused(lab: Lab) -> None:
+    lab.seed(lab.ticket(1))
+    lab.ready("T1")
+    with sqlite3.connect(lab.store.path) as db:
+        db.execute("UPDATE journal SET generation=2 WHERE kind='review'")
+    with pytest.raises(ApprovalError, match="another attempt"):
+        tr.approved_candidate(lab.store, lab.entry("T1"))
 
 
 def test_review_approves_and_later_change_voids(lab: Lab) -> None:
@@ -591,6 +689,41 @@ def test_recheck_failures_return_to_the_writer(lab: Lab) -> None:
     assert not lab.store.recover(restart=True).sessions
 
 
+@pytest.mark.parametrize("stop", [True, False])
+def test_cancelled_recheck_blames_no_one(lab: Lab, stop: bool) -> None:
+    lab.seed(lab.ticket(1))
+    lab.ready("T1")
+    lab.move_main()
+    lab.builder(ContentVerifier()).build()
+    before = lab.entry("T1")
+
+    def cancelled(ticket: WorkTicket, patch: str) -> TicketCheckResult:
+        if stop:
+            lab.store.stop_file.touch()
+        return passed(ticket, patch, status=TicketCheckStatus.CANCELLED, reason="cancelled")
+
+    assert tr.recheck(lab.store, lab.repo, before, cancelled) is State.CHECKING
+    assert lab.entry("T1") == before and before.failures == before.infra == 0
+    assert not lab.store.records("recheck_failed")
+    assert not lab.store.recover(restart=True).sessions
+    if not stop:
+        assert tr.recheck(lab.store, lab.repo, before, passed) is State.REVIEW
+
+
+def test_failed_check_after_stop_blames_no_one(lab: Lab) -> None:
+    lab.seed(lab.ticket(1))
+    lab.ready("T1")
+    lab.move_main()
+    lab.builder(ContentVerifier()).build()
+
+    def failing(ticket: WorkTicket, patch: str) -> TicketCheckResult:
+        lab.store.stop_file.touch()
+        return passed(ticket, patch, status=TicketCheckStatus.CHECK_FAILED, reason="killed")
+
+    assert tr.recheck(lab.store, lab.repo, lab.entry("T1"), failing) is State.CHECKING
+    assert lab.entry("T1").failures == 0 and not lab.store.records("recheck_failed")
+
+
 def test_main_moving_during_verification_is_stale(lab: Lab) -> None:
     lab.seed(lab.ticket(1))
     lab.ready("T1")
@@ -691,6 +824,10 @@ def test_late_review_cost_is_kept(lab: Lab) -> None:
         "ticket/T1/0",
         "ticket/T1/x",
         "ticket/T1/1/2",
+        "ticket/T1/1-r",
+        "ticket/T1/1-r0",
+        "ticket/T1/1-r1-r2",
+        "ticket/T1/1-f",
         "Batch/1",
         "",
     ],
@@ -737,6 +874,128 @@ def test_publish_ticket_branch(lab: Lab) -> None:
     lab.move_main()
     assert lab.publisher.publish_ticket(lab.entry("T1")).status is PublishStatus.STALE
     assert lab.states() == {"T1": State.CHECKING}
+
+
+def test_rechecked_ticket_gets_a_new_branch(lab: Lab) -> None:
+    lab.seed(lab.ticket(1))
+    lab.ready("T1")
+    first = lab.publisher.publish_ticket(lab.entry("T1"))
+    lab.move_main()
+    assert lab.publisher.publish_ticket(lab.entry("T1")).status is PublishStatus.STALE
+    assert tr.recheck(lab.store, lab.repo, lab.entry("T1"), passed) is State.REVIEW
+    assert lab.review("T1").status is ReviewStatus.APPROVED
+    second = lab.publisher.publish_ticket(lab.entry("T1"))
+    assert second.status is PublishStatus.PUBLISHED and second.branch == "ticket/T1/1-r1"
+    assert lab.publisher.publish_ticket(lab.entry("T1")) == second
+    refs = lab.remote_refs()
+    assert refs["refs/heads/ticket/T1/1"] == first.sha != second.sha
+    assert refs["refs/heads/ticket/T1/1-r1"] == second.sha
+    assert len(lab.store.pushes()) == 2
+
+
+def merge_batch(lab: Lab, batch: Batch) -> None:
+    git(lab.repo, "merge", "-q", "--no-ff", "-m", "merged", batch.branch)
+    git(lab.repo, "push", "-q", "origin", "main")
+
+
+def test_publishing_a_landed_batch_again_is_harmless(lab: Lab) -> None:
+    batch = lab.batch(1, 2)
+    lab.publisher.publish_batch(batch)
+    merge_batch(lab, batch)
+    lab.move_main()
+    for _ in range(2):
+        assert lab.publisher.publish_batch(batch).status is PublishStatus.LANDED
+        assert set(lab.states().values()) == {State.MERGED}
+    assert lab.builder(ContentVerifier()).refresh(batch).status is BatchStatus.MERGED
+    assert len(lab.prs.opened) == 1 and len(lab.store.pushes()) == 2
+
+
+@pytest.mark.parametrize("landed", [True, False])
+def test_main_moving_before_the_pr_opens_none(
+    lab: Lab, monkeypatch: pytest.MonkeyPatch, landed: bool
+) -> None:
+    batch = lab.batch(1, 2)
+
+    def find(_: str) -> None:
+        if landed:
+            merge_batch(lab, batch)
+        else:
+            lab.move_main()
+
+    monkeypatch.setattr(lab.prs, "find", find)
+    status = lab.publisher.publish_batch(batch).status
+    assert status is (PublishStatus.LANDED if landed else PublishStatus.STALE)
+    assert set(lab.states().values()) == {State.MERGED if landed else State.CHECKING}
+    assert not lab.prs.opened
+
+
+@pytest.mark.parametrize("whole_batch", [True, False])
+def test_main_moving_before_the_push_pushes_nothing(
+    lab: Lab, monkeypatch: pytest.MonkeyPatch, whole_batch: bool
+) -> None:
+    batch = lab.batch(1) if whole_batch else None
+    if batch is None:
+        lab.seed(lab.ticket(1))
+        lab.ready("T1")
+    real = lab.store.push_intents
+
+    def push_intents(entries: Sequence[Entry], branch: str, sha: str) -> tuple[str, ...]:
+        keys = real(entries, branch, sha)
+        lab.move_main()
+        return keys
+
+    monkeypatch.setattr(lab.store, "push_intents", push_intents)
+    result = (
+        lab.publisher.publish_batch(batch)
+        if batch
+        else lab.publisher.publish_ticket(lab.entry("T1"))
+    )
+    assert result.status is PublishStatus.STALE and lab.states() == {"T1": State.CHECKING}
+    assert set(lab.remote_refs()) == {"refs/heads/main"}
+    assert [p.status for p in lab.store.pushes()] == ["absent"]
+
+
+@pytest.mark.parametrize("whole_batch", [True, False])
+def test_stop_during_stale_handling(lab: Lab, whole_batch: bool) -> None:
+    batch = lab.batch(1) if whole_batch else None
+    if batch is None:
+        lab.seed(lab.ticket(1))
+        lab.ready("T1")
+    before = lab.states()
+    lab.move_main()
+
+    def main() -> str:
+        lab.store.stop_file.touch()
+        return lab.main()
+
+    publisher = TicketPublisher(lab.store, lab.repo, lab.prs, main)
+    result = publisher.publish_batch(batch) if batch else publisher.publish_ticket(lab.entry("T1"))
+    assert result.status is PublishStatus.STOPPED and lab.states() == before
+
+
+def test_stale_batch_returns_whole_or_not_at_all(lab: Lab, monkeypatch: pytest.MonkeyPatch) -> None:
+    batch = lab.batch(1, 2)
+    new_main = lab.move_main()
+    real = TicketStore._move
+
+    def crash(db: sqlite3.Connection, e: Entry, target: State, retain: bool = False) -> None:
+        if e.ticket.id == "T2":
+            raise KeyboardInterrupt
+        real(db, e, target, retain)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(TicketStore, "_move", staticmethod(crash))
+        with pytest.raises(KeyboardInterrupt):
+            lab.publisher.publish_batch(batch)
+    assert set(lab.states().values()) == {State.BATCHED}
+    assert {e.ticket.base_sha for e in lab.store.entries()} == {lab.base}
+
+    assert lab.publisher.publish_batch(batch).status is PublishStatus.STALE
+    assert set(lab.states().values()) == {State.CHECKING}
+    assert {e.ticket.base_sha for e in lab.store.entries()} == {new_main}
+    # Going straight back adds no second merge-ready wait.
+    report = build_report(lab.store, started_at=0, ended_at=lab.now)
+    assert report.queue_age["merge_ready"].count == 2
 
 
 def test_publish_refuses_a_stale_or_altered_batch(lab: Lab) -> None:
@@ -908,8 +1167,9 @@ def test_store_guards(lab: Lab) -> None:
     for kind in ("", "state", "batch"):
         with pytest.raises(ValueError):
             lab.store.append(entry, kind, {})
-    with pytest.raises(ValueError):
-        lab.store.advance(entry, State.MERGE_READY, base_sha="b" * 40)
+    for base_sha in ("main", "b" * 40):
+        with pytest.raises(ValueError):
+            lab.store.return_batch_to_checking([entry], base_sha)
     with pytest.raises(ValueError):
         lab.store.batch([entry], {})
     with pytest.raises(ValueError):
@@ -920,6 +1180,70 @@ def test_store_guards(lab: Lab) -> None:
     assert lab.entry("T1").feedback == "why"
     with pytest.raises(ValueError, match="stale"):
         lab.store.append(entry, "note", {})
+
+
+def test_batch_rejects_duplicates(lab: Lab) -> None:
+    lab.seed(lab.ticket(1))
+    lab.ready("T1")
+    entry = lab.entry("T1")
+    with pytest.raises(ValueError, match="duplicates"):
+        lab.store.batch([entry, entry], {})
+    with pytest.raises(ValueError, match="duplicates"):
+        lab.store.return_batch_to_checking([entry, entry], lab.base)
+    assert lab.states() == {"T1": State.MERGE_READY} and not lab.store.records("batch")
+
+
+@pytest.mark.parametrize(
+    "branch",
+    ["", "-f", "--force", "batch/*", "batch/?", "batch/[a]", "batch/-f", "a/../b", "a b", "a\n"],
+)
+def test_create_branch_refuses_unsafe_names(lab: Lab, branch: str) -> None:
+    with pytest.raises(GitError, match="branch name"):
+        ticket_git.create_branch(lab.repo, branch, lab.base)
+
+
+@pytest.mark.parametrize("sha", ["", "main", "HEAD", "--force", "a" * 39, "A" * 40])
+def test_git_helpers_need_a_full_sha(lab: Lab, sha: str) -> None:
+    with pytest.raises(GitError, match="full commit SHA"):
+        ticket_git.create_branch(lab.repo, "batch/1", sha)
+    with pytest.raises(GitError, match="full commit SHA"), ticket_git.fresh_checkout(lab.repo, sha):
+        pass
+    assert git(lab.repo, "branch", "--list", "batch/*") == ""
+
+
+def test_approval_wait_metrics(lab: Lab) -> None:
+    def wait() -> tuple[int, float | None]:
+        report = build_report(lab.store, started_at=0, ended_at=lab.now)
+        age = report.queue_age["approval_to_merge"]
+        return age.count, age.p95
+
+    lab.seed(lab.ticket(1))
+    lab.ready("T1")
+    lab.now += 30
+    assert wait() == (1, 30)
+    lab.store.advance(lab.entry("T1"), State.BATCHED)
+    lab.now += 30
+    assert wait() == (1, 60)
+    lab.store.return_batch_to_checking([lab.entry("T1")], lab.base)
+    assert wait() == (0, None)
+    lab.store.advance(lab.entry("T1"), State.REVIEW)
+    lab.store.advance(lab.entry("T1"), State.MERGE_READY)
+    lab.store.advance(lab.entry("T1"), State.BATCHED)
+    # The clock steps back before the merge.
+    lab.now -= 500
+    lab.store.record_merged([lab.entry("T1")])
+    assert wait() == (1, 0)
+
+
+def test_merges_older_than_the_journal_are_counted(lab: Lab) -> None:
+    batch = lab.batch(1)
+    merge_batch(lab, batch)
+    lab.builder(ContentVerifier()).refresh(batch)
+    lab.store.seed([lab.ticket(2)])
+    with sqlite3.connect(lab.store.path) as db:
+        db.execute("UPDATE tickets SET state='merged' WHERE id='T2'")
+    report = build_report(lab.store, started_at=0, ended_at=3600)
+    assert report.merged == 2 and report.merged_per_hour == 2
 
 
 def test_empty_run_metrics(tmp_path: Path) -> None:

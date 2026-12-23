@@ -30,6 +30,7 @@ __all__ = [
 ]
 
 _SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+_BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9][A-Za-z0-9_-]*)*")
 _REMOTE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _IDENTITY = ("SwarmLab Ticket Batch", "ticket-batch@swarmlab.invalid")
 
@@ -119,6 +120,10 @@ def commit_patches(repo: Path, base_sha: str, items: Sequence[tuple[str, str]]) 
 
 def create_branch(repo: Path, branch: str, sha: str) -> None:
     """Create ``branch`` at ``sha``. An existing branch must already be there."""
+    if not _BRANCH.fullmatch(branch):
+        raise GitError(f"refused branch name {safe_scrub(branch)[:100]!r}")
+    if not is_commit_sha(sha):
+        raise GitError("a full commit SHA is required")
     ref = f"refs/heads/{branch}"
     found = run_git(repo, "for-each-ref", "--format=%(objectname)", ref).decode().split()
     if found == [sha]:
@@ -131,6 +136,8 @@ def create_branch(repo: Path, branch: str, sha: str) -> None:
 @contextmanager
 def fresh_checkout(repo: Path, sha: str) -> Generator[Path]:
     """Check out ``sha`` in a disposable clone with its own refs and no remote."""
+    if not is_commit_sha(sha):
+        raise GitError("a full commit SHA is required")
     with tempfile.TemporaryDirectory(prefix="ticket-batch-") as temp:
         root = Path(temp) / "repo"
         source = str(repo.resolve())
@@ -138,7 +145,7 @@ def fresh_checkout(repo: Path, sha: str) -> Generator[Path]:
             Path(temp), "clone", "-q", "--shared", "--no-checkout", "--no-tags", source, str(root)
         )
         run_git(root, "remote", "remove", "origin")
-        run_git(root, "checkout", "-q", "--detach", sha)
+        run_git(root, "checkout", "-q", "--detach", sha, "--")
         yield root
 
 

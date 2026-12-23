@@ -1,8 +1,9 @@
 """Independent review of checked tickets, bound to the exact patch that was checked.
 
-A ``Candidate`` is the patch, base commit and check verdict under review. Each approval
-names all three by hash, so a changed diff, base or verdict leaves the ticket unapproved.
+A ``Candidate`` is the patch, base commit and check verdict of one attempt. Each approval
+names all of them, so a changed diff, base, verdict or attempt leaves the ticket unapproved.
 Approvals must also be newer than the candidate, so a recheck always needs a new review.
+One review runs per ticket at a time, so an approval cannot overtake a rejection.
 """
 
 from __future__ import annotations
@@ -84,15 +85,20 @@ _FAMILY_WORDS: dict[Family, frozenset[str]] = {
     Family.ASTRA: frozenset({"astra", "gpt", "openai", "codex"}),
     Family.NEON: frozenset({"neon", "gemini", "google"}),
     Family.DEEPSEEK: frozenset({"deepseek"}),
-    Family.QWEN: frozenset({"qwen", "qwen3", "qwen4"}),
+    Family.QWEN: frozenset({"qwen"}),
     Family.GLM: frozenset({"glm"}),
 }
 _STRONG_WORDS = frozenset({"opus", "fable", "astra", "neon"})
+# One of these makes a model weak, whatever else its name says.
+_WEAK_WORDS = frozenset(
+    {"haiku", "sonnet", "flash", "mini", "sol", "lite", "nano", "deepseek", "qwen"}
+)
 _STRONG = frozenset({Family.OPUS, Family.ASTRA, Family.NEON})
 
 
 def _words(model: str) -> frozenset[str]:
-    return frozenset(re.split(r"[^a-z0-9]+", model.casefold()))
+    """Words of the model itself. A provider or proxy prefix says nothing about it."""
+    return frozenset(re.findall(r"[a-z]+|[0-9]+", model.rsplit("/", 1)[-1].lower()))
 
 
 def model_family(model: str) -> Family:
@@ -105,17 +111,20 @@ def model_family(model: str) -> Family:
 
 
 def is_strong(model: str) -> bool:
-    return bool(_words(model) & _STRONG_WORDS)
+    words = _words(model)
+    return bool(words & _STRONG_WORDS) and not words & _WEAK_WORDS
 
 
-def required_approvals(risk: TicketRisk) -> int:
-    return 2 if risk is TicketRisk.SENSITIVE else 1
+def required_approvals(writer_model: str, risk: TicketRisk) -> int:
+    """Sensitive tickets need two approvals. So do Opus-family patches: Neon and Astra."""
+    opus = model_family(writer_model) is Family.OPUS
+    return 2 if opus or risk is TicketRisk.SENSITIVE else 1
 
 
 def eligible_families(writer_model: str, risk: TicketRisk) -> frozenset[Family]:
     """Families that may review this writer. The writer's own family never may."""
     writer = model_family(writer_model)
-    if is_strong(writer_model) or risk is TicketRisk.SENSITIVE:
+    if writer is Family.OPUS or is_strong(writer_model) or risk is TicketRisk.SENSITIVE:
         return _STRONG - {writer}
     return frozenset({Family.OPUS, Family.ASTRA}) - {writer}
 
@@ -127,6 +136,7 @@ class Candidate:
     patch: str
     verdict_digest: str
     writer_model: str
+    generation: int
 
     @property
     def patch_sha256(self) -> str:
@@ -142,6 +152,7 @@ class ReviewApproval:
     reviewer_family: str
     reviewer_model: str
     review_round: int
+    generation: int
 
     @property
     def digest(self) -> str:
@@ -179,9 +190,12 @@ def check_approvals(
             approval.reviewer_family,
             approval.reviewer_model,
             review_round,
+            candidate.generation,
         )
         if approval != expected:
-            raise ApprovalError("approval is for a different patch, base, verdict or round")
+            raise ApprovalError(
+                "approval is for a different patch, base, verdict, round or attempt"
+            )
         try:
             family = model_family(approval.reviewer_model)
         except ValueError as exc:
@@ -191,7 +205,7 @@ def check_approvals(
         if family not in allowed:
             raise ApprovalError(f"{family} may not review this writer")
         families.add(family)
-    needed = required_approvals(risk)
+    needed = required_approvals(candidate.writer_model, risk)
     if len(families) < needed:
         raise ApprovalError(f"{len(families)} of {needed} independent approvals")
 
@@ -215,13 +229,14 @@ def current_candidate(store: TicketStore, entry: Entry) -> Candidate | None:
     if loaded is None:
         return None
     candidate = loaded[0]
-    if (candidate.ticket_id, candidate.base_sha, candidate.patch_sha256) != (
-        entry.ticket.id,
-        entry.ticket.base_sha,
-        entry.patch,
-    ):
-        return None
-    return candidate
+    named = (
+        candidate.ticket_id,
+        candidate.base_sha,
+        candidate.patch_sha256,
+        candidate.generation,
+    )
+    current = (entry.ticket.id, entry.ticket.base_sha, entry.patch, entry.generation)
+    return candidate if named == current else None
 
 
 def failed_rounds(store: TicketStore, ticket_id: str) -> int:
@@ -243,6 +258,8 @@ def _reviews(store: TicketStore, entry: Entry) -> tuple[list[ReviewApproval], li
     for record in store.records("review", ticket_id=entry.ticket.id) if loaded else ():
         if loaded is None or record.seq < loaded[1]:
             continue
+        if record.generation != entry.generation:
+            raise ApprovalError("review record is from another attempt")
         if record.body["verdict"] == "approve":
             approval = ReviewApproval(**record.body["approval"])
             if record.body["digest"] != approval.digest:
@@ -304,7 +321,12 @@ def submit_candidate(
     if not validation.ok:
         raise ValueError(validation.reason or "candidate patch refused")
     candidate = Candidate(
-        entry.ticket.id, entry.ticket.base_sha, patch, check.verdict_digest, writer_model
+        entry.ticket.id,
+        entry.ticket.base_sha,
+        patch,
+        check.verdict_digest,
+        writer_model,
+        entry.generation,
     )
     store.append(entry, "candidate", asdict(candidate))
     return candidate
@@ -321,9 +343,13 @@ def recheck(
     """Check a ticket's existing patch again on its new base, then return it to review.
 
     ``run_check`` must run the patch in an approved sandbox, as ``run_patch_check`` does.
+    A cancelled check, or one that ends after STOP, decides nothing: the ticket stays in
+    checking and can be checked again.
     """
     if entry.state is not State.CHECKING:
         raise ValueError("recheck requires a checking ticket")
+    if store.is_stopped():
+        return _state(store, entry)
     loaded = _load_candidate(store, entry)
     if loaded is None or loaded[0].patch_sha256 != entry.patch:
         store.hold(entry, "no recorded patch to check again")
@@ -340,6 +366,10 @@ def recheck(
     if not store.intent(entry, key, "vm"):
         return _state(store, entry)
     check = run_check(entry.ticket, previous.patch)
+    if check.status is TicketCheckStatus.CANCELLED or store.is_stopped():
+        store.recover()
+        store.cleaned(key)
+        return _state(store, entry)
     try:
         accepted = check.security_acceptance or not require_security_acceptance
         if check.ok and accepted:
@@ -535,15 +565,26 @@ class TicketReviewer:
         self._reviewers = tuple(reviewers)
 
     def review(self, entry: Entry) -> ReviewOutcome:
-        """Collect the missing approvals. Safe to call again after a crash or an outage."""
+        """Collect the missing approvals. Safe to call again after an outage.
+
+        Only one review of a ticket runs at a time. If the process was killed during one,
+        call ``store.recover(restart=True)`` before reviewing that ticket again.
+        """
         if entry.state is not State.REVIEW:
             raise ValueError("review requires a ticket in review")
+        owner = secrets.token_hex(16)
+        if not self._store.claim_review(entry, owner):
+            if self._store.is_stopped():
+                return self._outcome(ReviewStatus.STOPPED, entry, "run stopped")
+            return self._outcome(ReviewStatus.UNAVAILABLE, entry, "another review is running")
         try:
-            return self._review(entry)
+            return self._review(entry, owner)
         except ValueError:
             if self._store.is_stopped():
                 return self._outcome(ReviewStatus.STOPPED, entry, "run stopped")
             raise
+        finally:
+            self._store.release_review(entry, owner)
 
     def _outcome(
         self,
@@ -556,7 +597,7 @@ class TicketReviewer:
             status, _state(self._store, entry), safe_scrub(reason), findings=findings
         )
 
-    def _review(self, entry: Entry) -> ReviewOutcome:
+    def _review(self, entry: Entry, owner: str) -> ReviewOutcome:
         store, risk = self._store, entry.ticket.risk
         candidate = current_candidate(store, entry)
         if candidate is None:
@@ -569,11 +610,11 @@ class TicketReviewer:
         allowed = eligible_families(candidate.writer_model, risk)
         done = {model_family(a.reviewer_model) for a in approvals}
         for reviewer in self._reviewers:
-            if len(done) >= required_approvals(risk):
+            if len(done) >= required_approvals(candidate.writer_model, risk):
                 break
             if reviewer.family not in allowed or reviewer.family in done:
                 continue
-            result = self._ask(entry, candidate, reviewer)
+            result = self._ask(entry, candidate, reviewer, owner)
             if isinstance(result, ReviewOutcome):
                 return result
             if result:
@@ -584,7 +625,7 @@ class TicketReviewer:
             _, verified = approved_candidate(store, entry)
         except ApprovalError as exc:
             return self._outcome(ReviewStatus.UNAVAILABLE, entry, str(exc))
-        store.advance(entry, State.MERGE_READY)
+        store.advance(entry, State.MERGE_READY, owner=owner)
         return ReviewOutcome(
             ReviewStatus.APPROVED, State.MERGE_READY, "approved", approvals=verified
         )
@@ -601,7 +642,7 @@ class TicketReviewer:
         return self._outcome(ReviewStatus.CHANGES_REQUESTED, entry, feedback, findings)
 
     def _ask(
-        self, entry: Entry, candidate: Candidate, reviewer: Reviewer
+        self, entry: Entry, candidate: Candidate, reviewer: Reviewer, owner: str
     ) -> tuple[Finding, ...] | ReviewOutcome:
         """Make one paid call. Return its findings, empty for an approval."""
         store, ticket = self._store, entry.ticket
@@ -655,6 +696,7 @@ class TicketReviewer:
                 reviewer.family.value,
                 served,
                 failed_rounds(store, ticket.id) + 1,
+                candidate.generation,
             )
             body: dict[str, object] = {
                 "verdict": "approve",
@@ -667,7 +709,11 @@ class TicketReviewer:
                 "reviewer_model": served,
                 "findings": [asdict(finding) for finding in findings],
             }
-        store.append(entry, "review", body)
+        try:
+            # A rejection always counts. An approval counts only from the current owner.
+            store.append(entry, "review", body, owner=owner if approved else None)
+        except ValueError:
+            return self._outcome(ReviewStatus.UNAVAILABLE, entry, "ticket changed during review")
         return findings
 
     @staticmethod

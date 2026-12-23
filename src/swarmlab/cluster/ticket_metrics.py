@@ -106,10 +106,16 @@ def _waits(moves: Mapping[str, list[Record]], ended_at: float) -> dict[str, Queu
                 waits[state].append(max(0.0, end - start))
         approved: float | None = None
         for record in records:
+            target = record.body["to"]
             if record.body == {"from": State.REVIEW.value, "to": State.MERGE_READY.value}:
                 approved = record.at
-            elif record.body["to"] == State.MERGED and approved is not None:
-                approval_to_merge.append(record.at - approved)
+            elif target not in (State.MERGE_READY, State.BATCHED):
+                if target == State.MERGED and approved is not None:
+                    approval_to_merge.append(max(0.0, record.at - approved))
+                # Merged, or the approval no longer counts.
+                approved = None
+        if approved is not None:
+            approval_to_merge.append(max(0.0, ended_at - approved))
     ages = {state: _queue_age(values) for state, values in waits.items()}
     return {**ages, "approval_to_merge": _queue_age(approval_to_merge)}
 
@@ -148,7 +154,9 @@ def build_report(
         for record in records
         if record.body["to"] == State.MERGED
     }
-    merged = len(merged_at)
+    entries = store.entries()
+    # Tickets merged before the journal existed count as merges, but their time is unknown.
+    merged = len(merged_at.keys() | {e.ticket.id for e in entries if e.state is State.MERGED})
 
     reviews = store.records("review")
     reviewed = {r.ticket_id for r in reviews}
@@ -169,7 +177,7 @@ def build_report(
         if any(r.body["to"] in (State.HELD, State.FAILED) for r in records)
     }
     rejected = set(rejected_at_admission)
-    submitted = {e.ticket.id for e in store.entries()} | rejected
+    submitted = {e.ticket.id for e in entries} | rejected
     bad = returned | rejected
     reverted = {
         r.ticket_id

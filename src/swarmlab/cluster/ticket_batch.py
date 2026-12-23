@@ -38,8 +38,9 @@ __all__ = [
     "BatchVerifier",
     "batch_commits",
     "batch_entries",
+    "batch_landed",
     "current_batches",
-    "return_to_checking",
+    "settle_batch",
 ]
 
 _MAX_FEEDBACK = 4000
@@ -124,8 +125,8 @@ def batch_commits(store: TicketStore, entries: Sequence[Entry]) -> list[tuple[st
     return commits
 
 
-def _latest_batches(store: TicketStore) -> dict[str, Batch]:
-    """The newest batch of every ticket that is batched now."""
+def _latest_batches(store: TicketStore, state: State = State.BATCHED) -> dict[str, Batch]:
+    """The newest batch of every ticket that is in ``state`` now."""
     latest: dict[str, Batch] = {}
     for record in store.records("batch"):
         body = record.body
@@ -136,8 +137,8 @@ def _latest_batches(store: TicketStore) -> dict[str, Batch]:
             tuple(body["tickets"]),
             body["verified"],
         )
-    batched = {e.ticket.id for e in store.entries() if e.state is State.BATCHED}
-    return {ticket: batch for ticket, batch in latest.items() if ticket in batched}
+    current = {e.ticket.id for e in store.entries() if e.state is state}
+    return {ticket: batch for ticket, batch in latest.items() if ticket in current}
 
 
 def current_batches(store: TicketStore) -> tuple[Batch, ...]:
@@ -152,12 +153,25 @@ def batch_entries(store: TicketStore, batch: Batch) -> list[Entry]:
     return [entries[t] for t in batch.tickets if latest.get(t) == batch]
 
 
-def return_to_checking(store: TicketStore, entry: Entry, main_sha: str) -> None:
-    """Send a ticket back for a new check and review on ``main_sha``."""
-    if entry.state is State.BATCHED:
-        store.advance(entry, State.MERGE_READY)
-        entry = replace(entry, state=State.MERGE_READY)
-    store.advance(entry, State.CHECKING, patch=entry.patch, base_sha=main_sha)
+def batch_landed(store: TicketStore, batch: Batch) -> bool:
+    """True if every ticket of exactly this batch is already recorded as merged."""
+    merged = _latest_batches(store, State.MERGED)
+    return bool(batch.tickets) and all(merged.get(t) == batch for t in batch.tickets)
+
+
+def settle_batch(store: TicketStore, repo: Path, batch: Batch, main_sha: str) -> bool:
+    """Settle a batch after main moved to ``main_sha``. Return True if main took it.
+
+    Its tickets all become merged, or all go back for a new check and review.
+    """
+    entries = batch_entries(store, batch)
+    paths = sorted({path for e in entries for path in e.ticket.owned_files})
+    landed = landed_in(repo, batch.base_sha, batch.head_sha, main_sha, paths)
+    if landed:
+        store.record_merged(entries)
+    else:
+        store.return_batch_to_checking(entries, main_sha)
+    return landed
 
 
 class BatchBuilder:
@@ -197,19 +211,16 @@ class BatchBuilder:
 
     def refresh(self, batch: Batch) -> BatchResult:
         """See whether main took the batch or moved without it."""
+        if batch_landed(self._store, batch):
+            return BatchResult(BatchStatus.MERGED, batch)
         entries = batch_entries(self._store, batch)
         if not entries:
             raise ValueError("batch is not current")
         main = self._main()
         if main == batch.base_sha:
             return BatchResult(BatchStatus.READY, batch)
-        paths = sorted({path for e in entries for path in e.ticket.owned_files})
-        if landed_in(self._repo, batch.base_sha, batch.head_sha, main, paths):
-            for entry in entries:
-                self._store.advance(entry, State.MERGED)
+        if settle_batch(self._store, self._repo, batch, main):
             return BatchResult(BatchStatus.MERGED, batch)
-        for entry in entries:
-            return_to_checking(self._store, entry, main)
         return BatchResult(BatchStatus.STALE, batch, rechecking=tuple(e.ticket.id for e in entries))
 
     def _main(self) -> str:
@@ -242,7 +253,7 @@ class BatchBuilder:
                     raise ApprovalError("main moved")
                 approved_candidate(self._store, entry)
             except ApprovalError:
-                return_to_checking(self._store, entry, main)
+                self._store.return_batch_to_checking([entry], main)
                 rechecking.append(entry.ticket.id)
                 continue
             taken = [path for other in chosen for path in other.ticket.owned_files]
@@ -292,9 +303,8 @@ class BatchBuilder:
             moved = [
                 e for e in self._entries(chosen) if e.state in (State.BATCHED, State.MERGE_READY)
             ]
-            main = self._main()
-            for entry in moved:
-                return_to_checking(self._store, entry, main)
+            if moved:
+                self._store.return_batch_to_checking(moved, self._main())
             return BatchResult(
                 BatchStatus.STALE,
                 ejected=tuple(ejected),
