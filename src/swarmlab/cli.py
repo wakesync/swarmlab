@@ -600,6 +600,135 @@ def _cmd_board(args: argparse.Namespace) -> int:
     raise _CliError(f"unknown board subcommand: {action!r}")
 
 
+def _cmd_ticket_pipeline(args: argparse.Namespace) -> int:
+    import socket
+
+    from swarmlab.cluster.ticket_metrics import render_report
+    from swarmlab.cluster.ticket_publisher import GhPullRequests
+    from swarmlab.cluster.ticket_review import Reviewer
+    from swarmlab.cluster.ticket_session import (
+        CheckedBackend,
+        FirecrackerTicketSessionFactory,
+        make_ticket_check_runner,
+        validate_worker,
+    )
+    from swarmlab.cluster.ticket_store import State, TicketStore
+    from swarmlab.cluster.ticket_swarm import TicketSwarmCoordinator, admit_tickets, report_for
+    from swarmlab.harness.live_agent import ModelPricing, OpenAICompatibleLLMClient, RepoSource
+    from swarmlab.sandbox.openswarm import (
+        OpenSwarmBackend,
+        OpenSwarmJailedRunner,
+        OpenSwarmRunnerConfig,
+    )
+
+    db = args.run_dir / "tickets.sqlite"
+    if args.tickets_command == "report":
+        if not db.is_file():
+            raise ValueError("missing ticket store")
+        metrics = report_for(TicketStore(db))
+        if args.json:
+            _print_json(metrics.to_json())
+        else:
+            print(render_report(metrics))
+        return 0
+    validate_worker(args.worker_host, args.worker_tag)
+    if socket.gethostname().lower().split(".")[0] == "robot-swarm-6":
+        raise ValueError("Witness coordinator refused")
+    if not 0 < args.run_usd <= 40 or not 0 < args.ticket_usd <= 4:
+        raise ValueError("invalid spend cap")
+    args.run_dir.mkdir(parents=True, exist_ok=True)
+    with (args.run_dir / "owner.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("run already owned") from exc
+        store = TicketStore(db, stop_file=args.stop_file, run_cents=int(args.run_usd * 100))
+        tickets = tuple(e.ticket for e in store.entries())
+        if args.tickets_command == "admit":
+            from swarmlab.contracts.work_ticket import decode_ticket
+
+            payloads = load_ticket_payloads(args.path)
+            lint = lint_payloads(
+                payloads,
+                open_pr_files=parse_open_pr_files(args.open_pr_files),
+                extra_frozen_paths=args.frozen_path,
+            )
+            if not lint.ok:
+                raise ValueError(lint.errors)
+            tickets = tuple(decode_ticket(payload) for _, payload in payloads)
+        if not tickets or any(t.budget.usd > args.ticket_usd for t in tickets):
+            raise ValueError("missing tickets or ticket exceeds cap")
+        # VM IDs and STOP belong to this exact run, even after a crash.
+        binding = args.run_dir / "ticket-owner.json"
+        identity = json.dumps(
+            [args.worker_host, str(args.repo.resolve()), str(store.stop_file.absolute())]
+        )
+        if binding.exists():
+            if binding.read_text() != identity:
+                raise ValueError("worker, repo or STOP path changed")
+        else:
+            with binding.open("x") as owner:
+                owner.write(identity)
+                owner.flush()
+                os.fsync(owner.fileno())
+        store.limit_run(int(args.run_usd * 100))
+
+        def required(name: str) -> str:
+            value = os.getenv("SWARMLAB_TICKET_" + name)
+            if not value:
+                raise ValueError("missing SWARMLAB_TICKET_" + name)
+            return value
+
+        config = OpenSwarmRunnerConfig(
+            kernel_path=Path(required("KERNEL")),
+            rootfs_path=Path(required("ROOTFS")),
+            verifier_command=(required("VERIFIER"),),
+            slot_id="ticket",
+            memory_mib=4096,
+        )
+        backend = OpenSwarmBackend(OpenSwarmJailedRunner(config))
+        if args.tickets_command == "admit":
+            check = make_ticket_check_runner(
+                args.repo, CheckedBackend(backend, store, args.max_checks), store
+            )
+            admit_tickets(store, tickets, lambda t: check(t, None))
+            return int(store.is_stopped() or any(e.state == State.HELD for e in store.entries()))
+        sessions = FirecrackerTicketSessionFactory(
+            args.worker_host,
+            RepoSource(repo_path=str(args.repo.resolve())),
+            store,
+            token=required("TOKEN"),
+            tags=args.worker_tag,
+        )
+
+        def client(role: str) -> OpenAICompatibleLLMClient:
+            pricing = ModelPricing(
+                float(required(role + "_INPUT")), float(required(role + "_OUTPUT"))
+            )
+            if min(pricing.prompt_usd_per_mtok, pricing.completion_usd_per_mtok) <= 0:
+                raise ValueError("positive pool price ceilings required")
+            return OpenAICompatibleLLMClient(
+                "http://127.0.0.1:18819/v1",
+                required(role),
+                pricing=pricing,
+                api_key=required("POOL_KEY"),
+            )
+
+        coordinator = TicketSwarmCoordinator(
+            store,
+            args.repo,
+            sessions,
+            backend,
+            client("WRITER"),
+            [Reviewer(client(role)) for role in ("OPUS", "NEON", "ASTRA")],
+            GhPullRequests(args.repository),
+            max_agents=args.max_agents,
+            max_checks=args.max_checks,
+        )
+        print(render_report(coordinator.run()))
+        return int(store.is_stopped())
+
+
 def _cmd_tickets_lint(args: argparse.Namespace) -> int:
     report = lint_payloads(
         load_ticket_payloads(args.path),
@@ -1436,6 +1565,27 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_lint.add_argument("--format", choices=("json", "text"), default="json")
     p_lint.set_defaults(handler=_cmd_tickets_lint)
+    for action in ("admit", "run", "report"):
+        pipeline = tickets_sub.add_parser(action)
+        pipeline.set_defaults(handler=_cmd_ticket_pipeline)
+        pipeline.add_argument("--run-dir", type=Path, required=True)
+        if action == "report":
+            pipeline.add_argument("--json", action="store_true")
+            continue
+        pipeline.add_argument("--worker-host", required=True)
+        pipeline.add_argument("--worker-tag", action="append", default=[])
+        pipeline.add_argument("--repo", type=Path, required=True)
+        pipeline.add_argument("--stop-file", type=Path)
+        pipeline.add_argument("--max-checks", type=int, default=2)
+        pipeline.add_argument("--run-usd", type=float, default=40.0)
+        pipeline.add_argument("--ticket-usd", type=float, default=4.0)
+        if action == "admit":
+            pipeline.add_argument("path", type=Path)
+            pipeline.add_argument("--open-pr-files", type=Path, required=True)
+            pipeline.add_argument("--frozen-path", action="append", default=[])
+        else:
+            pipeline.add_argument("--max-agents", type=int, default=5)
+            pipeline.add_argument("--repository", default="wakesync/swarmlab")
 
     # export-trajectories
     p_export = sub.add_parser("export-trajectories", help="Export scrubbed trajectories to JSONL.")

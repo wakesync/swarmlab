@@ -512,6 +512,13 @@ class TicketStore:
                 )
             return tuple(keys)
 
+    def limit_run(self, cents: int) -> None:
+        """A restart may lower but never replenish the run allowance."""
+        if cents <= 0:
+            raise ValueError("positive cap required")
+        with self._transaction() as db:
+            db.execute("UPDATE run SET cents=min(cents,?)", (cents,))
+
     def is_stopped(self) -> bool:
         """Read-only STOP check without sweeping active leases."""
         if self.stop_file.exists():
