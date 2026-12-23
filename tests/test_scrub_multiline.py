@@ -9,11 +9,12 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import random
 import re
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -1381,12 +1382,7 @@ def test_r9_p1_mixed_colon_equals_alternation_scales_linearly() -> None:
 
 
 def test_r10_p0_different_quote_and_escaped_quote_nesting() -> None:
-    """Different-quote and escaped-quote nesting in `${...}` and f-strings redacts cleanly.
-
-    Unescaped same-type nested quotes (PEP 701 f-strings and shell `${VAR:-"..."}` inside `"..."`)
-    are deferred to follow-up issue #198 (JSON-first leaf scrubbing) so a JSON string terminator
-    `"` is never confused with a nested quote.
-    """
+    """Different-quote and escaped-quote nesting in `${...}` and f-strings redacts cleanly."""
     sec = "Tr0ub4dor" + "3xQ9z"
     secret_cases: tuple[tuple[str, str, str, bool], ...] = (
         (
@@ -1777,3 +1773,628 @@ def test_r14_json_inter_string_separator_and_code_integrity() -> None:
     code_sample = 'run("password="+x, "y")'
     assert scrub_text(code_sample) == (code_sample, 0)
     assert scrub_telemetry_text(code_sample) == (code_sample, 0)
+
+
+def test_issue198_json_first_leaf_scrubbing_and_edge_cases() -> None:
+    """Valid JSON/JSONL documents scrub leaves independently without corrupting structure."""
+    sec = "Tr0ub4dor" + "3xQ9z"
+
+    # Previously tricky JSON reproducers: exponent floats, `)` keys/elements, nested shapes.
+    tricky_cases: tuple[str, ...] = (
+        json.dumps([f"password={{{sec}=", 1e-07, "y}"]),
+        json.dumps([f"password=get({sec}=", ")", "z"]),
+        json.dumps({"a": f"password=get({sec},", ")": 1}),
+        json.dumps({"o": {"a": f"password={{{sec}="}, "b": "y}", "c": [1, 1e-07, ")"]}),
+        json.dumps({"a": f'password="{sec}"', "b": 'quote\\"kept', "c": 1}),
+        json.dumps({"content": f"a\nPASSWORD={sec}"}),
+        json.dumps({"content": f"a\nPASSWORD={sec}", "ok": True}),
+        json.dumps({"a": f'f"password={{os.getenv("DB_PASS", "{sec}")}}"', "b": 1}),
+        json.dumps({"sh": f'psql "password=${{DB_PASS:-"{sec}"}} host=db"', "b": 1}),
+    )
+    for payload in tricky_cases:
+        orig: dict[str, Any] | list[Any] = json.loads(payload)
+        for fn_name, fn in (
+            ("scrub_text", scrub_text),
+            ("scrub_telemetry_text", scrub_telemetry_text),
+        ):
+            out, cnt = fn(payload)
+            assert cnt >= 1 and sec not in out, (fn_name, payload, out)
+            parsed: dict[str, Any] | list[Any] = json.loads(out)
+            if isinstance(orig, dict):
+                assert isinstance(parsed, dict) and parsed.keys() == orig.keys(), (
+                    fn_name,
+                    payload,
+                    out,
+                )
+                for keep in ("b", "c", ")", "ok"):
+                    if keep in orig:
+                        assert parsed[keep] == orig[keep], (fn_name, payload, out)
+            else:
+                assert isinstance(parsed, list) and len(parsed) == len(orig), (
+                    fn_name,
+                    payload,
+                    out,
+                )
+                assert parsed[1:] == orig[1:], (fn_name, payload, out)
+            assert fn(out) == (out, 0), (fn_name, payload, out)
+
+    # R14 Note 1: escaped newline immediately before unquoted credential stays valid JSON.
+    esc_nl = json.dumps({"content": f"a\nPASSWORD={sec}"})
+    har_nl, hc_nl = scrub_text(esc_nl)
+    tel_nl, tc_nl = scrub_telemetry_text(esc_nl)
+    assert hc_nl == 1 and json.loads(har_nl) == {"content": "a\n[REDACTED:credential]"}
+    assert tc_nl == 1 and json.loads(tel_nl) == {"content": "a\nPASSWORD=[REDACTED:password]"}
+
+    # Key-value secret scrubbing, Authorization headers, URLs, numeric PINs, and key PII.
+    kv_cases: tuple[tuple[str, str, str, str], ...] = (
+        (
+            json.dumps({"password": sec, "ok": 1}),
+            sec,
+            "[REDACTED:credential]",
+            "[REDACTED:password]",
+        ),
+        (
+            json.dumps({"Authorization": f"Bearer {sec}"}),
+            sec,
+            "[REDACTED:bearer_token]",
+            "[REDACTED:bearer_token]",
+        ),
+        (
+            json.dumps({"Authorization": f"Basic {sec}"}),
+            sec,
+            "[REDACTED:credential]",
+            "[REDACTED:credential]",
+        ),
+        (
+            json.dumps({"api_key": _KEY, "model": "qwen-32b"}),
+            _KEY,
+            "[REDACTED:api_key]",
+            "[REDACTED:api_key]",
+        ),
+        (
+            json.dumps({"password": f"{_KEY} {sec}"}),
+            sec,
+            "[REDACTED:credential]",
+            "[REDACTED:password]",
+        ),
+        (
+            json.dumps({"password": 84629175}),
+            "84629175",
+            "[REDACTED:credential]",
+            "[REDACTED:password]",
+        ),
+    )
+    for payload, probe, exp_har_val, exp_tel_val in kv_cases:
+        har, hcount = scrub_text(payload)
+        tel, tcount = scrub_telemetry_text(payload)
+        assert hcount >= 1 and probe not in har, (payload, har)
+        assert tcount >= 1 and probe not in tel, (payload, tel)
+        parsed_har = json.loads(har)
+        parsed_tel = json.loads(tel)
+        first_key = next(iter(parsed_har))
+        assert parsed_har[first_key] == exp_har_val, (payload, parsed_har)
+        assert parsed_tel[first_key] == exp_tel_val, (payload, parsed_tel)
+        assert scrub_text(har) == (har, 0)
+        assert scrub_telemetry_text(tel) == (tel, 0)
+        assert find_leaks(tel) == 0
+
+    url_json = json.dumps({"url": f"https://admin:{sec}@db.example.com/app"})
+    assert json.loads(scrub_text(url_json)[0]) == {
+        "url": "https://[REDACTED:credential]@db.example.com/app"
+    }
+    assert json.loads(scrub_telemetry_text(url_json)[0]) == {
+        "url": "https://[REDACTED:credential]@db.example.com/app"
+    }
+
+    # Duplicate keys, exotic numbers, lone UTF-16 surrogates, non-ASCII, and NaN/Infinity fallback.
+    dup_json = '{"a": "x", "a": "password=' + sec + '"}'
+    har_dup, hc_dup = scrub_text(dup_json)
+    assert hc_dup == 1 and sec not in har_dup
+    assert json.loads(har_dup, object_pairs_hook=list) == [
+        ("a", "x"),
+        ("a", "[REDACTED:credential]"),
+    ]
+    assert scrub_text(har_dup) == (har_dup, 0)
+
+    exotic_json = (
+        '{"huge": 1e1000, "neg0": -0.0, "exp": 1e-07, "sur": "\\uD800", '
+        '"utf8": "café", "password": "' + sec + '"}'
+    )
+    for fn in (scrub_text, scrub_telemetry_text):
+        out_e, cnt_e = fn(exotic_json)
+        assert cnt_e == 1 and sec not in out_e
+        out_e.encode("utf-8")
+        parsed_e = json.loads(out_e, parse_float=str, parse_int=str)
+        assert parsed_e["huge"] == "1e1000"
+        assert parsed_e["neg0"] == "-0.0"
+        assert parsed_e["exp"] == "1e-07"
+        assert parsed_e["utf8"] == "café"
+        assert fn(out_e) == (out_e, 0)
+
+    nan_payload = '{"a": NaN, "b": Infinity, "c": -Infinity, "password": "' + sec + '"}'
+    for fn in (scrub_text, scrub_telemetry_text):
+        out_n, cnt_n = fn(nan_payload)
+        assert cnt_n == 1 and sec not in out_n and "NaN" in out_n and "Infinity" in out_n
+        assert fn(out_n) == (out_n, 0)
+
+    # Multi-layer nested JSON-in-JSON (10 layers) and deep array nesting (no RecursionError).
+    nested = json.dumps({"password": sec, "keep": 1e-07})
+    for _ in range(10):
+        nested = json.dumps({"inner": nested, "ok": True})
+    for fn in (scrub_text, scrub_telemetry_text):
+        out_nest, cnt_nest = fn(nested)
+        assert cnt_nest == 1 and sec not in out_nest
+        cur: Any = json.loads(out_nest)
+        for _ in range(10):
+            assert cur["ok"] is True
+            cur = json.loads(cur["inner"])
+        assert cur["keep"] == 1e-07
+        assert fn(out_nest) == (out_nest, 0)
+
+    deep_arr = "[" * 250 + f'"password={sec}"' + "]" * 250
+    deep_over_limit = "[" * 1500 + f'"password={sec}"' + "]" * 1500
+    for payload_d, check_json in ((deep_arr, True), (deep_over_limit, False)):
+        for fn in (scrub_text, scrub_telemetry_text):
+            out_d, cnt_d = fn(payload_d)
+            assert cnt_d == 1 and sec not in out_d
+            if check_json:
+                json.loads(out_d)
+            assert fn(out_d) == (out_d, 0)
+
+    # Extra secrets inside JSON keys, values, and numeric literals.
+    donor = "DONOR_JSON_" + "SEC999"
+    donor_doc = json.dumps({f"{donor}_k": "ok", "num": 12345678, "arr": [12345678, f"x {donor}_y"]})
+    tel_donor, tc_donor = scrub_telemetry_text(donor_doc, extra_secrets=(donor, "12345678"))
+    assert tc_donor >= 4 and donor not in tel_donor and "12345678" not in tel_donor
+    parsed_donor: dict[str, Any] = json.loads(tel_donor)
+    assert isinstance(parsed_donor, dict) and len(parsed_donor) == 3
+    assert scrub_telemetry_text(tel_donor, extra_secrets=(donor, "12345678")) == (tel_donor, 0)
+
+    # JSONL lines scrub independently while preserving untouched lines and line endings.
+    jsonl_payload = (
+        '{"clean": 1, "keep": "exact"}\r\n'
+        "\r\n"
+        + json.dumps([f"password={{{sec}=", 1e-07, "y}"])
+        + "\r\n"
+        + json.dumps({"a": f"password=get({sec},", ")": 1})
+        + "\r\n"
+    )
+    for fn in (scrub_text, scrub_telemetry_text):
+        out_jl, cnt_jl = fn(jsonl_payload)
+        assert cnt_jl == 2 and sec not in out_jl
+        lines_jl = out_jl.splitlines(keepends=True)
+        assert lines_jl[0] == '{"clean": 1, "keep": "exact"}\r\n'
+        assert lines_jl[1] == "\r\n"
+        assert json.loads(lines_jl[2])[1:] == [1e-07, "y}"]
+        assert json.loads(lines_jl[3])[")"] == 1
+        assert fn(out_jl) == (out_jl, 0)
+
+
+def test_issue198_pep701_and_shell_unescaped_same_type_nested_quotes() -> None:
+    """PEP 701 f-strings and shell parameter expansions with unescaped same-type nested quotes."""
+    sec = "Sup3rS3cret" + "12345"
+
+    secret_cases: tuple[tuple[str, str, str, bool], ...] = (
+        # PEP 701 f-strings (double- and single-quoted, prefixes, spaces, escapes, braces).
+        (
+            f'x = f"password={{os.getenv("DB_PASS", "{sec}")}}"',
+            'x = f"[REDACTED:credential]"',
+            'x = f"password=[REDACTED:password]"',
+            True,
+        ),
+        (
+            f'x = f"password={{os.getenv("DB_PASS", "correct horse {sec}")}}"',
+            'x = f"[REDACTED:credential]"',
+            'x = f"password=[REDACTED:password]"',
+            True,
+        ),
+        (
+            f'x = f"password={{os.getenv("DB_PASS", "a}}b {sec}")}}"',
+            'x = f"[REDACTED:credential]"',
+            'x = f"password=[REDACTED:password]"',
+            True,
+        ),
+        (
+            f'x = f"password={{os.getenv("DB_PASS", "a\\"b {sec}")}}"',
+            'x = f"[REDACTED:credential]"',
+            'x = f"password=[REDACTED:password]"',
+            True,
+        ),
+        (
+            f'x = f"password={{os.getenv("DB_PASS", "{sec}")}} host=db"',
+            'x = f"[REDACTED:credential] host=db"',
+            'x = f"password=[REDACTED:password] host=db"',
+            True,
+        ),
+        (
+            f'x = f"password={{os.getenv("DB_PASS", "{sec}")}}" + after()',
+            'x = f"[REDACTED:credential]" + after()',
+            'x = f"password=[REDACTED:password]" + after()',
+            True,
+        ),
+        (
+            f'x = f"password={{"{sec}"}}"',
+            'x = f"[REDACTED:credential]"',
+            'x = f"password=[REDACTED:password]"',
+            True,
+        ),
+        (
+            f"x = f'password={{os.getenv('DB_PASS', '{sec}')}}'",
+            "x = f'[REDACTED:credential]'",
+            "x = f'password=[REDACTED:password]'",
+            True,
+        ),
+        (
+            f"x = f'token={{os.getenv('API_TOKEN', '{sec}')}}'",
+            "x = f'[REDACTED:credential]'",
+            "x = f'token=[REDACTED:password]'",
+            True,
+        ),
+        (
+            f'x = rf"password={{os.getenv("DB_PASS", "{sec}")}}"',
+            'x = rf"[REDACTED:credential]"',
+            'x = rf"password=[REDACTED:password]"',
+            True,
+        ),
+        (
+            f'x = f"user={{cfg["user"]}} password={{os.getenv("DB_PASS", "{sec}")}}"',
+            'x = f"user={cfg["user"]} [REDACTED:credential]"',
+            'x = f"user={cfg["user"]} password=[REDACTED:password]"',
+            True,
+        ),
+        (
+            f'a = f"password={{cfg["password"]}}"; b = f"secret={{os.getenv("API_SECRET", "{sec}")}}"',
+            'a = f"password={cfg["password"]}"; b = f"[REDACTED:credential]"',
+            'a = f"password={cfg["password"]}"; b = f"secret=[REDACTED:password]"',
+            True,
+        ),
+        (
+            f'x = f"{{connect(password="{sec}")}} token=other_{sec}"',
+            'x = f"{connect([REDACTED:credential])} [REDACTED:credential]"',
+            'x = f"{connect(password=[REDACTED:password])} token=[REDACTED:password]"',
+            False,
+        ),
+        # Shell parameter expansions with unescaped nested double quotes.
+        (
+            f'export C="password=${{DB_PASS:-"{sec}"}}"',
+            'export C="[REDACTED:credential]"',
+            'export C="password=[REDACTED:password]"',
+            False,
+        ),
+        (
+            f'psql "password=${{DB_PASS:-"{sec}"}} host=db"',
+            'psql "[REDACTED:credential] host=db"',
+            'psql "password=[REDACTED:password] host=db"',
+            False,
+        ),
+        (
+            f'export C="password=${{DB_PASS:-"correct horse {sec}"}}"',
+            'export C="[REDACTED:credential]"',
+            'export C="password=[REDACTED:password]"',
+            False,
+        ),
+        (
+            f'export C="password=${{DB_PASS:-"a}}b {sec}"}}"',
+            'export C="[REDACTED:credential]"',
+            'export C="password=[REDACTED:password]"',
+            False,
+        ),
+        (
+            f'export C="password=${{DB_PASS:-"a\\"b {sec}"}}"',
+            'export C="[REDACTED:credential]"',
+            'export C="password=[REDACTED:password]"',
+            False,
+        ),
+        (
+            f'export C="password=${{DB_PASS:-"{sec}"}}"; echo ok',
+            'export C="[REDACTED:credential]"; echo ok',
+            'export C="password=[REDACTED:password]"; echo ok',
+            False,
+        ),
+        (
+            f'export C="user=${{DB_USER:-"alice"}} password=${{DB_PASS:-"{sec}"}}"',
+            'export C="user=${DB_USER:-"alice"} [REDACTED:credential]"',
+            'export C="user=${DB_USER:-"alice"} password=[REDACTED:password]"',
+            False,
+        ),
+        # Trailing-tail edge cases: @, {, $, _, single quote, escaped \n, actual \n.
+        (
+            f'export C="password=${{DB_PASS:-"{sec}"}}@tail_leak"',
+            'export C="[REDACTED:credential]"',
+            'export C="password=[REDACTED:password]"',
+            False,
+        ),
+        (
+            f'export C="password=${{DB_PASS:-"{sec}"}}{{tail_leak}}"',
+            'export C="[REDACTED:credential]"',
+            'export C="password=[REDACTED:password]"',
+            False,
+        ),
+        (
+            f'export C="password=${{DB_PASS:-"{sec}"}}$TAIL_LEAK"',
+            'export C="[REDACTED:credential]"',
+            'export C="password=[REDACTED:password]"',
+            False,
+        ),
+        (
+            f'export C="password=${{DB_PASS:-"{sec}"}}_tail_leak"',
+            'export C="[REDACTED:credential]"',
+            'export C="password=[REDACTED:password]"',
+            False,
+        ),
+        (
+            f'export C="password=${{DB_PASS:-"{sec}"}}\'tail_leak"',
+            'export C="[REDACTED:credential]"',
+            'export C="password=[REDACTED:password]"',
+            False,
+        ),
+        (
+            f'export C="password=${{DB_PASS:-"{sec}"}}\\n"',
+            'export C="[REDACTED:credential]\\n"',
+            'export C="password=[REDACTED:password]\\n"',
+            False,
+        ),
+        (
+            f'export C="password=${{DB_PASS:-"{sec}"}}"\necho ok',
+            'export C="[REDACTED:credential]"\necho ok',
+            'export C="password=[REDACTED:password]"\necho ok',
+            False,
+        ),
+        (
+            f"export C=\"password=${{DB_PASS:-'correct horse {sec}'}}@tail_leak\"",
+            'export C="[REDACTED:credential]"',
+            'export C="password=[REDACTED:password]"',
+            False,
+        ),
+        (
+            f'x = f"password={{cfg["password"]}}@tail_{sec}"',
+            'x = f"[REDACTED:credential]"',
+            'x = f"password=[REDACTED:password]"',
+            True,
+        ),
+        (
+            f'x = f"password={{cfg["password"]}}_{sec}"',
+            'x = f"[REDACTED:credential]"',
+            'x = f"password=[REDACTED:password]"',
+            True,
+        ),
+        (
+            f'x = f"password={{cfg["password"]}}{{{sec}}}"',
+            'x = f"[REDACTED:credential]"',
+            'x = f"password=[REDACTED:password]"',
+            True,
+        ),
+        (
+            f'x = f"password={{cfg["password"]}}${sec}"',
+            'x = f"[REDACTED:credential]"',
+            'x = f"password=[REDACTED:password]"',
+            True,
+        ),
+        (
+            f'x = f"password={{cfg["password"]}}\'{sec}"',
+            'x = f"[REDACTED:credential]"',
+            'x = f"password=[REDACTED:password]"',
+            True,
+        ),
+        (
+            f'x = f"password={{os.getenv("DB_PASS", "{sec}")}}tail_leak\\n"',
+            'x = f"[REDACTED:credential]\\n"',
+            'x = f"password=[REDACTED:password]\\n"',
+            True,
+        ),
+        (
+            f'x = f"password={{os.getenv("DB_PASS", "{sec}")}}"\nnext_var = 1',
+            'x = f"[REDACTED:credential]"\nnext_var = 1',
+            'x = f"password=[REDACTED:password]"\nnext_var = 1',
+            True,
+        ),
+    )
+    for payload, exp_har, exp_tel, check_compile in secret_cases:
+        har, hcount = scrub_text(payload)
+        tel, tcount = scrub_telemetry_text(payload)
+        assert har == exp_har and hcount >= 1, (payload, har, hcount)
+        assert tel == exp_tel and tcount >= 1, (payload, tel, tcount)
+        assert sec not in har and sec not in tel, (payload, har, tel)
+        assert "tail_leak" not in har and "tail_leak" not in tel, (payload, har, tel)
+        assert "TAIL_LEAK" not in har and "TAIL_LEAK" not in tel, (payload, har, tel)
+        assert find_leaks(tel) == 0, (payload, tel)
+        assert scrub_text(har) == (har, 0), (payload, har)
+        assert scrub_telemetry_text(tel) == (tel, 0), (payload, tel)
+        if check_compile:
+            compile(har, "<scrub_text>", "exec")
+            compile(tel, "<scrub_telemetry_text>", "exec")
+
+    # Benign PEP 701 f-strings and R14 Note 3 code expressions stay untouched.
+    benign_cases: tuple[str, ...] = (
+        'f"password={cfg["password"]}"',
+        'f"password={cfg["password"]!r} host=db"',
+        'f"password={outer(cfg["password"])}"',
+        "f'token={cfg['token']}'",
+        "f'password={cfg['password']!r} host=db'",
+        'f"password={cfg["password"]}\\n"',
+        "f'password={cfg['password']}\\n'",
+        'rf"password={cfg["password"]}"',
+        'x = f"user={cfg["user"]} password={cfg["password"]}"',
+        '"password="+quote(p)+"&user="+u',
+        "['password=', 123, ',x']",
+    )
+    for sample in benign_cases:
+        assert scrub_text(sample) == (sample, 0), sample
+        assert scrub_telemetry_text(sample) == (sample, 0), sample
+        assert find_leaks(sample) == 0, sample
+
+    # R14 Note 2: all 16 delimiter start/end pairs under inverted outer-quote parity.
+    suffix = "Kq7Zx9Lm" + "2Wv8Rt4"
+    for d1 in (",", "}", "]", ":"):
+        for d2 in ("{", "[", ":", ","):
+            payload_d = f'echo \\"hi\\" ; PASSWORD="{d1}{suffix}{d2}"'
+            har_d, hc_d = scrub_text(payload_d)
+            tel_d, tc_d = scrub_telemetry_text(payload_d)
+            assert hc_d == 1 and suffix not in har_d, (d1, d2, har_d)
+            assert tc_d == 1 and suffix not in tel_d, (d1, d2, tel_d)
+            assert scrub_text(har_d) == (har_d, 0)
+            assert scrub_telemetry_text(tel_d) == (tel_d, 0)
+
+
+def test_issue198_nested_quotes_and_jsonl_scale_linearly() -> None:
+    """Pathological PEP 701, shell nested-quote, and JSONL inputs scale strictly O(N)."""
+    builders: tuple[tuple[str, Callable[[int], str]], ...] = (
+        ("pep701_benign", lambda k: 'a=f"password={cfg["password"]}" ' * k),
+        ("pep701_secret", lambda k: 'a=f"password={os.getenv("DB_PASS", "supersecret123")}" ' * k),
+        ("pep701_unclosed_braces", lambda k: 'f"' + "{a" * k + ' password=abc"'),
+        (
+            "shell_nested_dq_secret",
+            lambda k: 'export C="password=${DB_PASS:-"supersecret123"}" ; ' * k,
+        ),
+        (
+            "shell_nested_dq_tail",
+            lambda k: 'export C="password=${DB_PASS:-"supersecret123"}@tail" ; ' * k,
+        ),
+        ("shell_nested_dq_unclosed", lambda k: 'x="' + 'password=${A:-"a"' * k + '}"'),
+        ("jsonl_lines", lambda k: ('{"a": "password={Tr0ub4dor3xQ9z=", "b": "y}"}\n') * k),
+    )
+    for label, build in builders:
+        s_2k = build(2_000)
+        s_8k = build(8_000)
+        for fn_name, fn in (
+            ("scrub_text", scrub_text),
+            ("scrub_telemetry_text", scrub_telemetry_text),
+        ):
+            t0 = time.perf_counter()
+            fn(s_2k)
+            d_2k = time.perf_counter() - t0
+            t1 = time.perf_counter()
+            fn(s_8k)
+            d_8k = time.perf_counter() - t1
+            assert d_8k < 1.0, f"{fn_name}({label}, k=8000) took {d_8k * 1000:.1f}ms"
+            assert d_8k < max(0.25, d_2k * 7.0), (
+                f"{fn_name}({label}) non-linear: k=2000={d_2k * 1000:.1f}ms "
+                f"k=8000={d_8k * 1000:.1f}ms"
+            )
+
+
+def test_issue198_json_roundtrip_fuzz_deterministic() -> None:
+    """Deterministic JSON round-trip fuzz test: zero corruptions, dropped fields, or leaks."""
+    rng = random.Random(198_20261223)
+    marker = "Zx9Qv4Lm" + "7Kp2Wt8"
+    clean_pool = (
+        ")",
+        "}",
+        "]",
+        "y}",
+        "y)",
+        "z",
+        "hello",
+        "",
+        "1e-07",
+        ",x",
+        "password=",
+        "password=(",
+        "password={",
+        "password=None",
+        'f"password={cfg["password"]}"',
+        "f'token={cfg['token']}'",
+        'password=os.environ.get("DB_PASSWORD")',
+        "password=${DB_PASS}",
+        "a\nb\tc",
+        'quote"here',
+        "slash\\here",
+        "café",
+    )
+    keys_pool = ("a", "b", "c", ")", "}", "]", "o", "l", "msg", "content", "t", "k1", "k2")
+
+    def rand_str(has_secret: bool) -> str:
+        if not has_secret:
+            return rng.choice(clean_pool)
+        kind = rng.randrange(13)
+        if kind == 0:
+            return f"password={{{marker}="
+        if kind == 1:
+            return f"password=get({marker},"
+        if kind == 2:
+            return f"password=get({marker}="
+        if kind == 3:
+            return f"a\nPASSWORD={marker}"
+        if kind == 4:
+            return f'f"password={{os.getenv("DB_PASS", "{marker}")}}"'
+        if kind == 5:
+            return f'export C="password=${{DB_PASS:-"{marker}"}}"'
+        if kind == 6:
+            return f'psql "password=${{DB_PASS:-"{marker}"}} host=db"'
+        if kind == 7:
+            return f"password='{marker}"
+        if kind == 8:
+            return f'password=""{marker}""'
+        if kind == 9:
+            return f"https://admin:{marker}@db.example.com/app"
+        if kind == 10:
+            return f"Bearer {marker}9999"
+        if kind == 11:
+            return f'password=${{DB_PASS:-"{marker}"}}@tail'
+        return f"f'token={{os.getenv('API_TOKEN', '{marker}')}}'"
+
+    def rand_val(depth: int, inject_secret: bool) -> Any:
+        if depth >= 3:
+            if inject_secret:
+                return rand_str(True)
+            pick = rng.randrange(5)
+            if pick == 0:
+                return rand_str(False)
+            if pick == 1:
+                return rng.choice((0, 1, -1, 123, 1e-07, -0.0, 3.14159, 1e20))
+            if pick == 2:
+                return True
+            if pick == 3:
+                return False
+            return None
+        kind = rng.randrange(10)
+        if kind < 4:
+            n = rng.randint(1, 5)
+            keys = list(dict.fromkeys(rng.choice(keys_pool) for _ in range(n)))
+            sec_idx = rng.randrange(len(keys)) if inject_secret else -1
+            obj: dict[str, Any] = {}
+            for idx, k in enumerate(keys):
+                if idx == sec_idx and rng.random() < 0.2:
+                    obj["password"] = marker
+                else:
+                    obj[k] = rand_val(depth + 1, idx == sec_idx)
+            return obj
+        if kind < 8:
+            n = rng.randint(1, 5)
+            sec_idx = rng.randrange(n) if inject_secret else -1
+            return [rand_val(depth + 1, idx == sec_idx) for idx in range(n)]
+        return rand_val(3, inject_secret)
+
+    def assert_shape_preserved(orig: Any, scrubbed: Any) -> None:
+        assert type(orig) is type(scrubbed), (orig, scrubbed)
+        if isinstance(orig, dict):
+            orig_d = cast("dict[str, Any]", orig)
+            scrub_d = cast("dict[str, Any]", scrubbed)
+            assert orig_d.keys() == scrub_d.keys(), (orig_d.keys(), scrub_d.keys())
+            for k in orig_d:
+                assert_shape_preserved(orig_d[k], scrub_d[k])
+        elif isinstance(orig, list):
+            orig_l = cast("list[Any]", orig)
+            scrub_l = cast("list[Any]", scrubbed)
+            assert len(orig_l) == len(scrub_l), (len(orig_l), len(scrub_l))
+            for a, b in zip(orig_l, scrub_l, strict=True):
+                assert_shape_preserved(a, b)
+        elif orig is None or isinstance(orig, (bool, int, float)):
+            assert orig == scrubbed, (orig, scrubbed)
+
+    for i in range(1_500):
+        has_secret = (i % 2) == 0
+        doc = rand_val(0, has_secret)
+        if not isinstance(doc, (dict, list, str)):
+            doc = [doc, 1e-07, "y}"] if (i % 3 == 0) else {"a": doc, ")": 1}
+        raw = json.dumps(doc, ensure_ascii=(i % 4 == 0))
+        for fn_name, fn in (
+            ("scrub_text", scrub_text),
+            ("scrub_telemetry_text", scrub_telemetry_text),
+        ):
+            out, cnt = fn(raw)
+            parsed = json.loads(out)
+            assert_shape_preserved(doc, parsed)
+            if has_secret and marker in raw:
+                assert marker not in out and cnt >= 1, (fn_name, raw, out)
+            assert fn(out) == (out, 0), (fn_name, raw, out)

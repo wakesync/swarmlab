@@ -10,8 +10,10 @@ import re
 
 from swarmlab.contracts import ModelInfo, ToolStep, TrajectoryRecord
 from swarmlab.contracts._scrub_multiline import (
+    CREDENTIAL_TAG,
     iter_url_credentials,
     scrub_credential_assignments,
+    scrub_json_text,
     scrub_pem_blocks,
     scrub_provider_and_auth_tokens,
     scrub_url_credentials,
@@ -33,6 +35,7 @@ class ScrubError(ValueError):
 
 
 _MAX_SCRUB_PASSES = 16
+_MAX_JSON_EMBED_DEPTH = 32
 
 
 _HOME_PATH_RE = re.compile(r"(?:/home|/Users)/[A-Za-z0-9._-]+(?=/|$|[\s\"'`),;:\]])")
@@ -177,12 +180,15 @@ def scrub_pii(text: str) -> tuple[str, int]:
     raise ScrubError("PII scrubbing did not converge to a fixed point")
 
 
-def scrub_text(text: str) -> tuple[str, int]:
-    """Deterministically redact secrets, home paths, and emails from text.
-
-    Returns ``(scrubbed_text, redaction_count)``. Calling this function on
-    already-scrubbed text is idempotent and yields ``redaction_count == 0``.
-    """
+def _scrub_text_impl(text: str, json_depth: int) -> tuple[str, int]:
+    if json_depth < _MAX_JSON_EMBED_DEPTH:
+        json_res = scrub_json_text(
+            text,
+            lambda leaf: _scrub_text_impl(leaf, json_depth + 1),
+            cred_replacement=CREDENTIAL_TAG,
+        )
+        if json_res is not None:
+            return json_res
     current = text
     total_redactions = 0
     # Iterate to a fixed point so scrub_text(scrub_text(s)) == scrub_text(s) holds even
@@ -208,6 +214,15 @@ def scrub_text(text: str) -> tuple[str, int]:
         if pass_redactions == 0:
             return current, total_redactions
     raise ScrubError("Scrubbing did not converge to a fixed point")
+
+
+def scrub_text(text: str) -> tuple[str, int]:
+    """Deterministically redact secrets, home paths, and emails from text.
+
+    Returns ``(scrubbed_text, redaction_count)``. Calling this function on
+    already-scrubbed text is idempotent and yields ``redaction_count == 0``.
+    """
+    return _scrub_text_impl(text, 0)
 
 
 def _scrub_step(step: ToolStep) -> ToolStep:
