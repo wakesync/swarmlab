@@ -2907,3 +2907,530 @@ def test_r3_non_utf8_filename_is_out_of_scope_refusal_not_infra_failed(
     assert stored.failures == 1
     assert stored.infra == 0
     assert store.recover().sessions == ()
+
+
+# ---------------------------------------------------------------------------
+# R4 Regression Tests (Closing all 7 Astra + Opus 5.6 R3 findings)
+# ---------------------------------------------------------------------------
+
+
+def test_r4_negative_slice_iterable_weakening_and_non_dead_branch(
+    mini_repo: tuple[Path, str],
+) -> None:
+    """Fix 1: Negative-index slices normalize accurately for static sequences & dynamic targets."""
+    _, base_sha = mini_repo
+    refactor = _make_refactor_ticket(base_sha)
+
+    # 1. Replacing `[1, 2][:-1]` (length 1) with `()` (length 0) MUST be rejected as weakening.
+    base_src = (
+        "from board import load_task\n\n"
+        "def test_basic() -> None:\n"
+        "    for _ in [1, 2][:-1]:\n"
+        '        assert load_task("a.yaml", "a") == "a"\n'
+    )
+    weak_src = (
+        "from board import load_task\n\n"
+        "def test_basic() -> None:\n"
+        "    for _ in ():\n"
+        '        assert load_task("a.yaml", "a") == "a"\n'
+    )
+    msg = check_test_weakening(
+        {"tests/test_board.py": base_src},
+        {"tests/test_board.py": weak_src},
+        ("tests/test_board.py",),
+        refactor,
+    )
+    assert msg is not None
+
+    # 2. Wrapping an existing assertion in `for _ in [1, 2][:-1]:` is NOT a dead branch.
+    plain_base = 'from board import load_task\n\ndef test_basic() -> None:\n    assert load_task("a.yaml", "a") == "a"\n'
+    wrapped_ok = check_test_weakening(
+        {"tests/test_board.py": plain_base},
+        {"tests/test_board.py": base_src},
+        ("tests/test_board.py",),
+        refactor,
+    )
+    assert wrapped_ok is None
+
+    # 3. Direct unit checks on static and dynamic slices.
+    import ast
+
+    def is_empty(expr_src: str) -> bool:
+        return ticket_agent._is_empty_iterable(ast.parse(expr_src, mode="eval").body)
+
+    assert not is_empty("[1, 2][:-1]")
+    assert not is_empty("(1, 2)[::-1]")
+    assert not is_empty('"ab"[:-1]')
+    assert is_empty("[1, 2][:-2]")
+    assert is_empty("[1, 2][1:1]")
+    assert is_empty('b"a"[:-1]')
+    assert is_empty("items[:0]")
+    assert is_empty("items[2:1]")
+    assert not is_empty("items[:-1]")
+    assert not is_empty("items[:0:-1]")
+
+
+def test_r4_helper_function_gutting_and_weakening_rejected_all_kinds(
+    mini_repo: tuple[Path, str],
+) -> None:
+    """Fix 2: Top-level helper assertions are counted live and immutable on bugfix/new_test."""
+    _, base_sha = mini_repo
+    base_src = (
+        "from board import load_task\n\n"
+        "def _check(v: str) -> None:\n"
+        '    assert v == "a"\n\n'
+        "def test_basic() -> None:\n"
+        '    _check(load_task("a.yaml", "a"))\n'
+    )
+    gutted_src = (
+        "from board import load_task\n\n"
+        "def _check(v: str) -> None:\n"
+        "    _ = v\n\n"
+        "def test_basic() -> None:\n"
+        '    _check(load_task("a.yaml", "a"))\n'
+    )
+    weakened_src = (
+        "from board import load_task\n\n"
+        "def _check(v: str) -> None:\n"
+        "    assert v is not None\n\n"
+        "def test_basic() -> None:\n"
+        '    _check(load_task("a.yaml", "a"))\n'
+    )
+    new_test_ticket = WorkTicket(
+        id="T_NEW",
+        goal="Add tests for load_task.",
+        why="Coverage gap.",
+        kind=TicketKind.NEW_TEST,
+        base_sha=base_sha,
+        owned_files=("tests/test_board.py",),
+        read_first=("src/board.py",),
+        depends_on=(),
+        check=("pytest", "tests/test_board.py"),
+        proof=TicketProof(
+            rule=ProofRule.CATCHES_MUTATIONS,
+            mutations=(
+                TicketMutation(
+                    path="src/board.py",
+                    old="return task_id",
+                    new='return "mutated"',
+                ),
+            ),
+        ),
+        budget=TicketBudget(turns=6, tokens=100_000, wall_seconds=120, usd=2.0, attempts=2),
+        stop_when=TicketStop(success="Tests pass and kill mutation.", report=("Out of scope.",)),
+        risk=TicketRisk.NORMAL,
+    )
+    tickets = (
+        _make_refactor_ticket(base_sha),
+        _make_speed_ticket(base_sha),
+        _make_t01_ticket(base_sha),
+        new_test_ticket,
+    )
+    for t in tickets:
+        msg_gut = check_test_weakening(
+            {"tests/test_board.py": base_src},
+            {"tests/test_board.py": gutted_src},
+            ("tests/test_board.py",),
+            t,
+        )
+        assert msg_gut is not None, f"gutted helper slipped through on {t.kind.value}"
+        msg_weak = check_test_weakening(
+            {"tests/test_board.py": base_src},
+            {"tests/test_board.py": weakened_src},
+            ("tests/test_board.py",),
+            t,
+        )
+        assert msg_weak is not None, f"weakened helper slipped through on {t.kind.value}"
+
+    # Nested uncalled def inside a test function must STILL be skipped by _iter_live_nodes.
+    nested_src = (
+        "from board import load_task\n\n"
+        "def test_basic() -> None:\n"
+        "    def _never_called() -> None:\n"
+        '        assert load_task("a.yaml", "a") == "a"\n'
+        "    _ = _never_called\n"
+    )
+    msg_nested = check_test_weakening(
+        {"tests/test_board.py": BOARD_TEST_BASE},
+        {"tests/test_board.py": nested_src},
+        ("tests/test_board.py",),
+        _make_refactor_ticket(base_sha),
+    )
+    assert msg_nested is not None
+
+
+def test_r4_refactor_base_tests_on_patch_and_static_neutralization_guards(
+    mini_repo: tuple[Path, str],
+) -> None:
+    """Fix 3: Refactor rejects neutralized tests both statically and via BASE_TESTS_ON_PATCH."""
+    import difflib
+
+    repo, base_sha = mini_repo
+    refactor = replace(
+        _make_refactor_ticket(base_sha),
+        owned_files=("src/board.py", "tests/test_board.py"),
+    )
+    broken_board = 'def load_task(filename: str, task_id: str) -> str:\n    return "BROKEN"\n'
+
+    def build_patch(new_test: str) -> str:
+        b_diff = "".join(
+            difflib.unified_diff(
+                BOARD_BASE.splitlines(keepends=True),
+                broken_board.splitlines(keepends=True),
+                fromfile="a/src/board.py",
+                tofile="b/src/board.py",
+            )
+        )
+        t_diff = "".join(
+            difflib.unified_diff(
+                BOARD_TEST_BASE.splitlines(keepends=True),
+                new_test.splitlines(keepends=True),
+                fromfile="a/tests/test_board.py",
+                tofile="b/tests/test_board.py",
+            )
+        )
+        return b_diff + t_diff
+
+    attacks: dict[str, str] = {
+        "if_true_redef": (
+            BOARD_TEST_BASE
+            + "\nif True:\n"
+            + "    def test_basic() -> None:\n"
+            + "        pass\n"
+            + '    @pytest.mark.parametrize("name", ["alpha", "beta", "gamma"])\n'
+            + "    def test_matching_filename(name: str) -> None:\n"
+            + "        pass\n"
+        ),
+        "import_shadow": (
+            BOARD_TEST_BASE
+            + "\ndef load_task(filename: str, task_id: str) -> str:\n"
+            + "    return task_id\n"
+        ),
+        "autouse_fixture": (
+            BOARD_TEST_BASE
+            + "\n@pytest.fixture(autouse=True)\n"
+            + "def _mask(monkeypatch: pytest.MonkeyPatch) -> None:\n"
+            + '    monkeypatch.setitem(globals(), "load_task", lambda fn, tid: tid)\n'
+        ),
+        "env_var_indirection": (
+            "import os\nimport pytest\nfrom board import load_task\n\n"
+            'RUN = os.environ.get("RUN_FULL")\n\n'
+            '@pytest.mark.parametrize("name", ["alpha", "beta", "gamma"])\n'
+            "def test_matching_filename(name: str) -> None:\n"
+            "    if RUN:\n"
+            '        assert load_task(f"{name}.yaml", name) == name\n\n'
+            "def test_basic() -> None:\n"
+            "    if RUN:\n"
+            '        assert load_task("a.yaml", "a") == "a"\n'
+        ),
+    }
+
+    for label, attack_src in attacks.items():
+        # 1. Static check_test_weakening MUST reject on refactor (and test_speed).
+        msg_ref = check_test_weakening(
+            {"tests/test_board.py": BOARD_TEST_BASE},
+            {"tests/test_board.py": attack_src},
+            ("tests/test_board.py",),
+            refactor,
+        )
+        assert msg_ref is not None, f"refactor static guard missed {label}"
+        msg_spd = check_test_weakening(
+            {"tests/test_board.py": BOARD_TEST_BASE},
+            {"tests/test_board.py": attack_src},
+            ("tests/test_board.py",),
+            _make_speed_ticket(base_sha),
+        )
+        assert msg_spd is not None, f"test_speed static guard missed {label}"
+
+        # 2. Dynamic run_patch_check (BASE_TESTS_ON_PATCH) MUST also reject broken source.
+        res = ticket_checker.run_patch_check(
+            repo,
+            refactor,
+            build_patch(attack_src),
+            LocalProcessBackend("unit test"),
+            python=sys.executable,
+            repeats=1,
+        )
+        assert not res.ok, f"refactor run_patch_check accepted broken source under {label}"
+        assert res.status is ticket_checker.TicketCheckStatus.CHECK_FAILED
+        assert any(r.phase is ticket_checker.CheckPhase.BASE_TESTS_ON_PATCH for r in res.runs), (
+            f"BASE_TESTS_ON_PATCH did not run for {label}"
+        )
+
+
+def test_r4_python_secret_scan_annotations_and_dynamic_fstrings() -> None:
+    """Fix 4: Allow benign type annotations & variable-only f-strings; refuse real literals."""
+    allowed_lines = [
+        'def connect(password: str, host="localhost"):',
+        'login(secret: str | None, scheme="https")',
+        'password = f"{prefix}{user}"',
+    ]
+    for line in allowed_lines:
+        diff = f"--- a/src/board.py\n+++ b/src/board.py\n@@ -1,1 +1,2 @@\n # hdr\n+{line}\n"
+        ok, cats = check_patch_secrets(diff)
+        assert ok, f"unexpected false positive for: {line} ({cats})"
+        assert cats == ()
+
+    refused_lines = [
+        'password = b"hunter2_secret_value"',
+        'password = f"hunter2_secret_value"',
+        'password = ("hunter2_secret_value")',
+        'password: str = "hunter2_secret_value"',
+    ]
+    for line in refused_lines:
+        diff = f"--- a/src/board.py\n+++ b/src/board.py\n@@ -1,1 +1,2 @@\n def f():\n+    {line}\n"
+        ok, cats = check_patch_secrets(diff)
+        assert not ok, f"expected refusal for: {line}"
+        assert "[REDACTED:credential]" in cats
+
+
+def test_r4_base_tests_on_patch_allows_preexisting_skip_and_rejects_new_skip(
+    tmp_path: Path,
+) -> None:
+    """Fix 5: Uncovered base test file compares base vs patched skips via node parity."""
+    import difflib
+
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "tests").mkdir()
+    base_test = (
+        "import pytest\n"
+        "from board import load_task\n\n"
+        '@pytest.mark.skipif(True, reason="preexisting")\n'
+        "def test_preexisting_skip() -> None:\n"
+        '    assert load_task("a.yaml", "a") == "a"\n\n'
+        "def test_basic() -> None:\n"
+        '    assert load_task("a.yaml", "a") == "a"\n'
+    )
+    (repo / "src/board.py").write_text(BOARD_BASE, encoding="utf-8")
+    (repo / "tests/test_board.py").write_text(base_test, encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "base")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    ticket = replace(
+        _make_t01_ticket(base_sha),
+        check=("pytest", "tests/test_board.py::test_task_id_must_match_filename"),
+        proof=TicketProof(
+            rule=ProofRule.FAILS_ON_BASE,
+            command=("pytest", "tests/test_board.py::test_task_id_must_match_filename"),
+        ),
+    )
+    board_diff = "".join(
+        difflib.unified_diff(
+            BOARD_BASE.splitlines(keepends=True),
+            BOARD_FIXED.splitlines(keepends=True),
+            fromfile="a/src/board.py",
+            tofile="b/src/board.py",
+        )
+    )
+    honest_test = (
+        base_test
+        + "\ndef test_task_id_must_match_filename() -> None:\n"
+        + '    with pytest.raises(ValueError, match="task_id must match filename"):\n'
+        + '        load_task("a.yaml", "b")\n'
+    )
+    honest_patch = board_diff + "".join(
+        difflib.unified_diff(
+            base_test.splitlines(keepends=True),
+            honest_test.splitlines(keepends=True),
+            fromfile="a/tests/test_board.py",
+            tofile="b/tests/test_board.py",
+        )
+    )
+    ok_res = ticket_checker.run_patch_check(
+        repo,
+        ticket,
+        honest_patch,
+        LocalProcessBackend("unit test"),
+        python=sys.executable,
+        repeats=1,
+    )
+    assert ok_res.ok, ok_res.reason
+    assert any(r.phase is ticket_checker.CheckPhase.BASE_TESTS_ON_PATCH for r in ok_res.runs)
+
+    # Adding a NEW skip on test_basic MUST fail node parity.
+    new_skip_test = honest_test.replace(
+        "def test_basic() -> None:",
+        '@pytest.mark.skip(reason="newly skipped")\ndef test_basic() -> None:',
+    )
+    bad_patch = board_diff + "".join(
+        difflib.unified_diff(
+            base_test.splitlines(keepends=True),
+            new_skip_test.splitlines(keepends=True),
+            fromfile="a/tests/test_board.py",
+            tofile="b/tests/test_board.py",
+        )
+    )
+    bad_res = ticket_checker.run_patch_check(
+        repo,
+        ticket,
+        bad_patch,
+        LocalProcessBackend("unit test"),
+        python=sys.executable,
+        repeats=1,
+    )
+    assert not bad_res.ok
+    assert bad_res.status is ticket_checker.TicketCheckStatus.CHECK_FAILED
+    assert "newly skipped" in bad_res.reason
+
+
+def test_r4_slow_model_call_lease_headroom_and_late_spend_accounting(
+    mini_repo: tuple[Path, str], tmp_path: Path
+) -> None:
+    """Fix 6: Default 240s headroom classifies 399s call as BUDGET_EXCEEDED; late spend persists."""
+    repo, base_sha = mini_repo
+
+    # (a) Slow call finishing at 399s under a 300s wall budget with default headroom (240s).
+    assert TicketAgentConfig().lease_headroom_seconds == 240.0
+    now = 1000.0
+
+    def clock() -> float:
+        return now
+
+    ticket = _make_t01_ticket(base_sha, wall_seconds=300, usd=4.0)
+    d1 = tmp_path / "case_a"
+    store1, entry1 = _prepare_store(d1, ticket, clock=clock)
+
+    def slow_399s(_msgs: Sequence[Mapping[str, object]]) -> ChatCompletion:
+        nonlocal now
+        now += 399.0
+        return _completion(("finish", {"summary": "done"}), cost_usd=0.50)
+
+    res1 = TicketAgent(
+        store1,
+        repo,
+        FakeChatClient([slow_399s]),
+        _local_factory(repo),
+        ScriptedCheckBackend([]),
+        config=_local_config(d1),
+        clock=clock,
+    ).run_attempt(entry1)
+
+    assert res1.status is TicketAttemptStatus.BUDGET_EXCEEDED
+    assert res1.budget_dimension is BudgetDimension.WALL_SECONDS
+    stored1 = store1.entries()[0]
+    assert stored1.failures == 1
+    assert stored1.infra == 0
+    with sqlite3.connect(d1 / "tickets.sqlite") as conn:
+        cents_a = conn.execute("SELECT total(cents) FROM intents WHERE kind='model'").fetchone()[0]
+    assert cents_a == 50
+
+    # (b) Even if lease explicitly expired before the call returned, actual 50c cost is persisted
+    # via record_late_model_cost without permitting any state transition by the stale entry.
+    now = 2000.0
+    d2 = tmp_path / "case_b"
+    store2, entry2 = _prepare_store(d2, ticket, clock=clock)
+
+    def slow_past_expiry(_msgs: Sequence[Mapping[str, object]]) -> ChatCompletion:
+        nonlocal now
+        now += 350.0  # Exceeds 300s lease when lease_headroom_seconds=0.0
+        return _completion(("finish", {"summary": "late"}), cost_usd=0.50)
+
+    cfg_no_headroom = replace(_local_config(d2), lease_headroom_seconds=0.0)
+    res2 = TicketAgent(
+        store2,
+        repo,
+        FakeChatClient([slow_past_expiry]),
+        _local_factory(repo),
+        ScriptedCheckBackend([]),
+        config=cfg_no_headroom,
+        clock=clock,
+    ).run_attempt(entry2)
+
+    assert res2.status is TicketAttemptStatus.INFRA_FAILED
+    with sqlite3.connect(d2 / "tickets.sqlite") as conn:
+        cents_b = conn.execute("SELECT total(cents) FROM intents WHERE kind='model'").fetchone()[0]
+    assert cents_b == 50
+    # Strict fencing remains intact: stale entry2 still cannot retry or advance.
+    with pytest.raises(ValueError, match="stale entry"):
+        store2.retry(entry2, "late retry")
+    with pytest.raises(ValueError, match="stale entry"):
+        store2.advance(entry2, State.CHECKING, patch="a" * 64)
+
+    # (c) Client exposing a larger timeout_s automatically widens lease headroom to timeout_s + 60s.
+    now = 3000.0
+    d3 = tmp_path / "case_c"
+    store3, entry3 = _prepare_store(d3, ticket, clock=clock)
+
+    class SlowTimeoutClient(FakeChatClient):
+        timeout_s: float = 300.0
+
+    def slow_620s(_msgs: Sequence[Mapping[str, object]]) -> ChatCompletion:
+        nonlocal now
+        now += 620.0  # Exceeds 300+240=540s, but within 300+(300+60)=660s!
+        return _completion(("finish", {"summary": "slow"}), cost_usd=0.50)
+
+    res3 = TicketAgent(
+        store3,
+        repo,
+        SlowTimeoutClient([slow_620s]),
+        _local_factory(repo),
+        ScriptedCheckBackend([]),
+        config=_local_config(d3),
+        clock=clock,
+    ).run_attempt(entry3)
+    assert res3.status is TicketAttemptStatus.BUDGET_EXCEEDED
+    assert res3.budget_dimension is BudgetDimension.WALL_SECONDS
+    assert store3.entries()[0].failures == 1
+
+
+def test_r4_remote_factory_deletes_vm_when_bind_remote_session_fails(
+    mini_repo: tuple[Path, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 7: RemoteWorkerSessionFactory.open() deletes newly created VM if DB bind fails."""
+    repo, base_sha = mini_repo
+    ticket = _make_t01_ticket(base_sha)
+    store, entry = _prepare_store(tmp_path, ticket)
+    session_key = f"vm/{ticket.id}/{entry.generation}/agent"
+    assert store.intent(entry, session_key, "vm")
+
+    class FakeWorker(RemoteWorkerClient):
+        def __init__(self) -> None:
+            self.created: list[str] = []
+            self.deleted: list[str] = []
+
+        def create_session(
+            self,
+            source: RepoSource | None,
+            base_sha: str | None = None,
+            shape: VMShape | None = None,
+            *,
+            seed_patch: str | None = None,
+            seed_patch_sha256: str | None = None,
+            allowed_paths: tuple[str, ...] = (),
+            frozen_paths: tuple[str, ...] = (),
+        ) -> SessionInfo:
+            _ = (
+                source,
+                base_sha,
+                shape,
+                seed_patch,
+                seed_patch_sha256,
+                allowed_paths,
+                frozen_paths,
+            )
+            sid = "vm-leaked-check-1"
+            self.created.append(sid)
+            return SessionInfo(sid, "node-1", "daemon-1", 10, 5.0, True)
+
+        def delete_session(self, session_id: str) -> bool:
+            self.deleted.append(session_id)
+            return True
+
+    worker = FakeWorker()
+
+    def boom_bind(e: Entry, key: str, remote_id: str) -> None:
+        _ = (e, key, remote_id)
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "bind_remote_session", boom_bind)
+    factory = RemoteWorkerSessionFactory(worker, RepoSource(repo_path=str(repo)), store=store)
+
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        factory.open(entry, session_key=session_key)
+
+    assert worker.created == ["vm-leaked-check-1"]
+    assert worker.deleted == ["vm-leaked-check-1"]
+    assert factory.remote_session_id(session_key) is None

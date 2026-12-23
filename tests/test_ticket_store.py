@@ -461,3 +461,46 @@ def test_r3_legacy_intents_table_migrates_remote_id(tmp_path: Path) -> None:
     assert store.remote_session_id("vm/T01/1/agent") == "vm-migrated-1"
     store.retry(e, "retry", infrastructure=True)
     assert store.pending_remote_sessions() == (("vm/T01/1/agent", "vm-migrated-1"),)
+
+
+def test_r4_record_late_model_cost_persists_without_state_transition(tmp_path: Path) -> None:
+    now = 1000.0
+    db = tmp_path / "run"
+
+    def clock() -> float:
+        return now
+
+    store = TicketStore(db, clock=clock)
+    prepare(store, TICKETS[:1])
+    entry = take(store)
+    assert store.intent(entry, "m1", "model", cents=1)
+
+    # Lease explicitly expires before the slow model call finishes.
+    now = entry.expires + 100.0
+    # Strict fencing still blocks reconcile_model_cost, retry, and advance.
+    with pytest.raises(ValueError, match="stale entry"):
+        store.reconcile_model_cost(entry, "m1", 50)
+    with pytest.raises(ValueError, match="stale entry"):
+        store.retry(entry, "late")
+    with pytest.raises(ValueError, match="stale entry"):
+        store.advance(entry, State.CHECKING, patch=SHA)
+
+    # record_late_model_cost persists the 50 cents without altering ticket state.
+    assert store.record_late_model_cost(entry, "m1", 50) is True
+    with sqlite3.connect(db) as conn:
+        cents = conn.execute("SELECT cents FROM intents WHERE key='m1'").fetchone()[0]
+    assert cents == 50
+    # Ticket row was NOT transitioned by record_late_model_cost.
+    assert store.entries()[0].state == State.LEASED
+    # Cannot decrease recorded cost or write unknown intent keys.
+    assert store.record_late_model_cost(entry, "m1", 10) is True
+    with sqlite3.connect(db) as conn:
+        cents_after = conn.execute("SELECT cents FROM intents WHERE key='m1'").fetchone()[0]
+    assert cents_after == 50
+    with pytest.raises(ValueError, match="unknown model intent"):
+        store.record_late_model_cost(entry, "unknown-key", 50)
+    # Strict fencing on retry()/advance() remains 100% intact.
+    with pytest.raises(ValueError, match="stale entry"):
+        store.retry(entry, "still stale")
+    with pytest.raises(ValueError, match="stale entry"):
+        store.advance(entry, State.CHECKING, patch=SHA)

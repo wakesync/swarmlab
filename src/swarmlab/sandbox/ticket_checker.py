@@ -1124,6 +1124,109 @@ class _PatchVerifier:
         assert first is not None
         return first.outcome, first.counts, first.nodes, durations
 
+    def _check_base_tests_on_source_patch(
+        self,
+        check: CheckCommand,
+        base_check: _RunStats | None,
+        sections: tuple[tuple[str, str], ...],
+        *,
+        proof: CheckCommand | None = None,
+        base_proof: _RunStats | None = None,
+    ) -> None:
+        modified_base_tests = tuple(
+            sorted(
+                {
+                    path
+                    for path, _ in sections
+                    if path.startswith("tests/") and path in self.base_paths
+                }
+            )
+        )
+        if not modified_base_tests:
+            return
+        source_sections = [sec for path, sec in sections if not path.startswith("tests/")]
+        source_patch = "".join(source_sections) if source_sections else None
+
+        # Each entry: (command, optional_base_stats, already_checked_on_full_patch)
+        base_commands: list[tuple[CheckCommand, _RunStats | None, bool]] = []
+        covered_targets: list[str] = []
+
+        if (
+            check.tool is CheckTool.PYTEST
+            and all(path in self.base_paths for path in check.paths)
+            and (base_check is None or base_check.outcome is not RunOutcome.TARGET_MISSING)
+        ):
+            base_commands.append((check, base_check, True))
+            covered_targets.extend(check.targets)
+
+        if (
+            proof is not None
+            and proof.tool is CheckTool.PYTEST
+            and all(path in self.base_paths for path in proof.paths)
+            and (base_proof is None or base_proof.outcome is not RunOutcome.TARGET_MISSING)
+            and not all(
+                any(covers_pytest_target(cov, target) for cov in covered_targets)
+                for target in proof.targets
+            )
+        ):
+            base_commands.append((proof, base_proof, True))
+            covered_targets.extend(proof.targets)
+
+        uncovered = tuple(
+            path
+            for path in modified_base_tests
+            if is_pytest_target(path)
+            and not any(covers_pytest_target(cov, path) for cov in covered_targets)
+        )
+        if uncovered:
+            base_commands.append((CheckCommand(CheckTool.PYTEST, uncovered), None, False))
+
+        for base_cmd, ref_stats, checked_on_full_patch in base_commands:
+            if ref_stats is None:
+                ref_stats = self._run_once(CheckPhase.CONTROL, 0, base_cmd, None, None)
+                if ref_stats.outcome is RunOutcome.TIMED_OUT:
+                    raise _Stop(TicketCheckStatus.TIMED_OUT, "base control timed out")
+            b_out, b_counts, b_nodes, _ = self._repeat(
+                CheckPhase.BASE_TESTS_ON_PATCH, base_cmd, source_patch
+            )
+            if b_out is not RunOutcome.PASSED:
+                raise _Stop(
+                    TicketCheckStatus.CHECK_FAILED,
+                    f"base tests on source-only patch: {b_out}",
+                )
+            if ref_stats.outcome in (RunOutcome.PASSED, RunOutcome.FAILED):
+                _assert_node_parity(
+                    ref_stats.counts,
+                    ref_stats.nodes,
+                    b_counts,
+                    b_nodes,
+                    label="base_tests_on_patch",
+                    require_exact_count=ref_stats.outcome is RunOutcome.PASSED,
+                )
+            else:
+                _assert_no_skips(b_counts, b_nodes, label="base_tests_on_patch")
+
+            if not checked_on_full_patch:
+                p_out, p_counts, p_nodes, _ = self._repeat(
+                    CheckPhase.PATCH_CHECK, base_cmd, self.patch
+                )
+                if p_out is not RunOutcome.PASSED:
+                    raise _Stop(
+                        TicketCheckStatus.CHECK_FAILED,
+                        f"patched modified test file check: {p_out}",
+                    )
+                if ref_stats.outcome in (RunOutcome.PASSED, RunOutcome.FAILED):
+                    _assert_node_parity(
+                        ref_stats.counts,
+                        ref_stats.nodes,
+                        p_counts,
+                        p_nodes,
+                        label="modified_test_file",
+                        require_exact_count=False,
+                    )
+                else:
+                    _assert_no_skips(p_counts, p_nodes, label="modified_test_file")
+
     def execute(
         self,
         check: CheckCommand,
@@ -1151,6 +1254,8 @@ class _PatchVerifier:
                         label="check",
                         require_exact_count=False,
                     )
+                else:
+                    _assert_no_skips(patch_counts, patch_nodes, label="check")
             else:
                 _assert_no_skips(patch_counts, patch_nodes, label="check")
 
@@ -1181,71 +1286,7 @@ class _PatchVerifier:
                     )
                 if proof.tool is CheckTool.PYTEST:
                     _assert_no_skips(pat_counts, pat_nodes, label="proof")
-                modified_base_tests = tuple(
-                    sorted(
-                        {
-                            path
-                            for path, _ in sections
-                            if path.startswith("tests/") and path in self.base_paths
-                        }
-                    )
-                )
-                if modified_base_tests:
-                    source_sections = [
-                        sec for path, sec in sections if not path.startswith("tests/")
-                    ]
-                    source_patch = "".join(source_sections) if source_sections else None
-                    base_commands: list[tuple[CheckCommand, _RunStats | None]] = []
-                    if (
-                        check.tool is CheckTool.PYTEST
-                        and all(path in self.base_paths for path in check.paths)
-                        and (
-                            base_check is None
-                            or base_check.outcome is not RunOutcome.TARGET_MISSING
-                        )
-                    ):
-                        base_commands.append((check, base_check))
-                        uncovered = tuple(
-                            path
-                            for path in modified_base_tests
-                            if is_pytest_target(path)
-                            and not any(
-                                covers_pytest_target(target, path) for target in check.targets
-                            )
-                        )
-                        if uncovered:
-                            base_commands.append((CheckCommand(CheckTool.PYTEST, uncovered), None))
-                    else:
-                        base_pytest_files = tuple(
-                            path for path in modified_base_tests if is_pytest_target(path)
-                        )
-                        if base_pytest_files:
-                            base_commands.append(
-                                (CheckCommand(CheckTool.PYTEST, base_pytest_files), None)
-                            )
-                    for base_cmd, ref_stats in base_commands:
-                        b_out, b_counts, b_nodes, _ = self._repeat(
-                            CheckPhase.BASE_TESTS_ON_PATCH, base_cmd, source_patch
-                        )
-                        if b_out is not RunOutcome.PASSED:
-                            raise _Stop(
-                                TicketCheckStatus.CHECK_FAILED,
-                                f"base tests on source-only patch: {b_out}",
-                            )
-                        if ref_stats is not None and ref_stats.outcome in (
-                            RunOutcome.PASSED,
-                            RunOutcome.FAILED,
-                        ):
-                            _assert_node_parity(
-                                ref_stats.counts,
-                                ref_stats.nodes,
-                                b_counts,
-                                b_nodes,
-                                label="base_tests_on_patch",
-                                require_exact_count=ref_stats.outcome is RunOutcome.PASSED,
-                            )
-                        else:
-                            _assert_no_skips(b_counts, b_nodes, label="base_tests_on_patch")
+                self._check_base_tests_on_source_patch(check, base_check, sections)
             case ProofRule.CATCHES_MUTATIONS:
                 assert proof is not None
                 for number in range(len(self.mutants)):
@@ -1379,6 +1420,7 @@ class _PatchVerifier:
                 )
                 if pat_out is not RunOutcome.PASSED:
                     raise _Stop(TicketCheckStatus.CHECK_FAILED, f"patched proof run: {pat_out}")
+                base_proof: _RunStats | None = None
                 if proof.tool is CheckTool.PYTEST and all(
                     path in self.base_paths for path in proof.paths
                 ):
@@ -1398,6 +1440,13 @@ class _PatchVerifier:
                         label="proof",
                         require_exact_count=False,
                     )
+                self._check_base_tests_on_source_patch(
+                    check,
+                    base_check,
+                    _split_diff_sections(self.patch),
+                    proof=proof,
+                    base_proof=base_proof,
+                )
             case ProofRule.CLAIMS_MATCH_CODE:
                 pass
 

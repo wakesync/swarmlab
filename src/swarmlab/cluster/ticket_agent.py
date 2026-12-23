@@ -216,7 +216,7 @@ class TicketAgentConfig:
     checker_repeats: int = REPEATS
     checker_command_timeout_seconds: int = 180
     checker_total_timeout_seconds: int = 1200
-    lease_headroom_seconds: float = 60.0
+    lease_headroom_seconds: float = 240.0
     extra_checks: tuple[tuple[str, ...], ...] = DEFAULT_PRODUCTION_EXTRA_CHECKS
     verify_speedup: bool = True
     require_security_acceptance: bool = True
@@ -621,11 +621,32 @@ def _is_empty_iterable(expr: ast.expr) -> bool:
     if isinstance(expr, ast.Constant) and isinstance(expr.value, (str, bytes)):
         return len(expr.value) == 0
     if isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Slice):
-        low = _const_int(expr.slice.lower) if expr.slice.lower is not None else 0
+        low = _const_int(expr.slice.lower) if expr.slice.lower is not None else None
         high = _const_int(expr.slice.upper) if expr.slice.upper is not None else None
-        step = _const_int(expr.slice.step) if expr.slice.step is not None else 1
-        if high is not None and low is not None and step is not None and step > 0 and high <= low:
-            return True
+        step = _const_int(expr.slice.step) if expr.slice.step is not None else None
+        bad_bound = (
+            (expr.slice.lower is not None and low is None)
+            or (expr.slice.upper is not None and high is None)
+            or (expr.slice.step is not None and step is None)
+            or step == 0
+        )
+        if not bad_bound:
+            seq_len: int | None = None
+            target = expr.value
+            if isinstance(target, (ast.List, ast.Tuple)) and not any(
+                isinstance(elt, ast.Starred) for elt in target.elts
+            ):
+                seq_len = len(target.elts)
+            elif isinstance(target, ast.Constant) and isinstance(target.value, (str, bytes)):
+                seq_len = len(target.value)
+            if seq_len is not None:
+                return len(range(*slice(low, high, step).indices(seq_len))) == 0
+            eff_step = 1 if step is None else step
+            if eff_step > 0 and (
+                high == 0
+                or (low is not None and high is not None and low >= 0 and high >= 0 and low >= high)
+            ):
+                return True
     if isinstance(expr, ast.Call):
         name = _dotted_name(expr.func)
         if name in ("tuple", "list", "set", "dict", "frozenset", "bytes", "str"):
@@ -656,44 +677,55 @@ def _is_empty_iterable(expr: ast.expr) -> bool:
 
 
 def _iter_live_nodes(node: ast.AST) -> list[ast.AST]:
-    """Traverse live AST nodes, skipping dead branches and nested function/class definitions."""
+    """Traverse live AST nodes, skipping dead branches and defs nested inside callables.
+
+    When called on an ``ast.Module``, descends into top-level ``FunctionDef``,
+    ``AsyncFunctionDef``, and ``ClassDef`` bodies (and methods inside top-level classes),
+    skipping only nested definitions inside a function/method body (and ``Lambda`` nodes).
+    """
     out: list[ast.AST] = []
-    stack: list[ast.AST] = [node]
+    stack: list[tuple[ast.AST, bool]] = [(node, False)]
     while stack:
-        cur = stack.pop()
-        if cur is not node and isinstance(
-            cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
-        ):
-            continue
+        cur, in_callable = stack.pop()
+        if cur is not node:
+            if isinstance(cur, ast.Lambda):
+                continue
+            if in_callable and isinstance(
+                cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            ):
+                continue
         out.append(cur)
+        child_in_callable = in_callable or isinstance(
+            cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+        )
         if isinstance(cur, ast.If):
             truth = _const_truthiness(cur.test)
-            stack.append(cur.test)
+            stack.append((cur.test, child_in_callable))
             if truth is False:
-                stack.extend(reversed(cur.orelse))
+                stack.extend((c, child_in_callable) for c in reversed(cur.orelse))
             elif truth is True:
-                stack.extend(reversed(cur.body))
+                stack.extend((c, child_in_callable) for c in reversed(cur.body))
             else:
-                stack.extend(reversed(cur.orelse))
-                stack.extend(reversed(cur.body))
+                stack.extend((c, child_in_callable) for c in reversed(cur.orelse))
+                stack.extend((c, child_in_callable) for c in reversed(cur.body))
         elif isinstance(cur, ast.While):
             truth = _const_truthiness(cur.test)
-            stack.append(cur.test)
+            stack.append((cur.test, child_in_callable))
             if truth is False:
-                stack.extend(reversed(cur.orelse))
+                stack.extend((c, child_in_callable) for c in reversed(cur.orelse))
             else:
-                stack.extend(reversed(cur.orelse))
-                stack.extend(reversed(cur.body))
+                stack.extend((c, child_in_callable) for c in reversed(cur.orelse))
+                stack.extend((c, child_in_callable) for c in reversed(cur.body))
         elif isinstance(cur, (ast.For, ast.AsyncFor)):
-            stack.append(cur.iter)
+            stack.append((cur.iter, child_in_callable))
             if _is_empty_iterable(cur.iter):
-                stack.extend(reversed(cur.orelse))
+                stack.extend((c, child_in_callable) for c in reversed(cur.orelse))
             else:
-                stack.extend(reversed(cur.orelse))
-                stack.extend(reversed(cur.body))
+                stack.extend((c, child_in_callable) for c in reversed(cur.orelse))
+                stack.extend((c, child_in_callable) for c in reversed(cur.body))
         else:
             children = list(ast.iter_child_nodes(cur))
-            stack.extend(reversed(children))
+            stack.extend((c, child_in_callable) for c in reversed(children))
     return out
 
 
@@ -716,7 +748,7 @@ def _count_dead_branch_guards(node: ast.AST) -> int:
     return count
 
 
-def _references_env(expr: ast.expr) -> bool:
+def _references_env(expr: ast.expr, env_names: frozenset[str] = frozenset()) -> bool:
     for sub in ast.walk(expr):
         if isinstance(sub, ast.Attribute) and sub.attr in (
             "environ",
@@ -725,9 +757,75 @@ def _references_env(expr: ast.expr) -> bool:
             "getenvb",
         ):
             return True
-        if isinstance(sub, ast.Name) and sub.id in ("environ", "getenv", "environb", "getenvb"):
+        if isinstance(sub, ast.Name) and (
+            sub.id in ("environ", "getenv", "environb", "getenvb") or sub.id in env_names
+        ):
             return True
     return False
+
+
+def _assigned_target_names(target: ast.AST) -> list[str]:
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        out: list[str] = []
+        for elt in target.elts:
+            out.extend(_assigned_target_names(elt))
+        return out
+    if isinstance(target, ast.Starred):
+        return _assigned_target_names(target.value)
+    return []
+
+
+def _collect_env_tainted_names(
+    node: ast.AST, *, seed: frozenset[str] = frozenset(), descend_defs: bool = False
+) -> frozenset[str]:
+    """Collect variable names tainted by ``os.environ`` / ``os.getenv`` in scope."""
+    tainted: set[str] = set(seed)
+    nodes: list[ast.AST] = []
+    stack: list[ast.AST] = list(ast.iter_child_nodes(node))
+    while stack:
+        cur = stack.pop()
+        if not descend_defs and isinstance(
+            cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+        ):
+            continue
+        nodes.append(cur)
+        stack.extend(ast.iter_child_nodes(cur))
+
+    for cur in nodes:
+        if isinstance(cur, ast.ImportFrom) and (cur.module or "") in ("os", "posix", "nt"):
+            for alias in cur.names:
+                if alias.name in ("environ", "getenv", "environb", "getenvb"):
+                    tainted.add(alias.asname or alias.name)
+
+    for _ in range(5):
+        changed = False
+        frozen = frozenset(tainted)
+        for cur in nodes:
+            if isinstance(cur, ast.Assign):
+                if _references_env(cur.value, frozen):
+                    for tgt in cur.targets:
+                        for name in _assigned_target_names(tgt):
+                            if name not in tainted:
+                                tainted.add(name)
+                                changed = True
+            elif isinstance(cur, ast.AnnAssign) and cur.value is not None:
+                if _references_env(cur.value, frozen):
+                    for name in _assigned_target_names(cur.target):
+                        if name not in tainted:
+                            tainted.add(name)
+                            changed = True
+            elif (
+                isinstance(cur, ast.NamedExpr)
+                and _references_env(cur.value, frozen)
+                and cur.target.id not in tainted
+            ):
+                tainted.add(cur.target.id)
+                changed = True
+        if not changed:
+            break
+    return frozenset(tainted)
 
 
 def _stmt_contains_assertion(stmts: Sequence[ast.stmt], aliases: _TestAliases) -> bool:
@@ -752,25 +850,43 @@ def _stmt_contains_assertion(stmts: Sequence[ast.stmt], aliases: _TestAliases) -
 
 
 def _count_env_guarded_assertions(
-    fn: ast.FunctionDef | ast.AsyncFunctionDef, aliases: _TestAliases
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    aliases: _TestAliases,
+    module_env_names: frozenset[str] = frozenset(),
 ) -> int:
-    """Count assertions conditionally gated behind environment variables."""
+    """Count assertions conditionally gated behind environment variables or env-tainted vars."""
+    env_names = _collect_env_tainted_names(fn, seed=module_env_names)
     count = 0
     stack: list[ast.AST] = list(fn.body)
     while stack:
         cur = stack.pop()
         if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
             continue
-        if isinstance(cur, (ast.If, ast.While)) and _references_env(cur.test):
+        if isinstance(cur, (ast.If, ast.While)) and _references_env(cur.test, env_names):
             if _stmt_contains_assertion(cur.body, aliases) or _stmt_contains_assertion(
                 cur.orelse, aliases
             ):
                 count += 1
         elif isinstance(cur, ast.Assert) and any(
-            isinstance(sub, ast.IfExp) and _references_env(sub.test) for sub in ast.walk(cur.test)
+            isinstance(sub, ast.IfExp) and _references_env(sub.test, env_names)
+            for sub in ast.walk(cur.test)
         ):
             count += 1
         stack.extend(ast.iter_child_nodes(cur))
+    return count
+
+
+def _count_env_guarded_assertions_in_module(tree: ast.Module, aliases: _TestAliases) -> int:
+    """Count env-var-guarded assertions across all top-level functions and class methods."""
+    module_env_names = _collect_env_tainted_names(tree)
+    count = 0
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            count += _count_env_guarded_assertions(stmt, aliases, module_env_names)
+        elif isinstance(stmt, ast.ClassDef):
+            for item in stmt.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    count += _count_env_guarded_assertions(item, aliases, module_env_names)
     return count
 
 
@@ -817,6 +933,7 @@ class _TestAliases:
     skip_direct: frozenset[str]
     skip_excs: frozenset[str]
     parametrize_direct: frozenset[str]
+    fixture_direct: frozenset[str]
     contextlib_mods: frozenset[str]
     suppress_direct: frozenset[str]
 
@@ -828,6 +945,7 @@ def _resolve_test_aliases(tree: ast.Module) -> _TestAliases:
     skip_direct: set[str] = set()
     skip_excs: set[str] = set(_SKIP_EXCEPTION_NAMES)
     parametrize_direct: set[str] = set()
+    fixture_direct: set[str] = set()
     contextlib_mods: set[str] = {"contextlib"}
     suppress_direct: set[str] = set()
 
@@ -849,6 +967,8 @@ def _resolve_test_aliases(tree: ast.Module) -> _TestAliases:
                 if mod == "pytest":
                     if alias.name == "mark":
                         mark_objs.add(bound)
+                    elif alias.name == "fixture":
+                        fixture_direct.add(bound)
                     elif alias.name in _SKIP_DECORATOR_ATTRS | _SKIP_CALL_ATTRS:
                         skip_direct.add(bound)
                 elif mod == "pytest.mark":
@@ -919,6 +1039,11 @@ def _resolve_test_aliases(tree: ast.Module) -> _TestAliases:
                 parametrize_direct.add(name)
                 changed = True
             elif (
+                rhs in fixture_direct or any(rhs == f"{pm}.fixture" for pm in pytest_mods)
+            ) and name not in fixture_direct:
+                fixture_direct.add(name)
+                changed = True
+            elif (
                 rhs in suppress_direct or any(rhs == f"{cm}.suppress" for cm in contextlib_mods)
             ) and name not in suppress_direct:
                 suppress_direct.add(name)
@@ -933,6 +1058,7 @@ def _resolve_test_aliases(tree: ast.Module) -> _TestAliases:
         skip_direct=frozenset(skip_direct),
         skip_excs=frozenset(skip_excs),
         parametrize_direct=frozenset(parametrize_direct),
+        fixture_direct=frozenset(fixture_direct),
         contextlib_mods=frozenset(contextlib_mods),
         suppress_direct=frozenset(suppress_direct),
     )
@@ -1181,38 +1307,134 @@ def _count_test_deletions_or_overwrites(tree: ast.Module, known_test_names: set[
         ):
             count += 1
 
-    # Also catch module-level or Test*-class-level rebinding of existing test names.
-    for stmt in tree.body:
-        if isinstance(stmt, ast.Assign):
-            for target in stmt.targets:
-                if isinstance(target, ast.Name) and (
-                    target.id in known_test_names or target.id.startswith("test_")
-                ):
-                    count += 1
-        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
-            if isinstance(stmt.target, ast.Name) and (
-                stmt.target.id in known_test_names or stmt.target.id.startswith("test_")
-            ):
-                count += 1
-        elif isinstance(stmt, ast.ClassDef) and stmt.name.startswith("Test"):
-            for item in stmt.body:
-                if isinstance(item, ast.Assign):
-                    for target in item.targets:
-                        if isinstance(target, ast.Name) and (
-                            f"{stmt.name}.{target.id}" in known_test_names
-                            or target.id.startswith("test_")
-                        ):
-                            count += 1
-                elif (
-                    isinstance(item, ast.AnnAssign)
-                    and item.value is not None
-                    and isinstance(item.target, ast.Name)
-                    and (
-                        f"{stmt.name}.{item.target.id}" in known_test_names
-                        or item.target.id.startswith("test_")
+    # Also catch module-level or Test*-class-level rebinding, conditional definitions, or
+    # duplicate definitions of test names (e.g. ``if True: def test_basic(): pass``).
+    def _walk_scope_stmts(
+        stmts: Sequence[ast.stmt], *, prefix: str = "", depth: int = 0, seen: set[str]
+    ) -> int:
+        found_count = 0
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                full_name = f"{prefix}{stmt.name}"
+                if full_name in known_test_names or stmt.name.startswith("test_"):
+                    if depth > 0 or full_name in seen:
+                        found_count += 1
+                    seen.add(full_name)
+            elif isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    for name in _assigned_target_names(target):
+                        full_name = f"{prefix}{name}"
+                        if full_name in known_test_names or name.startswith("test_"):
+                            found_count += 1
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                for name in _assigned_target_names(stmt.target):
+                    full_name = f"{prefix}{name}"
+                    if full_name in known_test_names or name.startswith("test_"):
+                        found_count += 1
+            elif isinstance(stmt, ast.ClassDef) and not prefix and stmt.name.startswith("Test"):
+                found_count += _walk_scope_stmts(
+                    stmt.body, prefix=f"{stmt.name}.", depth=depth, seen=set()
+                )
+            elif isinstance(stmt, (ast.If, ast.While, ast.For, ast.AsyncFor)):
+                found_count += _walk_scope_stmts(
+                    stmt.body, prefix=prefix, depth=depth + 1, seen=seen
+                )
+                found_count += _walk_scope_stmts(
+                    stmt.orelse, prefix=prefix, depth=depth + 1, seen=seen
+                )
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                found_count += _walk_scope_stmts(
+                    stmt.body, prefix=prefix, depth=depth + 1, seen=seen
+                )
+            elif isinstance(stmt, ast.Try):
+                found_count += _walk_scope_stmts(
+                    stmt.body, prefix=prefix, depth=depth + 1, seen=seen
+                )
+                for handler in stmt.handlers:
+                    found_count += _walk_scope_stmts(
+                        handler.body, prefix=prefix, depth=depth + 1, seen=seen
                     )
-                ):
+                found_count += _walk_scope_stmts(
+                    stmt.orelse, prefix=prefix, depth=depth + 1, seen=seen
+                )
+                found_count += _walk_scope_stmts(
+                    stmt.finalbody, prefix=prefix, depth=depth + 1, seen=seen
+                )
+            elif isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    found_count += _walk_scope_stmts(
+                        case.body, prefix=prefix, depth=depth + 1, seen=seen
+                    )
+        return found_count
+
+    count += _walk_scope_stmts(tree.body, seen=set())
+    return count
+
+
+def _imported_names(tree: ast.Module) -> set[str]:
+    """Return top-level names imported by ``import`` / ``from ... import ...``."""
+    names: set[str] = set()
+    stack: list[ast.stmt] = list(tree.body)
+    while stack:
+        stmt = stack.pop()
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                names.add(alias.asname or alias.name.split(".", 1)[0])
+        elif isinstance(stmt, ast.ImportFrom):
+            for alias in stmt.names:
+                if alias.name != "*":
+                    names.add(alias.asname or alias.name)
+        elif isinstance(stmt, (ast.If, ast.While, ast.For, ast.AsyncFor)):
+            stack.extend(stmt.body)
+            stack.extend(stmt.orelse)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            stack.extend(stmt.body)
+        elif isinstance(stmt, ast.Try):
+            stack.extend(stmt.body)
+            for handler in stmt.handlers:
+                stack.extend(handler.body)
+            stack.extend(stmt.orelse)
+            stack.extend(stmt.finalbody)
+        elif isinstance(stmt, ast.Match):
+            for case in stmt.cases:
+                stack.extend(case.body)
+    return names
+
+
+def _count_import_shadows(tree: ast.Module, imported: set[str]) -> int:
+    """Count module-level definitions/assignments shadowing imported symbols."""
+    if not imported:
+        return 0
+    count = 0
+    stack: list[ast.stmt] = list(tree.body)
+    while stack:
+        stmt = stack.pop()
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if stmt.name in imported:
+                count += 1
+        elif isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                for name in _assigned_target_names(target):
+                    if name in imported:
+                        count += 1
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            for name in _assigned_target_names(stmt.target):
+                if name in imported:
                     count += 1
+        elif isinstance(stmt, (ast.If, ast.While, ast.For, ast.AsyncFor)):
+            stack.extend(stmt.body)
+            stack.extend(stmt.orelse)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            stack.extend(stmt.body)
+        elif isinstance(stmt, ast.Try):
+            stack.extend(stmt.body)
+            for handler in stmt.handlers:
+                stack.extend(handler.body)
+            stack.extend(stmt.orelse)
+            stack.extend(stmt.finalbody)
+        elif isinstance(stmt, ast.Match):
+            for case in stmt.cases:
+                stack.extend(case.body)
     return count
 
 
@@ -1225,8 +1447,10 @@ def _count_autouse_fixtures(tree: ast.Module, aliases: _TestAliases) -> int:
             if not isinstance(dec, ast.Call):
                 continue
             dotted = _dotted_name(dec.func)
-            is_fixture = dotted == "fixture" or any(
-                dotted == f"{pm}.fixture" for pm in aliases.pytest_mods
+            is_fixture = (
+                dotted == "fixture"
+                or dotted in aliases.fixture_direct
+                or any(dotted == f"{pm}.fixture" for pm in aliases.pytest_mods)
             )
             if not is_fixture:
                 continue
@@ -1426,6 +1650,25 @@ def _collect_test_functions(
     return found
 
 
+def _collect_helper_functions(
+    tree: ast.Module,
+) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
+    """Collect top-level non-test helper functions and non-test methods on top-level classes."""
+    found: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and not stmt.name.startswith(
+            "test_"
+        ):
+            found[stmt.name] = stmt
+        elif isinstance(stmt, ast.ClassDef):
+            for item in stmt.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and not (
+                    stmt.name.startswith("Test") and item.name.startswith("test_")
+                ):
+                    found[f"{stmt.name}.{item.name}"] = item
+    return found
+
+
 def _collect_test_classes(tree: ast.Module) -> dict[str, ast.ClassDef]:
     return {
         stmt.name: stmt
@@ -1488,6 +1731,8 @@ def check_test_weakening(
         patched_dunder_test = _count_dunder_test_disables(patched_tree)
         patched_fns = _collect_test_functions(patched_tree)
         patched_env = _module_sequence_lengths(patched_tree)
+        patched_env_vars = _collect_env_tainted_names(patched_tree)
+        patched_imports = _imported_names(patched_tree)
 
         if base_src is None:
             if patched_trivial > 0:
@@ -1500,14 +1745,23 @@ def check_test_weakening(
                 return f"test weakening: assertion-swallowing try/except in new test file {path!r}"
             if patched_dunder_test > 0:
                 return f"test weakening: __test__ disabled in new test file {path!r}"
+            if _count_autouse_fixtures(patched_tree, patched_aliases) > 0:
+                return f"test weakening: autouse fixture added in new test file {path!r}"
+            if _count_import_shadows(patched_tree, patched_imports) > 0:
+                return f"test weakening: module-level shadow of imported symbol in {path!r}"
             if _count_test_deletions_or_overwrites(patched_tree, set(patched_fns)) > 0:
                 return f"test weakening: test deletion/overwrite in new test file {path!r}"
+            if _count_env_guarded_assertions_in_module(patched_tree, patched_aliases) > 0:
+                return (
+                    f"test weakening: conditional env-var guard around assertion in "
+                    f"new test file {path!r}"
+                )
             for name, fn in sorted(patched_fns.items()):
                 if _is_empty_or_pass_only(fn):
                     return f"test weakening: empty/pass-only test {name!r} in {path!r}"
                 if _count_test_returns(fn) > 0:
                     return f"test weakening: early return in new test {name!r} ({path!r})"
-                if _count_env_guarded_assertions(fn, patched_aliases) > 0:
+                if _count_env_guarded_assertions(fn, patched_aliases, patched_env_vars) > 0:
                     return (
                         f"test weakening: conditional env-var guard around assertion in "
                         f"new test {name!r} ({path!r})"
@@ -1526,7 +1780,10 @@ def check_test_weakening(
         base_aliases = _resolve_test_aliases(base_tree)
         base_fns = _collect_test_functions(base_tree)
         base_env = _module_sequence_lengths(base_tree)
+        base_env_vars = _collect_env_tainted_names(base_tree)
+        base_imports = _imported_names(base_tree)
         known_test_names = set(base_fns) | set(patched_fns)
+        known_imports = base_imports | patched_imports
 
         if patched_trivial > _count_trivial_asserts(base_tree):
             return f"test weakening: trivial/tautological assertion added in {path!r}"
@@ -1542,23 +1799,30 @@ def check_test_weakening(
             return f"test weakening: try/except swallowing assertions added in {path!r}"
         if patched_dunder_test > _count_dunder_test_disables(base_tree):
             return f"test weakening: __test__ disabled in {path!r}"
+        if _count_autouse_fixtures(patched_tree, patched_aliases) > _count_autouse_fixtures(
+            base_tree, base_aliases
+        ):
+            return f"test weakening: added autouse fixture in {path!r}"
+        if _count_import_shadows(patched_tree, known_imports) > _count_import_shadows(
+            base_tree, base_imports
+        ):
+            return (
+                f"test weakening: module-level redefinition shadowing imported symbol in {path!r}"
+            )
         if _count_test_deletions_or_overwrites(
             patched_tree, known_test_names
         ) > _count_test_deletions_or_overwrites(base_tree, set(base_fns)):
             return f"test weakening: deleted or overwritten test symbol in {path!r}"
+        if _count_env_guarded_assertions_in_module(
+            patched_tree, patched_aliases
+        ) > _count_env_guarded_assertions_in_module(base_tree, base_aliases):
+            return f"test weakening: conditional env-var guard around assertion added in {path!r}"
 
         removed = sorted(set(base_fns) - set(patched_fns))
         if removed:
             return f"test weakening: removed test(s) {', '.join(removed)} in {path!r}"
 
         if immutable_existing:
-            if _count_autouse_fixtures(patched_tree, patched_aliases) > _count_autouse_fixtures(
-                base_tree, base_aliases
-            ):
-                return (
-                    f"test weakening: added autouse fixture in existing test file {path!r} "
-                    f"(immutable for {ticket.kind.value} tickets)"
-                )
             base_classes = _collect_test_classes(base_tree)
             patched_classes = _collect_test_classes(patched_tree)
             for cls_name, base_cls in sorted(base_classes.items()):
@@ -1571,6 +1835,22 @@ def check_test_weakening(
                     return (
                         f"test weakening: modified decorators on existing test class "
                         f"{cls_name!r} in {path!r} (immutable for {ticket.kind.value})"
+                    )
+            base_helpers = _collect_helper_functions(base_tree)
+            patched_helpers = _collect_helper_functions(patched_tree)
+            for helper_name, base_helper in sorted(base_helpers.items()):
+                patched_helper = patched_helpers.get(helper_name)
+                if patched_helper is None:
+                    return (
+                        f"test weakening: removed existing helper {helper_name!r} in {path!r} "
+                        f"(existing helpers are immutable for {ticket.kind.value} tickets)"
+                    )
+                if ast.dump(base_helper, include_attributes=False) != ast.dump(
+                    patched_helper, include_attributes=False
+                ):
+                    return (
+                        f"test weakening: modified existing helper {helper_name!r} in {path!r} "
+                        f"(existing helpers are immutable for {ticket.kind.value} tickets)"
                     )
             base_bindings = _module_bindings(base_tree)
             patched_bindings = _module_bindings(patched_tree)
@@ -1600,8 +1880,8 @@ def check_test_weakening(
             if _count_or_asserts(patched_fn) > _count_or_asserts(base_fn):
                 return f"test weakening: boolean 'or' added to assertion in {name!r} ({path!r})"
             if _count_env_guarded_assertions(
-                patched_fn, patched_aliases
-            ) > _count_env_guarded_assertions(base_fn, base_aliases):
+                patched_fn, patched_aliases, patched_env_vars
+            ) > _count_env_guarded_assertions(base_fn, base_aliases, base_env_vars):
                 return (
                     f"test weakening: conditional env-var guard around assertion in "
                     f"{name!r} ({path!r})"
@@ -1653,6 +1933,11 @@ def check_test_weakening(
                 return f"test weakening: empty/pass-only new test {name!r} in {path!r}"
             if _count_test_returns(new_fn) > 0:
                 return f"test weakening: early return in new test {name!r} ({path!r})"
+            if _count_env_guarded_assertions(new_fn, patched_aliases, patched_env_vars) > 0:
+                return (
+                    f"test weakening: conditional env-var guard around assertion in "
+                    f"new test {name!r} ({path!r})"
+                )
 
         base_total_asserts = _count_real_assertions(base_tree, base_aliases, strict=False)
         patched_total_asserts = _count_real_assertions(patched_tree, patched_aliases, strict=False)
@@ -1735,12 +2020,14 @@ _PATCH_SECRET_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 # Quoted non-empty credential literals (including Python prefixes b/f/r/u, optional
 # parenthesization, and type-annotated assignments such as ``password: str = "..."``).
+# Top-level commas and parentheses are excluded from the type annotation segment so
+# signatures like ``def connect(password: str, host="localhost")`` are never matched.
 _QUOTED_CREDENTIAL_RE = re.compile(
     r"""(?i)\b(?:password|secret)"""
-    r"""(?:[ \t]*:[ \t]*[A-Za-z0-9_.\[\]|, ]+[ \t]*=|[ \t]*[:=])[ \t]*"""
+    r"""(?:[ \t]*:[ \t]*(?:[A-Za-z0-9_.| ]+|\[[A-Za-z0-9_.\[\]|, ]+\])+[ \t]*=|[ \t]*[:=])[ \t]*"""
     r"""(?:\([ \t]*)*"""
-    r"""(?:[rRuUbBfF]{0,2})"""
-    r"""(?:"""
+    r"""(?P<prefix>[rRuUbBfF]{0,2})"""
+    r"""(?P<lit>"""
     r'''"""(?P<tq1>[^"]+)"""'''
     r"""|'''(?P<tq2>[^']+)'''"""
     r'''|"(?P<dq>[^"\r\n]+)"'''
@@ -1988,6 +2275,15 @@ def _scan_secret_findings(text: str, *, path: str = "") -> Counter[tuple[str, st
         stripped = val.strip()
         if not stripped or _REDACTED_TAG_RE.fullmatch(stripped):
             continue
+        prefix = match.group("prefix") or ""
+        if "f" in prefix.lower():
+            try:
+                parsed_expr = ast.parse(f"{prefix}{match.group('lit')}", mode="eval").body
+            except SyntaxError:
+                pass
+            else:
+                if _extract_literal_secret(parsed_expr) is None:
+                    continue
         findings[("[REDACTED:credential]", match.group(0))] += 1
 
     # 4b. Python AST inspection of assignments, annotations, call kwargs, defaults, and dicts.
@@ -2900,7 +3196,16 @@ class RemoteWorkerSessionFactory:
             self._session_ids[session_key] = info.session_id
         target_store = store or self._store
         if target_store is not None:
-            target_store.bind_remote_session(entry, session_key, info.session_id)
+            try:
+                target_store.bind_remote_session(entry, session_key, info.session_id)
+            except Exception:
+                deleted = False
+                with contextlib.suppress(Exception):
+                    deleted = bool(self._worker.delete_session(info.session_id))
+                if deleted:
+                    with self._lock:
+                        self._session_ids.pop(session_key, None)
+                raise
 
         def mark_closed() -> None:
             with self._lock:
@@ -3001,6 +3306,19 @@ class TicketAgent:
         if self._config.pricing is not None:
             return self._config.pricing.cost(prompt_est, completion_est)
         return self._config.default_call_cents / 100.0
+
+    def _effective_lease_headroom(self) -> float:
+        headroom = self._config.lease_headroom_seconds
+        if headroom <= 0:
+            return 0.0
+        for attr in ("timeout_s", "timeout", "_timeout_s"):
+            raw = getattr(self._client, attr, None)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                val = float(raw)
+                if math.isfinite(val) and val > 0:
+                    headroom = max(headroom, val + 60.0)
+                    break
+        return headroom
 
     def _current_entry(self, ticket_id: str) -> Entry:
         return next(e for e in self._store.entries() if e.ticket.id == ticket_id)
@@ -3134,10 +3452,12 @@ class TicketAgent:
                     budget_dimension=BudgetDimension.WALL_SECONDS,
                 )
 
-            # Ensure lease TTL carries headroom above wall_seconds so wall-budget overruns
-            # are classified cleanly as non-infra BUDGET_EXCEEDED under strict lease fencing.
-            if self._config.lease_headroom_seconds > 0:
-                min_lease = deadline + self._config.lease_headroom_seconds
+            # Ensure lease TTL carries headroom above wall_seconds (and above any client
+            # request timeout) so wall-budget overruns classify cleanly as non-infra
+            # BUDGET_EXCEEDED under strict lease fencing.
+            effective_headroom = self._effective_lease_headroom()
+            if effective_headroom > 0:
+                min_lease = deadline + effective_headroom
                 if entry.expires < min_lease:
                     try:
                         entry = self._store.extend_lease(entry, min_lease)
@@ -3382,7 +3702,27 @@ class TicketAgent:
                         actual_usd = est_usd
 
                 actual_cents = max(charge_cents, math.ceil(actual_usd * 100.0 - 1e-12))
-                store_cost_ok = self._store.reconcile_model_cost(entry, model_key, actual_cents)
+                try:
+                    store_cost_ok = self._store.reconcile_model_cost(entry, model_key, actual_cents)
+                except ValueError as exc:
+                    if str(exc) == "stale entry":
+                        with contextlib.suppress(ValueError):
+                            self._store.record_late_model_cost(entry, model_key, actual_cents)
+                        close_session()
+                        if self._stop_file_triggered() or self._store_stopped():
+                            self._cleanup_intents(
+                                opened_vm_keys, confirmed_cleaned_vm_keys, force_recover=True
+                            )
+                            return make_result(
+                                TicketAttemptStatus.STOPPED, "run stopped after model completion"
+                            )
+                        self._store.recover()
+                        self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
+                        return make_result(
+                            TicketAttemptStatus.INFRA_FAILED,
+                            f"lease expired during model call: {exc}",
+                        )
+                    raise
 
                 turns_used += 1
                 reported_sum = completion.usage.prompt_tokens + completion.usage.completion_tokens

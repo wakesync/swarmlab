@@ -348,6 +348,37 @@ class TicketStore:
             ).fetchone()
             return bool(spent <= run["cents"] and local <= round(e.ticket.budget.usd * 100, 8))
 
+    def record_late_model_cost(self, e: Entry, key: str, actual_cents: int) -> bool:
+        """Persist upward actual integer-cent spend for an already-recorded model intent.
+
+        Unlike :meth:`reconcile_model_cost`, this updates the ``cents`` ledger on an
+        already-recorded ``(e.ticket.id, e.generation, key)`` model intent even after the
+        lease has expired or the ticket has moved on. It NEVER transitions ticket state,
+        leases, locks, or counters — strict fencing on ``retry()`` and ``advance()``
+        stays completely intact. Never lowers an existing charge or inserts new rows.
+        Returns True when both run-level and ticket-level cent caps still hold.
+        """
+        if type(actual_cents) is not int or actual_cents < 0:
+            raise ValueError("invalid actual cents")
+        if not key:
+            raise ValueError("unknown model intent")
+        with self._transaction() as db:
+            row = db.execute(
+                "SELECT cents FROM intents WHERE key=? AND id=? AND generation=? AND kind='model'",
+                (key, e.ticket.id, e.generation),
+            ).fetchone()
+            if row is None:
+                raise ValueError("unknown model intent")
+            if actual_cents > row["cents"]:
+                db.execute("UPDATE intents SET cents=? WHERE key=?", (actual_cents, key))
+            run = db.execute("SELECT * FROM run").fetchone()
+            spent, local = db.execute(
+                "SELECT total(cents), total(cents) FILTER (WHERE id=?) "
+                "FROM intents WHERE kind='model'",
+                (e.ticket.id,),
+            ).fetchone()
+            return bool(spent <= run["cents"] and local <= round(e.ticket.budget.usd * 100, 8))
+
     def _retry(self, db: sqlite3.Connection, e: Entry, feedback: str, infra: bool) -> None:
         target = e.retry(infra)
         self._move(db, e, target, retain=target == State.READY)
