@@ -115,6 +115,7 @@ def test_lifecycle_simulations() -> None:
         f"PASS counterexample {TICKET} inv_single_settlement step=doubleSettleStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_unique_runnable_owner step=buggyDualOwnerStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_no_stale_thaw step=buggyStaleThawStep seed=35 exit=1",
+        f"PASS counterexample {HIBERNATION} inv_no_stale_thaw step=buggyReadmitAbaStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_bounded_tokens_and_debt step=buggyDoubleReleaseStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_no_unpinned_dependency step=buggyUnpinBaseStep seed=35 exit=1",
         f"PASS counterexample {HIBERNATION} inv_matched_disk_mem_epoch step=buggyEpochMismatchStep seed=35 exit=1",

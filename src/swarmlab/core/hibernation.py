@@ -12,7 +12,15 @@ EventSink semantics:
     ``events_dispatched=False`` and ``sink_error`` populated so callers never
     re-run the transition or emit duplicate/phantom sequence numbers. Retries
     should use ``dispatch_events(result.events, sink, last_dispatched_seq=...)``
-    for idempotent post-state delivery.
+    for idempotent post-state delivery, resuming from the high-water mark in
+    ``TransitionResult.last_dispatched_seq`` or
+    ``EventDispatchError.last_dispatched_seq``.
+
+Evidence semantics:
+    Safety-relevant booleans supplied by callers (``cgroup_empty``,
+    ``safe_resume``, ``pre_resume_retryable``, ``idle_barrier_confirmed``)
+    authorize only when they are literally ``True``. Any other value, including
+    truthy non-bools, is treated as missing evidence and fails closed.
 """
 
 from __future__ import annotations
@@ -104,6 +112,10 @@ class EligibilityDenial(StrEnum):
 
 def _is_bool(value: object) -> bool:
     return isinstance(value, bool)
+
+
+def _is_capture_tier(value: object) -> bool:
+    return isinstance(value, SnapshotTier) and value is not SnapshotTier.NONE
 
 
 def _is_int(value: object) -> bool:
@@ -203,6 +215,20 @@ class TransitionEvent:
 type EventSink = Callable[[TransitionEvent], None]
 
 
+class EventDispatchError(RuntimeError):
+    """A sink failed mid-batch; ``last_dispatched_seq`` is the safe resume point.
+
+    The sink's own exception is preserved as ``__cause__``.
+    """
+
+    def __init__(self, last_dispatched_seq: int, failed_seq: int) -> None:
+        super().__init__(
+            f"event sink failed at seq={failed_seq}; last_dispatched_seq={last_dispatched_seq}"
+        )
+        self.last_dispatched_seq = last_dispatched_seq
+        self.failed_seq = failed_seq
+
+
 def dispatch_events(
     events: tuple[TransitionEvent, ...],
     sink: EventSink | None,
@@ -213,6 +239,8 @@ def dispatch_events(
 
     Skips any event with ``ev.seq <= last_dispatched_seq`` so callers can safely
     retry delivery after a transient sink failure without duplicating events.
+    Raises ``EventDispatchError`` carrying the partial high-water mark if the
+    sink fails part-way through the batch.
     """
     if not _is_nonneg_int(last_dispatched_seq):
         raise ValueError("last_dispatched_seq must be a non-negative integer")
@@ -222,7 +250,10 @@ def dispatch_events(
     for ev in events:
         if ev.seq <= high_water:
             continue
-        sink(ev)
+        try:
+            sink(ev)
+        except Exception as exc:
+            raise EventDispatchError(high_water, ev.seq) from exc
         high_water = ev.seq
     return high_water
 
@@ -656,7 +687,8 @@ def pressure_decision(
     """Derive current scheduling and IO controls from PressureControllerState.
 
     Fails closed (HARD_FREEZE) whenever no valid PSI sample has been ingested,
-    ``now_ms`` is invalid, or ``now_ms - state.last_sample_ms > age_limit``.
+    ``now_ms`` is invalid or precedes the last sample (negative age), or
+    ``now_ms - state.last_sample_ms > age_limit``.
     """
     _validate_pressure_config(config)
     age_limit = config.max_psi_age_ms if max_psi_age_ms is None else max_psi_age_ms
@@ -668,6 +700,8 @@ def pressure_decision(
     elif now_ms is not None:
         if not _is_nonneg_int(now_ms) or not _is_pos_int(age_limit):
             extra_hard_reasons.append("invalid_psi_age_check")
+        elif now_ms < state.last_sample_ms:
+            extra_hard_reasons.append("future_psi_telemetry")
         elif now_ms - state.last_sample_ms > age_limit:
             extra_hard_reasons.append("stale_psi_telemetry")
 
@@ -752,12 +786,13 @@ def acquire_disk_writer(
     stale/replayed releases can never unlock an active writer. When
     ``allow_chunked=True`` and ``required_mib`` exceeds a single burst window,
     the available burst chunk is debited and ``remaining_mib`` reports the
-    remaining bytes to pace via ``debit_disk_writer_chunk``.
+    remaining bytes to pace via ``debit_disk_writer_chunk``. A valid ``now_ms``
+    is mandatory: without it PSI freshness is unprovable and the lease is denied.
     """
     _validate_pressure_config(config)
     if not _is_nonneg_finite(required_mib):
         return DiskWriterLeaseResult(state=state, acquired=False, reason="invalid_write_size")
-    if now_ms is not None and not _is_nonneg_int(now_ms):
+    if now_ms is None or not _is_nonneg_int(now_ms):
         return DiskWriterLeaseResult(state=state, acquired=False, reason="invalid_timestamp")
 
     p_dec = pressure_decision(state, now_ms=now_ms, config=config, max_psi_age_ms=max_psi_age_ms)
@@ -820,7 +855,7 @@ def debit_disk_writer_chunk(
         return DiskWriterLeaseResult(state=state, acquired=False, reason="invalid_writer_lease")
     if not _is_nonneg_finite(remaining_mib):
         return DiskWriterLeaseResult(state=state, acquired=False, reason="invalid_write_size")
-    if now_ms is not None and not _is_nonneg_int(now_ms):
+    if now_ms is None or not _is_nonneg_int(now_ms):
         return DiskWriterLeaseResult(state=state, acquired=False, reason="invalid_timestamp")
 
     p_dec = pressure_decision(state, now_ms=now_ms, config=config, max_psi_age_ms=max_psi_age_ms)
@@ -926,9 +961,17 @@ class AttemptRecord:
     dirty_baseline_valid: bool = True
     early_wake_penalized: bool = False
     disk_writer_lease: int | None = None
+    # Paced NVMe MiB not yet debited from the write bucket under disk_writer_lease
+    capture_remaining_mib: float = 0.0
+    demote_remaining_mib: float = 0.0
+    # Admission identity: floors exceed every value used by any pruned incarnation
+    incarnation_id: int = 0
+    epoch_floor: int = 0
+    generation_floor: int = 0
     # Strictly monotonic generation tracking & S5-A opaque handle binding
     latest_generation: int = 0
     pending_capture_generation: int = 0
+    highest_reserved_generation: int = 0
     thaw_target_generation: int = 0
     last_thaw_req_epoch: int = 0
     last_thaw_actual_epoch: int = 0
@@ -974,6 +1017,12 @@ class ControllerState:
     base_exists: bool = True
     base_pinned_refs: int = 0
     event_seq: int = 0
+    # Controller-wide monotonic admission floors. Never reset, including on prune,
+    # so a re-admitted attempt_id can never match a pruned incarnation's CAS values.
+    next_incarnation_id: int = 1
+    epoch_floor: int = 0
+    lease_epoch_floor: int = 0
+    generation_floor: int = 0
     attempts: tuple[tuple[str, AttemptRecord], ...] = ()
     rtt_samples_ms: tuple[int, ...] = ()
     pressure: PressureControllerState = field(default_factory=PressureControllerState)
@@ -998,6 +1047,7 @@ class TransitionResult:
     events: tuple[TransitionEvent, ...] = ()
     events_dispatched: bool = True
     sink_error: str | None = None
+    last_dispatched_seq: int = 0
 
 
 @dataclass(frozen=True)
@@ -1134,8 +1184,8 @@ def _deliver(
             sink_error=None,
         )
     try:
-        dispatch_events(events, sink, last_dispatched_seq=0)
-    except Exception as exc:
+        high_water = dispatch_events(events, sink, last_dispatched_seq=0)
+    except EventDispatchError as exc:
         # Pure core must never lose committed state on sink error.
         return TransitionResult(
             state=state,
@@ -1143,7 +1193,8 @@ def _deliver(
             reason=reason,
             events=events,
             events_dispatched=False,
-            sink_error=f"{type(exc).__name__}: {exc}",
+            sink_error=f"{type(exc.__cause__).__name__}: {exc.__cause__}",
+            last_dispatched_seq=exc.last_dispatched_seq,
         )
     return TransitionResult(
         state=state,
@@ -1152,7 +1203,22 @@ def _deliver(
         events=events,
         events_dispatched=True,
         sink_error=None,
+        last_dispatched_seq=high_water,
     )
+
+
+def _handle_matches(rec: AttemptRecord, supplied: str | None) -> bool:
+    """Exact handle match; an omitted or unexpected handle is a mismatch."""
+    return supplied == rec.generation_handle
+
+
+def _fence_reason(rec: AttemptRecord, now_ms: int, prefix: str) -> str | None:
+    """Reason a transaction owner must settle terminally instead of continuing."""
+    if rec.delete_pending:
+        return f"{prefix}_fenced_delete_pending"
+    if now_ms >= rec.expires_at_ms:
+        return f"{prefix}_fenced_ttl_expired"
+    return None
 
 
 def _reject(state: ControllerState, reason: str) -> TransitionResult:
@@ -1231,7 +1297,11 @@ def admit_attempt(
     max_psi_age_ms: int | None = None,
     sink: EventSink | None = None,
 ) -> TransitionResult:
-    """Register a new attempt in COLD before physical staging."""
+    """Register a new attempt in COLD before physical staging.
+
+    ``state_epoch``, ``lease_epoch``, and generations start at the controller
+    floors, so callers must read them from the returned record, not assume zero.
+    """
     if not _is_nonneg_int(now_ms):
         return _reject(state, "invalid_timestamp")
     if (
@@ -1255,8 +1325,13 @@ def admit_attempt(
         tenant_id=tenant_id,
         capabilities=capabilities,
         state=HibernationState.COLD,
-        state_epoch=0,
-        lease_epoch=0,
+        state_epoch=state.epoch_floor,
+        lease_epoch=state.lease_epoch_floor,
+        incarnation_id=state.next_incarnation_id,
+        epoch_floor=state.epoch_floor,
+        generation_floor=state.generation_floor,
+        latest_generation=state.generation_floor,
+        highest_reserved_generation=state.generation_floor,
         created_at_ms=now_ms,
         expires_at_ms=now_ms + ttl_ms,
         resident_bytes=resident_bytes,
@@ -1265,7 +1340,9 @@ def admit_attempt(
         last_completed_op_at_ms=now_ms,
         current_grace_ms=state.dwell_config.initial_hinted_grace_ms,
     )
-    next_state = _put_attempt(state, rec)
+    next_state = replace(
+        _put_attempt(state, rec), next_incarnation_id=state.next_incarnation_id + 1
+    )
     next_state, ev = _emit(
         next_state,
         attempt=rec,
@@ -1535,15 +1612,20 @@ def record_completed_op(
     *,
     expected_epoch: int,
     now_ms: int,
-    remaining_in_flight_ops: int = 0,
+    remaining_in_flight_ops: int | None = None,
     projected_net_reclaim_bytes: int | None = None,
 ) -> TransitionResult:
-    """Record completion of a guest operation without changing lifecycle phase."""
+    """Record completion of a guest operation without changing lifecycle phase.
+
+    Omitting ``remaining_in_flight_ops`` completes exactly one op, so unrelated
+    concurrent ops are never cleared implicitly. An explicit count may not exceed
+    the current one. Always advances ``state_epoch``, so replays fail CAS.
+    """
     if not _is_nonneg_int(now_ms):
         return _reject(state, "invalid_timestamp")
     if not _is_nonneg_int(expected_epoch):
         return _reject(state, "invalid_epoch")
-    if not _is_nonneg_int(remaining_in_flight_ops):
+    if remaining_in_flight_ops is not None and not _is_nonneg_int(remaining_in_flight_ops):
         return _reject(state, "invalid_op_count")
     if projected_net_reclaim_bytes is not None and not _is_int(projected_net_reclaim_bytes):
         return _reject(state, "invalid_attempt_parameters")
@@ -1558,9 +1640,18 @@ def record_completed_op(
         return _reject(state, "delete_pending")
     if now_ms >= rec.expires_at_ms:
         return _reject(state, "expired")
+    if remaining_in_flight_ops is None:
+        if rec.in_flight_ops < 1:
+            return _reject(state, "no_in_flight_ops")
+        next_in_flight = rec.in_flight_ops - 1
+    elif remaining_in_flight_ops > rec.in_flight_ops:
+        return _reject(state, "invalid_op_count")
+    else:
+        next_in_flight = remaining_in_flight_ops
     updated = replace(
         rec,
-        in_flight_ops=remaining_in_flight_ops,
+        state_epoch=rec.state_epoch + 1,
+        in_flight_ops=next_in_flight,
         activity_generation=rec.activity_generation + 1,
         unhinted_turn_id=rec.unhinted_turn_id + 1,
         last_activity_at_ms=max(rec.last_activity_at_ms, now_ms),
@@ -1810,7 +1901,7 @@ def apply_fallback_idle(
     eligibility = check_hibernation_eligibility(rec.capabilities)
     if eligibility != EligibilityDenial.ELIGIBLE:
         return _reject(state, eligibility.value)
-    if not idle_barrier_confirmed:
+    if idle_barrier_confirmed is not True:
         return _reject(state, "idle_barrier_unconfirmed")
     if rec.in_flight_ops > 0:
         return _reject(state, "unresolved_guest_requests")
@@ -2012,7 +2103,11 @@ def begin_hibernation(
     max_psi_age_ms: int | None = None,
     sink: EventSink | None = None,
 ) -> TransitionResult:
-    """Reserve sleep token, monotonic generation, and (for NVMe) writer lease before pause."""
+    """Reserve sleep token, monotonic generation, and (for NVMe) writer lease before pause.
+
+    An NVMe capture larger than the write bucket is paced: drain the remainder with
+    ``debit_capture_chunk`` before ``commit_hibernation``.
+    """
     if not _is_nonneg_int(now_ms):
         return _reject(state, "invalid_timestamp")
     if not _is_nonneg_int(expected_epoch):
@@ -2035,7 +2130,7 @@ def begin_hibernation(
         return _reject(state, "unresolved_guest_requests")
     if _captures_used_for_current_turn(rec) >= state.dwell_config.max_captures_per_turn:
         return _reject(state, "max_captures_per_turn_reached")
-    if target_tier == SnapshotTier.NONE or not _is_nonneg_int(estimated_sleep_bytes):
+    if not _is_capture_tier(target_tier) or not _is_nonneg_int(estimated_sleep_bytes):
         return _reject(state, "invalid_target_tier")
     if capture_generation is not None:
         if not _is_pos_int(capture_generation) or capture_generation <= rec.latest_generation:
@@ -2064,6 +2159,7 @@ def begin_hibernation(
 
     next_pressure = state.pressure
     writer_lease: int | None = None
+    capture_remaining_mib = 0.0
     if target_tier == SnapshotTier.NVME:
         lease_res = acquire_disk_writer(
             state.pressure,
@@ -2077,6 +2173,7 @@ def begin_hibernation(
             return _reject(state, lease_res.reason)
         next_pressure = lease_res.state
         writer_lease = lease_res.lease_token
+        capture_remaining_mib = lease_res.remaining_mib
 
     updated = replace(
         rec,
@@ -2086,7 +2183,9 @@ def begin_hibernation(
         sleep_bytes=estimated_sleep_bytes,
         sleep_tokens_held=rec.sleep_tokens_held + 1,
         pending_capture_generation=reserved_gen,
+        highest_reserved_generation=max(rec.highest_reserved_generation, reserved_gen),
         disk_writer_lease=writer_lease,
+        capture_remaining_mib=capture_remaining_mib,
         early_wake_penalized=False,
         paused=False,
         committed=False,
@@ -2189,6 +2288,8 @@ def request_wake(
     if rec.state == HibernationState.ACTIVE_EXEC:
         updated = replace(
             rec,
+            # Starting an op must invalidate every outstanding CAS epoch.
+            state_epoch=rec.state_epoch + (1 if start_op else 0),
             in_flight_ops=rec.in_flight_ops + (1 if start_op else 0),
             activity_generation=rec.activity_generation + 1,
             last_activity_at_ms=max(rec.last_activity_at_ms, now_ms),
@@ -2264,6 +2365,7 @@ def request_wake(
                 target_tier=SnapshotTier.NONE,
                 pending_capture_generation=0,
                 disk_writer_lease=None,
+                capture_remaining_mib=0.0,
                 early_wake_penalized=False,
                 wake_pending=False,
                 idle_since_ms=None,
@@ -2354,9 +2456,10 @@ def _quarantine_attempt(
     """
     prev = rec.state
     had_active = rec.active_token_held
-    retain_for_sweep = had_active and not cgroup_empty
+    confirmed_empty = cgroup_empty is True
+    retain_for_sweep = had_active and not confirmed_empty
 
-    freed_active = 1 if (had_active and cgroup_empty) else 0
+    freed_active = 1 if (had_active and confirmed_empty) else 0
     added_debt = 1 if retain_for_sweep else 0
     freed_sleep = 0 if retain_for_sweep else rec.sleep_tokens_held
     freed_pin = 0 if retain_for_sweep else (1 if rec.pin_base else 0)
@@ -2381,6 +2484,8 @@ def _quarantine_attempt(
         target_tier=SnapshotTier.NONE,
         pin_base=rec.pin_base if retain_for_sweep else False,
         disk_writer_lease=rec.disk_writer_lease if retain_for_sweep else None,
+        capture_remaining_mib=0.0,
+        demote_remaining_mib=0.0,
         unsafe_debt=rec.unsafe_debt or retain_for_sweep,
         terminal_ever=True,
         paused=False,
@@ -2456,6 +2561,8 @@ def _reap_attempt(
         target_tier=SnapshotTier.NONE,
         pin_base=False,
         disk_writer_lease=None,
+        capture_remaining_mib=0.0,
+        demote_remaining_mib=0.0,
         terminal_ever=True,
         paused=False,
         committed=False,
@@ -2497,6 +2604,27 @@ def _reap_attempt(
     return _deliver(next_state, reason=reason, events=(ev,), sink=sink)
 
 
+def _settle_fenced(
+    state: ControllerState,
+    rec: AttemptRecord,
+    *,
+    cgroup_empty: bool,
+    reason: str,
+    now_ms: int,
+    sink: EventSink | None,
+) -> TransitionResult:
+    """Settle a deleted or expired attempt terminally in the owner's own transition.
+
+    An attempt without an active token is a sleeping checkpoint whose cgroup was
+    already proven empty at capture commit, so it reaps directly.
+    """
+    if cgroup_empty is True or not rec.active_token_held:
+        return _reap_attempt(state, rec, reason=reason, now_ms=now_ms, sink=sink)
+    return _quarantine_attempt(
+        state, rec, cgroup_empty=False, reason=reason, now_ms=now_ms, sink=sink
+    )
+
+
 def fail_hibernation_precommit(
     state: ControllerState,
     attempt_id: str,
@@ -2520,7 +2648,7 @@ def fail_hibernation_precommit(
         return _reject(state, "invalid_timestamp")
     if not _is_nonneg_int(expected_epoch):
         return _reject(state, "invalid_epoch")
-    if safe_resume and cgroup_empty:
+    if safe_resume is True and cgroup_empty is True:
         return _reject(state, "contradictory_safe_resume_empty_cgroup")
     rec = state.get_attempt(attempt_id)
     if rec is None:
@@ -2530,17 +2658,14 @@ def fail_hibernation_precommit(
     if expected_epoch != rec.state_epoch:
         return _reject(state, "stale_epoch")
 
-    if not safe_resume:
+    # Safe resume needs both literals; malformed evidence quarantines instead.
+    if not (safe_resume is True and cgroup_empty is False):
         return _quarantine_attempt(
             state, rec, cgroup_empty=cgroup_empty, reason=reason, now_ms=now_ms, sink=sink
         )
 
-    if rec.delete_pending or now_ms >= rec.expires_at_ms:
-        fence_reason = (
-            "precommit_fenced_delete_pending"
-            if rec.delete_pending
-            else "precommit_fenced_ttl_expired"
-        )
+    fence_reason = _fence_reason(rec, now_ms, "precommit")
+    if fence_reason is not None:
         return _quarantine_attempt(
             state, rec, cgroup_empty=False, reason=fence_reason, now_ms=now_ms, sink=sink
         )
@@ -2564,6 +2689,7 @@ def fail_hibernation_precommit(
         target_tier=SnapshotTier.NONE,
         pending_capture_generation=0,
         disk_writer_lease=None,
+        capture_remaining_mib=0.0,
         early_wake_penalized=False,
         paused=False,
         wake_pending=False,
@@ -2627,6 +2753,18 @@ def commit_hibernation(
     if expected_epoch != rec.state_epoch:
         return _reject(state, "stale_epoch")
 
+    # A deleted or expired capture settles here; it never becomes a sleeping checkpoint.
+    fence_reason = _fence_reason(rec, now_ms, "commit")
+    if fence_reason is not None:
+        return _settle_fenced(
+            state,
+            rec,
+            cgroup_empty=cgroup_empty,
+            reason=fence_reason,
+            now_ms=now_ms,
+            sink=sink,
+        )
+
     # Mismatched disk/memory epochs fail closed to QUARANTINED.
     if mem_epoch <= 0 or mem_epoch != disk_epoch:
         return _quarantine_attempt(
@@ -2647,7 +2785,7 @@ def commit_hibernation(
             now_ms=now_ms,
             sink=sink,
         )
-    if not cgroup_empty:
+    if cgroup_empty is not True:
         return _quarantine_attempt(
             state,
             rec,
@@ -2656,6 +2794,9 @@ def commit_hibernation(
             now_ms=now_ms,
             sink=sink,
         )
+
+    if rec.capture_remaining_mib > 0.0:
+        return _reject(state, "capture_chunks_remaining")
 
     dest_state = (
         HibernationState.HIBERNATED_NVME
@@ -2673,17 +2814,16 @@ def commit_hibernation(
         else:
             next_cap_turn_seq = rec.active_turn_seq
             next_cap_turn_count = 1
-        next_unhinted_cap_id = rec.last_captured_unhinted_turn_id
-        next_unhinted_cap_count = rec.captures_in_unhinted_turn
     else:
         next_cap_turn_seq = rec.last_captured_turn_seq
         next_cap_turn_count = rec.captures_in_last_captured_turn
-        if rec.last_captured_unhinted_turn_id == rec.unhinted_turn_id:
-            next_unhinted_cap_id = rec.unhinted_turn_id
-            next_unhinted_cap_count = rec.captures_in_unhinted_turn + 1
-        else:
-            next_unhinted_cap_id = rec.unhinted_turn_id
-            next_unhinted_cap_count = 1
+    # Every capture, hinted or not, spends the current work turn's budget. Otherwise a
+    # hinted capture followed by a zero-op thaw and fallback idle could capture again.
+    next_unhinted_cap_count = (
+        rec.captures_in_unhinted_turn + 1
+        if rec.last_captured_unhinted_turn_id == rec.unhinted_turn_id
+        else 1
+    )
 
     updated = replace(
         rec,
@@ -2705,7 +2845,7 @@ def commit_hibernation(
         hibernated_at_ms=now_ms,
         last_captured_turn_seq=next_cap_turn_seq,
         captures_in_last_captured_turn=next_cap_turn_count,
-        last_captured_unhinted_turn_id=next_unhinted_cap_id,
+        last_captured_unhinted_turn_id=rec.unhinted_turn_id,
         captures_in_unhinted_turn=next_unhinted_cap_count,
     )
     next_state = replace(
@@ -2740,7 +2880,11 @@ def begin_demote(
     max_psi_age_ms: int | None = None,
     sink: EventSink | None = None,
 ) -> TransitionResult:
-    """Reserve scratch sleep token and fenced disk writer lease for RAM -> NVMe demotion."""
+    """Reserve scratch sleep token and fenced disk writer lease for RAM -> NVMe demotion.
+
+    A checkpoint larger than the write bucket is paced: drain the remainder with
+    ``debit_demote_chunk`` before ``complete_demote``.
+    """
     if not _is_nonneg_int(now_ms):
         return _reject(state, "invalid_timestamp")
     if not _is_nonneg_int(expected_epoch):
@@ -2754,6 +2898,9 @@ def begin_demote(
         return _reject(state, "stale_epoch")
     if rec.delete_pending or now_ms >= rec.expires_at_ms:
         return _reject(state, "expired_or_deleting")
+    # Demotion blocks thaw, so never start one ahead of this attempt's queued wake.
+    if rec.wake_pending:
+        return _reject(state, "wake_pending")
     p_dec = pressure_decision(
         state.pressure, now_ms=now_ms, config=state.pressure_config, max_psi_age_ms=max_psi_age_ms
     )
@@ -2779,6 +2926,7 @@ def begin_demote(
         demoting=True,
         sleep_tokens_held=rec.sleep_tokens_held + 1,
         disk_writer_lease=lease_res.lease_token,
+        demote_remaining_mib=lease_res.remaining_mib,
     )
     next_state = replace(
         _put_attempt(state, updated),
@@ -2798,6 +2946,114 @@ def begin_demote(
     return _deliver(next_state, reason="demote_started", events=(ev,), sink=sink)
 
 
+def _debit_attempt_chunk(
+    state: ControllerState,
+    attempt_id: str,
+    *,
+    capture: bool,
+    expected_epoch: int,
+    now_ms: int,
+    max_psi_age_ms: int | None,
+    sink: EventSink | None,
+) -> TransitionResult:
+    """Debit the next paced chunk; advancing the epoch makes each debit single-use."""
+    if not _is_nonneg_int(now_ms):
+        return _reject(state, "invalid_timestamp")
+    if not _is_nonneg_int(expected_epoch):
+        return _reject(state, "invalid_epoch")
+    rec = state.get_attempt(attempt_id)
+    if rec is None:
+        return _reject(state, "unknown_attempt")
+    writing = (
+        rec.state == HibernationState.HIBERNATING
+        if capture
+        else rec.state == HibernationState.HIBERNATED_RAM and rec.demoting
+    )
+    if not writing:
+        return _reject(state, "invalid_state")
+    if expected_epoch != rec.state_epoch:
+        return _reject(state, "stale_epoch")
+    if rec.delete_pending or now_ms >= rec.expires_at_ms:
+        return _reject(state, "expired_or_deleting")
+    remaining = rec.capture_remaining_mib if capture else rec.demote_remaining_mib
+    if remaining <= 0.0:
+        return _reject(state, "no_chunks_remaining")
+    if rec.disk_writer_lease is None:
+        return _reject(state, "invalid_writer_lease")
+    debit = debit_disk_writer_chunk(
+        state.pressure,
+        rec.disk_writer_lease,
+        remaining,
+        state.pressure_config,
+        now_ms=now_ms,
+        max_psi_age_ms=max_psi_age_ms,
+    )
+    if not debit.acquired:
+        return _reject(state, debit.reason)
+
+    bumped = replace(rec, state_epoch=rec.state_epoch + 1)
+    updated = (
+        replace(bumped, capture_remaining_mib=debit.remaining_mib)
+        if capture
+        else replace(bumped, demote_remaining_mib=debit.remaining_mib)
+    )
+    reason = "capture_chunk_debited" if capture else "demote_chunk_debited"
+    next_state = replace(_put_attempt(state, updated), pressure=debit.state)
+    next_state, ev = _emit(
+        next_state,
+        attempt=updated,
+        from_state=rec.state,
+        to_state=rec.state,
+        reason=reason,
+        now_ms=now_ms,
+        tier=SnapshotTier.NVME,
+        delta=ResourceDelta(),
+    )
+    return _deliver(next_state, reason=reason, events=(ev,), sink=sink)
+
+
+def debit_capture_chunk(
+    state: ControllerState,
+    attempt_id: str,
+    *,
+    expected_epoch: int,
+    now_ms: int,
+    max_psi_age_ms: int | None = None,
+    sink: EventSink | None = None,
+) -> TransitionResult:
+    """Debit the next paced chunk of an NVMe capture (see ``capture_remaining_mib``)."""
+    return _debit_attempt_chunk(
+        state,
+        attempt_id,
+        capture=True,
+        expected_epoch=expected_epoch,
+        now_ms=now_ms,
+        max_psi_age_ms=max_psi_age_ms,
+        sink=sink,
+    )
+
+
+def debit_demote_chunk(
+    state: ControllerState,
+    attempt_id: str,
+    *,
+    expected_epoch: int,
+    now_ms: int,
+    max_psi_age_ms: int | None = None,
+    sink: EventSink | None = None,
+) -> TransitionResult:
+    """Debit the next paced chunk of a RAM -> NVMe demotion (see ``demote_remaining_mib``)."""
+    return _debit_attempt_chunk(
+        state,
+        attempt_id,
+        capture=False,
+        expected_epoch=expected_epoch,
+        now_ms=now_ms,
+        max_psi_age_ms=max_psi_age_ms,
+        sink=sink,
+    )
+
+
 def complete_demote(
     state: ControllerState,
     attempt_id: str,
@@ -2811,8 +3067,9 @@ def complete_demote(
 ) -> TransitionResult:
     """Atomically swap pointer to NVMe and drop scratch sleep token.
 
-    If NVMe copy verification fails, aborts demotion cleanly and preserves the
-    verified RAM copy instead of discarding/quarantining it.
+    If NVMe copy verification fails (including an omitted or unexpected
+    generation handle), aborts demotion cleanly and preserves the verified RAM
+    copy instead of discarding/quarantining it. Rejects while paced chunks remain.
     """
     if not _is_nonneg_int(now_ms):
         return _reject(state, "invalid_timestamp")
@@ -2828,18 +3085,20 @@ def complete_demote(
     if expected_epoch != rec.state_epoch:
         return _reject(state, "stale_epoch")
 
+    # A delete or expiry deferred to this demotion settles now, in one transition.
+    fence_reason = _fence_reason(rec, now_ms, "demote")
+    if fence_reason is not None:
+        return _settle_fenced(
+            state, rec, cgroup_empty=True, reason=fence_reason, now_ms=now_ms, sink=sink
+        )
+
     next_pressure = _release_attempt_writer(state.pressure, rec.disk_writer_lease)
-    handle_mismatch = (
-        rec.generation_handle is not None
-        and verified_generation_handle is not None
-        and verified_generation_handle != rec.generation_handle
-    )
     verification_failed = (
         verified_mem_epoch != rec.checkpoint_mem_epoch
         or verified_disk_epoch != rec.checkpoint_disk_epoch
         or verified_mem_epoch != verified_disk_epoch
         or verified_mem_epoch != rec.latest_generation
-        or handle_mismatch
+        or not _handle_matches(rec, verified_generation_handle)
     )
     if verification_failed:
         # Preserve the intact verified RAM copy and release only the scratch token & writer lease.
@@ -2849,6 +3108,7 @@ def complete_demote(
             demoting=False,
             sleep_tokens_held=rec.sleep_tokens_held - 1,
             disk_writer_lease=None,
+            demote_remaining_mib=0.0,
         )
         next_state = replace(
             _put_attempt(state, preserved),
@@ -2871,6 +3131,9 @@ def complete_demote(
             events=(ev,),
             sink=sink,
         )
+
+    if rec.demote_remaining_mib > 0.0:
+        return _reject(state, "demote_chunks_remaining")
 
     updated = replace(
         rec,
@@ -2921,6 +3184,13 @@ def abort_demote(
     if expected_epoch != rec.state_epoch:
         return _reject(state, "stale_epoch")
 
+    # A delete or expiry deferred to this demotion settles now, in one transition.
+    fence_reason = _fence_reason(rec, now_ms, "demote")
+    if fence_reason is not None:
+        return _settle_fenced(
+            state, rec, cgroup_empty=True, reason=fence_reason, now_ms=now_ms, sink=sink
+        )
+
     next_pressure = _release_attempt_writer(state.pressure, rec.disk_writer_lease)
     updated = replace(
         rec,
@@ -2928,6 +3198,7 @@ def abort_demote(
         demoting=False,
         sleep_tokens_held=rec.sleep_tokens_held - 1,
         disk_writer_lease=None,
+        demote_remaining_mib=0.0,
     )
     next_state = replace(
         _put_attempt(state, updated),
@@ -2977,11 +3248,7 @@ def begin_thaw(
         return _reject(state, "expired_or_deleting")
     if expected_generation is not None and expected_generation != rec.latest_generation:
         return _reject(state, "stale_generation")
-    if (
-        expected_generation_handle is not None
-        and rec.generation_handle is not None
-        and expected_generation_handle != rec.generation_handle
-    ):
+    if not _handle_matches(rec, expected_generation_handle):
         return _reject(state, "stale_generation_handle")
     if not rec.pin_base or not state.base_exists:
         return _quarantine_attempt(
@@ -3072,21 +3339,17 @@ def commit_thaw(
         return _reject(state, "stale_epoch")
 
     # Fence late delete or TTL expiry before ever exposing/resuming the VM.
-    if rec.delete_pending or now_ms >= rec.expires_at_ms:
-        fence_reason = (
-            "thaw_fenced_delete_pending" if rec.delete_pending else "thaw_fenced_ttl_expired"
-        )
-        if cgroup_empty:
-            return _reap_attempt(state, rec, reason=fence_reason, now_ms=now_ms, sink=sink)
-        return _quarantine_attempt(
-            state, rec, cgroup_empty=False, reason=fence_reason, now_ms=now_ms, sink=sink
+    fence_reason = _fence_reason(rec, now_ms, "thaw")
+    if fence_reason is not None:
+        return _settle_fenced(
+            state,
+            rec,
+            cgroup_empty=cgroup_empty,
+            reason=fence_reason,
+            now_ms=now_ms,
+            sink=sink,
         )
 
-    handle_mismatch = (
-        rec.generation_handle is not None
-        and loaded_generation_handle is not None
-        and loaded_generation_handle != rec.generation_handle
-    )
     if (
         loaded_mem_epoch <= 0
         or loaded_mem_epoch != loaded_disk_epoch
@@ -3095,7 +3358,7 @@ def commit_thaw(
         or loaded_mem_epoch != rec.thaw_target_generation
         or loaded_mem_epoch != rec.latest_generation
         or loaded_mem_epoch <= rec.restored_mem_epoch
-        or handle_mismatch
+        or not _handle_matches(rec, loaded_generation_handle)
     ):
         return _quarantine_attempt(
             state,
@@ -3193,7 +3456,19 @@ def fail_thaw(
     if expected_epoch != rec.state_epoch:
         return _reject(state, "stale_epoch")
 
-    if pre_resume_retryable and cgroup_empty:
+    # A deleted or expired attempt settles here instead of returning to sleep.
+    fence_reason = _fence_reason(rec, now_ms, "thaw")
+    if fence_reason is not None:
+        return _settle_fenced(
+            state,
+            rec,
+            cgroup_empty=cgroup_empty,
+            reason=fence_reason,
+            now_ms=now_ms,
+            sink=sink,
+        )
+
+    if pre_resume_retryable is True and cgroup_empty is True:
         return_state = (
             HibernationState.HIBERNATED_NVME
             if rec.tier == SnapshotTier.NVME
@@ -3267,7 +3542,7 @@ def request_delete_or_expire(
         )
 
     # Resident teardown without confirmed empty cgroup fails closed to QUARANTINED with debt.
-    if rec.active_token_held and not cgroup_empty:
+    if rec.active_token_held and cgroup_empty is not True:
         return _quarantine_attempt(
             state,
             rec,
@@ -3328,7 +3603,7 @@ def sweep_quarantined_cgroup(
         return _reject(state, "unknown_attempt")
     if rec.state != HibernationState.QUARANTINED or not rec.unsafe_debt:
         return _reject(state, "no_unsafe_debt")
-    if not cgroup_empty:
+    if cgroup_empty is not True:
         return _reject(state, "cgroup_not_empty")
 
     freed_sleep = rec.sleep_tokens_held
@@ -3386,7 +3661,9 @@ def prune_terminal_attempts(
     """Bound controller history by pruning settled terminal attempts.
 
     Never prunes non-terminal attempts or quarantined attempts still holding
-    unsafe debt, pins, sleep tokens, or writer leases.
+    unsafe debt, pins, sleep tokens, or writer leases. Raises the controller's
+    epoch, lease, and generation floors above every pruned value so a delayed
+    request from a pruned incarnation cannot match a re-admitted ``attempt_id``.
     """
     if not _is_nonneg_int(max_retained_reaped):
         raise ValueError("max_retained_reaped must be a non-negative integer")
@@ -3427,10 +3704,21 @@ def prune_terminal_attempts(
         )
     )
     drop_count = len(eligible) - max_retained_reaped
-    to_prune = {rec.attempt_id for rec in eligible[:drop_count]}
+    dropped = eligible[:drop_count]
+    to_prune = {rec.attempt_id for rec in dropped}
     kept = tuple((k, v) for k, v in state.attempts if k not in to_prune)
-    pruned_ids = tuple(rec.attempt_id for rec in eligible[:drop_count])
-    return replace(state, attempts=kept), pruned_ids
+    pruned_ids = tuple(rec.attempt_id for rec in dropped)
+    next_state = replace(
+        state,
+        attempts=kept,
+        epoch_floor=max(state.epoch_floor, *(r.state_epoch + 1 for r in dropped)),
+        lease_epoch_floor=max(state.lease_epoch_floor, *(r.lease_epoch + 1 for r in dropped)),
+        generation_floor=max(
+            state.generation_floor,
+            *(max(r.latest_generation, r.highest_reserved_generation) for r in dropped),
+        ),
+    )
+    return next_state, pruned_ids
 
 
 def evict_unpinned_base(state: ControllerState) -> TransitionResult:
@@ -3471,9 +3759,31 @@ def check_controller_invariants(state: ControllerState) -> list[str]:
     for r in recs:
         if r.runnable_vms == 1 and not r.active_token_held:
             violations.append(f"inv_unique_runnable_owner: {r.attempt_id} runnable without token")
+        if r.runnable_vms != 0 and (
+            r.state in HIBERNATED_STATES
+            or r.state == HibernationState.THAWING
+            or (r.state == HibernationState.HIBERNATING and r.paused)
+        ):
+            violations.append(
+                f"inv_unique_runnable_owner: {r.attempt_id} runnable while paused or sleeping"
+            )
+        if r.in_flight_ops < 0 or (
+            r.in_flight_ops > 0
+            and (r.state in SLEEP_PIPELINE_STATES or r.state == HibernationState.THINK_IDLE)
+        ):
+            violations.append(
+                f"inv_unique_runnable_owner: {r.attempt_id} in {r.state} with in-flight ops"
+            )
 
     # 2. No stale thaw (real monotonic generation & CAS epoch verification)
+    incarnations = [r.incarnation_id for r in recs]
+    if len(set(incarnations)) != len(incarnations) or any(
+        not 0 < i < state.next_incarnation_id for i in incarnations
+    ):
+        violations.append("inv_no_stale_thaw: attempt incarnation ids not unique and issued")
     for r in recs:
+        if r.state_epoch < r.epoch_floor or r.latest_generation < r.generation_floor:
+            violations.append(f"inv_no_stale_thaw: {r.attempt_id} fell below its incarnation floor")
         if (
             r.restored_mem_epoch > r.latest_generation
             or r.restored_disk_epoch > r.latest_generation
@@ -3500,7 +3810,7 @@ def check_controller_invariants(state: ControllerState) -> list[str]:
                 HibernationState.THINK_IDLE,
                 HibernationState.HIBERNATING,
             )
-            and r.latest_generation > 0
+            and r.latest_generation > r.generation_floor
             and (
                 r.restored_mem_epoch != r.latest_generation
                 or r.restored_disk_epoch != r.latest_generation
@@ -3530,7 +3840,31 @@ def check_controller_invariants(state: ControllerState) -> list[str]:
         or state.pressure.active_writers > state.pressure_config.max_concurrent_writers
     ):
         violations.append("inv_bounded_tokens_and_debt: disk writer lease bounds violated")
+    attempt_leases = sorted(r.disk_writer_lease for r in recs if r.disk_writer_lease is not None)
+    if len(set(attempt_leases)) != len(attempt_leases) or attempt_leases != sorted(
+        state.pressure.writer_leases
+    ):
+        violations.append(
+            "inv_bounded_tokens_and_debt: attempt and host disk writer leases are not a bijection"
+        )
     for r in recs:
+        capturing = r.state == HibernationState.HIBERNATING and r.target_tier == SnapshotTier.NVME
+        demoting = r.state == HibernationState.HIBERNATED_RAM and r.demoting
+        if (capturing or demoting) and r.disk_writer_lease is None:
+            violations.append(
+                f"inv_bounded_tokens_and_debt: {r.attempt_id} writing without a writer lease"
+            )
+        # Unsafe-debt quarantine may retain the interrupted writer's lease until sweep.
+        if r.disk_writer_lease is not None and not (capturing or demoting or r.unsafe_debt):
+            violations.append(
+                f"inv_bounded_tokens_and_debt: {r.attempt_id} holds a writer lease in {r.state}"
+            )
+        if (r.capture_remaining_mib != 0.0 and not capturing) or (
+            r.demote_remaining_mib != 0.0 and not demoting
+        ):
+            violations.append(
+                f"inv_bounded_tokens_and_debt: {r.attempt_id} has undebited chunks outside a write"
+            )
         if r.unsafe_debt and (r.state != HibernationState.QUARANTINED or r.active_token_held):
             violations.append(
                 f"inv_bounded_tokens_and_debt: {r.attempt_id} unsafe_debt outside quarantine"
@@ -3555,8 +3889,17 @@ def check_controller_invariants(state: ControllerState) -> list[str]:
 
     # 5. Matched disk + memory epoch on checkpoint and restore
     for r in recs:
+        if (
+            r.checkpoint_mem_epoch > r.latest_generation
+            or r.checkpoint_disk_epoch > r.latest_generation
+        ):
+            violations.append(
+                f"inv_matched_disk_mem_epoch: {r.attempt_id} checkpoint exceeds latest_generation"
+            )
         if (r.state in HIBERNATED_STATES or r.state == HibernationState.THAWING) and (
-            r.checkpoint_mem_epoch <= 0 or r.checkpoint_mem_epoch != r.checkpoint_disk_epoch
+            r.checkpoint_mem_epoch != r.latest_generation
+            or r.checkpoint_mem_epoch <= 0
+            or r.checkpoint_mem_epoch != r.checkpoint_disk_epoch
         ):
             violations.append(
                 f"inv_matched_disk_mem_epoch: {r.attempt_id} mismatched checkpoint epochs"
@@ -3568,8 +3911,16 @@ def check_controller_invariants(state: ControllerState) -> list[str]:
                 f"inv_matched_disk_mem_epoch: {r.attempt_id} mismatched restored epochs"
             )
 
-    # 6. Terminal monotonicity
+    # 6. Terminal monotonicity; a deferred delete lives only as long as its transaction
     for r in recs:
+        if r.delete_pending and not (
+            (r.state == HibernationState.HIBERNATING and r.paused)
+            or r.state == HibernationState.THAWING
+            or r.demoting
+        ):
+            violations.append(
+                f"inv_terminal_monotonic: {r.attempt_id} delete_pending without a transaction owner"
+            )
         if r.terminal_ever and r.state not in TERMINAL_STATES:
             violations.append(
                 f"inv_terminal_monotonic: {r.attempt_id} escaped terminal state to {r.state}"

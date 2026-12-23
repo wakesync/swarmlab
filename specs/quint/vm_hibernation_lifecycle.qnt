@@ -1,5 +1,5 @@
 // covered_files: [src/swarmlab/core/hibernation.py]
-// last_checked_digest: 01739a2c9cf79c67cb6ee26868d12123df738cea9ec7b98a01e6fa423beb1071
+// last_checked_digest: 09497a555688edf4d8acd8d43b496046d394c4a547ded1ac20a6fa3392406f2a
 // Two tenants, two attempts (a1 interactive tenant 1, a2 witness tenant 2),
 // one active physical token, two sleep tokens, shared immutable base dependency.
 module vm_hibernation_lifecycle {
@@ -23,6 +23,11 @@ module vm_hibernation_lifecycle {
     delete_pending: bool,
     expired: bool,
     hint_ended: bool,
+    incarnation: int,
+    gen_floor: int,
+    prior_epoch: int,
+    prior_gen: int,
+    reserved_gen: int,
     latest_generation: int,
     pending_gen: int,
     thaw_target_gen: int,
@@ -44,11 +49,18 @@ module vm_hibernation_lifecycle {
     unsafe_debt_count: int,
     base_exists: bool,
     base_refs: int,
+    next_incarnation: int,
+    epoch_floor: int,
+    gen_floor: int,
     disk_full: bool,
     event: str
   }
 
-  pure def mkAttempt(t: int, w: bool): Attempt = {
+  pure def maxInt(x: int, y: int): int = if (x > y) x else y
+
+  // prior_epoch / prior_gen are ghosts: the highest values the previous
+  // incarnation of this attempt id ever used, recorded independently of the floors.
+  pure def mkAttempt(t: int, w: bool, inc: int): Attempt = {
     tenant: t,
     witness: w,
     phase: "COLD",
@@ -65,6 +77,11 @@ module vm_hibernation_lifecycle {
     delete_pending: false,
     expired: false,
     hint_ended: false,
+    incarnation: inc,
+    gen_floor: 0,
+    prior_epoch: -1,
+    prior_gen: 0,
+    reserved_gen: 0,
     latest_generation: 0,
     pending_gen: 0,
     thaw_target_gen: 0,
@@ -81,13 +98,16 @@ module vm_hibernation_lifecycle {
   var s: State
 
   action init = s' = {
-    a1: mkAttempt(1, false),
-    a2: mkAttempt(2, true),
+    a1: mkAttempt(1, false, 1),
+    a2: mkAttempt(2, true, 2),
     active_free: ACTIVE_CAP,
     sleep_free: SLEEP_CAP,
     unsafe_debt_count: 0,
     base_exists: true,
     base_refs: 0,
+    next_incarnation: 3,
+    epoch_floor: 0,
+    gen_floor: 0,
     disk_full: false,
     event: "init"
   }
@@ -177,6 +197,30 @@ module vm_hibernation_lifecycle {
     }, id, nextA)
   }
 
+  // Prune a settled terminal attempt, then re-admit the same id. The controller
+  // floors survive pruning, so the new incarnation starts above every old value.
+  pure def pruneReadmitOne(z: State, id: int, bug: str): State = {
+    val a = getA(z, id)
+    val oldGen = maxInt(a.latest_generation, a.reserved_gen)
+    val epochFloor = if (bug == "readmit_aba") 0 else maxInt(z.epoch_floor, a.epoch + 1)
+    val genFloor = if (bug == "readmit_aba") 0 else maxInt(z.gen_floor, oldGen)
+    putA({
+      ...z,
+      next_incarnation: z.next_incarnation + 1,
+      epoch_floor: epochFloor,
+      gen_floor: genFloor,
+      event: "prune_readmit"
+    }, id, {
+      ...mkAttempt(a.tenant, a.witness, z.next_incarnation),
+      epoch: epochFloor,
+      gen_floor: genFloor,
+      latest_generation: genFloor,
+      reserved_gen: genFloor,
+      prior_epoch: a.epoch,
+      prior_gen: oldGen
+    })
+  }
+
   action progressStep(id: int, bug: str): bool = {
     val a = getA(s, id)
     val nextEpoch = a.epoch + 1
@@ -216,7 +260,7 @@ module vm_hibernation_lifecycle {
         })
       },
 
-      // Complete guest op in ACTIVE_EXEC
+      // Complete exactly one guest op in ACTIVE_EXEC (never clears concurrent ops)
       all {
         a.phase == "ACTIVE_EXEC",
         not(a.delete_pending),
@@ -225,7 +269,7 @@ module vm_hibernation_lifecycle {
         s' = putA({ ...s, event: "end_op" }, id, {
           ...a,
           epoch: nextEpoch,
-          in_flight_ops: 0
+          in_flight_ops: a.in_flight_ops - 1
         })
       },
 
@@ -298,6 +342,7 @@ module vm_hibernation_lifecycle {
           sleep_held: a.sleep_held + 1,
           tier: "RAM",
           pending_gen: a.latest_generation + 1,
+          reserved_gen: maxInt(a.reserved_gen, a.latest_generation + 1),
           paused: false,
           wake_pending: false
         })
@@ -334,6 +379,8 @@ module vm_hibernation_lifecycle {
       all {
         a.phase == "HIBERNATING",
         a.paused,
+        not(a.delete_pending),
+        not(a.expired),
         a.pending_gen > a.latest_generation,
         s' = putA({
           ...s,
@@ -354,10 +401,23 @@ module vm_hibernation_lifecycle {
         })
       },
 
-      // Begin demote HIBERNATED_RAM -> HIBERNATED_NVME (reserve 2nd sleep token)
+      // Capture owner settles a deferred DELETE / expiry directly, never via HIBERNATED_RAM
+      all {
+        a.phase == "HIBERNATING",
+        a.paused,
+        a.delete_pending or a.expired,
+        any {
+          s' = reapOne(s, id, if (a.delete_pending) "reap_after_delete_race" else "reap_expired", bug),
+          s' = quarantineOne(s, id, false, "commit_fenced_quarantine")
+        }
+      },
+
+      // Begin demote HIBERNATED_RAM -> HIBERNATED_NVME (reserve 2nd sleep token).
+      // A queued wake takes priority. Byte-level chunk pacing is checked in Python only.
       all {
         a.phase == "HIBERNATED_RAM",
         not(a.demoting),
+        not(a.wake_pending),
         not(a.delete_pending),
         not(a.expired),
         s.sleep_free >= 1,
@@ -377,6 +437,8 @@ module vm_hibernation_lifecycle {
       all {
         a.phase == "HIBERNATED_RAM",
         a.demoting,
+        not(a.delete_pending),
+        not(a.expired),
         not(s.disk_full),
         s' = putA({
           ...s,
@@ -396,6 +458,8 @@ module vm_hibernation_lifecycle {
       all {
         a.phase == "HIBERNATED_RAM",
         a.demoting,
+        not(a.delete_pending),
+        not(a.expired),
         s.disk_full,
         s' = putA({
           ...s,
@@ -407,6 +471,14 @@ module vm_hibernation_lifecycle {
           demoting: false,
           sleep_held: a.sleep_held - 1
         })
+      },
+
+      // Demotion owner settles a deferred DELETE / expiry on completion or failure
+      // (sleeping attempt: cgroup was proven empty at capture commit)
+      all {
+        a.demoting,
+        a.delete_pending or a.expired,
+        s' = reapOne(s, id, "demote_fenced_reap", bug)
       },
 
       // Begin thaw HIBERNATED_* -> THAWING (caller-supplied request epoch & generation checked)
@@ -476,14 +548,14 @@ module vm_hibernation_lifecycle {
         }
       },
 
-      // Complete deferred DELETE / expiry once transaction owner finishes
+      // Reap an expired attempt that has no transaction in flight
       all {
-        a.delete_pending or a.expired,
+        a.expired,
         not(isTerminal(a.phase)),
         not(a.phase == "HIBERNATING" and a.paused),
         a.phase != "THAWING",
         not(a.demoting),
-        s' = reapOne(s, id, if (a.delete_pending) "reap_after_delete_race" else "reap_expired", bug)
+        s' = reapOne(s, id, "reap_expired", bug)
       }
     }
   }
@@ -500,11 +572,11 @@ module vm_hibernation_lifecycle {
           not(a.witness),
           not(a.delete_pending),
           not(a.expired),
-          a.in_flight_ops == 0,
+          a.in_flight_ops < 2,
           s' = putA({ ...s, event: "begin_op" }, id, {
             ...a,
             epoch: nextEpoch,
-            in_flight_ops: 1
+            in_flight_ops: a.in_flight_ops + 1
           })
         },
 
@@ -573,8 +645,11 @@ module vm_hibernation_lifecycle {
         },
 
         // Pre-resume retryable thaw failure -> preserves HIBERNATED_NVME vs HIBERNATED_RAM
+        // (a deleted or expired attempt settles through the thaw fence instead)
         all {
           a.phase == "THAWING",
+          not(a.delete_pending),
+          not(a.expired),
           s' = putA({
             ...s,
             active_free: s.active_free + 1,
@@ -598,6 +673,13 @@ module vm_hibernation_lifecycle {
             delete_pending: true,
             wake_pending: false
           })
+        },
+
+        // Prune settled terminal history and re-admit the same attempt id
+        all {
+          isTerminal(a.phase),
+          not(a.unsafe_debt),
+          s' = pruneReadmitOne(s, id, bug)
         },
 
         // Host cgroup sweep clears unsafe debt, pinned base, and retained sleep resources together
@@ -655,7 +737,7 @@ module vm_hibernation_lifecycle {
           not(a.phase == "HIBERNATING" and a.paused),
           a.phase != "THAWING",
           not(a.demoting),
-          s' = reapOne(s, id, if (a.delete_pending) "reap_after_delete_race" else "reap_clean", bug)
+          s' = reapOne(s, id, "reap_clean", bug)
         },
 
         // Dirty teardown / default unconfirmed delete on resident attempt -> QUARANTINED with unsafe debt
@@ -793,12 +875,26 @@ module vm_hibernation_lifecycle {
   val debtFlags = (if (s.a1.unsafe_debt) 1 else 0) + (if (s.a2.unsafe_debt) 1 else 0)
 
   val inv_unique_runnable_owner =
-    attempts.forall(a => a.runnable >= 0 and a.runnable <= 1 and (a.runnable == 1 implies a.active_held))
+    attempts.forall(a =>
+      a.runnable >= 0 and a.runnable <= 1
+      and (a.runnable == 1 implies a.active_held)
+      and ((isHibernated(a.phase) or a.phase == "THAWING" or (a.phase == "HIBERNATING" and a.paused))
+        implies a.runnable == 0)
+      and a.in_flight_ops >= 0
+      and ((isSleepPipeline(a.phase) or a.phase == "THINK_IDLE") implies a.in_flight_ops == 0)
+    )
     and (s.a1.runnable + s.a2.runnable <= ACTIVE_CAP)
 
+  // The prior_* clauses state that no CAS epoch or generation held by a pruned
+  // incarnation can ever match the re-admitted one.
   val inv_no_stale_thaw =
-    attempts.forall(a =>
-      a.restored_mem_epoch <= a.latest_generation
+    s.a1.incarnation != s.a2.incarnation
+    and attempts.forall(a =>
+      a.incarnation < s.next_incarnation
+      and a.epoch > a.prior_epoch
+      and a.latest_generation >= a.prior_gen
+      and (a.pending_gen > 0 implies a.pending_gen > a.prior_gen)
+      and a.restored_mem_epoch <= a.latest_generation
       and a.restored_disk_epoch <= a.latest_generation
       and (a.last_thaw_req_epoch == a.last_thaw_actual_epoch)
       and (a.phase == "THAWING" implies (
@@ -806,7 +902,7 @@ module vm_hibernation_lifecycle {
         and a.thaw_target_gen == a.latest_generation
         and a.thaw_target_gen > a.restored_mem_epoch
       ))
-      and ((Set("ACTIVE_EXEC", "THINK_IDLE", "HIBERNATING").contains(a.phase) and a.latest_generation > 0)
+      and ((Set("ACTIVE_EXEC", "THINK_IDLE", "HIBERNATING").contains(a.phase) and a.latest_generation > a.gen_floor)
         implies (a.restored_mem_epoch == a.latest_generation and a.restored_disk_epoch == a.latest_generation))
     )
 
@@ -829,7 +925,9 @@ module vm_hibernation_lifecycle {
   val inv_matched_disk_mem_epoch =
     attempts.forall(a =>
       ((isHibernated(a.phase) or a.phase == "THAWING")
-        implies (a.mem_epoch > 0 and a.mem_epoch == a.disk_epoch))
+        implies (a.mem_epoch > 0 and a.mem_epoch == a.disk_epoch and a.mem_epoch == a.latest_generation))
+      and a.mem_epoch <= a.latest_generation
+      and a.disk_epoch <= a.latest_generation
       and ((a.restored_mem_epoch > 0 or a.restored_disk_epoch > 0)
         implies (a.restored_mem_epoch == a.restored_disk_epoch))
     )
@@ -838,6 +936,8 @@ module vm_hibernation_lifecycle {
     attempts.forall(a =>
       (a.terminal_ever implies isTerminal(a.phase))
       and (isTerminal(a.phase) implies a.terminal_ever)
+      and (a.delete_pending implies
+        ((a.phase == "HIBERNATING" and a.paused) or a.phase == "THAWING" or a.demoting))
     )
 
   val inv_no_witness_sleep =
@@ -854,12 +954,16 @@ module vm_hibernation_lifecycle {
   val quarantinedDebt = s.unsafe_debt_count > 0 and attempts.exists(a => a.phase == "QUARANTINED" and a.unsafe_debt)
   val witnessRanWhileSleeping = s.a2.phase == "ACTIVE_EXEC" and isHibernated(s.a1.phase)
   val deleteRaced = s.event == "reap_after_delete_race" and s.a1.phase == "REAPED"
+  val demoteFenced = s.event == "demote_fenced_reap" and s.a1.phase == "REAPED"
+  val readmittedThawing = s.a1.phase == "THAWING" and s.a1.incarnation > 2 and s.a1.prior_gen > 0
+  val concurrentOps = s.a1.phase == "ACTIVE_EXEC" and s.a1.in_flight_ops == 2
   val thawFencedDeleteOrExpiry = Set("thaw_fenced_reap", "thaw_fenced_quarantine").contains(s.event)
   val nvmeRetryPreserved = s.event == "thaw_retry_pre_resume_nvme" and s.a1.phase == "HIBERNATED_NVME"
 
   // --- Negative-control Bug-Injection Steps ---
   action buggyDualOwnerStep = protocol("dual_owner")
   action buggyStaleThawStep = protocol("stale_thaw")
+  action buggyReadmitAbaStep = protocol("readmit_aba")
   action buggyDoubleReleaseStep = protocol("double_release")
   action buggyUnpinBaseStep = protocol("unpin_base")
   action buggyEpochMismatchStep = protocol("epoch_mismatch")
