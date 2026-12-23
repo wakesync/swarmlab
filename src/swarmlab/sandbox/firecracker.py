@@ -1838,13 +1838,39 @@ class FirecrackerInteractiveSession:
             raise RuntimeError("witness cpuset not enforced")
         self._persist_record()
 
-    def boot(self) -> None:
+    def load_private_paused(self, *, track_dirty_pages: bool = False) -> None:
+        """Load an already verified, complete private image into a fresh jail.
+
+        The caller owns the work disk, mapping lease and subsequent readiness barrier.
+        No resume or fallback to a cached pristine generation here.
+        """
+        if self.pinned_cpu is not None:
+            raise RuntimeError("private restore unavailable for pinned witnesses")
+        self.api(
+            "PUT",
+            "/snapshot/load",
+            {
+                "snapshot_path": "vmstate",
+                "mem_backend": {"backend_type": "File", "backend_path": "mem"},
+                "vsock_override": {"uds_path": "vsock.sock"},
+                "resume_vm": False,
+                "track_dirty_pages": track_dirty_pages,
+            },
+        )
+        self.restored_from_snapshot = True
+
+    def boot(self, *, track_dirty_pages: bool = False) -> None:
         self.stage_readonly(self.kernel, "vmlinux")
         self.stage_readonly(self.rootfs, "rootfs.ext4")
         self.api(
             "PUT",
             "/machine-config",
-            {"vcpu_count": self.vcpus, "mem_size_mib": self.mem_mib, "smt": False},
+            {
+                "vcpu_count": self.vcpus,
+                "mem_size_mib": self.mem_mib,
+                "smt": False,
+                **({"track_dirty_pages": True} if track_dirty_pages else {}),
+            },
         )
         self.api(
             "PUT",
