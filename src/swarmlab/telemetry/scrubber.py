@@ -31,6 +31,7 @@ from typing import Any, cast
 from swarmlab.contracts._scrub_multiline import (
     scrub_credential_assignments,
     scrub_extra_secrets,
+    scrub_json_text,
     scrub_pem_blocks,
     scrub_provider_and_auth_tokens,
     scrub_url_credentials,
@@ -62,6 +63,7 @@ class TelemetryScrubError(ValueError):
 MIN_EXTRA_SECRET_LENGTH = 6
 _MAX_SCRUB_PASSES = 16
 _MAX_DEPTH = 64
+_MAX_JSON_EMBED_DEPTH = 32
 
 # Local user path roots, assembled by concatenation so repository hygiene lint
 # never sees a literal home path in source.
@@ -247,15 +249,18 @@ def _normalize_extra_secrets(extra_secrets: Iterable[str]) -> tuple[str, ...]:
     return tuple(sorted(secrets, key=lambda item: (-len(item), item)))
 
 
-def scrub_telemetry_text(text: str, extra_secrets: Iterable[str] = ()) -> tuple[str, int]:
-    """Redact secrets, private addresses, home paths, and emails from ``text``.
-
-    Each entry in ``extra_secrets`` is treated as a secret prefix: any occurrence
-    of it plus trailing token characters (and multiline continuations) is redacted.
-    Returns ``(scrubbed_text, redaction_count)`` and converges to a fixed point,
-    so the function is idempotent.
-    """
-    secrets = _normalize_extra_secrets(extra_secrets)
+def _scrub_telemetry_text_impl(
+    text: str, secrets: tuple[str, ...], json_depth: int
+) -> tuple[str, int]:
+    if json_depth < _MAX_JSON_EMBED_DEPTH:
+        json_res = scrub_json_text(
+            text,
+            lambda leaf: _scrub_telemetry_text_impl(leaf, secrets, json_depth + 1),
+            cred_replacement=_CREDENTIAL_PLACEHOLDER,
+            extra_secrets=secrets,
+        )
+        if json_res is not None:
+            return json_res
     current = text
     total = 0
     for _ in range(_MAX_SCRUB_PASSES):
@@ -274,13 +279,33 @@ def scrub_telemetry_text(text: str, extra_secrets: Iterable[str] = ()) -> tuple[
             replacement=_CREDENTIAL_PLACEHOLDER,
         )
         pass_count += assign_count
-        for pattern, replacement in _PII_RULES:
-            current, count = pattern.subn(replacement, current)
+        if "/" in current:
+            current, count = _PII_RULES[0][0].subn(_PII_RULES[0][1], current)
+            pass_count += count
+            current, count = _PII_RULES[1][0].subn(_PII_RULES[1][1], current)
+            pass_count += count
+        if "." in current:
+            current, count = _PII_RULES[2][0].subn(_PII_RULES[2][1], current)
+            pass_count += count
+        if "@" in current:
+            current, count = _PII_RULES[3][0].subn(_PII_RULES[3][1], current)
             pass_count += count
         total += pass_count
         if pass_count == 0:
             return current, total
     raise TelemetryScrubError("telemetry scrubbing did not converge")
+
+
+def scrub_telemetry_text(text: str, extra_secrets: Iterable[str] = ()) -> tuple[str, int]:
+    """Redact secrets, private addresses, home paths, and emails from ``text``.
+
+    Each entry in ``extra_secrets`` is treated as a secret prefix: any occurrence
+    of it plus trailing token characters (and multiline continuations) is redacted.
+    Returns ``(scrubbed_text, redaction_count)`` and converges to a fixed point,
+    so the function is idempotent.
+    """
+    secrets = _normalize_extra_secrets(extra_secrets)
+    return _scrub_telemetry_text_impl(text, secrets, 0)
 
 
 def find_leaks(text: str, extra_secrets: Iterable[str] = ()) -> int:
