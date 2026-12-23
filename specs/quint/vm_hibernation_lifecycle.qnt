@@ -1,5 +1,5 @@
 // covered_files: [src/swarmlab/core/hibernation.py]
-// last_checked_digest: 09497a555688edf4d8acd8d43b496046d394c4a547ded1ac20a6fa3392406f2a
+// last_checked_digest: c5e4434ebc5a08d50f66befd34381412677b385b8eb05b4e01717c2d505a22a5
 // Two tenants, two attempts (a1 interactive tenant 1, a2 witness tenant 2),
 // one active physical token, two sleep tokens, shared immutable base dependency.
 module vm_hibernation_lifecycle {
@@ -28,6 +28,7 @@ module vm_hibernation_lifecycle {
     prior_epoch: int,
     prior_gen: int,
     reserved_gen: int,
+    aborted_gen: int,
     latest_generation: int,
     pending_gen: int,
     thaw_target_gen: int,
@@ -60,6 +61,8 @@ module vm_hibernation_lifecycle {
 
   // prior_epoch / prior_gen are ghosts: the highest values the previous
   // incarnation of this attempt id ever used, recorded independently of the floors.
+  // aborted_gen is a ghost: the highest generation whose capture this incarnation
+  // abandoned while staying alive, recorded independently of reserved_gen.
   pure def mkAttempt(t: int, w: bool, inc: int): Attempt = {
     tenant: t,
     witness: w,
@@ -82,6 +85,7 @@ module vm_hibernation_lifecycle {
     prior_epoch: -1,
     prior_gen: 0,
     reserved_gen: 0,
+    aborted_gen: 0,
     latest_generation: 0,
     pending_gen: 0,
     thaw_target_gen: 0,
@@ -331,6 +335,10 @@ module vm_hibernation_lifecycle {
         s.sleep_free >= 1,
         a.pin_base,
         s.base_exists,
+        // Skip generations reserved by aborted captures, not just committed ones.
+        val nextGen =
+          (if (bug == "reuse_aborted_gen") a.latest_generation
+           else maxInt(a.latest_generation, a.reserved_gen)) + 1
         s' = putA({
           ...s,
           sleep_free: s.sleep_free - 1,
@@ -341,8 +349,8 @@ module vm_hibernation_lifecycle {
           epoch: nextEpoch,
           sleep_held: a.sleep_held + 1,
           tier: "RAM",
-          pending_gen: a.latest_generation + 1,
-          reserved_gen: maxInt(a.reserved_gen, a.latest_generation + 1),
+          pending_gen: nextGen,
+          reserved_gen: maxInt(a.reserved_gen, nextGen),
           paused: false,
           wake_pending: false
         })
@@ -617,6 +625,7 @@ module vm_hibernation_lifecycle {
             runnable: 1,
             sleep_held: 0,
             tier: "NONE",
+            aborted_gen: maxInt(a.aborted_gen, a.pending_gen),
             pending_gen: 0,
             wake_pending: false
           })
@@ -638,6 +647,7 @@ module vm_hibernation_lifecycle {
             runnable: 1,
             sleep_held: 0,
             tier: "NONE",
+            aborted_gen: maxInt(a.aborted_gen, a.pending_gen),
             pending_gen: 0,
             paused: false,
             wake_pending: false
@@ -817,6 +827,7 @@ module vm_hibernation_lifecycle {
         s.sleep_free >= 1,
         a.pin_base,
         s.base_exists,
+        val nextGen = maxInt(a.latest_generation, a.reserved_gen) + 1
         s' = putA({
           ...s,
           sleep_free: s.sleep_free - 1,
@@ -827,7 +838,8 @@ module vm_hibernation_lifecycle {
           epoch: nextEpoch,
           sleep_held: a.sleep_held + 1,
           tier: "RAM",
-          pending_gen: a.latest_generation + 1,
+          pending_gen: nextGen,
+          reserved_gen: nextGen,
           paused: false
         })
       }
@@ -886,14 +898,16 @@ module vm_hibernation_lifecycle {
     and (s.a1.runnable + s.a2.runnable <= ACTIVE_CAP)
 
   // The prior_* clauses state that no CAS epoch or generation held by a pruned
-  // incarnation can ever match the re-admitted one.
+  // incarnation can ever match the re-admitted one. The aborted_gen clause states the
+  // same for a capture abandoned earlier in this incarnation.
   val inv_no_stale_thaw =
     s.a1.incarnation != s.a2.incarnation
     and attempts.forall(a =>
       a.incarnation < s.next_incarnation
       and a.epoch > a.prior_epoch
       and a.latest_generation >= a.prior_gen
-      and (a.pending_gen > 0 implies a.pending_gen > a.prior_gen)
+      and (a.pending_gen > 0 implies (a.pending_gen > a.prior_gen and a.pending_gen > a.aborted_gen))
+      and a.reserved_gen >= maxInt(a.latest_generation, maxInt(a.pending_gen, a.aborted_gen))
       and a.restored_mem_epoch <= a.latest_generation
       and a.restored_disk_epoch <= a.latest_generation
       and (a.last_thaw_req_epoch == a.last_thaw_actual_epoch)
@@ -956,6 +970,7 @@ module vm_hibernation_lifecycle {
   val deleteRaced = s.event == "reap_after_delete_race" and s.a1.phase == "REAPED"
   val demoteFenced = s.event == "demote_fenced_reap" and s.a1.phase == "REAPED"
   val readmittedThawing = s.a1.phase == "THAWING" and s.a1.incarnation > 2 and s.a1.prior_gen > 0
+  val captureRetriedAfterAbort = s.a1.phase == "HIBERNATING" and s.a1.aborted_gen > s.a1.latest_generation
   val concurrentOps = s.a1.phase == "ACTIVE_EXEC" and s.a1.in_flight_ops == 2
   val thawFencedDeleteOrExpiry = Set("thaw_fenced_reap", "thaw_fenced_quarantine").contains(s.event)
   val nvmeRetryPreserved = s.event == "thaw_retry_pre_resume_nvme" and s.a1.phase == "HIBERNATED_NVME"
@@ -964,6 +979,7 @@ module vm_hibernation_lifecycle {
   action buggyDualOwnerStep = protocol("dual_owner")
   action buggyStaleThawStep = protocol("stale_thaw")
   action buggyReadmitAbaStep = protocol("readmit_aba")
+  action buggyReuseAbortedGenStep = protocol("reuse_aborted_gen")
   action buggyDoubleReleaseStep = protocol("double_release")
   action buggyUnpinBaseStep = protocol("unpin_base")
   action buggyEpochMismatchStep = protocol("epoch_mismatch")

@@ -863,6 +863,8 @@ def debit_disk_writer_chunk(
         return DiskWriterLeaseResult(state=state, acquired=False, reason="hard_freeze")
     if state.io_freeze_active:
         return DiskWriterLeaseResult(state=state, acquired=False, reason="io_freeze")
+    if not state.measured_io_bw_known or state.write_rate_limit_mibs <= 0.0:
+        return DiskWriterLeaseResult(state=state, acquired=False, reason="unknown_io_bw")
 
     req = float(remaining_mib)
     if req == 0.0:
@@ -874,7 +876,11 @@ def debit_disk_writer_chunk(
             granted_mib=0.0,
             remaining_mib=0.0,
         )
-    if state.write_bucket_tokens_mib <= 1e-9:
+    if req <= state.write_bucket_tokens_mib + 1e-9:
+        # Fractional refills accumulate float error; never strand a sub-tolerance residue.
+        granted = req
+        rem = 0.0
+    elif state.write_bucket_tokens_mib <= 1e-9:
         return DiskWriterLeaseResult(
             state=state,
             acquired=False,
@@ -883,8 +889,9 @@ def debit_disk_writer_chunk(
             granted_mib=0.0,
             remaining_mib=req,
         )
-    granted = min(req, state.write_bucket_tokens_mib)
-    rem = max(0.0, req - granted)
+    else:
+        granted = state.write_bucket_tokens_mib
+        rem = req - granted
     next_state = replace(
         state, write_bucket_tokens_mib=max(0.0, state.write_bucket_tokens_mib - granted)
     )
@@ -961,7 +968,9 @@ class AttemptRecord:
     dirty_baseline_valid: bool = True
     early_wake_penalized: bool = False
     disk_writer_lease: int | None = None
-    # Paced NVMe MiB not yet debited from the write bucket under disk_writer_lease
+    # Paced NVMe MiB not yet debited from the write bucket under disk_writer_lease.
+    # During an NVMe capture sleep_bytes is the write budget, so the debited amount is
+    # sleep_bytes minus capture_remaining_mib.
     capture_remaining_mib: float = 0.0
     demote_remaining_mib: float = 0.0
     # Admission identity: floors exceed every value used by any pruned incarnation
@@ -1166,6 +1175,15 @@ def _emit(
     return replace(state, event_seq=seq), ev
 
 
+def _format_exc_safe(exc: BaseException | None) -> str:
+    """Format a sink error without letting a hostile ``__str__`` escape."""
+    name = type(exc).__name__
+    try:
+        return f"{name}: {exc}"
+    except Exception:
+        return f"{name}: <unformattable>"
+
+
 def _deliver(
     state: ControllerState,
     *,
@@ -1193,7 +1211,7 @@ def _deliver(
             reason=reason,
             events=events,
             events_dispatched=False,
-            sink_error=f"{type(exc.__cause__).__name__}: {exc.__cause__}",
+            sink_error=_format_exc_safe(exc.__cause__),
             last_dispatched_seq=exc.last_dispatched_seq,
         )
     return TransitionResult(
@@ -1619,7 +1637,8 @@ def record_completed_op(
 
     Omitting ``remaining_in_flight_ops`` completes exactly one op, so unrelated
     concurrent ops are never cleared implicitly. An explicit count may not exceed
-    the current one. Always advances ``state_epoch``, so replays fail CAS.
+    the current one. Rejects when no op is running, whatever count is supplied.
+    Always advances ``state_epoch``, so replays fail CAS.
     """
     if not _is_nonneg_int(now_ms):
         return _reject(state, "invalid_timestamp")
@@ -1640,9 +1659,9 @@ def record_completed_op(
         return _reject(state, "delete_pending")
     if now_ms >= rec.expires_at_ms:
         return _reject(state, "expired")
+    if rec.in_flight_ops < 1:
+        return _reject(state, "no_in_flight_ops")
     if remaining_in_flight_ops is None:
-        if rec.in_flight_ops < 1:
-            return _reject(state, "no_in_flight_ops")
         next_in_flight = rec.in_flight_ops - 1
     elif remaining_in_flight_ops > rec.in_flight_ops:
         return _reject(state, "invalid_op_count")
@@ -2106,7 +2125,9 @@ def begin_hibernation(
     """Reserve sleep token, monotonic generation, and (for NVMe) writer lease before pause.
 
     An NVMe capture larger than the write bucket is paced: drain the remainder with
-    ``debit_capture_chunk`` before ``commit_hibernation``.
+    ``debit_capture_chunk`` before ``commit_hibernation``. If the snapshot outgrows
+    ``estimated_sleep_bytes``, raise the budget with ``extend_capture_budget`` first.
+    Generations reserved by aborted captures are never issued again.
     """
     if not _is_nonneg_int(now_ms):
         return _reject(state, "invalid_timestamp")
@@ -2132,12 +2153,13 @@ def begin_hibernation(
         return _reject(state, "max_captures_per_turn_reached")
     if not _is_capture_tier(target_tier) or not _is_nonneg_int(estimated_sleep_bytes):
         return _reject(state, "invalid_target_tier")
+    gen_high = max(rec.latest_generation, rec.highest_reserved_generation)
     if capture_generation is not None:
-        if not _is_pos_int(capture_generation) or capture_generation <= rec.latest_generation:
+        if not _is_pos_int(capture_generation) or capture_generation <= gen_high:
             return _reject(state, "stale_capture_generation")
         reserved_gen = capture_generation
     else:
-        reserved_gen = rec.latest_generation + 1
+        reserved_gen = gen_high + 1
 
     if not state.base_exists or not rec.pin_base:
         return _reject(state, "missing_base_dependency")
@@ -2183,7 +2205,7 @@ def begin_hibernation(
         sleep_bytes=estimated_sleep_bytes,
         sleep_tokens_held=rec.sleep_tokens_held + 1,
         pending_capture_generation=reserved_gen,
-        highest_reserved_generation=max(rec.highest_reserved_generation, reserved_gen),
+        highest_reserved_generation=reserved_gen,
         disk_writer_lease=writer_lease,
         capture_remaining_mib=capture_remaining_mib,
         early_wake_penalized=False,
@@ -2736,7 +2758,10 @@ def commit_hibernation(
     generation_handle: str | None = None,
     sink: EventSink | None = None,
 ) -> TransitionResult:
-    """Commit checkpoint, verify monotonic reserved generation, confirm empty cgroup, release active token."""
+    """Commit checkpoint, verify monotonic reserved generation, confirm empty cgroup, release active token.
+
+    An NVMe capture must have debited at least ``actual_sleep_bytes`` of write budget.
+    """
     if not _is_nonneg_int(now_ms):
         return _reject(state, "invalid_timestamp")
     if not _is_nonneg_int(expected_epoch):
@@ -2797,6 +2822,9 @@ def commit_hibernation(
 
     if rec.capture_remaining_mib > 0.0:
         return _reject(state, "capture_chunks_remaining")
+    # The budget is fully debited here, so sleep_bytes is exactly what was charged.
+    if rec.target_tier == SnapshotTier.NVME and actual_sleep_bytes > rec.sleep_bytes:
+        return _reject(state, "capture_underdebited")
 
     dest_state = (
         HibernationState.HIBERNATED_NVME
@@ -3010,6 +3038,60 @@ def _debit_attempt_chunk(
         delta=ResourceDelta(),
     )
     return _deliver(next_state, reason=reason, events=(ev,), sink=sink)
+
+
+def extend_capture_budget(
+    state: ControllerState,
+    attempt_id: str,
+    *,
+    expected_epoch: int,
+    required_total_bytes: int,
+    now_ms: int,
+    sink: EventSink | None = None,
+) -> TransitionResult:
+    """Raise an in-flight NVMe capture's write budget to ``required_total_bytes``.
+
+    Only queues the growth as undebited; pay for it with ``debit_capture_chunk``
+    before ``commit_hibernation``. The budget never shrinks.
+    """
+    if not _is_nonneg_int(now_ms):
+        return _reject(state, "invalid_timestamp")
+    if not _is_nonneg_int(expected_epoch):
+        return _reject(state, "invalid_epoch")
+    if not _is_nonneg_int(required_total_bytes):
+        return _reject(state, "invalid_sleep_bytes")
+    rec = state.get_attempt(attempt_id)
+    if rec is None:
+        return _reject(state, "unknown_attempt")
+    if rec.state != HibernationState.HIBERNATING:
+        return _reject(state, "invalid_state")
+    if expected_epoch != rec.state_epoch:
+        return _reject(state, "stale_epoch")
+    if rec.delete_pending or now_ms >= rec.expires_at_ms:
+        return _reject(state, "expired_or_deleting")
+    if rec.target_tier != SnapshotTier.NVME:
+        return _reject(state, "invalid_target_tier")
+    added_bytes = required_total_bytes - rec.sleep_bytes
+    if added_bytes <= 0:
+        return _reject(state, "capture_budget_not_increased")
+
+    updated = replace(
+        rec,
+        state_epoch=rec.state_epoch + 1,
+        sleep_bytes=required_total_bytes,
+        capture_remaining_mib=rec.capture_remaining_mib + added_bytes / _BYTES_PER_MIB,
+    )
+    next_state, ev = _emit(
+        _put_attempt(state, updated),
+        attempt=updated,
+        from_state=rec.state,
+        to_state=rec.state,
+        reason="capture_budget_extended",
+        now_ms=now_ms,
+        tier=SnapshotTier.NVME,
+        delta=ResourceDelta(sleep_bytes_delta=added_bytes),
+    )
+    return _deliver(next_state, reason="capture_budget_extended", events=(ev,), sink=sink)
 
 
 def debit_capture_chunk(
@@ -3784,6 +3866,10 @@ def check_controller_invariants(state: ControllerState) -> list[str]:
     for r in recs:
         if r.state_epoch < r.epoch_floor or r.latest_generation < r.generation_floor:
             violations.append(f"inv_no_stale_thaw: {r.attempt_id} fell below its incarnation floor")
+        if r.highest_reserved_generation < max(r.latest_generation, r.pending_capture_generation):
+            violations.append(
+                f"inv_no_stale_thaw: {r.attempt_id} uses a generation above its reservation mark"
+            )
         if (
             r.restored_mem_epoch > r.latest_generation
             or r.restored_disk_epoch > r.latest_generation
@@ -3864,6 +3950,12 @@ def check_controller_invariants(state: ControllerState) -> list[str]:
         ):
             violations.append(
                 f"inv_bounded_tokens_and_debt: {r.attempt_id} has undebited chunks outside a write"
+            )
+        if capturing and not (
+            0.0 <= r.capture_remaining_mib <= r.sleep_bytes / _BYTES_PER_MIB + 1e-9
+        ):
+            violations.append(
+                f"inv_bounded_tokens_and_debt: {r.attempt_id} undebited chunks exceed capture budget"
             )
         if r.unsafe_debt and (r.state != HibernationState.QUARANTINED or r.active_token_held):
             violations.append(

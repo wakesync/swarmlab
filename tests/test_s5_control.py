@@ -52,6 +52,7 @@ from swarmlab.core.hibernation import (
     ensure_base,
     evaluate_hibernation_policy,
     evict_unpinned_base,
+    extend_capture_budget,
     fail_hibernation_precommit,
     fail_thaw,
     ingest_pressure_sample,
@@ -636,9 +637,15 @@ def test_think_hints_validation_dedupe_ordering_stale_and_ttl() -> None:
     clock.advance(1_000)
     rec = state.get_attempt("a1")
     assert rec is not None
+    res = begin_op(state, "a1", expected_epoch=rec.state_epoch, now_ms=clock.now_ms)
+    assert res.accepted, res.reason
+    state = res.state
+    rec = state.get_attempt("a1")
+    assert rec is not None
     res = record_completed_op(
         state, "a1", expected_epoch=rec.state_epoch, now_ms=clock.now_ms, remaining_in_flight_ops=0
     )
+    assert res.accepted, res.reason
     state = res.state
     res = apply_think_hint(
         state,
@@ -3490,6 +3497,329 @@ def test_r3_p2_11_partial_dispatch_exposes_resume_point() -> None:
     assert isinstance(caught.value.__cause__, RuntimeError)
     high_water = dispatch_events(batch, flaky, last_dispatched_seq=caught.value.last_dispatched_seq)
     assert high_water == 3 and delivered == [1, 2, 3]
+
+
+def _begin_capture(
+    state: ControllerState,
+    clock: FakeClock,
+    *,
+    tier: SnapshotTier = SnapshotTier.RAM_TMPFS,
+    sleep_bytes: int = 128,
+    capture_generation: int | None = None,
+) -> Any:
+    return begin_hibernation(
+        state,
+        "a1",
+        expected_epoch=_rec(state).state_epoch,
+        target_tier=tier,
+        estimated_sleep_bytes=sleep_bytes,
+        now_ms=clock.now_ms,
+        capture_generation=capture_generation,
+    )
+
+
+def _pause(state: ControllerState, clock: FakeClock) -> ControllerState:
+    res = mark_hibernation_paused(
+        state, "a1", expected_epoch=_rec(state).state_epoch, now_ms=clock.now_ms
+    )
+    assert res.accepted, res.reason
+    return res.state
+
+
+def _commit_capture(state: ControllerState, clock: FakeClock, actual_bytes: int) -> Any:
+    generation = _rec(state).pending_capture_generation
+    return commit_hibernation(
+        state,
+        "a1",
+        expected_epoch=_rec(state).state_epoch,
+        mem_epoch=generation,
+        disk_epoch=generation,
+        cgroup_empty=True,
+        actual_sleep_bytes=actual_bytes,
+        now_ms=clock.now_ms,
+    )
+
+
+def _abort_capture(state: ControllerState, clock: FakeClock, how: str) -> ControllerState:
+    """Abandon the capture while the same attempt incarnation stays alive."""
+    if how == "wake":
+        res = request_wake(state, "a1", now_ms=clock.now_ms)
+        assert res.reason == "wake_cancelled_pre_pause"
+    else:
+        res = fail_hibernation_precommit(
+            _pause(state, clock) if how == "safe_fail_paused" else state,
+            "a1",
+            expected_epoch=_rec(state).state_epoch + (1 if how == "safe_fail_paused" else 0),
+            safe_resume=True,
+            cgroup_empty=False,
+            reason="safe_abort",
+            now_ms=clock.now_ms,
+        )
+    assert res.accepted, res.reason
+    assert _rec(res.state).state == HibernationState.ACTIVE_EXEC
+    assert check_controller_invariants(res.state) == []
+    return res.state
+
+
+@pytest.mark.parametrize("how", ["wake", "safe_fail", "safe_fail_paused"])
+@pytest.mark.parametrize("explicit", [None, 7])
+def test_r4_p1_aborted_generation_is_never_reissued(how: str, explicit: int | None) -> None:
+    clock = FakeClock()
+    state = _think(_boot_active(make_controller(), clock), clock)
+    begun = _begin_capture(state, clock, capture_generation=explicit)
+    assert begun.accepted, begun.reason
+    aborted = _rec(begun.state).pending_capture_generation
+    assert aborted == (explicit or 1)
+    state = _abort_capture(begun.state, clock, how)
+    assert _rec(state).latest_generation == 0
+    assert _rec(state).highest_reserved_generation == aborted
+
+    clock.advance(10)
+    state = _think(state, clock, turn_seq=2)
+    for stale in {1, aborted}:
+        res = _begin_capture(state, clock, capture_generation=stale)
+        assert not res.accepted and res.reason == "stale_capture_generation"
+        assert res.state == state
+    above = _begin_capture(state, clock, capture_generation=aborted + 3)
+    assert above.accepted and _rec(above.state).pending_capture_generation == aborted + 3
+
+    retry = _begin_capture(state, clock)
+    assert retry.accepted and _rec(retry.state).pending_capture_generation == aborted + 1
+    done = _commit_capture(_pause(retry.state, clock), clock, 128)
+    assert done.accepted and done.reason == "hibernation_committed"
+    assert _rec(done.state).latest_generation == aborted + 1
+    assert check_controller_invariants(done.state) == []
+
+
+def test_r4_p1_invariant_catches_generation_above_reservation_mark() -> None:
+    clock = FakeClock()
+    paused = _paused_capture(_boot_active(make_controller(), clock), clock)
+    assert check_controller_invariants(paused) == []
+    violations = check_controller_invariants(_with_rec(paused, highest_reserved_generation=0))
+    assert any("above its reservation mark" in v for v in violations)
+
+
+@pytest.mark.parametrize("debit_every_tick", [False, True])
+@pytest.mark.parametrize("demotion", [False, True])
+def test_r4_p2_100ms_cadence_leaves_no_float_residue(
+    demotion: bool, debit_every_tick: bool
+) -> None:
+    clock = FakeClock()
+    state = make_controller()
+
+    def sample(s: ControllerState) -> ControllerState:
+        s, _ = ingest_pressure_sample(s, _healthy_sample(clock.now_ms, measured_io_bw_mibs=2_000.0))
+        return s
+
+    state = _boot_active(sample(state), clock)
+    size = 512 * _MIB
+    if demotion:
+        state = _hibernate_to_ram(state, clock, sleep_bytes=size)
+        begun = begin_demote(
+            state, "a1", expected_epoch=_rec(state).state_epoch, now_ms=clock.now_ms
+        )
+        assert begun.accepted, begun.reason
+        state = begun.state
+        assert _rec(state).demote_remaining_mib == 256.0
+    else:
+        begun = _begin_capture(
+            _think(state, clock), clock, tier=SnapshotTier.NVME, sleep_bytes=size
+        )
+        assert begun.accepted, begun.reason
+        state = _pause(begun.state, clock)
+        assert _rec(state).capture_remaining_mib == 256.0
+    debit = debit_demote_chunk if demotion else debit_capture_chunk
+
+    for tick in range(10):
+        clock.advance(100)
+        state = sample(state)
+        if debit_every_tick or tick == 9:
+            res = debit(state, "a1", expected_epoch=_rec(state).state_epoch, now_ms=clock.now_ms)
+            assert res.accepted, res.reason
+            state = res.state
+    assert _rec(state).capture_remaining_mib == 0.0
+    assert _rec(state).demote_remaining_mib == 0.0
+    assert 0.0 <= state.pressure.write_bucket_tokens_mib < 1e-9
+
+    if demotion:
+        done = complete_demote(
+            state,
+            "a1",
+            expected_epoch=_rec(state).state_epoch,
+            verified_mem_epoch=1,
+            verified_disk_epoch=1,
+            now_ms=clock.now_ms,
+        )
+    else:
+        done = _commit_capture(state, clock, size)
+    assert done.accepted, done.reason
+    assert _rec(done.state).state == HibernationState.HIBERNATED_NVME
+    assert check_controller_invariants(done.state) == []
+
+
+def test_r4_p2_direct_chunk_debit_requires_known_bandwidth() -> None:
+    cfg = PressurePolicyConfig()
+    ps, _ = update_pressure(PressureControllerState(), _healthy_sample(1_000), cfg)
+    lease = acquire_disk_writer(ps, 300.0, cfg, now_ms=1_000)
+    assert lease.acquired and lease.lease_token is not None
+    for unknown in (
+        replace(lease.state, measured_io_bw_known=False),
+        replace(lease.state, write_rate_limit_mibs=0.0),
+    ):
+        res = debit_disk_writer_chunk(
+            unknown, lease.lease_token, lease.remaining_mib, cfg, now_ms=1_000
+        )
+        assert not res.acquired and res.reason == "unknown_io_bw"
+        assert res.state == unknown
+
+
+@pytest.mark.parametrize("estimate_mib", [0, 100, 300])
+def test_r4_p2_nvme_commit_requires_actual_bytes_debited(estimate_mib: int) -> None:
+    clock = FakeClock()
+    events: list[TransitionEvent] = []
+    state = _think(_boot_active(make_controller(), clock), clock)
+    begun = _begin_capture(state, clock, tier=SnapshotTier.NVME, sleep_bytes=estimate_mib * _MIB)
+    assert begun.accepted, begun.reason
+    events.extend(begun.events)
+    state = _pause(begun.state, clock)
+    granted = 200.0 - state.pressure.write_bucket_tokens_mib
+    assert math.isclose(granted, min(estimate_mib, 200))
+
+    actual = 1024 * _MIB
+
+    def extend(s: ControllerState, total: Any, epoch: int | None = None) -> Any:
+        return extend_capture_budget(
+            s,
+            "a1",
+            expected_epoch=_rec(s).state_epoch if epoch is None else epoch,
+            required_total_bytes=total,
+            now_ms=clock.now_ms,
+        )
+
+    def drain(s: ControllerState) -> tuple[ControllerState, float]:
+        spent = 0.0
+        while _rec(s).capture_remaining_mib > 0.0:
+            assert _commit_capture(s, clock, actual).reason == "capture_chunks_remaining"
+            clock.advance(1_000)
+            s, _ = ingest_pressure_sample(s, _healthy_sample(clock.now_ms))
+            before = s.pressure.write_bucket_tokens_mib
+            res = debit_capture_chunk(
+                s, "a1", expected_epoch=_rec(s).state_epoch, now_ms=clock.now_ms
+            )
+            assert res.accepted, res.reason
+            s = res.state
+            spent += before - s.pressure.write_bucket_tokens_mib
+            assert check_controller_invariants(s) == []
+        return s, spent
+
+    # The estimate alone, even fully debited, cannot cover the larger snapshot.
+    state, spent = drain(state)
+    granted += spent
+    under = _commit_capture(state, clock, actual)
+    assert not under.accepted and under.reason == "capture_underdebited"
+    assert under.state == state
+
+    epoch = _rec(state).state_epoch
+    grown = extend(state, actual)
+    assert grown.accepted and grown.reason == "capture_budget_extended"
+    events.extend(grown.events)
+    assert extend(grown.state, actual + 1, epoch).reason == "stale_epoch"
+    assert extend(grown.state, actual).reason == "capture_budget_not_increased"
+    assert extend(grown.state, actual - 1).reason == "capture_budget_not_increased"
+    for bad in (-1, True, 1.0):
+        assert extend(grown.state, bad).reason == "invalid_sleep_bytes"
+    # Extending charges nothing by itself.
+    assert grown.state.pressure == state.pressure
+    assert check_controller_invariants(grown.state) == []
+
+    state, spent = drain(grown.state)
+    granted += spent
+    assert math.isclose(granted, 1024.0)
+    one_over = _commit_capture(state, clock, actual + 1)
+    assert not one_over.accepted and one_over.reason == "capture_underdebited"
+    done = _commit_capture(state, clock, actual)
+    assert done.accepted, done.reason
+    events.extend(done.events)
+    assert _rec(done.state).state == HibernationState.HIBERNATED_NVME
+    assert _rec(done.state).sleep_bytes == actual
+    assert sum(ev.resource_delta.sleep_bytes_delta for ev in events) == actual
+    assert done.state.pressure.writer_leases == ()
+    assert check_controller_invariants(done.state) == []
+
+
+def test_r4_p2_extended_budget_clears_on_abort_and_is_bounded() -> None:
+    clock = FakeClock()
+    state = _think(_boot_active(make_controller(), clock), clock)
+    begun = _begin_capture(state, clock, tier=SnapshotTier.NVME, sleep_bytes=0).state
+    grown = extend_capture_budget(
+        begun,
+        "a1",
+        expected_epoch=_rec(begun).state_epoch,
+        required_total_bytes=300 * _MIB,
+        now_ms=clock.now_ms,
+    ).state
+    assert _rec(grown).capture_remaining_mib == 300.0
+    for how in ("wake", "safe_fail", "safe_fail_paused"):
+        aborted = _abort_capture(grown, clock, how)
+        assert _rec(aborted).capture_remaining_mib == 0.0 and _rec(aborted).sleep_bytes == 0
+        assert aborted.pressure.writer_leases == ()
+    for bad in (301.0, -1.0):
+        violations = check_controller_invariants(_with_rec(grown, capture_remaining_mib=bad))
+        assert any("exceed capture budget" in v for v in violations)
+
+
+def test_r4_p2_ram_capture_needs_no_write_budget() -> None:
+    clock = FakeClock()
+    state = _think(_boot_active(make_controller(), clock), clock)
+    begun = _begin_capture(state, clock, sleep_bytes=0)
+    assert begun.accepted, begun.reason
+    state = _pause(begun.state, clock)
+    res = extend_capture_budget(
+        state,
+        "a1",
+        expected_epoch=_rec(state).state_epoch,
+        required_total_bytes=1024 * _MIB,
+        now_ms=clock.now_ms,
+    )
+    assert not res.accepted and res.reason == "invalid_target_tier"
+    done = _commit_capture(state, clock, 1024 * _MIB)
+    assert done.accepted and _rec(done.state).state == HibernationState.HIBERNATED_RAM
+    assert done.state.pressure == state.pressure
+    assert check_controller_invariants(done.state) == []
+
+
+@pytest.mark.parametrize("remaining", [None, 0, 1])
+def test_r4_p2_completion_without_running_op_is_rejected(remaining: int | None) -> None:
+    clock = FakeClock()
+    state = _boot_active(make_controller(), clock)
+    res = record_completed_op(
+        state,
+        "a1",
+        expected_epoch=_rec(state).state_epoch,
+        now_ms=clock.now_ms,
+        remaining_in_flight_ops=remaining,
+    )
+    assert not res.accepted and res.reason == "no_in_flight_ops"
+    assert res.state == state
+    assert _rec(res.state).unhinted_turn_id == _rec(state).unhinted_turn_id
+
+
+def test_r4_p2_unformattable_sink_error_keeps_committed_state() -> None:
+    class BadError(Exception):
+        def __str__(self) -> str:
+            raise RuntimeError("format failed")
+
+    def hostile(_: TransitionEvent) -> None:
+        raise BadError
+
+    clock = FakeClock()
+    state = _boot_active(make_controller(), clock)
+    epoch = _rec(state).state_epoch
+    res = begin_op(state, "a1", expected_epoch=epoch, now_ms=clock.now_ms, sink=hostile)
+    assert res.accepted and not res.events_dispatched
+    assert res.sink_error == "BadError: <unformattable>"
+    assert _rec(res.state).in_flight_ops == 1 and _rec(res.state).state_epoch == epoch + 1
+    assert len(res.events) == 1 and res.last_dispatched_seq == 0
 
 
 # ---------------------------------------------------------------------------
