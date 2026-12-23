@@ -440,6 +440,54 @@ def test_host_binaries_ignore_the_caller_path(
     assert runner._host_kvm_ready() and not runner.is_available()
 
 
+def test_verifier_lookup_ignores_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trusted, cwd = tmp_path / "trusted", tmp_path / "cwd"
+    for directory in (trusted, cwd):
+        directory.mkdir()
+        (directory / "verifier").write_text("#!/bin/sh\nexit 0\n")
+    monkeypatch.setattr(openswarm, "HOST_PATH", str(trusted))
+    monkeypatch.chdir(cwd)
+
+    def available(program: str) -> bool:
+        config = OpenSwarmRunnerConfig(verifier_command=(program,), require_host_kvm=False)
+        return OpenSwarmJailedRunner(config).is_available()
+
+    # A plain file here does not hide the installed program.
+    (trusted / "verifier").chmod(0o755)
+    (cwd / "verifier").chmod(0o644)
+    assert available("verifier") and available(str(trusted / "verifier"))
+    assert not available(str(cwd / "verifier"))
+    # A program here does not stand in for a missing one.
+    (cwd / "verifier").chmod(0o755)
+    (trusted / "verifier").unlink()
+    assert not available("verifier") and available(str(cwd / "verifier"))
+
+
+def test_openswarm_doctor_gets_the_host_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trusted, seen = tmp_path / "trusted", tmp_path / "seen"
+    trusted.mkdir()
+    for name in ("firecracker", "jailer", "openswarm"):
+        (trusted / name).write_text(f"#!/bin/sh\nprintf '%s' \"$1 $PATH\" > '{seen}'\n")
+        (trusted / name).chmod(0o755)
+    real_access = os.access
+
+    def access(path: str | Path, mode: int) -> bool:
+        return str(path) == "/dev/kvm" or real_access(path, mode)
+
+    def unused(_spec: str, _request: ExecutionRequest) -> ExecutionOutput:
+        raise AssertionError("must not run")
+
+    host_path = f"{trusted}:{openswarm.HOST_PATH}"
+    monkeypatch.setattr(openswarm.os, "access", access)
+    monkeypatch.setattr(openswarm, "HOST_PATH", host_path)
+    assert OpenSwarmBackend(unused).is_available()
+    assert seen.read_text() == f"doctor {host_path}"
+
+
 @pytest.mark.parametrize(
     ("label", "case"),
     [

@@ -10,7 +10,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -276,6 +275,43 @@ def test_signal_stops_every_command(tmp_path: Path, signum: signal.Signals, jobs
                 os.killpg(group, signal.SIGKILL)
 
 
+# Leaves a child that holds no pipe, signals the gate, then exits 0 at once.
+_QUICK_LEADER = """
+import os, subprocess, sys
+from pathlib import Path
+null = subprocess.DEVNULL
+sleeper = [sys.executable, "-c", "import time; time.sleep(120)"]
+subprocess.Popen(sleeper, stdin=null, stdout=null, stderr=null)
+Path(sys.argv[1]).write_text(str(os.getpgrp()))
+os.kill(os.getppid(), int(sys.argv[2]))
+"""
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_signal_stops_the_child_of_a_command_that_just_exited(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, signum: signal.Signals
+) -> None:
+    # No poll can expire first, so communicate() returns normally after the signal.
+    monkeypatch.setattr(gate, "CANCEL_POLL_SECONDS", 60.0)
+    monkeypatch.setattr(gate, "_cancel", False)
+    group_file = tmp_path / "group"
+    cmd = [sys.executable, "-c", _QUICK_LEADER, str(group_file), str(int(signum))]
+    try:
+        with gate._cancel_on_signals() as received:
+            with pytest.raises(gate.Cancelled):
+                gate._run_with_process_group_timeout(
+                    cmd, cwd=tmp_path, env=None, timeout_seconds=60.0
+                )
+            assert received == [signum] and not gate._active
+            group = int(group_file.read_text())
+            _until(lambda: not _group_exists(group))
+            received.clear()
+    finally:
+        if group_file.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(int(group_file.read_text()), signal.SIGKILL)
+
+
 def test_main_restores_signal_handlers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     before = [signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)]
     _capture_commands(monkeypatch, tmp_path, ["lint"])
@@ -294,7 +330,7 @@ def test_an_exception_in_a_parallel_run_stops_the_other_commands(
         return real_run(name, *args)
 
     monkeypatch.setattr(gate, "ROOT", tmp_path)
-    monkeypatch.setattr(gate, "_cancel", threading.Event())
+    monkeypatch.setattr(gate, "_cancel", False)
     monkeypatch.setattr(gate, "_run_gate", run)
     sleeper = [sys.executable, "-c", "import time; time.sleep(120)"]
     before = time.monotonic()

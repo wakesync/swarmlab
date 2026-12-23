@@ -613,11 +613,7 @@ class OpenSwarmJailedRunner:
             return False
         if self._executor is not None:
             return True
-        head = verifier_cmd[0]
-        head_path = Path(head)
-        if head_path.is_file():
-            return os.access(head_path, os.X_OK)
-        return shutil.which(head, path=HOST_PATH) is not None
+        return shutil.which(verifier_cmd[0], path=HOST_PATH) is not None
 
     def build_firecracker_vm_config(self) -> dict[str, object]:
         """Build a no-network Firecracker microVM machine configuration dictionary."""
@@ -970,7 +966,7 @@ class OpenSwarmBackend:
             result = subprocess.run(
                 (binary, "doctor"),
                 cwd="/",
-                env={"PATH": os.defpath},
+                env={"PATH": HOST_PATH},
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

@@ -386,8 +386,9 @@ class Cancelled(BaseException):
     """The run was interrupted. Not an ``Exception``, so no gate can report it as a result."""
 
 
-# Set once the run must stop. Commands poll it, and none starts afterwards.
-_cancel = threading.Event()
+# True once the run must stop. Commands poll it, and none starts afterwards. A plain bool, not
+# an Event: the signal handler sets it, and could deadlock on the lock inside Event.set().
+_cancel = False
 # Commands whose process group is not yet known to be gone.
 _active: set[subprocess.Popen[str]] = set()
 _active_lock = threading.Lock()
@@ -401,15 +402,17 @@ def _cancel_on_signals() -> Generator[list[int]]:
     handler only sets a flag: an exception raised from it could strike between starting a
     command and recording it.
     """
+    global _cancel
     received: list[int] = []
 
     def on_signal(signum: int, _frame: FrameType | None) -> None:
-        # Later signals must not interrupt the cleanup, nor re-enter Event.set().
+        global _cancel
+        # Only the first signal counts. Later ones must not interrupt the cleanup.
         if not received:
             received.append(signum)
-            _cancel.set()
+            _cancel = True
 
-    _cancel.clear()
+    _cancel = False
     previous = {
         signum: signal.signal(signum, on_signal) for signum in (signal.SIGINT, signal.SIGTERM)
     }
@@ -441,7 +444,7 @@ def _run_with_process_group_timeout(
     A timeout, a cancelled run and any other exception terminate all its descendants.
     """
     with _active_lock:
-        if _cancel.is_set():
+        if _cancel:
             raise Cancelled
         proc = subprocess.Popen(
             cmd,
@@ -463,11 +466,14 @@ def _run_with_process_group_timeout(
                     input=stdin_input,
                     timeout=max(0.001, min(remaining, CANCEL_POLL_SECONDS)),
                 )
+                # The leader is gone, but a child with redirected output may still run.
+                if _cancel:
+                    raise Cancelled
                 return proc.returncode, stdout_text, stderr_text, False
             except subprocess.TimeoutExpired:
                 # The next call resumes without losing output. Input may be passed only once.
                 stdin_input = None
-            if _cancel.is_set():
+            if _cancel:
                 raise Cancelled
             if time.monotonic() >= deadline:
                 stdout_text, stderr_text = _terminate_process_group(proc)
@@ -619,6 +625,7 @@ def _run_gates_parallel(
     A shard that fails is run again alone. If it then passes, the load broke it: that is an
     INFRA_FAIL, neither a pass nor a real failure.
     """
+    global _cancel
     before_hash, before_violations = _tree_digest()
     if before_violations:
         return [
@@ -638,7 +645,7 @@ def _run_gates_parallel(
         ]
         results = [future.result() for future in futures]
     except BaseException:
-        _cancel.set()
+        _cancel = True
         raise
     finally:
         # On success nothing is queued. Otherwise each worker first terminates its command.
