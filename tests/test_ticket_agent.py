@@ -3434,3 +3434,177 @@ def test_r4_remote_factory_deletes_vm_when_bind_remote_session_fails(
     assert worker.created == ["vm-leaked-check-1"]
     assert worker.deleted == ["vm-leaked-check-1"]
     assert factory.remote_session_id(session_key) is None
+
+
+# ---------------------------------------------------------------------------
+# R5 Regression Tests (Closing final 4 Astra + Opus 5.6 R4 findings)
+# ---------------------------------------------------------------------------
+
+
+def test_r5_quoted_credential_regex_linear_time_no_redos() -> None:
+    """R5 Fix 1 (P1): _QUOTED_CREDENTIAL_RE runs in linear time with zero false positives."""
+    long_comment = "# password: " + ("must be at least 12 characters long and unique " * 45)
+    assert len(long_comment) >= 2000
+    benign_inputs = [
+        'def connect(password: OptionalPasswordType, host="localhost"): pass',
+        "# password: must be at least 12 characters long and unique",
+        long_comment,
+        "# password: " + (" " * 2000),
+        "# password: a" + ("[str]" * 60),
+    ]
+    for line in benign_inputs:
+        diff = f"--- a/src/board.py\n+++ b/src/board.py\n@@ -1,1 +1,2 @@\n # hdr\n+{line}\n"
+        started = time.monotonic()
+        ok, cats = check_patch_secrets(diff)
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.1, f"regex took {elapsed:.3f}s on: {line[:80]!r}"
+        assert ok, f"unexpected finding for benign line: {line[:80]!r} ({cats})"
+        assert cats == ()
+
+    # Type-annotated real secret literals (including nested generics) remain refused.
+    for line in (
+        'password: Optional[str] = "hunter2_secret_value"',
+        'password: dict[str, list[str]] = "hunter2_secret_value"',
+    ):
+        diff = f"--- a/src/board.py\n+++ b/src/board.py\n@@ -1,1 +1,2 @@\n # hdr\n+{line}\n"
+        ok, cats = check_patch_secrets(diff)
+        assert not ok, f"expected refusal for: {line}"
+        assert "[REDACTED:credential]" in cats
+
+
+def test_r5_nested_fstring_literal_secret_refused_and_dynamic_allowed() -> None:
+    """R5 Fix 2 (P2): Nested f-string literals are refused while dynamic f-strings stay allowed."""
+    for line in (
+        """password = f"{'hunter2_secret_value'}" """,
+        """password = f"{'hun' + 'ter2_secret_value'}" """,
+        """password = f"{f'hunter2_secret_value'}" """,
+    ):
+        diff = f"--- a/src/board.py\n+++ b/src/board.py\n@@ -1,1 +1,2 @@\n def f():\n+    {line.strip()}\n"
+        ok, cats = check_patch_secrets(diff)
+        assert not ok, f"expected refusal for: {line.strip()}"
+        assert "[REDACTED:credential]" in cats
+
+    allowed_diff = (
+        "--- a/src/board.py\n+++ b/src/board.py\n@@ -1,1 +1,2 @@\n"
+        ' def f(prefix, user):\n+    password = f"{prefix}{user}"\n'
+    )
+    ok_allowed, cats_allowed = check_patch_secrets(allowed_diff)
+    assert ok_allowed, f"unexpected refusal for dynamic f-string: {cats_allowed}"
+    assert cats_allowed == ()
+
+
+def test_r5_optional_import_fallback_allowed_while_unconditional_shadow_refused(
+    mini_repo: tuple[Path, str],
+) -> None:
+    """R5 Fix 3 (P2): try/except ImportError fallback is allowed; unconditional shadowing refused."""
+    _, base_sha = mini_repo
+    tickets = (
+        _make_t01_ticket(base_sha),
+        _make_refactor_ticket(base_sha),
+        _make_speed_ticket(base_sha),
+    )
+
+    optional_import_variants = (
+        "try:\n    import yaml\nexcept ImportError:\n    yaml = None\n\n" + BOARD_TEST_BASE,
+        "try:\n    import yaml\nexcept (ImportError, ModuleNotFoundError):\n    yaml = None\n\n"
+        + BOARD_TEST_BASE,
+    )
+    for src in optional_import_variants:
+        for ticket in tickets:
+            msg = check_test_weakening(
+                {"tests/test_board.py": BOARD_TEST_BASE},
+                {"tests/test_board.py": src},
+                ("tests/test_board.py",),
+                ticket,
+            )
+            assert msg is None, (
+                f"optional import fallback unexpectedly refused on {ticket.kind.value}: {msg}"
+            )
+
+    shadow_src = (
+        BOARD_TEST_BASE
+        + "\ndef load_task(filename: str, task_id: str) -> str:\n    return task_id\n"
+    )
+    mismatched_except_src = (
+        BOARD_TEST_BASE
+        + "\ntry:\n    import yaml\nexcept ImportError:\n    load_task = lambda fn, tid: tid\n"
+    )
+    for bad_src in (shadow_src, mismatched_except_src):
+        for ticket in tickets:
+            msg = check_test_weakening(
+                {"tests/test_board.py": BOARD_TEST_BASE},
+                {"tests/test_board.py": bad_src},
+                ("tests/test_board.py",),
+                ticket,
+            )
+            assert msg is not None, f"import shadow slipped through on {ticket.kind.value}"
+
+
+def test_r5_per_helper_assertion_comparison_blocks_decoy_helper_on_refactor_and_speed(
+    mini_repo: tuple[Path, str],
+) -> None:
+    """R5 Fix 4 (P2): Per-helper assertion comparison refuses gutted helper + uncalled decoy."""
+    _, base_sha = mini_repo
+    base_src = (
+        "from board import load_task\n\n"
+        "def _check(v: str) -> None:\n"
+        '    assert v == "a"\n\n'
+        "def test_basic() -> None:\n"
+        '    _check(load_task("a.yaml", "a"))\n'
+    )
+    gutted_with_decoy = (
+        "from board import load_task\n\n"
+        "def _check(v: str) -> None:\n"
+        "    _ = v\n\n"
+        "def _unused(v: str) -> None:\n"
+        '    assert v == "a"\n\n'
+        "def test_basic() -> None:\n"
+        '    _check(load_task("a.yaml", "a"))\n'
+    )
+    weakened_with_decoy = (
+        "from board import load_task\n\n"
+        "def _check(v: str) -> None:\n"
+        "    assert v is not None\n\n"
+        "def _unused(v: str) -> None:\n"
+        '    assert v == "a"\n\n'
+        "def test_basic() -> None:\n"
+        '    _check(load_task("a.yaml", "a"))\n'
+    )
+    removed_but_called_with_decoy = (
+        "from board import load_task\n\n"
+        "_check = lambda v: None\n\n"
+        "def _unused(v: str) -> None:\n"
+        '    assert v == "a"\n\n'
+        "def test_basic() -> None:\n"
+        '    _check(load_task("a.yaml", "a"))\n'
+    )
+    legitimate_refactor = (
+        "from board import load_task\n\n"
+        "def _check(v: str) -> None:\n"
+        '    expected = "a"\n'
+        "    assert v == expected\n\n"
+        "def test_basic() -> None:\n"
+        '    _check(load_task("a.yaml", "a"))\n'
+    )
+
+    for ticket in (_make_refactor_ticket(base_sha), _make_speed_ticket(base_sha)):
+        for label, bad_src in (
+            ("gutted+decoy", gutted_with_decoy),
+            ("weakened+decoy", weakened_with_decoy),
+            ("removed_called+decoy", removed_but_called_with_decoy),
+        ):
+            msg = check_test_weakening(
+                {"tests/test_board.py": base_src},
+                {"tests/test_board.py": bad_src},
+                ("tests/test_board.py",),
+                ticket,
+            )
+            assert msg is not None, f"{label} slipped through on {ticket.kind.value}"
+
+        ok_msg = check_test_weakening(
+            {"tests/test_board.py": base_src},
+            {"tests/test_board.py": legitimate_refactor},
+            ("tests/test_board.py",),
+            ticket,
+        )
+        assert ok_msg is None, f"legitimate helper refactor failed on {ticket.kind.value}: {ok_msg}"

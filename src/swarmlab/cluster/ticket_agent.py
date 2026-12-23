@@ -1371,10 +1371,10 @@ def _count_test_deletions_or_overwrites(tree: ast.Module, known_test_names: set[
     return count
 
 
-def _imported_names(tree: ast.Module) -> set[str]:
-    """Return top-level names imported by ``import`` / ``from ... import ...``."""
+def _imported_names_in_stmts(stmts: Sequence[ast.stmt]) -> set[str]:
+    """Return names imported by ``import`` / ``from ... import ...`` within ``stmts``."""
     names: set[str] = set()
-    stack: list[ast.stmt] = list(tree.body)
+    stack: list[ast.stmt] = list(stmts)
     while stack:
         stmt = stack.pop()
         if isinstance(stmt, ast.Import):
@@ -1401,40 +1401,68 @@ def _imported_names(tree: ast.Module) -> set[str]:
     return names
 
 
+def _imported_names(tree: ast.Module) -> set[str]:
+    """Return top-level names imported by ``import`` / ``from ... import ...``."""
+    return _imported_names_in_stmts(tree.body)
+
+
+def _is_import_error_handler(handler: ast.ExceptHandler) -> bool:
+    """Return True if ``handler`` catches only ``ImportError`` / ``ModuleNotFoundError``."""
+    if handler.type is None:
+        return False
+    allowed = frozenset(
+        {
+            "ImportError",
+            "ModuleNotFoundError",
+            "builtins.ImportError",
+            "builtins.ModuleNotFoundError",
+        }
+    )
+    if isinstance(handler.type, ast.Tuple):
+        return bool(handler.type.elts) and all(
+            _dotted_name(elt) in allowed for elt in handler.type.elts
+        )
+    return _dotted_name(handler.type) in allowed
+
+
 def _count_import_shadows(tree: ast.Module, imported: set[str]) -> int:
     """Count module-level definitions/assignments shadowing imported symbols."""
     if not imported:
         return 0
     count = 0
-    stack: list[ast.stmt] = list(tree.body)
+    stack: list[tuple[ast.stmt, frozenset[str]]] = [(s, frozenset()) for s in tree.body]
     while stack:
-        stmt = stack.pop()
+        stmt, exempt = stack.pop()
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             if stmt.name in imported:
                 count += 1
         elif isinstance(stmt, ast.Assign):
             for target in stmt.targets:
                 for name in _assigned_target_names(target):
-                    if name in imported:
+                    if name in imported and name not in exempt:
                         count += 1
         elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
             for name in _assigned_target_names(stmt.target):
-                if name in imported:
+                if name in imported and name not in exempt:
                     count += 1
         elif isinstance(stmt, (ast.If, ast.While, ast.For, ast.AsyncFor)):
-            stack.extend(stmt.body)
-            stack.extend(stmt.orelse)
+            stack.extend((s, exempt) for s in stmt.body)
+            stack.extend((s, exempt) for s in stmt.orelse)
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
-            stack.extend(stmt.body)
+            stack.extend((s, exempt) for s in stmt.body)
         elif isinstance(stmt, ast.Try):
-            stack.extend(stmt.body)
+            stack.extend((s, exempt) for s in stmt.body)
+            try_imported = _imported_names_in_stmts(stmt.body)
             for handler in stmt.handlers:
-                stack.extend(handler.body)
-            stack.extend(stmt.orelse)
-            stack.extend(stmt.finalbody)
+                handler_exempt = (
+                    exempt | try_imported if _is_import_error_handler(handler) else exempt
+                )
+                stack.extend((s, handler_exempt) for s in handler.body)
+            stack.extend((s, exempt) for s in stmt.orelse)
+            stack.extend((s, exempt) for s in stmt.finalbody)
         elif isinstance(stmt, ast.Match):
             for case in stmt.cases:
-                stack.extend(case.body)
+                stack.extend((s, exempt) for s in case.body)
     return count
 
 
@@ -1669,6 +1697,25 @@ def _collect_helper_functions(
     return found
 
 
+def _is_helper_called(tree: ast.Module, helper_name: str) -> bool:
+    """Return True if ``helper_name`` appears as a call target anywhere in ``tree``."""
+    leaf = helper_name.rsplit(".", 1)[-1]
+    is_method = "." in helper_name
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if is_method:
+            if _dotted_name(node.func) == helper_name or (
+                isinstance(node.func, ast.Attribute) and node.func.attr == leaf
+            ):
+                return True
+        elif (isinstance(node.func, ast.Name) and node.func.id == helper_name) or (
+            isinstance(node.func, ast.Attribute) and node.func.attr == helper_name
+        ):
+            return True
+    return False
+
+
 def _collect_test_classes(tree: ast.Module) -> dict[str, ast.ClassDef]:
     return {
         stmt.name: stmt
@@ -1822,6 +1869,8 @@ def check_test_weakening(
         if removed:
             return f"test weakening: removed test(s) {', '.join(removed)} in {path!r}"
 
+        base_helpers = _collect_helper_functions(base_tree)
+        patched_helpers = _collect_helper_functions(patched_tree)
         if immutable_existing:
             base_classes = _collect_test_classes(base_tree)
             patched_classes = _collect_test_classes(patched_tree)
@@ -1836,8 +1885,6 @@ def check_test_weakening(
                         f"test weakening: modified decorators on existing test class "
                         f"{cls_name!r} in {path!r} (immutable for {ticket.kind.value})"
                     )
-            base_helpers = _collect_helper_functions(base_tree)
-            patched_helpers = _collect_helper_functions(patched_tree)
             for helper_name, base_helper in sorted(base_helpers.items()):
                 patched_helper = patched_helpers.get(helper_name)
                 if patched_helper is None:
@@ -1870,6 +1917,39 @@ def check_test_weakening(
                                 f"test weakening: modified parametrize input {ref!r} used by "
                                 f"existing test {name!r} in {path!r}"
                             )
+        else:
+            for helper_name, base_helper in sorted(base_helpers.items()):
+                base_h_asserts = _count_real_assertions(base_helper, base_aliases, strict=False)
+                base_h_strict = _count_real_assertions(base_helper, base_aliases, strict=True)
+                patched_helper = patched_helpers.get(helper_name)
+                if patched_helper is None:
+                    if base_h_asserts > 0 and _is_helper_called(patched_tree, helper_name):
+                        return (
+                            f"test weakening: removed assertion-bearing helper {helper_name!r} "
+                            f"still called in {path!r}"
+                        )
+                    continue
+                if _count_or_asserts(patched_helper) > _count_or_asserts(base_helper):
+                    return (
+                        f"test weakening: boolean 'or' added to assertion in helper "
+                        f"{helper_name!r} ({path!r})"
+                    )
+                patched_h_asserts = _count_real_assertions(
+                    patched_helper, patched_aliases, strict=False
+                )
+                if patched_h_asserts < base_h_asserts:
+                    return (
+                        f"test weakening: deleted/weakened assertion in helper {helper_name!r} "
+                        f"({path!r}: {patched_h_asserts} < {base_h_asserts})"
+                    )
+                patched_h_strict = _count_real_assertions(
+                    patched_helper, patched_aliases, strict=True
+                )
+                if patched_h_strict < base_h_strict:
+                    return (
+                        f"test weakening: weakened assertion (e.g. 'is not None') in helper "
+                        f"{helper_name!r} ({path!r}: {patched_h_strict} < {base_h_strict})"
+                    )
 
         for name, base_fn in sorted(base_fns.items()):
             patched_fn = patched_fns[name]
@@ -2024,7 +2104,7 @@ _PATCH_SECRET_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 # signatures like ``def connect(password: str, host="localhost")`` are never matched.
 _QUOTED_CREDENTIAL_RE = re.compile(
     r"""(?i)\b(?:password|secret)"""
-    r"""(?:[ \t]*:[ \t]*(?:[A-Za-z0-9_.| ]+|\[[A-Za-z0-9_.\[\]|, ]+\])+[ \t]*=|[ \t]*[:=])[ \t]*"""
+    r"""(?:[ \t]*:[ \t]*[A-Za-z0-9_.](?:[A-Za-z0-9_.| \t]|\[(?:[A-Za-z0-9_.|, \t]|\[[A-Za-z0-9_.|, \t]+\])+\])*=|[ \t]*[:=])[ \t]*"""
     r"""(?:\([ \t]*)*"""
     r"""(?P<prefix>[rRuUbBfF]{0,2})"""
     r"""(?P<lit>"""
@@ -2133,10 +2213,17 @@ def _extract_literal_secret(expr: ast.expr) -> str | None:
                 return decoded
             return None
         return None
+    if isinstance(expr, ast.FormattedValue):
+        return _extract_literal_secret(expr.value)
     if isinstance(expr, ast.JoinedStr):
-        parts = [
-            v.value for v in expr.values if isinstance(v, ast.Constant) and isinstance(v.value, str)
-        ]
+        parts: list[str] = []
+        for v in expr.values:
+            if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                parts.append(v.value)
+            elif isinstance(v, ast.FormattedValue):
+                inner = _extract_literal_secret(v.value)
+                if inner is not None:
+                    parts.append(inner)
         joined = "".join(parts)
         stripped = joined.strip()
         if stripped and not _REDACTED_TAG_RE.fullmatch(stripped):
