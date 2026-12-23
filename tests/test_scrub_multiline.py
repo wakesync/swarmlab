@@ -2602,3 +2602,99 @@ def test_issue198_review_long_unclosed_interpolations_scale_linearly(
         small, large = best(fn, 40_000), best(fn, 160_000)
         assert large < max(0.25, small * 8.0), (name, unit, small, large)
         assert large < 3.0, (name, unit, large)
+
+
+@pytest.mark.parametrize(
+    ("head", "unit", "tail"),
+    [
+        ('\U0001f680f"', "{pwd=0 ", ""),
+        ('\U0001f680"', "${pwd=0 ", ""),
+        ('\U0001f680"', "pwd=(x ", "a" * 300 + '")'),
+    ],
+)
+def test_issue198_r3_ucs4_unclosed_openers_scale_linearly(head: str, unit: str, tail: str) -> None:
+    """Delimiter lookups stay amortized O(1) when the delimiter is absent or out of bounds."""
+
+    def best(fn: Callable[[str], tuple[str, int]], size: int) -> float:
+        text = head + unit * (size // len(unit)) + tail
+        samples: list[float] = []
+        for _ in range(2):
+            start = time.perf_counter()
+            fn(text)
+            samples.append(time.perf_counter() - start)
+        return min(samples)
+
+    for name, fn, _ in _R198_FNS:
+        t40, t160, t640 = best(fn, 40_000), best(fn, 160_000), best(fn, 640_000)
+        assert t160 < max(0.25, t40 * 7.0), (name, unit, t40, t160)
+        assert t640 < max(0.25, t160 * 7.0), (name, unit, t160, t640)
+
+
+@pytest.mark.parametrize("sep", ["\n", " ; "])
+def test_issue198_r3_matcher_budget_starvation_fails_closed(sep: str) -> None:
+    """A pathological prefix never starves a later line, or the rest of its own line."""
+    line1 = 'f"' + "{ " * 20 + "a" * 5000 + ' password=1 "' + "}"
+    line2 = 'x = f"{"' + "B" * 300 + f' "}} password={{os.getenv("DB_PASS", "{_R198_SEC}")}}"'
+    for name, fn, _ in _R198_FNS:
+        out, count = fn(line1 + sep + line2)
+        assert count >= 1 and _R198_SEC not in out, (name, out[-120:])
+        assert fn(out) == (out, 0), name
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        'x = f"password={" and ".join(["a", "@"])}"',
+        'x = f"password={" or ".join(["a", "@"])}"',
+        'x = f"password={d.get(", key", "@")}"',
+        'x = f"password={d.get("+ key", "@")}"',
+        'x = f"password={os.getenv("DB_PASS", "+ @" )}"',
+        'x = f"password={os.getenv("DB_PASS", " or @" + "x")}"',
+        'export C="password=${DB_PASS:-pre" @"suf}"',
+        'export C="password=${DB_PASS:-", @" }"',
+        'x = f"password={" + @ + "}"',
+        'export C="password=${DB_PASS:-pre" && "@}"',
+    ],
+)
+def test_issue198_r3_operator_like_nested_quotes_never_leak(payload: str) -> None:
+    """Operators inside a nested literal do not make it look like code between strings."""
+    for name, fn, _ in _R198_FNS:
+        out, count = fn(payload.replace("@", _R198_SEC))
+        assert count == 1 and _R198_SEC not in out, (name, payload, out)
+        assert out.endswith(']"'), (name, payload, out)
+        assert fn(out) == (out, 0), (name, out)
+
+
+@pytest.mark.parametrize(
+    ("payload", "secret"),
+    [
+        ("PASSWORD=$(echo '@')", "demo%1234"),
+        ("PASSWORD=$(echo '@')", "demo$1234"),
+        ("PASSWORD=$(echo '@')", "demo`1234"),
+        ('PASSWORD=$(echo "@")', "demo\\$1234"),
+        ('export C="password=$(echo "@")"', "my%secret12345"),
+        ('export C="password=$(printf "%s" "@")"', "my%secret12345"),
+        ("PASSWORD=$(printf '%s' '@')", "-my%secret12345"),
+    ],
+)
+def test_issue198_r3_echo_printf_literals_redact(payload: str, secret: str) -> None:
+    for name, fn, _ in _R198_FNS:
+        out, count = fn(payload.replace("@", secret))
+        assert count == 1 and secret not in out, (name, payload, out)
+        assert fn(out) == (out, 0), (name, out)
+
+
+@pytest.mark.parametrize(
+    "clean",
+    [
+        'export C="password=$(echo "$DB_PASS")"',
+        'export C="password=$(printf "%s" "$DB_PASS")"',
+        'export C="password=$(vault read "secret/foo")"',
+        'PASSWORD=$(printf "%s\\n" "$X")',
+        'PASSWORD=$(echo -n "${DB_PASS}")',
+        "PASSWORD=$(echo `cat /run/pw`)",
+    ],
+)
+def test_issue198_r3_echo_printf_expansions_untouched(clean: str) -> None:
+    for name, fn, _ in _R198_FNS:
+        assert fn(clean) == (clean, 0), (name, clean)

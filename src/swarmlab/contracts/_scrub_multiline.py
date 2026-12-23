@@ -1568,15 +1568,21 @@ _PY_QUOTE_OPEN_PREV: Final[str] = "([{,=+-*/%|&<>:!~^@\"'"
 _PY_KEYWORD_TAIL_RE: Final[re.Pattern[str]] = re.compile(
     r"(?<![A-Za-z0-9_])(?:or|if|in|is|and|not|else|await|yield|lambda)$"
 )
-_CROSSING_OP_HEAD_RE: Final[re.Pattern[str]] = re.compile(
-    r"[ \t]*(?:&&|\|\||>>|[;,+|&<>])(?:[ \t]|$)|[ \t]+(?:if|else|for|and|or)[ \t]"
-)
-_CROSSING_OP_TAIL_RE: Final[re.Pattern[str]] = re.compile(r"(?:&&|\|\||[;,+|&])[ \t]*$")
-_CROSSING_MID_WORD_STARTS: Final[tuple[str, ...]] = tuple(" \t;,+&|<>)")
+_CROSSING_CLOSE_PREV: Final[str] = " \t;,+&|<>="
+_CROSSING_SHELL_OP_RE: Final[re.Pattern[str]] = re.compile(r"[ \t]*[;|&<>]")
+_CROSSING_SHELL_ARG_RE: Final[re.Pattern[str]] = re.compile(r"[ \t]+(?:-|[A-Za-z_][A-Za-z0-9_]*=)")
+_CROSSING_PY_CONCAT_RE: Final[re.Pattern[str]] = re.compile(r"[ \t]*\+[ \t]*[a-z_.]+[ \t]*\+[ \t]*")
+_WORD6_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_]{6,}")
 _ECHO_CMD_RE: Final[re.Pattern[str]] = re.compile(r"[ \t]*(echo|printf)(?=[ \t])")
 _SHELL_WORD_RE: Final[re.Pattern[str]] = re.compile(
     r"""(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|[^\s"'\\|;&<>()])+"""
 )
+_ECHO_FLAG_RE: Final[re.Pattern[str]] = re.compile(r"-[neEv]+|--")
+# Single-quoted runs and backslash escapes never expand; only ``exp`` does.
+_SHELL_EXPANSION_RE: Final[re.Pattern[str]] = re.compile(
+    r"""\\.|(?P<sq>'[^']*')|(?P<dq>"(?:\\.|[^"\\])*")|(?P<exp>\$[\w{(@*#?$!-]|`)"""
+)
+_DQ_EXPANSION_RE: Final[re.Pattern[str]] = re.compile(r"\\.|(?P<exp>\$[\w{(@*#?$!-]|`)")
 _UNQUOTED_STOP_EQ_RE: Final[re.Pattern[str]] = re.compile(r"[ \t\r\n,;&]")
 _UNQUOTED_STOP_COLON_RE: Final[re.Pattern[str]] = re.compile(r"[ \t\r\n,;]")
 _QUOTE_SCAN_RE: Final[re.Pattern[str]] = re.compile(r'"""|\'\'\'|["\'#\n\\]')
@@ -1915,17 +1921,20 @@ def _nested_quote_crosses_outer(s: str, open_q: int, close_q: int, *, mid_word: 
     """Return True if ``s[open_q:close_q + 1]`` is code *between* two strings, not a nested one.
 
     An unclosed ``${``/``{`` makes the outer string's closing quote pair up with the
-    next string's opening quote, e.g. ``" && echo "`` or ``" + "``.
+    next string's opening quote, e.g. ``" && echo "``. A quote at a valid expression
+    start is presumed nested, and secret-shaped text is never left outside the span.
     """
-    head = s[open_q + 1 : min(close_q, open_q + 65)]
-    tail = s[max(open_q + 1, close_q - 64) : close_q]
+    if s[close_q - 1] not in _CROSSING_CLOSE_PREV:
+        return False
     nxt = s[close_q + 1]
-    if _CROSSING_OP_HEAD_RE.match(head) is not None:
-        has_word = _ALNUM_RE.search(head) is not None or _ALNUM_RE.search(tail) is not None
-        if nxt in ")]}":
-            return mid_word or (has_word and _CROSSING_OP_TAIL_RE.search(tail) is not None)
-        return has_word or mid_word or nxt.isalnum() or nxt == "_"
-    return mid_word and head[:1] in _CROSSING_MID_WORD_STARTS and nxt not in ")]}"
+    if not mid_word:
+        return nxt == "}" and _CROSSING_PY_CONCAT_RE.fullmatch(s, open_q + 1, close_q) is not None
+    if _CROSSING_SHELL_OP_RE.match(s, open_q + 1, close_q) is None and (
+        nxt in ")]}" or _CROSSING_SHELL_ARG_RE.match(s, open_q + 1, close_q) is None
+    ):
+        return False
+    words = _WORD6_RE.finditer(s, open_q + 1, min(len(s), close_q + 65))
+    return not any(_looks_like_secret_lhs(w.group(0)) for w in words)
 
 
 def _scan_matching_bracket(
@@ -1974,7 +1983,7 @@ def _scan_matching_bracket(
             if close_q < 0 or close_q + 1 >= end_limit:
                 return -1, end_limit
             if _nested_quote_crosses_outer(s, i, close_q, mid_word=mid_word):
-                return -1, i
+                return -1, close_q
             i = close_q + 1
             continue
         if in_quote is not None:
@@ -2068,22 +2077,32 @@ def _find_matching_bracket(
 class _BracketMatcher:
     """Line-bounded bracket matcher whose total long-range work is capped at O(N).
 
-    Matches within ``_NEAR_BRACKET_SPAN`` chars are free. Longer scans draw on a budget
-    linear in the text length, so repeated unclosed openers cannot go quadratic.
+    Matches within ``_NEAR_BRACKET_SPAN`` chars are free. Longer scans draw on a per-line
+    budget linear in the line length, so repeated unclosed openers cannot go quadratic
+    and one pathological line cannot starve later lines.
     """
 
-    __slots__ = ("_state", "budget")
+    __slots__ = ("_budget", "_line_end", "state")
 
     def __init__(self, text: str) -> None:
-        self._state = _ScanState(text)
-        self.budget = 8 * len(text) + 4096
+        self.state = _ScanState(text)
+        self._line_end = -1
+        self._budget = 0
+
+    def has_budget(self, open_idx: int) -> bool:
+        """Return True if long scans are still allowed on the line holding ``open_idx``."""
+        line_end = self.state.line_end_at(open_idx)
+        if line_end != self._line_end:
+            self._line_end = line_end
+            self._budget = max(4096, 8 * (line_end - open_idx))
+        return self._budget > 0
 
     def find(
         self, open_idx: int, le: int, *, outer_q: str | None, allow_same_quote: bool
     ) -> tuple[int, bool]:
         """Return ``(close_idx, exhausted)``; ``exhausted`` means no budget was left to decide."""
-        text = self._state.text
-        if self._state.next_delim(_OPENER_TO_CLOSER[text[open_idx]], open_idx + 1) >= le:
+        text = self.state.text
+        if self.state.next_delim(_OPENER_TO_CLOSER[text[open_idx]], open_idx + 1) >= le:
             return -1, False
         near = min(le, open_idx + _NEAR_BRACKET_SPAN)
         close, stop = _scan_matching_bracket(
@@ -2091,12 +2110,12 @@ class _BracketMatcher:
         )
         if close >= 0 or stop < near or near >= le:
             return close, False
-        if self.budget <= 0:
+        if not self.has_budget(open_idx):
             return -1, True
         close, stop = _scan_matching_bracket(
             text, open_idx, le, outer_q=outer_q, allow_same_quote=allow_same_quote
         )
-        self.budget -= stop - open_idx
+        self._budget -= stop - open_idx
         return close, False
 
 
@@ -2216,7 +2235,6 @@ def _advance_outer_quote(
     le = len(text) if line_end is None else line_end
     if matcher is None:
         matcher = _BracketMatcher(text)
-    next_q_cache: tuple[str, int, int] = ("", -1, -1)
     while q_pos < target:
         if q_open is not None:
             if len(q_open) == 1 and (q_is_fstring or q_open == '"'):
@@ -2237,22 +2255,18 @@ def _advance_outer_quote(
                     continue
                 open_idx = start_c if tok_c == "{" else start_c + 1
                 # Only probe for nested-quote brackets if `q_open` appears later on the line.
-                cq_ch, cq_from, cq_found = next_q_cache
-                if (
-                    cq_ch == q_open
-                    and cq_from <= open_idx + 1
-                    and (cq_found < 0 or open_idx + 1 <= cq_found)
-                ):
-                    next_q = cq_found
-                else:
-                    next_q = text.find(q_open, open_idx + 1, le)
-                    next_q_cache = (q_open, open_idx + 1, next_q)
-                if (
-                    next_q >= 0
-                    and depth < _MAX_NESTED_INTERPOLATION
-                    and (next_q < open_idx + _NEAR_BRACKET_SPAN or matcher.budget > 0)
-                ):
-                    m_end, _ = matcher.find(open_idx, le, outer_q=q_open, allow_same_quote=True)
+                # A single-quoted string never spans lines, even when catching up over several.
+                q_le = min(le, matcher.state.line_end_at(open_idx))
+                next_q = matcher.state.next_delim(q_open, open_idx + 1)
+                if next_q < q_le and depth < _MAX_NESTED_INTERPOLATION:
+                    m_end, exhausted = -1, True
+                    if next_q < open_idx + _NEAR_BRACKET_SPAN or matcher.has_budget(open_idx):
+                        m_end, exhausted = matcher.find(
+                            open_idx, q_le, outer_q=q_open, allow_same_quote=True
+                        )
+                    if exhausted and next_q < target:
+                        # Undecidable: fail closed by allowing nested quotes at `target`.
+                        return target, q_open, True, None
                     if m_end >= 0:
                         if m_end < target:
                             q_pos = m_end + 1
@@ -2521,9 +2535,11 @@ def _scan_secret_expr_token_end(
     text = state.text
 
     def match(idx: int, allow_same_quote: bool) -> int:
-        close, exhausted = matcher.find(idx, le, outer_q=outer_q, allow_same_quote=allow_same_quote)
+        bound = le if allow_same_quote or outer_limit is None else outer_limit
+        close, exhausted = matcher.find(
+            idx, bound, outer_q=outer_q, allow_same_quote=allow_same_quote
+        )
         if exhausted:
-            bound = le if allow_same_quote or outer_limit is None else outer_limit
             close = text.rfind(_OPENER_TO_CLOSER[text[idx]], idx + 1, bound)
         return close
 
@@ -2717,6 +2733,17 @@ def _is_bare_shell_var_ref(expr: str) -> bool:
     return m is not None and not _looks_like_secret_lhs(m.group(1))
 
 
+def _has_shell_expansion(word: str) -> bool:
+    """Return True if a shell word has an unescaped ``$``/backtick expansion outside ``'...'``."""
+    for m in _SHELL_EXPANSION_RE.finditer(word):
+        if m.group("exp") is not None:
+            return True
+        dq = m.group("dq")
+        if dq is not None and any(d.group("exp") for d in _DQ_EXPANSION_RE.finditer(dq)):
+            return True
+    return False
+
+
 def _is_literal_echo_substitution(
     line_rest: str, *, outer_q: str | None = None, allow_same_quote: bool = False
 ) -> bool:
@@ -2732,6 +2759,8 @@ def _is_literal_echo_substitution(
     if close_idx < 0:
         return False
     pos = cmd_m.end()
+    is_format = cmd_m.group(1) == "printf"
+    in_flags = True
     while pos < close_idx:
         if line_rest[pos] in " \t":
             pos += 1
@@ -2740,11 +2769,16 @@ def _is_literal_echo_substitution(
         if word_m is None:
             return False
         pos = word_m.end()
-        word = word_m.group(0).replace('"', "").replace("'", "")
+        raw = word_m.group(0)
+        word = raw.replace('"', "").replace("'", "")
+        if in_flags and _ECHO_FLAG_RE.fullmatch(word) is not None:
+            continue
+        in_flags = False
+        skip_format, is_format = is_format and "%" in word, False
         if (
             len(word) >= 4
-            and not word.startswith("-")
-            and not any(ch in word for ch in "$`%")
+            and not skip_format
+            and not _has_shell_expansion(raw)
             and not _is_already_redacted_value(word)
         ):
             return True
