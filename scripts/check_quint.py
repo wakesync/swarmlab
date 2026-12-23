@@ -23,6 +23,7 @@ THIN = "dm_thin_storage"
 NET = "v2_network_grants"
 FLEET = "fleet_runner_lifecycle"
 GW = "gateway_lease_lifecycle"
+HIBERNATION = "vm_hibernation_lifecycle"
 FIXED = {
     "relay_lineage": (
         (
@@ -145,6 +146,27 @@ FIXED = {
             "crashedDuringClosing",
         ),
     ),
+    HIBERNATION: (
+        (
+            "inv_unique_runnable_owner",
+            "inv_no_stale_thaw",
+            "inv_bounded_tokens_and_debt",
+            "inv_no_unpinned_dependency",
+            "inv_matched_disk_mem_epoch",
+            "inv_terminal_monotonic",
+            "inv_no_witness_sleep",
+        ),
+        (
+            "hibernatedRam",
+            "demotedNvme",
+            "thawedActive",
+            "wakeCoalesced",
+            "enospcHandled",
+            "quarantinedDebt",
+            "witnessRanWhileSleeping",
+            "deleteRaced",
+        ),
+    ),
 }
 # Quint names violations only for multiple checks. Pair RLVR targets with
 # capacity; ticket controls check every fixed invariant. Require exactly one failure.
@@ -195,6 +217,13 @@ CONTROLS = (
     (TICKET, "wrongReceiptStep", 35, "inv_receipt_identity"),
     (TICKET, "buggyStep", 35, "inv_commit_before_launch"),
     (TICKET, "doubleSettleStep", 35, "inv_single_settlement"),
+    (HIBERNATION, "buggyDualOwnerStep", 35, "inv_unique_runnable_owner"),
+    (HIBERNATION, "buggyStaleThawStep", 35, "inv_no_stale_thaw"),
+    (HIBERNATION, "buggyDoubleReleaseStep", 35, "inv_bounded_tokens_and_debt"),
+    (HIBERNATION, "buggyUnpinBaseStep", 35, "inv_no_unpinned_dependency"),
+    (HIBERNATION, "buggyEpochMismatchStep", 35, "inv_matched_disk_mem_epoch"),
+    (HIBERNATION, "buggyReviveTerminalStep", 35, "inv_terminal_monotonic"),
+    (HIBERNATION, "buggyWitnessSleepStep", 35, "inv_no_witness_sleep"),
 )
 
 
