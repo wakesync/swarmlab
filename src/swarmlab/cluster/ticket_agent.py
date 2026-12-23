@@ -102,6 +102,7 @@ __all__ = [
     "build_ticket_messages",
     "check_patch_secrets",
     "check_test_weakening",
+    "safe_scrub",
     "validate_candidate_patch",
     "validate_write_path",
 ]
@@ -285,7 +286,8 @@ def _sanitize_utf8(text: object) -> str:
     return raw.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
-def _safe_scrub(text: str, *, limit: int | None = None) -> str:
+def safe_scrub(text: str, *, limit: int | None = None) -> str:
+    """Redact secrets, emails and home paths. A scrubber failure redacts everything."""
     safe_text = _sanitize_utf8(text)
     try:
         cleaned, _ = scrub_text(safe_text)
@@ -358,7 +360,7 @@ def build_ticket_messages(entry: Entry) -> list[dict[str, object]]:
         ]
     )
     if entry.feedback.strip():
-        scrubbed_fb = _safe_scrub(entry.feedback.strip(), limit=_MAX_FEEDBACK_CHARS)
+        scrubbed_fb = safe_scrub(entry.feedback.strip(), limit=_MAX_FEEDBACK_CHARS)
         lines.extend(["", "Prior attempt feedback (fix these issues):", scrubbed_fb])
     return [
         {"role": "system", "content": system},
@@ -3430,7 +3432,7 @@ def _summarize_args(args: Mapping[str, object]) -> str:
             compact[key] = f"<{len(value)} chars>"
         else:
             compact[key] = value
-    return _safe_scrub(json.dumps(compact, sort_keys=True, default=str), limit=400)
+    return safe_scrub(json.dumps(compact, sort_keys=True, default=str), limit=400)
 
 
 class TicketAgent:
@@ -3518,7 +3520,7 @@ class TicketAgent:
 
     def _safe_retry(self, entry: Entry, feedback: str, *, infrastructure: bool) -> State:
         try:
-            clean_fb = _safe_scrub(feedback, limit=_MAX_FEEDBACK_CHARS).strip()
+            clean_fb = safe_scrub(feedback, limit=_MAX_FEEDBACK_CHARS).strip()
         except Exception:
             clean_fb = ""
         clean_fb = clean_fb or "attempt failed"
@@ -3591,7 +3593,7 @@ class TicketAgent:
                 generation=entry.generation,
                 status=status,
                 state=resolved_state,
-                reason=_safe_scrub(reason, limit=_MAX_FEEDBACK_CHARS),
+                reason=safe_scrub(reason, limit=_MAX_FEEDBACK_CHARS),
                 patch=patch,
                 patch_sha256=patch_sha256,
                 verdict_digest=verdict_digest,
@@ -3991,7 +3993,7 @@ class TicketAgent:
 
                 assistant_msg: dict[str, object] = {
                     "role": "assistant",
-                    "content": _safe_scrub(completion.content or ""),
+                    "content": safe_scrub(completion.content or ""),
                 }
                 if tool_calls:
                     assistant_msg["tool_calls"] = [
@@ -4000,7 +4002,7 @@ class TicketAgent:
                             "type": "function",
                             "function": {
                                 "name": call.name,
-                                "arguments": _safe_scrub(
+                                "arguments": safe_scrub(
                                     call.raw_arguments or json.dumps(call.arguments, sort_keys=True)
                                 ),
                             },
@@ -4065,7 +4067,7 @@ class TicketAgent:
                         )
                         if path_err is not None:
                             refusal_msg = f"refused: {path_err}"
-                            scrubbed_refusal = _safe_scrub(refusal_msg)
+                            scrubbed_refusal = safe_scrub(refusal_msg)
                             refusals.append(scrubbed_refusal)
                             trace.append(
                                 TicketTraceStep(
@@ -4124,7 +4126,7 @@ class TicketAgent:
                         self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
                         return make_result(TicketAttemptStatus.INFRA_FAILED, reason, state=state)
 
-                    scrubbed_obs = _safe_scrub(
+                    scrubbed_obs = safe_scrub(
                         tool_res.observation, limit=self._config.max_observation_chars
                     )
                     if not tool_res.ok and scrubbed_obs.startswith("refused:"):
@@ -4167,7 +4169,7 @@ class TicketAgent:
             except ValueError as exc:
                 close_session()
                 reason = f"out-of-scope workspace change refused: {exc}"
-                refusals.append(_safe_scrub(reason))
+                refusals.append(safe_scrub(reason))
                 state = self._safe_retry(entry, reason, infrastructure=False)
                 self._cleanup_intents(opened_vm_keys, confirmed_cleaned_vm_keys)
                 return make_result(

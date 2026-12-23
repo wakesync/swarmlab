@@ -12,13 +12,14 @@ import math
 import re
 import sqlite3
 import time
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, cast
 
+from swarmlab.contracts.hashing import canonical_json
 from swarmlab.contracts.work_ticket import WorkTicket, decode_ticket, lint_tickets, ticket_json
 
 
@@ -45,7 +46,7 @@ EDGES = {
     State.CHECKING: (State.REVIEW, State.READY, *END),
     State.REVIEW: (State.MERGE_READY, State.READY, *END),
     State.MERGE_READY: (State.BATCHED, State.CHECKING, *END),
-    State.BATCHED: (State.MERGED, State.MERGE_READY, State.READY, *END),
+    State.BATCHED: (State.MERGED, State.MERGE_READY, State.CHECKING, State.READY, *END),
     State.MERGED: (),
     State.HELD: (State.READY,),
     State.FAILED: (),
@@ -131,6 +132,42 @@ class Recovery:
     stopped: bool
 
 
+@dataclass(frozen=True)
+class Record:
+    """One append-only journal row. Every transition writes one with ``kind='state'``."""
+
+    seq: int
+    at: float
+    kind: str
+    ticket_id: str
+    generation: int
+    body: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class Charge:
+    """One model intent. ``cents`` is list-price equivalent; ``phase`` is the ticket state."""
+
+    key: str
+    ticket_id: str
+    generation: int
+    phase: str
+    cents: int
+    strong: bool
+
+
+@dataclass(frozen=True)
+class Push:
+    """One push intent. ``status`` is ``open``, ``absent`` or the remote SHA observed."""
+
+    key: str
+    ticket_id: str
+    branch: str
+    sha: str
+    status: str
+
+
+_SHA = re.compile("[0-9a-f]{40}(?:[0-9a-f]{24})?")
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS run(stopped INTEGER, backlog INTEGER, strong INTEGER,
     cents INTEGER, calls INTEGER);
@@ -142,6 +179,9 @@ CREATE TABLE IF NOT EXISTS tickets(id TEXT PRIMARY KEY, body TEXT, admitted REAL
 CREATE TABLE IF NOT EXISTS intents(key TEXT PRIMARY KEY, id TEXT, generation INTEGER,
     kind TEXT, branch TEXT, sha TEXT, cents INTEGER, strong INTEGER, status TEXT,
     remote_id TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS journal(seq INTEGER PRIMARY KEY AUTOINCREMENT, at REAL,
+    kind TEXT, id TEXT, generation INTEGER, body TEXT);
+CREATE TABLE IF NOT EXISTS review_owners(id TEXT PRIMARY KEY, owner TEXT);
 """
 
 
@@ -196,6 +236,7 @@ class TicketStore:
     def _transaction(self) -> Generator[sqlite3.Connection]:
         with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
             db.row_factory = sqlite3.Row
+            db.create_function("run_now", 0, self.clock)
             db.execute("BEGIN IMMEDIATE")
             yield db
 
@@ -238,12 +279,30 @@ class TicketStore:
             raise ValueError("stale entry")
 
     @staticmethod
+    def _log(
+        db: sqlite3.Connection, ticket: str, generation: int, kind: str, body: Mapping[str, object]
+    ) -> None:
+        db.execute(
+            "INSERT INTO journal(at,kind,id,generation,body) VALUES(run_now(),?,?,?,?)",
+            (kind, ticket, generation, canonical_json(dict(body))),
+        )
+
+    @staticmethod
     def _move(db: sqlite3.Connection, e: Entry, target: State, retain: bool = False) -> None:
         transition(e.state, target)
         db.execute(
             "UPDATE tickets SET state=?,locked=?,expires=0,reserve=0,premium=0 WHERE id=?",
             (target, target in ACTIVE or retain, e.ticket.id),
         )
+        TicketStore._log(
+            db,
+            e.ticket.id,
+            e.generation + (target == State.LEASED),
+            "state",
+            {"from": e.state.value, "to": target.value},
+        )
+        # Any move ends the review, so its owner can no longer record a result.
+        db.execute("DELETE FROM review_owners WHERE id=?", (e.ticket.id,))
         if target != State.LEASED:
             db.execute(
                 "UPDATE intents SET status='cleanup' WHERE id=? AND kind='vm' AND status='open'",
@@ -259,11 +318,24 @@ class TicketStore:
             ).fetchone()
         )
 
+    @staticmethod
+    def _owned(db: sqlite3.Connection, e: Entry, owner: str) -> None:
+        row = db.execute("SELECT owner FROM review_owners WHERE id=?", (e.ticket.id,)).fetchone()
+        if row is None or row["owner"] != owner:
+            raise ValueError("review ownership lost")
+
+    @staticmethod
+    def _distinct(entries: Sequence[Entry]) -> None:
+        ids = [e.ticket.id for e in entries]
+        if not ids or len(set(ids)) != len(ids):
+            raise ValueError("batch needs at least one ticket and no duplicates")
+
     @contextmanager
-    def _changing(self, e: Entry) -> Generator[sqlite3.Connection]:
+    def _changing(self, *entries: Entry) -> Generator[sqlite3.Connection]:
         with self._transaction() as db:
             if not self._sweep(db):
-                self._current(db, e)
+                for e in entries:
+                    self._current(db, e)
                 yield db
                 return
         # Commit sticky STOP and cancellations before rejecting the caller.
@@ -279,17 +351,166 @@ class TicketStore:
                 "UPDATE tickets SET failures=0,infra=0,feedback='' WHERE id=?", (e.ticket.id,)
             )
 
-    def advance(self, e: Entry, target: State, *, patch: str = "") -> None:
+    def advance(
+        self, e: Entry, target: State, *, patch: str = "", owner: str | None = None
+    ) -> None:
+        """Move forward. ``owner`` requires that the caller still owns the ticket's review."""
         with self._changing(e) as db:
+            if owner is not None:
+                self._owned(db, e, owner)
             if target == State.LEASED or (target == State.READY and e.state != State.DRAFT):
                 raise ValueError("use claim or retry")
             if self._pending(db, e):
                 raise ValueError("reconcile push first")
             if target == State.CHECKING:
-                if not re.fullmatch("[0-9a-f]{40}(?:[0-9a-f]{24})?", patch):
+                if not _SHA.fullmatch(patch):
                     raise ValueError("durable patch SHA required")
                 db.execute("UPDATE tickets SET patch=? WHERE id=?", (patch, e.ticket.id))
             self._move(db, e, target)
+
+    def hold(self, e: Entry, feedback: str) -> None:
+        """Stop automatic work and record why, so the planner can split or requeue."""
+        with self._changing(e) as db:
+            if not feedback:
+                raise ValueError("feedback required")
+            if self._pending(db, e):
+                raise ValueError("reconcile push first")
+            self._move(db, e, State.HELD)
+            db.execute("UPDATE tickets SET feedback=? WHERE id=?", (feedback, e.ticket.id))
+
+    def batch(self, entries: Sequence[Entry], body: Mapping[str, object]) -> None:
+        """Put every entry in one batch, or none. Batched entries may move to a new batch."""
+        self._distinct(entries)
+        with self._changing(*entries) as db:
+            for e in entries:
+                if e.state not in (State.MERGE_READY, State.BATCHED) or self._pending(db, e):
+                    raise ValueError("batch requires merge-ready tickets with no pending push")
+                if e.state == State.MERGE_READY:
+                    self._move(db, e, State.BATCHED)
+                self._log(db, e.ticket.id, e.generation, "batch", body)
+
+    def return_batch_to_checking(self, entries: Sequence[Entry], base_sha: str) -> None:
+        """Send every approved entry back for a check and review on ``base_sha``, or none."""
+        self._distinct(entries)
+        if not _SHA.fullmatch(base_sha):
+            raise ValueError("invalid base SHA")
+        with self._changing(*entries) as db:
+            for e in entries:
+                if e.state not in (State.MERGE_READY, State.BATCHED) or self._pending(db, e):
+                    raise ValueError("only approved tickets with no pending push can go back")
+                body = ticket_json(replace(e.ticket, base_sha=base_sha))
+                db.execute("UPDATE tickets SET body=? WHERE id=?", (body, e.ticket.id))
+                self._move(db, e, State.CHECKING)
+
+    def record_merged(self, entries: Sequence[Entry]) -> None:
+        """Record that a human merged every batched entry, or change none."""
+        self._distinct(entries)
+        with self._changing(*entries) as db:
+            for e in entries:
+                if self._pending(db, e):
+                    raise ValueError("reconcile push first")
+                self._move(db, e, State.MERGED)
+
+    def claim_review(self, e: Entry, owner: str) -> bool:
+        """Give ``owner`` the only right to review this ticket until it is released or moves.
+
+        False means the run is stopped or another review is running. Ownership never times
+        out, because a slow reviewer may still return a rejection. After a crash,
+        ``recover(restart=True)`` clears it.
+        """
+        if not owner:
+            raise ValueError("review owner required")
+        with self._transaction() as db:
+            if self._sweep(db):
+                return False
+            self._current(db, e)
+            if e.state != State.REVIEW:
+                raise ValueError("only a ticket in review can be reviewed")
+            return bool(
+                db.execute(
+                    "INSERT INTO review_owners(id,owner) VALUES(?,?) ON CONFLICT DO NOTHING",
+                    (e.ticket.id, owner),
+                ).rowcount
+            )
+
+    def release_review(self, e: Entry, owner: str) -> None:
+        """Give up ownership. Does nothing if ``owner`` no longer holds it."""
+        with self._transaction() as db:
+            db.execute("DELETE FROM review_owners WHERE id=? AND owner=?", (e.ticket.id, owner))
+
+    def append(
+        self, e: Entry, kind: str, body: Mapping[str, object], *, owner: str | None = None
+    ) -> None:
+        """Journal a fact about a current entry. Works after STOP, so paid results survive.
+
+        ``owner`` makes the write conditional on still owning the ticket's review.
+        """
+        if not kind or kind in ("state", "batch"):
+            raise ValueError("invalid record kind")
+        with self._transaction() as db:
+            self._current(db, e)
+            if owner is not None:
+                self._owned(db, e, owner)
+            self._log(db, e.ticket.id, e.generation, kind, body)
+
+    def records(self, *kinds: str, ticket_id: str | None = None) -> tuple[Record, ...]:
+        """Journal rows in commit order, optionally limited to some kinds or one ticket."""
+        with self._transaction() as db:
+            rows = db.execute(
+                "SELECT * FROM journal WHERE ? IS NULL OR id=? ORDER BY seq",
+                (ticket_id, ticket_id),
+            ).fetchall()
+        return tuple(
+            Record(
+                r["seq"],
+                r["at"],
+                r["kind"],
+                r["id"],
+                r["generation"],
+                cast(dict[str, Any], json.loads(r["body"])),
+            )
+            for r in rows
+            if not kinds or r["kind"] in kinds
+        )
+
+    def charges(self) -> tuple[Charge, ...]:
+        with self._transaction() as db:
+            rows = db.execute("SELECT * FROM intents WHERE kind='model' ORDER BY rowid").fetchall()
+        return tuple(
+            Charge(r["key"], r["id"], r["generation"], r["status"], r["cents"], bool(r["strong"]))
+            for r in rows
+        )
+
+    def pushes(self) -> tuple[Push, ...]:
+        with self._transaction() as db:
+            rows = db.execute("SELECT * FROM intents WHERE kind='push' ORDER BY rowid").fetchall()
+        return tuple(Push(r["key"], r["id"], r["branch"], r["sha"], r["status"]) for r in rows)
+
+    def push_intents(self, entries: Sequence[Entry], branch: str, sha: str) -> tuple[str, ...]:
+        """Record one push of commit ``sha`` for every ticket on ``branch``, or for none.
+
+        Only a non-empty result authorizes the push. An empty one means the run is stopped.
+        """
+        if not entries or not branch or not _SHA.fullmatch(sha):
+            raise ValueError("invalid push intent")
+        with self._transaction() as db:
+            if self._sweep(db):
+                return ()
+            keys: list[str] = []
+            for e in entries:
+                self._current(db, e)
+                if e.state not in QUEUE or self._pending(db, e):
+                    raise ValueError("push requires checked tickets with no pending push")
+                count = db.execute(
+                    "SELECT count(*) FROM intents WHERE kind='push' AND id=?", (e.ticket.id,)
+                ).fetchone()[0]
+                keys.append(f"push/{branch}/{e.ticket.id}/{count}")
+                db.execute(
+                    "INSERT INTO intents(key,id,generation,kind,branch,sha,cents,strong,status,"
+                    "remote_id) VALUES(?,?,?,'push',?,?,0,0,'open','')",
+                    (keys[-1], e.ticket.id, e.generation, branch, sha),
+                )
+            return tuple(keys)
 
     def is_stopped(self) -> bool:
         """Read-only STOP check without sweeping active leases."""
@@ -298,12 +519,25 @@ class TicketStore:
         with self._transaction() as db:
             return bool(db.execute("SELECT stopped FROM run").fetchone()[0])
 
-    def retry(self, e: Entry, feedback: str, *, infrastructure: bool = False) -> None:
+    def retry(
+        self,
+        e: Entry,
+        feedback: str,
+        *,
+        infrastructure: bool = False,
+        record: tuple[str, Mapping[str, object]] | None = None,
+    ) -> None:
         if not feedback or e.state not in (*ACTIVE[:3], State.BATCHED):
             raise ValueError("not retryable")
+        if record is not None:
+            kind, _ = record
+            if not kind or kind in ("state", "batch"):
+                raise ValueError("invalid record kind")
         with self._changing(e) as db:
             if self._pending(db, e):
                 raise ValueError("reconcile push first")
+            if record is not None:
+                self._log(db, e.ticket.id, e.generation, record[0], record[1])
             self._retry(db, e, feedback, infrastructure)
 
     def extend_lease(self, e: Entry, min_expires: float) -> Entry:
@@ -514,7 +748,10 @@ class TicketStore:
             return bool(inserted)
 
     def reconcile(self, key: str, remote_sha: str | None) -> None:
-        """Match advances to review; absence permits retry; conflict requires inspection."""
+        """A match moves a checking ticket to review and leaves later states alone.
+
+        Absence permits retry. Any other remote SHA holds the ticket for inspection.
+        """
         with self._transaction() as db:
             row = db.execute(
                 "SELECT * FROM intents WHERE key=? AND kind='push' AND status='open'", (key,)
@@ -523,9 +760,12 @@ class TicketStore:
                 raise ValueError("no pending push")
             e = next(x for x in self._entries(db) if x.ticket.id == row["id"])
             if remote_sha is not None:
-                if not re.fullmatch("[0-9a-f]{40}(?:[0-9a-f]{24})?", remote_sha):
+                if not _SHA.fullmatch(remote_sha):
                     raise ValueError("invalid remote SHA")
-                self._move(db, e, State.REVIEW if remote_sha == row["sha"] else State.HELD)
+                if remote_sha != row["sha"]:
+                    self._move(db, e, State.HELD)
+                elif e.state == State.CHECKING:
+                    self._move(db, e, State.REVIEW)
             db.execute("UPDATE intents SET status=? WHERE key=?", (remote_sha or "absent", key))
 
     def bind_remote_session(self, e: Entry, key: str, remote_id: str) -> None:
@@ -568,8 +808,13 @@ class TicketStore:
             return tuple((str(r["key"]), str(r["remote_id"] or "")) for r in rows)
 
     def cleaned(self, key: str) -> None:
+        """Acknowledge a VM that is already deleted, whether or not cleanup was requested."""
         with self._transaction() as db:
-            db.execute("UPDATE intents SET status='done' WHERE key=? AND status='cleanup'", (key,))
+            db.execute(
+                "UPDATE intents SET status='done' "
+                "WHERE key=? AND kind='vm' AND status IN ('open','cleanup')",
+                (key,),
+            )
 
     def _sweep(self, db: sqlite3.Connection, stop: bool = False) -> bool:
         if stop or self.stop_file.exists():
@@ -591,10 +836,11 @@ class TicketStore:
         return self.recover(stop=True)
 
     def recover(self, *, stop: bool = False, restart: bool = False) -> Recovery:
-        """Poll live cleanup; only cold coordinators may reclaim non-worker VMs."""
+        """Poll live cleanup; only cold coordinators may reclaim non-worker VMs and reviews."""
         with self._transaction() as db:
             stopped = self._sweep(db, stop)
             if restart:
+                db.execute("DELETE FROM review_owners")
                 db.execute(
                     "UPDATE intents SET status='cleanup' WHERE kind='vm' AND status='open' "
                     "AND id NOT IN (SELECT id FROM tickets WHERE state='leased')"
