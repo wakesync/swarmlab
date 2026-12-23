@@ -1,0 +1,360 @@
+"""Batch approved tickets on current main and isolate the ones that break a batch.
+
+Nothing here runs a patch: the injected ``BatchVerifier`` does, in a VM or through CI.
+Nothing here writes to main either. A batch is a new ``batch/<id>`` branch, and the
+builder only learns that a human merged it by looking at main.
+
+Use one builder per run. Batches are journaled, so ``current_batches`` finds them after a
+restart. A batch interrupted before it passed is never publishable: the next ``build``
+returns its tickets to merge-ready.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+from enum import StrEnum
+from pathlib import Path
+from typing import Protocol
+
+from swarmlab.cluster.ticket_agent import safe_scrub
+from swarmlab.cluster.ticket_git import (
+    commit_patches,
+    create_branch,
+    fresh_checkout,
+    is_commit_sha,
+    landed_in,
+)
+from swarmlab.cluster.ticket_review import ApprovalError, approved_candidate
+from swarmlab.cluster.ticket_store import Entry, State, TicketStore, overlap
+from swarmlab.contracts.work_ticket import WorkTicket
+
+__all__ = [
+    "Batch",
+    "BatchBuilder",
+    "BatchResult",
+    "BatchStatus",
+    "BatchVerdict",
+    "BatchVerifier",
+    "batch_commits",
+    "batch_entries",
+    "current_batches",
+    "return_to_checking",
+]
+
+_MAX_FEEDBACK = 4000
+
+
+@dataclass(frozen=True)
+class Batch:
+    id: str
+    base_sha: str
+    head_sha: str
+    tickets: tuple[str, ...]
+    verified: bool = False
+
+    @property
+    def branch(self) -> str:
+        return f"batch/{self.id}"
+
+
+@dataclass(frozen=True)
+class BatchVerdict:
+    """``infrastructure`` marks a failed run that says nothing about the tickets."""
+
+    ok: bool
+    detail: str = ""
+    infrastructure: bool = False
+
+
+class BatchVerifier(Protocol):
+    """Runs the full gate on a checkout of ``head_sha``, inside a VM or through CI."""
+
+    def verify(
+        self, checkout: Path, head_sha: str, tickets: Sequence[WorkTicket]
+    ) -> BatchVerdict: ...
+
+
+class BatchStatus(StrEnum):
+    # The batch passed and is waiting for a human.
+    READY = "ready"
+    MERGED = "merged"
+    # Main moved. The tickets went back to checking on the new commit.
+    STALE = "stale"
+    # No ticket could be batched, or every batched ticket was ejected.
+    EMPTY = "empty"
+    # The verifier broke or the run stopped, so nothing was decided.
+    UNVERIFIED = "unverified"
+
+
+@dataclass(frozen=True)
+class BatchResult:
+    status: BatchStatus
+    batch: Batch | None = None
+    ejected: tuple[str, ...] = ()
+    # Passed alone but not together with the others. Back in merge-ready.
+    deferred: tuple[str, ...] = ()
+    # Sent back to checking because main moved or an approval was not valid.
+    rechecking: tuple[str, ...] = ()
+    detail: str = ""
+
+
+class _MainMovedError(Exception):
+    pass
+
+
+class _UnverifiedError(Exception):
+    pass
+
+
+def batch_commits(store: TicketStore, entries: Sequence[Entry]) -> list[tuple[str, str]]:
+    """One ``(message, patch)`` per ticket. Raises ``ApprovalError`` if any is unapproved."""
+    commits: list[tuple[str, str]] = []
+    for entry in entries:
+        candidate, approvals = approved_candidate(store, entry)
+        lines = [
+            f"{entry.ticket.id}: {' '.join(entry.ticket.goal.split())}",
+            "",
+            f"Ticket: {entry.ticket.id}",
+            f"Patch-SHA256: {candidate.patch_sha256}",
+            f"Verdict: {candidate.verdict_digest}",
+            *(f"Reviewed-by-model: {a.reviewer_model} {a.digest}" for a in approvals),
+        ]
+        commits.append(("\n".join(lines) + "\n", candidate.patch))
+    return commits
+
+
+def _latest_batches(store: TicketStore) -> dict[str, Batch]:
+    """The newest batch of every ticket that is batched now."""
+    latest: dict[str, Batch] = {}
+    for record in store.records("batch"):
+        body = record.body
+        latest[record.ticket_id] = Batch(
+            body["id"],
+            body["base_sha"],
+            body["head_sha"],
+            tuple(body["tickets"]),
+            body["verified"],
+        )
+    batched = {e.ticket.id for e in store.entries() if e.state is State.BATCHED}
+    return {ticket: batch for ticket, batch in latest.items() if ticket in batched}
+
+
+def current_batches(store: TicketStore) -> tuple[Batch, ...]:
+    """Verified batches that still hold at least one batched ticket."""
+    return tuple(dict.fromkeys(b for b in _latest_batches(store).values() if b.verified))
+
+
+def batch_entries(store: TicketStore, batch: Batch) -> list[Entry]:
+    """Entries batched in exactly this batch now, in commit order."""
+    latest = _latest_batches(store)
+    entries = {e.ticket.id: e for e in store.entries()}
+    return [entries[t] for t in batch.tickets if latest.get(t) == batch]
+
+
+def return_to_checking(store: TicketStore, entry: Entry, main_sha: str) -> None:
+    """Send a ticket back for a new check and review on ``main_sha``."""
+    if entry.state is State.BATCHED:
+        store.advance(entry, State.MERGE_READY)
+        entry = replace(entry, state=State.MERGE_READY)
+    store.advance(entry, State.CHECKING, patch=entry.patch, base_sha=main_sha)
+
+
+class BatchBuilder:
+    def __init__(
+        self,
+        store: TicketStore,
+        repo: Path,
+        verifier: BatchVerifier,
+        main_head: Callable[[], str],
+        *,
+        max_batch_size: int = 4,
+    ) -> None:
+        """``main_head`` returns current main. Its commit must exist in ``repo``."""
+        if max_batch_size < 1:
+            raise ValueError("max_batch_size must be positive")
+        self._store = store
+        self._repo = repo
+        self._verifier = verifier
+        self._main_head = main_head
+        self._max = max_batch_size
+
+    def build(self) -> BatchResult:
+        """Build and verify one batch from the merge-ready tickets."""
+        try:
+            self._release_interrupted()
+            main = self._main()
+            chosen, rechecking = self._select(main)
+            if not chosen:
+                status = BatchStatus.STALE if rechecking else BatchStatus.EMPTY
+                return BatchResult(status, rechecking=rechecking)
+            result = self._isolate(chosen, main)
+            return replace(result, rechecking=(*rechecking, *result.rechecking))
+        except ValueError:
+            if self._store.is_stopped():
+                return BatchResult(BatchStatus.UNVERIFIED, detail="run stopped")
+            raise
+
+    def refresh(self, batch: Batch) -> BatchResult:
+        """See whether main took the batch or moved without it."""
+        entries = batch_entries(self._store, batch)
+        if not entries:
+            raise ValueError("batch is not current")
+        main = self._main()
+        if main == batch.base_sha:
+            return BatchResult(BatchStatus.READY, batch)
+        paths = sorted({path for e in entries for path in e.ticket.owned_files})
+        if landed_in(self._repo, batch.base_sha, batch.head_sha, main, paths):
+            for entry in entries:
+                self._store.advance(entry, State.MERGED)
+            return BatchResult(BatchStatus.MERGED, batch)
+        for entry in entries:
+            return_to_checking(self._store, entry, main)
+        return BatchResult(BatchStatus.STALE, batch, rechecking=tuple(e.ticket.id for e in entries))
+
+    def _main(self) -> str:
+        sha = self._main_head()
+        if not is_commit_sha(sha):
+            raise ValueError("main head is not a full commit SHA")
+        return sha
+
+    def _entries(self, ids: Sequence[str]) -> list[Entry]:
+        entries = {e.ticket.id: e for e in self._store.entries()}
+        return [entries[ticket] for ticket in ids]
+
+    def _release_interrupted(self) -> None:
+        for ticket, batch in _latest_batches(self._store).items():
+            if not batch.verified:
+                self._store.advance(self._entries([ticket])[0], State.MERGE_READY)
+
+    def _select(self, main: str) -> tuple[list[str], tuple[str, ...]]:
+        """Pick disjoint approved tickets. Send every stale or unapproved one to checking."""
+        entries = self._store.entries()
+        merged = {e.ticket.id for e in entries if e.state is State.MERGED}
+        pushing = {p.ticket_id for p in self._store.pushes() if p.status == "open"}
+        chosen: list[Entry] = []
+        rechecking: list[str] = []
+        for entry in entries:
+            if entry.state is not State.MERGE_READY or entry.ticket.id in pushing:
+                continue
+            try:
+                if entry.ticket.base_sha != main:
+                    raise ApprovalError("main moved")
+                approved_candidate(self._store, entry)
+            except ApprovalError:
+                return_to_checking(self._store, entry, main)
+                rechecking.append(entry.ticket.id)
+                continue
+            taken = [path for other in chosen for path in other.ticket.owned_files]
+            if (
+                len(chosen) < self._max
+                and merged.issuperset(entry.ticket.depends_on)
+                and not any(overlap(a, b) for a in entry.ticket.owned_files for b in taken)
+            ):
+                chosen.append(entry)
+        return [e.ticket.id for e in chosen], tuple(rechecking)
+
+    def _isolate(self, chosen: list[str], main: str) -> BatchResult:
+        ejected: list[str] = []
+        deferred: list[str] = []
+        # Commits are deterministic, so one group of tickets is never verified twice.
+        verdicts: dict[str, BatchVerdict] = {}
+        try:
+            batch, verdict = self._attempt(chosen, main, verdicts)
+            if not verdict.ok:
+                alone = {t: self._verify([t], main, verdicts) for t in chosen}
+                for ticket, single in alone.items():
+                    if not single.ok:
+                        self._eject(ticket, batch, single.detail)
+                        ejected.append(ticket)
+                rest = [t for t in chosen if t not in ejected]
+                if not rest:
+                    return BatchResult(BatchStatus.EMPTY, ejected=tuple(ejected))
+                if ejected:
+                    batch, verdict = self._attempt(rest, main, verdicts)
+                if not verdict.ok:
+                    # Each passes alone, so keep the largest prefix that works together.
+                    keep: list[str] = []
+                    for ticket in rest:
+                        if self._verify([*keep, ticket], main, verdicts).ok:
+                            keep.append(ticket)
+                        else:
+                            deferred.append(ticket)
+                    for entry in self._entries(deferred):
+                        self._store.advance(entry, State.MERGE_READY)
+                    batch, verdict = self._attempt(keep, main, verdicts)
+            if self._main() != main:
+                raise _MainMovedError
+            batch = replace(batch, verified=True)
+            self._record(batch)
+            return BatchResult(BatchStatus.READY, batch, tuple(ejected), tuple(deferred))
+        except _MainMovedError:
+            moved = [
+                e for e in self._entries(chosen) if e.state in (State.BATCHED, State.MERGE_READY)
+            ]
+            main = self._main()
+            for entry in moved:
+                return_to_checking(self._store, entry, main)
+            return BatchResult(
+                BatchStatus.STALE,
+                ejected=tuple(ejected),
+                rechecking=tuple(e.ticket.id for e in moved),
+                detail="main moved",
+            )
+        except _UnverifiedError as exc:
+            if not self._store.is_stopped():
+                self._release_interrupted()
+            return BatchResult(
+                BatchStatus.UNVERIFIED,
+                ejected=tuple(ejected),
+                deferred=tuple(deferred),
+                detail=str(exc),
+            )
+
+    def _record(self, batch: Batch) -> None:
+        self._store.batch(
+            self._entries(batch.tickets),
+            {
+                "id": batch.id,
+                "base_sha": batch.base_sha,
+                "head_sha": batch.head_sha,
+                "tickets": list(batch.tickets),
+                "verified": batch.verified,
+            },
+        )
+
+    def _attempt(
+        self, tickets: Sequence[str], main: str, verdicts: dict[str, BatchVerdict]
+    ) -> tuple[Batch, BatchVerdict]:
+        """Create the batch branch, record it as unverified, then verify it."""
+        commits = batch_commits(self._store, self._entries(tickets))
+        head = commit_patches(self._repo, main, commits)
+        batch = Batch(head[:16], main, head, tuple(tickets))
+        create_branch(self._repo, batch.branch, head)
+        self._record(batch)
+        return batch, self._verify(tickets, main, verdicts)
+
+    def _verify(
+        self, tickets: Sequence[str], main: str, verdicts: dict[str, BatchVerdict]
+    ) -> BatchVerdict:
+        entries = self._entries(tickets)
+        head = commit_patches(self._repo, main, batch_commits(self._store, entries))
+        if head in verdicts:
+            return verdicts[head]
+        if self._store.is_stopped():
+            raise _UnverifiedError("run stopped")
+        if self._main() != main:
+            raise _MainMovedError
+        with fresh_checkout(self._repo, head) as checkout:
+            verdict = self._verifier.verify(checkout, head, [e.ticket for e in entries])
+        if not verdict.ok and verdict.infrastructure:
+            raise _UnverifiedError(safe_scrub(verdict.detail, limit=_MAX_FEEDBACK))
+        verdicts[head] = verdict
+        return verdict
+
+    def _eject(self, ticket: str, batch: Batch, detail: str) -> None:
+        """Return one ticket to its writer, or hold it when its attempts are spent."""
+        entry = self._entries([ticket])[0]
+        detail = safe_scrub(detail, limit=_MAX_FEEDBACK).strip() or "no detail given"
+        self._store.append(entry, "batch_failed", {"batch": batch.id, "detail": detail})
+        self._store.retry(entry, f"full gate failed for this ticket alone on main: {detail}")
