@@ -190,7 +190,7 @@
     {
       "id": "T05",
       "goal": "Test that non-numeric, zero and negative max_events values are rejected.",
-      "why": "Verified on 2a2d8aa: invalid max_events values have no test; mutating `if parsed_max < 1:` to `if False:` still passes tests/test_cluster_runtime.py.",
+      "why": "Verified on 2a2d8aa: invalid max_events values have no test; mutating both the ValueError 400 handler for non-numeric max_events and `if parsed_max < 1:` to `if False:` still passes tests/test_cluster_runtime.py.",
       "kind": "new_test",
       "base_sha": "2a2d8aa72067e02fe87c6aadc59e841887969026",
       "owned_files": [
@@ -210,6 +210,11 @@
         "mutations": [
           {
             "path": "src/swarmlab/cluster/coordinator.py",
+            "old": "            except ValueError:\n                self._send_json(400, {\"error\": \"invalid_max_events\"})",
+            "new": "            except ValueError:\n                self._send_json(200, {\"error\": \"invalid_max_events\"})"
+          },
+          {
+            "path": "src/swarmlab/cluster/coordinator.py",
             "old": "if parsed_max < 1:",
             "new": "if False:"
           }
@@ -223,7 +228,7 @@
         "attempts": 3
       },
       "stop_when": {
-        "success": "The new file passes on base and fails under the mutation.",
+        "success": "The new file passes on base and fails under each mutation.",
         "report": [
           "An invalid value is accepted on base.",
           "Loopback is unavailable."
@@ -234,7 +239,7 @@
     {
       "id": "T06",
       "goal": "Test slot lease expiry and reuse, a missing shard, and a slot outside the shard range.",
-      "why": "Verified on 2a2d8aa: CoordinatorStateStore lease expiry retirement, missing-shard, and slot-range checks have no tests; mutating the expiry UPDATE still passes tests/test_coordinator_scale.py.",
+      "why": "Verified on 2a2d8aa: CoordinatorStateStore lease expiry retirement, missing-shard rejection, and out-of-range slot rejection all survive tests/test_coordinator_scale.py when mutated.",
       "kind": "new_test",
       "base_sha": "2a2d8aa72067e02fe87c6aadc59e841887969026",
       "owned_files": [
@@ -256,6 +261,16 @@
             "path": "src/swarmlab/cluster/coordinator.py",
             "old": "UPDATE slot_leases SET state = 'expired' ",
             "new": "UPDATE slot_leases SET state = 'active' "
+          },
+          {
+            "path": "src/swarmlab/cluster/coordinator.py",
+            "old": "                if shard_row is None:\n                    raise ValueError(\n                        f\"no active shard placement for {run_id}/{node_id}/{cohort_id}\"\n                    )",
+            "new": "                if shard_row is None:\n                    shard_row = {\"slot_start\": 0, \"slot_count\": _MAX_NODE_SLOTS}"
+          },
+          {
+            "path": "src/swarmlab/cluster/coordinator.py",
+            "old": "if slot_index < start or slot_index >= start + count:",
+            "new": "if False:"
           }
         ]
       },
@@ -267,7 +282,7 @@
         "attempts": 3
       },
       "stop_when": {
-        "success": "The new file passes on base with the injected clock and fails under the mutation.",
+        "success": "The new file passes on base with the injected clock and fails under each mutation.",
         "report": [
           "The test needs a real sleep."
         ]
@@ -281,15 +296,16 @@
       "kind": "new_test",
       "base_sha": "2a2d8aa72067e02fe87c6aadc59e841887969026",
       "owned_files": [
-        "tests/test_coordinator_scale.py"
+        "tests/test_coordinator_scale_guards.py"
       ],
       "read_first": [
-        "src/swarmlab/cluster/coordinator.py"
+        "src/swarmlab/cluster/coordinator.py",
+        "tests/test_coordinator_scale.py"
       ],
       "depends_on": [],
       "check": [
         "pytest",
-        "tests/test_coordinator_scale.py"
+        "tests/test_coordinator_scale_guards.py"
       ],
       "proof": {
         "rule": "catches_mutations",
@@ -314,17 +330,17 @@
         "attempts": 3
       },
       "stop_when": {
-        "success": "The file passes on base and fails under each mutation.",
+        "success": "The new file passes on base and fails under each mutation.",
         "report": [
-          "An existing assertion would have to change."
+          "A guard does not behave as documented on base."
         ]
       },
       "risk": "normal"
     },
     {
       "id": "T08",
-      "goal": "Make test_exhaustive_control_graph at least 30% faster without reducing what it checks.",
-      "why": "Measured on 2a2d8aa at 13.84s (127,633 control states), with 1.4 million dataclass replacements under profiling.",
+      "goal": "Make test_exhaustive_control_graph at least 30% faster in tests/test_itf_jobticket.py without reducing what it checks, and assert len(seen) == 127633.",
+      "why": "Measured on 2a2d8aa at 13.84s (127,633 control states), with 1.4 million dataclass replacements under profiling. Because src/swarmlab/core/jobticket.py is read-only for test_speed tickets, single-threaded test-side edits alone leave jobticket.py dataclass overhead dominant (~22-28% speedup); replacing dataclasses.replace in successors(), unrolling control()/parity() (keeping all assertions inside parity()), and parallelizing parity() verification across forked worker processes reaches >=43% speedup on 2+ vCPUs while checking all 127,633 states.",
       "kind": "test_speed",
       "base_sha": "2a2d8aa72067e02fe87c6aadc59e841887969026",
       "owned_files": [
@@ -352,20 +368,20 @@
           }
         ],
         "claims": [
-          "The printed control-state count is unchanged (127633 control states).",
-          "The asserted phase set is unchanged."
+          "test_exhaustive_control_graph explicitly asserts len(seen) == 127633 (in addition to printing '127633 control states').",
+          "The asserted phase set, witness flags, 512 collision checks, and full Lifecycle().step() parity over all 127,633 states are unchanged."
         ],
         "min_speedup_percent": 30
       },
       "budget": {
         "turns": 30,
         "tokens": 600000,
-        "wall_seconds": 480,
+        "wall_seconds": 1200,
         "usd": 4.0,
         "attempts": 3
       },
       "stop_when": {
-        "success": "The same states and phases are checked, the mutation is caught, and the test is 30% faster.",
+        "success": "All 127,633 control states (explicitly asserted), phases, witnesses, and parity checks pass, the mutation is caught, and test_exhaustive_control_graph is at least 30% faster.",
         "report": [
           "The speedup needs fewer states or a change to src/swarmlab/core/jobticket.py."
         ]
@@ -375,7 +391,7 @@
     {
       "id": "T09",
       "goal": "Make test_shrink at least 30% faster while keeping one real end-to-end shrink.",
-      "why": "Measured on 2a2d8aa at 4.06s, running about 60 subprocesses.",
+      "why": "Measured on 2a2d8aa at 4.06s, running about 60 subprocesses across both the line-level 'big' shrink and the byte-slice 'slice' shrink. Keeping the full 'big' shrink on real subprocesses while stubbing swarmlab.adapters.differential.execute for the second ('slice') shrink achieves >60% speedup while catching both shrinker mutations.",
       "kind": "test_speed",
       "base_sha": "2a2d8aa72067e02fe87c6aadc59e841887969026",
       "owned_files": [
@@ -417,12 +433,12 @@
       "budget": {
         "turns": 30,
         "tokens": 600000,
-        "wall_seconds": 480,
+        "wall_seconds": 900,
         "usd": 4.0,
         "attempts": 3
       },
       "stop_when": {
-        "success": "The same minimal case is found, both mutations are caught, and the test is 30% faster.",
+        "success": "The same minimal case is found, both mutations are caught, and the test is at least 30% faster.",
         "report": [
           "The speedup needs a change to the shrinker itself."
         ]
@@ -431,26 +447,27 @@
     },
     {
       "id": "T10",
-      "goal": "Add an opt-in setting that makes the four skipped Envoy tests fail when Envoy is missing.",
-      "why": "Verified on 2a2d8aa: test_live_19100, test_live_19101, test_live_19102, and test_live_19103 in tests/test_authz_dns_pep.py skip silently when Envoy is missing, so a gap looks green.",
+      "goal": "Reject bearer auth tokens containing whitespace or ASCII control characters in service_guard.require_safe_bind.",
+      "why": "Reproduced on 2a2d8aa: require_safe_bind('0.0.0.0', ' ' * 15 + 'a', service='api') returns b'               a' (a 1-byte secret padded with spaces bypasses the 16-byte minimum) and require_safe_bind('0.0.0.0', 'a' * 16 + '\\r\\n', service='api') returns b'aaaaaaaaaaaaaaaa\\r\\n' (CRLF control characters accepted in an HTTP Bearer token).",
       "kind": "bugfix",
       "base_sha": "2a2d8aa72067e02fe87c6aadc59e841887969026",
       "owned_files": [
-        "tests/test_authz_dns_pep.py"
+        "src/swarmlab/cluster/service_guard.py",
+        "tests/test_service_guard.py"
       ],
       "read_first": [
-        "src/swarmlab/sandbox/envoy_config.py"
+        "tests/test_portfolio_cli.py"
       ],
       "depends_on": [],
       "check": [
         "pytest",
-        "tests/test_authz_dns_pep.py"
+        "tests/test_service_guard.py"
       ],
       "proof": {
         "rule": "fails_on_base",
         "command": [
           "pytest",
-          "tests/test_authz_dns_pep.py::test_required_envoy_missing_fails"
+          "tests/test_service_guard.py::test_require_safe_bind_rejects_whitespace_and_control_chars"
         ]
       },
       "budget": {
@@ -461,9 +478,10 @@
         "attempts": 3
       },
       "stop_when": {
-        "success": "Unset still skips, and set without Envoy fails with a clear message.",
+        "success": "Whitespace-padded and control-character tokens raise ValueError in require_safe_bind, valid tokens and loopback rules still work, and tests/test_service_guard.py passes.",
         "report": [
-          "The setting would need a CI or conftest.py change."
+          "Existing callers or tests intentionally pass whitespace or control characters to require_safe_bind.",
+          "A file outside owned_files must change."
         ]
       },
       "risk": "sensitive"

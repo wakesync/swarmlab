@@ -13,8 +13,13 @@ import pytest
 
 from swarmlab.cli import main
 from swarmlab.contracts.work_ticket import (
+    MAX_TICKET_ATTEMPTS,
+    MAX_TICKET_USD,
+    MIN_SPEEDUP_PERCENT,
+    TicketKind,
     WorkTicket,
     decode_ticket,
+    is_frozen_name,
     is_frozen_path,
     lint_payloads,
     lint_tickets,
@@ -27,6 +32,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 PILOT_MANIFEST = REPO_ROOT / "tickets" / "pilot-v1.json"
 EXPECTED_BASE_SHA = "2a2d8aa72067e02fe87c6aadc59e841887969026"
 EXPECTED_IDS = tuple(f"T{n:02}" for n in range(1, 11))
+# Tickets whose pytest check file is newly created relative to EXPECTED_BASE_SHA.
+NEW_CHECK_TARGET_IDS = frozenset({"T03", "T04", "T05", "T06", "T07", "T10"})
 
 
 def _load_pilot_tickets() -> tuple[WorkTicket, ...]:
@@ -38,6 +45,28 @@ def _paths_overlap(left: str, right: str) -> bool:
     a = left.casefold().rstrip("/") + "/"
     b = right.casefold().rstrip("/") + "/"
     return a.startswith(b) or b.startswith(a)
+
+
+def _git_commit_available(sha: str) -> bool:
+    proc = subprocess.run(
+        ["git", "cat-file", "-e", f"{sha}^{{commit}}"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        check=False,
+        timeout=10,
+    )
+    return proc.returncode == 0
+
+
+def _git_show_blob(sha: str, rel_path: str) -> bytes | None:
+    proc = subprocess.run(
+        ["git", "show", f"{sha}:{rel_path}"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        check=False,
+        timeout=10,
+    )
+    return proc.stdout if proc.returncode == 0 else None
 
 
 def test_pilot_manifest_lints_with_zero_errors() -> None:
@@ -54,7 +83,7 @@ def test_pilot_manifest_lints_with_zero_errors() -> None:
     assert set_report.tickets == EXPECTED_IDS
 
 
-def test_pilot_tickets_structure_dependencies_and_disjoint_ownership() -> None:
+def test_pilot_tickets_structure_dependencies_budgets_and_disjoint_ownership() -> None:
     tickets = _load_pilot_tickets()
     assert tuple(ticket.id for ticket in tickets) == EXPECTED_IDS
 
@@ -64,8 +93,15 @@ def test_pilot_tickets_structure_dependencies_and_disjoint_ownership() -> None:
         assert ticket.base_sha == EXPECTED_BASE_SHA
         if ticket_id != "T02":
             assert ticket.depends_on == ()
+        assert 1 <= ticket.budget.attempts <= MAX_TICKET_ATTEMPTS
+        assert 0.0 < ticket.budget.usd <= MAX_TICKET_USD
+        assert ticket.budget.wall_seconds >= 480
+        if ticket.kind is TicketKind.TEST_SPEED:
+            assert ticket.proof.min_speedup_percent >= MIN_SPEEDUP_PERCENT
+            assert ticket.budget.wall_seconds >= 900
         for owned in ticket.owned_files:
             assert not is_frozen_path(owned), f"{ticket_id} owns frozen path {owned!r}"
+            assert not is_frozen_name(owned), f"{ticket_id} owns frozen name {owned!r}"
         # Canonical round-trip check.
         assert decode_ticket(json.loads(ticket_json(ticket))) == ticket
 
@@ -83,30 +119,60 @@ def test_pilot_tickets_structure_dependencies_and_disjoint_ownership() -> None:
         )
 
 
-def test_pilot_read_first_files_and_mutations_match_current_head() -> None:
-    tickets = _load_pilot_tickets()
-    for ticket in tickets:
+def test_pilot_pinned_base_tree_matches_when_available() -> None:
+    """Verify read_first paths, new targets, and mutations against pinned base_sha blobs.
+
+    Reads git object blobs at ``EXPECTED_BASE_SHA`` rather than the live working tree so
+    subsequent commits on ``main`` (including landing T01-T10) never break CI. On shallow
+    clones where ``EXPECTED_BASE_SHA`` is not fetched locally, this check is a clean no-op.
+    """
+    if not _git_commit_available(EXPECTED_BASE_SHA):
+        return
+
+    for ticket in _load_pilot_tickets():
         for rel_path in ticket.read_first:
-            target = REPO_ROOT / rel_path
-            assert target.is_file(), f"{ticket.id}: read_first file missing: {rel_path!r}"
+            blob = _git_show_blob(ticket.base_sha, rel_path)
+            assert blob is not None, (
+                f"{ticket.id}: read_first file missing at {ticket.base_sha}: {rel_path!r}"
+            )
+
+        if ticket.id in NEW_CHECK_TARGET_IDS:
+            check_file = ticket.check[1].partition("::")[0]
+            assert _git_show_blob(ticket.base_sha, check_file) is None, (
+                f"{ticket.id}: new check target already exists at {ticket.base_sha}: {check_file!r}"
+            )
 
         for mutation in ticket.proof.mutations:
-            target = REPO_ROOT / mutation.path
-            assert target.is_file(), f"{ticket.id}: mutation target missing: {mutation.path!r}"
-            data = target.read_bytes()
+            data = _git_show_blob(ticket.base_sha, mutation.path)
+            assert data is not None, (
+                f"{ticket.id}: mutation target missing at {ticket.base_sha}: {mutation.path!r}"
+            )
             needle = mutation.old.encode("utf-8")
             first = data.find(needle)
-            assert first >= 0, f"{ticket.id}: mutation snippet not found in {mutation.path!r}"
+            assert first >= 0, (
+                f"{ticket.id}: mutation snippet not found in {mutation.path!r} at {ticket.base_sha}"
+            )
             # Match ticket_checker._mutate uniqueness rule (including overlapping matches).
             second = data.find(needle, first + 1)
             assert second < 0, (
-                f"{ticket.id}: mutation snippet occurs more than once in {mutation.path!r}"
+                f"{ticket.id}: mutation snippet occurs more than once in {mutation.path!r} "
+                f"at {ticket.base_sha}"
             )
+
+
+def test_pilot_pinned_base_tree_check_is_noop_on_shallow_clone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _unavailable(_sha: str) -> bool:
+        return False
+
+    monkeypatch.setattr(sys.modules[__name__], "_git_commit_available", _unavailable)
+    test_pilot_pinned_base_tree_matches_when_available()
 
 
 def test_pilot_tickets_build_valid_checker_requests() -> None:
     for ticket in _load_pilot_tickets():
-        check_target_is_new = any(not (REPO_ROOT / path).exists() for path in ticket.owned_files)
+        check_target_is_new = ticket.id in NEW_CHECK_TARGET_IDS
         request = request_for_ticket(ticket, check_target_is_new=check_target_is_new)
         check, proof = validate_request(request)
         assert ("pytest", *check.targets) == ticket.check
