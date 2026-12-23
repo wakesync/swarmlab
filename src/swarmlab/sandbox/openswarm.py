@@ -31,6 +31,11 @@ _SAFE_SLOT_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_ENV_PASSTHROUGH = frozenset({"LANG", "LC_ALL", "TZ"})
 _CANCEL_POLL_SECONDS = 0.5
+# How long a stopped runner may spend deleting its microVM before SIGKILL.
+_TERMINATE_GRACE_SECONDS = 15.0
+# PATH of the host runner. os.defpath lacks /usr/local/bin (firecracker, jailer) and
+# /usr/sbin (mke2fs). Every entry is a fixed system directory, never one from the caller.
+HOST_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 
 _DIGEST_CACHE_MAX_ENTRIES = 32
@@ -192,8 +197,16 @@ class OpenSwarmRunnerConfig:
     witness_command: tuple[str, ...] | None = None
     require_host_kvm: bool = True
     run_doctor_check: bool = True
+    # PATH inside the guest. It must suit the rootfs image and is part of the env digest.
+    guest_path: str = os.defpath
+    # Time the runner gets beyond the command's own limit to boot and delete the VM.
+    host_overhead_seconds: float = 5.0
 
     def __post_init__(self) -> None:
+        if not self.guest_path or "\0" in self.guest_path:
+            raise ValueError("invalid guest_path")
+        if not 0 < self.host_overhead_seconds <= 600:
+            raise ValueError("host_overhead_seconds must be above 0 and at most 600")
         if self.cpus < 1 or self.cpus > 64:
             raise ValueError("cpus must be between 1 and 64")
         if self.memory_mib < 128 or self.memory_mib > 262144:
@@ -317,7 +330,7 @@ def build_guest_env(
         if "[REDACTED:" in cleaned:
             continue
         env[key] = cleaned
-    env["PATH"] = os.defpath
+    env["PATH"] = config.guest_path
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONHASHSEED"] = "0"
     env["SWARMLAB_NETWORK"] = "none"
@@ -463,6 +476,21 @@ def build_openswarm_replay_argv(
     return (openswarm_bin, "replay", str(run_dir))
 
 
+def _stderr_tail(text: str) -> str:
+    """What the runner said last, so a refusal names its cause."""
+    tail = scrub_credentials(text).strip()[-500:]
+    return f": {tail}" if tail else ""
+
+
+def _terminate_group(proc: subprocess.Popen[bytes]) -> None:
+    """Ask a running runner to stop, so it can delete its microVM. The caller sends SIGKILL."""
+    if proc.poll() is None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=_TERMINATE_GRACE_SECONDS)
+
+
 def _run_bounded_subprocess(
     command: tuple[str, ...],
     *,
@@ -474,8 +502,8 @@ def _run_bounded_subprocess(
 ) -> tuple[int, str, str, bool, float]:
     """Execute a subprocess in its own process group with hard wall-clock and stream caps.
 
-    ``cancel`` is polled while it runs. Once true, the group is killed and this raises
-    ``RuntimeError("STOP")``.
+    ``cancel`` is polled while it runs. Once true, the group is stopped and this raises
+    ``RuntimeError("STOP")``. A stopped group gets SIGTERM, a short grace, then SIGKILL.
     """
     start = time.monotonic()
     proc = subprocess.Popen(
@@ -518,11 +546,8 @@ def _run_bounded_subprocess(
             proc.wait(timeout=max(0.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             timed_out = True
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                proc.wait(timeout=2)
         finally:
+            _terminate_group(proc)
             # Reap any backgrounded descendants in the runner process group on normal exit too.
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -778,7 +803,7 @@ class OpenSwarmJailedRunner:
             )
             # Host runner process receives a clean minimal environment with zero provider secrets.
             runner_env = {
-                "PATH": os.defpath,
+                "PATH": HOST_PATH,
                 "PYTHONDONTWRITEBYTECODE": "1",
                 "PYTHONHASHSEED": "0",
                 "SWARMLAB_VM_ID": vm_id,
@@ -786,7 +811,7 @@ class OpenSwarmJailedRunner:
                 "SWARMLAB_ENV_DIGEST": env_digest,
                 "SWARMLAB_GUEST_TOKEN": guest_env["SWARMLAB_GUEST_TOKEN"],
             }
-            hard_timeout = float(request.timeout_seconds) + 5.0
+            hard_timeout = float(request.timeout_seconds) + self.config.host_overhead_seconds
             if self._executor is not None:
                 rc, raw_out, raw_err, timed_out, duration = self._executor(
                     cmd, request.workdir, runner_env, hard_timeout
@@ -803,7 +828,8 @@ class OpenSwarmJailedRunner:
 
         if timed_out:
             return self._downgraded_output(
-                reason="runner timed out before emitting microVM attestation",
+                reason="runner timed out before emitting microVM attestation"
+                + _stderr_tail(raw_err),
                 command_digest=command_digest,
                 env_digest=env_digest,
                 returncode=124,
@@ -817,7 +843,7 @@ class OpenSwarmJailedRunner:
             attestation = MicroVMAttestation.from_json(raw_out)
         except (ValueError, json.JSONDecodeError) as exc:
             return self._downgraded_output(
-                reason=f"missing or malformed microVM attestation ({exc})",
+                reason=f"missing or malformed microVM attestation ({exc})" + _stderr_tail(raw_err),
                 command_digest=command_digest,
                 env_digest=env_digest,
                 returncode=rc if rc != 0 else 1,

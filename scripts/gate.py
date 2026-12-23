@@ -27,6 +27,7 @@ import signal
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, TypedDict, cast
@@ -40,7 +41,9 @@ SIDECAR = ROOT / ".smithers"
 # Exit codes of .smithers/gate-runner.ts that mean it ran the gates to completion.
 RUNNER_COMPLETED = (0, 1)
 DEFAULT_GATE_TIMEOUT_SECONDS = 600.0
+# From best to worst.
 VALID_VERDICTS = ("PASSED", "FAILED", "INFRA_FAIL")
+MAX_JOBS = 64
 
 # Seconds per test file measured on hosted runners (2026-12-22), used only to
 # balance `test --shard i/n`. A stale or missing entry can skew the balance but can
@@ -405,8 +408,15 @@ def _run_with_process_group_timeout(
         return 124, stdout_text, stderr_text, True
 
 
-def _run_gate(name: str, cmds: list[list[str]], timeout_seconds: float) -> GateResult:
-    before_hash, before_violations = _tree_digest()
+def _run_gate(
+    name: str, cmds: list[list[str]], timeout_seconds: float, tree: str | None = None
+) -> GateResult:
+    """Run one gate. With ``tree``, the caller checks the source tree and this is its digest."""
+
+    def digest() -> tuple[str, list[str]]:
+        return _tree_digest() if tree is None else (tree, [])
+
+    before_hash, before_violations = digest()
     if before_violations:
         return _dirty_tree_result(name, "python-fallback", before_hash, before_violations)
 
@@ -495,7 +505,7 @@ def _run_gate(name: str, cmds: list[list[str]], timeout_seconds: float) -> GateR
             break
     duration = round(time.monotonic() - t0, 3)
 
-    after_hash, after_violations = _tree_digest()
+    after_hash, after_violations = digest()
     tree_clean = before_hash == after_hash and not after_violations
     if not tree_clean and verdict != "INFRA_FAIL":
         verdict = "INFRA_FAIL"
@@ -518,6 +528,66 @@ def _run_gate(name: str, cmds: list[list[str]], timeout_seconds: float) -> GateR
     if error_msg:
         result["error"] = error_msg
     return result
+
+
+def _merge_shards(parts: list[GateResult]) -> GateResult:
+    """One result for the test gate. The worst shard decides."""
+    worst = max(parts, key=lambda part: VALID_VERDICTS.index(part.get("verdict", "INFRA_FAIL")))
+    merged = worst.copy()
+    merged["commands"] = [command for part in parts for command in part.get("commands", [])]
+    merged["duration_seconds"] = max(part.get("duration_seconds", 0.0) for part in parts)
+    return merged
+
+
+def _run_gates_parallel(
+    targets: list[str], gates: dict[str, list[list[str]]], timeout_seconds: float, jobs: int
+) -> list[GateResult]:
+    """Run gates and test shards ``jobs`` at a time, with one tree check around all of them.
+
+    A shard that fails is run again alone. If it then passes, the load broke it: that is an
+    INFRA_FAIL, neither a pass nor a real failure.
+    """
+    before_hash, before_violations = _tree_digest()
+    if before_violations:
+        return [
+            _dirty_tree_result(name, "python-fallback", before_hash, before_violations)
+            for name in targets
+        ]
+    units = [(name, gates[name]) for name in targets if name != "test"]
+    if "test" in targets:
+        # More shards than jobs, so the long gates do not leave a worker idle at the end.
+        total = min(2 * jobs, len(_discover_test_files())) or 1
+        (command,) = gates["test"]
+        units += [("test", [[*command, *_shard_args(i + 1, total)]]) for i in range(total)]
+    with ThreadPoolExecutor(jobs) as pool:
+        futures = [
+            pool.submit(_run_gate, name, cmds, timeout_seconds, before_hash) for name, cmds in units
+        ]
+        results = [future.result() for future in futures]
+
+    for index, (name, cmds) in enumerate(units):
+        if name != "test" or results[index].get("verdict") != "FAILED":
+            continue
+        alone = _run_gate(name, cmds, timeout_seconds, before_hash)
+        if alone.get("verdict") == "PASSED":
+            alone = results[index].copy()
+            alone["verdict"] = "INFRA_FAIL"
+            alone["error"] = "Shard failed beside other gates but passed alone"
+        results[index] = alone
+
+    shards = [result for (name, _), result in zip(units, results, strict=True) if name == "test"]
+    by_name = {name: result for (name, _), result in zip(units, results, strict=True)}
+    if shards:
+        by_name["test"] = _merge_shards(shards)
+    after_hash, after_violations = _tree_digest()
+    if before_hash != after_hash or after_violations:
+        for result in by_name.values():
+            result["verdict"] = "INFRA_FAIL"
+            result["ok"] = False
+            result["tree_clean"] = False
+            result["after_sha256"] = after_hash
+            result["artifact_violations"] = after_violations
+    return [by_name[name] for name in targets]
 
 
 def _smithers_available() -> bool:
@@ -743,11 +813,24 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Run every gate directly in Python, without the .smithers step cache.",
     )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=1,
+        metavar="N",
+        help="Run up to N gates and test shards at once (default: 1). More than one implies "
+        "--no-smithers.",
+    )
     args = parser.parse_args(argv)
+    jobs = cast(int, args.jobs)
+    if not 1 <= jobs <= MAX_JOBS:
+        parser.error(f"--jobs must be 1..{MAX_JOBS}")
 
     shard = cast(tuple[int, int] | None, args.shard)
     if shard is not None and args.target != "test":
         parser.error("--shard requires target 'test'")
+    if shard is not None and jobs > 1:
+        parser.error("--shard and --jobs cannot be combined")
 
     if args.target == "all":
         targets = list(gates.keys())
@@ -769,7 +852,7 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.monotonic()
     summary: list[GateResult] | None = None
     smithers_error = ""
-    if not args.no_smithers and _smithers_available():
+    if jobs == 1 and not args.no_smithers and _smithers_available():
         summary, smithers_error = _run_gates_smithers(targets, gates, timeout_seconds)
         if summary is None:
             print(
@@ -779,7 +862,10 @@ def main(argv: list[str] | None = None) -> int:
     orchestrator: Orchestrator = "smithers"
     if summary is None:
         orchestrator = "python-fallback"
-        summary = [_run_gate(name, gates[name], timeout_seconds) for name in targets]
+        if jobs > 1:
+            summary = _run_gates_parallel(targets, gates, timeout_seconds, jobs)
+        else:
+            summary = [_run_gate(name, gates[name], timeout_seconds) for name in targets]
     total_seconds = round(time.monotonic() - t0, 3)
 
     all_ok, summary = _evaluate_expected_targets(targets, summary)

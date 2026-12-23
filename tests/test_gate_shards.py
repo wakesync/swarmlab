@@ -130,6 +130,76 @@ def test_all_stays_unsharded(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     ]
 
 
+def _run_parallel(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, verdicts: dict[str, list[str]]
+) -> tuple[list[dict[str, Any]], list[tuple[str, list[list[str]]]]]:
+    """Run every gate with three jobs. ``verdicts`` lists results per gate or test file."""
+    calls: list[tuple[str, list[list[str]]]] = []
+
+    def fake_run(name: str, cmds: list[list[str]], _limit: float, _tree: str) -> dict[str, object]:
+        calls.append((name, cmds))
+        key = next((arg for arg in cmds[0] if arg in verdicts), name)
+        queue = verdicts.get(key, [])
+        verdict = queue.pop(0) if queue else "PASSED"
+        return {"gate": name, "verdict": verdict, "ok": verdict == "PASSED", "commands": []}
+
+    files = gate._discover_test_files()
+    monkeypatch.setattr(gate, "_run_gate", fake_run)
+    monkeypatch.setattr(gate, "_discover_test_files", lambda: files)
+    commands = gate._gate_commands()
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
+    return gate._run_gates_parallel(list(commands), commands, 60.0, 3), calls
+
+
+def test_parallel_run_covers_every_gate_and_test_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    results, calls = _run_parallel(monkeypatch, tmp_path, {})
+    order = ["lint", "types", "quint", "test", "arch", "docs", "locks"]
+    assert sorted(result["gate"] for result in results) == sorted(order)
+    assert all(result["ok"] for result in results)
+    assert sorted(name for name, _ in calls if name != "test") == sorted(set(order) - {"test"})
+    ran = [arg for name, cmds in calls if name == "test" for arg in cmds[0]]
+    assert sorted(a for a in ran if a.startswith("tests/")) == gate._discover_test_files()
+
+
+def test_parallel_failures_are_confirmed_alone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    file = "tests/test_gate_shards.py"
+
+    def verdict(replies: dict[str, list[str]], name: str = "test") -> str:
+        with monkeypatch.context() as patch:
+            results, _ = _run_parallel(patch, tmp_path, replies)
+        (result,) = (r for r in results if r["gate"] == name)
+        assert result.get("ok") is True or result["verdict"] != "PASSED"
+        return result["verdict"]
+
+    assert verdict({file: ["FAILED", "FAILED"]}) == "FAILED"
+    # Load broke the shard, so nothing is proven either way.
+    assert verdict({file: ["FAILED", "PASSED"]}) == "INFRA_FAIL"
+    assert verdict({file: ["INFRA_FAIL"]}) == "INFRA_FAIL"
+    assert verdict({"lint": ["FAILED"]}, "lint") == "FAILED"
+
+
+def test_parallel_run_fails_if_the_tree_changes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    trees: list[tuple[str, list[str]]] = [("a", []), ("b", [])]
+    monkeypatch.setattr(gate, "_tree_digest", lambda: trees.pop(0))
+    results, _ = _run_parallel(monkeypatch, tmp_path, {})
+    assert {result["verdict"] for result in results} == {"INFRA_FAIL"}
+
+
+@pytest.mark.parametrize(
+    "argv", [["--jobs", "0"], ["--jobs", "65"], ["test", "--shard", "1/4", "--jobs", "2"]]
+)
+def test_invalid_jobs_are_rejected(argv: list[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        gate.main(argv)
+    assert exc.value.code == 2
+
+
 def test_ci_legs_run_everything_all_runs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """The matrix covers each non-test gate once and each test file once."""
     workflow = cast(

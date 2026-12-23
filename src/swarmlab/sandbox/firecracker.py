@@ -95,6 +95,22 @@ class GuestTransportError(RuntimeError):
     """Raised when the guest vsock transport returns malformed or truncated data."""
 
 
+# Linux sun_path holds 108 bytes including the terminating NUL.
+MAX_SOCKET_PATH_BYTES = 107
+
+
+def validate_socket_path(path: Path) -> None:
+    """Raise ``ENAMETOOLONG`` for a Unix socket path that the kernel cannot address."""
+    size = len(os.fsencode(path))
+    if size > MAX_SOCKET_PATH_BYTES:
+        raise OSError(
+            errno.ENAMETOOLONG,
+            f"AF_UNIX socket path is {size} bytes, at most {MAX_SOCKET_PATH_BYTES} fit in "
+            "sun_path; use a shorter chroot base",
+            str(path),
+        )
+
+
 def _stat_identity(st: os.stat_result) -> tuple[int, ...]:
     return (
         st.st_dev,
@@ -192,6 +208,26 @@ def _file_digest(path: Path, *, executable: bool = False) -> str:
         digest = _hash_fd(fd)
         after = os.fstat(fd)
         if _stat_identity(before) != _stat_identity(after):
+            raise RuntimeError("artifact changed during hashing")
+        return digest
+    finally:
+        os.close(fd)
+
+
+def sha256_trusted_file(path: Path) -> str:
+    """Hash a file that only root or this user can change.
+
+    Unlike ``_file_digest`` this ignores ctime, which moves whenever another VM links or
+    unlinks the same image.
+    """
+
+    def identity(st: os.stat_result) -> tuple[int, ...]:
+        return (st.st_size, st.st_mtime_ns, st.st_mode, st.st_uid, st.st_gid)
+
+    fd, before = _open_trusted_artifact(path)
+    try:
+        digest = _hash_fd(fd)
+        if identity(before) != identity(os.fstat(fd)):
             raise RuntimeError("artifact changed during hashing")
         return digest
     finally:
@@ -388,6 +424,16 @@ def _validate_vm_cgroup_path(
     if cgroup_path != expected:
         return False
     return not (parent.is_symlink() or cgroup_path.is_symlink())
+
+
+def reclaim_vm(cgroup_root: Path, parent_cgroup: str, vm_id: str) -> bool:
+    """Kill whatever is left in a VM's cgroup and remove it. True once nothing remains."""
+    cgroup = cgroup_root / parent_cgroup / vm_id
+    return (
+        _validate_vm_cgroup_path(cgroup, cgroup_root, parent_cgroup, vm_id)
+        and _kill_cgroup(cgroup)
+        and _remove_empty_cgroup(cgroup)
+    )
 
 
 def _validate_vm_jail_dir(
@@ -1689,10 +1735,24 @@ class FirecrackerInteractiveSession:
                 if response.status != 204:
                     raise RuntimeError(f"Firecracker {method} {path}: HTTP {response.status}")
 
+    def vm_config(self) -> object:
+        """Return the configuration the VMM reports, for isolation checks."""
+        limit = 64 * 1024
+        with contextlib.closing(_UnixHTTP(self.run_dir / "api.sock")) as api:
+            api.request("GET", "/vm/config")
+            with api.getresponse() as response:
+                raw = response.read(limit + 1)
+                if response.status != 200 or len(raw) > limit:
+                    raise RuntimeError("VM configuration unavailable")
+        config: object = json.loads(raw)
+        return config
+
     def _rpc(self, request: dict[str, object], timeout: float) -> bytes:
         data = json.dumps(request).encode() + b"\n"
         if len(data) > 65536:
             raise ValueError("guest request too large")
+        # Outside the try block, which would turn it into a transport error worth retrying.
+        validate_socket_path(self.run_dir / "vsock.sock")
         timed_out = threading.Event()
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
@@ -1802,6 +1862,8 @@ class FirecrackerInteractiveSession:
         }
 
     def launch(self) -> None:
+        # The longest socket path the host connects to. Check it before anything starts.
+        validate_socket_path(self.run_dir / "vsock.sock")
         self._persist_record()
         if self._launcher is not None:
             self._proc = self._launcher(self)
@@ -1912,7 +1974,10 @@ class FirecrackerInteractiveSession:
                     raise RuntimeError("guest uid or work drive check failed")
                 ready_ok = True
                 break
-            except (OSError, ValueError, GuestTransportError, GuestTimeoutError):
+            except (OSError, ValueError, GuestTransportError, GuestTimeoutError) as exc:
+                # No retry can shorten the socket path.
+                if isinstance(exc, OSError) and exc.errno == errno.ENAMETOOLONG:
+                    raise
                 time.sleep(0.05)
         if not ready_ok:
             raise RuntimeError("vsock guest unavailable")

@@ -22,6 +22,8 @@ CI splits `gate.py all` across parallel runners: `gate (static)` runs `gate.py s
 python3 -B scripts/gate.py test --shard 2/4
 ```
 
+`gate.py all --jobs 4` runs gates and test shards side by side, without the Smithers cache. A shard that fails there is run again alone. If it then passes, the result is `INFRA_FAIL`, because only the load broke it.
+
 New test files are assigned to a shard automatically. If one shard becomes much slower than the others, update `TEST_SECONDS` in `scripts/gate.py` from the `junit-shard-*.xml` files in the CI artifacts.
 
 Distinguish between `FAILED` (a deterministic check found a real defect) and `INFRA_FAIL` (dirty source tree, forbidden bytecode artifacts, timeout, or missing sidecar dependency).
