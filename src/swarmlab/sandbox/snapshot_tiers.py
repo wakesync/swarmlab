@@ -21,6 +21,18 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+SPACE_ERRNOS = frozenset({errno.ENOSPC, errno.EDQUOT})
+TRANSIENT_ERRNOS = frozenset(
+    {
+        errno.EMFILE,
+        errno.ENFILE,
+        errno.ENOMEM,
+        errno.EAGAIN,
+        errno.EWOULDBLOCK,
+        errno.EINTR,
+    }
+)
+
 
 class CheckpointError(Exception):
     pass
@@ -204,8 +216,10 @@ class SnapshotStore:
             finally:
                 os.close(fd)
         except OSError as exc:
-            if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+            if exc.errno in SPACE_ERRNOS:
                 raise StorageSpaceError("pool full") from exc
+            if exc.errno in TRANSIENT_ERRNOS:
+                raise
             raise IntegrityError("storage IO") from exc
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             raise IntegrityError("invalid metadata") from exc
@@ -222,6 +236,20 @@ class SnapshotStore:
     def pins(self, k: str) -> int:
         return self.entries[k].mappings + sum(e.parent == k for e in self.entries.values())
 
+    def check_unmapped(self, k: str, *, ignore_lease: tuple[str, str] | None = None) -> None:
+        target = self.entries[k]
+        for eid, mapped in self.entries.items():
+            count = mapped.mappings
+            if ignore_lease and ignore_lease[0] == eid and ignore_lease[1] in mapped.leases:
+                count -= 1
+            if count <= 0:
+                continue
+            ancestor = mapped
+            while ancestor is not target and ancestor.parent:
+                ancestor = self.entries[ancestor.parent]
+            if ancestor is target:
+                raise PinInUseError(k)
+
     @contextmanager
     def operation(self, *, sweep: bool = False) -> Generator[None]:
         # Shared stage lifetime guard. Only crash cleanup needs exclusivity.
@@ -233,8 +261,10 @@ class SnapshotStore:
             finally:
                 os.close(fd)
         except OSError as exc:
-            if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+            if exc.errno in SPACE_ERRNOS:
                 raise StorageSpaceError("pool full") from exc
+            if exc.errno in TRANSIENT_ERRNOS:
+                raise
             raise IntegrityError("storage IO") from exc
 
     def remove(self, k: str, *, attested: bool = False) -> None:
@@ -243,6 +273,7 @@ class SnapshotStore:
             raise PinInUseError(k)
         e.deleting = True
         self.save()
+        self.fault("mid-delete")
         # Include an obsolete copy left by an interrupted demotion.
         for root in self.roots.values():
             path = root / k
@@ -292,22 +323,32 @@ class SnapshotStore:
                 and self.roots[Tier.L2 if e.moving else Tier(e.tier)].stat().st_dev
                 == root.stat().st_dev
             )
-            short = (
-                usage.free
-                < size + pending + limits.scratch + min(limits.capacity, usage.total) // 5
-            )
+            needed_free = size + pending + limits.scratch + min(limits.capacity, usage.total) // 5
+            short = usage.free < needed_free
             total = sum(e.charge * (1 + int(e.moving)) for e in self.entries.values()) + size
-            if (
-                not short
-                and (move or total * 10 <= 7 * limits.capacity)
-                and total + limits.scratch <= limits.capacity * 4 // 5
-            ):
+            cap_limit = (limits.capacity * 4 // 5) - limits.scratch
+            if not move:
+                cap_limit = min(cap_limit, (7 * limits.capacity) // 10)
+            if not short and total <= cap_limit:
                 return
-            if not candidates or (not same and (short or move)):
+            evictable = sum(self.entries[k].charge for _, _, k in candidates)
+            if (
+                not candidates
+                or (short and not same)
+                or (short and usage.free + evictable < needed_free)
+                or total - evictable > cap_limit
+            ):
                 raise QuotaExceededError("host or filesystem reserve")
             self.remove(candidates.pop(0)[2])
 
-    def prepare(self, k: str, entry: Entry, base: str) -> None:
+    def prepare(
+        self,
+        k: str,
+        entry: Entry,
+        base: str,
+        *,
+        release_lease: tuple[str, str] | None = None,
+    ) -> None:
         with self.transaction():
             moving = k in self.entries
             if not moving and entry.tier == Tier.L2:
@@ -323,10 +364,16 @@ class SnapshotStore:
                     or current.digest != entry.digest
                 ):
                     raise PinInUseError(k)
+                self.check_unmapped(k, ignore_lease=release_lease)
             if entry.parent:
                 parent = self.entries[entry.parent]
-                if parent.fenced or parent.deleting or parent.digest != base:
+                if parent.fenced or parent.deleting or parent.staging or parent.digest != base:
                     raise IntegrityError("parent unavailable")
+                anc = parent
+                while anc.parent:
+                    anc = self.entries[anc.parent]
+                    if anc.fenced or anc.deleting or anc.staging:
+                        raise IntegrityError("parent unavailable")
             self.reserve(
                 Tier(entry.tier),
                 entry.tenant,
@@ -335,6 +382,12 @@ class SnapshotStore:
                 entry.parent,
                 move=moving,
             )
+            if release_lease is not None:
+                gid, tok = release_lease
+                leased_entry = self.entries.get(gid)
+                if leased_entry and tok in leased_entry.leases:
+                    del leased_entry.leases[tok]
+                    leased_entry.mappings -= 1
             if moving:
                 self.entries[k].moving = True
             else:
@@ -381,35 +434,40 @@ class SnapshotStore:
                 if moving:
                     if current.fenced or not current.moving:
                         raise IntegrityError("move invalidated")
-                    for mapped in self.entries.values():
-                        if mapped.mappings:
-                            while mapped is not current and mapped.parent:
-                                mapped = self.entries[mapped.parent]
-                            if mapped is current:
-                                raise PinInUseError(k)
+                    self.check_unmapped(k)
                 current.tier = entry.tier
                 current.staging = current.moving = False
                 self.save()
             self.fault("post-rename")
             if moving:
                 old = self.roots[Tier.L1] / k
-                shutil.rmtree(old)
+                if old.exists():
+                    secure_dir(old)
+                    shutil.rmtree(old)
                 sync(old.parent)
         finally:
             if stage.exists():
                 shutil.rmtree(stage)
 
-    def stage(self, k: str, entry: Entry, files: dict[str, bytes]) -> None:
+    def stage(
+        self,
+        k: str,
+        entry: Entry,
+        files: dict[str, bytes],
+        *,
+        release_lease: tuple[str, str] | None = None,
+    ) -> None:
         # Caller holds a shared operation guard until rollback/commit.
-        self.prepare(k, entry, json.loads(files["manifest"])["base"])
+        self.prepare(k, entry, json.loads(files["manifest"])["base"], release_lease=release_lease)
         try:
             self.publish(k, entry, files)
-        except Exception:
+        except BaseException:
             with self.transaction():
                 current = self.entries.get(k)
                 if current and (current.staging or current.moving):
                     dest = self.roots[Tier(entry.tier)] / k
                     if dest.exists():
+                        secure_dir(dest)
                         shutil.rmtree(dest)
                         sync(dest.parent)
                     if current.staging:
@@ -417,9 +475,17 @@ class SnapshotStore:
                     else:
                         current.moving = False
                     self.save()
-                elif current and current.fenced and entry.tier == Tier.L1:
-                    # No teardown has been requested yet.
-                    self.remove(k, attested=True)
+                elif current and current.fenced and entry.tier == Tier.L1 and not self.pins(k):
+                    # No teardown has been requested yet. Free dest before saving so
+                    # rollback succeeds even under real ENOSPC.
+                    for root in self.roots.values():
+                        path = root / k
+                        if path.exists():
+                            secure_dir(path)
+                            shutil.rmtree(path)
+                        sync(root)
+                    del self.entries[k]
+                    self.save()
             raise
 
     def sweep(self) -> None:

@@ -6,8 +6,11 @@ fenced. The controller must fence old incarnations before startup and release a
 mapping only AFTER unmap. Large shapes require a separate CoW adapter.
 """
 
+import errno
 import json
 import os
+import shutil
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
@@ -16,6 +19,8 @@ from secrets import token_hex
 from typing import Any, Protocol
 
 from .snapshot_tiers import (
+    SPACE_ERRNOS,
+    TRANSIENT_ERRNOS,
     CheckpointError,
     CrossTenantAccessError,
     Entry,
@@ -29,6 +34,7 @@ from .snapshot_tiers import (
     encode,
     read,
     secure_dir,
+    sync,
 )
 
 
@@ -106,10 +112,25 @@ class CheckpointEngine(Protocol):
 
 _PAGE = 4096
 _NAMES = ("mem", "vmstate", "work", "manifest")
+_CORRUPTION_ERRNOS = frozenset(
+    {
+        errno.ENOENT,
+        errno.ENOTDIR,
+        errno.EISDIR,
+        errno.ELOOP,
+        errno.EACCES,
+        errno.EPERM,
+    }
+)
+_PENDING_LOCK = threading.Lock()
+_PENDING_RELEASES: dict[Path, set[tuple[str, str]]] = {}
 
 
 def _charge(files: dict[str, bytes]) -> int:
-    return 8192 + sum(((len(v) + 4095) // 4096) * 4096 for v in files.values())
+    data = sum(((len(v) + 4095) // 4096) * 4096 for v in files.values())
+    # Base 8 KiB slack plus 4 KiB per 4 MiB for ext4 extent/indirect metadata blocks.
+    slack = 8192 + (data // (4 << 20)) * 4096
+    return slack + data
 
 
 class FencedCapture(IntegrityError):
@@ -118,24 +139,120 @@ class FencedCapture(IntegrityError):
         super().__init__("handoff incomplete; inspect generation before retry")
 
 
+def _boot_id() -> str:
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
 def _owner(pid: int) -> str:
     # Linux start ticks distinguish PID reuse within a boot.
-    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    boot = _boot_id()
     fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
     return f"{pid}:{boot}:{fields[19]}"
 
 
 def _alive(owner: str) -> bool:
+    parts = owner.split(":")
+    if len(parts) != 3:
+        return False
     try:
-        return owner == _owner(int(owner.split(":")[0]))
+        pid = int(parts[0])
+    except ValueError:
+        return False
+    if pid <= 0:
+        return False
+    boot = _boot_id()
+    if parts[1] != boot:
+        return False
+    proc_dir = Path(f"/proc/{pid}")
+    try:
+        fields = (proc_dir / "stat").read_text().rsplit(") ", 1)[1].split()
     except (FileNotFoundError, ProcessLookupError):
         return False
+    except PermissionError:
+        # Under hidepid=1, a PID reused by another UID cannot own a lease in our
+        # 0700 store; if same-UID or stat itself is denied, fail closed.
+        try:
+            return proc_dir.stat().st_uid == os.geteuid()
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+        except PermissionError:
+            return True
+    if len(fields) <= 19 or fields[0] in ("Z", "X", "x"):
+        return False
+    return f"{pid}:{boot}:{fields[19]}" == owner
+
+
+def _snapshot(entries: dict[str, Entry]) -> dict[str, Entry]:
+    return {k: replace(e, leases=dict(e.leases)) for k, e in entries.items()}
 
 
 class LocalCheckpointEngine:
     def __init__(self, store: SnapshotStore):
         self.store = store
+        self.quarantined: tuple[GenerationHandle, ...] = ()
         self.reconcile()
+
+    def _defer_release(self, gid: str, token: str) -> None:
+        with _PENDING_LOCK:
+            _PENDING_RELEASES.setdefault(self.store.root, set()).add((gid, token))
+
+    def _has_pending_releases(self) -> bool:
+        with _PENDING_LOCK:
+            return bool(_PENDING_RELEASES.get(self.store.root))
+
+    def _drain_pending_releases(self) -> None:
+        root = self.store.root
+        with _PENDING_LOCK:
+            pending = list(_PENDING_RELEASES.get(root, ()))
+        if not pending:
+            return
+        changed = False
+        for gid, tok in pending:
+            current = self.store.entries.get(gid)
+            if current and tok in current.leases:
+                del current.leases[tok]
+                current.mappings -= 1
+                changed = True
+        if changed:
+            self.store.save()
+        with _PENDING_LOCK:
+            bucket = _PENDING_RELEASES.get(root)
+            if bucket:
+                for item in pending:
+                    bucket.discard(item)
+                if not bucket:
+                    _PENDING_RELEASES.pop(root, None)
+
+    def drain_pending_releases(self) -> None:
+        """Retry releasing any lease tokens whose prior cleanup hit transient IO failure."""
+        if not self._has_pending_releases():
+            return
+        with self.store.transaction():
+            self._drain_pending_releases()
+
+    def _release_lease(self, gid: str, token: str) -> None:
+        s = self.store
+        with s.transaction():
+            current = s.entries.get(gid)
+            # The token itself is the durable idempotency marker, even
+            # when a previous save failed after replacing the ledger.
+            if current and token in current.leases:
+                del current.leases[token]
+                current.mappings -= 1
+                s.save()
+
+    def _release_best_effort(
+        self, gid: str, token: str, orig_exc: BaseException | None = None
+    ) -> None:
+        try:
+            self._release_lease(gid, token)
+        except Exception as cleanup_exc:
+            self._defer_release(gid, token)
+            if orig_exc is not None:
+                orig_exc.add_note(
+                    f"deferred lease release for {gid} after "
+                    f"{type(cleanup_exc).__name__}: {cleanup_exc}"
+                )
 
     def _entry(self, h: GenerationHandle, *, fenced: bool = False, deleting: bool = False) -> Entry:
         e = self.store.entries.get(h.id)
@@ -237,81 +354,183 @@ class LocalCheckpointEngine:
     ) -> GenerationHandle:
         self._shape(image)
         s = self.store
+        if self._has_pending_releases():
+            with s.transaction():
+                self._drain_pending_releases()
         k = pristine or token_hex(32)
         tier = Tier.L3 if pristine else Tier.L1
         pages: list[int] = []
         memory = image.memory
         base = ""
         parent_id = ""
-        if parent:
-            with s.transaction():
-                p = self._entry(parent)
-                snapshot = s.entries
-            if p.tier != Tier.L3 and (tenant, attempt) != (p.tenant, p.attempt):
-                raise CrossTenantAccessError("private parent")
-            prior, depth = self._load(parent.id, snapshot)
-            if (
-                image.epoch <= prior.epoch
-                or image.layout != prior.layout
-                or len(memory) != len(prior.memory)
-                or len(image.work) != len(prior.work)
-            ):
-                raise IntegrityError("shape or epoch changed")
-            # Compare complete pages, including zeroes. No sparse-hole inference or
-            # dependency on a dirty bitmap surviving a failed capture. Rebase at four.
-            if depth < 4:
-                parent_id = parent.id
-                base = p.digest
-                pages = [
-                    i
-                    for i in range(0, len(memory), _PAGE)
-                    if memory[i : i + _PAGE] != prior.memory[i : i + _PAGE]
-                ]
-                memory = b"".join(memory[i : i + _PAGE] for i in pages)
-        files = {"mem": memory, "vmstate": image.vmstate, "work": image.work}
-        files["manifest"] = encode(
-            dict(
-                id=k,
-                tenant=tenant,
-                attempt=attempt,
-                parent=parent_id,
-                base=base,
-                pages=pages,
-                layout=image.layout,
-                epoch=image.epoch,
-                disk_epoch=image.disk_epoch,
-                full=digest(image.memory),
-                hashes={n: digest(v) for n, v in files.items()},
-            )
-        )
-        h = GenerationHandle(k, tenant, attempt, digest(files["manifest"]))
-        if pristine:
-            with s.transaction():
-                snapshot = s.entries
-                if k in snapshot:
-                    self._entry(h)
-            if k in snapshot:
-                self._load(k, snapshot)
+        parent_lease: tuple[str, str] | None = None
+        try:
+            if parent:
+                tok = token_hex(32)
                 with s.transaction():
-                    self._entry(h).touched = time.time_ns()
+                    self._drain_pending_releases()
+                    p = self._entry(parent)
+                    if p.tier != Tier.L3 and (tenant, attempt) != (p.tenant, p.attempt):
+                        raise CrossTenantAccessError("private parent")
+                    self._validate_chain(p)
+                    p.leases[tok] = _owner(os.getpid())
+                    p.mappings += 1
+                    parent_lease = (parent.id, tok)
                     s.save()
+                    snapshot = _snapshot(s.entries)
+                prior, depth = self._load(parent.id, snapshot)
+                if (
+                    image.epoch <= prior.epoch
+                    or image.layout != prior.layout
+                    or len(memory) != len(prior.memory)
+                    or len(image.work) != len(prior.work)
+                ):
+                    raise IntegrityError("shape or epoch changed")
+                # Compare complete pages, including zeroes. No sparse-hole inference or
+                # dependency on a dirty bitmap surviving a failed capture. Rebase at four.
+                if depth < 4:
+                    parent_id = parent.id
+                    base = snapshot[parent.id].digest
+                    pages = [
+                        i
+                        for i in range(0, len(memory), _PAGE)
+                        if memory[i : i + _PAGE] != prior.memory[i : i + _PAGE]
+                    ]
+                    memory = b"".join(memory[i : i + _PAGE] for i in pages)
+                else:
+                    self._release_best_effort(*parent_lease)
+                    parent_lease = None
+            files = {"mem": memory, "vmstate": image.vmstate, "work": image.work}
+            files["manifest"] = encode(
+                dict(
+                    id=k,
+                    tenant=tenant,
+                    attempt=attempt,
+                    parent=parent_id,
+                    base=base,
+                    pages=pages,
+                    layout=image.layout,
+                    epoch=image.epoch,
+                    disk_epoch=image.disk_epoch,
+                    full=digest(image.memory),
+                    hashes={n: digest(v) for n, v in files.items()},
+                )
+            )
+            h = GenerationHandle(k, tenant, attempt, digest(files["manifest"]))
+            if pristine:
+                pristine_tok = token_hex(32)
+                pristine_leased = False
+                pristine_snapshot: dict[str, Entry] = {}
+                try:
+                    with s.transaction():
+                        if k in s.entries:
+                            e = self._entry(h)
+                            e.leases[pristine_tok] = _owner(os.getpid())
+                            e.mappings += 1
+                            pristine_leased = True
+                            s.save()
+                            pristine_snapshot = _snapshot(s.entries)
+                    if pristine_leased:
+                        self._load(k, pristine_snapshot)
+                        with s.transaction():
+                            e = self._entry(h)
+                            e.touched = time.time_ns()
+                            if pristine_tok in e.leases:
+                                del e.leases[pristine_tok]
+                                e.mappings -= 1
+                            s.save()
+                            pristine_leased = False
+                        return h
+                finally:
+                    if pristine_leased:
+                        self._release_best_effort(k, pristine_tok)
+            charge = _charge(files)
+            s.stage(
+                k,
+                Entry(
+                    tenant,
+                    attempt,
+                    tier,
+                    h.manifest,
+                    parent_id,
+                    charge,
+                    time.time_ns(),
+                    fenced=not pristine,
+                ),
+                files,
+                release_lease=parent_lease,
+            )
+            parent_lease = None
+            return h
+        except BaseException as exc:
+            if parent_lease is not None:
+                self._release_best_effort(*parent_lease, exc)
+                parent_lease = None
+            raise
+        finally:
+            if parent_lease is not None:
+                self._release_best_effort(*parent_lease)
+
+    def _finalize_fenced(self, h: GenerationHandle, *, raise_fenced: bool) -> GenerationHandle:
+        s = self.store
+        token = token_hex(32)
+        leased = False
+        try:
+            with s.operation():
+                try:
+                    with s.transaction():
+                        self._drain_pending_releases()
+                        e = self._entry(h, fenced=True)
+                        self._validate_chain(e)
+                        e.leases[token] = _owner(os.getpid())
+                        e.mappings += 1
+                        leased = True
+                        s.save()
+                        snapshot = _snapshot(s.entries)
+                    self._load(h.id, snapshot)
+                    with s.transaction():
+                        entry = self._entry(h, fenced=True)
+                        self._validate_chain(entry)
+                        entry.fenced = False
+                        if token in entry.leases:
+                            del entry.leases[token]
+                            entry.mappings -= 1
+                        s.save()
+                        leased = False
+                except BaseException as inner_exc:
+                    if leased:
+                        self._release_best_effort(h.id, token, inner_exc)
+                        leased = False
+                    raise
+            return h
+        except BaseException as exc:
+            # A failed directory fsync may follow a committed unfence. Never
+            # strand an already available handle behind an ambiguous error.
+            try:
+                with s.transaction():
+                    self._validate_chain(self._entry(h))
                 return h
-        charge = _charge(files)
-        s.stage(
-            k,
-            Entry(
-                tenant,
-                attempt,
-                tier,
-                h.manifest,
-                parent_id,
-                charge,
-                time.time_ns(),
-                fenced=not pristine,
-            ),
-            files,
-        )
-        return h
+            except BaseException:
+                pass
+            if isinstance(exc, StorageSpaceError):
+                raise
+            if isinstance(exc, OSError):
+                if exc.errno in SPACE_ERRNOS:
+                    raise StorageSpaceError("pool full") from exc
+                if exc.errno in TRANSIENT_ERRNOS:
+                    raise
+                if raise_fenced:
+                    raise FencedCapture(h) from exc
+                if exc.errno in _CORRUPTION_ERRNOS:
+                    raise IntegrityError("corrupt generation") from exc
+                raise
+            if isinstance(exc, (IntegrityError, ValueError, KeyError, TypeError, CheckpointError)):
+                if raise_fenced:
+                    raise FencedCapture(h) from exc
+                if isinstance(exc, CheckpointError):
+                    raise
+                raise IntegrityError("corrupt generation") from exc
+            raise
 
     def capture(
         self,
@@ -329,25 +548,32 @@ class LocalCheckpointEngine:
         try:
             if teardown() is not True:
                 raise CheckpointError("surviving jail")
-            with self.store.operation():
-                with self.store.transaction():
-                    self._entry(h, fenced=True)
-                    snapshot = self.store.entries
-                self._load(h.id, snapshot)
-                with self.store.transaction():
-                    entry = self._entry(h, fenced=True)
-                    self._validate_chain(entry)
-                    entry.fenced = False
-                    self.store.save()
         except Exception as exc:
-            # A failed directory fsync may follow a committed unfence. Never
-            # strand an already available handle behind an ambiguous error.
-            try:
-                with self.store.transaction():
-                    self._validate_chain(self._entry(h))
-            except CheckpointError:
-                raise FencedCapture(h) from exc
-        return h
+            raise FencedCapture(h) from exc
+        return self._finalize_fenced(h, raise_fenced=True)
+
+    def fenced(self) -> tuple[GenerationHandle, ...]:
+        """Return currently fenced, non-staging, non-deleting generations."""
+        with self.store.transaction():
+            return tuple(
+                GenerationHandle(k, e.tenant, e.attempt, e.digest)
+                for k, e in self.store.entries.items()
+                if e.fenced and not e.staging and not e.deleting
+            )
+
+    def reverify_fenced(self, h: GenerationHandle, *, cgroup_empty: bool) -> GenerationHandle:
+        """Trusted S5-B only, after confirmed empty cgroup. Re-verify and unfence h."""
+        if cgroup_empty is not True:
+            raise PinInUseError(h.id)
+        with self.store.transaction():
+            self._drain_pending_releases()
+            current = self.store.entries.get(h.id)
+            if current and not current.fenced and not current.deleting and not current.staging:
+                self._validate_chain(self._entry(h))
+                return h
+        result = self._finalize_fenced(h, raise_fenced=False)
+        self.quarantined = tuple(item for item in self.quarantined if item != h)
+        return result
 
     def _validate_chain(self, e: Entry) -> None:
         while e.parent:
@@ -360,6 +586,7 @@ class LocalCheckpointEngine:
         if cgroup_empty is not True:
             raise PinInUseError(h.id)
         with self.store.transaction():
+            self._drain_pending_releases()
             if h.id in self.store.entries:
                 self._entry(h, fenced=True, deleting=True)
                 self.store.remove(h.id, attested=True)
@@ -376,110 +603,194 @@ class LocalCheckpointEngine:
             raise CrossTenantAccessError("restore binding")
         s = self.store
         token = token_hex(32)
+        acquired = False
 
         def release() -> None:
-            with s.transaction():
-                current = s.entries.get(handle.id)
-                # The token itself is the durable idempotency marker, even
-                # when a previous save failed after replacing the ledger.
-                if current and token in current.leases:
-                    del current.leases[token]
-                    current.mappings -= 1
-                    s.save()
+            self._release_lease(handle.id, token)
 
         try:
             with s.operation():
                 with s.transaction():
+                    self._drain_pending_releases()
                     e = self._entry(handle)
                     self._validate_chain(e)
                     e.leases[token] = _owner(os.getpid())
                     e.mappings += 1
                     e.touched = time.time_ns()
+                    acquired = True
                     s.save()
-                    snapshot = s.entries
+                    snapshot = _snapshot(s.entries)
                 image, _ = self._load(handle.id, snapshot)
                 with s.transaction():
                     self._validate_chain(self._entry(handle))
             return RestoredCheckpoint(
                 image, release, pager_factory(image) if pager_factory else None
             )
-        except BaseException:
-            release()
+        except BaseException as exc:
+            if acquired:
+                self._release_best_effort(handle.id, token, exc)
             raise
 
     def demote(self, handle: GenerationHandle, target_tier: Tier) -> None:
         s = self.store
-        with s.transaction():
-            e = self._entry(handle)
-            if target_tier != Tier.L2 or e.tier == Tier.L3:
-                raise StorageSpaceError("invalid demotion")
-            if e.tier == target_tier:
-                return
-            for mapped in s.entries.values():
-                if not mapped.mappings:
-                    continue
-                ancestor = mapped
-                while ancestor is not e and ancestor.parent:
-                    ancestor = s.entries[ancestor.parent]
-                if ancestor is e:
-                    raise PinInUseError(handle.id)
-            snapshot = s.entries
         with s.operation():
-            self._load(handle.id, snapshot)
-            files = self._files(handle.id, e)
-            if digest(files["manifest"]) != e.digest or json.loads(files["manifest"])["hashes"] != {
-                n: digest(files[n]) for n in _NAMES[:-1]
-            }:
-                raise IntegrityError("source changed")
-            s.stage(handle.id, replace(e, tier=target_tier), files)
+            token = token_hex(32)
+            leased = False
+            try:
+                with s.transaction():
+                    self._drain_pending_releases()
+                    e = self._entry(handle)
+                    if target_tier != Tier.L2 or e.tier == Tier.L3:
+                        raise StorageSpaceError("invalid demotion")
+                    if e.tier == target_tier:
+                        old = s.roots[Tier.L1] / handle.id
+                        if old.exists():
+                            secure_dir(old)
+                            shutil.rmtree(old)
+                        sync(s.roots[Tier.L1])
+                        return
+                    self._validate_chain(e)
+                    s.check_unmapped(handle.id)
+                    e.leases[token] = _owner(os.getpid())
+                    e.mappings += 1
+                    leased = True
+                    s.save()
+                    snapshot = _snapshot(s.entries)
+                    target = replace(e, tier=target_tier)
+                self._load(handle.id, snapshot)
+                files = self._files(handle.id, snapshot[handle.id])
+                if digest(files["manifest"]) != target.digest or json.loads(files["manifest"])[
+                    "hashes"
+                ] != {n: digest(files[n]) for n in _NAMES[:-1]}:
+                    raise IntegrityError("source changed")
+                s.stage(handle.id, target, files, release_lease=(handle.id, token))
+                leased = False
+            except BaseException as exc:
+                if leased:
+                    self._release_best_effort(handle.id, token, exc)
+                    leased = False
+                raise
+            finally:
+                if leased:
+                    self._release_best_effort(handle.id, token)
 
     def reap(self, handle: GenerationHandle) -> None:
         with self.store.transaction():
+            self._drain_pending_releases()
             if handle.id in self.store.entries:
                 self._entry(handle, deleting=True)
                 self.store.remove(handle.id)
+
+    def _reverify_suspect(self, k: str) -> None:
+        s = self.store
+        token = token_hex(32)
+        leased = False
+        with s.operation():
+            try:
+                with s.transaction():
+                    current = s.entries.get(k)
+                    if not current or current.fenced or current.deleting or current.staging:
+                        return
+                    try:
+                        self._validate_chain(current)
+                    except IntegrityError:
+                        current.fenced = True
+                        s.save()
+                        return
+                    current.leases[token] = _owner(os.getpid())
+                    current.mappings += 1
+                    leased = True
+                    s.save()
+                    fresh = _snapshot(s.entries)
+                corrupt = False
+                try:
+                    self._load(k, fresh)
+                except (IntegrityError, ValueError, KeyError, TypeError):
+                    corrupt = True
+                except OSError as exc:
+                    if exc.errno in SPACE_ERRNOS:
+                        raise StorageSpaceError("pool full") from exc
+                    if exc.errno in _CORRUPTION_ERRNOS:
+                        corrupt = True
+                    else:
+                        raise
+                with s.transaction():
+                    current = s.entries.get(k)
+                    if current and token in current.leases:
+                        del current.leases[token]
+                        current.mappings -= 1
+                        if corrupt:
+                            current.fenced = True
+                        s.save()
+                    leased = False
+            except BaseException as exc:
+                if leased:
+                    self._release_best_effort(k, token, exc)
+                    leased = False
+                raise
+            finally:
+                if leased:
+                    self._release_best_effort(k, token)
 
     def reconcile(self) -> None:
         s = self.store
         # Controller must fence dead worker jails before recovery. Shared
         # clients in the same PID namespace retain their live mapping leases.
         with s.operation(sweep=True), s.transaction():
+            self._drain_pending_releases()
+            deleting: list[str] = []
             for k, e in list(s.entries.items()):
                 if e.staging:
                     del s.entries[k]
                     continue
+                if e.deleting:
+                    deleting.append(k)
+                    continue
                 e.moving = False
                 e.leases = {t: o for t, o in e.leases.items() if _alive(o)}
                 e.mappings = len(e.leases)
+            for k in deleting:
+                for root in s.roots.values():
+                    path = root / k
+                    if path.exists():
+                        secure_dir(path)
+                        shutil.rmtree(path)
+                    sync(root)
+                del s.entries[k]
             s.save()
             s.sweep()
-            snapshot = s.entries
-        bad = set[str]()
+            snapshot = _snapshot(s.entries)
+        suspects: list[str] = []
         for k, e in snapshot.items():
             if e.fenced or e.deleting:
                 continue
             try:
                 self._load(k, snapshot)
-            except (IntegrityError, OSError, ValueError, KeyError, TypeError):
-                bad.add(k)
+            except (IntegrityError, ValueError, KeyError, TypeError):
+                suspects.append(k)
+            except OSError as exc:
+                if exc.errno in SPACE_ERRNOS:
+                    raise StorageSpaceError("pool full") from exc
+                if exc.errno in _CORRUPTION_ERRNOS:
+                    suspects.append(k)
+                else:
+                    raise
+        for k in suspects:
+            self._reverify_suspect(k)
         with s.transaction():
-            for k in bad:
-                current = s.entries.get(k)
-                if (
-                    current
-                    and current.tier == snapshot[k].tier
-                    and current.digest == snapshot[k].digest
-                ):
-                    current.fenced = True
+            fenced_changed = False
             for e in s.entries.values():
+                if e.fenced or e.deleting or e.staging:
+                    continue
                 try:
                     self._validate_chain(e)
                 except IntegrityError:
                     e.fenced = True
+                    fenced_changed = True
             self.quarantined = tuple(
                 GenerationHandle(k, e.tenant, e.attempt, e.digest)
                 for k, e in s.entries.items()
-                if e.fenced and not e.staging
+                if e.fenced and not e.staging and not e.deleting
             )
-            if self.quarantined:
+            if fenced_changed:
                 s.save()
