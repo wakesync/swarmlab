@@ -2,6 +2,7 @@
 
 import errno
 import json
+import logging
 import math
 import os
 import stat
@@ -22,6 +23,7 @@ from swarmlab.cluster.registry import (
     WorkerRecord,
     WorkerRegistry,
     WorkerSnapshot,
+    parse_hibernation_v1,
     parse_worker_build_sha,
 )
 from swarmlab.core.portfolio import AllocationPlan, HillSpec, PoolHeadroom, allocate_portfolio
@@ -432,6 +434,15 @@ class WorkerHealthPoller:
         except ValueError:
             build_sha = None
 
+        # Absent or malformed capacity means no oversubscription, never a guess.
+        try:
+            hibernation = parse_hibernation_v1(data)
+        except ValueError as exc:
+            logging.getLogger(__name__).warning(
+                "ignoring hibernation_v1 from worker_id=%s: %s", w.worker_id, exc
+            )
+            hibernation = None
+
         try:
             return self.registry.heartbeat(
                 w.worker_id,
@@ -443,6 +454,7 @@ class WorkerHealthPoller:
                 pressure_bps=pressure_bps,
                 pressure_saturated=pressure_saturated,
                 build_sha=build_sha,
+                hibernation=hibernation,
                 expected_epoch=snap.epoch,
                 clamp_active=True,
                 now=now,
@@ -990,14 +1002,7 @@ class PortfolioSupervisor:
                 for (_, worker, _), count in self._slots.items():
                     tracked[worker] += count
                 workers = [
-                    _replace(
-                        s.capability,
-                        active_slots=min(
-                            s.capability.max_slots,
-                            max(s.capability.active_slots, tracked[s.record.worker_id]),
-                        ),
-                    )
-                    for s in snapshots
+                    s.capability.with_tracked(tracked[s.record.worker_id]) for s in snapshots
                 ]
                 plan = allocate_portfolio(self._hills.values(), workers, effective_headroom)
                 # Reserve the batch before dropping the state lock for external calls.

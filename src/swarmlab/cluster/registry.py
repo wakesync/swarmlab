@@ -13,12 +13,12 @@ import tempfile
 import threading
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from urllib.parse import urlsplit
 
-from swarmlab.core.portfolio import WorkerCapability
+from swarmlab.core.portfolio import HibernationCapacity, WorkerCapability
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +143,53 @@ def parse_worker_build_sha(health_payload: object) -> str | None:
     return _require_optional_build_sha(payload["build_sha"], "build_sha")
 
 
+_HIBERNATION_KEYS = (
+    "worker_epoch",
+    "max_active_exec_slots",
+    "active_exec_slots",
+    "max_hibernated_session_slots",
+    "hibernated_session_slots",
+    "max_logical_sessions",
+    "logical_sessions",
+    "wake_queue_depth",
+    "admissible_new",
+)
+
+
+def parse_hibernation_v1(health_payload: object) -> HibernationCapacity | None:
+    """Parse ``hibernation_v1`` from ``/v1/health``. Absent means no oversubscription.
+
+    Raises ``ValueError`` for anything malformed, inconsistent or of another version.
+    Unknown extra keys are ignored so a worker can add fields within version 1.
+    """
+    if not isinstance(health_payload, Mapping):
+        raise ValueError("health_payload must be a mapping")
+    payload = cast(Mapping[object, object], health_payload)
+    if "hibernation_v1" not in payload:
+        return None
+    raw = payload["hibernation_v1"]
+    if not isinstance(raw, Mapping):
+        raise ValueError("hibernation_v1 must be a JSON object")
+    obj = cast(Mapping[object, object], raw)
+    if _require_int(obj.get("version"), "hibernation_v1.version") != 1:
+        raise ValueError("unsupported hibernation_v1.version")
+    tiers = obj.get("tier_free_bytes")
+    if not isinstance(tiers, Mapping):
+        raise ValueError("hibernation_v1.tier_free_bytes must be a JSON object")
+    for tier, free in cast(Mapping[object, object], tiers).items():
+        _require_nonempty_str(tier, "hibernation_v1.tier_free_bytes key")
+        _require_int(free, "hibernation_v1.tier_free_bytes", maximum=(1 << 53) - 1)
+    counts = {key: _require_int(obj.get(key), f"hibernation_v1.{key}") for key in _HIBERNATION_KEYS}
+    return HibernationCapacity(
+        **counts,
+        pressure_mode=_require_str(obj.get("pressure_mode"), "hibernation_v1.pressure_mode"),
+    )
+
+
+def _serialize_hibernation(capacity: HibernationCapacity) -> dict[str, object]:
+    return {"version": 1, "tier_free_bytes": {}, **asdict(capacity)}
+
+
 def is_build_sha_mismatch(
     worker_sha: str | None,
     expected_sha: str | None,
@@ -225,6 +272,7 @@ class WorkerRecord:
     pressure_bps: int = 0
     pressure_saturated: bool = False
     build_sha: str | None = None
+    hibernation: HibernationCapacity | None = None
 
     def __post_init__(self) -> None:
         _require_nonempty_str(self.worker_id, "worker_id")
@@ -242,12 +290,14 @@ class WorkerRecord:
         _require_int(self.pressure_bps, "pressure_bps", minimum=0, maximum=10000)
         _require_bool(self.pressure_saturated, "pressure_saturated")
         _require_optional_build_sha(self.build_sha, "build_sha")
+        if self.hibernation is not None:
+            _require_instance(self.hibernation, HibernationCapacity, "hibernation")
         object.__setattr__(self, "last_heartbeat_s", ts)
         object.__setattr__(self, "metadata", meta)
 
     @property
     def free_slots(self) -> int:
-        return self.max_slots - self.active_slots
+        return self.to_capability(healthy=True).free_slots
 
     def has_sha_mismatch(
         self,
@@ -274,6 +324,7 @@ class WorkerRecord:
             witness_only=self.witness_only,
             pressure_bps=self.pressure_bps,
             pressure_saturated=self.pressure_saturated,
+            hibernation=self.hibernation,
         )
 
 
@@ -296,6 +347,11 @@ def _serialize_record(record: WorkerRecord) -> dict[str, object]:
         "pressure_bps": record.pressure_bps,
         "pressure_saturated": record.pressure_saturated,
         "build_sha": record.build_sha,
+        **(
+            {"hibernation_v1": _serialize_hibernation(record.hibernation)}
+            if record.hibernation is not None
+            else {}
+        ),
     }
 
 
@@ -359,7 +415,89 @@ def _deserialize_record(payload: object) -> WorkerRecord:
         pressure_bps=pressure_bps,
         pressure_saturated=pressure_saturated,
         build_sha=build_sha,
+        hibernation=parse_hibernation_v1(cast(Mapping[object, object], obj)),
     )
+
+
+def _check_state_target(target: Path) -> None:
+    if target.is_symlink():
+        raise ValueError(f"refusing to overwrite symlink snapshot path: {target}")
+    if target.exists() and target.is_dir():
+        raise ValueError(f"snapshot path is a directory: {target}")
+
+
+def _write_state_file(target: Path, data: bytes) -> Path:
+    """Atomically replace ``target`` via a fsynced temp file, refusing symlinks."""
+    _check_state_target(target)
+    if len(data) > MAX_SNAPSHOT_BYTES:
+        raise ValueError(
+            f"snapshot payload exceeds maximum size ({len(data)} > {MAX_SNAPSHOT_BYTES} bytes)"
+        )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="wb",
+        dir=target.parent,
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        delete=False,
+    ) as handle:
+        tmp_path = Path(handle.name)
+        try:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    try:
+        if target.is_symlink():
+            raise ValueError(f"refusing to overwrite symlink snapshot path: {target}")
+        os.replace(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return target
+
+
+def _read_state_file(source: Path) -> dict[object, object]:
+    """Read one bounded JSON object, refusing symlinks and non-regular files."""
+    if source.is_symlink():
+        raise ValueError(f"refusing symlink snapshot path: {source}")
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(source, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"refusing symlink snapshot path: {source}") from exc
+        raise
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"snapshot path must be a regular file: {source}")
+        if st.st_size > MAX_SNAPSHOT_BYTES:
+            raise ValueError(f"snapshot file exceeds maximum size ({MAX_SNAPSHOT_BYTES} bytes)")
+        handle = os.fdopen(fd, "rb")
+        fd = -1
+        with handle:
+            raw_bytes = handle.read(MAX_SNAPSHOT_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    if len(raw_bytes) > MAX_SNAPSHOT_BYTES:
+        raise ValueError(f"snapshot file exceeds maximum size ({MAX_SNAPSHOT_BYTES} bytes)")
+
+    try:
+        parsed: object = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"corrupt snapshot JSON: {exc}") from exc
+
+    if not isinstance(parsed, dict):
+        raise ValueError("snapshot root must be a JSON object")
+    return cast(dict[object, object], parsed)
 
 
 @dataclass(frozen=True)
@@ -443,6 +581,7 @@ class WorkerRegistry:
         pressure_bps: int | None = None,
         pressure_saturated: bool | None = None,
         build_sha: str | _UnsetType | None = _UNSET,
+        hibernation: HibernationCapacity | _UnsetType | None = _UNSET,
         expected_epoch: int | None = None,
         clamp_active: bool = False,
         now: float | None = None,
@@ -462,6 +601,7 @@ class WorkerRegistry:
         omitted, ``build_sha`` is preserved only if ``daemon_id`` did not change
         (a daemon replacement clears stale predecessor ``build_sha`` to ``None``),
         and passing ``build_sha=None`` explicitly clears any stored ``build_sha``.
+        ``hibernation`` follows the same rule.
         If ``daemon_id`` changes from a previously recorded value, the worker's
         registration epoch advances so supervisors detect process restarts.
         """
@@ -525,6 +665,10 @@ class WorkerRegistry:
                 next_build_sha: str | None = None if daemon_changed else existing.build_sha
             else:
                 next_build_sha = build_sha
+            if isinstance(hibernation, _UnsetType):
+                next_hibernation = None if daemon_changed else existing.hibernation
+            else:
+                next_hibernation = hibernation
             updated = replace(
                 existing,
                 active_slots=new_active,
@@ -540,6 +684,7 @@ class WorkerRegistry:
                     else pressure_saturated
                 ),
                 build_sha=next_build_sha,
+                hibernation=next_hibernation,
             )
             self._workers[worker_id] = updated
             if daemon_changed:
@@ -756,10 +901,7 @@ class WorkerRegistry:
         raises ``ValueError`` before touching or replacing the target file.
         """
         target = Path(path)
-        if target.is_symlink():
-            raise ValueError(f"refusing to overwrite symlink snapshot path: {target}")
-        if target.exists() and target.is_dir():
-            raise ValueError(f"snapshot path is a directory: {target}")
+        _check_state_target(target)
 
         with self._lock:
             snapshot_records = [_clone_record(self._workers[wid]) for wid in sorted(self._workers)]
@@ -769,37 +911,7 @@ class WorkerRegistry:
             "workers": [_serialize_record(rec) for rec in snapshot_records],
         }
         data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
-        if len(data) > MAX_SNAPSHOT_BYTES:
-            raise ValueError(
-                f"snapshot payload exceeds maximum size ({len(data)} > {MAX_SNAPSHOT_BYTES} bytes)"
-            )
-
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            try:
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
-            except BaseException:
-                tmp_path.unlink(missing_ok=True)
-                raise
-
-        try:
-            if target.is_symlink():
-                raise ValueError(f"refusing to overwrite symlink snapshot path: {target}")
-            os.replace(tmp_path, target)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
-
-        return target
+        return _write_state_file(target, data)
 
     def load_snapshot(self, path: Path | str) -> int:
         """Load registry state from a JSON snapshot, rejecting symlinks and corrupt files.
@@ -810,43 +922,7 @@ class WorkerRegistry:
         ``ttl_s`` (or skewed into the future beyond ``max_future_skew_s``) fail
         safe as unhealthy until they send a fresh heartbeat.
         """
-        source = Path(path)
-        if source.is_symlink():
-            raise ValueError(f"refusing symlink snapshot path: {source}")
-
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            fd = os.open(source, flags)
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise ValueError(f"refusing symlink snapshot path: {source}") from exc
-            raise
-
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise ValueError(f"snapshot path must be a regular file: {source}")
-            if st.st_size > MAX_SNAPSHOT_BYTES:
-                raise ValueError(f"snapshot file exceeds maximum size ({MAX_SNAPSHOT_BYTES} bytes)")
-            handle = os.fdopen(fd, "rb")
-            fd = -1
-            with handle:
-                raw_bytes = handle.read(MAX_SNAPSHOT_BYTES + 1)
-        finally:
-            if fd >= 0:
-                os.close(fd)
-
-        if len(raw_bytes) > MAX_SNAPSHOT_BYTES:
-            raise ValueError(f"snapshot file exceeds maximum size ({MAX_SNAPSHOT_BYTES} bytes)")
-
-        try:
-            parsed: object = json.loads(raw_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValueError(f"corrupt snapshot JSON: {exc}") from exc
-
-        if not isinstance(parsed, dict):
-            raise ValueError("snapshot root must be a JSON object")
-        root = cast(dict[object, object], parsed)
+        root = _read_state_file(Path(path))
 
         version = root.get("schema_version")
         if isinstance(version, bool) or version != SNAPSHOT_SCHEMA_VERSION:
@@ -895,3 +971,116 @@ class WorkerRegistry:
         registry = cls(expected_build_sha=expected_build_sha)
         registry.load_snapshot(path)
         return registry
+
+
+class SessionAffinityLost(LookupError):
+    """The session has no live owner. Callers must not retry it on another worker."""
+
+
+@dataclass(frozen=True)
+class SessionAffinity:
+    """Which worker incarnation owns one session."""
+
+    attempt_id: str
+    session_id: str
+    worker_id: str
+    worker_epoch: int
+    lease_epoch: int
+    expires_at_s: float
+    last_committed_op: str | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("attempt_id", "session_id", "worker_id"):
+            _require_nonempty_str(getattr(self, name), name)
+        _require_int(self.worker_epoch, "worker_epoch", minimum=1, maximum=(1 << 53) - 1)
+        _require_int(self.lease_epoch, "lease_epoch", maximum=(1 << 53) - 1)
+        expires = _require_nonneg_float(self.expires_at_s, "expires_at_s")
+        object.__setattr__(self, "expires_at_s", expires)
+        if self.last_committed_op is not None:
+            _require_nonempty_str(self.last_committed_op, "last_committed_op")
+
+
+class SessionAffinityStore:
+    """Durable session ownership, written to disk before each mutation returns.
+
+    Records name a worker, never a URL. Endpoints come only from the ``WorkerRegistry``.
+    """
+
+    def __init__(self, registry: WorkerRegistry, path: Path | str) -> None:
+        self._registry = registry
+        self._path = Path(path)
+        self._lock = threading.Lock()
+        self._records: dict[tuple[str, str], SessionAffinity] = {}
+        if self._path.is_symlink() or self._path.exists():
+            self._load()
+
+    def _load(self) -> None:
+        root = _read_state_file(self._path)
+        if _require_int(root.get("schema_version"), "affinity schema_version") != 1:
+            raise ValueError("unsupported affinity schema_version")
+        rows = root.get("affinities")
+        if not isinstance(rows, list):
+            raise ValueError("affinities must be a list")
+        for row in cast(list[object], rows):
+            if not isinstance(row, dict):
+                raise ValueError("affinity entry must be a JSON object")
+            try:
+                record = SessionAffinity(**cast(dict[str, Any], row))
+            except TypeError as exc:
+                raise ValueError("affinity entry has missing or unknown fields") from exc
+            key = (record.attempt_id, record.session_id)
+            if key in self._records:
+                raise ValueError("duplicate affinity entry")
+            self._records[key] = record
+
+    def _commit_locked(self, records: dict[tuple[str, str], SessionAffinity]) -> None:
+        payload = {
+            "schema_version": 1,
+            "affinities": [asdict(records[key]) for key in sorted(records)],
+        }
+        _write_state_file(self._path, json.dumps(payload, sort_keys=True).encode("utf-8"))
+        self._records = records
+
+    def bind(self, record: SessionAffinity, *, now: float | None = None) -> None:
+        """Record or advance ownership. Refuses stale epochs and live handoffs."""
+        _require_instance(record, SessionAffinity, "record")
+        ts = time.time() if now is None else _require_nonneg_float(now, "now")
+        worker = self._registry.get(record.worker_id)
+        if worker is None or worker.hibernation is None:
+            raise ValueError("worker is not registered with hibernation capacity")
+        if worker.hibernation.worker_epoch != record.worker_epoch:
+            raise ValueError("stale worker_epoch")
+        owner = (record.worker_id, record.worker_epoch)
+        key = (record.attempt_id, record.session_id)
+        with self._lock:
+            current = self._records.get(key)
+            if current is not None and ts < current.expires_at_s:
+                if (current.worker_id, current.worker_epoch) != owner:
+                    raise ValueError("session is still owned by another worker incarnation")
+                if record.lease_epoch < current.lease_epoch:
+                    raise ValueError("stale lease_epoch")
+            self._commit_locked({**self._records, key: record})
+
+    def resolve(
+        self, attempt_id: str, session_id: str, *, now: float | None = None
+    ) -> tuple[SessionAffinity, str]:
+        """Return the owner and its registered URL, or raise ``SessionAffinityLost``."""
+        ts = time.time() if now is None else _require_nonneg_float(now, "now")
+        with self._lock:
+            record = self._records.get((attempt_id, session_id))
+        if record is None or ts >= record.expires_at_s:
+            raise SessionAffinityLost("session unknown or expired")
+        worker = self._registry.get(record.worker_id)
+        if worker is None or worker.hibernation is None:
+            raise SessionAffinityLost("owning worker is not registered")
+        if worker.hibernation.worker_epoch != record.worker_epoch:
+            raise SessionAffinityLost("owning worker restarted")
+        return record, worker.url
+
+    def release(self, attempt_id: str, session_id: str) -> bool:
+        with self._lock:
+            records = dict(self._records)
+            if records.pop((attempt_id, session_id), None) is None:
+                return False
+            self._commit_locked(records)
+            return True

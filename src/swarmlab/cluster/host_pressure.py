@@ -23,6 +23,7 @@ __all__ = [
     "compute_host_pressure",
     "parse_host_pressure",
     "sample_host_pressure",
+    "sample_memory_io_psi",
 ]
 
 MAX_PRESSURE_BPS = 10000
@@ -395,6 +396,22 @@ def sample_host_pressure(
             available=False,
             vcpus=1 if explicit_vcpus is None else explicit_vcpus,
         )
+
+
+def sample_memory_io_psi(
+    proc_root: Path | str = Path("/proc"),
+) -> tuple[float, float, float] | None:
+    """Return avg10 ``(memory some, io some, io full)``, or None unless both files parse.
+
+    ``sample_host_pressure`` reports a missing file as zero pressure. Hibernation must
+    treat it as missing telemetry instead.
+    """
+    pressure_dir = Path(proc_root) / "pressure"
+    mem_psi = _read_psi_file(pressure_dir / "memory")
+    io_psi = _read_psi_file(pressure_dir / "io")
+    if mem_psi is None or io_psi is None:
+        return None
+    return mem_psi[0], io_psi[0], io_psi[2]
 
 
 def parse_host_pressure(raw: object) -> tuple[int, bool]:
