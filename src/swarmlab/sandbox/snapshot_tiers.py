@@ -16,7 +16,7 @@ import shutil
 import stat
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -72,6 +72,10 @@ class Entry:
     charge: int
     touched: int
     mappings: int = 0
+    leases: dict[str, str] = field(default_factory=dict[str, str])
+    staging: bool = False
+    moving: bool = False
+    deleting: bool = False
     fenced: bool = False
     cache_owner: str = ""
 
@@ -218,60 +222,131 @@ class SnapshotStore:
     def pins(self, k: str) -> int:
         return self.entries[k].mappings + sum(e.parent == k for e in self.entries.values())
 
-    def remove(self, k: str) -> None:
-        if self.pins(k) or self.entries[k].fenced:
+    @contextmanager
+    def operation(self, *, sweep: bool = False) -> Generator[None]:
+        # Shared stage lifetime guard. Only crash cleanup needs exclusivity.
+        try:
+            fd = os.open(self.roots[Tier.L1], os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX if sweep else fcntl.LOCK_SH)
+                yield
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                raise StorageSpaceError("pool full") from exc
+            raise IntegrityError("storage IO") from exc
+
+    def remove(self, k: str, *, attested: bool = False) -> None:
+        e = self.entries[k]
+        if self.pins(k) or e.staging or e.moving or (e.fenced and not attested):
             raise PinInUseError(k)
-        path = self.path(k)
-        secure_dir(path)
+        e.deleting = True
+        self.save()
+        # Include an obsolete copy left by an interrupted demotion.
+        for root in self.roots.values():
+            path = root / k
+            if path.exists():
+                secure_dir(path)
+                shutil.rmtree(path)
+            sync(root)
         del self.entries[k]
         self.save()
-        shutil.rmtree(path)
-        sync(path.parent)
 
-    def check(self, tenant: str, attempt: str, extra: int) -> None:
-        limits = self.limits
-        total = owned = private = extra
-        for e in self.entries.values():
-            total += e.charge
-            if e.tenant == tenant:
-                owned += e.charge
-                if e.attempt == attempt:
-                    private += e.charge
-        if (
-            total * 10 > 7 * limits.capacity
-            or total + limits.scratch > limits.capacity * 4 // 5
-            or owned > limits.tenant
-            or private > limits.attempt
-        ):
-            raise QuotaExceededError("quota")
-
-    def reserve(self, tier: Tier, tenant: str, attempt: str, size: int, protect: str = "") -> None:
+    def reserve(
+        self,
+        tier: Tier,
+        tenant: str,
+        attempt: str,
+        size: int,
+        protect: str = "",
+        *,
+        move: bool = False,
+    ) -> None:
         if tier not in self.roots:
             raise StorageSpaceError("tier unavailable")
+        limits = self.limits
+        if tenant and not move:
+            owned = [e for e in self.entries.values() if e.tenant == tenant]
+            if sum(e.charge for e in owned) + size > limits.tenant or (
+                attempt
+                and sum(e.charge for e in owned if e.attempt == attempt) + size > limits.attempt
+            ):
+                raise QuotaExceededError("private quota")
+        root = self.roots[tier]
+        same = root.stat().st_dev == self.roots[Tier.L3].stat().st_dev
         candidates = sorted(
             (e.cache_owner != tenant, e.touched, k)
             for k, e in self.entries.items()
-            if e.tier == Tier.L3 and not self.pins(k) and not e.fenced and k != protect
+            if e.tier == Tier.L3
+            and not self.pins(k)
+            and not (e.fenced or e.staging or e.deleting)
+            and k != protect
         )
         while True:
-            try:
-                self.check(tenant, attempt, size)
-                if (
-                    shutil.disk_usage(self.roots[tier]).free
-                    < size + self.limits.scratch + self.limits.capacity // 5
-                ):
-                    raise QuotaExceededError("free reserve")
+            usage = shutil.disk_usage(root)
+            pending = sum(
+                e.charge
+                for e in self.entries.values()
+                if (e.staging or e.moving)
+                and self.roots[Tier.L2 if e.moving else Tier(e.tier)].stat().st_dev
+                == root.stat().st_dev
+            )
+            short = (
+                usage.free
+                < size + pending + limits.scratch + min(limits.capacity, usage.total) // 5
+            )
+            total = sum(e.charge * (1 + int(e.moving)) for e in self.entries.values()) + size
+            if (
+                not short
+                and (move or total * 10 <= 7 * limits.capacity)
+                and total + limits.scratch <= limits.capacity * 4 // 5
+            ):
                 return
-            except QuotaExceededError:
-                if not candidates:
-                    raise
-                self.remove(candidates.pop(0)[2])
+            if not candidates or (not same and (short or move)):
+                raise QuotaExceededError("host or filesystem reserve")
+            self.remove(candidates.pop(0)[2])
+
+    def prepare(self, k: str, entry: Entry, base: str) -> None:
+        with self.transaction():
+            moving = k in self.entries
+            if not moving and entry.tier == Tier.L2:
+                raise IntegrityError("demotion source disappeared")
+            if moving:
+                current = self.entries[k]
+                if (
+                    current.moving
+                    or current.deleting
+                    or current.fenced
+                    or current.tier != Tier.L1
+                    or entry.tier != Tier.L2
+                    or current.digest != entry.digest
+                ):
+                    raise PinInUseError(k)
+            if entry.parent:
+                parent = self.entries[entry.parent]
+                if parent.fenced or parent.deleting or parent.digest != base:
+                    raise IntegrityError("parent unavailable")
+            self.reserve(
+                Tier(entry.tier),
+                entry.tenant,
+                entry.attempt,
+                entry.charge,
+                entry.parent,
+                move=moving,
+            )
+            if moving:
+                self.entries[k].moving = True
+            else:
+                entry.staging = True
+                self.entries[k] = entry
+            self.save()
 
     def publish(self, k: str, entry: Entry, files: dict[str, bytes]) -> None:
         root = self.roots[Tier(entry.tier)]
         stage = root / ("stage-" + k)
         dest = root / k
-        old = self.path(k) if k in self.entries else None
+        moving = entry.tier == Tier.L2
         if not re.fullmatch("[a-f0-9]{64}", k) or set(files) != {
             "mem",
             "vmstate",
@@ -287,31 +362,65 @@ class SnapshotStore:
                 self.fault("mid-write")
                 if digest(read(stage / name)) != digest(data):
                     raise IntegrityError("copy")
-            if sum(p.stat().st_blocks * 512 for p in stage.iterdir()) + 8192 > entry.charge:
+            if sum(p.stat().st_blocks * 512 for p in stage.iterdir()) > entry.charge:
                 raise QuotaExceededError("allocation exceeded")
             sync(stage)
             self.fault("pre-rename")
             stage.rename(dest)
             sync(root)
             self.fault("pre-commit")
-            self.entries[k] = entry
-            self.save()
+            with self.transaction():
+                current = self.entries[k]
+                if current.parent:
+                    ancestor = self.entries[current.parent]
+                    if ancestor.fenced or ancestor.deleting:
+                        raise IntegrityError("parent fenced")
+                    ancestor.touched = entry.touched
+                    if ancestor.tier == Tier.L3:
+                        ancestor.cache_owner = entry.tenant
+                if moving:
+                    if current.fenced or not current.moving:
+                        raise IntegrityError("move invalidated")
+                    for mapped in self.entries.values():
+                        if mapped.mappings:
+                            while mapped is not current and mapped.parent:
+                                mapped = self.entries[mapped.parent]
+                            if mapped is current:
+                                raise PinInUseError(k)
+                current.tier = entry.tier
+                current.staging = current.moving = False
+                self.save()
             self.fault("post-rename")
-            if old is not None:
+            if moving:
+                old = self.roots[Tier.L1] / k
                 shutil.rmtree(old)
                 sync(old.parent)
-        except Exception:
-            # Resolve ambiguous fsync against the authenticated pointer, not RAM.
-            raw = read(self.ledger)
-            if hmac.compare_digest(raw[:32], hmac.digest(self.key, raw[32:], "sha256")):
-                committed: dict[str, Any] = json.loads(raw[32:])
-                if dest.exists() and committed.get(k, {}).get("tier") != entry.tier:
-                    shutil.rmtree(dest)
-                    sync(root)
-            raise
         finally:
             if stage.exists():
                 shutil.rmtree(stage)
+
+    def stage(self, k: str, entry: Entry, files: dict[str, bytes]) -> None:
+        # Caller holds a shared operation guard until rollback/commit.
+        self.prepare(k, entry, json.loads(files["manifest"])["base"])
+        try:
+            self.publish(k, entry, files)
+        except Exception:
+            with self.transaction():
+                current = self.entries.get(k)
+                if current and (current.staging or current.moving):
+                    dest = self.roots[Tier(entry.tier)] / k
+                    if dest.exists():
+                        shutil.rmtree(dest)
+                        sync(dest.parent)
+                    if current.staging:
+                        del self.entries[k]
+                    else:
+                        current.moving = False
+                    self.save()
+                elif current and current.fenced and entry.tier == Tier.L1:
+                    # No teardown has been requested yet.
+                    self.remove(k, attested=True)
+            raise
 
     def sweep(self) -> None:
         live = {self.path(k) for k in self.entries}

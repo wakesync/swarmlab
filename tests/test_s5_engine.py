@@ -7,6 +7,7 @@ import pytest
 
 from swarmlab.sandbox.checkpoint import (
     CheckpointEngine,
+    FencedCapture,
     GenerationHandle,
     Image,
     LocalCheckpointEngine,
@@ -131,8 +132,8 @@ def test_parent_integrity(tmp_path: Path, name: str, link: bool) -> None:
         path.write_bytes(bytes([data[0] ^ 1]) + data[1:])
     with pytest.raises(IntegrityError):
         check(e, d, 2)
-    with pytest.raises(IntegrityError):
-        e.reconcile()
+    e.reconcile()
+    assert d in e.quarantined
     assert e.store.entries[h.id].fenced
 
 
@@ -282,9 +283,248 @@ def test_private_load() -> None:
             "mem_backend": {"backend_type": "File", "backend_path": "mem"},
             "vsock_override": {"uds_path": "vsock.sock"},
             "resume_vm": False,
-            "enable_diff_snapshots": True,
+            "track_dirty_pages": True,
         },
     )
+    assert vm.restored_from_snapshot
+    vm._is_alive = Mock(return_value=True)
+    vm._rpc = Mock(return_value=b'{"exit_code":0,"stdout":"","stderr":"","elapsed_ms":1}')
+    reseed = Mock()
+    vm.reseed_entropy = reseed
+    vm.ready()
+    reseed.assert_called_once_with()
     vm.pinned_cpu = 0
     with pytest.raises(RuntimeError):
         vm.load_private_paused()
+
+
+def test_dead_worker(tmp_path: Path) -> None:
+    e = engine(tmp_path)
+    h = capture(e)
+    pid = os.fork()
+    if not pid:
+        try:
+            e.restore(h, tenant="a", attempt="b")
+            os._exit(0)
+        finally:
+            os._exit(1)
+    assert os.waitpid(pid, 0)[1] == 0
+    with e.store.transaction():
+        assert e.store.pins(h.id) == 1
+    e = engine(tmp_path, False)
+    e.demote(h, Tier.L2)
+    e.reap(h)
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_release_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, committed: bool) -> None:
+    e = engine(tmp_path)
+    h = capture(e)
+    r = e.restore(h, tenant="a", attempt="b")
+    other = e.restore(h, tenant="a", attempt="b")
+    save = e.store.save
+
+    def fail() -> None:
+        if committed:
+            save()
+        raise OSError(errno.ENOSPC, "full")
+
+    with monkeypatch.context() as m:
+        m.setattr(e.store, "save", fail)
+        with pytest.raises(StorageSpaceError):
+            r.release()
+    r.release()
+    assert e.store.pins(h.id) == 1
+    other.release()
+    e.reap(h)
+
+
+def test_quarantine_restart(tmp_path: Path) -> None:
+    e = engine(tmp_path)
+    h = capture(e)
+    d = capture(e, 2, h)
+    good = e.capture("other", "b", image(1), teardown=gone)
+    (e.store.path(h.id) / "mem").write_bytes(b"bad")
+    for _ in range(2):
+        e = engine(tmp_path, False)
+        assert set(e.quarantined) == {h, d}
+        e.restore(good, tenant="other", attempt="b").release()
+        with pytest.raises(IntegrityError):
+            check(e, d, 2)
+    for item in [d, h]:
+        e.discard_fenced(item, cgroup_empty=True)
+
+
+def test_handoff(tmp_path: Path) -> None:
+    e = engine(tmp_path, limits=replace(LIMIT, attempt=60000))
+    h = capture(e)
+
+    def corrupt() -> bool:
+        k = next(k for k, v in e.store.entries.items() if v.fenced)
+        (e.store.path(k) / "work").write_bytes(b"bad")
+        return True
+
+    for callback in [lambda: False, corrupt]:
+        with pytest.raises(FencedCapture) as error:
+            e.capture("a", "b", image(2), teardown=callback, parent=h)
+        d = error.value.handle
+        with pytest.raises(IntegrityError):
+            check(e, d, 2)
+        with pytest.raises(PinInUseError):
+            e.discard_fenced(d, cgroup_empty=False)
+        e.discard_fenced(d, cgroup_empty=True)
+
+    def fail(edge: str) -> None:
+        if edge == "post-rename":
+            raise OSError(errno.ENOSPC, "full")
+
+    e.store.fault = fail
+    with pytest.raises(StorageSpaceError):
+        capture(e, 2, h)
+    e.reap(h)
+    assert not e.store.entries
+
+
+def test_private_limits(tmp_path: Path) -> None:
+    e = engine(tmp_path, limits=replace(LIMIT, attempt=32000, tenant=32000))
+    for i in range(3):
+        base = e.publish_pristine(replace(BASE, commit=str(i)), image(0))
+        if i < 2:
+            e.capture(str(i), "b", image(1), parent=base, teardown=gone)
+    h = capture(e)
+    with pytest.raises(QuotaExceededError):
+        capture(e, 2)
+    assert sum(v.tier == Tier.L3 for v in e.store.entries.values()) == 3
+    e.demote(h, Tier.L2)
+    check(e, h)
+
+
+def test_large_extent(tmp_path: Path) -> None:
+    size = 4 << 20
+    e = engine(tmp_path, limits=Limits(64 << 20, 6 << 20, 6 << 20, size, 4096))
+    large = replace(image(1), memory=os.urandom(size))
+    h = e.capture("a", "b", large, teardown=gone)
+    for tier in (Tier.L1, Tier.L2):
+        if tier == Tier.L2:
+            e.demote(h, tier)
+        assert (
+            sum(p.stat().st_blocks * 512 for p in e.store.path(h.id).iterdir())
+            <= e.store.entries[h.id].charge
+        )
+        r = e.restore(h, tenant="a", attempt="b")
+        assert r.image == large
+        r.release()
+
+
+def test_parallel_io(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    e = engine(tmp_path)
+    h = capture(e)
+    started, finish = Event(), Event()
+
+    def pause(edge: str) -> None:
+        if edge == "mid-write":
+            started.set()
+            assert finish.wait(10)
+
+    e.store.fault = pause
+    with ThreadPoolExecutor(2) as pool:
+        job = pool.submit(e.capture, "other", "b", image(1), teardown=gone)
+        try:
+            assert started.wait(5)
+            pool.submit(check, e, h).result(5)
+        finally:
+            finish.set()
+        job.result()
+
+
+def test_reap_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import shutil
+
+    e = engine(tmp_path)
+    h = capture(e)
+    path = e.store.path(h.id)
+    e = engine(tmp_path, False, replace(LIMIT, attempt=1, memory=1))
+    with pytest.raises(QuotaExceededError):
+        capture(e)
+
+    def fail(_: Path) -> None:
+        raise OSError("busy")
+
+    with monkeypatch.context() as m:
+        m.setattr(shutil, "rmtree", fail)
+        with pytest.raises(IntegrityError):
+            e.reap(h)
+    assert (path / "mem").exists()
+    with pytest.raises(IntegrityError):
+        check(e, h)
+    e.reap(h)
+    assert not path.exists()
+
+
+def test_small_zram(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import shutil
+    from types import SimpleNamespace
+
+    e = engine(tmp_path)
+    h = capture(e)
+
+    def usage(_: Path) -> SimpleNamespace:
+        return SimpleNamespace(total=1000000, free=400000)
+
+    monkeypatch.setattr(shutil, "disk_usage", usage)
+    e.demote(h, Tier.L2)
+    check(e, h)
+
+
+def test_rebase(tmp_path: Path) -> None:
+    e = engine(tmp_path)
+    chain = [capture(e)]
+    for i in range(2, 7):
+        chain.append(capture(e, i, chain[-1]))
+    for h in reversed(chain[:-1]):
+        e.reap(h)
+    check(e, chain[-1], 6)
+
+
+def test_parent_fenced_during_teardown(tmp_path: Path) -> None:
+    e = engine(tmp_path)
+    h = capture(e)
+
+    def fence() -> bool:
+        with e.store.transaction():
+            e.store.entries[h.id].fenced = True
+            e.store.save()
+        return True
+
+    with pytest.raises(FencedCapture) as error:
+        e.capture("a", "b", image(2), parent=h, teardown=fence)
+    assert e.store.entries[error.value.handle.id].fenced
+
+
+def test_separate_filesystem(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import shutil
+    from types import SimpleNamespace
+
+    e = engine(tmp_path)
+    base = e.publish_pristine(BASE, image(0))
+    h = capture(e)
+    root = e.store.roots[Tier.L2]
+    original = Path.stat
+
+    def stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        result = original(path, follow_symlinks=follow_symlinks)
+        if path == root:
+            return os.stat_result((*result[:2], result.st_dev + 1, *result[3:]))
+        return result
+
+    def usage(_: Path) -> SimpleNamespace:
+        return SimpleNamespace(total=1000000, free=0)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    monkeypatch.setattr(shutil, "disk_usage", usage)
+    with pytest.raises(QuotaExceededError):
+        e.demote(h, Tier.L2)
+    assert base.id in e.store.entries

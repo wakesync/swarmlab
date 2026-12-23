@@ -7,9 +7,11 @@ mapping only AFTER unmap. Large shapes require a separate CoW adapter.
 """
 
 import json
+import os
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
+from pathlib import Path
 from secrets import token_hex
 from typing import Any, Protocol
 
@@ -69,7 +71,9 @@ class RestoredCheckpoint:
     pager: object | None = None
 
     def require_ready(self, *, clock_ok: bool, reseeded: bool, fresh_bridge: bool) -> None:
-        """Controller barrier after guest bootstrap, before exposing a thawed session."""
+        """S5-B owns the single-live-owner session/epoch CAS before restore.
+        S5-A pins bytes only. On failure S5-B must fence the jail, confirm
+        empty cgroup and unmap before release; never expose or retry it."""
         if clock_ok is not True or reseeded is not True or fresh_bridge is not True:
             raise IntegrityError("guest readiness failed; fence jail before release")
 
@@ -108,29 +112,55 @@ def _charge(files: dict[str, bytes]) -> int:
     return 8192 + sum(((len(v) + 4095) // 4096) * 4096 for v in files.values())
 
 
+class FencedCapture(IntegrityError):
+    def __init__(self, handle: GenerationHandle):
+        self.handle = handle
+        super().__init__("handoff incomplete; inspect generation before retry")
+
+
+def _owner(pid: int) -> str:
+    # Linux start ticks distinguish PID reuse within a boot.
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+    return f"{pid}:{boot}:{fields[19]}"
+
+
+def _alive(owner: str) -> bool:
+    try:
+        return owner == _owner(int(owner.split(":")[0]))
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
 class LocalCheckpointEngine:
     def __init__(self, store: SnapshotStore):
         self.store = store
         self.reconcile()
 
-    def _entry(self, h: GenerationHandle) -> Entry:
+    def _entry(self, h: GenerationHandle, *, fenced: bool = False, deleting: bool = False) -> Entry:
         e = self.store.entries.get(h.id)
-        if not e or e.digest != h.manifest or e.fenced:
+        if (
+            not e
+            or e.digest != h.manifest
+            or e.fenced != fenced
+            or e.staging
+            or (e.deleting and not deleting)
+        ):
             raise IntegrityError("missing or fenced generation")
         if (e.tenant, e.attempt) != (h.tenant, h.attempt):
             raise CrossTenantAccessError("owner mismatch")
         return e
 
-    def _files(self, k: str) -> dict[str, bytes]:
-        path = self.store.path(k)
+    def _files(self, k: str, e: Entry) -> dict[str, bytes]:
+        path = self.store.roots[Tier(e.tier)] / k
         secure_dir(path)
         return {name: read(path / name) for name in _NAMES}
 
-    def _load(self, k: str, depth: int = 0) -> tuple[Image, int]:
+    def _load(self, k: str, entries: dict[str, Entry], depth: int = 0) -> tuple[Image, int]:
         if depth > 4:
             raise IntegrityError("chain too long")
-        e = self.store.entries[k]
-        files = self._files(k)
+        e = entries[k]
+        files = self._files(k, e)
         if digest(files["manifest"]) != e.digest or e.charge != _charge(files):
             raise IntegrityError("manifest")
         m: dict[str, Any] = json.loads(files.pop("manifest"))
@@ -143,14 +173,16 @@ class LocalCheckpointEngine:
         memory = files["mem"]
         distance = 0
         if e.parent:
-            base = self.store.entries[e.parent]
+            base = entries[e.parent]
             if (
                 base.fenced
+                or base.deleting
+                or base.staging
                 or base.digest != m["base"]
                 or (base.tier != Tier.L3 and (base.tenant, base.attempt) != (e.tenant, e.attempt))
             ):
                 raise IntegrityError("parent binding")
-            prior, distance = self._load(e.parent, depth + 1)
+            prior, distance = self._load(e.parent, entries, depth + 1)
             distance += 1
             if m["layout"] != prior.layout or m["epoch"] <= prior.epoch:
                 raise IntegrityError("incompatible base")
@@ -170,10 +202,10 @@ class LocalCheckpointEngine:
         result = Image(
             memory, files["vmstate"], files["work"], m["epoch"], m["disk_epoch"], m["layout"]
         )
-        self._shape(result)
+        self._shape(result, admission=False)
         return result, distance
 
-    def _shape(self, image: Image) -> None:
+    def _shape(self, image: Image, *, admission: bool = True) -> None:
         if (
             not image.layout
             or image.epoch < 0
@@ -183,14 +215,16 @@ class LocalCheckpointEngine:
             or not image.work
         ):
             raise IntegrityError("incomplete seal")
-        if len(image.memory) > self.store.limits.memory or len(image.work) > self.store.limits.disk:
+        if admission and (
+            len(image.memory) > self.store.limits.memory or len(image.work) > self.store.limits.disk
+        ):
             raise QuotaExceededError("logical shape")
 
     def publish_pristine(self, key: PristineKey, image: Image) -> GenerationHandle:
         """Trusted provisioning only. No private capture can enter this namespace."""
         if not all(asdict(key).values()) or image.epoch != 0:
             raise IntegrityError("invalid pristine identity")
-        with self.store.transaction():
+        with self.store.operation():
             return self._capture("", "", image, None, digest(encode(asdict(key))))
 
     def _capture(
@@ -210,10 +244,12 @@ class LocalCheckpointEngine:
         base = ""
         parent_id = ""
         if parent:
-            p = self._entry(parent)
+            with s.transaction():
+                p = self._entry(parent)
+                snapshot = s.entries
             if p.tier != Tier.L3 and (tenant, attempt) != (p.tenant, p.attempt):
                 raise CrossTenantAccessError("private parent")
-            prior, depth = self._load(parent.id)
+            prior, depth = self._load(parent.id, snapshot)
             if (
                 image.epoch <= prior.epoch
                 or image.layout != prior.layout
@@ -249,19 +285,19 @@ class LocalCheckpointEngine:
             )
         )
         h = GenerationHandle(k, tenant, attempt, digest(files["manifest"]))
-        if k in s.entries:
-            self._entry(h).touched = time.time_ns()
-            self._load(k)
-            s.save()
-            return h
+        if pristine:
+            with s.transaction():
+                snapshot = s.entries
+                if k in snapshot:
+                    self._entry(h)
+            if k in snapshot:
+                self._load(k, snapshot)
+                with s.transaction():
+                    self._entry(h).touched = time.time_ns()
+                    s.save()
+                return h
         charge = _charge(files)
-        s.reserve(tier, tenant, attempt, charge, parent_id)
-        if parent_id:
-            ancestor = s.entries[parent_id]
-            ancestor.touched = time.time_ns()
-            if ancestor.tier == Tier.L3:
-                ancestor.cache_owner = tenant
-        s.publish(
+        s.stage(
             k,
             Entry(
                 tenant,
@@ -288,14 +324,45 @@ class LocalCheckpointEngine:
     ) -> GenerationHandle:
         if not tenant or not attempt:
             raise CrossTenantAccessError("empty identity")
-        with self.store.transaction():
+        with self.store.operation():
             h = self._capture(tenant, attempt, image, parent)
-        if teardown() is not True:
-            raise CheckpointError("surviving jail: generation fenced")
-        with self.store.transaction():
-            self.store.entries[h.id].fenced = False
-            self.store.save()
+        try:
+            if teardown() is not True:
+                raise CheckpointError("surviving jail")
+            with self.store.operation():
+                with self.store.transaction():
+                    self._entry(h, fenced=True)
+                    snapshot = self.store.entries
+                self._load(h.id, snapshot)
+                with self.store.transaction():
+                    entry = self._entry(h, fenced=True)
+                    self._validate_chain(entry)
+                    entry.fenced = False
+                    self.store.save()
+        except Exception as exc:
+            # A failed directory fsync may follow a committed unfence. Never
+            # strand an already available handle behind an ambiguous error.
+            try:
+                with self.store.transaction():
+                    self._validate_chain(self._entry(h))
+            except CheckpointError:
+                raise FencedCapture(h) from exc
         return h
+
+    def _validate_chain(self, e: Entry) -> None:
+        while e.parent:
+            e = self.store.entries[e.parent]
+            if e.fenced or e.deleting or e.staging:
+                raise IntegrityError("ancestor unavailable")
+
+    def discard_fenced(self, h: GenerationHandle, *, cgroup_empty: bool) -> None:
+        """Trusted S5-B only, after ownership CAS, teardown and evidence retention."""
+        if cgroup_empty is not True:
+            raise PinInUseError(h.id)
+        with self.store.transaction():
+            if h.id in self.store.entries:
+                self._entry(h, fenced=True, deleting=True)
+                self.store.remove(h.id, attested=True)
 
     def restore(
         self,
@@ -308,27 +375,31 @@ class LocalCheckpointEngine:
         if not tenant or not attempt or (tenant, attempt) != (handle.tenant, handle.attempt):
             raise CrossTenantAccessError("restore binding")
         s = self.store
-        with s.transaction():
-            e = self._entry(handle)
-            image, _ = self._load(handle.id)
-            e.mappings += 1
-            e.touched = time.time_ns()
-            s.save()
-        released = False
+        token = token_hex(32)
 
         def release() -> None:
-            nonlocal released
             with s.transaction():
-                if not released:
-                    entry = s.entries[handle.id]
-                    if entry.mappings <= 0:
-                        raise IntegrityError("pin underflow")
-                    entry.mappings -= 1
-                    # On an ambiguous fsync retain debt rather than decrement twice.
-                    released = True
+                current = s.entries.get(handle.id)
+                # The token itself is the durable idempotency marker, even
+                # when a previous save failed after replacing the ledger.
+                if current and token in current.leases:
+                    del current.leases[token]
+                    current.mappings -= 1
                     s.save()
 
         try:
+            with s.operation():
+                with s.transaction():
+                    e = self._entry(handle)
+                    self._validate_chain(e)
+                    e.leases[token] = _owner(os.getpid())
+                    e.mappings += 1
+                    e.touched = time.time_ns()
+                    s.save()
+                    snapshot = s.entries
+                image, _ = self._load(handle.id, snapshot)
+                with s.transaction():
+                    self._validate_chain(self._entry(handle))
             return RestoredCheckpoint(
                 image, release, pager_factory(image) if pager_factory else None
             )
@@ -352,33 +423,63 @@ class LocalCheckpointEngine:
                     ancestor = s.entries[ancestor.parent]
                 if ancestor is e:
                     raise PinInUseError(handle.id)
-            s.reserve(target_tier, e.tenant, e.attempt, e.charge)
-            self._load(handle.id)
-            files = self._files(handle.id)
+            snapshot = s.entries
+        with s.operation():
+            self._load(handle.id, snapshot)
+            files = self._files(handle.id, e)
             if digest(files["manifest"]) != e.digest or json.loads(files["manifest"])["hashes"] != {
                 n: digest(files[n]) for n in _NAMES[:-1]
             }:
                 raise IntegrityError("source changed")
-            s.publish(handle.id, replace(e, tier=target_tier), files)
+            s.stage(handle.id, replace(e, tier=target_tier), files)
 
     def reap(self, handle: GenerationHandle) -> None:
         with self.store.transaction():
             if handle.id in self.store.entries:
-                self._entry(handle)
+                self._entry(handle, deleting=True)
                 self.store.remove(handle.id)
 
     def reconcile(self) -> None:
         s = self.store
-        with s.transaction():
+        # Controller must fence dead worker jails before recovery. Shared
+        # clients in the same PID namespace retain their live mapping leases.
+        with s.operation(sweep=True), s.transaction():
+            for k, e in list(s.entries.items()):
+                if e.staging:
+                    del s.entries[k]
+                    continue
+                e.moving = False
+                e.leases = {t: o for t, o in e.leases.items() if _alive(o)}
+                e.mappings = len(e.leases)
+            s.save()
             s.sweep()
-            corrupt = False
-            for k, e in s.entries.items():
-                s.check(e.tenant, e.attempt, 0)
+            snapshot = s.entries
+        bad = set[str]()
+        for k, e in snapshot.items():
+            if e.fenced or e.deleting:
+                continue
+            try:
+                self._load(k, snapshot)
+            except (IntegrityError, OSError, ValueError, KeyError, TypeError):
+                bad.add(k)
+        with s.transaction():
+            for k in bad:
+                current = s.entries.get(k)
+                if (
+                    current
+                    and current.tier == snapshot[k].tier
+                    and current.digest == snapshot[k].digest
+                ):
+                    current.fenced = True
+            for e in s.entries.values():
                 try:
-                    self._load(k)
-                except (IntegrityError, OSError):
+                    self._validate_chain(e)
+                except IntegrityError:
                     e.fenced = True
-                    corrupt = True
-            if corrupt:
+            self.quarantined = tuple(
+                GenerationHandle(k, e.tenant, e.attempt, e.digest)
+                for k, e in s.entries.items()
+                if e.fenced and not e.staging
+            )
+            if self.quarantined:
                 s.save()
-                raise IntegrityError("quarantined corrupt checkpoint chain")

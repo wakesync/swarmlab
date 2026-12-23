@@ -1854,9 +1854,10 @@ class FirecrackerInteractiveSession:
                 "mem_backend": {"backend_type": "File", "backend_path": "mem"},
                 "vsock_override": {"uds_path": "vsock.sock"},
                 "resume_vm": False,
-                "enable_diff_snapshots": track_dirty_pages,
+                "track_dirty_pages": track_dirty_pages,
             },
         )
+        self.restored_from_snapshot = True
 
     def boot(self, *, track_dirty_pages: bool = False) -> None:
         self.stage_readonly(self.kernel, "vmlinux")
