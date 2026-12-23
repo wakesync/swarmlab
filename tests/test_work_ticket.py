@@ -275,6 +275,15 @@ def test_ticket_checker_and_guest_image_recipe_are_frozen() -> None:
     assert lint_payloads(load_ticket_payloads(EXAMPLES)).ok
 
 
+@pytest.mark.parametrize(
+    "name",
+    ["agent", "batch", "git", "metrics", "publisher", "review", "session", "store", "swarm"],
+)
+def test_tickets_cannot_change_their_own_pipeline(name: str) -> None:
+    owned = [SOURCE, TEST, f"src/swarmlab/cluster/ticket_{name}.py"]
+    assert codes(payload(owned_files=owned, risk="sensitive")) == {"frozen_path"}
+
+
 def test_frozen_paths_exist_in_the_repository() -> None:
     root = Path(__file__).resolve().parents[1]
     assert [path for path in FROZEN_PATHS if not (root / path).exists()] == []

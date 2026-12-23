@@ -892,6 +892,8 @@ class WorkerHealth:
     verify_pins: bool = False
     exclusive_verify: bool = False
     build_sha: str | None = None
+    tags: tuple[str, ...] = ()
+    witness_only: bool = False
 
     @property
     def free_slots(self) -> int:
@@ -1249,6 +1251,8 @@ class RemoteWorkerClient:
                     _get_int(obj, "active_verifies") if "active_verifies" in obj else 0
                 ),
                 build_sha=_get_optional_build_sha(obj),
+                tags=_get_str_list(obj, "tags") if "tags" in obj else (),
+                witness_only=obj.get("witness_only") is True,
             )
         )
 

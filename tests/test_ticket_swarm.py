@@ -2,25 +2,68 @@
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
+import time
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
-from threading import Barrier, Event
-from unittest.mock import Mock
+from threading import Barrier, Event, Timer
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
 from swarmlab.cli import main
 from swarmlab.cluster.ticket_agent import TicketAttemptResult, TicketAttemptStatus
 from swarmlab.cluster.ticket_batch import current_batches
+from swarmlab.cluster.ticket_git import GitError
+from swarmlab.cluster.ticket_review import FamilyCheckedClient, current_candidate, same_lineage
 from swarmlab.cluster.ticket_session import FirecrackerTicketSessionFactory, validate_worker
-from swarmlab.cluster.ticket_store import Entry, State
-from swarmlab.cluster.ticket_swarm import TicketSwarmCoordinator, admit_tickets
-from swarmlab.contracts.work_ticket import ticket_json
-from swarmlab.harness.live_agent import RepoSource, sha256_utf8
-from swarmlab.sandbox.openswarm import OpenSwarmBackend
+from swarmlab.cluster.ticket_store import Entry, State, TicketStore
+from swarmlab.cluster.ticket_swarm import (
+    BASE_CHECK_TRIES,
+    GuestGate,
+    TicketSwarmCoordinator,
+    admit_tickets,
+    report_for,
+    requeue_ticket,
+)
+from swarmlab.contracts.models import SandboxKind
+from swarmlab.contracts.work_ticket import (
+    TicketRisk,
+    WorkTicket,
+    decode_ticket,
+    load_ticket_payloads,
+    ticket_json,
+)
+from swarmlab.harness.live_agent import (
+    ChatClient,
+    LLMClientError,
+    ModelPricing,
+    RepoSource,
+    SessionInfo,
+    ToolResult,
+    WorkerError,
+    WorkerHealth,
+    sha256_utf8,
+)
+from swarmlab.sandbox.openswarm import (
+    OpenSwarmBackend,
+    OpenSwarmJailedRunner,
+    OpenSwarmRunnerConfig,
+)
+from swarmlab.sandbox.protocol import ExecutionOutput, ExecutionRequest
+from swarmlab.sandbox.ticket_checker import (
+    TicketCheckRequest,
+    TicketCheckResult,
+    TicketCheckStatus,
+)
 from test_ticket_review_batch import (
+    ASTRA,
+    FAKE_KEY,
+    NEON,
     OPUS,
     WRITER,
     ContentVerifier,
@@ -32,26 +75,60 @@ from test_ticket_review_batch import (
     reviewer,
 )
 
+HOST = "robot-swarm-5"
+HEALTH = WorkerHealth(True, HOST, "daemon", 8, 9000, 9000, 0, 8, ())
+EXAMPLES = Path(__file__).parent / "fixtures/work_tickets/swarmlab-v1.yaml"
 
-def factory(lab: Lab) -> FirecrackerTicketSessionFactory:
-    return FirecrackerTicketSessionFactory(
-        "robot-swarm-5", RepoSource(repo_path=str(lab.repo)), lab.store, token="dummy"
+
+def factory(lab: Lab, health: WorkerHealth = HEALTH) -> FirecrackerTicketSessionFactory:
+    sessions = FirecrackerTicketSessionFactory(
+        HOST, RepoSource(repo_path=str(lab.repo)), lab.store, token="dummy"
     )
+    sessions.worker = Mock(health=Mock(return_value=health))
+    return sessions
 
 
-def swarm(lab: Lab) -> TicketSwarmCoordinator:
+def swarm(
+    lab: Lab, writer: ChatClient | None = None, strong: ChatClient | None = None
+) -> TicketSwarmCoordinator:
     return TicketSwarmCoordinator(
         lab.store,
         lab.repo,
         factory(lab),
         OpenSwarmBackend(),
-        FakeClient(WRITER),
-        [reviewer(FakeClient(OPUS))],
+        writer or FakeClient(WRITER),
+        [reviewer(FakeClient(model)) for model in (OPUS, NEON, ASTRA)],
         lab.prs,
+        strong_writer=strong,
         max_agents=2,
         max_checks=1,
         verifier=ContentVerifier(),
     )
+
+
+def written(lab: Lab, e: Entry, *served: str) -> TicketAttemptResult:
+    """Take a claimed ticket to review, as a successful attempt does."""
+    patch = patch_for(int(e.ticket.id[1:]), "1")
+    lab.store.advance(e, State.CHECKING, patch=sha256_utf8(patch))
+    lab.store.advance(lab.entry(e.ticket.id), State.REVIEW)
+    return TicketAttemptResult(
+        e.ticket.id,
+        e.generation,
+        TicketAttemptStatus.REVIEW,
+        State.REVIEW,
+        "ok",
+        patch=patch,
+        check_result=passed(e.ticket, patch),
+        served_models=served,
+    )
+
+
+def writer_for(lab: Lab, *served: str) -> Callable[[Entry], TicketAttemptResult]:
+    return lambda e: written(lab, e, *served)
+
+
+def passes(ticket: WorkTicket, patch: str | None = None) -> TicketCheckResult:
+    return passed(ticket, patch or "")
 
 
 def test_wave(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -61,21 +138,9 @@ def test_wave(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     barrier = Barrier(2, timeout=5)
 
     def write(e: Entry) -> TicketAttemptResult:
-        n = int(e.ticket.id[1:])
-        if n < 3:
+        if e.ticket.id != "T3":
             barrier.wait()
-        patch = patch_for(n, "1")
-        lab.store.advance(e, State.CHECKING, patch=sha256_utf8(patch))
-        lab.store.advance(lab.entry(e.ticket.id), State.REVIEW)
-        return TicketAttemptResult(
-            e.ticket.id,
-            e.generation,
-            TicketAttemptStatus.REVIEW,
-            State.REVIEW,
-            "ok",
-            patch=patch,
-            check_result=passed(e.ticket, patch),
-        )
+        return written(lab, e)
 
     monkeypatch.setattr(coordinator.agent, "run_attempt", write)
     assert coordinator.step()
@@ -157,15 +222,35 @@ def test_scoped_vm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert entry
     sessions = factory(lab)
     vm = Mock()
+    vm.execute_tool.return_value = ToolResult("bash", True, f"key {FAKE_KEY} " + "x" * 9000, 0, 1)
     monkeypatch.setattr(sessions.remote, "open", Mock(return_value=vm))
     session = sessions.open(entry, session_key="vm")
     assert not session.execute_tool("write_file", {"path": "src/m2.py"}).ok
-    assert not session.execute_tool("bash", {"cmd": "exit 1"}).ok
+    assert not session.execute_tool("bash", {"cmd": "a\0b"}).ok
     vm.execute_tool.assert_not_called()
+    for asked, used in ((9999, 120), (True, 120), (None, 120), (5, 5)):
+        result = session.execute_tool("bash", {"cmd": "ls", "timeout_s": asked})
+        assert vm.execute_tool.call_args.args[1] == {"cmd": "ls", "timeout_s": used}
+        assert FAKE_KEY not in result.observation and len(result.observation) <= 8100
     lab.store.stop_file.touch()
     with pytest.raises(RuntimeError):
         session.diff()
     vm.close.assert_called_once()
+
+
+def cli_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("KERNEL", "ROOTFS", "VERIFIER", "TOKEN", "POOL_KEY"):
+        monkeypatch.setenv("SWARMLAB_TICKET_" + name, "dummy")
+    for role, model in {
+        "WRITER": WRITER,
+        "STRONG_WRITER": OPUS,
+        "OPUS": OPUS,
+        "NEON": NEON,
+        "ASTRA": ASTRA,
+    }.items():
+        monkeypatch.setenv("SWARMLAB_TICKET_" + role, model)
+        for suffix in ("_INPUT", "_OUTPUT"):
+            monkeypatch.setenv("SWARMLAB_TICKET_" + role + suffix, "1")
 
 
 def test_cli(
@@ -177,8 +262,7 @@ def test_cli(
     path.write_text(ticket_json(ticket))
     files = tmp_path / "prs.json"
     files.write_text("[]")
-    for name in ("KERNEL", "ROOTFS", "VERIFIER"):
-        monkeypatch.setenv("SWARMLAB_TICKET_" + name, "dummy")
+    cli_env(monkeypatch)
     monkeypatch.setattr(
         "swarmlab.cluster.ticket_session.run_base_check", Mock(return_value=passed(ticket, ""))
     )
@@ -190,16 +274,6 @@ def test_cli(
         == 0
     )
     assert main(["tickets", "run", *common, "robot-swarm-6"]) == 1
-    for name in ("TOKEN", "POOL_KEY"):
-        monkeypatch.setenv("SWARMLAB_TICKET_" + name, "dummy")
-    for role, model in zip(
-        ("WRITER", "OPUS", "NEON", "ASTRA"),
-        (WRITER, OPUS, "gemini-4-neon", "gpt-6.3-astra"),
-        strict=True,
-    ):
-        monkeypatch.setenv("SWARMLAB_TICKET_" + role, model)
-        for suffix in ("_INPUT", "_OUTPUT"):
-            monkeypatch.setenv("SWARMLAB_TICKET_" + role + suffix, "1")
     (tmp_path / "STOP").touch()
     assert main(["tickets", "run", *common, "robot-swarm-5"]) == 1
     assert "error:" not in capsys.readouterr().out
@@ -212,7 +286,6 @@ def test_check_slots(tmp_path: Path) -> None:
     from threading import Lock
 
     from swarmlab.cluster.ticket_session import CheckedBackend
-    from swarmlab.sandbox.protocol import ExecutionOutput, ExecutionRequest
 
     lab = Lab(tmp_path)
     counter = 0
@@ -239,10 +312,6 @@ def test_check_slots(tmp_path: Path) -> None:
 
 
 def test_admission_hold_and_scope(tmp_path: Path) -> None:
-    from dataclasses import replace
-
-    from swarmlab.sandbox.ticket_checker import TicketCheckStatus
-
     lab = Lab(tmp_path)
     t = lab.ticket(1)
     check = Mock(return_value=replace(passed(t, ""), status=TicketCheckStatus.FLAKY))
@@ -254,9 +323,7 @@ def test_admission_hold_and_scope(tmp_path: Path) -> None:
 
 
 def test_real_writer_to_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from dataclasses import replace
-
-    from swarmlab.harness.live_agent import ChatCompletion, ChatToolCall, LLMUsage, ToolResult
+    from swarmlab.harness.live_agent import ChatCompletion, ChatToolCall, LLMUsage
     from test_ticket_agent import FakeChatClient
 
     lab = Lab(tmp_path)
@@ -306,3 +373,683 @@ def test_real_writer_to_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert writer.calls == 2
     vm.close.assert_called_once()
     check.assert_called_once()
+
+
+# --- strong writer ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("strong_model", [OPUS, ASTRA])
+def test_sensitive_and_third_attempts_go_to_the_strong_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, strong_model: str
+) -> None:
+    lab = Lab(tmp_path)
+    lab.seed(lab.ticket(2))
+    for _ in range(2):
+        claimed = lab.store.claim()
+        assert claimed and not claimed.strong
+        lab.store.retry(claimed, "tests failed")
+    lab.seed(lab.ticket(1, TicketRisk.SENSITIVE))
+    coordinator = swarm(lab, strong=FakeClient(strong_model))
+    assert coordinator.strong_agent
+    weak = Mock()
+    monkeypatch.setattr(coordinator.agent, "run_attempt", weak)
+    monkeypatch.setattr(coordinator.strong_agent, "run_attempt", writer_for(lab, strong_model))
+    coordinator.step()
+    weak.assert_not_called()
+    for ticket in ("T1", "T2"):
+        candidate = current_candidate(lab.store, lab.entry(ticket))
+        assert candidate and candidate.writer_model == strong_model
+
+
+def test_strong_tickets_never_fall_back_to_the_weak_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lab = Lab(tmp_path)
+    lab.seed(lab.ticket(1, TicketRisk.SENSITIVE))
+    coordinator = swarm(lab)
+    weak = Mock()
+    monkeypatch.setattr(coordinator.agent, "run_attempt", weak)
+    coordinator.run()
+    weak.assert_not_called()
+    assert lab.entry("T1").state is State.HELD and "strong" in lab.entry("T1").feedback
+    with pytest.raises(ValueError, match="strong"):
+        swarm(lab, strong=FakeClient(WRITER))
+
+
+def test_a_patch_from_another_model_family_is_not_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lab = Lab(tmp_path)
+    lab.seed(lab.ticket(1))
+    coordinator = swarm(lab)
+    monkeypatch.setattr(coordinator.agent, "run_attempt", writer_for(lab, WRITER, OPUS))
+    coordinator.step()
+    entry = lab.entry("T1")
+    assert (entry.state, entry.infra, entry.failures) == (State.READY, 1, 0)
+    assert not lab.store.records("candidate")
+
+
+def test_served_model_must_match_the_requested_one() -> None:
+    assert same_lineage(OPUS, "anthropic/claude-opus-5-6-20260101")
+    for requested, served in ((ASTRA, OPUS), (OPUS, "claude-haiku-5"), (NEON, "mystery")):
+        assert not same_lineage(requested, served)
+
+    def reply(client: FamilyCheckedClient, model: str) -> str:
+        choice = {"message": {"content": "ok"}, "finish_reason": "stop"}
+        usage = {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+        body = json.dumps({"model": model, "choices": [choice], "usage": usage}).encode()
+        opener = MagicMock()
+        response = opener.open.return_value.__enter__.return_value
+        response.read.side_effect = [body, b""]
+        response.status = 200
+        client._opener = opener
+        return client.complete([{"role": "user", "content": "hi"}]).model
+
+    client = FamilyCheckedClient(
+        "http://127.0.0.1:1/v1", ASTRA, pricing=ModelPricing(1.0, 1.0), api_key="k"
+    )
+    assert reply(client, ASTRA) == ASTRA
+    with pytest.raises(LLMClientError, match="served"):
+        reply(client, OPUS)
+
+
+# --- admission --------------------------------------------------------------
+
+
+class ShapeBackend(OpenSwarmBackend):
+    """Bugfix proofs name missing tests. Only the tests being sped up catch mutations."""
+
+    def __init__(self, pending: set[str], mutated: dict[str, list[tuple[str, str]]]) -> None:
+        super().__init__()
+        self.pending = pending
+        self.mutated = mutated
+
+    def is_available(self) -> bool:
+        return True
+
+    def run(self, request: ExecutionRequest) -> ExecutionOutput:
+        missing = [arg for arg in request.command if arg in self.pending]
+        if missing:
+            return output(4, "", f"ERROR: not found: {missing[0]}")
+        for node, mutations in self.mutated.items():
+            for path, old in mutations if node in request.command else ():
+                if old not in (request.workdir / path).read_text():
+                    return output(1, "1 failed in 0.01s")
+        return output(0, "1 passed in 0.01s")
+
+
+def output(
+    code: int, out: str = "", err: str = "", *, timed_out: bool = False, attested: bool = True
+) -> ExecutionOutput:
+    kind = SandboxKind.OPENSWARM_FIRECRACKER
+    return ExecutionOutput(code, out, err, 0.1, timed_out, kind, attested, None, "e" * 64)
+
+
+def test_example_ticket_shapes_are_admitted(tmp_path: Path) -> None:
+    from swarmlab.cluster.ticket_session import make_ticket_check_runner
+
+    lab = Lab(tmp_path)
+    tickets = [decode_ticket(data) for _, data in load_ticket_payloads(EXAMPLES)]
+    new_files = {f"T0{n}" for n in range(3, 7)}
+    texts: dict[str, list[str]] = {}
+    for t in tickets:
+        for path in () if t.id in new_files else t.owned_files:
+            texts.setdefault(path, [])
+        for mutation in t.proof.mutations:
+            texts.setdefault(mutation.path, []).append(mutation.old)
+    for path, parts in texts.items():
+        (lab.repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (lab.repo / path).write_text("\n".join(dict.fromkeys(parts)) + "\n")
+    git(lab.repo, "add", ".")
+    git(lab.repo, "commit", "-qm", "example files")
+    git(lab.repo, "push", "-q", "origin", "main")
+    tickets = [replace(t, base_sha=lab.main()) for t in tickets]
+    pending = {a for t in tickets if t.kind == "bugfix" for a in t.proof.command if "::" in a}
+    mutated = {
+        t.proof.command[1]: [(m.path, m.old) for m in t.proof.mutations]
+        for t in tickets
+        if t.kind == "test_speed"
+    }
+    check = make_ticket_check_runner(lab.repo, ShapeBackend(pending, mutated), lab.store)
+    seen: dict[str, TicketCheckStatus] = {}
+
+    def record(ticket: WorkTicket) -> TicketCheckResult:
+        result = check(ticket, None)
+        seen[ticket.id] = result.status
+        return result
+
+    admit_tickets(lab.store, tickets, record)
+    held = {e.ticket.id: e.feedback for e in lab.store.entries() if e.state is not State.READY}
+    assert not held and len(seen) == 10
+    assert seen["T01"] is seen["T03"] is TicketCheckStatus.PROOF_PENDING
+    assert seen["T07"] is TicketCheckStatus.MUTATION_SURVIVED
+    assert seen["T08"] is TicketCheckStatus.OK
+
+
+def test_infrastructure_errors_never_hold_a_new_ticket(tmp_path: Path) -> None:
+    lab = Lab(tmp_path)
+    tickets = [lab.ticket(1), lab.ticket(2)]
+    broken = replace(passed(tickets[1], ""), status=TicketCheckStatus.INFRA_ERROR, reason="vm died")
+    check = Mock(side_effect=[passed(tickets[0], "")] + [broken] * BASE_CHECK_TRIES)
+    with pytest.raises(RuntimeError, match="vm died"):
+        admit_tickets(lab.store, tickets, check)
+    assert not lab.store.entries() and check.call_count == 1 + BASE_CHECK_TRIES
+    check = Mock(side_effect=[broken, passed(tickets[0], ""), passed(tickets[1], "")])
+    admit_tickets(lab.store, tickets, check)
+    assert lab.states() == {"T1": State.READY, "T2": State.READY}
+
+
+def test_admission_replaces_drafts_that_a_crash_left_behind(tmp_path: Path) -> None:
+    lab = Lab(tmp_path)
+    ticket = lab.ticket(1)
+    lab.store.seed([ticket])
+    admit_tickets(lab.store, [ticket], passes)
+    assert lab.states() == {"T1": State.READY}
+    with pytest.raises(ValueError, match="duplicate_id"):
+        admit_tickets(lab.store, [ticket], passes)
+
+
+def test_later_admissions_are_linted_with_the_stored_tickets(tmp_path: Path) -> None:
+    lab = Lab(tmp_path)
+    admit_tickets(lab.store, [lab.ticket(1)], passes)
+    check = Mock(side_effect=passes)
+    with pytest.raises(ValueError, match="open_pr_overlap"):
+        admit_tickets(lab.store, [lab.ticket(2)], check, open_pr_files=["src/m1.py"])
+    with pytest.raises(ValueError, match="frozen_path"):
+        admit_tickets(lab.store, [lab.ticket(2)], check, frozen=["src/m2.py"])
+    check.assert_not_called()
+    admit_tickets(lab.store, [lab.ticket(2, depends_on=("T1",))], check)
+    assert lab.entry("T2").state is State.READY
+
+
+def test_requeue_checks_current_main(tmp_path: Path) -> None:
+    lab = Lab(tmp_path)
+    lab.seed(lab.ticket(1))
+    lab.store.hold(lab.entry("T1"), "flaky")
+    main_sha = lab.move_main()
+
+    def flaky(ticket: WorkTicket) -> TicketCheckResult:
+        return replace(passes(ticket), status=TicketCheckStatus.FLAKY)
+
+    with pytest.raises(ValueError, match="flaky"):
+        requeue_ticket(lab.store, lab.entry("T1"), main_sha, flaky)
+    assert lab.entry("T1").state is State.HELD
+    requeue_ticket(lab.store, lab.entry("T1"), main_sha, passes)
+    entry = lab.entry("T1")
+    assert (entry.state, entry.ticket.base_sha) == (State.READY, main_sha)
+    with pytest.raises(ValueError, match="only held or draft"):
+        requeue_ticket(lab.store, entry, main_sha, flaky)
+
+
+# --- stale base -------------------------------------------------------------
+
+
+def test_unblocked_ticket_starts_on_the_main_that_unblocked_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lab = Lab(tmp_path)
+    lab.seed(lab.ticket(1), lab.ticket(2, depends_on=("T1",)))
+    coordinator = swarm(lab)
+    coordinator.check = passes
+    claimed: dict[str, str] = {}
+
+    def write(e: Entry) -> TicketAttemptResult:
+        claimed[e.ticket.id] = e.ticket.base_sha
+        return written(lab, e)
+
+    monkeypatch.setattr(coordinator.agent, "run_attempt", write)
+    coordinator.step()
+    (batch,) = current_batches(lab.store)
+    git(lab.remote, "update-ref", "refs/heads/main", batch.head_sha, lab.base)
+    coordinator.step()
+    base_2 = lab.main()
+    assert base_2 != lab.base
+    assert claimed == {"T1": lab.base, "T2": base_2}
+
+
+@pytest.mark.parametrize(
+    ("status", "state"),
+    [
+        (TicketCheckStatus.PROOF_NOT_FAILING, State.HELD),
+        (TicketCheckStatus.INFRA_ERROR, State.READY),
+    ],
+)
+def test_no_writer_starts_when_the_new_base_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: TicketCheckStatus, state: State
+) -> None:
+    lab = Lab(tmp_path)
+    lab.seed(lab.ticket(1))
+    lab.move_main()
+    coordinator = swarm(lab)
+    write = Mock()
+    monkeypatch.setattr(coordinator.agent, "run_attempt", write)
+
+    def refused(ticket: WorkTicket, patch: str | None = None) -> TicketCheckResult:
+        return replace(passes(ticket, patch), status=status)
+
+    coordinator.check = refused
+    coordinator.run()
+    write.assert_not_called()
+    assert lab.entry("T1").state is state
+    assert bool(coordinator.unfinished()) is (state is State.READY)
+
+
+# --- guest gate -------------------------------------------------------------
+
+
+def gate(reply: ExecutionOutput | Exception) -> tuple[GuestGate, Mock]:
+    backend = Mock()
+    backend.run.side_effect = [reply]
+    return GuestGate(backend, 1234), backend
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        RuntimeError(f"attestation failed {FAKE_KEY}"),
+        RuntimeError("STOP"),
+        output(124, timed_out=True),
+        output(0, attested=False),
+        replace(output(1, "[gate:pytest] FAILED (1.0s)"), truncated=True),
+        output(1, "[gate:pytest] INFRA_FAIL (600.0s)\n  - timeout"),
+        output(1, "[gate:ruff] FAILED (1.0s)\n[gate:pytest] INFRA_FAIL (600.0s)"),
+        output(1, "Traceback: said [gate:pytest] FAILED (1.0s)"),
+        output(137),
+    ],
+)
+def test_gate_infrastructure_failures_blame_no_ticket(
+    tmp_path: Path, reply: ExecutionOutput | Exception
+) -> None:
+    verdict = gate(reply)[0].verify(tmp_path, "a" * 40, ())
+    assert not verdict.ok and verdict.infrastructure and verdict.detail
+    assert FAKE_KEY not in verdict.detail
+
+
+def test_gate_reports_a_real_failure_without_secrets(tmp_path: Path) -> None:
+    text = f"[gate:ruff] PASSED (1.0s)\n[gate:pytest] FAILED (9.5s)\ntest_x broke {FAKE_KEY}"
+    checker, backend = gate(output(1, text))
+    verdict = checker.verify(tmp_path, "a" * 40, ())
+    assert not verdict.ok and not verdict.infrastructure
+    assert "test_x broke" in verdict.detail and "ruff" not in verdict.detail
+    assert FAKE_KEY not in verdict.detail
+    (request,) = backend.run.call_args.args
+    assert request.timeout_seconds == 1234
+    assert request.command[:2] == ("/usr/bin/env", "SWARMLAB_GATE_TIMEOUT_SECONDS=1234")
+    assert request.command[-1] == "scripts/gate.py"
+    assert gate(output(0))[0].verify(tmp_path, "a" * 40, ()).ok
+
+
+def test_broken_gate_releases_the_batch(tmp_path: Path) -> None:
+    lab = Lab(tmp_path)
+    lab.seed(lab.ticket(1))
+    lab.ready("T1")
+    coordinator = swarm(lab)
+    coordinator.builder = lab.builder(ContentVerifier())
+    coordinator.builder._verifier = gate(RuntimeError("vm died"))[0]
+    coordinator.run()
+    assert lab.entry("T1").state is State.MERGE_READY
+    assert coordinator.unfinished() == ("T1 (merge_ready)",)
+
+
+def test_stop_ends_a_running_sandbox_command(tmp_path: Path) -> None:
+    from swarmlab.sandbox.openswarm import _run_bounded_subprocess
+
+    stop = tmp_path / "STOP"
+    Timer(0.2, stop.touch).start()
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="STOP"):
+        _run_bounded_subprocess(
+            (sys.executable, "-c", "import time; time.sleep(30)"),
+            cwd=tmp_path,
+            env={},
+            timeout_seconds=30,
+            max_output_bytes=1000,
+            cancel=stop.exists,
+        )
+    assert time.monotonic() - started < 10
+
+
+# --- recovery, STOP and cleanup ---------------------------------------------
+
+
+def test_restart_settles_an_open_push_before_retrying(tmp_path: Path) -> None:
+    lab = Lab(tmp_path)
+    lab.seed(lab.ticket(1))
+    claimed = lab.store.claim()
+    assert claimed
+    lab.store.advance(claimed, State.CHECKING, patch="a" * 64)
+    entry = lab.entry("T1")
+    assert lab.store.intent(entry, f"push/{entry.branch}/{lab.base}", "push")
+    with pytest.raises(ValueError, match="reconcile push first"):
+        lab.store.retry(entry, "check interrupted", infrastructure=True)
+    swarm(lab)
+    assert lab.entry("T1").state is State.READY
+    assert not [p for p in lab.store.pushes() if p.status == "open"]
+
+
+def test_cleanup_tries_every_vm_and_keeps_unknown_ones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("swarmlab.cluster.ticket_session._CLEANUP_WAIT_SECONDS", 0)
+    lab = Lab(tmp_path)
+    lab.seed(lab.ticket(1))
+    entry = lab.store.claim()
+    assert entry
+    prefix = f"vm/T1/{entry.generation}"
+    keys = {n: f"{prefix}/{n}" for n in ("agent", "busy", "gone", "lost", "check")}
+    for name, key in keys.items():
+        assert lab.store.intent(entry, key, "vm")
+        if name in ("busy", "gone", "lost"):
+            lab.store.bind_remote_session(entry, key, name)
+    replies: dict[str, list[bool | Exception]] = {
+        "busy": [WorkerError("busy", status=409), True],
+        "lost": [OSError("down")] * 3,
+        "gone": [WorkerError("gone", status=404)],
+    }
+
+    def delete(session: str) -> bool:
+        reply = replies[session].pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(
+        "swarmlab.harness.live_agent.RemoteWorkerClient.delete_session", Mock(side_effect=delete)
+    )
+    sessions = factory(lab)
+    pending = lab.store.stop_all().sessions
+    assert set(pending) == set(keys.values())
+    # The agent VM has no ID: its creation may still be running.
+    assert sessions.cleanup(pending) == (keys["agent"], keys["lost"])
+    assert {key for key, _ in lab.store.pending_remote_sessions()} == {keys["agent"], keys["lost"]}
+    replies["lost"] = [True]
+    assert sessions.cleanup(lab.store.recover().sessions, restart=True) == ()
+    assert not lab.store.pending_remote_sessions()
+
+
+def test_stop_while_a_vm_is_being_created(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lab = Lab(tmp_path)
+    lab.seed(lab.ticket(1))
+    coordinator = swarm(lab)
+
+    def write(e: Entry) -> TicketAttemptResult:
+        assert lab.store.intent(e, f"vm/T1/{e.generation}/agent", "vm")
+        lab.store.stop_file.touch()
+        while not lab.store.pending_remote_sessions():
+            time.sleep(0.01)
+        time.sleep(0.3)
+        assert lab.store.pending_remote_sessions(), "cleared while creation was in flight"
+        return TicketAttemptResult(
+            "T1", e.generation, TicketAttemptStatus.STOPPED, State.READY, "stop"
+        )
+
+    monkeypatch.setattr(coordinator.agent, "run_attempt", write)
+    coordinator.run()
+    assert len(coordinator.uncleaned) == 1
+
+
+@pytest.mark.parametrize("served", [WRITER, OPUS])
+def test_stop_between_check_and_submission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, served: str
+) -> None:
+    lab = Lab(tmp_path)
+    lab.seed(lab.ticket(1))
+    coordinator = swarm(lab)
+
+    def write(e: Entry) -> TicketAttemptResult:
+        result = written(lab, e, served)
+        lab.store.stop_file.touch()
+        return result
+
+    monkeypatch.setattr(coordinator.agent, "run_attempt", write)
+    coordinator.run()
+    # A paid patch is still journaled after STOP. One from the wrong model never is.
+    assert len(lab.store.records("candidate")) == int(served == WRITER)
+    assert not lab.store.charges() and not lab.prs.opened
+    assert lab.remote_refs().keys() == {"refs/heads/main"}
+
+
+def test_a_waiting_batch_is_published_once(tmp_path: Path) -> None:
+    lab = Lab(tmp_path)
+    lab.batch(1)
+    coordinator = swarm(lab)
+    publish = Mock(side_effect=coordinator.publisher.publish_batch)
+    coordinator.publisher.publish_batch = publish
+    for _ in range(3):
+        coordinator.step()
+    publish.assert_called_once()
+    assert not coordinator.unfinished()
+
+
+# --- Witness ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "health",
+    [
+        replace(HEALTH, ok=False),
+        replace(HEALTH, node="robot-swarm-6"),
+        replace(HEALTH, exclusive_verify=True),
+        replace(HEALTH, witness_only=True),
+        replace(HEALTH, tags=("gpu", "Witness-lane")),
+    ],
+)
+def test_no_session_is_created_on_a_witness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, health: WorkerHealth
+) -> None:
+    lab = Lab(tmp_path)
+    lab.seed(lab.ticket(1))
+    entry = lab.store.claim()
+    assert entry
+    sessions = factory(lab, health)
+    create = Mock()
+    monkeypatch.setattr(sessions.remote, "open", create)
+    with pytest.raises(WorkerError, match="Witness") as refused:
+        sessions.open(entry, session_key="vm")
+    assert refused.value.status == 403
+    create.assert_not_called()
+
+
+def test_a_session_on_another_node_is_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lab = Lab(tmp_path)
+    lab.seed(lab.ticket(1))
+    entry = lab.store.claim()
+    assert entry and lab.store.intent(entry, "vm", "vm")
+    client = "swarmlab.harness.live_agent.RemoteWorkerClient."
+    info = SessionInfo("s1", "robot-swarm-6", "daemon", 3, 1.0, False)
+    delete = Mock(return_value=True)
+    monkeypatch.setattr(client + "create_session", Mock(return_value=info))
+    monkeypatch.setattr(client + "delete_session", delete)
+    with pytest.raises(WorkerError, match="unexpected node"):
+        factory(lab).open(entry, session_key="vm")
+    delete.assert_called_once_with("s1")
+
+
+# --- CLI --------------------------------------------------------------------
+
+
+@pytest.fixture
+def cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Lab, Callable[..., int]]:
+    """A lab and a runner for ``tickets`` actions on ``tmp_path / "run"``."""
+    lab = Lab(tmp_path)
+    cli_env(monkeypatch)
+    (tmp_path / "prs.txt").write_text("[]")
+    (tmp_path / "t.json").write_text(ticket_json(lab.ticket(1)))
+
+    def check(_repo: Path, request: TicketCheckRequest, _backend: object) -> TicketCheckResult:
+        return replace(passes(lab.ticket(1)), base_sha=request.base_sha)
+
+    monkeypatch.setattr("swarmlab.cluster.ticket_session.run_base_check", check)
+    run_dir = ["--run-dir", str(tmp_path / "run")]
+    common = [*run_dir, "--repo", str(lab.repo), "--worker-host", HOST]
+
+    def call(action: str, *extra: str) -> int:
+        inspect = action in ("status", "stop", "report")
+        return main(["tickets", action, *(run_dir if inspect else common), *extra])
+
+    return lab, call
+
+
+def admit_args(tmp_path: Path) -> tuple[str, ...]:
+    return (str(tmp_path / "t.json"), "--open-pr-files", str(tmp_path / "prs.txt"))
+
+
+@pytest.mark.parametrize(
+    ("extra", "env"),
+    [
+        (("--max-agents", "0"), {}),
+        (("--max-agents", "9"), {}),
+        (("--max-checks", "6"), {}),
+        (("--run-usd", "0.001"), {}),
+        (("--run-usd", "nan"), {}),
+        (("--run-usd", "41"), {}),
+        (("--gate-timeout-seconds", "0"), {}),
+        (("--gate-timeout-seconds", "3601"), {}),
+        (("--repository", "nope"), {}),
+        (("--writer-base-url", "ftp://x"), {}),
+        ((), {"WRITER_INPUT": "0"}),
+        ((), {"STRONG_WRITER": WRITER}),
+        ((), {"ASTRA": OPUS}),
+        ((), {"TOKEN": ""}),
+        ((), {"VERIFIER": "'unclosed"}),
+    ],
+)
+def test_cli_refuses_bad_settings_before_binding_the_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cli: tuple[Lab, Callable[..., int]],
+    extra: tuple[str, ...],
+    env: dict[str, str],
+) -> None:
+    for name, value in env.items():
+        monkeypatch.setenv("SWARMLAB_TICKET_" + name, value)
+    assert cli[1]("run", *extra) != 0
+    assert not (tmp_path / "run").exists()
+
+
+def test_cli_admits_against_open_prs_and_stored_tickets(
+    tmp_path: Path, cli: tuple[Lab, Callable[..., int]], capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab, call = cli
+    (tmp_path / "prs.txt").write_text("src/m1.py\n")
+    assert call("admit", *admit_args(tmp_path)) == 1
+    assert "open_pr_overlap" in capsys.readouterr().err
+    assert not (tmp_path / "run/ticket-owner.json").exists()
+    (tmp_path / "prs.txt").write_text("[]")
+    assert call("admit", *admit_args(tmp_path)) == 0
+    (tmp_path / "t.json").write_text(ticket_json(lab.ticket(2, depends_on=("T1",))))
+    (tmp_path / "prs.txt").write_text("src/m1.py\n")
+    assert call("admit", *admit_args(tmp_path)) == 1
+    (tmp_path / "prs.txt").write_text("[]")
+    assert call("admit", *admit_args(tmp_path), "--frozen-path", "src/m2.py") == 1
+    assert call("admit", *admit_args(tmp_path)) == 0
+
+
+def test_cli_status_requeue_and_stop(
+    tmp_path: Path, cli: tuple[Lab, Callable[..., int]], capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, call = cli
+    assert call("status") == 1
+    stop_file = str(tmp_path / "elsewhere" / "HALT")
+    assert call("admit", *admit_args(tmp_path), "--stop-file", stop_file) == 0
+    store = TicketStore(tmp_path / "run/tickets.sqlite")
+    store.hold(store.entries()[0], "look at this")
+    capsys.readouterr()
+    assert call("status") == 0
+    assert "T1: held: look at this" in capsys.readouterr().out
+    assert call("requeue", "T9", "--stop-file", stop_file) == 1
+    assert call("requeue", "T1", "--stop-file", stop_file) == 0
+    capsys.readouterr()
+    assert call("status", "--json") == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["tickets"][0]["state"] == "ready" and not status["stopped"]
+    assert call("stop") == 0
+    assert Path(stop_file).exists() and not (tmp_path / "run/STOP").exists()
+    capsys.readouterr()
+    assert call("status") == 0
+    assert "stopped: yes" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("outage", [False, True])
+def test_cli_run_reports_unfinished_tickets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cli: tuple[Lab, Callable[..., int]],
+    capsys: pytest.CaptureFixture[str],
+    outage: bool,
+) -> None:
+    lab, call = cli
+    assert call("admit", *admit_args(tmp_path)) == 0
+    lab.store = TicketStore(tmp_path / "run/tickets.sqlite")
+    built: list[TicketSwarmCoordinator] = []
+    verifiers: list[tuple[str, ...] | None] = []
+
+    def run(coordinator: TicketSwarmCoordinator) -> object:
+        built.append(coordinator)
+        monkeypatch.setattr(coordinator.agent, "run_attempt", writer_for(lab, WRITER))
+        coordinator.builder = lab.builder(ContentVerifier())
+        coordinator.publisher = lab.publisher = type(lab.publisher)(
+            lab.store, lab.repo, lab.prs, lab.main
+        )
+        while coordinator.step():
+            pass
+        return report_for(lab.store)
+
+    def complete(client: FamilyCheckedClient, *args: object, **kwargs: object) -> object:
+        if outage:
+            raise LLMClientError("router down")
+        return FakeClient(client.model_info.model_name).complete([])
+
+    original = OpenSwarmJailedRunner.__init__
+
+    def init(
+        runner: OpenSwarmJailedRunner,
+        config: OpenSwarmRunnerConfig,
+        cancel: Callable[[], bool],
+    ) -> None:
+        original(runner, config, cancel=cancel)
+        verifiers.append(runner.config.verifier_command)
+
+    monkeypatch.setattr(OpenSwarmJailedRunner, "__init__", init)
+    monkeypatch.setattr(TicketSwarmCoordinator, "run", run)
+    monkeypatch.setattr(FamilyCheckedClient, "complete", complete)
+    monkeypatch.setenv("SWARMLAB_TICKET_REVIEWER_BASE_URL", "http://127.0.0.1:7002/v1")
+    urls = ("--writer-base-url", "http://127.0.0.1:7001/v1")
+    code = call("run", *urls, "--verifier-cmd", "python3 'my bridge.py'")
+    assert verifiers == [("python3", "my bridge.py")]
+    err = capsys.readouterr().err
+    assert code == int(outage), err
+    assert ("T1 (review)" in err) is outage
+    assert bool(lab.prs.opened) is not outage
+    assert built[0].strong_writer == OPUS
+
+
+def test_cli_prints_backend_errors_without_a_traceback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cli: tuple[Lab, Callable[..., int]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, call = cli
+    monkeypatch.setattr(
+        "swarmlab.cluster.ticket_session.run_base_check",
+        Mock(side_effect=GitError(f"no remote {FAKE_KEY}")),
+    )
+    assert call("admit", *admit_args(tmp_path)) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("error: no remote") and FAKE_KEY not in err
+
+
+@pytest.mark.parametrize("action", ["lint", "admit", "requeue", "run", "report", "status", "stop"])
+def test_cli_describes_every_ticket_option(action: str, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["tickets", action, "--help"]) == 0
+    text = capsys.readouterr().out
+    assert main(["tickets", "--help"]) == 0
+    assert re.search(rf"^    {action} +\S", capsys.readouterr().out, re.MULTILINE)
+    # An option without help is followed by the next one, not by indented text.
+    lines = text.partition("options:")[2].splitlines()
+    for line, after in zip(lines, [*lines[1:], ""], strict=True):
+        if line.startswith("  -"):
+            assert re.search(r"\S {2,}\S", line) or after.startswith("      "), line

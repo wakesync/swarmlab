@@ -195,6 +195,8 @@ class TicketAttemptResult:
     refusals: tuple[str, ...] = ()
     trace: tuple[TicketTraceStep, ...] = ()
     intent_keys: tuple[str, ...] = ()
+    # Distinct model names the provider reported, in the order they first answered.
+    served_models: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -3321,9 +3323,11 @@ class RemoteWorkerSessionFactory:
         shape: VMShape | None = None,
         max_observation_chars: int = 8000,
         exec_timeout_s: int = 120,
+        expected_node: str | None = None,
     ) -> None:
         self._worker = worker
         self._source = source
+        self._expected_node = expected_node
         self._store = store
         self._shape = shape or VMShape()
         self._max_obs = max_observation_chars
@@ -3394,6 +3398,12 @@ class RemoteWorkerSessionFactory:
                     with self._lock:
                         self._session_ids.pop(session_key, None)
                 raise
+
+        if self._expected_node is not None and info.node != self._expected_node:
+            # The binding stays, so cleanup retries the deletion if this one fails.
+            with contextlib.suppress(Exception):
+                self._worker.delete_session(info.session_id)
+            raise WorkerError(f"session was created on unexpected node {info.node!r}")
 
         def mark_closed() -> None:
             with self._lock:
@@ -3566,6 +3576,7 @@ class TicketAgent:
         refusals: list[str] = []
         trace: list[TicketTraceStep] = []
         intent_keys: list[str] = []
+        served_models: list[str] = []
         opened_vm_keys: list[str] = []
         confirmed_cleaned_vm_keys: set[str] = set()
         session: TicketSession | None = None
@@ -3607,6 +3618,7 @@ class TicketAgent:
                 refusals=tuple(refusals),
                 trace=tuple(trace),
                 intent_keys=tuple(intent_keys),
+                served_models=tuple(served_models),
             )
 
         def close_session() -> bool:
@@ -3868,6 +3880,8 @@ class TicketAgent:
                     budget_meter.hold(est_usd)
                     raise
 
+                if completion.model not in served_models:
+                    served_models.append(completion.model)
                 meter_cost_ok = True
                 if completion.usage.cost_source == "held":
                     budget_meter.hold(est_usd)

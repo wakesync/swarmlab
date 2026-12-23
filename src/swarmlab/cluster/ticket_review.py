@@ -41,6 +41,7 @@ __all__ = [
     "ApprovalError",
     "Candidate",
     "Family",
+    "FamilyCheckedClient",
     "Finding",
     "ReviewApproval",
     "ReviewOutcome",
@@ -56,6 +57,7 @@ __all__ = [
     "model_family",
     "recheck",
     "required_approvals",
+    "same_lineage",
     "submit_candidate",
 ]
 
@@ -113,6 +115,34 @@ def model_family(model: str) -> Family:
 def is_strong(model: str) -> bool:
     words = _words(model)
     return bool(words & _STRONG_WORDS) and not words & _WEAK_WORDS
+
+
+def same_lineage(requested: str, served: str) -> bool:
+    """True if ``served`` is of the requested family and no weaker than what was asked for."""
+    try:
+        if model_family(served) is not model_family(requested):
+            return False
+    except ValueError:
+        return False
+    return is_strong(served) or not is_strong(requested)
+
+
+class FamilyCheckedClient(OpenAICompatibleLLMClient):
+    """Refuses a reply when the provider names a model of another family or strength.
+
+    A proxy may map one model name to another provider. The call may have been billed, so
+    its reservation stays held.
+    """
+
+    def _parse_completion(
+        self, obj: dict[str, object], latency_ms: int, reserved: float = 0.0
+    ) -> ChatCompletion:
+        requested, served = self.model_info.model_name, obj.get("model")
+        if isinstance(served, str) and not same_lineage(requested, served):
+            raise LLMClientError(
+                f"asked for {requested!r} but the route served {safe_scrub(served)[:100]!r}"
+            )
+        return super()._parse_completion(obj, latency_ms, reserved)
 
 
 def required_approvals(writer_model: str, risk: TicketRisk) -> int:
