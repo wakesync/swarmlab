@@ -8,13 +8,15 @@ import json
 import math
 import os
 import re
+import shlex
 import sqlite3
 import sys
 import tempfile
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from pydantic import ValidationError
 
@@ -54,6 +56,8 @@ from swarmlab.contracts import (
 from swarmlab.contracts.ledger_db import LedgerUnavailableError
 from swarmlab.contracts.ledger_import import export_ledger
 from swarmlab.contracts.work_ticket import (
+    WorkTicket,
+    decode_ticket,
     lint_payloads,
     load_ticket_payloads,
     parse_open_pr_files,
@@ -112,6 +116,10 @@ from swarmlab.telemetry.trace_bundle import (
     verify_trace,
 )
 
+if TYPE_CHECKING:
+    from swarmlab.cluster.ticket_review import FamilyCheckedClient
+
+_TICKET_ROUTER_URL = "http://127.0.0.1:18960/v1"
 _EMPTY_SHA256 = sha256_text("")
 _GUARD_ENV_DIGEST = sha256_text("swarmlab:cli-step-guard:v1")
 
@@ -598,6 +606,300 @@ def _cmd_board(args: argparse.Namespace) -> int:
         _print_json(task.model_dump(mode="json"))
         return 0
     raise _CliError(f"unknown board subcommand: {action!r}")
+
+
+def _usd_cents(text: str) -> int:
+    """Parse a dollar cap into whole cents, rounding down so the cap is never exceeded."""
+    try:
+        amount = Decimal(text)
+    except InvalidOperation as exc:
+        raise argparse.ArgumentTypeError(f"invalid dollar amount: {text!r}") from exc
+    if not amount.is_finite() or amount < Decimal("0.01"):
+        raise argparse.ArgumentTypeError("expected at least 0.01 dollars")
+    return int(amount * 100)
+
+
+def _ticket_stop_file(run_dir: Path) -> Path | None:
+    """The STOP path this run was bound to, or None for the default one."""
+    binding = run_dir / "ticket-owner.json"
+    return Path(json.loads(binding.read_text())[2]) if binding.exists() else None
+
+
+def _cmd_ticket_inspect(args: argparse.Namespace) -> int:
+    """``report``, ``status`` and ``stop`` need no run lock, so they work during a run."""
+    from swarmlab.cluster.ticket_metrics import render_report
+    from swarmlab.cluster.ticket_store import TicketStore
+    from swarmlab.cluster.ticket_swarm import report_for
+
+    db = args.run_dir / "tickets.sqlite"
+    if not db.is_file():
+        raise ValueError("missing ticket store")
+    store = TicketStore(db, stop_file=_ticket_stop_file(args.run_dir))
+    if args.tickets_command == "stop":
+        store.stop_file.parent.mkdir(parents=True, exist_ok=True)
+        store.stop_file.touch()
+        print("STOP set")
+        return 0
+    if args.tickets_command == "report":
+        metrics = report_for(store)
+        if args.json:
+            _print_json(metrics.to_json())
+        else:
+            print(render_report(metrics))
+        return 0
+    rows = [
+        {
+            "id": e.ticket.id,
+            "state": e.state.value,
+            "strong": e.strong,
+            "failures": e.failures,
+            "generation": e.generation,
+            "base_sha": e.ticket.base_sha,
+            "feedback": scrub_text(e.feedback)[0],
+        }
+        for e in store.entries()
+    ]
+    stopped, pending = store.is_stopped(), len(store.pending_remote_sessions())
+    if args.json:
+        _print_json({"stopped": stopped, "pending_vms": pending, "tickets": rows})
+        return 0
+    print(f"stopped: {'yes' if stopped else 'no'}, VMs to clean up: {pending}")
+    for row in rows:
+        feedback = str(row["feedback"]).partition("\n")[0][:200]
+        print(f"{row['id']}: {row['state']}" + (f": {feedback}" if feedback else ""))
+    return 0
+
+
+def _ticket_env(*names: str) -> str:
+    """First of these ``SWARMLAB_TICKET_`` variables that is set."""
+    for name in names:
+        if value := os.getenv("SWARMLAB_TICKET_" + name, "").strip():
+            return value
+    raise ValueError("missing " + " or ".join("SWARMLAB_TICKET_" + name for name in names))
+
+
+def _ticket_client(
+    role: str,
+    base_url: str | None,
+    *shared: str,
+    api_key: str | None = None,
+    shared_url: str | None = None,
+) -> FamilyCheckedClient:
+    """Client for one role. ``shared`` names fallback settings, such as ``REVIEWER``."""
+    from urllib.parse import urlsplit
+
+    from swarmlab.cluster.ticket_review import Family, FamilyCheckedClient, model_family
+    from swarmlab.harness.live_agent import ModelPricing
+
+    names = (role, *shared)
+    url = (
+        base_url
+        or os.getenv(f"SWARMLAB_TICKET_{role}_BASE_URL", "").strip()
+        or shared_url
+        or _TICKET_ROUTER_URL
+    )
+    model = _ticket_env(role)
+    # The pool chat shim can echo a GPT model while actually serving Sonnet.
+    path = urlsplit(url.strip()).path.lower().rstrip("/")
+    if path.endswith(("/openai", "/openai/v1", "/openai/v1/chat/completions")) and model_family(
+        model
+    ) not in (Family.OPUS, Family.NEON):
+        raise ValueError(f"{role}: unsafe /openai/v1 chat shim; use a verified router")
+    try:
+        pricing = ModelPricing(
+            float(_ticket_env(role + "_INPUT")), float(_ticket_env(role + "_OUTPUT"))
+        )
+        return FamilyCheckedClient(
+            url,
+            model,
+            pricing=pricing,
+            api_key=api_key
+            or _ticket_env(
+                *(n + suffix for n in names for suffix in ("_API_KEY", "_KEY")), "POOL_KEY"
+            ),
+        )
+    except ValueError as exc:
+        raise ValueError(f"{role}: {exc}") from exc
+
+
+def _cmd_ticket_pipeline(args: argparse.Namespace) -> int:
+    import socket
+
+    from swarmlab.cluster.ticket_git import fetch_main_head, run_git
+    from swarmlab.cluster.ticket_metrics import render_report
+    from swarmlab.cluster.ticket_publisher import GhPullRequests
+    from swarmlab.cluster.ticket_review import Family, Reviewer, is_strong, model_family
+    from swarmlab.cluster.ticket_session import (
+        CheckedBackend,
+        FirecrackerTicketSessionFactory,
+        make_ticket_check_runner,
+        validate_worker,
+    )
+    from swarmlab.cluster.ticket_store import State, TicketStore
+    from swarmlab.cluster.ticket_swarm import (
+        MAX_AGENTS,
+        MAX_GATE_TIMEOUT_SECONDS,
+        TicketSwarmCoordinator,
+        admit_tickets,
+        lint_new_tickets,
+        requeue_ticket,
+    )
+    from swarmlab.harness.live_agent import RepoSource
+    from swarmlab.sandbox.openswarm import (
+        OpenSwarmBackend,
+        OpenSwarmJailedRunner,
+        OpenSwarmRunnerConfig,
+    )
+
+    action = args.tickets_command
+    # Validate everything first: ticket-owner.json binds the run directory for good.
+    validate_worker(args.worker_host, args.worker_tag)
+    if socket.gethostname().lower().split(".")[0] == "robot-swarm-6":
+        raise ValueError("Witness coordinator refused")
+    if args.run_usd > 4000 or args.ticket_usd > 400:
+        raise ValueError("invalid spend cap: at most 40 dollars per run and 4 per ticket")
+    if not 1 <= args.max_checks <= 5:
+        raise ValueError("--max-checks must be 1..5")
+    if not args.repo.is_dir():
+        raise ValueError("--repo is not a directory")
+    run_git(args.repo, "rev-parse", "--git-dir")
+    config = OpenSwarmRunnerConfig(
+        kernel_path=Path(_ticket_env("KERNEL")),
+        rootfs_path=Path(_ticket_env("ROOTFS")),
+        verifier_command=tuple(shlex.split(args.verifier_cmd or _ticket_env("VERIFIER"))),
+        slot_id="ticket",
+        memory_mib=4096,
+    )
+    new: tuple[WorkTicket, ...] = ()
+    open_pr_files: tuple[str, ...] = ()
+    clients: dict[str, FamilyCheckedClient] = {}
+    if action == "admit":
+        payloads = load_ticket_payloads(args.path)
+        open_pr_files = parse_open_pr_files(args.open_pr_files)
+        try:
+            new = tuple(decode_ticket(payload) for _, payload in payloads)
+        except ValueError as exc:
+            errors = lint_payloads(payloads).errors
+            raise ValueError(
+                "\n".join(f"{e.ticket}: {e.code}: {e.field}: {e.message}" for e in errors)
+            ) from exc
+    elif action == "run":
+        if not 1 <= args.max_agents <= MAX_AGENTS:
+            raise ValueError(f"--max-agents must be 1..{MAX_AGENTS}")
+        if not 1 <= args.gate_timeout_seconds <= MAX_GATE_TIMEOUT_SECONDS:
+            raise ValueError(f"--gate-timeout-seconds must be 1..{MAX_GATE_TIMEOUT_SECONDS}")
+        _ticket_env("TOKEN")
+        clients["WRITER"] = _ticket_client("WRITER", args.writer_base_url)
+        clients["STRONG_WRITER"] = _ticket_client("STRONG_WRITER", args.strong_writer_base_url)
+        shared_url = (
+            args.reviewer_base_url or os.getenv("SWARMLAB_TICKET_REVIEWER_BASE_URL", "").strip()
+        )
+        for role in ("OPUS", "NEON", "ASTRA"):
+            clients[role] = _ticket_client(
+                role,
+                getattr(args, role.lower() + "_base_url"),
+                "REVIEWER",
+                shared_url=shared_url,
+                api_key=getattr(args, role.lower() + "_api_key"),
+            )
+            if model_family(clients[role].model_info.model_name) is not Family[role]:
+                raise ValueError(f"SWARMLAB_TICKET_{role} names a model of another family")
+        model_family(clients["WRITER"].model_info.model_name)
+        if not is_strong(clients["STRONG_WRITER"].model_info.model_name):
+            raise ValueError("SWARMLAB_TICKET_STRONG_WRITER must name a strong model")
+    prs = GhPullRequests(args.repository) if action == "run" else None
+    reviewers = [Reviewer(clients[r]) for r in ("OPUS", "NEON", "ASTRA") if r in clients]
+
+    args.run_dir.mkdir(parents=True, exist_ok=True)
+    with (args.run_dir / "owner.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("run already owned") from exc
+        store = TicketStore(
+            args.run_dir / "tickets.sqlite", stop_file=args.stop_file, run_cents=args.run_usd
+        )
+        entries = {e.ticket.id: e for e in store.entries()}
+        tickets = new if action == "admit" else tuple(e.ticket for e in entries.values())
+        if not tickets or any(Decimal(str(t.budget.usd)) * 100 > args.ticket_usd for t in tickets):
+            raise ValueError("missing tickets or ticket exceeds cap")
+        if action == "admit":
+            lint_new_tickets(store, new, open_pr_files, args.frozen_path)
+        if action == "requeue" and (unknown := sorted(set(args.ticket_id) - set(entries))):
+            raise ValueError(f"unknown tickets: {', '.join(unknown)}")
+        # VM IDs and STOP belong to this exact run, even after a crash.
+        binding = args.run_dir / "ticket-owner.json"
+        identity = json.dumps(
+            [args.worker_host, str(args.repo.resolve()), str(store.stop_file.absolute())]
+        )
+        if binding.exists():
+            if binding.read_text() != identity:
+                raise ValueError("worker, repo or STOP path changed")
+        else:
+            with binding.open("x") as owner:
+                owner.write(identity)
+                owner.flush()
+                os.fsync(owner.fileno())
+        store.limit_run(args.run_usd)
+
+        backend = OpenSwarmBackend(OpenSwarmJailedRunner(config, cancel=store.is_stopped))
+        if prs is None:
+            check = make_ticket_check_runner(
+                args.repo, CheckedBackend(backend, store, args.max_checks), store
+            )
+            if action == "requeue":
+                main_sha = fetch_main_head(args.repo)
+                for ticket_id in dict.fromkeys(args.ticket_id):
+                    requeue_ticket(store, entries[ticket_id], main_sha, lambda t: check(t, None))
+                    print(f"{ticket_id}: ready")
+                return 0
+            admit_tickets(
+                store,
+                new,
+                lambda t: check(t, None),
+                open_pr_files=open_pr_files,
+                frozen=args.frozen_path,
+            )
+            admitted = {t.id for t in new}
+            held = [e for e in store.entries() if e.ticket.id in admitted and e.state == State.HELD]
+            for e in held:
+                print(f"{e.ticket.id}: held: {scrub_text(e.feedback)[0]}", file=sys.stderr)
+            if store.is_stopped():
+                print("run stopped", file=sys.stderr)
+            return int(store.is_stopped() or bool(held))
+        sessions = FirecrackerTicketSessionFactory(
+            args.worker_host,
+            RepoSource(repo_path=str(args.repo.resolve())),
+            store,
+            token=_ticket_env("TOKEN"),
+            tags=args.worker_tag,
+        )
+        coordinator = TicketSwarmCoordinator(
+            store,
+            args.repo,
+            sessions,
+            backend,
+            clients["WRITER"],
+            reviewers,
+            prs,
+            strong_writer=clients["STRONG_WRITER"],
+            max_agents=args.max_agents,
+            max_checks=args.max_checks,
+            gate_timeout_seconds=args.gate_timeout_seconds,
+        )
+        print(render_report(coordinator.run()))
+        if coordinator.uncleaned:
+            print(
+                f"{len(coordinator.uncleaned)} VMs not confirmed deleted; "
+                "the next run on this directory cleans them up",
+                file=sys.stderr,
+            )
+        if store.is_stopped():
+            print("run stopped", file=sys.stderr)
+            return 1
+        if unfinished := coordinator.unfinished():
+            print(f"unfinished, run again: {', '.join(unfinished)}", file=sys.stderr)
+        return int(bool(unfinished))
 
 
 def _cmd_tickets_lint(args: argparse.Namespace) -> int:
@@ -1417,7 +1719,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_board_release.set_defaults(handler=_cmd_board)
 
     # tickets
-    p_tickets = sub.add_parser("tickets", help="Check planner-written work tickets.")
+    p_tickets = sub.add_parser("tickets", help="Check and run planner-written work tickets.")
     tickets_sub = p_tickets.add_subparsers(dest="tickets_command", required=True)
     p_lint = tickets_sub.add_parser(
         "lint", help="Lint one complete ticket set. Exits 1 on any violation."
@@ -1434,8 +1736,113 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Freeze another file or directory. Repeatable; built-in frozen paths always apply.",
     )
-    p_lint.add_argument("--format", choices=("json", "text"), default="json")
+    p_lint.add_argument(
+        "--format", choices=("json", "text"), default="json", help="Output format (default: json)."
+    )
     p_lint.set_defaults(handler=_cmd_tickets_lint)
+    for action, summary in (
+        ("report", "Show throughput, cost and quality metrics from the journal."),
+        ("status", "Show the state and last feedback of every ticket."),
+        ("stop", "Stop the run for good. No later model call, dispatch or push starts."),
+    ):
+        inspect = tickets_sub.add_parser(action, help=summary, description=summary)
+        inspect.set_defaults(handler=_cmd_ticket_inspect)
+        inspect.add_argument(
+            "--run-dir", type=Path, required=True, help="Run directory with the ticket store."
+        )
+        if action != "stop":
+            inspect.add_argument("--json", action="store_true", help="Print JSON.")
+    for action, summary in (
+        ("admit", "Check new tickets on their base commit and add them to a run."),
+        ("requeue", "Check held or stranded draft tickets on current main and start them afresh."),
+        ("run", "Write, review and batch tickets until none can start. Exits 1 if incomplete."),
+    ):
+        pipeline = tickets_sub.add_parser(action, help=summary, description=summary)
+        pipeline.set_defaults(handler=_cmd_ticket_pipeline)
+        pipeline.add_argument(
+            "--run-dir", type=Path, required=True, help="Run directory. One process owns it."
+        )
+        pipeline.add_argument(
+            "--worker-host", required=True, help="Worker for agent VMs: robot-swarm-1 to -5."
+        )
+        pipeline.add_argument(
+            "--worker-tag", action="append", default=[], help="Tag of that worker. Repeatable."
+        )
+        pipeline.add_argument(
+            "--repo", type=Path, required=True, help="Local mirror, at the same path on the worker."
+        )
+        pipeline.add_argument(
+            "--stop-file", type=Path, help="File that stops the run (default: RUN_DIR/STOP)."
+        )
+        pipeline.add_argument(
+            "--max-checks", type=int, default=2, help="Local check VMs at once, 1 to 5."
+        )
+        pipeline.add_argument(
+            "--run-usd", type=_usd_cents, default="40", help="Dollar cap per run, at most 40."
+        )
+        pipeline.add_argument(
+            "--ticket-usd", type=_usd_cents, default="4", help="Dollar cap per ticket, at most 4."
+        )
+        pipeline.add_argument(
+            "--verifier-cmd",
+            help="Jailed checker command, split like a shell does (env SWARMLAB_TICKET_VERIFIER).",
+        )
+        if action == "admit":
+            pipeline.add_argument(
+                "path", type=Path, help="Ticket file (JSON or YAML) or directory."
+            )
+            pipeline.add_argument(
+                "--open-pr-files",
+                type=Path,
+                required=True,
+                help="Files changed by open PRs, as for lint. Write [] for none.",
+            )
+            pipeline.add_argument(
+                "--frozen-path",
+                action="append",
+                default=[],
+                help="Freeze another file or directory. Repeatable.",
+            )
+        elif action == "requeue":
+            pipeline.add_argument("ticket_id", nargs="+", help="Ticket ID.")
+        else:
+            pipeline.add_argument(
+                "--max-agents", type=int, default=5, help="Writers at once, 1 to 8."
+            )
+            pipeline.add_argument(
+                "--gate-timeout-seconds",
+                type=int,
+                default=3600,
+                help="Time limit for the full gate on one batch, at most 3600.",
+            )
+            pipeline.add_argument(
+                "--repository", default="wakesync/swarmlab", help="GitHub owner/name for PRs."
+            )
+            for role in ("writer", "strong-writer", "reviewer"):
+                variable = role.replace("-", "_").upper()
+                pipeline.add_argument(
+                    f"--{role}-base-url",
+                    help=f"Model endpoint (env SWARMLAB_TICKET_{variable}_BASE_URL, "
+                    f"default {_TICKET_ROUTER_URL}).",
+                )
+            for role, model in (
+                ("opus", "pool-claude-opus-5-6"),
+                ("neon", "gemini-4-neon"),
+                ("astra", "pool-gpt-6.3-astra"),
+            ):
+                prefix = "SWARMLAB_TICKET_" + role.upper()
+                endpoint = (
+                    "a Gemini chat endpoint (e.g. http://127.0.0.1:18819/openai/v1 via pool tunnel)"
+                    if role == "neon"
+                    else _TICKET_ROUTER_URL
+                )
+                pipeline.add_argument(
+                    f"--{role}-base-url",
+                    help=f"Override reviewer URL ({prefix}_BASE_URL). Use {model} on {endpoint}.",
+                )
+                pipeline.add_argument(
+                    f"--{role}-api-key", help=f"Override reviewer key (prefer {prefix}_API_KEY)."
+                )
 
     # export-trajectories
     p_export = sub.add_parser("export-trajectories", help="Export scrubbed trajectories to JSONL.")
@@ -1620,6 +2027,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return int(handler(args))
             except OSError:
                 print("error: telemetry filesystem operation failed", file=sys.stderr)
+                return 1
+        if args.command == "tickets":
+            # Git, worker, publisher and backend failures are all RuntimeErrors.
+            try:
+                return int(handler(args))
+            except (OSError, RuntimeError, sqlite3.Error) as exc:
+                print(f"error: {scrub_text(str(exc))[0]}", file=sys.stderr)
                 return 1
         return int(handler(args))
     except (

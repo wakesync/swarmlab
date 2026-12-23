@@ -20,7 +20,13 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from swarmlab.contracts.hashing import canonical_json
-from swarmlab.contracts.work_ticket import WorkTicket, decode_ticket, lint_tickets, ticket_json
+from swarmlab.contracts.work_ticket import (
+    TicketLintError,
+    WorkTicket,
+    decode_ticket,
+    lint_tickets,
+    ticket_json,
+)
 
 
 class State(StrEnum):
@@ -123,6 +129,26 @@ def candidates(entries: Sequence[Entry], cap: int) -> list[Entry]:
 
     # Stable sort preserves admission time and id order.
     return sorted(eligible, key=downstream, reverse=True)
+
+
+def lint_admission(
+    entries: Sequence[Entry],
+    tickets: Sequence[WorkTicket],
+    open_pr_files: Sequence[str] = (),
+    frozen: Sequence[str] = (),
+) -> tuple[TicketLintError, ...]:
+    """Lint new tickets together with the run's own, so dependencies and IDs resolve.
+
+    Open PR files and extra frozen paths apply to work that has not started. This run's own
+    batch PRs are open PRs too, but file locks already cover them, so their files do not count.
+    """
+    ours = [p for e in entries if e.state == State.BATCHED for p in e.ticket.owned_files]
+    others = [f for f in open_pr_files if not any(overlap(f, p) for p in ours)]
+    waiting = [e.ticket for e in entries if e.state in (State.DRAFT, State.READY)]
+    everything = lint_tickets([*(e.ticket for e in entries), *tickets])
+    unstarted = lint_tickets([*waiting, *tickets], open_pr_files=others, extra_frozen_paths=frozen)
+    scoped = [e for e in unstarted.errors if e.code in ("open_pr_overlap", "frozen_path")]
+    return tuple(sorted({*everything.errors, *scoped}))
 
 
 @dataclass(frozen=True)
@@ -261,18 +287,56 @@ class TicketStore:
         with self._transaction() as db:
             return self._entries(db)
 
-    def seed(self, tickets: Sequence[WorkTicket], open_pr_files: Sequence[str] = ()) -> None:
+    def seed(
+        self,
+        tickets: Sequence[WorkTicket],
+        open_pr_files: Sequence[str] = (),
+        frozen: Sequence[str] = (),
+    ) -> None:
         with self._transaction() as db:
-            report = lint_tickets(
-                [*(e.ticket for e in self._entries(db)), *tickets], open_pr_files=open_pr_files
-            )
-            if report.errors:
-                raise ValueError(report.errors)
-            now = self.clock()
-            db.executemany(
-                "INSERT INTO tickets(id,body,admitted) VALUES(?,?,?)",
-                [(t.id, ticket_json(t), now) for t in tickets],
-            )
+            self._seed(db, self._entries(db), tickets, open_pr_files, frozen)
+
+    def admit(
+        self,
+        tickets: Sequence[WorkTicket],
+        refusals: Mapping[str, str],
+        open_pr_files: Sequence[str] = (),
+        frozen: Sequence[str] = (),
+    ) -> None:
+        """Add checked tickets as ready, or held for the reason in ``refusals``, or add none.
+
+        Takes over identical drafts left by an interrupted ``seed``.
+        """
+        ids = {t.id for t in tickets}
+        with self._changing() as db:
+            entries = self._entries(db)
+            drafts = [e for e in entries if e.state == State.DRAFT and e.ticket in tickets]
+            for e in drafts:
+                db.execute("DELETE FROM tickets WHERE id=?", (e.ticket.id,))
+            kept = [e for e in entries if e not in drafts]
+            self._seed(db, kept, tickets, open_pr_files, frozen)
+            for e in self._entries(db):
+                if e.ticket.id in ids:
+                    refusal = refusals.get(e.ticket.id, "")
+                    self._move(db, e, State.HELD if refusal else State.READY)
+                    db.execute("UPDATE tickets SET feedback=? WHERE id=?", (refusal, e.ticket.id))
+
+    def _seed(
+        self,
+        db: sqlite3.Connection,
+        entries: Sequence[Entry],
+        tickets: Sequence[WorkTicket],
+        open_pr_files: Sequence[str],
+        frozen: Sequence[str],
+    ) -> None:
+        errors = lint_admission(entries, tickets, open_pr_files, frozen)
+        if errors:
+            raise ValueError(errors)
+        now = self.clock()
+        db.executemany(
+            "INSERT INTO tickets(id,body,admitted) VALUES(?,?,?)",
+            [(t.id, ticket_json(t), now) for t in tickets],
+        )
 
     def _current(self, db: sqlite3.Connection, e: Entry) -> None:
         if e not in self._entries(db) or (e.state == State.LEASED and e.expires <= self.clock()):
@@ -344,12 +408,30 @@ class TicketStore:
     def requeue(self, e: Entry) -> None:
         """Planner resets failure counters, never generation or cumulative charges."""
         with self._changing(e) as db:
-            if e.state != State.HELD:
-                raise ValueError("only held tickets can be requeued")
+            if e.state not in (State.HELD, State.DRAFT):
+                raise ValueError("only held or draft tickets can be requeued")
             self._move(db, e, State.READY)
             db.execute(
                 "UPDATE tickets SET failures=0,infra=0,feedback='' WHERE id=?", (e.ticket.id,)
             )
+
+    def rebase(self, e: Entry, base_sha: str) -> Entry:
+        """Point a ticket that nobody is working on at a new base. Check that base first."""
+        if not _SHA.fullmatch(base_sha):
+            raise ValueError("invalid base SHA")
+        with self._changing(e) as db:
+            if e.state not in (State.DRAFT, State.READY, State.HELD):
+                raise ValueError("only waiting tickets can be rebased")
+            body = ticket_json(replace(e.ticket, base_sha=base_sha))
+            db.execute("UPDATE tickets SET body=? WHERE id=?", (body, e.ticket.id))
+            self._log(
+                db,
+                e.ticket.id,
+                e.generation,
+                "rebased",
+                {"from": e.ticket.base_sha, "to": base_sha},
+            )
+            return next(x for x in self._entries(db) if x.ticket.id == e.ticket.id)
 
     def advance(
         self, e: Entry, target: State, *, patch: str = "", owner: str | None = None
@@ -512,6 +594,13 @@ class TicketStore:
                 )
             return tuple(keys)
 
+    def limit_run(self, cents: int) -> None:
+        """A restart may lower but never replenish the run allowance."""
+        if cents <= 0:
+            raise ValueError("positive cap required")
+        with self._transaction() as db:
+            db.execute("UPDATE run SET cents=min(cents,?)", (cents,))
+
     def is_stopped(self) -> bool:
         """Read-only STOP check without sweeping active leases."""
         if self.stop_file.exists():
@@ -657,10 +746,23 @@ class TicketStore:
             and turns < (run["reviews"] if e.state == State.REVIEW else e.ticket.budget.turns)
         )
 
+    def claimable(self) -> list[Entry]:
+        """Ready tickets that dependencies, file locks and the backlog cap let start now."""
+        with self._transaction() as db:
+            cap = db.execute("SELECT backlog FROM run").fetchone()[0]
+            return candidates(self._entries(db), cap)
+
     def claim(
-        self, first_call_cents: int = 1, *, lease_seconds: float | None = None
+        self,
+        first_call_cents: int = 1,
+        *,
+        lease_seconds: float | None = None,
+        base_sha: str | None = None,
     ) -> Entry | None:
-        """Hold one call until converted to an intent or the lease ends."""
+        """Hold one call until converted to an intent or the lease ends.
+
+        ``base_sha`` limits the claim to tickets already on that base.
+        """
         if type(first_call_cents) is not int or first_call_cents <= 0:
             raise ValueError("invalid reservation")
         if lease_seconds is not None and (
@@ -680,6 +782,8 @@ class TicketStore:
                     self._hold_exhausted(db, ready, need)
             cap = db.execute("SELECT backlog FROM run").fetchone()[0]
             for e in candidates(self._entries(db), cap):
+                if base_sha is not None and e.ticket.base_sha != base_sha:
+                    continue
                 if not self._affords(db, e, first_call_cents, e.strong):
                     continue
                 self._move(db, e, State.LEASED)

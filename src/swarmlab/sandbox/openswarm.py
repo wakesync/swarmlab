@@ -30,6 +30,7 @@ _SAFE_TOKEN_PREFIX_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _SAFE_SLOT_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_ENV_PASSTHROUGH = frozenset({"LANG", "LC_ALL", "TZ"})
+_CANCEL_POLL_SECONDS = 0.5
 
 
 _DIGEST_CACHE_MAX_ENTRIES = 32
@@ -469,8 +470,13 @@ def _run_bounded_subprocess(
     env: Mapping[str, str],
     timeout_seconds: float,
     max_output_bytes: int,
+    cancel: Callable[[], bool] | None = None,
 ) -> tuple[int, str, str, bool, float]:
-    """Execute a subprocess in its own process group with hard wall-clock and stream caps."""
+    """Execute a subprocess in its own process group with hard wall-clock and stream caps.
+
+    ``cancel`` is polled while it runs. Once true, the group is killed and this raises
+    ``RuntimeError("STOP")``.
+    """
     start = time.monotonic()
     proc = subprocess.Popen(
         command,
@@ -495,6 +501,10 @@ def _run_bounded_subprocess(
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise subprocess.TimeoutExpired(command, timeout_seconds)
+                if cancel is not None:
+                    if cancel():
+                        raise RuntimeError("STOP")
+                    remaining = min(remaining, _CANCEL_POLL_SECONDS)
                 for key, _ in poller.select(remaining):
                     chunk = os.read(key.fd, 65536)
                     if not chunk:
@@ -546,9 +556,11 @@ class OpenSwarmJailedRunner:
         config: OpenSwarmRunnerConfig | None = None,
         *,
         executor: SubprocessExecutor | None = None,
+        cancel: Callable[[], bool] | None = None,
     ) -> None:
         self.config = config or OpenSwarmRunnerConfig()
         self._executor = executor
+        self._cancel = cancel
 
     def _host_kvm_ready(self) -> bool:
         if not os.access("/dev/kvm", os.R_OK | os.W_OK):
@@ -786,6 +798,7 @@ class OpenSwarmJailedRunner:
                     env=runner_env,
                     timeout_seconds=hard_timeout,
                     max_output_bytes=self.config.max_output_bytes,
+                    cancel=self._cancel,
                 )
 
         if timed_out:
