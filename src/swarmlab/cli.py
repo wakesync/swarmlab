@@ -678,25 +678,45 @@ def _ticket_env(*names: str) -> str:
     raise ValueError("missing " + " or ".join("SWARMLAB_TICKET_" + name for name in names))
 
 
-def _ticket_client(role: str, base_url: str | None, *shared: str) -> FamilyCheckedClient:
+def _ticket_client(
+    role: str,
+    base_url: str | None,
+    *shared: str,
+    api_key: str | None = None,
+    shared_url: str | None = None,
+) -> FamilyCheckedClient:
     """Client for one role. ``shared`` names fallback settings, such as ``REVIEWER``."""
-    from swarmlab.cluster.ticket_review import FamilyCheckedClient
+    from urllib.parse import urlsplit
+
+    from swarmlab.cluster.ticket_review import Family, FamilyCheckedClient, model_family
     from swarmlab.harness.live_agent import ModelPricing
 
     names = (role, *shared)
-    url = base_url or next(
-        (v for n in names if (v := os.getenv(f"SWARMLAB_TICKET_{n}_BASE_URL", "").strip())),
-        _TICKET_ROUTER_URL,
+    url = (
+        base_url
+        or os.getenv(f"SWARMLAB_TICKET_{role}_BASE_URL", "").strip()
+        or shared_url
+        or _TICKET_ROUTER_URL
     )
+    model = _ticket_env(role)
+    # The pool chat shim can echo a GPT model while actually serving Sonnet.
+    path = urlsplit(url.strip()).path.lower().rstrip("/")
+    if path.endswith(("/openai", "/openai/v1", "/openai/v1/chat/completions")) and model_family(
+        model
+    ) not in (Family.OPUS, Family.NEON):
+        raise ValueError(f"{role}: unsafe /openai/v1 chat shim; use a verified router")
     try:
         pricing = ModelPricing(
             float(_ticket_env(role + "_INPUT")), float(_ticket_env(role + "_OUTPUT"))
         )
         return FamilyCheckedClient(
             url,
-            _ticket_env(role),
+            model,
             pricing=pricing,
-            api_key=_ticket_env(*(n + "_KEY" for n in names), "POOL_KEY"),
+            api_key=api_key
+            or _ticket_env(
+                *(n + suffix for n in names for suffix in ("_API_KEY", "_KEY")), "POOL_KEY"
+            ),
         )
     except ValueError as exc:
         raise ValueError(f"{role}: {exc}") from exc
@@ -771,8 +791,17 @@ def _cmd_ticket_pipeline(args: argparse.Namespace) -> int:
         _ticket_env("TOKEN")
         clients["WRITER"] = _ticket_client("WRITER", args.writer_base_url)
         clients["STRONG_WRITER"] = _ticket_client("STRONG_WRITER", args.strong_writer_base_url)
+        shared_url = (
+            args.reviewer_base_url or os.getenv("SWARMLAB_TICKET_REVIEWER_BASE_URL", "").strip()
+        )
         for role in ("OPUS", "NEON", "ASTRA"):
-            clients[role] = _ticket_client(role, args.reviewer_base_url, "REVIEWER")
+            clients[role] = _ticket_client(
+                role,
+                getattr(args, role.lower() + "_base_url"),
+                "REVIEWER",
+                shared_url=shared_url,
+                api_key=getattr(args, role.lower() + "_api_key"),
+            )
             if model_family(clients[role].model_info.model_name) is not Family[role]:
                 raise ValueError(f"SWARMLAB_TICKET_{role} names a model of another family")
         model_family(clients["WRITER"].model_info.model_name)
@@ -1795,6 +1824,24 @@ def build_parser() -> argparse.ArgumentParser:
                     f"--{role}-base-url",
                     help=f"Model endpoint (env SWARMLAB_TICKET_{variable}_BASE_URL, "
                     f"default {_TICKET_ROUTER_URL}).",
+                )
+            for role, model in (
+                ("opus", "pool-claude-opus-5-6"),
+                ("neon", "gemini-4-neon"),
+                ("astra", "pool-gpt-6.3-astra"),
+            ):
+                prefix = "SWARMLAB_TICKET_" + role.upper()
+                endpoint = (
+                    "a Gemini chat endpoint (e.g. http://127.0.0.1:18819/openai/v1 via pool tunnel)"
+                    if role == "neon"
+                    else _TICKET_ROUTER_URL
+                )
+                pipeline.add_argument(
+                    f"--{role}-base-url",
+                    help=f"Override reviewer URL ({prefix}_BASE_URL). Use {model} on {endpoint}.",
+                )
+                pipeline.add_argument(
+                    f"--{role}-api-key", help=f"Override reviewer key (prefer {prefix}_API_KEY)."
                 )
 
     # export-trajectories

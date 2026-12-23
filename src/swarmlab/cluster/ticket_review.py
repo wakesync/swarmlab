@@ -138,7 +138,9 @@ class FamilyCheckedClient(OpenAICompatibleLLMClient):
         self, obj: dict[str, object], latency_ms: int, reserved: float = 0.0
     ) -> ChatCompletion:
         requested, served = self.model_info.model_name, obj.get("model")
-        if isinstance(served, str) and not same_lineage(requested, served):
+        if not isinstance(served, str) or not served.strip():
+            raise LLMClientError("route did not identify the served model")
+        if not same_lineage(requested, served):
             raise LLMClientError(
                 f"asked for {requested!r} but the route served {safe_scrub(served)[:100]!r}"
             )

@@ -26,6 +26,7 @@ from swarmlab.harness.live_agent import (
 )
 from swarmlab.sandbox.protocol import ExecutionBackend, ExecutionOutput, ExecutionRequest
 from swarmlab.sandbox.ticket_checker import (
+    CheckTool,
     TicketCheckResult,
     parse_check_command,
     request_for_ticket,
@@ -138,8 +139,10 @@ class FirecrackerTicketSessionFactory:
         """
         try:
             health = self.worker.health()
-        except WorkerError as exc:
-            raise WorkerError(f"worker health check failed: {exc}", status=403) from exc
+        except (WorkerError, OSError) as exc:
+            raise WorkerError(
+                f"worker health check failed: {str(exc) or type(exc).__name__}", status=403
+            ) from exc
         if (
             not health.ok
             or health.node != self.host
@@ -217,9 +220,13 @@ class CheckedBackend:
 
 def creates_check_target(repo: Path, ticket: WorkTicket) -> bool:
     """True if the check names a test file that is absent on base and the ticket's to create."""
-    if ticket.kind not in (TicketKind.BUGFIX, TicketKind.NEW_TEST) or ticket.check[0] != "pytest":
+    command = parse_check_command(ticket.check)
+    if (
+        ticket.kind not in (TicketKind.BUGFIX, TicketKind.NEW_TEST)
+        or command.tool is not CheckTool.PYTEST
+    ):
         return False
-    paths = set(parse_check_command(ticket.check).paths)
+    paths = set(command.paths)
     listing = run_git(
         repo, "--literal-pathspecs", "ls-tree", "-z", "--name-only", ticket.base_sha, "--", *paths
     )

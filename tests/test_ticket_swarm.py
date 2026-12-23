@@ -451,6 +451,8 @@ def test_served_model_must_match_the_requested_one() -> None:
     assert reply(client, ASTRA) == ASTRA
     with pytest.raises(LLMClientError, match="served"):
         reply(client, OPUS)
+    with pytest.raises(LLMClientError, match="served"):
+        reply(client, " ")
 
 
 # --- admission --------------------------------------------------------------
@@ -679,14 +681,15 @@ def test_gate_reports_a_real_failure_without_secrets(tmp_path: Path) -> None:
     assert gate(output(0))[0].verify(tmp_path, "a" * 40, ()).ok
 
 
-def test_broken_gate_releases_the_batch(tmp_path: Path) -> None:
+def test_broken_gate_releases_the_batch(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     lab = Lab(tmp_path)
     lab.seed(lab.ticket(1))
     lab.ready("T1")
     coordinator = swarm(lab)
     coordinator.builder = lab.builder(ContentVerifier())
-    coordinator.builder._verifier = gate(RuntimeError("vm died"))[0]
+    coordinator.builder._verifier = gate(RuntimeError(f"UNIQUE_REASON {FAKE_KEY}"))[0]
     coordinator.run()
+    assert "UNIQUE_REASON" in caplog.text and FAKE_KEY not in caplog.text
     assert lab.entry("T1").state is State.MERGE_READY
     assert coordinator.unfinished() == ("T1 (merge_ready)",)
 
@@ -988,6 +991,7 @@ def test_cli_run_reports_unfinished_tickets(
 
     def run(coordinator: TicketSwarmCoordinator) -> object:
         built.append(coordinator)
+        coordinator.sessions.worker = Mock(health=Mock(return_value=HEALTH))
         monkeypatch.setattr(coordinator.agent, "run_attempt", writer_for(lab, WRITER))
         coordinator.builder = lab.builder(ContentVerifier())
         coordinator.publisher = lab.publisher = type(lab.publisher)(
@@ -1053,3 +1057,54 @@ def test_cli_describes_every_ticket_option(action: str, capsys: pytest.CaptureFi
     for line, after in zip(lines, [*lines[1:], ""], strict=True):
         if line.startswith("  -"):
             assert re.search(r"\S {2,}\S", line) or after.startswith("      "), line
+
+
+def test_module_pytest_target(tmp_path: Path) -> None:
+    from swarmlab.cluster.ticket_session import creates_check_target
+
+    lab = Lab(tmp_path)
+    ticket = lab.ticket(1)
+    assert creates_check_target(lab.repo, replace(ticket, check=("python", "-m", *ticket.check)))
+
+
+@pytest.mark.parametrize("error", [ConnectionRefusedError("offline"), WorkerError("offline")])
+def test_worker_outage_before_claim(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cli: tuple[Lab, Callable[..., int]],
+    capsys: pytest.CaptureFixture[str],
+    error: Exception,
+) -> None:
+    _, call = cli
+    assert call("admit", *admit_args(tmp_path)) == 0
+    store = TicketStore(tmp_path / "run/tickets.sqlite")
+    before = store.entries()
+    health = Mock(side_effect=error)
+    monkeypatch.setattr("swarmlab.harness.live_agent.RemoteWorkerClient.health", health)
+    assert call("run") == 1
+    assert "worker health check failed: offline" in capsys.readouterr().err
+    health.assert_called_once()
+    assert store.entries() == before and before[0].infra == 0
+
+
+def test_reviewer_routes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from swarmlab.cli import _ticket_client
+
+    cli_env(monkeypatch)
+    shim = "http://localhost/openai/v1"
+    monkeypatch.setenv("SWARMLAB_TICKET_NEON_BASE_URL", shim)
+    monkeypatch.setenv("SWARMLAB_TICKET_NEON_API_KEY", "neon-key")
+    client = _ticket_client("NEON", None, "REVIEWER", shared_url="http://localhost/v1")
+    assert client._url == shim + "/chat/completions" and client._api_key == "neon-key"
+    with pytest.raises(ValueError, match="unsafe"):
+        _ticket_client("ASTRA", shim, "REVIEWER")
+
+
+def test_infrastructure_hold_is_unfinished(tmp_path: Path) -> None:
+    lab = Lab(tmp_path)
+    lab.seed(lab.ticket(1))
+    for _ in range(3):
+        entry = lab.store.claim()
+        assert entry is not None
+        lab.store.retry(entry, "worker lost", infrastructure=True)
+    assert swarm(lab).unfinished() == ("T1 (held)",)

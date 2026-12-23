@@ -1,5 +1,6 @@
 """Bounded ticket waves. Only a human can land a published batch."""
 
+import logging
 import re
 import subprocess
 from collections.abc import Callable, Sequence
@@ -368,6 +369,8 @@ class TicketSwarmCoordinator:
                 if self.builder.refresh(batch).status == BatchStatus.READY:
                     self._publish(batch)
             main = self._prepare()
+            if main:
+                self.sessions.check_worker()
             # Claim the whole wave first, so a ticket that fails at once waits for the next one.
             wave: list[Entry] = []
             while main and len(wave) < self.max_agents and (e := store.claim(base_sha=main)):
@@ -390,6 +393,11 @@ class TicketSwarmCoordinator:
                 e.state in (State.MERGE_READY, State.BATCHED) for e in store.entries()
             ):
                 built = self.builder.build()
+                if built.status == BatchStatus.UNVERIFIED and built.detail:
+                    logging.getLogger(__name__).error(
+                        "Batch gate unavailable: %s",
+                        safe_scrub(built.detail, limit=_MAX_GATE_DETAIL),
+                    )
                 if built.batch and built.status == BatchStatus.READY:
                     self._publish(built.batch)
             return before != store.entries()
@@ -407,14 +415,14 @@ class TicketSwarmCoordinator:
         return report_for(self.store)
 
     def unfinished(self) -> tuple[str, ...]:
-        """Tickets that an outage left behind. Held, landed and published ones are settled."""
+        """Tickets that an outage left behind. Include holds caused by infrastructure."""
         published = {t for batch in current_batches(self.store) for t in batch.tickets}
         startable = {e.ticket.id for e in self.store.claimable()}
         settled = (State.HELD, State.FAILED, State.MERGED)
         return tuple(
             f"{e.ticket.id} ({e.state.value})"
             for e in self.store.entries()
-            if e.state not in settled
+            if (e.state not in settled or (e.state == State.HELD and e.infra >= 3))
             and not (e.state == State.READY and e.ticket.id not in startable)
             and not (e.state == State.BATCHED and e.ticket.id in published)
         )
