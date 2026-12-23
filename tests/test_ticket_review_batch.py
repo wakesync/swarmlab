@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from math import isclose
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -1324,3 +1325,44 @@ def test_metrics_for_a_synthetic_run(lab: Lab) -> None:
     partial = build_report(lab.store, started_at=0, ended_at=merged_at)
     assert partial.cash_usd is None and partial.calls_without_cash == 4
     assert partial.list_usd > 0 and "unknown cash cost: 4" in render_report(partial)
+
+
+def test_stop_during_recheck_validation_records_no_failure(
+    lab: Lab, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lab.seed(lab.ticket(1))
+    lab.ready("T1")
+    lab.store.return_batch_to_checking([lab.entry("T1")], lab.base)
+
+    def stop_on_validate(*_args: object, **_kwargs: object) -> object:
+        lab.store.stop_file.write_text("stop", encoding="utf-8")
+        return SimpleNamespace(ok=False, reason="conflict")
+
+    monkeypatch.setattr(tr, "validate_candidate_patch", stop_on_validate)
+    state = tr.recheck(
+        lab.store,
+        lab.repo,
+        lab.entry("T1"),
+        lambda _t, _p: pytest.fail("run_check must not execute after STOP"),
+    )
+    assert state is State.CHECKING
+    assert lab.entry("T1").state is State.CHECKING
+    assert lab.entry("T1").failures == 0
+    assert lab.store.records("recheck_failed") == ()
+    report = build_report(lab.store, started_at=0, ended_at=lab.now + 10)
+    assert report.reworked == 0
+
+
+def test_retry_atomic_record_blocked_by_stop(lab: Lab) -> None:
+    lab.seed(lab.ticket(1))
+    lab.ready("T1")
+    lab.store.return_batch_to_checking([lab.entry("T1")], lab.base)
+    lab.store.stop_file.write_text("stop", encoding="utf-8")
+    with pytest.raises(ValueError, match="run stopped"):
+        lab.store.retry(
+            lab.entry("T1"),
+            "patch failed",
+            record=("recheck_failed", {"reason": "conflict"}),
+        )
+    assert lab.entry("T1").state is State.CHECKING
+    assert lab.store.records("recheck_failed") == ()

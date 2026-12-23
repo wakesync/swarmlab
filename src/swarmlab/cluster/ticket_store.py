@@ -519,12 +519,25 @@ class TicketStore:
         with self._transaction() as db:
             return bool(db.execute("SELECT stopped FROM run").fetchone()[0])
 
-    def retry(self, e: Entry, feedback: str, *, infrastructure: bool = False) -> None:
+    def retry(
+        self,
+        e: Entry,
+        feedback: str,
+        *,
+        infrastructure: bool = False,
+        record: tuple[str, Mapping[str, object]] | None = None,
+    ) -> None:
         if not feedback or e.state not in (*ACTIVE[:3], State.BATCHED):
             raise ValueError("not retryable")
+        if record is not None:
+            kind, _ = record
+            if not kind or kind in ("state", "batch"):
+                raise ValueError("invalid record kind")
         with self._changing(e) as db:
             if self._pending(db, e):
                 raise ValueError("reconcile push first")
+            if record is not None:
+                self._log(db, e.ticket.id, e.generation, record[0], record[1])
             self._retry(db, e, feedback, infrastructure)
 
     def extend_lease(self, e: Entry, min_expires: float) -> Entry:

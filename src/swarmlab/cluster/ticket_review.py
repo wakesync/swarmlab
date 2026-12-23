@@ -356,10 +356,21 @@ def recheck(
         return State.HELD
     previous = loaded[0]
     validation = validate_candidate_patch(repo, entry.ticket, previous.patch)
+    if store.is_stopped():
+        store.recover()
+        return _state(store, entry)
     if not validation.ok:
         reason = safe_scrub(validation.reason or "patch refused", limit=_MAX_FEEDBACK)
-        store.append(entry, "recheck_failed", {"reason": reason})
-        store.retry(entry, f"patch no longer valid on current main: {reason}")
+        try:
+            store.retry(
+                entry,
+                f"patch no longer valid on current main: {reason}",
+                record=("recheck_failed", {"reason": reason}),
+            )
+        except ValueError:
+            if not store.is_stopped():
+                raise
+            store.recover()
         return _state(store, entry)
 
     key = f"vm/{entry.ticket.id}/{entry.generation}/recheck/{secrets.token_hex(6)}"
@@ -386,12 +397,11 @@ def recheck(
         else:
             reason = safe_scrub(check.reason, limit=_MAX_FEEDBACK)
             infrastructure = check.ok or check.status is TicketCheckStatus.INFRA_ERROR
-            if not infrastructure:
-                store.append(entry, "recheck_failed", {"reason": reason})
             store.retry(
                 entry,
                 f"check on current main: {check.status.value}: {reason}",
                 infrastructure=infrastructure,
+                record=None if infrastructure else ("recheck_failed", {"reason": reason}),
             )
     except ValueError:
         if not store.is_stopped():
