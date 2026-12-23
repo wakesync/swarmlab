@@ -97,6 +97,8 @@ Gateway-backed fleets: set `FleetConfig.gateway` to a `cluster.gateway_lease.Gat
 
 `swarmlab.sandbox.storage_hygiene` measures filesystems and collects abandoned scratch. Worker `/v1/health` carries the measurement as `storage_health`: free bytes, `used_pct` and an `ok`, `warning` or `critical` state for `root`, `persist` and `ramdisk`, plus thin pool usage when one is configured. It is advisory and does not change admission.
 
+Jailed `/v1/verify` runs record host telemetry outside the VM. Cgroup counters and PSI are always attempted. PMU sampling (`perf_event_open` on the vCPU threads) is off by default so scored verifies avoid 1 ms counter multiplexing overhead; start the worker with `--enable-pmu` to opt in. Worker `/v1/health` reports the setting as `pmu_enabled`. With sampling off, receipts carry `pmu_available=false` and `pmu_unavailable_reason="disabled"`, or the attach error if the VMM could not be observed at all.
+
 `POST /v1/gc` takes the worker token and an optional `{"dry_run": true, "min_age_s": 3600}` (minimum 60). It considers only these names under the worker's ramdisk:
 
 - `checkout-*` and `thin-pack-*` staging directories

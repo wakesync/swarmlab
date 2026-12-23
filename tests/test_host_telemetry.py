@@ -128,7 +128,8 @@ def test_partial_open_and_deltas(target: ht.Target, tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("failure", ["reuse", "membership", "symlink", "missing"])
-def test_invalid_target(target: ht.Target, tmp_path: Path, failure: str) -> None:
+@pytest.mark.parametrize("enable_pmu", [False, True])
+def test_invalid_target(target: ht.Target, tmp_path: Path, failure: str, enable_pmu: bool) -> None:
     cg = target[2]
     if failure == "reuse":
         (tmp_path / "42/stat").write_text("42 (other) S " + "0 " * 18 + "124")
@@ -140,11 +141,81 @@ def test_invalid_target(target: ht.Target, tmp_path: Path, failure: str) -> None
         (cg / "cgroup.procs").unlink()
     with (
         patch.object(ht, "_open_event") as opened,
-        ht.HostTelemetryCollector(target, proc=tmp_path) as collector,
+        ht.HostTelemetryCollector(target, proc=tmp_path, enable_pmu=enable_pmu) as collector,
     ):
         opened.assert_not_called()
     assert not collector.telemetry.cgroup_available
-    assert collector.telemetry.pmu_unavailable_reason
+    # The attach error stays visible even when PMU sampling is disabled.
+    assert collector.telemetry.pmu_unavailable_reason not in (None, "disabled", "unavailable")
+
+
+def _write_cgroup(cg: Path, n: int) -> None:
+    (cg / "cpu.stat").write_text(
+        f"usage_usec {n}\nuser_usec {n}\nsystem_usec {n}\nnr_throttled {n}\nthrottled_usec {n}"
+    )
+    (cg / "memory.events").write_text(f"oom {n}\noom_kill 0")
+    (cg / "memory.peak").write_text(str(n))
+    (cg / "io.stat").write_text(f"1:0 rbytes={n} wbytes={n}")
+    for resource in ("cpu", "memory", "io"):
+        (cg / f"{resource}.pressure").write_text(f"some avg10=0.00 total={n}")
+
+
+def test_pmu_disabled_keeps_cgroup_telemetry(target: ht.Target, tmp_path: Path) -> None:
+    cg = target[2]
+
+    def collect(enable_pmu: bool) -> HostTelemetry:
+        _write_cgroup(cg, 10)
+        with ht.HostTelemetryCollector(target, proc=tmp_path, enable_pmu=enable_pmu) as collector:
+            _write_cgroup(cg, 25)
+        return collector.telemetry
+
+    with patch.object(ht, "_open_event", side_effect=PermissionError(errno.EPERM, "perf")):
+        baseline = collect(True)
+    # Removing the task tree proves the disabled path never scans vCPU threads.
+    (tmp_path / "42/task/43/comm").unlink()
+    (tmp_path / "42/task/43").rmdir()
+    (tmp_path / "42/task").rmdir()
+    with (
+        patch.object(ht, "_open_event") as opened,
+        patch.object(ht, "_control") as control,
+        patch.object(ht, "_metrics") as metrics,
+    ):
+        t = collect(False)
+    for unused in (opened, control, metrics):
+        unused.assert_not_called()
+
+    assert not t.pmu_available and t.pmu_unavailable_reason == "disabled"
+    assert t.pmu_scope == "none" and t.pmu_vcpu_threads == 0
+    assert t.pmu_min_coverage is None and not t.pmu_multiplexed
+    assert t.instructions is None and t.cycles is None and t.ipc is None
+    assert t.cgroup_available and t.memory_peak_bytes == 25
+    assert (t.cpu_usage_usec, t.io_read_bytes, t.memory_oom_events) == (15, 15, 15)
+    assert (t.psi_cpu_some_usec, t.psi_mem_some_usec, t.psi_io_some_usec) == (15, 15, 15)
+    # Everything outside the PMU fields matches a PMU-enabled collection.
+    pmu = {"pmu_unavailable_reason", "pmu_vcpu_threads"}
+    assert t.model_dump(exclude=pmu) == baseline.model_dump(exclude=pmu)
+    assert HostTelemetry.model_validate(t.model_dump()) == t
+    assert ht.detect_telemetry_anomalies(t, vm_wall_ms=1000, verdict_passed=True) == ()
+
+
+def test_pmu_disabled_without_target() -> None:
+    with (
+        patch.object(ht, "_open_event") as opened,
+        ht.HostTelemetryCollector(None, enable_pmu=False) as collector,
+    ):
+        pass
+    opened.assert_not_called()
+    assert collector.telemetry.pmu_unavailable_reason == "ENODEV"
+    assert not collector.telemetry.cgroup_available
+
+
+def test_pmu_disabled_survives_collection_failure(target: ht.Target, tmp_path: Path) -> None:
+    with (
+        patch.object(ht, "_snapshot", side_effect=[{}, RuntimeError("boom")]),
+        ht.HostTelemetryCollector(target, proc=tmp_path, enable_pmu=False) as collector,
+    ):
+        pass
+    assert collector.telemetry == HostTelemetry(pmu_unavailable_reason="disabled")
 
 
 def test_anomalies() -> None:
@@ -164,8 +235,9 @@ def test_anomalies() -> None:
     assert not ht.detect_telemetry_anomalies(HostTelemetry())
 
 
-def test_window(tmp_path: Path) -> None:
-    daemon = MagicMock(cores=(), active_verifies=1, node="test")
+@pytest.mark.parametrize("enable_pmu", [False, True])
+def test_window(tmp_path: Path, enable_pmu: bool) -> None:
+    daemon = MagicMock(cores=(), active_verifies=1, node="test", enable_pmu=enable_pmu)
     daemon._acquire.return_value = None
     daemon._reserve_resources.return_value = (1, 1)
     daemon._workspace.return_value = nullcontext((tmp_path, "a" * 40, True))
@@ -187,6 +259,7 @@ def test_window(tmp_path: Path) -> None:
         order.attach_mock(vm.exec, "execute")
         collector.return_value.__enter__.return_value.telemetry = HostTelemetry(cycles=12)
         response = worker.ClusterWorkerDaemon._verify_jailed(daemon, req)
+    collector.assert_called_once_with(vm.telemetry_target, enable_pmu=enable_pmu)
     names = [call[0] for call in order.mock_calls]
     assert names == [
         "setup",

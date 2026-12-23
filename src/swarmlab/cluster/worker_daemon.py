@@ -889,6 +889,7 @@ class ClusterWorkerDaemon:
         exclusive_verify: bool = False,
         verify_slots: int | None = None,
         build_sha: str | None = None,
+        enable_pmu: bool = False,
     ) -> None:
         if jailed_verify and ticket_enforcer is not None:
             raise ValueError("--jailed-verify cannot be combined with --require-ticket")
@@ -972,6 +973,7 @@ class ClusterWorkerDaemon:
         self.sweep_on_start = sweep_on_start
         self.runner_supports_work_mib = runner_supports_work_mib
         self.jailed_verify = jailed_verify
+        self.enable_pmu = bool(enable_pmu)
         self.capacity = threading.BoundedSemaphore(max_sessions)
         self.lock = threading.Lock()
         self.sessions: dict[str, _Slot] = {}
@@ -2238,7 +2240,9 @@ class ClusterWorkerDaemon:
                 )
 
                 command = self._gpu_command(gpu, f"bash -c {shlex.quote(req.verify_cmd)}")
-                with HostTelemetryCollector(getattr(vm, "telemetry_target", None)) as collector:
+                with HostTelemetryCollector(
+                    getattr(vm, "telemetry_target", None), enable_pmu=self.enable_pmu
+                ) as collector:
                     exec_start = time.monotonic()
                     try:
                         result = vm.exec(command, cwd="/work/repo", timeout_s=verify_timeout_s)
@@ -2589,6 +2593,7 @@ class ClusterWorkerDaemon:
             "host_cpus": self.cores[0] if self.cores else [],
             "exclusive_verify": self.exclusive_verify,
             "jailed_verify": bool(self.jailed_verify),
+            "pmu_enabled": bool(self.enable_pmu),
             "max_sessions": self.max_sessions,
             "snapshots_cached": snapshots_cached,
             "host_pressure": host_pressure,
@@ -2840,6 +2845,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Run /v1/verify in a fresh jailed microVM from the session pool instead of the "
         "unjailed one-shot runner.",
     )
+    parser.add_argument(
+        "--enable-pmu",
+        action="store_true",
+        help="Sample PMU counters with perf_event_open during jailed verifies. Off by default so "
+        "scored verifies avoid 1 ms counter multiplexing overhead; cgroup and PSI telemetry "
+        "remains active.",
+    )
     parser.add_argument("--require-ticket", action="store_true")
     parser.add_argument("--ticket-config", type=Path)
     parser.add_argument("--thin-pool")
@@ -2956,6 +2968,7 @@ def main(argv: list[str] | None = None) -> int:
         jailed_verify=bool(args.jailed_verify),
         exclusive_verify=args.exclusive_verify,
         verify_slots=args.verify_slots,
+        enable_pmu=bool(args.enable_pmu),
     )
     stopped = threading.Event()
 

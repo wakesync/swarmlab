@@ -170,15 +170,26 @@ def detect_telemetry_anomalies(
 
 
 class HostTelemetryCollector:
-    def __init__(self, target: Target | None, *, proc: Path = Path("/proc")) -> None:
+    """Observe one jailed VM; ``enable_pmu=False`` keeps only cgroup and PSI deltas."""
+
+    def __init__(
+        self,
+        target: Target | None,
+        *,
+        proc: Path = Path("/proc"),
+        enable_pmu: bool = True,
+    ) -> None:
         self.target = target
         self.proc = proc
+        self.enable_pmu = enable_pmu
         self.stack = ExitStack()
         self.directory: int | None = None
         self.before: dict[str, int] = {}
         self.events: list[tuple[str, int]] = []
-        self.fields: dict[str, object] = {}
-        self.telemetry = HostTelemetry(pmu_unavailable_reason="unavailable")
+        reason = "unavailable" if enable_pmu else "disabled"
+        # An attach failure overrides "disabled": it also explains missing cgroup data.
+        self.fields: dict[str, object] = {} if enable_pmu else {"pmu_unavailable_reason": reason}
+        self.telemetry = HostTelemetry(pmu_unavailable_reason=reason)
 
     def _failure(self, error: Exception) -> None:
         reason = type(error).__name__
@@ -211,6 +222,8 @@ class HostTelemetryCollector:
 
         validate(directory)
         self.directory = directory
+        if not self.enable_pmu:
+            return
         tasks = process / "task"
         threads: list[Path] = []
         for task in tasks.iterdir():
