@@ -1346,7 +1346,7 @@ def _count_test_deletions_or_overwrites(tree: ast.Module, known_test_names: set[
                 found_count += _walk_scope_stmts(
                     stmt.body, prefix=prefix, depth=depth + 1, seen=seen
                 )
-            elif isinstance(stmt, ast.Try):
+            elif isinstance(stmt, (ast.Try, ast.TryStar)):
                 found_count += _walk_scope_stmts(
                     stmt.body, prefix=prefix, depth=depth + 1, seen=seen
                 )
@@ -1389,7 +1389,7 @@ def _imported_names_in_stmts(stmts: Sequence[ast.stmt]) -> set[str]:
             stack.extend(stmt.orelse)
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
             stack.extend(stmt.body)
-        elif isinstance(stmt, ast.Try):
+        elif isinstance(stmt, (ast.Try, ast.TryStar)):
             stack.extend(stmt.body)
             for handler in stmt.handlers:
                 stack.extend(handler.body)
@@ -1446,7 +1446,7 @@ def _import_counts_in_stmts(stmts: Sequence[ast.stmt]) -> Counter[str]:
             stack.extend(stmt.orelse)
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
             stack.extend(stmt.body)
-        elif isinstance(stmt, ast.Try):
+        elif isinstance(stmt, (ast.Try, ast.TryStar)):
             stack.extend(stmt.body)
             for handler in stmt.handlers:
                 stack.extend(handler.body)
@@ -1458,13 +1458,14 @@ def _import_counts_in_stmts(stmts: Sequence[ast.stmt]) -> Counter[str]:
     return counts
 
 
-def _is_optional_import_try(stmt: ast.Try) -> bool:
-    """Return True if ``stmt`` is a pure single-import ``try ... except ImportError`` block."""
-    return (
-        len(stmt.body) == 1
-        and isinstance(stmt.body[0], (ast.Import, ast.ImportFrom))
-        and any(_is_import_error_handler(handler) for handler in stmt.handlers)
-    )
+def _is_optional_import_try(stmt: ast.Try | ast.TryStar) -> bool:
+    """Return True if ``stmt`` is a pure single-alias ``try ... except ImportError`` block."""
+    if not isinstance(stmt, ast.Try) or len(stmt.body) != 1:
+        return False
+    imp = stmt.body[0]
+    if not isinstance(imp, (ast.Import, ast.ImportFrom)) or len(imp.names) != 1:
+        return False
+    return any(_is_import_error_handler(handler) for handler in stmt.handlers)
 
 
 def _non_fallback_imported_names(tree: ast.Module) -> set[str]:
@@ -1488,7 +1489,7 @@ def _non_fallback_imported_names(tree: ast.Module) -> set[str]:
             stack.extend(stmt.orelse)
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
             stack.extend(stmt.body)
-        elif isinstance(stmt, ast.Try):
+        elif isinstance(stmt, (ast.Try, ast.TryStar)):
             if not _is_optional_import_try(stmt):
                 stack.extend(stmt.body)
             for handler in stmt.handlers:
@@ -1531,7 +1532,7 @@ def _count_import_shadows(
             stack.extend((s, exempt) for s in stmt.orelse)
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
             stack.extend((s, exempt) for s in stmt.body)
-        elif isinstance(stmt, ast.Try):
+        elif isinstance(stmt, (ast.Try, ast.TryStar)):
             stack.extend((s, exempt) for s in stmt.body)
             try_exempt: frozenset[str] = frozenset()
             if _is_optional_import_try(stmt):
@@ -2306,8 +2307,12 @@ def _extract_literal_secret(expr: ast.expr) -> str | None:
         inner = _extract_literal_secret(expr.value)
         if inner is not None:
             return inner
-        if expr.format_spec is not None:
-            return _extract_literal_secret(expr.format_spec)
+        if isinstance(expr.format_spec, ast.JoinedStr):
+            for spec_part in expr.format_spec.values:
+                if isinstance(spec_part, ast.FormattedValue):
+                    nested = _extract_literal_secret(spec_part)
+                    if nested is not None:
+                        return nested
         return None
     if isinstance(expr, ast.JoinedStr):
         parts: list[str] = []

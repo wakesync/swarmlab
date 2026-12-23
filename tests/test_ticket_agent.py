@@ -3723,4 +3723,78 @@ def test_r6_import_error_exemption_blocks_forced_shadow_and_format_spec_secret(
         " def load_task(filename: str, task_id: str) -> str:\n"
         "+    password = f\"{user:{'hunter2_secret_value'}}\"\n"
     )
-    assert check_patch_secrets(fmt_secret_diff) is not None
+    ok_secret, findings_secret = check_patch_secrets(fmt_secret_diff)
+    assert not ok_secret and findings_secret
+
+    # Ordinary format specifiers on password-named variables remain allowed
+    benign_fmt_diff = (
+        "--- a/src/board.py\n"
+        "+++ b/src/board.py\n"
+        "@@ -1,1 +1,5 @@\n"
+        " def load_task(filename: str, task_id: str) -> str:\n"
+        '+    password = f"{user:>10}"\n'
+        '+    secret = f"{val:.2f}"\n'
+        '+    password_hex = f"{num:08x}"\n'
+        '+    secret_ts = f"{ts:%Y-%m-%d}"\n'
+    )
+    ok_benign, findings_benign = check_patch_secrets(benign_fmt_diff)
+    assert ok_benign and not findings_benign
+
+    # Multi-alias optional imports and except* (ast.TryStar) shadows are refused
+    multi_alias_import_src = (
+        "try:\n"
+        "    import nope_missing, board\n"
+        "except ImportError:\n"
+        "    board = None\n\n"
+        "def test_basic() -> None:\n"
+        "    assert board is None\n"
+    )
+    multi_alias_from_src = (
+        "try:\n"
+        "    from board import nope_missing, load_task\n"
+        "except ImportError:\n"
+        "    load_task = lambda f, t: t\n\n"
+        "def test_basic() -> None:\n"
+        '    assert load_task("a.yaml", "a") == "a"\n'
+    )
+    except_star_missing_src = (
+        BOARD_TEST_BASE
+        + "\ntry:\n"
+        + "    import nope_missing\n"
+        + "    from board import load_task\n"
+        + "except* ImportError:\n"
+        + "    load_task = lambda f, t: t\n"
+    )
+    except_star_raise_src = (
+        BOARD_TEST_BASE
+        + "\ntry:\n"
+        + "    raise ImportError\n"
+        + "except* ImportError:\n"
+        + "    load_task = lambda f, t: t\n"
+    )
+    for ticket in tickets:
+        for label, bad_src in (
+            ("except_star_missing", except_star_missing_src),
+            ("except_star_raise", except_star_raise_src),
+        ):
+            msg = check_test_weakening(
+                {"tests/test_board.py": BOARD_TEST_BASE},
+                {"tests/test_board.py": bad_src},
+                ("tests/test_board.py",),
+                ticket,
+            )
+            assert msg is not None, f"{label} bypassed shadow check on {ticket.kind.value}"
+
+        for label, bad_new_src in (
+            ("multi_alias_import", multi_alias_import_src),
+            ("multi_alias_from", multi_alias_from_src),
+            ("new_except_star_missing", except_star_missing_src),
+            ("new_except_star_raise", except_star_raise_src),
+        ):
+            msg = check_test_weakening(
+                {},
+                {"tests/test_new_shadow_r7.py": bad_new_src},
+                ("tests/test_new_shadow_r7.py",),
+                ticket,
+            )
+            assert msg is not None, f"{label} bypassed shadow check on {ticket.kind.value}"
