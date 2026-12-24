@@ -13,12 +13,12 @@ import stat
 import sys
 import unicodedata
 from collections import Counter
-from collections.abc import Iterator, Sequence
-from contextlib import closing
+from collections.abc import Generator, Iterator, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
-from typing import Literal, cast
+from typing import BinaryIO, Literal, cast
 
 from swarmlab.contracts.models import SCAN_FAILED, SCAN_TIMEOUT
 from swarmlab.harness._secret_guard import (
@@ -105,8 +105,14 @@ def _clean(text: str) -> str:
 
 def _span(clean: str, limit: int | None = None) -> str:
     if limit and len(clean) > limit:
-        clean = clean[: limit - 3] + "..."
-    return _checked("`" + (clean or "[empty]") + "`")
+        end = limit - 3
+        tag = "[REDACTED]"
+        start = clean.rfind("[", 0, end)
+        if start >= 0 and start + len(tag) > end and clean.startswith(tag, start):
+            end = start
+        clean = clean[:end] + "..."
+    span = "`" + (clean or "[empty]") + "`"
+    return span if detect_credential(span) is None else "`[REDACTED]`"
 
 
 def _reject_links(path: Path) -> None:
@@ -225,11 +231,21 @@ def summarize_workspace_map(
     return WorkspaceMap(guards, tuple(files), truncated or len(candidates) > max_files)
 
 
-def _read(path: Path) -> bytes:
+@contextmanager
+def _operator_file(path: Path) -> Generator[BinaryIO]:
     _reject_links(path)
-    if not path.is_file():
-        raise OSError
-    with path.open("rb") as stream:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            yield stream
+    finally:
+        os.close(fd)
+
+
+def _read(path: Path) -> bytes:
+    with _operator_file(path) as stream:
         data = stream.read(_MAX_BYTES + 1)
     if len(data) > _MAX_BYTES:
         raise OSError
@@ -243,10 +259,7 @@ def _object(value: object) -> Record:
 
 
 def _journal(path: Path, warnings: list[str]) -> Iterator[Record]:
-    _reject_links(path)
-    if not path.is_file():
-        raise OSError
-    with path.open("rb") as stream:
+    with _operator_file(path) as stream:
         size = stream.seek(0, os.SEEK_END)
         stream.seek(max(0, size - _MAX_BYTES - 1))
         data = stream.read(_MAX_BYTES + 1)
@@ -320,8 +333,10 @@ def _database(path: Path, warnings: list[str]) -> Iterator[Record]:
                 "SELECT name,pk FROM pragma_table_info(?) ORDER BY pk", (table,)
             ).fetchall()
             columns = {str(name).lower() for name, _ in info}
-            if not columns.intersection({"verdict", "status", "event_json"}) and not (
-                table == "records" and "body" in columns
+            if not (
+                columns.intersection({"verdict", "event_json"})
+                or ("status" in columns and columns.intersection(_REASONS))
+                or (table == "records" and "body" in columns)
             ):
                 continue
             fields = sorted(columns & _FIELDS)
@@ -420,10 +435,15 @@ _FAILURES = {
 def _failure(item: Record) -> tuple[str, str] | Literal["infrastructure"] | None:
     if "payload" in item and item.get("kind") == "oracle.verdict":
         item = _object(item["payload"])
+    hostile = any(
+        str(item.get(k)).strip().lower() == "rejected_hostile" for k in ("status", "verdict")
+    )
     gate = item.get("gate")
     if isinstance(gate, dict):
         decision = cast(Record, gate)
-        if decision.get("verdict") not in (None, "pass"):
+        nested = decision.get("verdict")
+        if isinstance(nested, str) and nested.strip().lower() not in ("", "pass"):
+            hostile |= str(decision.get("status")).strip().lower() == "rejected_hostile"
             item = decision
     outcome = item.get("verdict") or item.get("status")
     if not isinstance(outcome, str):
@@ -444,7 +464,7 @@ def _failure(item: Record) -> tuple[str, str] | Literal["infrastructure"] | None
     cause = _VOLATILE.sub("{id}", _clean(reason))
     context: list[str] = []
     summary = item.get("patch_summary")
-    if isinstance(summary, str):
+    if isinstance(summary, str) and not hostile and verdict != "rejected_hostile":
         context.append(_span(_clean(summary), 80))
     files = item.get("files_touched", item.get("touched_paths"))
     if isinstance(files, str):
@@ -456,7 +476,9 @@ def _failure(item: Record) -> tuple[str, str] | Literal["infrastructure"] | None
             label = "files in patch: " if "files_touched" in item else "other files in patch: "
             context.append(label + _span(", ".join(paths), 80))
     metric = item.get("metric", item.get("metric_value"))
-    if type(metric) is int or (isinstance(metric, float) and math.isfinite(metric)):
+    if (type(metric) is int and metric.bit_length() <= 128) or (
+        isinstance(metric, float) and math.isfinite(metric)
+    ):
         context.append(f"metric={metric}")
     return cause, " ".join(context)
 
@@ -514,9 +536,10 @@ def summarize_hotspots(source: Sequence[Record] | str, *, top_k: int = 8) -> tup
             source = [_object(v) for v in cast(list[object], decoded)]
         else:
             parsed: list[Record] = []
-            if source.count("\n") > _ROWS:
+            lines = source.splitlines()
+            if len(lines) > _ROWS:
                 raise ValueError("too many profiler lines")
-            for line in source.splitlines():
+            for line in lines:
                 match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)%\s+(.+)", line)
                 if match:
                     parsed.append({"pct": float(match[1]), "symbol": match[2]})

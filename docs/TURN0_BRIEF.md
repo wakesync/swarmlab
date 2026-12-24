@@ -19,12 +19,18 @@ counts characters, including the JSON wrapper and escaping when requested.
 ```python
 from pathlib import Path
 from swarmlab.harness.turn0_brief import (
-    Turn0BriefConfig, build_turn0_brief, render_turn0_markdown,
+    Turn0BriefConfig,
+    build_turn0_brief,
+    render_turn0_markdown,
 )
 
 config = Turn0BriefConfig(
-    workspace=Path("."), editable_paths=("src",), frozen_paths=("tests",),
-    journal=Path("attempts.jsonl"), top_n=5, top_k=8,
+    workspace=Path("."),
+    editable_paths=("src",),
+    frozen_paths=("tests",),
+    journal=Path("attempts.jsonl"),
+    top_n=5,
+    top_k=8,
 )
 context = render_turn0_markdown(build_turn0_brief(config))
 ```

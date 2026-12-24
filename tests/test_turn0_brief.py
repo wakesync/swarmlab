@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -548,3 +549,71 @@ def test_map_matches_real_guard(
             "Editable: " if decision.ok else "Frozen: " if decision.reason == "frozen path" else ""
         )
         assert label + f"`{name}`" in tree.files
+
+
+@pytest.mark.parametrize("passed", ["PASS", " pass ", "Pass", "pass"])
+def test_nested_pass(tmp_path: Path, passed: str) -> None:
+    log = tmp_path / "log"
+    _write(log, [{"status": "rejected", "reason": "outer failure", "gate": {"verdict": passed}}])
+    assert "outer failure" in t.extract_dead_ends(log).lines[0]
+
+
+@pytest.mark.parametrize("sep", ["\r", "\n", "\r\n", "\u2028"])
+def test_line_boundary(sep: str) -> None:
+    text = sep * 4095 + "10% hot"
+    assert t.summarize_hotspots(text) == t.summarize_hotspots(text + sep) == ("10% `hot`",)
+    with pytest.raises(ValueError, match="too many profiler lines"):
+        t.summarize_hotspots(text + sep + "extra")
+
+
+@pytest.mark.parametrize(
+    ("limit", "private"),
+    [
+        (80, str(Path("/") / "home" / "alice" / "private")),
+        (200, str(Path("/") / "home" / "alice" / "private")),
+        (180, "alice@example.org"),
+    ],
+)
+def test_clip_boundary(limit: int, private: str) -> None:
+    for offset in range(limit - 15, limit):
+        prefix = "x" * (offset - 1) + " "
+        span = t._span(t._clean(prefix + private + " more words"), limit)
+        assert "alice" not in span and "[" not in span.replace("[REDACTED]", "")
+        assert len(span[1:-1]) <= limit
+
+
+@pytest.mark.parametrize("ending", ["unexpected token:", "password:"])
+def test_field_fallback(tmp_path: Path, ending: str) -> None:
+    log = tmp_path / "log"
+    _write(
+        log, [{"status": "failed", "reason": ending, "patch_summary": ending, "metric": 10**3999}]
+    )
+    brief = t.build_turn0_brief(t.Turn0BriefConfig(tmp_path, journal=log)).markdown
+    assert "1x Do not repeat: `[REDACTED]` `[REDACTED]`" in brief and "metric=" not in brief
+
+
+@pytest.mark.parametrize("field", ["status", "verdict"])
+def test_hostile_summary(tmp_path: Path, field: str) -> None:
+    log = tmp_path / "log"
+    _write(
+        log, [{field: " REJECTED_HOSTILE ", "reason": "blocked", "patch_summary": "do not replay"}]
+    )
+    brief = t.build_turn0_brief(t.Turn0BriefConfig(tmp_path, journal=log)).markdown
+    assert "blocked" in brief and "do not replay" not in brief
+
+
+def test_unrelated_status(tmp_path: Path) -> None:
+    path = tmp_path / "db"
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript(
+            "CREATE TABLE outbox(status); INSERT INTO outbox VALUES ('failed'); CREATE TABLE attempts(status,reason); INSERT INTO attempts VALUES ('failed','compile');"
+        )
+    assert t.extract_dead_ends(ledger_db=path).lines == ("1x Do not repeat: `compile`",)
+
+
+def test_fifo(tmp_path: Path) -> None:
+    path = tmp_path / "pipe"
+    os.mkfifo(path)
+    assert t.extract_dead_ends(path).warnings
+    with pytest.raises(OSError):
+        t._read(path)
