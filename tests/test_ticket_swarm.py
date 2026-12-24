@@ -323,7 +323,10 @@ def test_admission_hold_and_scope(tmp_path: Path) -> None:
     assert lab.entry(t.id).state == State.HELD
 
 
-def test_real_writer_to_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("repair", [False, True])
+def test_real_writer_to_review(
+    repair: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from swarmlab.harness.live_agent import ChatCompletion, ChatToolCall, LLMUsage
     from test_ticket_agent import FakeChatClient
 
@@ -335,6 +338,8 @@ def test_real_writer_to_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     vm = Mock(session_id="session", closed=False)
     patch = patch_for(1, "1")
     vm.diff.return_value = patch
+    if repair:
+        vm.diff.side_effect = [patch.replace("src/m1.py", "pyproject.toml"), patch]
     vm.execute_tool.side_effect = [
         ToolResult("write_file", True, "ok", 0, 1),
         ToolResult("finish", True, "ok", 0, 1, finished=True),
@@ -356,6 +361,7 @@ def test_real_writer_to_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
     writer = FakeChatClient(
         [
+            *([reply("finish", {})] if repair else []),
             reply("write_file", {"path": "src/m1.py", "content": "VALUE = 1\n"}),
             reply("finish", {"summary": "done"}),
         ]
@@ -374,13 +380,19 @@ def test_real_writer_to_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
     def check_trace(entry: Entry) -> TicketAttemptResult:
         result = attempt(entry)
-        assert [step.reasoning_content for step in result.trace] == ["write the fix", "[REDACTED]"]
+        if repair:
+            assert not result.trace[0].ok and "pyproject.toml" in result.trace[0].output_summary
+        assert [step.reasoning_content for step in result.trace[-2:]] == [
+            "write the fix",
+            "[REDACTED]",
+        ]
         return result
 
     monkeypatch.setattr(coordinator.agent, "run_attempt", check_trace)
     coordinator.step()
     assert lab.entry("T1").state == State.BATCHED, lab.entry("T1").feedback
-    assert writer.calls == 2
+    assert writer.calls == 2 + int(repair)
+    assert vm.diff.call_count == 1 + int(repair)
     vm.close.assert_called_once()
     check.assert_called_once()
 
@@ -1141,3 +1153,95 @@ def test_infrastructure_hold_is_unfinished(tmp_path: Path) -> None:
         assert entry is not None
         lab.store.retry(entry, "worker lost", infrastructure=True)
     assert swarm(lab).unfinished() == ("T1 (held)",)
+
+
+def test_ticket_exact_edit(tmp_path: Path) -> None:
+    from swarmlab.cluster.ticket_agent import LocalWorktreeSession
+
+    lab = Lab(tmp_path)
+    session = LocalWorktreeSession(
+        lab.repo, lab.ticket(1), "test", allow_unsandboxed_reason="unit test"
+    )
+
+    def edit(
+        old: str, new: str = "x", path: str = "src/m1.py", all_matches: bool = False
+    ) -> ToolResult:
+        return session.execute_tool(
+            "edit_file", dict(path=path, old_text=old, new_text=new, replace_all=all_matches)
+        )
+
+    try:
+        frozen = edit("0", path="pyproject.toml")
+        assert not frozen.ok and "frozen" in frozen.observation
+        assert not edit("0", path="../src/m1.py").ok
+        assert not edit("0", path="src/m2.py").ok
+        assert not edit("").ok
+        missing_old = edit("missing")
+        assert not missing_old.ok and "not found" in missing_old.observation
+        assert edit("0", "11").ok
+        ambiguous = edit("1")
+        assert not ambiguous.ok and "2 matches" in ambiguous.observation
+        ok_all = edit("1", "2", all_matches=True)
+        assert ok_all.ok and "2 match(es)" in ok_all.observation
+        assert "+VALUE = 22" in session.diff()
+        assert not edit("2", "3\0").ok
+        # Symlink target escape refused
+        target = session._root / "src/m1.py"  # pyright: ignore[reportPrivateUsage]
+        outside = tmp_path / "outside.py"
+        outside.write_text("VALUE = 22\n")
+        target.unlink()
+        target.symlink_to(outside)
+        assert not edit("22", "99").ok
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("max_turns,expected_calls", [(5, 2), (2, 1)])
+def test_ticket_frozen_finish_bounce_bounded(
+    max_turns: int, expected_calls: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from swarmlab.cluster.ticket_agent import TicketAttemptStatus
+    from swarmlab.harness.live_agent import ChatCompletion, ChatToolCall, LLMUsage
+    from test_ticket_agent import FakeChatClient
+
+    lab = Lab(tmp_path)
+    t = lab.ticket(1)
+    t = replace(t, budget=replace(t.budget, turns=max_turns, tokens=60000))
+    lab.seed(t)
+    sessions = factory(lab)
+    vm = Mock(session_id="session", closed=False)
+    bad_patch = patch_for(1, "1").replace("src/m1.py", "pyproject.toml")
+    vm.diff.return_value = bad_patch
+    monkeypatch.setattr(sessions.remote, "open", Mock(return_value=vm))
+
+    def finish_reply() -> ChatCompletion:
+        return ChatCompletion(
+            None,
+            (ChatToolCall("finish", "finish", {"summary": "done"}, ""),),
+            LLMUsage(10, 10, 20, 0.01, "pricing"),
+            "tool_calls",
+            1,
+            "fake-model",
+        )
+
+    writer = FakeChatClient([finish_reply(), finish_reply(), finish_reply()])
+    coordinator = TicketSwarmCoordinator(
+        lab.store,
+        lab.repo,
+        sessions,
+        OpenSwarmBackend(),
+        writer,
+        [reviewer(FakeClient(OPUS))],
+        lab.prs,
+        verifier=ContentVerifier(),
+    )
+    entry = lab.store.claim()
+    assert entry is not None
+    result = coordinator.agent.run_attempt(entry)
+    assert result.status == TicketAttemptStatus.REJECTED
+    assert writer.calls == expected_calls
+    if expected_calls == 2:
+        assert not result.trace[0].ok and "pyproject.toml" in result.trace[0].output_summary
+        assert result.trace[1].ok and result.trace[1].tool_name == "finish"
+    else:
+        assert len(result.trace) == 1 and result.trace[0].ok

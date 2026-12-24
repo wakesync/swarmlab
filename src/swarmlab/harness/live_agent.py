@@ -39,7 +39,9 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import fnmatch
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -183,6 +185,7 @@ __all__ = [
     "build_live_task_prompt",
     "check_verify_envelope",
     "compute_trusted_frontier",
+    "edit_text_file",
     "eligible_receipts",
     "find_sensitive_content",
     "format_host_telemetry_brief",
@@ -209,7 +212,7 @@ DEFAULT_OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_LOCAL_GATEWAY_URL = "http://127.0.0.1:18900/v1/chat/completions"
 WORKER_TOKEN_HEADER = "X-Swarmlab-Worker-Token"
 GUEST_REPO_DIR = "/work/repo"
-TOOL_NAMES: tuple[str, ...] = ("bash", "read_file", "write_file", "search", "finish")
+TOOL_NAMES: tuple[str, ...] = ("bash", "read_file", "write_file", "edit_file", "search", "finish")
 BOARD_TOOL_NAME = "read_board"
 type BoardKindFilter = Literal["all", "finding", "failure", "frontier"]
 VALID_BOARD_KINDS: tuple[BoardKindFilter, ...] = ("all", "finding", "failure", "frontier")
@@ -2186,6 +2189,17 @@ def openai_tool_schemas(
             ["path", "content"],
         ),
         tool(
+            "edit_file",
+            "Prefer for targeted edits. Match exact text once or replace all occurrences.",
+            {
+                "path": {"type": "string"},
+                "old_text": {"type": "string", "minLength": 1},
+                "new_text": {"type": "string"},
+                "replace_all": {"type": "boolean", "default": False},
+            },
+            ["path", "old_text", "new_text"],
+        ),
+        tool(
             "search",
             "grep -rnIE for a regex inside the repository (optionally under a relative path).",
             {"pattern": {"type": "string"}, "path": {"type": "string"}},
@@ -2263,6 +2277,73 @@ class ToolResult:
     finished: bool = False
     summary: str = ""
     unknown: bool = False
+
+
+def edit_text_file(
+    root: Path, rel: str, old: object, new: object, replace_all: object, limit: int
+) -> str:
+    """Self-contained so the same bounded edit runs locally and inside the guest."""
+    if not isinstance(old, str) or not old:
+        raise ValueError("old_text must be a non-empty string")
+    if not isinstance(new, str):
+        raise ValueError("new_text must be a string")
+    if not isinstance(replace_all, bool):
+        raise ValueError("replace_all must be a boolean")
+    if "\0" in old or "\0" in new:
+        raise ValueError("binary content refused")
+    try:
+        old_bytes = old.encode("utf-8")
+        new_bytes = new.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("edit text contains invalid UTF-8 / lone surrogate") from exc
+    cur = root
+    for part in Path(rel).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError("symlink path refused")
+    target = root / rel
+    if not target.exists():
+        raise ValueError("file missing; use write_file to create it")
+    if not target.is_file():
+        raise ValueError("path is not a regular file")
+    if not target.resolve().is_relative_to(root.resolve()):
+        raise ValueError("path escapes repository root")
+    with target.open("rb") as source:
+        data = source.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"file exceeds {limit} bytes")
+    if b"\0" in data:
+        raise ValueError("binary content refused")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("file is not valid UTF-8 text") from exc
+    count = text.count(old)
+    if not count:
+        raise ValueError("old_text not found; read_file and match exact whitespace")
+    if count > 1 and not replace_all:
+        raise ValueError(f"old_text has {count} matches; add context or set replace_all=true")
+    if len(data) + count * (len(new_bytes) - len(old_bytes)) > limit:
+        raise ValueError(f"content exceeds {limit} bytes")
+    updated = text.replace(old, new)
+    updated_bytes = updated.encode("utf-8")
+    delta = len(updated.splitlines()) - len(text.splitlines())
+    if target.is_symlink():
+        raise ValueError("symlink path refused")
+    fd = os.open(target, os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "wb") as sink:
+        sink.write(updated_bytes)
+    return f"edited {rel}: {count} match(es), {delta:+d} lines ({len(updated_bytes)} bytes)"
+
+
+def _matches_scope(path: str, patterns: tuple[str, ...]) -> bool:
+    # Match ancestors and globs as in the submission patch guard.
+    whole = path.casefold() + "/"
+    for pattern in patterns:
+        pat = pattern.rstrip("/").casefold()
+        if fnmatch.fnmatchcase(whole, pat + "/*") or fnmatch.fnmatchcase(".", pat):
+            return True
+    return False
 
 
 def _safe_rel_path(raw: object) -> str:
@@ -2418,6 +2499,8 @@ class MicroVMToolbox:
         exec_timeout_s: int = 120,
         max_write_bytes: int = 40_000,
         max_read_bytes: int = 200_000,
+        allowed_paths: tuple[str, ...] | None = None,
+        frozen_paths: tuple[str, ...] = (),
         journal: ExecJournal | None = None,
     ) -> None:
         if max_observation_chars < 256 or exec_timeout_s < 1 or max_write_bytes < 1:
@@ -2431,6 +2514,8 @@ class MicroVMToolbox:
         self._timeout = exec_timeout_s
         self._max_write = max_write_bytes
         self._max_read = max_read_bytes
+        self._allowed_paths = allowed_paths
+        self._frozen_paths = frozen_paths
 
     @property
     def session_id(self) -> str:
@@ -2523,6 +2608,54 @@ class MicroVMToolbox:
                 else:
                     cmd = f"head -c {self._max_read} -- {path}"
                 return self._run(name, cmd)
+            if name == "edit_file":
+                rel = _safe_rel_path(args.get("path"))
+                if _matches_scope(rel, self._frozen_paths):
+                    raise ValueError(f"frozen path refused: {rel}")
+                if self._allowed_paths is not None and not _matches_scope(rel, self._allowed_paths):
+                    raise ValueError(f"outside allowed paths: {rel}")
+                old_text = args.get("old_text")
+                new_text = args.get("new_text")
+                raw_replace_all = args.get("replace_all")
+                replace_all = False if raw_replace_all is None else raw_replace_all
+                if not isinstance(old_text, str) or not old_text:
+                    raise ValueError("old_text must be a non-empty string")
+                if not isinstance(new_text, str):
+                    raise ValueError("new_text must be a string")
+                if not isinstance(replace_all, bool):
+                    raise ValueError("replace_all must be a boolean")
+                if "\0" in old_text or "\0" in new_text:
+                    raise ValueError("binary content refused")
+                try:
+                    old_bytes = old_text.encode("utf-8")
+                    new_bytes = new_text.encode("utf-8")
+                except UnicodeEncodeError as exc:
+                    raise ValueError("edit text contains invalid UTF-8 / lone surrogate") from exc
+                if len(old_bytes) > self._max_write or len(new_bytes) > self._max_write:
+                    raise ValueError(f"content exceeds {self._max_write} bytes")
+                values = [rel, old_text, new_text, replace_all, self._max_write]
+                payload = json.dumps(values, ensure_ascii=False).encode("utf-8")
+                encoded = base64.b64encode(payload).decode("ascii")
+                # Keep the complete file in the VM and stream the payload on stdin so
+                # large edits never hit MAX_ARG_STRLEN or truncated exec observations.
+                script = (
+                    "from __future__ import annotations\n"
+                    "import base64, json, os, sys\n"
+                    "from pathlib import Path\n"
+                    + inspect.getsource(edit_text_file)
+                    + "\nrel, *rest = json.loads(base64.b64decode(sys.stdin.read()))\n"
+                    "try:\n"
+                    "    print(edit_text_file(Path.cwd(), rel, *rest))\n"
+                    "except (ValueError, OSError) as exc:\n"
+                    "    sys.exit('error: ' + str(exc))\n"
+                )
+                cmd = (
+                    f"python3 -I -S -c {shlex.quote(script)} <<'__SWARMLAB_EDIT__'\n"
+                    f"{encoded}\n"
+                    "__SWARMLAB_EDIT__"
+                )
+                result = self._run(name, cmd)
+                return replace(result, ok=result.ok and result.exit_code == 0)
             if name == "write_file":
                 rel = _safe_rel_path(args.get("path"))
                 content = args.get("content")
@@ -4323,7 +4456,8 @@ def build_live_system_prompt(
     )
     tool_list = (
         "bash(cmd, timeout_s?), read_file(path, start_line?, end_line?), "
-        "write_file(path, content), search(pattern, path?), "
+        "write_file(path, content), edit_file(path, old_text, new_text, replace_all?) (prefer for targeted edits), "
+        "search(pattern, path?), "
         + ("read_board(after_seq?, kind?), " if allow_board_read else "")
         + "finish(summary)."
     )
@@ -4599,6 +4733,7 @@ class LiveRunOutcome:
     unknown_calls: list[str] = field(default_factory=list[str])
     consecutive_unknown_execs: int = 0
     finish_prechecks_failed: int = 0
+    frozen_finish_bounced: bool = False
     leg_id: str = ""
     leg_hint: FrontierHint | None = None
     messages: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
@@ -5022,6 +5157,8 @@ class LiveMicroVMAgent:
             max_observation_chars=limits.max_observation_chars,
             exec_timeout_s=limits.exec_timeout_s,
             max_write_bytes=limits.max_write_bytes,
+            allowed_paths=self._problem.allowed_paths,
+            frozen_paths=self._problem.frozen_paths,
             journal=self._journal,
         )
         hinter = _think_hinter(self._worker, session.session_id)
@@ -5499,17 +5636,20 @@ class LiveMicroVMAgent:
     ) -> ToolResult:
         """Run the submission gate on ``finish`` so the agent can correct a rejected diff.
 
-        Advisory only: the same gate still decides at submission. It applies to packs
+        Advisory only: the same gate still decides at submission. It checks v2 path scope once and applies to packs
         with protected inline tests, at most ``_MAX_FINISH_PRECHECKS`` times, and never
         on the last turn or once the run is stopping. Any ordinary error here leaves
         the finish call unchanged; cancellation still propagates.
         """
         rules = fp2_inline_test_rules(self._problem.problem_id)
-        if (
-            rules is None
-            or outcome.finish_prechecks_failed >= _MAX_FINISH_PRECHECKS
-            or turn + 1 >= self._limits.max_turns
-        ):
+        check_scope = (
+            self._limits.v2
+            and self._problem.frozen_paths
+            and not outcome.frozen_finish_bounced
+            and self._limits.max_turns - turn - 1 >= 2
+        )
+        check_inline = rules is not None and outcome.finish_prechecks_failed < _MAX_FINISH_PRECHECKS
+        if turn + 1 >= self._limits.max_turns or not (check_scope or check_inline):
             return result
         started = time.monotonic()
         try:
@@ -5519,6 +5659,34 @@ class LiveMicroVMAgent:
             if diff.base_sha != self._problem.base_sha:
                 return result  # _submit reports this as a worker error
             if not diff.diff.strip() or diff.diff == self._seed_patch:
+                return result
+            if check_scope:
+                changed = diff.changed_files or tuple(
+                    m.group(2)
+                    for line in diff.diff.splitlines()
+                    if (m := re.match(r"^diff --git a/(.+?) b/(.+)$", line))
+                )
+                violations = sorted(
+                    {
+                        p
+                        for p in changed
+                        if _matches_scope(p, self._problem.frozen_paths)
+                        or (
+                            self._problem.allowed_paths
+                            and not _matches_scope(p, self._problem.allowed_paths)
+                        )
+                    }
+                )
+                if violations:
+                    outcome.frozen_finish_bounced = True
+                    return ToolResult(
+                        result.name,
+                        False,
+                        f"Not submitted: revert frozen or forbidden path(s) {', '.join(violations)} before calling finish again.",
+                        None,
+                        0,
+                    )
+            if not check_inline:
                 return result
             decision = self._gate.inspect(self._problem, diff.diff)
             if decision.verdict == Verdict.ERROR and decision.reason in (SCAN_TIMEOUT, SCAN_FAILED):
