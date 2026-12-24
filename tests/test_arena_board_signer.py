@@ -17,7 +17,7 @@ from typing import Any, cast
 
 import pytest
 
-from swarmlab.adapters import algo_opt_pack, cpu_perf_regression, oss_ticket_pack
+from swarmlab.adapters import algo_opt_pack, cpu_perf_regression, oss_ticket_pack, rust_perf_pack
 from swarmlab.adapters import yukon_commit_golf as golf
 from swarmlab.adapters import yukon_proximity_prize as prize
 from swarmlab.adapters.dafny_bench import build_dafny_problem_spec, list_dafny_repair_tasks
@@ -225,6 +225,7 @@ def test_registry_matches_the_real_packs() -> None:
         "algo-opt-pack-v1": [t.task_id for t in algo_opt_pack.load_tasks("train")],
         "cpu-perf-regression-v1": [t.task_id for t in cpu_perf_regression.list_tasks("train")],
         "oss-ticket-pack-v1": list(oss_ticket_pack.TRAIN),
+        "rust-perf-pack-v1": [t.task_id for t in rust_perf_pack.list_tasks()],
     }
     for pack, names in gyms.items():
         expected[pack] = {
@@ -358,6 +359,7 @@ def test_colon_problem_id_length_boundary(fast: ProblemSpec) -> None:
         ),
         ("algo-opt-pack-v1", "algo-opt-pack-v1:suffix_match", "algo-opt-pack-v1:graph_scc"),
         ("oss-ticket-pack-v1", "oss-ticket-pack-v1:query", "oss-ticket-pack-v1:release"),
+        ("rust-perf-pack-v1", "rust-perf-pack-v1:parents", "rust-perf-pack-v1:scan"),
     ],
 )
 def test_colon_packs_end_to_end_signer_verifier_and_join_cli(

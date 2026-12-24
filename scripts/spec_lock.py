@@ -29,6 +29,7 @@ from swarmlab.adapters.flashprove import (
     verify_problem_lock,
 )
 from swarmlab.adapters.flashprove2 import FP2_PACKS, build_fp2_problem, fp2_lock
+from swarmlab.adapters.rust_perf_pack import verify_rust_perf_lock
 from swarmlab.adapters.yukon_proximity_prize import verify_yukon_proximity_prize_pack
 from swarmlab.contracts import ProblemSpec
 
@@ -206,6 +207,7 @@ def _make_pinned_registry(problems_root: Path) -> dict[str, _PackVerifier]:
         },
         "algo-opt-pack-v1": _verify_algo_opt_pack,
         "cpu-perf-regression-v1": _verify_cpu_pack,
+        "rust-perf-pack-v1": lambda pdir, _lpath: verify_rust_perf_lock(pdir),
         "dafny-repair-mini": lambda pdir, lpath: _verify_dafny_pack(
             pdir, lpath, problems_root=problems_root
         ),
@@ -224,6 +226,7 @@ def _make_pinned_registry(problems_root: Path) -> dict[str, _PackVerifier]:
 PINNED_PACK_NAMES: tuple[str, ...] = (
     "algo-opt-pack-v1",
     "cpu-perf-regression-v1",
+    "rust-perf-pack-v1",
     "dafny-repair-mini",
     "flashprove",
     "lean4-proof-mini",

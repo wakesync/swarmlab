@@ -852,6 +852,7 @@ def _colon_entry(
         ("algo-opt-pack-v1", "algo-opt-pack-v1:suffix_match", MetricDirection.MAXIMIZE),
         ("cpu-perf-regression-v1", "cpu-perf-regression-v1:postings", MetricDirection.MAXIMIZE),
         ("oss-ticket-pack-v1", "oss-ticket-pack-v1:query", MetricDirection.MAXIMIZE),
+        ("rust-perf-pack-v1", "rust-perf-pack-v1:parents", MetricDirection.MAXIMIZE),
     ],
 )
 def test_colon_problem_ids_from_real_packs_verify_end_to_end(

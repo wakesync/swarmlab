@@ -2629,6 +2629,9 @@ def test_p2_4_track_manifest_classification_and_contradictions(tmp_path: Path) -
         "pack:scaled_dot_attn_tile",
         "calendar-run",
         "calendar_run",
+        "RUST_PERF_PACK_V1:SELECT-SET",
+        "rust-perf-pack-v1/top_eight",
+        "dense-rank",
     ],
 )
 def test_p2_4_known_repo_held_out_separator_normalization(
@@ -2982,6 +2985,13 @@ def _sign_board_snapshot(
             MetricDirection.MAXIMIZE,
             (1.8, 3.25),
             3.25,
+        ),
+        (
+            "rust-perf-pack-v1",
+            "rust-perf-pack-v1:parents",
+            MetricDirection.MAXIMIZE,
+            (1.2, 2.5),
+            2.5,
         ),
         (
             "oss-ticket-pack-v1",
@@ -3956,7 +3966,7 @@ def test_r2_p2_1_signed_board_evidence_level_floor_and_cli_flag(
     assert json.loads(capsys.readouterr().out)["ok"] is False
 
 
-def test_r2_p2_2_pack_scoped_held_out_ids_and_three_pack_manifest_sweep(
+def test_r2_p2_2_pack_scoped_held_out_ids_and_manifest_sweep(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Pack-scoped held-out blocking admits cpu-perf-regression-v1:ledger and blocks held-outs."""
@@ -4042,11 +4052,15 @@ def test_r2_p2_2_pack_scoped_held_out_ids_and_three_pack_manifest_sweep(
     assert join_cli._is_known_repo_held_out("oss-ticket-pack-v1:ledger") is True
     assert join_cli._is_known_repo_held_out("cpu-perf-regression-v1:ledger") is False
 
-    # 3. Full sweep across ALL real public/train vs held-out tasks in the 3 colon packs.
+    # The bare records ID is ambiguous: held out in Rust but public in OSS.
+    assert join_cli._is_known_repo_held_out("records")
+    assert not join_cli._is_known_repo_held_out("oss-ticket-pack-v1:records")
+
+    # 3. Full sweep across ALL real public/train vs held-out tasks in the colon packs.
     train_ids: list[tuple[str, str]] = []
     held_out_ids: list[tuple[str, str]] = []
 
-    for pack_id in ("algo-opt-pack-v1", "cpu-perf-regression-v1"):
+    for pack_id in ("algo-opt-pack-v1", "cpu-perf-regression-v1", "rust-perf-pack-v1"):
         manifest_obj = json.loads(
             (REPO_ROOT / "problems" / pack_id / "manifest.json").read_text(encoding="utf-8")
         )
@@ -4067,8 +4081,8 @@ def test_r2_p2_2_pack_scoped_held_out_ids_and_three_pack_manifest_sweep(
             train_ids.append(("oss-ticket-pack-v1", canonical))
 
     # Sanity check counts from the real repo manifests.
-    assert len(train_ids) == 32
-    assert len(held_out_ids) == 24
+    assert len(train_ids) == 44
+    assert len(held_out_ids) == 36
 
     for pack_id, canonical in train_ids:
         assert not join_cli._is_forbidden_label(canonical), (
@@ -4082,6 +4096,9 @@ def test_r2_p2_2_pack_scoped_held_out_ids_and_three_pack_manifest_sweep(
         )
 
     for pack_id, canonical in held_out_ids:
+        bare = canonical.split(":", 1)[1]
+        for variant in (bare, bare.upper().replace("_", "-"), canonical.upper().replace("_", "-")):
+            assert join_cli._is_known_repo_held_out(variant), variant
         assert join_cli._is_known_repo_held_out(canonical, pack_id=pack_id), (
             f"held-out task missed by pack-scoped check: {canonical}"
         )

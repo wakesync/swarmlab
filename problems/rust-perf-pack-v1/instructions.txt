@@ -1,0 +1,11 @@
+Optimize target.rs. Submit the complete source of that file, not a patch.
+Preserve the solve signature and the exact semantics in the leading comment
+for every input slice of length 0 through 65535. Public examples: compare your
+output to the supplied target on [] and [1,7,0,9,1]. Additional checks are run separately.
+
+Rust 2021, optimized, stable, offline. Use core and the preimported Vec and
+vec! only. SIMD here means compiler auto-vectorization only.
+Use ASCII source, // comments and safe code. No imports, modules,
+attributes, strings, characters, block comments, other macros, FFI, static
+items, impls or traits. Do not modify any other file. Correctness comes first;
+then target median paired speedup >= 1.15x (lower quartile above 1.05x).

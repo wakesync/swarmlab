@@ -1,0 +1,176 @@
+{
+  "pack_id": "rust-perf-pack-v1",
+  "allowed_paths": [
+    "target.rs"
+  ],
+  "tasks": [
+    {
+      "task_id": "parents",
+      "family": "batch",
+      "split": "train",
+      "never_train": false,
+      "description": "Emit one toy tree level by applying mix to each disjoint pair. Duplicate odd tail. Preserve all four rounds."
+    },
+    {
+      "task_id": "intersection",
+      "family": "packing",
+      "split": "train",
+      "never_train": false,
+      "description": "Two equal bit vectors (ignore odd last word). Emit the sizes of their intersection, left only, right only and neither, in bits."
+    },
+    {
+      "task_id": "field_pairs",
+      "family": "lanes",
+      "split": "train",
+      "never_train": false,
+      "description": "Emit sum then difference (left minus right) modulo 2147483647 for each adjacent disjoint pair. Use all input bits. Ignore odd tail."
+    },
+    {
+      "task_id": "dot",
+      "family": "lanes",
+      "split": "train",
+      "never_train": false,
+      "description": "Return one word: dot product modulo 2013265921 of two equal halves, discarding an odd final word."
+    },
+    {
+      "task_id": "trailers",
+      "family": "batch",
+      "split": "train",
+      "never_train": false,
+      "description": "Emit polynomial checksums for blocks of 16 including the tail, first word highest degree, base 33 modulo 2^32."
+    },
+    {
+      "task_id": "radix",
+      "family": "ordering",
+      "split": "train",
+      "never_train": false,
+      "description": "Return all unsigned 32-bit keys in ascending order, retaining duplicates."
+    },
+    {
+      "task_id": "scan",
+      "family": "ordering",
+      "split": "train",
+      "never_train": false,
+      "description": "Return inclusive prefix sums modulo 2013265921."
+    },
+    {
+      "task_id": "root",
+      "family": "batch",
+      "split": "train",
+      "never_train": false,
+      "description": "Reduce adjacent pairs to one toy root using three-round mix. Promote odd tails unchanged. Empty maps to empty."
+    },
+    {
+      "task_id": "frames",
+      "family": "stream",
+      "split": "train",
+      "never_train": false,
+      "description": "First word is head modulo remaining ring length. Read one lap (empty ring or no head gives no frames). Words with low nibble zero delimit frames. Emit each terminated frame length excluding delimiter, even if zero. Discard trailing partial frame."
+    },
+    {
+      "task_id": "rolling_xor",
+      "family": "stream",
+      "split": "train",
+      "never_train": false,
+      "description": "Return XORs of all complete sliding windows of length 96, stride one."
+    },
+    {
+      "task_id": "powers",
+      "family": "batch",
+      "split": "train",
+      "never_train": false,
+      "description": "Evaluate 13x^7 + 3x^6 + 11x^5 + 5x^4 + 23x^3 + 7x^2 + 17x + 1 mod 2^32 for every word."
+    },
+    {
+      "task_id": "runs",
+      "family": "stream",
+      "split": "train",
+      "never_train": false,
+      "description": "Run-length encode consecutive equal low two bits as alternating value and positive count words."
+    },
+    {
+      "task_id": "pack11",
+      "family": "packing",
+      "split": "held_out",
+      "never_train": true,
+      "description": "Pack low 11 bits per word into a little-endian bit stream. Emit 32-bit words, zero padding the tail."
+    },
+    {
+      "task_id": "varints",
+      "family": "stream",
+      "split": "held_out",
+      "never_train": true,
+      "description": "For each consecutive block of 12 words including any short tail, emit its total unsigned LEB128 byte length. Zero occupies one byte."
+    },
+    {
+      "task_id": "morton",
+      "family": "packing",
+      "split": "held_out",
+      "never_train": true,
+      "description": "Spread the low 16 bits of each word to even bit positions, zero elsewhere."
+    },
+    {
+      "task_id": "select_set",
+      "family": "packing",
+      "split": "held_out",
+      "never_train": true,
+      "description": "List global start indices of all occurrences of four consecutive set bits within each word, including overlaps. Bit zero first, 32-bit word stride."
+    },
+    {
+      "task_id": "quotients",
+      "family": "lanes",
+      "split": "held_out",
+      "never_train": true,
+      "description": "The first word OR 1 is the divisor. Return floor quotients of subsequent words. Empty maps to empty."
+    },
+    {
+      "task_id": "planar",
+      "family": "lanes",
+      "split": "held_out",
+      "never_train": true,
+      "description": "Deinterleave four channels: concatenate words at indices congruent to 0,1,2,3 modulo four, preserving channel order."
+    },
+    {
+      "task_id": "top_eight",
+      "family": "ordering",
+      "split": "held_out",
+      "never_train": true,
+      "description": "For each block of 256 including the tail emit its largest eight values descending, or all if shorter."
+    },
+    {
+      "task_id": "buckets",
+      "family": "batch",
+      "split": "held_out",
+      "never_train": true,
+      "description": "For each occupied bucket selected by low 14 bits emit XOR of all its words in ascending bucket order. Omit empty buckets only."
+    },
+    {
+      "task_id": "dense_rank",
+      "family": "ordering",
+      "split": "held_out",
+      "never_train": true,
+      "description": "For each word return the number of distinct strictly smaller words in the input."
+    },
+    {
+      "task_id": "cyclic",
+      "family": "lanes",
+      "split": "held_out",
+      "never_train": true,
+      "description": "Return the circular stencil left + twice center + right at each index, modulo 2^32. Empty gives empty."
+    },
+    {
+      "task_id": "records",
+      "family": "stream",
+      "split": "held_out",
+      "never_train": true,
+      "description": "Each header gives payload length in low four bits. Emit wrapping payload sum per complete record, skip incomplete tail."
+    },
+    {
+      "task_id": "recent",
+      "family": "stream",
+      "split": "held_out",
+      "never_train": true,
+      "description": "Emit 1 if the low 16 bits occurred among the previous 128 words, else 0, per word."
+    }
+  ]
+}

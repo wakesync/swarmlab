@@ -119,6 +119,11 @@ PUBLIC_PACKS: Mapping[str, Mapping[str, PublicProblem]] = {
         "cpu-perf-regression-v1:",
         "postings rolling frequency lru routing ledger alerts scheduler",
     ),
+    "rust-perf-pack-v1": _open_tasks(
+        "rust-perf-pack-v1:",
+        "parents intersection field_pairs dot trailers radix scan root "
+        "frames rolling_xor powers runs",
+    ),
     "oss-ticket-pack-v1": _open_tasks(
         "oss-ticket-pack-v1:",
         "query release settings backoff records patcher routes chunks",
