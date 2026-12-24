@@ -1,0 +1,310 @@
+{
+  "api_snapshot": {
+    "challenge": "proximity-prize/proximity-prize",
+    "policy": "Dated leaderboard observations only; not proof or pass criteria.",
+    "retrieved_at": "2026-12-24T19:47:24Z",
+    "source": "https://api.yukon.org/api/challenges",
+    "sourceRef": "99fd12caf99385d85932f4c3e3d5b7f77000be69"
+  },
+  "default_track": "binary-irs-reduction-threshold-lower",
+  "lean_toolchain": "leanprover/lean4:v4.36.0",
+  "local_max_centibits": 12800,
+  "pack_id": "yukon-proximity-prize",
+  "permitted_axioms": [
+    "propext",
+    "Classical.choice",
+    "Quot.sound"
+  ],
+  "proof_status": "Lean unavailable on build host; no proof checked. No external submission.",
+  "scale": 100,
+  "sources": {
+    "axioms": "README.md, benchmark/comparator-binary.json",
+    "repository_retrieved_at": "2026-12-24T19:40Z",
+    "routing": "benchmark.json, challenges.json, scripts/benchmark_profiles.py",
+    "score": "scripts/write-verifier-score.py, scripts/write-benchmark-score.py",
+    "seeds": "README.md (53.00 lower, 128.00 upper; claims only)",
+    "toolchain": "lean-toolchain"
+  },
+  "tracks": [
+    {
+      "api_snapshot": {
+        "baselineScore": 53.0,
+        "currentBestChallengeVersion": "irs-reduction-threshold-v32",
+        "currentBestScore": 71.0,
+        "mode": "scalar",
+        "status": "open"
+      },
+      "challenge": "proximity-prize-reduction-lower",
+      "domain_size": 262144,
+      "editable_path": "ProximityPrize/SubmissionLower",
+      "metric": "reduction_lower_centibits",
+      "name": "irs-reduction-threshold-lower",
+      "problem": {
+        "allowed_paths": [
+          "ProximityPrize/SubmissionLower/*.lean",
+          "ProximityPrize/SubmissionLower/score.txt",
+          "ProximityPrize/SubmissionLower/radius.txt"
+        ],
+        "base_sha": "99fd12caf99385d85932f4c3e3d5b7f77000be69",
+        "baseline_metric": 53.0,
+        "description": "Spot-check bits via offline guest Comparator; not a ranked service result. A timeout is not evidence against the proof.",
+        "frozen_paths": [
+          "scripts/**",
+          "benchmark/**",
+          "ProximityPrize/Benchmark/**",
+          ".github/**",
+          ".yukon/**",
+          "benchmark.*",
+          "setup.sh",
+          "lakefile.*",
+          "lake-manifest.json",
+          "lean-toolchain",
+          "challenges.json",
+          "*/lakefile.lean",
+          "ProximityPrize/SubmissionUpper/**",
+          "ProximityPrize/SubmissionBinaryLower/**",
+          "ProximityPrize/SubmissionBinaryUpper/**"
+        ],
+        "problem_id": "yukon-proximity-prize-irs-reduction-threshold-lower",
+        "repo_url": "https://github.com/proximity-prize/proximity-prize",
+        "tags": [
+          "yukon-proximity-prize",
+          "irs-reduction-threshold-lower",
+          "lean4",
+          "offline-only",
+          "seed-claim-only",
+          "wrapper-sha256:4e591f056bbe5078"
+        ],
+        "title": "Proximity Prize (irs-reduction-threshold-lower)",
+        "verifier": {
+          "command": [
+            "python3",
+            "-I",
+            "-B",
+            "/srv/swarmlab-verifier/verify_wrapper.py",
+            "irs-reduction-threshold-lower"
+          ],
+          "direction": "maximize",
+          "metric_key": "score",
+          "parse_mode": "json_stdout",
+          "timeout_seconds": 29400
+        }
+      },
+      "score_path": ".yukon/irs-reduction-threshold-lower-score.json",
+      "target": "ProximityPrize.Benchmark.TargetLower",
+      "theorem": "ProximityPrize.Benchmark.candidate",
+      "version": "irs-reduction-threshold-v32"
+    },
+    {
+      "api_snapshot": {
+        "baselineScore": 128.0,
+        "currentBestChallengeVersion": "irs-reduction-threshold-v1",
+        "currentBestScore": 116.13,
+        "mode": "scalar",
+        "status": "open"
+      },
+      "challenge": "proximity-prize-reduction-upper",
+      "domain_size": 262144,
+      "editable_path": "ProximityPrize/SubmissionUpper",
+      "metric": "reduction_upper_centibits",
+      "name": "irs-reduction-threshold-upper",
+      "problem": {
+        "allowed_paths": [
+          "ProximityPrize/SubmissionUpper/*.lean",
+          "ProximityPrize/SubmissionUpper/score.txt",
+          "ProximityPrize/SubmissionUpper/unsafe-index.txt"
+        ],
+        "base_sha": "99fd12caf99385d85932f4c3e3d5b7f77000be69",
+        "baseline_metric": 128.0,
+        "description": "Spot-check bits via offline guest Comparator; not a ranked service result. A timeout is not evidence against the proof.",
+        "frozen_paths": [
+          "scripts/**",
+          "benchmark/**",
+          "ProximityPrize/Benchmark/**",
+          ".github/**",
+          ".yukon/**",
+          "benchmark.*",
+          "setup.sh",
+          "lakefile.*",
+          "lake-manifest.json",
+          "lean-toolchain",
+          "challenges.json",
+          "*/lakefile.lean",
+          "ProximityPrize/SubmissionLower/**",
+          "ProximityPrize/SubmissionBinaryLower/**",
+          "ProximityPrize/SubmissionBinaryUpper/**"
+        ],
+        "problem_id": "yukon-proximity-prize-irs-reduction-threshold-upper",
+        "repo_url": "https://github.com/proximity-prize/proximity-prize",
+        "tags": [
+          "yukon-proximity-prize",
+          "irs-reduction-threshold-upper",
+          "lean4",
+          "offline-only",
+          "seed-claim-only",
+          "wrapper-sha256:4e591f056bbe5078"
+        ],
+        "title": "Proximity Prize (irs-reduction-threshold-upper)",
+        "verifier": {
+          "command": [
+            "python3",
+            "-I",
+            "-B",
+            "/srv/swarmlab-verifier/verify_wrapper.py",
+            "irs-reduction-threshold-upper"
+          ],
+          "direction": "minimize",
+          "metric_key": "score",
+          "parse_mode": "json_stdout",
+          "timeout_seconds": 29400
+        }
+      },
+      "score_path": ".yukon/irs-reduction-threshold-upper-score.json",
+      "target": "ProximityPrize.Benchmark.TargetUpper",
+      "theorem": "ProximityPrize.Benchmark.Upper.candidate",
+      "version": "irs-reduction-threshold-v26"
+    },
+    {
+      "api_snapshot": {
+        "baselineScore": 53.0,
+        "currentBestChallengeVersion": "binary-irs-reduction-threshold-v9",
+        "currentBestScore": 64.63,
+        "mode": "scalar",
+        "status": "open"
+      },
+      "challenge": "proximity-prize-binary-reduction-lower",
+      "domain_size": 2097152,
+      "editable_path": "ProximityPrize/SubmissionBinaryLower",
+      "metric": "binary_reduction_lower_centibits",
+      "name": "binary-irs-reduction-threshold-lower",
+      "problem": {
+        "allowed_paths": [
+          "ProximityPrize/SubmissionBinaryLower/*.lean",
+          "ProximityPrize/SubmissionBinaryLower/score.txt",
+          "ProximityPrize/SubmissionBinaryLower/radius.txt"
+        ],
+        "base_sha": "99fd12caf99385d85932f4c3e3d5b7f77000be69",
+        "baseline_metric": 53.0,
+        "description": "Spot-check bits via offline guest Comparator; not a ranked service result. A timeout is not evidence against the proof.",
+        "frozen_paths": [
+          "scripts/**",
+          "benchmark/**",
+          "ProximityPrize/Benchmark/**",
+          ".github/**",
+          ".yukon/**",
+          "benchmark.*",
+          "setup.sh",
+          "lakefile.*",
+          "lake-manifest.json",
+          "lean-toolchain",
+          "challenges.json",
+          "*/lakefile.lean",
+          "ProximityPrize/SubmissionLower/**",
+          "ProximityPrize/SubmissionUpper/**",
+          "ProximityPrize/SubmissionBinaryUpper/**"
+        ],
+        "problem_id": "yukon-proximity-prize",
+        "repo_url": "https://github.com/proximity-prize/proximity-prize",
+        "tags": [
+          "yukon-proximity-prize",
+          "binary-irs-reduction-threshold-lower",
+          "lean4",
+          "offline-only",
+          "seed-claim-only",
+          "wrapper-sha256:4e591f056bbe5078"
+        ],
+        "title": "Proximity Prize (binary-irs-reduction-threshold-lower)",
+        "verifier": {
+          "command": [
+            "python3",
+            "-I",
+            "-B",
+            "/srv/swarmlab-verifier/verify_wrapper.py",
+            "binary-irs-reduction-threshold-lower"
+          ],
+          "direction": "maximize",
+          "metric_key": "score",
+          "parse_mode": "json_stdout",
+          "timeout_seconds": 29400
+        }
+      },
+      "score_path": ".yukon/binary-irs-reduction-threshold-lower-score.json",
+      "target": "ProximityPrize.Benchmark.BinaryTargetLower",
+      "theorem": "ProximityPrize.Benchmark.Binary.candidate",
+      "version": "binary-irs-reduction-threshold-v9"
+    },
+    {
+      "api_snapshot": {
+        "baselineScore": 128.0,
+        "currentBestChallengeVersion": "binary-irs-reduction-threshold-v3",
+        "currentBestScore": 106.24,
+        "mode": "scalar",
+        "status": "open"
+      },
+      "challenge": "proximity-prize-binary-reduction-upper",
+      "domain_size": 2097152,
+      "editable_path": "ProximityPrize/SubmissionBinaryUpper",
+      "metric": "binary_reduction_upper_centibits",
+      "name": "binary-irs-reduction-threshold-upper",
+      "problem": {
+        "allowed_paths": [
+          "ProximityPrize/SubmissionBinaryUpper/*.lean",
+          "ProximityPrize/SubmissionBinaryUpper/score.txt",
+          "ProximityPrize/SubmissionBinaryUpper/unsafe-index.txt"
+        ],
+        "base_sha": "99fd12caf99385d85932f4c3e3d5b7f77000be69",
+        "baseline_metric": 128.0,
+        "description": "Spot-check bits via offline guest Comparator; not a ranked service result. A timeout is not evidence against the proof.",
+        "frozen_paths": [
+          "scripts/**",
+          "benchmark/**",
+          "ProximityPrize/Benchmark/**",
+          ".github/**",
+          ".yukon/**",
+          "benchmark.*",
+          "setup.sh",
+          "lakefile.*",
+          "lake-manifest.json",
+          "lean-toolchain",
+          "challenges.json",
+          "*/lakefile.lean",
+          "ProximityPrize/SubmissionLower/**",
+          "ProximityPrize/SubmissionUpper/**",
+          "ProximityPrize/SubmissionBinaryLower/**"
+        ],
+        "problem_id": "yukon-proximity-prize-binary-irs-reduction-threshold-upper",
+        "repo_url": "https://github.com/proximity-prize/proximity-prize",
+        "tags": [
+          "yukon-proximity-prize",
+          "binary-irs-reduction-threshold-upper",
+          "lean4",
+          "offline-only",
+          "seed-claim-only",
+          "wrapper-sha256:4e591f056bbe5078"
+        ],
+        "title": "Proximity Prize (binary-irs-reduction-threshold-upper)",
+        "verifier": {
+          "command": [
+            "python3",
+            "-I",
+            "-B",
+            "/srv/swarmlab-verifier/verify_wrapper.py",
+            "binary-irs-reduction-threshold-upper"
+          ],
+          "direction": "minimize",
+          "metric_key": "score",
+          "parse_mode": "json_stdout",
+          "timeout_seconds": 29400
+        }
+      },
+      "score_path": ".yukon/binary-irs-reduction-threshold-upper-score.json",
+      "target": "ProximityPrize.Benchmark.BinaryTargetUpper",
+      "theorem": "ProximityPrize.Benchmark.Binary.Upper.candidate",
+      "version": "binary-irs-reduction-threshold-v9"
+    }
+  ],
+  "unverified": [
+    "128 universal ceiling (scripts/benchmark_contract.py allows 100000 centibits)"
+  ],
+  "version": 1
+}
