@@ -1276,6 +1276,70 @@ def test_ticket_equivalent_cost(model: str, usd: float) -> None:
     assert client._parse_usage({**usage, "cost_usd": 0.8}).cost_usd == 0.8
 
 
+@pytest.mark.parametrize(
+    ("fields", "cost", "source"),
+    [
+        (
+            {"prompt_tokens_details": None, "completion_tokens_details": None, "cost_usd": None},
+            0.000048,
+            "pricing",
+        ),
+        ({"cost": 5.0, "total_tokens": "bad"}, 5.0, "provider"),
+        (
+            {"completion_tokens": 1_000_000, "prompt_tokens_details": {"cached_tokens": "oops"}},
+            40.000008,
+            "pricing",
+        ),
+        ({"completion_tokens": None}, 0.5, "held"),
+        ({"completion_tokens": None, "cost": 5.0}, 5.0, "provider"),
+        ({"completion_tokens": None, "output_tokens": 1}, 0.000048, "pricing"),
+    ],
+)
+def test_ticket_partial_usage(fields: dict[str, object], cost: float, source: str) -> None:
+    client = FamilyCheckedClient(
+        "http://127.0.0.1:1/v1", "gpt-6.3-astra", pricing=ModelPricing(1, 1), api_key="k"
+    )
+    usage = client._parse_usage({"prompt_tokens": 1, "completion_tokens": 1, **fields}, 0.5)
+    assert (usage.cost_usd, usage.cost_source) == (cost, source)
+
+
+def test_ticket_served_upgrade() -> None:
+    client = FamilyCheckedClient(
+        "http://127.0.0.1:1/v1", "claude-opus-5-6", pricing=ModelPricing(4, 20), api_key="k"
+    )
+    completion = client._parse_completion(
+        {
+            "model": "claude-fable-5-2",
+            "choices": [{"message": {"content": "ok"}}],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 1000},
+        },
+        1,
+    )
+    assert completion.usage.cost_usd == 0.048
+
+
+def test_ticket_custom_cache_rate() -> None:
+    client = FamilyCheckedClient(
+        "http://127.0.0.1:1/v1", "unknown", pricing=ModelPricing(20, 60), api_key="k"
+    )
+    usage = client._parse_usage({"cache_read_input_tokens": 1_000_000, "output_tokens": 0})
+    assert usage.cost_usd == 20.0
+
+
+def test_ticket_free_route() -> None:
+    client = FamilyCheckedClient(
+        "http://127.0.0.1:1/v1", ASTRA, pricing=ModelPricing(8, 40), api_key="k", is_free_route=True
+    )
+    assert client._reservation(b"request", 1) == 0.0
+    usage = client._parse_usage({"prompt_tokens": 42, "completion_tokens": "bad", "cost": 5}, 0.5)
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.cost_usd, usage.cost_source) == (
+        42,
+        0,
+        0.0,
+        "free",
+    )
+
+
 def test_ticket_cache_and_reasoning() -> None:
     client = FamilyCheckedClient(
         "http://127.0.0.1:1/v1", "claude-opus-5-6", pricing=ModelPricing(4, 20), api_key="k"
