@@ -30,25 +30,56 @@ Responsibilities (fail-closed):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
 import os
 import re
+import selectors
+import shutil
+import signal
 import stat
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 from typing import TypedDict, cast
 
 MAX_SCORE = (1 << 53) - 1
 MAX_SCORE_JSON_BYTES = 64 * 1024
 MAX_STDOUT_BYTES = 4 * 1024 * 1024
+MAX_STDERR_CAPTURE_BYTES = 64 * 1024
 MAX_FILES = 1000
 MAX_FILE_BYTES = 8 * 1024 * 1024
 MAX_TOTAL_BYTES = 32 * 1024 * 1024
 MAX_CLAIM_BYTES = 512
 MIN_REQUIRED_SECURITY_BITS = 120
+DEFAULT_SUBPROCESS_TIMEOUT_SECONDS = 14_400.0
+MAX_SUBPROCESS_TIMEOUT_SECONDS = 86_400.0
+DEFAULT_BAKED_REPO = Path("/srv/commit-benchmark")
+MAX_INTERP_DEPTH = 64
+
+ALLOWED_CHILD_ENV_KEYS = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "ELAN_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_RUNTIME_DIR",
+    }
+)
+DEFAULT_SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 PERMITTED_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 ALLOWED_LIBRARIES = (
@@ -89,23 +120,40 @@ BANNED_LEAN_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_'])(?:"
     r"sorry|admit|sorryAx|lcProof|"
     r"axiom|"
-    r"unsafe|implemented_by|extern|native_decide|"
-    r"trustCompiler|skipKernelTC|"
+    r"unsafe|implemented_by|extern|native_decide|bv_decide|"
+    r"trustCompiler|skipKernelTC|byAsSorry|"
     r"ofReduceBool|reduceBool|ofReduceNat|reduceNat|"
-    r"unsafeCast|csimp|builtin_initialize|initialize|"
-    r"run_cmd|run_tac|dbg_trace"
+    r"unsafeCast|csimp|"
+    r"run_cmd|run_tac|run_meta|run_elab|by_elab|addDecl|dbg_trace"
     r")(?![A-Za-z0-9_'])"
 )
 BANNED_AXIOMS_DECL_RE = re.compile(
     r"(?m)^\s*(?:(?:private|protected|local|scoped|noncomputable)\s+)*axioms\b"
 )
 BANNED_SET_OPTION_RE = re.compile(
-    r"(?<![A-Za-z0-9_'])set_option\s+(?:debug\.skipKernelTC|skipKernelTC|trustCompiler)\b"
+    r"(?<![A-Za-z0-9_'])set_option\s+"
+    r"(?:debug\.skipKernelTC|skipKernelTC|debug\.byAsSorry|byAsSorry|trustCompiler)"
+    r"(?![A-Za-z0-9_'])"
+)
+BANNED_DECIDE_NATIVE_RE = re.compile(
+    r"(?<![A-Za-z0-9_'])decide(?:"
+    r"(?:\s+[+-][A-Za-z_][A-Za-z0-9_']*)*\s+\+native(?![A-Za-z0-9_'])"
+    r"|\s*\((?:[^()]|\([^()]*\))*\bnative\s*:=(?!\s*false(?![A-Za-z0-9_']))"
+    r")"
+)
+BANNED_HASH_CMD_RE = re.compile(r"(?<![A-Za-z0-9_'])#eval(?![A-Za-z0-9_'])")
+BANNED_ELAB_RE = re.compile(r"(?<![A-Za-z0-9_'.])(?:elab|elab_rules)(?![A-Za-z0-9_'])")
+BANNED_INITIALIZE_DECL_RE = re.compile(
+    r"(?:(?:^|[;\n])\s*(?:(?:@\[[^\]]*\]|private|protected|local|scoped|noncomputable)\s+)*"
+    r"|(?<![A-Za-z0-9_'.])in\s+)"
+    r"(?:builtin_initialize|initialize)(?![A-Za-z0-9_'])"
 )
 ALTERNATE_HEADER_RE = re.compile(r"^(?:prelude|module|public|private|meta)\b")
-_LEAN_TOKEN_RE = re.compile(r'/-|-/|--[^\n]*|"(?:\\.|[^"\\])*"|"')
-_LEAN_COMMENT_RE = re.compile(r"/-|-/|--[^\n]*")
-_BLOCK_EDGE_RE = re.compile(r"/-|-/")
+_LEAN_CHAR_LIT_RE = re.compile(
+    r"'(?:\\(?:x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|u\{[0-9A-Fa-f]{1,6}\}|[^\n])|[^'\\\n])'"
+)
+_LEX_INTEREST_RE = re.compile(r"""[/"'!\-r]""")
+_LEX_INTEREST_BRACE_RE = re.compile(r"""[/"'{}!\-r]""")
 
 
 class TrackConfig(TypedDict):
@@ -226,100 +274,208 @@ def _read_regular_file(path: Path, *, root: Path, label: str, max_bytes: int) ->
     return data
 
 
-def strip_lean_comments_and_strings(source: str) -> str:
-    """Strip nested Lean block comments, line comments, and string literals."""
-    out: list[str] = []
-    pos = 0
-    depth = 0
+def _is_lean_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch in ("_", "'")
+
+
+def _lex_lean(source: str, *, strip_strings: bool) -> str:
+    """Lex Lean 4 comments, char literals, strings, raw strings, and interpolated strings.
+
+    When ``strip_strings=True``, comments, character literals, and string literal
+    text are blanked (preserving newlines), while expressions inside ``{...}``
+    interpolations of ``s!"..."`` / ``m!"..."`` are recursively lexed and kept
+    so cheats inside interpolations are always scanned.
+    """
     n = len(source)
-    while pos < n:
-        if depth == 0:
-            match = _LEAN_TOKEN_RE.search(source, pos)
+
+    def lex_segment(pos: int, *, stop_on_close_brace: bool, depth: int) -> tuple[str, int]:
+        if depth > MAX_INTERP_DEPTH:
+            raise VerificationError("excessive Lean string interpolation nesting")
+        out: list[str] = []
+        brace_depth = 1 if stop_on_close_brace else 0
+        interest_re = _LEX_INTEREST_BRACE_RE if stop_on_close_brace else _LEX_INTEREST_RE
+        while pos < n:
+            match = interest_re.search(source, pos)
             if match is None:
                 out.append(source[pos:])
+                pos = n
                 break
-            start, end = match.span()
-            if start > pos:
-                out.append(source[pos:start])
-            tok = match.group(0)
-            if tok == "/-":
-                depth = 1
-                out.append(" ")
-            elif tok == "-/":
+            if match.start() > pos:
+                out.append(source[pos : match.start()])
+                pos = match.start()
+
+            ch = source[pos]
+            if stop_on_close_brace and ch == "{":
+                brace_depth += 1
+                out.append("{")
+                pos += 1
+                continue
+            if stop_on_close_brace and ch == "}":
+                brace_depth -= 1
+                if brace_depth == 0:
+                    return "".join(out), pos + 1
+                out.append("}")
+                pos += 1
+                continue
+
+            # Nested block comment /- ... -/
+            if ch == "/" and pos + 1 < n and source[pos + 1] == "-":
+                cdepth = 1
+                pos += 2
+                newlines = 0
+                while pos < n and cdepth > 0:
+                    if source[pos] == "/" and pos + 1 < n and source[pos + 1] == "-":
+                        cdepth += 1
+                        pos += 2
+                    elif source[pos] == "-" and pos + 1 < n and source[pos + 1] == "/":
+                        cdepth -= 1
+                        pos += 2
+                    else:
+                        if source[pos] == "\n":
+                            newlines += 1
+                        pos += 1
+                if cdepth != 0:
+                    raise VerificationError("unclosed Lean block comment")
+                out.append("\n" * newlines if newlines else " ")
+                continue
+
+            # Unmatched block comment close -/
+            if ch == "-" and pos + 1 < n and source[pos + 1] == "/":
                 raise VerificationError("unmatched Lean block comment close")
-            elif tok.startswith("--"):
+
+            # Line comment -- ...
+            if ch == "-" and pos + 1 < n and source[pos + 1] == "-":
+                nl = source.find("\n", pos + 2)
+                pos = n if nl == -1 else nl
                 out.append(" ")
-            elif tok == '"':
-                raise VerificationError("unterminated Lean string literal")
-            else:
-                out.append("\n" * tok.count("\n") or " ")
-            pos = end
-        else:
-            match = _BLOCK_EDGE_RE.search(source, pos)
-            if match is None:
-                raise VerificationError("unclosed Lean block comment")
-            start, end = match.span()
-            newlines = source[pos:start].count("\n")
-            if newlines:
-                out.append("\n" * newlines)
-            if match.group(0) == "/-":
-                depth += 1
-            else:
-                depth -= 1
-                if depth == 0:
-                    out.append(" ")
-            pos = end
-    if depth != 0:
-        raise VerificationError("unclosed Lean block comment")
-    return "".join(out)
+                continue
+
+            # Raw string literal r#*"..."#* (k >= 1 hashes)
+            if ch == "r" and (pos == 0 or not _is_lean_ident_char(source[pos - 1])):
+                j = pos + 1
+                while j < n and source[j] == "#":
+                    j += 1
+                hashes = j - (pos + 1)
+                if hashes >= 1 and j < n and source[j] == '"':
+                    delim = '"' + "#" * hashes
+                    close = source.find(delim, j + 1)
+                    if close == -1:
+                        raise VerificationError("unterminated Lean raw string literal")
+                    end = close + len(delim)
+                    raw = source[pos:end]
+                    out.append(("\n" * raw.count("\n") or " ") if strip_strings else raw)
+                    pos = end
+                    continue
+
+            # Interpolated string literal <ident>!"...{expr}..."
+            if (
+                ch == "!"
+                and pos + 1 < n
+                and source[pos + 1] == '"'
+                and pos > 0
+                and _is_lean_ident_char(source[pos - 1])
+            ):
+                if not strip_strings:
+                    out.append('!"')
+                pos += 2
+                closed = False
+                chunk_newlines = 0
+                while pos < n:
+                    ic = source[pos]
+                    if ic == "\\":
+                        if pos + 1 >= n:
+                            raise VerificationError("unterminated Lean interpolated string literal")
+                        if not strip_strings:
+                            out.append(source[pos : pos + 2])
+                        elif source[pos + 1] == "\n":
+                            chunk_newlines += 1
+                        pos += 2
+                    elif ic == '"':
+                        if strip_strings:
+                            out.append("\n" * chunk_newlines if chunk_newlines else " ")
+                        else:
+                            out.append('"')
+                        pos += 1
+                        closed = True
+                        break
+                    elif ic == "{":
+                        if strip_strings:
+                            out.append("\n" * chunk_newlines if chunk_newlines else " ")
+                            chunk_newlines = 0
+                            out.append(" ")
+                        else:
+                            out.append("{")
+                        inner, pos = lex_segment(pos + 1, stop_on_close_brace=True, depth=depth + 1)
+                        out.append(inner)
+                        out.append(" " if strip_strings else "}")
+                    else:
+                        if ic == "\n":
+                            chunk_newlines += 1
+                        if not strip_strings:
+                            out.append(ic)
+                        pos += 1
+                if not closed:
+                    raise VerificationError("unterminated Lean interpolated string literal")
+                continue
+
+            # Regular double-quoted string literal "..."
+            if ch == '"':
+                start = pos
+                pos += 1
+                closed = False
+                while pos < n:
+                    sc = source[pos]
+                    if sc == "\\":
+                        if pos + 1 >= n:
+                            raise VerificationError("unterminated Lean string literal")
+                        pos += 2
+                    elif sc == '"':
+                        pos += 1
+                        closed = True
+                        break
+                    else:
+                        pos += 1
+                if not closed:
+                    raise VerificationError("unterminated Lean string literal")
+                raw = source[start:pos]
+                out.append(("\n" * raw.count("\n") or " ") if strip_strings else raw)
+                continue
+
+            # Character literal 'a', '\'', '"', '\n', '\x41', '\u0041'
+            if ch == "'" and (pos == 0 or not _is_lean_ident_char(source[pos - 1])):
+                cm = _LEAN_CHAR_LIT_RE.match(source, pos)
+                if cm is not None:
+                    out.append(" " if strip_strings else cm.group(0))
+                    pos = cm.end()
+                    continue
+
+            out.append(ch)
+            pos += 1
+
+        if stop_on_close_brace:
+            raise VerificationError("unclosed Lean string interpolation")
+        return "".join(out), pos
+
+    result, _ = lex_segment(0, stop_on_close_brace=False, depth=0)
+    return result
+
+
+def strip_lean_comments_and_strings(source: str) -> str:
+    """Strip nested Lean block comments, line comments, char literals, and string text."""
+    return _lex_lean(source, strip_strings=True)
 
 
 def _strip_lean_comments_only(source: str) -> str:
-    """Strip Lean comments while preserving string tokens (for header/import checks)."""
-    out: list[str] = []
-    pos = 0
-    depth = 0
-    n = len(source)
-    while pos < n:
-        if depth == 0:
-            match = _LEAN_COMMENT_RE.search(source, pos)
-            if match is None:
-                out.append(source[pos:])
-                break
-            start, end = match.span()
-            if start > pos:
-                out.append(source[pos:start])
-            tok = match.group(0)
-            if tok == "/-":
-                depth = 1
-                out.append(" ")
-            elif tok == "-/":
-                raise VerificationError("unmatched Lean block comment close")
-            else:
-                out.append(" ")
-            pos = end
-        else:
-            match = _BLOCK_EDGE_RE.search(source, pos)
-            if match is None:
-                raise VerificationError("unclosed Lean block comment")
-            start, end = match.span()
-            newlines = source[pos:start].count("\n")
-            if newlines:
-                out.append("\n" * newlines)
-            if match.group(0) == "/-":
-                depth += 1
-            else:
-                depth -= 1
-                if depth == 0:
-                    out.append(" ")
-            pos = end
-    if depth != 0:
-        raise VerificationError("unclosed Lean block comment")
-    return "".join(out)
+    """Strip Lean comments while preserving string/char tokens (for header/import checks)."""
+    return _lex_lean(source, strip_strings=False)
 
 
 def scan_lean_source(source: str, *, local_modules: set[str], label: str) -> None:
-    """Validate Lean source for anti-Goodhart cheats and disallowed imports."""
+    """Validate Lean source for anti-Goodhart cheats and disallowed imports.
+
+    Defense-in-depth static pre-check; upstream ``comparator`` + ``#print axioms``
+    is the authoritative Lean kernel soundness gate.
+    """
     if "\x00" in source:
         raise VerificationError(f"{label}: NUL byte forbidden")
     no_comments = _strip_lean_comments_only(source)
@@ -349,8 +505,21 @@ def scan_lean_source(source: str, *, local_modules: set[str], label: str) -> Non
     bad_opt = BANNED_SET_OPTION_RE.search(code)
     if bad_opt is not None:
         raise VerificationError(f"{label}: disallowed option {bad_opt.group(0)}")
+    bad_decide = BANNED_DECIDE_NATIVE_RE.search(code)
+    if bad_decide is not None:
+        raise VerificationError(f"{label}: forbidden native decide '{bad_decide.group(0).strip()}'")
     if BANNED_AXIOMS_DECL_RE.search(code) is not None:
         raise VerificationError(f"{label}: forbidden Lean cheat token 'axioms'")
+    bad_hash = BANNED_HASH_CMD_RE.search(code)
+    if bad_hash is not None:
+        raise VerificationError(f"{label}: forbidden Lean command '{bad_hash.group(0)}'")
+    bad_init = BANNED_INITIALIZE_DECL_RE.search(code)
+    if bad_init is not None:
+        tok = "builtin_initialize" if "builtin_initialize" in bad_init.group(0) else "initialize"
+        raise VerificationError(f"{label}: forbidden Lean cheat token '{tok}'")
+    bad_elab = BANNED_ELAB_RE.search(code)
+    if bad_elab is not None:
+        raise VerificationError(f"{label}: forbidden Lean meta command '{bad_elab.group(0)}'")
     bad_tok = BANNED_LEAN_TOKEN_RE.search(code)
     if bad_tok is not None:
         raise VerificationError(f"{label}: forbidden Lean cheat token '{bad_tok.group(0)}'")
@@ -704,6 +873,214 @@ def _git_head(repo: Path) -> str | None:
     return sha if HEX40_RE.fullmatch(sha) else None
 
 
+def _repo_has_baked_runtime(repo: Path) -> bool:
+    """Return True if repo itself contains .git, .lake, and verifier/.tools."""
+    return (
+        (repo / ".git").exists()
+        and (repo / ".lake").is_dir()
+        and (repo / "verifier" / ".tools").is_dir()
+    )
+
+
+def _build_clean_child_env() -> dict[str, str]:
+    """Construct a minimal allowlisted offline environment for upstream scripts/run.py."""
+    clean_env = {
+        key: val for key, val in os.environ.items() if key in ALLOWED_CHILD_ENV_KEYS and val != ""
+    }
+    clean_env.setdefault("PATH", DEFAULT_SAFE_PATH)
+    clean_env["GIT_TERMINAL_PROMPT"] = "0"
+    clean_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return clean_env
+
+
+def _copy_regular_tree(src: Path, dst: Path, *, label: str) -> None:
+    """Copy a validated regular-file-only directory tree, refusing symlinks/special files."""
+    st = src.lstat()
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise VerificationError(f"{label} must be a regular directory")
+    dst.mkdir(parents=True, exist_ok=False)
+    for entry in sorted(src.iterdir(), key=lambda p: p.name):
+        est = entry.lstat()
+        target = dst / entry.name
+        if stat.S_ISLNK(est.st_mode):
+            raise VerificationError(f"{label}/{entry.name}: symlink forbidden")
+        if stat.S_ISDIR(est.st_mode):
+            _copy_regular_tree(entry, target, label=f"{label}/{entry.name}")
+        elif stat.S_ISREG(est.st_mode):
+            raw = _read_regular_file(
+                entry,
+                root=src,
+                label=f"{label}/{entry.name}",
+                max_bytes=MAX_FILE_BYTES,
+            )
+            target.write_bytes(raw)
+        else:
+            raise VerificationError(f"{label}/{entry.name}: special file forbidden")
+
+
+def _rmtree_force(path: Path) -> None:
+    """Remove a staging directory tree even when .git objects are read-only."""
+    if not path.exists() and not path.is_symlink():
+        return
+    for root_str, dirs, files in os.walk(path, topdown=True, followlinks=False):
+        root_path = Path(root_str)
+        with contextlib.suppress(OSError):
+            os.chmod(root_path, stat.S_IRWXU)
+        for name in dirs:
+            dp = root_path / name
+            if not dp.is_symlink():
+                with contextlib.suppress(OSError):
+                    os.chmod(dp, stat.S_IRWXU)
+        for name in files:
+            fp = root_path / name
+            if not fp.is_symlink():
+                with contextlib.suppress(OSError):
+                    os.chmod(fp, stat.S_IRUSR | stat.S_IWUSR)
+    shutil.rmtree(path, ignore_errors=False)
+
+
+def _stage_baked_overlay(
+    baked_repo: Path,
+    *,
+    candidate_repo: Path,
+    submission_rel: str,
+    score_path_rel: str,
+) -> tuple[Path, Path]:
+    """Create a fresh writable staging copy of baked_repo with only submission_rel overlaid."""
+    stage_root = Path(tempfile.mkdtemp(prefix="yukon-commit-golf-stage-"))
+    stage_repo = stage_root / "repo"
+
+    def _ignore_top_level(src_dir: str, _names: list[str]) -> set[str]:
+        if Path(src_dir) == baked_repo:
+            return {submission_rel, ".work"}
+        return set()
+
+    try:
+        shutil.copytree(baked_repo, stage_repo, symlinks=True, ignore=_ignore_top_level)
+        stale_score = stage_repo / score_path_rel
+        if stale_score.exists() or stale_score.is_symlink():
+            stale_score.unlink()
+        _copy_regular_tree(
+            candidate_repo / submission_rel,
+            stage_repo / submission_rel,
+            label=submission_rel,
+        )
+    except Exception:
+        _rmtree_force(stage_root)
+        raise
+    return stage_root, stage_repo
+
+
+def _terminate_process_group(proc: subprocess.Popen[bytes], *, grace_seconds: float = 1.0) -> None:
+    """Terminate an entire subprocess session/process group (SIGTERM then SIGKILL)."""
+    pgid = proc.pid
+    with contextlib.suppress(OSError):
+        os.killpg(pgid, signal.SIGTERM)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=grace_seconds)
+    with contextlib.suppress(OSError):
+        os.killpg(pgid, signal.SIGKILL)
+    try:
+        proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            proc.kill()
+            proc.wait(timeout=5.0)
+
+
+def _run_upstream_verifier(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout_seconds: float,
+) -> tuple[int, bytes, bytes]:
+    """Run upstream verifier draining stdout/stderr concurrently with deadline and pgid kill."""
+    deadline = time.monotonic() + timeout_seconds
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    stdout_fd = proc.stdout.fileno()
+    stderr_fd = proc.stderr.fileno()
+    os.set_blocking(stdout_fd, False)
+    os.set_blocking(stderr_fd, False)
+
+    selector = selectors.DefaultSelector()
+    selector.register(stdout_fd, selectors.EVENT_READ, data="stdout")
+    selector.register(stderr_fd, selectors.EVENT_READ, data="stderr")
+
+    stdout_chunks: list[bytes] = []
+    stdout_total = 0
+    stderr_tail = bytearray()
+    killed = False
+
+    try:
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                killed = True
+                _terminate_process_group(proc)
+                raise VerificationError(f"upstream verifier timed out after {timeout_seconds:g}s")
+            events = selector.select(timeout=min(remaining, 0.25))
+            if not events:
+                continue
+            for key, _mask in events:
+                fd = cast(int, key.fileobj)
+                stream_name = cast(str, key.data)
+                try:
+                    chunk = os.read(fd, 65536)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    selector.unregister(fd)
+                    continue
+                if stream_name == "stdout":
+                    stdout_total += len(chunk)
+                    if stdout_total > MAX_STDOUT_BYTES:
+                        killed = True
+                        _terminate_process_group(proc)
+                        raise VerificationError("upstream verifier stdout exceeded byte cap")
+                    stdout_chunks.append(chunk)
+                else:
+                    if len(chunk) >= MAX_STDERR_CAPTURE_BYTES:
+                        stderr_tail = bytearray(chunk[-MAX_STDERR_CAPTURE_BYTES:])
+                    else:
+                        stderr_tail.extend(chunk)
+                        overflow = len(stderr_tail) - MAX_STDERR_CAPTURE_BYTES
+                        if overflow > 0:
+                            del stderr_tail[:overflow]
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            killed = True
+            _terminate_process_group(proc)
+            raise VerificationError(f"upstream verifier timed out after {timeout_seconds:g}s")
+        try:
+            rc = proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired as exc:
+            killed = True
+            _terminate_process_group(proc)
+            raise VerificationError(
+                f"upstream verifier timed out after {timeout_seconds:g}s"
+            ) from exc
+    finally:
+        selector.close()
+        with contextlib.suppress(OSError):
+            proc.stdout.close()
+        with contextlib.suppress(OSError):
+            proc.stderr.close()
+        if not killed and proc.poll() is None:
+            _terminate_process_group(proc)
+
+    return rc, b"".join(stdout_chunks), bytes(stderr_tail)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="SwarmLab verifier wrapper for commit.golf")
     parser.add_argument(
@@ -712,8 +1089,23 @@ def main(argv: list[str] | None = None) -> int:
         default="commit-golf-64-32-pareto",
     )
     parser.add_argument("--repo", type=Path, default=Path("."))
+    parser.add_argument(
+        "--baked-repo",
+        type=Path,
+        default=None,
+        help=(
+            "Optional pre-baked commit.golf checkout (with .git, .lake, verifier/.tools) used "
+            "as a read-only template when --repo is a blob-only Witness workdir"
+        ),
+    )
     parser.add_argument("--expected-commit", default=None)
     parser.add_argument("--min-security-bits", type=int, default=MIN_REQUIRED_SECURITY_BITS)
+    parser.add_argument(
+        "--timeout-seconds",
+        type=float,
+        default=DEFAULT_SUBPROCESS_TIMEOUT_SECONDS,
+        help="Internal deadline for scripts/run.py before terminating its process group",
+    )
     parser.add_argument(
         "--score-only",
         action="store_true",
@@ -721,6 +1113,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    stage_root: Path | None = None
     try:
         repo = args.repo.resolve()
         if not repo.is_dir():
@@ -729,6 +1122,14 @@ def main(argv: list[str] | None = None) -> int:
             raise VerificationError("--expected-commit must be a 40-hex commit SHA")
         if args.min_security_bits < MIN_REQUIRED_SECURITY_BITS:
             raise VerificationError(f"--min-security-bits must be >= {MIN_REQUIRED_SECURITY_BITS}")
+        if (
+            not math.isfinite(args.timeout_seconds)
+            or args.timeout_seconds <= 0.0
+            or args.timeout_seconds > MAX_SUBPROCESS_TIMEOUT_SECONDS
+        ):
+            raise VerificationError(
+                f"--timeout-seconds must be in (0, {MAX_SUBPROCESS_TIMEOUT_SECONDS:g}]"
+            )
 
         binding_bits, hiding_bits = check_contract_parameters(
             repo, min_security_bits=args.min_security_bits
@@ -738,33 +1139,62 @@ def main(argv: list[str] | None = None) -> int:
         _claim, artifact_digest = check_submission_tree(repo, track["submission"])
 
         expected_commit = args.expected_commit or _git_head(repo)
+        exec_repo = repo
         upstream_report: dict[str, object] | None = None
 
         if not args.score_only:
             if sys.platform != "linux":
                 raise VerificationError("official commit.golf verification requires Linux")
-            clean_env = {
-                key: val
-                for key, val in os.environ.items()
-                if key not in {"BENCHMARK_INSECURE_LOCAL", "GITHUB_TOKEN", "GH_TOKEN"}
-            }
-            clean_env["GIT_TERMINAL_PROMPT"] = "0"
+
+            if not _repo_has_baked_runtime(repo):
+                baked_candidate: Path | None = None
+                if args.baked_repo is not None:
+                    resolved_baked: Path = args.baked_repo.resolve()
+                    if not resolved_baked.is_dir() or not _repo_has_baked_runtime(resolved_baked):
+                        raise VerificationError(
+                            "baked repo missing required runtime (.git, .lake, verifier/.tools): "
+                            f"{resolved_baked}"
+                        )
+                    baked_candidate = resolved_baked
+                elif DEFAULT_BAKED_REPO.is_dir() and _repo_has_baked_runtime(DEFAULT_BAKED_REPO):
+                    baked_candidate = DEFAULT_BAKED_REPO.resolve()
+
+                if baked_candidate is not None:
+                    baked_binding, baked_hiding = check_contract_parameters(
+                        baked_candidate, min_security_bits=args.min_security_bits
+                    )
+                    check_comparator_config(baked_candidate)
+                    binding_bits = min(binding_bits, baked_binding)
+                    hiding_bits = min(hiding_bits, baked_hiding)
+                    baked_head = _git_head(baked_candidate)
+                    if baked_head is None:
+                        raise VerificationError(
+                            f"baked repo has invalid git HEAD: {baked_candidate}"
+                        )
+                    if expected_commit is not None and baked_head != expected_commit:
+                        raise VerificationError(
+                            f"baked repo HEAD {baked_head} does not match expected commit "
+                            f"{expected_commit}"
+                        )
+                    expected_commit = expected_commit or baked_head
+                    stage_root, exec_repo = _stage_baked_overlay(
+                        baked_candidate,
+                        candidate_repo=repo,
+                        submission_rel=track["submission"],
+                        score_path_rel=track["score_path"],
+                    )
+                    _, staged_digest = check_submission_tree(exec_repo, track["submission"])
+                    if staged_digest != artifact_digest:
+                        raise VerificationError("staged submission digest mismatch")
+
+            clean_env = _build_clean_child_env()
             cmd = [sys.executable, "scripts/run.py", "--track", args.track]
-            with subprocess.Popen(
+            rc, stdout_raw, stderr_raw = _run_upstream_verifier(
                 cmd,
-                cwd=repo,
+                cwd=exec_repo,
                 env=clean_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            ) as proc:
-                assert proc.stdout is not None and proc.stderr is not None
-                stdout_raw = proc.stdout.read(MAX_STDOUT_BYTES + 1)
-                stderr_raw = proc.stderr.read(MAX_SCORE_JSON_BYTES)
-                if len(stdout_raw) > MAX_STDOUT_BYTES:
-                    proc.kill()
-                    proc.wait()
-                    raise VerificationError("upstream verifier stdout exceeded byte cap")
-                rc = proc.wait()
+                timeout_seconds=args.timeout_seconds,
+            )
             if rc != 0:
                 detail = stderr_raw.decode("utf-8", errors="replace").strip()[-400:]
                 raise VerificationError(
@@ -776,10 +1206,10 @@ def main(argv: list[str] | None = None) -> int:
                 max_bytes=MAX_STDOUT_BYTES,
             )
 
-        score_file = repo / track["score_path"]
+        score_file = exec_repo / track["score_path"]
         score_raw = _read_regular_file(
             score_file,
-            root=repo,
+            root=exec_repo,
             label=track["score_path"],
             max_bytes=MAX_SCORE_JSON_BYTES,
         )
@@ -799,6 +1229,9 @@ def main(argv: list[str] | None = None) -> int:
     except VerificationError as exc:
         sys.stderr.write(f"yukon-commit-golf verify error: {exc}\n")
         return 1
+    finally:
+        if stage_root is not None:
+            _rmtree_force(stage_root)
 
     sys.stdout.write(json.dumps(canonical, sort_keys=True, allow_nan=False) + "\n")
     return 0

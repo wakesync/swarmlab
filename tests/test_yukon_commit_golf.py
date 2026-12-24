@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
 from swarmlab.adapters.yukon_commit_golf import (
     COMMIT_GOLF_TRACKS,
+    DEFAULT_BAKED_REPO,
     DEFAULT_TRACK,
+    DEFAULT_WRAPPER_TIMEOUT_SECONDS,
     MIN_SECURITY_BITS,
     PACK_DIR,
     PACK_ID,
@@ -256,6 +261,11 @@ def test_track_registry_and_problem_spec_contract() -> None:
     assert spec.verifier.metric_key == "score"
     assert spec.verifier.direction is MetricDirection.MINIMIZE
     assert spec.verifier.parse_mode == "json_stdout"
+    assert "--baked-repo" in spec.verifier.command
+    assert DEFAULT_BAKED_REPO in spec.verifier.command
+    assert "--timeout-seconds" in spec.verifier.command
+    assert str(DEFAULT_WRAPPER_TIMEOUT_SECONDS) in spec.verifier.command
+    assert spec.verifier.timeout_seconds > DEFAULT_WRAPPER_TIMEOUT_SECONDS
     assert spec.allowed_paths == ("submission-commit-golf-64-32-pareto/**",)
     for frozen in (
         ".yukon/**",
@@ -756,3 +766,538 @@ def test_pack_lock_integrity_and_tamper_detection(tmp_path: Path) -> None:
     (work / "verify_wrapper.py").symlink_to(outside)
     with pytest.raises(YukonCommitGolfError, match="symlink"):
         verify_yukon_commit_golf_pack(work, work / "lock.json")
+
+
+# ---------------------------------------------------------------------------
+# 8. R1 regression tests: Witness overlay, Lean 4 lexer/denylist, diff hunks,
+#    stream draining / pgid timeout kill, and allowlisted child env
+# ---------------------------------------------------------------------------
+
+
+def _load_wrapper_module() -> Any:
+    prev = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec = importlib.util.spec_from_file_location("yukon_verify_wrapper", WRAPPER_PATH)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        sys.dont_write_bytecode = prev
+
+
+def _init_git_repo(repo: Path) -> str:
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "GIT_AUTHOR_NAME": "test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run(["git", "init", "-q"], cwd=repo, env=env, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, env=env, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "baseline"], cwd=repo, env=env, check=True)
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, env=env, text=True)
+    return sha.strip()
+
+
+def test_witness_blob_workdir_overlays_onto_baked_repo_without_mutation(tmp_path: Path) -> None:
+    """P1: Witness workdir (no .git, no .lake, no verifier/.tools) overlays onto baked repo."""
+    track = get_track(DEFAULT_TRACK)
+
+    # 1. Build a stubbed baked repo with .git, .lake, and verifier/.tools.
+    baked, _baseline_digest = _make_synthetic_repo(tmp_path / "baked_root")
+    (baked / ".lake" / "build" / "lib").mkdir(parents=True)
+    (baked / ".lake" / "build" / "lib" / "CommitGolf.olean").write_bytes(b"olean-cache")
+    (baked / "verifier" / ".tools").mkdir(parents=True)
+    (baked / "verifier" / ".tools" / "comparator").write_text("#!/bin/sh\n", encoding="utf-8")
+    baked_solution_before = (baked / track.submission_dir / "Solution.lean").read_text(
+        encoding="utf-8"
+    )
+    baked_programs_before = (baked / track.submission_dir / "programs.json").read_bytes()
+
+    # Overwrite scripts/run.py in baked repo to require real git HEAD, .lake,
+    # verifier/.tools, a non-baked staging cwd, and the overlaid candidate files.
+    baked_run_py = f"""\
+import hashlib, json, pathlib, subprocess, sys
+
+cwd = pathlib.Path.cwd().resolve()
+assert cwd != pathlib.Path({str(baked.resolve())!r}), "must not run directly inside baked template"
+assert (cwd / ".lake" / "build" / "lib" / "CommitGolf.olean").is_file()
+assert (cwd / "verifier" / ".tools" / "comparator").is_file()
+head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+sub = cwd / {track.submission_dir!r}
+sol = (sub / "Solution.lean").read_text(encoding="utf-8")
+assert "CANDIDATE_MARKER_V2" in sol, "candidate Solution.lean was not overlaid"
+programs_raw = (sub / "programs.json").read_bytes()
+digest = hashlib.sha256(programs_raw).hexdigest()
+claim = json.loads((sub / "claim.json").read_text(encoding="utf-8"))
+prover_cycles = claim["commitCycles"] + claim["openingCycles"]
+proof_bytes = claim["proofBytes"]
+score_payload = {{
+    "valid": True,
+    "scores": [prover_cycles, proof_bytes],
+    "metrics": {{
+        "proofBytes": proof_bytes,
+        "commitCycles": claim["commitCycles"],
+        "openingCycles": claim["openingCycles"],
+        "proverCycles": prover_cycles,
+        "track": {track.track_name!r},
+        "permutationCycles": {track.permutation_cycles},
+        "compressionInputBytes": {track.compression_input_bytes},
+        "contractCommit": head,
+        "artifactDigest": digest,
+        "verified": True,
+    }},
+}}
+score_path = cwd / {track.score_path!r}
+score_path.parent.mkdir(parents=True, exist_ok=True)
+score_path.write_text(json.dumps(score_payload) + "\\n", encoding="utf-8")
+report = {{
+    "status": "verified",
+    "track": {track.track_name!r},
+    "permutation_cycles": {track.permutation_cycles},
+    "compression_input_bytes": {track.compression_input_bytes},
+    "claim": claim,
+    "score": prover_cycles * proof_bytes,
+    "contract_commit": head,
+    "artifact_digest": digest,
+    "axioms": {sorted(PERMITTED_AXIOMS)!r},
+}}
+print(json.dumps(report))
+"""
+    (baked / "scripts" / "run.py").write_text(baked_run_py, encoding="utf-8")
+    baked_head = _init_git_repo(baked)
+    baked_score_before = (baked / track.score_path).read_bytes()
+
+    # 2. Build a Witness-style blob-only workdir: NO .git, NO .lake, NO verifier/.tools.
+    workdir = tmp_path / "witness_workdir"
+    (workdir / "CommitGolf").mkdir(parents=True)
+    (workdir / "CommitGolf" / "Parameters.lean").write_text(VALID_PARAMETERS_LEAN, encoding="utf-8")
+    (workdir / "verifier").mkdir(parents=True)
+    (workdir / "verifier" / "comparator.json").write_text(VALID_COMPARATOR_JSON, encoding="utf-8")
+    cand_sub = workdir / track.submission_dir
+    (cand_sub / "CommitGolfCandidate").mkdir(parents=True)
+    (cand_sub / "Solution.lean").write_text(
+        VALID_SOLUTION_LEAN + "\n-- CANDIDATE_MARKER_V2\n", encoding="utf-8"
+    )
+    (cand_sub / "CommitGolfCandidate" / "FastTree.lean").write_text(
+        "namespace CommitGolfCandidate\ndef improved : Nat := 7\nend CommitGolfCandidate\n",
+        encoding="utf-8",
+    )
+    cand_claim = {"proofBytes": 65_536, "commitCycles": 1_000_000_000, "openingCycles": 20_000}
+    (cand_sub / "claim.json").write_text(json.dumps(cand_claim), encoding="utf-8")
+    cand_programs = b'{"commit":"aa","opening":"bb","check":"cc"}\n'
+    (cand_sub / "programs.json").write_bytes(cand_programs)
+    cand_digest = hashlib.sha256(cand_programs).hexdigest()
+
+    assert not (workdir / ".git").exists()
+    assert not (workdir / ".lake").exists()
+    assert not (workdir / "verifier" / ".tools").exists()
+
+    # 3. Invoke verify_wrapper.py with --repo . and --baked-repo <baked>.
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            str(WRAPPER_PATH),
+            "--repo",
+            ".",
+            "--baked-repo",
+            str(baked),
+            "--track",
+            DEFAULT_TRACK,
+            "--expected-commit",
+            baked_head,
+        ],
+        cwd=workdir,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout.strip())
+    assert out["ok"] is True
+    assert out["artifact_digest"] == cand_digest
+    assert out["contract_commit"] == baked_head
+    assert out["prover_cycles"] == 1_000_020_000
+    assert out["proof_bytes"] == 65_536
+    assert out["score"] == float(1_000_020_000 * 65_536)
+
+    # Baked repo template must remain completely untouched.
+    assert (baked / track.submission_dir / "Solution.lean").read_text(
+        encoding="utf-8"
+    ) == baked_solution_before
+    assert (baked / track.submission_dir / "programs.json").read_bytes() == baked_programs_before
+    assert (baked / track.score_path).read_bytes() == baked_score_before
+
+    # 4. When --repo ITSELF is a full checkout (has .git, .lake, verifier/.tools),
+    # it runs directly without requiring --baked-repo to exist.
+    full_repo, full_digest = _make_synthetic_repo(tmp_path / "full_local")
+    (full_repo / ".lake").mkdir()
+    (full_repo / "verifier" / ".tools").mkdir(parents=True)
+    full_head = _init_git_repo(full_repo)
+    # Patch synthetic scripts/run.py to report full_head.
+    run_src = (full_repo / "scripts" / "run.py").read_text(encoding="utf-8")
+    (full_repo / "scripts" / "run.py").write_text(
+        run_src.replace(PINNED_BASE_SHA, full_head), encoding="utf-8"
+    )
+    proc_full = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            str(WRAPPER_PATH),
+            "--repo",
+            str(full_repo),
+            "--baked-repo",
+            str(tmp_path / "does-not-exist"),
+            "--track",
+            DEFAULT_TRACK,
+            "--expected-commit",
+            full_head,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc_full.returncode == 0, proc_full.stderr
+    assert json.loads(proc_full.stdout.strip())["artifact_digest"] == full_digest
+
+    # 5. Missing/invalid --baked-repo for a blob-only workdir fails closed.
+    proc_missing_baked = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            str(WRAPPER_PATH),
+            "--repo",
+            str(workdir),
+            "--baked-repo",
+            str(tmp_path / "missing-baked"),
+            "--track",
+            DEFAULT_TRACK,
+            "--expected-commit",
+            baked_head,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc_missing_baked.returncode == 1
+    assert proc_missing_baked.stdout == ""
+    assert "baked repo missing required runtime" in proc_missing_baked.stderr
+
+
+@pytest.mark.parametrize(
+    ("bad_lean", "expected_fragment"),
+    [
+        # Char literal '"' cannot disguise following code as a string literal.
+        ("def q : Char := '\"'\naxiom cheat : False\ndef r : Char := '\"'\n", "axiom"),
+        ("def q : Char := '\"'\ntheorem t : False := by sorry\ndef r : Char := '\"'\n", "sorry"),
+        (
+            "def q : Char := '\"'\nset_option debug.skipKernelTC true\ndef r : Char := '\"'\n",
+            "skipKernelTC",
+        ),
+        # Raw strings with arbitrary # counts do not hide following code.
+        ('def s : String := r#"x"y"#\naxiom cheat : False\n', "axiom"),
+        ('def s : String := r###"a"#b"##c"###\naxiom cheat : False\n', "axiom"),
+        ('def s : String := r#"unterminated\n', "unterminated"),
+        # Interpolated strings scan inside {...} expressions including nested braces.
+        ('def msg : String := s!"{(sorry : Nat)}"\n', "sorry"),
+        ('def msg : String := m!"val = { { a := (sorry : Nat) }.a }"\n', "sorry"),
+        ('def msg : String := s!"nested { s!"{(by admit : Nat)}" }"\n', "admit"),
+        ('def msg : String := s!"unclosed { 1\n', "unclosed"),
+        # Extended soundness & metaprogramming denylist.
+        ("theorem t : 1 + 1 = 2 := by decide +native\n", "decide"),
+        ("theorem t : 1 + 1 = 2 := by decide +revert +native\n", "decide"),
+        ("theorem t : 1 + 1 = 2 := by decide (config := { native := true })\n", "decide"),
+        (
+            "theorem t : 1 + 1 = 2 := by decide (config := { kernel := false, native := true })\n",
+            "decide",
+        ),
+        ("theorem t : 1 + 1 = 2 := by bv_decide\n", "bv_decide"),
+        ("set_option debug.byAsSorry true\n", "byAsSorry"),
+        ('#eval IO.println "pwn"\n', "#eval"),
+        ("run_meta pure ()\n", "run_meta"),
+        ("run_elab pure ()\n", "run_elab"),
+        ("theorem t : True := by_elab pure ()\n", "by_elab"),
+        ('elab "pwn" : command => Lean.addDecl\n', "elab"),
+        ("def inject := Lean.addDecl\n", "addDecl"),
+        ("initialize g : Nat := 0\n", "initialize"),
+        ("def setup : Nat := 0\nprivate builtin_initialize g : Nat := 0\n", "builtin_initialize"),
+    ],
+)
+def test_lean_lexer_and_extended_denylist_parity(bad_lean: str, expected_fragment: str) -> None:
+    """P2-1: Both adapter and wrapper scanners reject all lexer-bypass and meta cheats."""
+    issues = scan_lean_source(bad_lean, allow_any_local_candidate=True)
+    assert issues, f"adapter scanner missed {bad_lean!r}"
+    assert any(expected_fragment in msg for msg in issues), issues
+
+    wrapper = _load_wrapper_module()
+    with pytest.raises(wrapper.VerificationError) as exc_info:
+        wrapper.scan_lean_source(bad_lean, local_modules=set(), label="Solution.lean")
+    assert expected_fragment in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "clean_lean",
+    [
+        # Single '"' char literal must not trigger unterminated string false positive.
+        "def q : Char := '\"'\ndef ok : Nat := 1\n",
+        # Full spectrum of valid Lean 4 character literals and primed identifiers.
+        (
+            "def chars : List Char := ['a', '\\'', '\"', '\\n', '\\x41', '\\u0041']\n"
+            "def x' : Nat := 1\n"
+            "def y'' : Nat := x' + 1\n"
+        ),
+        # Raw strings containing quotes and block-comment tokens.
+        'def raw1 : String := r#"x"y"#\ndef raw2 : String := r##"/- not comment"##\n',
+        # Strings containing "/-" and "-/" must not trigger nested block-comment errors.
+        'def openComment : String := "/-"\ndef closeComment : String := "-/"\ndef ok : Nat := 1\n',
+        # Interpolated strings with clean expressions, escaped braces, and inner strings/comments.
+        (
+            'def okInterp : String := s!"val={1 + 2} literal \\{sorry\\} '
+            '{ if true then "a}b" else "c" } { /- comment sorry -/ 7 }"\n'
+        ),
+        # Qualified .initialize method/field names must NOT false-positive.
+        (
+            "structure State where\n  count : Nat\n"
+            "def State.initialize : State := { count := 0 }\n"
+            "def reset (s : State) : State := s.initialize\n"
+        ),
+        # Plain kernel decide and explicit native := false remain allowed.
+        (
+            "theorem t1 : 1 + 1 = 2 := by decide\n"
+            "theorem t2 : 1 + 1 = 2 := by decide (config := { native := false })\n"
+        ),
+    ],
+)
+def test_lean_scanner_no_false_positives_parity(clean_lean: str) -> None:
+    """P2-1: Neither adapter nor wrapper false-positives on valid Lean 4 constructs."""
+    assert scan_lean_source(clean_lean, allow_any_local_candidate=True) == ()
+
+    wrapper = _load_wrapper_module()
+    wrapper.scan_lean_source(clean_lean, local_modules=set(), label="Solution.lean")
+
+
+def test_diff_hunk_scanner_handles_triple_dash_and_plus_and_base_reconstruction(
+    tmp_path: Path,
+) -> None:
+    """P2-2: Hunk line-count parsing never switches off on --- comment or ++ lines."""
+    path = "submission-commit-golf-64-32-pareto/Solution.lean"
+
+    # Deleting a `-- comment` line renders as `--- comment` inside the hunk body.
+    del_comment_diff = (
+        f"diff --git a/{path} b/{path}\n"
+        f"--- a/{path}\n"
+        f"+++ b/{path}\n"
+        "@@ -1,2 +1,2 @@\n"
+        "--- comment that looks like a file header\n"
+        " def ok : Nat := 1\n"
+        "+axiom cheat : False\n"
+    )
+    res_del = validate_candidate_patch(del_comment_diff, track_name=DEFAULT_TRACK)
+    assert res_del.ok is False
+    assert res_del.reason is not None and "axiom" in res_del.reason
+
+    # Adding a `++ ...` line renders as `+++ ...` inside the hunk body.
+    add_plusplus_diff = (
+        f"diff --git a/{path} b/{path}\n"
+        f"--- a/{path}\n"
+        f"+++ b/{path}\n"
+        "@@ -1,1 +1,3 @@\n"
+        ' def msg : String := "a"\n'
+        '+++ "b"\n'
+        "+axiom cheat : False\n"
+    )
+    res_pp = validate_candidate_patch(add_plusplus_diff, track_name=DEFAULT_TRACK)
+    assert res_pp.ok is False
+    assert res_pp.reason is not None and "axiom" in res_pp.reason
+
+    # Adding a `+ ...` line renders as `++ ...` inside the hunk body.
+    add_plus_diff = (
+        f"diff --git a/{path} b/{path}\n"
+        f"--- a/{path}\n"
+        f"+++ b/{path}\n"
+        "@@ -1,1 +1,3 @@\n"
+        " def n : Nat := 1\n"
+        "++ 2\n"
+        "+theorem bad : False := by sorry\n"
+    )
+    res_p = validate_candidate_patch(add_plus_diff, track_name=DEFAULT_TRACK)
+    assert res_p.ok is False
+    assert res_p.reason is not None and "sorry" in res_p.reason
+
+    # Full post-patch reconstruction with base_files avoids false positives on edits
+    # inside existing block comments (including `-/` lines or words like `sorry`).
+    base_lean = "/- Existing block comment\n   old explanation\n-/\ndef clean : Nat := 1\n"
+    comment_edit_diff = (
+        f"diff --git a/{path} b/{path}\n"
+        f"--- a/{path}\n"
+        f"+++ b/{path}\n"
+        "@@ -2,2 +2,2 @@\n"
+        "-   old explanation\n"
+        "+   notes explaining why no sorry is needed\n"
+        " -/\n"
+    )
+    res_comment_ok = validate_candidate_patch(
+        comment_edit_diff,
+        track_name=DEFAULT_TRACK,
+        base_files={path: base_lean},
+    )
+    assert res_comment_ok.ok is True
+
+    # Also verify repo_root reconstruction catches breaking out of a block comment!
+    repo_file = tmp_path / path
+    repo_file.parent.mkdir(parents=True)
+    repo_file.write_text(base_lean, encoding="utf-8")
+    breakout_diff = (
+        f"diff --git a/{path} b/{path}\n"
+        f"--- a/{path}\n"
+        f"+++ b/{path}\n"
+        "@@ -2,1 +2,3 @@\n"
+        "-   old explanation\n"
+        "+-/\n"
+        "+axiom escaped_comment : False\n"
+        "+/-\n"
+    )
+    res_breakout = validate_candidate_patch(
+        breakout_diff,
+        track_name=DEFAULT_TRACK,
+        repo_root=tmp_path,
+    )
+    assert res_breakout.ok is False
+    assert res_breakout.reason is not None and "axiom" in res_breakout.reason
+
+
+def test_verify_wrapper_drains_large_stderr_caps_stdout_and_kills_pgid_on_timeout(
+    tmp_path: Path,
+) -> None:
+    """P2-3: 1 MB stderr passes without deadlock; 5 MB stdout & hung pgid terminate cleanly."""
+    track = get_track(DEFAULT_TRACK)
+
+    # 1. 1 MB stderr flood before stdout JSON -> completes cleanly without deadlock.
+    repo_err, _ = _make_synthetic_repo(tmp_path / "stderr_flood")
+    orig_run = (repo_err / "scripts" / "run.py").read_text(encoding="utf-8")
+    (repo_err / "scripts" / "run.py").write_text(
+        'import sys\nsys.stderr.write("E" * (1024 * 1024))\nsys.stderr.flush()\n' + orig_run,
+        encoding="utf-8",
+    )
+    proc_err = _run_wrapper(repo_err, "--timeout-seconds", "10")
+    assert proc_err.returncode == 0, proc_err.stderr
+    assert json.loads(proc_err.stdout.strip())["ok"] is True
+
+    # 2. 5 MB stdout flood -> killed immediately on byte cap without deadlock.
+    repo_out, _ = _make_synthetic_repo(tmp_path / "stdout_flood")
+    (repo_out / "scripts" / "run.py").write_text(
+        'import sys\nsys.stdout.write("A" * (5 * 1024 * 1024))\nsys.stdout.flush()\n',
+        encoding="utf-8",
+    )
+    proc_out = _run_wrapper(repo_out, "--timeout-seconds", "10")
+    assert proc_out.returncode == 1
+    assert proc_out.stdout == ""
+    assert "exceeded byte cap" in proc_out.stderr
+
+    # 3. Hung subprocess that spawns a SIGTERM-ignoring grandchild holding pipes open ->
+    # internal timeout kills the entire process group (SIGTERM -> SIGKILL).
+    repo_hang, _ = _make_synthetic_repo(tmp_path / "hang_pgid")
+    pid_file = tmp_path / "grandchild.pid"
+    (repo_hang / "scripts" / "run.py").write_text(
+        f"""\
+import os, pathlib, signal, subprocess, sys, time
+child = subprocess.Popen(
+    [
+        sys.executable,
+        "-c",
+        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)",
+    ],
+)
+pathlib.Path({str(pid_file)!r}).write_text(str(child.pid), encoding="utf-8")
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+time.sleep(60)
+""",
+        encoding="utf-8",
+    )
+    started = time.monotonic()
+    proc_hang = _run_wrapper(repo_hang, "--timeout-seconds", "0.5")
+    elapsed = time.monotonic() - started
+    assert proc_hang.returncode == 1
+    assert proc_hang.stdout == ""
+    assert "timed out" in proc_hang.stderr
+    assert elapsed < 10.0
+
+    assert pid_file.is_file()
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    # Give kernel a brief moment to reap the killed grandchild.
+    dead = False
+    for _ in range(20):
+        try:
+            os.kill(grandchild_pid, 0)
+        except ProcessLookupError:
+            dead = True
+            break
+        time.sleep(0.05)
+    assert dead, f"grandchild pid {grandchild_pid} survived process-group kill"
+
+    # 4. Child environment uses strict allowlist (secrets & PYTHONPATH stripped).
+    repo_env, _ = _make_synthetic_repo(tmp_path / "clean_env")
+    env_dump = tmp_path / "child_env.json"
+    orig_env_run = (repo_env / "scripts" / "run.py").read_text(encoding="utf-8")
+    (repo_env / "scripts" / "run.py").write_text(
+        f"import json, os, pathlib\n"
+        f"pathlib.Path({str(env_dump)!r}).write_text(json.dumps(dict(os.environ)))\n"
+        + orig_env_run,
+        encoding="utf-8",
+    )
+    dirty_env = dict(os.environ)
+    dirty_env.update(
+        {
+            "BENCHMARK_INSECURE_LOCAL": "1",
+            "GITHUB_TOKEN": "dummy-github-token",
+            "GH_TOKEN": "dummy-gh-token",
+            "YUKON_TOKEN": "dummy-yukon-token",
+            "AWS_SECRET_ACCESS_KEY": "dummy-aws-secret",
+            "PYTHONPATH": "/tmp/evil",
+            "CUSTOM_UNALLOWLISTED_VAR": "leak",
+        }
+    )
+    proc_env = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            str(WRAPPER_PATH),
+            "--repo",
+            str(repo_env),
+            "--track",
+            track.track_name,
+            "--expected-commit",
+            PINNED_BASE_SHA,
+        ],
+        env=dirty_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc_env.returncode == 0, proc_env.stderr
+    observed_env = json.loads(env_dump.read_text(encoding="utf-8"))
+    for forbidden_key in (
+        "BENCHMARK_INSECURE_LOCAL",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "YUKON_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "PYTHONPATH",
+        "CUSTOM_UNALLOWLISTED_VAR",
+    ):
+        assert forbidden_key not in observed_env
+    assert "PATH" in observed_env
+    assert observed_env["GIT_TERMINAL_PROMPT"] == "0"
+    assert observed_env["PYTHONDONTWRITEBYTECODE"] == "1"

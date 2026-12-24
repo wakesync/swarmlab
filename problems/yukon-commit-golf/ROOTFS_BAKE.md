@@ -49,12 +49,21 @@ Run inside a Firecracker guest booted from `commit-golf-v1.ext4` with NO network
 - [ ] `systemctl --version` reports `>= 257` and `/sys/kernel/security/lsm` includes `landlock`.
 - [ ] `python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, "verifier"); from verify import linux_preflight, tools_env; linux_preflight(tools_env(Path(".").resolve()))'` exits `0` as user `golf`.
 - [ ] `git rev-parse HEAD` equals `2cd59c35e476e9280d63cc929d7e83a7658b3592` and `git status --porcelain` is clean.
-- [ ] Running the locked wrapper on baseline `commit-golf-64-32-pareto`:
+- [ ] Running the locked wrapper on baseline `commit-golf-64-32-pareto` directly against `/srv/commit-benchmark`:
   ```bash
   python3 -I -B /srv/swarmlab-verifier/verify_wrapper.py \
     --repo /srv/commit-benchmark \
     --track commit-golf-64-32-pareto \
     --expected-commit 2cd59c35e476e9280d63cc929d7e83a7658b3592
+  ```
+  and in Witness blob-workdir overlay mode (where `.` has no `.git`, `.lake`, or `verifier/.tools`, overlaying only `submission-commit-golf-64-32-pareto` onto a fresh writable staging copy of `/srv/commit-benchmark` without mutating it):
+  ```bash
+  python3 -I -B /srv/swarmlab-verifier/verify_wrapper.py \
+    --repo . \
+    --baked-repo /srv/commit-benchmark \
+    --track commit-golf-64-32-pareto \
+    --expected-commit 2cd59c35e476e9280d63cc929d7e83a7658b3592 \
+    --timeout-seconds 14400
   ```
   emits a single JSON line with `"ok": true`, `"direction": "minimize"`, `"score": 405449900236800.0`, `"prover_cycles": 3959471682`, `"proof_bytes": 102400`, `"binding_security_bits": 120`, `"hiding_security_bits": 120`.
 - [ ] Second replicate produces bit-for-bit identical canonical JSON (`min_witness_replicates=1` or `2` parity check).

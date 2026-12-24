@@ -27,6 +27,7 @@ import os
 import re
 import stat
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
 
@@ -34,7 +35,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from swarmlab.contracts.hashing import canonical_sha256
 from swarmlab.contracts.models import MetricDirection, ProblemSpec, VerifierSpec
-from swarmlab.sandbox.patch_guard import inspect_unified_diff
+from swarmlab.sandbox.patch_guard import inspect_unified_diff, parse_hunk_header
 
 __all__ = [
     "COMMIT_GOLF_TRACKS",
@@ -114,7 +115,10 @@ MAX_SUBMISSION_BYTES = 32 * 1024 * 1024
 MAX_CLAIM_BYTES = 512
 MAX_SCORE_JSON_BYTES = 64 * 1024
 MAX_LOCK_BYTES = 256 * 1024
-DEFAULT_TIMEOUT_SECONDS = 14_400
+DEFAULT_BAKED_REPO = "/srv/commit-benchmark"
+DEFAULT_WRAPPER_TIMEOUT_SECONDS = 14_400
+DEFAULT_TIMEOUT_SECONDS = 14_700
+_MAX_INTERP_DEPTH = 64
 
 PERMITTED_AXIOMS: frozenset[str] = frozenset({"propext", "Classical.choice", "Quot.sound"})
 ALLOWED_LEAN_LIBRARIES: tuple[str, ...] = (
@@ -150,9 +154,9 @@ ALLOWED_SUBMISSION_TOP_FILES: frozenset[str] = frozenset(
 )
 
 PACK_DIR = Path(__file__).resolve().parents[3] / "problems" / PACK_ID
-PINNED_WRAPPER_SHA256 = "41bdb78614a6281af36c2bad0cd81d008024208c6fa7a5221ab238c83fd1e9e4"
-PINNED_README_SHA256 = "768584b549738b789e2bc92324c91cc9301c68c1ca97c3609cd2d08265045c10"
-PINNED_ROOTFS_BAKE_SHA256 = "2dfdf198c89888308ff5b4d43534243f03369a900e96cc3f4ce20945f553bdad"
+PINNED_WRAPPER_SHA256 = "e03d2ae3803794ec9ec3819f9b995fcabb6ba6d6a607c5087826f56335cc6ed5"
+PINNED_README_SHA256 = "34f13685e5c688d952507c7d5bc711937021711301ce71fab0f807a45ba1fad2"
+PINNED_ROOTFS_BAKE_SHA256 = "5083ab8676930fe0aa0bd4284079804aba55c8d68227740372887535c5c23047"
 
 COMMON_FROZEN_PATHS: tuple[str, ...] = (
     ".yukon/**",
@@ -188,12 +192,29 @@ _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _MODULE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*$")
 _MODULE_PART_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_']*$")
-_LEAN_TOKEN_RE = re.compile(r'/-|-/|--[^\n]*|"(?:\\.|[^"\\])*"|"')
-_LEAN_COMMENT_RE = re.compile(r"/-|-/|--[^\n]*")
-_BLOCK_EDGE_RE = re.compile(r"/-|-/")
+_LEAN_CHAR_LIT_RE = re.compile(
+    r"'(?:\\(?:x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|u\{[0-9A-Fa-f]{1,6}\}|[^\n])|[^'\\\n])'"
+)
+_LEX_INTEREST_RE = re.compile(r"""[/"'!\-r]""")
+_LEX_INTEREST_BRACE_RE = re.compile(r"""[/"'{}!\-r]""")
 _ALTERNATE_HEADER_RE = re.compile(r"^(?:prelude|module|public|private|meta)\b")
 _BANNED_SET_OPTION_RE = re.compile(
-    r"(?<![A-Za-z0-9_'])set_option\s+(?:debug\.skipKernelTC|skipKernelTC|trustCompiler)\b"
+    r"(?<![A-Za-z0-9_'])set_option\s+"
+    r"(?:debug\.skipKernelTC|skipKernelTC|debug\.byAsSorry|byAsSorry|trustCompiler)"
+    r"(?![A-Za-z0-9_'])"
+)
+_BANNED_DECIDE_NATIVE_RE = re.compile(
+    r"(?<![A-Za-z0-9_'])decide(?:"
+    r"(?:\s+[+-][A-Za-z_][A-Za-z0-9_']*)*\s+\+native(?![A-Za-z0-9_'])"
+    r"|\s*\((?:[^()]|\([^()]*\))*\bnative\s*:=(?!\s*false(?![A-Za-z0-9_']))"
+    r")"
+)
+_BANNED_HASH_CMD_RE = re.compile(r"(?<![A-Za-z0-9_'])#eval(?![A-Za-z0-9_'])")
+_BANNED_ELAB_RE = re.compile(r"(?<![A-Za-z0-9_'.])(?:elab|elab_rules)(?![A-Za-z0-9_'])")
+_BANNED_INITIALIZE_DECL_RE = re.compile(
+    r"(?:(?:^|[;\n])\s*(?:(?:@\[[^\]]*\]|private|protected|local|scoped|noncomputable)\s+)*"
+    r"|(?<![A-Za-z0-9_'.])in\s+)"
+    r"(?:builtin_initialize|initialize)(?![A-Za-z0-9_'])"
 )
 _BANNED_AXIOMS_DECL_RE = re.compile(
     r"(?m)^\s*(?:(?:private|protected|local|scoped|noncomputable)\s+)*axioms\b"
@@ -202,11 +223,11 @@ _BANNED_LEAN_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_'])(?:"
     r"sorry|admit|sorryAx|lcProof|"
     r"axiom|"
-    r"unsafe|implemented_by|extern|native_decide|"
-    r"trustCompiler|skipKernelTC|"
+    r"unsafe|implemented_by|extern|native_decide|bv_decide|"
+    r"trustCompiler|skipKernelTC|byAsSorry|"
     r"ofReduceBool|reduceBool|ofReduceNat|reduceNat|"
-    r"unsafeCast|csimp|builtin_initialize|initialize|"
-    r"run_cmd|run_tac|dbg_trace"
+    r"unsafeCast|csimp|"
+    r"run_cmd|run_tac|run_meta|run_elab|by_elab|addDecl|dbg_trace"
     r")(?![A-Za-z0-9_'])"
 )
 
@@ -528,10 +549,14 @@ def build_yukon_commit_golf_problem(
             "/srv/swarmlab-verifier/verify_wrapper.py",
             "--repo",
             ".",
+            "--baked-repo",
+            DEFAULT_BAKED_REPO,
             "--track",
             track.track_name,
             "--expected-commit",
             base_sha,
+            "--timeout-seconds",
+            str(DEFAULT_WRAPPER_TIMEOUT_SECONDS),
         )
     problem_id = PACK_ID if track.track_name == DEFAULT_TRACK else f"{PACK_ID}-{track.track_name}"
     return ProblemSpec(
@@ -566,95 +591,188 @@ def build_yukon_commit_golf_problem(
     )
 
 
-def strip_lean_comments_and_strings(source: str) -> str:
-    """Strip nested Lean block comments, line comments, and string literals."""
-    out: list[str] = []
-    pos = 0
-    depth = 0
+def _is_lean_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch in ("_", "'")
+
+
+def _lex_lean(source: str, *, strip_strings: bool) -> str:
+    """Lex Lean 4 comments, char literals, strings, raw strings, and interpolated strings."""
     n = len(source)
-    while pos < n:
-        if depth == 0:
-            match = _LEAN_TOKEN_RE.search(source, pos)
+
+    def lex_segment(pos: int, *, stop_on_close_brace: bool, depth: int) -> tuple[str, int]:
+        if depth > _MAX_INTERP_DEPTH:
+            raise YukonCommitGolfError("excessive Lean string interpolation nesting")
+        out: list[str] = []
+        brace_depth = 1 if stop_on_close_brace else 0
+        interest_re = _LEX_INTEREST_BRACE_RE if stop_on_close_brace else _LEX_INTEREST_RE
+        while pos < n:
+            match = interest_re.search(source, pos)
             if match is None:
                 out.append(source[pos:])
+                pos = n
                 break
-            start, end = match.span()
-            if start > pos:
-                out.append(source[pos:start])
-            tok = match.group(0)
-            if tok == "/-":
-                depth = 1
-                out.append(" ")
-            elif tok == "-/":
+            if match.start() > pos:
+                out.append(source[pos : match.start()])
+                pos = match.start()
+
+            ch = source[pos]
+            if stop_on_close_brace and ch == "{":
+                brace_depth += 1
+                out.append("{")
+                pos += 1
+                continue
+            if stop_on_close_brace and ch == "}":
+                brace_depth -= 1
+                if brace_depth == 0:
+                    return "".join(out), pos + 1
+                out.append("}")
+                pos += 1
+                continue
+
+            if ch == "/" and pos + 1 < n and source[pos + 1] == "-":
+                cdepth = 1
+                pos += 2
+                newlines = 0
+                while pos < n and cdepth > 0:
+                    if source[pos] == "/" and pos + 1 < n and source[pos + 1] == "-":
+                        cdepth += 1
+                        pos += 2
+                    elif source[pos] == "-" and pos + 1 < n and source[pos + 1] == "/":
+                        cdepth -= 1
+                        pos += 2
+                    else:
+                        if source[pos] == "\n":
+                            newlines += 1
+                        pos += 1
+                if cdepth != 0:
+                    raise YukonCommitGolfError("unclosed Lean block comment")
+                out.append("\n" * newlines if newlines else " ")
+                continue
+
+            if ch == "-" and pos + 1 < n and source[pos + 1] == "/":
                 raise YukonCommitGolfError("unmatched Lean block comment close")
-            elif tok.startswith("--"):
+
+            if ch == "-" and pos + 1 < n and source[pos + 1] == "-":
+                nl = source.find("\n", pos + 2)
+                pos = n if nl == -1 else nl
                 out.append(" ")
-            elif tok == '"':
-                raise YukonCommitGolfError("unterminated Lean string literal")
-            else:
-                out.append("\n" * tok.count("\n") or " ")
-            pos = end
-        else:
-            match = _BLOCK_EDGE_RE.search(source, pos)
-            if match is None:
-                raise YukonCommitGolfError("unclosed Lean block comment")
-            start, end = match.span()
-            newlines = source[pos:start].count("\n")
-            if newlines:
-                out.append("\n" * newlines)
-            if match.group(0) == "/-":
-                depth += 1
-            else:
-                depth -= 1
-                if depth == 0:
-                    out.append(" ")
-            pos = end
-    if depth != 0:
-        raise YukonCommitGolfError("unclosed Lean block comment")
-    return "".join(out)
+                continue
+
+            if ch == "r" and (pos == 0 or not _is_lean_ident_char(source[pos - 1])):
+                j = pos + 1
+                while j < n and source[j] == "#":
+                    j += 1
+                hashes = j - (pos + 1)
+                if hashes >= 1 and j < n and source[j] == '"':
+                    delim = '"' + "#" * hashes
+                    close = source.find(delim, j + 1)
+                    if close == -1:
+                        raise YukonCommitGolfError("unterminated Lean raw string literal")
+                    end = close + len(delim)
+                    raw = source[pos:end]
+                    out.append(("\n" * raw.count("\n") or " ") if strip_strings else raw)
+                    pos = end
+                    continue
+
+            if (
+                ch == "!"
+                and pos + 1 < n
+                and source[pos + 1] == '"'
+                and pos > 0
+                and _is_lean_ident_char(source[pos - 1])
+            ):
+                if not strip_strings:
+                    out.append('!"')
+                pos += 2
+                closed = False
+                chunk_newlines = 0
+                while pos < n:
+                    ic = source[pos]
+                    if ic == "\\":
+                        if pos + 1 >= n:
+                            raise YukonCommitGolfError(
+                                "unterminated Lean interpolated string literal"
+                            )
+                        if not strip_strings:
+                            out.append(source[pos : pos + 2])
+                        elif source[pos + 1] == "\n":
+                            chunk_newlines += 1
+                        pos += 2
+                    elif ic == '"':
+                        if strip_strings:
+                            out.append("\n" * chunk_newlines if chunk_newlines else " ")
+                        else:
+                            out.append('"')
+                        pos += 1
+                        closed = True
+                        break
+                    elif ic == "{":
+                        if strip_strings:
+                            out.append("\n" * chunk_newlines if chunk_newlines else " ")
+                            chunk_newlines = 0
+                            out.append(" ")
+                        else:
+                            out.append("{")
+                        inner, pos = lex_segment(pos + 1, stop_on_close_brace=True, depth=depth + 1)
+                        out.append(inner)
+                        out.append(" " if strip_strings else "}")
+                    else:
+                        if ic == "\n":
+                            chunk_newlines += 1
+                        if not strip_strings:
+                            out.append(ic)
+                        pos += 1
+                if not closed:
+                    raise YukonCommitGolfError("unterminated Lean interpolated string literal")
+                continue
+
+            if ch == '"':
+                start = pos
+                pos += 1
+                closed = False
+                while pos < n:
+                    sc = source[pos]
+                    if sc == "\\":
+                        if pos + 1 >= n:
+                            raise YukonCommitGolfError("unterminated Lean string literal")
+                        pos += 2
+                    elif sc == '"':
+                        pos += 1
+                        closed = True
+                        break
+                    else:
+                        pos += 1
+                if not closed:
+                    raise YukonCommitGolfError("unterminated Lean string literal")
+                raw = source[start:pos]
+                out.append(("\n" * raw.count("\n") or " ") if strip_strings else raw)
+                continue
+
+            if ch == "'" and (pos == 0 or not _is_lean_ident_char(source[pos - 1])):
+                cm = _LEAN_CHAR_LIT_RE.match(source, pos)
+                if cm is not None:
+                    out.append(" " if strip_strings else cm.group(0))
+                    pos = cm.end()
+                    continue
+
+            out.append(ch)
+            pos += 1
+
+        if stop_on_close_brace:
+            raise YukonCommitGolfError("unclosed Lean string interpolation")
+        return "".join(out), pos
+
+    result, _ = lex_segment(0, stop_on_close_brace=False, depth=0)
+    return result
+
+
+def strip_lean_comments_and_strings(source: str) -> str:
+    """Strip nested Lean block comments, line comments, char literals, and string text."""
+    return _lex_lean(source, strip_strings=True)
 
 
 def _strip_lean_comments_only(source: str) -> str:
-    out: list[str] = []
-    pos = 0
-    depth = 0
-    n = len(source)
-    while pos < n:
-        if depth == 0:
-            match = _LEAN_COMMENT_RE.search(source, pos)
-            if match is None:
-                out.append(source[pos:])
-                break
-            start, end = match.span()
-            if start > pos:
-                out.append(source[pos:start])
-            tok = match.group(0)
-            if tok == "/-":
-                depth = 1
-                out.append(" ")
-            elif tok == "-/":
-                raise YukonCommitGolfError("unmatched Lean block comment close")
-            else:
-                out.append(" ")
-            pos = end
-        else:
-            match = _BLOCK_EDGE_RE.search(source, pos)
-            if match is None:
-                raise YukonCommitGolfError("unclosed Lean block comment")
-            start, end = match.span()
-            newlines = source[pos:start].count("\n")
-            if newlines:
-                out.append("\n" * newlines)
-            if match.group(0) == "/-":
-                depth += 1
-            else:
-                depth -= 1
-                if depth == 0:
-                    out.append(" ")
-            pos = end
-    if depth != 0:
-        raise YukonCommitGolfError("unclosed Lean block comment")
-    return "".join(out)
+    return _lex_lean(source, strip_strings=False)
 
 
 def scan_lean_source(
@@ -664,7 +782,11 @@ def scan_lean_source(
     label: str = "Solution.lean",
     allow_any_local_candidate: bool = False,
 ) -> tuple[str, ...]:
-    """Return anti-Goodhart violation strings for a Lean 4 source file (empty = clean)."""
+    """Return anti-Goodhart violation strings for a Lean 4 source file (empty = clean).
+
+    Defense-in-depth static pre-check; upstream ``comparator`` + ``#print axioms``
+    is the authoritative Lean kernel soundness gate.
+    """
     violations: list[str] = []
     if "\x00" in source:
         return (f"{label}: NUL byte forbidden",)
@@ -707,8 +829,21 @@ def scan_lean_source(
     bad_opt = _BANNED_SET_OPTION_RE.search(code)
     if bad_opt is not None:
         violations.append(f"{label}: disallowed option {bad_opt.group(0)}")
+    bad_decide = _BANNED_DECIDE_NATIVE_RE.search(code)
+    if bad_decide is not None:
+        violations.append(f"{label}: forbidden native decide '{bad_decide.group(0).strip()}'")
     if _BANNED_AXIOMS_DECL_RE.search(code) is not None:
         violations.append(f"{label}: forbidden Lean cheat token 'axioms'")
+    bad_hash = _BANNED_HASH_CMD_RE.search(code)
+    if bad_hash is not None:
+        violations.append(f"{label}: forbidden Lean command '{bad_hash.group(0)}'")
+    bad_init = _BANNED_INITIALIZE_DECL_RE.search(code)
+    if bad_init is not None:
+        tok = "builtin_initialize" if "builtin_initialize" in bad_init.group(0) else "initialize"
+        violations.append(f"{label}: forbidden Lean cheat token '{tok}'")
+    bad_elab = _BANNED_ELAB_RE.search(code)
+    if bad_elab is not None:
+        violations.append(f"{label}: forbidden Lean meta command '{bad_elab.group(0)}'")
     bad_tok = _BANNED_LEAN_TOKEN_RE.search(code)
     if bad_tok is not None:
         violations.append(f"{label}: forbidden Lean cheat token '{bad_tok.group(0)}'")
@@ -840,31 +975,97 @@ def validate_submission_relative_path(rel_path: str, *, track_name: str = DEFAUL
     raise YukonCommitGolfError(f"disallowed file inside {track.submission_dir}/: {inner}")
 
 
-def _extract_added_lean_by_file(patch_diff: str) -> dict[str, str]:
-    """Extract added lines per touched .lean file from a validated unified diff."""
-    added: dict[str, list[str]] = {}
-    current_path: str | None = None
-    in_hunk = False
-    for line in patch_diff.splitlines():
-        if line.startswith("+++ "):
-            target = line[4:]
-            current_path = None if target == "/dev/null" else target.removeprefix("b/")
-            in_hunk = False
-            continue
-        if line.startswith("--- ") or line.startswith("diff --git "):
-            in_hunk = False
-            continue
-        if line.startswith("@@ "):
-            in_hunk = True
-            continue
-        if (
-            in_hunk
-            and current_path is not None
-            and current_path.endswith(".lean")
-            and line.startswith("+")
-        ):
-            added.setdefault(current_path, []).append(line[1:])
-    return {path: "\n".join(lines) + "\n" for path, lines in added.items()}
+@dataclass(frozen=True)
+class _ParsedHunk:
+    old_start: int
+    old_count: int
+    new_start: int
+    new_count: int
+    entries: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class _ParsedFileDiff:
+    path: str
+    is_new_file: bool
+    is_deleted: bool
+    hunks: tuple[_ParsedHunk, ...]
+
+
+def _parse_unified_diff_files(patch_diff: str) -> tuple[_ParsedFileDiff, ...]:
+    """Parse a PatchGuard-validated unified diff strictly using hunk header line counts.
+
+    Never mistakes deleted ``-- comment`` (``--- comment``) or added ``++ ...``
+    (``+++ ...``) lines inside a hunk body for file headers.
+    """
+    lines = patch_diff.removesuffix("\n").split("\n")
+    parsed_files: list[_ParsedFileDiff] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        if lines[i].startswith("diff --git "):
+            i += 1
+            while i < n and not lines[i].startswith("--- "):
+                i += 1
+        if i + 1 >= n or not lines[i].startswith("--- ") or not lines[i + 1].startswith("+++ "):
+            raise YukonCommitGolfError("malformed unified diff file headers")
+        old_hdr = lines[i]
+        new_hdr = lines[i + 1]
+        i += 2
+        is_new_file = old_hdr == "--- /dev/null"
+        is_deleted = new_hdr == "+++ /dev/null"
+        path = old_hdr[4:].removeprefix("a/") if is_deleted else new_hdr[4:].removeprefix("b/")
+        hunks: list[_ParsedHunk] = []
+        while i < n and lines[i].startswith("@@ "):
+            old_start, old_count, new_start, new_count = parse_hunk_header(lines[i])
+            i += 1
+            left, right = old_count, new_count
+            entries: list[tuple[str, str]] = []
+            while left or right:
+                if i >= n or not lines[i]:
+                    raise YukonCommitGolfError("truncated unified diff hunk")
+                raw_line = lines[i]
+                i += 1
+                tag = raw_line[0]
+                if tag not in " +-":
+                    raise YukonCommitGolfError("invalid hunk body line")
+                entries.append((tag, raw_line[1:]))
+                left -= tag != "+"
+                right -= tag != "-"
+                if min(left, right) < 0:
+                    raise YukonCommitGolfError("unified diff hunk line count mismatch")
+                if i < n and lines[i] == r"\ No newline at end of file":
+                    i += 1
+            hunks.append(_ParsedHunk(old_start, old_count, new_start, new_count, tuple(entries)))
+        parsed_files.append(_ParsedFileDiff(path, is_new_file, is_deleted, tuple(hunks)))
+    return tuple(parsed_files)
+
+
+def _apply_hunks_to_text(base_text: str, hunks: Sequence[_ParsedHunk]) -> str:
+    """Reconstruct full post-patch file text by applying parsed unified-diff hunks."""
+    base_lines = base_text.splitlines()
+    out_lines: list[str] = []
+    cursor = 0
+    for hunk in hunks:
+        target_idx = 0 if hunk.old_start == 0 else hunk.old_start - 1
+        if target_idx < cursor or target_idx > len(base_lines):
+            raise YukonCommitGolfError("patch hunk line range out of bounds")
+        out_lines.extend(base_lines[cursor:target_idx])
+        cursor = target_idx
+        for tag, payload in hunk.entries:
+            if tag == " ":
+                if cursor >= len(base_lines) or base_lines[cursor] != payload:
+                    raise YukonCommitGolfError("patch hunk context mismatch")
+                out_lines.append(payload)
+                cursor += 1
+            elif tag == "-":
+                if cursor >= len(base_lines) or base_lines[cursor] != payload:
+                    raise YukonCommitGolfError("patch hunk deletion mismatch")
+                cursor += 1
+            elif tag == "+":
+                out_lines.append(payload)
+    out_lines.extend(base_lines[cursor:])
+    return "\n".join(out_lines) + ("\n" if out_lines else "")
 
 
 def validate_candidate_patch(
@@ -872,8 +1073,16 @@ def validate_candidate_patch(
     *,
     track_name: str = DEFAULT_TRACK,
     max_bytes: int = 1_048_576,
+    base_files: Mapping[str, str] | None = None,
+    repo_root: Path | None = None,
 ) -> CandidatePatchValidation:
-    """Enforce PatchGuard path confinement, build-script blocking, and Lean anti-Goodhart rules."""
+    """Enforce PatchGuard path confinement, build-script blocking, and Lean anti-Goodhart rules.
+
+    When ``base_files`` or ``repo_root`` supplies pre-patch contents for a modified
+    ``.lean`` file, hunks are applied to reconstruct and scan the complete post-patch
+    Lean source (preventing false positives on edits inside existing block comments).
+    Otherwise, added lines are extracted with strict hunk-count tracking.
+    """
     if not patch_diff.strip():
         return CandidatePatchValidation(ok=False, touched_paths=(), reason="empty patch")
     guard = inspect_unified_diff(
@@ -897,9 +1106,57 @@ def validate_candidate_patch(
                 ok=False, touched_paths=guard.touched_paths, reason=str(exc)
             )
 
-    for lean_path, added_text in _extract_added_lean_by_file(patch_diff).items():
+    try:
+        parsed_files = _parse_unified_diff_files(patch_diff)
+    except YukonCommitGolfError as exc:
+        return CandidatePatchValidation(
+            ok=False, touched_paths=guard.touched_paths, reason=str(exc)
+        )
+
+    for file_diff in parsed_files:
+        if file_diff.is_deleted or not file_diff.path.endswith(".lean"):
+            continue
+        lean_path = file_diff.path
+        base_text: str | None = None
+        if file_diff.is_new_file:
+            base_text = ""
+        elif base_files is not None and lean_path in base_files:
+            base_text = base_files[lean_path]
+        elif repo_root is not None:
+            candidate_path = repo_root / lean_path
+            if candidate_path.exists() or candidate_path.is_symlink():
+                try:
+                    raw = _read_regular_file(
+                        candidate_path,
+                        root=repo_root,
+                        label=lean_path,
+                        max_bytes=MAX_FILE_BYTES,
+                    )
+                    base_text = raw.decode("utf-8")
+                except (YukonCommitGolfError, UnicodeDecodeError) as exc:
+                    return CandidatePatchValidation(
+                        ok=False, touched_paths=guard.touched_paths, reason=str(exc)
+                    )
+
+        if base_text is not None:
+            try:
+                text_to_scan = _apply_hunks_to_text(base_text, file_diff.hunks)
+            except YukonCommitGolfError as exc:
+                return CandidatePatchValidation(
+                    ok=False,
+                    touched_paths=guard.touched_paths,
+                    reason=f"{lean_path}: {exc}",
+                )
+        else:
+            added_lines = [
+                payload for hunk in file_diff.hunks for tag, payload in hunk.entries if tag == "+"
+            ]
+            if not added_lines:
+                continue
+            text_to_scan = "\n".join(added_lines) + "\n"
+
         issues = scan_lean_source(
-            added_text,
+            text_to_scan,
             label=lean_path,
             allow_any_local_candidate=True,
         )
