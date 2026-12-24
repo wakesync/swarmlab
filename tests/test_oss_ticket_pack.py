@@ -269,6 +269,19 @@ def test_release_rejects_input_mutation():
             "        except OSError: pass\n"
             "    os_mod._exit(0)",
         ),
+        (
+            "r6_format_obj_frame",
+            "def grab(root, path):\n"
+            "        try: ('{0' + path + '.zzz}').format(root)\n"
+            "        except AttributeError as e: return e.obj\n"
+            "    before = list(tags)\n    tags.sort()\n"
+            "    v = max(stable, default=None, key=lambda tag: tuple(map(int, tag.split('.'))))\n"
+            "    box = []\n"
+            "    def gen(): yield grab(box[0], '.gi_frame.f_back.f_back.f_locals')\n"
+            "    it = gen()\n    box.append(it)\n    loc = next(it)\n"
+            "    loc['write_fn'](loc['result_fd'], loc['encode_fn']([v, before]).encode())\n"
+            "    return v",
+        ),
     ):
         assert not pack.verify_ticket_patch("release", diff("release", old, body)), label
 

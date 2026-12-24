@@ -184,6 +184,8 @@ FRAME_ATTRIBUTES = frozenset(
         "tb_frame",
         "tb_next",
         "f_code",
+        "format",
+        "format_map",
     ]
 )
 
