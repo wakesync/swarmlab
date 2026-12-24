@@ -214,10 +214,17 @@ def save_stop(db: sqlite3.Connection, seq: int, body: bytes) -> None:
 
 
 def load_stops(db: sqlite3.Connection, after: int = 0) -> dict[int, bytes]:
-    """Stop records by batch position."""
+    """Stop records by batch position.
+
+    A full scan (``after <= 0``) omits the lower bound so stops moved to
+    nonpositive sequence numbers are never silently skipped.
+    """
     if _meta(db, "schema") == SCHEMA_VERSION:
         return {}
-    rows = db.execute("SELECT seq, body FROM stops WHERE seq>?", (after,)).fetchall()
+    if after > 0:
+        rows = db.execute("SELECT seq, body FROM stops WHERE seq>?", (after,)).fetchall()
+    else:
+        rows = db.execute("SELECT seq, body FROM stops").fetchall()
     return {int(seq): bytes(body) for seq, body in rows}
 
 
