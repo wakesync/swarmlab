@@ -1034,18 +1034,68 @@ def _scan_rust(
     return "".join(out), ok
 
 
+def _file_references(code: str) -> Counter[str]:
+    """Count capabilities in complete masked files, never isolated diff fragments."""
+    counts: Counter[str] = Counter()
+    helpers = {"create", "read_file", "read_handed", "start_of"}
+    tokens = re.findall(r"::|\w+|\S", code)
+    shadows: list[set[str]] = [set()]
+    pending: dict[int, str] = {}
+    foreign_depth = 0
+    importing = False
+    for i, token in enumerate(tokens):
+        prev = tokens[i - 1] if i else ""
+        depth = len(shadows)
+        if token == "use":
+            importing = True
+        elif token == "{":
+            shadows.append(shadows[-1].copy())
+            if prev == "extern":
+                foreign_depth = depth + 1
+        elif token == "}" and depth > 1:
+            if depth == foreign_depth:
+                foreign_depth = 0
+            pending.pop(depth, None)
+            shadows.pop()
+        elif token == ";":
+            importing = False
+            if depth in pending:
+                shadows[-1].add(pending.pop(depth))
+        elif foreign_depth and token in ("fn", "static"):
+            counts[f"foreign:{token}:{' '.join(tokens[i + 1 : i + 3])}"] += 1
+        elif token in helpers:
+            # Only exempt explicit closure bindings, and only after the initializer.
+            if prev == "let" and tokens[i + 1 : i + 3] == ["=", "|"]:
+                pending[depth] = token
+            elif importing or prev == "::" or token not in shadows[-1]:
+                counts[token] += 1
+    return counts
+
+
 def _std_imports(code: str) -> Counter[str]:
-    modules = r"\b(net|fs|process|env)\b"
+    modules = r"\b(net|fs|process|env|os|io|path|ffi)\b"
     counts = Counter(re.findall(r"\b(?:std|core)\s*::\s*" + modules, code))
     for decl in _USE_DECL.finditer(code):
-        if re.search(r"\b(?:std|core)\b", decl[0]):
-            counts["restricted_import"] += len(re.findall(r"\bas\b|\*", decl[0]))
-            counts.update(re.findall(modules, decl[0]))
+        # Restore the parent path at each sibling in a grouped use tree.
+        parents: list[str] = []
+        parent = ""
+        for token in re.findall(r"::|\w+|\S", decl[0]):
+            if token == "{":
+                parents.append(parent)
+            elif token == "}" and parents:
+                parent = parents.pop()
+            elif token == ",":
+                parent = parents[-1] if parents else ""
+            elif token not in ("::", "self"):
+                if parent in ("std", "core") and (
+                    token in ("as", "*") or re.fullmatch(modules, token)
+                ):
+                    counts["restricted_import:" + token] += 1
+                parent = token
     for pattern in (
         r"\bextern\s+crate\b",
         r"\benv\s*::\s*(?:var|args)(?:_os)?\b",
-        r"\bcrate\s*::\s*(?:read_file|create)\b",
-        r"\b(?:read_file|create)\s*\(",
+        r"(?:\.|::)\s*(?:read_dir|read_link|metadata|symlink_metadata|exists|try_exists|canonicalize|is_file|is_dir|is_symlink)\b",
     ):
         counts[pattern] = len(re.findall(pattern, code))
     return counts
@@ -2344,7 +2394,9 @@ def fp2_rust_policy_preserved(problem: str, path: str, before: str, after: str) 
     if _rust_violation(problem, path, nonstr, added, removed + "\n" + added):
         return False
     # Count across unchanged boundaries without rejecting pre-existing uses.
-    return _rust_counts(problem, path, new) <= _rust_counts(problem, path, old)
+    return _file_references(new) <= _file_references(old) and _rust_counts(
+        problem, path, new
+    ) <= _rust_counts(problem, path, old)
 
 
 def fp2_violation(problem: str, delta: _FileDelta) -> bool:
