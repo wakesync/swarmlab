@@ -2909,6 +2909,12 @@ class WitnessScreenPolicy:
     timeout_seconds: int = 300
     margin_ratio: float = 0.0
     min_delta: float = 0.0
+    # Opt-in: ask the screen for the promotion floor less this noise allowance,
+    # instead of a plain margin around the reference. Never looser than the reference.
+    noise_allowance_ratio: float | None = None
+    # Share of would-be threshold rejections that get a full verify anyway.
+    audit_fraction: float = 0.0
+    audit_seed: int = 0
 
     def __post_init__(self) -> None:
         if (
@@ -2933,6 +2939,27 @@ class WitnessScreenPolicy:
             or self.min_delta < 0.0
         ):
             raise ValueError("WitnessScreenPolicy.min_delta must be finite and >= 0.0")
+        allowance = self.noise_allowance_ratio
+        if allowance is not None:
+            if isinstance(allowance, bool) or not math.isfinite(allowance) or allowance < 0.0:
+                raise ValueError(
+                    "WitnessScreenPolicy.noise_allowance_ratio must be finite and >= 0.0"
+                )
+            if self.margin_ratio or self.min_delta:
+                raise ValueError(
+                    "WitnessScreenPolicy.noise_allowance_ratio replaces margin_ratio and min_delta"
+                )
+        if isinstance(self.audit_fraction, bool) or not 0.0 <= self.audit_fraction <= 1.0:
+            raise ValueError("WitnessScreenPolicy.audit_fraction must be in 0.0..1.0")
+        if self.audit_fraction and allowance is None:
+            raise ValueError("WitnessScreenPolicy.audit_fraction requires noise_allowance_ratio")
+        if type(self.audit_seed) is not int:
+            raise ValueError("WitnessScreenPolicy.audit_seed must be an integer")
+
+    def audits(self, attempt_id: str) -> bool:
+        """Reproducible draw that does not depend on episode order or concurrency."""
+        digest = hashlib.sha256(f"{self.audit_seed}:{attempt_id}".encode()).digest()
+        return int.from_bytes(digest[:8], "big") < self.audit_fraction * 2**64
 
 
 @dataclass(frozen=True)
@@ -2958,8 +2985,14 @@ def _witness_screen_escalate(
     policy: WitnessScreenPolicy,
     direction: str,
     reference: float | None,
+    promotion: relay.Policy | None = None,
+    allow_equal: bool = False,
 ) -> tuple[bool, str]:
-    """Return ``(escalate_to_tier2, reason)`` for a Tier 1 Witness screen."""
+    """Return ``(escalate_to_tier2, reason)`` for a Tier 1 Witness screen.
+
+    An empty niche (``allow_equal``) has no promotion floor, so it always uses the
+    plain margin.
+    """
     if not screen.passed:
         return False, screen.reason or "screen failed"
     if not screen.security_acceptance:
@@ -2971,12 +3004,18 @@ def _witness_screen_escalate(
         return False, screen.reason or "screen metric missing or non-finite"
     if reference is None:
         return True, "no_reference"
+    threshold = relay.screen_threshold(
+        reference,
+        promotion or DEFAULT_POLICY,
+        minimize=direction == "minimize",
+        margin_ratio=policy.margin_ratio,
+        min_delta=policy.min_delta,
+        noise_allowance_ratio=None if allow_equal else policy.noise_allowance_ratio,
+    )
     if direction == "minimize":
-        threshold = reference + abs(reference) * policy.margin_ratio - policy.min_delta
         if screen.metric <= threshold:
             return True, "competitive"
         return False, f"screen metric {screen.metric:.6g} > threshold {threshold:.6g}"
-    threshold = reference - abs(reference) * policy.margin_ratio + policy.min_delta
     if screen.metric >= threshold:
         return True, "competitive"
     return False, f"screen metric {screen.metric:.6g} < threshold {threshold:.6g}"
@@ -4018,10 +4057,20 @@ class _FrontierReplay:
             if not a or a.patch_diff in self.seen:
                 continue
             candidate = measured_candidate(self.problem, a, samples, self.floor)
-            if not candidate or len(samples) < self.policy.quorum:
+            if not candidate:
+                continue
+            minimize = direction.value == "minimize"
+            if len(samples) < self.policy.quorum:
+                # A quorum stopped as lost is as final as a completed losing one, so
+                # the same patch cannot come back for another draw.
+                values = [r.metric_value for r in samples if r.metric_value is not None]
+                if len(values) > 1 and not relay.quorum_reachable(
+                    candidate, values, self.score, self.policy, minimize=minimize
+                ):
+                    self.seen.add(a.patch_diff)
                 continue
             self.seen.add(a.patch_diff)
-            if self.policy.accepts(candidate, self.score, direction.value == "minimize"):
+            if self.policy.accepts(candidate, self.score, minimize):
                 self.delta = compute_marginal_delta(direction, self.score, candidate.metric)
                 self.seed = candidate
                 self.score = candidate.metric
@@ -4989,6 +5038,7 @@ class LiveMicroVMAgent:
         niche_reference: NicheReferenceProbe | None = None,
         on_seed_committed: Callable[[str], None] | None = None,
         niche_update: Callable[[Attempt, str], NicheUpdate] | None = None,
+        futility_stop: bool = True,
     ) -> None:
         if (
             type(max_board_reads) is not int
@@ -5045,6 +5095,7 @@ class LiveMicroVMAgent:
         self._niche_reference = niche_reference
         self._on_seed_committed = on_seed_committed
         self._niche_update = niche_update
+        self._futility_stop = futility_stop
 
     @property
     def budget(self) -> BudgetMeter:
@@ -5813,6 +5864,70 @@ class LiveMicroVMAgent:
         )
         return verified[0].patch_diff if verified is not None else None
 
+    def _screen_decision(
+        self,
+        screen: WitnessScreenResult,
+        policy: WitnessScreenPolicy,
+        reference: float | None,
+        patch_diff: str,
+    ) -> tuple[bool, str, NicheReference | None]:
+        """Return ``(escalate, reason, niche)``, with ``niche`` set only when it decided."""
+        direction = self._problem.verifier.direction.value
+        escalated, reason = _witness_screen_escalate(
+            screen,
+            policy=policy,
+            direction=direction,
+            reference=reference,
+            promotion=self._policy,
+        )
+        if not escalated and self._niche_reference is not None:
+            target = self._niche_reference(patch_diff)
+            if target is not None:
+                niche_escalated, niche_reason = _witness_screen_escalate(
+                    screen,
+                    policy=policy,
+                    direction=direction,
+                    reference=target.reference,
+                    promotion=self._policy,
+                    allow_equal=target.allow_equal,
+                )
+                if niche_escalated:
+                    return True, f"niche_{niche_reason}", target
+        return escalated, reason, None
+
+    def _quorum_reachable(
+        self,
+        candidate: relay.SeedCandidate,
+        values: Sequence[float],
+        reference: float | None,
+        seen: set[str],
+    ) -> bool:
+        """Whether finishing the quorum could still promote on the frontier or in a niche.
+
+        Both references only get harder to beat while the run is in flight, so a
+        quorum that is lost now is still lost when it is published.
+        """
+        if self._policy.noise_floor_ratio > 1:
+            # Above 100% a better reference can have an easier bar, so nothing is final.
+            return True
+        minimize = self._problem.verifier.direction.value == "minimize"
+        if candidate.patch_diff not in seen and relay.quorum_reachable(
+            candidate, values, reference, self._policy, minimize=minimize
+        ):
+            return True
+        if self._niche_reference is None:
+            # Without a probe the niche bar is unknown, so never call it lost.
+            return self._niche_update is not None
+        target = self._niche_reference(candidate.patch_diff)
+        return target is not None and relay.quorum_reachable(
+            candidate,
+            values,
+            target.reference,
+            self._policy,
+            minimize=minimize,
+            allow_equal=target.allow_equal,
+        )
+
     def _submit(
         self,
         diff: DiffResult,
@@ -5896,6 +6011,7 @@ class LiveMicroVMAgent:
             parent_attempt_id=parent,
         )
         self._emit("oracle.started", {"attempt_id": attempt.attempt_id})
+        audited = False
 
         if self._witness_screen is not None:
             pre_decision = self._gate.inspect(problem, attempt.patch_diff)
@@ -5934,31 +6050,14 @@ class LiveMicroVMAgent:
                     check=check_cancelled,
                 )
                 reference = seed_candidate.metric if seed_candidate else effective_baseline
-                direction = problem.verifier.direction.value
-                escalated, screen_reason = _witness_screen_escalate(
-                    screen,
-                    policy=self._witness_screen,
-                    direction=direction,
-                    reference=reference,
+                screen_policy = self._witness_screen
+                escalated, screen_reason, niche_used = self._screen_decision(
+                    screen, screen_policy, reference, attempt.patch_diff
                 )
-                niche_reference_used: float | None = None
-                niche_key_used: str | None = None
-                if not escalated and self._niche_reference is not None:
-                    niche_target = self._niche_reference(attempt.patch_diff)
-                    if niche_target is not None:
-                        niche_escalated, niche_reason = _witness_screen_escalate(
-                            screen,
-                            policy=self._witness_screen,
-                            direction=direction,
-                            reference=niche_target.reference,
-                        )
-                        if niche_escalated:
-                            escalated = True
-                            screen_reason = f"niche_{niche_reason}"
-                            niche_reference_used = niche_target.reference
-                            niche_key_used = niche_target.niche_key
                 screen_payload: dict[str, object] = {
                     "attempt_id": attempt.attempt_id,
+                    # Rejected patches never reach the ledger. This makes repeats countable.
+                    "patch_sha256": sha256_utf8(attempt.patch_diff),
                     "passed": screen.passed,
                     "metric": screen.metric,
                     "reference": reference,
@@ -5967,12 +6066,53 @@ class LiveMicroVMAgent:
                     "vm_wall_ms": screen.vm_wall_ms,
                     "node": screen.node,
                 }
-                if niche_key_used is not None:
-                    screen_payload["niche_key"] = niche_key_used
-                    screen_payload["niche_reference"] = niche_reference_used
+                if niche_used is not None and niche_used.niche_key is not None:
+                    screen_payload["niche_key"] = niche_used.niche_key
+                    screen_payload["niche_reference"] = niche_used.reference
+                saved = False
+                if screen_policy.noise_allowance_ratio is not None:
+                    measured_reject = (
+                        not escalated
+                        and screen.passed
+                        and screen.security_acceptance
+                        and screen.metric is not None
+                        and math.isfinite(screen.metric)
+                    )
+                    default_escalated = (
+                        escalated
+                        or self._screen_decision(
+                            screen,
+                            replace(screen_policy, noise_allowance_ratio=None, audit_fraction=0.0),
+                            reference,
+                            attempt.patch_diff,
+                        )[0]
+                    )
+                    audited = measured_reject and screen_policy.audits(attempt.attempt_id)
+                    if audited:
+                        escalated = True
+                        screen_reason = f"audit: {screen_reason}"
+                    saved = default_escalated and not escalated
+                    screen_payload.update(
+                        escalated=escalated,
+                        reason=screen_reason,
+                        audit=audited,
+                        default_escalated=default_escalated,
+                    )
                 if screen.host_telemetry is not None:
                     screen_payload["host_telemetry"] = host_telemetry_compact(screen.host_telemetry)
                 self._emit("witness.screen", screen_payload)
+                if saved:
+                    # Only the first verify was certain to run under the default rule.
+                    self._emit(
+                        "witness.saved",
+                        {
+                            "attempt_id": attempt.attempt_id,
+                            "reason": "screen_below_promotion_bar",
+                            "replicate": 1,
+                            "quorum": self._policy.quorum,
+                            "reference": reference,
+                        },
+                    )
                 screen_hw = (
                     " | " + format_host_telemetry_brief(screen.host_telemetry)
                     if screen.host_telemetry is not None
@@ -6079,10 +6219,40 @@ class LiveMicroVMAgent:
                         break
                     traces.append(replicate_trace)
                     additional.append(sample)
-                    if not measured_candidate(
-                        problem, attempt, [receipt, sample], self._evidence_floor
-                    ):
+                    done = [receipt, *additional]
+                    partial = measured_candidate(problem, attempt, done, self._evidence_floor)
+                    if not partial:
                         break
+                    if not self._futility_stop or len(done) >= self._policy.quorum:
+                        continue
+                    # An older reference is easier to beat, so it is safe to keep.
+                    with contextlib.suppress(LedgerUnavailableError):
+                        seed, _, _, seen = guarded_frontier(
+                            self._ledger_root,
+                            problem,
+                            self._evidence_floor,
+                            self._policy,
+                            baseline_metric=effective_baseline,
+                            check=check_cancelled,
+                        )
+                        reference = seed.metric if seed else effective_baseline
+                    values = [r.metric_value for r in done if r.metric_value is not None]
+                    if self._quorum_reachable(partial, values, reference, seen):
+                        continue
+                    for replicate in range(len(done) + 1, self._policy.quorum + 1):
+                        self._emit(
+                            "witness.saved",
+                            {
+                                "attempt_id": attempt.attempt_id,
+                                "reason": "quorum_lost",
+                                "replicate": replicate,
+                                "quorum": self._policy.quorum,
+                                "reference": reference,
+                                "estimated_vm_wall_ms": sum(t.vm_wall_ms for t in traces)
+                                / len(traces),
+                            },
+                        )
+                    break
         samples = [receipt, *additional]
         measured = measured_candidate(problem, attempt, samples, self._evidence_floor)
         selected = next(
@@ -6209,6 +6379,8 @@ class LiveMicroVMAgent:
             "witness_node": trace.node,
             "witness_daemon_id": trace.daemon_id,
         }
+        if audited:
+            verdict_payload["screen_audit"] = True
         if trace.host_telemetry is not None:
             verdict_payload["host_telemetry"] = host_telemetry_compact(trace.host_telemetry)
         self._emit("oracle.verdict", verdict_payload)

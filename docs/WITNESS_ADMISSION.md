@@ -24,3 +24,19 @@ Use a private, writable local Linux filesystem, one coordinator, one directory a
 - Queue timeouts release reservations without publishing partial evidence, changing stalls or advancing the breaker. Monitor `backpressure_count` per hill. Other admission failures, including sustained probe failures or daemon identity changes, are infrastructure errors and count toward the breaker. Graceful stop drains accepted verification; forced cancellation abandons unpublished work.
 - Private `witness.admission` metric events report `stage`, `queue_wait_ms`, `verify_wall_ms`, `vm_wall_ms`, `retries_429`, `outcome` and the worker run ID when available. The fleet summary aggregates queue and RPC durations separately. Busy responses and backoff count as waiting, not execution.
 - Kernel locks vanish on process death, but remote VMs may survive. Fresh health probes hold back submissions at observed capacity and explicit HTTP 429s back off within the same deadline. Health is not atomic with POST. The cap is strict for cooperating live coordinator clients, not a distributed guarantee for orphaned or external work. Only worker-side pin admission is authoritative for physical capacity. No worker, quorum or attestation policy changes are required.
+
+## Stopping early
+
+A promotion always needs the full quorum. These rules only end work that cannot lead to one.
+
+- **Lost quorum (on by default).** After each replicate from the second on, the agent rereads the frontier and niche references and fills the missing replicates with the best finite value. If that still fails the promotion rule and the niche rule, the remaining replicates are skipped. The samples already taken are published as an under-quorum batch, which can never promote. The patch counts as judged, so resubmitting it does not buy another draw. `--no-witness-futility-stop` turns this off; the bakeoff planner always does, because its solve count needs full quorums. With a quorum of three this can only fire when a reference moves during the run: the first replicate has to win to start the quorum, and one win plus one loss is still open. Larger quorums stop on their own losses.
+- **Screen at the promotion bar (off by default).** `--witness-screen-noise-allowance-ratio A` makes the screen show the promotion floor less `A` times the reference, never looser than the reference itself. It replaces `--witness-screen-margin-ratio`. A niche with an incumbent uses the same rule against that incumbent. An empty niche has no floor and keeps the plain comparison. This can miss real wins, so choose `A` from measured screen noise.
+- **Audits.** `--witness-screen-audit-fraction F` sends that share of would-be rejections to a full verify. The draw depends only on `--witness-screen-audit-seed` and the attempt ID. An audited patch is judged by the normal rules and can promote. Screens that failed outright are never audited.
+
+`witness.saved` is emitted once per skipped replicate, with reason `quorum_lost` or `screen_below_promotion_bar`. A screen saving counts only the first verify, the one certain to have run. With the allowance set, `witness.screen` also reports `audit` and `default_escalated`, and an audited `oracle.verdict` has `screen_audit`. Every `witness.screen` carries `patch_sha256`, because rejected patches are not in the ledger.
+
+Replay recorded history under both rules, read-only:
+
+```bash
+uv run python -B scripts/replay_witness_rules.py RUN_DIR... --allowance 0.005
+```

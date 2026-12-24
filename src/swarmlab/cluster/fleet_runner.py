@@ -1210,6 +1210,7 @@ class FleetConfig:
     witness_admission_timeout_s: float = DEFAULT_WITNESS_ADMISSION_TIMEOUT_S
     witness_admission_group: str | None = None
     witness_screen: WitnessScreenPolicy | None = None
+    witness_futility_stop: bool = True
     referee_hook: TurnRefereeHook | None = None
     referee_hook_factory: Callable[[], TurnRefereeHook] | None = None
     niche_archive: bool = False
@@ -1483,6 +1484,46 @@ class _Frontier:
     summary: str
     updated_at: datetime
     seed: relay.SeedCandidate | None = None
+
+
+def niche_reference(archive: NicheArchive, patch_diff: str) -> NicheReference | None:
+    """Incumbent ``patch_diff`` must beat to enter ``archive``, or None if it cannot."""
+    if not is_substantive_unified_diff(patch_diff):
+        return None
+    descriptor = describe_unified_diff(patch_diff, axis=archive.config.axis)
+    if not descriptor.touched_paths:
+        return None
+    existing = archive.entries.get(descriptor.niche_key)
+    if existing is not None:
+        return NicheReference(
+            reference=existing.metric,
+            niche_key=descriptor.niche_key,
+            allow_equal=False,
+        )
+    if len(archive.entries) < archive.config.max_niches:
+        return NicheReference(
+            reference=archive.baseline_metric,
+            niche_key=descriptor.niche_key,
+            allow_equal=True,
+        )
+    best = archive.global_best()
+    non_best = [
+        item
+        for item in archive.entries.values()
+        if best is None or item.niche_key != best.niche_key
+    ]
+    if not non_best:
+        return None
+    minimize = archive.direction == "minimize"
+    worst = max(
+        non_best,
+        key=lambda e: (e.metric if minimize else -e.metric, e.attempt_id),
+    )
+    return NicheReference(
+        reference=worst.metric,
+        niche_key=descriptor.niche_key,
+        allow_equal=False,
+    )
 
 
 class FleetRunner:
@@ -2658,6 +2699,7 @@ class FleetRunner:
                     ),
                     on_seed_committed=(on_seed_committed if self._config.niche_archive else None),
                     niche_update=self._niche_update if self._config.niche_archive else None,
+                    futility_stop=self._config.witness_futility_stop,
                 )
                 try:
                     agent.witness_reservation = reservation
@@ -3052,46 +3094,13 @@ class FleetRunner:
 
     def _niche_reference_for_patch(self, patch_diff: str) -> NicheReference | None:
         """Return niche escalation target for ``patch_diff``, or None if not niche-eligible."""
-        if not self._config.niche_archive or not is_substantive_unified_diff(patch_diff):
+        if not self._config.niche_archive:
             return None
         with self._archive_lock:
             archive = self._archive
         if archive is None:
             return None
-        descriptor = describe_unified_diff(patch_diff, axis=archive.config.axis)
-        if not descriptor.touched_paths:
-            return None
-        existing = archive.entries.get(descriptor.niche_key)
-        if existing is not None:
-            return NicheReference(
-                reference=existing.metric,
-                niche_key=descriptor.niche_key,
-                allow_equal=False,
-            )
-        if len(archive.entries) < archive.config.max_niches:
-            return NicheReference(
-                reference=archive.baseline_metric,
-                niche_key=descriptor.niche_key,
-                allow_equal=True,
-            )
-        best = archive.global_best()
-        non_best = [
-            item
-            for item in archive.entries.values()
-            if best is None or item.niche_key != best.niche_key
-        ]
-        if not non_best:
-            return None
-        minimize = archive.direction == "minimize"
-        worst = max(
-            non_best,
-            key=lambda e: (e.metric if minimize else -e.metric, e.attempt_id),
-        )
-        return NicheReference(
-            reference=worst.metric,
-            niche_key=descriptor.niche_key,
-            allow_equal=False,
-        )
+        return niche_reference(archive, patch_diff)
 
     def _stored_niche(self, db: sqlite3.Connection) -> tuple[str, NicheArchive]:
         assert self._archive_path is not None
@@ -4194,6 +4203,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="Relative margin around incumbent/baseline allowed to escalate from Tier 1 to Tier 2 (default: 0.0).",
     )
     parser.add_argument(
+        "--witness-screen-noise-allowance-ratio",
+        type=float,
+        default=None,
+        help="Opt in to a screen threshold of the promotion floor less this ratio, never looser than the incumbent (default: off).",
+    )
+    parser.add_argument(
+        "--witness-screen-audit-fraction",
+        type=float,
+        default=0.0,
+        help="Share of would-be noise-allowance rejections verified anyway to estimate missed wins (default: 0.0).",
+    )
+    parser.add_argument(
+        "--witness-screen-audit-seed",
+        type=int,
+        default=0,
+        help="Seed for the reproducible audit draw (default: 0).",
+    )
+    parser.add_argument(
+        "--witness-futility-stop",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Stop a Witness quorum once no remaining replicate could make it promotable (default: on).",
+    )
+    parser.add_argument(
         "--referee-enabled",
         action="store_true",
         default=False,
@@ -4513,7 +4546,11 @@ def _witness_screen_from_args(args: argparse.Namespace) -> WitnessScreenPolicy |
     raw_cmd = cast(str | None, getattr(args, "witness_screen_cmd", None))
     timeout_s = int(getattr(args, "witness_screen_timeout_s", 300))
     margin_ratio = float(getattr(args, "witness_screen_margin_ratio", 0.0))
+    allowance = cast(float | None, getattr(args, "witness_screen_noise_allowance_ratio", None))
+    audit_fraction = float(getattr(args, "witness_screen_audit_fraction", 0.0))
     if raw_cmd is None:
+        if allowance is not None or audit_fraction:
+            raise ValueError("--witness-screen-* threshold options require --witness-screen-cmd")
         if timeout_s < 1 or timeout_s > 86400:
             raise ValueError("--witness-screen-timeout-s must be an integer in 1..86400")
         if not math.isfinite(margin_ratio) or margin_ratio < 0.0:
@@ -4529,6 +4566,9 @@ def _witness_screen_from_args(args: argparse.Namespace) -> WitnessScreenPolicy |
         command=parts,
         timeout_seconds=timeout_s,
         margin_ratio=margin_ratio,
+        noise_allowance_ratio=allowance,
+        audit_fraction=audit_fraction,
+        audit_seed=int(getattr(args, "witness_screen_audit_seed", 0)),
     )
 
 
@@ -4759,6 +4799,7 @@ def config_from_args(args: argparse.Namespace) -> FleetConfig:
             work_mib=args.work_mib if args.witness_work_mib is None else args.witness_work_mib,
         ),
         witness_screen=witness_screen,
+        witness_futility_stop=bool(getattr(args, "witness_futility_stop", True)),
         referee_hook_factory=referee_hook_factory,
         niche_archive=bool(getattr(args, "niche_archive", False)),
         niche_axis=cast(NicheAxis, getattr(args, "niche_axis", "path")),

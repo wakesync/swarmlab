@@ -215,6 +215,8 @@ def plan(spec: Spec, root: Path) -> list[Job]:
                     str(p.min_witness_replicates),
                     "--evidence-floor",
                     p.evidence_floor,
+                    # A solve needs a full quorum, even one that cannot promote.
+                    "--no-witness-futility-stop",
                 ]
                 models = a.rotation(seed)
                 for m in models:
