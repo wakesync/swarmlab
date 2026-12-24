@@ -9,7 +9,8 @@ _CLOSED = re.compile(
     r"(?<![a-z0-9])(?:max|plus|turbo|closed|proprietary|enterprise|commercial|api|ultra)(?![a-z0-9])",
     re.I,
 )
-_HOST = re.compile(r"^(?:together|fireworks|vllm|sglang|ollama|local)/")
+_CLOUD = re.compile(r"^(?:together|fireworks)/")
+_LOCAL = re.compile(r"^(?:vllm|sglang|ollama|local)/")
 # Bind publishers to families rather than stripping arbitrary known namespaces.
 _ORG = re.compile(
     r"^(?:qwen/(?=qwen)|meta-llama/(?=llama-)|deepseek(?:-ai)?/(?=deepseek-)|"
@@ -35,7 +36,9 @@ _SUFFIX = re.compile(rf"(?:-{_QUANT})?(?:[:@](?:free|{_QUANT}))?\Z")
 
 
 def _normalize(value: object) -> str:
-    return _ORG.sub("", _HOST.sub("", str(value).strip().lower()))
+    model = str(value).strip().lower()
+    host = _CLOUD.match(model) or _LOCAL.match(model)
+    return _ORG.sub("", model[host.end() :] if host else model)
 
 
 def is_closed_model(value: object) -> bool:
@@ -49,8 +52,8 @@ def open_identity(value: object) -> str | None:
     model = _normalize(value)
     if _CLOSED.search(model):
         return None
-    # Local deployments also use opaque revision tags, not public model aliases.
-    if _HOST.match(value.lower()):
-        model = re.sub(r"[:@][a-z0-9._-]+\Z", "", model)
     stem = _SUFFIX.sub("", model)
+    # Local size tags identify checkpoints. Reject all other opaque revisions.
+    if _LOCAL.match(value.lower()):
+        stem = re.sub(r":([0-9]+(?:\.[0-9]+)?b)\Z", r"-\1", stem)
     return stem if _OPEN.fullmatch(stem) else None

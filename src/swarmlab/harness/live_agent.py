@@ -1991,13 +1991,6 @@ _ROUTER_KEYS = ("served_model", "provider_model", "rights_class")
 _QUARANTINE = "closed_frontier_quarantined"
 
 
-_CLOSED_MODEL = re.compile(
-    r"claude|anthropic/|gpt-(?!oss)|gpt[45_]|o[1345]|openai/(?!gpt-oss)|gemini|google/|"
-    r"grok|x-?ai/|sonnet|opus|haiku|fable|astra|codex-mini|text-davinci",
-    re.IGNORECASE,
-)
-
-
 def escalation_rights_lane(model_name: str) -> Literal["open", "closed", "unknown"]:
     """Classify a model identifier for fail-closed escalation rights-lane checks."""
     if is_closed_model(model_name):
@@ -2052,7 +2045,7 @@ def _router_fields(
     rights = result.get("rights_class")
     if rights == "open_weight_oss":
         models = (result.get("served_model", ""), result.get("provider_model", ""))
-        if any(_CLOSED_MODEL.search(model) for model in models):
+        if any(is_closed_model(model) for model in models):
             result["rights_class"] = _QUARANTINE
         elif fields.get("provider_model_verified", True) is not True or any(
             model.lower() in ("", "unknown") for model in models
