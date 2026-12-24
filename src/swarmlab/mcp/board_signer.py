@@ -622,6 +622,14 @@ def _build_entries(
 # ---------------------------------------------------------------------------
 
 
+def _file_data(snapshot: SignedArenaSnapshot) -> bytes:
+    """The exact bytes of a snapshot file, or raise when no reader would accept them."""
+    data = canonical_json(snapshot.model_dump(mode="json")).encode("utf-8") + b"\n"
+    if len(data) > MAX_SNAPSHOT_BYTES:
+        raise BoardSignerError(f"snapshot is larger than {MAX_SNAPSHOT_BYTES} bytes")
+    return data
+
+
 def sign_snapshot(
     rows: Iterable[ArenaRow],
     *,
@@ -654,6 +662,7 @@ def sign_snapshot(
             ),
             signature_hex="0" * 128,
         )
+        _file_data(draft)  # The placeholder is as long as the signature.
         signature = key.sign(signing_bytes(SNAPSHOT_DOMAIN, draft, "signature_hex"))
     except BoardSignerError:
         raise
@@ -677,6 +686,8 @@ def _load_exact(record: SignedArenaSnapshot | Mapping[str, object] | str) -> Sig
     """
     try:
         if isinstance(record, str):
+            if len(record.encode("utf-8")) > MAX_SNAPSHOT_BYTES:
+                raise BoardSignerError(f"snapshot is larger than {MAX_SNAPSHOT_BYTES} bytes")
             raw = loads_strict(record)
         elif isinstance(record, BaseModel):
             raw = loads_strict(canonical_json(record.model_dump(mode="json")))
@@ -686,7 +697,7 @@ def _load_exact(record: SignedArenaSnapshot | Mapping[str, object] | str) -> Sig
         text = json.dumps(
             raw, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
         )
-        if text != canonical_json(parsed.model_dump(mode="json")):
+        if text.encode("utf-8") + b"\n" != _file_data(parsed):
             raise BoardSignerError("snapshot is not in normal form")
         return parsed
     except BoardSignerError:
@@ -843,9 +854,7 @@ def load_pack_pins(pack_dir: Path) -> PackPins:
 
 def write_snapshot(path: Path, snapshot: SignedArenaSnapshot) -> None:
     """Replace ``path`` atomically, without following symlinks."""
-    data = canonical_json(snapshot.model_dump(mode="json")).encode("utf-8") + b"\n"
-    if len(data) > MAX_SNAPSHOT_BYTES:
-        raise BoardSignerError(f"snapshot is larger than {MAX_SNAPSHOT_BYTES} bytes")
+    data = _file_data(snapshot)
     target = path.absolute()
     try:
         refuse_symlinks_in_path(target)

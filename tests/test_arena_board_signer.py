@@ -768,6 +768,28 @@ def test_ambiguous_json_is_refused(board: dict[str, Any]) -> None:
         assert not _ok(bad)
 
 
+def test_size_limit_applies_in_memory(
+    good: VerificationReceipt, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snapshot = _board(FAST, good)
+    text = _wire(snapshot).decode()
+    size = len(text.encode()) + 1  # The file ends with a newline.
+    forms = (snapshot, snapshot.model_dump(mode="json"), text)
+    monkeypatch.setattr(bs, "MAX_SNAPSHOT_BYTES", size)
+    assert _board(FAST, good) == snapshot
+    assert all(_ok(form) for form in forms)
+    assert _ok(text + "\n")
+    assert not _ok(text + "\n\n")
+    monkeypatch.setattr(bs, "MAX_SNAPSHOT_BYTES", size - 1)
+    with pytest.raises(bs.BoardSignerError, match="larger than"):
+        _board(FAST, good)
+    for form in forms:
+        with pytest.raises(bs.BoardSignerError, match="larger than"):
+            bs.check_signed_snapshot(
+                form, public_key_hex=BOARD_KEY.public_key_hex, trusted_witness_pubkeys=WITNESS
+            )
+
+
 # --- files ------------------------------------------------------------------
 
 
@@ -891,10 +913,12 @@ def test_cli_round_trip(tmp_path: Path, pack: str) -> None:
         PROBLEMS / "board.json",
         PROBLEMS / "flashprove" / ".." / pack / "board.json",
         tmp_path / os.path.relpath(pack_dir, tmp_path) / "board.json",
+        "//" + str(pack_dir.resolve()).lstrip("/") + "/board.json",
+        "//" + str(PROBLEMS.resolve()).lstrip("/") + "/board.json",
     ):
         done = _run(*sign, inside)
         assert (done.returncode, "problems directory" in done.stderr) == (1, True)
-        assert not inside.exists()
+        assert not Path(inside).exists()
     assert out.read_text() == signed
     assert key.read_text() == SEED.hex()
 
@@ -944,6 +968,29 @@ def test_cli_problem_pin_and_bad_arguments(tmp_path: Path) -> None:
     assert _run(*verify).returncode == 1
     assert _run(*verify, "--problem-pin", good_pin).returncode == 0
     assert _run(*args, "--signing-seed", SEED.hex()).returncode == 2
+
+
+@pytest.mark.slow
+def test_cli_never_quotes_bad_arguments(tmp_path: Path) -> None:
+    hostile = "\x1b[31mCanary"
+    out = tmp_path / "board.json"
+    sign: list[str | Path] = ["sign-snapshot", "--pack-dir", PROBLEMS / FAST, "--out", out]
+    sign += ["--receipts", tmp_path / "none", "--signing-key", tmp_path / "none"]
+    sign += ["--witness-public-key", WITNESS[0]]
+    for when in (hostile, "Canary", "", "1_0", " 1", "1.0", "0x10", "\u0661", "9" * 5000):
+        done = _run(*sign, f"--snapshot-time={when}")
+        assert (done.returncode, done.stdout) == (1, "")
+        assert done.stderr == "REFUSED: snapshot_time must be a base-10 integer\n"
+    for args in (
+        [hostile],
+        [*sign, f"--help={hostile}"],
+        [*sign, f"--{hostile}"],
+        [*sign, hostile],
+    ):
+        done = _run(*args)
+        assert (done.returncode, done.stdout) == (2, "")
+        assert "Canary" not in done.stderr and "\x1b" not in done.stderr
+    assert not out.exists()
 
 
 @pytest.mark.slow

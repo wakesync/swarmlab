@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 import time
 from collections.abc import Sequence
 from pathlib import Path
+from typing import NoReturn
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from spec_lock import check_all_problem_locks
@@ -39,7 +41,17 @@ from swarmlab.mcp.board_signer import (
 
 def _normal(path: Path) -> Path:
     """Resolve ``..`` lexically. Symlinks are refused where files are opened."""
-    return Path(os.path.normpath(path.absolute()))
+    normal = os.path.normpath(path.absolute())
+    # POSIX lets normpath keep exactly two leading slashes. Linux reads them as one.
+    return Path("/" + normal.lstrip("/"))
+
+
+def _snapshot_time(text: str | None) -> int:
+    if text is None:
+        return int(time.time())
+    if not re.fullmatch(r"-?[0-9]{1,20}", text, re.ASCII):
+        raise BoardSignerError("snapshot_time must be a base-10 integer")
+    return int(text)
 
 
 def _problem_pin(text: str) -> ProblemPin:
@@ -74,6 +86,7 @@ def _locked_pack(pack_dir: Path) -> PackPins:
 
 def _sign(args: argparse.Namespace) -> str:
     out: Path = args.out
+    snapshot_time = _snapshot_time(args.snapshot_time)
     for source in (args.signing_key, args.receipts):
         if out.exists() and source.exists() and os.path.samefile(out, source):
             raise BoardSignerError("--out would overwrite an input file")
@@ -87,7 +100,7 @@ def _sign(args: argparse.Namespace) -> str:
         pins=pins,
         key=key,
         trusted_witness_pubkeys=args.witness_public_key,
-        snapshot_time=int(time.time()) if args.snapshot_time is None else args.snapshot_time,
+        snapshot_time=snapshot_time,
         problem_pins=[_problem_pin(text) for text in args.problem_pin],
     )
     write_snapshot(out, snapshot)
@@ -111,10 +124,16 @@ def _verify(args: argparse.Namespace) -> str:
     )
 
 
+class _Parser(argparse.ArgumentParser):
+    """Subcommands inherit this class."""
+
+    def error(self, message: str) -> NoReturn:
+        # argparse quotes input in some messages: a mistyped option could precede a secret.
+        super().error("invalid or missing arguments")
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description=(__doc__ or "").partition("\n")[0], allow_abbrev=False
-    )
+    parser = _Parser(description=(__doc__ or "").partition("\n")[0], allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
 
     sign = commands.add_parser("sign-snapshot", allow_abbrev=False, help="sign a board")
@@ -127,7 +146,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     sign.add_argument("--signing-key", type=Path, required=True, help="seed file, mode 0600")
     sign.add_argument("--out", type=Path, required=True, help="snapshot file to replace")
-    sign.add_argument("--snapshot-time", type=int, help="Unix seconds (default: now)")
+    sign.add_argument("--snapshot-time", help="Unix seconds (default: now)")
 
     verify = commands.add_parser("verify-snapshot", allow_abbrev=False, help="verify offline")
     verify.add_argument("--snapshot", type=Path, required=True)
@@ -152,11 +171,7 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = _parser()
-    args, unknown = parser.parse_known_args(argv)
-    if unknown:
-        # Do not echo them: a mistyped option could be followed by a secret.
-        parser.error("unrecognized arguments")
+    args = _parser().parse_args(argv)
     try:
         print(_sign(args) if args.command == "sign-snapshot" else _verify(args))
     except BoardSignerError as exc:
