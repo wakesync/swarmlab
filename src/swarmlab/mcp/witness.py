@@ -134,7 +134,10 @@ class DataOnlyWitness:
         metric: float | None = None
         failure: str | None = None
         guard = screen_patch(attempt.patch_diff, problem, Limits().max_patch_bytes)
-        if problem != bounty.problem or attempt.base_sha != problem.base_sha:
+        if (
+            problem not in (bounty.problem, bounty.verification_problem)
+            or attempt.base_sha != problem.base_sha
+        ):
             verdict, failure = Verdict.ERROR, "attempt does not match the pinned bounty"
         elif not guard.ok:
             verdict, failure = Verdict.REJECTED_HOSTILE, guard.reason
@@ -180,6 +183,7 @@ def _bounty(
 ) -> BountySpec:
     files = {path: base}
     return BountySpec(
+        executes_code=False,
         problem=ProblemSpec(
             problem_id=bounty_id,
             title=title,
@@ -189,6 +193,7 @@ def _bounty(
             allowed_paths=(path,),
             frozen_paths=("verifier", "bounty.json"),
             verifier=VerifierSpec(
+                timeout_seconds=1800,
                 command=("python", "-m", "swarmlab.mcp.witness", "--bounty", bounty_id),
                 metric_key=metric_key,
                 direction=direction,

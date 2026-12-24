@@ -126,8 +126,16 @@ def _no_constants(name: str) -> object:
 class McpSession:
     """One client conversation. HTTP is stateless and so skips the initialize check."""
 
-    def __init__(self, service: BountyService, *, require_initialize: bool = True) -> None:
+    def __init__(
+        self,
+        service: BountyService,
+        *,
+        require_initialize: bool = True,
+        http_identity: str | None = None,
+    ) -> None:
         self._tools = build_tools(service)
+        self._identity = http_identity
+        self._service = service
         self._ready = not require_initialize
 
     def handle(self, raw: bytes) -> Reply | None:
@@ -209,7 +217,16 @@ class McpSession:
             raise RpcError(INVALID_PARAMS, _describe(exc)) from exc
         failed = False
         try:
-            payload = tool.run(args)
+            if (
+                self._identity is not None
+                and isinstance(args, (ClaimLeaseArgs, CommitPatchArgs, SubmitPatchArgs))
+                and args.contributor_id != self._identity
+            ):
+                raise McpError("unauthorized", "contributor not registered for this bearer")
+            if self._identity is not None and isinstance(args, SubmitPatchArgs):
+                payload = self._service.submit_patch(args, background=True)
+            else:
+                payload = tool.run(args)
         except McpError as exc:
             failed = True
             payload = {"error": {"code": exc.code, "message": exc.message}}
@@ -262,6 +279,7 @@ class McpHttpServer(ThreadingHTTPServer):
         service: BountyService,
         token: str | None,
         *,
+        contributor_id: str = "operator",
         request_timeout_s: float = 15.0,
     ) -> None:
         self.request_timeout_s = request_timeout_s
@@ -269,10 +287,17 @@ class McpHttpServer(ThreadingHTTPServer):
             raise ValueError("the HTTP token must have at least 16 characters")
         if token is None and not is_loopback(address[0]):
             raise ValueError("a non-loopback bind requires a bearer token")
-        self.session = McpSession(service, require_initialize=False)
+        self.service = service
+        self.session = McpSession(
+            service, require_initialize=False, http_identity=contributor_id if token else ""
+        )
         self.token = token
         self._slots = threading.BoundedSemaphore(self.max_connections)
         super().__init__(address, _HttpHandler)
+
+    def server_close(self) -> None:
+        super().server_close()
+        self.service.close()
 
     def process_request(self, request: Connection, client_address: object) -> None:
         if not self._slots.acquire(blocking=False):
