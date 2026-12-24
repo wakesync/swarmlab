@@ -622,12 +622,19 @@ def _build_entries(
 # ---------------------------------------------------------------------------
 
 
-def _file_data(snapshot: SignedArenaSnapshot) -> bytes:
-    """The exact bytes of a snapshot file, or raise when no reader would accept them."""
-    data = canonical_json(snapshot.model_dump(mode="json")).encode("utf-8") + b"\n"
+def _sized(text: str) -> bytes:
+    """``text`` as file bytes ending in a newline, or raise when no reader would accept them."""
+    data = text.encode("utf-8")
+    if not data.endswith(b"\n"):
+        data += b"\n"
     if len(data) > MAX_SNAPSHOT_BYTES:
         raise BoardSignerError(f"snapshot is larger than {MAX_SNAPSHOT_BYTES} bytes")
     return data
+
+
+def _file_data(snapshot: SignedArenaSnapshot) -> bytes:
+    """The exact bytes of a snapshot file, or raise when no reader would accept them."""
+    return _sized(canonical_json(snapshot.model_dump(mode="json")))
 
 
 def sign_snapshot(
@@ -686,13 +693,16 @@ def _load_exact(record: SignedArenaSnapshot | Mapping[str, object] | str) -> Sig
     """
     try:
         if isinstance(record, str):
-            if len(record.encode("utf-8")) > MAX_SNAPSHOT_BYTES:
-                raise BoardSignerError(f"snapshot is larger than {MAX_SNAPSHOT_BYTES} bytes")
-            raw = loads_strict(record)
+            source = record
         elif isinstance(record, BaseModel):
-            raw = loads_strict(canonical_json(record.model_dump(mode="json")))
+            source = canonical_json(record.model_dump(mode="json"))
         else:
-            raw = loads_strict(json.dumps(dict(record), allow_nan=False))
+            # Compact and unescaped, so the size is that of the file.
+            source = json.dumps(
+                dict(record), separators=(",", ":"), ensure_ascii=False, allow_nan=False
+            )
+        _sized(source)  # Refuse oversized input before parsing it.
+        raw = loads_strict(source)
         parsed = _parse_model(SignedArenaSnapshot, raw, "snapshot")
         text = json.dumps(
             raw, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False

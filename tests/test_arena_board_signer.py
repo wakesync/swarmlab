@@ -783,11 +783,23 @@ def test_size_limit_applies_in_memory(
     monkeypatch.setattr(bs, "MAX_SNAPSHOT_BYTES", size - 1)
     with pytest.raises(bs.BoardSignerError, match="larger than"):
         _board(FAST, good)
-    for form in forms:
+    parsed: list[str] = []
+    real_loads = bs.loads_strict
+
+    def spy(source: str) -> object:
+        parsed.append(source)
+        return real_loads(source)
+
+    monkeypatch.setattr(bs, "loads_strict", spy)
+    for form in (*forms, text + "\n"):
         with pytest.raises(bs.BoardSignerError, match="larger than"):
             bs.check_signed_snapshot(
                 form, public_key_hex=BOARD_KEY.public_key_hex, trusted_witness_pubkeys=WITNESS
             )
+    assert parsed == []  # Oversized input is refused before it is parsed.
+    monkeypatch.setattr(bs, "MAX_SNAPSHOT_BYTES", size)
+    assert all(_ok(form) for form in forms)
+    assert len(parsed) == len(forms)  # The spy does see input that fits.
 
 
 # --- files ------------------------------------------------------------------
