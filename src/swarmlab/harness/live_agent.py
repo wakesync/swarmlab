@@ -111,6 +111,7 @@ from swarmlab.contracts.models import SCAN_FAILED, SCAN_TIMEOUT
 from swarmlab.core import relay
 from swarmlab.core.map_elites import describe_unified_diff
 from swarmlab.harness.freehand import ResourceMeter, neutralize_prompt_labels
+from swarmlab.harness.reasoning import parse_message, request_messages, safe_reasoning
 from swarmlab.harness.reference_bench import (
     bench_command,
     bench_guidance,
@@ -1657,6 +1658,7 @@ class ChatCompletion:
     finish_reason: str | None
     latency_ms: int
     model: str
+    reasoning_content: str | None = None
 
 
 class ChatClient(Protocol):
@@ -1879,7 +1881,7 @@ class OpenAICompatibleLLMClient:
     ) -> dict[str, object]:
         payload: dict[str, object] = {
             "model": self._model,
-            "messages": [dict(m) for m in messages],
+            "messages": request_messages(messages),
             self._max_tokens_field: self._max_tokens,
         }
         if tools:
@@ -1983,7 +1985,7 @@ class OpenAICompatibleLLMClient:
         if not isinstance(message_raw, dict):
             raise LLMClientError("chat completion choice missing message")
         message = cast(dict[str, object], message_raw)
-        content = message.get("content")
+        content, reasoning = parse_message(message, (self._api_key,) if self._api_key else ())
         calls: list[ChatToolCall] = []
         raw_calls = message.get("tool_calls")
         if isinstance(raw_calls, list):
@@ -2014,7 +2016,8 @@ class OpenAICompatibleLLMClient:
         finish_reason = choice.get("finish_reason")
         model = obj.get("model")
         return ChatCompletion(
-            content=content if isinstance(content, str) else None,
+            content=content,
+            reasoning_content=reasoning,
             tool_calls=tuple(calls),
             usage=usage,
             finish_reason=finish_reason if isinstance(finish_reason, str) else None,
@@ -3336,13 +3339,23 @@ class RecordedAttempt:
 TRANSCRIPTS_DIR = "transcripts"
 
 
-def _scrub_json(value: object, limit: int) -> object:
+def _scrub_json(value: object, limit: int, secrets: Sequence[str] = ()) -> object:
     if isinstance(value, str):
         return _scrubbed(value, limit)
     if isinstance(value, dict):
-        return {str(k): _scrub_json(v, limit) for k, v in cast(dict[object, object], value).items()}
+        fields = cast(dict[object, object], value)
+        cleaned = {
+            str(k): _scrub_json(v, limit, secrets)
+            for k, v in fields.items()
+            if k != "reasoning_content"
+        }
+        # Keep the full scrubbed field identical to the hashed step; replay
+        # applies its own size limit and rejects clipped assistant targets.
+        if reasoning := safe_reasoning(fields.get("reasoning_content"), secrets):
+            cleaned["reasoning_content"] = reasoning
+        return cleaned
     if isinstance(value, (list, tuple)):
-        return [_scrub_json(v, limit) for v in cast(Sequence[object], value)]
+        return [_scrub_json(v, limit, secrets) for v in cast(Sequence[object], value)]
     if isinstance(value, float) and not math.isfinite(value):
         return None
     return value
@@ -3929,10 +3942,20 @@ def record_live_attempt(
         niche_commit=niche_commit,
     )
     try:
+        guarded_steps = [
+            step.model_copy(
+                update={
+                    "reasoning_content": safe_reasoning(step.reasoning_content, sensitive_values)
+                }
+            )
+            if step.reasoning_content
+            else step
+            for step in steps
+        ]
         trajectory = build_trajectory(
             attempt,
             receipt,
-            steps,
+            guarded_steps,
             prompt_text,
             delta,
             reference_best=reward_reference,
@@ -3952,7 +3975,7 @@ def record_live_attempt(
             "median": candidate.metric if candidate else None,
             "promoted": promoted,
             "prompt_text": _scrubbed(prompt_text, 262_144),
-            "transcript": _scrub_json(dict(transcript), 65_536),
+            "transcript": _scrub_json(dict(transcript), 65_536, sensitive_values),
         }
         path = ledger_root / TRANSCRIPTS_DIR / f"{trajectory.trajectory_id}.json"
         _atomic_write(path, (json.dumps(payload, sort_keys=True, indent=1) + "\n").encode("utf-8"))
@@ -4951,7 +4974,9 @@ class LiveMicroVMAgent:
                     hinter.start(turn + 1)
                 try:
                     try:
-                        completion = self._llm.complete(messages, tools=tools, budget=self._budget)
+                        completion = self._llm.complete(
+                            request_messages(messages), tools=tools, budget=self._budget
+                        )
                     finally:
                         if hinter:
                             hinter.end(turn + 1)
@@ -5232,11 +5257,15 @@ class LiveMicroVMAgent:
                 }
                 for c in calls
             ]
+        reasoning = safe_reasoning(completion.reasoning_content, self._sensitive_values)
+        if reasoning:
+            assistant["reasoning_content"] = reasoning
         messages.append(assistant)
         steps.append(
             ToolStep(
                 step_index=len(steps),
                 tool_name="llm.turn",
+                reasoning_content=reasoning,
                 input_summary=f"model={completion.model} finish_reason={completion.finish_reason}",
                 output_summary=_scrubbed(
                     json.dumps(

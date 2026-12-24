@@ -204,6 +204,8 @@ def _assert_no_residual_secrets(record: TrajectoryRecord) -> None:
         fields_to_check.append((f"steps[{idx}].tool_name", step.tool_name))
         fields_to_check.append((f"steps[{idx}].input_summary", step.input_summary))
         fields_to_check.append((f"steps[{idx}].output_summary", step.output_summary))
+        if step.reasoning_content:
+            fields_to_check.append((f"steps[{idx}].reasoning_content", step.reasoning_content))
     for field_name, text in fields_to_check:
         _, hits = scrub_text(text)
         if hits:
@@ -226,6 +228,8 @@ def _assert_no_content_leakage(
     for idx, step in enumerate(record.steps):
         fields.append((f"steps[{idx}].input_summary", step.input_summary))
         fields.append((f"steps[{idx}].output_summary", step.output_summary))
+        if step.reasoning_content:
+            fields.append((f"steps[{idx}].reasoning_content", step.reasoning_content))
     for field_name, text in fields:
         # Keep the original view too: a leading operator can belong to the source.
         plain = _normalize_for_leak_check(text)

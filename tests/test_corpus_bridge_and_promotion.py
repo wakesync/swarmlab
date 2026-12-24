@@ -5392,3 +5392,93 @@ def test_duplicate_provenance(tmp_path: Path, reverse: bool, served: str) -> Non
     path.write_text("\n".join(map(json.dumps, rows)))
     with pytest.raises(ValueError, match="contradictory rights_class"):
         build_corpus(path, tmp_path / "bad", BridgeConfig())
+
+
+@pytest.mark.parametrize(
+    ("note", "tamper", "reason"),
+    [
+        ("compare results", False, None),
+        ("def f(token: str):\n    return token", False, None),
+        ("class A:\n    token: str\n    count: int", False, None),
+        ("token = tokens[i]\ni += 1", False, None),
+        ("secret = None\nif secret is None:\n    return", False, None),
+        ("h\n    f_" + "Q" * 24, False, "redacted_target"),
+        ("private fi\nxture", False, "redacted_target"),
+        ("git@github.com:wakesync/swarmlab.git", False, None),
+        (
+            "/home/" + "shad0w/projects/swarmlab/src/foo.py user@example.com 127.0.0.1:8080",
+            False,
+            None,
+        ),
+        ("sk-" + "proj-" + "B" * 48, False, "redacted_target"),
+        ("Bearer " + "B" * 24, False, "redacted_target"),
+        ("postgres://user:example@localhost/db", False, "redacted_target"),
+        (
+            "-----BEGIN " + "PRIVATE KEY-----\nfixture\n-----END PRIVATE KEY-----",
+            False,
+            "redacted_target",
+        ),
+        ("compare results", True, "transcript_mismatch"),
+        ("hf_" + "Q" * 24, False, "redacted_target"),
+        ("private fixture", False, "redacted_target"),
+    ],
+)
+def test_reasoning_harvest_replay(
+    tmp_path: Path, note: str, tamper: bool, reason: str | None
+) -> None:
+    steps = _episode("ls")
+    messages = _messages(steps)
+    steps[1]["reasoning_content"] = note
+    messages[2]["reasoning_content"] = "changed" if tamper else note
+    run = tmp_path / "run"
+    _make_r5_e2e_run(run, attempt_id="att_note", steps=steps, messages=messages)
+    source = tmp_path / "harvest.jsonl"
+    harvest_to_jsonl([run], source, HarvestConfig(extra_secrets=("private fixture",)))
+    out = tmp_path / "corpus"
+    report = build_corpus(source, out, BridgeConfig(val_ratio=0))
+    if reason:
+        assert report.chat_drops_by_reason == {reason: 1}
+        assert report.sft_train_count == 0
+        if not tamper:
+            assert note not in source.read_text()
+    else:
+        assert report.sft_train_count == 1
+        chat = json.loads((out / "sft_train.jsonl").read_text())["messages"]
+        assert chat[2]["reasoning_content"] == (
+            "[REDACTED:home_path]/projects/swarmlab/src/foo.py "
+            "[REDACTED:email] [REDACTED:private_ip]"
+            if note.startswith("/home/")
+            else note
+        )
+        assert "reasoning_content" not in chat[4]
+        assert note not in (out / "rlvr_tasks.jsonl").read_text()
+
+
+def test_dpo_uses_visible_decision_not_reasoning(tmp_path: Path) -> None:
+    win, loss = _episode("ls"), _episode("ls")
+    for steps, label in ((win, "good"), (loss, "bad")):
+        steps[1]["reasoning_content"] = label
+        steps[3]["reasoning_content"] = label + " finish"
+        steps[3]["output_summary"] = str(steps[3]["output_summary"]).replace("Checking", label)
+    source = tmp_path / "input.jsonl"
+    source.write_text(
+        json.dumps(_make_trace_dict(tool_trace=win))
+        + "\n"
+        + json.dumps(
+            _make_trace_dict(
+                attempt_id="other",
+                receipt_id="other_receipt",
+                split="rlvr_negative",
+                verdict="fail",
+                reward=-0.5,
+                patch_diff="+other",
+                tool_trace=loss,
+            )
+        )
+        + "\n"
+    )
+    build_corpus(source, tmp_path / "out", BridgeConfig(val_ratio=0, include_dpo=True))
+    row = json.loads((tmp_path / "out/dpo_train.jsonl").read_text())
+    assert row["chosen"][0]["reasoning_content"] == "good finish"
+    assert row["rejected"][0]["reasoning_content"] == "bad finish"
+    assert "reasoning_content" not in row["prompt"][2]

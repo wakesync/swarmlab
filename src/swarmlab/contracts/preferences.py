@@ -5,6 +5,7 @@ import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 
+from swarmlab.contracts._telemetry_text import has_credential_marker
 from swarmlab.contracts.models import MetricDirection, TrajectoryRecord, Verdict
 
 
@@ -51,6 +52,16 @@ def preference_lines(
                 "chosen_trajectory_id": winner.trajectory_id,
                 "rejected_trajectory_id": loser.trajectory_id,
             }
+            for side, record in (("chosen", winner), ("rejected", loser)):
+                turns = [
+                    {"step_index": step.step_index, "reasoning_content": step.reasoning_content}
+                    for step in record.steps
+                    if step.tool_name == "llm.turn"
+                    and step.reasoning_content
+                    and not has_credential_marker(step.reasoning_content)
+                ]
+                if turns:
+                    pair_payload[f"{side}_reasoning"] = turns
             sort_key = (
                 problem_id,
                 base_sha,

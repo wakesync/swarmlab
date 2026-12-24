@@ -435,3 +435,52 @@ def test_offline_direction_trust_boundary(tmp_path: Path) -> None:
     verify_trace(root, scrub_text)
     with pytest.raises(ValueError, match="direction mismatch"):
         verify_trace(root, scrub_text, expected_directions=trusted)
+
+
+def test_reasoning_identity_and_bundle(tmp_path: Path) -> None:
+    from swarmlab.contracts import ToolStep
+    from swarmlab.harness.trajectories import TrajectoryExporter
+
+    seed(tmp_path)
+    store = LedgerStore(tmp_path / "ledger")
+    winner = next(t for t in store.list_trajectories() if t.verdict == Verdict.PASS)
+    step = ToolStep(step_index=0, tool_name="llm.turn", input_summary="", output_summary="{}")
+    assert step.model_dump() == dict(
+        step_index=0,
+        tool_name="llm.turn",
+        input_summary="",
+        output_summary="{}",
+        exit_code=None,
+        duration_ms=0,
+    )
+
+    def variant(note: str | None) -> TrajectoryRecord:
+        row = winner.model_copy(
+            update={"steps": (step.model_copy(update={"reasoning_content": note}),)}
+        )
+        return row.model_copy(update={"trajectory_id": compute_trajectory_id(row)})
+
+    assert (
+        variant(None).trajectory_id == variant("").trajectory_id != variant("inspect").trajectory_id
+    )
+    store.save_trajectory(variant("inspect"))
+    out = tmp_path / "full"
+    build_trace(
+        tmp_path / "ledger",
+        out,
+        "run-1",
+        DetailLevel.FULL,
+        None,
+        None,
+        TOKENS[-1:],
+        scrub_text,
+        _datasets,
+        all_problems=True,
+    )
+    _, data = verify_trace(out, scrub_text, TOKENS[-1:])
+    for name in ("rlvr", "sft", "dpo"):
+        assert b'"reasoning_content": "inspect"' in data[f"datasets/{name}.jsonl"]
+    secret = "hf_" + "Z" * 24
+    target = tmp_path / "unsafe.jsonl"
+    TrajectoryExporter.export_rlvr_jsonl([variant(secret)], target)
+    assert secret not in target.read_text()

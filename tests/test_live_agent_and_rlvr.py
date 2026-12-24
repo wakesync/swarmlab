@@ -4931,3 +4931,87 @@ def honest(run, cmd, cores):
     assert "bench deadline exceeded or killed (124/137, possibly OOM)" in result.observation
     assert "building" in result.observation and "waiting" in result.observation
     assert toolbox.execute("bash", {"cmd": "test -f slow"}).exit_code == 0
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        ({"reasoning_content": "first", "reasoning": "alias"}, "first"),
+        ({"reasoning_details": [{"type": "reasoning.text", "text": "detail"}]}, "detail"),
+        (
+            {"reasoning": [{"thinking": "hf_" + "Q" * 12 + " "}, {"thinking": " " + "Q" * 12}]},
+            "[REDACTED]",
+        ),
+        ({"reasoning": "long " * 8000}, None),
+        ({"reasoning": "second"}, "second"),
+        (
+            {"reasoning": {"summary": [{"type": "summary_text", "text": "one"}, {"text": "two"}]}},
+            "one\ntwo",
+        ),
+        (
+            {
+                "content": [
+                    {"type": "thinking", "thinking": "note", "signature": "opaque"},
+                    {"type": "redacted_thinking", "data": "opaque"},
+                    {"type": "text", "text": "visible"},
+                ]
+            },
+            "note",
+        ),
+        ({"reasoning_content": "   "}, None),
+        ({}, None),
+        ({"reasoning": "hf_" + "x" * 24}, "[REDACTED]"),
+        (
+            {
+                "reasoning": "-----BEGIN "
+                + "PRIVATE KEY-----\ncanary\n-----END "
+                + "PRIVATE KEY-----"
+            },
+            "[REDACTED]",
+        ),
+    ],
+)
+def test_reasoning_parse(fields: dict[str, object], expected: str | None) -> None:
+    client = OpenAICompatibleLLMClient.local_gateway("example")
+    message = {"content": "visible", **fields}
+    completion = client._parse_completion({"choices": [{"message": message}]}, 1)
+    assert completion.content == "visible"
+    assert completion.reasoning_content == expected
+    recorded = {"role": "assistant", "content": "visible", "reasoning_content": "note"}
+    assert client.build_payload([recorded], None)["messages"] == [
+        {"role": "assistant", "content": "visible"}
+    ]
+    assert recorded["reasoning_content"] == "note"
+
+
+def test_reasoning_recorded_not_replayed(
+    tmp_path: Path, problem: ProblemSpec, workers: list[FakeWorker]
+) -> None:
+    script = _good_script()
+    note = "inspect the inputs\n" * 1000
+    script[0]["reasoning"] = note
+    script[1]["reasoning_content"] = "hf_" + "z" * 24
+    server = FakeLLM(script).start()
+    try:
+        result = LiveMicroVMAgent(
+            problem=problem,
+            llm=OpenAICompatibleLLMClient.local_gateway("test/model", base_url=server.url),
+            worker=RemoteWorkerClient(workers[0].url),
+            witness=RemoteWorkerClient(workers[1].url),
+            gate=PatchGuardGate(),
+            ledger_root=tmp_path / "ledger",
+            limits=AgentLimits(max_turns=8, per_run_budget_usd=1.0),
+        ).run()
+    finally:
+        server.stop()
+    assert result.transcript_path and result.trajectory
+    messages = json.loads(result.transcript_path.read_text())["transcript"]["messages"]
+    assert messages[2]["reasoning_content"] == result.trajectory.steps[1].reasoning_content == note
+    assert (
+        messages[4]["reasoning_content"]
+        == result.trajectory.steps[3].reasoning_content
+        == "[REDACTED]"
+    )
+    assert "reasoning_content" not in messages[6]
+    assert "reasoning_content" not in json.dumps(server.requests)
+    assert "inspect the inputs" not in json.dumps(server.requests)
