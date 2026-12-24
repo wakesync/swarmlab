@@ -3037,6 +3037,7 @@ class FleetRunner:
         leg_payload: dict[str, object] = {
             "problem_id": problem.problem_id,
             **leg.model_dump(),
+            **outcome.provenance,
             "metric": outcome.candidate.metric if outcome.candidate else None,
             "promoted": leg.improved,
             "stretch_tier": leg.hint_tier,
