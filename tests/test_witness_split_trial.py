@@ -1,15 +1,31 @@
 import csv
+import subprocess
+import sys
 from pathlib import Path
 
-import pytest
 
-
-def test_trial(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
-    from scripts.witness_split_trial import EXTRA, FIELDS, analyze, schedule
-
+def test_trial(tmp_path: Path) -> None:
     path = tmp_path / "trial.csv"
-    plan = schedule(1224)
+    cmd = [
+        sys.executable,
+        "-B",
+        str(Path(__file__).resolve().parents[1] / "scripts/witness_split_trial.py"),
+    ]
+    plan = list(csv.reader(subprocess.check_output([*cmd, "--dry-run"], text=True).splitlines()))
+    fields = plan.pop(0)
+    extra = [
+        "host",
+        "pin",
+        "attempt",
+        "teardown",
+        "verdict",
+        "primary",
+        "circuit",
+        "rss_kib",
+        "pin_s",
+        "wall_s",
+    ]
+    assert len(plan) == 256
     rows: list[list[str]] = []
     for i, row in enumerate(plan):
         patch = row[2]
@@ -22,20 +38,18 @@ def test_trial(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
     def check() -> bool:
         with path.open("w", newline="") as f:
-            csv.writer(f).writerows([FIELDS + EXTRA, *rows])
-        return analyze(plan, path)
+            csv.writer(f).writerows([fields + extra, *rows])
+        return subprocess.run([*cmd, "--analyze", str(path)], capture_output=True).returncode == 0
 
     assert check()
     for index, value in [(5, "v1"), (10, "other"), (12, "1"), (13, "failed"), (14, "cancelled")]:
         original = rows[0][index]
         rows[0][index] = value
-        with pytest.raises(ValueError):
-            check()
+        assert not check()
         rows[0][index] = original
     for row in rows:
         if row[4] == "B" and row[2] == "base":
             row[15] = "2.02"
     assert not check()
     rows.pop()
-    with pytest.raises(ValueError):
-        check()
+    assert not check()
