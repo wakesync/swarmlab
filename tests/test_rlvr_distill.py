@@ -169,6 +169,14 @@ def test_cli(
         "amazon.nova-pro",
         "claude-3",
         "qwen-claude",
+        "qwen-max",
+        "qwen3-max",
+        "qwen-turbo",
+        "qwen3.6-plus",
+        "qwen3.7-max",
+        "deepseek-pro-closed",
+        "google/gemini-pro",
+        "openai/gpt-6",
     ],
 )
 def test_closed(model: str, tmp_path: Path) -> None:
@@ -196,6 +204,8 @@ def test_provenance() -> None:
         "provenance",
         "provider",
         "teacher_model",
+        "teacher",
+        "model",
         "source_model",
         "base_model",
         "model_id",
@@ -332,4 +342,68 @@ def test_patches() -> None:
 def test_invalid_arm(corpus: Path, tmp_path: Path, key: str, value: object) -> None:
     (corpus / "sft_train.jsonl").write_text(json.dumps({**example("sft_train"), key: value}))
     with pytest.raises(ValueError):
+        d.build_ablation(corpus, tmp_path / "out", "qwen")
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "Qwen/Qwen3-32B",
+        "meta-llama/Llama-4-Maverick",
+        "deepseek-ai/DeepSeek-R1",
+        "google/gemma-3-27b",
+    ],
+)
+def test_org(model: str) -> None:
+    assert (
+        d.classify_data_rights(
+            dict(example("x"), served_model=model, provider_model=model.split("/")[1])
+        )
+        == "green"
+    )
+
+
+@pytest.mark.parametrize(
+    "model", ["qwen3-unknown", "qwen3.7", "mistral-7b-mystery", "deepseek-r1-custom"]
+)
+def test_unknown_checkpoint(model: str, tmp_path: Path) -> None:
+    assert (
+        d.classify_data_rights(dict(example("x"), served_model=model, provider_model=model))
+        == "amber"
+    )
+    with pytest.raises(ValueError, match="student"):
+        d.build_ablation(tmp_path, tmp_path, model)
+
+
+def test_message_model() -> None:
+    row = example("x")
+    row["messages"][0]["model"] = "claude"
+    assert d.classify_data_rights(row) == "red"
+
+
+@pytest.mark.parametrize(
+    "repo",
+    [
+        "git@github.com:o/r.git",
+        "ssh://git@github.com/o/r.git",
+        "http://www.github.com/o/r",
+        "https://github.com/o/r.git",
+        "github.com/o/r",
+    ],
+)
+def test_repo_alias(repo: str) -> None:
+    with pytest.raises(ValueError, match="repo_id leakage"):
+        d.validate_splits(
+            [example("o/r")], [dict(example("repo"), repo_id=repo)], [example("harness")]
+        )
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [("openfrontier", "sft_train"), ("openfrontier", "unverified"), ("sft_train", "unverified")],
+)
+def test_arm_overlap(corpus: Path, tmp_path: Path, left: str, right: str) -> None:
+    row = dict(example(right), messages=example(left)["messages"])
+    (corpus / f"{right}.jsonl").write_text(json.dumps(row))
+    with pytest.raises(ValueError, match="overlapping arm content"):
         d.build_ablation(corpus, tmp_path / "out", "qwen")

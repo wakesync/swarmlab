@@ -21,20 +21,42 @@ class DataRightsLane(StrEnum):
 
 _CLOSED = re.compile(
     r"claude|anthropic|chatgpt|gpt[-_ ]?(?!oss(?:[-./:@]|$))[3-9]|gpt-(?!oss(?:[-./:@]|$))|(?<!olm)o[1-9]|"
-    r"openai(?!/gpt-oss(?:[-.:@]|$))|gemini|google|grok|x-?ai|sonnet|opus|haiku|"
-    r"fable|astra|codex-mini|davinci|neon|agy/|mistral[-_ ]?large|command[-_ ]?r|nova|bedrock",
+    r"openai|gemini|google|grok|x-?ai|sonnet|opus|haiku|"
+    r"fable|astra|codex-mini|davinci|neon|agy/|mistral[-_ ]?large|command[-_ ]?r|nova|bedrock|"
+    r"(?<![a-z0-9])(?:max|plus|turbo|closed|proprietary|enterprise|commercial|api|ultra)(?![a-z0-9])",
     re.I,
 )
 _OPEN = re.compile(
-    r"(?:qwen|llama|deepseek|gpt-oss|glm|kimi|minimax|gemma|phi|olmo|starcoder|codestral|mistral-7b|mixtral|devstral)(?:[0-9._-][a-z0-9._-]*)?"
+    r"gpt-oss-\d+b|qwen|qwen(?:2\.5|3|3\.5|3\.6|4)"
+    r"(?:-(?:coder|math|vl|instruct|thinking|a\d+b|\d+(?:\.\d+)?b|fp8|awq|abliterated|preview))*|"
+    r"deepseek-(?:r1|v[34](?:\.\d+)?|coder)(?:-(?:flash|lite|distill|zero|instruct|abliterated|\d+b))*|"
+    r"llama-(?:3(?:\.\d)?|4)(?:-(?:maverick|scout|instruct|chat|\d+b))*|"
+    r"glm-[45](?:\.\d+)?(?:-(?:air|flash|abliterated|\d+b))*|"
+    r"kimi-k[23](?:\.\d+)?(?:-(?:instruct|thinking|abliterated))?|"
+    r"gemma-[23](?:-\d+b(?:-it)?)?|phi-[34](?:-(?:mini|medium|small|reasoning))?|"
+    r"olmo-[23](?:-\d+b)?|starcoder2-\d+b|devstral(?:-\d+b)?|mixtral-8x(?:7|22)b|"
+    r"mistral-7b(?:-instruct)?(?:-v0\.[123])?",
+    re.ASCII,
 )
-_PREFIX = re.compile(r"^(?:openai|together|fireworks|vllm|sglang|ollama|local)/")
+_PREFIX = re.compile(r"^(?:together|fireworks|vllm|sglang|ollama|local)/")
+_ORG = re.compile(
+    r"^(?:(?:qwen|meta-llama|deepseek-ai|zai-org|moonshotai|mistralai|allenai|bigcode|microsoft)/"
+    r"|openai/(?=gpt-oss-)|google/(?=gemma-))"
+)
+
+
+def _normalize(value: object) -> str:
+    return _ORG.sub("", _PREFIX.sub("", str(value).strip().lower()))
 
 
 def _open_identity(value: object) -> str | None:
-    if not isinstance(value, str) or _CLOSED.search(value):
+    if not isinstance(value, str):
         return None
-    model = re.split("[:@]", _PREFIX.sub("", value.strip().lower()), maxsplit=1)[0]
+    model = _normalize(value)
+    if _CLOSED.search(model):
+        return None
+    # Deployment tags are not checkpoint names.
+    model = re.sub(r"[:@][a-z0-9._-]+$", "", model)
     return model if _OPEN.fullmatch(model) else None
 
 
@@ -73,8 +95,14 @@ def _fields(row: Row) -> Row:
 def classify_data_rights(row: Row) -> DataRightsLane:
     parts: list[Row] = [row, _metadata(row)]
     for part in parts:
+        messages = part.get("messages")
+        if isinstance(messages, list) and any(
+            isinstance(msg, dict) and _CLOSED.search(_normalize(cast(Row, msg).get("model", "")))
+            for msg in cast(list[object], messages)
+        ):
+            return DataRightsLane.RED
         if part.get("rights_class") == "closed_frontier_quarantined" or any(
-            _CLOSED.search(str(part.get(k, "")))
+            _CLOSED.search(_normalize(part.get(k, "")))
             for k in (
                 "served_model",
                 "provider_model",
@@ -82,6 +110,8 @@ def classify_data_rights(row: Row) -> DataRightsLane:
                 "provider",
                 "provenance",
                 "teacher_model",
+                "teacher",
+                "model",
                 "source_model",
                 "base_model",
             )
@@ -288,7 +318,13 @@ def validate_splits(
                 value = data[key].strip().casefold()
                 if key == "repo_id":
                     value = (
-                        value.removeprefix("https://github.com/").rstrip("/").removesuffix(".git")
+                        re.sub(
+                            r"^(?:git@github\.com:|(?:ssh://git@|https?://)?(?:www\.)?github\.com/)",
+                            "",
+                            value,
+                        )
+                        .rstrip("/")
+                        .removesuffix(".git")
                     )
                     if not value:
                         raise ValueError("invalid repo_id")
@@ -306,7 +342,7 @@ def build_ablation(source: Path, out: Path, student: str, seed: int = 0) -> Row:
     splits: dict[str, list[Row]] = {"arm_base.jsonl": []}
     train: list[Row] = []
     budgets: set[tuple[int, int]] = set()
-    frontier: set[str] = set()
+    content_arms: dict[str, str] = {}
     families: set[str] | None = None
     for arm, file in [
         ("openfrontier", "openfrontier"),
@@ -319,9 +355,7 @@ def build_ablation(source: Path, out: Path, student: str, seed: int = 0) -> Row:
         for row in rows:
             data = _fields(row)
             digest = _content_hash(row)
-            if arm == "openfrontier":
-                frontier.add(digest)
-            elif arm == "swarmlab_verified" and digest in frontier:
+            if content_arms.setdefault(digest, arm) != arm:
                 raise ValueError("overlapping arm content")
             arm_families.add(str(data.get("problem_family")).strip().casefold())
             if (
